@@ -18,6 +18,10 @@ pub enum FsError {
     /// A [`FaultFs`] simulated a power cut; every later operation is refused.
     #[error("simulated crash")]
     Crashed,
+    /// An earlier sync of this file failed. Its unsynced data may already be gone, so no later
+    /// sync can vouch for it: recover from durable state instead of retrying.
+    #[error("an earlier sync of this file failed")]
+    SyncPoisoned,
 }
 
 /// Every filesystem operation, as counted and targeted by [`FaultFs`].
@@ -25,9 +29,9 @@ pub enum FsError {
 pub enum OpKind {
     Create,
     Open,
+    OpenAppend,
     Append,
     ReadAt,
-    WriteAt,
     SetLen,
     SyncData,
     SyncAll,
@@ -42,9 +46,9 @@ impl OpKind {
     pub const ALL: [OpKind; 13] = [
         OpKind::Create,
         OpKind::Open,
+        OpKind::OpenAppend,
         OpKind::Append,
         OpKind::ReadAt,
-        OpKind::WriteAt,
         OpKind::SetLen,
         OpKind::SyncData,
         OpKind::SyncAll,
@@ -59,8 +63,10 @@ impl OpKind {
 pub trait Fs: Send + Sync {
     /// Creates a new file for reading and writing; fails if it already exists.
     fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError>;
-    /// Opens an existing file for reading and writing.
+    /// Opens an existing file read-only: sealed and published files are never written again.
     fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError>;
+    /// Opens an existing file for reading and appending, e.g. the active log after a restart.
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError>;
     /// Atomically renames, replacing `to` if it exists. Durable only after [`Fs::sync_dir`].
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError>;
     fn remove(&self, path: &Path) -> Result<(), FsError>;
@@ -85,10 +91,11 @@ pub trait FsFile: Send + Sync {
     fn append(&mut self, buf: &[u8]) -> Result<(), FsError>;
     /// Fills all of `buf` from `offset`; reading past the end is `UnexpectedEof`.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError>;
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), FsError>;
     fn set_len(&mut self, len: u64) -> Result<(), FsError>;
     /// Flushes data to stable storage (`F_FULLFSYNC` on macOS, `fdatasync` on Linux).
+    /// After one failure every later sync of the file returns [`FsError::SyncPoisoned`].
     fn sync_data(&self) -> Result<(), FsError>;
     /// Flushes data and metadata to stable storage (`F_FULLFSYNC` on macOS, `fsync` on Linux).
+    /// Poisoned by a failure exactly like [`FsFile::sync_data`].
     fn sync_all(&self) -> Result<(), FsError>;
 }

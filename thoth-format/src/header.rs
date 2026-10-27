@@ -25,18 +25,19 @@ impl FileKind {
 /// Fixed 64-byte header carrying the owning identity and format version of a file.
 ///
 /// Layout: `magic 4 | version u16 | header_len u16 | tenant_id u64 | collection_id u128 |
-/// origin_shard_id u32 | segment_id u64 | first_seq u64 | flags u32 | reserved u32 | crc32c u32`,
-/// CRC over bytes `0..60`.
+/// origin_shard_id u32 | pack_id u64 | first_seq u64 | flags u32 | reserved u32 | crc32c u32`,
+/// CRC over bytes `0..60`. `flags` bits 0..8 hold the block codec; bits 8..32 and `reserved` are
+/// written as 0 and rejected otherwise, so they stay available to a future version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileHeader {
     pub tenant_id: u64,
     pub collection_id: u128,
     pub origin_shard_id: u32,
-    pub segment_id: u64,
+    /// Identity of the Pack (the design doc's `segment_id`; Segment means the index unit here).
+    pub pack_id: u64,
     pub first_seq: u64,
-    /// Bits 0..8: block codec, 0 = uncompressed (codec values are assigned by the Pack writer);
-    /// other bits reserved and written as 0.
-    pub flags: u32,
+    /// Block codec, 0 = uncompressed (codec values are assigned by the Pack writer).
+    pub block_codec: u8,
 }
 
 impl FileHeader {
@@ -50,9 +51,9 @@ impl FileHeader {
         out.extend_from_slice(&self.tenant_id.to_le_bytes());
         out.extend_from_slice(&self.collection_id.to_le_bytes());
         out.extend_from_slice(&self.origin_shard_id.to_le_bytes());
-        out.extend_from_slice(&self.segment_id.to_le_bytes());
+        out.extend_from_slice(&self.pack_id.to_le_bytes());
         out.extend_from_slice(&self.first_seq.to_le_bytes());
-        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&u32::from(self.block_codec).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&crc32c::crc32c(&out).to_le_bytes());
         out.try_into().unwrap()
@@ -69,10 +70,10 @@ impl FileHeader {
         let tenant_id = r.u64()?;
         let collection_id = r.u128()?;
         let origin_shard_id = r.u32()?;
-        let segment_id = r.u64()?;
+        let pack_id = r.u64()?;
         let first_seq = r.u64()?;
         let flags = r.u32()?;
-        let _reserved = r.u32()?;
+        let reserved = r.u32()?;
         check_crc(&bytes[..Self::LEN - 4], r.u32()?)?;
         // Version is checked after the CRC so a corrupt version byte reports as corruption.
         if version != FORMAT_VERSION {
@@ -81,13 +82,16 @@ impl FileHeader {
         if header_len as usize != Self::LEN {
             return Err(FormatError::BadHeaderLen(header_len.into()));
         }
+        if flags & !0xff != 0 || reserved != 0 {
+            return Err(FormatError::Malformed("reserved header bits set"));
+        }
         Ok(Self {
             tenant_id,
             collection_id,
             origin_shard_id,
-            segment_id,
+            pack_id,
             first_seq,
-            flags,
+            block_codec: flags as u8,
         })
     }
 }

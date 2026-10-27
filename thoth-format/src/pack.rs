@@ -20,16 +20,42 @@ pub struct BlockHeader {
 impl BlockHeader {
     pub const LEN: usize = 24;
 
-    pub fn new(first_put_seq: u64, dict_id: u32, uncompressed_len: u32, compressed: &[u8]) -> Self {
+    /// Builds the header for `compressed`. A writer stores a block raw (codec 0) whenever
+    /// compression does not shrink it, so `compressed_len <= uncompressed_len <= MAX_BLOCK_BYTES`.
+    pub fn new(
+        first_put_seq: u64,
+        dict_id: u32,
+        uncompressed_len: u32,
+        compressed: &[u8],
+    ) -> Result<Self, FormatError> {
+        let compressed_len =
+            u32::try_from(compressed.len()).map_err(|_| FormatError::BlockTooLarge {
+                len: compressed.len(),
+            })?;
         let mut header = Self {
-            compressed_len: compressed.len() as u32,
+            compressed_len,
             uncompressed_len,
             first_put_seq,
             dict_id,
             crc32c: 0,
         };
+        header.check_lengths()?;
         header.crc32c = header.crc_of(compressed);
-        header
+        Ok(header)
+    }
+
+    fn check_lengths(&self) -> Result<(), FormatError> {
+        if self.uncompressed_len as usize > limits::MAX_BLOCK_BYTES {
+            return Err(FormatError::BlockTooLarge {
+                len: self.uncompressed_len as usize,
+            });
+        }
+        if self.compressed_len > self.uncompressed_len {
+            return Err(FormatError::Malformed(
+                "compressed block larger than its raw bytes",
+            ));
+        }
+        Ok(())
     }
 
     fn crc_of(&self, compressed: &[u8]) -> u32 {
@@ -58,11 +84,7 @@ impl BlockHeader {
             dict_id: r.u32()?,
             crc32c: r.u32()?,
         };
-        for len in [header.compressed_len, header.uncompressed_len] {
-            if len as usize > limits::MAX_BLOCK_BYTES {
-                return Err(FormatError::BlockTooLarge { len: len as usize });
-            }
-        }
+        header.check_lengths()?;
         Ok(header)
     }
 
@@ -89,6 +111,11 @@ impl BlockHeader {
         }
     }
 }
+
+/// `put_seq` sentinel meaning "no Put": Seq 0 is never assigned. A Pack with no Put has
+/// `min_put_seq == max_put_seq == NO_PUT_SEQ`; a block with no Put has `first_put_seq ==
+/// NO_PUT_SEQ` and is not listed in the block directory.
+pub const NO_PUT_SEQ: u64 = 0;
 
 /// The last 48 bytes of a sealed Pack.
 ///
@@ -146,7 +173,21 @@ impl SealFooter {
         if footer_len as usize != Self::LEN {
             return Err(FormatError::BadHeaderLen(footer_len));
         }
+        if (footer.min_put_seq == NO_PUT_SEQ) != (footer.max_put_seq == NO_PUT_SEQ) {
+            return Err(FormatError::Malformed(
+                "only one end of the put_seq range is the no-Put sentinel",
+            ));
+        }
+        if footer.min_put_seq > footer.max_put_seq || footer.max_put_seq > footer.last_seq {
+            return Err(FormatError::Malformed(
+                "seal footer needs min_put_seq <= max_put_seq <= last_seq",
+            ));
+        }
         Ok(footer)
+    }
+
+    pub fn has_puts(&self) -> bool {
+        self.max_put_seq != NO_PUT_SEQ
     }
 }
 
@@ -165,7 +206,7 @@ impl DirEntry {
 ///
 /// Layout: `FileHeader (kind BlockDirectory) | entry_count u32 | (first_put_seq u64 | offset u64)* |
 /// crc32c u32`, CRC over the entry count and entries. Entries are strictly increasing in
-/// `first_put_seq`.
+/// `first_put_seq`, none of them [`NO_PUT_SEQ`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockDirectory {
     pub header: FileHeader,
@@ -174,6 +215,10 @@ pub struct BlockDirectory {
 
 impl BlockDirectory {
     pub fn encode(&self) -> Vec<u8> {
+        debug_assert!(
+            entries_are_ordered(&self.entries),
+            "block directory entries out of order"
+        );
         let mut out = self.header.encode(FileKind::BlockDirectory).to_vec();
         let body_start = out.len();
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
@@ -206,7 +251,12 @@ impl BlockDirectory {
                     offset: r.u64()?,
                 })
             })
-            .collect::<Result<_, FormatError>>()?;
+            .collect::<Result<Vec<_>, FormatError>>()?;
+        if !entries_are_ordered(&entries) {
+            return Err(FormatError::Malformed(
+                "block directory not strictly increasing from seq 1",
+            ));
+        }
         Ok(Self { header, entries })
     }
 
@@ -216,4 +266,13 @@ impl BlockDirectory {
         let idx = self.entries.partition_point(|e| e.first_put_seq <= put_seq);
         idx.checked_sub(1).map(|i| &self.entries[i])
     }
+}
+
+fn entries_are_ordered(entries: &[DirEntry]) -> bool {
+    entries
+        .first()
+        .is_none_or(|e| e.first_put_seq != NO_PUT_SEQ)
+        && entries
+            .windows(2)
+            .all(|w| w[0].first_put_seq < w[1].first_put_seq)
 }

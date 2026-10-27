@@ -1,7 +1,7 @@
 use super::{Fs, FsError, FsFile, OpKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 /// Wraps any [`Fs`] and injects faults by operation count or at named crash points, while
 /// tracking what a power cut would leave on disk.
@@ -19,11 +19,43 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// and hands it back. Unsynced bytes are dropped, or, with [`FaultFs::with_partial_writes`], a
 /// seeded random prefix of unsynced appended bytes survives, as a device may have written it.
 ///
+/// **Concurrency.** Every operation holds the read side of an I/O lock across its real I/O, so
+/// operations run in parallel; fault state sits behind a short-held mutex. An operation that
+/// completes after the power cut records its volatile effect but returns [`FsError::Crashed`] and
+/// makes nothing durable. [`FaultFs::recover`] takes the write side, so it rewrites the disk only
+/// once no operation is in flight. Operations racing on the same path are not supported.
+///
 /// shortcut: directories count as durable as soon as `create_dir_all` returns; model their
 /// entries like files if a protocol ever depends on syncing a new directory's parent.
 pub struct FaultFs {
     inner: Arc<dyn Fs>,
-    state: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    io: RwLock<()>,
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        // A panicking test thread must not hide the fault state from the others.
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn io(&self) -> RwLockReadGuard<'_, ()> {
+        self.io
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Counts the op and returns its fault, if any; the caller holds `io()` across the op.
+    fn before(&self, op: OpKind) -> Result<Option<Fault>, FsError> {
+        self.state().before(op)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -42,10 +74,21 @@ struct State {
     crashed: bool,
     recovered: bool,
     partial_seed: Option<u64>,
+    /// Inodes whose sync failed; they never become durable again.
+    poisoned: HashSet<usize>,
     model: Model,
 }
 
 impl State {
+    /// An op that finished after the power cut must not report success.
+    fn finish<T>(&self, value: T) -> Result<T, FsError> {
+        if self.crashed {
+            Err(FsError::Crashed)
+        } else {
+            Ok(value)
+        }
+    }
+
     /// Counts the op and returns the fault to apply to it, if any.
     fn before(&mut self, op: OpKind) -> Result<Option<Fault>, FsError> {
         if self.crashed {
@@ -140,7 +183,8 @@ impl Model {
     fn durable_view(&self, ino: usize, rng: Option<&mut SplitMix64>) -> Vec<u8> {
         let Inode { volatile, durable } = &self.inodes[ino];
         match rng {
-            // Only appends can be partially written in order; overwrites stay all-or-nothing.
+            // Only appends past the durable bytes can be partially written in order; anything that
+            // rewrote durable bytes (a truncation then append) stays all-or-nothing.
             Some(rng) if volatile.len() > durable.len() && volatile.starts_with(durable) => {
                 let extra = (volatile.len() - durable.len()) as u64;
                 volatile[..durable.len() + rng.below(extra + 1) as usize].to_vec()
@@ -163,13 +207,6 @@ impl SplitMix64 {
     }
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    // A panicking test thread must not hide the fault state from the others.
-    state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 fn is_not_found(e: &FsError) -> bool {
     matches!(e, FsError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
 }
@@ -178,7 +215,7 @@ impl FaultFs {
     pub fn new(inner: Arc<dyn Fs>) -> Self {
         Self {
             inner,
-            state: Arc::default(),
+            shared: Arc::default(),
         }
     }
 
@@ -186,54 +223,62 @@ impl FaultFs {
     /// appended bytes, chosen deterministically from `seed`.
     pub fn with_partial_writes(inner: Arc<dyn Fs>, seed: u64) -> Self {
         let fs = Self::new(inner);
-        lock(&fs.state).partial_seed = Some(seed);
+        fs.shared.state().partial_seed = Some(seed);
         fs
     }
 
     /// The `nth` operation of kind `op` fails without being performed.
     pub fn fail_at(&self, op: OpKind, nth: u64) {
-        lock(&self.state).faults.insert((op, nth), Fault::Fail);
+        self.shared.state().faults.insert((op, nth), Fault::Fail);
     }
 
     /// The `nth` operation of kind `op` is not performed and the power is cut.
     pub fn crash_at(&self, op: OpKind, nth: u64) {
-        lock(&self.state).faults.insert((op, nth), Fault::Crash);
+        self.shared.state().faults.insert((op, nth), Fault::Crash);
     }
 
     /// The `nth` append writes only its first `keep` bytes, then the power is cut. The device is
     /// taken to have flushed that file in order: its bytes up to the tear survive, synced or not.
     pub fn tear_append(&self, nth: u64, keep: usize) {
-        lock(&self.state)
+        self.shared
+            .state()
             .faults
             .insert((OpKind::Append, nth), Fault::Tear { keep });
     }
 
     /// The next [`Fs::crash_point`] call with this name cuts the power.
     pub fn arm_crash_point(&self, name: &str) {
-        lock(&self.state).armed.insert(name.to_owned());
+        self.shared.state().armed.insert(name.to_owned());
     }
 
     /// Crash point names hit so far, in first-hit order: run once to enumerate a protocol's
     /// steps, then crash at each in turn.
     pub fn crash_points_seen(&self) -> Vec<String> {
-        lock(&self.state).seen.clone()
+        self.shared.state().seen.clone()
     }
 
     pub fn op_count(&self, op: OpKind) -> u64 {
-        lock(&self.state).counts.get(&op).copied().unwrap_or(0)
+        self.shared.state().counts.get(&op).copied().unwrap_or(0)
     }
 
     pub fn crashed(&self) -> bool {
-        lock(&self.state).crashed
+        self.shared.state().crashed
     }
 
-    /// Cuts the power if it is still on, rewrites every touched path on the underlying fs to its
-    /// durable state (once; later calls just return it), and returns the underlying fs.
+    /// Cuts the power if it is still on, waits for in-flight operations, rewrites every touched
+    /// path on the underlying fs to its durable state (once; later calls just return it), and
+    /// returns the underlying fs.
     ///
     /// Panics if the underlying fs fails while being rewritten: there is no state to fall back to.
     pub fn recover(&self) -> Arc<dyn Fs> {
-        let mut state = lock(&self.state);
-        state.crashed = true;
+        // Cut the power first so in-flight ops finish as Crashed, then wait them out.
+        self.shared.state().crashed = true;
+        let _no_io = self
+            .shared
+            .io
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.shared.state();
         if !state.recovered {
             state.recovered = true;
             let mut rng = state.partial_seed.map(SplitMix64);
@@ -285,75 +330,106 @@ impl FaultFs {
         }
     }
 
+    /// Runs a namespace operation with its fault check, real op and model update under one state
+    /// lock, so the model and the disk see namespace changes in the same order. These ops are
+    /// fast; the slow ones (syncs) release the state lock during their I/O.
+    fn namespace_op<T>(
+        &self,
+        op: OpKind,
+        run: impl FnOnce(&mut State) -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        let _io = self.shared.io();
+        let mut state = self.shared.state();
+        state.before(op)?;
+        run(&mut state)
+    }
+
+    fn open_with(
+        &self,
+        op: OpKind,
+        path: &Path,
+        open: impl FnOnce(&Path) -> Result<Box<dyn FsFile>, FsError>,
+    ) -> Result<Box<dyn FsFile>, FsError> {
+        self.namespace_op(op, |state| {
+            self.import(&mut state.model, path)?;
+            let file = open(path)?;
+            let ino = *state
+                .model
+                .volatile
+                .get(path)
+                .expect("an openable path was imported");
+            Ok(self.wrap(file, ino))
+        })
+    }
+
     fn wrap(&self, file: Box<dyn FsFile>, ino: usize) -> Box<dyn FsFile> {
         Box::new(FaultFile {
             inner: file,
             ino,
-            state: Arc::clone(&self.state),
+            shared: Arc::clone(&self.shared),
         })
     }
 }
 
 impl Fs for FaultFs {
     fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        let mut state = check(&self.state, OpKind::Create)?.0;
-        self.import(&mut state.model, path)?;
-        let file = self.inner.create(path)?;
-        let ino = state.model.add(path, Vec::new(), false);
-        Ok(self.wrap(file, ino))
+        self.namespace_op(OpKind::Create, |state| {
+            self.import(&mut state.model, path)?;
+            let file = self.inner.create(path)?;
+            let ino = state.model.add(path, Vec::new(), false);
+            Ok(self.wrap(file, ino))
+        })
     }
 
     fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        let mut state = check(&self.state, OpKind::Open)?.0;
-        self.import(&mut state.model, path)?;
-        let file = self.inner.open(path)?;
-        let ino = *state
-            .model
-            .volatile
-            .get(path)
-            .expect("an openable path was imported");
-        Ok(self.wrap(file, ino))
+        self.open_with(OpKind::Open, path, |p| self.inner.open(p))
+    }
+
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.open_with(OpKind::OpenAppend, path, |p| self.inner.open_append(p))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
-        let mut state = check(&self.state, OpKind::Rename)?.0;
-        self.import(&mut state.model, from)?;
-        self.import(&mut state.model, to)?;
-        self.inner.rename(from, to)?;
-        let model = &mut state.model;
-        if let Some(ino) = model.volatile.remove(from) {
-            model.volatile.insert(to.to_owned(), ino);
-        }
-        Ok(())
+        self.namespace_op(OpKind::Rename, |state| {
+            self.import(&mut state.model, from)?;
+            self.import(&mut state.model, to)?;
+            self.inner.rename(from, to)?;
+            if let Some(ino) = state.model.volatile.remove(from) {
+                state.model.volatile.insert(to.to_owned(), ino);
+            }
+            Ok(())
+        })
     }
 
     fn remove(&self, path: &Path) -> Result<(), FsError> {
-        let mut state = check(&self.state, OpKind::Remove)?.0;
-        self.import(&mut state.model, path)?;
-        self.inner.remove(path)?;
-        state.model.volatile.remove(path);
-        Ok(())
+        self.namespace_op(OpKind::Remove, |state| {
+            self.import(&mut state.model, path)?;
+            self.inner.remove(path)?;
+            state.model.volatile.remove(path);
+            Ok(())
+        })
     }
 
     fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
-        let _state = check(&self.state, OpKind::List)?.0;
-        self.inner.list(dir)
+        self.namespace_op(OpKind::List, |_| self.inner.list(dir))
     }
 
     fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
-        let _state = check(&self.state, OpKind::CreateDirAll)?.0;
-        self.inner.create_dir_all(path)
+        self.namespace_op(OpKind::CreateDirAll, |_| self.inner.create_dir_all(path))
     }
 
     fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
-        let mut state = check(&self.state, OpKind::SyncDir)?.0;
+        let _io = self.shared.io();
+        self.shared.before(OpKind::SyncDir)?;
         self.inner.sync_dir(dir)?;
+        let mut state = self.shared.state();
+        state.finish(())?;
         state.model.sync_dir(dir);
         Ok(())
     }
 
     fn crash_point(&self, name: &str) -> Result<(), FsError> {
-        let mut state = lock(&self.state);
+        let mut state = self.shared.state();
         if !state.seen.iter().any(|s| s == name) {
             state.seen.push(name.to_owned());
         }
@@ -369,17 +445,40 @@ impl Fs for FaultFs {
 struct FaultFile {
     inner: Box<dyn FsFile>,
     ino: usize,
-    state: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
 }
 
-/// Counts the op; the returned guard is held across the real I/O and the model update.
-fn check(
-    state: &Mutex<State>,
-    op: OpKind,
-) -> Result<(MutexGuard<'_, State>, Option<Fault>), FsError> {
-    let mut state = lock(state);
-    let fault = state.before(op)?;
-    Ok((state, fault))
+impl FaultFile {
+    /// A sync that fails, injected or real, poisons the inode: later syncs fail and nothing more
+    /// of it becomes durable, so the unsafe "retry fsync until it works" pattern cannot pass.
+    fn sync(&self, op: OpKind, sync: impl FnOnce() -> Result<(), FsError>) -> Result<(), FsError> {
+        let _io = self.shared.io();
+        {
+            let mut state = self.shared.state();
+            match state.before(op) {
+                Err(e @ FsError::Injected { .. }) => {
+                    state.poisoned.insert(self.ino);
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+                Ok(_) if state.poisoned.contains(&self.ino) => return Err(FsError::SyncPoisoned),
+                Ok(_) => {}
+            }
+        }
+        let result = sync(); // slow: runs without the state lock
+        let mut state = self.shared.state();
+        match result {
+            Err(e) => {
+                state.poisoned.insert(self.ino);
+                Err(e)
+            }
+            Ok(()) => {
+                state.finish(())?;
+                state.model.sync(self.ino);
+                Ok(())
+            }
+        }
+    }
 }
 
 impl FsFile for FaultFile {
@@ -388,11 +487,13 @@ impl FsFile for FaultFile {
     }
 
     fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
-        let (mut state, fault) = check(&self.state, OpKind::Append)?;
+        let _io = self.shared.io();
+        let fault = self.shared.before(OpKind::Append)?;
         let at = self.inner.len();
         if let Some(Fault::Tear { keep }) = fault {
             let prefix = &buf[..keep.min(buf.len())];
             self.inner.append(prefix)?;
+            let mut state = self.shared.state();
             state.model.write(self.ino, at, prefix);
             state.model.sync(self.ino);
             tracing::warn!(keep, "fault injected: torn append, power cut");
@@ -400,42 +501,34 @@ impl FsFile for FaultFile {
             return Err(FsError::Crashed);
         }
         self.inner.append(buf)?;
+        let mut state = self.shared.state();
         state.model.write(self.ino, at, buf);
-        Ok(())
+        state.finish(())
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
-        let _state = check(&self.state, OpKind::ReadAt)?.0;
-        self.inner.read_at(offset, buf)
-    }
-
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), FsError> {
-        let (mut state, _) = check(&self.state, OpKind::WriteAt)?;
-        self.inner.write_at(offset, buf)?;
-        state.model.write(self.ino, offset, buf);
-        Ok(())
+        let _io = self.shared.io();
+        self.shared.before(OpKind::ReadAt)?;
+        self.inner.read_at(offset, buf)?;
+        self.shared.state().finish(())
     }
 
     fn set_len(&mut self, len: u64) -> Result<(), FsError> {
-        let (mut state, _) = check(&self.state, OpKind::SetLen)?;
+        let _io = self.shared.io();
+        self.shared.before(OpKind::SetLen)?;
         self.inner.set_len(len)?;
+        let mut state = self.shared.state();
         state.model.inodes[self.ino]
             .volatile
             .resize(len as usize, 0);
-        Ok(())
+        state.finish(())
     }
 
     fn sync_data(&self) -> Result<(), FsError> {
-        let (mut state, _) = check(&self.state, OpKind::SyncData)?;
-        self.inner.sync_data()?;
-        state.model.sync(self.ino);
-        Ok(())
+        self.sync(OpKind::SyncData, || self.inner.sync_data())
     }
 
     fn sync_all(&self) -> Result<(), FsError> {
-        let (mut state, _) = check(&self.state, OpKind::SyncAll)?;
-        self.inner.sync_all()?;
-        state.model.sync(self.ino);
-        Ok(())
+        self.sync(OpKind::SyncAll, || self.inner.sync_all())
     }
 }

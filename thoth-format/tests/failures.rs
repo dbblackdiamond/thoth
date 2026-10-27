@@ -14,16 +14,7 @@ const FRAME_FIXTURES: [&str; 7] = [
     "record_batch_commit.hex",
 ];
 
-/// Builds a frame with a correct CRC around arbitrary `tag | seq | body` bytes, so tests reach
-/// the content checks that sit behind the CRC.
-fn forge_frame(tag: u8, seq: u64, body: &[u8]) -> Vec<u8> {
-    let mut inner = vec![tag];
-    inner.extend_from_slice(&seq.to_le_bytes());
-    inner.extend_from_slice(body);
-    let len = (inner.len() as u32).to_le_bytes();
-    let crc = crc32c::crc32c_append(crc32c::crc32c(&len), &inner);
-    [&len[..], &crc.to_le_bytes(), &inner].concat()
-}
+use common::forge_frame;
 
 fn put_with(pk: Vec<u8>, vectors: Vec<InlineVector>, payload: Vec<u8>) -> LogRecord {
     LogRecord {
@@ -84,9 +75,12 @@ fn a_corrupt_body_byte_is_a_bad_crc() {
 }
 
 #[test]
-fn a_corrupt_length_beyond_the_frame_limit_is_rejected_before_reading() {
+fn a_length_beyond_the_frame_limit_is_rejected_before_reading() {
+    // A length that passes its own CRC but exceeds the limit is refused without reading the body.
     let mut bytes = golden("record_put.hex");
     bytes[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let len_crc = crc32c::crc32c(&bytes[..4]);
+    bytes[4..8].copy_from_slice(&len_crc.to_le_bytes());
     assert!(matches!(
         LogRecord::decode(&bytes),
         Err(FormatError::RecordTooLarge { .. })
@@ -113,12 +107,121 @@ fn an_unknown_payload_encoding_is_rejected() {
 }
 
 #[test]
-fn trailing_bytes_inside_a_frame_are_rejected() {
+fn trailing_bytes_inside_a_frame_are_malformed() {
     let frame = forge_frame(0x03, 1, &[1, 0, b'a', 0xee]);
+    assert!(matches!(
+        LogRecord::decode(&frame),
+        Err(FormatError::Malformed(_))
+    ));
+}
+
+#[test]
+fn a_body_shorter_than_its_fields_is_malformed_not_truncated() {
+    // CRCs pass, so the bytes are what the writer wrote: this is a writer bug, not a torn tail.
+    for (tag, body) in [
+        (0x01u8, &[4u8, 0, b'o'][..]),
+        (0x02, &[5, 0, b'a']),
+        (0x06, &[9, 0, 0]),
+    ] {
+        assert!(
+            matches!(
+                LogRecord::decode(&forge_frame(tag, 1, body)),
+                Err(FormatError::Malformed(_))
+            ),
+            "tag {tag}"
+        );
+    }
+    assert!(matches!(
+        LogRecord::decode(&forge_frame(0x03, 1, &[])),
+        Err(FormatError::Malformed(_))
+    ));
+}
+
+#[test]
+fn a_flipped_length_byte_is_never_truncated() {
+    // Mid-log, a length grown by a bit flip must not look like a torn tail and get cut.
+    for fixture in FRAME_FIXTURES {
+        let bytes = golden(fixture);
+        for i in 0..8 {
+            for bit in 0..8 {
+                let mut corrupt = bytes.clone();
+                corrupt[i] ^= 1 << bit;
+                let err = LogRecord::decode(&corrupt).unwrap_err();
+                assert!(
+                    matches!(err, FormatError::BadCrc { .. }),
+                    "{fixture} byte {i} bit {bit}: {err:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_zero_filled_tail_is_a_bad_crc() {
+    assert!(matches!(
+        LogRecord::decode(&[0u8; 64]),
+        Err(FormatError::BadCrc { .. })
+    ));
+}
+
+#[test]
+fn batch_counts_beyond_the_batch_limit_are_refused() {
+    let over = MAX_BATCH_RECORDS as u32 + 1;
+    let start = LogRecord {
+        seq: 1,
+        body: RecordBody::BatchStart(BatchStart {
+            op_id: b"o".to_vec(),
+            expected_count: over,
+            payload_hash: [0; 32],
+        }),
+    };
+    let commit = LogRecord {
+        seq: 1,
+        body: RecordBody::BatchCommit(BatchCommit {
+            op_id: b"o".to_vec(),
+            actual_count: over,
+            batch_crc32c: 0,
+        }),
+    };
     assert_eq!(
-        LogRecord::decode(&frame).unwrap_err(),
-        FormatError::TrailingBytes(1)
+        encode(&start).unwrap_err(),
+        FormatError::BatchTooLarge {
+            count: over as usize
+        }
     );
+    assert_eq!(
+        encode(&commit).unwrap_err(),
+        FormatError::BatchTooLarge {
+            count: over as usize
+        }
+    );
+    let mut body = vec![1, 0, b'o'];
+    body.extend_from_slice(&over.to_le_bytes());
+    body.extend_from_slice(&[0; 32]);
+    assert_eq!(
+        LogRecord::decode(&forge_frame(0x01, 1, &body)).unwrap_err(),
+        FormatError::BatchTooLarge {
+            count: over as usize
+        }
+    );
+    let mut body = vec![1, 0, b'o'];
+    body.extend_from_slice(&over.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        LogRecord::decode(&forge_frame(0x07, 1, &body)).unwrap_err(),
+        FormatError::BatchTooLarge {
+            count: over as usize
+        }
+    );
+    let at_limit = LogRecord {
+        seq: 1,
+        body: RecordBody::BatchCommit(BatchCommit {
+            op_id: b"o".to_vec(),
+            actual_count: MAX_BATCH_RECORDS as u32,
+            batch_crc32c: 0,
+        }),
+    };
+    assert!(encode(&at_limit).is_ok());
 }
 
 #[test]
@@ -279,13 +382,13 @@ fn an_oversize_op_id_is_refused() {
 }
 
 #[test]
-fn a_huge_doc_key_count_is_truncated_not_an_allocation() {
+fn a_huge_doc_key_count_is_malformed_not_an_allocation() {
     let mut body = 9u64.to_le_bytes().to_vec();
     body.extend_from_slice(&0u32.to_le_bytes());
     body.extend_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         LogRecord::decode(&forge_frame(0x05, 1, &body)),
-        Err(FormatError::Truncated { .. })
+        Err(FormatError::Malformed(_))
     ));
 }
 
@@ -403,7 +506,7 @@ fn a_block_rejects_corrupt_bytes_short_bodies_and_oversize_lengths() {
         Err(FormatError::BadCrc { .. })
     ));
     let mut huge = bytes.clone();
-    huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes()); // uncompressed_len
     assert!(matches!(
         BlockHeader::decode(&huge),
         Err(FormatError::BlockTooLarge { .. })
@@ -514,4 +617,104 @@ fn a_seal_footer_with_a_wrong_length_field_is_rejected() {
         SealFooter::decode(&footer).unwrap_err(),
         FormatError::BadHeaderLen(0x0001_0030)
     );
+}
+
+#[test]
+fn a_file_header_rejects_reserved_bits() {
+    let reserved_flag = patched_header("pack_header.hex", 52, &0x100u32.to_le_bytes());
+    assert!(matches!(
+        FileHeader::decode(&reserved_flag, FileKind::Pack),
+        Err(FormatError::Malformed(_))
+    ));
+    let reserved_word = patched_header("pack_header.hex", 56, &1u32.to_le_bytes());
+    assert!(matches!(
+        FileHeader::decode(&reserved_word, FileKind::Pack),
+        Err(FormatError::Malformed(_))
+    ));
+    let codec = patched_header("pack_header.hex", 52, &0xffu32.to_le_bytes());
+    assert_eq!(
+        FileHeader::decode(&codec, FileKind::Pack)
+            .unwrap()
+            .block_codec,
+        0xff,
+        "codec byte is the writer's"
+    );
+}
+
+/// A footer with valid CRC and chosen seq fields.
+fn forged_footer(min_put_seq: u64, max_put_seq: u64, last_seq: u64) -> Vec<u8> {
+    let mut f = golden("seal_footer.hex");
+    f[8..16].copy_from_slice(&last_seq.to_le_bytes());
+    f[16..24].copy_from_slice(&min_put_seq.to_le_bytes());
+    f[24..32].copy_from_slice(&max_put_seq.to_le_bytes());
+    let crc = crc32c::crc32c(&f[..40]);
+    f[40..44].copy_from_slice(&crc.to_le_bytes());
+    f
+}
+
+#[test]
+fn a_seal_footer_rejects_inconsistent_seq_ranges() {
+    assert!(SealFooter::decode(&forged_footer(5, 9, 9)).is_ok());
+    for (min, max, last) in [(9, 5, 9), (5, 10, 9), (0, 5, 9), (5, 0, 9)] {
+        assert!(
+            matches!(
+                SealFooter::decode(&forged_footer(min, max, last)),
+                Err(FormatError::Malformed(_))
+            ),
+            "min {min} max {max} last {last}"
+        );
+    }
+}
+
+#[test]
+fn a_block_header_refuses_lengths_over_the_limit_and_expansion() {
+    assert!(matches!(
+        BlockHeader::new(1, 0, MAX_BLOCK_BYTES as u32 + 1, b"x"),
+        Err(FormatError::BlockTooLarge { .. })
+    ));
+    assert!(
+        matches!(
+            BlockHeader::new(1, 0, 3, b"abcd"),
+            Err(FormatError::Malformed(_))
+        ),
+        "compressed > raw"
+    );
+    let mut expanded = golden("block.hex");
+    expanded[4..8].copy_from_slice(&3u32.to_le_bytes()); // uncompressed_len 3 < compressed_len 4
+    assert!(matches!(
+        BlockHeader::decode(&expanded),
+        Err(FormatError::Malformed(_))
+    ));
+}
+
+/// The golden directory with its entries replaced and both CRCs fixed up.
+fn forged_directory(entries: &[(u64, u64)]) -> Vec<u8> {
+    let mut d = golden("block_directory.hex")[..64].to_vec();
+    let body_start = d.len();
+    d.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (seq, off) in entries {
+        d.extend_from_slice(&seq.to_le_bytes());
+        d.extend_from_slice(&off.to_le_bytes());
+    }
+    let crc = crc32c::crc32c(&d[body_start..]);
+    d.extend_from_slice(&crc.to_le_bytes());
+    d
+}
+
+#[test]
+fn a_block_directory_must_be_strictly_increasing_and_never_name_seq_zero() {
+    assert!(BlockDirectory::decode(&forged_directory(&[(1, 64), (5, 128)])).is_ok());
+    for entries in [
+        &[(5u64, 64u64), (5, 128)][..],
+        &[(5, 64), (4, 128)],
+        &[(0, 64)],
+    ] {
+        assert!(
+            matches!(
+                BlockDirectory::decode(&forged_directory(entries)),
+                Err(FormatError::Malformed(_))
+            ),
+            "{entries:?}"
+        );
+    }
 }

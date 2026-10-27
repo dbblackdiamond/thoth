@@ -223,18 +223,18 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             engine_budget_bytes: GIB,
-            ingest_bytes: 64 * MIB,
+            ingest_bytes: 80 * MIB,
             memtable_bytes: 32 * MIB,
             op_cache_bytes: 8 * MIB,
             block_cache_bytes: 256 * MIB,
             block_dir_cache_bytes: 16 * MIB,
             lexicon_cache_bytes: 64 * MIB,
             ann_cache_bytes: 128 * MIB,
-            index_build_worker_bytes: 64 * MIB,
+            index_build_worker_bytes: 80 * MIB,
             index_build_workers: 2,
             delete_worker_bytes: 32 * MIB,
             query_bytes: 64 * MIB,
-            compaction_bytes: 64 * MIB,
+            compaction_bytes: 80 * MIB,
         }
     }
 }
@@ -488,6 +488,23 @@ impl EngineConfig {
                 )
             },
         )?;
+        for (value, field) in [
+            (mem.ingest_bytes, "memory.ingest_bytes"),
+            (mem.block_cache_bytes, "memory.block_cache_bytes"),
+            (
+                mem.index_build_worker_bytes,
+                "memory.index_build_worker_bytes",
+            ),
+            (mem.compaction_bytes, "memory.compaction_bytes"),
+        ] {
+            // shortcut: these pools hold a whole block; lift the floor once readers stream blocks.
+            require(value >= limits::MAX_BLOCK_BYTES as u64, field, || {
+                format!(
+                    "must hold the largest block of {} bytes",
+                    limits::MAX_BLOCK_BYTES
+                )
+            })?;
+        }
         let total = self.pool_total_bytes();
         require(
             total <= mem.engine_budget_bytes,

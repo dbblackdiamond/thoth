@@ -27,6 +27,11 @@ pub enum FormatError {
     OpIdTooLarge { len: usize },
     #[error("block of {len} bytes exceeds the limit")]
     BlockTooLarge { len: usize },
+    #[error("batch of {count} records exceeds the limit")]
+    BatchTooLarge { count: usize },
+    /// Checksums pass but the content is impossible: a writer bug, never a torn write.
+    #[error("malformed: {0}")]
+    Malformed(&'static str),
     #[error("{0} trailing bytes after a complete object")]
     TrailingBytes(usize),
     #[error("invalid payload: {0}")]

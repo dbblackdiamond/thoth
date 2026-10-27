@@ -1,6 +1,7 @@
 # Log frame: DeleteDocKeys
 31 00 00 00                # frame len u32 = 49
-5b 07 f2 20                # frame crc32c over len and tag..body = 0x20f2075b
+c9 44 63 ab                # len_crc32c over the 4 len bytes = 0xab6344c9
+bd 20 8f 76                # body crc32c over tag..body = 0x768f20bd
 05                         # tag = DeleteDocKeys
 ec 03 00 00 00 00 00 00    # seq u64 = 1004
 09 00 00 00 00 00 00 00    # job_id u64 = 9

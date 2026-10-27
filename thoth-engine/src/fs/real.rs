@@ -2,6 +2,7 @@ use super::{Fs, FsError, FsFile};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The real filesystem. Positioned reads and writes; Rust's `sync_data`/`sync_all` issue
 /// `F_FULLFSYNC` on macOS, so a returned sync means the drive was told to flush its cache.
@@ -11,12 +12,19 @@ pub struct RealFs;
 struct RealFile {
     file: File,
     len: u64,
+    /// Set by a failed sync. Linux may report a writeback error once and then succeed on retry
+    /// with the dirty pages already dropped, so a retried sync is never trusted.
+    sync_failed: AtomicBool,
 }
 
 impl RealFile {
     fn new(file: File) -> Result<Self, FsError> {
         let len = file.metadata()?.len();
-        Ok(Self { file, len })
+        Ok(Self {
+            file,
+            len,
+            sync_failed: AtomicBool::new(false),
+        })
     }
 
     /// After a failed write the file may hold a partial write; re-read the true length.
@@ -27,6 +35,18 @@ impl RealFile {
             }
         }
         Ok(result?)
+    }
+}
+
+impl RealFile {
+    fn sync(&self, op: impl FnOnce(&File) -> std::io::Result<()>) -> Result<(), FsError> {
+        // Relaxed: the flag orders nothing else; it only has to be seen by later syncs, which a
+        // caller sequences after the failed one.
+        if self.sync_failed.load(Ordering::Relaxed) {
+            return Err(FsError::SyncPoisoned);
+        }
+        op(&self.file).inspect_err(|_| self.sync_failed.store(true, Ordering::Relaxed))?;
+        Ok(())
     }
 }
 
@@ -41,6 +61,11 @@ impl Fs for RealFs {
     }
 
     fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        Ok(Box::new(RealFile::new(file)?))
+    }
+
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         Ok(Box::new(RealFile::new(file)?))
     }
@@ -93,13 +118,6 @@ impl FsFile for RealFile {
         Ok(self.file.read_exact_at(buf, offset)?)
     }
 
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), FsError> {
-        let result = self.file.write_all_at(buf, offset);
-        self.resync_len(result)?;
-        self.len = self.len.max(offset + buf.len() as u64);
-        Ok(())
-    }
-
     fn set_len(&mut self, len: u64) -> Result<(), FsError> {
         let result = self.file.set_len(len);
         self.resync_len(result)?;
@@ -108,10 +126,10 @@ impl FsFile for RealFile {
     }
 
     fn sync_data(&self) -> Result<(), FsError> {
-        Ok(self.file.sync_data()?)
+        self.sync(|f| f.sync_data())
     }
 
     fn sync_all(&self) -> Result<(), FsError> {
-        Ok(self.file.sync_all()?)
+        self.sync(|f| f.sync_all())
     }
 }

@@ -11,13 +11,15 @@ pub mod limits;
 mod pack;
 mod payload;
 mod record;
+mod scan;
 
 pub use doc_key::DocKey;
 pub use error::FormatError;
 pub use header::{FileHeader, FileKind, FORMAT_VERSION};
-pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter};
+pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload};
 pub use record::{
     BatchCommit, BatchStart, DeleteByFilter, DeleteDocKeys, DeleteJobDone, InlineVector, LogRecord,
     PayloadEncoding, Put, RecordBody,
 };
+pub use scan::{scan_frames, FrameScan, Tail};

@@ -1,4 +1,6 @@
 //! Property: any record within the limits decodes to itself, and a stream of them decodes in order.
+mod common;
+use common::forge_frame;
 use proptest::prelude::*;
 use thoth_format::*;
 
@@ -17,7 +19,7 @@ fn body() -> impl Strategy<Value = RecordBody> {
     let vector = (any::<u16>(), prop::collection::vec(-1e6f32..1e6, 0..64))
         .prop_map(|(field_id, values)| InlineVector { field_id, values });
     prop_oneof![
-        (bytes(128), any::<u32>(), any::<[u8; 32]>()).prop_map(
+        (bytes(128), 0..=10_000u32, any::<[u8; 32]>()).prop_map(
             |(op_id, expected_count, payload_hash)| {
                 RecordBody::BatchStart(BatchStart {
                     op_id,
@@ -71,13 +73,15 @@ fn body() -> impl Strategy<Value = RecordBody> {
                 })
             }
         ),
-        (bytes(128), any::<u32>(), any::<u32>()).prop_map(|(op_id, actual_count, batch_crc32c)| {
-            RecordBody::BatchCommit(BatchCommit {
-                op_id,
-                actual_count,
-                batch_crc32c,
-            })
-        }),
+        (bytes(128), 0..=10_000u32, any::<u32>()).prop_map(
+            |(op_id, actual_count, batch_crc32c)| {
+                RecordBody::BatchCommit(BatchCommit {
+                    op_id,
+                    actual_count,
+                    batch_crc32c,
+                })
+            }
+        ),
     ]
 }
 
@@ -109,5 +113,15 @@ proptest! {
         let _ = BlockDirectory::decode(&garbage);
         let _ = BlockHeader::decode(&garbage);
         let _ = decode_payload(&garbage);
+    }
+
+    #[test]
+    fn forged_frames_reach_the_decoders_and_never_panic(tag in 0u8..=8, seq in any::<u64>(), body in bytes(256)) {
+        // Past the CRCs, every failure is about content: never a CRC or a torn-tail verdict.
+        match LogRecord::decode(&forge_frame(tag, seq, &body)) {
+            Ok((record, _)) => prop_assert_eq!(record.seq, seq),
+            Err(FormatError::BadCrc { .. } | FormatError::Truncated { .. }) => prop_assert!(false, "CRC-valid frame misread"),
+            Err(_) => {}
+        }
     }
 }

@@ -1,6 +1,7 @@
 # Log frame: DeleteJobDone
 39 00 00 00                # frame len u32 = 57
-96 c1 1d 99                # frame crc32c over len and tag..body = 0x991dc196
+2f 27 27 5d                # len_crc32c over the 4 len bytes = 0x5d27272f
+b4 85 4b 2d                # body crc32c over tag..body = 0x2d4b85b4
 06                         # tag = DeleteJobDone
 ed 03 00 00 00 00 00 00    # seq u64 = 1005
 09 00 00 00 00 00 00 00    # job_id u64 = 9

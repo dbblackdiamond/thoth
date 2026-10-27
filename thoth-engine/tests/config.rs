@@ -5,6 +5,7 @@ use thoth_engine::config::{ConfigError, EngineConfig};
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
+const MAX_BLOCK: u64 = thoth_format::limits::MAX_BLOCK_BYTES as u64;
 
 #[test]
 fn defaults_match_the_spec_and_beads() {
@@ -23,6 +24,17 @@ fn defaults_match_the_spec_and_beads() {
     assert_eq!(c.search.rrf_k, 60);
     assert_eq!(c.search.freshness_target, Duration::from_secs(30));
     assert_eq!(c.memory.engine_budget_bytes, GIB);
+    for pool in [
+        c.memory.ingest_bytes,
+        c.memory.block_cache_bytes,
+        c.memory.index_build_worker_bytes,
+        c.memory.compaction_bytes,
+    ] {
+        assert!(
+            pool >= MAX_BLOCK,
+            "pools that read whole blocks hold the largest block"
+        );
+    }
     c.validate().unwrap();
 }
 
@@ -167,6 +179,18 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("memory.ingest_bytes", |c| {
             c.memory.ingest_bytes = 64 * MIB - 1
         }),
+        ("memory.ingest_bytes", |c| {
+            c.memory.ingest_bytes = MAX_BLOCK - 1
+        }),
+        ("memory.block_cache_bytes", |c| {
+            c.memory.block_cache_bytes = MAX_BLOCK - 1
+        }),
+        ("memory.index_build_worker_bytes", |c| {
+            c.memory.index_build_worker_bytes = MAX_BLOCK - 1
+        }),
+        ("memory.compaction_bytes", |c| {
+            c.memory.compaction_bytes = MAX_BLOCK - 1
+        }),
         ("memory.memtable_bytes", |c| c.memory.memtable_bytes = 0),
         ("memory.op_cache_bytes", |c| c.memory.op_cache_bytes = 0),
         ("memory.block_cache_bytes", |c| {
@@ -222,10 +246,10 @@ fn from_yaml_validates() {
 #[test]
 fn the_pool_sum_counts_frozen_memtables_and_every_index_worker() {
     let mut c = EngineConfig::default();
-    // ingest 64 + memtable 32 x (1 active + 2 frozen) + op cache 8 + block cache 256 + block dir 16
-    // + lexicon 64 + ann 128 + index build 64 x 2 workers + delete 32 + query 64 + compaction 64
-    assert_eq!(c.pool_total_bytes(), 920 * MIB);
-    c.memory.engine_budget_bytes = 920 * MIB;
+    // ingest 80 + memtable 32 x (1 active + 2 frozen) + op cache 8 + block cache 256 + block dir 16
+    // + lexicon 64 + ann 128 + index build 80 x 2 workers + delete 32 + query 64 + compaction 80
+    assert_eq!(c.pool_total_bytes(), 984 * MIB);
+    c.memory.engine_budget_bytes = 984 * MIB;
     c.validate().unwrap();
     c.pk_directory.memtable_queue_depth += 1;
     assert!(

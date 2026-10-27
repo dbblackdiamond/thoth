@@ -1,11 +1,13 @@
 //! Logical record types of the Canonical log and their wire framing.
 //!
-//! Frame: `len u32 | crc32c u32 | tag u8 | seq u64 | body`, where `len` counts `tag..body` and
-//! the CRC covers the `len` bytes followed by `tag..body`. The same frames fill Pack blocks.
+//! Frame: `len u32 | len_crc32c u32 | crc32c u32 | tag u8 | seq u64 | body`. `len` counts
+//! `tag..body`; `len_crc32c` covers the 4 `len` bytes and `crc32c` covers `tag..body`. The length
+//! has its own CRC so a corrupt length is `BadCrc`, never mistaken for a torn tail. The same
+//! frames fill Pack blocks.
 use crate::codec::Reader;
 use crate::limits::{
-    FRAME_HEADER_BYTES, MAX_FRAME_BYTES, MAX_OP_ID_BYTES, MAX_PK_BYTES, MAX_RECORD_BYTES,
-    MAX_VECTOR_DIMS, MAX_VECTOR_FIELDS_PER_RECORD,
+    FRAME_HEADER_BYTES, MAX_BATCH_RECORDS, MAX_FRAME_BYTES, MAX_OP_ID_BYTES, MAX_PK_BYTES,
+    MAX_RECORD_BYTES, MAX_VECTOR_DIMS, MAX_VECTOR_FIELDS_PER_RECORD,
 };
 use crate::{DocKey, FormatError};
 
@@ -171,6 +173,16 @@ fn check_op_id(len: usize) -> Result<(), FormatError> {
     }
 }
 
+fn check_batch_count(count: u32) -> Result<(), FormatError> {
+    if count as usize > MAX_BATCH_RECORDS {
+        Err(FormatError::BatchTooLarge {
+            count: count as usize,
+        })
+    } else {
+        Ok(())
+    }
+}
+
 fn put_short_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u16).to_le_bytes());
     out.extend_from_slice(b);
@@ -210,6 +222,7 @@ impl LogRecord {
         match &self.body {
             RecordBody::BatchStart(b) => {
                 check_op_id(b.op_id.len())?;
+                check_batch_count(b.expected_count)?;
                 put_short_bytes(out, &b.op_id);
                 out.extend_from_slice(&b.expected_count.to_le_bytes());
                 out.extend_from_slice(&b.payload_hash);
@@ -253,6 +266,7 @@ impl LogRecord {
             }
             RecordBody::BatchCommit(b) => {
                 check_op_id(b.op_id.len())?;
+                check_batch_count(b.actual_count)?;
                 put_short_bytes(out, &b.op_id);
                 out.extend_from_slice(&b.actual_count.to_le_bytes());
                 out.extend_from_slice(&b.batch_crc32c.to_le_bytes());
@@ -262,91 +276,118 @@ impl LogRecord {
         if len > MAX_FRAME_BYTES {
             return Err(FormatError::RecordTooLarge { len });
         }
-        out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
-        let crc = crc32c::crc32c_append(
-            crc32c::crc32c(&out[start..start + 4]),
-            &out[start + FRAME_HEADER_BYTES..],
-        );
-        out[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
+        let len_bytes = (len as u32).to_le_bytes();
+        let body_crc = crc32c::crc32c(&out[start + FRAME_HEADER_BYTES..]);
+        out[start..start + 4].copy_from_slice(&len_bytes);
+        out[start + 4..start + 8].copy_from_slice(&crc32c::crc32c(&len_bytes).to_le_bytes());
+        out[start + 8..start + 12].copy_from_slice(&body_crc.to_le_bytes());
         Ok(())
     }
 
     /// Decodes the frame at the start of `buf`, returning it and the bytes it occupied.
     ///
-    /// Check order matters for recovery: length bound, then presence of the whole frame, then
-    /// CRC, then content. A torn tail is therefore `Truncated` and a flipped bit `BadCrc`.
+    /// Check order: length CRC (`BadCrc`), length bound (`RecordTooLarge`), presence of the whole
+    /// frame (`Truncated`), body CRC (`BadCrc`), then content. Only a frame cut short is
+    /// `Truncated`; after the CRCs pass, missing or extra body bytes are `Malformed`. Whether an
+    /// invalid frame is a torn tail or corruption depends on what follows it: see
+    /// [`crate::scan_frames`].
     pub fn decode(buf: &[u8]) -> Result<(Self, usize), FormatError> {
         let mut r = Reader::new(buf);
         let len_bytes = r.array::<4>()?;
-        let len = u32::from_le_bytes(len_bytes) as usize;
+        let len_crc = r.u32()?;
         let stored = r.u32()?;
+        let computed = crc32c::crc32c(&len_bytes);
+        if computed != len_crc {
+            return Err(FormatError::BadCrc {
+                stored: len_crc,
+                computed,
+            });
+        }
+        let len = u32::from_le_bytes(len_bytes) as usize;
         if len > MAX_FRAME_BYTES {
             return Err(FormatError::RecordTooLarge { len });
         }
         let frame = r.bytes(len)?;
-        let computed = crc32c::crc32c_append(crc32c::crc32c(&len_bytes), frame);
+        let computed = crc32c::crc32c(frame);
         if computed != stored {
             return Err(FormatError::BadCrc { stored, computed });
         }
-        let mut r = Reader::new(frame);
-        let tag = r.u8()?;
-        let seq = r.u64()?;
-        let body = match tag {
-            tag::BATCH_START => {
-                let op_id = read_short_bytes(&mut r)?;
-                check_op_id(op_id.len())?;
-                RecordBody::BatchStart(BatchStart {
-                    op_id,
-                    expected_count: r.u32()?,
-                    payload_hash: r.array()?,
-                })
+        let record = decode_body(frame).map_err(|e| match e {
+            FormatError::Truncated { .. } => {
+                FormatError::Malformed("frame body shorter than its fields")
             }
-            tag::PUT => RecordBody::Put(read_put(&mut r)?),
-            tag::DELETE_BY_ID => {
-                let pk = read_short_bytes(&mut r)?;
-                check_pk(pk.len())?;
-                RecordBody::DeleteById { pk }
-            }
-            tag::DELETE_BY_FILTER => RecordBody::DeleteByFilter(DeleteByFilter {
-                job_id: r.u64()?,
-                snapshot_cut: r.u64()?,
-                schema: read_long_bytes(&mut r)?,
-                predicate: read_long_bytes(&mut r)?,
-            }),
-            tag::DELETE_DOC_KEYS => {
-                let job_id = r.u64()?;
-                let chunk_id = r.u32()?;
-                let count = r.u32()? as usize;
-                // Bound by bytes present before allocating for an untrusted count.
-                let mut keys = Reader::new(r.bytes(count.saturating_mul(DocKey::ENCODED_LEN))?);
-                let doc_keys = (0..count)
-                    .map(|_| DocKey::read(&mut keys))
-                    .collect::<Result<_, _>>()?;
-                RecordBody::DeleteDocKeys(DeleteDocKeys {
-                    job_id,
-                    chunk_id,
-                    doc_keys,
-                })
-            }
-            tag::DELETE_JOB_DONE => RecordBody::DeleteJobDone(DeleteJobDone {
-                job_id: r.u64()?,
-                resolved_count: r.u64()?,
-                outcome_digest: r.array()?,
-            }),
-            tag::BATCH_COMMIT => {
-                let op_id = read_short_bytes(&mut r)?;
-                check_op_id(op_id.len())?;
-                RecordBody::BatchCommit(BatchCommit {
-                    op_id,
-                    actual_count: r.u32()?,
-                    batch_crc32c: r.u32()?,
-                })
-            }
-            other => return Err(FormatError::UnknownRecordTag(other)),
-        };
-        r.finish()?;
-        Ok((Self { seq, body }, FRAME_HEADER_BYTES + len))
+            FormatError::TrailingBytes(_) => FormatError::Malformed("trailing bytes in frame body"),
+            other => other,
+        })?;
+        Ok((record, FRAME_HEADER_BYTES + len))
     }
+}
+
+fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
+    let mut r = Reader::new(frame);
+    let tag = r.u8()?;
+    let seq = r.u64()?;
+    let body = match tag {
+        tag::BATCH_START => {
+            let op_id = read_short_bytes(&mut r)?;
+            check_op_id(op_id.len())?;
+            let expected_count = r.u32()?;
+            check_batch_count(expected_count)?;
+            RecordBody::BatchStart(BatchStart {
+                op_id,
+                expected_count,
+                payload_hash: r.array()?,
+            })
+        }
+        tag::PUT => RecordBody::Put(read_put(&mut r)?),
+        tag::DELETE_BY_ID => {
+            let pk = read_short_bytes(&mut r)?;
+            check_pk(pk.len())?;
+            RecordBody::DeleteById { pk }
+        }
+        tag::DELETE_BY_FILTER => RecordBody::DeleteByFilter(DeleteByFilter {
+            job_id: r.u64()?,
+            snapshot_cut: r.u64()?,
+            schema: read_long_bytes(&mut r)?,
+            predicate: read_long_bytes(&mut r)?,
+        }),
+        tag::DELETE_DOC_KEYS => {
+            let job_id = r.u64()?;
+            let chunk_id = r.u32()?;
+            let count = r.u32()? as usize;
+            // Bound by bytes present before allocating for an untrusted count.
+            let mut keys = Reader::new(r.bytes(count.saturating_mul(DocKey::ENCODED_LEN))?);
+            let doc_keys = (0..count)
+                .map(|_| DocKey::read(&mut keys))
+                .collect::<Result<_, _>>()?;
+            RecordBody::DeleteDocKeys(DeleteDocKeys {
+                job_id,
+                chunk_id,
+                doc_keys,
+            })
+        }
+        tag::DELETE_JOB_DONE => RecordBody::DeleteJobDone(DeleteJobDone {
+            job_id: r.u64()?,
+            resolved_count: r.u64()?,
+            outcome_digest: r.array()?,
+        }),
+        tag::BATCH_COMMIT => {
+            let op_id = read_short_bytes(&mut r)?;
+            check_op_id(op_id.len())?;
+            RecordBody::BatchCommit(BatchCommit {
+                op_id,
+                actual_count: {
+                    let count = r.u32()?;
+                    check_batch_count(count)?;
+                    count
+                },
+                batch_crc32c: r.u32()?,
+            })
+        }
+        other => return Err(FormatError::UnknownRecordTag(other)),
+    };
+    r.finish()?;
+    Ok(LogRecord { seq, body })
 }
 
 fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {

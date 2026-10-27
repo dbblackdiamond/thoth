@@ -28,8 +28,8 @@ pub const BLOCK_TARGET_MAX_BYTES: usize = 256 * KIB;
 pub const MAX_ROWSET_DOC_KEYS: u64 = 64 * 1024 * 1024;
 /// Client-supplied op id length.
 pub const MAX_OP_ID_BYTES: usize = 128;
-/// Frame header bytes in front of each frame body: `len u32 | crc32c u32`.
-pub const FRAME_HEADER_BYTES: usize = 8;
+/// Frame header bytes in front of each frame body: `len u32 | len_crc32c u32 | crc32c u32`.
+pub const FRAME_HEADER_BYTES: usize = 12;
 /// Largest block: a block closes once it reaches the target, so it can overrun the largest
 /// target by at most one frame; an oversized record gets a block of its own.
 pub const MAX_BLOCK_BYTES: usize = BLOCK_TARGET_MAX_BYTES + FRAME_HEADER_BYTES + MAX_FRAME_BYTES;

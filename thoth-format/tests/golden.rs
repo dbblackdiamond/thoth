@@ -27,9 +27,9 @@ fn sample_header() -> FileHeader {
         tenant_id: 0x11,
         collection_id: 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff,
         origin_shard_id: 3,
-        segment_id: 42,
+        pack_id: 42,
         first_seq: 1000,
-        flags: 0,
+        block_codec: 0,
     }
 }
 
@@ -47,7 +47,7 @@ fn pack_header_round_trips_golden_bytes() {
 #[test]
 fn block_round_trips_golden_bytes() {
     let bytes = golden("block.hex");
-    let header = BlockHeader::new(1001, 5, 4, b"abcd");
+    let header = BlockHeader::new(1001, 5, 4, b"abcd").unwrap();
     let decoded = BlockHeader::decode(&bytes).unwrap();
     assert_eq!(decoded, header);
     assert_eq!(decoded.compressed_len, 4);
@@ -81,6 +81,22 @@ fn seal_footer_is_read_from_the_tail_of_a_pack() {
     file.extend_from_slice(&golden("block.hex"));
     file.extend_from_slice(&golden("seal_footer.hex"));
     assert_eq!(SealFooter::decode(&file).unwrap(), sample_footer());
+}
+
+#[test]
+fn a_pack_without_puts_uses_the_zero_seq_sentinel() {
+    let bytes = golden("seal_footer_no_puts.hex");
+    let footer = SealFooter {
+        record_count: 3,
+        last_seq: 1011,
+        min_put_seq: NO_PUT_SEQ,
+        max_put_seq: NO_PUT_SEQ,
+        block_count: 1,
+    };
+    assert_eq!(SealFooter::decode(&bytes).unwrap(), footer);
+    assert_eq!(footer.encode().to_vec(), bytes);
+    assert!(!footer.has_puts());
+    assert!(sample_footer().has_puts());
 }
 
 fn sample_directory() -> BlockDirectory {

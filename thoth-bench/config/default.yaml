@@ -29,15 +29,15 @@ search:
   freshness_target: 30s
 memory:                               # pools must sum to at most engine_budget_bytes
   engine_budget_bytes: 1073741824     # 1 GiB
-  ingest_bytes: 67108864              # 64 MiB, at least one maximal batch
+  ingest_bytes: 83886080              # 80 MiB: one maximal batch and the largest block
   memtable_bytes: 33554432            # 32 MiB each; x (1 + memtable_queue_depth)
   op_cache_bytes: 8388608
-  block_cache_bytes: 268435456
+  block_cache_bytes: 268435456        # holds at least the largest block
   block_dir_cache_bytes: 16777216
   lexicon_cache_bytes: 67108864
   ann_cache_bytes: 134217728
-  index_build_worker_bytes: 67108864  # x index_build_workers
+  index_build_worker_bytes: 83886080  # 80 MiB x index_build_workers; holds the largest block
   index_build_workers: 2
   delete_worker_bytes: 33554432
   query_bytes: 67108864
-  compaction_bytes: 67108864
+  compaction_bytes: 83886080          # 80 MiB; holds the largest block
