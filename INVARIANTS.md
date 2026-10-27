@@ -74,7 +74,18 @@ Guarded by: every `*_is_refused*` test, `a_huge_doc_key_count_is_truncated_not_a
 
 **S3. Durability needs an explicit sync.** `sync_data`/`sync_all` issue `F_FULLFSYNC` on macOS and `fdatasync`/`fsync` on Linux. A rename, create or remove is durable only after `sync_dir` on the parent. `rename` atomically replaces its target. Guarded by: `real_fs_rename_replaces_the_target_atomically`.
 
-**S4. Fault semantics.** Ops are counted per `OpKind`, 1-based, from `FaultFs` creation, and each fault fires once. `fail_at` returns `Injected` without performing the op, and the fs keeps working. `crash_at` and armed `crash_point`s cut the power. `tear_append` writes a prefix, then cuts the power. After a power cut, every op on the fs and on handles opened through it is `Crashed`, and `recover()` returns the underlying fs as it is on disk. Known gap: a power cut keeps unsynced writes (see the `shortcut:` in `fault.rs`). Guarded by: every `FaultFs` test in `thoth-engine/tests/fs.rs`.
+**S4. Fault semantics.** Ops are counted per `OpKind`, 1-based, from `FaultFs` creation, and each fault fires once. `fail_at` returns `Injected` without performing the op, and the fs keeps working. A failed sync makes nothing durable. `crash_at` and armed `crash_point`s cut the power. After a power cut, every op on the fs and on handles opened through it is `Crashed`. Guarded by: `thoth-engine/tests/fs.rs`.
+
+**S5. A power cut keeps only durable state.**
+- File bytes become durable on `sync_data`/`sync_all` of that file.
+- A directory entry (create, rename, remove) becomes durable on `sync_dir` of its parent, and only that parent.
+- Files that existed before the `FaultFs` first touched them are durable. Paths it never touched are left alone.
+- `recover()` cuts the power if it is still on. It rewrites every touched path to its durable state once, then returns the underlying fs.
+- Unsynced bytes are dropped. With `with_partial_writes(seed)`, a seeded random prefix of each file's unsynced appended bytes survives. Unsynced overwrites and truncations are always undone.
+- `tear_append` models an in-order device flush: the file's bytes up to the tear survive, synced or not.
+- Known gap: directories count as durable as soon as `create_dir_all` returns.
+
+Guarded by: `thoth-engine/tests/fs_durability.rs`, including the property `recovery_is_a_prefix_consistent_subset`. A file exists after recovery iff a dir sync followed its create. Its bytes are a prefix of what was written and at least what was synced. Without partial writes, they are exactly what was synced.
 
 ## Configuration and memory (`thoth-engine::config`, `telemetry`)
 

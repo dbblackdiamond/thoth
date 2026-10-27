@@ -264,9 +264,10 @@ fn unarmed_crash_points_pass_and_are_recorded_in_first_hit_order() {
 }
 
 #[test]
-fn recover_yields_what_reached_disk_before_the_crash() {
+fn recover_yields_what_was_synced_before_the_crash() {
     let mut rig = rig();
     rig.file.append(b"-acked").unwrap();
+    rig.file.sync_data().unwrap();
     rig.fault.arm_crash_point("mid_batch");
     assert!(rig.fault.crash_point("mid_batch").is_err());
     assert!(rig.file.append(b"-lost").is_err());
@@ -284,6 +285,8 @@ fn recover_yields_what_reached_disk_before_the_crash() {
 }
 
 #[test]
+/// A torn append models a device that flushed the file in order and lost power mid-write:
+/// everything before the tear reaches the disk, synced or not, and nothing after it.
 fn a_torn_append_leaves_exactly_the_prefix_and_is_reproducible() {
     let run = || {
         let mut rig = rig();
