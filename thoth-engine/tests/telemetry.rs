@@ -116,3 +116,79 @@ fn a_snapshot_renders_one_sorted_line_per_series() {
         "counter thoth_test_a_total 1\ngauge thoth_pool_bytes{pool=query} 2\n"
     );
 }
+
+fn near(actual: f64, expected: f64) {
+    // 16 sub-buckets per power of two: at most 1/16 relative error.
+    assert!(
+        (actual - expected).abs() <= expected / 16.0,
+        "{actual} vs {expected}"
+    );
+}
+
+#[test]
+fn an_unrecorded_histogram_is_absent_and_a_single_sample_is_every_quantile() {
+    let telemetry = Telemetry::new();
+    assert_eq!(telemetry.snapshot().histogram("thoth_test_h", &[]), None);
+    telemetry.in_scope(|| metrics::histogram!("thoth_test_h").record(0.25));
+    let h = telemetry.snapshot().histogram("thoth_test_h", &[]).unwrap();
+    assert_eq!(h.count, 1);
+    assert_eq!(h.max, 0.25);
+    near(h.p50, 0.25);
+    near(h.p99, 0.25);
+}
+
+#[test]
+fn quantiles_of_a_known_distribution_are_within_bucket_error() {
+    let telemetry = Telemetry::new();
+    telemetry.in_scope(|| {
+        let h = metrics::histogram!("thoth_test_h");
+        (1..=10_000).for_each(|i| h.record(i as f64 / 1000.0)); // 0.001 ..= 10.0
+    });
+    let h = telemetry.snapshot().histogram("thoth_test_h", &[]).unwrap();
+    assert_eq!(h.count, 10_000);
+    assert_eq!(h.max, 10.0);
+    near(h.p50, 5.0);
+    near(h.p99, 9.9);
+}
+
+#[test]
+fn out_of_range_and_non_finite_samples_are_counted_not_lost_or_panicking() {
+    let telemetry = Telemetry::new();
+    telemetry.in_scope(|| {
+        let h = metrics::histogram!("thoth_test_h");
+        for v in [0.0, -1.0, f64::NAN, 1e-300, 1e300, f64::INFINITY] {
+            h.record(v);
+        }
+    });
+    let h = telemetry.snapshot().histogram("thoth_test_h", &[]).unwrap();
+    assert_eq!(h.count, 6);
+}
+
+#[test]
+fn labels_distinguish_histograms_and_snapshots_do_not_reset_them() {
+    let telemetry = Telemetry::new();
+    telemetry.in_scope(|| {
+        metrics::histogram!("thoth_test_h", "op" => "get").record(1.0);
+        metrics::histogram!("thoth_test_h", "op" => "put").record(100.0);
+        metrics::histogram!("thoth_test_h", "op" => "put").record(100.0);
+    });
+    let snap = telemetry.snapshot();
+    assert_eq!(
+        snap.histogram("thoth_test_h", &[("op", "get")])
+            .unwrap()
+            .count,
+        1
+    );
+    assert_eq!(
+        snap.histogram("thoth_test_h", &[("op", "put")])
+            .unwrap()
+            .count,
+        2
+    );
+    assert_eq!(snap.histogram("thoth_test_h", &[]), None);
+    assert_eq!(telemetry.snapshot(), snap);
+    assert!(!snap.is_empty());
+    assert!(snap
+        .to_string()
+        .starts_with("histogram thoth_test_h{op=get} count=1 "));
+}

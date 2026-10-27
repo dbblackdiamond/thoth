@@ -107,3 +107,5 @@ Guarded by: `thoth-engine/tests/fs_durability.rs`, including the property `recov
 **C3. Sealing leaves room for freshness.** `log.seal_age < search.freshness_target`.
 
 **C4. Pool bytes are observable.** Each pool reports `thoth_pool_bytes{pool}` and `thoth_pool_budget_bytes{pool}` through the `metrics` facade. Reading a `MetricsSnapshot` never resets a value. Guarded by: `tests/telemetry.rs`.
+
+**C5. Histograms have fixed memory.** Each histogram series holds one fixed-size array of log-linear buckets, about 8 KiB, whatever the sample count. A snapshot reports count, p50, p99 and max; quantiles are bucket upper edges, off by at most 1/16. Guarded by: `a_histograms_footprint_is_fixed_whatever_the_sample_count`, `quantiles_of_a_known_distribution_are_within_bucket_error`.
