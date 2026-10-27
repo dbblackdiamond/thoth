@@ -707,6 +707,7 @@ dependencies = [
  "humantime-serde",
  "metrics",
  "metrics-util",
+ "proptest",
  "serde",
  "serde_yaml_ng",
  "tempfile",
