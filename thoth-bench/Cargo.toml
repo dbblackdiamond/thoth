@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 thoth-engine.workspace = true
 tracing.workspace = true
+metrics.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]

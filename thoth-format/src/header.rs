@@ -79,7 +79,7 @@ impl FileHeader {
             return Err(FormatError::UnsupportedVersion(version));
         }
         if header_len as usize != Self::LEN {
-            return Err(FormatError::BadHeaderLen(header_len));
+            return Err(FormatError::BadHeaderLen(header_len.into()));
         }
         Ok(Self {
             tenant_id,

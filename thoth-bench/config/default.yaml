@@ -1,0 +1,43 @@
+# thoth EngineConfig at its defaults. Omitted fields take these values; unknown fields are errors.
+# Sizes are bytes; durations are humantime ("10s", "24h").
+log:
+  seal_size_bytes: 268435456          # 256 MiB: seal the active log into a Pack...
+  seal_age: 10s                       # ...or after 10 s, leaving most of the 30 s freshness target
+  group_commit_max_backlog_batches: 1024
+  op_id_retention: 24h                # Op id dedupe window
+pack:
+  block_target_min_bytes: 65536       # 64 KiB
+  block_target_max_bytes: 262144      # 256 KiB (format ceiling)
+pk_directory:
+  memtable_queue_depth: 2             # frozen memtables queued for flush before a write stall
+compaction:
+  dead_fraction_trigger: 0.5          # compact a Pack once half its Revisions are dead...
+  small_pack_count_trigger: 8         # ...or once 8 small seq-adjacent Packs exist
+  small_pack_max_bytes: 67108864      # 64 MiB counts as small
+segments:
+  merge_fan_in: 8
+  max_rowset_doc_keys: 67108864       # 64 Mi DocKeys
+  max_segments_per_shard: 64
+visibility:
+  consolidate_at_runs: 8
+vector:
+  ivf_list_count: 1024
+  nprobe: 16
+  rerank_factor: 4
+search:
+  rrf_k: 60
+  freshness_target: 30s
+memory:                               # pools must sum to at most engine_budget_bytes
+  engine_budget_bytes: 1073741824     # 1 GiB
+  ingest_bytes: 67108864              # 64 MiB, at least one maximal batch
+  memtable_bytes: 33554432            # 32 MiB each; x (1 + memtable_queue_depth)
+  op_cache_bytes: 8388608
+  block_cache_bytes: 268435456
+  block_dir_cache_bytes: 16777216
+  lexicon_cache_bytes: 67108864
+  ann_cache_bytes: 134217728
+  index_build_worker_bytes: 67108864  # x index_build_workers
+  index_build_workers: 2
+  delete_worker_bytes: 33554432
+  query_bytes: 67108864
+  compaction_bytes: 67108864

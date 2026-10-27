@@ -144,7 +144,7 @@ impl SealFooter {
         check_magic(r.array()?, Self::MAGIC)?;
         check_crc(&bytes[..Self::LEN - 8], stored)?;
         if footer_len as usize != Self::LEN {
-            return Err(FormatError::BadHeaderLen(footer_len as u16));
+            return Err(FormatError::BadHeaderLen(footer_len));
         }
         Ok(footer)
     }

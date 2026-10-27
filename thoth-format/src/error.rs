@@ -10,7 +10,7 @@ pub enum FormatError {
     #[error("unsupported format version {0}")]
     UnsupportedVersion(u16),
     #[error("unexpected header length {0}")]
-    BadHeaderLen(u16),
+    BadHeaderLen(u32),
     #[error("unknown record tag {0:#04x}")]
     UnknownRecordTag(u8),
     #[error("unknown payload encoding {0:#04x}")]

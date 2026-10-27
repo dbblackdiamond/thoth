@@ -1,0 +1,499 @@
+//! Engine configuration. Every tuning threshold the engine uses lives here, loaded from YAML;
+//! engine logic takes them from an [`EngineConfig`], never from literals.
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use thoth_format::limits;
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const GIB: u64 = 1024 * MIB;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("config does not parse: {0}")]
+    Parse(String),
+    #[error("invalid config value for {field}: {reason}")]
+    Invalid { field: &'static str, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EngineConfig {
+    pub log: LogConfig,
+    pub pack: PackConfig,
+    pub pk_directory: PkDirectoryConfig,
+    pub compaction: CompactionConfig,
+    pub segments: SegmentConfig,
+    pub visibility: VisibilityConfig,
+    pub vector: VectorConfig,
+    pub search: SearchConfig,
+    pub memory: MemoryConfig,
+}
+
+/// Canonical log: group commit, sealing, retry dedupe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogConfig {
+    /// Seal the active log into a Pack at this size...
+    pub seal_size_bytes: u64,
+    /// ...or at this age, whichever comes first.
+    #[serde(with = "humantime_serde")]
+    pub seal_age: Duration,
+    /// Batches waiting for the next group fsync before ingest is backpressured.
+    pub group_commit_max_backlog_batches: u32,
+    /// How long an Op id is remembered for retry dedupe.
+    #[serde(with = "humantime_serde")]
+    pub op_id_retention: Duration,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            seal_size_bytes: 256 * MIB,
+            seal_age: Duration::from_secs(10),
+            group_commit_max_backlog_batches: 1024,
+            op_id_retention: Duration::from_secs(24 * 3600),
+        }
+    }
+}
+
+/// Pack blocks. Bounds are uncompressed bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PackConfig {
+    pub block_target_min_bytes: u64,
+    pub block_target_max_bytes: u64,
+}
+
+impl Default for PackConfig {
+    fn default() -> Self {
+        Self {
+            block_target_min_bytes: limits::BLOCK_TARGET_MIN_BYTES as u64,
+            block_target_max_bytes: limits::BLOCK_TARGET_MAX_BYTES as u64,
+        }
+    }
+}
+
+/// PK directory (ADR-0004): the memtable is the committed tail.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PkDirectoryConfig {
+    /// Frozen memtables allowed to queue for flush before writes stall.
+    pub memtable_queue_depth: u32,
+}
+
+impl Default for PkDirectoryConfig {
+    fn default() -> Self {
+        Self {
+            memtable_queue_depth: 2,
+        }
+    }
+}
+
+/// Canonical compaction triggers (ADR-0005).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CompactionConfig {
+    /// Compact a Pack once this fraction of its Revisions is dead.
+    pub dead_fraction_trigger: f64,
+    /// ...or once this many small, seq-adjacent Packs exist.
+    pub small_pack_count_trigger: u32,
+    /// A Pack at or below this size counts as small.
+    pub small_pack_max_bytes: u64,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            dead_fraction_trigger: 0.5,
+            small_pack_count_trigger: 8,
+            small_pack_max_bytes: 64 * MIB,
+        }
+    }
+}
+
+/// Index Segments and their Rowsets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SegmentConfig {
+    /// Size-tiered merge: this many Segments of a tier merge into one.
+    pub merge_fan_in: u32,
+    pub max_rowset_doc_keys: u64,
+    /// Merge before query fan-out exceeds this many Segments per Shard.
+    pub max_segments_per_shard: u32,
+}
+
+impl Default for SegmentConfig {
+    fn default() -> Self {
+        Self {
+            merge_fan_in: 8,
+            max_rowset_doc_keys: limits::MAX_ROWSET_DOC_KEYS,
+            max_segments_per_shard: 64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct VisibilityConfig {
+    /// Consolidate Tombstone runs into the base once this many accumulate.
+    pub consolidate_at_runs: u32,
+}
+
+impl Default for VisibilityConfig {
+    fn default() -> Self {
+        Self {
+            consolidate_at_runs: 8,
+        }
+    }
+}
+
+/// IVF/SQ8 vector index.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct VectorConfig {
+    /// Coarse centroids in the Codebook.
+    pub ivf_list_count: u32,
+    /// Lists probed per query.
+    pub nprobe: u32,
+    /// Candidates reranked against raw vectors, as a multiple of top-k.
+    pub rerank_factor: u32,
+}
+
+impl Default for VectorConfig {
+    fn default() -> Self {
+        Self {
+            ivf_list_count: 1024,
+            nprobe: 16,
+            rerank_factor: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SearchConfig {
+    /// Reciprocal rank fusion constant for hybrid queries.
+    pub rrf_k: u32,
+    /// Normal search freshness target for active index tails.
+    #[serde(with = "humantime_serde")]
+    pub freshness_target: Duration,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            rrf_k: 60,
+            freshness_target: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Hard RAM budgets per pool; their sum must fit the engine budget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MemoryConfig {
+    pub engine_budget_bytes: u64,
+    /// Ingest and batch compression buffers, including the group-commit backlog.
+    pub ingest_bytes: u64,
+    /// One PK directory memtable; frozen ones in the flush queue count again each.
+    pub memtable_bytes: u64,
+    /// Operation directory lookup cache.
+    pub op_cache_bytes: u64,
+    /// Canonical block cache.
+    pub block_cache_bytes: u64,
+    /// Pack block directory cache.
+    pub block_dir_cache_bytes: u64,
+    /// BM25 lexicon and filter dictionary blocks.
+    pub lexicon_cache_bytes: u64,
+    /// ANN routing, codebooks and candidate buffers.
+    pub ann_cache_bytes: u64,
+    /// Working memory of one index builder or backfill worker.
+    pub index_build_worker_bytes: u64,
+    pub index_build_workers: u32,
+    /// Delete-by-filter worker iterators and output batches.
+    pub delete_worker_bytes: u64,
+    /// Global reservation for query candidates and filter operations.
+    pub query_bytes: u64,
+    /// Canonical, visibility and index compaction buffers.
+    pub compaction_bytes: u64,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            engine_budget_bytes: GIB,
+            ingest_bytes: 64 * MIB,
+            memtable_bytes: 32 * MIB,
+            op_cache_bytes: 8 * MIB,
+            block_cache_bytes: 256 * MIB,
+            block_dir_cache_bytes: 16 * MIB,
+            lexicon_cache_bytes: 64 * MIB,
+            ann_cache_bytes: 128 * MIB,
+            index_build_worker_bytes: 64 * MIB,
+            index_build_workers: 2,
+            delete_worker_bytes: 32 * MIB,
+            query_bytes: 64 * MIB,
+            compaction_bytes: 64 * MIB,
+        }
+    }
+}
+
+/// The engine's hard-budgeted memory pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pool {
+    Ingest,
+    Memtable,
+    OpCache,
+    BlockCache,
+    BlockDirCache,
+    LexiconCache,
+    AnnCache,
+    IndexBuild,
+    DeleteWorker,
+    Query,
+    Compaction,
+}
+
+impl Pool {
+    pub const ALL: [Pool; 11] = [
+        Pool::Ingest,
+        Pool::Memtable,
+        Pool::OpCache,
+        Pool::BlockCache,
+        Pool::BlockDirCache,
+        Pool::LexiconCache,
+        Pool::AnnCache,
+        Pool::IndexBuild,
+        Pool::DeleteWorker,
+        Pool::Query,
+        Pool::Compaction,
+    ];
+
+    /// Label value used in metrics.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Pool::Ingest => "ingest",
+            Pool::Memtable => "memtable",
+            Pool::OpCache => "op_cache",
+            Pool::BlockCache => "block_cache",
+            Pool::BlockDirCache => "block_dir_cache",
+            Pool::LexiconCache => "lexicon_cache",
+            Pool::AnnCache => "ann_cache",
+            Pool::IndexBuild => "index_build",
+            Pool::DeleteWorker => "delete_worker",
+            Pool::Query => "query",
+            Pool::Compaction => "compaction",
+        }
+    }
+
+    /// The pool's whole budget: frozen memtables and every index worker included.
+    pub fn budget_bytes(self, config: &EngineConfig) -> u64 {
+        let m = &config.memory;
+        match self {
+            Pool::Ingest => m.ingest_bytes,
+            Pool::Memtable => m
+                .memtable_bytes
+                .saturating_mul(1 + config.pk_directory.memtable_queue_depth as u64),
+            Pool::OpCache => m.op_cache_bytes,
+            Pool::BlockCache => m.block_cache_bytes,
+            Pool::BlockDirCache => m.block_dir_cache_bytes,
+            Pool::LexiconCache => m.lexicon_cache_bytes,
+            Pool::AnnCache => m.ann_cache_bytes,
+            Pool::IndexBuild => m
+                .index_build_worker_bytes
+                .saturating_mul(m.index_build_workers as u64),
+            Pool::DeleteWorker => m.delete_worker_bytes,
+            Pool::Query => m.query_bytes,
+            Pool::Compaction => m.compaction_bytes,
+        }
+    }
+}
+
+fn require(
+    ok: bool,
+    field: &'static str,
+    reason: impl FnOnce() -> String,
+) -> Result<(), ConfigError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(ConfigError::Invalid {
+            field,
+            reason: reason(),
+        })
+    }
+}
+
+fn positive(value: u64, field: &'static str) -> Result<(), ConfigError> {
+    require(value > 0, field, || "must be greater than zero".into())
+}
+
+impl EngineConfig {
+    /// Parses YAML (missing fields take defaults, unknown fields are errors) and validates.
+    pub fn from_yaml(yaml: &str) -> Result<Self, ConfigError> {
+        let config: Self = if yaml.trim().is_empty() {
+            Self::default()
+        } else {
+            serde_yaml_ng::from_str(yaml).map_err(|e| ConfigError::Parse(e.to_string()))?
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Sum of every pool at its budget.
+    pub fn pool_total_bytes(&self) -> u64 {
+        Pool::ALL
+            .into_iter()
+            .map(|p| p.budget_bytes(self))
+            .fold(0, u64::saturating_add)
+    }
+
+    pub fn to_yaml(&self) -> String {
+        serde_yaml_ng::to_string(self).expect("EngineConfig always serializes")
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let (log, pack, mem) = (&self.log, &self.pack, &self.memory);
+
+        // Search first: log.seal_age is checked against the freshness target.
+        positive(self.search.rrf_k.into(), "search.rrf_k")?;
+        require(
+            !self.search.freshness_target.is_zero(),
+            "search.freshness_target",
+            || "must be greater than zero".into(),
+        )?;
+
+        positive(log.seal_size_bytes, "log.seal_size_bytes")?;
+        require(
+            log.seal_size_bytes >= pack.block_target_max_bytes,
+            "log.seal_size_bytes",
+            || "must hold at least one block of pack.block_target_max_bytes".into(),
+        )?;
+        require(!log.seal_age.is_zero(), "log.seal_age", || {
+            "must be greater than zero".into()
+        })?;
+        require(
+            log.seal_age < self.search.freshness_target,
+            "log.seal_age",
+            || {
+                "must leave part of search.freshness_target for projection, indexing and publication".into()
+            },
+        )?;
+        positive(
+            log.group_commit_max_backlog_batches.into(),
+            "log.group_commit_max_backlog_batches",
+        )?;
+        require(
+            !log.op_id_retention.is_zero(),
+            "log.op_id_retention",
+            || "must be greater than zero".into(),
+        )?;
+
+        positive(pack.block_target_min_bytes, "pack.block_target_min_bytes")?;
+        require(
+            pack.block_target_min_bytes <= pack.block_target_max_bytes,
+            "pack.block_target_min_bytes",
+            || "must not exceed pack.block_target_max_bytes".into(),
+        )?;
+        require(
+            pack.block_target_max_bytes <= limits::BLOCK_TARGET_MAX_BYTES as u64,
+            "pack.block_target_max_bytes",
+            || {
+                format!(
+                    "must not exceed the format limit of {} bytes",
+                    limits::BLOCK_TARGET_MAX_BYTES
+                )
+            },
+        )?;
+
+        positive(
+            self.pk_directory.memtable_queue_depth.into(),
+            "pk_directory.memtable_queue_depth",
+        )?;
+
+        let comp = &self.compaction;
+        require(
+            comp.dead_fraction_trigger > 0.0 && comp.dead_fraction_trigger <= 1.0,
+            "compaction.dead_fraction_trigger",
+            || "must be in (0, 1]".into(),
+        )?;
+        require(
+            comp.small_pack_count_trigger >= 2,
+            "compaction.small_pack_count_trigger",
+            || "merging needs at least two Packs".into(),
+        )?;
+        positive(comp.small_pack_max_bytes, "compaction.small_pack_max_bytes")?;
+        require(
+            comp.small_pack_max_bytes <= log.seal_size_bytes,
+            "compaction.small_pack_max_bytes",
+            || "must not exceed log.seal_size_bytes".into(),
+        )?;
+
+        let seg = &self.segments;
+        require(seg.merge_fan_in >= 2, "segments.merge_fan_in", || {
+            "merging needs at least two Segments".into()
+        })?;
+        require(
+            (1..=limits::MAX_ROWSET_DOC_KEYS).contains(&seg.max_rowset_doc_keys),
+            "segments.max_rowset_doc_keys",
+            || format!("must be in 1..={}", limits::MAX_ROWSET_DOC_KEYS),
+        )?;
+        require(
+            seg.max_segments_per_shard >= seg.merge_fan_in,
+            "segments.max_segments_per_shard",
+            || "must be at least segments.merge_fan_in".into(),
+        )?;
+
+        positive(
+            self.visibility.consolidate_at_runs.into(),
+            "visibility.consolidate_at_runs",
+        )?;
+
+        let vec = &self.vector;
+        positive(vec.ivf_list_count.into(), "vector.ivf_list_count")?;
+        positive(vec.nprobe.into(), "vector.nprobe")?;
+        require(vec.nprobe <= vec.ivf_list_count, "vector.nprobe", || {
+            "must not exceed vector.ivf_list_count".into()
+        })?;
+        positive(vec.rerank_factor.into(), "vector.rerank_factor")?;
+
+        positive(mem.engine_budget_bytes, "memory.engine_budget_bytes")?;
+        for (value, field) in [
+            (mem.ingest_bytes, "memory.ingest_bytes"),
+            (mem.memtable_bytes, "memory.memtable_bytes"),
+            (mem.op_cache_bytes, "memory.op_cache_bytes"),
+            (mem.block_cache_bytes, "memory.block_cache_bytes"),
+            (mem.block_dir_cache_bytes, "memory.block_dir_cache_bytes"),
+            (mem.lexicon_cache_bytes, "memory.lexicon_cache_bytes"),
+            (mem.ann_cache_bytes, "memory.ann_cache_bytes"),
+            (
+                mem.index_build_worker_bytes,
+                "memory.index_build_worker_bytes",
+            ),
+            (mem.index_build_workers.into(), "memory.index_build_workers"),
+            (mem.delete_worker_bytes, "memory.delete_worker_bytes"),
+            (mem.query_bytes, "memory.query_bytes"),
+            (mem.compaction_bytes, "memory.compaction_bytes"),
+        ] {
+            positive(value, field)?;
+        }
+        require(
+            mem.ingest_bytes >= limits::MAX_BATCH_BYTES as u64,
+            "memory.ingest_bytes",
+            || {
+                format!(
+                    "must hold one maximal batch of {} bytes",
+                    limits::MAX_BATCH_BYTES
+                )
+            },
+        )?;
+        let total = self.pool_total_bytes();
+        require(
+            total <= mem.engine_budget_bytes,
+            "memory.engine_budget_bytes",
+            || format!("pools need {total} bytes, more than the budget"),
+        )?;
+        Ok(())
+    }
+}

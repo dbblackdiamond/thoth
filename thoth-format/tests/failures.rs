@@ -503,3 +503,15 @@ fn a_payload_must_be_one_map_keyed_by_u16_field_ids() {
         FormatError::TrailingBytes(1)
     );
 }
+
+#[test]
+fn a_seal_footer_with_a_wrong_length_field_is_rejected() {
+    let mut footer = golden("seal_footer.hex");
+    footer[36..40].copy_from_slice(&0x0001_0030u32.to_le_bytes());
+    let crc = crc32c::crc32c(&footer[..40]);
+    footer[40..44].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        SealFooter::decode(&footer).unwrap_err(),
+        FormatError::BadHeaderLen(0x0001_0030)
+    );
+}
