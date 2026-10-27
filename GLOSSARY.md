@@ -1,0 +1,154 @@
+# Thoth Storage Engine
+
+Vocabulary for the hybrid BM25 + vector search storage engine: a disk-first, multi-tenant Rust engine whose canonical documents are immutable and whose search structures are rebuildable derived views.
+
+## Language
+
+### Hierarchy
+
+**Tenant**:
+The top-level owner of collections; the unit of quotas and isolation.
+_Avoid_: Account, customer, org
+
+**Collection**:
+A set of documents sharing one schema, field dictionary and codebooks, owned by a Tenant.
+_Avoid_: Database, index (as a container), table
+
+**Shard**:
+The unit of placement, replica leadership and manifest publication within a Collection.
+_Avoid_: Partition (reserved for ANN partitions), node
+
+**Origin shard**:
+The immutable lineage identity a Revision was first written under; preserved across shard moves and splits.
+
+### Documents and identity
+
+**Primary key**:
+The client-supplied external identifier of a document within a Collection.
+_Avoid_: ID, doc id, key (unqualified)
+
+**Revision**:
+One committed `Put` of a document: an immutable payload plus inline vectors. An upsert creates a new Revision; the old one is superseded, not mutated.
+_Avoid_: Version, document (when the distinction matters)
+
+**DocKey**:
+The stable identity of a Revision: `(collection, origin shard, put seq)`. Never changes when the Revision's bytes move.
+_Avoid_: Doc id, row id, location
+
+**Seq**:
+The monotonic position of any mutation in a Shard's canonical log. Every mutation has one; only a `Put` turns its Seq into a DocKey.
+_Avoid_: LSN, offset, timestamp
+
+**Current revision**:
+The Revision the PK directory names for a Primary key. Exactly one per live Primary key.
+_Avoid_: Latest, head
+
+**Dead revision**:
+A Revision the PK directory no longer names as current, because it was superseded or deleted by id. Eligible for removal by compaction.
+_Avoid_: Garbage, stale, orphan
+
+### Mutations
+
+**Batch**:
+The client's unit of atomic ingestion: a framed sequence of mutations bracketed by `BatchStart` and `BatchCommit`. Acknowledged all-or-nothing per Shard.
+_Avoid_: Transaction, request, bulk
+
+**Op id**:
+The client-supplied idempotency key of a Batch; a retry with the same Op id and the same content is deduplicated.
+_Avoid_: Request id, idempotency token
+
+**Delete job**:
+A `DeleteByFilter` command resolved asynchronously against its Snapshot cut into an explicit set of DocKey tombstones.
+_Avoid_: Bulk delete, filter delete (as a noun)
+
+**Snapshot cut**:
+The committed Seq at which a Delete job evaluates "live": only Revisions live at the cut are targeted.
+_Avoid_: Watermark (reserved for derived progress), as-of
+
+**Tombstone**:
+A durable record that a specific DocKey is excluded from reads.
+_Avoid_: Deletion bitmap (that is an accelerator, not the authority), mark
+
+### Canonical state
+
+**Canonical log**:
+The Shard's append-only mutation log; the only synchronous durable write on the ingest path.
+_Avoid_: WAL, journal, redo log
+
+**Committed prefix**:
+The leading portion of the Canonical log whose Batches are complete and durable under the active commit policy. Only it is authoritative.
+_Avoid_: Flushed, synced
+
+**Pack**:
+A sealed, immutable canonical file covering a disjoint range of Seqs, written in Seq order. The active log becomes a Pack when sealed.
+_Avoid_: Segment, canonical segment, doc file
+
+**Committed tail**:
+The memory-bounded overlay of committed mutations that derived structures have not yet absorbed; consulted first on point reads.
+_Avoid_: Memtable, buffer, unindexed tail (that is a different, looser notion)
+
+### Derived state
+
+**Projection**:
+An asynchronous, rebuildable columnar copy of a field (including raw vectors) built from the Canonical log.
+_Avoid_: Forward index, docvalues (as a synonym), cache
+
+**PK directory**:
+The derived map from Primary key to Current revision or deleted state.
+_Avoid_: Primary index, id map
+
+**Operation directory**:
+The derived map from Op id to the outcome of its Batch, kept for the dedupe retention window.
+_Avoid_: Dedupe cache, op log
+
+**Segment**:
+One unit of index build and merge, owning exactly one Rowset. Independent of Pack boundaries.
+_Avoid_: Index segment (redundant), canonical segment, shard
+
+**Rowset**:
+An immutable, bounded set of Revisions in put-seq order that an index segment is built over; one per index segment, shared by all index definitions on it.
+_Avoid_: Doc id space, segment (unqualified)
+
+**Ordinal**:
+A Revision's `u32` position within one Rowset. Meaningful only together with its Rowset id.
+_Avoid_: Doc id, row number, physical position
+
+**Index definition**:
+One indexable interpretation of one field: `(field, index kind, definition hash)`. Has its own lifecycle and coverage.
+_Avoid_: Index (when the generation is meant), mapping
+
+**Backfill**:
+Building a new or changed Index definition over existing Rowsets from Projections, while the previous definition keeps serving.
+_Avoid_: Reindex, rebuild (reserved for merges)
+
+**Analyzer**:
+The per-field pipeline that turns text into terms: tokenizer, lowercase, stop words, stemmer. Part of an Index definition's identity.
+_Avoid_: Tokenizer (that is one stage), pipeline
+
+**Codebook**:
+The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and scalar or product quantizer tables.
+_Avoid_: Centroids (that is one part), model
+
+**Coverage**:
+The set of Seq ranges an Index definition or Projection has fully absorbed.
+_Avoid_: Progress, lag (lag is the complement)
+
+### Publication
+
+**Index generation**:
+An immutable published set of index artifacts for one or more Index definitions.
+
+**Visibility generation**:
+An immutable published set of DocKey exclusions (superseded, deleted-by-id, and completed Delete jobs).
+
+**Manifest**:
+The immutable per-Shard composition of canonical files, Index generations, a Visibility generation and derived checkpoints that a reader pins.
+_Avoid_: Metadata file, superblock
+
+**Pin**:
+A reader's, job's or replica's hold on a Manifest and the files it references; nothing pinned is garbage-collected.
+_Avoid_: Lock, lease
+
+**Seal**:
+The act of freezing a canonical file so it is immutable and may be indexed without a write lock.
+_Avoid_: Flush, close, rotate
