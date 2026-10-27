@@ -15,6 +15,7 @@ fn defaults_match_the_spec_and_beads() {
     assert_eq!(c.log.op_id_retention, Duration::from_secs(24 * 3600));
     assert_eq!(c.pack.block_target_min_bytes, 64 * KIB);
     assert_eq!(c.pack.block_target_max_bytes, 256 * KIB);
+    assert_eq!(c.pack.block_codec, thoth_engine::config::BlockCodec::Lz4);
     assert_eq!(c.compaction.dead_fraction_trigger, 0.5);
     assert_eq!(c.compaction.small_pack_count_trigger, 8);
     assert_eq!(c.segments.merge_fan_in, 8);
@@ -119,6 +120,19 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("log.op_id_retention", |c| {
             c.log.op_id_retention = Duration::ZERO
         }),
+        ("log.op_id_sweep_interval", |c| {
+            c.log.op_id_sweep_interval = Duration::ZERO
+        }),
+        ("log.maintenance_interval", |c| {
+            c.log.maintenance_interval = Duration::ZERO
+        }),
+        ("log.maintenance_interval", |c| {
+            c.log.maintenance_interval = c.log.seal_age + Duration::from_millis(1)
+        }),
+        ("log.op_directory_worker_threads", |c| {
+            c.log.op_directory_worker_threads = 0
+        }),
+        ("pack.zstd_level", |c| c.pack.zstd_level = 1000),
         ("pack.block_target_min_bytes", |c| {
             c.pack.block_target_min_bytes = 0
         }),

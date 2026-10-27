@@ -1,0 +1,413 @@
+//! Canonical log commit path: Batches, Seqs, acknowledgement, committed-prefix recovery.
+mod common;
+use common::*;
+
+#[test]
+fn an_acknowledged_batch_survives_reopen_with_its_seqs() {
+    let h = harness();
+    let shard = h.open_real();
+    let ack = append(&shard, "op-1", vec![put("a", b"1"), delete("b")]).unwrap();
+    // BatchStart, two mutations, BatchCommit: four Seqs from 1.
+    assert_eq!((ack.first_seq, ack.last_seq), (1, 4));
+    let ack2 = append(&shard, "op-2", vec![put("c", b"3")]).unwrap();
+    assert_eq!((ack2.first_seq, ack2.last_seq), (5, 7));
+    drop(shard);
+
+    let shard = h.open_real();
+    assert_eq!(shard.committed_seq(), 7);
+    let batches = committed(&shard);
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].op_id, b"op-1");
+    assert_eq!(batches[0].mutations, vec![put("a", b"1"), delete("b")]);
+    assert_eq!((batches[1].first_seq, batches[1].last_seq), (5, 7));
+    let ack3 = append(&shard, "op-3", vec![put("d", b"4")]).unwrap();
+    assert_eq!(
+        ack3.first_seq, 8,
+        "Seq allocation resumes after the committed prefix"
+    );
+}
+
+use std::io::Write;
+use std::sync::Arc;
+use thoth_engine::fs::{FaultFs, OpKind, RealFs};
+use thoth_engine::log::{metric_names, AppendError, LogError};
+use thoth_engine::telemetry::Telemetry;
+use thoth_format::{BatchCommit, BatchStart, FileHeader, FileKind, LogRecord, RecordBody};
+
+fn file_len(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+fn ops(batches: &[Committed]) -> Vec<String> {
+    batches
+        .iter()
+        .map(|b| String::from_utf8(b.op_id.clone()).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_torn_tail_is_cut_back_to_the_last_complete_batch() {
+    let h = harness();
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let shard = h.open(fault.clone());
+    append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
+    let committed_len = file_len(&h.active_log());
+    // Batch 2 is BatchStart, mutations, BatchCommit: tear its mutation frames after 5 bytes.
+    fault.tear_append(fault.op_count(OpKind::Append) + 2, 5);
+    assert!(append(&shard, "op-2", vec![put("b", b"2")]).is_err());
+    drop(shard);
+    let fs = fault.recover();
+    assert!(
+        file_len(&h.active_log()) > committed_len,
+        "the torn bytes reached the disk"
+    );
+
+    let shard = h.open(fs);
+    assert_eq!(ops(&committed(&shard)), ["op-1"]);
+    assert_eq!(
+        file_len(&h.active_log()),
+        committed_len,
+        "the torn tail was truncated"
+    );
+    let ack = append(&shard, "op-3", vec![put("c", b"3")]).unwrap();
+    assert_eq!(ack.first_seq, 4);
+}
+
+#[test]
+fn a_zero_filled_tail_is_cut() {
+    let h = harness();
+    let shard = h.open_real();
+    append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
+    drop(shard);
+    let committed_len = file_len(&h.active_log());
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(h.active_log())
+        .unwrap();
+    f.write_all(&[0u8; 4096]).unwrap();
+    drop(f);
+
+    let shard = h.open_real();
+    assert_eq!(ops(&committed(&shard)), ["op-1"]);
+    assert_eq!(file_len(&h.active_log()), committed_len);
+}
+
+#[test]
+fn a_batch_without_its_batch_commit_is_never_visible() {
+    let h = harness();
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let shard = h.open(fault.clone());
+    append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
+    // The BatchCommit append writes nothing, but BatchStart and the Put reached the disk whole.
+    fault.tear_append(fault.op_count(OpKind::Append) + 3, 0);
+    assert!(append(&shard, "op-2", vec![put("b", b"2"), put("c", b"3")]).is_err());
+    drop(shard);
+
+    let shard = h.open(fault.recover());
+    assert_eq!(ops(&committed(&shard)), ["op-1"]);
+    assert_eq!(shard.committed_seq(), 3);
+    let ack = append(&shard, "op-2", vec![put("b", b"2"), put("c", b"3")]).unwrap();
+    assert_eq!(
+        (ack.first_seq, ack.last_seq),
+        (4, 7),
+        "Seqs of the cut batch are reused"
+    );
+    drop(shard);
+    let shard = h.open_real();
+    assert_eq!(ops(&committed(&shard)), ["op-1", "op-2"]);
+}
+
+#[test]
+fn corruption_followed_by_valid_frames_refuses_to_open_and_leaves_the_log_alone() {
+    let h = harness();
+    let shard = h.open_real();
+    append(&shard, "op-1", vec![put("a", b"PAYLOAD-MARK")]).unwrap();
+    append(&shard, "op-2", vec![put("b", b"2")]).unwrap();
+    drop(shard);
+    let mut bytes = std::fs::read(h.active_log()).unwrap();
+    let at = bytes
+        .windows(12)
+        .position(|w| w == b"PAYLOAD-MARK")
+        .unwrap();
+    bytes[at] ^= 0x01;
+    std::fs::write(h.active_log(), &bytes).unwrap();
+
+    let err = h.try_open(Arc::new(RealFs)).err().expect("open refuses");
+    assert!(matches!(err, LogError::Corrupt { .. }), "{err}");
+    assert_eq!(
+        std::fs::read(h.active_log()).unwrap(),
+        bytes,
+        "nothing truncated"
+    );
+}
+
+/// Writes an active log of hand-built, checksum-valid frames.
+fn forge_active_log(h: &Harness, records: &[LogRecord]) {
+    std::fs::create_dir_all(h.segments()).unwrap();
+    let header = FileHeader {
+        tenant_id: IDENTITY.tenant_id,
+        collection_id: IDENTITY.collection_id,
+        origin_shard_id: IDENTITY.shard_id,
+        pack_id: 1,
+        first_seq: 1,
+        block_codec: 0,
+    };
+    let mut bytes = header.encode(FileKind::Pack).to_vec();
+    for r in records {
+        r.encode(&mut bytes).unwrap();
+    }
+    std::fs::write(h.active_log(), bytes).unwrap();
+}
+
+fn start(seq: u64, expected_count: u32) -> LogRecord {
+    LogRecord {
+        seq,
+        body: RecordBody::BatchStart(BatchStart {
+            op_id: b"op".to_vec(),
+            expected_count,
+            payload_hash: [0; 32],
+        }),
+    }
+}
+
+fn commit(seq: u64, actual_count: u32, batch_crc32c: u32) -> LogRecord {
+    LogRecord {
+        seq,
+        body: RecordBody::BatchCommit(BatchCommit {
+            op_id: b"op".to_vec(),
+            actual_count,
+            batch_crc32c,
+        }),
+    }
+}
+
+#[test]
+fn valid_frames_that_break_batch_framing_refuse_to_open() {
+    let put_at = |seq| LogRecord {
+        seq,
+        body: put("a", b"1"),
+    };
+    let cases: Vec<(&str, Vec<LogRecord>)> = vec![
+        (
+            "wrong batch checksum",
+            vec![start(1, 1), put_at(2), commit(3, 1, 0xdead)],
+        ),
+        ("Seq gap", vec![start(1, 1), put_at(3)]),
+        (
+            "count mismatch",
+            vec![start(1, 2), put_at(2), commit(3, 1, 0)],
+        ),
+        ("mutation outside a batch", vec![put_at(1)]),
+        ("BatchCommit outside a batch", vec![commit(1, 0, 0)]),
+        ("nested BatchStart", vec![start(1, 1), start(2, 1)]),
+    ];
+    for (case, records) in cases {
+        let h = harness();
+        forge_active_log(&h, &records);
+        let err = h.try_open(Arc::new(RealFs)).err();
+        assert!(
+            matches!(err, Some(LogError::Inconsistent { .. })),
+            "{case}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_fsync_fails_the_batch_and_poisons_the_writer() {
+    let h = harness();
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let shard = h.open(fault.clone());
+    append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
+    fault.fail_at(OpKind::SyncData, fault.op_count(OpKind::SyncData) + 1);
+    let err = append(&shard, "op-2", vec![put("b", b"2")]).unwrap_err();
+    assert!(matches!(err, AppendError::Failed(_)), "{err}");
+    // The fs works again, but the writer stays failed: a retried sync cannot vouch for data.
+    let err = append(&shard, "op-3", vec![put("c", b"3")]).unwrap_err();
+    assert!(matches!(err, AppendError::Failed(_)), "{err}");
+    drop(shard);
+
+    let shard = h.open(fault.recover());
+    assert_eq!(ops(&committed(&shard)), ["op-1"]);
+    let ack = append(&shard, "op-2", vec![put("b", b"2")]).unwrap();
+    assert_eq!(ack.first_seq, 4);
+}
+
+fn spawn_append(
+    shard: &Arc<thoth_engine::log::Shard>,
+    op: String,
+) -> std::thread::JoinHandle<Result<thoth_engine::log::Ack, AppendError>> {
+    let shard = shard.clone();
+    std::thread::spawn(move || append(&shard, &op, vec![put(&op, op.as_bytes())]))
+}
+
+#[test]
+fn queued_batches_share_one_sync_and_a_sync_failure_reaches_every_waiter() {
+    let h = harness();
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open(gate_fs.clone())));
+
+    // Group commit: hold the first sync, queue ten more Batches, release.
+    gate.close();
+    let first = spawn_append(&shard, "op-0".into());
+    gate.wait_for_blocked(1);
+    let queued: Vec<_> = (1..=10)
+        .map(|i| spawn_append(&shard, format!("op-{i}")))
+        .collect();
+    eventually("ten batches queued behind the sync", || {
+        telemetry
+            .snapshot()
+            .gauge(metric_names::BACKLOG_BATCHES, &[])
+            == Some(11.0)
+    });
+    gate.open(false);
+    let mut acks: Vec<_> = std::iter::once(first)
+        .chain(queued)
+        .map(|t| t.join().unwrap().unwrap())
+        .collect();
+    acks.sort_by_key(|a| a.first_seq);
+    for (i, ack) in acks.iter().enumerate() {
+        assert_eq!(
+            ack.first_seq,
+            1 + 3 * i as u64,
+            "Seqs are allocated without gaps"
+        );
+    }
+    let snap = telemetry.snapshot();
+    assert_eq!(snap.counter(metric_names::SYNCS, &[]), Some(2));
+    assert_eq!(snap.counter(metric_names::GROUPS, &[]), Some(2));
+    let groups = snap.histogram(metric_names::GROUP_BATCHES, &[]).unwrap();
+    assert_eq!(groups.count, 2);
+    assert!(groups.max >= 10.0, "{groups:?}");
+    assert_eq!(
+        snap.histogram(metric_names::SYNC_SECONDS, &[])
+            .unwrap()
+            .count,
+        2
+    );
+    assert!(snap.counter(metric_names::SYNC_MICROS, &[]).is_some());
+    assert_eq!(snap.gauge(metric_names::BACKLOG_BATCHES, &[]), Some(0.0));
+    assert_eq!(snap.pool_bytes(thoth_engine::config::Pool::Ingest), Some(0));
+    assert!(snap.gauge(metric_names::ACTIVE_BYTES, &[]).unwrap() > 64.0);
+
+    // Sync failure: the held group and the group queued behind it all fail.
+    gate.close();
+    let first = spawn_append(&shard, "op-11".into());
+    gate.wait_for_blocked(1);
+    let queued: Vec<_> = (12..15)
+        .map(|i| spawn_append(&shard, format!("op-{i}")))
+        .collect();
+    eventually("three batches queued behind the failing sync", || {
+        telemetry
+            .snapshot()
+            .gauge(metric_names::BACKLOG_BATCHES, &[])
+            == Some(4.0)
+    });
+    gate.open(true);
+    for t in std::iter::once(first).chain(queued) {
+        assert!(matches!(t.join().unwrap(), Err(AppendError::Failed(_))));
+    }
+    assert!(matches!(
+        append(&shard, "op-15", vec![put("x", b"x")]),
+        Err(AppendError::Failed(_))
+    ));
+}
+
+#[test]
+fn a_full_backlog_holds_further_batches_until_the_group_commits() {
+    let mut config = small_config();
+    config.log.group_commit_max_backlog_batches = 2;
+    let h = harness_with(config);
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open(gate_fs.clone())));
+    gate.close();
+    let first = spawn_append(&shard, "op-0".into());
+    gate.wait_for_blocked(1);
+    let rest: Vec<_> = (1..4)
+        .map(|i| spawn_append(&shard, format!("op-{i}")))
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let backlog = || {
+        telemetry
+            .snapshot()
+            .gauge(metric_names::BACKLOG_BATCHES, &[])
+    };
+    assert_eq!(
+        backlog(),
+        Some(2.0),
+        "admission stops at the backlog budget"
+    );
+    gate.open(false);
+    for t in std::iter::once(first).chain(rest) {
+        t.join().unwrap().unwrap();
+    }
+    assert_eq!(backlog(), Some(0.0));
+}
+
+#[test]
+fn the_ingest_byte_budget_holds_a_batch_that_does_not_fit() {
+    let mut config = small_config();
+    config.memory.ingest_bytes = 70 << 20;
+    config.validate().unwrap();
+    let h = harness_with(config);
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open(gate_fs.clone())));
+    let big = |op: &'static str| {
+        let shard = shard.clone();
+        std::thread::spawn(move || append(&shard, op, vec![put(op, &vec![1u8; 40 << 20])]))
+    };
+    gate.close();
+    let first = big("op-1");
+    gate.wait_for_blocked(1);
+    let second = big("op-2");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let snap = telemetry.snapshot();
+    let held = snap.pool_bytes(thoth_engine::config::Pool::Ingest).unwrap();
+    assert!(
+        (40 << 20..70 << 20).contains(&held),
+        "only the first batch is admitted: {held}"
+    );
+    assert_eq!(snap.gauge(metric_names::BACKLOG_BATCHES, &[]), Some(1.0));
+    assert!(!second.is_finished());
+    gate.open(false);
+    first.join().unwrap().unwrap();
+    second.join().unwrap().unwrap();
+    assert_eq!(
+        telemetry
+            .snapshot()
+            .pool_bytes(thoth_engine::config::Pool::Ingest),
+        Some(0)
+    );
+}
+
+#[test]
+fn opening_another_shards_files_or_packs_without_an_active_log_is_refused() {
+    let h = harness();
+    drop(h.open_real());
+    let other = thoth_engine::log::ShardIdentity {
+        shard_id: IDENTITY.shard_id + 1,
+        ..IDENTITY
+    };
+    let err = thoth_engine::log::Shard::open(
+        Arc::new(RealFs),
+        &h.root,
+        other,
+        h.config.clone(),
+        h.clock.clone(),
+    )
+    .err();
+    assert!(
+        matches!(err, Some(LogError::Inconsistent { .. })),
+        "{err:?}"
+    );
+
+    std::fs::write(h.segments().join("doc-000001.pack"), b"x").unwrap();
+    std::fs::remove_file(h.active_log()).unwrap();
+    let err = h.try_open(Arc::new(RealFs)).err();
+    assert!(
+        matches!(err, Some(LogError::Inconsistent { .. })),
+        "{err:?}"
+    );
+}

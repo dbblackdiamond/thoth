@@ -124,4 +124,15 @@ proptest! {
             Err(_) => {}
         }
     }
+
+    #[test]
+    fn restamping_a_frame_gives_the_frame_encoded_at_the_new_seq(record in record(), seq in 1..u64::MAX) {
+        let mut frame = Vec::new();
+        record.encode(&mut frame).unwrap();
+        let body_crc = restamp_frame_seq(&mut frame, seq);
+        let mut expected = Vec::new();
+        LogRecord { seq, body: record.body.clone() }.encode(&mut expected).unwrap();
+        prop_assert_eq!(&frame, &expected);
+        prop_assert_eq!(body_crc, frame_body_crc(&expected));
+    }
 }

@@ -1,0 +1,102 @@
+//! Canonical log metrics and the budgets that backpressure ingest.
+use crate::config::Pool;
+use crate::telemetry::POOL_BYTES;
+use metrics::{Counter, Gauge, Histogram};
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub mod names {
+    /// Batches per group commit (histogram).
+    pub const GROUP_BATCHES: &str = "thoth_log_group_batches";
+    /// Group commits (counter).
+    pub const GROUPS: &str = "thoth_log_groups_total";
+    /// Duration of each active-log sync, seconds (histogram).
+    pub const SYNC_SECONDS: &str = "thoth_log_sync_seconds";
+    /// Active-log syncs (counter).
+    pub const SYNCS: &str = "thoth_log_syncs_total";
+    /// Total time in active-log syncs, microseconds (counter).
+    pub const SYNC_MICROS: &str = "thoth_log_sync_micros_total";
+    /// Batches admitted and not yet resolved (gauge).
+    pub const BACKLOG_BATCHES: &str = "thoth_log_backlog_batches";
+    /// Bytes of the active log, header included (gauge).
+    pub const ACTIVE_BYTES: &str = "thoth_log_active_bytes";
+    /// Expired Op ids deleted by the sweep (counter).
+    pub const OPS_SWEPT: &str = "thoth_ops_swept_total";
+    /// Active logs sealed into Packs (counter).
+    pub const SEALS: &str = "thoth_log_seals_total";
+}
+
+#[derive(Clone)]
+pub(crate) struct LogMetrics {
+    pub group_batches: Histogram,
+    pub groups: Counter,
+    pub sync_seconds: Histogram,
+    pub syncs: Counter,
+    pub sync_micros: Counter,
+    pub backlog: Gauge,
+    pub active_bytes: Gauge,
+    pub ingest_pool: Gauge,
+    /// Seal working buffers are charged to the compaction pool: sealing is a canonical rewrite.
+    pub seal_pool: Gauge,
+    pub seals: Counter,
+    pub ops_swept: Counter,
+}
+
+impl LogMetrics {
+    pub fn new() -> Self {
+        use names::*;
+        Self {
+            group_batches: metrics::histogram!(GROUP_BATCHES),
+            groups: metrics::counter!(GROUPS),
+            sync_seconds: metrics::histogram!(SYNC_SECONDS),
+            syncs: metrics::counter!(SYNCS),
+            sync_micros: metrics::counter!(SYNC_MICROS),
+            backlog: metrics::gauge!(BACKLOG_BATCHES),
+            active_bytes: metrics::gauge!(ACTIVE_BYTES),
+            ingest_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Ingest.name()),
+            seal_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
+            seals: metrics::counter!(SEALS),
+            ops_swept: metrics::counter!(OPS_SWEPT),
+        }
+    }
+}
+
+/// A hard budget of units (bytes or Batches). Acquiring waits until enough units are free; the
+/// gauge reports the units held.
+///
+/// shortcut: budgets are per Shard; share one per engine once an engine hosts several Shards.
+#[derive(Clone)]
+pub(crate) struct Budget {
+    sem: Arc<Semaphore>,
+    total: u64,
+    gauge: Gauge,
+}
+
+impl Budget {
+    pub fn new(total: u64, gauge: Gauge) -> Self {
+        let total = total.min(Semaphore::MAX_PERMITS as u64);
+        let budget = Self {
+            sem: Arc::new(Semaphore::new(total as usize)),
+            total,
+            gauge,
+        };
+        budget.report();
+        budget
+    }
+
+    /// Holds `units`, capped at the whole budget so one maximal Batch always fits.
+    pub async fn acquire(&self, units: u64) -> OwnedSemaphorePermit {
+        let units = units.min(self.total).min(u32::MAX as u64) as u32;
+        let permit = Arc::clone(&self.sem)
+            .acquire_many_owned(units)
+            .await
+            .expect("the semaphore is never closed");
+        self.report();
+        permit
+    }
+
+    pub fn report(&self) {
+        self.gauge
+            .set((self.total - self.sem.available_permits() as u64) as f64);
+    }
+}

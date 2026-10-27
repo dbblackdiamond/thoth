@@ -19,7 +19,7 @@ pub use header::{FileHeader, FileKind, FORMAT_VERSION};
 pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload};
 pub use record::{
-    BatchCommit, BatchStart, DeleteByFilter, DeleteDocKeys, DeleteJobDone, InlineVector, LogRecord,
-    PayloadEncoding, Put, RecordBody,
+    frame_body_crc, restamp_frame_seq, BatchCommit, BatchStart, DeleteByFilter, DeleteDocKeys,
+    DeleteJobDone, InlineVector, LogRecord, PayloadEncoding, Put, RecordBody,
 };
 pub use scan::{scan_frames, FrameScan, Tail};
