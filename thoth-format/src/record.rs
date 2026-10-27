@@ -323,6 +323,21 @@ impl LogRecord {
     }
 }
 
+/// Rewrites the Seq of one encoded frame (as written by [`LogRecord::encode`]) and its body CRC,
+/// returning the new CRC. Lets a caller encode a record before its Seq is known.
+pub fn restamp_frame_seq(frame: &mut [u8], seq: u64) -> u32 {
+    let body = FRAME_HEADER_BYTES;
+    frame[body + 1..body + 9].copy_from_slice(&seq.to_le_bytes());
+    let crc = crc32c::crc32c(&frame[body..]);
+    frame[8..12].copy_from_slice(&crc.to_le_bytes());
+    crc
+}
+
+/// The stored body CRC of one encoded frame.
+pub fn frame_body_crc(frame: &[u8]) -> u32 {
+    u32::from_le_bytes(frame[8..12].try_into().unwrap())
+}
+
 fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
     let mut r = Reader::new(frame);
     let tag = r.u8()?;

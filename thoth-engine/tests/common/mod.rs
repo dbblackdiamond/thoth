@@ -1,0 +1,328 @@
+//! Shared harness for Shard tests: a temp shard directory, a manual clock, small configs.
+#![allow(dead_code)]
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use thoth_engine::clock::ManualClock;
+use thoth_engine::config::EngineConfig;
+use thoth_engine::fs::{Fs, RealFs};
+use thoth_engine::log::{Ack, AppendError, Shard, ShardIdentity};
+use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
+
+pub const IDENTITY: ShardIdentity = ShardIdentity {
+    tenant_id: 7,
+    collection_id: 0xC011,
+    shard_id: 3,
+};
+
+pub struct Harness {
+    _dir: tempfile::TempDir,
+    pub root: PathBuf,
+    pub clock: Arc<ManualClock>,
+    pub config: EngineConfig,
+}
+
+/// Small blocks and a fast maintenance tick, so tests seal and age out quickly.
+pub fn small_config() -> EngineConfig {
+    let mut config = EngineConfig::default();
+    config.log.maintenance_interval = Duration::from_millis(2);
+    config.validate().unwrap();
+    config
+}
+
+pub fn harness() -> Harness {
+    harness_with(small_config())
+}
+
+pub fn harness_with(config: EngineConfig) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    Harness {
+        root: dir.path().join("shard"),
+        _dir: dir,
+        clock: Arc::new(ManualClock::new(1_700_000_000_000)),
+        config,
+    }
+}
+
+impl Harness {
+    pub fn open(&self, fs: Arc<dyn Fs>) -> Shard {
+        self.try_open(fs).expect("shard opens")
+    }
+
+    pub fn try_open(&self, fs: Arc<dyn Fs>) -> Result<Shard, thoth_engine::log::LogError> {
+        Shard::open(
+            fs,
+            &self.root,
+            IDENTITY,
+            self.config.clone(),
+            self.clock.clone(),
+        )
+    }
+
+    pub fn open_real(&self) -> Shard {
+        self.open(Arc::new(RealFs))
+    }
+
+    pub fn docs(&self) -> PathBuf {
+        self.root.join("docs")
+    }
+
+    pub fn active_log(&self) -> PathBuf {
+        self.docs().join("active.log")
+    }
+
+    pub fn segments(&self) -> PathBuf {
+        self.docs().join("segments")
+    }
+}
+
+pub fn put(pk: &str, payload: &[u8]) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: pk.as_bytes().to_vec(),
+        vectors: vec![],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: payload.to_vec(),
+    })
+}
+
+pub fn delete(pk: &str) -> RecordBody {
+    RecordBody::DeleteById {
+        pk: pk.as_bytes().to_vec(),
+    }
+}
+
+pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+pub fn append(shard: &Shard, op_id: &str, mutations: Vec<RecordBody>) -> Result<Ack, AppendError> {
+    block_on(shard.append_batch(op_id.as_bytes().to_vec(), mutations))
+}
+
+/// A committed Batch as replay reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Committed {
+    pub op_id: Vec<u8>,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub mutations: Vec<RecordBody>,
+}
+
+/// Every committed Batch, regrouped from the replayed records, checking their framing.
+pub fn committed(shard: &Shard) -> Vec<Committed> {
+    let mut records = Vec::new();
+    shard
+        .replay(1, |r: &LogRecord| records.push(r.clone()))
+        .unwrap();
+    regroup(records)
+}
+
+pub fn regroup(records: Vec<LogRecord>) -> Vec<Committed> {
+    let mut out: Vec<Committed> = Vec::new();
+    let mut open: Option<Committed> = None;
+    let mut prev_seq = 0;
+    for r in records {
+        assert_eq!(r.seq, prev_seq + 1, "replayed Seqs are consecutive");
+        prev_seq = r.seq;
+        match r.body {
+            RecordBody::BatchStart(s) => {
+                assert!(open.is_none(), "BatchStart inside a batch");
+                open = Some(Committed {
+                    op_id: s.op_id,
+                    first_seq: r.seq,
+                    last_seq: 0,
+                    mutations: vec![],
+                });
+            }
+            RecordBody::BatchCommit(c) => {
+                let mut b = open.take().expect("BatchCommit outside a batch");
+                assert_eq!(b.op_id, c.op_id);
+                assert_eq!(b.mutations.len(), c.actual_count as usize);
+                b.last_seq = r.seq;
+                out.push(b);
+            }
+            m => open
+                .as_mut()
+                .expect("mutation outside a batch")
+                .mutations
+                .push(m),
+        }
+    }
+    assert!(open.is_none(), "replay exposed an uncommitted batch");
+    out
+}
+
+/// Wraps an [`Fs`]; while closed, every `sync_data` blocks until the gate opens, then succeeds,
+/// or fails if the gate opened with `fail`. Lets a test hold a group commit in flight.
+pub struct GateFs {
+    inner: Arc<dyn Fs>,
+    gate: Arc<Gate>,
+    skip_sync: bool,
+}
+
+#[derive(Default)]
+pub struct Gate {
+    state: std::sync::Mutex<GateState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    closed: bool,
+    fail: bool,
+    /// Syncs currently blocked at the gate.
+    waiting: usize,
+}
+
+impl Gate {
+    pub fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+    }
+
+    pub fn open(&self, fail: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.closed = false;
+        s.fail = fail;
+        self.changed.notify_all();
+    }
+
+    /// Waits until `n` syncs are blocked at the gate.
+    pub fn wait_for_blocked(&self, n: usize) {
+        let mut s = self.state.lock().unwrap();
+        while s.waiting < n {
+            s = self.changed.wait(s).unwrap();
+        }
+    }
+
+    fn pass(&self) -> Result<(), thoth_engine::fs::FsError> {
+        let mut s = self.state.lock().unwrap();
+        s.waiting += 1;
+        self.changed.notify_all();
+        while s.closed {
+            s = self.changed.wait(s).unwrap();
+        }
+        s.waiting -= 1;
+        if s.fail {
+            Err(std::io::Error::other("gate failed the sync").into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl GateFs {
+    pub fn new(inner: Arc<dyn Fs>) -> (Arc<Self>, Arc<Gate>) {
+        let gate = Arc::new(Gate::default());
+        (
+            Arc::new(Self {
+                inner,
+                gate: gate.clone(),
+                skip_sync: false,
+            }),
+            gate,
+        )
+    }
+}
+
+/// The real filesystem without real syncs: for under a [`FaultFs`], which models durability
+/// itself, so tests do not pay for `F_FULLFSYNC`.
+pub fn unsynced_fs() -> Arc<dyn Fs> {
+    Arc::new(GateFs {
+        inner: Arc::new(RealFs),
+        gate: Arc::default(),
+        skip_sync: true,
+    })
+}
+
+struct GateFile {
+    inner: Box<dyn thoth_engine::fs::FsFile>,
+    gate: Arc<Gate>,
+    skip_sync: bool,
+}
+
+use std::path::Path;
+use thoth_engine::fs::{FsError, FsFile};
+
+impl Fs for GateFs {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        let inner = self.inner.create(path)?;
+        Ok(Box::new(GateFile {
+            inner,
+            gate: self.gate.clone(),
+            skip_sync: self.skip_sync,
+        }))
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.inner.open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        let inner = self.inner.open_append(path)?;
+        Ok(Box::new(GateFile {
+            inner,
+            gate: self.gate.clone(),
+            skip_sync: self.skip_sync,
+        }))
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        self.inner.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        self.inner.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        if self.skip_sync {
+            return Ok(());
+        }
+        self.inner.sync_dir(dir)
+    }
+}
+
+impl FsFile for GateFile {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.inner.append(buf)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.inner.read_at(offset, buf)
+    }
+    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), FsError> {
+        self.gate.pass()?;
+        if self.skip_sync {
+            return Ok(());
+        }
+        self.inner.sync_data()
+    }
+    fn sync_all(&self) -> Result<(), FsError> {
+        if self.skip_sync {
+            return Ok(());
+        }
+        self.inner.sync_all()
+    }
+}
+
+/// Polls `cond` until it holds, failing the test after five seconds.
+pub fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}

@@ -15,7 +15,7 @@ change to an invariant changes those tests in the same commit. Vocabulary follow
 8. RAM is an enforced budget, not a function of N.
 9. Published artifacts are immutable and crash-safe: stage, sync, publish via manifest, then GC once unpinned.
 
-Later beads add the committed-prefix, Rowset, Snapshot, Delete job and Manifest-publication invariants below.
+The committed-prefix invariants are L1–L11 below. Later beads add the Rowset, Snapshot, Delete job and Manifest-publication invariants.
 
 ## On-disk format (`thoth-format`)
 
@@ -70,7 +70,8 @@ Guarded by: every `*_is_refused*` test, `batch_counts_beyond_the_batch_limit_are
 **F11. Pack layout.** `FileHeader(PDSH) | (BlockHeader | compressed bytes)* | SealFooter`. The block header is `compressed_len u32 | uncompressed_len u32 | first_put_seq u64 | dict_id u32 | crc32c u32`. The footer is `record_count u64 | last_seq u64 | min_put_seq u64 | max_put_seq u64 | block_count u32 | footer_len u32 | crc32c u32 | "PDSE"`, where `[min_put_seq, max_put_seq]` is the Pack's range in the manifest.
 - The footer satisfies `min_put_seq <= max_put_seq <= last_seq`.
 - A Pack with no Put has `min_put_seq = max_put_seq = NO_PUT_SEQ = 0`, pinned by `seal_footer_no_puts.hex`. A block with no Put has `first_put_seq = 0` and is not listed in the `.dir`.
-- Header flags bits 0..8 name the block codec, with 0 meaning uncompressed.
+- Header flags bits 0..8 name the block codec: 0 uncompressed, 1 lz4 (`lz4_flex` block format, no size prefix: the block header carries `uncompressed_len`), 2 zstd (one zstd frame per block, no dictionary, `dict_id = 0`). Ids are never renumbered (`BlockCodec::id`).
+- A block is raw exactly when `compressed_len == uncompressed_len`, whatever the Pack's codec, because compressed bytes are kept only when strictly shorter.
 - A writer stores a block raw, with codec 0 and `compressed_len = uncompressed_len`, whenever compression does not shrink it. Hence `compressed_len <= uncompressed_len <= MAX_BLOCK_BYTES` always. `BlockHeader::new` and `decode` both enforce it.
 
 Guarded by: `a_pack_without_puts_uses_the_zero_seq_sentinel`, `a_seal_footer_rejects_inconsistent_seq_ranges`, `a_block_header_refuses_lengths_over_the_limit_and_expansion`.
@@ -79,7 +80,7 @@ Guarded by: `a_pack_without_puts_uses_the_zero_seq_sentinel`, `a_seal_footer_rej
 
 ## Filesystem (`thoth-engine::fs`)
 
-**S1. The engine reaches the disk only through `Fs`.** No `std::fs` in engine code, so `FaultFs` can fail, tear or crash any operation.
+**S1. The engine reaches the disk only through `Fs`.** No `std::fs` in engine code, so `FaultFs` can fail, tear or crash any operation. The one exception is fjall (ADR-0004), which does its own I/O under `derived/directories/`. Everything fjall holds is derived and rebuilt from the Canonical log on open (L6), so a power cut that `FaultFs` does not model there costs replay, never data.
 
 **S2. `create` never clobbers, and `open` cannot write.** `create` fails with `AlreadyExists`. `open` is read-only, because sealed and published files are never written again. Only `open_append`, used for the active log, can append to or truncate an existing file. Both require the file to exist. Guarded by: `real_fs_create_refuses_to_clobber_and_open_requires_existence`, `real_fs_open_is_read_only`.
 
@@ -109,3 +110,47 @@ Guarded by: `thoth-engine/tests/fs_durability.rs`, including the property `recov
 **C4. Pool bytes are observable.** Each pool reports `thoth_pool_bytes{pool}` and `thoth_pool_budget_bytes{pool}` through the `metrics` facade. Reading a `MetricsSnapshot` never resets a value. Guarded by: `tests/telemetry.rs`.
 
 **C5. Histograms have fixed memory.** Each histogram series holds one fixed-size array of log-linear buckets, at most 16 KiB (compile-time assert), whatever the sample count. Values are seconds. A snapshot reports count, p50, p99 and max; quantiles are bucket upper edges, off by at most 1/16 only inside 2^-30..2^34. Samples above 2^34 (including infinity) clamp to 2^34 in the buckets and in max; non-positive and NaN samples count in the lowest bucket. Guarded by: `a_million_samples_are_all_counted_in_fixed_memory`, `quantiles_of_a_known_distribution_are_within_bucket_error`, `samples_above_the_range_clamp_to_2_pow_34_including_infinity`.
+
+## Canonical log (`thoth-engine::log`)
+
+**L1. One serialized writer per Shard; Seqs are gapless.** A Batch of `n` mutations is `BatchStart` at Seq `s` with `expected_count = n`, the mutations at `s+1..=s+n`, then `BatchCommit` at `s+n+1` with `actual_count = n`. The `Ack` is `(s, s+n+1)`, and mutation `i` has Seq `s+1+i`. `payload_hash` is the BLAKE3 of the mutation frames encoded at Seq 0, so it names the content wherever it lands. `batch_crc32c` is the CRC32C of the mutation frames' body CRCs, little-endian, in order. Mutations are encoded and hashed on the caller's thread; the writer only restamps Seqs (`restamp_frame_seq`). Guarded by: `an_acknowledged_batch_survives_reopen_with_its_seqs`, `restamping_a_frame_gives_the_frame_encoded_at_the_new_seq`.
+
+**L2. Acknowledge only after the group's sync.** Each wake the writer takes every queued Batch as one group: append all, one `sync_data`, record outcomes in the Operation directory, then resolve. There is no artificial delay; the group is the backlog. Guarded by: `queued_batches_share_one_sync_and_a_sync_failure_reaches_every_waiter`, the `commit.*` crash points.
+
+**L3. Any write-path error is fatal for the writer.** A failed append, sync, crash point or directory write fails the whole group and every later Batch with `AppendError::Failed`. A failed sync is never retried (S3). The Shard is reopened, and recovery decides from durable state whether an in-doubt Batch committed. Guarded by: `a_failed_fsync_fails_the_batch_and_poisons_the_writer`, `queued_batches_share_one_sync_and_a_sync_failure_reaches_every_waiter`.
+
+**L4. Open recovers exactly the committed prefix.** Opening scans the active log and checks Seq order and Batch framing.
+- Only frames up to the last valid `BatchCommit` count.
+- A torn tail or an incomplete trailing Batch is cut with `set_len`, then synced. Its Seqs are reused.
+- An invalid frame followed by a valid one refuses to open with `LogError::Corrupt` and modifies nothing (F5).
+- Checksum-valid frames that break framing refuse to open with `LogError::Inconsistent`. Examples: a Seq gap, a mutation outside a Batch, a nested `BatchStart`, or a `BatchCommit` whose op id, count or batch checksum disagree.
+- A file of another Shard, or Packs without an active log, also refuse with `LogError::Inconsistent`.
+
+Guarded by: `a_torn_tail_is_cut_back_to_the_last_complete_batch`, `a_zero_filled_tail_is_cut`, `a_batch_without_its_batch_commit_is_never_visible`, `corruption_followed_by_valid_frames_refuses_to_open_and_leaves_the_log_alone`, `valid_frames_that_break_batch_framing_refuse_to_open`, `opening_another_shards_files_or_packs_without_an_active_log_is_refused`.
+
+**L5. Op id dedupe.** Inside `log.op_id_retention` of its commit:
+- The same Op id with the same payload hash returns the recorded `Ack` and appends nothing.
+- The same Op id with a different hash is `OpIdConflict`.
+- A duplicate of an in-flight Batch waits for and shares the first attempt's outcome, failure included. Admission checks the in-flight map and then the directory under one lock. The writer records an outcome before it clears the in-flight entry.
+- An entry expires at `committed_at + op_id_retention`, checked on read. The writer's sweep deletes expired entries every `log.op_id_sweep_interval`, through a time-ordered expiry index. It skips index keys whose entry was rewritten by a reused Op id.
+- After expiry the Op id is new.
+
+Guarded by: `tests/log_dedupe.rs`.
+
+**L6. The Operation directory is derived from the log.** Its entries and its applied Seq are written in one fjall batch per group. The journal is handed to the OS per group and synced before each seal swaps out the active log. On open, a directory behind the committed Seq replays the missing Batches from the Packs and the active log. A directory ahead of it refuses to open. Replayed entries take the replay time as `committed_at`, which only lengthens their window. Guarded by: `a_lost_operation_directory_is_rebuilt_from_the_log`, `a_lagging_operation_directory_catches_up_from_the_log`, the `commit.synced` crash point.
+
+**L7. Seal protocol.** The writer seals between groups, so a Pack holds only whole committed Batches. It seals once the active log reaches `log.seal_size_bytes`, or `log.seal_age` after its first Batch, and never seals an empty log. Steps, each followed by a named crash point:
+1. Write `doc-N.pack.tmp` and sync it (`seal.pack_synced`). Write `doc-N.dir.tmp` and sync it (`seal.dir_synced`).
+2. Rename the `.dir` (`seal.dir_renamed`), then the `.pack` (`seal.pack_renamed`). Sync `segments/` (`seal.segments_synced`). The Pack is now durable.
+3. Sync the Operation directory.
+4. Stage `active.log.next` with the next `pack_id` and `first_seq` and sync it (`active.next_synced`). Rename it over `active.log` (`active.renamed`). Sync `docs/` (`active.dir_synced`). The seal is now committed.
+
+On open, a leftover `active.log.next`, staged `*.tmp` files, and every segment file whose `pack_id` is at least the active log's are removed: the active log still holds those records, and the next seal rewrites them. The Packs and the active log must cover one gapless Seq range, or open refuses. A new Shard's first active log is installed the same way. Guarded by: `a_crash_at_every_named_crash_point_recovers_the_committed_prefix` (both with and without a pre-existing active log), `a_crash_at_every_create_rename_sync_and_truncate_recovers_the_committed_prefix`, `a_crash_that_keeps_random_unsynced_bytes_recovers_the_committed_prefix`, `the_active_log_seals_by_age_and_an_empty_log_never_seals`.
+
+**L8. Pack blocks.** A block closes once it reaches `pack.block_target_min_bytes`. A frame that would push it past `pack.block_target_max_bytes` starts a new block, so an oversized record sits alone. An oversized block is stored raw, so sealing holds one block buffer (ds2.13). The `.dir` lists every block holding a Put. Guarded by: `the_active_log_seals_by_size_into_packs_that_decode_and_locate_every_put` (each codec, decoded with `thoth-format` and the codec crates alone), `an_oversized_record_gets_a_block_of_its_own`.
+
+**L9. Limits are refused at the API boundary, before anything is appended.** The order is: op id, record count, then each Put's record bytes before the batch total. All carry typed errors: `AppendError::Refused(FormatError::…)`, `BatchBytesTooLarge` and `NotAMutation`. Guarded by: `over_limit_batches_are_refused_with_typed_errors_and_append_nothing`.
+
+**L10. Ingest is backpressured by hard budgets.** A Batch holds one unit of `log.group_commit_max_backlog_batches` and its encoded bytes of `memory.ingest_bytes`, capped at the budget, until its group resolves. `thoth_log_backlog_batches` and `thoth_pool_bytes{pool=ingest}` report what is held. Seal working buffers are reported under `pool=compaction`, since sealing is a canonical rewrite. Guarded by: `a_full_backlog_holds_further_batches_until_the_group_commits`, `the_ingest_byte_budget_holds_a_batch_that_does_not_fit`.
+
+**L11. Reference model.** After any sequence of appends, retries, conflicts, power cuts (next sync, torn appends, named crash points), reopens, age seals and retention expiry, the committed Batches equal the model's. An in-doubt Batch is either absent or committed exactly once, and its retry dedupes. Guarded by: `the_committed_log_matches_the_reference_model`.

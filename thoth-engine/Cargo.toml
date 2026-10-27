@@ -1,6 +1,6 @@
 [package]
 name = "thoth-engine"
-description = "thoth storage engine: filesystem seam, configuration, telemetry."
+description = "thoth storage engine: filesystem seam, configuration, telemetry, canonical log."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -15,7 +15,14 @@ humantime-serde.workspace = true
 tracing.workspace = true
 metrics.workspace = true
 metrics-util.workspace = true
+fjall.workspace = true
+blake3.workspace = true
+crc32c.workspace = true
+lz4_flex.workspace = true
+zstd.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 tempfile.workspace = true
 proptest.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }

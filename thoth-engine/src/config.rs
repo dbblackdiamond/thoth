@@ -44,6 +44,14 @@ pub struct LogConfig {
     /// How long an Op id is remembered for retry dedupe.
     #[serde(with = "humantime_serde")]
     pub op_id_retention: Duration,
+    /// How often expired Op ids are swept from the Operation directory.
+    #[serde(with = "humantime_serde")]
+    pub op_id_sweep_interval: Duration,
+    /// How often an idle writer wakes to check the seal age and the sweep interval.
+    #[serde(with = "humantime_serde")]
+    pub maintenance_interval: Duration,
+    /// Flush and compaction threads of the fjall database holding the Operation directory.
+    pub op_directory_worker_threads: u32,
 }
 
 impl Default for LogConfig {
@@ -53,6 +61,9 @@ impl Default for LogConfig {
             seal_age: Duration::from_secs(10),
             group_commit_max_backlog_batches: 1024,
             op_id_retention: Duration::from_secs(24 * 3600),
+            op_id_sweep_interval: Duration::from_secs(60),
+            maintenance_interval: Duration::from_millis(100),
+            op_directory_worker_threads: 1,
         }
     }
 }
@@ -63,6 +74,39 @@ impl Default for LogConfig {
 pub struct PackConfig {
     pub block_target_min_bytes: u64,
     pub block_target_max_bytes: u64,
+    /// Codec for sealed blocks; a block is stored raw whenever the codec does not shrink it.
+    pub block_codec: BlockCodec,
+    /// zstd level, used when `block_codec` is zstd.
+    pub zstd_level: i32,
+}
+
+/// Pack block compression. The value written to the Pack header is [`BlockCodec::id`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockCodec {
+    None,
+    Lz4,
+    Zstd,
+}
+
+impl BlockCodec {
+    /// Codec id in the Pack header (INVARIANTS F11). Never renumber.
+    pub const fn id(self) -> u8 {
+        match self {
+            BlockCodec::None => 0,
+            BlockCodec::Lz4 => 1,
+            BlockCodec::Zstd => 2,
+        }
+    }
+
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(BlockCodec::None),
+            1 => Some(BlockCodec::Lz4),
+            2 => Some(BlockCodec::Zstd),
+            _ => None,
+        }
+    }
 }
 
 impl Default for PackConfig {
@@ -70,6 +114,8 @@ impl Default for PackConfig {
         Self {
             block_target_min_bytes: limits::BLOCK_TARGET_MIN_BYTES as u64,
             block_target_max_bytes: limits::BLOCK_TARGET_MAX_BYTES as u64,
+            block_codec: BlockCodec::Lz4,
+            zstd_level: 3,
         }
     }
 }
@@ -390,7 +436,27 @@ impl EngineConfig {
             || "must be greater than zero".into(),
         )?;
 
+        require(
+            !log.op_id_sweep_interval.is_zero(),
+            "log.op_id_sweep_interval",
+            || "must be greater than zero".into(),
+        )?;
+        require(
+            !log.maintenance_interval.is_zero() && log.maintenance_interval <= log.seal_age,
+            "log.maintenance_interval",
+            || "must be greater than zero and at most log.seal_age".into(),
+        )?;
+        positive(
+            log.op_directory_worker_threads.into(),
+            "log.op_directory_worker_threads",
+        )?;
+
         positive(pack.block_target_min_bytes, "pack.block_target_min_bytes")?;
+        require(
+            zstd::compression_level_range().contains(&pack.zstd_level),
+            "pack.zstd_level",
+            || format!("must be in {:?}", zstd::compression_level_range()),
+        )?;
         require(
             pack.block_target_min_bytes <= pack.block_target_max_bytes,
             "pack.block_target_min_bytes",
