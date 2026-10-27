@@ -1,0 +1,235 @@
+//! EngineConfig: spec defaults, YAML loading, and rejection of nonsense.
+use std::time::Duration;
+use thoth_engine::config::{ConfigError, EngineConfig};
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const GIB: u64 = 1024 * MIB;
+
+#[test]
+fn defaults_match_the_spec_and_beads() {
+    let c = EngineConfig::default();
+    assert_eq!(c.log.seal_size_bytes, 256 * MIB);
+    assert_eq!(c.log.seal_age, Duration::from_secs(10));
+    assert_eq!(c.log.op_id_retention, Duration::from_secs(24 * 3600));
+    assert_eq!(c.pack.block_target_min_bytes, 64 * KIB);
+    assert_eq!(c.pack.block_target_max_bytes, 256 * KIB);
+    assert_eq!(c.compaction.dead_fraction_trigger, 0.5);
+    assert_eq!(c.compaction.small_pack_count_trigger, 8);
+    assert_eq!(c.segments.merge_fan_in, 8);
+    assert_eq!(c.segments.max_rowset_doc_keys, 64 * 1024 * 1024);
+    assert_eq!(c.segments.max_segments_per_shard, 64);
+    assert_eq!(c.visibility.consolidate_at_runs, 8);
+    assert_eq!(c.search.rrf_k, 60);
+    assert_eq!(c.search.freshness_target, Duration::from_secs(30));
+    assert_eq!(c.memory.engine_budget_bytes, GIB);
+    c.validate().unwrap();
+}
+
+#[test]
+fn an_empty_document_is_the_default_config() {
+    assert_eq!(
+        EngineConfig::from_yaml("{}").unwrap(),
+        EngineConfig::default()
+    );
+    assert_eq!(
+        EngineConfig::from_yaml("").unwrap(),
+        EngineConfig::default()
+    );
+}
+
+#[test]
+fn yaml_overrides_only_the_fields_it_names() {
+    let c = EngineConfig::from_yaml(
+        "log:\n  seal_age: 2s\n  op_id_retention: 1h\nmemory:\n  engine_budget_bytes: 4294967296\nvector:\n  nprobe: 32\n",
+    )
+    .unwrap();
+    assert_eq!(c.log.seal_age, Duration::from_secs(2));
+    assert_eq!(c.log.op_id_retention, Duration::from_secs(3600));
+    assert_eq!(c.memory.engine_budget_bytes, 4 * GIB);
+    assert_eq!(c.vector.nprobe, 32);
+    assert_eq!(
+        c.log.seal_size_bytes,
+        256 * MIB,
+        "untouched fields keep their defaults"
+    );
+}
+
+#[test]
+fn a_config_survives_a_yaml_round_trip() {
+    let yaml = EngineConfig::default().to_yaml();
+    assert_eq!(
+        EngineConfig::from_yaml(&yaml).unwrap(),
+        EngineConfig::default()
+    );
+}
+
+#[test]
+fn unknown_fields_are_rejected_so_typos_cannot_silently_fall_back() {
+    assert!(matches!(
+        EngineConfig::from_yaml("log:\n  seal_sise_bytes: 1\n"),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        EngineConfig::from_yaml("logs: {}\n"),
+        Err(ConfigError::Parse(_))
+    ));
+}
+
+#[test]
+fn malformed_values_are_parse_errors() {
+    assert!(matches!(
+        EngineConfig::from_yaml("log:\n  seal_age: soon\n"),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        EngineConfig::from_yaml("log:\n  seal_size_bytes: -1\n"),
+        Err(ConfigError::Parse(_))
+    ));
+}
+
+/// Each case breaks one rule; validation must reject it and name the offending field.
+#[test]
+fn validation_rejects_each_kind_of_nonsense() {
+    type Breaker = fn(&mut EngineConfig);
+    let cases: Vec<(&str, Breaker)> = vec![
+        ("log.seal_size_bytes", |c| c.log.seal_size_bytes = 0),
+        ("log.seal_size_bytes", |c| {
+            c.log.seal_size_bytes = c.pack.block_target_max_bytes - 1
+        }),
+        ("log.seal_age", |c| c.log.seal_age = Duration::ZERO),
+        ("log.seal_age", |c| {
+            c.log.seal_age = c.search.freshness_target
+        }),
+        ("log.group_commit_max_backlog_batches", |c| {
+            c.log.group_commit_max_backlog_batches = 0
+        }),
+        ("log.op_id_retention", |c| {
+            c.log.op_id_retention = Duration::ZERO
+        }),
+        ("pack.block_target_min_bytes", |c| {
+            c.pack.block_target_min_bytes = 0
+        }),
+        ("pack.block_target_min_bytes", |c| {
+            c.pack.block_target_min_bytes = c.pack.block_target_max_bytes + 1
+        }),
+        ("pack.block_target_max_bytes", |c| {
+            c.pack.block_target_max_bytes = 512 * KIB
+        }),
+        ("pk_directory.memtable_queue_depth", |c| {
+            c.pk_directory.memtable_queue_depth = 0
+        }),
+        ("compaction.dead_fraction_trigger", |c| {
+            c.compaction.dead_fraction_trigger = 0.0
+        }),
+        ("compaction.dead_fraction_trigger", |c| {
+            c.compaction.dead_fraction_trigger = 1.5
+        }),
+        ("compaction.dead_fraction_trigger", |c| {
+            c.compaction.dead_fraction_trigger = f64::NAN
+        }),
+        ("compaction.small_pack_count_trigger", |c| {
+            c.compaction.small_pack_count_trigger = 1
+        }),
+        ("compaction.small_pack_max_bytes", |c| {
+            c.compaction.small_pack_max_bytes = 0
+        }),
+        ("compaction.small_pack_max_bytes", |c| {
+            c.compaction.small_pack_max_bytes = c.log.seal_size_bytes + 1
+        }),
+        ("segments.merge_fan_in", |c| c.segments.merge_fan_in = 1),
+        ("segments.max_rowset_doc_keys", |c| {
+            c.segments.max_rowset_doc_keys = 0
+        }),
+        ("segments.max_rowset_doc_keys", |c| {
+            c.segments.max_rowset_doc_keys = (1 << 32) + 1
+        }),
+        ("segments.max_segments_per_shard", |c| {
+            c.segments.max_segments_per_shard = c.segments.merge_fan_in - 1
+        }),
+        ("visibility.consolidate_at_runs", |c| {
+            c.visibility.consolidate_at_runs = 0
+        }),
+        ("vector.ivf_list_count", |c| c.vector.ivf_list_count = 0),
+        ("vector.nprobe", |c| c.vector.nprobe = 0),
+        ("vector.nprobe", |c| {
+            c.vector.nprobe = c.vector.ivf_list_count + 1
+        }),
+        ("vector.rerank_factor", |c| c.vector.rerank_factor = 0),
+        ("search.rrf_k", |c| c.search.rrf_k = 0),
+        ("search.freshness_target", |c| {
+            c.search.freshness_target = Duration::ZERO
+        }),
+        ("memory.engine_budget_bytes", |c| {
+            c.memory.engine_budget_bytes = 0
+        }),
+        ("memory.ingest_bytes", |c| c.memory.ingest_bytes = 0),
+        ("memory.ingest_bytes", |c| {
+            c.memory.ingest_bytes = 64 * MIB - 1
+        }),
+        ("memory.memtable_bytes", |c| c.memory.memtable_bytes = 0),
+        ("memory.op_cache_bytes", |c| c.memory.op_cache_bytes = 0),
+        ("memory.block_cache_bytes", |c| {
+            c.memory.block_cache_bytes = 0
+        }),
+        ("memory.block_dir_cache_bytes", |c| {
+            c.memory.block_dir_cache_bytes = 0
+        }),
+        ("memory.lexicon_cache_bytes", |c| {
+            c.memory.lexicon_cache_bytes = 0
+        }),
+        ("memory.ann_cache_bytes", |c| c.memory.ann_cache_bytes = 0),
+        ("memory.index_build_worker_bytes", |c| {
+            c.memory.index_build_worker_bytes = 0
+        }),
+        ("memory.index_build_workers", |c| {
+            c.memory.index_build_workers = 0
+        }),
+        ("memory.delete_worker_bytes", |c| {
+            c.memory.delete_worker_bytes = 0
+        }),
+        ("memory.query_bytes", |c| c.memory.query_bytes = 0),
+        ("memory.compaction_bytes", |c| c.memory.compaction_bytes = 0),
+        ("memory.engine_budget_bytes", |c| {
+            c.memory.engine_budget_bytes = 512 * MIB
+        }), // pools no longer fit
+    ];
+    for (field, breaker) in cases {
+        let mut c = EngineConfig::default();
+        breaker(&mut c);
+        match c.validate() {
+            Err(ConfigError::Invalid { field: got, .. }) => assert_eq!(got, field),
+            other => panic!("{field}: expected rejection, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn from_yaml_validates() {
+    let err = EngineConfig::from_yaml("search:\n  rrf_k: 0\n").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ConfigError::Invalid {
+                field: "search.rrf_k",
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_pool_sum_counts_frozen_memtables_and_every_index_worker() {
+    let mut c = EngineConfig::default();
+    // ingest 64 + memtable 32 x (1 active + 2 frozen) + op cache 8 + block cache 256 + block dir 16
+    // + lexicon 64 + ann 128 + index build 64 x 2 workers + delete 32 + query 64 + compaction 64
+    assert_eq!(c.pool_total_bytes(), 920 * MIB);
+    c.memory.engine_budget_bytes = 920 * MIB;
+    c.validate().unwrap();
+    c.pk_directory.memtable_queue_depth += 1;
+    assert!(
+        c.validate().is_err(),
+        "one more frozen memtable must not fit an exact budget"
+    );
+}
