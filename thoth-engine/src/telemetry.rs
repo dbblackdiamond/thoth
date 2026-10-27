@@ -5,9 +5,10 @@ use crate::config::{EngineConfig, Pool};
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
 use metrics_util::registry::{AtomicStorage, Registry};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Bytes currently held by a pool, labelled `pool`.
 pub const POOL_BYTES: &str = "thoth_pool_bytes";
@@ -30,19 +31,93 @@ pub fn record_pool_budgets(config: &EngineConfig) {
 pub struct AlreadyInstalled;
 
 /// A metrics recorder whose values can be read without resetting them.
-///
-/// shortcut: histograms are discarded (no-op) until ds2.12 adds bounded quantile summaries.
 #[derive(Clone, Default)]
 pub struct Telemetry {
     recorder: EngineRecorder,
 }
 
 #[derive(Clone)]
-struct EngineRecorder(Arc<Registry<Key, AtomicStorage>>);
+struct EngineRecorder {
+    registry: Arc<Registry<Key, AtomicStorage>>,
+    histograms: Arc<Mutex<HashMap<Key, Arc<BoundedHistogram>>>>,
+}
 
 impl Default for EngineRecorder {
     fn default() -> Self {
-        Self(Arc::new(Registry::atomic()))
+        Self {
+            registry: Arc::new(Registry::atomic()),
+            histograms: Arc::default(),
+        }
+    }
+}
+
+/// Sub-buckets per power of two are `1 << SUB_BITS`, so a quantile is off by at most 1/16.
+const SUB_BITS: u32 = 4;
+/// Powers of two covered: 2^-30 (about 1 ns in seconds) up to 2^34. Samples outside clamp.
+const MIN_EXP: u64 = 1023 - 30;
+const MAX_EXP: u64 = 1023 + 34;
+const BUCKETS: usize = ((MAX_EXP - MIN_EXP) << SUB_BITS) as usize;
+const SHIFT: u32 = 52 - SUB_BITS;
+
+/// Fixed-memory log-linear histogram: the bucket is the f64 exponent plus its top mantissa bits.
+/// Non-positive and NaN samples land in the first bucket.
+struct BoundedHistogram {
+    buckets: [AtomicU64; BUCKETS],
+    /// Bits of the largest positive sample; positive f64 bits order like the values.
+    max_bits: AtomicU64,
+}
+
+impl BoundedHistogram {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            max_bits: AtomicU64::new(0),
+        }
+    }
+
+    fn summary(&self) -> HistogramSummary {
+        // Relaxed: a summary is not atomic across buckets, same as the rest of the snapshot.
+        let counts: Vec<u64> = self
+            .buckets
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .collect();
+        let count: u64 = counts.iter().sum();
+        let max = f64::from_bits(self.max_bits.load(Ordering::Relaxed));
+        let quantile = |q: f64| {
+            let rank = ((count as f64 * q).ceil() as u64).max(1);
+            let mut seen = 0;
+            for (i, c) in counts.iter().enumerate() {
+                seen += c;
+                if seen >= rank {
+                    // Upper edge of the bucket, never above the true max.
+                    let edge = f64::from_bits(((MIN_EXP << SUB_BITS) + i as u64 + 1) << SHIFT);
+                    return edge.min(max);
+                }
+            }
+            max
+        };
+        HistogramSummary {
+            count,
+            p50: quantile(0.5),
+            p99: quantile(0.99),
+            max,
+        }
+    }
+}
+
+impl metrics::HistogramFn for BoundedHistogram {
+    fn record(&self, value: f64) {
+        let idx = if value > 0.0 {
+            ((value.to_bits() >> SHIFT).clamp(MIN_EXP << SUB_BITS, (MAX_EXP << SUB_BITS) - 1)
+                - (MIN_EXP << SUB_BITS)) as usize
+        } else {
+            0
+        };
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        if value > 0.0 {
+            self.max_bits.fetch_max(value.to_bits(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -52,19 +127,21 @@ impl Recorder for EngineRecorder {
     fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
 
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-        self.0
+        self.registry
             .get_or_create_counter(key, |c| Counter::from_arc(Arc::clone(c)))
     }
 
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-        self.0
+        self.registry
             .get_or_create_gauge(key, |g| Gauge::from_arc(Arc::clone(g)))
     }
 
-    fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
-        // An atomic-storage histogram keeps every sample until drained and nothing drains it, so
-        // registering one would grow RSS without bound.
-        Histogram::noop()
+    fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
+        let mut map = self.histograms.lock().unwrap_or_else(|e| e.into_inner());
+        let h = map
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(BoundedHistogram::new()));
+        Histogram::from_arc(Arc::clone(h))
     }
 }
 
@@ -87,20 +164,41 @@ impl Telemetry {
         let mut snap = MetricsSnapshot::default();
         // Relaxed: each value is read on its own and orders nothing else; a snapshot is not atomic
         // across series, only each series is.
-        self.recorder.0.visit_counters(|key, c| {
+        self.recorder.registry.visit_counters(|key, c| {
             snap.counters.insert(
                 series(key.name(), key.labels().map(|l| (l.key(), l.value()))),
                 c.load(Ordering::Relaxed),
             );
         });
-        self.recorder.0.visit_gauges(|key, g| {
+        self.recorder.registry.visit_gauges(|key, g| {
             let value = f64::from_bits(g.load(Ordering::Relaxed));
             snap.gauges.insert(
                 series(key.name(), key.labels().map(|l| (l.key(), l.value()))),
                 value,
             );
         });
+        let map = self
+            .recorder
+            .histograms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (key, h) in map.iter() {
+            snap.histograms.insert(
+                series(key.name(), key.labels().map(|l| (l.key(), l.value()))),
+                h.summary(),
+            );
+        }
         snap
+    }
+
+    /// Bytes held by all histograms; fixed per series, independent of samples recorded.
+    pub fn histogram_footprint_bytes(&self) -> usize {
+        let map = self
+            .recorder
+            .histograms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.len() * std::mem::size_of::<BoundedHistogram>()
     }
 }
 
@@ -115,11 +213,22 @@ fn series<'a>(name: &str, labels: impl Iterator<Item = (&'a str, &'a str)>) -> S
     format!("{name}{{{}}}", body.join(","))
 }
 
-/// Point-in-time values of every counter and gauge.
+/// Sample count, median, 99th percentile and maximum of one histogram. Quantiles are bucket upper
+/// edges, so they overstate by at most 1/16.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HistogramSummary {
+    pub count: u64,
+    pub p50: f64,
+    pub p99: f64,
+    pub max: f64,
+}
+
+/// Point-in-time values of every counter, gauge and histogram.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetricsSnapshot {
     counters: BTreeMap<String, u64>,
     gauges: BTreeMap<String, f64>,
+    histograms: BTreeMap<String, HistogramSummary>,
 }
 
 impl MetricsSnapshot {
@@ -135,6 +244,12 @@ impl MetricsSnapshot {
             .copied()
     }
 
+    pub fn histogram(&self, name: &str, labels: &[(&str, &str)]) -> Option<HistogramSummary> {
+        self.histograms
+            .get(&series(name, labels.iter().copied()))
+            .copied()
+    }
+
     pub fn pool_bytes(&self, pool: Pool) -> Option<u64> {
         self.gauge(POOL_BYTES, &[("pool", pool.name())])
             .map(|v| v as u64)
@@ -146,11 +261,12 @@ impl MetricsSnapshot {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.counters.is_empty() && self.gauges.is_empty()
+        self.counters.is_empty() && self.gauges.is_empty() && self.histograms.is_empty()
     }
 }
 
-/// One line per series: `counter <series> <value>` then `gauge <series> <value>`, each sorted.
+/// One line per series: `counter <series> <value>` `gauge <series> <value>`, then
+/// `histogram <series> count=<n> p50=<v> p99=<v> max=<v>`, each sorted.
 impl fmt::Display for MetricsSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (k, v) in &self.counters {
@@ -158,6 +274,13 @@ impl fmt::Display for MetricsSnapshot {
         }
         for (k, v) in &self.gauges {
             writeln!(f, "gauge {k} {v}")?;
+        }
+        for (k, h) in &self.histograms {
+            writeln!(
+                f,
+                "histogram {k} count={} p50={} p99={} max={}",
+                h.count, h.p50, h.p99, h.max
+            )?;
         }
         Ok(())
     }
@@ -168,17 +291,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recording_a_million_histogram_samples_retains_nothing() {
+    fn a_histograms_footprint_is_fixed_whatever_the_sample_count() {
         let telemetry = Telemetry::new();
-        telemetry.in_scope(|| {
-            let h = metrics::histogram!("thoth_test_latency_seconds");
-            (0..1_000_000).for_each(|i| h.record(i as f64));
-        });
-        let mut histograms = 0;
-        telemetry
-            .recorder
-            .0
-            .visit_histograms(|_, _| histograms += 1);
-        assert_eq!(histograms, 0);
+        let h = telemetry.in_scope(|| metrics::histogram!("thoth_test_latency_seconds"));
+        h.record(1.0);
+        let before = telemetry.histogram_footprint_bytes();
+        assert!(before > 0 && before < 16 * 1024, "{before}");
+        (0..1_000_000).for_each(|i| h.record(i as f64 * 1e-6));
+        assert_eq!(telemetry.histogram_footprint_bytes(), before);
+        let count = telemetry
+            .snapshot()
+            .histogram("thoth_test_latency_seconds", &[]);
+        assert_eq!(count.unwrap().count, 1_000_001);
     }
 }
