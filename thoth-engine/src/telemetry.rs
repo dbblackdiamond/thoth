@@ -3,12 +3,11 @@
 //! read a [`MetricsSnapshot`].
 use crate::config::{EngineConfig, Pool};
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
-use metrics_util::registry::{AtomicStorage, Registry};
+use metrics_util::registry::{Registry, Storage};
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Bytes currently held by a pool, labelled `pool`.
 pub const POOL_BYTES: &str = "thoth_pool_bytes";
@@ -38,15 +37,32 @@ pub struct Telemetry {
 
 #[derive(Clone)]
 struct EngineRecorder {
-    registry: Arc<Registry<Key, AtomicStorage>>,
-    histograms: Arc<Mutex<HashMap<Key, Arc<BoundedHistogram>>>>,
+    registry: Arc<Registry<Key, EngineStorage>>,
+}
+
+/// Counters and gauges are plain atomics; histograms are fixed-memory.
+struct EngineStorage;
+
+impl Storage<Key> for EngineStorage {
+    type Counter = Arc<AtomicU64>;
+    type Gauge = Arc<AtomicU64>;
+    type Histogram = Arc<BoundedHistogram>;
+
+    fn counter(&self, _: &Key) -> Self::Counter {
+        Arc::new(AtomicU64::new(0))
+    }
+    fn gauge(&self, _: &Key) -> Self::Gauge {
+        Arc::new(AtomicU64::new(0))
+    }
+    fn histogram(&self, _: &Key) -> Self::Histogram {
+        Arc::new(BoundedHistogram::new())
+    }
 }
 
 impl Default for EngineRecorder {
     fn default() -> Self {
         Self {
-            registry: Arc::new(Registry::atomic()),
-            histograms: Arc::default(),
+            registry: Arc::new(Registry::new(EngineStorage)),
         }
     }
 }
@@ -60,10 +76,11 @@ const BUCKETS: usize = ((MAX_EXP - MIN_EXP) << SUB_BITS) as usize;
 const SHIFT: u32 = 52 - SUB_BITS;
 
 /// Fixed-memory log-linear histogram: the bucket is the f64 exponent plus its top mantissa bits.
-/// Non-positive and NaN samples land in the first bucket.
+/// Non-positive and NaN samples land in the first bucket. Samples above 2^34 (also infinity)
+/// clamp to 2^34 in both the buckets and `max`.
 struct BoundedHistogram {
     buckets: [AtomicU64; BUCKETS],
-    /// Bits of the largest positive sample; positive f64 bits order like the values.
+    /// Bits of the largest positive sample, clamped; positive f64 bits order like the values.
     max_bits: AtomicU64,
 }
 
@@ -106,6 +123,8 @@ impl BoundedHistogram {
     }
 }
 
+const _: () = assert!(std::mem::size_of::<BoundedHistogram>() <= 16 * 1024);
+
 impl metrics::HistogramFn for BoundedHistogram {
     fn record(&self, value: f64) {
         let idx = if value > 0.0 {
@@ -116,7 +135,8 @@ impl metrics::HistogramFn for BoundedHistogram {
         };
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         if value > 0.0 {
-            self.max_bits.fetch_max(value.to_bits(), Ordering::Relaxed);
+            let clamped = value.to_bits().min(MAX_EXP << 52);
+            self.max_bits.fetch_max(clamped, Ordering::Relaxed);
         }
     }
 }
@@ -137,11 +157,8 @@ impl Recorder for EngineRecorder {
     }
 
     fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
-        let mut map = self.histograms.lock().unwrap_or_else(|e| e.into_inner());
-        let h = map
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(BoundedHistogram::new()));
-        Histogram::from_arc(Arc::clone(h))
+        self.registry
+            .get_or_create_histogram(key, |h| Histogram::from_arc(Arc::clone(h)))
     }
 }
 
@@ -177,28 +194,13 @@ impl Telemetry {
                 value,
             );
         });
-        let map = self
-            .recorder
-            .histograms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (key, h) in map.iter() {
+        self.recorder.registry.visit_histograms(|key, h| {
             snap.histograms.insert(
                 series(key.name(), key.labels().map(|l| (l.key(), l.value()))),
                 h.summary(),
             );
-        }
+        });
         snap
-    }
-
-    /// Bytes held by all histograms; fixed per series, independent of samples recorded.
-    pub fn histogram_footprint_bytes(&self) -> usize {
-        let map = self
-            .recorder
-            .histograms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.len() * std::mem::size_of::<BoundedHistogram>()
     }
 }
 
@@ -291,17 +293,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_histograms_footprint_is_fixed_whatever_the_sample_count() {
+    fn a_million_samples_are_all_counted_in_fixed_memory() {
         let telemetry = Telemetry::new();
         let h = telemetry.in_scope(|| metrics::histogram!("thoth_test_latency_seconds"));
-        h.record(1.0);
-        let before = telemetry.histogram_footprint_bytes();
-        assert!(before > 0 && before < 16 * 1024, "{before}");
         (0..1_000_000).for_each(|i| h.record(i as f64 * 1e-6));
-        assert_eq!(telemetry.histogram_footprint_bytes(), before);
-        let count = telemetry
+        let summary = telemetry
             .snapshot()
             .histogram("thoth_test_latency_seconds", &[]);
-        assert_eq!(count.unwrap().count, 1_000_001);
+        assert_eq!(summary.unwrap().count, 1_000_000);
     }
 }

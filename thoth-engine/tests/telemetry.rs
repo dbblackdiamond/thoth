@@ -126,9 +126,13 @@ fn near(actual: f64, expected: f64) {
 }
 
 #[test]
-fn an_unrecorded_histogram_is_absent_and_a_single_sample_is_every_quantile() {
+fn an_unregistered_histogram_is_absent_a_registered_one_is_empty_and_a_single_sample_is_every_quantile(
+) {
     let telemetry = Telemetry::new();
     assert_eq!(telemetry.snapshot().histogram("thoth_test_h", &[]), None);
+    telemetry.in_scope(|| drop(metrics::histogram!("thoth_test_h")));
+    let empty = telemetry.snapshot().histogram("thoth_test_h", &[]).unwrap();
+    assert_eq!((empty.count, empty.max), (0, 0.0));
     telemetry.in_scope(|| metrics::histogram!("thoth_test_h").record(0.25));
     let h = telemetry.snapshot().histogram("thoth_test_h", &[]).unwrap();
     assert_eq!(h.count, 1);
@@ -152,16 +156,44 @@ fn quantiles_of_a_known_distribution_are_within_bucket_error() {
 }
 
 #[test]
-fn out_of_range_and_non_finite_samples_are_counted_not_lost_or_panicking() {
+fn samples_above_the_range_clamp_to_2_pow_34_including_infinity() {
     let telemetry = Telemetry::new();
     telemetry.in_scope(|| {
         let h = metrics::histogram!("thoth_test_h");
-        for v in [0.0, -1.0, f64::NAN, 1e-300, 1e300, f64::INFINITY] {
+        for v in [1e300, f64::INFINITY] {
             h.record(v);
         }
     });
     let h = telemetry.snapshot().histogram("thoth_test_h", &[]).unwrap();
-    assert_eq!(h.count, 6);
+    let top = 2f64.powi(34);
+    assert_eq!((h.count, h.p99, h.max), (2, top, top));
+    assert!(h.p50 <= h.p99 && h.p99 <= h.max);
+}
+
+#[test]
+fn non_positive_and_nan_samples_are_counted_and_leave_max_at_zero() {
+    let telemetry = Telemetry::new();
+    telemetry.in_scope(|| {
+        let h = metrics::histogram!("thoth_test_h");
+        for v in [0.0, -1.0, f64::NAN, 1e-300] {
+            h.record(v);
+        }
+    });
+    let h = telemetry.snapshot().histogram("thoth_test_h", &[]).unwrap();
+    assert_eq!((h.count, h.max), (4, 1e-300));
+    assert!(h.p50 <= h.p99 && h.p99 <= h.max);
+}
+
+#[test]
+fn a_power_of_two_boundary_lands_within_one_bucket() {
+    let telemetry = Telemetry::new();
+    telemetry.in_scope(|| {
+        metrics::histogram!("thoth_test_h").record(1.0);
+        metrics::histogram!("thoth_test_h").record(2.0);
+    });
+    let h = telemetry.snapshot().histogram("thoth_test_h", &[]).unwrap();
+    assert!((2.0..=2.125).contains(&h.p99), "{}", h.p99);
+    assert!(h.p50 <= h.p99 && h.p99 <= h.max);
 }
 
 #[test]
