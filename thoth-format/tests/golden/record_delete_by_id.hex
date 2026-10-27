@@ -1,0 +1,6 @@
+# Log frame: DeleteById
+10 00 00 00                # frame len u32 = 16
+35 1b 5b 71                # frame crc32c over len and tag..body = 0x715b1b35
+03                         # tag = DeleteById
+ea 03 00 00 00 00 00 00    # seq u64 = 1002
+05 00  64 6f 63 2d 30      # pk: len u16 = 5, "doc-0"

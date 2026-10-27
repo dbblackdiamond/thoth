@@ -1,0 +1,35 @@
+//! Provisional format and API limits (spec, "Provisional format and API limits").
+//! They are format constants, not tuning knobs: decoders enforce them on untrusted bytes.
+
+const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
+
+/// Primary key size.
+pub const MAX_PK_BYTES: usize = 512;
+/// Canonical record: payload plus inline vectors.
+pub const MAX_RECORD_BYTES: usize = 64 * MIB;
+/// Largest frame body accepted: a maximal record plus its PK and vector headers, with headroom.
+pub const MAX_FRAME_BYTES: usize = MAX_RECORD_BYTES + 64 * KIB;
+/// Client batch, in bytes.
+pub const MAX_BATCH_BYTES: usize = 64 * MIB;
+/// Client batch, in records.
+pub const MAX_BATCH_RECORDS: usize = 10_000;
+/// Active fields per collection; field ids are `u16` so orphaned names keep their ids.
+pub const MAX_ACTIVE_FIELDS: usize = 4_096;
+/// Vector fields per record.
+pub const MAX_VECTOR_FIELDS_PER_RECORD: usize = 16;
+/// Dimensions per vector.
+pub const MAX_VECTOR_DIMS: usize = 16_384;
+/// Compression block target, lower bound (uncompressed bytes).
+pub const BLOCK_TARGET_MIN_BYTES: usize = 64 * KIB;
+/// Compression block target, upper bound (uncompressed bytes).
+pub const BLOCK_TARGET_MAX_BYTES: usize = 256 * KIB;
+/// DocKeys per Rowset: ordinals are `u32` but tables and bitmaps should stay cache-friendly.
+pub const MAX_ROWSET_DOC_KEYS: u64 = 64 * 1024 * 1024;
+/// Client-supplied op id length.
+pub const MAX_OP_ID_BYTES: usize = 128;
+/// Frame header bytes in front of each frame body: `len u32 | crc32c u32`.
+pub const FRAME_HEADER_BYTES: usize = 8;
+/// Largest block: a block closes once it reaches the target, so it can overrun the largest
+/// target by at most one frame; an oversized record gets a block of its own.
+pub const MAX_BLOCK_BYTES: usize = BLOCK_TARGET_MAX_BYTES + FRAME_HEADER_BYTES + MAX_FRAME_BYTES;

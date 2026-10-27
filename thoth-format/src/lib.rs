@@ -1,0 +1,23 @@
+//! On-disk format of the thoth canonical store.
+//!
+//! Everything is little-endian with fixed widths. Every layout here is pinned by a byte-exact
+//! fixture under `tests/golden/`; changing a layout means bumping [`FORMAT_VERSION`].
+
+mod codec;
+mod doc_key;
+mod error;
+mod header;
+pub mod limits;
+mod pack;
+mod payload;
+mod record;
+
+pub use doc_key::DocKey;
+pub use error::FormatError;
+pub use header::{FileHeader, FileKind, FORMAT_VERSION};
+pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter};
+pub use payload::{decode_payload, encode_payload};
+pub use record::{
+    BatchCommit, BatchStart, DeleteByFilter, DeleteDocKeys, DeleteJobDone, InlineVector, LogRecord,
+    PayloadEncoding, Put, RecordBody,
+};

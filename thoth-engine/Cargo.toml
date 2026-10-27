@@ -1,0 +1,20 @@
+[package]
+name = "thoth-engine"
+description = "thoth storage engine: filesystem seam, configuration, telemetry."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thoth-format.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+humantime-serde.workspace = true
+tracing.workspace = true
+metrics.workspace = true
+metrics-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

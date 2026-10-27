@@ -1,0 +1,3 @@
+# DocKey (persisted form, 12 B)
+07 00 00 00                # origin_shard_id u32 = 7
+08 07 06 05 04 03 02 01    # put_seq u64 = 0x0102030405060708

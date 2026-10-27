@@ -1,0 +1,390 @@
+//! Logical record types of the Canonical log and their wire framing.
+//!
+//! Frame: `len u32 | crc32c u32 | tag u8 | seq u64 | body`, where `len` counts `tag..body` and
+//! the CRC covers the `len` bytes followed by `tag..body`. The same frames fill Pack blocks.
+use crate::codec::Reader;
+use crate::limits::{
+    FRAME_HEADER_BYTES, MAX_FRAME_BYTES, MAX_OP_ID_BYTES, MAX_PK_BYTES, MAX_RECORD_BYTES,
+    MAX_VECTOR_DIMS, MAX_VECTOR_FIELDS_PER_RECORD,
+};
+use crate::{DocKey, FormatError};
+
+/// One framed mutation with its Seq. Every record type has a Seq; only a Put's becomes a DocKey.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogRecord {
+    pub seq: u64,
+    pub body: RecordBody,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordBody {
+    BatchStart(BatchStart),
+    Put(Put),
+    DeleteById { pk: Vec<u8> },
+    DeleteByFilter(DeleteByFilter),
+    DeleteDocKeys(DeleteDocKeys),
+    DeleteJobDone(DeleteJobDone),
+    BatchCommit(BatchCommit),
+}
+
+/// Opens a Batch. Not a commit boundary on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchStart {
+    pub op_id: Vec<u8>,
+    pub expected_count: u32,
+    /// Hash of the client's batch content, so a retried Op id with different content is caught.
+    pub payload_hash: [u8; 32],
+}
+
+/// A Revision: the canonical record `pk | inline vectors | payload_encoding | payload`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Put {
+    pub pk: Vec<u8>,
+    pub vectors: Vec<InlineVector>,
+    pub payload_encoding: PayloadEncoding,
+    pub payload: Vec<u8>,
+}
+
+/// An inline vector: `field_id u16 | dims u32 | dims × f32`. Kept outside the payload so the
+/// raw-vector Projection is built without decoding CBOR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineVector {
+    pub field_id: u16,
+    pub values: Vec<f32>,
+}
+
+/// The `payload_encoding` byte. A new encoding is an additive variant, not a format break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PayloadEncoding {
+    /// CBOR map keyed by integer field id (ADR-0002).
+    Cbor = 1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteByFilter {
+    pub job_id: u64,
+    /// Revisions live at this Seq are the targets.
+    pub snapshot_cut: u64,
+    /// Frozen schema/analyzer interpretation, CBOR, opaque to the format crate.
+    pub schema: Vec<u8>,
+    /// Typed predicate AST, CBOR, opaque to the format crate.
+    pub predicate: Vec<u8>,
+}
+
+/// One idempotent chunk of a Delete job's resolved Tombstones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteDocKeys {
+    pub job_id: u64,
+    pub chunk_id: u32,
+    pub doc_keys: Vec<DocKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteJobDone {
+    pub job_id: u64,
+    pub resolved_count: u64,
+    pub outcome_digest: [u8; 32],
+}
+
+/// Closes a Batch. Its own Seq is the Batch's final Seq.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchCommit {
+    pub op_id: Vec<u8>,
+    pub actual_count: u32,
+    pub batch_crc32c: u32,
+}
+
+mod tag {
+    pub const BATCH_START: u8 = 0x01;
+    pub const PUT: u8 = 0x02;
+    pub const DELETE_BY_ID: u8 = 0x03;
+    pub const DELETE_BY_FILTER: u8 = 0x04;
+    pub const DELETE_DOC_KEYS: u8 = 0x05;
+    pub const DELETE_JOB_DONE: u8 = 0x06;
+    pub const BATCH_COMMIT: u8 = 0x07;
+}
+
+impl RecordBody {
+    fn tag(&self) -> u8 {
+        match self {
+            RecordBody::BatchStart(_) => tag::BATCH_START,
+            RecordBody::Put(_) => tag::PUT,
+            RecordBody::DeleteById { .. } => tag::DELETE_BY_ID,
+            RecordBody::DeleteByFilter(_) => tag::DELETE_BY_FILTER,
+            RecordBody::DeleteDocKeys(_) => tag::DELETE_DOC_KEYS,
+            RecordBody::DeleteJobDone(_) => tag::DELETE_JOB_DONE,
+            RecordBody::BatchCommit(_) => tag::BATCH_COMMIT,
+        }
+    }
+}
+
+impl Put {
+    /// Bytes counted against [`MAX_RECORD_BYTES`]: payload plus inline vector values.
+    pub fn record_bytes(&self) -> usize {
+        self.payload.len()
+            + self
+                .vectors
+                .iter()
+                .map(|v| v.values.len() * 4)
+                .sum::<usize>()
+    }
+
+    fn validate(&self) -> Result<(), FormatError> {
+        check_pk(self.pk.len())?;
+        if self.vectors.len() > MAX_VECTOR_FIELDS_PER_RECORD {
+            return Err(FormatError::TooManyVectors {
+                count: self.vectors.len(),
+            });
+        }
+        if let Some(v) = self
+            .vectors
+            .iter()
+            .find(|v| v.values.len() > MAX_VECTOR_DIMS)
+        {
+            return Err(FormatError::VectorTooLarge {
+                dims: v.values.len(),
+            });
+        }
+        if self.record_bytes() > MAX_RECORD_BYTES {
+            return Err(FormatError::RecordTooLarge {
+                len: self.record_bytes(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn check_pk(len: usize) -> Result<(), FormatError> {
+    if len > MAX_PK_BYTES {
+        Err(FormatError::PkTooLarge { len })
+    } else {
+        Ok(())
+    }
+}
+
+fn check_op_id(len: usize) -> Result<(), FormatError> {
+    if len > MAX_OP_ID_BYTES {
+        Err(FormatError::OpIdTooLarge { len })
+    } else {
+        Ok(())
+    }
+}
+
+fn put_short_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn put_long_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn read_short_bytes(r: &mut Reader<'_>) -> Result<Vec<u8>, FormatError> {
+    let len = r.u16()? as usize;
+    Ok(r.bytes(len)?.to_vec())
+}
+
+fn read_long_bytes(r: &mut Reader<'_>) -> Result<Vec<u8>, FormatError> {
+    let len = r.u32()? as usize;
+    Ok(r.bytes(len)?.to_vec())
+}
+
+impl LogRecord {
+    /// Appends this record's frame to `out`. Limits are enforced so nothing undecodable is
+    /// written; on error `out` is left as it was.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        let start = out.len();
+        let result = self.write_frame(out, start);
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+
+    fn write_frame(&self, out: &mut Vec<u8>, start: usize) -> Result<(), FormatError> {
+        out.extend_from_slice(&[0u8; FRAME_HEADER_BYTES]);
+        out.push(self.body.tag());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        match &self.body {
+            RecordBody::BatchStart(b) => {
+                check_op_id(b.op_id.len())?;
+                put_short_bytes(out, &b.op_id);
+                out.extend_from_slice(&b.expected_count.to_le_bytes());
+                out.extend_from_slice(&b.payload_hash);
+            }
+            RecordBody::Put(p) => {
+                p.validate()?;
+                put_short_bytes(out, &p.pk);
+                out.push(p.vectors.len() as u8);
+                for v in &p.vectors {
+                    out.extend_from_slice(&v.field_id.to_le_bytes());
+                    out.extend_from_slice(&(v.values.len() as u32).to_le_bytes());
+                    v.values
+                        .iter()
+                        .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+                }
+                out.push(p.payload_encoding as u8);
+                put_long_bytes(out, &p.payload);
+            }
+            RecordBody::DeleteById { pk } => {
+                check_pk(pk.len())?;
+                put_short_bytes(out, pk);
+            }
+            RecordBody::DeleteByFilter(d) => {
+                out.extend_from_slice(&d.job_id.to_le_bytes());
+                out.extend_from_slice(&d.snapshot_cut.to_le_bytes());
+                put_long_bytes(out, &d.schema);
+                put_long_bytes(out, &d.predicate);
+            }
+            RecordBody::DeleteDocKeys(d) => {
+                out.extend_from_slice(&d.job_id.to_le_bytes());
+                out.extend_from_slice(&d.chunk_id.to_le_bytes());
+                out.extend_from_slice(&(d.doc_keys.len() as u32).to_le_bytes());
+                d.doc_keys
+                    .iter()
+                    .for_each(|k| out.extend_from_slice(&k.encode()));
+            }
+            RecordBody::DeleteJobDone(d) => {
+                out.extend_from_slice(&d.job_id.to_le_bytes());
+                out.extend_from_slice(&d.resolved_count.to_le_bytes());
+                out.extend_from_slice(&d.outcome_digest);
+            }
+            RecordBody::BatchCommit(b) => {
+                check_op_id(b.op_id.len())?;
+                put_short_bytes(out, &b.op_id);
+                out.extend_from_slice(&b.actual_count.to_le_bytes());
+                out.extend_from_slice(&b.batch_crc32c.to_le_bytes());
+            }
+        }
+        let len = out.len() - start - FRAME_HEADER_BYTES;
+        if len > MAX_FRAME_BYTES {
+            return Err(FormatError::RecordTooLarge { len });
+        }
+        out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        let crc = crc32c::crc32c_append(
+            crc32c::crc32c(&out[start..start + 4]),
+            &out[start + FRAME_HEADER_BYTES..],
+        );
+        out[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Decodes the frame at the start of `buf`, returning it and the bytes it occupied.
+    ///
+    /// Check order matters for recovery: length bound, then presence of the whole frame, then
+    /// CRC, then content. A torn tail is therefore `Truncated` and a flipped bit `BadCrc`.
+    pub fn decode(buf: &[u8]) -> Result<(Self, usize), FormatError> {
+        let mut r = Reader::new(buf);
+        let len_bytes = r.array::<4>()?;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        let stored = r.u32()?;
+        if len > MAX_FRAME_BYTES {
+            return Err(FormatError::RecordTooLarge { len });
+        }
+        let frame = r.bytes(len)?;
+        let computed = crc32c::crc32c_append(crc32c::crc32c(&len_bytes), frame);
+        if computed != stored {
+            return Err(FormatError::BadCrc { stored, computed });
+        }
+        let mut r = Reader::new(frame);
+        let tag = r.u8()?;
+        let seq = r.u64()?;
+        let body = match tag {
+            tag::BATCH_START => {
+                let op_id = read_short_bytes(&mut r)?;
+                check_op_id(op_id.len())?;
+                RecordBody::BatchStart(BatchStart {
+                    op_id,
+                    expected_count: r.u32()?,
+                    payload_hash: r.array()?,
+                })
+            }
+            tag::PUT => RecordBody::Put(read_put(&mut r)?),
+            tag::DELETE_BY_ID => {
+                let pk = read_short_bytes(&mut r)?;
+                check_pk(pk.len())?;
+                RecordBody::DeleteById { pk }
+            }
+            tag::DELETE_BY_FILTER => RecordBody::DeleteByFilter(DeleteByFilter {
+                job_id: r.u64()?,
+                snapshot_cut: r.u64()?,
+                schema: read_long_bytes(&mut r)?,
+                predicate: read_long_bytes(&mut r)?,
+            }),
+            tag::DELETE_DOC_KEYS => {
+                let job_id = r.u64()?;
+                let chunk_id = r.u32()?;
+                let count = r.u32()? as usize;
+                // Bound by bytes present before allocating for an untrusted count.
+                let mut keys = Reader::new(r.bytes(count.saturating_mul(DocKey::ENCODED_LEN))?);
+                let doc_keys = (0..count)
+                    .map(|_| DocKey::read(&mut keys))
+                    .collect::<Result<_, _>>()?;
+                RecordBody::DeleteDocKeys(DeleteDocKeys {
+                    job_id,
+                    chunk_id,
+                    doc_keys,
+                })
+            }
+            tag::DELETE_JOB_DONE => RecordBody::DeleteJobDone(DeleteJobDone {
+                job_id: r.u64()?,
+                resolved_count: r.u64()?,
+                outcome_digest: r.array()?,
+            }),
+            tag::BATCH_COMMIT => {
+                let op_id = read_short_bytes(&mut r)?;
+                check_op_id(op_id.len())?;
+                RecordBody::BatchCommit(BatchCommit {
+                    op_id,
+                    actual_count: r.u32()?,
+                    batch_crc32c: r.u32()?,
+                })
+            }
+            other => return Err(FormatError::UnknownRecordTag(other)),
+        };
+        r.finish()?;
+        Ok((Self { seq, body }, FRAME_HEADER_BYTES + len))
+    }
+}
+
+fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {
+    let pk = read_short_bytes(r)?;
+    check_pk(pk.len())?;
+    let count = r.u8()? as usize;
+    if count > MAX_VECTOR_FIELDS_PER_RECORD {
+        return Err(FormatError::TooManyVectors { count });
+    }
+    let mut vectors = Vec::with_capacity(count);
+    for _ in 0..count {
+        let field_id = r.u16()?;
+        let dims = r.u32()? as usize;
+        if dims > MAX_VECTOR_DIMS {
+            return Err(FormatError::VectorTooLarge { dims });
+        }
+        let raw = r.bytes(dims * 4)?;
+        let values = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        vectors.push(InlineVector { field_id, values });
+    }
+    let payload_encoding = match r.u8()? {
+        1 => PayloadEncoding::Cbor,
+        other => return Err(FormatError::UnknownPayloadEncoding(other)),
+    };
+    let payload = read_long_bytes(r)?;
+    let put = Put {
+        pk,
+        vectors,
+        payload_encoding,
+        payload,
+    };
+    if put.record_bytes() > MAX_RECORD_BYTES {
+        return Err(FormatError::RecordTooLarge {
+            len: put.record_bytes(),
+        });
+    }
+    Ok(put)
+}

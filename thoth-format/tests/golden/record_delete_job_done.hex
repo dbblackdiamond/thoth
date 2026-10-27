@@ -1,0 +1,9 @@
+# Log frame: DeleteJobDone
+39 00 00 00                # frame len u32 = 57
+96 c1 1d 99                # frame crc32c over len and tag..body = 0x991dc196
+06                         # tag = DeleteJobDone
+ed 03 00 00 00 00 00 00    # seq u64 = 1005
+09 00 00 00 00 00 00 00    # job_id u64 = 9
+02 00 00 00 00 00 00 00    # resolved_count u64 = 2
+aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa    # outcome_digest [32]
+aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa
