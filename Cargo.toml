@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["thoth-format", "thoth-engine", "thoth-bench"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "UNLICENSED"
+publish = false
+
+# Exact pins: the disk format and its golden fixtures must not drift with a dependency bump.
+[workspace.dependencies]
+thoth-format = { path = "thoth-format" }
+thoth-engine = { path = "thoth-engine" }
+ciborium = "=0.2.2"
+crc32c = "=0.6.8"
+thiserror = "=2.0.21"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_yaml_ng = "=0.10.0"
+humantime-serde = "=1.1.1"
+tracing = "=0.1.44"
+tracing-subscriber = "=0.3.20"
+metrics = "=0.24.6"
+metrics-util = { version = "=0.20.4", default-features = false, features = ["debugging"] }
+tempfile = "=3.27.0"
+proptest = "=1.12.0"

@@ -1,0 +1,16 @@
+# Sparse block directory (.dir): file header, entry count, entries, crc
+50 44 53 44                                        # magic "PDSD"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+03 00 00 00                                        # origin_shard_id u32 = 3
+2a 00 00 00 00 00 00 00                            # segment_id u64 = 42 (the Pack it indexes)
+e8 03 00 00 00 00 00 00                            # first_seq u64 = 1000
+00 00 00 00                                        # flags u32
+00 00 00 00                                        # reserved u32
+75 54 08 de                                        # header crc32c = 0xde085475
+02 00 00 00                                        # entry_count u32 = 2
+e9 03 00 00 00 00 00 00   40 00 00 00 00 00 00 00  # first_put_seq 1001 -> offset 64
+ed 03 00 00 00 00 00 00   00 00 01 00 00 00 00 00  # first_put_seq 1005 -> offset 65536
+15 6f 5d af                                        # crc32c over entry_count and entries = 0xaf5d6f15

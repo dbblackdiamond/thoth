@@ -1,0 +1,253 @@
+//! Byte-exact golden fixtures: decoding a fixture yields the expected value, and encoding
+//! that value reproduces the fixture byte for byte.
+mod common;
+use common::golden;
+use thoth_format::*;
+
+#[test]
+fn doc_key_round_trips_golden_bytes() {
+    let bytes = golden("doc_key.hex");
+    let key = DocKey {
+        origin_shard_id: 7,
+        put_seq: 0x0102_0304_0506_0708,
+    };
+    assert_eq!(DocKey::decode(&bytes).unwrap(), key);
+    assert_eq!(key.encode().to_vec(), bytes);
+    assert_eq!(DocKey::ENCODED_LEN, 12);
+}
+
+#[test]
+fn crc32c_is_the_castagnoli_polynomial() {
+    // Known-answer check from RFC 3720 appendix B.4: guards the dependency, not our code.
+    assert_eq!(crc32c::crc32c(b"123456789"), 0xE306_9283);
+}
+
+fn sample_header() -> FileHeader {
+    FileHeader {
+        tenant_id: 0x11,
+        collection_id: 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff,
+        origin_shard_id: 3,
+        segment_id: 42,
+        first_seq: 1000,
+        flags: 0,
+    }
+}
+
+#[test]
+fn pack_header_round_trips_golden_bytes() {
+    let bytes = golden("pack_header.hex");
+    assert_eq!(bytes.len(), FileHeader::LEN);
+    assert_eq!(
+        FileHeader::decode(&bytes, FileKind::Pack).unwrap(),
+        sample_header()
+    );
+    assert_eq!(sample_header().encode(FileKind::Pack).to_vec(), bytes);
+}
+
+#[test]
+fn block_round_trips_golden_bytes() {
+    let bytes = golden("block.hex");
+    let header = BlockHeader::new(1001, 5, 4, b"abcd");
+    let decoded = BlockHeader::decode(&bytes).unwrap();
+    assert_eq!(decoded, header);
+    assert_eq!(decoded.compressed_len, 4);
+    decoded.verify(&bytes[BlockHeader::LEN..]).unwrap();
+    let mut encoded = header.encode().to_vec();
+    encoded.extend_from_slice(b"abcd");
+    assert_eq!(encoded, bytes);
+}
+
+fn sample_footer() -> SealFooter {
+    SealFooter {
+        record_count: 10,
+        last_seq: 1009,
+        min_put_seq: 1001,
+        max_put_seq: 1008,
+        block_count: 2,
+    }
+}
+
+#[test]
+fn seal_footer_round_trips_golden_bytes() {
+    let bytes = golden("seal_footer.hex");
+    assert_eq!(bytes.len(), SealFooter::LEN);
+    assert_eq!(SealFooter::decode(&bytes).unwrap(), sample_footer());
+    assert_eq!(sample_footer().encode().to_vec(), bytes);
+}
+
+#[test]
+fn seal_footer_is_read_from_the_tail_of_a_pack() {
+    let mut file = sample_header().encode(FileKind::Pack).to_vec();
+    file.extend_from_slice(&golden("block.hex"));
+    file.extend_from_slice(&golden("seal_footer.hex"));
+    assert_eq!(SealFooter::decode(&file).unwrap(), sample_footer());
+}
+
+fn sample_directory() -> BlockDirectory {
+    BlockDirectory {
+        header: sample_header(),
+        entries: vec![
+            DirEntry {
+                first_put_seq: 1001,
+                offset: 64,
+            },
+            DirEntry {
+                first_put_seq: 1005,
+                offset: 65536,
+            },
+        ],
+    }
+}
+
+#[test]
+fn block_directory_round_trips_golden_bytes() {
+    let bytes = golden("block_directory.hex");
+    assert_eq!(BlockDirectory::decode(&bytes).unwrap(), sample_directory());
+    assert_eq!(sample_directory().encode(), bytes);
+}
+
+#[test]
+fn block_directory_locates_the_block_whose_range_holds_a_put_seq() {
+    let dir = sample_directory();
+    assert_eq!(dir.locate(1000), None, "before the first block");
+    assert_eq!(dir.locate(1001).unwrap().offset, 64);
+    assert_eq!(dir.locate(1004).unwrap().offset, 64);
+    assert_eq!(dir.locate(1005).unwrap().offset, 65536);
+    assert_eq!(
+        dir.locate(u64::MAX).unwrap().offset,
+        65536,
+        "range end is the Pack's, not the dir's"
+    );
+}
+
+fn sample_records() -> Vec<(&'static str, LogRecord)> {
+    vec![
+        (
+            "record_batch_start.hex",
+            LogRecord {
+                seq: 1000,
+                body: RecordBody::BatchStart(BatchStart {
+                    op_id: b"op-1".to_vec(),
+                    expected_count: 2,
+                    payload_hash: std::array::from_fn(|i| i as u8),
+                }),
+            },
+        ),
+        (
+            "record_put.hex",
+            LogRecord {
+                seq: 1001,
+                body: RecordBody::Put(Put {
+                    pk: b"doc-1".to_vec(),
+                    vectors: vec![InlineVector {
+                        field_id: 2,
+                        values: vec![1.0, -0.5],
+                    }],
+                    payload_encoding: PayloadEncoding::Cbor,
+                    payload: vec![0xa2, 0x01, 0x62, 0x68, 0x69, 0x02, 0x07],
+                }),
+            },
+        ),
+        (
+            "record_delete_by_id.hex",
+            LogRecord {
+                seq: 1002,
+                body: RecordBody::DeleteById {
+                    pk: b"doc-0".to_vec(),
+                },
+            },
+        ),
+        (
+            "record_delete_by_filter.hex",
+            LogRecord {
+                seq: 1003,
+                body: RecordBody::DeleteByFilter(DeleteByFilter {
+                    job_id: 9,
+                    snapshot_cut: 1002,
+                    schema: vec![0xa1, 0x01, 0x01],
+                    predicate: vec![0x83, 0x62, 0x65, 0x71, 0x01, 0x07],
+                }),
+            },
+        ),
+        (
+            "record_delete_doc_keys.hex",
+            LogRecord {
+                seq: 1004,
+                body: RecordBody::DeleteDocKeys(DeleteDocKeys {
+                    job_id: 9,
+                    chunk_id: 0,
+                    doc_keys: vec![
+                        DocKey {
+                            origin_shard_id: 3,
+                            put_seq: 1001,
+                        },
+                        DocKey {
+                            origin_shard_id: 3,
+                            put_seq: 1005,
+                        },
+                    ],
+                }),
+            },
+        ),
+        (
+            "record_delete_job_done.hex",
+            LogRecord {
+                seq: 1005,
+                body: RecordBody::DeleteJobDone(DeleteJobDone {
+                    job_id: 9,
+                    resolved_count: 2,
+                    outcome_digest: [0xaa; 32],
+                }),
+            },
+        ),
+        (
+            "record_batch_commit.hex",
+            LogRecord {
+                seq: 1006,
+                body: RecordBody::BatchCommit(BatchCommit {
+                    op_id: b"op-1".to_vec(),
+                    actual_count: 2,
+                    batch_crc32c: 0xdead_beef,
+                }),
+            },
+        ),
+    ]
+}
+
+#[test]
+fn every_record_type_round_trips_golden_bytes() {
+    for (fixture, record) in sample_records() {
+        let bytes = golden(fixture);
+        let (decoded, consumed) =
+            LogRecord::decode(&bytes).unwrap_or_else(|e| panic!("{fixture}: {e}"));
+        assert_eq!(decoded, record, "{fixture}");
+        assert_eq!(consumed, bytes.len(), "{fixture}");
+        let mut encoded = Vec::new();
+        record.encode(&mut encoded).unwrap();
+        assert_eq!(encoded, bytes, "{fixture}");
+    }
+}
+
+#[test]
+fn a_stream_of_frames_decodes_one_after_another() {
+    let records = sample_records();
+    let stream: Vec<u8> = records.iter().flat_map(|(f, _)| golden(f)).collect();
+    let mut rest = &stream[..];
+    for (fixture, expected) in &records {
+        let (record, consumed) = LogRecord::decode(rest).unwrap();
+        assert_eq!(&record, expected, "{fixture}");
+        rest = &rest[consumed..];
+    }
+    assert!(rest.is_empty());
+}
+
+#[test]
+fn put_payload_fixture_is_the_cbor_the_payload_codec_writes() {
+    let fields = vec![
+        (1u16, ciborium::Value::Text("hi".into())),
+        (2u16, ciborium::Value::Integer(7.into())),
+    ];
+    let encoded = encode_payload(&fields);
+    assert_eq!(encoded, [0xa2, 0x01, 0x62, 0x68, 0x69, 0x02, 0x07]);
+    assert_eq!(decode_payload(&encoded).unwrap(), fields);
+}

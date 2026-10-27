@@ -1,0 +1,9 @@
+# Seal footer (48 B), last bytes of a sealed Pack
+0a 00 00 00 00 00 00 00    # record_count u64 = 10
+f1 03 00 00 00 00 00 00    # last_seq u64 = 1009
+e9 03 00 00 00 00 00 00    # min_put_seq u64 = 1001
+f0 03 00 00 00 00 00 00    # max_put_seq u64 = 1008
+02 00 00 00                # block_count u32 = 2
+30 00 00 00                # footer_len u32 = 48
+45 52 b2 23                # crc32c over footer bytes 0..40 = 0x23b25245
+50 44 53 45                # magic "PDSE"

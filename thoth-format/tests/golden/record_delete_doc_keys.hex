@@ -1,0 +1,10 @@
+# Log frame: DeleteDocKeys
+31 00 00 00                # frame len u32 = 49
+5b 07 f2 20                # frame crc32c over len and tag..body = 0x20f2075b
+05                         # tag = DeleteDocKeys
+ec 03 00 00 00 00 00 00    # seq u64 = 1004
+09 00 00 00 00 00 00 00    # job_id u64 = 9
+00 00 00 00                # chunk_id u32 = 0
+02 00 00 00                # doc_key count u32 = 2
+03 00 00 00  e9 03 00 00 00 00 00 00    # DocKey (3, 1001)
+03 00 00 00  ed 03 00 00 00 00 00 00    # DocKey (3, 1005)

@@ -1,0 +1,15 @@
+[package]
+name = "thoth-bench"
+description = "Gate harness for the thoth storage engine."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thoth-engine.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

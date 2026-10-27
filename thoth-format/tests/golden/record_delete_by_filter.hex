@@ -1,0 +1,9 @@
+# Log frame: DeleteByFilter
+2a 00 00 00                # frame len u32 = 42
+57 cd b1 1d                # frame crc32c over len and tag..body = 0x1db1cd57
+04                         # tag = DeleteByFilter
+eb 03 00 00 00 00 00 00    # seq u64 = 1003
+09 00 00 00 00 00 00 00    # job_id u64 = 9
+ea 03 00 00 00 00 00 00    # snapshot_cut u64 = 1002
+03 00 00 00  a1 01 01      # frozen schema interpretation: len u32 = 3, CBOR {1: 1}
+06 00 00 00  83 62 65 71 01 07    # predicate AST: len u32 = 6, CBOR ["eq", 1, 7]
