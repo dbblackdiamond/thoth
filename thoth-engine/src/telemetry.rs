@@ -31,7 +31,7 @@ pub struct AlreadyInstalled;
 
 /// A metrics recorder whose values can be read without resetting them.
 ///
-/// shortcut: histograms are accepted but not snapshotted; add quantiles when the gate needs p99.
+/// shortcut: histograms are discarded (no-op) until ds2.12 adds bounded quantile summaries.
 #[derive(Clone, Default)]
 pub struct Telemetry {
     recorder: EngineRecorder,
@@ -61,9 +61,10 @@ impl Recorder for EngineRecorder {
             .get_or_create_gauge(key, |g| Gauge::from_arc(Arc::clone(g)))
     }
 
-    fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
-        self.0
-            .get_or_create_histogram(key, |h| Histogram::from_arc(Arc::clone(h)))
+    fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+        // An atomic-storage histogram keeps every sample until drained and nothing drains it, so
+        // registering one would grow RSS without bound.
+        Histogram::noop()
     }
 }
 
@@ -159,5 +160,25 @@ impl fmt::Display for MetricsSnapshot {
             writeln!(f, "gauge {k} {v}")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_a_million_histogram_samples_retains_nothing() {
+        let telemetry = Telemetry::new();
+        telemetry.in_scope(|| {
+            let h = metrics::histogram!("thoth_test_latency_seconds");
+            (0..1_000_000).for_each(|i| h.record(i as f64));
+        });
+        let mut histograms = 0;
+        telemetry
+            .recorder
+            .0
+            .visit_histograms(|_, _| histograms += 1);
+        assert_eq!(histograms, 0);
     }
 }

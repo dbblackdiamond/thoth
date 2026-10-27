@@ -52,7 +52,7 @@ fn content(fs: &dyn Fs, path: &Path) -> Option<Vec<u8>> {
 fn a_missing_fsync_loses_appended_data() {
     let d = disk();
     d.durable_file("active.log", b"batch-1");
-    let mut f = d.fault.open(&d.path("active.log")).unwrap();
+    let mut f = d.fault.open_append(&d.path("active.log")).unwrap();
     f.append(b"batch-2").unwrap(); // acknowledged without sync: the bug this must expose
     let recovered = d.fault.recover();
     assert_eq!(
@@ -65,7 +65,7 @@ fn a_missing_fsync_loses_appended_data() {
 fn sync_all_is_as_durable_as_sync_data() {
     let d = disk();
     d.durable_file("f", b"a");
-    let mut f = d.fault.open(&d.path("f")).unwrap();
+    let mut f = d.fault.open_append(&d.path("f")).unwrap();
     f.append(b"b").unwrap();
     f.sync_all().unwrap();
     assert_eq!(content(&*d.fault.recover(), &d.path("f")).unwrap(), b"ab");
@@ -163,12 +163,12 @@ fn a_remove_without_dir_sync_comes_back() {
 }
 
 #[test]
-fn unsynced_overwrites_and_truncations_are_undone() {
+fn unsynced_truncations_are_undone() {
     let d = disk();
     d.durable_file("f", b"abcdef");
-    let mut f = d.fault.open(&d.path("f")).unwrap();
-    f.write_at(1, b"XY").unwrap();
+    let mut f = d.fault.open_append(&d.path("f")).unwrap();
     f.set_len(4).unwrap();
+    f.append(b"XY").unwrap(); // rewrites bytes 4..6 after the cut: all-or-nothing
     assert_eq!(
         content(&*d.fault.recover(), &d.path("f")).unwrap(),
         b"abcdef"
@@ -202,7 +202,7 @@ fn files_that_existed_before_the_fault_fs_are_durable() {
     f.append(b"on disk").unwrap();
     drop(f);
     d.fault
-        .open(&d.path("pre"))
+        .open_append(&d.path("pre"))
         .unwrap()
         .append(b" + unsynced")
         .unwrap();
@@ -227,7 +227,11 @@ fn recover_cuts_the_power_and_is_idempotent() {
     let first = d.fault.recover();
     assert!(d.fault.crashed());
     assert!(matches!(d.fault.open(&d.path("f")), Err(FsError::Crashed)));
-    first.open(&d.path("f")).unwrap().append(b"-after").unwrap();
+    first
+        .open_append(&d.path("f"))
+        .unwrap()
+        .append(b"-after")
+        .unwrap();
     let second = d.fault.recover();
     assert_eq!(
         content(&*second, &d.path("f")).unwrap(),
@@ -266,6 +270,26 @@ fn partial_writes_keep_a_seeded_prefix_of_unsynced_bytes() {
         lengths.len() > 3,
         "seeds should explore different tear points: {lengths:?}"
     );
+}
+
+#[test]
+fn partial_writes_never_resurrect_bytes_after_a_truncation() {
+    for seed in 0..32 {
+        let dir = tempfile::tempdir().unwrap();
+        let fault = FaultFs::with_partial_writes(Arc::new(RealFs), seed);
+        let path = dir.path().join("f");
+        let mut f = fault.create(&path).unwrap();
+        f.append(b"abcdef").unwrap();
+        f.sync_data().unwrap();
+        fault.sync_dir(dir.path()).unwrap();
+        f.set_len(2).unwrap();
+        f.append(b"ZZ").unwrap();
+        assert_eq!(
+            content(&*fault.recover(), &path).unwrap(),
+            b"abcdef",
+            "seed {seed}"
+        );
+    }
 }
 
 // ---- property: recovery is a prefix-consistent subset ----

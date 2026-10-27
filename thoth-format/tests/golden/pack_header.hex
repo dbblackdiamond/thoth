@@ -5,8 +5,8 @@
 11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
 ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128 = 0x00112233445566778899aabbccddeeff
 03 00 00 00                                        # origin_shard_id u32 = 3
-2a 00 00 00 00 00 00 00                            # segment_id u64 = 42
+2a 00 00 00 00 00 00 00                            # pack_id u64 = 42
 e8 03 00 00 00 00 00 00                            # first_seq u64 = 1000
-00 00 00 00                                        # flags u32 = 0 (block codec: none)
+00 00 00 00                                        # flags u32: bits 0..8 block codec = 0 (none), bits 8..32 reserved = 0
 00 00 00 00                                        # reserved u32
 33 a7 3e f8                                        # crc32c over bytes 0..60 = 0xf83ea733

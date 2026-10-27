@@ -1,6 +1,7 @@
 # Log frame: BatchStart
 33 00 00 00                # frame len u32 = 51 (tag through end of body)
-47 f7 0a 06                # frame crc32c over len and tag..body = 0x060af747
+48 67 04 14                # len_crc32c over the 4 len bytes = 0x14046748
+8b b4 e6 50                # body crc32c over tag..body = 0x50e6b48b
 01                         # tag = BatchStart
 e8 03 00 00 00 00 00 00    # seq u64 = 1000
 04 00  6f 70 2d 31         # op_id: len u16 = 4, "op-1"

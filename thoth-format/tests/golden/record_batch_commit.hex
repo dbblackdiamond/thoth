@@ -1,6 +1,7 @@
 # Log frame: BatchCommit. Its own seq is the batch's final seq.
 17 00 00 00                # frame len u32 = 23
-fe f0 43 5e                # frame crc32c over len and tag..body = 0x5e43f0fe
+30 42 03 b8                # len_crc32c over the 4 len bytes = 0xb8034230
+c8 9b 05 91                # body crc32c over tag..body = 0x91059bc8
 07                         # tag = BatchCommit
 ee 03 00 00 00 00 00 00    # seq u64 = 1006
 04 00  6f 70 2d 31         # op_id: len u16 = 4, "op-1"

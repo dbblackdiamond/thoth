@@ -1,5 +1,6 @@
 //! The filesystem seam: RealFs semantics, and every fault FaultFs can inject.
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 
@@ -29,10 +30,24 @@ fn real_fs_appends_reads_and_reopens() {
     assert_eq!(&buf, b"world");
     drop(f);
     assert_eq!(read_all(&*fs, &path), b"hello world");
-    let mut reopened = fs.open(&path).unwrap();
+    let mut reopened = fs.open_append(&path).unwrap();
     assert_eq!(reopened.len(), 11);
     reopened.append(b"!").unwrap();
     assert_eq!(read_all(&*fs, &path), b"hello world!");
+}
+
+#[test]
+fn real_fs_open_is_read_only() {
+    let (dir, fs) = real();
+    let path = dir.path().join("doc-1.pack");
+    fs.create(&path).unwrap().append(b"sealed").unwrap();
+    let mut sealed = fs.open(&path).unwrap();
+    assert!(matches!(sealed.append(b"!"), Err(FsError::Io(_))));
+    assert!(matches!(sealed.set_len(0), Err(FsError::Io(_))));
+    assert_eq!(read_all(&*fs, &path), b"sealed");
+    assert!(
+        matches!(fs.open_append(&dir.path().join("nope")), Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
+    );
 }
 
 #[test]
@@ -49,18 +64,15 @@ fn real_fs_create_refuses_to_clobber_and_open_requires_existence() {
 }
 
 #[test]
-fn real_fs_writes_at_offsets_and_truncates() {
+fn real_fs_truncates_and_appends_after_the_cut() {
     let (dir, fs) = real();
     let path = dir.path().join("f");
     let mut f = fs.create(&path).unwrap();
     f.append(b"aaaaaa").unwrap();
-    f.write_at(2, b"bb").unwrap();
-    f.write_at(8, b"cc").unwrap(); // past the end extends the file with a hole
-    assert_eq!(f.len(), 10);
     f.set_len(4).unwrap();
     assert_eq!(f.len(), 4);
     f.append(b"d").unwrap();
-    assert_eq!(read_all(&*fs, &path), b"aabbd");
+    assert_eq!(read_all(&*fs, &path), b"aaaad");
 }
 
 #[test]
@@ -123,7 +135,7 @@ fn rig() -> Rig {
     file.append(b"seed").unwrap();
     drop(file);
     let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
-    let file = fault.open(&root.join("f")).unwrap();
+    let file = fault.open_append(&root.join("f")).unwrap();
     Rig {
         _dir: dir,
         root,
@@ -138,9 +150,9 @@ fn perform(rig: &mut Rig, kind: OpKind, n: usize) -> Result<(), FsError> {
     match kind {
         OpKind::Create => rig.fault.create(&p("created")).map(drop),
         OpKind::Open => rig.fault.open(&rig.root.join("f")).map(drop),
+        OpKind::OpenAppend => rig.fault.open_append(&rig.root.join("f")).map(drop),
         OpKind::Append => rig.file.append(b"x"),
         OpKind::ReadAt => rig.file.read_at(0, &mut [0u8; 1]),
-        OpKind::WriteAt => rig.file.write_at(0, b"S"),
         OpKind::SetLen => rig.file.set_len(4),
         OpKind::SyncData => rig.file.sync_data(),
         OpKind::SyncAll => rig.file.sync_all(),
@@ -165,7 +177,7 @@ fn fault_fs_passes_operations_through_when_no_fault_is_armed() {
         perform(&mut rig, kind, i).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
         assert_eq!(
             rig.fault.op_count(kind),
-            if kind == OpKind::Open { 2 } else { 1 },
+            if kind == OpKind::OpenAppend { 2 } else { 1 },
             "{kind:?}"
         );
     }
@@ -182,8 +194,15 @@ fn fail_at_k_fails_exactly_the_kth_operation_of_each_kind() {
             Err(FsError::Injected { op, nth }) => assert_eq!((op, nth), (kind, already + 2)),
             other => panic!("{kind:?}: expected injected failure, got {other:?}"),
         }
-        perform(&mut rig, kind, 2)
-            .unwrap_or_else(|e| panic!("{kind:?}: the fault is one-shot, got {e}"));
+        let retry = perform(&mut rig, kind, 2);
+        if matches!(kind, OpKind::SyncData | OpKind::SyncAll) {
+            assert!(
+                matches!(retry, Err(FsError::SyncPoisoned)),
+                "{kind:?}: a failed sync poisons the file"
+            );
+        } else {
+            retry.unwrap_or_else(|e| panic!("{kind:?}: the fault is one-shot, got {e}"));
+        }
         assert!(
             !rig.fault.crashed(),
             "{kind:?}: an injected error is not a crash"
@@ -202,7 +221,9 @@ fn an_injected_append_failure_writes_nothing() {
 }
 
 #[test]
-fn a_failed_fsync_is_reported_and_the_fs_keeps_working() {
+/// A failed fsync may have dropped dirty pages, so a later fsync succeeding proves nothing:
+/// the file stays poisoned and the caller must recover from durable state instead of retrying.
+fn a_failed_fsync_poisons_the_file() {
     let mut rig = rig();
     rig.fault.fail_at(OpKind::SyncData, 1);
     rig.file.append(b"data").unwrap();
@@ -213,7 +234,75 @@ fn a_failed_fsync_is_reported_and_the_fs_keeps_working() {
             nth: 1
         })
     ));
-    rig.file.sync_data().unwrap();
+    assert!(matches!(rig.file.sync_data(), Err(FsError::SyncPoisoned)));
+    assert!(matches!(rig.file.sync_all(), Err(FsError::SyncPoisoned)));
+    let mut reopened = rig.fault.open_append(&rig.root.join("f")).unwrap();
+    assert!(
+        matches!(reopened.sync_data(), Err(FsError::SyncPoisoned)),
+        "poison follows the file, not the handle"
+    );
+    reopened.append(b"more").unwrap();
+    assert!(!rig.fault.crashed(), "a failed sync is not a power cut");
+    let other = rig.fault.create(&rig.root.join("g")).unwrap();
+    other.sync_data().unwrap();
+    assert_eq!(
+        read_all(&*rig.fault.recover(), &rig.root.join("f")),
+        b"seed",
+        "nothing after the failure is durable"
+    );
+}
+
+#[test]
+fn concurrent_operations_never_land_after_the_power_cut() {
+    // Every sync that returned Ok must be on disk after recovery, and none that failed may be.
+    const THREADS: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let mut files = Vec::new();
+    for i in 0..THREADS {
+        files.push(fault.create(&dir.path().join(format!("log-{i}"))).unwrap());
+    }
+    fault.sync_dir(dir.path()).unwrap();
+    let progress: Arc<Vec<AtomicUsize>> =
+        Arc::new((0..THREADS).map(|_| AtomicUsize::new(0)).collect());
+    let workers: Vec<_> = files
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut f)| {
+            let progress = Arc::clone(&progress);
+            std::thread::spawn(move || {
+                let mut acked = 0usize;
+                loop {
+                    if f.append(&[7u8; 8]).is_err() || f.sync_data().is_err() {
+                        return acked;
+                    }
+                    acked += 1;
+                    progress[i].store(acked, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    // Cut the power mid-flight, once every thread has had at least one write acknowledged.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while progress.iter().any(|p| p.load(Ordering::Relaxed) == 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "workers made no progress"
+        );
+        std::thread::yield_now();
+    }
+    // Recover while the workers are still mid-flight: it must wait out their in-flight I/O, and
+    // none of it may report success unless it is in the recovered state.
+    let recovered = fault.recover();
+    let acked: Vec<usize> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    for (i, acked) in acked.into_iter().enumerate() {
+        assert!(acked > 0, "thread {i} never ran");
+        assert_eq!(
+            read_all(&*recovered, &dir.path().join(format!("log-{i}"))).len(),
+            acked * 8,
+            "thread {i}"
+        );
+    }
 }
 
 #[test]
@@ -274,7 +363,7 @@ fn recover_yields_what_was_synced_before_the_crash() {
     let recovered = rig.fault.recover();
     assert_eq!(read_all(&*recovered, &rig.root.join("f")), b"seed-acked");
     recovered
-        .open(&rig.root.join("f"))
+        .open_append(&rig.root.join("f"))
         .unwrap()
         .append(b"-after")
         .unwrap();
