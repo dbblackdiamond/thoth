@@ -10,7 +10,8 @@
 //!   `put_seq - first_put_seq`; rows not present are zero.
 //! - layout 2 (sparse): one row per present offset, in order, found by rank.
 use crate::codec::Reader;
-use crate::projection::{behind_crc, body_under_crc, read_bitmap};
+use crate::limits::MAX_VECTOR_DIMS;
+use crate::projection::{behind_crc, body_under_crc, read_bitmap, rows_in_range};
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
 use roaring::RoaringBitmap;
@@ -83,7 +84,7 @@ impl VectorProjection {
         self.present
             .max()
             .max(self.invalid.max())
-            .map_or(0, |m| m + 1)
+            .map_or(0, |m| m.saturating_add(1))
     }
 
     /// Present rows over the span of put_seq offsets: what a dense layout would fill.
@@ -102,12 +103,17 @@ impl VectorProjection {
             VectorLayout::Sparse,
             "decoded dense projections are read-only"
         );
+        // u32::MAX is reserved so that `span`, one past the largest offset, fits a u32.
         let offset = put_seq
             .checked_sub(self.first_put_seq)
             .and_then(|o| u32::try_from(o).ok())
+            .filter(|&o| o < u32::MAX)
             .ok_or(FormatError::Malformed(
                 "vector put_seq outside the projection's u32 offset range",
             ))?;
+        if values.len() > MAX_VECTOR_DIMS {
+            return Err(FormatError::VectorTooLarge { dims: values.len() });
+        }
         let span = self.span();
         if span > 0 && offset == span - 1 {
             if self.present.remove(offset) {
@@ -136,12 +142,9 @@ impl VectorProjection {
     /// Encodes a built projection in `layout`, or a decoded one in its own layout.
     pub fn encode(&self, layout: VectorLayout) -> Result<Vec<u8>, FormatError> {
         check_derived_header(&self.header)?;
+        // The decoder's checks: never write what it would refuse (F9).
+        self.check()?;
         let span = self.span();
-        if self.first_put_seq < self.header.first_seq
-            || (span > 0 && self.first_put_seq + u64::from(span - 1) > self.last_seq)
-        {
-            return Err(FormatError::Malformed("vector rows outside its seq range"));
-        }
         if self.layout == VectorLayout::Dense && layout != VectorLayout::Dense {
             return Err(FormatError::Malformed(
                 "a decoded dense projection re-encodes dense",
@@ -203,6 +206,9 @@ impl VectorProjection {
             return bad("reserved vector projection bits set");
         }
         let dims = r.u32()?;
+        if dims as usize > MAX_VECTOR_DIMS {
+            return bad("vector dims over the limit");
+        }
         let last_seq = r.u64()?;
         let first_put_seq = r.u64()?;
         let span = r.u32()?;
@@ -232,15 +238,40 @@ impl VectorProjection {
             layout,
             rows,
         };
-        if v.span() != span || !v.present.is_disjoint(&v.invalid) {
-            return bad("vector bitmaps disagree with the span or overlap");
+        if v.span() != span {
+            return bad("vector bitmaps disagree with the span");
         }
-        if first_put_seq < header.first_seq
-            || (span > 0 && first_put_seq.saturating_add(u64::from(span - 1)) > last_seq)
-        {
+        v.check()?;
+        Ok(v)
+    }
+
+    /// Structural checks shared by encode and decode, so `get` never panics on a forged file.
+    fn check(&self) -> Result<(), FormatError> {
+        let bad = |m| Err(FormatError::Malformed(m));
+        let max = self.present.max().max(self.invalid.max());
+        if max == Some(u32::MAX) {
+            return bad("vector offset u32::MAX is reserved");
+        }
+        if !self.present.is_disjoint(&self.invalid) {
+            return bad("vector bitmaps overlap");
+        }
+        if !rows_in_range(&self.header, self.first_put_seq, self.last_seq, max) {
             return bad("vector rows outside its seq range");
         }
-        Ok(v)
+        if self.layout == VectorLayout::Dense {
+            let row = 4 * self.dims() as usize;
+            let absent_nonzero = (0..self.span())
+                .filter(|o| !self.present.contains(*o))
+                .any(|o| {
+                    self.rows[o as usize * row..(o as usize + 1) * row]
+                        .iter()
+                        .any(|&b| b != 0)
+                });
+            if absent_nonzero {
+                return bad("dense vector row of an absent Put is not zero");
+            }
+        }
+        Ok(())
     }
 
     /// The vector of the Put at `put_seq`, `None` if it has none (or is not a Put).

@@ -1,5 +1,6 @@
-//! Rowset map: `FileHeader(PDSR) | DocKey* | RowsetFooter`. Ordinal `i` is the `i`-th DocKey;
-//! DocKeys are strictly increasing (put_seq order) and inside `[first_seq, last_seq]`.
+//! Rowset map: `FileHeader(PDSR) | DocKey* | RowsetFooter`. Ordinal `i` is the `i`-th DocKey.
+//! Every DocKey has the header's `origin_shard_id` (a Rowset is single-origin until Shard splits
+//! redefine it), put_seqs are strictly increasing and inside `[first_seq, last_seq]`.
 //!
 //! The footer is `rowset_id u64 | last_seq u64 | count u64 | footer_len u32 | crc32c u32 |
 //! "PDRE"`, the CRC over the entries and footer bytes `0..28`. The count sits at the end so a
@@ -45,22 +46,30 @@ pub struct RowsetWriter {
     crc: u32,
     count: u64,
     first_seq: u64,
+    origin_shard_id: u32,
     last: Option<DocKey>,
 }
 
 impl RowsetWriter {
-    /// `first_seq` is the header's: no DocKey may come before it.
-    pub fn new(first_seq: u64) -> Self {
+    /// `first_seq` and `origin_shard_id` are the header's: every DocKey has that origin and
+    /// none comes before `first_seq`.
+    pub fn new(first_seq: u64, origin_shard_id: u32) -> Self {
         Self {
             crc: 0,
             count: 0,
             first_seq,
+            origin_shard_id,
             last: None,
         }
     }
 
     /// Appends `key`'s 12 bytes to `out`; on refusal `out` is untouched.
     pub fn push(&mut self, key: DocKey, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        if key.origin_shard_id != self.origin_shard_id {
+            return Err(FormatError::Malformed(
+                "rowset DocKey of another origin shard",
+            ));
+        }
         check_next(self.first_seq, self.last, key, self.count)?;
         let bytes = key.encode();
         self.crc = crc32c::crc32c_append(self.crc, &bytes);
@@ -74,15 +83,19 @@ impl RowsetWriter {
         self.count
     }
 
-    /// The footer bytes. `last_seq` must not be below the last DocKey (debug-asserted).
-    pub fn finish(&self, rowset_id: u64, last_seq: u64) -> [u8; RowsetFooter::LEN] {
-        debug_assert!(self.last.is_none_or(|k| k.put_seq <= last_seq));
-        RowsetFooter {
+    /// The footer bytes, refused when `last_seq` is before `first_seq` or the last DocKey.
+    pub fn finish(
+        &self,
+        rowset_id: u64,
+        last_seq: u64,
+    ) -> Result<[u8; RowsetFooter::LEN], FormatError> {
+        check_last_seq(self.first_seq, self.last, last_seq)?;
+        Ok(RowsetFooter {
             rowset_id,
             last_seq,
             count: self.count,
         }
-        .encode(self.crc)
+        .encode(self.crc))
     }
 }
 
@@ -97,9 +110,18 @@ fn check_next(
             "rowset holds more DocKeys than the limit",
         ));
     }
-    if key.put_seq < first_seq || last.is_some_and(|l| l >= key) {
+    if key.put_seq < first_seq || last.is_some_and(|l| l.put_seq >= key.put_seq) {
         return Err(FormatError::Malformed(
             "rowset DocKeys not strictly increasing from first_seq",
+        ));
+    }
+    Ok(())
+}
+
+fn check_last_seq(first_seq: u64, last: Option<DocKey>, last_seq: u64) -> Result<(), FormatError> {
+    if last_seq < first_seq || last.is_some_and(|k| k.put_seq > last_seq) {
+        return Err(FormatError::Malformed(
+            "rowset last_seq before its first_seq or its last DocKey",
         ));
     }
     Ok(())
@@ -113,9 +135,9 @@ pub struct RowsetVerifier {
 }
 
 impl RowsetVerifier {
-    pub fn new(first_seq: u64) -> Self {
+    pub fn new(first_seq: u64, origin_shard_id: u32) -> Self {
         Self {
-            writer: RowsetWriter::new(first_seq),
+            writer: RowsetWriter::new(first_seq, origin_shard_id),
             scratch: Vec::with_capacity(DocKey::ENCODED_LEN),
         }
     }
@@ -192,7 +214,7 @@ pub struct RowsetMap {
 impl RowsetMap {
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         check_derived_header(&self.header)?;
-        let mut w = RowsetWriter::new(self.header.first_seq);
+        let mut w = RowsetWriter::new(self.header.first_seq, self.header.origin_shard_id);
         let mut out = self.header.encode(FileKind::Rowset).to_vec();
         for k in &self.doc_keys {
             w.push(*k, &mut out)?;
@@ -202,14 +224,7 @@ impl RowsetMap {
                 "rowset count disagrees with its entries",
             ));
         }
-        if self
-            .doc_keys
-            .last()
-            .is_some_and(|k| k.put_seq > self.footer.last_seq)
-        {
-            return Err(FormatError::Malformed("rowset DocKey past its last_seq"));
-        }
-        out.extend_from_slice(&w.finish(self.footer.rowset_id, self.footer.last_seq));
+        out.extend_from_slice(&w.finish(self.footer.rowset_id, self.footer.last_seq)?);
         Ok(out)
     }
 
@@ -223,7 +238,7 @@ impl RowsetMap {
             });
         }
         let entries = &buf[FileHeader::LEN..buf.len() - RowsetFooter::LEN];
-        let mut v = RowsetVerifier::new(header.first_seq);
+        let mut v = RowsetVerifier::new(header.first_seq, header.origin_shard_id);
         v.feed(entries)?;
         let footer = v.finish(buf)?;
         let doc_keys = entries
