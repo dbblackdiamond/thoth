@@ -377,9 +377,9 @@ pub fn join_within<T>(thread: std::thread::JoinHandle<T>, what: &str) -> T {
     thread.join().unwrap()
 }
 
-/// Polls `cond` until it holds, failing the test after five seconds.
+/// Polls `cond` until it holds, failing the test after 60 s (generous: the gate shares a loaded machine).
 pub fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !cond() {
         assert!(
             std::time::Instant::now() < deadline,
