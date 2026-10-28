@@ -278,7 +278,7 @@ fn check_recovered(h: &Harness, fs: Arc<dyn Fs>, acked: usize, what: &str) {
     assert_eq!(next, shard.committed_seq() + 1, "{what}");
     shard.settle_seals().unwrap();
     assert!(
-        !sealing_log(&h).exists(),
+        !sealing_log(h).exists(),
         "{what}: the sealing log is sealed"
     );
     assert_readable(&shard, 0..acked, what);
