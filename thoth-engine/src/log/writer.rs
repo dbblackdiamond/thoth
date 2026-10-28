@@ -307,6 +307,10 @@ impl Writer {
         let shared = Arc::clone(&self.shared);
         let fs = &*shared.fs;
         let committed = shared.committed();
+        // Redundant today: GC never touches ids at or above the manifest's active_pack_id, which
+        // this one is, and it must not rely on the guard alone, which drops on the error path
+        // after the seal committed. It keeps seals on the same protocol as ds2.4's compaction
+        // outputs, whose ids sit below active_pack_id and which only staging protects.
         let _staged = shared.manifests.stage(&[self.header.pack_id]);
         let info = pack::seal(
             fs,
@@ -353,7 +357,7 @@ impl Writer {
         self.first_batch_at = None;
         self.metrics.seals.increment(1);
         self.metrics.active_bytes.set(FileHeader::LEN as f64);
-        active::finish(fs, &shared.paths.docs)
+        Ok(())
     }
 }
 

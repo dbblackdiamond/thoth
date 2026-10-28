@@ -544,3 +544,16 @@ fn a_publish_that_failed_after_staging_current_can_be_retried() {
     drop(s);
     assert_eq!(store(fault, &d.root).current().unwrap(), m);
 }
+
+#[test]
+fn gc_skips_a_staged_pack_id_below_the_active_one_until_the_guard_drops() {
+    // ds2.4's compaction outputs are staged Packs with ids below active_pack_id.
+    let d = dir();
+    let s = replaced(&d, Arc::new(RealFs));
+    let staged = s.stage(&[4]);
+    s.gc().unwrap();
+    assert!(names(&d.root, "docs/segments").contains(&"doc-000004.pack".to_owned()));
+    drop(staged);
+    s.gc().unwrap();
+    assert!(!names(&d.root, "docs/segments").contains(&"doc-000004.pack".to_owned()));
+}
