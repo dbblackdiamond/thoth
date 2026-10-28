@@ -398,3 +398,35 @@ fn a_rebuild_from_scratch_at_a_tiny_memtable_budget_keeps_the_frozen_queue_bound
         [7u8; 64]
     );
 }
+
+#[test]
+fn block_cache_misses_reuse_the_cached_pack_handle() {
+    use thoth_engine::fs::{FaultFs, OpKind};
+    let h = harness_with(sealing_config());
+    let shard = h.open_real();
+    let model = ingest_across_seals(&shard, 4);
+    let packs = shard.packs();
+    let blocks: u64 = packs.iter().map(|p| p.block_count as u64).sum();
+    assert!(blocks > packs.len() as u64, "several blocks per Pack");
+    drop(shard);
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let shard = h.open(fault.clone());
+    let before = fault.op_count(OpKind::Open);
+    check(&shard, &model, "every key once");
+    // A Pack's .dir and the Pack itself open once, when its directory is cached.
+    let opens = fault.op_count(OpKind::Open) - before;
+    assert!(
+        opens <= 2 * packs.len() as u64,
+        "{opens} opens for {blocks} blocks"
+    );
+}
+
+#[test]
+fn reads_stay_correct_when_only_one_pack_may_stay_open() {
+    let mut config = sealing_config();
+    config.pack.max_open_packs = 1;
+    let h = harness_with(config);
+    let shard = h.open_real();
+    let model = ingest_across_seals(&shard, 3);
+    check(&shard, &model, "one open Pack at a time");
+}

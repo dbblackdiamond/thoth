@@ -139,6 +139,7 @@ fn validation_rejects_each_kind_of_nonsense() {
             c.log.op_directory_worker_threads = 0
         }),
         ("pack.zstd_level", |c| c.pack.zstd_level = 1000),
+        ("pack.max_open_packs", |c| c.pack.max_open_packs = 0),
         ("pack.block_target_min_bytes", |c| {
             c.pack.block_target_min_bytes = 0
         }),

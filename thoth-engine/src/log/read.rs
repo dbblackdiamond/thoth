@@ -7,7 +7,7 @@ use super::frames::{FrameReader, ReadError};
 use super::pack::{decompress, dir_path, pack_path};
 use super::{LogError, Shared};
 use crate::config::BlockCodec;
-use crate::fs::Fs;
+use crate::fs::{Fs, FsFile};
 use crate::manifest::Manifest;
 use std::path::Path;
 use thoth_format::{
@@ -25,9 +25,12 @@ pub struct Revision {
     pub vectors: Vec<InlineVector>,
 }
 
+/// A Pack's decoded `.dir`, codec and open read handle. The handle lives and dies with the cache
+/// entry, so `pack.max_open_packs` bounds the read path's file descriptors.
 pub(crate) struct PackDirectory {
     codec: BlockCodec,
     dir: BlockDirectory,
+    file: Box<dyn FsFile>,
 }
 
 pub(crate) struct Caches {
@@ -114,12 +117,13 @@ impl Shared {
             let path = dir_path(&self.paths.segments, pack_id);
             let dir =
                 BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
-            let header = read_header(&*fs.open(&pack)?, &pack)?;
+            let file = fs.open(&pack)?;
+            let header = read_header(&*file, &pack)?;
             let codec = BlockCodec::from_id(header.block_codec).ok_or_else(|| {
                 inconsistent(&pack, format!("unknown block codec {}", header.block_codec))
             })?;
             let bytes = (dir.entries.len() * thoth_format::DirEntry::LEN) as u64;
-            Ok::<_, LogError>((PackDirectory { codec, dir }, bytes))
+            Ok::<_, LogError>((PackDirectory { codec, dir, file }, bytes))
         })?;
         let entry = dir
             .dir
@@ -129,7 +133,7 @@ impl Shared {
             .caches
             .blocks
             .get_or_load(&(pack_id, entry.offset), || {
-                let file = fs.open(&pack)?;
+                let file = &dir.file;
                 let mut head = [0u8; BlockHeader::LEN];
                 file.read_at(entry.offset, &mut head)?;
                 let block =
