@@ -90,3 +90,54 @@ fn an_unreadable_config_file_is_refused() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("/nonexistent/engine.yaml"));
 }
+
+#[test]
+fn the_ingest_get_workload_writes_a_csv_and_reports_its_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir, "");
+    let workload = dir.path().join("workload.yaml");
+    std::fs::write(
+        &workload,
+        "docs: 50\nbatch_docs: 5\nvector_dims: 8\ntick_interval: 10ms\n",
+    )
+    .unwrap();
+    let csv = dir.path().join("out.csv");
+    let out = bench(&[
+        "--config",
+        &config,
+        "--workload",
+        "ingest-get",
+        "--workload-config",
+        workload.to_str().unwrap(),
+        "--data-dir",
+        dir.path().join("shard").to_str().unwrap(),
+        "--csv",
+        csv.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("50 docs") && stderr.contains("0 misses, 0 mismatches"),
+        "{stderr}"
+    );
+    let csv = std::fs::read_to_string(csv).unwrap();
+    assert!(csv.starts_with("tick,elapsed_s,docs_acked,"), "{csv}");
+    assert!(csv.lines().count() >= 2, "{csv}");
+}
+
+#[test]
+fn workload_flags_are_checked() {
+    assert_eq!(
+        bench(&["--config", "x", "--workload", "nope", "--data-dir", "d"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        bench(&["--config", "x", "--workload", "ingest-get"])
+            .status
+            .code(),
+        Some(2),
+        "--data-dir is required"
+    );
+}

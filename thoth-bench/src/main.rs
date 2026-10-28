@@ -1,20 +1,30 @@
 //! Gate harness for the thoth storage engine.
 //!
-//! `thoth-bench --config <engine.yaml> [--ticks N] [--interval-ms MS]`
+//! `thoth-bench --config <engine.yaml> [--ticks N] [--interval-ms MS]` prints metrics snapshots.
 //!
-//! For now the run loop is a stub: each tick it prints a metrics snapshot. Workloads land with
-//! the gate bead.
+//! `thoth-bench --config <engine.yaml> --workload ingest-get --data-dir <dir>
+//! [--workload-config <workload.yaml>] [--csv <out.csv>]` runs the ingest + get gate workload
+//! (see README.md), writing one CSV row per tick, and fails if any read was wrong.
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
+use thoth_bench::ingest_get::{self, IngestGetConfig};
 use thoth_engine::config::EngineConfig;
+use thoth_engine::fs::RealFs;
 use thoth_engine::telemetry::{record_pool_budgets, Telemetry};
 
-const USAGE: &str = "usage: thoth-bench --config <engine.yaml> [--ticks N] [--interval-ms MS]";
+const USAGE: &str = "usage: thoth-bench --config <engine.yaml> [--ticks N] [--interval-ms MS]
+       thoth-bench --config <engine.yaml> --workload ingest-get --data-dir <dir> \
+[--workload-config <workload.yaml>] [--csv <out.csv>]";
 
 struct Args {
     config: String,
     ticks: u64,
     interval: Duration,
+    workload: Option<String>,
+    workload_config: Option<String>,
+    data_dir: Option<String>,
+    csv: Option<String>,
 }
 
 /// Exit 2: bad command line. Exit 1: the run itself failed.
@@ -25,6 +35,7 @@ enum Failure {
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
     let (mut config, mut ticks, mut interval_ms) = (None, 1u64, 1000u64);
+    let (mut workload, mut workload_config, mut data_dir, mut csv) = (None, None, None, None);
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -38,21 +49,38 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
             "--config" => config = Some(value()?),
             "--ticks" => ticks = number(value()?)?,
             "--interval-ms" => interval_ms = number(value()?)?,
+            "--workload" => workload = Some(value()?),
+            "--workload-config" => workload_config = Some(value()?),
+            "--data-dir" => data_dir = Some(value()?),
+            "--csv" => csv = Some(value()?),
             _ => return Err(Failure::Usage(format!("unknown argument {flag}"))),
         }
     }
     let config = config.ok_or_else(|| Failure::Usage("--config is required".into()))?;
+    match workload.as_deref() {
+        None | Some("ingest-get") => {}
+        Some(w) => return Err(Failure::Usage(format!("unknown workload {w}"))),
+    }
+    if workload.is_some() && data_dir.is_none() {
+        return Err(Failure::Usage("--workload needs --data-dir".into()));
+    }
     Ok(Args {
         config,
         ticks,
         interval: Duration::from_millis(interval_ms),
+        workload,
+        workload_config,
+        data_dir,
+        csv,
     })
 }
 
+fn read(path: &str) -> Result<String, Failure> {
+    std::fs::read_to_string(path).map_err(|e| Failure::Run(format!("{path}: {e}")))
+}
+
 fn run(args: Args) -> Result<(), Failure> {
-    let yaml = std::fs::read_to_string(&args.config)
-        .map_err(|e| Failure::Run(format!("{}: {e}", args.config)))?;
-    let config = EngineConfig::from_yaml(&yaml)
+    let config = EngineConfig::from_yaml(&read(&args.config)?)
         .map_err(|e| Failure::Run(format!("{}: {e}", args.config)))?;
     let telemetry = Telemetry::new();
     telemetry
@@ -60,12 +88,53 @@ fn run(args: Args) -> Result<(), Failure> {
         .map_err(|e| Failure::Run(e.to_string()))?;
     record_pool_budgets(&config);
     tracing::info!(config = %args.config, budget = config.memory.engine_budget_bytes, "bench started");
+    if args.workload.is_some() {
+        return run_ingest_get(args, config, &telemetry);
+    }
     for tick in 1..=args.ticks {
         if tick > 1 {
             std::thread::sleep(args.interval);
         }
         metrics::counter!("thoth_bench_ticks_total").increment(1);
         print!("# tick {tick}\n{}", telemetry.snapshot());
+    }
+    Ok(())
+}
+
+fn run_ingest_get(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(), Failure> {
+    let workload = match &args.workload_config {
+        Some(path) => IngestGetConfig::from_yaml(&read(path)?)
+            .map_err(|e| Failure::Run(format!("{path}: {e}")))?,
+        None => IngestGetConfig::default(),
+    };
+    let mut csv: Box<dyn std::io::Write> = match &args.csv {
+        Some(path) => Box::new(std::io::BufWriter::new(
+            std::fs::File::create(path).map_err(|e| Failure::Run(format!("{path}: {e}")))?,
+        )),
+        None => Box::new(std::io::stdout()),
+    };
+    let dir = std::path::PathBuf::from(args.data_dir.expect("checked by parse_args"));
+    let report = ingest_get::run(
+        Arc::new(RealFs),
+        &dir,
+        config,
+        &workload,
+        telemetry,
+        &mut *csv,
+    )
+    .map_err(Failure::Run)?;
+    csv.flush().map_err(|e| Failure::Run(e.to_string()))?;
+    eprintln!(
+        "ingest-get: {} docs in {:.1} s ({:.0} docs/s), {} gets, {} misses, {} mismatches",
+        report.docs_acked,
+        report.ingest_seconds,
+        report.docs_acked as f64 / report.ingest_seconds.max(1e-9),
+        report.gets,
+        report.misses,
+        report.mismatches
+    );
+    if report.misses + report.mismatches > 0 {
+        return Err(Failure::Run("reads disagree with what was written".into()));
     }
     Ok(())
 }

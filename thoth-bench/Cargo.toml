@@ -8,6 +8,12 @@ publish.workspace = true
 
 [dependencies]
 thoth-engine.workspace = true
+thoth-format.workspace = true
+ciborium.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+humantime-serde.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 metrics.workspace = true
 tracing-subscriber.workspace = true

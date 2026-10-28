@@ -91,6 +91,15 @@ fn check_recovery(h: &Harness, fs: Arc<dyn Fs>, attempts: &[Attempt], what: &str
         }
     }
     let all = committed(&shard);
+    for (i, b) in all.iter().enumerate() {
+        let rev = shard.get(format!("pk-{i}").as_bytes()).unwrap();
+        let rev = rev.unwrap_or_else(|| panic!("{what}: pk-{i} unreadable"));
+        assert_eq!(rev.doc_key.put_seq, b.first_seq + 1, "{what}: pk-{i}");
+        let RecordBody::Put(expected) = &batch(i).1[0] else {
+            unreachable!()
+        };
+        assert_eq!(rev.payload, expected.payload, "{what}: pk-{i}");
+    }
     let ops: Vec<_> = all.iter().map(|b| b.op_id.clone()).collect();
     let expected: Vec<_> = (0..BATCHES).map(|i| batch(i).0.into_bytes()).collect();
     assert_eq!(ops, expected, "{what}: each batch committed exactly once");
