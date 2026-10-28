@@ -106,8 +106,12 @@ impl OpDirectory {
             committed_at: u64_at(&v, 48),
         };
         // Expired on read; the sweep deletes it later.
-        let expired = now_ms >= record.committed_at.saturating_add(self.retention_ms);
-        Ok((!expired).then_some(record))
+        Ok((!self.expired(record.committed_at, now_ms)).then_some(record))
+    }
+
+    /// Whether an entry committed at `committed_at` is past retention at `now_ms`.
+    fn expired(&self, committed_at: u64, now_ms: u64) -> bool {
+        now_ms >= committed_at.saturating_add(self.retention_ms)
     }
 
     pub fn admit(
@@ -142,24 +146,24 @@ impl OpDirectory {
         }
     }
 
-    /// Records committed outcomes and advances the applied Seq, in one fjall batch.
+    /// Records committed outcomes `(op_id, payload_hash, ack, committed_at_ms)` and advances the
+    /// applied Seq, in one fjall batch.
     pub fn record(
         &self,
-        outcomes: &[(&[u8], [u8; 32], Ack)],
-        now_ms: u64,
+        outcomes: &[(&[u8], [u8; 32], Ack, u64)],
         applied_seq: u64,
     ) -> Result<(), fjall::Error> {
         let mut batch = self.db.batch();
-        for (op_id, hash, ack) in outcomes {
+        for (op_id, hash, ack, committed_at) in outcomes {
             let value = [
                 &hash[..],
                 &ack.first_seq.to_le_bytes(),
                 &ack.last_seq.to_le_bytes(),
-                &now_ms.to_le_bytes(),
+                &committed_at.to_le_bytes(),
             ]
             .concat();
             batch.insert(&self.ops, op_key(op_id), value);
-            batch.insert(&self.ops, expiry_key(now_ms, op_id), Vec::new());
+            batch.insert(&self.ops, expiry_key(*committed_at, op_id), Vec::new());
         }
         batch.insert(&self.ops, APPLIED, applied_seq.to_le_bytes().to_vec());
         batch.commit()?;
@@ -227,9 +231,9 @@ impl OpDirectory {
 
 /// Brings the directory up to the committed prefix by replaying the Batches it has not applied.
 ///
-/// shortcut: replayed entries get the replay time as `committed_at`, keeping them up to one
-/// retention window longer than needed (dedupe errs toward remembering). Record the commit time
-/// in the log if a rebuild from many Packs becomes common.
+/// Each entry keeps the commit time its BatchCommit logged, so a rebuild changes no expiry. A
+/// Batch already past retention is not recorded, and a Pack whose newest commit is past retention
+/// is not read at all.
 pub(crate) fn catch_up(shared: &Shared, chunk: usize) -> Result<(), LogError> {
     let ops = &shared.ops;
     let applied = ops.applied_seq()?;
@@ -247,42 +251,54 @@ pub(crate) fn catch_up(shared: &Shared, chunk: usize) -> Result<(), LogError> {
     }
     let now = shared.clock.now_ms();
     // Each write carries the applied Seq of its last Batch, so a crash mid-catch-up resumes.
-    let flush = |pending: &mut Vec<(Vec<u8>, [u8; 32], Ack)>| -> Result<(), fjall::Error> {
-        let Some(last) = pending.last().map(|(_, _, ack)| ack.last_seq) else {
-            return Ok(());
-        };
-        let outcomes: Vec<_> = pending.iter().map(|(op, h, a)| (&op[..], *h, *a)).collect();
-        ops.record(&outcomes, now, last)?;
+    let flush = |pending: &mut Vec<(Vec<u8>, [u8; 32], Ack, u64)>,
+                 applied: u64|
+     -> Result<(), fjall::Error> {
+        let outcomes: Vec<_> = pending
+            .iter()
+            .map(|(op, h, a, t)| (&op[..], *h, *a, *t))
+            .collect();
+        ops.record(&outcomes, applied)?;
         pending.clear();
         Ok(())
     };
     let mut start = None;
     let mut pending = Vec::with_capacity(chunk);
     let mut result = Ok(());
-    let mut replayed = 0u64;
-    shared.replay(applied + 1, |r| match &r.body {
-        RecordBody::BatchStart(s) => start = Some((s.op_id.clone(), s.payload_hash, r.seq)),
-        RecordBody::BatchCommit(_) => {
-            if let (Some((op_id, hash, first_seq)), Ok(())) = (start.take(), &result) {
-                let ack = Ack {
-                    first_seq,
-                    last_seq: r.seq,
-                };
-                pending.push((op_id, hash, ack));
-                replayed += 1;
-                if pending.len() >= chunk {
-                    result = flush(&mut pending);
+    let (mut replayed, mut expired) = (0u64, 0u64);
+    shared.replay(
+        applied + 1,
+        |p| ops.expired(p.max_committed_at_ms, now),
+        |r| match &r.body {
+            RecordBody::BatchStart(s) => start = Some((s.op_id.clone(), s.payload_hash, r.seq)),
+            RecordBody::BatchCommit(c) => {
+                if let (Some((op_id, hash, first_seq)), Ok(())) = (start.take(), &result) {
+                    if ops.expired(c.committed_at_ms, now) {
+                        expired += 1;
+                        return;
+                    }
+                    let ack = Ack {
+                        first_seq,
+                        last_seq: r.seq,
+                    };
+                    pending.push((op_id, hash, ack, c.committed_at_ms));
+                    replayed += 1;
+                    if pending.len() >= chunk {
+                        result = flush(&mut pending, r.seq);
+                    }
                 }
             }
-        }
-        _ => {}
-    })?;
+            _ => {}
+        },
+    )?;
     result?;
-    flush(&mut pending)?;
+    // Expired Batches and skipped Packs count as applied too.
+    flush(&mut pending, committed)?;
     tracing::info!(
         applied,
         committed,
         replayed,
+        expired,
         "operation directory caught up from the log"
     );
     Ok(())

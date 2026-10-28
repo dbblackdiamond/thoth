@@ -73,12 +73,13 @@ fn body() -> impl Strategy<Value = RecordBody> {
                 })
             }
         ),
-        (bytes(128), 0..=10_000u32, any::<u32>()).prop_map(
-            |(op_id, actual_count, batch_crc32c)| {
+        (bytes(128), 0..=10_000u32, any::<u32>(), any::<u64>()).prop_map(
+            |(op_id, actual_count, batch_crc32c, committed_at_ms)| {
                 RecordBody::BatchCommit(BatchCommit {
                     op_id,
                     actual_count,
                     batch_crc32c,
+                    committed_at_ms,
                 })
             }
         ),

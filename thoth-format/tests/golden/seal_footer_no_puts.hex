@@ -4,7 +4,8 @@
 f3 03 00 00 00 00 00 00    # last_seq u64 = 1011
 00 00 00 00 00 00 00 00    # min_put_seq u64 = 0 (no Put)
 00 00 00 00 00 00 00 00    # max_put_seq u64 = 0 (no Put)
+c8 1d a8 7a a1 01 00 00    # max_committed_at_ms u64 = 1793059200456
 01 00 00 00                # block_count u32 = 1
-30 00 00 00                # footer_len u32 = 48
-bf 76 7d 1a                # crc32c over footer bytes 0..40 = 0x1a7d76bf
+38 00 00 00                # footer_len u32 = 56
+ef 8d 26 da                # crc32c over footer bytes 0..48 = 0xda268def
 50 44 53 45                # magic "PDSE"
