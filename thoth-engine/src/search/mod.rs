@@ -26,6 +26,8 @@ pub mod metric_names {
     /// Runs index builds spilled to disk because their entries reached half the build's memory
     /// (counter).
     pub const INDEX_SPILL_RUNS: &str = "thoth_index_spill_runs_total";
+    /// The largest heap one index build held, buffers included (gauge, bytes).
+    pub const INDEX_BUILD_PEAK_BYTES: &str = "thoth_index_build_peak_bytes";
 }
 pub use thoth_format::Number;
 
@@ -215,7 +217,7 @@ pub struct Searcher {
     cache: Lru<(String, u32), Cached>,
     /// Open, verified Rowsets of the latest manifest a search pinned.
     rowsets: Mutex<HashMap<u64, Arc<RowsetReader>>>,
-    spill_runs: ::metrics::Counter,
+    build_metrics: Arc<build::BuildMetrics>,
 }
 
 impl Searcher {
@@ -268,11 +270,7 @@ impl Searcher {
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::LexiconCache.name()),
             ),
             rowsets: Mutex::default(),
-            spill_runs: {
-                let c = ::metrics::counter!(metric_names::INDEX_SPILL_RUNS);
-                c.increment(0);
-                c
-            },
+            build_metrics: Arc::new(build::BuildMetrics::new()),
         })
     }
 
@@ -288,7 +286,7 @@ impl Searcher {
                     self.header,
                     &self.config,
                     &self.files,
-                    &self.spill_runs,
+                    &self.build_metrics,
                 )
             })
             .collect()

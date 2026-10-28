@@ -328,6 +328,10 @@ pub struct TextIndexConfig {
     pub numeric_block_entries: u32,
     /// Largest `top_k` a query may ask for.
     pub max_top_k: u32,
+    /// Deepest filter tree a query may send: bounds evaluation's recursion.
+    pub max_filter_depth: u32,
+    /// Most leaves (`Eq`, `In`, `Range`) in one query's filter.
+    pub max_filter_leaves: u32,
 }
 
 impl Default for TextIndexConfig {
@@ -339,6 +343,8 @@ impl Default for TextIndexConfig {
             lexicon_page_bytes: 16 * KIB as u32,
             numeric_block_entries: 1024,
             max_top_k: 10_000,
+            max_filter_depth: 64,
+            max_filter_leaves: 1024,
         }
     }
 }
@@ -682,6 +688,11 @@ impl EngineConfig {
             "text_index.lexicon_page_bytes",
         )?;
         positive(text.max_top_k.into(), "text_index.max_top_k")?;
+        positive(text.max_filter_depth.into(), "text_index.max_filter_depth")?;
+        positive(
+            text.max_filter_leaves.into(),
+            "text_index.max_filter_leaves",
+        )?;
 
         positive(mem.engine_budget_bytes, "memory.engine_budget_bytes")?;
         for (value, field) in [
