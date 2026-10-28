@@ -219,8 +219,8 @@ fn reopening_an_engine_catches_each_shard_up_on_its_own() {
         append(&b, "op-2", vec![put("k", b"b2")]).unwrap(),
         acks_b[1]
     );
-    assert_eq!(get(&a, "k").payload, b"a2");
-    assert_eq!(get(&b, "k").payload, b"b2");
+    assert_eq!(get(&a, "k").payload, cbor_payload(b"a2"));
+    assert_eq!(get(&b, "k").payload, cbor_payload(b"b2"));
     assert_eq!(get(&a, "k").doc_key.origin_shard_id, 1);
     assert_eq!(get(&b, "k").doc_key.origin_shard_id, 2);
     assert!(a.get(b"only-a").unwrap().is_none());
@@ -263,9 +263,13 @@ fn a_failed_writer_in_one_shard_leaves_the_others_committed_prefix_alone() {
         );
         assert_eq!(committed(&b).len(), 7, "{point}");
         for i in 0..6 {
-            assert_eq!(get(&b, &format!("b-{i}")).payload, b"b", "{point}");
+            assert_eq!(
+                get(&b, &format!("b-{i}")).payload,
+                cbor_payload(b"b"),
+                "{point}"
+            );
         }
-        assert_eq!(get(&a, "a-1").payload, b"a", "{point}");
+        assert_eq!(get(&a, "a-1").payload, cbor_payload(b"a"), "{point}");
     }
 }
 
@@ -343,7 +347,7 @@ fn each_shards_pk_directory_seq_follows_only_its_own_flushes() {
     drop((a, b));
     let a = m.shard(&engine, unsynced_fs(), 1);
     let last = format!("a-{}-0-{}", written - 1, "k".repeat(64));
-    assert_eq!(get(&a, &last).payload, [7u8; 8]);
+    assert_eq!(get(&a, &last).payload, cbor_payload([7u8; 8]));
 }
 
 #[test]
@@ -430,7 +434,7 @@ fn a_copy_of_a_running_engine_recovers_every_shards_acknowledged_batches() {
                 *ack,
                 "Shard {id}: a retry dedupes after catch-up"
             );
-            assert_eq!(get(&shard, &op).payload, op.as_bytes());
+            assert_eq!(get(&shard, &op).payload, cbor_payload(op.as_bytes()));
         }
     }
 }

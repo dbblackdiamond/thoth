@@ -211,11 +211,10 @@ fn vector_projections_are_dense_where_most_puts_have_the_field_and_sparse_elsewh
 }
 
 #[test]
-fn a_duplicated_field_is_invalid_and_an_undecodable_payload_projects_nothing() {
+fn a_duplicated_field_is_invalid_and_an_undecodable_payload_never_commits() {
     let h = harness_with(derived_config(64));
-    let telemetry = Telemetry::new();
-    let shard = telemetry.in_scope(|| h.open_real());
-    // A CBOR map with field 0 twice, and a payload that is not CBOR at all.
+    let shard = h.open_real();
+    // A CBOR map with field 0 twice decodes, so it commits; a payload that is not CBOR does not.
     let dup = vec![0xa2, 0x00, 0x01, 0x00, 0x02];
     let raw = |pk: &str, payload: Vec<u8>| {
         RecordBody::Put(Put {
@@ -225,14 +224,13 @@ fn a_duplicated_field_is_invalid_and_an_undecodable_payload_projects_nothing() {
             payload,
         })
     };
-    let ack = append(
-        &shard,
-        "a",
-        vec![raw("dup", dup), raw("junk", vec![0xff, 0x00])],
-    )
-    .unwrap();
+    assert!(matches!(
+        append(&shard, "junk", vec![raw("junk", vec![0xff, 0x00])]),
+        Err(thoth_engine::log::AppendError::Refused(_))
+    ));
+    let ack = append(&shard, "a", vec![raw("dup", dup)]).unwrap();
     seal_now(&h, &shard);
-    let mut d = telemetry.in_scope(|| deriver(&h, &shard, vec![]));
+    let mut d = deriver(&h, &shard, vec![]);
     until_idle(&mut d);
     let pin = shard.pin();
     let chunk = &pin.manifest().projections[0];
@@ -240,12 +238,6 @@ fn a_duplicated_field_is_invalid_and_an_undecodable_payload_projects_nothing() {
     assert_eq!(
         p.get(ack.first_seq + 1),
         Some(thoth_format::Projected::Invalid)
-    );
-    assert_eq!(p.get(ack.first_seq + 2), None);
-    let snap = telemetry.snapshot();
-    assert_eq!(
-        snap.counter(metric_names::PROJECTION_INVALID_PAYLOADS, &[]),
-        Some(1)
     );
     check_rowsets(&shard, false);
 }
@@ -476,7 +468,7 @@ fn concurrent_seals_and_derived_publishes_keep_every_read_working() {
         )
         .unwrap();
         let got = shard.get(format!("pk-{i}").as_bytes()).unwrap().unwrap();
-        assert!(got.payload.starts_with(format!("v{round} ").as_bytes()));
+        assert_eq!(got.payload, cbor_payload(format!("v{round} ").repeat(30)));
         let view = shard.pin();
         assert!(view.manifest().segment_coverage() <= view.manifest().canonical_checkpoint());
     }
