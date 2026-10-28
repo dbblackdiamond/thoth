@@ -87,8 +87,14 @@ fn check_pack(h: &Harness, pack_id: u64, codec: BlockCodec) -> Vec<LogRecord> {
         .filter(|r| is_put(r))
         .map(|r| r.seq)
         .collect();
-    assert_eq!(footer.min_put_seq, puts[0]);
-    assert_eq!(footer.max_put_seq, *puts.last().unwrap());
+    assert_eq!(
+        footer.min_put_seq,
+        puts.first().copied().unwrap_or(NO_PUT_SEQ)
+    );
+    assert_eq!(
+        footer.max_put_seq,
+        puts.last().copied().unwrap_or(NO_PUT_SEQ)
+    );
     for b in &blocks {
         let first_put = b
             .records
@@ -114,6 +120,13 @@ fn check_pack(h: &Harness, pack_id: u64, codec: BlockCodec) -> Vec<LogRecord> {
     )
     .unwrap();
     assert_eq!(dir.header.pack_id, pack_id);
+    assert_eq!(
+        dir.entries.len(),
+        blocks
+            .iter()
+            .filter(|b| b.header.first_put_seq != NO_PUT_SEQ)
+            .count()
+    );
     for seq in puts {
         let entry = dir.locate(seq).expect("every Put is located");
         let block = blocks.iter().find(|b| b.offset == entry.offset).unwrap();
@@ -250,4 +263,175 @@ fn an_oversized_record_gets_a_block_of_its_own() {
     assert_eq!(lone.records.len(), 1);
     assert!(lone.header.uncompressed_len > 10_000);
     check_pack(&h, 1, BlockCodec::Lz4);
+}
+
+#[test]
+fn a_slow_replay_never_holds_up_commits_or_seals() {
+    let h = harness_with(seal_config(BlockCodec::Lz4));
+    let shard = std::sync::Arc::new(h.open(unsynced_fs()));
+    fill_until_sealed(&shard, 1);
+    let before = shard.committed_seq();
+    // The visitor parks on its first record until the test lets it go.
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let replayer = {
+        let shard = shard.clone();
+        std::thread::spawn(move || {
+            let mut seqs = Vec::new();
+            shard
+                .replay(1, |r| {
+                    if seqs.is_empty() {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    }
+                    seqs.push(r.seq);
+                })
+                .unwrap();
+            seqs
+        })
+    };
+    started.recv().unwrap();
+    let appender = {
+        let shard = shard.clone();
+        std::thread::spawn(move || {
+            let packs_before = shard.packs().len();
+            let mut n = 0;
+            while shard.packs().len() == packs_before {
+                let payload = format!("during replay {n} ").repeat(20);
+                let op = format!("during-{n}");
+                append(&shard, &op, vec![put("p", payload.as_bytes())]).unwrap();
+                n += 1;
+                assert!(n < 1000, "never sealed");
+            }
+        })
+    };
+    join_within(appender, "commits and a seal while a replay is parked");
+    release.send(()).unwrap();
+    let seqs = replayer.join().unwrap();
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+    assert!(
+        seqs.len() as u64 >= before,
+        "the replay saw at least what was committed when it began"
+    );
+}
+
+#[test]
+fn a_seal_that_fails_after_swapping_the_active_log_leaves_replay_consistent() {
+    use thoth_engine::fs::{FaultFs, OpKind};
+    let h = harness_with(seal_config(BlockCodec::Lz4));
+    let fault = std::sync::Arc::new(FaultFs::new(unsynced_fs()));
+    let shard = h.open(fault.clone());
+    // The first seal syncs segments/, then docs/ after renaming the new active log in: fail that.
+    fault.fail_at(OpKind::SyncDir, fault.op_count(OpKind::SyncDir) + 2);
+    let mut n = 0;
+    while append(&shard, &format!("op-{n}"), vec![put("p", &[n as u8; 300])]).is_ok() {
+        n += 1;
+        assert!(n < 1000, "the seal never ran");
+    }
+    assert_eq!(
+        shard.packs().len(),
+        1,
+        "the swapped-in log and its Pack are visible"
+    );
+    let mut seqs = Vec::new();
+    shard.replay(1, |r| seqs.push(r.seq)).unwrap();
+    assert_eq!(seqs, (1..=shard.committed_seq()).collect::<Vec<_>>());
+}
+
+#[test]
+fn sealing_an_oversized_record_holds_it_once() {
+    let config = seal_config(BlockCodec::Lz4);
+    let block_max = config.pack.block_target_max_bytes as f64;
+    let h = harness_with(config);
+    let telemetry = thoth_engine::telemetry::Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    let record = 1 << 20;
+    append(&shard, "big", vec![put("b", &vec![9u8; record])]).unwrap();
+    eventually("a size seal", || shard.packs().len() == 1);
+    let snap = telemetry.snapshot();
+    let peak = snap
+        .gauge(thoth_engine::log::metric_names::SEAL_PEAK_BYTES, &[])
+        .unwrap();
+    // One copy of the frame (record plus framing) and at most two block-sized buffers.
+    assert!(peak >= record as f64, "the frame itself is counted: {peak}");
+    assert!(
+        peak <= record as f64 + 64.0 + 2.0 * block_max,
+        "held twice: {peak}"
+    );
+    assert_eq!(
+        snap.pool_bytes(thoth_engine::config::Pool::Compaction),
+        Some(0)
+    );
+    check_pack(&h, 1, BlockCodec::Lz4);
+}
+
+fn pack_files(h: &Harness) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(h.segments())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_regressed_active_log_refuses_to_open_and_deletes_no_pack() {
+    let h = harness_with(seal_config(BlockCodec::Lz4));
+    let shard = h.open_real();
+    append(&shard, "first", vec![put("a", b"1")]).unwrap();
+    drop(shard);
+    let old_log = std::fs::read(h.active_log()).unwrap();
+    let shard = h.open_real();
+    fill_until_sealed(&shard, 2);
+    drop(shard);
+    let packs = pack_files(&h);
+    std::fs::write(h.active_log(), &old_log).unwrap();
+
+    let err = h
+        .try_open(std::sync::Arc::new(thoth_engine::fs::RealFs))
+        .err();
+    assert!(
+        matches!(err, Some(thoth_engine::log::LogError::Inconsistent { .. })),
+        "{err:?}"
+    );
+    assert_eq!(pack_files(&h), packs, "committed Packs survive");
+}
+
+#[test]
+fn a_missing_leading_pack_refuses_to_open() {
+    let h = harness_with(seal_config(BlockCodec::Lz4));
+    let shard = h.open_real();
+    fill_until_sealed(&shard, 2);
+    drop(shard);
+    std::fs::remove_file(h.segments().join("doc-000001.pack")).unwrap();
+    std::fs::remove_file(h.segments().join("doc-000001.dir")).unwrap();
+    let err = h
+        .try_open(std::sync::Arc::new(thoth_engine::fs::RealFs))
+        .err();
+    assert!(
+        matches!(err, Some(thoth_engine::log::LogError::Inconsistent { .. })),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_pack_of_deletes_only_has_no_put_range_and_an_empty_directory() {
+    let h = harness_with(seal_config(BlockCodec::Zstd));
+    let shard = h.open_real();
+    let mut n = 0;
+    while shard.packs().is_empty() {
+        let pks: Vec<_> = (0..8)
+            .map(|i| delete(&format!("gone-{n}-{i}-{}", "x".repeat(40))))
+            .collect();
+        append(&shard, &format!("del-{n}"), pks).unwrap();
+        n += 1;
+        assert!(n < 1000, "never sealed");
+    }
+    let p = &shard.packs()[0];
+    assert_eq!((p.min_put_seq, p.max_put_seq), (NO_PUT_SEQ, NO_PUT_SEQ));
+    let records = check_pack(&h, 1, BlockCodec::Zstd);
+    assert!(records.iter().all(|r| !is_put(r)));
+    drop(shard);
+    let shard = h.open_real();
+    assert_eq!(shard.packs()[0], *p, "a Put-less Pack lists on open");
 }

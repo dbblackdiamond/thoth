@@ -2,7 +2,7 @@
 use super::frames::{FrameReader, ReadError};
 use super::{LogError, ShardIdentity};
 use crate::fs::{Fs, FsFile};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thoth_format::{scan_frames, FileHeader, FileKind, LogRecord, RecordBody, Tail};
 
 pub(crate) const ACTIVE_LOG: &str = "active.log";
@@ -19,23 +19,44 @@ pub(crate) fn prepare_dir(fs: &dyn Fs, docs: &Path) -> Result<bool, LogError> {
     Ok(names.iter().any(|n| n == ACTIVE_LOG))
 }
 
-/// Installs an empty active log holding only `header`. It is staged and synced before the
-/// rename, so an active log that exists always has a whole header.
+/// Installs an empty active log holding only `header`: [`stage`], [`install`], [`finish`].
 pub(crate) fn create(
     fs: &dyn Fs,
     docs: &Path,
     header: &FileHeader,
 ) -> Result<Box<dyn FsFile>, LogError> {
-    let next = docs.join(NEXT_LOG);
-    let mut file = fs.create(&next)?;
+    let file = stage(fs, docs, header)?;
+    install(fs, docs)?;
+    finish(fs, docs)?;
+    Ok(file)
+}
+
+/// Writes and syncs the next active log under its staging name, so an active log that exists
+/// always has a whole header.
+pub(crate) fn stage(
+    fs: &dyn Fs,
+    docs: &Path,
+    header: &FileHeader,
+) -> Result<Box<dyn FsFile>, LogError> {
+    let mut file = fs.create(&docs.join(NEXT_LOG))?;
     file.append(&header.encode(FileKind::Pack))?;
     file.sync_data()?;
     fs.crash_point("active.next_synced")?;
-    fs.rename(&next, &docs.join(ACTIVE_LOG))?;
+    Ok(file)
+}
+
+/// Renames the staged log over the active one. Either the old or the new log is at the path
+/// afterwards, even if this fails.
+pub(crate) fn install(fs: &dyn Fs, docs: &Path) -> Result<(), LogError> {
+    Ok(fs.rename(&docs.join(NEXT_LOG), &docs.join(ACTIVE_LOG))?)
+}
+
+/// Makes the rename durable.
+pub(crate) fn finish(fs: &dyn Fs, docs: &Path) -> Result<(), LogError> {
     fs.crash_point("active.renamed")?;
     fs.sync_dir(docs)?;
     fs.crash_point("active.dir_synced")?;
-    Ok(file)
+    Ok(())
 }
 
 pub(crate) struct Recovered {
@@ -45,33 +66,68 @@ pub(crate) struct Recovered {
     pub committed_len: u64,
 }
 
-/// Opens the active log at its committed prefix. An incomplete trailing Batch or a torn tail is
-/// cut off and the cut synced; corruption followed by valid frames refuses to open (F5).
-pub(crate) fn recover(
+/// The active log scanned but not yet modified.
+pub(crate) struct Scanned {
+    recovered: Recovered,
+    len: u64,
+    path: PathBuf,
+}
+
+impl Scanned {
+    pub fn header(&self) -> &FileHeader {
+        &self.recovered.header
+    }
+
+    /// Cuts an incomplete trailing Batch or a torn tail, durably.
+    pub fn cut(mut self) -> Result<Recovered, LogError> {
+        let r = &mut self.recovered;
+        if r.committed_len < self.len {
+            tracing::warn!(
+                path = %self.path.display(),
+                committed_len = r.committed_len,
+                len = self.len,
+                "cutting the uncommitted tail of the active log"
+            );
+            r.file.set_len(r.committed_len)?;
+            r.file.sync_data()?;
+        }
+        Ok(self.recovered)
+    }
+}
+
+/// Finds the active log's committed prefix without modifying it. Corruption followed by valid
+/// frames refuses to open (F5). If the prefix ends before `acknowledged` (a Seq known to have
+/// been acknowledged), the missing tail was damaged, not torn: refuse.
+pub(crate) fn scan_active(
     fs: &dyn Fs,
     path: &Path,
     identity: &ShardIdentity,
     chunk: usize,
-) -> Result<Recovered, LogError> {
-    let mut file = fs.open_append(path)?;
+    acknowledged: u64,
+) -> Result<Scanned, LogError> {
+    let file = fs.open_append(path)?;
     let len = file.len();
     let (header, end) = scan_log(&*file, path, len, chunk, |_| {})?;
     check_identity(&header, identity, path)?;
-    if end.committed_len < len {
-        tracing::warn!(
-            path = %path.display(),
-            committed_len = end.committed_len,
-            len,
-            "cutting the uncommitted tail of the active log"
-        );
-        file.set_len(end.committed_len)?;
-        file.sync_data()?;
+    if acknowledged > end.committed_seq {
+        return Err(inconsistent(
+            path,
+            format!(
+                "Batches up to Seq {acknowledged} were acknowledged but the log's committed \
+                 prefix ends at Seq {}",
+                end.committed_seq
+            ),
+        ));
     }
-    Ok(Recovered {
-        file,
-        header,
-        committed_seq: end.committed_seq,
-        committed_len: end.committed_len,
+    Ok(Scanned {
+        recovered: Recovered {
+            file,
+            header,
+            committed_seq: end.committed_seq,
+            committed_len: end.committed_len,
+        },
+        len,
+        path: path.to_owned(),
     })
 }
 

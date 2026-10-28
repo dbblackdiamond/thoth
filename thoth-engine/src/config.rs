@@ -47,6 +47,10 @@ pub struct LogConfig {
     /// How often expired Op ids are swept from the Operation directory.
     #[serde(with = "humantime_serde")]
     pub op_id_sweep_interval: Duration,
+    /// Expired Op ids deleted per sweep batch; a larger backlog continues on later writer ticks.
+    pub op_id_sweep_batch_entries: u32,
+    /// Replayed Batches recorded per Operation-directory write while catching up on open.
+    pub op_directory_catch_up_batches: u32,
     /// How often an idle writer wakes to check the seal age and the sweep interval.
     #[serde(with = "humantime_serde")]
     pub maintenance_interval: Duration,
@@ -62,6 +66,8 @@ impl Default for LogConfig {
             group_commit_max_backlog_batches: 1024,
             op_id_retention: Duration::from_secs(24 * 3600),
             op_id_sweep_interval: Duration::from_secs(60),
+            op_id_sweep_batch_entries: 4096,
+            op_directory_catch_up_batches: 1024,
             maintenance_interval: Duration::from_millis(100),
             op_directory_worker_threads: 1,
         }
@@ -445,6 +451,14 @@ impl EngineConfig {
             !log.maintenance_interval.is_zero() && log.maintenance_interval <= log.seal_age,
             "log.maintenance_interval",
             || "must be greater than zero and at most log.seal_age".into(),
+        )?;
+        positive(
+            log.op_id_sweep_batch_entries.into(),
+            "log.op_id_sweep_batch_entries",
+        )?;
+        positive(
+            log.op_directory_catch_up_batches.into(),
+            "log.op_directory_catch_up_batches",
         )?;
         positive(
             log.op_directory_worker_threads.into(),
