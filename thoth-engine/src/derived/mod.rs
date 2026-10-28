@@ -36,6 +36,7 @@ use crate::manifest::{
 use crate::telemetry::POOL_BYTES;
 pub(crate) use files::Staging;
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -190,6 +191,10 @@ impl Deriver {
                 }
             }
         }
+        // A new directory is durable only once its parent is synced. FaultFs counts directories
+        // durable at once, so no test shows it, but a power cut could lose a new one.
+        fs.sync_dir(&files.root.join("derived"))?;
+        fs.sync_dir(&files.root)?;
         let m = shard.pin();
         for r in &m.manifest().rowsets {
             next_id = next_id.max(r.rowset_id + 1);
@@ -201,12 +206,20 @@ impl Deriver {
             builders,
             pool,
             next_id,
-            metrics: metrics::DerivedMetrics::new(),
+            metrics: metrics::DerivedMetrics::new(&shard_label(m.manifest())),
         })
     }
 
     /// Builds the next sealed range, or merges one tier, or reports idle or a backoff.
     pub fn step(&mut self) -> Result<Step, DerivedError> {
+        self.step_inner().map_err(|e| match e {
+            DerivedError::Log(LogError::Manifest(ManifestError::Closed))
+            | DerivedError::Manifest(ManifestError::Closed) => DerivedError::Closed,
+            other => other,
+        })
+    }
+
+    fn step_inner(&mut self) -> Result<Step, DerivedError> {
         let shared = self.shared.upgrade().ok_or(DerivedError::Closed)?;
         let pin = shared
             .manifests
@@ -216,11 +229,7 @@ impl Deriver {
         let covered = m.segment_coverage();
         let projected = m.projections.last().map_or(0, |c| c.last_seq);
         let sealed = m.canonical_checkpoint();
-        self.metrics.projection_seq.set(projected as f64);
-        self.metrics
-            .projection_lag
-            .set(sealed.saturating_sub(projected) as f64);
-        self.metrics.segments.set(m.segments.len() as f64);
+        self.metrics.report(m);
         if projected != covered {
             return Err(DerivedError::Inconsistent(format!(
                 "Projections cover Seq {projected} but Segments {covered}"
@@ -246,11 +255,16 @@ impl Deriver {
             self.metrics.backoffs.increment(1);
             return Ok(Step::BackedOff);
         };
-        match work {
+        let step = match work {
             Work::Build(first, last) => self.build(&shared, m, first, last),
             Work::Merge(run) => self.merge(&shared, m, run),
             Work::Refresh(segment, builder) => self.refresh(&shared, m, segment, builder),
+        }?;
+        // Report what this step published.
+        if let Some(m) = shared.manifests.current() {
+            self.metrics.report(&m);
         }
+        Ok(step)
     }
 
     fn header(&self, m: &Manifest, first_seq: u64) -> FileHeader {
@@ -384,6 +398,20 @@ impl Deriver {
         Ok(out)
     }
 
+    /// The worker's reservation less its own buffers: the Rowset write buffer and one block's
+    /// compressed and raw copies (oversized blocks aside), plus, building from a Pack, the
+    /// Projection chunk and its encoding.
+    fn builder_memory(&self, projecting: bool) -> u64 {
+        let c = &self.config;
+        let own = 3 * c.pack.block_target_max_bytes
+            + if projecting {
+                2 * c.projection.chunk_bytes
+            } else {
+                0
+            };
+        c.memory.index_build_worker_bytes.saturating_sub(own)
+    }
+
     fn take_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -404,11 +432,7 @@ impl Deriver {
             first_seq: first,
             last_seq: last,
             tier: 0,
-            memory_bytes: self
-                .config
-                .memory
-                .index_build_worker_bytes
-                .saturating_sub(2 * self.config.projection.chunk_bytes),
+            memory_bytes: self.builder_memory(true),
         };
         let mut staging = self.staging(shared);
         let mut rowset = RowsetFile::create(
@@ -501,7 +525,7 @@ impl Deriver {
             first_seq: first,
             last_seq: last,
             tier: inputs[0].tier + 1,
-            memory_bytes: self.config.memory.index_build_worker_bytes,
+            memory_bytes: self.builder_memory(false),
         };
         let mut staging = self.staging(shared);
         let mut rowset = RowsetFile::create(
@@ -513,6 +537,7 @@ impl Deriver {
         let mut builds = self.begin_builds(&segment)?;
         let mut dropped = 0;
         let origin = m.shard_id;
+        let covered = m.segment_coverage();
         self.read_range(shared, m, first, last, |r| {
             let RecordBody::Put(put) = &r.body else {
                 return Ok(());
@@ -522,8 +547,16 @@ impl Deriver {
                 put_seq: r.seq,
             };
             // A Revision the PK directory no longer names is dead for good: a later Put gets a
-            // new DocKey. The death is committed before the directory applies it.
-            if shared.pk.get(&put.pk)? != Some(key) {
+            // new DocKey, and the mutation that killed it was committed before the directory
+            // applied it. Drop it only once no search can need it: when the key is deleted, or
+            // when its current Revision is inside a Segment already. A successor still beyond
+            // the Segments (active log, or a sealed range not built yet) keeps it, so every
+            // live key keeps a Revision in some Segment; a later merge drops it.
+            let keep = match shared.pk.get(&put.pk)? {
+                Some(current) => current == key || current.put_seq > covered,
+                None => false,
+            };
+            if !keep {
                 dropped += 1;
                 return Ok(());
             }
@@ -587,7 +620,7 @@ impl Deriver {
             first_seq: s.first_seq,
             last_seq: s.last_seq,
             tier: s.tier,
-            memory_bytes: self.config.memory.index_build_worker_bytes,
+            memory_bytes: self.builder_memory(false),
         };
         let b = &self.builders[builder];
         let definition_id = b.definition_id();
@@ -642,6 +675,11 @@ impl Deriver {
             definition_id,
         })
     }
+}
+
+/// `{tenant}.{collection:x}.{shard}`, the `shard` label of per-Shard gauges.
+fn shard_label(m: &Manifest) -> String {
+    format!("{}.{:x}.{}", m.tenant_id, m.collection_id, m.shard_id)
 }
 
 enum Work {
@@ -851,6 +889,7 @@ impl DerivedWorker {
             .spawn(move || {
                 let (state, cv) = &*c;
                 let mut wait = None;
+                let mut panicked_before = false;
                 loop {
                     let mut s = lock(state);
                     if let Some(d) = wait.take() {
@@ -864,9 +903,31 @@ impl DerivedWorker {
                     }
                     s.busy = true;
                     drop(s);
-                    let step = deriver.step();
+                    // A panicking definition must not leave `busy` set (pause would hang) nor stop
+                    // building for good: count it, back off and retry, as with any failure.
+                    let step = catch_unwind(AssertUnwindSafe(|| deriver.step()));
                     lock(state).busy = false;
                     cv.notify_all();
+                    let step = match step {
+                        Ok(step) => step,
+                        Err(panic) => {
+                            deriver.metrics.panics.increment(1);
+                            if !panicked_before {
+                                let what = panic
+                                    .downcast_ref::<&str>()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                                    .unwrap_or_default();
+                                tracing::error!(
+                                    what,
+                                    "a derived step panicked; retrying after backoff"
+                                );
+                                panicked_before = true;
+                            }
+                            wait = Some(backoff);
+                            continue;
+                        }
+                    };
                     match step {
                         Ok(Step::Built { .. } | Step::Merged { .. } | Step::Refreshed { .. }) => {}
                         Ok(Step::Idle) => wait = Some(poll),

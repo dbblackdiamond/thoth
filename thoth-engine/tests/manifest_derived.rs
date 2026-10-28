@@ -343,3 +343,17 @@ fn a_crash_at_every_derived_gc_step_never_deletes_a_referenced_file() {
         }
     }
 }
+
+#[test]
+fn a_rowset_without_its_segment_is_refused() {
+    let d = dir();
+    let s = sealed(&d, Arc::new(RealFs));
+    let reason = conflict(
+        s.publish(ManifestDelta {
+            add_rowsets: vec![segment(1, 1, 10, 0).0],
+            ..Default::default()
+        }),
+        "an orphan Rowset",
+    );
+    assert!(reason.contains("exactly one Segment"), "{reason}");
+}
