@@ -226,3 +226,49 @@ fn a_corrupt_current_manifest_in_steady_state_falls_back_and_loses_nothing() {
         .collect();
     assert_eq!(got, expected, "every committed record still reads");
 }
+
+#[test]
+fn gc_after_a_committed_seal_whose_publish_failed_keeps_the_pack() {
+    let h = harness_with(sealing_config());
+    let shard = h.open_real();
+    let m = shard.pin().manifest().clone();
+    // The seal's publish meets a file under its manifest name and fails, after the active log
+    // swap committed the Pack. The writer stops; the Pack is unlisted and its staging is gone.
+    std::fs::write(
+        h.root.join(format!("MANIFEST-{:06}", m.manifest_id + 1)),
+        b"in the way",
+    )
+    .unwrap();
+    let mut acked = Vec::new();
+    for i in 0..1000 {
+        let payload = format!("payload {i} ").repeat(40);
+        let pk = format!("pk-{i}");
+        if append(
+            &shard,
+            &format!("op-{i}"),
+            vec![put(&pk, payload.as_bytes())],
+        )
+        .is_err()
+        {
+            break;
+        }
+        acked.push((pk, payload));
+    }
+    assert!(shard.packs().is_empty(), "the publish failed");
+    let pack = h
+        .segments()
+        .join(format!("doc-{:06}.pack", m.active_pack_id));
+    assert!(pack.exists(), "the seal wrote its Pack");
+    shard.gc().unwrap();
+    assert!(
+        pack.exists(),
+        "GC never deletes a Pack id at or above the manifest's active one"
+    );
+    drop(shard);
+    let shard = h.open_real();
+    assert_eq!(shard.packs().len(), 1, "open adopts the Pack");
+    for (pk, payload) in &acked {
+        let got = shard.get(pk.as_bytes()).unwrap().expect("acknowledged");
+        assert_eq!(&got.payload, payload.as_bytes());
+    }
+}
