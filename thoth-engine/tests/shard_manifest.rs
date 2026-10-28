@@ -129,3 +129,24 @@ fn a_manifest_listing_a_missing_pack_is_refused() {
         Ok(_) => panic!("opened without a listed Pack"),
     }
 }
+
+#[test]
+fn a_shard_without_a_manifest_missing_its_first_pack_is_refused_and_publishes_nothing() {
+    let h = harness_with(sealing_config());
+    fill(&h, 2);
+    for name in manifests(&h) {
+        std::fs::remove_file(h.root.join(name)).unwrap();
+    }
+    std::fs::remove_file(h.root.join("CURRENT")).unwrap();
+    for ext in ["pack", "dir"] {
+        std::fs::remove_file(h.segments().join(format!("doc-000001.{ext}"))).unwrap();
+    }
+    match h.try_open(std::sync::Arc::new(thoth_engine::fs::RealFs)) {
+        Err(LogError::Inconsistent { reason, .. }) => {
+            assert!(reason.contains("but 1 was expected"), "{reason}")
+        }
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(_) => panic!("opened with a hole before the first Pack"),
+    }
+    assert!(manifests(&h).is_empty(), "a refused open publishes nothing");
+}

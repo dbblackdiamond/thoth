@@ -526,6 +526,9 @@ fn reconcile(
                 .collect()
         }
     };
+    // Check before publishing, so a refused open leaves no manifest behind.
+    let listed = current.as_ref().map_or(&[][..], |m| &m.packs[..]);
+    check_contiguous(&[listed, &adopt[..]].concat(), header, paths)?;
     let manifest = match current {
         Some(m) if adopt.is_empty() && m.active_pack_id == header.pack_id => m,
         _ => {
@@ -543,17 +546,17 @@ fn reconcile(
             })?
         }
     };
-    check_contiguous(&manifest.packs, header, paths)?;
     Ok(manifest)
 }
 
-/// Packs and the active log must cover one gapless Seq range.
+/// Packs and the active log must cover one gapless Seq range from Seq 1. Pack ids are not
+/// anchored: compaction replaces Packs with new ids over the same Seq range.
 fn check_contiguous(
     packs: &[PackInfo],
     active: &FileHeader,
     paths: &Paths,
 ) -> Result<(), LogError> {
-    let mut next = packs.first().map_or(active.first_seq, |p| p.first_seq);
+    let mut next = 1;
     for p in packs {
         if p.first_seq != next {
             return Err(LogError::Inconsistent {
