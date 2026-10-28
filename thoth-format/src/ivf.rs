@@ -13,7 +13,7 @@
 //! strictly increasing. The directory is `(end u32 | crc32c u32)` per list: `end` counts the
 //! entries through list `i`, the CRC covers list `i`'s bytes. The 44-byte footer is
 //! `field_id u16 | reserved u16 | dims u32 | codebook_version u64 | codebook_crc32c u32 |
-//! nlist u32 | rowset_id u64 | entry_count u32 | crc32c u32 | "PDIE"`, the CRC over the
+//! nlist u32 | rowset_id u64 | entry_count u32 | crc32c u32 | "PDVE"`, the CRC over the
 //! directory and footer bytes `0..36`. `codebook_crc32c` is the body CRC of the Codebook the
 //! lists were built with, so lists are never read with another Codebook of the same version.
 //! A reader reads the footer and directory, then only the lists it probes.
@@ -321,7 +321,7 @@ pub struct IvfFooter {
     pub entry_count: u32,
 }
 
-const FOOTER_MAGIC: [u8; 4] = *b"PDIE";
+const FOOTER_MAGIC: [u8; 4] = *b"PDVE";
 /// Footer bytes under its CRC.
 const HEAD: usize = 36;
 
