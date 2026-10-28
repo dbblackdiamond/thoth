@@ -22,7 +22,7 @@ use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
 mod active;
 mod cache;
 mod frames;
-mod metrics;
+pub(crate) mod metrics;
 mod ops;
 pub(crate) mod pack;
 mod pk;
@@ -95,16 +95,18 @@ pub enum AppendError {
     Failed(Arc<LogError>),
 }
 
-struct Paths {
+pub(crate) struct Paths {
+    pub root: PathBuf,
     docs: PathBuf,
     active: PathBuf,
-    segments: PathBuf,
+    pub segments: PathBuf,
 }
 
 impl Paths {
     fn new(root: &Path) -> Self {
         let docs = root.join("docs");
         Self {
+            root: root.to_owned(),
             active: docs.join(active::ACTIVE_LOG),
             segments: docs.join("segments"),
             docs,
@@ -129,11 +131,11 @@ struct Committed {
     len: u64,
 }
 
-struct Shared {
-    fs: Arc<dyn Fs>,
-    paths: Paths,
+pub(crate) struct Shared {
+    pub fs: Arc<dyn Fs>,
+    pub paths: Paths,
     /// Frame reads fetch at least this many bytes.
-    read_chunk: usize,
+    pub read_chunk: usize,
     view: RwLock<View>,
     /// Grows with each group commit; reset only while the writer holds `view`'s write side.
     committed: Mutex<Committed>,
@@ -141,8 +143,8 @@ struct Shared {
     active_index: Mutex<active::ActiveIndex>,
     index_stride: u64,
     ops: ops::OpDirectory,
-    pk: pk::PkDirectory,
-    manifests: ManifestStore,
+    pub pk: pk::PkDirectory,
+    pub manifests: Arc<ManifestStore>,
     caches: read::Caches,
     clock: Arc<dyn Clock>,
 }
@@ -155,7 +157,7 @@ impl Shared {
     /// Publishes `delta` and moves the readers' view onto the result. The view's pin only
     /// moves forward: a publisher that lost a race with a newer one (a seal, a Segment build)
     /// leaves the newer pin in place, so any thread may publish without racing a seal.
-    fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
+    pub(crate) fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
         let manifest = self.manifests.publish(delta)?;
         let pin = self.manifests.pin().expect("a manifest was just published");
         drop(self.advance_view(pin, None));
@@ -402,7 +404,7 @@ impl Shard {
             index_stride,
             ops,
             pk,
-            manifests,
+            manifests: Arc::new(manifests),
             caches,
             clock,
         });
@@ -532,6 +534,10 @@ impl Shard {
     #[doc(hidden)]
     pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
         self.shared.publish(delta)
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
 
     /// Id of the manifest the readers' view pins.

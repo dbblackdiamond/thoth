@@ -21,6 +21,10 @@ fn defaults_match_the_spec_and_beads() {
     assert_eq!(c.segments.merge_fan_in, 8);
     assert_eq!(c.segments.max_rowset_doc_keys, 64 * 1024 * 1024);
     assert_eq!(c.segments.max_segments_per_shard, 64);
+    assert_eq!(c.projection.chunk_bytes, 16 * MIB);
+    assert_eq!(c.projection.dense_vector_min_fill, 0.5);
+    assert_eq!(c.projection.poll_interval, Duration::from_millis(100));
+    assert_eq!(c.projection.backoff_interval, Duration::from_secs(1));
     assert_eq!(c.visibility.consolidate_at_runs, 8);
     assert_eq!(c.search.rrf_k, 60);
     assert_eq!(c.search.freshness_target, Duration::from_secs(30));
@@ -179,6 +183,23 @@ fn validation_rejects_each_kind_of_nonsense() {
         }),
         ("segments.max_segments_per_shard", |c| {
             c.segments.max_segments_per_shard = c.segments.merge_fan_in - 1
+        }),
+        ("projection.chunk_bytes", |c| c.projection.chunk_bytes = 0),
+        ("projection.chunk_bytes", |c| {
+            // The chunk's columns and their encoding share one index-build worker's budget.
+            c.projection.chunk_bytes = c.memory.index_build_worker_bytes / 2 + 1
+        }),
+        ("projection.dense_vector_min_fill", |c| {
+            c.projection.dense_vector_min_fill = 1.5
+        }),
+        ("projection.dense_vector_min_fill", |c| {
+            c.projection.dense_vector_min_fill = f64::NAN
+        }),
+        ("projection.poll_interval", |c| {
+            c.projection.poll_interval = Duration::ZERO
+        }),
+        ("projection.backoff_interval", |c| {
+            c.projection.backoff_interval = Duration::ZERO
         }),
         ("visibility.consolidate_at_runs", |c| {
             c.visibility.consolidate_at_runs = 0

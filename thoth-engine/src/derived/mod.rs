@@ -1,0 +1,814 @@
+//! Derived state built from sealed Packs, never the active log: eager Projections of every
+//! field, and one Segment with its Rowset per sealed Pack, merged size-tiered.
+//!
+//! A [`Deriver`] does one step at a time: build the next sealed range not yet covered (its
+//! Projection chunks, Rowset and Segment, running every [`SegmentIndexBuilder`] over it), or
+//! merge `segments.merge_fan_in` adjacent Segments of one tier, or report idle. Each step
+//! reserves one index-build worker's share of the pool first and backs off when the pool has
+//! no room. Its files are staged, synced and renamed into place, then published in one
+//! [`ManifestDelta`] through [`Shard::publish`]. A crash at any point leaves the old or the
+//! new manifest, and the next Deriver removes leftover staging. [`DerivedWorker`] runs steps
+//! on a thread and can be paused.
+//!
+//! Validity depends only on Seq ranges and DocKeys, never on Pack ids: canonical compaction
+//! replaces Packs over the same Seqs and leaves every derived file valid.
+mod files;
+mod index;
+mod metrics;
+
+pub use files::{DerivedFiles, RowsetReader};
+pub use index::{
+    intersect, IndexBuildError, IndexOutput, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder,
+    SegmentMatches,
+};
+pub use metrics::names as metric_names;
+
+use crate::config::{EngineConfig, Pool};
+use crate::fs::FsError;
+use crate::log::metrics::Budget;
+use crate::log::pack::{pack_path, read_pack};
+use crate::log::{LogError, Shard, Shared};
+use crate::manifest::{
+    rowset_path, Manifest, ManifestDelta, ManifestError, ProjectionChunk, RowsetInfo, SegmentIndex,
+    SegmentInfo, INDEXES_DIR, PROJECTIONS_DIR, ROWSETS_DIR, VECTORS_DIR,
+};
+use crate::telemetry::POOL_BYTES;
+use files::Staging;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::JoinHandle;
+use thoth_format::{
+    decode_payload, DocKey, FieldProjection, FileHeader, FileKind, FormatError, LogRecord, Put,
+    RecordBody, RowsetWriter, VectorLayout, VectorProjection,
+};
+use tokio::sync::OwnedSemaphorePermit;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DerivedError {
+    #[error(transparent)]
+    Log(#[from] LogError),
+    #[error(transparent)]
+    Fs(#[from] FsError),
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    #[error("{path}: {error}")]
+    Corrupt { path: PathBuf, error: FormatError },
+    /// A derived file could not be encoded: a builder bug.
+    #[error("encoding a derived file: {0}")]
+    Format(#[from] FormatError),
+    #[error("index definition {definition_id}: {error}")]
+    IndexBuild {
+        definition_id: u64,
+        error: IndexBuildError,
+    },
+    #[error("derived state: {0}")]
+    Inconsistent(String),
+    /// The Shard was dropped.
+    #[error("the Shard is closed")]
+    Closed,
+}
+
+/// The index-build pool (`memory.index_build_worker_bytes` × `memory.index_build_workers`),
+/// shared by every worker that builds derived state. Reported as `thoth_pool_bytes{pool=
+/// index_build}`: the bytes workers reserved.
+#[derive(Clone)]
+pub struct IndexBuildPool(Budget);
+
+/// Bytes held from the [`IndexBuildPool`] until dropped.
+pub struct Reservation {
+    permit: Option<OwnedSemaphorePermit>,
+    pool: Budget,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        self.pool.report();
+    }
+}
+
+impl IndexBuildPool {
+    /// Metric handles bind to the recorder in scope here.
+    pub fn new(config: &EngineConfig) -> Self {
+        Self(Budget::new(
+            Pool::IndexBuild.budget_bytes(config),
+            ::metrics::gauge!(POOL_BYTES, "pool" => Pool::IndexBuild.name()),
+        ))
+    }
+
+    /// Holds `bytes` if they are free now; never waits.
+    pub fn try_reserve(&self, bytes: u64) -> Option<Reservation> {
+        let permit = self.0.try_acquire(bytes)?;
+        Some(Reservation {
+            permit: Some(permit),
+            pool: self.0.clone(),
+        })
+    }
+}
+
+/// What one [`Deriver::step`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Built Projection chunks, a Rowset and a Segment over one sealed range.
+    Built { first_seq: u64, last_seq: u64 },
+    /// Merged `inputs` Segments into `segment_id`, dropping `dropped` dead revisions.
+    Merged {
+        segment_id: u64,
+        inputs: usize,
+        dropped: u64,
+    },
+    /// Nothing to build or merge.
+    Idle,
+    /// The index-build pool had no room for a worker's share; nothing was done.
+    BackedOff,
+}
+
+impl Shard {
+    /// Reads the derived files this Shard's manifests reference.
+    pub fn derived_files(&self) -> DerivedFiles {
+        let shared = self.shared();
+        DerivedFiles {
+            fs: Arc::clone(&shared.fs),
+            root: shared.paths.root.clone(),
+            read_chunk: shared.read_chunk,
+        }
+    }
+}
+
+/// Builds and merges a Shard's derived state, one [`Deriver::step`] at a time. One Deriver per
+/// Shard. It holds the Shard weakly: once the Shard is dropped, steps fail with `Closed`.
+pub struct Deriver {
+    shared: Weak<Shared>,
+    files: DerivedFiles,
+    config: EngineConfig,
+    builders: Vec<Arc<dyn SegmentIndexBuilder>>,
+    pool: IndexBuildPool,
+    /// Next Rowset (and Segment) id; above every id in the manifest or on disk.
+    next_id: u64,
+    metrics: metrics::DerivedMetrics,
+}
+
+const DERIVED_DIRS: [&str; 4] = [PROJECTIONS_DIR, VECTORS_DIR, ROWSETS_DIR, INDEXES_DIR];
+
+impl Deriver {
+    /// Removes staging an earlier run left behind and picks fresh ids. Metric handles bind to
+    /// the recorder in scope here.
+    pub fn new(
+        shard: &Shard,
+        pool: IndexBuildPool,
+        builders: Vec<Arc<dyn SegmentIndexBuilder>>,
+        config: EngineConfig,
+    ) -> Result<Self, DerivedError> {
+        let files = shard.derived_files();
+        let fs = &*files.fs;
+        let mut next_id = 1;
+        for dir in DERIVED_DIRS {
+            let dir = files.root.join(dir);
+            fs.create_dir_all(&dir)?;
+            let names = fs.list(&dir)?;
+            let staged: Vec<&String> = names.iter().filter(|n| n.ends_with(".tmp")).collect();
+            for n in &staged {
+                fs.remove(&dir.join(n))?;
+            }
+            if !staged.is_empty() {
+                fs.sync_dir(&dir)?;
+            }
+            for n in &names {
+                if let Some(id) = n
+                    .strip_prefix("rowset-")
+                    .and_then(|r| r.split('.').next())
+                    .and_then(|d| d.parse::<u64>().ok())
+                {
+                    next_id = next_id.max(id + 1);
+                }
+            }
+        }
+        let m = shard.pin();
+        for r in &m.manifest().rowsets {
+            next_id = next_id.max(r.rowset_id + 1);
+        }
+        Ok(Self {
+            shared: Arc::downgrade(shard.shared()),
+            files,
+            config,
+            builders,
+            pool,
+            next_id,
+            metrics: metrics::DerivedMetrics::new(),
+        })
+    }
+
+    /// Builds the next sealed range, or merges one tier, or reports idle or a backoff.
+    pub fn step(&mut self) -> Result<Step, DerivedError> {
+        let shared = self.shared.upgrade().ok_or(DerivedError::Closed)?;
+        let pin = shared
+            .manifests
+            .pin()
+            .expect("an open Shard has a manifest");
+        let m = pin.manifest();
+        let covered = m.segment_coverage();
+        let projected = m.projections.last().map_or(0, |c| c.last_seq);
+        let sealed = m.canonical_checkpoint();
+        self.metrics.projection_seq.set(projected as f64);
+        self.metrics
+            .projection_lag
+            .set(sealed.saturating_sub(projected) as f64);
+        self.metrics.segments.set(m.segments.len() as f64);
+        if projected != covered {
+            return Err(DerivedError::Inconsistent(format!(
+                "Projections cover Seq {projected} but Segments {covered}"
+            )));
+        }
+        let work = if covered < sealed {
+            let pack = m.pack_for(covered + 1).ok_or_else(|| {
+                DerivedError::Inconsistent(format!("no Pack holds Seq {}", covered + 1))
+            })?;
+            Some(Work::Build(covered + 1, pack.last_seq))
+        } else {
+            self.plan_merge(m).map(Work::Merge)
+        };
+        let Some(work) = work else {
+            return Ok(Step::Idle);
+        };
+        let Some(_reservation) = self
+            .pool
+            .try_reserve(self.config.memory.index_build_worker_bytes)
+        else {
+            self.metrics.backoffs.increment(1);
+            return Ok(Step::BackedOff);
+        };
+        match work {
+            Work::Build(first, last) => self.build(&shared, m, first, last),
+            Work::Merge(run) => self.merge(&shared, m, run),
+        }
+    }
+
+    fn header(&self, m: &Manifest, first_seq: u64) -> FileHeader {
+        FileHeader {
+            tenant_id: m.tenant_id,
+            collection_id: m.collection_id,
+            origin_shard_id: m.shard_id,
+            pack_id: 0,
+            first_seq,
+            block_codec: 0,
+        }
+    }
+
+    fn staging(&self, shared: &Shared) -> Staging {
+        Staging::new(
+            Arc::clone(&self.files.fs),
+            self.files.root.clone(),
+            Arc::clone(&shared.manifests),
+        )
+    }
+
+    /// The first run of `merge_fan_in` adjacent Segments of one tier whose Rowsets together
+    /// fit `segments.max_rowset_doc_keys`.
+    ///
+    /// shortcut: `segments.max_segments_per_shard` is not enforced yet (thoth-ng-ds2.28).
+    fn plan_merge(&self, m: &Manifest) -> Option<std::ops::Range<usize>> {
+        let k = self.config.segments.merge_fan_in as usize;
+        let size = |s: &SegmentInfo| {
+            m.rowsets
+                .iter()
+                .find(|r| r.rowset_id == s.rowset_id)
+                .map_or(0, |r| r.doc_keys)
+        };
+        (0..=m.segments.len().checked_sub(k)?)
+            .map(|i| i..i + k)
+            .find(|r| {
+                let run = &m.segments[r.clone()];
+                run.iter().all(|s| s.tier == run[0].tier)
+                    && run.iter().map(size).sum::<u64>() <= self.config.segments.max_rowset_doc_keys
+            })
+    }
+
+    /// Visits every record of the sealed Seqs `[first, last]` in Seq order.
+    fn read_range(
+        &self,
+        shared: &Shared,
+        m: &Manifest,
+        first: u64,
+        last: u64,
+        mut visit: impl FnMut(&LogRecord) -> Result<(), DerivedError>,
+    ) -> Result<(), DerivedError> {
+        let mut failed = None;
+        for p in m
+            .packs
+            .iter()
+            .filter(|p| p.last_seq >= first && p.first_seq <= last)
+        {
+            let path = pack_path(&shared.paths.segments, p.pack_id);
+            read_pack(&*shared.fs, &path, |r| {
+                if failed.is_none() && (first..=last).contains(&r.seq) {
+                    failed = visit(r).err();
+                }
+            })?;
+            if let Some(e) = failed.take() {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_builds(&self, segment: &SegmentBuild) -> Result<Vec<Build>, DerivedError> {
+        self.builders
+            .iter()
+            .map(|b| {
+                let definition_id = b.definition_id();
+                let build = b.begin(segment).map_err(|error| DerivedError::IndexBuild {
+                    definition_id,
+                    error,
+                })?;
+                Ok(Build {
+                    definition_id,
+                    build,
+                })
+            })
+            .collect()
+    }
+
+    /// Finishes every definition's build and returns their entries for the Segment.
+    fn finish_builds(
+        &self,
+        builds: Vec<Build>,
+        staging: &mut Staging,
+        segment: &SegmentBuild,
+    ) -> Result<Vec<SegmentIndex>, DerivedError> {
+        let mut out = Vec::with_capacity(builds.len());
+        for Build {
+            definition_id,
+            build,
+        } in builds
+        {
+            let mut output = IndexOutput {
+                staging: &mut *staging,
+                prefix: format!("d{definition_id}-s{:06}", segment.segment_id),
+                files: Vec::new(),
+            };
+            build
+                .finish(&mut output)
+                .map_err(|error| DerivedError::IndexBuild {
+                    definition_id,
+                    error,
+                })?;
+            out.push(SegmentIndex {
+                definition_id,
+                rowset_id: segment.rowset_id,
+                files: output.files,
+            });
+        }
+        debug_assert!(out.iter().all(|i| i.rowset_id == segment.rowset_id));
+        self.files.fs.crash_point("segment.indexes_synced")?;
+        Ok(out)
+    }
+
+    fn take_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn build(
+        &mut self,
+        shared: &Shared,
+        m: &Manifest,
+        first: u64,
+        last: u64,
+    ) -> Result<Step, DerivedError> {
+        let id = self.take_id();
+        let segment = SegmentBuild {
+            segment_id: id,
+            rowset_id: id,
+            first_seq: first,
+            last_seq: last,
+            tier: 0,
+            memory_bytes: self
+                .config
+                .memory
+                .index_build_worker_bytes
+                .saturating_sub(2 * self.config.projection.chunk_bytes),
+        };
+        let mut staging = self.staging(shared);
+        let mut rowset = RowsetFile::create(
+            &mut staging,
+            self.header(m, first),
+            id,
+            self.files.read_chunk,
+        )?;
+        let mut builds = self.begin_builds(&segment)?;
+        let mut chunks = Vec::new();
+        let mut chunk = Chunk::new(first);
+        let origin = m.shard_id;
+        let chunk_bytes = self.config.projection.chunk_bytes as usize;
+        self.read_range(shared, m, first, last, |r| {
+            let RecordBody::Put(put) = &r.body else {
+                return Ok(());
+            };
+            let key = DocKey {
+                origin_shard_id: origin,
+                put_seq: r.seq,
+            };
+            let ordinal = rowset.push(key)?;
+            for b in &mut builds {
+                b.add(ordinal, key, put)?;
+            }
+            chunk.add(self, m, r.seq, put)?;
+            // shortcut: checked after each Put, so one record's columns can overshoot the
+            // chunk (thoth-ng-ds2.29).
+            if chunk.bytes >= chunk_bytes {
+                let full = std::mem::replace(&mut chunk, Chunk::new(r.seq + 1));
+                chunks.push(full.write(self, &mut staging, r.seq)?);
+            }
+            Ok(())
+        })?;
+        if chunk.first_seq <= last {
+            chunks.push(chunk.write(self, &mut staging, last)?);
+        }
+        let doc_keys = rowset.finish(last)?;
+        let indexes = self.finish_builds(builds, &mut staging, &segment)?;
+        staging.commit()?;
+        let mut coverage: BTreeMap<u32, u64> = m
+            .derived_checkpoints
+            .projection_seq
+            .iter()
+            .map(|&(f, _)| (f, last))
+            .collect();
+        for c in &chunks {
+            coverage.extend(c.fields.iter().map(|&f| (u32::from(f), last)));
+        }
+        shared.publish(ManifestDelta {
+            add_projections: chunks,
+            projection_seq: coverage.into_iter().collect(),
+            add_rowsets: vec![RowsetInfo {
+                rowset_id: id,
+                first_seq: first,
+                last_seq: last,
+                doc_keys,
+            }],
+            add_segments: vec![SegmentInfo {
+                segment_id: id,
+                rowset_id: id,
+                first_seq: first,
+                last_seq: last,
+                tier: 0,
+                indexes,
+            }],
+            ..Default::default()
+        })?;
+        drop(staging);
+        Ok(Step::Built {
+            first_seq: first,
+            last_seq: last,
+        })
+    }
+
+    /// Merges adjacent Segments into one of the next tier: a new Rowset of the live entries
+    /// only (the PK directory names them current), and every definition rebuilt over it.
+    fn merge(
+        &mut self,
+        shared: &Shared,
+        m: &Manifest,
+        run: std::ops::Range<usize>,
+    ) -> Result<Step, DerivedError> {
+        let inputs = &m.segments[run];
+        let (first, last) = (inputs[0].first_seq, inputs[inputs.len() - 1].last_seq);
+        let id = self.take_id();
+        let segment = SegmentBuild {
+            segment_id: id,
+            rowset_id: id,
+            first_seq: first,
+            last_seq: last,
+            tier: inputs[0].tier + 1,
+            memory_bytes: self.config.memory.index_build_worker_bytes,
+        };
+        let mut staging = self.staging(shared);
+        let mut rowset = RowsetFile::create(
+            &mut staging,
+            self.header(m, first),
+            id,
+            self.files.read_chunk,
+        )?;
+        let mut builds = self.begin_builds(&segment)?;
+        let mut dropped = 0;
+        let origin = m.shard_id;
+        self.read_range(shared, m, first, last, |r| {
+            let RecordBody::Put(put) = &r.body else {
+                return Ok(());
+            };
+            let key = DocKey {
+                origin_shard_id: origin,
+                put_seq: r.seq,
+            };
+            // A Revision the PK directory no longer names is dead for good: a later Put gets a
+            // new DocKey. The death is committed before the directory applies it.
+            if shared.pk.get(&put.pk)? != Some(key) {
+                dropped += 1;
+                return Ok(());
+            }
+            let ordinal = rowset.push(key)?;
+            for b in &mut builds {
+                b.add(ordinal, key, put)?;
+            }
+            Ok(())
+        })?;
+        let doc_keys = rowset.finish(last)?;
+        let indexes = self.finish_builds(builds, &mut staging, &segment)?;
+        staging.commit()?;
+        shared.publish(ManifestDelta {
+            remove_segments: inputs.iter().map(|s| s.segment_id).collect(),
+            add_rowsets: vec![RowsetInfo {
+                rowset_id: id,
+                first_seq: first,
+                last_seq: last,
+                doc_keys,
+            }],
+            add_segments: vec![SegmentInfo {
+                segment_id: id,
+                rowset_id: id,
+                first_seq: first,
+                last_seq: last,
+                tier: segment.tier,
+                indexes,
+            }],
+            ..Default::default()
+        })?;
+        drop(staging);
+        self.metrics.merges.increment(1);
+        self.metrics.dead_dropped.increment(dropped);
+        Ok(Step::Merged {
+            segment_id: id,
+            inputs: inputs.len(),
+            dropped,
+        })
+    }
+}
+
+enum Work {
+    Build(u64, u64),
+    Merge(std::ops::Range<usize>),
+}
+
+struct Build {
+    definition_id: u64,
+    build: Box<dyn SegmentIndexBuild>,
+}
+
+impl Build {
+    fn add(&mut self, ordinal: u32, key: DocKey, put: &Put) -> Result<(), DerivedError> {
+        let definition_id = self.definition_id;
+        self.build
+            .add(ordinal, key, put)
+            .map_err(|error| DerivedError::IndexBuild {
+                definition_id,
+                error,
+            })
+    }
+}
+
+/// A Rowset map being streamed to its staging file through a bounded buffer.
+struct RowsetFile {
+    file: Box<dyn crate::fs::FsFile>,
+    writer: RowsetWriter,
+    buf: Vec<u8>,
+    flush_at: usize,
+    rowset_id: u64,
+}
+
+impl RowsetFile {
+    fn create(
+        staging: &mut Staging,
+        header: FileHeader,
+        rowset_id: u64,
+        flush_at: usize,
+    ) -> Result<Self, DerivedError> {
+        let mut file = staging.create(&rowset_path(rowset_id))?;
+        file.append(&header.encode(FileKind::Rowset))?;
+        Ok(Self {
+            file,
+            writer: RowsetWriter::new(header.first_seq),
+            buf: Vec::with_capacity(flush_at),
+            flush_at,
+            rowset_id,
+        })
+    }
+
+    fn push(&mut self, key: DocKey) -> Result<u32, DerivedError> {
+        let ordinal = self.writer.count() as u32;
+        self.writer.push(key, &mut self.buf)?;
+        if self.buf.len() >= self.flush_at {
+            self.file.append(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(ordinal)
+    }
+
+    /// Writes the footer and syncs; returns the entry count.
+    fn finish(mut self, last_seq: u64) -> Result<u64, DerivedError> {
+        self.buf
+            .extend_from_slice(&self.writer.finish(self.rowset_id, last_seq));
+        self.file.append(&self.buf)?;
+        self.file.sync_data()?;
+        Ok(self.writer.count())
+    }
+}
+
+/// The Projections of one seq range being built in memory, up to `projection.chunk_bytes`.
+struct Chunk {
+    first_seq: u64,
+    first_put_seq: Option<u64>,
+    fields: BTreeMap<u16, FieldProjection>,
+    vectors: BTreeMap<u16, VectorProjection>,
+    /// Heap bytes of every column, tracked as fields grow.
+    bytes: usize,
+}
+
+impl Chunk {
+    fn new(first_seq: u64) -> Self {
+        Self {
+            first_seq,
+            first_put_seq: None,
+            fields: BTreeMap::new(),
+            vectors: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+
+    fn add(
+        &mut self,
+        d: &Deriver,
+        m: &Manifest,
+        put_seq: u64,
+        put: &Put,
+    ) -> Result<(), DerivedError> {
+        let base = *self.first_put_seq.get_or_insert(put_seq);
+        let header = d.header(m, self.first_seq);
+        match decode_payload(&put.payload) {
+            Err(error) => {
+                // shortcut: ingest does not validate payloads yet (thoth-ng-ds2.25), so such a
+                // Put projects as missing in every field; only this counter records it.
+                tracing::warn!(%error, put_seq, "payload is not a CBOR map: no field projected");
+                d.metrics.invalid_payloads.increment(1);
+            }
+            Ok(entries) => {
+                let mut by_field: BTreeMap<u16, Vec<ciborium::Value>> = BTreeMap::new();
+                for (f, v) in entries {
+                    by_field.entry(f).or_default().push(v);
+                }
+                for (f, values) in by_field {
+                    let p = self
+                        .fields
+                        .entry(f)
+                        .or_insert_with(|| FieldProjection::new(header, f, base));
+                    let before = p.heap_bytes();
+                    match &values[..] {
+                        [v] => p.push(put_seq, v)?,
+                        // A key twice in one map: no single value to project.
+                        _ => p.push_invalid(put_seq)?,
+                    }
+                    self.bytes = (self.bytes + p.heap_bytes()).saturating_sub(before);
+                }
+            }
+        }
+        for v in &put.vectors {
+            let p = self
+                .vectors
+                .entry(v.field_id)
+                .or_insert_with(|| VectorProjection::new(header, v.field_id, base));
+            let before = p.heap_bytes();
+            p.push(put_seq, &v.values)?;
+            self.bytes = (self.bytes + p.heap_bytes()).saturating_sub(before);
+        }
+        Ok(())
+    }
+
+    /// Encodes and stages every file of the chunk `[first_seq, last_seq]`.
+    fn write(
+        self,
+        d: &Deriver,
+        staging: &mut Staging,
+        last_seq: u64,
+    ) -> Result<ProjectionChunk, DerivedError> {
+        let entry = ProjectionChunk {
+            first_seq: self.first_seq,
+            last_seq,
+            first_put_seq: self.first_put_seq.unwrap_or(self.first_seq),
+            fields: self.fields.keys().copied().collect(),
+            vector_fields: self.vectors.keys().copied().collect(),
+        };
+        for (f, mut p) in self.fields {
+            p.last_seq = last_seq;
+            staging.write_all(&entry.field_path(f), &p.encode()?)?;
+        }
+        let dense = d.config.projection.dense_vector_min_fill;
+        for (f, mut v) in self.vectors {
+            v.last_seq = last_seq;
+            let layout = if v.fill_ratio() >= dense {
+                VectorLayout::Dense
+            } else {
+                VectorLayout::Sparse
+            };
+            staging.write_all(&entry.vector_path(f), &v.encode(layout)?)?;
+        }
+        d.files.fs.crash_point("projection.chunk_synced")?;
+        Ok(entry)
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    paused: bool,
+    stop: bool,
+    /// A step is running.
+    busy: bool,
+}
+
+/// Runs a [`Deriver`] on its own thread: steps back to back while there is work, polls every
+/// `projection.poll_interval` when idle, and waits `projection.backoff_interval` after a
+/// backoff or a failure. Dropping it stops the thread after the current step. Drop it before
+/// its Shard.
+pub struct DerivedWorker {
+    control: Arc<(Mutex<Control>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn lock(m: &Mutex<Control>) -> std::sync::MutexGuard<'_, Control> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl DerivedWorker {
+    pub fn start(mut deriver: Deriver, config: &EngineConfig) -> Self {
+        let control: Arc<(Mutex<Control>, Condvar)> = Arc::default();
+        let (poll, backoff) = (
+            config.projection.poll_interval,
+            config.projection.backoff_interval,
+        );
+        let c = Arc::clone(&control);
+        let thread = std::thread::Builder::new()
+            .name("thoth-derived".into())
+            .spawn(move || {
+                let (state, cv) = &*c;
+                let mut wait = None;
+                loop {
+                    let mut s = lock(state);
+                    if let Some(d) = wait.take() {
+                        s = cv.wait_timeout(s, d).unwrap_or_else(|p| p.into_inner()).0;
+                    }
+                    while s.paused && !s.stop {
+                        s = cv.wait(s).unwrap_or_else(|p| p.into_inner());
+                    }
+                    if s.stop {
+                        return;
+                    }
+                    s.busy = true;
+                    drop(s);
+                    let step = deriver.step();
+                    lock(state).busy = false;
+                    cv.notify_all();
+                    match step {
+                        Ok(Step::Built { .. } | Step::Merged { .. }) => {}
+                        Ok(Step::Idle) => wait = Some(poll),
+                        Ok(Step::BackedOff) => wait = Some(backoff),
+                        Err(DerivedError::Closed) => return,
+                        Err(error) => {
+                            tracing::warn!(%error, "derived step failed; retrying after backoff");
+                            wait = Some(backoff);
+                        }
+                    }
+                }
+            })
+            .expect("spawning the derived worker");
+        Self {
+            control,
+            thread: Some(thread),
+        }
+    }
+
+    /// Stops building after the step in progress, which this waits for.
+    pub fn pause(&self) {
+        let (state, cv) = &*self.control;
+        let mut s = lock(state);
+        s.paused = true;
+        while s.busy {
+            s = cv.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    pub fn resume(&self) {
+        let (state, cv) = &*self.control;
+        lock(state).paused = false;
+        cv.notify_all();
+    }
+}
+
+impl Drop for DerivedWorker {
+    fn drop(&mut self) {
+        let (state, cv) = &*self.control;
+        lock(state).stop = true;
+        cv.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
