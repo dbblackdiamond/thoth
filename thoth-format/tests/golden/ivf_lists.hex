@@ -26,4 +26,4 @@ e5 89 c4 fe                                        # codebook_crc32c u32 = 0xfec
 09 00 00 00 00 00 00 00                            # rowset_id u64 = 9
 03 00 00 00                                        # entry_count u32 = 3
 52 be 5c e8                                        # crc32c over the directory and footer bytes 0..36 = 0xe85cbe52
-50 44 49 45                                        # footer magic "PDIE"
+50 44 56 45                                        # footer magic "PDVE"
