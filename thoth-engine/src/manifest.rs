@@ -546,13 +546,15 @@ impl ManifestStore {
                 }
             }
         }
-        for (_, mut files) in dead {
-            // The Pack goes before its .dir: open refuses a Pack without one, and ignores an
-            // orphan .dir, which the next GC removes.
-            files.sort_by_key(|n| !n.ends_with(".pack"));
-            for name in files {
-                let pack = name.ends_with(".pack");
-                fs.remove(&self.segments.join(&name))?;
+        // Every Pack goes, durably, before any of their .dirs: open refuses a Pack without one,
+        // and ignores an orphan .dir, which the next GC removes. A power cut may keep any subset
+        // of unsynced removals, so the directory sync between the two is what orders them.
+        let files: Vec<String> = dead.into_values().flatten().collect();
+        for pack in [true, false] {
+            let mut removed = false;
+            for name in files.iter().filter(|n| n.ends_with(".pack") == pack) {
+                fs.remove(&self.segments.join(name))?;
+                removed = true;
                 report.packs_removed += pack as usize;
                 fs.crash_point(if pack {
                     "gc.pack_removed"
@@ -560,9 +562,11 @@ impl ManifestStore {
                     "gc.dir_removed"
                 })?;
             }
+            if removed || !pack {
+                fs.sync_dir(&self.segments)?;
+                fs.crash_point("gc.segments_synced")?;
+            }
         }
-        fs.sync_dir(&self.segments)?;
-        fs.crash_point("gc.segments_synced")?;
         for name in fs.list(&self.root)? {
             if let Some(id) = parse_manifest_name(&name) {
                 if !live_manifests.contains(&id) {

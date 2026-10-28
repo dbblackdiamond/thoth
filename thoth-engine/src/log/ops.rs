@@ -101,7 +101,7 @@ impl OpDirectory {
     }
 
     /// Whether an entry committed at `committed_at` is past retention at `now_ms`.
-    fn expired(&self, committed_at: u64, now_ms: u64) -> bool {
+    pub(crate) fn expired(&self, committed_at: u64, now_ms: u64) -> bool {
         now_ms >= committed_at.saturating_add(self.retention_ms)
     }
 
