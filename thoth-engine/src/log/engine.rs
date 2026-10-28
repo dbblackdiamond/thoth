@@ -1,7 +1,8 @@
 //! An Engine hosts many Shards. They share its ingest budgets (L10) and one fjall Database
 //! holding each Shard's Operation and PK directories as keyspaces of their own (ADR-0004,
 //! INVARIANTS P7). Memtable budgets and the frozen-memtable valve are engine-wide too (P4), and
-//! so is the index-build pool the derived workers reserve from (R5).
+//! so are the compaction pool (CC6) and the index-build pool the derived workers reserve from (R5).
+use super::compaction::CompactionPool;
 use super::metrics::{names, Budget};
 use super::{LogError, Shard, ShardIdentity};
 use crate::clock::Clock;
@@ -35,6 +36,8 @@ pub(crate) struct EngineInner {
     pub db: Database,
     pub backlog: Budget,
     pub ingest: Budget,
+    /// Seals' and compactions' buffers, all Shards' (INVARIANTS C2, CC6).
+    pub compaction: Arc<CompactionPool>,
     /// The index-build pool every Shard's derived worker and backfill reserves from.
     pub index_build: Budget,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
@@ -69,6 +72,10 @@ impl Engine {
                     config.memory.ingest_bytes,
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Ingest.name()),
                 ),
+                compaction: Arc::new(CompactionPool::new(
+                    config.memory.compaction_bytes,
+                    ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
+                )),
                 index_build: Budget::new(
                     Pool::IndexBuild.budget_bytes(&config),
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::IndexBuild.name()),

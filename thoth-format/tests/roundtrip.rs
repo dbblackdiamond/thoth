@@ -141,3 +141,77 @@ proptest! {
         prop_assert_eq!(body_crc, frame_body_crc(&expected));
     }
 }
+
+#[test]
+fn peek_frame_reads_kind_seq_and_primary_key_of_every_record_type() {
+    use thoth_format::{peek_frame, BatchCommit, BatchStart, LogRecord, RecordBody, RecordKind};
+    let put = RecordBody::Put(thoth_format::Put {
+        pk: b"key-1".to_vec(),
+        vectors: vec![],
+        payload_encoding: thoth_format::PayloadEncoding::Cbor,
+        payload: vec![0xa0],
+    });
+    let cases = [
+        (
+            RecordBody::BatchStart(BatchStart {
+                op_id: b"op".to_vec(),
+                expected_count: 2,
+                payload_hash: [7; 32],
+            }),
+            RecordKind::BatchStart,
+            None,
+        ),
+        (put, RecordKind::Put, Some(&b"key-1"[..])),
+        (
+            RecordBody::DeleteById {
+                pk: b"gone".to_vec(),
+            },
+            RecordKind::DeleteById,
+            Some(&b"gone"[..]),
+        ),
+        (
+            RecordBody::BatchCommit(BatchCommit {
+                op_id: b"op".to_vec(),
+                actual_count: 2,
+                batch_crc32c: 9,
+                committed_at_ms: 5,
+            }),
+            RecordKind::BatchCommit,
+            None,
+        ),
+    ];
+    let mut block = Vec::new();
+    for (i, (body, _, _)) in cases.iter().enumerate() {
+        LogRecord {
+            seq: 40 + i as u64,
+            body: body.clone(),
+        }
+        .encode(&mut block)
+        .unwrap();
+    }
+    let mut at = 0;
+    for (i, (_, kind, pk)) in cases.iter().enumerate() {
+        let f = peek_frame(&block[at..]).expect("a whole frame");
+        assert_eq!((f.kind, f.seq, f.pk), (*kind, 40 + i as u64, *pk));
+        assert_eq!(LogRecord::decode(f.bytes).unwrap().1, f.bytes.len());
+        at += f.bytes.len();
+    }
+    assert_eq!(at, block.len());
+    // A cut frame, an unknown tag and a Primary key running past the frame are refused.
+    let first = peek_frame(&block).unwrap().bytes.len();
+    assert!(peek_frame(&block[..first - 1]).is_none());
+    let mut bad = block.clone();
+    bad[12] = 0x7f;
+    assert!(peek_frame(&bad).is_none());
+    let mut delete = Vec::new();
+    LogRecord {
+        seq: 1,
+        body: RecordBody::DeleteById {
+            pk: b"gone".to_vec(),
+        },
+    }
+    .encode(&mut delete)
+    .unwrap();
+    delete[21..23].copy_from_slice(&100u16.to_le_bytes());
+    assert!(peek_frame(&delete).is_none());
+}
