@@ -138,9 +138,14 @@ impl Shared {
         *self.committed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, then the
-    /// committed prefix of the active log.
-    fn replay(&self, from_seq: u64, mut visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
+    /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, except
+    /// those `skip_pack` names, then the committed prefix of the active log.
+    fn replay(
+        &self,
+        from_seq: u64,
+        skip_pack: impl Fn(&PackInfo) -> bool,
+        mut visit: impl FnMut(&LogRecord),
+    ) -> Result<(), LogError> {
         // Snapshot under the lock, read without it. An open handle keeps reading this active log
         // even if a seal renames a new one over it, and Packs are immutable.
         // shortcut: nothing pins the snapshot's Packs yet; once GC deletes Packs (ds2.3), replay
@@ -160,7 +165,10 @@ impl Shared {
                 visit(r)
             }
         };
-        for p in packs.iter().filter(|p| p.last_seq >= from_seq) {
+        for p in packs
+            .iter()
+            .filter(|p| p.last_seq >= from_seq && !skip_pack(p))
+        {
             pack::read_pack(
                 &*self.fs,
                 &pack::pack_path(&self.paths.segments, p.pack_id),
@@ -396,7 +404,7 @@ impl Shard {
     /// Visits every committed record with `seq >= from_seq` in Seq order, for rebuilding derived
     /// state. It reads a snapshot taken when it starts, so it never holds up commits or seals.
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
-        self.shared.replay(from_seq, visit)
+        self.shared.replay(from_seq, |_| false, visit)
     }
 }
 

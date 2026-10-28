@@ -177,6 +177,7 @@ fn commit(seq: u64, actual_count: u32, batch_crc32c: u32) -> LogRecord {
             op_id: b"op".to_vec(),
             actual_count,
             batch_crc32c,
+            committed_at_ms: 0,
         }),
     }
 }

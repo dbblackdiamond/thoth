@@ -24,6 +24,8 @@ pub struct PackInfo {
     pub record_count: u64,
     pub block_count: u32,
     pub bytes: u64,
+    /// Largest commit time of the Pack's Batches, Unix ms (the seal footer's).
+    pub max_committed_at_ms: u64,
 }
 
 pub(crate) fn pack_path(segments: &Path, pack_id: u64) -> PathBuf {
@@ -163,6 +165,7 @@ fn read_info(
         record_count: footer.record_count,
         block_count: footer.block_count,
         bytes: file.len(),
+        max_committed_at_ms: footer.max_committed_at_ms,
     })
 }
 
@@ -303,8 +306,12 @@ impl PackBuilder<'_> {
         let f = &mut self.footer;
         f.record_count += 1;
         f.last_seq = record.seq;
-        let put_seq = match record.body {
+        let put_seq = match &record.body {
             RecordBody::Put(_) => record.seq,
+            RecordBody::BatchCommit(c) => {
+                f.max_committed_at_ms = f.max_committed_at_ms.max(c.committed_at_ms);
+                NO_PUT_SEQ
+            }
             _ => NO_PUT_SEQ,
         };
         if put_seq != NO_PUT_SEQ {
@@ -400,6 +407,7 @@ pub(crate) fn seal(
             last_seq: header.first_seq - 1,
             min_put_seq: NO_PUT_SEQ,
             max_put_seq: NO_PUT_SEQ,
+            max_committed_at_ms: 0,
             block_count: 0,
         },
         pool,
@@ -458,5 +466,6 @@ pub(crate) fn seal(
         record_count: footer.record_count,
         block_count: footer.block_count,
         bytes,
+        max_committed_at_ms: footer.max_committed_at_ms,
     })
 }

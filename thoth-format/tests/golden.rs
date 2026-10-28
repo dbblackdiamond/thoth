@@ -63,6 +63,7 @@ fn sample_footer() -> SealFooter {
         last_seq: 1009,
         min_put_seq: 1001,
         max_put_seq: 1008,
+        max_committed_at_ms: 1_793_059_200_123,
         block_count: 2,
     }
 }
@@ -91,6 +92,7 @@ fn a_pack_without_puts_uses_the_zero_seq_sentinel() {
         last_seq: 1011,
         min_put_seq: NO_PUT_SEQ,
         max_put_seq: NO_PUT_SEQ,
+        max_committed_at_ms: 1_793_059_200_456,
         block_count: 1,
     };
     assert_eq!(SealFooter::decode(&bytes).unwrap(), footer);
@@ -224,6 +226,7 @@ fn sample_records() -> Vec<(&'static str, LogRecord)> {
                     op_id: b"op-1".to_vec(),
                     actual_count: 2,
                     batch_crc32c: 0xdead_beef,
+                    committed_at_ms: 1_793_059_200_123,
                 }),
             },
         ),
