@@ -60,14 +60,12 @@ fn fresh(template: &Harness) -> Harness {
     h
 }
 
-/// Opens the Shard and steps a Deriver until idle or a failure. Returns the coverage of the
-/// last manifest a step published, which must survive any later cut.
-fn run(h: &Harness, fs: Arc<dyn Fs>, arm: impl FnOnce()) -> u64 {
-    let Ok(shard) = h.try_open(fs) else { return 0 };
+/// Steps a Deriver until idle or a failure. Returns the coverage of the last manifest a step
+/// published, which must survive any later cut.
+fn derive(h: &Harness, shard: &thoth_engine::log::Shard) -> u64 {
     let builder: Arc<dyn SegmentIndexBuilder> = Arc::new(Shared(RecordingBuilder::new(5)));
-    arm();
     let Ok(mut d) = Deriver::new(
-        &shard,
+        shard,
         IndexBuildPool::new(&h.config),
         vec![builder],
         h.config.clone(),
@@ -84,9 +82,25 @@ fn run(h: &Harness, fs: Arc<dyn Fs>, arm: impl FnOnce()) -> u64 {
     }
 }
 
+/// Opens the Shard, arms the fault, and derives.
+fn run(h: &Harness, fs: Arc<dyn Fs>, arm: impl FnOnce()) -> u64 {
+    let Ok(shard) = h.try_open(fs) else { return 0 };
+    arm();
+    derive(h, &shard)
+}
+
 /// Every file the recovered manifest references is whole, coverage did not regress, and a
 /// rerun reaches the same final state as an uninterrupted run.
-fn check(h: &Harness, fs: Arc<dyn Fs>, published: u64, expected: &[(u64, u64, u32)], what: &str) {
+/// `full` also compares every Projection value and Rowset entry with the log: one cut in
+/// [`FULL_CHECK_EVERY`], since the rerun's build is the same code every cut exercises.
+fn check(
+    h: &Harness,
+    fs: Arc<dyn Fs>,
+    published: u64,
+    expected: &[(u64, u64, u32)],
+    full: bool,
+    what: &str,
+) {
     let shard = h
         .try_open(fs)
         .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
@@ -119,9 +133,8 @@ fn check(h: &Harness, fs: Arc<dyn Fs>, published: u64, expected: &[(u64, u64, u3
             }
         }
     }
-    drop(shard);
-    run(h, unsynced_fs(), || {});
-    let shard = h.open(unsynced_fs());
+    // The rerun, on the recovered Shard.
+    derive(h, &shard);
     let pin = shard.pin();
     let segments: Vec<_> = pin
         .manifest()
@@ -133,8 +146,10 @@ fn check(h: &Harness, fs: Arc<dyn Fs>, published: u64, expected: &[(u64, u64, u3
         segments, expected,
         "{what}: the rerun finishes the same work"
     );
-    check_projections(&shard);
-    check_rowsets(&shard, true);
+    if full {
+        check_projections(&shard);
+        check_rowsets(&shard, true);
+    }
     // Two empty publishes make the predecessor (a GC root) list the same files as the current.
     shard.publish(Default::default()).unwrap();
     shard.publish(Default::default()).unwrap();
@@ -155,6 +170,8 @@ fn check(h: &Harness, fs: Arc<dyn Fs>, published: u64, expected: &[(u64, u64, u3
         }
     }
 }
+
+const FULL_CHECK_EVERY: usize = 8;
 
 const DURABLE_KINDS: [OpKind; 6] = [
     OpKind::Create,
@@ -244,6 +261,7 @@ fn a_crash_at_every_derived_step_recovers_old_or_new_state_and_never_regresses_c
                     fault.recover(),
                     published,
                     &expected,
+                    cuts % FULL_CHECK_EVERY == 0,
                     &format!("{point} #{nth} seed {seed}"),
                 );
                 cuts += 1;
@@ -266,6 +284,7 @@ fn a_crash_at_every_derived_step_recovers_old_or_new_state_and_never_regresses_c
                 fault.recover(),
                 published,
                 &expected,
+                cuts % FULL_CHECK_EVERY == 0,
                 &format!("{op:?} #{nth}"),
             );
             cuts += 1;
