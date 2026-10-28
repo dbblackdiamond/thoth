@@ -237,7 +237,10 @@ fn the_active_log_seals_by_age_and_an_empty_log_never_seals() {
         Some(1)
     );
     assert_eq!(
-        snap.gauge(thoth_engine::log::metric_names::ACTIVE_BYTES, &[]),
+        snap.gauge(
+            thoth_engine::log::metric_names::ACTIVE_BYTES,
+            &[("shard", &IDENTITY.label())]
+        ),
         Some(64.0)
     );
     assert_eq!(
@@ -351,7 +354,10 @@ fn sealing_an_oversized_record_holds_it_once() {
     eventually("a size seal", || shard.packs().len() == 1);
     let snap = telemetry.snapshot();
     let peak = snap
-        .gauge(thoth_engine::log::metric_names::SEAL_PEAK_BYTES, &[])
+        .gauge(
+            thoth_engine::log::metric_names::SEAL_PEAK_BYTES,
+            &[("shard", &IDENTITY.label())],
+        )
         .unwrap();
     // One copy of the frame (record plus framing) and at most two block-sized buffers.
     assert!(peak >= record as f64, "the frame itself is counted: {peak}");

@@ -28,7 +28,7 @@ use crate::config::{EngineConfig, Pool};
 use crate::fs::FsError;
 use crate::log::metrics::Budget;
 use crate::log::pack::{pack_path, read_pack};
-use crate::log::{LogError, Shard, Shared};
+use crate::log::{LogError, Shard, ShardIdentity, Shared};
 use crate::manifest::{
     rowset_path, Manifest, ManifestDelta, ManifestError, ProjectionChunk, RowsetInfo, SegmentIndex,
     SegmentInfo, INDEXES_DIR, PROJECTIONS_DIR, ROWSETS_DIR, VECTORS_DIR,
@@ -697,9 +697,19 @@ impl Deriver {
     }
 }
 
-/// `{tenant}.{collection:x}.{shard}`, the `shard` label of per-Shard gauges.
+/// The `shard` label of per-Shard gauges (`ShardIdentity::label`).
 fn shard_label(m: &Manifest) -> String {
-    format!("{}.{:x}.{}", m.tenant_id, m.collection_id, m.shard_id)
+    ShardIdentity {
+        tenant_id: m.tenant_id,
+        collection_id: m.collection_id,
+        shard_id: m.shard_id,
+    }
+    .label()
+}
+
+/// Handles on `identity`'s derived gauges, zeroed when its Shard closes.
+pub(crate) fn shard_gauges(identity: &ShardIdentity) -> [::metrics::Gauge; 3] {
+    metrics::shard_gauges(&identity.label())
 }
 
 enum Work {

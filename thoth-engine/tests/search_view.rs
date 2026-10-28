@@ -45,3 +45,51 @@ fn a_search_view_keeps_the_liveness_it_was_taken_with() {
     // The old view still reads through the Packs it pinned.
     assert!(old.is_current(c).unwrap());
 }
+
+/// A view pinned before a compaction reads the inputs it pinned straight from disk, so the
+/// read caches never take them back after the final eviction (CC8) and GC leaves no handle on
+/// their deleted files.
+#[test]
+fn an_old_view_reads_compacted_inputs_without_caching_them() {
+    use std::sync::Arc;
+    use thoth_engine::config::Pool;
+    use thoth_engine::telemetry::Telemetry;
+    let h = harness();
+    let fs = Arc::new(ReadCountingFs::default());
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open(fs.clone()));
+    append(&shard, "1", vec![put("a", &[0xa0]), put("b", &[0xa0])]).unwrap();
+    seal_now(&h, &shard);
+    append(&shard, "2", vec![put("c", &[0xa0])]).unwrap();
+    seal_now(&h, &shard);
+    shard.flush_pk_directory().unwrap();
+    let a = shard.get(b"a").unwrap().unwrap().doc_key;
+    let view = shard.search_view();
+    let input = shard.packs()[0].clone();
+    shard.compact_packs(&[input.pack_id]).unwrap();
+    let pools = || {
+        let snap = telemetry.snapshot();
+        [Pool::BlockCache, Pool::BlockDirCache].map(|p| snap.pool_bytes(p).unwrap())
+    };
+    let cached = pools();
+    assert!(
+        view.is_current(a).unwrap(),
+        "the old view reads its pinned input"
+    );
+    assert_eq!(pools(), cached, "the input was not cached again");
+    assert!(
+        shard.search_view().is_current(a).unwrap(),
+        "and the output holds it too"
+    );
+    drop(view);
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.gc().unwrap();
+    let path = h.segments().join(format!("doc-{:06}.pack", input.pack_id));
+    assert!(!path.exists(), "GC kept the input");
+    assert_eq!(
+        fs.open_handles_at(&path),
+        0,
+        "a handle keeps the deleted input open"
+    );
+}
