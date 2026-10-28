@@ -2,7 +2,7 @@
 //! directory picks a block, and one block is read, verified and decompressed through the block
 //! cache. A DocKey in the active log is found through the active log's sparse frame index.
 use super::active::{inconsistent, read_header};
-use super::cache::Lru;
+use super::cache::{allocated, HeapBytes, Lru};
 use super::frames::{FrameReader, ReadError};
 use super::pack::{decompress, dir_path, pack_path};
 use super::{LogError, Shared};
@@ -31,6 +31,13 @@ pub(crate) struct PackDirectory {
     codec: BlockCodec,
     dir: BlockDirectory,
     file: Box<dyn FsFile>,
+}
+
+impl HeapBytes for PackDirectory {
+    /// The `.dir` entries and the handle's box. A `RealFile` owns no further heap.
+    fn heap_bytes(&self) -> u64 {
+        self.dir.heap_bytes() + allocated(std::mem::size_of_val(&*self.file))
+    }
 }
 
 pub(crate) struct Caches {
@@ -122,8 +129,7 @@ impl Shared {
             let codec = BlockCodec::from_id(header.block_codec).ok_or_else(|| {
                 inconsistent(&pack, format!("unknown block codec {}", header.block_codec))
             })?;
-            let bytes = (dir.entries.len() * thoth_format::DirEntry::LEN) as u64;
-            Ok::<_, LogError>((PackDirectory { codec, dir, file }, bytes))
+            Ok::<_, LogError>(PackDirectory { codec, dir, file })
         })?;
         let entry = dir
             .dir
@@ -150,8 +156,7 @@ impl Shared {
                         FormatError::Malformed("block does not decompress"),
                     )
                 })?;
-                let bytes = raw.len() as u64;
-                Ok::<_, LogError>((raw, bytes))
+                Ok::<_, LogError>(raw)
             })?;
         find_frame(&block, seq).map_err(|e| corrupt(&pack, entry.offset, e))
     }
