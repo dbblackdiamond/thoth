@@ -181,7 +181,9 @@ pub struct ManifestDelta {
     /// Checkpoints only advance: a stale proposal keeps the newer value.
     pub committed_seq: Option<u64>,
     pub pk_directory_seq: Option<u64>,
-    /// Replaces the Pack statistics; entries of Packs not listed afterwards are dropped.
+    /// Pack statistics to set, merged over the latest manifest's; entries of Packs not listed
+    /// afterwards are dropped. A merge, so a seal's snapshot that predates a compaction never
+    /// erases the outputs' entries.
     pub pack_stats: Option<BTreeMap<u64, PackStats>>,
 }
 
@@ -220,7 +222,7 @@ impl ManifestDelta {
             return conflict("a Pack id at or above the active log's".into());
         }
         if let Some(stats) = &self.pack_stats {
-            m.pack_stats = stats.clone();
+            m.pack_stats.extend(stats.iter().map(|(id, s)| (*id, *s)));
         }
         let listed: BTreeSet<u64> = m.packs.iter().map(|p| p.pack_id).collect();
         m.pack_stats.retain(|id, _| listed.contains(id));

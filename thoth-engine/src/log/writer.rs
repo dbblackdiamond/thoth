@@ -12,7 +12,7 @@ use super::pk::PkWrites;
 use super::{pack, Ack, AppendError, Committed, LogError, Prepared, Shared};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
-use crate::manifest::{ManifestDelta, ManifestError, PackStats};
+use crate::manifest::{ManifestDelta, PackStats};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
@@ -36,12 +36,6 @@ pub(crate) enum Message {
     Reserve {
         count: u64,
         reply: SyncSender<Result<u64, LogError>>,
-    },
-    /// Publish a compaction's swap with its outputs' statistics, then move the readers' view.
-    Publish {
-        delta: ManifestDelta,
-        stats: Vec<(u64, PackStats)>,
-        reply: SyncSender<Result<(), LogError>>,
     },
 }
 
@@ -159,53 +153,7 @@ impl Writer {
                 };
                 let _ = reply.send(outcome);
             }
-            Message::Publish {
-                delta,
-                stats,
-                reply,
-            } => {
-                let outcome = match self.stopped() {
-                    Some(e) => Err(e),
-                    None => self.publish_compaction(delta, stats),
-                };
-                let _ = reply.send(outcome);
-            }
         }
-    }
-
-    /// A conflicting delta publishes nothing and is the caller's error; any other failure may
-    /// have left `CURRENT` naming the new manifest, so it is fatal, as in a seal.
-    fn publish_compaction(
-        &mut self,
-        mut delta: ManifestDelta,
-        stats: Vec<(u64, PackStats)>,
-    ) -> Result<(), LogError> {
-        let shared = Arc::clone(&self.shared);
-        let mut next = shared.stats().packs.clone();
-        for id in &delta.remove_packs {
-            next.remove(id);
-        }
-        next.extend(stats);
-        delta.pack_stats = Some(next.clone());
-        let published = match shared.manifests.publish(delta) {
-            Ok(m) => m,
-            Err(e @ ManifestError::Conflict(_)) => return Err(e.into()),
-            Err(e) => {
-                self.fail(e.into());
-                return Err(self.stopped().expect("just failed"));
-            }
-        };
-        let pin = shared
-            .manifests
-            .pin()
-            .expect("a manifest was just published");
-        debug_assert_eq!(pin.manifest().manifest_id, published.manifest_id);
-        shared.stats().packs = next;
-        // shortcut: the block-directory cache keeps the inputs' open handles until it evicts
-        // them, so their disk space frees up to `pack.max_open_packs` Packs late; evict them
-        // here once the cache has a removal (ds2.18 reworks it).
-        shared.view.write().unwrap_or_else(|p| p.into_inner()).pin = pin;
-        Ok(())
     }
 
     fn fail(&mut self, error: LogError) {
@@ -486,11 +434,11 @@ impl Writer {
             .pin()
             .expect("a manifest was just published");
         let reader: Arc<dyn FsFile> = Arc::from(fs.open(&shared.paths.active)?);
-        let mut view = shared.view.write().unwrap_or_else(|p| p.into_inner());
+        // The new active log, its index and committed length always go in together. The pin
+        // only if no newer manifest (which also lists this Pack) was published meanwhile.
+        let view = shared.advance_view(pin, Some(reader));
         self.file = file;
         self.header = next;
-        view.pin = pin;
-        view.active = reader;
         shared.active_index().clear();
         shared
             .committed

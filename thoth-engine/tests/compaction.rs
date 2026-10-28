@@ -516,3 +516,62 @@ fn the_background_worker_compacts_once_a_trigger_fires() {
     assert_eq!(gets(&shard), before);
     assert_gapless(&shard.packs(), shard.committed_seq());
 }
+
+/// What `write_rounds(0..=last)` leaves: each key's last round's payload, or None for every
+/// third key after an odd round.
+fn expected_payloads(last: usize) -> BTreeMap<String, Option<Vec<u8>>> {
+    (0..KEYS)
+        .map(|k| {
+            let deleted = last % 2 == 1 && k % 3 == 0;
+            let payload = format!("round {last} key {k} ").repeat(20).into_bytes();
+            (key(k), (!deleted).then_some(payload))
+        })
+        .collect()
+}
+
+fn payloads(shard: &Shard) -> BTreeMap<String, Option<Vec<u8>>> {
+    gets(shard)
+        .into_iter()
+        .map(|(k, v)| (k, v.map(|(payload, _)| payload)))
+        .collect()
+}
+
+#[test]
+fn compaction_publishing_concurrently_with_ingest_and_seals_keeps_every_get_exact() {
+    let mut config = compaction_config();
+    config.compaction.interval = std::time::Duration::from_millis(1);
+    config.compaction.small_pack_count_trigger = 2;
+    let h = harness_with(config);
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open_real()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Keeps pk_directory_seq close behind, so the background worker always has inputs.
+    let flusher = {
+        let (shard, stop) = (shard.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                shard.flush_pk_directory().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        })
+    };
+    let rounds = 8;
+    for r in 0..rounds {
+        write_rounds(&shard, r..r + 1);
+        assert_eq!(payloads(&shard), expected_payloads(r), "round {r}");
+        assert_gapless(&shard.packs(), shard.committed_seq());
+    }
+    eventually("background compactions", || {
+        telemetry
+            .snapshot()
+            .counter(metric_names::COMPACTION_RUNS, &[])
+            .is_some_and(|n| n >= 3)
+    });
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    join_within(flusher, "the flusher");
+    assert_eq!(payloads(&shard), expected_payloads(rounds - 1));
+    drop(shard);
+    let shard = h.open_real();
+    assert_eq!(payloads(&shard), expected_payloads(rounds - 1));
+    assert_gapless(&shard.packs(), shard.committed_seq());
+}
