@@ -343,3 +343,48 @@ fn a_crash_at_every_derived_gc_step_never_deletes_a_referenced_file() {
         }
     }
 }
+
+#[test]
+fn a_derived_rollback_drops_everything_past_a_segment_boundary_and_clamps_coverage() {
+    let d = dir();
+    let s = sealed(&d, Arc::new(RealFs));
+    s.publish(ManifestDelta {
+        add_projections: vec![chunk(1, 10, &[0]), chunk(11, 20, &[0, 1])],
+        projection_seq: vec![(0, 20), (1, 20)],
+        ..add(&[segment(1, 1, 10, 0), segment(2, 11, 20, 0)])
+    })
+    .unwrap();
+    for (what, at) in [("inside a Segment", 5), ("inside the other", 15)] {
+        let reason = conflict(
+            s.publish(ManifestDelta {
+                derived_rollback: Some(at),
+                ..Default::default()
+            }),
+            what,
+        );
+        assert!(reason.contains("boundary"), "{reason}");
+    }
+    let m = s
+        .publish(ManifestDelta {
+            derived_rollback: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m.segments, vec![segment(1, 1, 10, 0).1]);
+    assert_eq!(m.rowsets, vec![segment(1, 1, 10, 0).0]);
+    assert_eq!(m.projections, vec![chunk(1, 10, &[0])]);
+    assert_eq!(m.projection_coverage(0), 10);
+    assert_eq!(
+        m.projection_coverage(1),
+        10,
+        "rolled back, not only advanced"
+    );
+    let m = s
+        .publish(ManifestDelta {
+            derived_rollback: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(m.segments.is_empty() && m.rowsets.is_empty() && m.projections.is_empty());
+    assert_eq!(m.projection_coverage(0), 0);
+}

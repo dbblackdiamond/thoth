@@ -13,6 +13,7 @@ use thoth_engine::derived::{
     SegmentMatches, Step,
 };
 use thoth_engine::log::Shard;
+use thoth_engine::manifest::rowset_path;
 use thoth_engine::telemetry::Telemetry;
 use thoth_format::{encode_payload, InlineVector, PayloadEncoding, Put, RecordBody, VectorLayout};
 
@@ -633,4 +634,110 @@ fn shards_of_one_engine_share_its_index_build_pool() {
     );
     drop(held);
     assert!(matches!(d.step().unwrap(), Step::Built { .. }));
+}
+
+/// Builds to idle with merges, so Segments of several tiers cover the sealed Seqs.
+fn built(h: &Harness) -> (Shard, Arc<RecordingBuilder>) {
+    let shard = h.open_real();
+    ingest(h, &shard, &upserting_batches(80));
+    let b = RecordingBuilder::new(1);
+    let mut d = deriver(h, &shard, vec![Arc::new(Shared(b.clone()))]);
+    until_idle(&mut d);
+    assert!(shard.pin().manifest().segments.len() >= 2);
+    (shard, b)
+}
+
+#[test]
+fn a_missing_derived_file_rolls_back_to_its_segment_and_the_worker_rebuilds_it() {
+    for damage in [
+        "the last Rowset",
+        "an index file",
+        "a Projection chunk of the first Segment",
+    ] {
+        let h = harness_with(derived_config(2));
+        let telemetry = Telemetry::new();
+        let (shard, builder) = telemetry.in_scope(|| built(&h));
+        let before = shard.pin().manifest().clone();
+        let (last, first) = (before.segments.last().unwrap(), &before.segments[0]);
+        let (gone, rollback_to) = match damage {
+            "the last Rowset" => (rowset_path(last.rowset_id), last.first_seq - 1),
+            "an index file" => (last.indexes[0].files[0].clone(), last.first_seq - 1),
+            _ => {
+                let c = before
+                    .projections
+                    .iter()
+                    .find(|c| !c.fields.is_empty())
+                    .unwrap();
+                assert!(c.last_seq <= first.last_seq);
+                (c.field_path(c.fields[0]), 0)
+            }
+        };
+        std::fs::remove_file(h.root.join(&gone)).unwrap();
+        let mut d =
+            telemetry.in_scope(|| deriver(&h, &shard, vec![Arc::new(Shared(builder.clone()))]));
+        let m = shard.pin().manifest().clone();
+        assert_eq!(m.segment_coverage(), rollback_to, "{damage}");
+        assert_eq!(m.projection_coverage(0), rollback_to, "{damage}");
+        let kept: Vec<_> = before
+            .segments
+            .iter()
+            .filter(|s| s.last_seq <= rollback_to)
+            .collect();
+        assert_eq!(
+            m.segments.iter().collect::<Vec<_>>(),
+            kept,
+            "{damage}: undamaged Segments stay"
+        );
+        let snap = telemetry.snapshot();
+        assert_eq!(
+            snap.counter(metric_names::DERIVED_ROLLBACKS, &[]),
+            Some(1),
+            "{damage}"
+        );
+        until_idle(&mut d);
+        let m = shard.pin().manifest().clone();
+        assert_eq!(
+            m.segment_coverage(),
+            m.canonical_checkpoint(),
+            "{damage}: rebuilt"
+        );
+        check_projections(&shard);
+        check_rowsets(&shard, true);
+        for s in &m.segments {
+            for f in s.indexes.iter().flat_map(|i| &i.files) {
+                assert!(h.root.join(f).exists(), "{damage}: {f}");
+            }
+        }
+        // An undamaged start publishes nothing.
+        let id = shard.pin().manifest().manifest_id;
+        drop(d);
+        drop(deriver(&h, &shard, vec![Arc::new(Shared(builder.clone()))]));
+        assert_eq!(shard.pin().manifest().manifest_id, id, "{damage}");
+    }
+}
+
+#[test]
+fn a_rollback_that_fails_to_publish_fails_the_deriver_and_the_next_one_repairs() {
+    use thoth_engine::fs::{FaultFs, OpKind};
+    let h = harness_with(derived_config(2));
+    let fault = Arc::new(FaultFs::new(Arc::new(thoth_engine::fs::RealFs)));
+    let shard = h.open(fault.clone());
+    ingest(&h, &shard, &upserting_batches(40));
+    let mut d = deriver(&h, &shard, vec![]);
+    until_idle(&mut d);
+    drop(d);
+    let m = shard.pin().manifest().clone();
+    let last = m.segments.last().unwrap();
+    std::fs::remove_file(h.root.join(rowset_path(last.rowset_id))).unwrap();
+    // The rollback's manifest create fails: nothing is published.
+    fault.fail_at(OpKind::Create, fault.op_count(OpKind::Create) + 1);
+    assert!(Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).is_err());
+    assert_eq!(shard.pin().manifest().segments, m.segments);
+    let mut d = deriver(&h, &shard, vec![]);
+    assert_eq!(
+        shard.pin().manifest().segment_coverage(),
+        last.first_seq - 1
+    );
+    until_idle(&mut d);
+    check_rowsets(&shard, true);
 }

@@ -80,7 +80,7 @@ impl ProjectionChunk {
         )
     }
 
-    fn files(&self) -> impl Iterator<Item = String> + '_ {
+    pub(crate) fn files(&self) -> impl Iterator<Item = String> + '_ {
         let fields = self.fields.iter().map(|&f| self.field_path(f));
         fields.chain(self.vector_fields.iter().map(|&f| self.vector_path(f)))
     }
@@ -298,6 +298,10 @@ pub struct ManifestDelta {
     pub remove_segments: Vec<u64>,
     pub add_rowsets: Vec<RowsetInfo>,
     pub add_segments: Vec<SegmentInfo>,
+    /// Drops every Projection chunk, Segment and Rowset past this Seq, and clamps projection
+    /// coverage to it, before anything is added. It must be a boundary of both lists. The one
+    /// way coverage goes back: a repair after derived files went missing (J4).
+    pub derived_rollback: Option<u64>,
 }
 
 impl ManifestDelta {
@@ -337,6 +341,12 @@ impl ManifestDelta {
         let c = &mut m.derived_checkpoints;
         c.committed_seq = c.committed_seq.max(self.committed_seq.unwrap_or(0));
         c.pk_directory_seq = c.pk_directory_seq.max(self.pk_directory_seq.unwrap_or(0));
+        if let Some(to) = self.derived_rollback {
+            // Before this delta's own coverage advances.
+            for entry in &mut c.projection_seq {
+                entry.1 = entry.1.min(to);
+            }
+        }
         for &(field, seq) in &self.projection_seq {
             match c.projection_seq.iter_mut().find(|(f, _)| *f == field) {
                 Some(entry) => entry.1 = entry.1.max(seq),
@@ -351,6 +361,19 @@ impl ManifestDelta {
     fn apply_derived(&self, base: &Manifest, m: &mut Manifest) -> Result<(), ManifestError> {
         let conflict = |m: String| Err(ManifestError::Conflict(m));
         let sealed = m.canonical_checkpoint();
+        if let Some(to) = self.derived_rollback {
+            let splits = |first: u64, last: u64| first <= to && to < last;
+            if m.segments.iter().any(|s| splits(s.first_seq, s.last_seq))
+                || m.projections
+                    .iter()
+                    .any(|c| splits(c.first_seq, c.last_seq))
+            {
+                return conflict(format!("rollback to Seq {to} is not a derived boundary"));
+            }
+            m.segments.retain(|s| s.last_seq <= to);
+            m.rowsets.retain(|r| r.last_seq <= to);
+            m.projections.retain(|c| c.last_seq <= to);
+        }
         m.projections.extend(self.add_projections.iter().cloned());
         m.projections.sort_by_key(|p| p.first_seq);
         let ranges = m.projections.iter().map(|p| (p.first_seq, p.last_seq));
