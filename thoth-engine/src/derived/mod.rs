@@ -169,8 +169,9 @@ impl Deriver {
         let files = shard.derived_files();
         let fs = &*files.fs;
         let mut next_id = 1;
-        for dir in DERIVED_DIRS {
-            let dir = files.root.join(dir);
+        let mut present = std::collections::HashSet::new();
+        for rel in DERIVED_DIRS {
+            let dir = files.root.join(rel);
             fs.create_dir_all(&dir)?;
             let names = fs.list(&dir)?;
             let staged: Vec<&String> = names.iter().filter(|n| n.ends_with(".tmp")).collect();
@@ -180,6 +181,12 @@ impl Deriver {
             if !staged.is_empty() {
                 fs.sync_dir(&dir)?;
             }
+            present.extend(
+                names
+                    .iter()
+                    .filter(|n| !n.ends_with(".tmp"))
+                    .map(|n| format!("{rel}/{n}")),
+            );
             for n in &names {
                 if let Some(id) = n
                     .strip_prefix("rowset-")
@@ -194,6 +201,18 @@ impl Deriver {
         for r in &m.manifest().rowsets {
             next_id = next_id.max(r.rowset_id + 1);
         }
+        let metrics = metrics::DerivedMetrics::new();
+        if let Some(to) = rollback_point(m.manifest(), |f| present.contains(f)) {
+            tracing::warn!(
+                rollback_to = to,
+                "derived files the manifest references are missing: rolling back to rebuild"
+            );
+            shard.publish(ManifestDelta {
+                derived_rollback: Some(to),
+                ..Default::default()
+            })?;
+            metrics.rollbacks.increment(1);
+        }
         Ok(Self {
             shared: Arc::downgrade(shard.shared()),
             files,
@@ -201,7 +220,7 @@ impl Deriver {
             builders,
             pool,
             next_id,
-            metrics: metrics::DerivedMetrics::new(),
+            metrics,
         })
     }
 
@@ -549,6 +568,22 @@ impl Deriver {
             dropped,
         })
     }
+}
+
+/// The Seq to roll derived state back to so that every file it still references exists: just
+/// before the first Segment whose Rowset or index files are missing, or that holds a
+/// Projection chunk with a missing file. `None` when nothing is missing.
+fn rollback_point(m: &Manifest, exists: impl Fn(&str) -> bool) -> Option<u64> {
+    let segment_ok = |s: &SegmentInfo| {
+        exists(&rowset_path(s.rowset_id))
+            && s.indexes.iter().flat_map(|i| &i.files).all(|f| exists(f))
+            && m.projections
+                .iter()
+                .filter(|c| c.first_seq >= s.first_seq && c.last_seq <= s.last_seq)
+                .all(|c| c.files().all(|f| exists(&f)))
+    };
+    let damaged = m.segments.iter().find(|s| !segment_ok(s))?;
+    Some(damaged.first_seq - 1)
 }
 
 enum Work {
