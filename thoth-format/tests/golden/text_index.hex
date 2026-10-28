@@ -11,7 +11,9 @@ e8 03 00 00 00 00 00 00                            # first_seq u64: the Segment'
 00 00 00 00                                        # flags u32 = 0
 00 00 00 00                                        # reserved u32 = 0
 79 19 f9 72                                        # header crc32c = 0x72f91979
-                                                   # postings of one term: 3 docs, 2 block(s); skip table crc32c = 0xabb8004e
+                                                   # postings of one term: 3 docs, 2 block(s), then the skip table (crc32c = 0xabb8004e)
+00 01 02 02 02 03                                  # block 0: (ordinal or gap | tf | len) LEB128 per posting
+03 01 01                                           # block 1: (ordinal or gap | tf | len) LEB128 per posting
 02 00 00 00                                        # skip 0: last_ordinal u32 = 2
 02 00 00 00                                        # skip 0: max_tf u32 = 2
 02 00 00 00                                        # skip 0: min_len u32 = 2
@@ -22,27 +24,25 @@ b0 a1 26 ab                                        # skip 0: block crc32c = 0xab
 01 00 00 00                                        # skip 1: min_len u32 = 1
 03 00 00 00                                        # skip 1: block len u32 = 3
 7d 78 83 6b                                        # skip 1: block crc32c = 0x6b83787d
-00 01 02 02 02 03                                  # block 0: (ordinal or gap | tf | len) LEB128 per posting
-03 01 01                                           # block 1: (ordinal or gap | tf | len) LEB128 per posting
-                                                   # postings of one term: 1 docs, 1 block(s); skip table crc32c = 0x2cc4ec54
+                                                   # postings of one term: 1 docs, 1 block(s), then the skip table (crc32c = 0x2cc4ec54)
+02 01 03                                           # block 0: (ordinal or gap | tf | len) LEB128 per posting
 02 00 00 00                                        # skip 0: last_ordinal u32 = 2
 01 00 00 00                                        # skip 0: max_tf u32 = 1
 03 00 00 00                                        # skip 0: min_len u32 = 3
 03 00 00 00                                        # skip 0: block len u32 = 3
 f4 9a f9 2f                                        # skip 0: block crc32c = 0x2ff99af4
-02 01 03                                           # block 0: (ordinal or gap | tf | len) LEB128 per posting
 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # page for "cat": fst 0.4.7 bytes mapping its 1 term(s) to 0..
 00 10 81 c5 ca 01 00 00 00 00 00 00 00 14 00 00    #   ...
 00 00 00 00 00 58 50 9e 50                         #   ...
 31 00 00 00                                        #   term entry: payload len u32 = 49
 03 00 00 00                                        #   term entry: count u32 (documents) = 3
-4e 00 b8 ab                                        #   term entry: payload crc32c (postings: of the skip table) = 0xabb8004e
+4e 00 b8 ab                                        #   term entry: payload crc32c (postings: of its skip table) = 0xabb8004e
 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # page for "eel": fst 0.4.7 bytes mapping its 1 term(s) to 0..
 00 10 8f c2 c2 01 00 00 00 00 00 00 00 14 00 00    #   ...
 00 00 00 00 00 eb 3c 97 fd                         #   ...
 17 00 00 00                                        #   term entry: payload len u32 = 23
 01 00 00 00                                        #   term entry: count u32 (documents) = 1
-54 ec c4 2c                                        #   term entry: payload crc32c (postings: of the skip table) = 0x2cc4ec54
+54 ec c4 2c                                        #   term entry: payload crc32c (postings: of its skip table) = 0x2cc4ec54
 02 00 00 00                                        # directory: page_count u32 = 2
 03 00                                              #   key_len u16 = 3
 63 61 74                                           #   first_key "cat"

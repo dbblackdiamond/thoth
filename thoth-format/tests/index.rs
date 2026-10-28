@@ -43,14 +43,17 @@ fn p(ordinal: u32, tf: u32, len: u32) -> Posting {
 /// Documents 0 "cat dog" (dog unindexed here), 2 "cat cat eel", 3 "cat": two terms, one page
 /// each, "cat" in two blocks of at most 2.
 fn sample_text() -> Vec<u8> {
-    let mut w =
-        TermIndexWriter::new(FileKind::TextIndex, header(1000), footer(1, 2, 4, 3, 6), 1).unwrap();
-    let cat = [p(0, 1, 2), p(2, 2, 3), p(3, 1, 1)];
-    w.add(b"cat", &encode_postings(&cat, 2, 4).unwrap())
-        .unwrap();
-    w.add(b"eel", &encode_postings(&[p(2, 1, 3)], 2, 4).unwrap())
-        .unwrap();
-    w.finish().unwrap()
+    let cat = encode_postings(&[p(0, 1, 2), p(2, 2, 3), p(3, 1, 1)], 2, 4).unwrap();
+    let eel = encode_postings(&[p(2, 1, 3)], 2, 4).unwrap();
+    let terms: [(&[u8], &TermPayload); 2] = [(b"cat", &cat), (b"eel", &eel)];
+    encode_term_index(
+        FileKind::TextIndex,
+        header(1000),
+        footer(1, 2, 4, 3, 6),
+        1,
+        &terms,
+    )
+    .unwrap()
 }
 
 fn bitmap(ordinals: &[u32]) -> RoaringBitmap {
@@ -58,18 +61,17 @@ fn bitmap(ordinals: &[u32]) -> RoaringBitmap {
 }
 
 fn sample_equality() -> Vec<u8> {
-    let mut w = TermIndexWriter::new(
+    let blue = encode_bitmap(&bitmap(&[1]), 4).unwrap();
+    let red = encode_bitmap(&bitmap(&[0, 3]), 4).unwrap();
+    let terms: [(&[u8], &TermPayload); 2] = [(b"blue", &blue), (b"red", &red)];
+    encode_term_index(
         FileKind::EqualityIndex,
         header(1000),
         footer(2, 0, 4, 3, 0),
         4096,
+        &terms,
     )
-    .unwrap();
-    w.add(b"blue", &encode_bitmap(&bitmap(&[1]), 4).unwrap())
-        .unwrap();
-    w.add(b"red", &encode_bitmap(&bitmap(&[0, 3]), 4).unwrap())
-        .unwrap();
-    w.finish().unwrap()
+    .unwrap()
 }
 
 fn sample_numeric() -> Vec<u8> {
@@ -110,9 +112,10 @@ fn page(bytes: &[u8], lex: &Lexicon, i: usize, rowset_len: u64) -> LexiconPage {
 /// Every posting of `entry`, block by block, the way a cursor reads them.
 fn postings(bytes: &[u8], entry: &TermEntry, block_size: u32, rowset_len: u64) -> Vec<Posting> {
     let payload = &bytes[entry.offset as usize..][..entry.len as usize];
-    let table_len = skip_table_len(entry.count, block_size);
-    let skips = decode_skip_table(&payload[..table_len], entry, block_size, rowset_len).unwrap();
-    let mut at = table_len;
+    let table_len = skip_table_bytes(entry, block_size).unwrap();
+    let table = &payload[payload.len() - table_len..];
+    let skips = decode_skip_table(table, entry, block_size, rowset_len).unwrap();
+    let mut at = 0;
     let mut out = Vec::new();
     let mut prev = None;
     for (i, s) in skips.iter().enumerate() {
@@ -347,7 +350,7 @@ fn forged_postings_are_malformed() {
         offset: 0,
         len: bytes.len() as u32,
         count,
-        crc: crc32c::crc32c(&bytes[..table_len]),
+        crc: crc32c::crc32c(&bytes[bytes.len() - table_len..]),
     };
     let skip = |last: u32, max_tf: u32, min_len: u32, block: &[u8]| {
         let mut t = Vec::new();
@@ -364,10 +367,10 @@ fn forged_postings_are_malformed() {
     };
     let one = |block: &[u8], last: u32, max_tf: u32, min_len: u32, docs: u32| {
         let t = skip(last, max_tf, min_len, block);
-        let payload = [&t[..], block].concat();
+        let payload = [block, &t[..]].concat();
         let e = entry(&payload, docs, t.len());
-        let skips = decode_skip_table(&payload[..t.len()], &e, 4, 100)?;
-        decode_postings_block(&payload[t.len()..], &skips[0], docs as usize, None)
+        let skips = decode_skip_table(&payload[block.len()..], &e, 4, 100)?;
+        decode_postings_block(&payload[..block.len()], &skips[0], docs as usize, None)
     };
     // A forged count never sizes a read beyond the payload.
     let huge = TermEntry {
@@ -443,20 +446,31 @@ fn encoders_refuse_what_decoders_would_and_writers_stay_unchanged() {
     )
     .unwrap();
     let one = encode_bitmap(&bitmap(&[1]), 4).unwrap();
-    w.add(b"m", &one).unwrap();
+    let mut out = w.header_bytes().to_vec();
+    let mut pages = Vec::new();
+    w.add(b"m", &one.info().unwrap(), &mut pages).unwrap();
+    out.extend_from_slice(&one.bytes);
     for (what, key) in [
         ("equal key", b"m".to_vec()),
         ("smaller key", b"a".to_vec()),
         ("empty key", vec![]),
         ("long key", vec![b'z'; 256]),
     ] {
-        assert!(w.add(&key, &one).is_err(), "{what}");
+        assert!(
+            w.add(&key, &one.info().unwrap(), &mut pages).is_err(),
+            "{what}"
+        );
     }
-    let mut big = one.clone();
+    let mut big = one.info().unwrap();
     big.count = 5;
-    assert!(w.add(b"z", &big).is_err(), "count beyond the Rowset");
-    w.add(b"n", &one).unwrap();
-    let bytes = w.finish().unwrap();
+    assert!(
+        w.add(b"z", &big, &mut pages).is_err(),
+        "count beyond the Rowset"
+    );
+    w.add(b"n", &one.info().unwrap(), &mut pages).unwrap();
+    out.extend_from_slice(&one.bytes);
+    let tail = w.finish(&mut pages).unwrap();
+    let bytes = [out, pages, tail].concat();
     let f = verify_index_file(&bytes, FileKind::EqualityIndex).unwrap();
     assert_eq!(f.entry_count, 2, "refused terms left no trace");
     let mut pack = header(1);
@@ -468,8 +482,8 @@ fn encoders_refuse_what_decoders_would_and_writers_stay_unchanged() {
 fn an_empty_index_has_no_pages_and_round_trips() {
     for kind in [FileKind::TextIndex, FileKind::EqualityIndex] {
         let bs = if kind == FileKind::TextIndex { 128 } else { 0 };
-        let w = TermIndexWriter::new(kind, header(1), footer(1, bs, 0, 0, 0), 64).unwrap();
-        let f = verify_index_file(&w.finish().unwrap(), kind).unwrap();
+        let b = encode_term_index(kind, header(1), footer(1, bs, 0, 0, 0), 64, &[]).unwrap();
+        let f = verify_index_file(&b, kind).unwrap();
         assert_eq!(f.entry_count, 0);
     }
     let b = encode_numeric_index(header(1), footer(3, 2, 0, 0, 0), vec![]).unwrap();
@@ -547,11 +561,9 @@ proptest! {
         probes in proptest::collection::vec("[a-z]{1,12}", 0..50),
         page_bytes in 1u32..2_000,
     ) {
-        let mut w = TermIndexWriter::new(FileKind::EqualityIndex, header(1), footer(2, 0, 1000, 1, 0), page_bytes).unwrap();
-        for (i, t) in terms.iter().enumerate() {
-            w.add(t.as_bytes(), &encode_bitmap(&bitmap(&[i as u32]), 1000).unwrap()).unwrap();
-        }
-        let bytes = w.finish().unwrap();
+        let payloads: Vec<TermPayload> = (0..terms.len()).map(|i| encode_bitmap(&bitmap(&[i as u32]), 1000).unwrap()).collect();
+        let entries: Vec<(&[u8], &TermPayload)> = terms.iter().map(|t| t.as_bytes()).zip(&payloads).collect();
+        let bytes = encode_term_index(FileKind::EqualityIndex, header(1), footer(2, 0, 1000, 1, 0), page_bytes, &entries).unwrap();
         let f = verify_index_file(&bytes, FileKind::EqualityIndex).unwrap();
         let lex = lexicon(&bytes, &f);
         let pages: Vec<LexiconPage> = (0..lex.pages.len()).map(|i| page(&bytes, &lex, i, 1000)).collect();
@@ -640,9 +652,10 @@ proptest! {
                             continue;
                         }
                         let tl = skip_table_len(e.count, f.block_size).min(data.len());
-                        let e2 = TermEntry { len: data.len() as u32, crc: crc32c::crc32c(&data[..tl]), ..*e };
-                        if let Ok(skips) = decode_skip_table(&data[..tl], &e2, f.block_size, f.rowset_len) {
-                            let mut at = tl;
+                        let table = &data[data.len() - tl..];
+                        let e2 = TermEntry { len: data.len() as u32, crc: crc32c::crc32c(table), ..*e };
+                        if let Ok(skips) = decode_skip_table(table, &e2, f.block_size, f.rowset_len) {
+                            let mut at = 0;
                             for (j, s) in skips.iter().enumerate() {
                                 let end = (at + s.len as usize).min(data.len());
                                 let s2 = SkipEntry { crc: crc32c::crc32c(&data[at..end]), len: (end - at) as u32, ..*s };

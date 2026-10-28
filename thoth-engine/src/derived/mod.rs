@@ -18,8 +18,8 @@ mod metrics;
 
 pub use files::{DerivedFiles, RowsetReader};
 pub use index::{
-    intersect, IndexBuildError, IndexOutput, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder,
-    SegmentMatches,
+    intersect, IndexBuildError, IndexFile, IndexOutput, SegmentBuild, SegmentIndexBuild,
+    SegmentIndexBuilder, SegmentMatches,
 };
 pub use metrics::names as metric_names;
 

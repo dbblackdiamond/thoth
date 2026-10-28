@@ -23,19 +23,20 @@ mod vectors;
 pub use doc_key::DocKey;
 pub use docvalues::{
     decode_numeric_block, encode_numeric_index, Number, NumericBlockRef, NumericDirectory,
+    NumericIndexWriter,
 };
 pub use error::FormatError;
 pub use fields::FieldDictionary;
 pub use header::{FileHeader, FileKind, FORMAT_VERSION};
 pub use index::{
-    decode_bitmap, encode_bitmap, verify_index_file, IndexFooter, Lexicon, LexiconPage, PageRef,
-    TermEntry, TermIndexWriter, TermPayload,
+    decode_bitmap, encode_bitmap, encode_term_index, verify_index_file, IndexFooter, Lexicon,
+    LexiconPage, PageRef, PayloadInfo, TermEntry, TermIndexWriter, TermPayload,
 };
 pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload};
 pub use postings::{
     block_count, block_postings, decode_postings_block, decode_skip_table, encode_postings,
-    skip_table_bytes, skip_table_len, Posting, SkipEntry, SKIP_ENTRY_LEN,
+    skip_table_bytes, skip_table_len, Posting, PostingsWriter, SkipEntry, SKIP_ENTRY_LEN,
 };
 pub use projection::{FieldProjection, Projected, ProjectedValue, TAG_F32_LE_ARRAY};
 pub use record::{

@@ -8,7 +8,7 @@ use common::search::*;
 use common::*;
 use proptest::prelude::*;
 use std::ops::Bound;
-use thoth_engine::derived::{DerivedError, IndexBuildPool, Step};
+use thoth_engine::derived::{IndexBuildPool, Step};
 use thoth_engine::log::Shard;
 use thoth_engine::search::{
     AnalyzerConfig, FieldBoost, Filter, FilterValue, IndexDefinition, Number, Query, SearchError,
@@ -671,7 +671,7 @@ fn corrupt_truncated_and_misplaced_index_files_are_refused_on_read() {
 }
 
 #[test]
-fn an_exhausted_index_build_pool_backs_off_and_an_over_budget_build_publishes_nothing() {
+fn an_exhausted_index_build_pool_backs_off_and_building_resumes_once_it_has_room() {
     let h = harness_with(search_config(64));
     let shard = h.open_real();
     let s = searcher(&h, &shard);
@@ -690,44 +690,104 @@ fn an_exhausted_index_build_pool_backs_off_and_an_over_budget_build_publishes_no
     drop(held);
     derive_all(&mut d);
     assert_eq!(search_body(&s, "fox").len(), 1);
-
-    // A build whose entries outgrow its memory fails; the published Segments keep serving.
-    let mut c = search_config(64);
-    // The worker keeps two chunks and three blocks; each of the four definitions gets a
-    // quarter of the 2 KiB left: 512 B.
-    c.projection.chunk_bytes =
-        (c.memory.index_build_worker_bytes - 3 * c.pack.block_target_max_bytes - 2048) / 2;
-    c.validate().unwrap();
-    let h2 = harness_with(c);
-    let shard2 = h2.open_real();
-    let s2 = searcher(&h2, &shard2);
-    append(&shard2, "a", vec![put_doc("pk", &body("fox"))]).unwrap();
-    seal_now(&h2, &shard2);
-    let mut d2 = deriver_for(&h2, &shard2, &s2);
-    let manifest = shard2.pin().manifest().manifest_id;
-    let words: String = (0..400).map(|i| format!("w{i} ")).collect();
-    append(&shard2, "b", vec![put_doc("pk2", &body(&words))]).unwrap();
-    seal_now(&h2, &shard2);
-    derive_all_until_error(&mut d2);
-    assert_eq!(search_body(&s2, "fox").len(), 1, "the first Segment serves");
-    assert!(shard2.pin().manifest().manifest_id > manifest);
-    assert_eq!(
-        shard2.pin().manifest().segments.len(),
-        1,
-        "the oversized one is not published"
-    );
 }
 
-/// Steps until a step fails with an index build error, which it must.
-fn derive_all_until_error(d: &mut thoth_engine::derived::Deriver) {
-    loop {
-        match d.step() {
-            Ok(Step::Idle) => panic!("expected the over-budget build to fail"),
-            Ok(_) => {}
-            Err(DerivedError::IndexBuild { .. }) => return,
-            Err(e) => panic!("{e}"),
+/// Every index file of the Shard's Segments, by name.
+fn index_files(h: &Harness, shard: &Shard) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let pin = shard.pin();
+    pin.manifest()
+        .segments
+        .iter()
+        .flat_map(|s| s.indexes.iter().flat_map(|i| i.files.iter()))
+        .map(|f| (f.clone(), std::fs::read(h.root.join(f)).unwrap()))
+        .collect()
+}
+
+#[test]
+fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_writes() {
+    let mut tiny = search_config(2);
+    // The worker keeps two chunks and three blocks; each of the four definitions gets a
+    // quarter of the 4 KiB left, so it spills every few documents.
+    tiny.projection.chunk_bytes =
+        (tiny.memory.index_build_worker_bytes - 3 * tiny.pack.block_target_max_bytes - 4096) / 2;
+    tiny.validate().unwrap();
+    let ingest = |h: &Harness, shard: &Shard| {
+        for i in 0..60u64 {
+            let fields = [
+                (TITLE, Value::Text(WORDS[i as usize % WORDS.len()].into())),
+                (
+                    BODY,
+                    Value::Text(format!(
+                        "{} w{i} {} fox",
+                        WORDS[(i as usize * 7) % WORDS.len()],
+                        WORDS[(i as usize * 3) % WORDS.len()]
+                    )),
+                ),
+                (TAG, Value::Text(format!("t{}", i % 9))),
+                (NUM, Value::Integer((i as i64 % 17 - 8).into())),
+            ];
+            let mut batch = vec![put_doc(&format!("pk-{}", i % 23), &fields)];
+            if i % 11 == 6 {
+                batch.push(delete(&format!("pk-{}", (i + 5) % 23)));
+            }
+            append(shard, &format!("op-{i}"), batch).unwrap();
+            if i % 15 == 14 {
+                seal_now(h, shard);
+            }
         }
+    };
+    let mut runs = Vec::new();
+    let mut files = Vec::new();
+    for config in [search_config(2), tiny] {
+        let h = harness_with(config);
+        let telemetry = Telemetry::new();
+        let shard = h.open_real();
+        let s = telemetry.in_scope(|| searcher(&h, &shard));
+        ingest(&h, &shard);
+        let steps = derive_all(&mut deriver_for(&h, &shard, &s));
+        assert!(steps.iter().any(|s| matches!(s, Step::Merged { .. })));
+        runs.push(
+            telemetry
+                .snapshot()
+                .counter(thoth_engine::search::metric_names::INDEX_SPILL_RUNS, &[])
+                .unwrap(),
+        );
+        files.push(index_files(&h, &shard));
+        for name in std::fs::read_dir(h.root.join("indexes")).unwrap() {
+            let name = name.unwrap().file_name().into_string().unwrap();
+            assert!(!name.ends_with(".tmp"), "{name} left behind");
+        }
+        let tq = text_query("fox quick w7 dogs", &[(TITLE, 2.0), (BODY, 1.0)]);
+        let f = Filter::And(vec![
+            Filter::Not(Box::new(Filter::Eq {
+                field_id: TAG,
+                value: FilterValue::Text("t3".into()),
+            })),
+            Filter::Range {
+                field_id: NUM,
+                lower: Bound::Included(Number::Int(-4)),
+                upper: Bound::Unbounded,
+            },
+        ]);
+        let got = s
+            .search(&Query {
+                text: Some(tq.clone()),
+                filter: Some(f.clone()),
+                top_k: 1000,
+            })
+            .unwrap();
+        let mut want = bm25_reference(&shard, &h.config, &tq);
+        let allowed = filter_reference(&shard, Some(&f));
+        want.retain(|(k, _)| allowed.contains(k));
+        assert!(!want.is_empty());
+        assert_matches_reference(&got.hits, &want, "spilled");
     }
+    assert_eq!(runs[0], 0, "the default memory holds these Segments");
+    assert!(runs[1] > 20, "the tiny share spills: {} runs", runs[1]);
+    assert_eq!(
+        files[0], files[1],
+        "spilling changes no byte of any index file"
+    );
 }
 
 #[test]

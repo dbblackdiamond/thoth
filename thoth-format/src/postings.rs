@@ -1,4 +1,5 @@
-//! BM25 postings of one term: `skip table | blocks`, read block by block for block-max WAND.
+//! BM25 postings of one term: `blocks | skip table`, read block by block for block-max WAND.
+//! The skip table follows the blocks so a writer streams each block as it fills.
 //!
 //! The skip table has one entry per block of `block_size` postings (the last block holds the
 //! rest): `last_ordinal u32 | max_tf u32 | min_len u32 | len u32 | crc32c u32`. `max_tf` and
@@ -10,7 +11,8 @@
 //! the rest as gaps of at least 1. `len` is the document's field length in terms. Positions are
 //! not stored (the footer's reserved flag).
 use crate::codec::{check_crc, put_varint, Reader};
-use crate::index::{TermEntry, TermPayload};
+use crate::index::{PayloadInfo, TermEntry, TermPayload};
+use crate::limits::MAX_INDEX_BLOCK_ENTRIES;
 use crate::projection::behind_crc;
 use crate::FormatError;
 
@@ -68,71 +70,148 @@ pub fn skip_table_bytes(entry: &TermEntry, block_size: u32) -> Result<usize, For
     Ok(n)
 }
 
-/// Encodes a term's postings: strictly increasing ordinals below `rowset_len`, `1 <= tf <=
-/// len`. Runs the decoder over the result.
+/// Streams one term's postings: each block as it fills, then the skip table. Every block and
+/// the table are decoded before they are written (F9); a refused posting changes nothing.
+pub struct PostingsWriter {
+    block_size: u32,
+    rowset_len: u64,
+    block: Vec<u8>,
+    docs: usize,
+    max_tf: u32,
+    min_len: u32,
+    /// Last ordinal of the term, and of the blocks before the open one.
+    prev: Option<u32>,
+    prev_block: Option<u32>,
+    skips: Vec<SkipEntry>,
+    len: u64,
+    count: u32,
+}
+
+impl PostingsWriter {
+    pub fn new(block_size: u32, rowset_len: u64) -> Result<Self, FormatError> {
+        if !(1..=MAX_INDEX_BLOCK_ENTRIES).contains(&block_size) {
+            return bad("postings block size out of range");
+        }
+        Ok(Self {
+            block_size,
+            rowset_len,
+            block: Vec::new(),
+            docs: 0,
+            max_tf: 0,
+            min_len: u32::MAX,
+            prev: None,
+            prev_block: None,
+            skips: Vec::new(),
+            len: 0,
+            count: 0,
+        })
+    }
+
+    /// Adds the next posting; a filled block is appended to `out`.
+    pub fn push(&mut self, p: Posting, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        if self.prev.is_some_and(|q| q >= p.ordinal)
+            || u64::from(p.ordinal) >= self.rowset_len
+            || p.tf == 0
+            || p.len < p.tf
+            || self.count == u32::MAX
+        {
+            return bad(
+                "postings not strictly increasing, beyond the Rowset, or tf outside 1..=len",
+            );
+        }
+        match self.prev.filter(|_| self.docs > 0) {
+            None => put_varint(&mut self.block, p.ordinal),
+            Some(q) => put_varint(&mut self.block, p.ordinal - q),
+        }
+        put_varint(&mut self.block, p.tf);
+        put_varint(&mut self.block, p.len);
+        self.docs += 1;
+        self.count += 1;
+        self.max_tf = self.max_tf.max(p.tf);
+        self.min_len = self.min_len.min(p.len);
+        self.prev = Some(p.ordinal);
+        if self.docs == self.block_size as usize {
+            self.close_block(out)?;
+        }
+        Ok(())
+    }
+
+    fn close_block(&mut self, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        let skip = SkipEntry {
+            last_ordinal: self.prev.expect("a block holds a posting"),
+            max_tf: self.max_tf,
+            min_len: self.min_len,
+            len: self.block.len() as u32,
+            crc: crc32c::crc32c(&self.block),
+        };
+        decode_postings_block(&self.block, &skip, self.docs, self.prev_block)?;
+        out.extend_from_slice(&self.block);
+        self.len += self.block.len() as u64;
+        self.block.clear();
+        self.skips.push(skip);
+        (self.docs, self.max_tf, self.min_len) = (0, 0, u32::MAX);
+        self.prev_block = self.prev;
+        Ok(())
+    }
+
+    /// Bytes held: the open block and the skip entries so far.
+    pub fn heap_bytes(&self) -> usize {
+        self.block.capacity() + self.skips.capacity() * std::mem::size_of::<SkipEntry>()
+    }
+
+    /// Closes the last block and appends the skip table to `out`; what the lexicon records.
+    pub fn finish(mut self, out: &mut Vec<u8>) -> Result<PayloadInfo, FormatError> {
+        if self.docs > 0 {
+            self.close_block(out)?;
+        }
+        if self.count == 0 {
+            return bad("a term without postings");
+        }
+        let mut table = Vec::with_capacity(self.skips.len() * SKIP_ENTRY_LEN);
+        for s in &self.skips {
+            for v in [s.last_ordinal, s.max_tf, s.min_len, s.len, s.crc] {
+                table.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let len = u32::try_from(self.len + table.len() as u64)
+            .map_err(|_| FormatError::Malformed("postings beyond 4 GiB"))?;
+        let info = PayloadInfo {
+            len,
+            count: self.count,
+            crc: crc32c::crc32c(&table),
+        };
+        let entry = TermEntry {
+            offset: 0,
+            len,
+            count: info.count,
+            crc: info.crc,
+        };
+        decode_skip_table(&table, &entry, self.block_size, self.rowset_len)?;
+        out.extend_from_slice(&table);
+        Ok(info)
+    }
+}
+
+/// A term's whole postings in one buffer, through [`PostingsWriter`].
 pub fn encode_postings(
     postings: &[Posting],
     block_size: u32,
     rowset_len: u64,
 ) -> Result<TermPayload, FormatError> {
-    if block_size == 0 || u32::try_from(postings.len()).is_err() || postings.is_empty() {
-        return bad("postings empty, too many, or a zero block size");
+    let mut w = PostingsWriter::new(block_size, rowset_len)?;
+    let mut bytes = Vec::new();
+    for p in postings {
+        w.push(*p, &mut bytes)?;
     }
-    let mut table = Vec::with_capacity(skip_table_len(postings.len() as u32, block_size));
-    let mut blocks = Vec::new();
-    for block in postings.chunks(block_size as usize) {
-        let start = blocks.len();
-        let mut prev: Option<u32> = None;
-        for p in block {
-            match prev {
-                None => put_varint(&mut blocks, p.ordinal),
-                Some(q) => put_varint(&mut blocks, p.ordinal.wrapping_sub(q)),
-            }
-            put_varint(&mut blocks, p.tf);
-            put_varint(&mut blocks, p.len);
-            prev = Some(p.ordinal);
-        }
-        let bytes = &blocks[start..];
-        let entry = SkipEntry {
-            last_ordinal: block[block.len() - 1].ordinal,
-            max_tf: block.iter().map(|p| p.tf).max().expect("non-empty"),
-            min_len: block.iter().map(|p| p.len).min().expect("non-empty"),
-            len: bytes.len() as u32,
-            crc: crc32c::crc32c(bytes),
-        };
-        for v in [
-            entry.last_ordinal,
-            entry.max_tf,
-            entry.min_len,
-            entry.len,
-            entry.crc,
-        ] {
-            table.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    let crc = crc32c::crc32c(&table);
-    table.extend_from_slice(&blocks);
-    let payload = TermPayload {
-        count: postings.len() as u32,
-        crc,
-        bytes: table,
-    };
-    let entry = TermEntry {
-        offset: 0,
-        len: u32::try_from(payload.bytes.len())
-            .map_err(|_| FormatError::Malformed("postings beyond 4 GiB"))?,
-        count: payload.count,
-        crc,
-    };
-    // The decoder's checks: never write what it would refuse (F9).
-    let decoded = decode_all(&payload.bytes, &entry, block_size, rowset_len)?;
-    if decoded != postings {
-        return bad("postings not strictly increasing or with tf outside 1..=len");
-    }
-    Ok(payload)
+    let info = w.finish(&mut bytes)?;
+    Ok(TermPayload {
+        bytes,
+        count: info.count,
+        crc: info.crc,
+    })
 }
 
-/// Decodes a term's skip table, `table` being the first [`skip_table_len`] bytes of its payload.
+/// Decodes a term's skip table, `table` being the last [`skip_table_len`] bytes of its payload.
 pub fn decode_skip_table(
     table: &[u8],
     entry: &TermEntry,
@@ -241,9 +320,10 @@ fn decode_all(
         return bad("postings length disagrees with its term");
     }
     let table_len = skip_table_bytes(entry, block_size)?;
-    let skips = decode_skip_table(&payload[..table_len], entry, block_size, rowset_len)?;
+    let table = &payload[payload.len() - table_len..];
+    let skips = decode_skip_table(table, entry, block_size, rowset_len)?;
     let mut out = Vec::with_capacity(entry.count as usize);
-    let mut at = table_len;
+    let mut at = 0;
     let mut prev = None;
     for (i, s) in skips.iter().enumerate() {
         let end = at + s.len as usize;

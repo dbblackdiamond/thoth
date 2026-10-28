@@ -436,12 +436,31 @@ fn walk_fst(bytes: &[u8], max_keys: usize) -> Option<Vec<(Vec<u8>, u64)>> {
     Some(out)
 }
 
-/// One term's payload, ready for [`TermIndexWriter::add`].
+/// What the lexicon records of a term's payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadInfo {
+    pub len: u32,
+    pub count: u32,
+    pub crc: u32,
+}
+
+/// One term's whole payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermPayload {
     pub bytes: Vec<u8>,
     pub count: u32,
     pub crc: u32,
+}
+
+impl TermPayload {
+    pub fn info(&self) -> Result<PayloadInfo, FormatError> {
+        Ok(PayloadInfo {
+            len: u32::try_from(self.bytes.len())
+                .map_err(|_| FormatError::Malformed("term payload beyond 4 GiB"))?,
+            count: self.count,
+            crc: self.crc,
+        })
+    }
 }
 
 /// Encodes a non-empty equality bitmap of ordinals below `rowset_len`.
@@ -453,12 +472,20 @@ pub fn encode_bitmap(bitmap: &RoaringBitmap, rowset_len: u64) -> Result<TermPayl
     bitmap
         .serialize_into(&mut bytes)
         .expect("writing to a Vec cannot fail");
-    let crc = crc32c::crc32c(&bytes);
-    Ok(TermPayload {
-        bytes,
+    let p = TermPayload {
+        crc: crc32c::crc32c(&bytes),
         count: bitmap.len() as u32,
-        crc,
-    })
+        bytes,
+    };
+    let info = p.info()?;
+    let entry = TermEntry {
+        offset: 0,
+        len: info.len,
+        count: info.count,
+        crc: info.crc,
+    };
+    decode_bitmap(&p.bytes, &entry, rowset_len)?;
+    Ok(p)
 }
 
 /// Decodes an equality term's bitmap: canonical bytes, its entry's cardinality, inside the Rowset.
@@ -487,14 +514,19 @@ struct OpenPage {
     first_payload: u64,
 }
 
-/// Writes a term index: terms in strictly increasing byte order, each with its payload, then
-/// pages of about `page_bytes`, the directory and the footer.
+/// Streams a term index: the header, then each term's payload as the caller writes it, in
+/// strictly increasing key order, then the pages, then [`TermIndexWriter::finish`]'s
+/// directory and footer. The writer holds only the open page and the directory; closed pages
+/// go to the caller, who writes them after every payload. Each page, the directory and the
+/// footer are decoded before they are handed out (F9).
 pub struct TermIndexWriter {
     kind: FileKind,
+    header: FileHeader,
     footer: IndexFooter,
     page_bytes: usize,
-    out: Vec<u8>,
-    pages: Vec<u8>,
+    /// Offset of the next payload.
+    payload_end: u64,
+    pages_len: u64,
     dir: Vec<u8>,
     page_count: u32,
     page: Option<OpenPage>,
@@ -515,10 +547,11 @@ impl TermIndexWriter {
         }
         Ok(Self {
             kind,
+            header,
             footer,
             page_bytes: page_bytes as usize,
-            out: header.encode(kind).to_vec(),
-            pages: Vec::new(),
+            payload_end: FileHeader::LEN as u64,
+            pages_len: 0,
             dir: Vec::new(),
             page_count: 0,
             page: None,
@@ -526,29 +559,35 @@ impl TermIndexWriter {
         })
     }
 
-    /// Adds the next term. A refused term leaves the writer as it was.
-    pub fn add(&mut self, key: &[u8], payload: &TermPayload) -> Result<(), FormatError> {
+    pub fn header_bytes(&self) -> [u8; FileHeader::LEN] {
+        self.header.encode(self.kind)
+    }
+
+    /// Records the next term, whose payload the caller writes after the previous one. A page
+    /// that closes is appended to `pages`. A refused term leaves the writer as it was.
+    pub fn add(
+        &mut self,
+        key: &[u8],
+        info: &PayloadInfo,
+        pages: &mut Vec<u8>,
+    ) -> Result<(), FormatError> {
         if key.is_empty() || key.len() > MAX_TERM_BYTES {
             return bad("lexicon key empty or beyond MAX_TERM_BYTES");
         }
         if self.last_key.as_deref().is_some_and(|k| k >= key) {
             return bad("lexicon keys not strictly increasing");
         }
-        if payload.bytes.is_empty()
-            || u32::try_from(payload.bytes.len()).is_err()
-            || payload.count == 0
-            || u64::from(payload.count) > self.footer.rowset_len
-        {
-            return bad("term payload empty, too large or beyond its Rowset");
+        if info.len == 0 || info.count == 0 || u64::from(info.count) > self.footer.rowset_len {
+            return bad("term payload empty or beyond its Rowset");
         }
         let full = self
             .page
             .as_ref()
             .is_some_and(|p| p.fst.bytes_written() as usize + p.entries.len() >= self.page_bytes);
         if full {
-            self.close_page();
+            self.close_page(pages)?;
         }
-        let first_payload = self.out.len() as u64;
+        let first_payload = self.payload_end;
         let page = self.page.get_or_insert_with(|| OpenPage {
             fst: fst::MapBuilder::memory(),
             entries: Vec::new(),
@@ -560,49 +599,100 @@ impl TermIndexWriter {
             .insert(key, u64::from(page.terms))
             .expect("keys arrive in order");
         page.terms += 1;
-        for v in [payload.bytes.len() as u32, payload.count, payload.crc] {
+        for v in [info.len, info.count, info.crc] {
             page.entries.extend_from_slice(&v.to_le_bytes());
         }
-        self.out.extend_from_slice(&payload.bytes);
+        self.payload_end += u64::from(info.len);
         self.last_key = Some(key.to_vec());
         self.footer.entry_count += 1;
         Ok(())
     }
 
-    fn close_page(&mut self) {
-        let Some(p) = self.page.take() else { return };
+    fn close_page(&mut self, pages: &mut Vec<u8>) -> Result<(), FormatError> {
+        let Some(p) = self.page.take() else {
+            return Ok(());
+        };
         let mut bytes = p.fst.into_inner().expect("writing to a Vec cannot fail");
         bytes.extend_from_slice(&p.entries);
+        let page = PageRef {
+            first_key: p.first_key,
+            term_count: p.terms,
+            offset: 0,
+            len: u32::try_from(bytes.len())
+                .map_err(|_| FormatError::Malformed("lexicon page beyond 4 GiB"))?,
+            crc: crc32c::crc32c(&bytes),
+            first_payload: p.first_payload,
+        };
+        LexiconPage::decode(
+            &bytes,
+            &page,
+            None,
+            self.payload_end,
+            self.footer.rowset_len,
+        )?;
         self.dir
-            .extend_from_slice(&(p.first_key.len() as u16).to_le_bytes());
-        self.dir.extend_from_slice(&p.first_key);
-        self.dir.extend_from_slice(&p.terms.to_le_bytes());
+            .extend_from_slice(&(page.first_key.len() as u16).to_le_bytes());
+        self.dir.extend_from_slice(&page.first_key);
+        self.dir.extend_from_slice(&page.term_count.to_le_bytes());
+        self.dir.extend_from_slice(&page.len.to_le_bytes());
+        self.dir.extend_from_slice(&page.crc.to_le_bytes());
         self.dir
-            .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        self.dir
-            .extend_from_slice(&crc32c::crc32c(&bytes).to_le_bytes());
-        self.dir.extend_from_slice(&p.first_payload.to_le_bytes());
-        self.pages.extend_from_slice(&bytes);
+            .extend_from_slice(&page.first_payload.to_le_bytes());
+        pages.extend_from_slice(&bytes);
+        self.pages_len += bytes.len() as u64;
         self.page_count += 1;
+        Ok(())
     }
 
-    /// The whole file, checked by the decoder before it is returned.
-    pub fn finish(mut self) -> Result<Vec<u8>, FormatError> {
-        self.close_page();
-        let mut out = self.out;
-        self.footer.pages_offset = out.len() as u64;
-        out.extend_from_slice(&self.pages);
+    /// Bytes held: the open page and the directory.
+    pub fn heap_bytes(&self) -> usize {
+        self.dir.capacity()
+            + self
+                .page
+                .as_ref()
+                .map_or(0, |p| p.fst.bytes_written() as usize + p.entries.capacity())
+    }
+
+    /// Closes the last page into `pages`; returns the directory and footer, which end the file.
+    pub fn finish(mut self, pages: &mut Vec<u8>) -> Result<Vec<u8>, FormatError> {
+        self.close_page(pages)?;
         let mut dir = self.page_count.to_le_bytes().to_vec();
         dir.extend_from_slice(&self.dir);
-        self.footer.dir_offset = out.len() as u64;
-        self.footer.dir_len = u32::try_from(dir.len())
+        let f = &mut self.footer;
+        f.pages_offset = self.payload_end;
+        f.dir_offset = self.payload_end + self.pages_len;
+        f.dir_len = u32::try_from(dir.len())
             .map_err(|_| FormatError::Malformed("lexicon directory beyond 4 GiB"))?;
-        self.footer.dir_crc = crc32c::crc32c(&dir);
-        out.extend_from_slice(&dir);
-        out.extend_from_slice(&self.footer.encode());
-        verify_index_file(&out, self.kind)?;
-        Ok(out)
+        f.dir_crc = crc32c::crc32c(&dir);
+        let footer = f.encode();
+        let file_len = f.dir_offset + u64::from(f.dir_len) + IndexFooter::LEN as u64;
+        let checked = IndexFooter::decode(&footer, file_len, self.kind)?;
+        Lexicon::decode(&dir, &checked)?;
+        dir.extend_from_slice(&footer);
+        Ok(dir)
     }
+}
+
+/// A whole term index in one buffer: what tests and small indexes use.
+pub fn encode_term_index(
+    kind: FileKind,
+    header: FileHeader,
+    footer: IndexFooter,
+    page_bytes: u32,
+    terms: &[(&[u8], &TermPayload)],
+) -> Result<Vec<u8>, FormatError> {
+    let mut w = TermIndexWriter::new(kind, header, footer, page_bytes)?;
+    let mut out = w.header_bytes().to_vec();
+    let mut pages = Vec::new();
+    for (key, payload) in terms {
+        w.add(key, &payload.info()?, &mut pages)?;
+        out.extend_from_slice(&payload.bytes);
+    }
+    let tail = w.finish(&mut pages)?;
+    out.extend_from_slice(&pages);
+    out.extend_from_slice(&tail);
+    verify_index_file(&out, kind)?;
+    Ok(out)
 }
 
 fn piece(bytes: &[u8], offset: u64, len: u64) -> Result<&[u8], FormatError> {
