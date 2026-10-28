@@ -347,11 +347,11 @@ impl Writer {
             .pin()
             .expect("a manifest was just published");
         let reader: Arc<dyn FsFile> = Arc::from(fs.open(&shared.paths.active)?);
-        let mut view = shared.view.write().unwrap_or_else(|p| p.into_inner());
+        // The new active log, its index and committed length always go in together. The pin
+        // only if no newer manifest (which also lists this Pack) was published meanwhile.
+        let view = shared.advance_view(pin, Some(reader));
         self.file = file;
         self.header = next;
-        view.pin = pin;
-        view.active = reader;
         shared.active_index().clear();
         shared
             .committed
