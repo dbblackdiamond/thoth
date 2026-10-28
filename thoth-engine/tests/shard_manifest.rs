@@ -272,3 +272,172 @@ fn gc_after_a_committed_seal_whose_publish_failed_keeps_the_pack() {
         assert_eq!(&got.payload, payload.as_bytes());
     }
 }
+
+/// Blocks the first `open` of the active log once armed. A seal opens the new active log for
+/// readers between publishing its manifest and swapping the readers' view, so this holds a
+/// seal exactly there.
+struct HoldActiveOpen {
+    inner: std::sync::Arc<dyn thoth_engine::fs::Fs>,
+    armed: std::sync::atomic::AtomicBool,
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl thoth_engine::fs::Fs for HoldActiveOpen {
+    fn create(
+        &self,
+        p: &std::path::Path,
+    ) -> Result<Box<dyn thoth_engine::fs::FsFile>, thoth_engine::fs::FsError> {
+        self.inner.create(p)
+    }
+    fn open(
+        &self,
+        p: &std::path::Path,
+    ) -> Result<Box<dyn thoth_engine::fs::FsFile>, thoth_engine::fs::FsError> {
+        if p.ends_with("docs/active.log")
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.entered
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            self.release.lock().unwrap().take().unwrap().recv().unwrap();
+        }
+        self.inner.open(p)
+    }
+    fn open_append(
+        &self,
+        p: &std::path::Path,
+    ) -> Result<Box<dyn thoth_engine::fs::FsFile>, thoth_engine::fs::FsError> {
+        self.inner.open_append(p)
+    }
+    fn rename(
+        &self,
+        a: &std::path::Path,
+        b: &std::path::Path,
+    ) -> Result<(), thoth_engine::fs::FsError> {
+        self.inner.rename(a, b)
+    }
+    fn remove(&self, p: &std::path::Path) -> Result<(), thoth_engine::fs::FsError> {
+        self.inner.remove(p)
+    }
+    fn list(&self, p: &std::path::Path) -> Result<Vec<String>, thoth_engine::fs::FsError> {
+        self.inner.list(p)
+    }
+    fn create_dir_all(&self, p: &std::path::Path) -> Result<(), thoth_engine::fs::FsError> {
+        self.inner.create_dir_all(p)
+    }
+    fn sync_dir(&self, p: &std::path::Path) -> Result<(), thoth_engine::fs::FsError> {
+        self.inner.sync_dir(p)
+    }
+}
+
+type Hold = (
+    std::sync::Arc<HoldActiveOpen>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+);
+
+fn hold_active_open() -> Hold {
+    use std::sync::{mpsc, Arc, Mutex};
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let fs = Arc::new(HoldActiveOpen {
+        inner: Arc::new(thoth_engine::fs::RealFs),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    (fs, entered, release)
+}
+
+#[test]
+fn a_replay_between_a_seals_publish_and_its_view_swap_visits_each_record_once() {
+    use std::sync::atomic::Ordering;
+    use thoth_engine::manifest::ManifestDelta;
+    let h = harness_with(sealing_config());
+    let (fs, entered, release) = hold_active_open();
+    let shard = h.open(fs.clone());
+    let release = release;
+    append(&shard, "a", vec![put("a", b"1")]).unwrap();
+    let committed = shard.committed_seq();
+    fs.armed.store(true, Ordering::SeqCst);
+    h.clock.advance(h.config.log.seal_age);
+    entered.recv().unwrap();
+    // The view now pins a manifest listing the new Pack, with the old active log and its
+    // committed length: both hold the sealed records.
+    shard.publish(ManifestDelta::default()).unwrap();
+    let mut seqs = Vec::new();
+    shard.replay(1, |r| seqs.push(r.seq)).unwrap();
+    assert_eq!(
+        seqs,
+        (1..=committed).collect::<Vec<_>>(),
+        "each record once, in order"
+    );
+    release.send(()).unwrap();
+}
+
+#[test]
+fn a_publish_between_a_seals_manifest_and_its_view_swap_keeps_the_newest_pin_and_the_new_active_log(
+) {
+    use std::sync::atomic::Ordering;
+    use thoth_engine::manifest::ManifestDelta;
+    let h = harness_with(sealing_config());
+    let (fs, entered, release) = hold_active_open();
+    let shard = h.open(fs.clone());
+    // Declared after the Shard so it drops first: a failed assertion inside the window
+    // releases the seal instead of hanging the Shard's drop.
+    let release = release;
+    append(&shard, "before", vec![put("sealed", b"in the Pack")]).unwrap();
+    let before_seal = shard.view_manifest_id();
+    fs.armed.store(true, Ordering::SeqCst);
+    h.clock.advance(h.config.log.seal_age);
+    entered.recv().unwrap();
+    // The seal has published its manifest and not yet swapped the view.
+    let seal_manifest = shard.pin().manifest().manifest_id;
+    assert!(seal_manifest > before_seal);
+    assert_eq!(
+        shard.view_manifest_id(),
+        before_seal,
+        "the seal has not swapped yet"
+    );
+    let newer = shard.publish(ManifestDelta::default()).unwrap();
+    assert_eq!(shard.view_manifest_id(), newer.manifest_id);
+    release.send(()).unwrap();
+    // The writer finishes the seal before it takes the next Batch.
+    append(&shard, "after", vec![put("tail", b"in the new active log")]).unwrap();
+    assert_eq!(
+        shard.view_manifest_id(),
+        newer.manifest_id,
+        "the seal's older pin did not replace the newer one"
+    );
+    assert_eq!(shard.packs().len(), 1);
+    assert_eq!(
+        shard
+            .get(b"tail")
+            .unwrap()
+            .expect("read from the new active log")
+            .payload,
+        b"in the new active log"
+    );
+    assert_eq!(
+        shard.get(b"sealed").unwrap().unwrap().payload,
+        b"in the Pack"
+    );
+
+    // The pins the view let go (its own old one, and the seal's never installed) are released:
+    // once two later publishes make them neither current nor predecessor, GC deletes them.
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.gc().unwrap();
+    let kept = manifests(&h);
+    for gone in [before_seal, seal_manifest, newer.manifest_id] {
+        assert!(
+            !kept.contains(&format!("MANIFEST-{gone:06}")),
+            "MANIFEST-{gone:06} is still pinned: {kept:?}"
+        );
+    }
+}

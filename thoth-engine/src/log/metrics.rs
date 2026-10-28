@@ -61,11 +61,7 @@ pub(crate) struct LogMetrics {
     pub sync_seconds: Histogram,
     pub syncs: Counter,
     pub sync_micros: Counter,
-    pub backlog: Gauge,
     pub active_bytes: Gauge,
-    pub ingest_pool: Gauge,
-    /// Seal working buffers are charged to the compaction pool: sealing is a canonical rewrite.
-    pub seal_pool: Gauge,
     pub seal_peak: Gauge,
     pub seals: Counter,
     pub ops_swept: Counter,
@@ -86,10 +82,7 @@ impl LogMetrics {
             sync_seconds: metrics::histogram!(SYNC_SECONDS),
             syncs: metrics::counter!(SYNCS),
             sync_micros: metrics::counter!(SYNC_MICROS),
-            backlog: metrics::gauge!(BACKLOG_BATCHES),
             active_bytes: metrics::gauge!(ACTIVE_BYTES),
-            ingest_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Ingest.name()),
-            seal_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
             seal_peak: metrics::gauge!(SEAL_PEAK_BYTES),
             seals: metrics::counter!(SEALS),
             ops_swept: metrics::counter!(OPS_SWEPT),
@@ -104,9 +97,8 @@ impl LogMetrics {
 }
 
 /// A hard budget of units (bytes or Batches). Acquiring waits until enough units are free; the
-/// gauge reports the units held.
-///
-/// shortcut: budgets are per Shard; share one per engine once an engine hosts several Shards.
+/// gauge reports the units held. One per [`super::Engine`], shared by its Shards. Fair: the
+/// semaphore serves waiters first come first served, whichever Shard they belong to.
 #[derive(Clone)]
 pub(crate) struct Budget {
     sem: Arc<Semaphore>,

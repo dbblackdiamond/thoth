@@ -4,14 +4,12 @@
 //! Keys: `o | op_id` -> `payload_hash 32 | first_seq u64 | last_seq u64 | committed_at_ms u64`
 //! (LE); `e | committed_at_ms u64 BE | op_id` -> empty, the expiry index the sweep walks; `m` ->
 //! the last Seq applied (LE), written in the same fjall batch as the entries it covers.
+use super::engine::EngineInner;
 use super::pk::PkWrites;
 use super::{Ack, AppendError, LogError, Shared};
-use crate::config::EngineConfig;
-use fjall::{
-    Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch as WriteBatch, PersistMode,
-};
+use fjall::{Database, Keyspace, OwnedWriteBatch as WriteBatch, PersistMode};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use thoth_format::{DocKey, RecordBody};
 use tokio::sync::oneshot;
@@ -70,26 +68,16 @@ fn failed(e: fjall::Error) -> AppendError {
 }
 
 impl OpDirectory {
-    /// The fjall journal is persisted manually: the Canonical log is the authority, and
-    /// [`catch_up`] replays whatever the directory lost.
-    pub fn open(path: &Path, config: &EngineConfig) -> Result<Self, LogError> {
-        // The op cache budget is split between fjall's block cache and the memtable.
-        let half = config.memory.op_cache_bytes / 2;
-        let db = Database::builder(path)
-            .cache_size(half)
-            .manual_journal_persist(true)
-            .worker_threads(config.log.op_directory_worker_threads as usize)
-            .open()?;
-        let ops = db.keyspace("ops", || {
-            KeyspaceCreateOptions::default().max_memtable_size(half)
-        })?;
-        Ok(Self {
-            path: path.to_owned(),
-            db,
+    /// `ops` is this Shard's keyspace in the Engine's Database, whose journal is persisted
+    /// manually: the Canonical log is the authority, and [`catch_up`] replays what it lost.
+    pub fn new(engine: &EngineInner, ops: Keyspace) -> Self {
+        Self {
+            path: engine.path.clone(),
+            db: engine.db.clone(),
             ops,
-            retention_ms: config.log.op_id_retention.as_millis() as u64,
+            retention_ms: engine.config.log.op_id_retention.as_millis() as u64,
             inflight: Mutex::default(),
-        })
+        }
     }
 
     pub fn applied_seq(&self) -> Result<u64, LogError> {
@@ -234,7 +222,8 @@ impl OpDirectory {
         Ok((swept, examined))
     }
 
-    /// Makes the directory durable, so the next open replays only the active log.
+    /// Makes the directory durable, so the next open replays only the active log. The journal
+    /// is the Engine's, so this syncs every Shard's directory writes so far.
     pub fn persist(&self) -> Result<(), fjall::Error> {
         self.db.persist(PersistMode::SyncData)
     }
@@ -280,11 +269,11 @@ pub(crate) fn catch_up(
             pk_seq: Option<u64>,
             batches: usize,
         }
-        let flush = |c: &mut Chunk| -> Result<(), fjall::Error> {
+        let flush = |c: &mut Chunk| -> Result<(), LogError> {
             if c.ops_seq.is_none() && c.pk_seq.is_none() {
                 return Ok(());
             }
-            pk.wait_for_room();
+            shared.engine.wait_for_room()?;
             let mut batch = ops.database().batch();
             if let Some(seq) = c.ops_seq {
                 let outcomes: Vec<_> = c
@@ -299,7 +288,7 @@ pub(crate) fn catch_up(
             }
             *c = Chunk::default();
             ops.commit(batch)?;
-            pk.note_batch();
+            shared.engine.note_batch();
             Ok(())
         };
         let mut c = Chunk::default();
@@ -343,7 +332,7 @@ pub(crate) fn catch_up(
                         c.batches += 1;
                         replayed += 1;
                         if c.batches >= chunk {
-                            result = flush(&mut c).map_err(LogError::from).and_then(|()| {
+                            result = flush(&mut c).and_then(|()| {
                                 Ok(shared.fs.crash_point("ops.catch_up_flushed")?)
                             });
                         }
