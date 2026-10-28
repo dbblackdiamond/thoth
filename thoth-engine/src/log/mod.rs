@@ -221,13 +221,20 @@ impl Shared {
                 &mut filtered,
             )?;
         }
-        if committed.seq >= from_seq {
+        // Between a seal's publish and its view swap, a newer pin may already list the Pack
+        // while the old active log still holds its records: read each Seq from one place.
+        let sealed = pin.manifest().canonical_checkpoint();
+        if committed.seq >= from_seq.max(sealed + 1) {
             active::scan(
                 &*active,
                 &self.paths.active,
                 committed.len,
                 self.read_chunk,
-                &mut filtered,
+                &mut |r: &LogRecord| {
+                    if r.seq > sealed {
+                        filtered(r)
+                    }
+                },
             )?;
         }
         Ok(())
