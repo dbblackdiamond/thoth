@@ -1,7 +1,8 @@
 //! Power cuts at every occurrence of every named crash point a compaction reaches (the output
-//! id reservation's seal, the outputs' staging and renames, the manifest publish and the GC
-//! after it), and at every filesystem operation of each kind it performs, each also with a
-//! seeded subset of unsynced namespace operations surviving. Recovery yields the old or the new
+//! id reservation's seal or rotation, the outputs' staging and renames, the manifest publish, one
+//! more publish, and the GC that then deletes the inputs), and at every filesystem operation of
+//! each kind it performs, each also with a seeded subset of unsynced namespace operations
+//! surviving. Recovery yields the old or the new
 //! Pack set, `get` of every key is unchanged, Seq coverage stays gapless, and a PK directory
 //! rebuilt from the Packs agrees.
 mod common;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::{FaultFs, Fs, OpKind};
 use thoth_engine::log::{PackInfo, Shard};
+use thoth_engine::manifest::ManifestDelta;
 
 fn crash_config() -> EngineConfig {
     let mut c = small_config();
@@ -37,7 +39,9 @@ fn gets(shard: &Shard) -> Gets {
 }
 
 /// Four rounds of rewrites with deletes, then a flushed PK directory: every Pack is eligible.
-fn setup(h: &Harness, fs: Arc<dyn Fs>) -> (Shard, Vec<PackInfo>, Gets) {
+/// With `empty_active`, an age seal first empties the active log, so the id reservation rotates
+/// it instead of sealing.
+fn setup(h: &Harness, fs: Arc<dyn Fs>, empty_active: bool) -> (Shard, Vec<PackInfo>, Gets) {
     let shard = h.open(fs);
     for r in 0..4 {
         for k in 0..KEYS {
@@ -53,6 +57,12 @@ fn setup(h: &Harness, fs: Arc<dyn Fs>) -> (Shard, Vec<PackInfo>, Gets) {
         let deletes = (0..KEYS).step_by(3).map(|k| delete(&format!("pk-{k}")));
         append(&shard, &format!("r{r}-del"), deletes.collect()).unwrap();
     }
+    if empty_active {
+        append(&shard, "filler", vec![delete("never-written")]).unwrap();
+        let n = shard.packs().len();
+        h.clock.advance(h.config.log.seal_age);
+        eventually("an age seal", || shard.packs().len() > n);
+    }
     shard.flush_pk_directory().unwrap();
     let packs = shard.packs();
     assert!(packs.len() >= 2, "{packs:?}");
@@ -60,11 +70,12 @@ fn setup(h: &Harness, fs: Arc<dyn Fs>) -> (Shard, Vec<PackInfo>, Gets) {
     (shard, packs, before)
 }
 
-/// Compacts every Pack (the oldest included, so tombstones are dropped too), then GCs; either
-/// may hit the armed fault.
+/// Compacts every Pack (the oldest included, so tombstones are dropped too), publishes once
+/// more so the inputs' manifest is no longer the predecessor GC keeps, then GCs, which deletes
+/// the inputs. Any step may hit the armed fault.
 fn compact(shard: &Shard, inputs: &[PackInfo]) {
     let ids: Vec<u64> = inputs.iter().map(|p| p.pack_id).collect();
-    if shard.compact_packs(&ids).is_ok() {
+    if shard.compact_packs(&ids).is_ok() && shard.publish(ManifestDelta::default()).is_ok() {
         let _ = shard.gc();
     }
 }
@@ -135,58 +146,66 @@ fn par_for_each<T: Sync>(cases: &[T], run: impl Fn(&T) + Sync) {
 
 #[test]
 fn a_crash_at_every_named_crash_point_of_a_compaction_recovers_the_old_or_the_new_packs() {
-    // Baseline: which points a compaction and its GC reach, and how often.
-    let hits: Vec<(String, u64)> = {
-        let h = harness_with(crash_config());
-        let fault = fault_fs(None);
-        let (shard, inputs, _) = setup(&h, fault.clone());
-        let seen = |f: &FaultFs| -> BTreeMap<String, u64> {
-            f.crash_points_seen()
+    let mut cases: Vec<(bool, String, u64, Option<u64>)> = Vec::new();
+    for empty_active in [false, true] {
+        // Baseline: which points a compaction, its GC and the setup's variant reach, how often.
+        let hits: Vec<(String, u64)> = {
+            let h = harness_with(crash_config());
+            let fault = fault_fs(None);
+            let (shard, inputs, _) = setup(&h, fault.clone(), empty_active);
+            let seen = |f: &FaultFs| -> BTreeMap<String, u64> {
+                f.crash_points_seen()
+                    .into_iter()
+                    .map(|p| {
+                        let n = f.crash_point_hits(&p);
+                        (p, n)
+                    })
+                    .collect()
+            };
+            let start = seen(&fault);
+            compact(&shard, &inputs);
+            seen(&fault)
                 .into_iter()
-                .map(|p| {
-                    let n = f.crash_point_hits(&p);
-                    (p, n)
+                .map(|(p, n)| {
+                    let d = n - start.get(&p).copied().unwrap_or(0);
+                    (p, d)
                 })
+                .filter(|(_, d)| *d > 0)
                 .collect()
         };
-        let start = seen(&fault);
-        compact(&shard, &inputs);
-        seen(&fault)
-            .into_iter()
-            .map(|(p, n)| {
-                let d = n - start.get(&p).copied().unwrap_or(0);
-                (p, d)
-            })
-            .filter(|(_, d)| *d > 0)
-            .collect()
-    };
-    for expected in [
-        "seal.segments_synced",
-        "active.renamed",
-        "compaction.pack_synced",
-        "compaction.dir_synced",
-        "compaction.dir_renamed",
-        "compaction.dirs_synced",
-        "compaction.pack_renamed",
-        "compaction.segments_synced",
-        "manifest.synced",
-        "current.renamed",
-        "gc.segments_synced",
-    ] {
-        assert!(
-            hits.iter().any(|(p, _)| p == expected),
-            "{expected} reached: {hits:?}"
+        let reached = |p: &str| hits.iter().any(|(q, _)| q == p);
+        for expected in [
+            "active.renamed",
+            "compaction.pack_synced",
+            "compaction.dir_synced",
+            "compaction.dir_renamed",
+            "compaction.dirs_synced",
+            "compaction.pack_renamed",
+            "compaction.segments_synced",
+            "manifest.synced",
+            "current.renamed",
+            "gc.pack_removed",
+            "gc.dir_removed",
+            "gc.segments_synced",
+        ] {
+            assert!(reached(expected), "{expected} reached: {hits:?}");
+        }
+        assert_eq!(
+            reached("seal.segments_synced"),
+            !empty_active,
+            "the reservation seals a non-empty active log and rotates an empty one: {hits:?}"
         );
+        for (p, n) in hits {
+            for k in 1..=n {
+                cases.extend(SEEDS.map(|seed| (empty_active, p.clone(), k, seed)));
+            }
+        }
     }
-    let cases: Vec<(&str, u64, Option<u64>)> = hits
-        .iter()
-        .flat_map(|(p, n)| (1..=*n).flat_map(move |k| SEEDS.map(|seed| (&p[..], k, seed))))
-        .collect();
-    par_for_each(&cases, |&(point, k, seed)| {
-        let what = format!("{point} #{k}, entry seed {seed:?}");
+    par_for_each(&cases, |(empty_active, point, k, seed)| {
+        let what = format!("{point} #{k}, entry seed {seed:?}, empty active log {empty_active}");
         let h = harness_with(crash_config());
-        let fault = fault_fs(seed);
-        let (shard, inputs, before) = setup(&h, fault.clone());
+        let fault = fault_fs(*seed);
+        let (shard, inputs, before) = setup(&h, fault.clone(), *empty_active);
         fault.arm_crash_point_at(point, fault.crash_point_hits(point) + k);
         compact(&shard, &inputs);
         assert!(fault.crashed(), "{what} was reached");
@@ -209,7 +228,7 @@ fn a_crash_at_every_filesystem_operation_of_a_compaction_recovers_the_old_or_the
     let counts: Vec<(OpKind, u64)> = {
         let h = harness_with(crash_config());
         let fault = fault_fs(None);
-        let (shard, inputs, _) = setup(&h, fault.clone());
+        let (shard, inputs, _) = setup(&h, fault.clone(), false);
         let start: Vec<u64> = KINDS.iter().map(|&op| fault.op_count(op)).collect();
         compact(&shard, &inputs);
         KINDS
@@ -244,7 +263,7 @@ fn a_crash_at_every_filesystem_operation_of_a_compaction_recovers_the_old_or_the
         let what = format!("{op:?} #{k}, entry seed {seed:?}");
         let h = harness_with(crash_config());
         let fault = fault_fs(seed);
-        let (shard, inputs, before) = setup(&h, fault.clone());
+        let (shard, inputs, before) = setup(&h, fault.clone(), false);
         fault.crash_at(op, fault.op_count(op) + k);
         compact(&shard, &inputs);
         assert!(fault.crashed(), "{what} was reached");

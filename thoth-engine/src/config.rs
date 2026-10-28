@@ -182,6 +182,12 @@ pub struct CompactionConfig {
     /// `Shard::compact` to the caller.
     #[serde(with = "humantime_serde")]
     pub interval: Duration,
+    /// Puts a dead-fraction estimate checks against the PK directory, read from blocks spread
+    /// across the Pack.
+    pub dead_sample_puts: u32,
+    /// Runs a trigger skips Packs whose compaction failed or backed off, so other candidates
+    /// get their turn.
+    pub failed_input_skip_runs: u32,
 }
 
 impl Default for CompactionConfig {
@@ -191,6 +197,8 @@ impl Default for CompactionConfig {
             small_pack_count_trigger: 8,
             small_pack_max_bytes: 64 * MIB,
             interval: Duration::from_secs(10),
+            dead_sample_puts: 256,
+            failed_input_skip_runs: 8,
         }
     }
 }
@@ -547,6 +555,7 @@ impl EngineConfig {
             || "merging needs at least two Packs".into(),
         )?;
         positive(comp.small_pack_max_bytes, "compaction.small_pack_max_bytes")?;
+        positive(comp.dead_sample_puts.into(), "compaction.dead_sample_puts")?;
         require(
             comp.small_pack_max_bytes <= log.seal_size_bytes,
             "compaction.small_pack_max_bytes",

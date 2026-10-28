@@ -12,7 +12,7 @@ use super::pk::PkWrites;
 use super::{pack, Ack, AppendError, Committed, LogError, Prepared, Shared};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
-use crate::manifest::{ManifestDelta, PackStats};
+use crate::manifest::ManifestDelta;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
@@ -274,8 +274,6 @@ impl Writer {
             .map(|(r, ack)| (&r.prepared.op_id[..], r.prepared.payload_hash, *ack, now))
             .collect();
         let mut writes = PkWrites::new();
-        // Puts this group makes Dead revisions, for compaction's dead-fraction trigger.
-        let mut dead = Vec::new();
         for (request, ack) in group.iter().zip(&acks) {
             for (i, pk, is_put) in &request.prepared.pk_writes {
                 let doc_key = DocKey {
@@ -283,21 +281,10 @@ impl Writer {
                     put_seq: ack.first_seq + 1 + *i as u64,
                 };
                 // Later mutations of the same key overwrite earlier ones.
-                if let Some(Some(earlier)) = writes.insert(pk.clone(), is_put.then_some(doc_key)) {
-                    dead.push(earlier.put_seq);
-                }
+                writes.insert(pk.clone(), is_put.then_some(doc_key));
             }
         }
         let (ops, pk, engine) = (&self.shared.ops, &self.shared.pk, &self.shared.engine);
-        for key in writes.keys() {
-            if let Some(current) = pk.get(key)? {
-                dead.push(current.put_seq);
-            }
-        }
-        if !dead.is_empty() {
-            let manifest = Arc::clone(self.shared.view().pin.manifest());
-            self.shared.stats().note_dead(&manifest, &dead);
-        }
         engine.wait_for_room()?;
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, committed.seq);
@@ -407,26 +394,11 @@ impl Writer {
         };
         // Readers keep the old active log through their handle until the view swap below.
         let file = active::create(fs, &shared.paths.docs, &next)?;
-        let pack_stats = {
-            let mut stats = shared.stats();
-            if let Some(b) = &built {
-                let dead_puts = std::mem::take(&mut stats.active_dead);
-                stats.packs.insert(
-                    b.info.pack_id,
-                    PackStats {
-                        puts: b.puts,
-                        dead_puts,
-                    },
-                );
-            }
-            stats.packs.clone()
-        };
         shared.manifests.publish(ManifestDelta {
             add_packs: built.into_iter().map(|b| b.info).collect(),
             active_pack_id: Some(next.pack_id),
             committed_seq: Some(committed.seq),
             pk_directory_seq: Some(shared.pk.durable_seq()),
-            pack_stats: Some(pack_stats),
             ..Default::default()
         })?;
         let pin = shared
