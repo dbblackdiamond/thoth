@@ -289,7 +289,11 @@ fn queued_batches_share_one_sync_and_a_sync_failure_reaches_every_waiter() {
     assert!(snap.counter(metric_names::SYNC_MICROS, &[]).is_some());
     assert_eq!(snap.gauge(metric_names::BACKLOG_BATCHES, &[]), Some(0.0));
     assert_eq!(snap.pool_bytes(thoth_engine::config::Pool::Ingest), Some(0));
-    assert!(snap.gauge(metric_names::ACTIVE_BYTES, &[]).unwrap() > 64.0);
+    assert!(
+        snap.gauge(metric_names::ACTIVE_BYTES, &[("shard", &IDENTITY.label())])
+            .unwrap()
+            > 64.0
+    );
 
     // Sync failure: the held group and the group queued behind it all fail.
     gate.close();
@@ -514,7 +518,10 @@ fn a_large_garbage_tail_is_cut_while_open_buffers_one_read_chunk() {
     assert_eq!(file_len(&h.active_log()), committed_len);
     let peak = telemetry
         .snapshot()
-        .gauge(metric_names::RECOVERY_PEAK_BYTES, &[])
+        .gauge(
+            metric_names::RECOVERY_PEAK_BYTES,
+            &[("shard", &IDENTITY.label())],
+        )
         .expect("open reports its scan buffer");
     let chunk = h.config.pack.block_target_max_bytes;
     assert!(
@@ -558,7 +565,10 @@ fn a_valid_frame_megabytes_after_corruption_refuses_to_open() {
     // A refused open still reports how much its scan buffered.
     let peak = telemetry
         .snapshot()
-        .gauge(metric_names::RECOVERY_PEAK_BYTES, &[])
+        .gauge(
+            metric_names::RECOVERY_PEAK_BYTES,
+            &[("shard", &IDENTITY.label())],
+        )
         .expect("open reports its scan buffer");
     let chunk = h.config.pack.block_target_max_bytes;
     assert!(

@@ -6,9 +6,10 @@ use super::cache::{allocated, HeapBytes, Lru};
 use super::frames::{FrameReader, ReadError};
 use super::pack::{decompress, dir_path, pack_path};
 use super::{LogError, Shared};
-use crate::config::BlockCodec;
+use crate::config::{BlockCodec, EngineConfig, Pool};
 use crate::fs::{Fs, FsFile};
 use crate::manifest::Manifest;
+use crate::telemetry::POOL_BYTES;
 use std::path::Path;
 use thoth_format::{
     BlockDirectory, BlockHeader, DocKey, FormatError, InlineVector, LogRecord, PayloadEncoding,
@@ -25,26 +26,76 @@ pub struct Revision {
     pub vectors: Vec<InlineVector>,
 }
 
-/// A Pack's decoded `.dir`, codec and open read handle. The handle lives and dies with the cache
-/// entry, so `pack.max_open_packs` bounds the read path's file descriptors.
+/// A Pack's decoded `.dir` and codec.
 pub(crate) struct PackDirectory {
     codec: BlockCodec,
     dir: BlockDirectory,
-    file: Box<dyn FsFile>,
 }
 
 impl HeapBytes for PackDirectory {
-    /// The `.dir` entries and the handle's box. A `RealFile` owns no further heap.
     fn heap_bytes(&self) -> u64 {
-        self.dir.heap_bytes() + allocated(std::mem::size_of_val(&*self.file))
+        self.dir.heap_bytes()
     }
 }
 
+impl HeapBytes for Box<dyn FsFile> {
+    /// The handle's box. A `RealFile` owns no further heap.
+    fn heap_bytes(&self) -> u64 {
+        allocated(std::mem::size_of_val(&**self))
+    }
+}
+
+/// One per Engine, shared by its Shards. Keys lead with the reading Shard's cache tag, unique per
+/// open Shard, since every Shard numbers its Packs alike.
 pub(crate) struct Caches {
-    /// Decompressed blocks keyed by `(pack_id, block offset)`: `memory.block_cache_bytes`.
-    pub blocks: Lru<(u64, u64), Vec<u8>>,
-    /// Decoded `.dir` files and the Pack's codec: `memory.block_dir_cache_bytes`.
-    pub dirs: Lru<u64, PackDirectory>,
+    /// Decompressed blocks keyed by `(cache tag, pack_id, block offset)`:
+    /// `memory.block_cache_bytes`.
+    blocks: Lru<(u64, u64, u64), Vec<u8>>,
+    /// Decoded `.dir` files and the Pack's codec, keyed by `(cache tag, pack_id)`:
+    /// `memory.block_dir_cache_bytes`.
+    dirs: Lru<(u64, u64), PackDirectory>,
+    /// Open Pack read handles, keyed by `(cache tag, pack_id)`: at most `pack.max_open_packs`,
+    /// the read path's file descriptors. Only block and `.dir` misses need one, so the cap never
+    /// limits how many Packs' blocks stay cached. Bounded by count, outside the pools: each
+    /// costs [`Lru::ENTRY_BYTES`] and its box.
+    handles: Lru<(u64, u64), Box<dyn FsFile>>,
+}
+
+impl Caches {
+    /// Creates the pools' gauges, so call it in the Engine's telemetry scope.
+    pub fn new(config: &EngineConfig) -> Self {
+        Self {
+            blocks: Lru::new(
+                config.memory.block_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockCache.name()),
+            ),
+            dirs: Lru::new(
+                config.memory.block_dir_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockDirCache.name()),
+            ),
+            handles: Lru::with_max_entries(
+                u64::MAX,
+                config.pack.max_open_packs as usize,
+                ::metrics::Gauge::noop(),
+            ),
+        }
+    }
+
+    /// Drops a closing Shard's entries, closing its cached Pack handles.
+    pub fn release(&self, tag: u64) {
+        self.blocks.retain(|k| k.0 != tag);
+        self.dirs.retain(|k| k.0 != tag);
+        self.handles.retain(|k| k.0 != tag);
+    }
+
+    /// Drops one Shard's entries for `pack_ids`, closing their handles, so a replaced Pack's
+    /// file is freed once GC deletes it.
+    pub fn evict_packs(&self, tag: u64, pack_ids: &[u64]) {
+        let gone = |t: u64, pack_id: u64| t == tag && pack_ids.contains(&pack_id);
+        self.blocks.retain(|k| !gone(k.0, k.1));
+        self.dirs.retain(|k| !gone(k.0, k.1));
+        self.handles.retain(|k| !gone(k.0, k.1));
+    }
 }
 
 fn corrupt(path: &Path, offset: u64, error: FormatError) -> LogError {
@@ -66,6 +117,7 @@ impl Shared {
     /// The Put at `doc_key`, which the PK directory named, so it is committed.
     pub(crate) fn read_revision(&self, doc_key: DocKey) -> Result<Revision, LogError> {
         let seq = doc_key.put_seq;
+        // Held through read_from_pack: P6 and CC8's final eviction of replaced Packs rely on it.
         let view = self.view();
         let manifest: &Manifest = view.pin.manifest();
         let record = if seq > manifest.canonical_checkpoint() {
@@ -120,26 +172,31 @@ impl Shared {
     fn read_from_pack(&self, pack_id: u64, seq: u64) -> Result<LogRecord, LogError> {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
-        let dir = self.caches.dirs.get_or_load(&pack_id, || {
+        let caches = &self.engine.caches;
+        let key = (self.cache_tag, pack_id);
+        let handle = || {
+            caches
+                .handles
+                .get_or_load(&key, || Ok::<_, LogError>(fs.open(&pack)?))
+        };
+        let dir = caches.dirs.get_or_load(&key, || {
             let path = dir_path(&self.paths.segments, pack_id);
             let dir =
                 BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
-            let file = fs.open(&pack)?;
-            let header = read_header(&*file, &pack)?;
+            let header = read_header(&**handle()?, &pack)?;
             let codec = BlockCodec::from_id(header.block_codec).ok_or_else(|| {
                 inconsistent(&pack, format!("unknown block codec {}", header.block_codec))
             })?;
-            Ok::<_, LogError>(PackDirectory { codec, dir, file })
+            Ok::<_, LogError>(PackDirectory { codec, dir })
         })?;
         let entry = dir
             .dir
             .locate(seq)
             .ok_or_else(|| inconsistent(&pack, format!("no block holds Seq {seq}")))?;
-        let block = self
-            .caches
+        let block = caches
             .blocks
-            .get_or_load(&(pack_id, entry.offset), || {
-                let file = &dir.file;
+            .get_or_load(&(self.cache_tag, pack_id, entry.offset), || {
+                let file = handle()?;
                 let mut head = [0u8; BlockHeader::LEN];
                 file.read_at(entry.offset, &mut head)?;
                 let block =

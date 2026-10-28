@@ -410,7 +410,12 @@ pub fn run(
                 n.gets.load(Ordering::Relaxed).to_string(),
                 shard.committed_seq().to_string(),
                 shard.pk_directory_seq().to_string(),
-                gauge(metric_names::PK_DIRECTORY_LAG).to_string(),
+                snap.gauge(
+                    metric_names::PK_DIRECTORY_LAG,
+                    &[("shard", &IDENTITY.label())],
+                )
+                .unwrap_or(0.0)
+                .to_string(),
                 stall.to_string(),
                 get.map_or(0.0, |h| h.p50).to_string(),
                 get.map_or(0.0, |h| h.p99).to_string(),
