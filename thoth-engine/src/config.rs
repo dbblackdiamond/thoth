@@ -22,6 +22,7 @@ pub struct EngineConfig {
     pub log: LogConfig,
     pub pack: PackConfig,
     pub pk_directory: PkDirectoryConfig,
+    pub manifest: ManifestConfig,
     pub compaction: CompactionConfig,
     pub segments: SegmentConfig,
     pub visibility: VisibilityConfig,
@@ -132,6 +133,23 @@ impl Default for PkDirectoryConfig {
     fn default() -> Self {
         Self {
             memtable_queue_depth: 2,
+        }
+    }
+}
+
+/// Manifest publication and garbage collection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ManifestConfig {
+    /// How often unreferenced Packs and manifests are deleted, besides on open.
+    #[serde(with = "humantime_serde")]
+    pub gc_interval: Duration,
+}
+
+impl Default for ManifestConfig {
+    fn default() -> Self {
+        Self {
+            gc_interval: Duration::from_secs(30),
         }
     }
 }
@@ -476,6 +494,12 @@ impl EngineConfig {
         positive(
             self.pk_directory.memtable_queue_depth.into(),
             "pk_directory.memtable_queue_depth",
+        )?;
+
+        require(
+            !self.manifest.gc_interval.is_zero(),
+            "manifest.gc_interval",
+            || "must be greater than zero".into(),
         )?;
 
         let comp = &self.compaction;

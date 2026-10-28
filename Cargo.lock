@@ -975,6 +975,7 @@ name = "thoth-engine"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ciborium",
  "crc32c",
  "fjall",
  "humantime-serde",

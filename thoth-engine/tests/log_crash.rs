@@ -136,6 +136,13 @@ fn a_crash_at_every_named_crash_point_recovers_the_committed_prefix() {
             "active.next_synced",
             "active.renamed",
             "active.dir_synced",
+            "manifest.synced",
+            "manifest.dir_synced",
+            "current.synced",
+            "current.renamed",
+            "current.dir_synced",
+            "gc.manifest_removed",
+            "gc.root_synced",
         ] {
             assert!(
                 points.iter().any(|p| p == expected),
@@ -147,6 +154,10 @@ fn a_crash_at_every_named_crash_point_recovers_the_committed_prefix() {
             let fault = Arc::new(FaultFs::new(unsynced_fs()));
             fault.arm_crash_point(point);
             let attempts = run(&h, fault.clone());
+            if !fault.crashed() {
+                // Startup GC deletes the manifests the run's seals superseded; it is not fatal.
+                drop(h.try_open(fault.clone()));
+            }
             assert!(fault.crashed(), "{point} was reached");
             check_recovery(&h, fault.recover(), &attempts, point);
         }

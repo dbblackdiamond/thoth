@@ -12,7 +12,7 @@ use thoth_format::{
 };
 
 /// A sealed Pack: its Seq range and its put_seq range in the manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackInfo {
     pub pack_id: u64,
     pub first_seq: u64,
@@ -40,7 +40,7 @@ fn staged(path: &Path) -> PathBuf {
 }
 
 /// `doc-{id}.pack`, `doc-{id}.dir`, or either with `.tmp`: the Pack id and whether staged.
-fn parse_name(name: &str) -> Option<(u64, &str, bool)> {
+pub(crate) fn parse_name(name: &str) -> Option<(u64, &str, bool)> {
     let rest = name.strip_prefix("doc-")?;
     let (rest, staged) = match rest.strip_suffix(".tmp") {
         Some(r) => (r, true),

@@ -18,6 +18,7 @@ metrics-util.workspace = true
 fjall.workspace = true
 blake3.workspace = true
 crc32c.workspace = true
+ciborium.workspace = true
 lz4_flex.workspace = true
 zstd.workspace = true
 tokio = { workspace = true, features = ["sync"] }

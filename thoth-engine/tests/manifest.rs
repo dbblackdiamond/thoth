@@ -1,0 +1,435 @@
+//! The manifest store: CBOR manifests under a CRC, published by swapping `CURRENT`, rebased
+//! deltas, pins, and reachability GC. Every publish and GC step survives a power cut.
+mod common;
+use common::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
+use thoth_engine::log::PackInfo;
+use thoth_engine::manifest::{ManifestDelta, ManifestError, ManifestStore};
+
+struct Dir {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+fn dir() -> Dir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("shard");
+    RealFs.create_dir_all(&root.join("docs/segments")).unwrap();
+    Dir { _tmp: tmp, root }
+}
+
+fn store(fs: Arc<dyn Fs>, root: &Path) -> ManifestStore {
+    ManifestStore::open(fs, root, IDENTITY).expect("manifest store opens")
+}
+
+fn pack(id: u64, first_seq: u64, last_seq: u64) -> PackInfo {
+    PackInfo {
+        pack_id: id,
+        first_seq,
+        last_seq,
+        min_put_seq: first_seq + 1,
+        max_put_seq: last_seq - 1,
+        record_count: last_seq - first_seq + 1,
+        block_count: 1,
+        bytes: 100 * id,
+    }
+}
+
+/// Stand-in Pack files: GC decides by name, never by content.
+fn touch_pack(fs: &dyn Fs, root: &Path, id: u64) {
+    for ext in ["pack", "dir"] {
+        let mut f = fs
+            .create(&root.join(format!("docs/segments/doc-{id:06}.{ext}")))
+            .unwrap();
+        f.append(b"x").unwrap();
+        f.sync_data().unwrap();
+    }
+    fs.sync_dir(&root.join("docs/segments")).unwrap();
+}
+
+fn names(root: &Path, sub: &str) -> Vec<String> {
+    RealFs.list(&root.join(sub)).unwrap()
+}
+
+fn genesis() -> ManifestDelta {
+    ManifestDelta {
+        active_pack_id: Some(1),
+        ..Default::default()
+    }
+}
+
+fn seal(p: PackInfo) -> ManifestDelta {
+    ManifestDelta {
+        active_pack_id: Some(p.pack_id + 1),
+        committed_seq: Some(p.last_seq),
+        add_packs: vec![p],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_published_manifest_is_current_after_reopen() {
+    let d = dir();
+    let fs: Arc<dyn Fs> = Arc::new(RealFs);
+    let s = store(fs.clone(), &d.root);
+    assert!(s.current().is_none(), "a new Shard has no manifest");
+    let first = s.publish(genesis()).unwrap();
+    assert_eq!(first.manifest_id, 1);
+    assert_eq!(first.tenant_id, IDENTITY.tenant_id);
+    assert_eq!(first.collection_id, IDENTITY.collection_id);
+    assert_eq!(first.shard_id, IDENTITY.shard_id);
+    touch_pack(&*fs, &d.root, 1);
+    let second = s.publish(seal(pack(1, 1, 10))).unwrap();
+    assert_eq!(second.manifest_id, 2);
+    assert_eq!(second.packs, vec![pack(1, 1, 10)]);
+    assert_eq!(second.active_pack_id, 2);
+    assert_eq!(second.derived_checkpoints.committed_seq, 10);
+    drop(s);
+
+    let s = store(fs, &d.root);
+    assert_eq!(*s.current().unwrap(), *second);
+    assert_eq!(
+        std::fs::read_to_string(d.root.join("CURRENT")).unwrap(),
+        "MANIFEST-000002\n"
+    );
+}
+
+#[test]
+fn deltas_rebase_onto_the_latest_manifest_and_checkpoints_never_regress() {
+    let d = dir();
+    let s = store(Arc::new(RealFs), &d.root);
+    s.publish(genesis()).unwrap();
+    s.publish(seal(pack(1, 1, 10))).unwrap();
+    let ahead = ManifestDelta {
+        committed_seq: Some(30),
+        pk_directory_seq: Some(25),
+        ..Default::default()
+    };
+    s.publish(ahead).unwrap();
+    // A worker that read an older manifest proposes older checkpoints: they never regress.
+    let stale = ManifestDelta {
+        committed_seq: Some(12),
+        pk_directory_seq: Some(9),
+        ..Default::default()
+    };
+    let m = s.publish(stale).unwrap();
+    assert_eq!(m.derived_checkpoints.committed_seq, 30);
+    assert_eq!(m.derived_checkpoints.pk_directory_seq, 25);
+    assert_eq!(
+        m.packs,
+        vec![pack(1, 1, 10)],
+        "an unrelated delta keeps the Packs"
+    );
+
+    let before = s.current().unwrap();
+    for (what, delta) in [
+        (
+            "removing an unknown Pack",
+            ManifestDelta {
+                remove_packs: vec![7],
+                ..Default::default()
+            },
+        ),
+        ("a Seq gap", seal(pack(2, 12, 20))),
+        ("a duplicate Pack id", seal(pack(1, 11, 20))),
+        (
+            "an active Pack id going back",
+            ManifestDelta {
+                active_pack_id: Some(1),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let err = s.publish(delta).unwrap_err();
+        assert!(matches!(err, ManifestError::Conflict(_)), "{what}: {err}");
+        assert_eq!(s.current().unwrap(), before, "{what}: nothing published");
+    }
+}
+
+#[test]
+fn a_crash_at_every_publish_step_leaves_the_old_or_the_new_manifest() {
+    let points = {
+        let d = dir();
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let s = store(fault.clone(), &d.root);
+        s.publish(genesis()).unwrap();
+        fault.crash_points_seen()
+    };
+    for expected in [
+        "manifest.synced",
+        "manifest.dir_synced",
+        "current.synced",
+        "current.renamed",
+        "current.dir_synced",
+    ] {
+        assert!(
+            points.iter().any(|p| p == expected),
+            "{expected}: {points:?}"
+        );
+    }
+    let mut faults: Vec<(String, Box<dyn Fn(&FaultFs)>)> = Vec::new();
+    for p in points {
+        let name = p.clone();
+        faults.push((p, Box::new(move |f: &FaultFs| f.arm_crash_point(&name))));
+    }
+    for op in [
+        OpKind::Create,
+        OpKind::SyncData,
+        OpKind::Rename,
+        OpKind::SyncDir,
+        OpKind::Append,
+    ] {
+        for nth in 1..=5 {
+            faults.push((
+                format!("{op:?} #{nth}"),
+                Box::new(move |f: &FaultFs| f.crash_at(op, nth)),
+            ));
+        }
+    }
+    for (what, arm) in faults {
+        let d = dir();
+        let old = {
+            let s = store(Arc::new(RealFs), &d.root);
+            s.publish(genesis()).unwrap();
+            s.publish(seal(pack(1, 1, 10))).unwrap()
+        };
+        touch_pack(&RealFs, &d.root, 2);
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let s = store(fault.clone(), &d.root);
+        arm(&fault);
+        let new = s.publish(seal(pack(2, 11, 20)));
+        drop(s);
+        let s = store(fault.recover(), &d.root);
+        let got = s.current().unwrap();
+        assert!(
+            *got == *old || new.as_ref().is_ok_and(|n| **n == *got) || got.manifest_id == 3,
+            "{what}: recovered manifest {} is neither old nor new",
+            got.manifest_id
+        );
+        if got.manifest_id == 3 {
+            assert_eq!(got.packs, vec![pack(1, 1, 10), pack(2, 11, 20)], "{what}");
+        }
+        // The store keeps working: the next id never clobbers a leftover file.
+        let next = s.publish(ManifestDelta::default()).unwrap();
+        assert!(next.manifest_id > got.manifest_id, "{what}");
+    }
+}
+
+fn three_manifests(d: &Dir) {
+    let s = store(Arc::new(RealFs), &d.root);
+    s.publish(genesis()).unwrap();
+    touch_pack(&RealFs, &d.root, 1);
+    s.publish(seal(pack(1, 1, 10))).unwrap();
+    touch_pack(&RealFs, &d.root, 2);
+    s.publish(seal(pack(2, 11, 20))).unwrap();
+}
+
+fn reopen_id(d: &Dir) -> Result<u64, ManifestError> {
+    ManifestStore::open(Arc::new(RealFs), &d.root, IDENTITY)
+        .map(|s| s.current().expect("a manifest").manifest_id)
+}
+
+fn flip_byte(path: &Path, at: usize) {
+    let mut b = std::fs::read(path).unwrap();
+    b[at] ^= 0x40;
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn a_corrupt_current_falls_back_to_the_newest_valid_manifest() {
+    // CURRENT itself is garbage: the newest valid manifest wins.
+    let d = dir();
+    three_manifests(&d);
+    std::fs::write(d.root.join("CURRENT"), b"\x00\x01garbage").unwrap();
+    assert_eq!(reopen_id(&d).unwrap(), 3);
+    assert_eq!(
+        std::fs::read_to_string(d.root.join("CURRENT")).unwrap(),
+        "MANIFEST-000003\n",
+        "CURRENT is repaired"
+    );
+
+    // CURRENT names a manifest with a flipped byte: the one before it wins.
+    let d = dir();
+    three_manifests(&d);
+    flip_byte(&d.root.join("MANIFEST-000003"), 20);
+    assert_eq!(reopen_id(&d).unwrap(), 2);
+
+    // A flipped header byte, a truncated manifest, and a missing one all fall back too.
+    for damage in ["header", "truncate", "missing"] {
+        let d = dir();
+        three_manifests(&d);
+        let m3 = d.root.join("MANIFEST-000003");
+        match damage {
+            "header" => flip_byte(&m3, 2),
+            "truncate" => {
+                let b = std::fs::read(&m3).unwrap();
+                std::fs::write(&m3, &b[..b.len() - 3]).unwrap();
+            }
+            _ => std::fs::remove_file(&m3).unwrap(),
+        }
+        assert_eq!(reopen_id(&d).unwrap(), 2, "{damage}");
+    }
+
+    // A fallback candidate referencing a missing Pack is skipped.
+    let d = dir();
+    three_manifests(&d);
+    std::fs::remove_file(d.root.join("MANIFEST-000003")).unwrap();
+    std::fs::remove_file(d.root.join("docs/segments/doc-000001.pack")).unwrap();
+    assert_eq!(reopen_id(&d).unwrap(), 1);
+
+    // Nothing valid left: refuse rather than guess.
+    let d = dir();
+    three_manifests(&d);
+    for id in 1..=3 {
+        flip_byte(&d.root.join(format!("MANIFEST-{id:06}")), 30);
+    }
+    assert!(matches!(reopen_id(&d), Err(ManifestError::Corrupt { .. })));
+}
+
+#[test]
+fn a_manifest_of_another_shard_is_refused() {
+    let d = dir();
+    three_manifests(&d);
+    let other = thoth_engine::log::ShardIdentity {
+        shard_id: IDENTITY.shard_id + 1,
+        ..IDENTITY
+    };
+    let Err(err) = ManifestStore::open(Arc::new(RealFs), &d.root, other) else {
+        panic!("opened another Shard's manifest");
+    };
+    assert!(matches!(err, ManifestError::Corrupt { .. }), "{err}");
+}
+
+/// Packs 1 and 2 are replaced by 3 (as compaction will), 4 is staged, 9 is the active log's id.
+fn replaced(d: &Dir, fs: Arc<dyn Fs>) -> ManifestStore {
+    for id in [1, 2, 3, 4, 9] {
+        touch_pack(&*fs, &d.root, id);
+    }
+    let s = store(fs, &d.root);
+    s.publish(ManifestDelta {
+        active_pack_id: Some(9),
+        add_packs: vec![pack(1, 1, 10), pack(2, 11, 20)],
+        ..Default::default()
+    })
+    .unwrap();
+    s
+}
+
+fn replace(s: &ManifestStore) {
+    s.publish(ManifestDelta {
+        remove_packs: vec![1, 2],
+        add_packs: vec![pack(3, 1, 20)],
+        ..Default::default()
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_pinned_manifest_keeps_its_files_through_gc_and_a_released_pin_lets_gc_delete_them() {
+    let d = dir();
+    let s = replaced(&d, Arc::new(RealFs));
+    let staged = s.stage(&[4]);
+    let pinned = s.snapshot().unwrap();
+    assert_eq!(pinned.manifest().manifest_id, 1);
+    replace(&s);
+    std::fs::write(d.root.join("docs/segments/doc-000005.pack.tmp"), b"staging").unwrap();
+
+    let report = s.gc().unwrap();
+    assert_eq!(report.packs_removed, 0, "pinned: {report:?}");
+    let seg = names(&d.root, "docs/segments");
+    for f in [
+        "doc-000001.pack",
+        "doc-000002.dir",
+        "doc-000004.pack",
+        "doc-000009.pack",
+    ] {
+        assert!(seg.iter().any(|n| n == f), "{f} kept: {seg:?}");
+    }
+    assert!(names(&d.root, "").contains(&"MANIFEST-000001".to_owned()));
+
+    drop(pinned);
+    s.gc().unwrap();
+    let seg = names(&d.root, "docs/segments");
+    for gone in [
+        "doc-000001.pack",
+        "doc-000001.dir",
+        "doc-000002.pack",
+        "doc-000002.dir",
+    ] {
+        assert!(!seg.iter().any(|n| n == gone), "{gone} deleted: {seg:?}");
+    }
+    for kept in [
+        "doc-000003.pack",
+        "doc-000004.dir",
+        "doc-000005.pack.tmp",
+        "doc-000009.dir",
+    ] {
+        assert!(seg.iter().any(|n| n == kept), "{kept} kept: {seg:?}");
+    }
+    assert!(!names(&d.root, "").contains(&"MANIFEST-000001".to_owned()));
+    assert!(names(&d.root, "").contains(&"MANIFEST-000002".to_owned()));
+
+    drop(staged);
+    let report = s.gc().unwrap();
+    assert_eq!(
+        report.packs_removed, 1,
+        "the unstaged Pack goes: {report:?}"
+    );
+    assert!(!names(&d.root, "docs/segments")
+        .iter()
+        .any(|n| n.starts_with("doc-000004")));
+}
+
+#[test]
+fn a_crash_at_every_gc_step_never_deletes_a_referenced_file_and_a_rerun_finishes() {
+    let points = {
+        let d = dir();
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let s = replaced(&d, fault.clone());
+        replace(&s);
+        let seen = fault.crash_points_seen().len();
+        s.gc().unwrap();
+        fault.crash_points_seen()[seen..].to_vec()
+    };
+    for expected in [
+        "gc.pack_removed",
+        "gc.dir_removed",
+        "gc.segments_synced",
+        "gc.manifest_removed",
+        "gc.root_synced",
+    ] {
+        assert!(
+            points.iter().any(|p| p == expected),
+            "{expected}: {points:?}"
+        );
+    }
+    for point in points {
+        let d = dir();
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let s = replaced(&d, fault.clone());
+        replace(&s);
+        fault.arm_crash_point(&point);
+        assert!(s.gc().is_err(), "{point} reached");
+        drop(s);
+        let s = store(fault.recover(), &d.root);
+        let m = s.current().unwrap();
+        assert_eq!(m.manifest_id, 2, "{point}");
+        let check = |what: &str| {
+            let seg = names(&d.root, "docs/segments");
+            for f in ["doc-000003.pack", "doc-000003.dir", "doc-000009.pack"] {
+                assert!(seg.iter().any(|n| n == f), "{point} {what}: lost {f}");
+            }
+        };
+        check("after the crash");
+        s.gc().unwrap();
+        check("after the rerun");
+        let seg = names(&d.root, "docs/segments");
+        assert!(
+            !seg.iter()
+                .any(|n| n.starts_with("doc-000001") || n.starts_with("doc-000002")),
+            "{point}: rerun finishes: {seg:?}"
+        );
+    }
+}
