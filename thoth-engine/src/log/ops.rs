@@ -180,17 +180,28 @@ impl OpDirectory {
         }
     }
 
-    /// Deletes every expired entry; returns how many. Runs on the writer thread, like `record`,
-    /// so an entry rewritten for a reused Op id is never deleted by a stale expiry key.
-    pub fn sweep(&self, now_ms: u64) -> Result<usize, fjall::Error> {
+    /// Resolves every in-flight Op id with `error`: the writer can no longer resolve them.
+    pub fn fail_all(&self, error: &AppendError) {
+        let inflight =
+            std::mem::take(&mut *self.inflight.lock().unwrap_or_else(|p| p.into_inner()));
+        for waiter in inflight.into_values().flat_map(|f| f.waiters) {
+            let _ = waiter.send(Err(error.clone()));
+        }
+    }
+
+    /// Deletes up to `limit` expired entries in one fjall batch. Returns `(deleted, examined)`;
+    /// `examined == limit` means more may remain. Runs on the writer thread, like `record`, so an
+    /// entry rewritten for a reused Op id is never deleted by a stale expiry key.
+    pub fn sweep(&self, now_ms: u64, limit: usize) -> Result<(usize, usize), fjall::Error> {
         let Some(cutoff) = now_ms.checked_sub(self.retention_ms) else {
-            return Ok(0);
+            return Ok((0, 0));
         };
         let mut batch = self.db.batch();
-        let mut swept = 0;
+        let (mut swept, mut examined) = (0, 0);
         for kv in self
             .ops
             .range(vec![EXPIRY]..expiry_key(cutoff.saturating_add(1), &[]))
+            .take(limit)
         {
             let (key, _) = kv.into_inner()?;
             let at = u64::from_be_bytes(key[1..9].try_into().unwrap());
@@ -202,9 +213,10 @@ impl OpDirectory {
                 }
             }
             batch.remove(&self.ops, key);
+            examined += 1;
         }
         batch.commit()?;
-        Ok(swept)
+        Ok((swept, examined))
     }
 
     /// Makes the directory durable, so the next open replays only the active log.
@@ -218,7 +230,7 @@ impl OpDirectory {
 /// shortcut: replayed entries get the replay time as `committed_at`, keeping them up to one
 /// retention window longer than needed (dedupe errs toward remembering). Record the commit time
 /// in the log if a rebuild from many Packs becomes common.
-pub(crate) fn catch_up(shared: &Shared) -> Result<(), LogError> {
+pub(crate) fn catch_up(shared: &Shared, chunk: usize) -> Result<(), LogError> {
     let ops = &shared.ops;
     let applied = ops.applied_seq()?;
     let committed = shared.committed().seq;
@@ -234,7 +246,18 @@ pub(crate) fn catch_up(shared: &Shared) -> Result<(), LogError> {
         return Ok(());
     }
     let now = shared.clock.now_ms();
+    // Each write carries the applied Seq of its last Batch, so a crash mid-catch-up resumes.
+    let flush = |pending: &mut Vec<(Vec<u8>, [u8; 32], Ack)>| -> Result<(), fjall::Error> {
+        let Some(last) = pending.last().map(|(_, _, ack)| ack.last_seq) else {
+            return Ok(());
+        };
+        let outcomes: Vec<_> = pending.iter().map(|(op, h, a)| (&op[..], *h, *a)).collect();
+        ops.record(&outcomes, now, last)?;
+        pending.clear();
+        Ok(())
+    };
     let mut start = None;
+    let mut pending = Vec::with_capacity(chunk);
     let mut result = Ok(());
     let mut replayed = 0u64;
     shared.replay(applied + 1, |r| match &r.body {
@@ -245,13 +268,17 @@ pub(crate) fn catch_up(shared: &Shared) -> Result<(), LogError> {
                     first_seq,
                     last_seq: r.seq,
                 };
-                result = ops.record(&[(&op_id, hash, ack)], now, r.seq);
+                pending.push((op_id, hash, ack));
                 replayed += 1;
+                if pending.len() >= chunk {
+                    result = flush(&mut pending);
+                }
             }
         }
         _ => {}
     })?;
     result?;
+    flush(&mut pending)?;
     tracing::info!(
         applied,
         committed,

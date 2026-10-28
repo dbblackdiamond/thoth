@@ -406,3 +406,16 @@ fn a_recovered_fs_can_itself_be_fault_injected() {
     ));
     assert!(second.open(&rig.root.join("f")).is_ok());
 }
+
+#[test]
+fn a_crash_point_can_be_armed_at_its_nth_occurrence() {
+    let fault = FaultFs::new(Arc::new(RealFs));
+    fault.arm_crash_point_at("step", 3);
+    assert!(fault.crash_point("step").is_ok());
+    assert!(fault.crash_point("other").is_ok());
+    assert!(fault.crash_point("step").is_ok());
+    assert_eq!(fault.crash_point_hits("step"), 2);
+    assert!(matches!(fault.crash_point("step"), Err(FsError::Crashed)));
+    assert!(fault.crashed());
+    assert_eq!(fault.crash_point_hits("step"), 3);
+}

@@ -110,10 +110,15 @@ fn the_sweep_deletes_expired_op_ids() {
 
 #[test]
 fn a_lost_operation_directory_is_rebuilt_from_the_log() {
-    let h = harness();
+    let mut config = small_config();
+    config.log.op_directory_catch_up_batches = 2;
+    let h = harness_with(config);
     let shard = h.open_real();
     let first = append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
     let second = append(&shard, "op-2", vec![put("b", b"2")]).unwrap();
+    let rest: Vec<_> = (3..=5)
+        .map(|i| append(&shard, &format!("op-{i}"), vec![delete("c")]).unwrap())
+        .collect();
     drop(shard);
     std::fs::remove_dir_all(h.root.join("derived")).unwrap();
 
@@ -127,7 +132,14 @@ fn a_lost_operation_directory_is_rebuilt_from_the_log() {
         append(&shard, "op-2", vec![put("b", b"x")]),
         Err(AppendError::OpIdConflict)
     ));
-    assert_eq!(committed(&shard).len(), 2);
+    for (i, ack) in (3..=5).zip(rest) {
+        let retry = append(&shard, &format!("op-{i}"), vec![delete("c")]).unwrap();
+        assert_eq!(
+            retry, ack,
+            "batches past a full catch-up chunk are recorded too"
+        );
+    }
+    assert_eq!(committed(&shard).len(), 5);
 }
 
 #[test]
@@ -164,4 +176,67 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
             std::fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+#[test]
+fn the_sweep_deletes_in_bounded_batches_across_ticks() {
+    let mut config = small_config();
+    config.log.op_id_sweep_batch_entries = 8;
+    let h = harness_with(config);
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open(unsynced_fs()));
+    for i in 0..50 {
+        append(&shard, &format!("op-{i}"), vec![delete("a")]).unwrap();
+    }
+    h.clock
+        .advance(h.config.log.op_id_retention + h.config.log.op_id_sweep_interval);
+    eventually("all 50 expired op ids swept", || {
+        telemetry.snapshot().counter(metric_names::OPS_SWEPT, &[]) == Some(50)
+    });
+    let batches = telemetry
+        .snapshot()
+        .histogram(metric_names::OPS_SWEEP_BATCH_ENTRIES, &[])
+        .unwrap();
+    assert!(batches.max <= 8.0, "{batches:?}");
+    assert!(batches.count >= 7, "{batches:?}");
+}
+
+/// Measures how long admission holds the in-flight lock: one fjall point lookup. Run with
+/// `cargo test --release --test log_dedupe -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_admission_lookup_under_the_inflight_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fjall::Database::builder(dir.path()).open().unwrap();
+    let ks = db
+        .keyspace("ops", fjall::KeyspaceCreateOptions::default)
+        .unwrap();
+    const N: u32 = 100_000;
+    for i in 0..N {
+        ks.insert(format!("o-op-{i}"), [0u8; 56]).unwrap();
+    }
+    let started = std::time::Instant::now();
+    for i in 0..N {
+        assert!(ks.get(format!("o-op-{}", i * 7919 % N)).unwrap().is_some());
+    }
+    let hit = started.elapsed() / N;
+    let started = std::time::Instant::now();
+    for i in 0..N {
+        assert!(ks.get(format!("o-miss-{i}")).unwrap().is_none());
+    }
+    let miss = started.elapsed() / N;
+
+    let h = harness();
+    let shard = h.open(unsynced_fs());
+    append(&shard, "op", vec![delete("a")]).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..10_000 {
+        rt.block_on(shard.append_batch(b"op".to_vec(), vec![delete("a")]))
+            .unwrap();
+    }
+    let dedupe = started.elapsed() / 10_000;
+    eprintln!("fjall get: hit {hit:?}, miss {miss:?}; dedupe-hit append end to end {dedupe:?}");
 }

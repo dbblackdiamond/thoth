@@ -1,8 +1,10 @@
-//! Power cuts at every named crash point of the commit path and the seal protocol, and at every
-//! durability-relevant filesystem operation: recovery yields exactly the committed prefix, never
-//! loses an acknowledged Batch, never duplicates one, and a retry of an in-doubt Batch dedupes.
+//! Power cuts at every occurrence of every named crash point of the commit path and the seal
+//! protocol, and at every durability-relevant filesystem operation, including those recovery
+//! itself performs. Recovery yields exactly the committed prefix: no acknowledged Batch is lost
+//! or moved, none is duplicated, and a retry of an in-doubt Batch dedupes.
 mod common;
 use common::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::{FaultFs, Fs, OpKind};
@@ -21,12 +23,6 @@ fn crash_config() -> EngineConfig {
     c
 }
 
-struct Attempt {
-    op_id: String,
-    mutations: Vec<RecordBody>,
-    ack: Option<Ack>,
-}
-
 fn batch(i: usize) -> (String, Vec<RecordBody>) {
     let payload = format!("payload {i} ").repeat(40);
     (
@@ -35,149 +31,181 @@ fn batch(i: usize) -> (String, Vec<RecordBody>) {
     )
 }
 
-/// Appends Batches in order until one fails (the writer is then failed for good). Enough data
-/// for two seals.
-fn run(h: &Harness, fs: Arc<dyn Fs>) -> Vec<Attempt> {
-    let mut attempts = Vec::new();
+/// Every acknowledgement seen, by Op id. An acknowledged Batch must keep exactly these Seqs.
+type Acks = HashMap<String, Ack>;
+
+/// Opens and appends (or retries) Batches 0.. in order until one fails; the writer is then
+/// failed for good. Enough data for at least two seals.
+fn run(h: &Harness, fs: Arc<dyn Fs>, acks: &mut Acks) {
     let Ok(shard) = h.try_open(fs) else {
-        return attempts;
+        return;
     };
     for i in 0..BATCHES {
         let (op_id, mutations) = batch(i);
-        let ack = append(&shard, &op_id, mutations.clone()).ok();
-        let failed = ack.is_none();
-        attempts.push(Attempt {
-            op_id,
-            mutations,
-            ack,
-        });
-        if failed {
-            break;
+        match append(&shard, &op_id, mutations) {
+            Ok(ack) => {
+                if let Some(seen) = acks.insert(op_id.clone(), ack) {
+                    assert_eq!(seen, ack, "{op_id}: a retry returned other Seqs");
+                }
+            }
+            Err(_) => return,
         }
     }
-    attempts
 }
 
-/// Recovers, checks the committed prefix against the attempts, retries everything, and checks
-/// that each Batch ends up committed exactly once.
-fn check_recovery(h: &Harness, fs: Arc<dyn Fs>, attempts: &[Attempt], what: &str) {
+/// After the last power cut: recovery opens, a retry of every Batch dedupes or appends, and the
+/// log ends up holding each Batch exactly once, in order, at its acknowledged Seqs.
+fn check(h: &Harness, fs: Arc<dyn Fs>, mut acks: Acks, what: &str) {
     let shard = h
         .try_open(fs)
         .unwrap_or_else(|e| panic!("{what}: recovery must open: {e}"));
-    let got = committed(&shard);
-    let acked = attempts.iter().take_while(|a| a.ack.is_some()).count();
-    assert!(got.len() >= acked, "{what}: lost an acknowledged batch");
-    assert!(
-        got.len() <= attempts.len(),
-        "{what}: a batch appeared from nowhere"
-    );
-    for (b, a) in got.iter().zip(attempts) {
-        assert_eq!(b.op_id, a.op_id.as_bytes(), "{what}: batches out of order");
-        assert_eq!(b.mutations, a.mutations, "{what}: batch content changed");
-        if let Some(ack) = a.ack {
-            assert_eq!((ack.first_seq, ack.last_seq), (b.first_seq, b.last_seq));
-        }
-    }
-    // Retry every Batch: committed ones dedupe to their outcome, the rest append.
-    for i in 0..BATCHES {
-        let (op_id, mutations) = batch(i);
-        let ack = append(&shard, &op_id, mutations).unwrap();
-        if let Some(b) = got.get(i) {
-            assert_eq!(
-                (ack.first_seq, ack.last_seq),
-                (b.first_seq, b.last_seq),
-                "{what}: retry re-appended"
-            );
-        }
-    }
+    drop(shard);
+    run(h, unsynced_fs(), &mut acks);
+    let shard = h.open(unsynced_fs());
     let all = committed(&shard);
     let ops: Vec<_> = all.iter().map(|b| b.op_id.clone()).collect();
     let expected: Vec<_> = (0..BATCHES).map(|i| batch(i).0.into_bytes()).collect();
-    assert_eq!(ops, expected, "{what}: each batch committed exactly once");
-}
-
-/// Variant `precreated`: the active log exists before the faults start, so the active-log
-/// creation crash points are reached inside a seal rather than on first open.
-fn fresh(precreated: bool) -> Harness {
-    let h = harness_with(crash_config());
-    if precreated {
-        drop(h.open_real());
-    }
-    h
-}
-
-fn crash_points(precreated: bool) -> Vec<String> {
-    let h = fresh(precreated);
-    let fault = Arc::new(FaultFs::new(unsynced_fs()));
-    let attempts = run(&h, fault.clone());
-    assert!(attempts.iter().all(|a| a.ack.is_some()));
-    let shard = h.open(fault.clone());
-    assert!(
-        shard.packs().len() >= 2,
-        "the scenario seals at least twice"
+    assert_eq!(
+        ops, expected,
+        "{what}: each batch committed exactly once, in order"
     );
-    drop(shard);
-    fault.crash_points_seen()
+    for b in &all {
+        let op = String::from_utf8(b.op_id.clone()).unwrap();
+        let ack = acks[&op];
+        assert_eq!(
+            (ack.first_seq, ack.last_seq),
+            (b.first_seq, b.last_seq),
+            "{what}: {op} moved"
+        );
+        assert_eq!(
+            b.mutations,
+            batch(op[3..].parse().unwrap()).1,
+            "{what}: {op} changed"
+        );
+    }
+}
+
+fn faulty() -> Arc<FaultFs> {
+    Arc::new(FaultFs::new(unsynced_fs()))
 }
 
 #[test]
-fn a_crash_at_every_named_crash_point_recovers_the_committed_prefix() {
-    for precreated in [false, true] {
-        let points = crash_points(precreated);
-        for expected in [
-            "commit.appended",
-            "commit.synced",
-            "commit.recorded",
-            "seal.pack_synced",
-            "seal.dir_synced",
-            "seal.dir_renamed",
-            "seal.pack_renamed",
-            "seal.segments_synced",
-            "active.next_synced",
-            "active.renamed",
-            "active.dir_synced",
-        ] {
-            assert!(
-                points.iter().any(|p| p == expected),
-                "{expected} not reached: {points:?}"
-            );
-        }
-        for point in &points {
-            let h = fresh(precreated);
-            let fault = Arc::new(FaultFs::new(unsynced_fs()));
-            fault.arm_crash_point(point);
-            let attempts = run(&h, fault.clone());
-            assert!(fault.crashed(), "{point} was reached");
-            check_recovery(&h, fault.recover(), &attempts, point);
+fn a_crash_at_every_occurrence_of_every_named_crash_point_recovers_the_committed_prefix() {
+    let hits: Vec<(String, u64)> = {
+        let h = harness_with(crash_config());
+        let fault = faulty();
+        run(&h, fault.clone(), &mut Acks::new());
+        let shard = h.open(fault.clone());
+        assert!(
+            shard.packs().len() >= 2,
+            "the scenario seals at least twice"
+        );
+        drop(shard);
+        fault
+            .crash_points_seen()
+            .into_iter()
+            .map(|p| {
+                let n = fault.crash_point_hits(&p);
+                (p, n)
+            })
+            .collect()
+    };
+    for expected in [
+        "commit.appended",
+        "commit.synced",
+        "commit.recorded",
+        "seal.pack_synced",
+        "seal.dir_synced",
+        "seal.dir_renamed",
+        "seal.pack_renamed",
+        "seal.segments_synced",
+        "active.next_synced",
+        "active.renamed",
+        "active.dir_synced",
+    ] {
+        let n = hits
+            .iter()
+            .find(|(p, _)| p == expected)
+            .map_or(0, |(_, n)| *n);
+        // The active.* points run once on first open and once per seal.
+        let min = if expected.starts_with("commit.") {
+            BATCHES as u64
+        } else {
+            2
+        };
+        assert!(n >= min, "{expected} reached {n} times: {hits:?}");
+    }
+    for (point, n) in &hits {
+        for nth in 1..=*n {
+            let h = harness_with(crash_config());
+            let fault = faulty();
+            fault.arm_crash_point_at(point, nth);
+            let mut acks = Acks::new();
+            run(&h, fault.clone(), &mut acks);
+            assert!(fault.crashed(), "{point} #{nth} was reached");
+            check(&h, fault.recover(), acks, &format!("{point} #{nth}"));
         }
     }
 }
 
+/// A first power cut that leaves recovery work: the output of an interrupted seal to remove, or
+/// a torn Batch to cut.
+#[derive(Clone, Copy, Debug)]
+enum FirstCrash {
+    InterruptedSeal,
+    TornBatch,
+}
+
+fn first_crash(h: &Harness, kind: FirstCrash) -> (Arc<dyn Fs>, Acks) {
+    let fault = faulty();
+    match kind {
+        FirstCrash::InterruptedSeal => fault.arm_crash_point("seal.segments_synced"),
+        // Batch 5's mutation frames: 1 header append, 3 appends per Batch.
+        FirstCrash::TornBatch => fault.tear_append(1 + 3 * 5 + 2, 7),
+    }
+    let mut acks = Acks::new();
+    run(h, fault.clone(), &mut acks);
+    assert!(fault.crashed(), "{kind:?} happened");
+    (fault.recover(), acks)
+}
+
 #[test]
-fn a_crash_at_every_create_rename_sync_and_truncate_recovers_the_committed_prefix() {
-    let counts: Vec<(OpKind, u64)> = {
-        let h = fresh(false);
-        let fault = Arc::new(FaultFs::new(unsynced_fs()));
-        run(&h, fault.clone());
-        [
-            OpKind::Create,
-            OpKind::Rename,
-            OpKind::Remove,
-            OpKind::SyncData,
-            OpKind::SyncDir,
-            OpKind::SetLen,
-        ]
-        .into_iter()
-        .map(|op| (op, fault.op_count(op)))
-        .collect()
-    };
-    for (op, count) in counts {
-        for nth in 1..=count {
-            let h = fresh(false);
-            let fault = Arc::new(FaultFs::new(unsynced_fs()));
-            fault.crash_at(op, nth);
-            let attempts = run(&h, fault.clone());
-            check_recovery(&h, fault.recover(), &attempts, &format!("{op:?} #{nth}"));
+fn a_crash_at_every_filesystem_operation_including_recovery_recovers_the_committed_prefix() {
+    const KINDS: [OpKind; 6] = [
+        OpKind::Create,
+        OpKind::Rename,
+        OpKind::Remove,
+        OpKind::SyncData,
+        OpKind::SyncDir,
+        OpKind::SetLen,
+    ];
+    for first in [FirstCrash::InterruptedSeal, FirstCrash::TornBatch] {
+        // Baseline: count the operations of recovery plus the retries after it.
+        let counts: Vec<(OpKind, u64)> = {
+            let h = harness_with(crash_config());
+            let (fs, mut acks) = first_crash(&h, first);
+            let fault = Arc::new(FaultFs::new(fs));
+            run(&h, fault.clone(), &mut acks);
+            KINDS
+                .into_iter()
+                .map(|op| (op, fault.op_count(op)))
+                .collect()
+        };
+        let recovery_ops = |op| counts.iter().find(|(k, _)| *k == op).unwrap().1;
+        match first {
+            FirstCrash::InterruptedSeal => assert!(recovery_ops(OpKind::Remove) >= 2),
+            FirstCrash::TornBatch => assert!(recovery_ops(OpKind::SetLen) >= 1),
+        }
+        for (op, count) in &counts {
+            for nth in 1..=*count {
+                let what = format!("{first:?}, then {op:?} #{nth}");
+                let h = harness_with(crash_config());
+                let (fs, mut acks) = first_crash(&h, first);
+                let fault = Arc::new(FaultFs::new(fs));
+                fault.crash_at(*op, nth);
+                run(&h, fault.clone(), &mut acks);
+                check(&h, fault.recover(), acks, &what);
+            }
         }
     }
 }
@@ -186,16 +214,12 @@ fn a_crash_at_every_create_rename_sync_and_truncate_recovers_the_committed_prefi
 fn a_crash_that_keeps_random_unsynced_bytes_recovers_the_committed_prefix() {
     for seed in 0..8u64 {
         for point in ["commit.appended", "seal.pack_synced", "seal.dir_renamed"] {
-            let h = fresh(false);
+            let h = harness_with(crash_config());
             let fault = Arc::new(FaultFs::with_partial_writes(unsynced_fs(), seed));
             fault.arm_crash_point(point);
-            let attempts = run(&h, fault.clone());
-            check_recovery(
-                &h,
-                fault.recover(),
-                &attempts,
-                &format!("{point} seed {seed}"),
-            );
+            let mut acks = Acks::new();
+            run(&h, fault.clone(), &mut acks);
+            check(&h, fault.recover(), acks, &format!("{point} seed {seed}"));
         }
     }
 }

@@ -10,6 +10,7 @@ use super::metrics::{Budget, LogMetrics};
 use super::{pack, Ack, AppendError, Committed, LogError, Prepared, Shared};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,6 +34,8 @@ pub(crate) struct Writer {
     /// When the active log received its first Batch; `None` while it is empty.
     first_batch_at: Option<u64>,
     last_sweep: u64,
+    /// The last sweep hit its batch limit: continue on the next tick.
+    sweep_pending: bool,
     failure: Option<Arc<LogError>>,
 }
 
@@ -58,11 +61,30 @@ impl Writer {
             // A recovered log's age is unknown: count it from now.
             first_batch_at: (!empty).then_some(now),
             last_sweep: now,
+            sweep_pending: false,
             failure: None,
         }
     }
 
+    /// Serves until the Shard is dropped. A panic is caught and turned into a writer failure, so
+    /// no waiter is left without an outcome; the writer then keeps failing whatever arrives.
     pub fn run(mut self, rx: Receiver<Request>) {
+        while let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.serve(&rx))) {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            self.fail(LogError::WriterStopped(format!(
+                "the writer panicked: {what}"
+            )));
+            let error = AppendError::Failed(Arc::clone(self.failure.as_ref().unwrap()));
+            self.shared.ops.fail_all(&error);
+            self.budgets.iter().for_each(Budget::report);
+        }
+    }
+
+    fn serve(&mut self, rx: &Receiver<Request>) {
         loop {
             match rx.recv_timeout(self.config.log.maintenance_interval) {
                 Ok(first) => {
@@ -133,7 +155,7 @@ impl Writer {
                     expected_count: count,
                     payload_hash: p.payload_hash,
                 }),
-            )?;
+            );
             self.file.append(&frame)?;
             let (mut at, mut crc) = (0usize, 0u32);
             for (i, &len) in p.frame_lens.iter().enumerate() {
@@ -152,7 +174,7 @@ impl Writer {
                     actual_count: count,
                     batch_crc32c: crc,
                 }),
-            )?;
+            );
             self.file.append(&frame)?;
             self.next_seq = last_seq + 1;
             acks.push(Ack {
@@ -202,10 +224,20 @@ impl Writer {
                 self.seal()?;
             }
         }
-        if now.saturating_sub(self.last_sweep) >= log.op_id_sweep_interval.as_millis() as u64 {
-            let swept = self.shared.ops.sweep(now)?;
+        let due =
+            now.saturating_sub(self.last_sweep) >= log.op_id_sweep_interval.as_millis() as u64;
+        if self.sweep_pending || due {
+            // One bounded batch per tick, so a large expiry backlog never stalls a group commit.
+            let limit = log.op_id_sweep_batch_entries as usize;
+            let (swept, examined) = self.shared.ops.sweep(now, limit)?;
             self.metrics.ops_swept.increment(swept as u64);
-            self.last_sweep = now;
+            if examined > 0 {
+                self.metrics.ops_sweep_batch.record(examined as f64);
+            }
+            self.sweep_pending = examined == limit;
+            if !self.sweep_pending {
+                self.last_sweep = now;
+            }
         }
         Ok(())
     }
@@ -222,7 +254,7 @@ impl Writer {
             committed_len,
             &shared.paths.segments,
             &self.config.pack,
-            &self.metrics.seal_pool,
+            &self.metrics,
         )?;
         // The directory must not depend on this log once it is gone.
         shared.ops.persist()?;
@@ -231,29 +263,31 @@ impl Writer {
             first_seq: info.last_seq + 1,
             ..self.header
         };
-        let mut view = shared.view.write().unwrap_or_else(|p| p.into_inner());
-        self.file = active::create(fs, &shared.paths.docs, &next)?;
+        let file = active::stage(fs, &shared.paths.docs, &next)?;
+        {
+            // Rename and publish under the write side, so a replay snapshot pairs the Pack list
+            // with the log at the path; a later failure leaves the view matching the disk.
+            let mut view = shared.view.write().unwrap_or_else(|p| p.into_inner());
+            active::install(fs, &shared.paths.docs)?;
+            view.packs.push(info);
+            shared
+                .committed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len = FileHeader::LEN as u64;
+        }
+        self.file = file;
         self.header = next;
-        view.packs.push(info);
-        shared
-            .committed
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len = FileHeader::LEN as u64;
-        drop(view);
         self.first_batch_at = None;
         self.metrics.seals.increment(1);
         self.metrics.active_bytes.set(FileHeader::LEN as f64);
-        Ok(())
+        active::finish(fs, &shared.paths.docs)
     }
 }
 
-fn encode(out: &mut Vec<u8>, seq: u64, body: RecordBody) -> Result<(), LogError> {
+/// Appends one framing record. Its op id and count were checked at admission.
+fn encode(out: &mut Vec<u8>, seq: u64, body: RecordBody) {
     LogRecord { seq, body }
         .encode(out)
-        .map_err(|error| LogError::Corrupt {
-            path: "<batch framing>".into(),
-            offset: seq,
-            error,
-        })
+        .expect("Batch framing is within the limits checked at admission");
 }

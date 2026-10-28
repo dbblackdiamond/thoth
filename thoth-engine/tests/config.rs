@@ -129,6 +129,12 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("log.maintenance_interval", |c| {
             c.log.maintenance_interval = c.log.seal_age + Duration::from_millis(1)
         }),
+        ("log.op_id_sweep_batch_entries", |c| {
+            c.log.op_id_sweep_batch_entries = 0
+        }),
+        ("log.op_directory_catch_up_batches", |c| {
+            c.log.op_directory_catch_up_batches = 0
+        }),
         ("log.op_directory_worker_threads", |c| {
             c.log.op_directory_worker_threads = 0
         }),

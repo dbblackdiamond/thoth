@@ -45,6 +45,11 @@ impl<'a> FrameReader<'a> {
         }
     }
 
+    /// Bytes allocated for the read buffer.
+    pub fn buffered_bytes(&self) -> usize {
+        self.buf.capacity()
+    }
+
     /// Raw bytes of the frame `next_frame` returned last; valid until the next call.
     pub fn last_frame_bytes(&self) -> &[u8] {
         let start = (self.last.0 - self.buf_at) as usize;
@@ -95,6 +100,12 @@ impl<'a> FrameReader<'a> {
         if want <= have {
             return Ok(false);
         }
+        // Hold what this frame needs, exactly: no doubling for a large frame, and no keeping a
+        // large frame's allocation for the small frames after it.
+        if self.buf.capacity() > 2 * want as usize {
+            self.buf.shrink_to(want as usize);
+        }
+        self.buf.reserve_exact(want as usize - self.buf.len());
         self.buf.resize(want as usize, 0);
         self.file
             .read_at(self.pos + have, &mut self.buf[have as usize..])
