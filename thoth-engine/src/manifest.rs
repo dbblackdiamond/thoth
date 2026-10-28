@@ -36,6 +36,9 @@ pub enum ManifestError {
     /// doubt: the store refuses every later publish and GC until it is reopened (S3, M2).
     #[error("a manifest publish is in doubt; reopen the Shard: {0}")]
     InDoubt(String),
+    /// The Shard owning this store was closed; nothing was published or deleted.
+    #[error("the Shard is closed")]
+    Closed,
     /// A delta does not apply to the latest manifest; nothing was published.
     #[error("manifest delta conflicts with the latest manifest: {0}")]
     Conflict(String),
@@ -537,6 +540,20 @@ struct Latest {
     next_id: u64,
     /// Set by a publish that failed at or after the `CURRENT` rename.
     in_doubt: Option<String>,
+    /// Set when the owning Shard closes.
+    closed: bool,
+}
+
+impl Latest {
+    fn usable(&self) -> Result<(), ManifestError> {
+        if self.closed {
+            return Err(ManifestError::Closed);
+        }
+        match &self.in_doubt {
+            Some(reason) => Err(ManifestError::InDoubt(reason.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 pub struct ManifestStore {
@@ -588,6 +605,7 @@ impl ManifestStore {
                 previous: None,
                 next_id: ids.last().map_or(1, |id| id + 1),
                 in_doubt: None,
+                closed: false,
             }),
             pins: Arc::default(),
         };
@@ -669,6 +687,12 @@ impl ManifestStore {
         Ok(m)
     }
 
+    /// Refuses every later publish and GC. Taken under the publisher lock, so it waits for one
+    /// in progress.
+    pub fn close(&self) {
+        lock(&self.latest).closed = true;
+    }
+
     /// The committed manifest; `None` before the first publish.
     pub fn current(&self) -> Option<Arc<Manifest>> {
         lock(&self.latest).current.clone()
@@ -720,9 +744,7 @@ impl ManifestStore {
     /// Applies `delta` to the latest manifest and commits the result durably.
     pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, ManifestError> {
         let mut latest = lock(&self.latest);
-        if let Some(reason) = &latest.in_doubt {
-            return Err(ManifestError::InDoubt(reason.clone()));
-        }
+        latest.usable()?;
         let base = latest
             .current
             .as_deref()
@@ -782,9 +804,7 @@ impl ManifestStore {
     pub fn gc(&self) -> Result<GcReport, ManifestError> {
         let latest = lock(&self.latest);
         // In doubt, the files of a manifest `CURRENT` may name are not known to be live.
-        if let Some(reason) = &latest.in_doubt {
-            return Err(ManifestError::InDoubt(reason.clone()));
-        }
+        latest.usable()?;
         let Some(current) = latest.current.clone() else {
             return Ok(GcReport::default());
         };

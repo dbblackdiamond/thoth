@@ -94,8 +94,11 @@ fn a_failed_sync_fails_the_store_until_it_is_reopened() {
     let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
     let d = open(fault.clone(), dir.path()).unwrap();
     fault.fail_at(OpKind::SyncData, fault.op_count(OpKind::SyncData) + 1);
-    assert!(d.resolve(&["a"]).is_err());
-    assert!(d.resolve(&["a"]).is_err(), "the store stays failed");
+    assert!(matches!(d.resolve(&["a"]), Err(FieldsError::Fs(_))));
+    assert!(
+        matches!(d.resolve(&["a"]), Err(FieldsError::Failed(_))),
+        "the store stays failed"
+    );
     let d = open(Arc::new(RealFs), dir.path()).unwrap();
     assert_eq!(d.resolve(&["b", "a"]).unwrap(), vec![0, 1]);
 }
@@ -186,4 +189,48 @@ fn a_crash_at_every_step_of_every_append_keeps_the_old_or_the_new_version() {
             }
         }
     }
+}
+
+#[test]
+fn a_failed_cleanup_after_the_version_is_durable_neither_fails_nor_poisons() {
+    let dir = tempfile::tempdir().unwrap();
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let d = open(fault.clone(), dir.path()).unwrap();
+    d.resolve(&["a"]).unwrap();
+    // The list that finds old versions to remove runs after fields.dir_synced.
+    fault.fail_at(OpKind::List, fault.op_count(OpKind::List) + 1);
+    assert_eq!(d.resolve(&["b"]).unwrap(), vec![1], "the new id is durable");
+    assert_eq!(
+        d.resolve(&["c"]).unwrap(),
+        vec![2],
+        "and the store keeps working"
+    );
+}
+
+#[test]
+fn a_dictionary_of_another_collection_refuses_to_open() {
+    let dir = tempfile::tempdir().unwrap();
+    open(Arc::new(RealFs), dir.path())
+        .unwrap()
+        .resolve(&["a"])
+        .unwrap();
+    assert!(matches!(
+        FieldDictionaryStore::open(Arc::new(RealFs), dir.path(), TENANT, COLLECTION + 1),
+        Err(FieldsError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn only_the_newest_two_versions_stay_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = open(Arc::new(RealFs), dir.path()).unwrap();
+    for n in ["a", "b", "c", "d"] {
+        d.resolve(&[n]).unwrap();
+    }
+    let mut files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, vec!["fields-000003.dict", "fields-000004.dict"]);
 }
