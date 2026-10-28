@@ -33,3 +33,5 @@ pub const FRAME_HEADER_BYTES: usize = 12;
 /// Largest block: a block closes once it reaches the target, so it can overrun the largest
 /// target by at most one frame; an oversized record gets a block of its own.
 pub const MAX_BLOCK_BYTES: usize = BLOCK_TARGET_MAX_BYTES + FRAME_HEADER_BYTES + MAX_FRAME_BYTES;
+/// Field name in the field dictionary, UTF-8 bytes.
+pub const MAX_FIELD_NAME_BYTES: usize = 256;
