@@ -32,6 +32,13 @@ pub enum ManifestError {
     /// No valid manifest can be loaded, or one belongs to another Shard.
     #[error("{path}: {reason}")]
     Corrupt { path: PathBuf, reason: String },
+    /// A publish failed at or after renaming `CURRENT`, so which manifest is committed is in
+    /// doubt: the store refuses every later publish and GC until it is reopened (S3, M2).
+    #[error("a manifest publish is in doubt; reopen the Shard: {0}")]
+    InDoubt(String),
+    /// The Shard owning this store was closed; nothing was published or deleted.
+    #[error("the Shard is closed")]
+    Closed,
     /// A delta does not apply to the latest manifest; nothing was published.
     #[error("manifest delta conflicts with the latest manifest: {0}")]
     Conflict(String),
@@ -554,6 +561,22 @@ struct Latest {
     /// fallback whose files exist (M4).
     previous: Option<Arc<Manifest>>,
     next_id: u64,
+    /// Set by a publish that failed at or after the `CURRENT` rename.
+    in_doubt: Option<String>,
+    /// Set when the owning Shard closes.
+    closed: bool,
+}
+
+impl Latest {
+    fn usable(&self) -> Result<(), ManifestError> {
+        if self.closed {
+            return Err(ManifestError::Closed);
+        }
+        match &self.in_doubt {
+            Some(reason) => Err(ManifestError::InDoubt(reason.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 pub struct ManifestStore {
@@ -604,6 +627,8 @@ impl ManifestStore {
                 current: None,
                 previous: None,
                 next_id: ids.last().map_or(1, |id| id + 1),
+                in_doubt: None,
+                closed: false,
             }),
             pins: Arc::default(),
         };
@@ -685,6 +710,12 @@ impl ManifestStore {
         Ok(m)
     }
 
+    /// Refuses every later publish and GC. Taken under the publisher lock, so it waits for one
+    /// in progress.
+    pub fn close(&self) {
+        lock(&self.latest).closed = true;
+    }
+
     /// The committed manifest; `None` before the first publish.
     pub fn current(&self) -> Option<Arc<Manifest>> {
         lock(&self.latest).current.clone()
@@ -736,6 +767,7 @@ impl ManifestStore {
     /// Applies `delta` to the latest manifest and commits the result durably.
     pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, ManifestError> {
         let mut latest = lock(&self.latest);
+        latest.usable()?;
         let base = latest
             .current
             .as_deref()
@@ -754,7 +786,12 @@ impl ManifestStore {
         fs.crash_point("manifest.synced")?;
         fs.sync_dir(&self.root)?;
         fs.crash_point("manifest.dir_synced")?;
-        self.install_current(next.manifest_id)?;
+        if let Err(e) = self.install_current(next.manifest_id) {
+            if let ManifestError::InDoubt(reason) = &e {
+                latest.in_doubt = Some(reason.clone());
+            }
+            return Err(e);
+        }
         let next = Arc::new(next);
         latest.previous = latest.current.replace(Arc::clone(&next));
         Ok(next)
@@ -773,11 +810,15 @@ impl ManifestStore {
         file.sync_data()?;
         drop(file);
         fs.crash_point("current.synced")?;
+        // A rename that fails has no effect. Once it succeeded, a failure leaves the old or the
+        // new manifest committed, and the store cannot tell which until it reopens.
         fs.rename(&tmp, &self.root.join(CURRENT))?;
-        fs.crash_point("current.renamed")?;
-        fs.sync_dir(&self.root)?;
-        fs.crash_point("current.dir_synced")?;
-        Ok(())
+        let after_rename = || -> Result<(), FsError> {
+            fs.crash_point("current.renamed")?;
+            fs.sync_dir(&self.root)?;
+            fs.crash_point("current.dir_synced")
+        };
+        after_rename().map_err(|e| ManifestError::InDoubt(e.to_string()))
     }
 
     /// Deletes every Pack, block directory and manifest that no live root reaches. Live roots
@@ -785,19 +826,21 @@ impl ManifestStore {
     /// are never touched, nor are `.tmp` files. A crash part-way is safe: a rerun recomputes.
     pub fn gc(&self) -> Result<GcReport, ManifestError> {
         let latest = lock(&self.latest);
+        // In doubt, the files of a manifest `CURRENT` may name are not known to be live.
+        latest.usable()?;
         let Some(current) = latest.current.clone() else {
             return Ok(GcReport::default());
         };
         let mut roots: Vec<Arc<Manifest>> = vec![Arc::clone(&current)];
         roots.extend(latest.previous.clone());
-        let (mut live_packs, mut live_files): (BTreeSet<u64>, BTreeSet<String>) = {
-            let pins = lock(&self.pins);
-            roots.extend(pins.by_id.values().map(|(_, m)| Arc::clone(m)));
-            (
-                pins.staged.keys().copied().collect(),
-                pins.staged_files.keys().cloned().collect(),
-            )
-        };
+        roots.extend(lock(&self.pins).by_id.values().map(|(_, m)| Arc::clone(m)));
+        let (mut live_packs, mut live_files) = (BTreeSet::new(), BTreeSet::new());
+        // Staging is checked at each removal, not snapshotted here: a worker stages a file,
+        // then writes and renames it into place while GC runs. A file GC lists was renamed
+        // after its staging began, so a guard still held is seen; one dropped since then
+        // belongs to a failed build, because publishing waits for GC (one publisher lock).
+        let staged_pack = |id: u64| lock(&self.pins).staged.contains_key(&id);
+        let staged_file = |rel: &str| lock(&self.pins).staged_files.contains_key(rel);
         // shortcut: `retention_pins` has no producer yet (ds2.8 Delete jobs, ds2.9 backfills);
         // the one that adds them also makes them GC roots here.
         let mut live_manifests = BTreeSet::new();
@@ -812,7 +855,7 @@ impl ManifestStore {
         let mut dead: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         for name in fs.list(&self.segments)? {
             if let Some((id, _, false)) = parse_name(&name) {
-                if id < current.active_pack_id && !live_packs.contains(&id) {
+                if id < current.active_pack_id && !live_packs.contains(&id) && !staged_pack(id) {
                     dead.entry(id).or_default().push(name);
                 }
             }
@@ -842,7 +885,7 @@ impl ManifestStore {
             let mut removed = false;
             for name in names.iter().filter(|n| !n.ends_with(".tmp")) {
                 let rel = format!("{dir}/{name}");
-                if !live_files.contains(&rel) {
+                if !live_files.contains(&rel) && !staged_file(&rel) {
                     fs.remove(&self.root.join(&rel))?;
                     report.derived_removed += 1;
                     removed = true;

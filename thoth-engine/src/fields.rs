@@ -181,7 +181,16 @@ impl FieldDictionaryStore {
         fs.sync_dir(&self.dir)?;
         fs.crash_point("fields.dir_synced")?;
         // Not needed for correctness: open reads only the newest. Keep the previous version.
-        for name in fs.list(&self.dir)? {
+        // The new version is durable here, so a failure only leaves old files behind: it must
+        // neither fail this append nor poison the store.
+        let names = match fs.list(&self.dir) {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::warn!(%error, "listing old field dictionary versions failed");
+                Vec::new()
+            }
+        };
+        for name in names {
             if parse_name(&name).is_some_and(|v| v + 1 < dict.version) {
                 if let Err(error) = fs.remove(&self.dir.join(&name)) {
                     tracing::warn!(%error, name, "removing an old field dictionary version failed");

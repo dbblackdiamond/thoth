@@ -388,3 +388,17 @@ fn a_derived_rollback_drops_everything_past_a_segment_boundary_and_clamps_covera
     assert!(m.segments.is_empty() && m.rowsets.is_empty() && m.projections.is_empty());
     assert_eq!(m.projection_coverage(0), 0);
 }
+
+#[test]
+fn a_rowset_without_its_segment_is_refused() {
+    let d = dir();
+    let s = sealed(&d, Arc::new(RealFs));
+    let reason = conflict(
+        s.publish(ManifestDelta {
+            add_rowsets: vec![segment(1, 1, 10, 0).0],
+            ..Default::default()
+        }),
+        "an orphan Rowset",
+    );
+    assert!(reason.contains("exactly one Segment"), "{reason}");
+}
