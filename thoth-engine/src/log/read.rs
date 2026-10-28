@@ -75,11 +75,33 @@ impl Shared {
     /// names skips it. Compaction drops only dead revisions, so such a DocKey is dead. Damage
     /// and I/O errors are still errors.
     pub(crate) fn read_put(&self, doc_key: DocKey) -> Result<Option<Revision>, LogError> {
-        let seq = doc_key.put_seq;
         let view = self.view();
-        let manifest: &Manifest = view.pin.manifest();
+        self.read_put_by(&view, view.pin.manifest(), doc_key)
+    }
+
+    /// [`Self::read_put`] through `manifest`'s Packs, which the caller keeps pinned, so a
+    /// reader holding an older pin reads the Packs it pinned. Seqs past them go to the current
+    /// view.
+    pub(crate) fn read_put_in(
+        &self,
+        manifest: &Manifest,
+        doc_key: DocKey,
+    ) -> Result<Option<Revision>, LogError> {
+        if doc_key.put_seq > manifest.canonical_checkpoint() {
+            return self.read_put(doc_key);
+        }
+        self.read_put_by(&self.view(), manifest, doc_key)
+    }
+
+    fn read_put_by(
+        &self,
+        view: &super::View,
+        manifest: &Manifest,
+        doc_key: DocKey,
+    ) -> Result<Option<Revision>, LogError> {
+        let seq = doc_key.put_seq;
         let record = if seq > manifest.canonical_checkpoint() {
-            self.read_active(&view, seq)?
+            self.read_active(view, seq)?
         } else {
             let Some(pack) = manifest.pack_for(seq) else {
                 return Ok(None);
