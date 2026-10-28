@@ -9,11 +9,13 @@
 //! covered by durable runs (flushed tables): every batch rewrites the meta key, and a ring maps
 //! each batch's fjall seqno to its Seq until fjall's highest persisted seqno passes it.
 use super::metrics::LogMetrics;
+use super::LogError;
 use crate::config::EngineConfig;
 use fjall::{
     AbstractTree, Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch as WriteBatch,
 };
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -28,6 +30,8 @@ pub(crate) type PkWrites = HashMap<Vec<u8>, Option<DocKey>>;
 
 pub(crate) struct PkDirectory {
     db: Database,
+    /// The fjall database's directory, for errors.
+    path: PathBuf,
     ks: Keyspace,
     memtable_bytes: u64,
     queue_depth: usize,
@@ -47,15 +51,17 @@ impl PkDirectory {
     /// reported it: one that has applied less (rebuilt or replaced) starts from 0.
     pub fn open(
         db: &Database,
+        path: PathBuf,
         config: &EngineConfig,
         durable_hint: u64,
-    ) -> Result<Self, fjall::Error> {
+    ) -> Result<Self, LogError> {
         let memtable_bytes = config.memory.memtable_bytes;
         let ks = db.keyspace("pk", || {
             KeyspaceCreateOptions::default().max_memtable_size(memtable_bytes)
         })?;
         let dir = Self {
             db: db.clone(),
+            path,
             ks,
             memtable_bytes,
             queue_depth: config.pk_directory.memtable_queue_depth as usize,
@@ -70,11 +76,20 @@ impl PkDirectory {
         Ok(dir)
     }
 
-    pub fn applied_seq(&self) -> Result<u64, fjall::Error> {
-        Ok(self
-            .ks
-            .get(APPLIED)?
-            .map_or(0, |v| u64::from_le_bytes(v[..8].try_into().unwrap())))
+    fn malformed(&self, what: String) -> LogError {
+        LogError::Inconsistent {
+            path: self.path.clone(),
+            reason: format!("PK directory: {what}"),
+        }
+    }
+
+    pub fn applied_seq(&self) -> Result<u64, LogError> {
+        match self.ks.get(APPLIED)? {
+            None => Ok(0),
+            Some(v) => <[u8; 8]>::try_from(&v[..])
+                .map(u64::from_le_bytes)
+                .map_err(|_| self.malformed(format!("applied Seq of {} bytes", v.len()))),
+        }
     }
 
     /// Call once on open after catch-up: everything fjall holds now is applied up to `applied`,
@@ -87,11 +102,14 @@ impl PkDirectory {
         }
     }
 
-    pub fn get(&self, pk: &[u8]) -> Result<Option<DocKey>, fjall::Error> {
-        Ok(self
-            .ks
-            .get(entry_key(pk))?
-            .map(|v| DocKey::decode(&v).expect("the PK directory holds 12-byte DocKeys")))
+    /// A value that is not a DocKey is damage outside the engine: `Inconsistent`, never a panic.
+    pub fn get(&self, pk: &[u8]) -> Result<Option<DocKey>, LogError> {
+        let Some(v) = self.ks.get(entry_key(pk))? else {
+            return Ok(None);
+        };
+        DocKey::decode(&v)
+            .map(Some)
+            .map_err(|e| self.malformed(format!("entry of {} bytes is not a DocKey: {e}", v.len())))
     }
 
     pub fn stage(&self, batch: &mut WriteBatch, writes: &PkWrites, applied_seq: u64) {

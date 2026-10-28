@@ -337,6 +337,7 @@ impl Shard {
 
         let pk = pk::PkDirectory::open(
             ops.database(),
+            root.join("derived").join("directories"),
             &config,
             manifest.derived_checkpoints.pk_directory_seq,
         )?;

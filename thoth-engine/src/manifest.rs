@@ -58,8 +58,9 @@ pub struct DerivedCheckpoints {
     pub visibility_seq: u64,
 }
 
-/// A durable hold on an older manifest (a replica bootstrap, a Delete job): GC keeps it and
-/// everything it references.
+/// A durable hold on an older manifest (a replica bootstrap, a Delete job). Kept in the format
+/// so the bead that first sets one (ds2.8) does not change it; nothing sets one yet, and GC
+/// does not read them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionPin {
     pub holder: String,
@@ -494,6 +495,11 @@ impl ManifestStore {
     fn install_current(&self, id: u64) -> Result<(), ManifestError> {
         let fs = &*self.fs;
         let tmp = self.root.join(CURRENT_TMP);
+        // A failed earlier swap may have left one; it was never committed.
+        match fs.remove(&tmp) {
+            Err(e) if !is_not_found(&e) => return Err(e.into()),
+            _ => {}
+        }
         let mut file = fs.create(&tmp)?;
         file.append(format!("{}\n", manifest_name(id)).as_bytes())?;
         file.sync_data()?;
@@ -507,8 +513,7 @@ impl ManifestStore {
     }
 
     /// Deletes every Pack, block directory and manifest that no live root reaches. Live roots
-    /// are the committed manifest and its predecessor, pinned manifests, the committed manifest's retention pins and
-    /// staged Pack ids; Pack ids at or above the active log's belong to the seal protocol and
+    /// are the committed manifest and its predecessor, pinned manifests and staged Pack ids; Pack ids at or above the active log's belong to the seal protocol and
     /// are never touched, nor are `.tmp` files. A crash part-way is safe: a rerun recomputes.
     pub fn gc(&self) -> Result<GcReport, ManifestError> {
         let latest = lock(&self.latest);
@@ -522,20 +527,9 @@ impl ManifestStore {
             roots.extend(pins.by_id.values().map(|(_, m)| Arc::clone(m)));
             pins.staged.keys().copied().collect()
         };
-        for pin in &current.retention_pins {
-            match self.load(pin.manifest_id) {
-                Ok(m) => roots.push(Arc::new(m)),
-                // Its Packs may be gone already; keep what remains of it and say so.
-                Err(error) => {
-                    tracing::warn!(%error, holder = pin.holder, "retained manifest unreadable")
-                }
-            }
-        }
-        let mut live_manifests: BTreeSet<u64> = current
-            .retention_pins
-            .iter()
-            .map(|p| p.manifest_id)
-            .collect();
+        // shortcut: `retention_pins` has no producer yet (ds2.8 Delete jobs, ds2.9 backfills);
+        // the one that adds them also makes them GC roots here.
+        let mut live_manifests = BTreeSet::new();
         for m in &roots {
             live_manifests.insert(m.manifest_id);
             live_packs.extend(m.packs.iter().map(|p| p.pack_id));
