@@ -1,8 +1,10 @@
 //! An Engine hosts many Shards. They share its ingest budgets (L10) and one fjall Database
 //! holding each Shard's Operation and PK directories as keyspaces of their own (ADR-0004,
-//! INVARIANTS P7). Memtable budgets and the frozen-memtable valve are engine-wide too (P4).
+//! INVARIANTS P7). Memtable budgets and the frozen-memtable valve are engine-wide too (P4), and
+//! so are the block and `.dir` caches (P6).
 use super::compaction::CompactionPool;
 use super::metrics::{names, Budget};
+use super::read::Caches;
 use super::{LogError, Shard, ShardIdentity};
 use crate::clock::Clock;
 use crate::config::{EngineConfig, Pool};
@@ -11,7 +13,7 @@ use crate::telemetry::POOL_BYTES;
 use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -35,6 +37,10 @@ pub(crate) struct EngineInner {
     pub db: Database,
     pub backlog: Budget,
     pub ingest: Budget,
+    /// The block and `.dir` caches of every Shard.
+    pub caches: Caches,
+    /// Hands each opened Shard a cache tag never used before in this Engine.
+    next_cache_tag: AtomicU64,
     /// Seals' and compactions' buffers, all Shards' (INVARIANTS C2, CC6).
     pub compaction: Arc<CompactionPool>,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
@@ -69,6 +75,8 @@ impl Engine {
                     config.memory.ingest_bytes,
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Ingest.name()),
                 ),
+                caches: Caches::new(&config),
+                next_cache_tag: AtomicU64::new(0),
                 compaction: Arc::new(CompactionPool::new(
                     config.memory.compaction_bytes,
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
@@ -106,12 +114,16 @@ pub(crate) struct Slot {
     engine: Arc<EngineInner>,
     identity: ShardIdentity,
     pub keyspaces: Keyspaces,
+    /// Leads the Shard's keys in the Engine's caches.
+    pub cache_tag: u64,
 }
 
 impl Drop for Slot {
     /// The budgets count only open Shards, so a closing Shard's memtables are rotated to flush:
     /// otherwise they would stay resident, uncounted. Errors leave them to fjall's own limits.
+    /// Its cache entries go too: no reader can reach them again, as its tag is never reused.
     fn drop(&mut self) {
+        self.engine.caches.release(self.cache_tag);
         self.engine.lock_open().remove(&self.identity);
         let _ = self.keyspaces.pk.rotate_memtable();
         let _ = self.keyspaces.ops.rotate_memtable();
@@ -144,6 +156,8 @@ impl EngineInner {
             engine: Arc::clone(self),
             identity,
             keyspaces,
+            // Relaxed: the tag need only be unique, which the read-modify-write guarantees.
+            cache_tag: self.next_cache_tag.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -262,6 +276,101 @@ mod tests {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    fn identity(shard_id: u32) -> ShardIdentity {
+        ShardIdentity {
+            tenant_id: 1,
+            collection_id: 2,
+            shard_id,
+        }
+    }
+
+    #[test]
+    fn cache_tags_are_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), EngineConfig::default()).unwrap();
+        let mut tags = std::collections::HashSet::new();
+        for id in [1, 2, 1, 1, 2] {
+            let slot = engine.inner.register(identity(id)).unwrap();
+            assert!(tags.insert(slot.cache_tag), "tag {} reused", slot.cache_tag);
+        }
+    }
+
+    #[test]
+    fn a_late_read_through_a_closed_shards_state_is_released_with_it() {
+        use crate::telemetry::Telemetry;
+        use thoth_format::{DocKey, PayloadEncoding, Put, RecordBody};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig::default();
+        config.pack.block_target_min_bytes = 512;
+        config.pack.block_target_max_bytes = 2048;
+        config.log.seal_size_bytes = 4096;
+        config.compaction.small_pack_max_bytes = 4096;
+        config.validate().unwrap();
+        let telemetry = Telemetry::new();
+        let engine = telemetry.in_scope(|| Engine::open(&dir.path().join("dirs"), config));
+        let engine = engine.unwrap();
+        let clock = Arc::new(crate::clock::ManualClock::new(1_700_000_000_000));
+        let id = identity(1);
+        let shard = engine
+            .open_shard(
+                Arc::new(crate::fs::RealFs),
+                &dir.path().join("s"),
+                id,
+                clock,
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let put = RecordBody::Put(Put {
+            pk: b"k".to_vec(),
+            vectors: vec![],
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: vec![7; 5000],
+        });
+        let ack = runtime
+            .block_on(shard.append_batch(b"op".to_vec(), vec![put]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shard.packs().is_empty() {
+            assert!(Instant::now() < deadline, "no seal");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let doc_key = DocKey {
+            origin_shard_id: id.shard_id,
+            put_seq: ack.first_seq + 1,
+        };
+        let cached = || {
+            let snap = telemetry.snapshot();
+            snap.pool_bytes(Pool::BlockCache).unwrap()
+                + snap.pool_bytes(Pool::BlockDirCache).unwrap()
+        };
+        // A compactor or Deriver may hold the Shard's state past its close and still read.
+        let shared = Arc::clone(&shard.shared);
+        assert_eq!(shard.get(b"k").unwrap().unwrap().payload, vec![7; 5000]);
+        assert!(cached() > 0);
+        drop(shard);
+        assert_eq!(
+            cached(),
+            0,
+            "the close kept its entries: the state is still alive"
+        );
+        assert_eq!(
+            shared.read_revision(doc_key).unwrap().payload,
+            vec![7; 5000]
+        );
+        assert!(
+            cached() > 0,
+            "the late read cached under the closed Shard's tag"
+        );
+        drop(shared);
+        assert_eq!(
+            cached(),
+            0,
+            "entries under a dead tag outlive the Shard's state"
+        );
+    }
+
     #[test]
     fn the_valve_fails_instead_of_waiting_on_a_poisoned_database() {
         let dir = tempfile::tempdir().unwrap();
@@ -270,11 +379,6 @@ mod tests {
         config.pk_directory.memtable_queue_depth = 1;
         config.validate().unwrap();
         let engine = Engine::open(&path, config).unwrap();
-        let identity = |shard_id| ShardIdentity {
-            tenant_id: 1,
-            collection_id: 2,
-            shard_id,
-        };
         let slots: Vec<_> = (1..=2)
             .map(|id| engine.inner.register(identity(id)).unwrap())
             .collect();
