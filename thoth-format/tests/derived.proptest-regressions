@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8ae557e49a0efdc2c66d5836327e1ac55f5ce45aa75f6143ed5dab4f0fa08c9b # shrinks to first_seq = 1, rows = [(0, 3), (1, 2), (2, 2)], dense = true, tail = 0, m = Some((0.4219374541833603, 1))
+cc dfc0eeaa44e4e885d8931a9fc9d298ce3bf4ebc50d6a0cba7fc52627210339f6 # shrinks to first_seq = 1, rows = [(1, Some(Null)), (1, Some(Integer(Integer(0)))), (1, Some(Integer(Integer(0)))), (1, Some(Null)), (1, Some(Null))], tail = 0, m = Some((0.37646553386219017, 0))
+cc bb48c4374dc8b68460a9395cc88b4b0f4597a9e85e6bdcd5d7b6bf9274b829a7 # shrinks to first_seq = 1, rows = [(1, Some(Map([(Integer(Integer(65536)), Integer(Integer(4294967296)))]))), (1, Some(Array([Float(1.654403650442002e306), Text("aa")])))], tail = 0, m = Some((0.9713779372138049, 240))

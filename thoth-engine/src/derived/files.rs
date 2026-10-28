@@ -136,7 +136,7 @@ impl RowsetReader {
             ));
         }
         let end = len - RowsetFooter::LEN as u64;
-        let mut v = RowsetVerifier::new(header.first_seq);
+        let mut v = RowsetVerifier::new(header.first_seq, header.origin_shard_id);
         let step = (read_chunk / DocKey::ENCODED_LEN).max(1) * DocKey::ENCODED_LEN;
         let mut buf = Vec::new();
         let mut pos = FileHeader::LEN as u64;

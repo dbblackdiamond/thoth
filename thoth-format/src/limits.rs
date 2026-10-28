@@ -35,3 +35,6 @@ pub const FRAME_HEADER_BYTES: usize = 12;
 pub const MAX_BLOCK_BYTES: usize = BLOCK_TARGET_MAX_BYTES + FRAME_HEADER_BYTES + MAX_FRAME_BYTES;
 /// Field name in the field dictionary, UTF-8 bytes.
 pub const MAX_FIELD_NAME_BYTES: usize = 256;
+/// Names a field dictionary may ever hold, orphaned ones included: the whole `u16` id space.
+/// At most [`MAX_ACTIVE_FIELDS`] of them are active, which the schema enforces.
+pub const MAX_FIELD_IDS: usize = 1 << 16;

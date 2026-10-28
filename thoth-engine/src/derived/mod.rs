@@ -587,7 +587,7 @@ impl RowsetFile {
         file.append(&header.encode(FileKind::Rowset))?;
         Ok(Self {
             file,
-            writer: RowsetWriter::new(header.first_seq),
+            writer: RowsetWriter::new(header.first_seq, header.origin_shard_id),
             buf: Vec::with_capacity(flush_at),
             flush_at,
             rowset_id,
@@ -607,7 +607,7 @@ impl RowsetFile {
     /// Writes the footer and syncs; returns the entry count.
     fn finish(mut self, last_seq: u64) -> Result<u64, DerivedError> {
         self.buf
-            .extend_from_slice(&self.writer.finish(self.rowset_id, last_seq));
+            .extend_from_slice(&self.writer.finish(self.rowset_id, last_seq)?);
         self.file.append(&self.buf)?;
         self.file.sync_data()?;
         Ok(self.writer.count())
