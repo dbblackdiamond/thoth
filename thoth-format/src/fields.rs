@@ -5,7 +5,7 @@
 //! crc32c u32`, the CRC over everything after the header. A field's id is its position: a new
 //! version only appends, so no id is ever renumbered or reused, an orphaned name included.
 use crate::codec::{check_crc, Reader};
-use crate::limits::{MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES};
+use crate::limits::{MAX_FIELD_IDS, MAX_FIELD_NAME_BYTES};
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
 use std::collections::HashSet;
@@ -24,12 +24,35 @@ impl FieldDictionary {
         self.names.iter().position(|n| n == name).map(|i| i as u16)
     }
 
+    /// Adds `name` at the next id and bumps the version. A known, empty or oversize name, or a
+    /// full id space, is refused and changes nothing.
+    pub fn append(&mut self, name: &str) -> Result<u16, FormatError> {
+        if self.id(name).is_some() {
+            return Err(FormatError::Malformed(
+                "field name already in the dictionary",
+            ));
+        }
+        self.names.push(name.to_owned());
+        if let Err(e) = self.check() {
+            self.names.pop();
+            return Err(e);
+        }
+        self.version += 1;
+        Ok((self.names.len() - 1) as u16)
+    }
+
+    /// Whether `self` is a later version of `prev`: same Collection, higher version, and
+    /// `prev`'s names as a prefix, so no id was renumbered.
+    pub fn extends(&self, prev: &FieldDictionary) -> bool {
+        self.header == prev.header
+            && self.version > prev.version
+            && self.names.starts_with(&prev.names)
+    }
+
     fn check(&self) -> Result<(), FormatError> {
         check_derived_header(&self.header)?;
-        if self.names.len() > MAX_ACTIVE_FIELDS {
-            return Err(FormatError::Malformed(
-                "more fields than the collection limit",
-            ));
+        if self.names.len() > MAX_FIELD_IDS {
+            return Err(FormatError::Malformed("more field names than u16 ids"));
         }
         let mut seen = HashSet::with_capacity(self.names.len());
         for n in &self.names {
@@ -79,10 +102,8 @@ impl FieldDictionary {
         let mut r = Reader::new(body);
         let version = r.u64()?;
         let count = r.u32()? as usize;
-        if count > MAX_ACTIVE_FIELDS {
-            return Err(FormatError::Malformed(
-                "more fields than the collection limit",
-            ));
+        if count > MAX_FIELD_IDS {
+            return Err(FormatError::Malformed("more field names than u16 ids"));
         }
         let mut names = Vec::with_capacity(count);
         for id in 0..count {

@@ -6,9 +6,10 @@
 //! version that does not decode refuses to open, because falling back would let a later append
 //! give a used id to another name. Versions older than the previous one are removed.
 use crate::fs::{Fs, FsError};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES};
+use thoth_format::limits::{MAX_FIELD_IDS, MAX_FIELD_NAME_BYTES};
 use thoth_format::{FieldDictionary, FileHeader, FormatError};
 
 #[derive(Debug, thiserror::Error)]
@@ -126,27 +127,36 @@ impl FieldDictionaryStore {
             return Err(FieldsError::Failed(e.clone()));
         }
         let mut next = state.dict.clone();
-        for n in names {
-            if next.id(n).is_none() {
-                if n.is_empty() || n.len() > MAX_FIELD_NAME_BYTES {
-                    return Err(FieldsError::Refused(FormatError::Malformed(
-                        "field name empty or over the limit",
-                    )));
-                }
-                if next.names.len() == MAX_ACTIVE_FIELDS {
-                    return Err(FieldsError::Refused(FormatError::Malformed(
-                        "more fields than the collection limit",
-                    )));
-                }
-                next.names.push(n.to_string());
-            }
+        let mut ids: HashMap<&str, u16> = HashMap::new();
+        for (i, n) in state.dict.names.iter().enumerate() {
+            ids.insert(n, i as u16);
         }
-        let ids = names
-            .iter()
-            .map(|n| next.id(n).expect("just added"))
-            .collect();
+        let mut out = Vec::with_capacity(names.len());
+        for n in names {
+            if let Some(&id) = ids.get(n) {
+                out.push(id);
+                continue;
+            }
+            if n.is_empty() || n.len() > MAX_FIELD_NAME_BYTES {
+                return Err(FieldsError::Refused(FormatError::Malformed(
+                    "field name empty or over the limit",
+                )));
+            }
+            // The 4,096 active-field limit is the schema's: it knows which names are active.
+            if next.names.len() == MAX_FIELD_IDS {
+                return Err(FieldsError::Refused(FormatError::Malformed(
+                    "more field names than u16 ids",
+                )));
+            }
+            let id = next.names.len() as u16;
+            next.names.push(n.to_string());
+            ids.insert(n, id);
+            out.push(id);
+        }
+        let ids = out;
         if next.names.len() > state.dict.names.len() {
             next.version += 1;
+            debug_assert!(next.extends(&state.dict));
             if let Err(e) = self.write(&next) {
                 state.failed = Some(e.to_string());
                 return Err(e);

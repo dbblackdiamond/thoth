@@ -249,16 +249,8 @@ impl FieldProjection {
 
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         check_derived_header(&self.header)?;
-        if self.first_put_seq < self.header.first_seq
-            || self
-                .present
-                .max()
-                .is_some_and(|m| self.first_put_seq + u64::from(m) > self.last_seq)
-        {
-            return Err(FormatError::Malformed(
-                "projection rows outside its seq range",
-            ));
-        }
+        // The decoder's checks: never write what it would refuse (F9).
+        self.check()?;
         let mut present = Vec::with_capacity(self.present.serialized_size());
         self.present
             .serialize_into(&mut present)
@@ -339,13 +331,12 @@ impl FieldProjection {
         if self.present.len() != self.row_kinds.len() as u64 {
             return bad("projection row count disagrees with its presence bitmap");
         }
-        if self.first_put_seq < self.header.first_seq
-            || self.last_seq < self.header.first_seq
-            || self
-                .present
-                .max()
-                .is_some_and(|m| self.first_put_seq.saturating_add(m.into()) > self.last_seq)
-        {
+        if !rows_in_range(
+            &self.header,
+            self.first_put_seq,
+            self.last_seq,
+            self.present.max(),
+        ) {
             return bad("projection rows outside its seq range");
         }
         if !ascending_to(&self.row_ends, self.value_types.len())
@@ -401,7 +392,17 @@ impl FieldProjection {
             ),
             ty::BYTES => ProjectedValue::Bytes(b),
             ty::F32_ARRAY if b.len().is_multiple_of(4) => ProjectedValue::F32Array(b),
-            ty::CBOR => ProjectedValue::Cbor(b),
+            ty::CBOR => {
+                let mut rest = b;
+                ciborium::de::from_reader_with_recursion_limit::<Value, _>(&mut rest, CBOR_DEPTH)
+                    .map_err(|_| FormatError::Malformed("projected CBOR value does not decode"))?;
+                if !rest.is_empty() {
+                    return Err(FormatError::Malformed(
+                        "projected CBOR value is not one item",
+                    ));
+                }
+                ProjectedValue::Cbor(b)
+            }
             _ => return Err(FormatError::Malformed("unknown projected value type")),
         })
     }
@@ -435,6 +436,23 @@ impl FieldProjection {
     }
 }
 
+/// `first_seq <= first_put_seq`, `first_seq <= last_seq`, and the largest row offset lands at
+/// or before `last_seq` without overflowing.
+pub(crate) fn rows_in_range(
+    header: &FileHeader,
+    first_put_seq: u64,
+    last_seq: u64,
+    max_offset: Option<u32>,
+) -> bool {
+    first_put_seq >= header.first_seq
+        && last_seq >= header.first_seq
+        && max_offset.is_none_or(|m| {
+            first_put_seq
+                .checked_add(m.into())
+                .is_some_and(|s| s <= last_seq)
+        })
+}
+
 /// Once the CRC passed, missing or extra bytes are a writer bug, never a torn write (F5).
 pub(crate) fn behind_crc(e: FormatError) -> FormatError {
     match e {
@@ -465,8 +483,16 @@ pub(crate) fn read_bitmap(r: &mut Reader<'_>, len: usize) -> Result<RoaringBitma
     let bytes = r.bytes(len)?;
     let bitmap = RoaringBitmap::deserialize_from(bytes)
         .map_err(|_| FormatError::Malformed("presence bitmap does not decode"))?;
-    if bitmap.serialized_size() != len {
-        return Err(FormatError::Malformed("presence bitmap length disagrees"));
+    // The reader ignores parts of the portable layout (the offset header), so require the
+    // exact bytes the encoder writes: one file per bitmap.
+    let mut canonical = Vec::with_capacity(len);
+    bitmap
+        .serialize_into(&mut canonical)
+        .expect("writing to a Vec cannot fail");
+    if canonical != bytes {
+        return Err(FormatError::Malformed(
+            "presence bitmap is not in canonical form",
+        ));
     }
     Ok(bitmap)
 }

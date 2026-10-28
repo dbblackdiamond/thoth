@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use thoth_engine::fields::{FieldDictionaryStore, FieldsError};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
-use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES};
+use thoth_format::limits::{MAX_FIELD_IDS, MAX_FIELD_NAME_BYTES};
 
 const TENANT: u64 = 7;
 const COLLECTION: u128 = 0xC011;
@@ -45,10 +45,10 @@ fn names_get_dense_ids_in_order_and_keep_them_across_reopen() {
 }
 
 #[test]
-fn the_collection_field_limit_and_name_limits_are_refused_and_write_nothing() {
+fn the_u16_id_space_and_name_limits_are_refused_and_write_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let d = open(Arc::new(RealFs), dir.path()).unwrap();
-    let names: Vec<String> = (0..MAX_ACTIVE_FIELDS).map(|i| format!("f{i}")).collect();
+    let names: Vec<String> = (0..MAX_FIELD_IDS).map(|i| format!("f{i}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     d.resolve(&refs).unwrap();
     let v = d.version();
@@ -63,7 +63,7 @@ fn the_collection_field_limit_and_name_limits_are_refused_and_write_nothing() {
         );
     }
     assert_eq!(d.version(), v);
-    assert_eq!(d.id("f4095"), Some(4095));
+    assert_eq!(d.id("f65535"), Some(65535));
 }
 
 #[test]

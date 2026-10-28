@@ -335,22 +335,62 @@ impl thoth_engine::fs::Fs for HoldActiveOpen {
     }
 }
 
-#[test]
-fn a_publish_between_a_seals_manifest_and_its_view_swap_keeps_the_newest_pin_and_the_new_active_log(
-) {
-    use std::sync::atomic::{AtomicBool, Ordering};
+type Hold = (
+    std::sync::Arc<HoldActiveOpen>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+);
+
+fn hold_active_open() -> Hold {
     use std::sync::{mpsc, Arc, Mutex};
-    use thoth_engine::manifest::ManifestDelta;
-    let h = harness_with(sealing_config());
     let (entered_tx, entered) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
     let fs = Arc::new(HoldActiveOpen {
         inner: Arc::new(thoth_engine::fs::RealFs),
-        armed: AtomicBool::new(false),
+        armed: std::sync::atomic::AtomicBool::new(false),
         entered: Mutex::new(Some(entered_tx)),
         release: Mutex::new(Some(release_rx)),
     });
+    (fs, entered, release)
+}
+
+#[test]
+fn a_replay_between_a_seals_publish_and_its_view_swap_visits_each_record_once() {
+    use std::sync::atomic::Ordering;
+    use thoth_engine::manifest::ManifestDelta;
+    let h = harness_with(sealing_config());
+    let (fs, entered, release) = hold_active_open();
     let shard = h.open(fs.clone());
+    let release = release;
+    append(&shard, "a", vec![put("a", b"1")]).unwrap();
+    let committed = shard.committed_seq();
+    fs.armed.store(true, Ordering::SeqCst);
+    h.clock.advance(h.config.log.seal_age);
+    entered.recv().unwrap();
+    // The view now pins a manifest listing the new Pack, with the old active log and its
+    // committed length: both hold the sealed records.
+    shard.publish(ManifestDelta::default()).unwrap();
+    let mut seqs = Vec::new();
+    shard.replay(1, |r| seqs.push(r.seq)).unwrap();
+    assert_eq!(
+        seqs,
+        (1..=committed).collect::<Vec<_>>(),
+        "each record once, in order"
+    );
+    release.send(()).unwrap();
+}
+
+#[test]
+fn a_publish_between_a_seals_manifest_and_its_view_swap_keeps_the_newest_pin_and_the_new_active_log(
+) {
+    use std::sync::atomic::Ordering;
+    use thoth_engine::manifest::ManifestDelta;
+    let h = harness_with(sealing_config());
+    let (fs, entered, release) = hold_active_open();
+    let shard = h.open(fs.clone());
+    // Declared after the Shard so it drops first: a failed assertion inside the window
+    // releases the seal instead of hanging the Shard's drop.
+    let release = release;
     append(&shard, "before", vec![put("sealed", b"in the Pack")]).unwrap();
     let before_seal = shard.view_manifest_id();
     fs.armed.store(true, Ordering::SeqCst);
