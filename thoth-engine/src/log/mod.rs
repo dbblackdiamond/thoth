@@ -489,6 +489,23 @@ impl Shard {
             .expect("an open Shard always has a committed manifest")
     }
 
+    /// Publishes `delta` and moves the readers' view onto the result, as canonical compaction
+    /// will (ds2.4).
+    ///
+    /// shortcut: must not race a seal, whose Pack would then pair with the old active log in the
+    /// view; ds2.4 routes compaction publishes through the writer thread.
+    #[doc(hidden)]
+    pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
+        let manifest = self.shared.manifests.publish(delta)?;
+        let mut view = self.shared.view.write().unwrap_or_else(|p| p.into_inner());
+        view.pin = self
+            .shared
+            .manifests
+            .pin()
+            .expect("a manifest was just published");
+        Ok(manifest)
+    }
+
     /// Deletes files no live root reaches; also runs on open and every `manifest.gc_interval`.
     pub fn gc(&self) -> Result<GcReport, LogError> {
         Ok(self.shared.manifests.gc()?)
