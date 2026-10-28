@@ -215,8 +215,8 @@ proptest! {
         for (text, k, boost, f) in queries {
             let tq = text_query(&text, &[(TITLE, boost), (BODY, 1.0)]);
             let q = Query { text: Some(tq.clone()), filter: f.clone(), top_k: k };
-            let wand = s.search(&q).unwrap();
-            let exhaustive = s.search_exhaustive(&q).unwrap();
+            let wand = s.search(&shard.search_view(), &q).unwrap();
+            let exhaustive = s.search_exhaustive(&shard.search_view(), &q).unwrap();
             prop_assert_eq!(&wand, &exhaustive, "{:?}", q);
             let mut want = bm25_reference(&shard, &h.config, &tq);
             if let Some(f) = &f {
@@ -224,7 +224,7 @@ proptest! {
                 want.retain(|(k, _)| allowed.contains(k));
             }
             // Ties at the cut are DocKey order in both; compare the whole list where it fits.
-            let all = s.search(&Query { top_k: 10_000, ..q.clone() }).unwrap();
+            let all = s.search(&shard.search_view(), &Query { top_k: 10_000, ..q.clone() }).unwrap();
             assert_matches_reference(&all.hits, &want, &format!("{q:?}"));
             prop_assert_eq!(keys(&wand.hits), keys(&all.hits[..k.min(all.hits.len())]));
         }
@@ -241,7 +241,7 @@ proptest! {
         let s = searcher(&h, &shard);
         corpus(&h, &shard, &s, &batches, 5);
         for f in filters {
-            let got = s.search(&Query { filter: Some(f.clone()), top_k: 10_000, ..Default::default() }).unwrap();
+            let got = s.search(&shard.search_view(), &Query { filter: Some(f.clone()), top_k: 10_000, ..Default::default() }).unwrap();
             prop_assert_eq!(keys(&got.hits), filter_reference(&shard, Some(&f)), "{:?}", f);
             prop_assert!(got.hits.iter().all(|h| h.score == 0.0));
         }
@@ -261,13 +261,13 @@ fn body(t: &str) -> Vec<(u16, Value)> {
     vec![(BODY, Value::Text(t.into()))]
 }
 
-fn search_body(s: &Searcher, text: &str) -> Vec<DocKey> {
+fn search_body(s: &Searcher, shard: &Shard, text: &str) -> Vec<DocKey> {
     let q = Query {
         text: Some(text_query(text, &[(BODY, 1.0)])),
         top_k: 100,
         ..Default::default()
     };
-    keys(&s.search(&q).unwrap().hits)
+    keys(&s.search(&shard.search_view(), &q).unwrap().hits)
 }
 
 #[test]
@@ -310,11 +310,14 @@ fn merges_keep_every_index_equal_to_the_reference() {
     for text in ["fox", "quick dogs", "running zebra title", "the"] {
         let tq = text_query(text, &[(TITLE, 2.0), (BODY, 1.0)]);
         let got = s
-            .search(&Query {
-                text: Some(tq.clone()),
-                top_k: 1000,
-                ..Default::default()
-            })
+            .search(
+                &shard.search_view(),
+                &Query {
+                    text: Some(tq.clone()),
+                    top_k: 1000,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_matches_reference(&got.hits, &bm25_reference(&shard, &h.config, &tq), text);
     }
@@ -334,11 +337,14 @@ fn merges_keep_every_index_equal_to_the_reference() {
         })),
     ] {
         let got = s
-            .search(&Query {
-                filter: Some(f.clone()),
-                top_k: 1000,
-                ..Default::default()
-            })
+            .search(
+                &shard.search_view(),
+                &Query {
+                    filter: Some(f.clone()),
+                    top_k: 1000,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(keys(&got.hits), filter_reference(&shard, Some(&f)), "{f:?}");
     }
@@ -365,7 +371,7 @@ fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
         origin_shard_id: IDENTITY.shard_id,
         put_seq: first.first_seq + 1,
     };
-    assert_eq!(search_body(&s, "fox").len(), 2);
+    assert_eq!(search_body(&s, &shard, "fox").len(), 2);
     // Upsert pk-a and delete pk-b: committed but not indexed yet.
     let second = append(
         &shard,
@@ -374,11 +380,14 @@ fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
     )
     .unwrap();
     let r = s
-        .search(&Query {
-            text: Some(text_query("fox", &[(BODY, 1.0)])),
-            top_k: 10,
-            ..Default::default()
-        })
+        .search(
+            &shard.search_view(),
+            &Query {
+                text: Some(text_query("fox", &[(BODY, 1.0)])),
+                top_k: 10,
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert!(
         r.hits.is_empty(),
@@ -387,7 +396,7 @@ fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
     assert_eq!(r.freshness.indexed_seq, first.last_seq);
     assert_eq!(r.freshness.committed_seq, second.last_seq);
     assert!(
-        search_body(&s, "whale").is_empty(),
+        search_body(&s, &shard, "whale").is_empty(),
         "the unindexed tail is not searched"
     );
     seal_now(&h, &shard);
@@ -396,14 +405,17 @@ fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
         origin_shard_id: IDENTITY.shard_id,
         put_seq: second.first_seq + 1,
     };
-    assert_eq!(search_body(&s, "whale"), [whale]);
-    assert!(search_body(&s, "fox").is_empty());
+    assert_eq!(search_body(&s, &shard, "whale"), [whale]);
+    assert!(search_body(&s, &shard, "fox").is_empty());
     assert_ne!(whale, fox_a);
     let r = s
-        .search(&Query {
-            top_k: 10,
-            ..Default::default()
-        })
+        .search(
+            &shard.search_view(),
+            &Query {
+                top_k: 10,
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert_eq!(
         keys(&r.hits),
@@ -441,11 +453,14 @@ fn multi_field_scores_sum_per_field_bm25_with_boosts() {
     for boosts in [[1.0, 1.0], [10.0, 1.0], [0.1, 3.0]] {
         let tq = text_query("foxes dog", &[(TITLE, boosts[0]), (BODY, boosts[1])]);
         let got = s
-            .search(&Query {
-                text: Some(tq.clone()),
-                top_k: 10,
-                ..Default::default()
-            })
+            .search(
+                &shard.search_view(),
+                &Query {
+                    text: Some(tq.clone()),
+                    top_k: 10,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let want = bm25_reference(&shard, &h.config, &tq);
         assert_eq!(want.len(), 3);
@@ -453,11 +468,14 @@ fn multi_field_scores_sum_per_field_bm25_with_boosts() {
     }
     // A boost scales its field's share linearly.
     let one = |b: f64| {
-        s.search(&Query {
-            text: Some(text_query("fox", &[(TITLE, b)])),
-            top_k: 1,
-            ..Default::default()
-        })
+        s.search(
+            &shard.search_view(),
+            &Query {
+                text: Some(text_query("fox", &[(TITLE, b)])),
+                top_k: 1,
+                ..Default::default()
+            },
+        )
         .unwrap()
         .hits[0]
             .score
@@ -499,12 +517,18 @@ fn queries_are_validated_and_uncovered_segments_are_reported() {
         ),
     ] {
         assert!(
-            matches!(s.search(&query), Err(SearchError::InvalidQuery(_))),
+            matches!(
+                s.search(&shard.search_view(), &query),
+                Err(SearchError::InvalidQuery(_))
+            ),
             "{what}"
         );
     }
     assert!(matches!(
-        s.search(&q(Some(text_query("fox", &[(TAG, 1.0)])), None, 1)),
+        s.search(
+            &shard.search_view(),
+            &q(Some(text_query("fox", &[(TAG, 1.0)])), None, 1)
+        ),
         Err(SearchError::NotIndexed { field_id: TAG, .. })
     ));
     let eq = Filter::Eq {
@@ -512,22 +536,31 @@ fn queries_are_validated_and_uncovered_segments_are_reported() {
         value: FilterValue::Bool(true),
     };
     assert!(matches!(
-        s.search(&q(None, Some(Filter::Not(Box::new(eq))), 1)),
+        s.search(
+            &shard.search_view(),
+            &q(None, Some(Filter::Not(Box::new(eq))), 1)
+        ),
         Err(SearchError::NotIndexed { field_id: BODY, .. })
     ));
     assert!(s
-        .search(&q(Some(text_query("fox", &[(BODY, 1.0)])), None, 0))
+        .search(
+            &shard.search_view(),
+            &q(Some(text_query("fox", &[(BODY, 1.0)])), None, 0)
+        )
         .unwrap()
         .hits
         .is_empty());
     // Only stop words: nothing to score.
-    assert!(search_body(&s, "the and of").is_empty());
+    assert!(search_body(&s, &shard, "the and of").is_empty());
     // A definition registered after the Segment was built does not cover it.
     let mut defs = definitions();
     defs.push(IndexDefinition::text(9, AnalyzerConfig::default()));
     let later = Searcher::new(&shard, defs, &h.config).unwrap();
     assert!(matches!(
-        later.search(&q(Some(text_query("fox", &[(9, 1.0)])), None, 1)),
+        later.search(
+            &shard.search_view(),
+            &q(Some(text_query("fox", &[(9, 1.0)])), None, 1)
+        ),
         Err(SearchError::NotCovered { .. })
     ));
     assert!(Searcher::new(
@@ -633,11 +666,15 @@ fn corrupt_truncated_and_misplaced_index_files_are_refused_on_read() {
         (&defs[3], "-num", &num_q),
     ];
     let refused = |q: &Query, what: &str| {
-        let e = searcher(&h, &shard).search_exhaustive(q).unwrap_err();
+        let e = searcher(&h, &shard)
+            .search_exhaustive(&shard.search_view(), q)
+            .unwrap_err();
         assert!(matches!(e, SearchError::Corrupt { .. }), "{what}: {e}");
     };
     for (def, suffix, q) in cases {
-        let want = searcher(&h, &shard).search_exhaustive(q).unwrap();
+        let want = searcher(&h, &shard)
+            .search_exhaustive(&shard.search_view(), q)
+            .unwrap();
         assert!(!want.hits.is_empty());
         let path = index_file(&shard, &h, def, suffix);
         let good = std::fs::read(&path).unwrap();
@@ -666,7 +703,12 @@ fn corrupt_truncated_and_misplaced_index_files_are_refused_on_read() {
         .unwrap();
         refused(q, &format!("{suffix} misplaced"));
         std::fs::write(&path, &good).unwrap();
-        assert_eq!(searcher(&h, &shard).search_exhaustive(q).unwrap(), want);
+        assert_eq!(
+            searcher(&h, &shard)
+                .search_exhaustive(&shard.search_view(), q)
+                .unwrap(),
+            want
+        );
     }
 }
 
@@ -686,10 +728,10 @@ fn an_exhausted_index_build_pool_backs_off_and_building_resumes_once_it_has_room
     let mut d =
         thoth_engine::derived::Deriver::new(&shard, pool, s.builders(), h.config.clone()).unwrap();
     assert_eq!(d.step().unwrap(), Step::BackedOff);
-    assert!(search_body(&s, "fox").is_empty());
+    assert!(search_body(&s, &shard, "fox").is_empty());
     drop(held);
     derive_all(&mut d);
-    assert_eq!(search_body(&s, "fox").len(), 1);
+    assert_eq!(search_body(&s, &shard, "fox").len(), 1);
 }
 
 /// Every index file of the Shard's Segments, by name.
@@ -770,11 +812,14 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
             },
         ]);
         let got = s
-            .search(&Query {
-                text: Some(tq.clone()),
-                filter: Some(f.clone()),
-                top_k: 1000,
-            })
+            .search(
+                &shard.search_view(),
+                &Query {
+                    text: Some(tq.clone()),
+                    filter: Some(f.clone()),
+                    top_k: 1000,
+                },
+            )
             .unwrap();
         let mut want = bm25_reference(&shard, &h.config, &tq);
         let allowed = filter_reference(&shard, Some(&f));
@@ -807,28 +852,17 @@ fn the_lexicon_cache_stays_within_its_pool_and_reports_it() {
     for i in 0..200 {
         // Document i holds t{i} and t{7i}.
         let want = 1 + usize::from(i % 7 == 0 && i != 0);
-        assert_eq!(search_body(&s, &format!("t{i}")).len(), want, "t{i}");
+        assert_eq!(
+            search_body(&s, &shard, &format!("t{i}")).len(),
+            want,
+            "t{i}"
+        );
         let bytes = telemetry
             .snapshot()
             .pool_bytes(thoth_engine::config::Pool::LexiconCache)
             .unwrap();
         assert!(bytes > 0 && bytes <= 8 * 1024, "{bytes}");
     }
-}
-
-#[test]
-fn a_dropped_shard_closes_its_searcher() {
-    let h = harness_with(search_config(64));
-    let shard = h.open_real();
-    let s = searcher(&h, &shard);
-    drop(shard);
-    assert!(matches!(
-        s.search(&Query {
-            top_k: 1,
-            ..Default::default()
-        }),
-        Err(SearchError::Closed)
-    ));
 }
 
 #[test]
@@ -853,7 +887,7 @@ fn searches_run_concurrently_with_builds_merges_and_gc() {
         let reader = scope.spawn(|| {
             let mut runs = 0;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let r = s.search(&fox).unwrap();
+                let r = s.search(&shard.search_view(), &fox).unwrap();
                 assert!(r.freshness.indexed_seq <= r.freshness.committed_seq);
                 if runs % 8 == 0 {
                     shard.gc().unwrap();
@@ -894,10 +928,13 @@ fn searches_run_concurrently_with_builds_merges_and_gc() {
     let allowed = filter_reference(&shard, fox.filter.as_ref());
     want.retain(|(k, _)| allowed.contains(k));
     let all = s
-        .search(&Query {
-            top_k: 100,
-            ..fox.clone()
-        })
+        .search(
+            &shard.search_view(),
+            &Query {
+                top_k: 100,
+                ..fox.clone()
+            },
+        )
         .unwrap();
     assert_matches_reference(&all.hits, &want, "after the catch-up");
 }
@@ -923,7 +960,7 @@ fn search_over_packs_compaction_emptied_of_dead_puts_returns_live_revisions_only
         seal_now(&h, &shard);
     }
     derive_all(&mut d);
-    assert_eq!(search_body(&s, "fox"), last);
+    assert_eq!(search_body(&s, &shard, "fox"), last);
     shard.flush_pk_directory().unwrap();
     let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
     let outcome = shard.compact_packs(&inputs).unwrap();
@@ -932,13 +969,49 @@ fn search_over_packs_compaction_emptied_of_dead_puts_returns_live_revisions_only
         "{outcome:?}"
     );
     // The tier-0 Segments still index the dead Puts, whose records are gone.
-    assert_eq!(search_body(&s, "fox"), last);
-    assert_eq!(search_body(&s, "round0"), Vec::<DocKey>::new());
+    assert_eq!(search_body(&s, &shard, "fox"), last);
+    assert_eq!(search_body(&s, &shard, "round0"), Vec::<DocKey>::new());
     let all = s
-        .search(&Query {
-            top_k: 100,
-            ..Default::default()
-        })
+        .search(
+            &shard.search_view(),
+            &Query {
+                top_k: 100,
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert_eq!(keys(&all.hits), last);
+}
+
+#[test]
+fn a_search_on_an_old_view_does_not_see_later_deletes() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    append(
+        &shard,
+        "a",
+        vec![put_doc("pk-a", &body("fox")), put_doc("pk-b", &body("fox"))],
+    )
+    .unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    let fox = Query {
+        text: Some(text_query("fox", &[(BODY, 1.0)])),
+        top_k: 10,
+        ..Default::default()
+    };
+    let old = shard.search_view();
+    append(&shard, "b", vec![delete("pk-a")]).unwrap();
+    assert_eq!(
+        s.search(&old, &fox).unwrap().hits.len(),
+        2,
+        "the old view's snapshot"
+    );
+    assert_eq!(s.search(&shard.search_view(), &fox).unwrap().hits.len(), 1);
+    let filter_only = Query {
+        top_k: 10,
+        ..Default::default()
+    };
+    assert_eq!(s.search(&old, &filter_only).unwrap().hits.len(), 2);
 }

@@ -13,8 +13,8 @@
 //! manifest they read.
 //!
 //! Visibility: a document counts only while the PK directory names its DocKey, checked for
-//! each document that would enter the top k. Until visibility generations (ds2.8) this reads
-//! the latest PK directory, not the pinned manifest's.
+//! each document that would enter the top k in the [`SearchView`]'s PK snapshot, taken with
+//! its manifest pin. Visibility generations (ds2.8) replace the check.
 mod analyzer;
 mod build;
 mod exec;
@@ -33,7 +33,7 @@ use crate::config::{EngineConfig, Pool, TextIndexConfig};
 use crate::derived::{DerivedError, DerivedFiles, RowsetReader, SegmentIndexBuilder};
 use crate::fs::FsError;
 use crate::log::cache::Lru;
-use crate::log::{LogError, Shard, Shared};
+use crate::log::{LogError, SearchView, Shard, Shared};
 use crate::telemetry::POOL_BYTES;
 use ciborium::Value;
 use read::Cached;
@@ -306,16 +306,21 @@ impl Searcher {
             })
     }
 
-    /// Runs `query` over the Segments of the Shard's current manifest.
-    pub fn search(&self, query: &Query) -> Result<Results, SearchError> {
-        self.run(query, true)
+    /// Runs `query` over the Segments `view` pins, checking liveness in its PK snapshot. Every
+    /// clause of one query shares one view (`Shard::search_view`).
+    pub fn search(&self, view: &SearchView, query: &Query) -> Result<Results, SearchError> {
+        self.run(view, query, true)
     }
 
     /// The same search without WAND's pruning: every matching document is scored. For tests
     /// comparing against block-max WAND.
     #[doc(hidden)]
-    pub fn search_exhaustive(&self, query: &Query) -> Result<Results, SearchError> {
-        self.run(query, false)
+    pub fn search_exhaustive(
+        &self,
+        view: &SearchView,
+        query: &Query,
+    ) -> Result<Results, SearchError> {
+        self.run(view, query, false)
     }
 }
 

@@ -153,7 +153,7 @@ fn check_search(h: &Harness, shard: &Shard, what: &str) {
     let s = searcher(h, shard);
     for q in queries() {
         let got = s
-            .search(&q)
+            .search(&shard.search_view(), &q)
             .unwrap_or_else(|e| panic!("{what}: {q:?}: {e}"));
         let allowed = filter_reference(shard, q.filter.as_ref());
         match &q.text {
