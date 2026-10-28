@@ -318,6 +318,8 @@ fn replaced(d: &Dir, fs: Arc<dyn Fs>) -> ManifestStore {
     s
 }
 
+/// Replaces Packs 1 and 2 by 3, then publishes once more, so neither the committed manifest
+/// nor its predecessor (a GC root) lists 1 or 2.
 fn replace(s: &ManifestStore) {
     s.publish(ManifestDelta {
         remove_packs: vec![1, 2],
@@ -325,6 +327,7 @@ fn replace(s: &ManifestStore) {
         ..Default::default()
     })
     .unwrap();
+    s.publish(ManifestDelta::default()).unwrap();
 }
 
 #[test]
@@ -369,8 +372,11 @@ fn a_pinned_manifest_keeps_its_files_through_gc_and_a_released_pin_lets_gc_delet
     ] {
         assert!(seg.iter().any(|n| n == kept), "{kept} kept: {seg:?}");
     }
-    assert!(!names(&d.root, "").contains(&"MANIFEST-000001".to_owned()));
-    assert!(names(&d.root, "").contains(&"MANIFEST-000002".to_owned()));
+    let root = names(&d.root, "");
+    assert!(!root.contains(&"MANIFEST-000001".to_owned()), "{root:?}");
+    for kept in ["MANIFEST-000002", "MANIFEST-000003"] {
+        assert!(root.contains(&kept.to_owned()), "predecessor and current: {root:?}");
+    }
 
     drop(staged);
     let report = s.gc().unwrap();
@@ -416,7 +422,7 @@ fn a_crash_at_every_gc_step_never_deletes_a_referenced_file_and_a_rerun_finishes
         drop(s);
         let s = store(fault.recover(), &d.root);
         let m = s.current().unwrap();
-        assert_eq!(m.manifest_id, 2, "{point}");
+        assert_eq!(m.manifest_id, 3, "{point}");
         let check = |what: &str| {
             let seg = names(&d.root, "docs/segments");
             for f in ["doc-000003.pack", "doc-000003.dir", "doc-000009.pack"] {
@@ -432,5 +438,27 @@ fn a_crash_at_every_gc_step_never_deletes_a_referenced_file_and_a_rerun_finishes
                 .any(|n| n.starts_with("doc-000001") || n.starts_with("doc-000002")),
             "{point}: rerun finishes: {seg:?}"
         );
+    }
+}
+
+#[test]
+fn gc_keeps_the_predecessor_so_a_corrupt_current_manifest_falls_back_in_steady_state() {
+    let d = dir();
+    three_manifests(&d);
+    let s = store(Arc::new(RealFs), &d.root);
+    s.gc().unwrap();
+    let kept: Vec<String> = names(&d.root, "")
+        .into_iter()
+        .filter(|n| n.starts_with("MANIFEST-"))
+        .collect();
+    assert_eq!(kept, vec!["MANIFEST-000002", "MANIFEST-000003"], "current and predecessor");
+    drop(s);
+    flip_byte(&d.root.join("MANIFEST-000003"), 20);
+    assert_eq!(reopen_id(&d).unwrap(), 2);
+    // The predecessor's Packs survived GC with it.
+    let s = store(Arc::new(RealFs), &d.root);
+    let seg = names(&d.root, "docs/segments");
+    for p in &s.current().unwrap().packs {
+        assert!(seg.contains(&format!("doc-{:06}.pack", p.pack_id)), "{seg:?}");
     }
 }

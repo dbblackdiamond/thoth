@@ -76,9 +76,11 @@ fn each_seal_publishes_its_pack_and_gc_drops_superseded_manifests() {
     drop(first);
     drop(now);
     shard.gc().unwrap();
+    let current = shard.pin().manifest().manifest_id;
     assert_eq!(
         manifests(&h),
-        vec![name(shard.pin().manifest().manifest_id)]
+        vec![name(current - 1), name(current)],
+        "the predecessor stays as the fallback"
     );
     assert!(!manifests(&h).contains(&name(first_id)));
 }
@@ -199,4 +201,28 @@ fn gc_during_a_replay_never_deletes_a_pack_the_replay_still_reads() {
         !pack_file.exists(),
         "a released pin lets GC delete the Pack"
     );
+}
+
+#[test]
+fn a_corrupt_current_manifest_in_steady_state_falls_back_and_loses_nothing() {
+    let h = harness_with(sealing_config());
+    fill(&h, 3);
+    let shard = h.open_real();
+    let expected: Vec<_> = (0..20)
+        .map(|i| shard.get(format!("pk-{i}").as_bytes()).unwrap())
+        .collect();
+    let committed = shard.committed_seq();
+    shard.gc().unwrap();
+    let current = shard.pin().manifest().manifest_id;
+    drop(shard);
+    let path = h.root.join(format!("MANIFEST-{current:06}"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[20] ^= 0x40;
+    std::fs::write(&path, bytes).unwrap();
+    let shard = h.open_real();
+    assert_eq!(shard.committed_seq(), committed);
+    let got: Vec<_> = (0..20)
+        .map(|i| shard.get(format!("pk-{i}").as_bytes()).unwrap())
+        .collect();
+    assert_eq!(got, expected, "every committed record still reads");
 }
