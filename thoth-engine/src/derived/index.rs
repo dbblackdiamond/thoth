@@ -18,8 +18,8 @@ pub struct SegmentBuild {
     pub first_seq: u64,
     pub last_seq: u64,
     pub tier: u32,
-    /// Working memory the build may hold: the part of the worker's index-build reservation
-    /// that the worker's own buffers leave.
+    /// Working memory this definition's build may hold: its equal share of the part of the
+    /// worker's index-build reservation that the worker's own buffers leave.
     pub memory_bytes: u64,
 }
 

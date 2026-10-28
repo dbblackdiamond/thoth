@@ -6,4 +6,5 @@ pub mod fields;
 pub mod fs;
 pub mod log;
 pub mod manifest;
+pub mod search;
 pub mod telemetry;
