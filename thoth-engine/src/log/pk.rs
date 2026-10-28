@@ -7,17 +7,14 @@
 //! The memtable is the committed tail: the writer applies a group's entries in memory before it
 //! acknowledges, so an acknowledged Put is readable at once. `pk_directory_seq` is the Seq
 //! covered by durable runs (flushed tables): every batch rewrites the meta key, and a ring maps
-//! each batch's fjall seqno to its Seq until fjall's highest persisted seqno passes it.
+//! each batch's fjall seqno to its Seq until this keyspace's highest persisted seqno passes it.
+//! The memtable budget and the write stall are the Engine's (`engine.rs`).
 use super::LogError;
-use crate::config::EngineConfig;
-use fjall::{
-    AbstractTree, Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch as WriteBatch,
-};
+use fjall::{AbstractTree, Keyspace, OwnedWriteBatch as WriteBatch};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 use thoth_format::DocKey;
 
 const ENTRY: u8 = b'p';
@@ -28,19 +25,12 @@ const APPLIED: &[u8] = b"m";
 pub(crate) type PkWrites = HashMap<Vec<u8>, Option<DocKey>>;
 
 pub(crate) struct PkDirectory {
-    db: Database,
     /// The fjall database's directory, for errors.
     path: PathBuf,
     ks: Keyspace,
-    memtable_bytes: u64,
-    queue_depth: usize,
-    stall_poll: Duration,
     /// (fjall seqno, Seq) of applied batches not yet known to be in a flushed table.
     pending: Mutex<VecDeque<(u64, u64)>>,
     durable: AtomicU64,
-    stalled: Mutex<f64>,
-    /// Most frozen memtables seen right after a batch; `memtable_queue_depth` + 1 at most.
-    frozen_peak: AtomicUsize,
 }
 
 fn entry_key(pk: &[u8]) -> Vec<u8> {
@@ -50,27 +40,12 @@ fn entry_key(pk: &[u8]) -> Vec<u8> {
 impl PkDirectory {
     /// `durable_hint` is the manifest's checkpoint. It holds only for the directory that
     /// reported it: one that has applied less (rebuilt or replaced) starts from 0.
-    pub fn open(
-        db: &Database,
-        path: PathBuf,
-        config: &EngineConfig,
-        durable_hint: u64,
-    ) -> Result<Self, LogError> {
-        let memtable_bytes = config.memory.memtable_bytes;
-        let ks = db.keyspace("pk", || {
-            KeyspaceCreateOptions::default().max_memtable_size(memtable_bytes)
-        })?;
+    pub fn open(ks: Keyspace, path: PathBuf, durable_hint: u64) -> Result<Self, LogError> {
         let dir = Self {
-            db: db.clone(),
             path,
             ks,
-            memtable_bytes,
-            queue_depth: config.pk_directory.memtable_queue_depth as usize,
-            stall_poll: config.pk_directory.stall_poll_interval,
             pending: Mutex::default(),
             durable: AtomicU64::new(0),
-            stalled: Mutex::new(0.0),
-            frozen_peak: AtomicUsize::new(0),
         };
         if dir.applied_seq()? >= durable_hint {
             dir.durable.store(durable_hint, Ordering::Relaxed);
@@ -124,11 +99,11 @@ impl PkDirectory {
         batch.insert(&self.ks, APPLIED, applied_seq.to_le_bytes().to_vec());
     }
 
-    /// Records the batch just committed (all directory writes come from one thread, so the
-    /// database's last seqno is that batch's) and advances the durable watermark.
+    /// Records the batch just committed and advances the durable watermark. Only this Shard's
+    /// writer writes this keyspace and every batch rewrites its meta key, so the keyspace's
+    /// highest seqno is that batch's, whatever other Shards commit to the shared Database.
     pub fn note_committed(&self, applied_seq: u64) {
-        self.note_batch();
-        let seqno = self.db.seqno().saturating_sub(1);
+        let seqno = self.ks.tree.get_highest_seqno().unwrap_or(0);
         self.lock_pending().push_back((seqno, applied_seq));
         self.poll_durable();
     }
@@ -161,47 +136,5 @@ impl PkDirectory {
     /// Seq covered by durable runs.
     pub fn durable_seq(&self) -> u64 {
         self.durable.load(Ordering::Acquire)
-    }
-
-    /// Records the frozen memtables after a fjall batch (relaxed: a statistic, orders nothing).
-    pub fn note_batch(&self) {
-        self.frozen_peak
-            .fetch_max(self.ks.sealed_memtable_count(), Ordering::Relaxed);
-    }
-
-    pub fn frozen_peak(&self) -> usize {
-        self.frozen_peak.load(Ordering::Relaxed)
-    }
-
-    /// Total seconds spent in [`PkDirectory::wait_for_room`].
-    pub fn stall_seconds(&self) -> f64 {
-        *self.stalled.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// The last-resort valve, before every fjall batch (commits and catch-up): waits while more
-    /// frozen memtables queue for flush than `pk_directory.memtable_queue_depth`, counting the
-    /// wait in [`PkDirectory::stall_seconds`].
-    pub fn wait_for_room(&self) {
-        let started = Instant::now();
-        let mut waited = false;
-        while self.ks.sealed_memtable_count() > self.queue_depth {
-            waited = true;
-            std::thread::sleep(self.stall_poll);
-        }
-        if waited {
-            let mut total = self.stalled.lock().unwrap_or_else(|p| p.into_inner());
-            *total += started.elapsed().as_secs_f64();
-            tracing::warn!(
-                seconds = started.elapsed().as_secs_f64(),
-                "PK directory write stall: flushes are behind"
-            );
-        }
-    }
-
-    /// Memtable bytes: the active memtable's, plus each frozen one at its budget (an upper
-    /// bound: fjall does not expose their sizes).
-    pub fn memtable_bytes(&self) -> u64 {
-        self.ks.tree.active_memtable().size()
-            + self.ks.sealed_memtable_count() as u64 * self.memtable_bytes
     }
 }
