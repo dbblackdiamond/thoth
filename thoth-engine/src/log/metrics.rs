@@ -26,6 +26,8 @@ pub mod names {
     pub const OPS_SWEEP_BATCH_ENTRIES: &str = "thoth_ops_sweep_batch_entries";
     /// Most bytes the last seal's working buffers held at once (gauge).
     pub const SEAL_PEAK_BYTES: &str = "thoth_log_seal_peak_bytes";
+    /// Most bytes the last open's scan of the active log buffered at once (gauge).
+    pub const RECOVERY_PEAK_BYTES: &str = "thoth_log_recovery_peak_bytes";
     /// Active logs sealed into Packs (counter).
     pub const SEALS: &str = "thoth_log_seals_total";
 }
