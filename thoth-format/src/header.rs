@@ -11,6 +11,14 @@ pub enum FileKind {
     Pack,
     /// Sparse block directory (`.dir`) of one Pack.
     BlockDirectory,
+    /// Rowset map of one Segment: ordinal -> DocKey.
+    Rowset,
+    /// One field's Projection over a seq range.
+    FieldProjection,
+    /// One vector field's raw f32 rows over a seq range.
+    VectorProjection,
+    /// A Collection's field dictionary version.
+    FieldDictionary,
 }
 
 impl FileKind {
@@ -18,6 +26,10 @@ impl FileKind {
         match self {
             FileKind::Pack => *b"PDSH",
             FileKind::BlockDirectory => *b"PDSD",
+            FileKind::Rowset => *b"PDSR",
+            FileKind::FieldProjection => *b"PDSF",
+            FileKind::VectorProjection => *b"PDSV",
+            FileKind::FieldDictionary => *b"PDSK",
         }
     }
 }
