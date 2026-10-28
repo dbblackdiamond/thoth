@@ -421,6 +421,11 @@ impl ReadCountingFs {
             .sum()
     }
 
+    /// Read handles open now on `path`.
+    pub fn open_handles_at(&self, path: &Path) -> u64 {
+        self.open.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
     /// Read handles open now on files with extension `ext`.
     pub fn open_handles(&self, ext: &str) -> u64 {
         let open = self.open.lock().unwrap();
