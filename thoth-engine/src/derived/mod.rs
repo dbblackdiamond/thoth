@@ -400,7 +400,7 @@ impl Deriver {
 
     /// The worker's reservation less its own buffers: the Rowset write buffer and one block's
     /// compressed and raw copies (oversized blocks aside), plus, building from a Pack, the
-    /// Projection chunk and its encoding.
+    /// Projection chunk and its encoding; split equally among the builders, which run together.
     fn builder_memory(&self, projecting: bool) -> u64 {
         let c = &self.config;
         let own = 3 * c.pack.block_target_max_bytes
@@ -409,7 +409,7 @@ impl Deriver {
             } else {
                 0
             };
-        c.memory.index_build_worker_bytes.saturating_sub(own)
+        c.memory.index_build_worker_bytes.saturating_sub(own) / self.builders.len().max(1) as u64
     }
 
     fn take_id(&mut self) -> u64 {
