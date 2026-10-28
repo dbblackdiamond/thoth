@@ -14,7 +14,7 @@ use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, Manifest
 use crate::telemetry::POOL_BYTES;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Instant;
 use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, MAX_RECORD_BYTES};
 use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
@@ -150,6 +150,35 @@ struct Shared {
 impl Shared {
     fn view(&self) -> std::sync::RwLockReadGuard<'_, View> {
         self.view.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Publishes `delta` and moves the readers' view onto the result. The view's pin only
+    /// moves forward: a publisher that lost a race with a newer one (a seal, a Segment build)
+    /// leaves the newer pin in place, so any thread may publish without racing a seal.
+    fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
+        let manifest = self.manifests.publish(delta)?;
+        let pin = self.manifests.pin().expect("a manifest was just published");
+        drop(self.advance_view(pin, None));
+        Ok(manifest)
+    }
+
+    /// Under the view's write lock (which holds no I/O): installs `pin` only if its manifest is
+    /// newer than the view's, and `active` always. A pin not installed, or replaced, is
+    /// dropped, which releases it for GC. The caller keeps the guard while it resets state that
+    /// must change together with the active log.
+    fn advance_view(
+        &self,
+        pin: Pin,
+        active: Option<Arc<dyn FsFile>>,
+    ) -> RwLockWriteGuard<'_, View> {
+        let mut view = self.view.write().unwrap_or_else(|p| p.into_inner());
+        if pin.manifest().manifest_id > view.pin.manifest().manifest_id {
+            view.pin = pin;
+        }
+        if let Some(active) = active {
+            view.active = active;
+        }
+        view
     }
 
     fn committed(&self) -> Committed {
@@ -497,20 +526,18 @@ impl Shard {
     }
 
     /// Publishes `delta` and moves the readers' view onto the result, as canonical compaction
-    /// will (ds2.4).
-    ///
-    /// shortcut: must not race a seal, whose Pack would then pair with the old active log in the
-    /// view; ds2.4 routes compaction publishes through the writer thread.
+    /// and the derived worker do. Safe from any thread, concurrently with seals: the view's pin
+    /// only moves forward (M3), so a publish racing a seal never pairs the seal's new active
+    /// log with a manifest that lacks its Pack.
     #[doc(hidden)]
     pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
-        let manifest = self.shared.manifests.publish(delta)?;
-        let mut view = self.shared.view.write().unwrap_or_else(|p| p.into_inner());
-        view.pin = self
-            .shared
-            .manifests
-            .pin()
-            .expect("a manifest was just published");
-        Ok(manifest)
+        self.shared.publish(delta)
+    }
+
+    /// Id of the manifest the readers' view pins.
+    #[doc(hidden)]
+    pub fn view_manifest_id(&self) -> u64 {
+        self.shared.view().pin.manifest().manifest_id
     }
 
     /// Deletes files no live root reaches; also runs on open and every `manifest.gc_interval`.
