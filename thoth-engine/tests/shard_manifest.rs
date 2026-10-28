@@ -150,3 +150,53 @@ fn a_shard_without_a_manifest_missing_its_first_pack_is_refused_and_publishes_no
     }
     assert!(manifests(&h).is_empty(), "a refused open publishes nothing");
 }
+
+#[test]
+fn gc_during_a_replay_never_deletes_a_pack_the_replay_still_reads() {
+    use std::sync::mpsc;
+    use thoth_engine::manifest::ManifestDelta;
+    let h = harness_with(sealing_config());
+    fill(&h, 2);
+    let shard = h.open_real();
+    let last = shard.packs()[1].pack_id;
+    let committed = shard.committed_seq();
+    let pack_file = h.segments().join(format!("doc-{last:06}.pack"));
+    let (entered, entered_rx) = mpsc::channel();
+    let (go, go_rx) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        let shard = &shard;
+        let replay = s.spawn(move || {
+            let mut seqs = Vec::new();
+            shard
+                .replay(1, |r| {
+                    if seqs.is_empty() {
+                        entered.send(()).unwrap();
+                        go_rx.recv().unwrap();
+                    }
+                    seqs.push(r.seq);
+                })
+                .map(|()| seqs)
+        });
+        entered_rx.recv().unwrap();
+        // The replay is inside the first Pack. Drop the last one from the manifest, as compaction
+        // drops replaced Packs, and publish again so no committed manifest lists it.
+        shard
+            .publish(ManifestDelta {
+                remove_packs: vec![last],
+                ..Default::default()
+            })
+            .unwrap();
+        shard.publish(ManifestDelta::default()).unwrap();
+        shard.gc().unwrap();
+        let kept = pack_file.exists();
+        go.send(()).unwrap();
+        assert!(kept, "the replay's pin keeps the Pack it still reads");
+        let seqs = replay.join().unwrap().expect("the replay reads every Pack");
+        assert_eq!(seqs, (1..=committed).collect::<Vec<_>>());
+    });
+    shard.gc().unwrap();
+    assert!(
+        !pack_file.exists(),
+        "a released pin lets GC delete the Pack"
+    );
+}
