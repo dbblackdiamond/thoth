@@ -330,3 +330,32 @@ fn sustained_ingest_at_a_small_memtable_budget_never_stalls_and_reports_its_pool
     let shard = h.open_real();
     assert_eq!(get(&shard, &pks[0]).unwrap().payload, [7u8; 64]);
 }
+
+#[test]
+fn a_malformed_pk_directory_value_fails_the_read_as_inconsistent() {
+    let h = harness();
+    let shard = h.open_real();
+    append(&shard, "op", vec![put("a", b"x")]).unwrap();
+    drop(shard);
+    {
+        // Damage the entry behind the engine's back: 3 bytes where a 12-byte DocKey belongs.
+        let db = fjall::Database::builder(h.root.join("derived/directories"))
+            .open()
+            .unwrap();
+        let ks = db
+            .keyspace("pk", fjall::KeyspaceCreateOptions::default)
+            .unwrap();
+        ks.insert(b"pa", b"bad").unwrap();
+        db.persist(fjall::PersistMode::SyncAll).unwrap();
+    }
+    let shard = h.open_real();
+    match shard.get(b"a") {
+        Err(LogError::Inconsistent { reason, .. }) => {
+            assert!(reason.contains("DocKey"), "{reason}")
+        }
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(r) => panic!("read a malformed entry: {:?}", r.is_some()),
+    }
+    // Other keys still read.
+    assert!(shard.get(b"other").unwrap().is_none());
+}

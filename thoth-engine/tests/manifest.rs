@@ -375,7 +375,10 @@ fn a_pinned_manifest_keeps_its_files_through_gc_and_a_released_pin_lets_gc_delet
     let root = names(&d.root, "");
     assert!(!root.contains(&"MANIFEST-000001".to_owned()), "{root:?}");
     for kept in ["MANIFEST-000002", "MANIFEST-000003"] {
-        assert!(root.contains(&kept.to_owned()), "predecessor and current: {root:?}");
+        assert!(
+            root.contains(&kept.to_owned()),
+            "predecessor and current: {root:?}"
+        );
     }
 
     drop(staged);
@@ -451,7 +454,11 @@ fn gc_keeps_the_predecessor_so_a_corrupt_current_manifest_falls_back_in_steady_s
         .into_iter()
         .filter(|n| n.starts_with("MANIFEST-"))
         .collect();
-    assert_eq!(kept, vec!["MANIFEST-000002", "MANIFEST-000003"], "current and predecessor");
+    assert_eq!(
+        kept,
+        vec!["MANIFEST-000002", "MANIFEST-000003"],
+        "current and predecessor"
+    );
     drop(s);
     flip_byte(&d.root.join("MANIFEST-000003"), 20);
     assert_eq!(reopen_id(&d).unwrap(), 2);
@@ -459,6 +466,28 @@ fn gc_keeps_the_predecessor_so_a_corrupt_current_manifest_falls_back_in_steady_s
     let s = store(Arc::new(RealFs), &d.root);
     let seg = names(&d.root, "docs/segments");
     for p in &s.current().unwrap().packs {
-        assert!(seg.contains(&format!("doc-{:06}.pack", p.pack_id)), "{seg:?}");
+        assert!(
+            seg.contains(&format!("doc-{:06}.pack", p.pack_id)),
+            "{seg:?}"
+        );
     }
+}
+
+#[test]
+fn a_publish_that_failed_after_staging_current_can_be_retried() {
+    let d = dir();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let s = store(fault.clone(), &d.root);
+    s.publish(genesis()).unwrap();
+    // The CURRENT swap fails, leaving CURRENT.tmp behind.
+    fault.fail_at(OpKind::Rename, fault.op_count(OpKind::Rename) + 1);
+    touch_pack(&RealFs, &d.root, 1);
+    assert!(s.publish(seal(pack(1, 1, 10))).is_err());
+    assert!(names(&d.root, "").contains(&"CURRENT.tmp".to_owned()));
+    let m = s
+        .publish(seal(pack(1, 1, 10)))
+        .expect("the retry publishes");
+    assert_eq!(m.packs, vec![pack(1, 1, 10)]);
+    drop(s);
+    assert_eq!(store(fault, &d.root).current().unwrap(), m);
 }
