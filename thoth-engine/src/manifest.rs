@@ -67,6 +67,16 @@ pub struct RetentionPin {
     pub manifest_id: u64,
 }
 
+/// Per-Pack counts that drive canonical compaction's dead-fraction trigger. Not in the Pack
+/// footer: Puts are counted when the Pack is written, Dead revisions as they die.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackStats {
+    pub puts: u64,
+    /// Puts the PK directory no longer names: superseded or deleted by id. An estimate: deaths
+    /// after the last publish are lost on a crash, and compaction outputs start at 0.
+    pub dead_puts: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub manifest_id: u64,
@@ -81,6 +91,9 @@ pub struct Manifest {
     pub ops_root: DirectoryRoot,
     pub derived_checkpoints: DerivedCheckpoints,
     pub retention_pins: Vec<RetentionPin>,
+    /// By Pack id, for listed Packs only. Manifests written before ds2.4 lack it.
+    #[serde(default)]
+    pub pack_stats: BTreeMap<u64, PackStats>,
 }
 
 impl Manifest {
@@ -100,6 +113,7 @@ impl Manifest {
             ops_root: root("ops"),
             derived_checkpoints: DerivedCheckpoints::default(),
             retention_pins: Vec::new(),
+            pack_stats: BTreeMap::new(),
         }
     }
 
@@ -167,6 +181,8 @@ pub struct ManifestDelta {
     /// Checkpoints only advance: a stale proposal keeps the newer value.
     pub committed_seq: Option<u64>,
     pub pk_directory_seq: Option<u64>,
+    /// Replaces the Pack statistics; entries of Packs not listed afterwards are dropped.
+    pub pack_stats: Option<BTreeMap<u64, PackStats>>,
 }
 
 impl ManifestDelta {
@@ -203,6 +219,11 @@ impl ManifestDelta {
         if m.packs.iter().any(|p| p.pack_id >= m.active_pack_id) {
             return conflict("a Pack id at or above the active log's".into());
         }
+        if let Some(stats) = &self.pack_stats {
+            m.pack_stats = stats.clone();
+        }
+        let listed: BTreeSet<u64> = m.packs.iter().map(|p| p.pack_id).collect();
+        m.pack_stats.retain(|id, _| listed.contains(id));
         let c = &mut m.derived_checkpoints;
         c.committed_seq = c.committed_seq.max(self.committed_seq.unwrap_or(0));
         c.pk_directory_seq = c.pk_directory_seq.max(self.pk_directory_seq.unwrap_or(0));
@@ -545,13 +566,15 @@ impl ManifestStore {
                 }
             }
         }
-        for (_, mut files) in dead {
-            // The Pack goes before its .dir: open refuses a Pack without one, and ignores an
-            // orphan .dir, which the next GC removes.
-            files.sort_by_key(|n| !n.ends_with(".pack"));
-            for name in files {
-                let pack = name.ends_with(".pack");
-                fs.remove(&self.segments.join(&name))?;
+        // Every Pack goes, durably, before any of their .dirs: open refuses a Pack without one,
+        // and ignores an orphan .dir, which the next GC removes. A power cut may keep any subset
+        // of unsynced removals, so the directory sync between the two is what orders them.
+        let files: Vec<String> = dead.into_values().flatten().collect();
+        for pack in [true, false] {
+            let mut removed = false;
+            for name in files.iter().filter(|n| n.ends_with(".pack") == pack) {
+                fs.remove(&self.segments.join(name))?;
+                removed = true;
                 report.packs_removed += pack as usize;
                 fs.crash_point(if pack {
                     "gc.pack_removed"
@@ -559,9 +582,11 @@ impl ManifestStore {
                     "gc.dir_removed"
                 })?;
             }
+            if removed || !pack {
+                fs.sync_dir(&self.segments)?;
+                fs.crash_point("gc.segments_synced")?;
+            }
         }
-        fs.sync_dir(&self.segments)?;
-        fs.crash_point("gc.segments_synced")?;
         for name in fs.list(&self.root)? {
             if let Some(id) = parse_manifest_name(&name) {
                 if !live_manifests.contains(&id) {

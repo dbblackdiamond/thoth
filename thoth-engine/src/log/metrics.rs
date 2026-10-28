@@ -42,6 +42,16 @@ pub mod names {
     pub const PK_FROZEN_MEMTABLES_PEAK: &str = "thoth_pk_directory_frozen_memtables_peak";
     /// Duration of each `get`, seconds (histogram).
     pub const GET_SECONDS: &str = "thoth_get_seconds";
+    /// Canonical compactions published (counter).
+    pub const COMPACTION_RUNS: &str = "thoth_compaction_runs_total";
+    /// Compactions abandoned because the compaction pool was full (counter).
+    pub const COMPACTION_BACKOFFS: &str = "thoth_compaction_backoffs_total";
+    /// Bytes of the Packs compactions replaced (counter).
+    pub const COMPACTION_BYTES_IN: &str = "thoth_compaction_bytes_in_total";
+    /// Bytes of the Packs compactions wrote (counter).
+    pub const COMPACTION_BYTES_OUT: &str = "thoth_compaction_bytes_out_total";
+    /// Dead revisions over Puts in the last compaction's inputs (gauge).
+    pub const COMPACTION_DEAD_RATIO: &str = "thoth_compaction_dead_ratio";
 }
 
 #[derive(Clone)]

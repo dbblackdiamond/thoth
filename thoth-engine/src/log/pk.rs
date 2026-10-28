@@ -158,6 +158,13 @@ impl PkDirectory {
         }
     }
 
+    /// Flushes the active memtable, waits for its table, and advances the durable watermark.
+    pub fn flush(&self) -> Result<(), LogError> {
+        self.ks.rotate_memtable_and_wait()?;
+        self.poll_durable();
+        Ok(())
+    }
+
     /// Seq covered by durable runs.
     pub fn durable_seq(&self) -> u64 {
         self.durable.load(Ordering::Acquire)

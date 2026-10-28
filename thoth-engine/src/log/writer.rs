@@ -6,14 +6,15 @@
 //! writer fails every waiting and later Batch, and the Shard must be reopened, which recovers
 //! the durable committed prefix.
 use super::active::{self, batch_crc_append, Recovered};
+use super::compaction::CompactionPool;
 use super::metrics::{Budget, LogMetrics};
 use super::pk::PkWrites;
 use super::{pack, Ack, AppendError, Committed, LogError, Prepared, Shared};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
-use crate::manifest::ManifestDelta;
+use crate::manifest::{ManifestDelta, ManifestError, PackStats};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Instant;
 use thoth_format::{
@@ -27,6 +28,23 @@ pub(crate) struct Request {
     pub _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 
+/// What the writer serves. Compaction's requests go through it so they never race a seal.
+pub(crate) enum Message {
+    Batch(Request),
+    /// Reserve `count` Pack ids below the next active log's: the writer seals the active log (or
+    /// rotates it, when empty) to an id past them, and replies with the first one.
+    Reserve {
+        count: u64,
+        reply: SyncSender<Result<u64, LogError>>,
+    },
+    /// Publish a compaction's swap with its outputs' statistics, then move the readers' view.
+    Publish {
+        delta: ManifestDelta,
+        stats: Vec<(u64, PackStats)>,
+        reply: SyncSender<Result<(), LogError>>,
+    },
+}
+
 pub(crate) struct Writer {
     shared: Arc<Shared>,
     file: Box<dyn FsFile>,
@@ -35,6 +53,7 @@ pub(crate) struct Writer {
     config: EngineConfig,
     metrics: LogMetrics,
     budgets: [Budget; 2],
+    pool: Arc<CompactionPool>,
     /// When the active log received its first Batch; `None` while it is empty.
     first_batch_at: Option<u64>,
     last_sweep: u64,
@@ -51,6 +70,7 @@ impl Writer {
         config: EngineConfig,
         metrics: LogMetrics,
         budgets: [Budget; 2],
+        pool: Arc<CompactionPool>,
     ) -> Self {
         let now = shared.clock.now_ms();
         let empty = recovered.committed_len == FileHeader::LEN as u64;
@@ -63,6 +83,7 @@ impl Writer {
             config,
             metrics,
             budgets,
+            pool,
             // A recovered log's age is unknown: count it from now.
             first_batch_at: (!empty).then_some(now),
             last_sweep: now,
@@ -74,7 +95,7 @@ impl Writer {
 
     /// Serves until the Shard is dropped. A panic is caught and turned into a writer failure, so
     /// no waiter is left without an outcome; the writer then keeps failing whatever arrives.
-    pub fn run(mut self, rx: Receiver<Request>) {
+    pub fn run(mut self, rx: Receiver<Message>) {
         while let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.serve(&rx))) {
             let what = panic
                 .downcast_ref::<&str>()
@@ -90,13 +111,23 @@ impl Writer {
         }
     }
 
-    fn serve(&mut self, rx: &Receiver<Request>) {
+    fn serve(&mut self, rx: &Receiver<Message>) {
         loop {
             match rx.recv_timeout(self.config.log.maintenance_interval) {
                 Ok(first) => {
-                    let mut group = vec![first];
-                    group.extend(rx.try_iter());
-                    self.commit_group(group);
+                    let (mut group, mut requests) = (Vec::new(), Vec::new());
+                    for m in std::iter::once(first).chain(rx.try_iter()) {
+                        match m {
+                            Message::Batch(r) => group.push(r),
+                            other => requests.push(other),
+                        }
+                    }
+                    if !group.is_empty() {
+                        self.commit_group(group);
+                    }
+                    for r in requests {
+                        self.serve_compaction(r);
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -107,6 +138,71 @@ impl Writer {
                 }
             }
         }
+    }
+
+    fn stopped(&self) -> Option<LogError> {
+        self.failure
+            .as_ref()
+            .map(|e| LogError::WriterStopped(format!("the canonical log writer failed: {e}")))
+    }
+
+    fn serve_compaction(&mut self, request: Message) {
+        match request {
+            Message::Batch(_) => unreachable!("Batches are grouped"),
+            Message::Reserve { count, reply } => {
+                let outcome = match self.stopped() {
+                    Some(e) => Err(e),
+                    None => self.seal(count).map_err(|e| {
+                        self.fail(e);
+                        self.stopped().expect("just failed")
+                    }),
+                };
+                let _ = reply.send(outcome);
+            }
+            Message::Publish {
+                delta,
+                stats,
+                reply,
+            } => {
+                let outcome = match self.stopped() {
+                    Some(e) => Err(e),
+                    None => self.publish_compaction(delta, stats),
+                };
+                let _ = reply.send(outcome);
+            }
+        }
+    }
+
+    /// A conflicting delta publishes nothing and is the caller's error; any other failure may
+    /// have left `CURRENT` naming the new manifest, so it is fatal, as in a seal.
+    fn publish_compaction(
+        &mut self,
+        mut delta: ManifestDelta,
+        stats: Vec<(u64, PackStats)>,
+    ) -> Result<(), LogError> {
+        let shared = Arc::clone(&self.shared);
+        let mut next = shared.stats().packs.clone();
+        for id in &delta.remove_packs {
+            next.remove(id);
+        }
+        next.extend(stats);
+        delta.pack_stats = Some(next.clone());
+        let published = match shared.manifests.publish(delta) {
+            Ok(m) => m,
+            Err(e @ ManifestError::Conflict(_)) => return Err(e.into()),
+            Err(e) => {
+                self.fail(e.into());
+                return Err(self.stopped().expect("just failed"));
+            }
+        };
+        let pin = shared
+            .manifests
+            .pin()
+            .expect("a manifest was just published");
+        debug_assert_eq!(pin.manifest().manifest_id, published.manifest_id);
+        shared.stats().packs = next;
+        shared.view.write().unwrap_or_else(|p| p.into_inner()).pin = pin;
+        Ok(())
     }
 
     fn fail(&mut self, error: LogError) {
@@ -227,6 +323,8 @@ impl Writer {
             .map(|(r, ack)| (&r.prepared.op_id[..], r.prepared.payload_hash, *ack, now))
             .collect();
         let mut writes = PkWrites::new();
+        // Puts this group makes Dead revisions, for compaction's dead-fraction trigger.
+        let mut dead = Vec::new();
         for (request, ack) in group.iter().zip(&acks) {
             for (i, pk, is_put) in &request.prepared.pk_writes {
                 let doc_key = DocKey {
@@ -234,10 +332,21 @@ impl Writer {
                     put_seq: ack.first_seq + 1 + *i as u64,
                 };
                 // Later mutations of the same key overwrite earlier ones.
-                writes.insert(pk.clone(), is_put.then_some(doc_key));
+                if let Some(Some(earlier)) = writes.insert(pk.clone(), is_put.then_some(doc_key)) {
+                    dead.push(earlier.put_seq);
+                }
             }
         }
         let (ops, pk) = (&self.shared.ops, &self.shared.pk);
+        for key in writes.keys() {
+            if let Some(current) = pk.get(key)? {
+                dead.push(current.put_seq);
+            }
+        }
+        if !dead.is_empty() {
+            let manifest = Arc::clone(self.shared.view().pin.manifest());
+            self.shared.stats().note_dead(&manifest, &dead);
+        }
         pk.wait_for_room();
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, committed.seq);
@@ -277,7 +386,7 @@ impl Writer {
         if let Some(first) = self.first_batch_at {
             let aged = now.saturating_sub(first) >= log.seal_age.as_millis() as u64;
             if aged || self.file.len() >= log.seal_size_bytes {
-                self.seal()?;
+                self.seal(0)?;
             }
         }
         let gc_every = self.config.manifest.gc_interval.as_millis() as u64;
@@ -307,39 +416,66 @@ impl Writer {
     }
 
     /// Seals the active log into a Pack, swaps in an empty active log, publishes the Pack in a
-    /// new manifest, then swaps both into the readers' view.
-    fn seal(&mut self) -> Result<(), LogError> {
+    /// new manifest, then swaps both into the readers' view. The new active log's id is
+    /// `reserve` past the next one; those ids are compaction's, returned as the first. An empty
+    /// active log is not sealed but rotated, its own id then being the first reserved.
+    fn seal(&mut self, reserve: u64) -> Result<u64, LogError> {
         let shared = Arc::clone(&self.shared);
         let fs = &*shared.fs;
         let committed = shared.committed();
+        let empty = committed.len == FileHeader::LEN as u64;
         // Redundant today: GC never touches ids at or above the manifest's active_pack_id, which
         // this one is, and it must not rely on the guard alone, which drops on the error path
-        // after the seal committed. It keeps seals on the same protocol as ds2.4's compaction
-        // outputs, whose ids sit below active_pack_id and which only staging protects.
+        // after the seal committed. It keeps seals on the same protocol as compaction's outputs,
+        // whose ids sit below active_pack_id and which only staging protects.
         let _staged = shared.manifests.stage(&[self.header.pack_id]);
-        let info = pack::seal(
-            fs,
-            &*self.file,
-            &self.header,
-            committed.len,
-            &shared.paths.segments,
-            &self.config.pack,
-            &self.metrics,
-        )?;
-        // The directory must not depend on this log once it is gone.
-        shared.ops.persist()?;
+        let built = if empty {
+            None
+        } else {
+            let built = pack::seal(
+                fs,
+                &*self.file,
+                &self.header,
+                committed.len,
+                &shared.paths.segments,
+                &self.config.pack,
+                &self.pool,
+                &self.metrics,
+            )?;
+            // The directory must not depend on this log once it is gone.
+            shared.ops.persist()?;
+            Some(built)
+        };
+        let first_reserved = self.header.pack_id + u64::from(!empty);
         let next = FileHeader {
-            pack_id: self.header.pack_id + 1,
-            first_seq: info.last_seq + 1,
+            pack_id: first_reserved + reserve,
+            first_seq: built
+                .as_ref()
+                .map_or(self.header.first_seq, |b| b.info.last_seq + 1),
             ..self.header
         };
         // Readers keep the old active log through their handle until the view swap below.
         let file = active::create(fs, &shared.paths.docs, &next)?;
+        let pack_stats = {
+            let mut stats = shared.stats();
+            if let Some(b) = &built {
+                let dead_puts = std::mem::take(&mut stats.active_dead);
+                stats.packs.insert(
+                    b.info.pack_id,
+                    PackStats {
+                        puts: b.puts,
+                        dead_puts,
+                    },
+                );
+            }
+            stats.packs.clone()
+        };
         shared.manifests.publish(ManifestDelta {
-            add_packs: vec![info],
+            add_packs: built.into_iter().map(|b| b.info).collect(),
             active_pack_id: Some(next.pack_id),
             committed_seq: Some(committed.seq),
             pk_directory_seq: Some(shared.pk.durable_seq()),
+            pack_stats: Some(pack_stats),
             ..Default::default()
         })?;
         let pin = shared
@@ -360,9 +496,11 @@ impl Writer {
             .len = FileHeader::LEN as u64;
         drop(view);
         self.first_batch_at = None;
-        self.metrics.seals.increment(1);
+        if !empty {
+            self.metrics.seals.increment(1);
+        }
         self.metrics.active_bytes.set(FileHeader::LEN as f64);
-        Ok(())
+        Ok(first_reserved)
     }
 }
 
