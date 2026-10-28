@@ -16,6 +16,8 @@ pub mod names {
     pub const ROWSET_DEAD_DROPPED: &str = "thoth_rowset_dead_dropped_total";
     /// Steps that found no room in the index-build pool and backed off (counter).
     pub const BUDGET_BACKOFFS: &str = "thoth_derived_budget_backoffs_total";
+    /// Derived steps that panicked (a bug in an Index definition): the worker retried (counter).
+    pub const STEP_PANICS: &str = "thoth_derived_step_panics_total";
     /// Intersections across different Rowsets (the DocKey-join fallback); 0 in steady state.
     pub const ROWSET_JOIN_FALLBACKS: &str = "thoth_rowset_join_fallbacks_total";
 }
@@ -29,23 +31,41 @@ pub(super) struct DerivedMetrics {
     pub merges: Counter,
     pub dead_dropped: Counter,
     pub backoffs: Counter,
+    pub panics: Counter,
 }
 
 impl DerivedMetrics {
-    pub fn new() -> Self {
+    pub fn report(&self, m: &crate::manifest::Manifest) {
+        let projected = m.projections.last().map_or(0, |c| c.last_seq);
+        self.projection_seq.set(projected as f64);
+        self.projection_lag
+            .set(m.canonical_checkpoint().saturating_sub(projected) as f64);
+        self.segments.set(m.segments.len() as f64);
+    }
+
+    /// Gauges carry the `shard` label; counters stay unlabeled until ds2.20 unifies them.
+    pub fn new(shard: &str) -> Self {
         use names::*;
+        let shard = shard.to_owned();
         // Registered at 0, so a snapshot shows the fallback never fired rather than nothing.
         metrics::counter!(ROWSET_JOIN_FALLBACKS).increment(0);
         let m = Self {
-            projection_seq: metrics::gauge!(PROJECTION_SEQ),
-            projection_lag: metrics::gauge!(PROJECTION_LAG),
+            projection_seq: metrics::gauge!(PROJECTION_SEQ, "shard" => shard.clone()),
+            projection_lag: metrics::gauge!(PROJECTION_LAG, "shard" => shard.clone()),
             invalid_payloads: metrics::counter!(PROJECTION_INVALID_PAYLOADS),
-            segments: metrics::gauge!(SEGMENTS),
+            segments: metrics::gauge!(SEGMENTS, "shard" => shard),
             merges: metrics::counter!(SEGMENT_MERGES),
             dead_dropped: metrics::counter!(ROWSET_DEAD_DROPPED),
             backoffs: metrics::counter!(BUDGET_BACKOFFS),
+            panics: metrics::counter!(STEP_PANICS),
         };
-        for c in [&m.invalid_payloads, &m.merges, &m.dead_dropped, &m.backoffs] {
+        for c in [
+            &m.invalid_payloads,
+            &m.merges,
+            &m.dead_dropped,
+            &m.backoffs,
+            &m.panics,
+        ] {
             c.increment(0);
         }
         m

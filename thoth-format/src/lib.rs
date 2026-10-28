@@ -39,8 +39,9 @@ pub use postings::{
 };
 pub use projection::{FieldProjection, Projected, ProjectedValue, TAG_F32_LE_ARRAY};
 pub use record::{
-    frame_body_crc, restamp_frame_seq, BatchCommit, BatchStart, DeleteByFilter, DeleteDocKeys,
-    DeleteJobDone, InlineVector, LogRecord, PayloadEncoding, Put, RecordBody,
+    frame_body_crc, peek_frame, restamp_frame_seq, BatchCommit, BatchStart, DeleteByFilter,
+    DeleteDocKeys, DeleteJobDone, InlineVector, LogRecord, PayloadEncoding, PeekedFrame, Put,
+    RecordBody, RecordKind,
 };
 pub use rowset::{RowsetFooter, RowsetMap, RowsetVerifier, RowsetWriter};
 pub use scan::{scan_frames, FrameScan, Tail};

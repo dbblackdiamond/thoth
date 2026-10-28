@@ -693,8 +693,10 @@ fn an_exhausted_index_build_pool_backs_off_and_an_over_budget_build_publishes_no
 
     // A build whose entries outgrow its memory fails; the published Segments keep serving.
     let mut c = search_config(64);
-    // Each of the four definitions gets a quarter of what the Projection chunks leave: 512 B.
-    c.projection.chunk_bytes = c.memory.index_build_worker_bytes / 2 - 1024;
+    // The worker keeps two chunks and three blocks; each of the four definitions gets a
+    // quarter of the 2 KiB left: 512 B.
+    c.projection.chunk_bytes =
+        (c.memory.index_build_worker_bytes - 3 * c.pack.block_target_max_bytes - 2048) / 2;
     c.validate().unwrap();
     let h2 = harness_with(c);
     let shard2 = h2.open_real();
@@ -838,4 +840,45 @@ fn searches_run_concurrently_with_builds_merges_and_gc() {
         })
         .unwrap();
     assert_matches_reference(&all.hits, &want, "after the catch-up");
+}
+
+#[test]
+fn search_over_packs_compaction_emptied_of_dead_puts_returns_live_revisions_only() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let mut d = deriver_for(&h, &shard, &s);
+    let mut last = Vec::new();
+    for round in 0..3 {
+        let batch: Vec<RecordBody> = (0..8)
+            .map(|i| put_doc(&format!("pk-{i}"), &body(&format!("fox round{round}"))))
+            .collect();
+        let ack = append(&shard, &format!("op-{round}"), batch).unwrap();
+        last = (1..=8)
+            .map(|i| DocKey {
+                origin_shard_id: IDENTITY.shard_id,
+                put_seq: ack.first_seq + i,
+            })
+            .collect();
+        seal_now(&h, &shard);
+    }
+    derive_all(&mut d);
+    assert_eq!(search_body(&s, "fox"), last);
+    shard.flush_pk_directory().unwrap();
+    let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    let outcome = shard.compact_packs(&inputs).unwrap();
+    assert!(
+        matches!(&outcome, thoth_engine::log::CompactionOutcome::Compacted(r) if r.dead_puts == 16),
+        "{outcome:?}"
+    );
+    // The tier-0 Segments still index the dead Puts, whose records are gone.
+    assert_eq!(search_body(&s, "fox"), last);
+    assert_eq!(search_body(&s, "round0"), Vec::<DocKey>::new());
+    let all = s
+        .search(&Query {
+            top_k: 100,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(keys(&all.hits), last);
 }

@@ -61,6 +61,8 @@ pub fn puts_through(shard: &Shard, last_seq: u64) -> Vec<(u64, Put)> {
 pub struct Built {
     pub segment_id: u64,
     pub rowset_id: u64,
+    pub tier: u32,
+    pub memory_bytes: u64,
     pub doc_keys: Vec<DocKey>,
 }
 
@@ -132,6 +134,8 @@ impl SegmentIndexBuild for RecordingBuild {
         self.owner.builds.lock().unwrap().push(Built {
             segment_id: self.segment.segment_id,
             rowset_id: self.segment.rowset_id,
+            tier: self.segment.tier,
+            memory_bytes: self.segment.memory_bytes,
             doc_keys: self.keys,
         });
         Ok(())
@@ -246,5 +250,89 @@ pub fn check_rowsets(shard: &Shard, live_only_above_tier_0: bool) {
                 .unwrap(),
             None
         );
+    }
+}
+
+/// A definition whose builds wait in `begin` until released: to hold a step mid-flight.
+pub struct BlockingBuilder {
+    pub entered: Mutex<std::sync::mpsc::Sender<()>>,
+    pub release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl BlockingBuilder {
+    /// The builder, a receiver told when a build begins, and a sender that lets it go on.
+    pub fn new() -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        (
+            Arc::new(Self {
+                entered: Mutex::new(entered),
+                release: Mutex::new(release),
+            }),
+            entered_rx,
+            release_tx,
+        )
+    }
+}
+
+impl SegmentIndexBuilder for BlockingBuilder {
+    fn definition_id(&self) -> u64 {
+        8
+    }
+
+    fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self.release.lock().unwrap().recv();
+        Shared(RecordingBuilder::new(8)).begin(segment)
+    }
+}
+
+/// For merges that raced ingest: each merged Rowset holds every Revision of its range that is
+/// current now, and otherwise only Revisions of its range, in put_seq order. A superseded one
+/// may stay when its successor was not in a Segment yet at merge time (R4).
+pub fn check_rowsets_hold_every_current_revision(shard: &Shard) {
+    let pin = shard.pin();
+    let m = pin.manifest();
+    let files = shard.derived_files();
+    let puts = puts_through(shard, m.canonical_checkpoint());
+    for s in &m.segments {
+        let info = m
+            .rowsets
+            .iter()
+            .find(|r| r.rowset_id == s.rowset_id)
+            .unwrap();
+        let keys = files.rowset(info).unwrap().doc_keys().unwrap();
+        let in_range: Vec<(DocKey, &Put)> = puts
+            .iter()
+            .filter(|(seq, _)| (s.first_seq..=s.last_seq).contains(seq))
+            .map(|(seq, p)| {
+                (
+                    DocKey {
+                        origin_shard_id: IDENTITY.shard_id,
+                        put_seq: *seq,
+                    },
+                    p,
+                )
+            })
+            .collect();
+        let mut candidates = in_range.iter().map(|(k, _)| *k);
+        assert!(
+            keys.iter().all(|k| candidates.any(|c| c == *k)),
+            "Segment {}: entries outside its range or out of order",
+            s.segment_id
+        );
+        for (k, put) in &in_range {
+            if shard.get(&put.pk).unwrap().map(|r| r.doc_key) == Some(*k) {
+                assert!(
+                    keys.contains(k),
+                    "Segment {} lost current {k:?}",
+                    s.segment_id
+                );
+            }
+        }
     }
 }

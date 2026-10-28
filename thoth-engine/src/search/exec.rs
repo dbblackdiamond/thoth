@@ -394,14 +394,19 @@ fn below(upper: Bound<Number>, v: Number) -> bool {
     }
 }
 
-/// Whether the PK directory still names `key`: superseded and deleted Revisions are not.
+/// Whether the PK directory still names `key`: superseded and deleted Revisions are not, and
+/// neither is a Put canonical compaction dropped (it drops only dead ones). A Revision whose
+/// successor no Segment holds yet is not current either, so the key is absent until the
+/// successor is indexed; freshness reports the gap.
 ///
-/// shortcut: reads the Put for its primary key and checks the latest PK directory, not the
-/// pinned manifest's visibility; it also takes a Put canonical compaction dropped as an error
-/// rather than as dead. Visibility generations (ds2.8) replace it.
+/// shortcut: reads the latest PK directory per candidate, not one snapshot taken with the pin;
+/// the engine's `SearchView` (ds2.7) brings that, and visibility generations (thoth-ng-ds2.8)
+/// replace both.
 fn live(shared: &Shared, key: DocKey) -> Result<bool, SearchError> {
-    let revision = shared.read_revision(key)?;
-    Ok(shared.pk.get(&revision.pk)? == Some(key))
+    Ok(match shared.read_put(key)? {
+        Some(revision) => shared.pk.get(&revision.pk)? == Some(key),
+        None => false,
+    })
 }
 
 /// Filter matches without a text clause: the first `k` live ones in DocKey order, score 0.
