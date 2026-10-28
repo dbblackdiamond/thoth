@@ -49,8 +49,14 @@ impl ShardIdentity {
     /// Database: unique per identity, in fjall's documented name charset.
     #[doc(hidden)]
     pub fn keyspace_name(&self, directory: &str) -> String {
+        format!("{directory}.{}", self.label())
+    }
+
+    /// `{tenant}.{collection:x}.{shard}`: the `shard` label on the gauges each Shard reports on
+    /// its own (`metric_names`), unique per identity.
+    pub fn label(&self) -> String {
         format!(
-            "{directory}.{}.{:x}.{}",
+            "{}.{:x}.{}",
             self.tenant_id, self.collection_id, self.shard_id
         )
     }
@@ -447,7 +453,7 @@ impl Shard {
             tracing::warn!(%error, "manifest GC on open failed");
         }
 
-        let metrics = metrics::LogMetrics::new();
+        let metrics = metrics::LogMetrics::new(&identity);
         let (tx, rx) = mpsc::channel();
         let writer = writer::Writer::new(
             Arc::clone(&shared),
