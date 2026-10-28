@@ -178,6 +178,10 @@ pub struct CompactionConfig {
     pub small_pack_count_trigger: u32,
     /// A Pack at or below this size counts as small.
     pub small_pack_max_bytes: u64,
+    /// How often the background worker checks the triggers; zero disables it, leaving
+    /// `Shard::compact` to the caller.
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
 }
 
 impl Default for CompactionConfig {
@@ -186,6 +190,7 @@ impl Default for CompactionConfig {
             dead_fraction_trigger: 0.5,
             small_pack_count_trigger: 8,
             small_pack_max_bytes: 64 * MIB,
+            interval: Duration::from_secs(10),
         }
     }
 }

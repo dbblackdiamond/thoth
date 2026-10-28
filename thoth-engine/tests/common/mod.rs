@@ -22,10 +22,12 @@ pub struct Harness {
     pub config: EngineConfig,
 }
 
-/// Small blocks and a fast maintenance tick, so tests seal and age out quickly.
+/// Small blocks and a fast maintenance tick, so tests seal and age out quickly. Background
+/// compaction is off, so a test's Packs change only when it compacts them.
 pub fn small_config() -> EngineConfig {
     let mut config = EngineConfig::default();
     config.log.maintenance_interval = Duration::from_millis(2);
+    config.compaction.interval = Duration::ZERO;
     config.validate().unwrap();
     config
 }

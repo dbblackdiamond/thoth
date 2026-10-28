@@ -21,6 +21,7 @@ use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
 
 mod active;
 mod cache;
+mod compaction;
 mod frames;
 mod metrics;
 mod ops;
@@ -29,6 +30,7 @@ mod pk;
 mod read;
 mod writer;
 
+pub use compaction::{CompactionOutcome, CompactionReport};
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;
 pub use read::Revision;
@@ -71,6 +73,9 @@ pub enum LogError {
     /// The writer stopped (it panicked, or the Shard is closing).
     #[error("{0}")]
     WriterStopped(String),
+    /// Compaction inputs that are not listed, not seq-adjacent, or past `pk_directory_seq`.
+    #[error("compaction refused: {0}")]
+    CompactionRefused(String),
 }
 
 /// Why a Batch was not acknowledged.
@@ -145,9 +150,15 @@ struct Shared {
     manifests: ManifestStore,
     caches: read::Caches,
     clock: Arc<dyn Clock>,
+    /// Per-Pack Puts and Dead revisions; the writer updates them and persists them in manifests.
+    stats: Mutex<compaction::Stats>,
 }
 
 impl Shared {
+    fn stats(&self) -> std::sync::MutexGuard<'_, compaction::Stats> {
+        self.stats.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn view(&self) -> std::sync::RwLockReadGuard<'_, View> {
         self.view.read().unwrap_or_else(|p| p.into_inner())
     }
@@ -275,8 +286,13 @@ fn prepare(op_id: Vec<u8>, mutations: Vec<RecordBody>) -> Result<Prepared, Appen
 /// One open Shard's Canonical log. Dropping it stops the writer after the queued Batches.
 pub struct Shard {
     shared: Arc<Shared>,
-    tx: Option<mpsc::Sender<writer::Request>>,
+    tx: Option<mpsc::Sender<writer::Message>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Holds a sender to the writer, so it is dropped before the writer is joined.
+    compactor: Option<Arc<compaction::Compactor>>,
+    /// Stops the background compaction worker when dropped.
+    compaction_stop: Option<mpsc::Sender<()>>,
+    compaction_thread: Option<std::thread::JoinHandle<()>>,
     backlog: metrics::Budget,
     ingest: metrics::Budget,
     get_seconds: ::metrics::Histogram,
@@ -362,6 +378,7 @@ impl Shard {
             ),
         };
         let index = std::mem::replace(&mut recovered.index, active::ActiveIndex::new(index_stride));
+        let stats = pack_stats(&*fs, &paths.segments, &manifest)?;
         let pin = manifests.pin().expect("reconcile published a manifest");
         let shared = Arc::new(Shared {
             fs,
@@ -376,6 +393,7 @@ impl Shard {
             manifests,
             caches,
             clock,
+            stats: Mutex::new(stats),
         });
         ops::catch_up(
             &shared,
@@ -393,22 +411,56 @@ impl Shard {
             metrics.backlog.clone(),
         );
         let ingest = metrics::Budget::new(config.memory.ingest_bytes, metrics.ingest_pool.clone());
+        let pool = Arc::new(compaction::CompactionPool::new(
+            config.memory.compaction_bytes,
+            metrics.seal_pool.clone(),
+        ));
         let (tx, rx) = mpsc::channel();
+        let compactor = Arc::new(compaction::Compactor::new(
+            Arc::clone(&shared),
+            tx.clone(),
+            config.clone(),
+            Arc::clone(&pool),
+        ));
+        let interval = config.compaction.interval;
         let writer = writer::Writer::new(
             Arc::clone(&shared),
             recovered,
             config,
             metrics,
             [backlog.clone(), ingest.clone()],
+            pool,
         );
         let thread = std::thread::Builder::new()
             .name(format!("thoth-log-{}", identity.shard_id))
             .spawn(move || writer.run(rx))
             .map_err(FsError::Io)?;
+        let (compaction_stop, compaction_thread) = if interval.is_zero() {
+            (None, None)
+        } else {
+            let (stop, stopped) = mpsc::channel::<()>();
+            let compactor = Arc::clone(&compactor);
+            let thread = std::thread::Builder::new()
+                .name(format!("thoth-compaction-{}", identity.shard_id))
+                .spawn(move || {
+                    while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval)
+                    {
+                        // Not fatal: a failed run leaves its inputs published; the next retries.
+                        if let Err(error) = compactor.compact() {
+                            tracing::warn!(%error, "canonical compaction failed");
+                        }
+                    }
+                })
+                .map_err(FsError::Io)?;
+            (Some(stop), Some(thread))
+        };
         Ok(Self {
             shared,
             tx: Some(tx),
             thread: Some(thread),
+            compactor: Some(compactor),
+            compaction_stop,
+            compaction_thread,
             backlog,
             ingest,
             get_seconds: ::metrics::histogram!(metric_names::GET_SECONDS),
@@ -452,7 +504,7 @@ impl Shard {
                     _permits: permits,
                 };
                 let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
-                if tx.send(request).is_err() {
+                if tx.send(writer::Message::Batch(request)).is_err() {
                     self.shared.ops.resolve(&op_id, &Err(writer_gone()));
                 }
                 rx
@@ -496,21 +548,43 @@ impl Shard {
             .expect("an open Shard always has a committed manifest")
     }
 
-    /// Publishes `delta` and moves the readers' view onto the result, as canonical compaction
-    /// will (ds2.4).
-    ///
-    /// shortcut: must not race a seal, whose Pack would then pair with the old active log in the
-    /// view; ds2.4 routes compaction publishes through the writer thread.
+    /// Publishes `delta` through the writer, as compaction does, and moves the readers' view
+    /// onto the result.
     #[doc(hidden)]
     pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
-        let manifest = self.shared.manifests.publish(delta)?;
-        let mut view = self.shared.view.write().unwrap_or_else(|p| p.into_inner());
-        view.pin = self
-            .shared
-            .manifests
-            .pin()
-            .expect("a manifest was just published");
-        Ok(manifest)
+        let (reply, rx) = mpsc::sync_channel(1);
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        let message = writer::Message::Publish {
+            delta,
+            stats: Vec::new(),
+            reply,
+        };
+        tx.send(message).map_err(|_| writer_stopped())?;
+        rx.recv().map_err(|_| writer_stopped())??;
+        Ok(Arc::clone(self.shared.view().pin.manifest()))
+    }
+
+    /// Runs one canonical compaction if a trigger fires on Packs at or below `pk_directory_seq`
+    /// (ADR-0005). The background worker calls this every `compaction.interval`.
+    pub fn compact(&self) -> Result<CompactionOutcome, LogError> {
+        self.compactor().compact()
+    }
+
+    /// Compacts exactly `pack_ids`, which must be listed, seq-adjacent and at or below
+    /// `pk_directory_seq`; otherwise `LogError::CompactionRefused`.
+    pub fn compact_packs(&self, pack_ids: &[u64]) -> Result<CompactionOutcome, LogError> {
+        self.compactor().compact_packs(pack_ids)
+    }
+
+    fn compactor(&self) -> &compaction::Compactor {
+        self.compactor.as_ref().expect("lives as long as the Shard")
+    }
+
+    /// Flushes the PK directory's memtable and waits, so `pk_directory_seq` reaches the applied
+    /// Seq. For tests and tools: in service, flushes happen at the memtable budget.
+    #[doc(hidden)]
+    pub fn flush_pk_directory(&self) -> Result<(), LogError> {
+        self.shared.pk.flush()
     }
 
     /// Deletes files no live root reaches; also runs on open and every `manifest.gc_interval`.
@@ -525,6 +599,34 @@ impl Shard {
     }
 }
 
+fn writer_stopped() -> LogError {
+    LogError::WriterStopped("the canonical log writer has stopped".into())
+}
+
+/// Each listed Pack's statistics: the manifest's, or, for a Pack it lacks (adopted on open, or
+/// written before ds2.4), its Puts counted from the Pack with no Dead revisions known.
+fn pack_stats(
+    fs: &dyn Fs,
+    segments: &Path,
+    manifest: &Manifest,
+) -> Result<compaction::Stats, LogError> {
+    let mut stats = compaction::Stats::default();
+    for p in &manifest.packs {
+        let s = match manifest.pack_stats.get(&p.pack_id) {
+            Some(s) => *s,
+            None => {
+                let mut puts = 0;
+                pack::read_pack(fs, &pack::pack_path(segments, p.pack_id), |r| {
+                    puts += matches!(r.body, thoth_format::RecordBody::Put(_)) as u64
+                })?;
+                crate::manifest::PackStats { puts, dead_puts: 0 }
+            }
+        };
+        stats.packs.insert(p.pack_id, s);
+    }
+    Ok(stats)
+}
+
 fn writer_gone() -> AppendError {
     AppendError::Failed(Arc::new(LogError::WriterStopped(
         "the canonical log writer has stopped".into(),
@@ -533,6 +635,11 @@ fn writer_gone() -> AppendError {
 
 impl Drop for Shard {
     fn drop(&mut self) {
+        drop(self.compaction_stop.take());
+        if let Some(thread) = self.compaction_thread.take() {
+            let _ = thread.join();
+        }
+        drop(self.compactor.take());
         drop(self.tx.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
