@@ -87,6 +87,15 @@ impl Caches {
         self.dirs.retain(|k| k.0 != tag);
         self.handles.retain(|k| k.0 != tag);
     }
+
+    /// Drops one Shard's entries for `pack_ids`, closing their handles, so a replaced Pack's
+    /// file is freed once GC deletes it.
+    pub fn evict_packs(&self, tag: u64, pack_ids: &[u64]) {
+        let gone = |t: u64, pack_id: u64| t == tag && pack_ids.contains(&pack_id);
+        self.blocks.retain(|k| !gone(k.0, k.1));
+        self.dirs.retain(|k| !gone(k.0, k.1));
+        self.handles.retain(|k| !gone(k.0, k.1));
+    }
 }
 
 fn corrupt(path: &Path, offset: u64, error: FormatError) -> LogError {

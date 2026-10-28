@@ -569,6 +569,10 @@ impl Compactor {
             add_packs: outputs.iter().map(|b| b.info.clone()).collect(),
             ..Default::default()
         })?;
+        // shortcut: a reader on an older pin may cache an input again after this, and its handle
+        // then holds the file's space past GC until LRU evicts it; evict at GC's deletions too
+        // if that ever matters.
+        (self.shared.engine.caches).evict_packs(self.shared.cache_tag, &report.inputs);
         drop(staged);
         report.outputs = outputs.into_iter().map(|b| b.info).collect();
         report.bytes_out = report.outputs.iter().map(|p| p.bytes).sum();
