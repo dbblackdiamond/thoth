@@ -425,7 +425,9 @@ impl<'a> PackBuilder<'a> {
             header,
             out,
             path,
-            block: Vec::new(),
+            // Fixed size: a block never grows past the target max, so this never reallocates and
+            // `working_bytes` bounds it.
+            block: Vec::with_capacity(config.block_target_max_bytes as usize),
             block_first_put: NO_PUT_SEQ,
             entries: Vec::new(),
             footer: SealFooter {

@@ -201,6 +201,9 @@ impl Writer {
             .expect("a manifest was just published");
         debug_assert_eq!(pin.manifest().manifest_id, published.manifest_id);
         shared.stats().packs = next;
+        // shortcut: the block-directory cache keeps the inputs' open handles until it evicts
+        // them, so their disk space frees up to `pack.max_open_packs` Packs late; evict them
+        // here once the cache has a removal (ds2.18 reworks it).
         shared.view.write().unwrap_or_else(|p| p.into_inner()).pin = pin;
         Ok(())
     }

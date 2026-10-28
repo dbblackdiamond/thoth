@@ -290,7 +290,13 @@ impl Compactor {
         // Outputs split only past `target` bytes, so this many ids suffice unless outputs grow
         // past their inputs (another codec); the last output then absorbs the rest.
         let count = bytes_in / target + inputs.len() as u64;
-        let first_id = self.ask(|reply| Message::Reserve { count, reply })?;
+        let first_id = match self.ask(|reply| Message::Reserve { count, reply }) {
+            Ok(id) => id,
+            Err(e) => {
+                self.pool.try_hold(0);
+                return Err(e);
+            }
+        };
         let ids: Vec<u64> = (first_id..first_id + count).collect();
         let staged = self.shared.manifests.stage(&ids);
         let oldest = m.packs.first().map(|p| p.pack_id) == inputs.first().map(|p| p.pack_id);
