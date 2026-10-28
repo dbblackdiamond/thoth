@@ -11,6 +11,7 @@ mod header;
 pub mod limits;
 mod pack;
 mod payload;
+mod positioned;
 mod projection;
 mod record;
 mod rowset;
@@ -23,7 +24,10 @@ pub use fields::FieldDictionary;
 pub use header::{FileHeader, FileKind, FORMAT_VERSION};
 pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload};
-pub use projection::{FieldProjection, Projected, ProjectedValue, TAG_F32_LE_ARRAY};
+pub use positioned::RowError;
+pub use projection::{
+    FieldIndex, FieldProjection, FieldRow, Projected, ProjectedValue, TAG_F32_LE_ARRAY,
+};
 pub use record::{
     frame_body_crc, peek_frame, restamp_frame_seq, BatchCommit, BatchStart, DeleteByFilter,
     DeleteDocKeys, DeleteJobDone, InlineVector, LogRecord, PayloadEncoding, PeekedFrame, Put,
@@ -31,4 +35,4 @@ pub use record::{
 };
 pub use rowset::{RowsetFooter, RowsetMap, RowsetVerifier, RowsetWriter};
 pub use scan::{scan_frames, FrameScan, Tail};
-pub use vectors::{VectorLayout, VectorProjection, VectorRow};
+pub use vectors::{VectorIndex, VectorLayout, VectorProjection, VectorRow, VectorRowBuf};
