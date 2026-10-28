@@ -32,6 +32,7 @@ mod ops;
 pub(crate) mod pack;
 mod pk;
 mod read;
+mod sealer;
 mod writer;
 
 pub use compaction::{CompactionOutcome, CompactionReport};
@@ -124,6 +125,8 @@ pub enum AppendError {
 struct Paths {
     docs: PathBuf,
     active: PathBuf,
+    /// A rotated active log until its background seal is published.
+    sealing: PathBuf,
     segments: PathBuf,
 }
 
@@ -132,6 +135,7 @@ impl Paths {
         let docs = root.join("docs");
         Self {
             active: docs.join(active::ACTIVE_LOG),
+            sealing: docs.join(active::SEALING_LOG),
             segments: docs.join("segments"),
             docs,
         }
@@ -144,7 +148,20 @@ impl Paths {
 struct View {
     /// Pins the manifest, so GC keeps every Pack a reader may resolve through it.
     pin: Pin,
+    /// A rotated log whose Pack is not in the view's manifest yet: it holds the Seqs between
+    /// the manifest's last Pack and the active log.
+    sealing: Option<Arc<SealingLog>>,
     active: Arc<dyn FsFile>,
+}
+
+/// A rotated active log, read by `get` and replays until its background seal is published.
+struct SealingLog {
+    file: Arc<dyn FsFile>,
+    /// Its last Seq, a BatchCommit's.
+    last_seq: u64,
+    /// Its length, every byte committed.
+    len: u64,
+    index: active::ActiveIndex,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -227,9 +244,15 @@ impl Shared {
         // Copy the view under the lock, read without it, so a long replay never holds up a seal.
         // The pin keeps the Packs from GC; the handle keeps reading this active log after a seal
         // renames a new one over it.
-        let (pin, active, committed) = {
+        let (pin, sealing, active, committed) = {
             let view = self.view();
-            (view.pin.clone(), Arc::clone(&view.active), self.committed())
+            let sealing = view.sealing.clone();
+            (
+                view.pin.clone(),
+                sealing,
+                Arc::clone(&view.active),
+                self.committed(),
+            )
         };
         let mut filtered = |r: &LogRecord| {
             if r.seq >= from_seq {
@@ -249,8 +272,24 @@ impl Shared {
             )?;
         }
         // Between a seal's publish and its view swap, a newer pin may already list the Pack
-        // while the old active log still holds its records: read each Seq from one place.
-        let sealed = pin.manifest().canonical_checkpoint();
+        // while the old log still holds its records: read each Seq from one place.
+        let mut sealed = pin.manifest().canonical_checkpoint();
+        if let Some(s) = sealing.filter(|s| s.last_seq > sealed) {
+            if s.last_seq >= from_seq {
+                active::scan(
+                    &*s.file,
+                    &self.paths.sealing,
+                    s.len,
+                    self.read_chunk,
+                    &mut |r: &LogRecord| {
+                        if r.seq > sealed {
+                            filtered(r)
+                        }
+                    },
+                )?;
+            }
+            sealed = s.last_seq;
+        }
         if committed.seq >= from_seq.max(sealed + 1) {
             active::scan(
                 &*active,
@@ -389,8 +428,8 @@ impl Shard {
             first_seq: 1,
             block_codec: 0,
         };
-        let has_active = active::prepare_dir(&*fs, &paths.docs)?;
-        if !has_active {
+        let logs = active::prepare_dir(&*fs, &paths.docs)?;
+        if !logs.active {
             if pack::any_pack(&*fs, &paths.segments)? {
                 return Err(LogError::Inconsistent {
                     path: paths.active.clone(),
@@ -412,13 +451,50 @@ impl Shard {
             index_stride,
             acknowledged,
         )?;
+        // A sealing log is a rotated active log: only committed Batches, followed by the active
+        // log's. Its Pack may be written, published, or neither.
+        let sealing = if logs.sealing {
+            let s =
+                active::scan_active(&*fs, &paths.sealing, &identity, read_chunk, index_stride, 0)?
+                    .whole()?;
+            if s.header.pack_id >= scanned.header().pack_id {
+                return Err(LogError::Inconsistent {
+                    path: paths.sealing.clone(),
+                    reason: format!(
+                        "sealing log of Pack {} is not below the active log's {}",
+                        s.header.pack_id,
+                        scanned.header().pack_id
+                    ),
+                });
+            }
+            Some(s)
+        } else {
+            None
+        };
         let (on_disk, leftovers) =
             pack::open_packs(&*fs, &paths.segments, &identity, scanned.header())?;
         let manifests = ManifestStore::open(Arc::clone(&fs), root, identity)?;
         // Every check passes before the log or the segments are modified. Publishing first is
         // safe: the manifest names only the committed prefix that the cut keeps.
-        let manifest = reconcile(&manifests, on_disk, scanned.recovered(), &paths)?;
+        let manifest = reconcile(
+            &manifests,
+            on_disk,
+            sealing.as_ref(),
+            scanned.recovered(),
+            &paths,
+        )?;
         pack::remove_leftovers(&*fs, &paths.segments, &leftovers)?;
+        // A sealing log whose Seqs the manifest's Packs already cover was published before the
+        // crash, its removal lost; otherwise the writer's seal worker seals it again.
+        let sealing = match sealing {
+            Some(s) if manifest.canonical_checkpoint() >= s.committed_seq => {
+                tracing::info!("removing a sealing log whose Pack is published");
+                fs.remove(&paths.sealing)?;
+                fs.sync_dir(&paths.docs)?;
+                None
+            }
+            other => other,
+        };
         let mut recovered = scanned.cut()?;
         let active: Arc<dyn FsFile> = Arc::from(fs.open(&paths.active)?);
 
@@ -444,11 +520,28 @@ impl Shard {
         };
         let index = std::mem::replace(&mut recovered.index, active::ActiveIndex::new(index_stride));
         let pin = manifests.pin().expect("reconcile published a manifest");
+        let (sealing_view, sealing) = match sealing {
+            Some(mut s) => {
+                let index = std::mem::replace(&mut s.index, active::ActiveIndex::new(index_stride));
+                let view = SealingLog {
+                    file: Arc::from(fs.open(&paths.sealing)?),
+                    last_seq: s.committed_seq,
+                    len: s.committed_len,
+                    index,
+                };
+                (Some(Arc::new(view)), Some(s))
+            }
+            None => (None, None),
+        };
         let shared = Arc::new(Shared {
             fs,
             paths,
             read_chunk,
-            view: RwLock::new(View { pin, active }),
+            view: RwLock::new(View {
+                pin,
+                sealing: sealing_view,
+                active,
+            }),
             committed: Mutex::new(committed),
             active_index: Mutex::new(index),
             index_stride,
@@ -481,11 +574,12 @@ impl Shard {
         let writer = writer::Writer::new(
             Arc::clone(&shared),
             recovered,
+            sealing,
             config,
             metrics,
             [engine.backlog.clone(), engine.ingest.clone()],
             compaction::PoolHold::new(&engine.compaction),
-        );
+        )?;
         let thread = std::thread::Builder::new()
             .name(format!("thoth-log-{}", identity.shard_id))
             .spawn(move || writer.run(rx))
@@ -605,6 +699,18 @@ impl Shard {
         self.shared.publish(delta)
     }
 
+    /// Waits until no background seal is in flight: every rotated log's Pack is published. For
+    /// tests and tools; a failed seal fails the writer and is returned.
+    #[doc(hidden)]
+    pub fn settle_seals(&self) -> Result<(), LogError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        let stopped = || LogError::WriterStopped("the canonical log writer has stopped".into());
+        tx.send(writer::Message::Settle { reply })
+            .map_err(|_| stopped())?;
+        rx.recv().map_err(|_| stopped())?
+    }
+
     /// Id of the manifest the readers' view pins.
     #[doc(hidden)]
     pub fn view_manifest_id(&self) -> u64 {
@@ -681,6 +787,7 @@ impl Drop for Shard {
 fn reconcile(
     store: &ManifestStore,
     on_disk: Vec<PackInfo>,
+    sealing: Option<&active::Recovered>,
     recovered: &active::Recovered,
     paths: &Paths,
 ) -> Result<Arc<Manifest>, LogError> {
@@ -692,8 +799,8 @@ fn reconcile(
             reason,
         })
     };
-    let adopt: Vec<PackInfo> = match &current {
-        None => on_disk,
+    match &current {
+        None => {}
         Some(m) => {
             if m.active_pack_id > header.pack_id
                 || m.derived_checkpoints.committed_seq > recovered.committed_seq
@@ -711,15 +818,24 @@ fn reconcile(
                     ));
                 }
             }
-            on_disk
-                .into_iter()
-                .filter(|p| p.pack_id >= m.active_pack_id)
-                .collect()
         }
-    };
-    // Check before publishing, so a refused open leaves no manifest behind.
+    }
+    // Packs on disk that continue the listed Seq range exactly are the output of a seal whose
+    // publish did not happen, or whose manifest was lost (M4): adopt them, one after another.
+    // Anything else unlisted (a compaction's unpublished outputs, its replaced inputs) covers
+    // listed Seqs and is left to GC.
     let listed = current.as_ref().map_or(&[][..], |m| &m.packs[..]);
-    check_contiguous(&[listed, &adopt[..]].concat(), header, paths)?;
+    let mut next = listed.last().map_or(1, |p| p.last_seq + 1);
+    let mut adopt = Vec::new();
+    while let Some(p) = on_disk
+        .iter()
+        .find(|p| p.first_seq == next && !listed.iter().any(|l| l.pack_id == p.pack_id))
+    {
+        next = p.last_seq + 1;
+        adopt.push(p.clone());
+    }
+    // Check before publishing, so a refused open leaves no manifest behind.
+    check_contiguous(&[listed, &adopt[..]].concat(), sealing, header, paths)?;
     let manifest = match current {
         Some(m) if adopt.is_empty() && m.active_pack_id == header.pack_id => m,
         _ => {
@@ -740,10 +856,12 @@ fn reconcile(
     Ok(manifest)
 }
 
-/// Packs and the active log must cover one gapless Seq range from Seq 1. Pack ids are not
-/// anchored: compaction replaces Packs with new ids over the same Seq range.
+/// Packs, a sealing log their Packs do not cover yet, and the active log must cover one gapless
+/// Seq range from Seq 1. Pack ids are not anchored: compaction replaces Packs with new ids over
+/// the same Seq range.
 fn check_contiguous(
     packs: &[PackInfo],
+    sealing: Option<&active::Recovered>,
     active: &FileHeader,
     paths: &Paths,
 ) -> Result<(), LogError> {
@@ -759,6 +877,18 @@ fn check_contiguous(
             });
         }
         next = p.last_seq + 1;
+    }
+    if let Some(s) = sealing.filter(|s| s.committed_seq >= next) {
+        if s.header.first_seq != next {
+            return Err(LogError::Inconsistent {
+                path: paths.sealing.clone(),
+                reason: format!(
+                    "sealing log starts at Seq {} but {next} was expected",
+                    s.header.first_seq
+                ),
+            });
+        }
+        next = s.committed_seq + 1;
     }
     if active.first_seq != next {
         return Err(LogError::Inconsistent {
