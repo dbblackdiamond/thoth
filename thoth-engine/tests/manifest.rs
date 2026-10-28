@@ -332,7 +332,7 @@ fn a_pinned_manifest_keeps_its_files_through_gc_and_a_released_pin_lets_gc_delet
     let d = dir();
     let s = replaced(&d, Arc::new(RealFs));
     let staged = s.stage(&[4]);
-    let pinned = s.snapshot().unwrap();
+    let pinned = s.pin().unwrap();
     assert_eq!(pinned.manifest().manifest_id, 1);
     replace(&s);
     std::fs::write(d.root.join("docs/segments/doc-000005.pack.tmp"), b"staging").unwrap();

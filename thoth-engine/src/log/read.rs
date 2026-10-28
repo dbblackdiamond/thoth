@@ -57,7 +57,7 @@ impl Shared {
     pub(crate) fn read_revision(&self, doc_key: DocKey) -> Result<Revision, LogError> {
         let seq = doc_key.put_seq;
         let view = self.view();
-        let manifest: &Manifest = view.snapshot.manifest();
+        let manifest: &Manifest = view.pin.manifest();
         let record = if seq > manifest.canonical_checkpoint() {
             self.read_active(&view, seq)?
         } else {

@@ -333,15 +333,15 @@ impl Writer {
             pk_directory_seq: Some(shared.pk.durable_seq()),
             ..Default::default()
         })?;
-        let snapshot = shared
+        let pin = shared
             .manifests
-            .snapshot()
+            .pin()
             .expect("a manifest was just published");
         let reader: Arc<dyn FsFile> = Arc::from(fs.open(&shared.paths.active)?);
         let mut view = shared.view.write().unwrap_or_else(|p| p.into_inner());
         self.file = file;
         self.header = next;
-        view.snapshot = snapshot;
+        view.pin = pin;
         view.active = reader;
         shared.active_index().clear();
         shared

@@ -229,24 +229,24 @@ struct Pins {
 }
 
 /// A reader's hold on one manifest and every file it references. Dropping it releases the pin.
-pub struct Snapshot {
+pub struct Pin {
     manifest: Arc<Manifest>,
     pins: Arc<Mutex<Pins>>,
 }
 
-impl Snapshot {
+impl Pin {
     pub fn manifest(&self) -> &Arc<Manifest> {
         &self.manifest
     }
 }
 
-impl Clone for Snapshot {
+impl Clone for Pin {
     fn clone(&self) -> Self {
         let id = self.manifest.manifest_id;
         lock(&self.pins)
             .by_id
             .get_mut(&id)
-            .expect("a live Snapshot holds its pin")
+            .expect("a live Pin holds its count")
             .0 += 1;
         Self {
             manifest: Arc::clone(&self.manifest),
@@ -255,7 +255,7 @@ impl Clone for Snapshot {
     }
 }
 
-impl Drop for Snapshot {
+impl Drop for Pin {
     fn drop(&mut self) {
         let mut pins = lock(&self.pins);
         let id = self.manifest.manifest_id;
@@ -427,7 +427,7 @@ impl ManifestStore {
     }
 
     /// Pins the committed manifest.
-    pub fn snapshot(&self) -> Option<Snapshot> {
+    pub fn pin(&self) -> Option<Pin> {
         let latest = lock(&self.latest);
         let manifest = latest.current.clone()?;
         let mut pins = lock(&self.pins);
@@ -436,7 +436,7 @@ impl ManifestStore {
             .entry(manifest.manifest_id)
             .or_insert_with(|| (0, Arc::clone(&manifest)));
         entry.0 += 1;
-        Some(Snapshot {
+        Some(Pin {
             manifest,
             pins: Arc::clone(&self.pins),
         })

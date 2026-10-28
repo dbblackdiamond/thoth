@@ -10,7 +10,7 @@ use crate::clock::Clock;
 use crate::config::EngineConfig;
 use crate::config::Pool;
 use crate::fs::{Fs, FsError, FsFile};
-use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Snapshot};
+use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin};
 use crate::telemetry::POOL_BYTES;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -117,7 +117,7 @@ impl Paths {
 /// reader holding the read side sees one consistent pair throughout.
 struct View {
     /// Pins the manifest, so GC keeps every Pack a reader may resolve through it.
-    snapshot: Snapshot,
+    pin: Pin,
     active: Arc<dyn FsFile>,
 }
 
@@ -163,23 +163,19 @@ impl Shared {
     /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, then the
     /// committed prefix of the active log.
     fn replay(&self, from_seq: u64, mut visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
-        // Snapshot under the lock, read without it, so a long replay never holds up a seal. The
+        // Copy the view under the lock, read without it, so a long replay never holds up a seal. The
         // pin keeps the Packs from GC; the handle keeps reading this active log after a seal
         // renames a new one over it.
-        let (snapshot, active, committed) = {
+        let (pin, active, committed) = {
             let view = self.view();
-            (
-                view.snapshot.clone(),
-                Arc::clone(&view.active),
-                self.committed(),
-            )
+            (view.pin.clone(), Arc::clone(&view.active), self.committed())
         };
         let mut filtered = |r: &LogRecord| {
             if r.seq >= from_seq {
                 visit(r)
             }
         };
-        for p in snapshot
+        for p in pin
             .manifest()
             .packs
             .iter()
@@ -359,14 +355,12 @@ impl Shard {
             ),
         };
         let index = std::mem::replace(&mut recovered.index, active::ActiveIndex::new(index_stride));
-        let snapshot = manifests
-            .snapshot()
-            .expect("reconcile published a manifest");
+        let pin = manifests.pin().expect("reconcile published a manifest");
         let shared = Arc::new(Shared {
             fs,
             paths,
             read_chunk,
-            view: RwLock::new(View { snapshot, active }),
+            view: RwLock::new(View { pin, active }),
             committed: Mutex::new(committed),
             active_index: Mutex::new(index),
             index_stride,
@@ -484,14 +478,14 @@ impl Shard {
 
     /// The committed manifest's Packs, in Seq order.
     pub fn packs(&self) -> Vec<PackInfo> {
-        self.shared.view().snapshot.manifest().packs.clone()
+        self.shared.view().pin.manifest().packs.clone()
     }
 
     /// Pins the committed manifest: GC keeps every file it references until the pin drops.
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn pin(&self) -> Pin {
         self.shared
             .manifests
-            .snapshot()
+            .pin()
             .expect("an open Shard always has a committed manifest")
     }
 
