@@ -1,7 +1,7 @@
 //! The consistent view one search reads: a manifest pin and a snapshot of the PK directory
 //! taken with it. Every liveness check of a search, and of every clause of one hybrid query,
 //! goes through the same view, so a later commit never changes its answer.
-use super::{LogError, Shard, Shared};
+use super::{LogError, Revision, Shard, Shared};
 use crate::manifest::{Manifest, Pin};
 use std::sync::Arc;
 use thoth_format::DocKey;
@@ -45,5 +45,10 @@ impl SearchView {
             return Ok(false);
         };
         Ok(self.shared.pk.get_at(&self.pk, &revision.pk)? == Some(key))
+    }
+
+    /// The Put at `key` through the pinned Packs, `None` if no pinned Pack holds it.
+    pub(crate) fn read_put(&self, key: DocKey) -> Result<Option<Revision>, LogError> {
+        self.shared.read_put_in(self.pin.manifest(), key)
     }
 }

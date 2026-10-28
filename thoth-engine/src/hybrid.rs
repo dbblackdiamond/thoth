@@ -1,5 +1,6 @@
 //! Hybrid fusion: reciprocal rank fusion (RRF) of ranked DocKey lists. Every list must come
-//! from retrievals over one pinned manifest, so their DocKeys name the same Revisions.
+//! from retrievals through one `SearchView` (one pin and one PK snapshot), so their DocKeys
+//! name the same Revisions and agree on which are live.
 use std::collections::{BTreeMap, HashSet};
 use thoth_format::DocKey;
 

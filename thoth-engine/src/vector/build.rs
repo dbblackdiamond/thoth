@@ -1,19 +1,27 @@
 //! One Segment's IVF lists, built within the build's memory. Entries arrive in ordinal order,
 //! so every list's entries are ascending in each spilled run and across runs: the file is each
-//! list's pieces from run 1, run 2, ..., then from memory, copied without a merge.
-use super::{lists_suffix, Definition, SKIPPED};
+//! list's pieces from run 1, run 2, ..., then from memory, copied without a merge. Runs are
+//! appended to one spill file per build.
+use super::{canonical_vector, lists_suffix, Definition};
 use crate::derived::{IndexBuildError, IndexOutput, SegmentBuild, SegmentIndexBuild};
 use crate::fs::{FsError, FsFile};
 use crate::manifest::INDEXES_DIR;
 use std::sync::Arc;
 use thoth_format::{Codebook, DocKey, FileHeader, IvfListsWriter, Put};
 
-/// A run of entries spilled to a `.tmp` file, grouped by list.
+/// A run of entries in the spill file, grouped by list.
 struct Run {
-    rel: String,
-    file: Box<dyn FsFile>,
+    offset: u64,
     /// Entries per list.
     counts: Vec<u32>,
+}
+
+/// The build's spill file and the runs in it.
+struct Spill {
+    rel: String,
+    file: Box<dyn FsFile>,
+    len: u64,
+    runs: Vec<Run>,
 }
 
 pub(super) struct IvfBuild {
@@ -22,9 +30,10 @@ pub(super) struct IvfBuild {
     segment: SegmentBuild,
     /// Entries `(ordinal | code)` per list held in memory.
     lists: Vec<Vec<u8>>,
-    /// Capacity of `lists`: spilled once it reaches half the build's memory.
+    /// Capacity of `lists` plus the runs' counts: spilled once it reaches half the build's
+    /// memory.
     held: usize,
-    runs: Vec<Run>,
+    spill: Option<Spill>,
 }
 
 fn failed(e: impl std::fmt::Display) -> IndexBuildError {
@@ -39,7 +48,7 @@ impl IvfBuild {
             codebook,
             segment: segment.clone(),
             held: 0,
-            runs: Vec::new(),
+            spill: None,
         }
     }
 
@@ -54,46 +63,64 @@ impl IvfBuild {
         entries.max(1) * self.entry_len()
     }
 
+    fn counts_bytes(&self) -> usize {
+        self.spill
+            .as_ref()
+            .map_or(0, |s| s.runs.iter().map(|r| 4 * r.counts.capacity()).sum())
+    }
+
+    #[cfg(test)]
+    fn runs(&self) -> usize {
+        self.spill.as_ref().map_or(0, |s| s.runs.len())
+    }
+
     fn spill(&mut self) -> Result<(), IndexBuildError> {
         let files = &self.index.files;
-        let rel = format!(
-            "{INDEXES_DIR}/d{}-s{:06}-ivf-run{:04}.tmp",
-            self.index.definition_id,
-            self.segment.segment_id,
-            self.runs.len()
-        );
-        let mut file = files.fs.create(&files.root.join(&rel))?;
+        if self.spill.is_none() {
+            let rel = format!(
+                "{INDEXES_DIR}/d{}-s{:06}-ivf-spill.tmp",
+                self.index.def.definition_id, self.segment.segment_id
+            );
+            let path = files.root.join(&rel);
+            // A build whose cleanup did not finish may have left it.
+            match files.fs.remove(&path) {
+                Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+            let file = files.fs.create(&path)?;
+            self.spill = Some(Spill {
+                rel,
+                file,
+                len: 0,
+                runs: Vec::new(),
+            });
+        }
         let entry_len = self.entry_len();
+        let spill = self.spill.as_mut().expect("created above");
         let mut counts = Vec::with_capacity(self.lists.len());
+        let offset = spill.len;
         for l in &mut self.lists {
             counts.push((l.len() / entry_len) as u32);
-            file.append(l)?;
+            spill.file.append(l)?;
+            spill.len += l.len() as u64;
             *l = Vec::new();
         }
-        self.held = 0;
-        self.runs.push(Run { rel, file, counts });
+        spill.runs.push(Run { offset, counts });
+        self.held = self.counts_bytes();
         Ok(())
     }
 }
 
 impl SegmentIndexBuild for IvfBuild {
     fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
-        let field = self.index.field_id;
-        let mut of_field = put.vectors.iter().filter(|v| v.field_id == field);
-        let (Some(v), None) = (of_field.next(), of_field.next()) else {
-            // None, or the field twice (an invalid Projection row): nothing to index.
+        let def = &self.index.def;
+        let Some(v) = canonical_vector(&put.vectors, def.field_id, def.dims) else {
             return Ok(());
         };
-        if v.values.len() != self.codebook.dims() as usize
-            || !v.values.iter().all(|x| x.is_finite())
-        {
-            metrics::counter!(SKIPPED).increment(1);
-            return Ok(());
-        }
-        let list = &mut self.lists[self.codebook.assign(&v.values) as usize];
+        let list = &mut self.lists[self.codebook.assign(v) as usize];
         let before = list.capacity();
         list.extend_from_slice(&ordinal.to_le_bytes());
-        self.codebook.quantize(&v.values, list);
+        self.codebook.quantize(v, list);
         self.held += list.capacity() - before;
         if self.held as u64 >= self.segment.memory_bytes / 2 {
             self.spill()?;
@@ -109,9 +136,10 @@ impl SegmentIndexBuild for IvfBuild {
         };
         let mut writer = IvfListsWriter::new(
             header,
-            self.index.field_id,
+            self.index.def.field_id,
             cb.dims(),
             cb.version,
+            cb.crc(),
             self.segment.rowset_id,
             cb.nlist(),
         )
@@ -119,15 +147,22 @@ impl SegmentIndexBuild for IvfBuild {
         let (_, mut file) = out.create(&lists_suffix(cb.version)[1..])?;
         file.append(&writer.header_bytes())?;
         let (entry_len, piece) = (self.entry_len(), self.piece_bytes());
-        let mut offsets = vec![0u64; self.runs.len()];
+        let empty = Vec::new();
+        let (spill, runs) = match &self.spill {
+            Some(s) => (Some(&s.file), &s.runs),
+            None => (None, &empty),
+        };
+        let mut offsets: Vec<u64> = runs.iter().map(|r| r.offset).collect();
         let (mut read, mut written) = (Vec::new(), Vec::new());
         for list in 0..cb.nlist() {
-            for (run, offset) in self.runs.iter().zip(&mut offsets) {
+            for (run, offset) in runs.iter().zip(&mut offsets) {
                 let mut left = run.counts[list as usize] as usize * entry_len;
                 while left > 0 {
                     let n = left.min(piece);
                     read.resize(n, 0);
-                    run.file.read_at(*offset, &mut read)?;
+                    spill
+                        .expect("runs live in the spill file")
+                        .read_at(*offset, &mut read)?;
                     writer.push(list, &read, &mut written).map_err(failed)?;
                     file.append(&written)?;
                     written.clear();
@@ -149,17 +184,15 @@ impl SegmentIndexBuild for IvfBuild {
 impl Drop for IvfBuild {
     fn drop(&mut self) {
         // Best effort: whatever stays behind is removed when the next Deriver starts.
-        for run in &self.runs {
+        if let Some(s) = &self.spill {
             match self
                 .index
                 .files
                 .fs
-                .remove(&self.index.files.root.join(&run.rel))
+                .remove(&self.index.files.root.join(&s.rel))
             {
                 Ok(()) | Err(FsError::Crashed) => {}
-                Err(error) => {
-                    tracing::warn!(%error, rel = run.rel, "removing an IVF spill run failed")
-                }
+                Err(error) => tracing::warn!(%error, rel = s.rel, "removing an IVF spill failed"),
             }
         }
     }
@@ -173,8 +206,9 @@ mod tests {
     use crate::fs::{Fs, RealFs};
     use crate::log::ShardIdentity;
     use crate::manifest::ManifestStore;
+    use crate::vector::VectorDefinition;
     use std::sync::Mutex;
-    use thoth_format::{InlineVector, IvfDirectory, PayloadEncoding};
+    use thoth_format::{InlineVector, IvfDirectory, Metric, PayloadEncoding};
 
     const IDENTITY: ShardIdentity = ShardIdentity {
         tenant_id: 1,
@@ -182,11 +216,17 @@ mod tests {
         shard_id: 3,
     };
 
-    /// Builds lists over the same entries with `memory_bytes`, returns the file and what is
-    /// left in `indexes/` once the build is gone, besides the staged file.
-    fn build(root: &std::path::Path, memory_bytes: u64) -> (Vec<u8>, Vec<String>) {
+    /// Builds lists over the same entries with `memory_bytes`, returns the file, the runs
+    /// spilled and what is left in `indexes/` once the build is gone, besides the staged file.
+    /// A leftover spill file from an unfinished cleanup is in the way.
+    fn build(root: &std::path::Path, memory_bytes: u64) -> (Vec<u8>, usize, Vec<String>) {
         let fs: Arc<dyn Fs> = Arc::new(RealFs);
         fs.create_dir_all(&root.join(INDEXES_DIR)).unwrap();
+        std::fs::write(
+            root.join(INDEXES_DIR).join("d5-s000004-ivf-spill.tmp"),
+            b"junk",
+        )
+        .unwrap();
         let shard_header = FileHeader {
             tenant_id: 1,
             collection_id: 2,
@@ -211,17 +251,24 @@ mod tests {
             )
             .unwrap(),
         );
+        let store = Arc::new(ManifestStore::open(Arc::clone(&fs), root, IDENTITY).unwrap());
         let d = Arc::new(Definition {
-            definition_id: 5,
-            field_id: 9,
+            def: VectorDefinition {
+                definition_id: 5,
+                field_id: 9,
+                dims: 2,
+                metric: Metric::L2,
+            },
             files: DerivedFiles {
                 fs: Arc::clone(&fs),
                 root: root.to_owned(),
                 read_chunk: 4096,
             },
+            store: Arc::clone(&store),
             shard_header,
             config: EngineConfig::default(),
             codebook: Mutex::new(Some(Arc::clone(&codebook))),
+            install: Mutex::new(()),
             rowsets: Mutex::default(),
             ann_bytes: metrics::gauge!("unused"),
         });
@@ -255,7 +302,7 @@ mod tests {
             };
             b.add(i, key, &put).unwrap();
         }
-        let store = Arc::new(ManifestStore::open(Arc::clone(&fs), root, IDENTITY).unwrap());
+        let runs = b.runs();
         let mut staging = Staging::new(Arc::clone(&fs), root.to_owned(), store);
         let mut out = IndexOutput {
             staging: &mut staging,
@@ -271,14 +318,16 @@ mod tests {
             .into_iter()
             .filter(|n| !rel.ends_with(n.trim_end_matches(".tmp")))
             .collect();
-        (bytes, left)
+        (bytes, runs, left)
     }
 
     #[test]
     fn a_build_that_spills_runs_writes_the_file_an_unspilled_one_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let (whole, _) = build(&dir.path().join("a"), 1 << 30);
-        let (spilled, left) = build(&dir.path().join("b"), 64);
+        let (whole, none, _) = build(&dir.path().join("a"), 1 << 30);
+        let (spilled, runs, left) = build(&dir.path().join("b"), 64);
+        assert_eq!(none, 0);
+        assert!(runs > 10, "a 64-byte build spills many runs: {runs}");
         assert_eq!(spilled, whole);
         assert!(left.is_empty(), "spill runs left behind: {left:?}");
         let d = IvfDirectory::decode_file(&whole).unwrap();

@@ -1,14 +1,16 @@
 //! IVF/SQ8 vector index: one [`VectorIndex`] per vector Index definition and Shard.
 //!
-//! A Codebook (coarse centroids and SQ8 parameters) is trained from a sample of the raw-vector
+//! A [`VectorDefinition`] names the vector field, its dimensions and its metric. A Codebook
+//! (coarse centroids and SQ8 parameters) is trained from a sample of the field's raw-vector
 //! Projections ([`VectorIndex::train`]) and installed into each Shard of the Collection
 //! ([`VectorIndex::install`]): written under `indexes/`, then published in the manifest's
-//! `codebooks`. Versions only advance. As a [`SegmentIndexBuilder`], the index writes each
-//! Segment's IVF lists of `(ordinal, SQ8 code)` against the installed Codebook; a Segment whose
-//! lists name an older version (or none) is stale, and the derived worker rebuilds it.
-//! [`VectorIndex::search`] probes the `nprobe` nearest lists of current Segments, searches the
-//! others exactly over their raw vectors, drops candidates that are not the current revision as
-//! it produces them, and reranks against the raw vectors.
+//! `codebooks` with its CRC. Versions only advance. As a [`SegmentIndexBuilder`], the index
+//! writes each Segment's IVF lists of `(ordinal, SQ8 code)` against the manifest's Codebook; a
+//! Segment whose lists name an older version (or none) is stale, and the derived worker
+//! rebuilds it. [`VectorIndex::search`] probes the `nprobe` nearest lists of current Segments,
+//! searches the others exactly over their raw vectors, drops candidates that are not the
+//! current revision in the query's [`SearchView`] as it produces them, and reranks against the
+//! raw vectors.
 mod build;
 mod kmeans;
 mod search;
@@ -21,17 +23,22 @@ use crate::derived::{
     SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder, Staging,
 };
 use crate::fs::FsError;
-use crate::log::{LogError, Shard};
-use crate::manifest::{CodebookInfo, Manifest, ManifestDelta, SegmentIndex};
+use crate::log::{LogError, SearchView, Shard};
+use crate::manifest::{
+    CodebookInfo, Manifest, ManifestDelta, ManifestStore, SegmentIndex, INDEXES_DIR,
+};
 use crate::telemetry::POOL_BYTES;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use thoth_format::{Codebook, DocKey, FileHeader, FormatError, Put};
+use thoth_format::limits::MAX_VECTOR_DIMS;
+use thoth_format::{Codebook, DocKey, FileHeader, FormatError, InlineVector, Metric, Put};
 
-/// Vectors the IVF build skipped: other dimensions than the Codebook's, or not finite
-/// (counter). They are never ANN candidates.
+/// Vectors left out of builds and exact scans: of other dimensions than the definition's, or
+/// not finite (counter). They are never search candidates.
 pub const SKIPPED: &str = "thoth_vector_skipped_total";
+/// Codebooks read from disk because the cached one is another version (counter).
+pub const CODEBOOK_LOADS: &str = "thoth_vector_codebook_loads_total";
 
 #[derive(Debug, thiserror::Error)]
 pub enum VectorError {
@@ -43,7 +50,7 @@ pub enum VectorError {
     Fs(#[from] FsError),
     #[error("{path}: {error}")]
     Corrupt { path: PathBuf, error: FormatError },
-    /// A Codebook could not be encoded or built: a trainer bug or a degenerate sample.
+    /// A Codebook could not be encoded or built: a trainer bug.
     #[error("building a Codebook: {0}")]
     Format(#[from] FormatError),
     #[error("bad vector query: {0}")]
@@ -76,43 +83,109 @@ fn lists_suffix(version: u64) -> String {
     format!("-ivf-v{version:06}.lists")
 }
 
+/// What a vector Index definition indexes: one vector field, of fixed dimensions, by one
+/// metric. Vectors of other dimensions are never indexed or returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorDefinition {
+    pub definition_id: u64,
+    pub field_id: u16,
+    pub dims: u32,
+    pub metric: Metric,
+}
+
+/// `field_id`'s vector of `dims` finite values in `put`, `None` if it has none: absent, there
+/// twice (an invalid Projection row), of other dims, or not finite. The last two are counted.
+fn canonical_vector(vectors: &[InlineVector], field_id: u16, dims: u32) -> Option<&[f32]> {
+    let mut of_field = vectors.iter().filter(|v| v.field_id == field_id);
+    let (Some(v), None) = (of_field.next(), of_field.next()) else {
+        return None;
+    };
+    if v.values.len() != dims as usize || !v.values.iter().all(|x| x.is_finite()) {
+        metrics::counter!(SKIPPED).increment(1);
+        return None;
+    }
+    Some(&v.values)
+}
+
 pub(crate) struct Definition {
-    definition_id: u64,
-    field_id: u16,
+    def: VectorDefinition,
     files: DerivedFiles,
+    store: Arc<ManifestStore>,
     /// Tenant, Collection and origin Shard of this Shard's files.
     shard_header: FileHeader,
     config: EngineConfig,
-    /// The newest installed Codebook; builds use it.
+    /// The newest Codebook seen: installed here, or read from a newer manifest.
     codebook: Mutex<Option<Arc<Codebook>>>,
+    /// Serializes this handle's installs, so each checks the version it publishes over.
+    install: Mutex<()>,
     /// Verified Rowsets of recent searches, by id (ids are never reused).
     rowsets: Mutex<HashMap<u64, Arc<RowsetReader>>>,
     ann_bytes: metrics::Gauge,
 }
 
+impl Drop for Definition {
+    fn drop(&mut self) {
+        if let Some(c) = lock(&self.codebook).as_ref() {
+            self.ann_bytes.decrement(c.heap_bytes() as f64);
+        }
+    }
+}
+
 impl Definition {
-    fn current(&self) -> Option<Arc<Codebook>> {
-        lock(&self.codebook).clone()
+    /// Keeps `c` if it is newer than the one held; charges the ANN cache the difference.
+    fn remember(&self, c: Arc<Codebook>) -> Arc<Codebook> {
+        let mut held = lock(&self.codebook);
+        match held.as_ref() {
+            Some(h) if h.version >= c.version => Arc::clone(h),
+            old => {
+                let freed = old.map_or(0, |h| h.heap_bytes());
+                self.ann_bytes
+                    .increment(c.heap_bytes() as f64 - freed as f64);
+                *held = Some(Arc::clone(&c));
+                c
+            }
+        }
+    }
+
+    /// The Codebook of the latest committed manifest, read once when it is newer than the one
+    /// held, so an install through another handle reaches this one's builds.
+    fn latest(&self) -> Result<Option<Arc<Codebook>>, VectorError> {
+        let held = lock(&self.codebook).clone();
+        let m = self.store.current();
+        match m.as_ref().and_then(|m| m.codebook(self.def.definition_id)) {
+            Some(info) if held.as_ref().is_none_or(|h| h.version < info.version) => {
+                Ok(Some(self.remember(self.codebook_for(info)?)))
+            }
+            _ => Ok(held),
+        }
     }
 
     fn read(&self, rel: &str) -> Result<(PathBuf, Vec<u8>), VectorError> {
         let path = self.files.root.join(rel);
         let file = self.files.fs.open(&path)?;
-        let mut buf = vec![0u8; file.len() as usize];
+        let (len, budget) = (file.len(), self.config.memory.ann_cache_bytes);
+        if len > budget {
+            return Err(VectorError::CodebookOverBudget { bytes: len, budget });
+        }
+        let mut buf = vec![0u8; len as usize];
         file.read_at(0, &mut buf)?;
         Ok((path, buf))
     }
 
-    /// The Codebook `info` names: the cached one if it is that version, else read from disk.
+    /// The Codebook `info` names: the held one if it is that version and content, else read
+    /// from disk and checked against `info`, the Collection and the definition.
     fn codebook_for(&self, info: &CodebookInfo) -> Result<Arc<Codebook>, VectorError> {
-        if let Some(c) = self.current().filter(|c| c.version == info.version) {
+        let held = lock(&self.codebook).clone();
+        if let Some(c) = held.filter(|c| (c.version, c.crc()) == (info.version, info.crc32c)) {
             return Ok(c);
         }
+        metrics::counter!(CODEBOOK_LOADS).increment(1);
         let (path, buf) = self.read(&info.path())?;
         let c = Codebook::decode(&buf).map_err(|e| corrupt(path.clone(), e))?;
         let owner = |h: &FileHeader| (h.tenant_id, h.collection_id);
-        if (c.field_id, c.version) != (info.field_id, info.version)
+        if (c.field_id, c.version, c.crc()) != (info.field_id, info.version, info.crc32c)
             || owner(&c.header) != owner(&self.shard_header)
+            || (c.dims(), c.metric) != (self.def.dims, self.def.metric)
         {
             return Err(corrupt(
                 path,
@@ -151,19 +224,34 @@ impl Definition {
 pub struct VectorIndex(Arc<Definition>);
 
 impl VectorIndex {
-    /// Loads the Codebook the Shard's manifest names for `definition_id`, if any.
+    /// Loads the Codebook the Shard's manifest names for the definition, if any, and removes
+    /// the definition's Codebook staging files an interrupted install left.
     pub fn open(
         shard: &Shard,
-        definition_id: u64,
-        field_id: u16,
+        def: VectorDefinition,
         config: &EngineConfig,
     ) -> Result<Self, VectorError> {
+        if def.dims == 0 || def.dims as usize > MAX_VECTOR_DIMS {
+            return Err(VectorError::Refused(format!(
+                "{} dimensions; a definition has 1..={MAX_VECTOR_DIMS}",
+                def.dims
+            )));
+        }
         let pin = shard.pin();
         let m = pin.manifest();
+        let files = shard.derived_files();
+        let dir = files.root.join(INDEXES_DIR);
+        files.fs.create_dir_all(&dir)?;
+        let staged = format!("cb-d{:06}-", def.definition_id);
+        for n in files.fs.list(&dir)? {
+            if n.starts_with(&staged) && n.ends_with(".cbk.tmp") {
+                files.fs.remove(&dir.join(n))?;
+            }
+        }
         let d = Definition {
-            definition_id,
-            field_id,
-            files: shard.derived_files(),
+            def,
+            files,
+            store: Arc::clone(&shard.shared().manifests),
             shard_header: FileHeader {
                 tenant_id: m.tenant_id,
                 collection_id: m.collection_id,
@@ -174,107 +262,98 @@ impl VectorIndex {
             },
             config: config.clone(),
             codebook: Mutex::new(None),
+            install: Mutex::new(()),
             rowsets: Mutex::default(),
             ann_bytes: metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
         };
-        if let Some(info) = m.codebook(definition_id) {
-            let c = d.codebook_for(info)?;
-            d.ann_bytes.set(c.heap_bytes() as f64);
-            *lock(&d.codebook) = Some(c);
+        if let Some(info) = m.codebook(def.definition_id) {
+            d.remember(d.codebook_for(info)?);
         }
         Ok(Self(Arc::new(d)))
     }
 
-    /// The newest installed Codebook.
-    pub fn codebook(&self) -> Option<Arc<Codebook>> {
-        self.0.current()
+    /// The newest Codebook of the latest manifest.
+    pub fn codebook(&self) -> Result<Option<Arc<Codebook>>, VectorError> {
+        self.0.latest()
     }
 
     /// Trains the next Codebook version from a uniform sample of up to
-    /// `vector.training_sample_vectors` raw vectors of the pinned manifest's Projections, of the
-    /// first chunk's dimensions. Holds one index-build worker's share while it runs.
+    /// `vector.training_sample_vectors` of the field's raw vectors of the definition's dims in
+    /// the pinned manifest's Projections. Invalid rows (of other dims than their chunk's first
+    /// vector) are read from the canonical record; vectors of other dims and non-finite ones
+    /// are left out. Holds one index-build worker's share while it runs.
     pub fn train(&self, shard: &Shard, pool: &IndexBuildPool) -> Result<Codebook, VectorError> {
         let d = &*self.0;
         let v = &d.config.vector;
         let budget = d.config.memory.index_build_worker_bytes;
-        let Some(_reservation) = pool.try_reserve(budget) else {
-            return Err(VectorError::BackedOff);
-        };
-        let pin = shard.pin();
-        let m = pin.manifest();
-        let version = m.codebook(d.definition_id).map_or(1, |c| c.version + 1);
-        let mut rng = kmeans::Rng::new(d.definition_id ^ version.rotate_left(32));
+        let dims = d.def.dims as usize;
         let (nlist, capacity) = (
             v.ivf_list_count as usize,
             v.training_sample_vectors as usize,
         );
-        let mut sample: Option<kmeans::Reservoir> = None;
-        let mut values = Vec::new();
-        let chunks = m
+        // The sample, k-means' working set, one column for the SQ8 range, and one decoded
+        // chunk and its copy.
+        let needed = (capacity * dims * 4) as u64
+            + kmeans::kmeans_bytes(capacity, dims, nlist)
+            + (capacity * 4) as u64
+            + 2 * d.config.projection.chunk_bytes;
+        if needed > budget {
+            return Err(VectorError::TrainingOverBudget { needed, budget });
+        }
+        let Some(_reservation) = pool.try_reserve(budget) else {
+            return Err(VectorError::BackedOff);
+        };
+        let view = shard.search_view();
+        let m = view.manifest();
+        let version = m.codebook(d.def.definition_id).map_or(1, |c| c.version + 1);
+        let mut rng = kmeans::Rng::new(d.def.definition_id ^ version.rotate_left(32));
+        let mut sample = kmeans::Reservoir {
+            dims,
+            capacity,
+            rows: Vec::with_capacity(capacity * dims),
+            seen: 0,
+        };
+        let mut values = Vec::with_capacity(dims);
+        let field = d.def.field_id;
+        for chunk in m
             .projections
             .iter()
-            .filter(|c| c.vector_fields.contains(&d.field_id));
-        for chunk in chunks {
-            let Some(p) = d.files.vectors(chunk, d.field_id)? else {
+            .filter(|c| c.vector_fields.contains(&field))
+        {
+            let Some(p) = d.files.vectors(chunk, field)? else {
                 continue;
             };
-            let dims = p.dims() as usize;
-            let r = match &mut sample {
-                Some(r) => r,
-                None if dims == 0 => continue,
-                None => {
-                    // The sample, k-means' working set, and one decoded chunk and its copy.
-                    let needed = (capacity * dims * 4) as u64
-                        + kmeans::kmeans_bytes(capacity, dims, nlist)
-                        + 2 * d.config.projection.chunk_bytes;
-                    if needed > budget {
-                        return Err(VectorError::TrainingOverBudget { needed, budget });
+            // A chunk's present rows all have its first vector's dims.
+            if p.dims() as usize == dims {
+                for (_, row) in p.rows() {
+                    values.clear();
+                    values.extend(search::floats(row));
+                    if values.iter().all(|x| x.is_finite()) {
+                        sample.offer(&values, &mut rng);
                     }
-                    sample.insert(kmeans::Reservoir {
-                        dims,
-                        capacity,
-                        rows: Vec::with_capacity(capacity * dims),
-                        seen: 0,
-                    })
                 }
-            };
-            if dims != r.dims {
-                continue;
             }
-            for (_, row) in p.rows() {
-                values.clear();
-                values.extend(
-                    row.chunks_exact(4)
-                        .map(|c| f32::from_le_bytes(c.try_into().unwrap())),
-                );
-                if values.iter().all(|x| x.is_finite()) {
-                    r.offer(&values, &mut rng);
+            for put_seq in p.invalid_rows() {
+                if let Some(v) = search::canonical(d, &view, search::key(m, put_seq))? {
+                    sample.offer(&v, &mut rng);
                 }
             }
         }
-        let have = sample
-            .as_ref()
-            .map_or(0, |r| (r.rows.len() / r.dims) as u64);
-        let Some(r) = sample.filter(|_| have >= nlist as u64) else {
+        let have = (sample.rows.len() / dims) as u64;
+        if have < nlist as u64 {
             return Err(VectorError::NotEnoughVectors {
                 have,
                 need: nlist as u64,
             });
-        };
-        let centroids = kmeans::kmeans(&r.rows, r.dims, nlist, v.kmeans_iterations, &mut rng);
-        let (min, step) = kmeans::sq8_range(&r.rows, r.dims);
+        }
+        let centroids = kmeans::kmeans(&sample.rows, dims, nlist, v.kmeans_iterations, &mut rng);
+        let (min, step) = kmeans::sq8_range(&sample.rows, dims, v.sq8_clip_fraction);
         let header = FileHeader {
             origin_shard_id: 0,
             ..d.shard_header
         };
         Ok(Codebook::new(
-            header,
-            d.field_id,
-            version,
-            r.dims as u32,
-            centroids,
-            min,
-            step,
+            header, field, version, d.def.dims, centroids, min, step,
         )?)
     }
 
@@ -284,9 +363,12 @@ impl VectorIndex {
     pub fn install(&self, shard: &Shard, codebook: Codebook) -> Result<(), VectorError> {
         let d = &*self.0;
         let owner = |h: &FileHeader| (h.tenant_id, h.collection_id);
-        if codebook.field_id != d.field_id || owner(&codebook.header) != owner(&d.shard_header) {
+        if codebook.field_id != d.def.field_id
+            || owner(&codebook.header) != owner(&d.shard_header)
+            || (codebook.dims(), codebook.metric) != (d.def.dims, d.def.metric)
+        {
             return Err(VectorError::Refused(
-                "a Codebook of another field or Collection".into(),
+                "a Codebook of another field, Collection, dims or metric".into(),
             ));
         }
         let (bytes, budget) = (
@@ -297,15 +379,22 @@ impl VectorIndex {
             return Err(VectorError::CodebookOverBudget { bytes, budget });
         }
         let info = CodebookInfo {
-            definition_id: d.definition_id,
-            field_id: d.field_id,
+            definition_id: d.def.definition_id,
+            field_id: d.def.field_id,
             version: codebook.version,
+            crc32c: codebook.crc(),
         };
-        // A crashed install may have left this staging file; nothing else writes the name.
-        let tmp = d.files.root.join(format!("{}.tmp", info.path()));
-        match d.files.fs.remove(&tmp) {
-            Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-            other => other?,
+        let _serial = lock(&d.install);
+        let installed = d
+            .store
+            .current()
+            .and_then(|m| m.codebook(d.def.definition_id).map(|c| c.version));
+        if installed.is_some_and(|v| v >= codebook.version) {
+            return Err(VectorError::Refused(format!(
+                "Codebook v{} does not advance the installed v{}",
+                codebook.version,
+                installed.unwrap_or(0)
+            )));
         }
         let shared = shard.shared();
         let mut staging = Staging::new(
@@ -321,16 +410,18 @@ impl VectorIndex {
             ..Default::default()
         })?;
         drop(staging);
-        let mut current = lock(&d.codebook);
-        // Two installs may finish out of order; the handle keeps the newer.
-        if current
-            .as_ref()
-            .is_none_or(|c| c.version < codebook.version)
-        {
-            d.ann_bytes.set(bytes as f64);
-            *current = Some(Arc::new(codebook));
-        }
+        d.remember(Arc::new(codebook));
         Ok(())
+    }
+
+    /// Searches through `view`: see [`search`].
+    pub fn search(
+        &self,
+        view: &SearchView,
+        query: &[f32],
+        k: usize,
+    ) -> Result<VectorHits, VectorError> {
+        search::search(&self.0, view, query, k)
     }
 }
 
@@ -349,22 +440,90 @@ impl SegmentIndexBuild for NoCodebook {
 
 impl SegmentIndexBuilder for VectorIndex {
     fn definition_id(&self) -> u64 {
-        self.0.definition_id
+        self.0.def.definition_id
     }
 
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
-        Ok(match self.0.current() {
+        let latest = self
+            .0
+            .latest()
+            .map_err(|e| IndexBuildError::Failed(e.to_string()))?;
+        Ok(match latest {
             Some(cb) => Box::new(build::IvfBuild::new(Arc::clone(&self.0), cb, segment)),
             None => Box::new(NoCodebook),
         })
     }
 
-    /// Stale unless the entry's one file holds lists of the installed Codebook's version.
+    /// Stale unless the entry's one file holds lists of the latest manifest's Codebook version.
+    /// A Codebook that cannot be read now is not a reason to rebuild: the build would fail too.
     fn is_stale(&self, index: Option<&SegmentIndex>) -> bool {
-        let Some(cb) = self.0.current() else {
-            return false;
+        let cb = match self.0.latest() {
+            Ok(Some(cb)) => cb,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "reading the latest Codebook failed");
+                return false;
+            }
         };
         let suffix = lists_suffix(cb.version);
         !index.is_some_and(|i| matches!(&i.files[..], [f] if f.ends_with(&suffix)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_definition_keeps_the_newer_codebook_whatever_order_they_arrive_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs: Arc<dyn crate::fs::Fs> = Arc::new(crate::fs::RealFs);
+        let header = FileHeader {
+            tenant_id: 1,
+            collection_id: 2,
+            origin_shard_id: 0,
+            pack_id: 0,
+            first_seq: 0,
+            block_codec: 0,
+        };
+        let cb = |version| {
+            Arc::new(Codebook::new(header, 1, version, 1, vec![0.0], vec![0.0], vec![1.0]).unwrap())
+        };
+        let identity = crate::log::ShardIdentity {
+            tenant_id: 1,
+            collection_id: 2,
+            shard_id: 3,
+        };
+        let d = Definition {
+            def: VectorDefinition {
+                definition_id: 1,
+                field_id: 1,
+                dims: 1,
+                metric: Metric::L2,
+            },
+            files: DerivedFiles {
+                fs: Arc::clone(&fs),
+                root: dir.path().to_owned(),
+                read_chunk: 4096,
+            },
+            store: Arc::new(ManifestStore::open(fs, dir.path(), identity).unwrap()),
+            shard_header: FileHeader {
+                origin_shard_id: 3,
+                ..header
+            },
+            config: EngineConfig::default(),
+            codebook: Mutex::new(None),
+            install: Mutex::new(()),
+            rowsets: Mutex::default(),
+            ann_bytes: metrics::gauge!("unused"),
+        };
+        assert_eq!(d.remember(cb(2)).version, 2);
+        assert_eq!(
+            d.remember(cb(1)).version,
+            2,
+            "an older one never replaces it"
+        );
+        assert_eq!(d.remember(cb(3)).version, 3);
+        assert_eq!(lock(&d.codebook).as_ref().unwrap().version, 3);
     }
 }

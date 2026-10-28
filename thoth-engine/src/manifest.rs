@@ -142,6 +142,9 @@ pub struct CodebookInfo {
     pub definition_id: u64,
     pub field_id: u16,
     pub version: u64,
+    /// The Codebook file's body CRC, which its lists also record: names its content.
+    #[serde(default)]
+    pub crc32c: u32,
 }
 
 impl CodebookInfo {

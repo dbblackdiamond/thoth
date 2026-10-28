@@ -290,6 +290,13 @@ impl VectorProjection {
         })
     }
 
+    /// The put_seqs of invalid rows, in order: read their vectors from the canonical record.
+    pub fn invalid_rows(&self) -> impl Iterator<Item = u64> + '_ {
+        self.invalid
+            .iter()
+            .map(|o| self.first_put_seq + u64::from(o))
+    }
+
     /// The vector of the Put at `put_seq`, `None` if it has none (or is not a Put).
     pub fn get(&self, put_seq: u64) -> Option<VectorRow<'_>> {
         let offset = u32::try_from(put_seq.checked_sub(self.first_put_seq)?).ok()?;
