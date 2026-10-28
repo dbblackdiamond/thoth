@@ -1,7 +1,8 @@
 //! Reference model: after any sequence of appends, retries, Op id conflicts, power cuts (also in
-//! the middle of a multi-Batch group), reopens, seals and retention expiry, the Shard's committed
-//! Batches equal an in-memory model's, and `get` of every Primary key returns the model's Current
-//! revision (upserts and deletes collide on a small key space).
+//! the middle of a multi-Batch group or a compaction), reopens, seals, canonical compactions and
+//! retention expiry, the Shard's committed Batches past the compacted range equal an in-memory
+//! model's, the Packs cover a gapless Seq range, and `get` of every Primary key returns the
+//! model's Current revision (upserts and deletes collide on a small key space).
 mod common;
 use common::*;
 use proptest::prelude::*;
@@ -42,6 +43,8 @@ enum Op {
     Reopen,
     AgeSeal,
     ExpireOpIds,
+    /// Flushes the PK directory and runs one canonical compaction if a trigger fires.
+    Compact,
 }
 
 const POINTS: [&str; 9] = [
@@ -70,6 +73,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Reopen),
         1 => Just(Op::AgeSeal),
         1 => Just(Op::ExpireOpIds),
+        2 => Just(Op::Compact),
     ]
 }
 
@@ -136,6 +140,10 @@ fn model_config() -> EngineConfig {
     c.pack.block_target_max_bytes = 2048;
     c.log.seal_size_bytes = 4096;
     c.compaction.small_pack_max_bytes = 4096;
+    // Any two adjacent Packs merge, and any Dead revision triggers, so most Compact ops have
+    // work. Size seals end just past `seal_size_bytes`, which caps the small-Pack size.
+    c.compaction.small_pack_count_trigger = 2;
+    c.compaction.dead_fraction_trigger = f64::MIN_POSITIVE;
     c.validate().unwrap();
     c
 }
@@ -150,6 +158,9 @@ struct Model {
     in_doubt: Vec<(u16, u8)>,
     /// Op ids for held groups, never reused.
     next_group_op: u16,
+    /// Compaction may have rewritten the log up to this Seq: Batches there are checked through
+    /// `get` only.
+    compacted_through: u64,
 }
 
 impl Model {
@@ -194,14 +205,26 @@ impl Sut {
         let recovered: Arc<dyn Fs> = self.fault.recover();
         self.fault = Arc::new(FaultFs::new(recovered));
         self.open();
-        let got = committed(self.shard());
-        let known = model.committed.len();
+        let mut next = 1;
+        for p in self.shard().packs() {
+            prop_assert_eq!(p.first_seq, next, "Packs cover a gapless Seq range");
+            next = p.last_seq + 1;
+        }
+        let from = model.compacted_through + 1;
+        let got = committed_from(self.shard(), from);
+        let tail: Vec<_> = model
+            .committed
+            .iter()
+            .filter(|(_, _, ack)| ack.first_seq >= from)
+            .cloned()
+            .collect();
+        let known = tail.len();
         prop_assert!(got.len() >= known, "lost an acknowledged batch");
         prop_assert!(
             got.len() <= known + model.in_doubt.len(),
             "invented a batch"
         );
-        for (b, (op, content, ack)) in got.iter().zip(&model.committed) {
+        for (b, (op, content, ack)) in got.iter().zip(&tail) {
             prop_assert_eq!(&b.op_id, &op_name(*op).into_bytes());
             prop_assert_eq!(&b.mutations, &mutations(*op, *content));
             prop_assert_eq!((b.first_seq, b.last_seq), (ack.first_seq, ack.last_seq));
@@ -337,6 +360,22 @@ impl Sut {
             Op::ExpireOpIds => {
                 self.h.clock.advance(self.h.config.log.op_id_retention);
                 model.remembered.clear();
+            }
+            Op::Compact => {
+                // Inputs end at or below pk_directory_seq, which never passes the committed Seq.
+                model.compacted_through = self.shard().committed_seq();
+                self.shard().flush_pk_directory().unwrap();
+                match self.shard().compact() {
+                    Ok(outcome) => {
+                        if std::env::var_os("THOTH_MODEL_TRACE").is_some() {
+                            eprintln!("compaction outcome: {outcome:?}");
+                        }
+                        check_gets(self.shard(), model, &self.fault)?
+                    }
+                    // An armed fault fired inside the compaction or its reservation seal.
+                    Err(_) if self.fault.crashed() => self.reopen(model)?,
+                    Err(e) => prop_assert!(false, "compaction failed: {e}"),
+                }
             }
         }
         Ok(())
