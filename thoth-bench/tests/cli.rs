@@ -117,7 +117,8 @@ fn the_ingest_get_workload_writes_a_csv_and_reports_its_reads() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert!(
-        stderr.contains("50 docs") && stderr.contains("0 misses, 0 mismatches"),
+        stderr.contains("50 docs")
+            && stderr.contains("0 misses, 0 stale, 0 resurrected, 0 mismatches"),
         "{stderr}"
     );
     let csv = std::fs::read_to_string(csv).unwrap();
