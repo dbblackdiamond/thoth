@@ -1,5 +1,7 @@
 //! Streaming frame reader over an [`FsFile`], so neither recovery nor sealing loads a whole log.
+use super::prefix_crc::PrefixCrcs;
 use crate::fs::{FsError, FsFile};
+use thoth_format::limits::{FRAME_HEADER_BYTES, MAX_FRAME_BYTES};
 use thoth_format::{frame_body_crc, FormatError, LogRecord};
 
 pub(crate) struct Frame {
@@ -31,6 +33,9 @@ pub(crate) struct FrameReader<'a> {
     last: (u64, u64),
     /// Most bytes the buffer has allocated at once.
     peak: usize,
+    /// Range CRCs over the bytes `next_valid_frame` searches, from its first candidate whose
+    /// claim fits, so a search that meets none lays no checkpoints.
+    pub(super) prefix: Option<PrefixCrcs>,
     /// Bytes `fill` has moved to the front of the buffer, so tests can bound the copying.
     #[cfg(test)]
     moved: u64,
@@ -48,6 +53,7 @@ impl<'a> FrameReader<'a> {
             chunk,
             last: (start, 0),
             peak: 0,
+            prefix: None,
             #[cfg(test)]
             moved: 0,
         }
@@ -106,15 +112,51 @@ impl<'a> FrameReader<'a> {
     /// `None`). Streams like `next_frame`: the buffer holds at most `max(chunk, one frame)`, so
     /// classifying a long tail never loads it. Results equal `scan_frames` on the whole range
     /// because a frame's decode reads only that frame's bytes, which `fill` always brings in.
+    ///
+    /// A candidate is decoded only once its header and body CRC pass, and its body CRC comes
+    /// from prefix CRCs, so forged headers whose claims fit cost no hashing of their bodies
+    /// (ds2.19). The checkpoints hold 4 bytes per 256 bytes of the searched range.
     pub fn next_valid_frame(&mut self) -> Result<Option<u64>, FsError> {
+        self.prefix = None;
         loop {
             self.pos += 1;
+            if self.pos >= self.end {
+                return Ok(None);
+            }
+            if !self.crcs_pass()? {
+                continue;
+            }
             match self.next_frame() {
                 Ok(frame) => return Ok(frame.map(|f| f.offset)),
                 Err(ReadError::Fs(e)) => return Err(e),
                 Err(ReadError::Invalid { .. }) => {}
             }
         }
+    }
+
+    /// Whether the frame at `pos` passes decode's checks up to its body CRC, in decode's order
+    /// (F5): length CRC, length bound, whole frame present, body CRC.
+    fn crcs_pass(&mut self) -> Result<bool, FsError> {
+        let header: [u8; FRAME_HEADER_BYTES] = loop {
+            let start = (self.pos - self.buf_at) as usize;
+            if let Some(header) = self.buf.get(start..start + FRAME_HEADER_BYTES) {
+                break header.try_into().unwrap();
+            }
+            if !self.fill(FRAME_HEADER_BYTES)? {
+                return Ok(false);
+            }
+        };
+        let word = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+        let (len, len_crc, stored) = (word(0), word(4), word(8));
+        let body = self.pos + FRAME_HEADER_BYTES as u64;
+        if crc32c::crc32c(&header[..4]) != len_crc
+            || len as usize > MAX_FRAME_BYTES
+            || body + len as u64 > self.end
+        {
+            return Ok(false);
+        }
+        let prefix = self.prefix.get_or_insert_with(|| PrefixCrcs::new(body));
+        Ok(prefix.range_crc(self.file, self.end, body, len)? == stored)
     }
 
     /// Buffers at least `needed` bytes from `pos`, if the range holds them. Returns whether any
@@ -293,10 +335,53 @@ mod tests {
         assert!(moved <= 2 * bytes.len() as u64, "{moved} bytes moved");
     }
 
+    #[test]
+    fn forged_headers_whose_claims_fit_classify_in_linear_time() {
+        // ds2.19: a 1 MiB tail where every 8 bytes a header passes its length CRC and claims
+        // 256 KiB, which fits for the first 768 KiB. Hashing every claimed body took 1.3 s.
+        let len = (256u32 << 10).to_le_bytes();
+        let unit = [&len[..], &crc32c::crc32c(&len).to_le_bytes()].concat();
+        let mut bytes = unit.repeat((1 << 20) / unit.len());
+        let file = MemFile(bytes.clone());
+        let mut reader = FrameReader::new(&file, 0, file.len(), 64 * 1024);
+        let scan = scan_with(&mut reader, bytes.len());
+        assert_eq!(scan.tail, Tail::Torn);
+        // Laying the checkpoints, then each candidate's ends advancing through their blocks.
+        let prefix = reader.prefix.as_ref().unwrap();
+        let hashed = prefix.hashed;
+        assert!(hashed <= 4 * bytes.len() as u64, "{hashed} bytes hashed");
+        let checkpoints = prefix.checkpoint_bytes();
+        assert!(
+            checkpoints <= bytes.len() / 32,
+            "{checkpoints} bytes of checkpoints"
+        );
+
+        let at = bytes.len();
+        bytes.extend_from_slice(&frame(1, b"later valid frame"));
+        let file = MemFile(bytes.clone());
+        let mut reader = FrameReader::new(&file, 0, file.len(), 64 * 1024);
+        let scan = scan_with(&mut reader, bytes.len());
+        assert_eq!(scan.valid_len, 0);
+        assert!(
+            matches!(scan.tail, Tail::Corrupt { next_valid, .. } if next_valid == at),
+            "{:?}",
+            scan.tail
+        );
+        assert!(reader.prefix.unwrap().hashed <= 4 * bytes.len() as u64);
+    }
+
     /// Bytes that pass the length CRC and claim `len` body bytes, so the reader must refill.
     fn forged_header(len: u32) -> Vec<u8> {
         let len = len.to_le_bytes();
         [&len[..], &crc32c::crc32c(&len).to_le_bytes(), &[0; 4]].concat()
+    }
+
+    /// A frame header whose CRCs both pass over `body`, which mostly fails to decode.
+    fn checksummed(body: &[u8]) -> Vec<u8> {
+        let len = (body.len() as u32).to_le_bytes();
+        let len_crc = crc32c::crc32c(&len).to_le_bytes();
+        let crc = crc32c::crc32c(body).to_le_bytes();
+        [&len[..], &len_crc, &crc, body].concat()
     }
 
     fn tail() -> impl Strategy<Value = Vec<u8>> {
@@ -309,8 +394,16 @@ mod tests {
                 rest
             ]
             .concat()),
+            // Claims that fit and span several prefix-CRC checkpoints (ds2.19).
+            proptest::collection::vec(0u32..1200, 1..6).prop_map(|lens| {
+                let mut out: Vec<u8> = lens.iter().flat_map(|&l| forged_header(l)).collect();
+                out.resize(out.len() + 1300, 0x5A);
+                out
+            }),
+            proptest::collection::vec(any::<u8>(), 0..600).prop_map(|b| checksummed(&b)),
             proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..60), 1..4)
                 .prop_map(|ps| ps.iter().flat_map(|p| frame(9, p)).collect()),
+            proptest::collection::vec(any::<u8>(), 200..1100).prop_map(|p| frame(9, &p)),
         ]
     }
 
