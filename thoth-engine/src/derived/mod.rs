@@ -72,6 +72,9 @@ pub enum DerivedError {
 /// The index-build pool (`memory.index_build_worker_bytes` × `memory.index_build_workers`),
 /// shared by every worker that builds derived state. Reported as `thoth_pool_bytes{pool=
 /// index_build}`: the bytes workers reserved.
+///
+/// shortcut: one per caller, not per Engine, so each Shard's Deriver gets a whole pool
+/// (thoth-ng-ds2.30).
 #[derive(Clone)]
 pub struct IndexBuildPool(Budget);
 
