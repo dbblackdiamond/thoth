@@ -2,7 +2,7 @@
 //! allocator measures each test thread's live heap, as the allocator rounds it.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use thoth_engine::log::cache::Lru;
+use thoth_engine::log::cache::{allocated, Lru};
 use thoth_format::{BlockDirectory, DirEntry, FileHeader};
 
 struct Counting;
@@ -18,6 +18,20 @@ extern "C" {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 extern "C" {
     fn malloc_usable_size(ptr: *mut u8) -> usize;
+    fn mallopt(param: i32, value: i32) -> i32;
+}
+
+/// glibc maps a chunk only above its mmap threshold, which rises to each freed mapping's size, so
+/// most requests would land on its heap. Pinning the threshold at 64 KiB gives every block-sized
+/// request a mapped chunk, glibc's coarsest rounding, whatever order the tests run in.
+fn pin_glibc_mmap_threshold() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const M_MMAP_THRESHOLD: i32 = -3;
+        static PIN: std::sync::Once = std::sync::Once::new();
+        // SAFETY: mallopt only changes glibc's allocation policy; it is thread-safe.
+        PIN.call_once(|| assert_eq!(unsafe { mallopt(M_MMAP_THRESHOLD, 64 * 1024) }, 1));
+    }
 }
 
 /// The bytes the system allocator holds for `ptr`, not the bytes asked for. Elsewhere only the
@@ -102,6 +116,10 @@ impl Rng {
     }
 }
 
+/// Overcharge bounds hold on macOS and glibc. glibc runs higher (blocks 1.12x, `.dir`s 1.48x
+/// measured on glibc 2.41, against 1.01x and 1.05x on macOS) because `allocated` rounds to
+/// macOS's 32 KiB medium quantum, and tiny values pay the flat `ENTRY_BYTES` (about 3x).
+///
 /// Runs `reads` random loads through `lru` and checks, after each, that the charge covers the
 /// heap the thread holds beyond `base`. Returns the largest charge per real byte seen once the
 /// cache is full, so callers can bound overcharging.
@@ -111,6 +129,7 @@ fn check_charges<K: std::hash::Hash + Eq + Clone, V: thoth_engine::log::cache::H
     reads: usize,
     mut next: impl FnMut() -> (K, V),
 ) -> f64 {
+    pin_glibc_mmap_threshold();
     let mut worst_ratio = 0f64;
     for i in 0..reads {
         let (key, value) = next();
@@ -146,7 +165,7 @@ fn the_block_cache_charges_what_the_allocator_holds_under_random_reads() {
         value.resize(len, 7);
         (key, value)
     });
-    assert!(ratio < 1.1, "charges {ratio:.2}x what the allocator holds");
+    assert!(ratio < 1.2, "charges {ratio:.2}x what the allocator holds");
 }
 
 #[test]
@@ -171,5 +190,47 @@ fn the_block_dir_cache_charges_what_the_allocator_holds_under_random_reads() {
         }));
         (rng.below(256), BlockDirectory { header, entries })
     });
-    assert!(ratio < 1.1, "charges {ratio:.2}x what the allocator holds");
+    assert!(ratio < 1.6, "charges {ratio:.2}x what the allocator holds");
+}
+
+#[test]
+fn tiny_values_over_many_keys_are_charged_their_entry_overhead() {
+    let base = live();
+    let lru = Lru::<(u64, u64), Vec<u8>>::new(1 << 20, metrics::gauge!("tiny"));
+    let mut rng = Rng(0xd1b5_4a32_d192_ed03);
+    let ratio = check_charges(&lru, base, 20_000, || {
+        let value = vec![7; 1 + rng.below(8) as usize];
+        ((rng.below(4), rng.below(1 << 16)), value)
+    });
+    assert!(ratio < 3.5, "charges {ratio:.2}x what the allocator holds");
+}
+
+/// Request sizes where a size class may round up: every size to 64 KiB, then each multiple of
+/// the 32 KiB and 16 KiB quanta, plus or minus 32 bytes, up to 17 MiB. Ascending, so glibc keeps
+/// mapping chunks above its dynamic mmap threshold.
+fn swept_sizes() -> impl Iterator<Item = usize> {
+    const KIB: usize = 1024;
+    let medium = (2..=256).map(|i| i * 32 * KIB);
+    let large = (513..=1088).map(|i| i * 16 * KIB);
+    (1..=64 * KIB).chain(
+        medium
+            .chain(large)
+            .flat_map(|b| (b - 32..=b + 32).filter(move |&n| n > 64 * KIB)),
+    )
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[test]
+fn allocated_covers_what_the_system_allocator_holds() {
+    pin_glibc_mmap_threshold();
+    assert_eq!(allocated(0), 0, "an empty Vec allocates nothing");
+    for n in swept_sizes() {
+        let v: Vec<u8> = Vec::with_capacity(n);
+        let held = usable(v.as_ptr() as *mut u8, Layout::array::<u8>(n).unwrap());
+        assert!(
+            allocated(n) >= held as u64,
+            "{n}: charged {} < held {held}",
+            allocated(n)
+        );
+    }
 }

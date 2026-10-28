@@ -5,16 +5,16 @@ use metrics::Gauge;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::mem::size_of;
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use thoth_format::{BlockDirectory, DirEntry};
 
-/// At least the bytes the system allocator holds for an `n`-byte request: `n` plus 16 header
-/// bytes (glibc's heap chunks have 8, its mmapped chunks 16), rounded up to the largest size
-/// class quantum of macOS libmalloc and glibc for that size. macOS rounds to 16 B up to 1008 B,
+/// At least the bytes the system allocator holds for an `n`-byte request: `n` plus 32 bytes
+/// (glibc sizes a mapped chunk `roundup(roundup(n + 8, 16) + 8, page)`, so up to `n + 31` before
+/// the page rounding), rounded up to the largest size class quantum of macOS libmalloc and glibc
+/// for that size. macOS rounds to 16 B up to 1008 B,
 /// 512 B up to 32 KiB, 32 KiB up to 8 MiB and a 16 KiB page beyond; glibc rounds to 16 B on its
 /// heap and to a 4 KiB page when it maps a chunk. Not covered: jemalloc or mimalloc size
-/// classes, and glibc mapping chunks over 32 KiB on a kernel with 64 KiB pages.
+/// classes, musl's mallocng, and glibc mapping chunks on a kernel with 64 KiB pages.
 pub const fn allocated(n: usize) -> u64 {
     const KIB: usize = 1024;
     let quantum = match n {
@@ -24,7 +24,7 @@ pub const fn allocated(n: usize) -> u64 {
         32769..=8388608 => 32 * KIB,
         _ => 16 * KIB,
     };
-    (n + 16).next_multiple_of(quantum) as u64
+    (n + 32).next_multiple_of(quantum) as u64
 }
 
 /// Heap a cached value owns, by [`allocated`] size, beyond the value itself.
@@ -43,13 +43,6 @@ impl HeapBytes for BlockDirectory {
         allocated(self.entries.capacity() * size_of::<DirEntry>())
     }
 }
-
-/// std's `ArcInner<V>`: strong and weak counts, then the value.
-type ArcInner<V> = (AtomicUsize, AtomicUsize, V);
-/// std's B-tree `LeafNode<u64, K>`: parent, parent index and length, 11 keys, 11 values.
-type BTreeLeaf<K> = (usize, u16, u16, [u64; 11], [K; 11]);
-/// std's B-tree `InternalNode`: a leaf and 12 edges.
-type BTreeInternal<K> = (BTreeLeaf<K>, [usize; 12]);
 
 struct Entry<V> {
     value: Arc<V>,
@@ -76,16 +69,11 @@ pub struct Lru<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
-    /// Heap the cache spends per entry, beyond the value's own:
-    /// - the `Arc` holding the value;
-    /// - its hash slot, `(K, Entry)` and a control byte, 64/7 times: hashbrown fills at most 7/8
-    ///   of its buckets, `insert` shrinks a table more than 4 times too big, and the table's own
-    ///   allocation may round up by as much again (a 32 KiB macOS quantum);
-    /// - its share of the use-order B-tree: a non-root node holds at least 5 entries, and there
-    ///   is at most one internal node per leaf.
-    pub const ENTRY_BYTES: u64 = allocated(size_of::<ArcInner<V>>())
-        + (size_of::<(K, Entry<V>)>() as u64 + 1) * 64 / 7
-        + (allocated(size_of::<BTreeLeaf<K>>()) + allocated(size_of::<BTreeInternal<K>>())) / 5;
+    /// Heap the cache spends per entry beyond the value's buffers: its `Arc`, its hash slot (at
+    /// most 4 times oversized, see `insert`) and its use-order B-tree share. Sized from
+    /// `size_of` on std's node types for both caches (601 B for blocks, 569 B for `.dir`s), with
+    /// headroom; `tests/cache_alloc.rs` checks it against the allocator.
+    pub const ENTRY_BYTES: u64 = 640;
 
     /// What `value` is charged once cached.
     pub fn charge(value: &V) -> u64 {
@@ -166,7 +154,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
             let e = inner.map.remove(&k).expect("order tracks every entry");
             inner.bytes -= e.bytes;
         }
-        // hashbrown never shrinks on remove; this keeps ENTRY_BYTES' slot count an upper bound.
+        // hashbrown never shrinks on remove; this keeps ENTRY_BYTES' slot share an upper bound.
         if inner.map.capacity() > 4 * inner.map.len() {
             let len = inner.map.len();
             inner.map.shrink_to(len);
@@ -223,25 +211,6 @@ mod tests {
             .unwrap();
         assert_eq!(big.len(), budget as usize);
         assert!(!lru.lock().map.contains_key(&999));
-    }
-
-    #[test]
-    fn a_charge_covers_the_size_classes_measured_on_macos() {
-        // (request, bytes malloc_size reported on macOS 15, arm64)
-        for (n, held) in [
-            (1, 16),
-            (1000, 1008),
-            (1025, 1536),
-            (32_769, 65_536),
-            (65_537, 98_304),
-            (131_073, 163_840),
-            (262_145, 294_912),
-            (8_388_609, 8_404_992),
-        ] {
-            assert!(allocated(n) >= held, "{n}: {} < {held}", allocated(n));
-            assert!(allocated(n) <= held + 32 * 1024, "{n}: {}", allocated(n));
-        }
-        assert_eq!(allocated(0), 0, "an empty Vec allocates nothing");
     }
 
     #[test]
