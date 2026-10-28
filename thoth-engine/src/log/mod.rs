@@ -22,6 +22,7 @@ use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
 mod active;
 #[doc(hidden)]
 pub mod cache;
+mod compaction;
 mod engine;
 mod frames;
 mod metrics;
@@ -31,6 +32,7 @@ mod pk;
 mod read;
 mod writer;
 
+pub use compaction::{CompactionOutcome, CompactionReport};
 pub use engine::Engine;
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;
@@ -96,6 +98,9 @@ pub enum LogError {
     /// The writer stopped (it panicked, or the Shard is closing).
     #[error("{0}")]
     WriterStopped(String),
+    /// Compaction inputs that are not listed, not seq-adjacent, or past `pk_directory_seq`.
+    #[error("compaction refused: {0}")]
+    CompactionRefused(String),
     /// The Engine already has a Shard of this identity open: two writers would share its
     /// directories.
     #[error("Shard {0:?} is already open in this engine")]
@@ -350,8 +355,13 @@ fn prepare(op_id: Vec<u8>, mutations: Vec<RecordBody>) -> Result<Prepared, Appen
 /// One open Shard's Canonical log. Dropping it stops the writer after the queued Batches.
 pub struct Shard {
     shared: Arc<Shared>,
-    tx: Option<mpsc::Sender<writer::Request>>,
+    tx: Option<mpsc::Sender<writer::Message>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Holds a sender to the writer, so it is dropped before the writer is joined.
+    compactor: Option<Arc<compaction::Compactor>>,
+    /// Stops the background compaction worker when dropped.
+    compaction_stop: Option<mpsc::Sender<()>>,
+    compaction_thread: Option<std::thread::JoinHandle<()>>,
     get_seconds: ::metrics::Histogram,
     /// Zeroed on close: a closed Shard reports nothing.
     shard_gauges: [::metrics::Gauge; 5],
@@ -471,21 +481,43 @@ impl Shard {
         }
 
         let (tx, rx) = mpsc::channel();
+        let compactor = Arc::new(compaction::Compactor::new(
+            Arc::clone(&shared),
+            tx.clone(),
+            config.clone(),
+            compaction::PoolHold::new(&engine.compaction),
+        ));
+        let interval = config.compaction.interval;
         let writer = writer::Writer::new(
             Arc::clone(&shared),
             recovered,
             config,
             metrics,
             [engine.backlog.clone(), engine.ingest.clone()],
+            compaction::PoolHold::new(&engine.compaction),
         );
         let thread = std::thread::Builder::new()
             .name(format!("thoth-log-{}", identity.shard_id))
             .spawn(move || writer.run(rx))
             .map_err(FsError::Io)?;
+        let (compaction_stop, compaction_thread) = if interval.is_zero() {
+            (None, None)
+        } else {
+            let (stop, stopped) = mpsc::channel::<()>();
+            let compactor = Arc::clone(&compactor);
+            let thread = std::thread::Builder::new()
+                .name(format!("thoth-compaction-{}", identity.shard_id))
+                .spawn(move || compaction::background(&compactor, &stopped, interval))
+                .map_err(FsError::Io)?;
+            (Some(stop), Some(thread))
+        };
         Ok(Self {
             shared,
             tx: Some(tx),
             thread: Some(thread),
+            compactor: Some(compactor),
+            compaction_stop,
+            compaction_thread,
             get_seconds: ::metrics::histogram!(metric_names::GET_SECONDS),
             shard_gauges,
             _slot: slot,
@@ -531,7 +563,7 @@ impl Shard {
                     _permits: permits,
                 };
                 let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
-                if tx.send(request).is_err() {
+                if tx.send(writer::Message::Batch(request)).is_err() {
                     self.shared.ops.resolve(&op_id, &Err(writer_gone()));
                 }
                 rx
@@ -590,6 +622,29 @@ impl Shard {
         self.shared.view().pin.manifest().manifest_id
     }
 
+    /// Runs one canonical compaction if a trigger fires on Packs at or below `pk_directory_seq`
+    /// (ADR-0005). The background worker calls this every `compaction.interval`.
+    pub fn compact(&self) -> Result<CompactionOutcome, LogError> {
+        self.compactor().compact()
+    }
+
+    /// Compacts exactly `pack_ids`, which must be listed, seq-adjacent and at or below
+    /// `pk_directory_seq`; otherwise `LogError::CompactionRefused`.
+    pub fn compact_packs(&self, pack_ids: &[u64]) -> Result<CompactionOutcome, LogError> {
+        self.compactor().compact_packs(pack_ids)
+    }
+
+    fn compactor(&self) -> &compaction::Compactor {
+        self.compactor.as_ref().expect("lives as long as the Shard")
+    }
+
+    /// Flushes the PK directory's memtable and waits, so `pk_directory_seq` reaches the applied
+    /// Seq. For tests and tools: in service, flushes happen at the memtable budget.
+    #[doc(hidden)]
+    pub fn flush_pk_directory(&self) -> Result<(), LogError> {
+        self.shared.pk.flush()
+    }
+
     /// Deletes files no live root reaches; also runs on open and every `manifest.gc_interval`.
     pub fn gc(&self) -> Result<GcReport, LogError> {
         Ok(self.shared.manifests.gc()?)
@@ -597,6 +652,12 @@ impl Shard {
 
     /// Visits every committed record with `seq >= from_seq` in Seq order, for rebuilding derived
     /// state. It reads a snapshot taken when it starts, so it never holds up commits or seals.
+    ///
+    /// Compacted Packs (INVARIANTS CC4) no longer hold every record: Dead revisions are gone, a
+    /// DeleteById is gone once a merge included the oldest Pack, and a Batch may be missing
+    /// mutations (its framing still describes the original) or be gone whole. Seqs therefore
+    /// skip. Current revisions, Delete job records and live Batches' framing remain. A consumer
+    /// that needs more history must hold compaction's drop horizon back (thoth-ng-ds2.22).
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
         self.shared.replay(from_seq, |_| false, visit)
     }
@@ -610,6 +671,11 @@ fn writer_gone() -> AppendError {
 
 impl Drop for Shard {
     fn drop(&mut self) {
+        drop(self.compaction_stop.take());
+        if let Some(thread) = self.compaction_thread.take() {
+            let _ = thread.join();
+        }
+        drop(self.compactor.take());
         drop(self.tx.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
