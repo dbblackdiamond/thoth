@@ -189,32 +189,46 @@ fn a_crash_at_every_publish_step_leaves_the_old_or_the_new_manifest() {
             ));
         }
     }
-    for (what, arm) in faults {
-        let d = dir();
-        let old = {
-            let s = store(Arc::new(RealFs), &d.root);
-            s.publish(genesis()).unwrap();
-            s.publish(seal(pack(1, 1, 10))).unwrap()
-        };
-        touch_pack(&RealFs, &d.root, 2);
-        let fault = Arc::new(FaultFs::new(unsynced_fs()));
-        let s = store(fault.clone(), &d.root);
-        arm(&fault);
-        let new = s.publish(seal(pack(2, 11, 20)));
-        drop(s);
-        let s = store(fault.recover(), &d.root);
-        let got = s.current().unwrap();
-        assert!(
-            *got == *old || new.as_ref().is_ok_and(|n| **n == *got) || got.manifest_id == 3,
-            "{what}: recovered manifest {} is neither old nor new",
-            got.manifest_id
-        );
-        if got.manifest_id == 3 {
-            assert_eq!(got.packs, vec![pack(1, 1, 10), pack(2, 11, 20)], "{what}");
+    // Seed `None` drops every unsynced directory entry; a seed keeps a random subset of them.
+    for (what, arm) in &faults {
+        for seed in [None, Some(1), Some(2), Some(3), Some(4)] {
+            let what = format!("{what}, entry seed {seed:?}");
+            let d = dir();
+            let old = {
+                let s = store(Arc::new(RealFs), &d.root);
+                s.publish(genesis()).unwrap();
+                s.publish(seal(pack(1, 1, 10))).unwrap()
+            };
+            touch_pack(&RealFs, &d.root, 2);
+            let fault = Arc::new(match seed {
+                None => FaultFs::new(unsynced_fs()),
+                Some(seed) => FaultFs::with_partial_dir_entries(unsynced_fs(), seed),
+            });
+            let s = store(fault.clone(), &d.root);
+            arm(&fault);
+            let new = s.publish(seal(pack(2, 11, 20)));
+            drop(s);
+            let disk = fault.recover();
+            // The manifest is durable before CURRENT can name it: no fallback is ever needed.
+            let named = std::fs::read_to_string(d.root.join("CURRENT")).unwrap();
+            assert!(
+                d.root.join(named.trim_end()).exists(),
+                "{what}: CURRENT names a missing {named}"
+            );
+            let s = store(disk, &d.root);
+            let got = s.current().unwrap();
+            assert!(
+                *got == *old || new.as_ref().is_ok_and(|n| **n == *got) || got.manifest_id == 3,
+                "{what}: recovered manifest {} is neither old nor new",
+                got.manifest_id
+            );
+            if got.manifest_id == 3 {
+                assert_eq!(got.packs, vec![pack(1, 1, 10), pack(2, 11, 20)], "{what}");
+            }
+            // The store keeps working: the next id never clobbers a leftover file.
+            let next = s.publish(ManifestDelta::default()).unwrap();
+            assert!(next.manifest_id > got.manifest_id, "{what}");
         }
-        // The store keeps working: the next id never clobbers a leftover file.
-        let next = s.publish(ManifestDelta::default()).unwrap();
-        assert!(next.manifest_id > got.manifest_id, "{what}");
     }
 }
 
@@ -415,33 +429,72 @@ fn a_crash_at_every_gc_step_never_deletes_a_referenced_file_and_a_rerun_finishes
             "{expected}: {points:?}"
         );
     }
-    for point in points {
-        let d = dir();
-        let fault = Arc::new(FaultFs::new(unsynced_fs()));
-        let s = replaced(&d, fault.clone());
-        replace(&s);
-        fault.arm_crash_point(&point);
-        assert!(s.gc().is_err(), "{point} reached");
-        drop(s);
-        let s = store(fault.recover(), &d.root);
-        let m = s.current().unwrap();
-        assert_eq!(m.manifest_id, 3, "{point}");
-        let check = |what: &str| {
-            let seg = names(&d.root, "docs/segments");
-            for f in ["doc-000003.pack", "doc-000003.dir", "doc-000009.pack"] {
-                assert!(seg.iter().any(|n| n == f), "{point} {what}: lost {f}");
-            }
-        };
-        check("after the crash");
-        s.gc().unwrap();
-        check("after the rerun");
-        let seg = names(&d.root, "docs/segments");
-        assert!(
-            !seg.iter()
-                .any(|n| n.starts_with("doc-000001") || n.starts_with("doc-000002")),
-            "{point}: rerun finishes: {seg:?}"
-        );
+    type Arm = Box<dyn Fn(&FaultFs)>;
+    let mut faults: Vec<(String, Arm)> = Vec::new();
+    for p in points {
+        let name = p.clone();
+        faults.push((p, Box::new(move |f: &FaultFs| f.arm_crash_point(&name))));
     }
+    // Counted from the start of GC: the setup runs on the same FaultFs.
+    for op in [
+        OpKind::Remove,
+        OpKind::SyncDir,
+        OpKind::Rename,
+        OpKind::Create,
+    ] {
+        for nth in 1..=8 {
+            faults.push((
+                format!("{op:?} #{nth}"),
+                Box::new(move |f: &FaultFs| f.crash_at(op, f.op_count(op) + nth)),
+            ));
+        }
+    }
+    let mut crashes = 0;
+    for (what, arm) in &faults {
+        for seed in [None, Some(1), Some(2), Some(3)] {
+            let point = format!("{what}, entry seed {seed:?}");
+            let d = dir();
+            let fault = Arc::new(match seed {
+                None => FaultFs::new(unsynced_fs()),
+                Some(seed) => FaultFs::with_partial_dir_entries(unsynced_fs(), seed),
+            });
+            let s = replaced(&d, fault.clone());
+            replace(&s);
+            arm(&fault);
+            if s.gc().is_ok() {
+                // GC does fewer ops of this kind (it never renames or creates).
+                assert!(!fault.crashed(), "{point}");
+                continue;
+            }
+            crashes += 1;
+            drop(s);
+            let s = store(fault.recover(), &d.root);
+            let m = s.current().unwrap();
+            assert_eq!(m.manifest_id, 3, "{point}");
+            let check = |when: &str| {
+                let seg = names(&d.root, "docs/segments");
+                for f in ["doc-000003.pack", "doc-000003.dir", "doc-000009.pack"] {
+                    assert!(seg.iter().any(|n| n == f), "{point} {when}: lost {f}");
+                }
+                let root = names(&d.root, "");
+                for f in ["MANIFEST-000002", "MANIFEST-000003", "CURRENT"] {
+                    assert!(root.iter().any(|n| n == f), "{point} {when}: lost {f}");
+                }
+            };
+            check("after the crash");
+            s.gc().unwrap();
+            check("after the rerun");
+            let seg = names(&d.root, "docs/segments");
+            assert!(
+                !seg.iter()
+                    .any(|n| n.starts_with("doc-000001") || n.starts_with("doc-000002")),
+                "{point}: rerun finishes: {seg:?}"
+            );
+        }
+    }
+    // 5 named points, 7 removes (Packs 1, 2 and the unreferenced 4, and manifest 1) and 2
+    // directory syncs, 4 seeds each.
+    assert_eq!(crashes, 4 * (5 + 7 + 2), "every GC step was crashed");
 }
 
 #[test]
