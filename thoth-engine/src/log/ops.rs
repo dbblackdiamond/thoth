@@ -269,11 +269,11 @@ pub(crate) fn catch_up(
             pk_seq: Option<u64>,
             batches: usize,
         }
-        let flush = |c: &mut Chunk| -> Result<(), fjall::Error> {
+        let flush = |c: &mut Chunk| -> Result<(), LogError> {
             if c.ops_seq.is_none() && c.pk_seq.is_none() {
                 return Ok(());
             }
-            shared.engine.wait_for_room();
+            shared.engine.wait_for_room()?;
             let mut batch = ops.database().batch();
             if let Some(seq) = c.ops_seq {
                 let outcomes: Vec<_> = c
@@ -332,7 +332,7 @@ pub(crate) fn catch_up(
                         c.batches += 1;
                         replayed += 1;
                         if c.batches >= chunk {
-                            result = flush(&mut c).map_err(LogError::from).and_then(|()| {
+                            result = flush(&mut c).and_then(|()| {
                                 Ok(shared.fs.crash_point("ops.catch_up_flushed")?)
                             });
                         }

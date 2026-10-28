@@ -7,7 +7,7 @@ use crate::clock::Clock;
 use crate::config::{EngineConfig, Pool};
 use crate::fs::Fs;
 use crate::telemetry::POOL_BYTES;
-use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions};
+use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -86,6 +86,12 @@ impl Engine {
     ) -> Result<Shard, LogError> {
         Shard::open_in(Arc::clone(&self.inner), fs, root, identity, clock)
     }
+
+    /// Bytes of every memtable in the Database, active and frozen, open Shards' or not.
+    #[doc(hidden)]
+    pub fn write_buffer_bytes(&self) -> u64 {
+        self.inner.db.write_buffer_size()
+    }
 }
 
 /// Registers an open Shard's keyspaces with its Engine; dropping it unregisters them.
@@ -96,8 +102,12 @@ pub(crate) struct Slot {
 }
 
 impl Drop for Slot {
+    /// The budgets count only open Shards, so a closing Shard's memtables are rotated to flush:
+    /// otherwise they would stay resident, uncounted. Errors leave them to fjall's own limits.
     fn drop(&mut self) {
         self.engine.lock_open().remove(&self.identity);
+        let _ = self.keyspaces.pk.rotate_memtable();
+        let _ = self.keyspaces.ops.rotate_memtable();
     }
 }
 
@@ -130,22 +140,36 @@ impl EngineInner {
         })
     }
 
+    /// The open Shards' keyspaces, cloned so that no fjall call runs under the lock.
+    fn open_keyspaces(&self) -> Vec<Keyspaces> {
+        self.lock_open().values().cloned().collect()
+    }
+
     fn frozen_pk_memtables(&self) -> usize {
-        self.lock_open()
-            .values()
+        self.open_keyspaces()
+            .iter()
             .map(|k| k.pk.sealed_memtable_count())
             .sum()
     }
 
-    /// The last-resort valve, before every fjall batch (commits and catch-up): waits while more
-    /// frozen PK memtables, summed over every Shard, queue for flush than
+    /// The last-resort valve, before every fjall batch (commits, catch-up and sweeps): waits
+    /// while more frozen PK memtables, summed over every Shard, queue for flush than
     /// `pk_directory.memtable_queue_depth`, counting the wait in [`Self::stall_seconds`].
-    pub fn wait_for_room(&self) {
+    ///
+    /// Fail-stop: a poisoned Database never flushes again (fjall poisons it when a flush or
+    /// compaction worker fails), so each poll probes it and returns its error instead.
+    pub fn wait_for_room(&self) -> Result<(), LogError> {
         let depth = self.config.pk_directory.memtable_queue_depth as usize;
         let started = Instant::now();
         let mut waited = false;
+        let mut result = Ok(());
         while self.frozen_pk_memtables() > depth {
             waited = true;
+            // `persist` checks the poison flag first; Buffer only hands the journal to the OS.
+            if let Err(error) = self.db.persist(PersistMode::Buffer) {
+                result = Err(error.into());
+                break;
+            }
             std::thread::sleep(self.config.pk_directory.stall_poll_interval);
         }
         if waited {
@@ -156,6 +180,7 @@ impl EngineInner {
                 "PK directory write stall: flushes are behind"
             );
         }
+        result
     }
 
     /// After every fjall batch: keeps the active memtables, summed over every Shard, within
@@ -163,9 +188,9 @@ impl EngineInner {
     /// the largest, and records the frozen PK memtables. fjall rotates one keyspace at its own
     /// budget, but its Database-wide write buffer cap is not enforced in 3.1.13.
     pub fn note_batch(&self) {
-        let open = self.lock_open();
-        let pk: Vec<_> = open.values().map(|k| &k.pk).collect();
-        let ops: Vec<_> = open.values().map(|k| &k.ops).collect();
+        let open = self.open_keyspaces();
+        let pk: Vec<_> = open.iter().map(|k| &k.pk).collect();
+        let ops: Vec<_> = open.iter().map(|k| &k.ops).collect();
         rotate_over_budget(&pk, self.config.memory.memtable_bytes);
         rotate_over_budget(&ops, self.config.memory.op_cache_bytes / 2);
         let frozen = pk.iter().map(|k| k.sealed_memtable_count()).sum();
@@ -182,16 +207,16 @@ impl EngineInner {
         *self.stalled.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// PK memtable bytes over every Shard: the active memtables, plus each frozen one at its
-    /// budget (an upper bound: fjall does not expose their sizes).
+    /// PK memtable bytes at their actual size, over every Shard: the Database's memtable bytes
+    /// less the active Operation memtables. fjall does not expose frozen memtables' sizes, only
+    /// this total, so frozen Operation memtables count too (an upper bound).
     pub fn memtable_bytes(&self) -> u64 {
-        self.lock_open()
-            .values()
-            .map(|k| {
-                k.pk.tree.active_memtable().size()
-                    + k.pk.sealed_memtable_count() as u64 * self.config.memory.memtable_bytes
-            })
-            .sum()
+        let ops: u64 = self
+            .open_keyspaces()
+            .iter()
+            .map(|k| k.ops.tree.active_memtable().size())
+            .sum();
+        self.db.write_buffer_size().saturating_sub(ops)
     }
 }
 
@@ -209,6 +234,69 @@ fn rotate_over_budget(keyspaces: &[&Keyspace], budget: u64) {
                 tracing::warn!(%error, "memtable rotation failed");
                 break;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    fn chmod_dirs(dir: &Path, mode: u32) {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                chmod_dirs(&entry.path(), mode);
+            }
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn the_valve_fails_instead_of_waiting_on_a_poisoned_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("directories");
+        let mut config = EngineConfig::default();
+        config.pk_directory.memtable_queue_depth = 1;
+        config.validate().unwrap();
+        let engine = Engine::open(&path, config).unwrap();
+        let identity = |shard_id| ShardIdentity {
+            tenant_id: 1,
+            collection_id: 2,
+            shard_id,
+        };
+        let slots: Vec<_> = (1..=2)
+            .map(|id| engine.inner.register(identity(id)).unwrap())
+            .collect();
+        for slot in &slots {
+            slot.keyspaces.pk.insert("k", "v").unwrap();
+        }
+        chmod_dirs(&path, 0o555);
+        if std::fs::write(path.join("probe"), b"").is_ok() {
+            chmod_dirs(&path, 0o755);
+            eprintln!("skipped: this process writes to read-only directories");
+            return;
+        }
+        // Two frozen memtables, over the queue depth of 1, that can never flush: the first
+        // flush fails to create its table, and the worker's failure poisons the Database.
+        for slot in &slots {
+            assert!(slot.keyspaces.pk.rotate_memtable().unwrap());
+        }
+        let inner = Arc::clone(&engine.inner);
+        let valve = std::thread::spawn(move || inner.wait_for_room());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !valve.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let finished = valve.is_finished();
+        chmod_dirs(&path, 0o755);
+        assert!(finished, "the valve waits forever on a poisoned Database");
+        match valve.join().unwrap() {
+            Err(LogError::OpDirectory(fjall::Error::Poisoned)) => {}
+            other => panic!("expected a poisoned Database error, got {other:?}"),
         }
     }
 }
