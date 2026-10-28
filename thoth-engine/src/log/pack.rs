@@ -2,7 +2,6 @@
 use super::active::{check_identity, inconsistent, read_header};
 use super::compaction::CompactionPool;
 use super::frames::{FrameReader, ReadError};
-use super::metrics::LogMetrics;
 use super::{LogError, ShardIdentity};
 use crate::config::{BlockCodec, PackConfig};
 use crate::fs::{Fs, FsFile};
@@ -627,7 +626,6 @@ pub(crate) fn seal(
     segments: &Path,
     config: &PackConfig,
     pool: &CompactionPool,
-    metrics: &LogMetrics,
 ) -> Result<Built, LogError> {
     let pack = pack_path(segments, header.pack_id);
     let mut builder = PackBuilder::create(fs, segments, header, config, Some(pool))?;
@@ -648,7 +646,6 @@ pub(crate) fn seal(
     }
     let last_seq = builder.last_seq();
     let built = builder.finish(fs, last_seq, ["seal.pack_synced", "seal.dir_synced"])?;
-    metrics.seal_peak.set(built.peak as f64);
     install(fs, segments, header.pack_id, "dir")?;
     fs.crash_point("seal.dir_renamed")?;
     install(fs, segments, header.pack_id, "pack")?;

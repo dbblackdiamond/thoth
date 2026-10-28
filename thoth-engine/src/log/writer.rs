@@ -440,8 +440,8 @@ impl Writer {
                 &shared.paths.segments,
                 &self.config.pack,
                 &self.pool,
-                &self.metrics,
             )?;
+            self.metrics.seal_peak.set(built.peak as f64);
             // The directory must not depend on this log once it is gone.
             shared.ops.persist()?;
             Some(built)
