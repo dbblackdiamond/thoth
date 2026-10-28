@@ -347,8 +347,14 @@ mod tests {
         };
         // A compactor or Deriver may hold the Shard's state past its close and still read.
         let shared = Arc::clone(&shard.shared);
+        assert_eq!(shard.get(b"k").unwrap().unwrap().payload, vec![7; 5000]);
+        assert!(cached() > 0);
         drop(shard);
-        assert_eq!(cached(), 0);
+        assert_eq!(
+            cached(),
+            0,
+            "the close kept its entries: the state is still alive"
+        );
         assert_eq!(
             shared.read_revision(doc_key).unwrap().payload,
             vec![7; 5000]

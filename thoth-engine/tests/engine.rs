@@ -748,8 +748,12 @@ fn a_closed_shards_cache_entries_are_released() {
     let m = multi(sealing_config());
     let telemetry = Telemetry::new();
     let engine = telemetry.in_scope(|| m.engine());
-    let a = m.shard(&engine, unsynced_fs(), 1);
-    let b = m.shard(&engine, unsynced_fs(), 2);
+    let (fs_a, fs_b) = (
+        Arc::new(ReadCountingFs::default()),
+        Arc::new(ReadCountingFs::default()),
+    );
+    let a = m.shard(&engine, fs_a.clone(), 1);
+    let b = m.shard(&engine, fs_b.clone(), 2);
     let model_a = fill_packs(&a, "a", 3);
     let model_b = fill_packs(&b, "b", 3);
     let pools = || {
@@ -760,13 +764,64 @@ fn a_closed_shards_cache_entries_are_released() {
     let b_only = pools();
     read_all(&a, &model_a);
     assert!(pools()[0] > b_only[0] && pools()[1] > b_only[1]);
+    assert!(fs_a.open_handles("pack") > 0 && fs_b.open_handles("pack") > 0);
     drop(a);
     assert_eq!(pools(), b_only, "Shard 1's entries outlive it");
+    assert_eq!(
+        fs_a.open_handles("pack"),
+        0,
+        "Shard 1's Pack handles stay open"
+    );
+    assert!(fs_b.open_handles("pack") > 0);
     drop(b);
     assert_eq!(pools(), [0, 0]);
+    assert_eq!(
+        fs_b.open_handles("pack"),
+        0,
+        "Shard 2's Pack handles stay open"
+    );
     // A reopened Shard reads its own Packs afresh.
     let a = m.shard(&engine, unsynced_fs(), 1);
     read_all(&a, &model_a);
+}
+
+#[test]
+fn compacting_one_shard_evicts_only_its_own_packs() {
+    let m = multi(sealing_config());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let fs_b = Arc::new(ReadCountingFs::default());
+    let a = m.shard(&engine, unsynced_fs(), 1);
+    let b = m.shard(&engine, fs_b.clone(), 2);
+    let model_a = fill_packs(&a, "a", 3);
+    let model_b = fill_packs(&b, "b", 3);
+    let inputs: Vec<u64> = a.packs().iter().map(|p| p.pack_id).collect();
+    assert_eq!(
+        b.packs().iter().map(|p| p.pack_id).collect::<Vec<_>>(),
+        inputs
+    );
+    let pools = || {
+        let snap = telemetry.snapshot();
+        [Pool::BlockCache, Pool::BlockDirCache].map(|p| snap.pool_bytes(p).unwrap())
+    };
+    read_all(&b, &model_b);
+    let (b_only, b_handles) = (pools(), fs_b.open_handles("pack"));
+    assert!(b_only.iter().all(|&v| v > 0) && b_handles > 0);
+    read_all(&a, &model_a);
+    a.flush_pk_directory().unwrap();
+    match a.compact_packs(&inputs).unwrap() {
+        thoth_engine::log::CompactionOutcome::Compacted(_) => {}
+        other => panic!("not compacted: {other:?}"),
+    }
+    // A's inputs share B's pack ids: only A's entries go.
+    assert_eq!(
+        pools(),
+        b_only,
+        "compacting Shard 1 evicted Shard 2's entries"
+    );
+    assert_eq!(fs_b.open_handles("pack"), b_handles);
+    read_all(&a, &model_a);
+    read_all(&b, &model_b);
 }
 
 /// 1 MiB blocks in Packs of about 8 MiB under the smallest block cache allowed, which `n` per
