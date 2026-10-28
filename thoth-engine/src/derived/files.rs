@@ -256,7 +256,13 @@ impl Staging {
     pub fn create(&mut self, rel: &str) -> Result<Box<dyn FsFile>, DerivedError> {
         self.guards.push(self.store.stage_files(&[rel.to_owned()]));
         self.files.push(rel.to_owned());
-        Ok(self.fs.create(&tmp(&self.root.join(rel)))?)
+        let path = tmp(&self.root.join(rel));
+        // A failed build whose cleanup did not finish may have left it; it was never committed.
+        match self.fs.remove(&path) {
+            Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+        Ok(self.fs.create(&path)?)
     }
 
     pub fn write_all(&mut self, rel: &str, bytes: &[u8]) -> Result<(), DerivedError> {

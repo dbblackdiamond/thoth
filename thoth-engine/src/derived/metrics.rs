@@ -35,15 +35,25 @@ pub(super) struct DerivedMetrics {
 }
 
 impl DerivedMetrics {
-    pub fn new() -> Self {
+    pub fn report(&self, m: &crate::manifest::Manifest) {
+        let projected = m.projections.last().map_or(0, |c| c.last_seq);
+        self.projection_seq.set(projected as f64);
+        self.projection_lag
+            .set(m.canonical_checkpoint().saturating_sub(projected) as f64);
+        self.segments.set(m.segments.len() as f64);
+    }
+
+    /// Gauges carry the `shard` label; counters stay unlabeled until ds2.20 unifies them.
+    pub fn new(shard: &str) -> Self {
         use names::*;
+        let shard = shard.to_owned();
         // Registered at 0, so a snapshot shows the fallback never fired rather than nothing.
         metrics::counter!(ROWSET_JOIN_FALLBACKS).increment(0);
         let m = Self {
-            projection_seq: metrics::gauge!(PROJECTION_SEQ),
-            projection_lag: metrics::gauge!(PROJECTION_LAG),
+            projection_seq: metrics::gauge!(PROJECTION_SEQ, "shard" => shard.clone()),
+            projection_lag: metrics::gauge!(PROJECTION_LAG, "shard" => shard.clone()),
             invalid_payloads: metrics::counter!(PROJECTION_INVALID_PAYLOADS),
-            segments: metrics::gauge!(SEGMENTS),
+            segments: metrics::gauge!(SEGMENTS, "shard" => shard),
             merges: metrics::counter!(SEGMENT_MERGES),
             dead_dropped: metrics::counter!(ROWSET_DEAD_DROPPED),
             backoffs: metrics::counter!(BUDGET_BACKOFFS),

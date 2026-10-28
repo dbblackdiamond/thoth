@@ -372,6 +372,8 @@ impl Shard {
         let slot = engine.register(identity)?;
         let paths = Paths::new(root);
         let read_chunk = config.pack.block_target_max_bytes as usize;
+        // shortcut: the new `docs/` and `docs/segments/` are not dir-synced into their parents;
+        // FaultFs counts directories durable at once, so no test shows the gap (ds2.5 review 11).
         fs.create_dir_all(&paths.segments)?;
         let base = FileHeader {
             tenant_id: identity.tenant_id,
@@ -609,6 +611,9 @@ impl Drop for Shard {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // A Deriver may still hold the shared state: once this returns the Shard can be
+        // reopened, so its old store must never publish or collect again.
+        self.shared.manifests.close();
     }
 }
 
