@@ -551,11 +551,12 @@ impl<'f> Cursor<'f> {
         let block_size = file.footer().block_size;
         let table_len =
             skip_table_bytes(&entry, block_size).map_err(|e| corrupt(file.path(), e))?;
-        let table = file.read(entry.offset, table_len as u64)?;
+        let table_at = entry.offset + u64::from(entry.len) - table_len as u64;
+        let table = file.read(table_at, table_len as u64)?;
         let skips = decode_skip_table(&table, &entry, block_size, rowset_len)
             .map_err(|e| corrupt(file.path(), e))?;
         let mut starts = Vec::with_capacity(skips.len());
-        let mut at = entry.offset + table_len as u64;
+        let mut at = entry.offset;
         for s in &skips {
             starts.push(at);
             at += u64::from(s.len);

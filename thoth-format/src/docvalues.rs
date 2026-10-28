@@ -75,6 +75,17 @@ impl Number {
         }
     }
 
+    /// The order a [`NumericIndexWriter`] takes entries in: kind (integers first), then an
+    /// order-preserving key.
+    pub fn sort_key(self) -> (u8, u64) {
+        (self.kind(), self.key())
+    }
+
+    /// The number of a [`Self::sort_key`]; NaN and `-0.0` are refused.
+    pub fn from_sort_key(kind: u8, key: u64) -> Result<Self, FormatError> {
+        Self::from_key(kind, key)
+    }
+
     /// Exact numeric order, `None` when either is NaN.
     pub fn cmp_exact(self, other: Number) -> Option<Ordering> {
         match (self, other) {
@@ -216,52 +227,139 @@ pub fn decode_numeric_block(
     Ok(out)
 }
 
-/// Encodes a numeric index of `entries` (any order, duplicates merged). `footer` gives the
-/// field, block size, Rowset and `doc_count`; the encoder fills in the rest and runs the
-/// decoder over the result.
+/// Streams a numeric index: the header, then blocks as entries arrive in strictly increasing
+/// `(kind, key, ordinal)` order (integers before floats), then [`NumericIndexWriter::finish`]'s
+/// directory and footer. It holds one block and the directory; each block, the directory and
+/// the footer are decoded before they are handed out (F9).
+pub struct NumericIndexWriter {
+    header: FileHeader,
+    footer: IndexFooter,
+    block: Vec<u8>,
+    block_entries: u32,
+    first: Option<Number>,
+    last: Option<(u8, u64, u32)>,
+    dir: Vec<u8>,
+    blocks: u32,
+    /// Offset of the next block.
+    end: u64,
+}
+
+impl NumericIndexWriter {
+    /// `footer` gives the field, block size, Rowset and `doc_count`; the writer fills the rest.
+    pub fn new(header: FileHeader, footer: IndexFooter) -> Result<Self, FormatError> {
+        check_derived_header(&header)?;
+        if footer.block_size == 0 || footer.block_size > crate::limits::MAX_INDEX_BLOCK_ENTRIES {
+            return bad("numeric block size out of range");
+        }
+        Ok(Self {
+            header,
+            footer,
+            block: Vec::new(),
+            block_entries: 0,
+            first: None,
+            last: None,
+            dir: Vec::new(),
+            blocks: 0,
+            end: FileHeader::LEN as u64,
+        })
+    }
+
+    pub fn header_bytes(&self) -> [u8; FileHeader::LEN] {
+        self.header.encode(FileKind::NumericIndex)
+    }
+
+    /// Adds the next entry; a filled block is appended to `out`. A refused entry changes
+    /// nothing.
+    pub fn push(&mut self, n: Number, ordinal: u32, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        if matches!(n, Number::Float(f) if f.is_nan() || f.to_bits() == (-0.0f64).to_bits())
+            || u64::from(ordinal) >= self.footer.rowset_len
+        {
+            return bad("numeric entry NaN, -0.0 or beyond the Rowset");
+        }
+        let at = (n.kind(), n.key(), ordinal);
+        if self.last.is_some_and(|l| l >= at) {
+            return bad("numeric entries not strictly increasing");
+        }
+        if self.last.is_some_and(|l| l.0 != at.0) {
+            self.close_block(out)?;
+        }
+        self.block.extend_from_slice(&n.key().to_le_bytes());
+        self.block.extend_from_slice(&ordinal.to_le_bytes());
+        self.first.get_or_insert(n);
+        self.block_entries += 1;
+        self.last = Some(at);
+        self.footer.entry_count += 1;
+        if self.block_entries == self.footer.block_size {
+            self.close_block(out)?;
+        }
+        Ok(())
+    }
+
+    fn close_block(&mut self, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        let (Some(first), Some((kind, key, _))) = (self.first.take(), self.last) else {
+            return Ok(());
+        };
+        let b = NumericBlockRef {
+            count: self.block_entries,
+            first,
+            last: Number::from_key(kind, key)?,
+            offset: self.end,
+            crc: crc32c::crc32c(&self.block),
+        };
+        decode_numeric_block(&self.block, &b, self.footer.rowset_len)?;
+        self.dir.push(kind);
+        self.dir.extend_from_slice(&b.count.to_le_bytes());
+        self.dir.extend_from_slice(&first.key().to_le_bytes());
+        self.dir.extend_from_slice(&key.to_le_bytes());
+        self.dir.extend_from_slice(&b.crc.to_le_bytes());
+        out.extend_from_slice(&self.block);
+        self.end += self.block.len() as u64;
+        self.block.clear();
+        self.block_entries = 0;
+        self.blocks += 1;
+        Ok(())
+    }
+
+    /// Bytes held: the open block and the directory.
+    pub fn heap_bytes(&self) -> usize {
+        self.block.capacity() + self.dir.capacity()
+    }
+
+    /// Closes the last block into `out`; returns the directory and footer, which end the file.
+    pub fn finish(mut self, out: &mut Vec<u8>) -> Result<Vec<u8>, FormatError> {
+        self.close_block(out)?;
+        let mut d = self.blocks.to_le_bytes().to_vec();
+        d.extend_from_slice(&self.dir);
+        let f = &mut self.footer;
+        f.pages_offset = self.end;
+        f.dir_offset = self.end;
+        f.dir_len =
+            u32::try_from(d.len()).map_err(|_| FormatError::Malformed("directory beyond 4 GiB"))?;
+        f.dir_crc = crc32c::crc32c(&d);
+        let footer = f.encode();
+        let file_len = self.end + u64::from(f.dir_len) + IndexFooter::LEN as u64;
+        let checked = IndexFooter::decode(&footer, file_len, FileKind::NumericIndex)?;
+        NumericDirectory::decode(&d, &checked)?;
+        d.extend_from_slice(&footer);
+        Ok(d)
+    }
+}
+
+/// Encodes a numeric index of `entries` (any order, duplicates merged) in one buffer.
 pub fn encode_numeric_index(
     header: FileHeader,
-    mut footer: IndexFooter,
+    footer: IndexFooter,
     mut entries: Vec<(Number, u32)>,
 ) -> Result<Vec<u8>, FormatError> {
-    check_derived_header(&header)?;
-    if entries.iter().any(|(n, o)| {
-        matches!(n, Number::Float(f) if f.is_nan() || f.to_bits() == (-0.0f64).to_bits())
-            || u64::from(*o) >= footer.rowset_len
-    }) {
-        return bad("numeric entry NaN, -0.0 or beyond the Rowset");
-    }
     entries.sort_unstable_by_key(|(n, o)| (n.kind(), n.key(), *o));
     entries.dedup_by_key(|(n, o)| (n.kind(), n.key(), *o));
-    let mut out = header.encode(FileKind::NumericIndex).to_vec();
-    let mut dir = Vec::new();
-    let mut blocks = 0u32;
-    for kind in [INT, FLOAT] {
-        let run: Vec<&(Number, u32)> = entries.iter().filter(|(n, _)| n.kind() == kind).collect();
-        for block in run.chunks(footer.block_size.max(1) as usize) {
-            let start = out.len();
-            for (n, o) in block {
-                out.extend_from_slice(&n.key().to_le_bytes());
-                out.extend_from_slice(&o.to_le_bytes());
-            }
-            dir.push(kind);
-            dir.extend_from_slice(&(block.len() as u32).to_le_bytes());
-            dir.extend_from_slice(&block[0].0.key().to_le_bytes());
-            dir.extend_from_slice(&block[block.len() - 1].0.key().to_le_bytes());
-            dir.extend_from_slice(&crc32c::crc32c(&out[start..]).to_le_bytes());
-            blocks += 1;
-        }
+    let mut w = NumericIndexWriter::new(header, footer)?;
+    let mut out = w.header_bytes().to_vec();
+    for (n, o) in entries {
+        w.push(n, o, &mut out)?;
     }
-    let mut d = blocks.to_le_bytes().to_vec();
-    d.extend_from_slice(&dir);
-    footer.entry_count = entries.len() as u64;
-    footer.pages_offset = out.len() as u64;
-    footer.dir_offset = out.len() as u64;
-    footer.dir_len =
-        u32::try_from(d.len()).map_err(|_| FormatError::Malformed("directory beyond 4 GiB"))?;
-    footer.dir_crc = crc32c::crc32c(&d);
-    out.extend_from_slice(&d);
-    out.extend_from_slice(&footer.encode());
+    let tail = w.finish(&mut out)?;
+    out.extend_from_slice(&tail);
     crate::index::verify_index_file(&out, FileKind::NumericIndex)?;
     Ok(out)
 }

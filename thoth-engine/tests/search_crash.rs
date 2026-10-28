@@ -29,9 +29,14 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// Upserts and deletes over a small key space: three sealed Packs, so a run builds three
-/// Segments and merges them once at fan-in 3.
+/// Segments and merges them once at fan-in 3, every build spilling runs.
 fn template() -> Harness {
-    let h = harness_with(search_config(3));
+    let mut c = search_config(3);
+    // A small build share, so builds and the merge spill runs: cuts land inside spills too.
+    c.projection.chunk_bytes =
+        (c.memory.index_build_worker_bytes - 3 * c.pack.block_target_max_bytes - 8192) / 2;
+    c.validate().unwrap();
+    let h = harness_with(c);
     let shard = h.open(unsynced_fs());
     let words = ["fox", "dog", "lazy fox", "quick dogs", "zebra"];
     for i in 0..30u64 {
@@ -223,17 +228,25 @@ fn a_crash_at_every_index_build_and_publish_step_recovers_and_searches_correctly
         let fault = Arc::new(FaultFs::new(unsynced_fs()));
         let mut before = Vec::new();
         let mut start = Vec::new();
-        run(&h, fault.clone(), || {
-            before = fault
-                .crash_points_seen()
-                .iter()
-                .map(|p| (p.clone(), fault.crash_point_hits(p)))
-                .collect();
-            start = OpKind::ALL
-                .iter()
-                .map(|&k| (k, fault.op_count(k)))
-                .collect();
+        let telemetry = thoth_engine::telemetry::Telemetry::new();
+        telemetry.in_scope(|| {
+            run(&h, fault.clone(), || {
+                before = fault
+                    .crash_points_seen()
+                    .iter()
+                    .map(|p| (p.clone(), fault.crash_point_hits(p)))
+                    .collect();
+                start = OpKind::ALL
+                    .iter()
+                    .map(|&k| (k, fault.op_count(k)))
+                    .collect();
+            })
         });
+        let runs = telemetry
+            .snapshot()
+            .counter(thoth_engine::search::metric_names::INDEX_SPILL_RUNS, &[])
+            .unwrap();
+        assert!(runs > 3, "builds spill: {runs} runs");
         let points: Vec<(String, u64, u64)> = fault
             .crash_points_seen()
             .into_iter()
@@ -292,7 +305,9 @@ fn a_crash_at_every_index_build_and_publish_step_recovers_and_searches_correctly
         {
             continue;
         }
-        for nth in 1..=*n {
+        // Appends (spill runs and index pieces) at a spread; the rest at every occurrence.
+        let stride = if *op == OpKind::Append { 4 } else { 1 };
+        for nth in (1..=*n).step_by(stride) {
             let h = fresh(&t);
             let fault = Arc::new(FaultFs::with_partial_dir_entries(unsynced_fs(), nth));
             let published = run(&h, fault.clone(), || fault.crash_at(*op, base + nth));

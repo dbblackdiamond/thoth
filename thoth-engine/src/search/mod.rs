@@ -21,6 +21,12 @@ mod exec;
 mod read;
 
 pub use analyzer::{Analyzer, AnalyzerConfig, Language, ENGLISH_STOP_WORDS};
+
+pub mod metric_names {
+    /// Runs index builds spilled to disk because their entries reached half the build's memory
+    /// (counter).
+    pub const INDEX_SPILL_RUNS: &str = "thoth_index_spill_runs_total";
+}
 pub use thoth_format::Number;
 
 use crate::config::{EngineConfig, Pool, TextIndexConfig};
@@ -209,6 +215,7 @@ pub struct Searcher {
     cache: Lru<(String, u32), Cached>,
     /// Open, verified Rowsets of the latest manifest a search pinned.
     rowsets: Mutex<HashMap<u64, Arc<RowsetReader>>>,
+    spill_runs: ::metrics::Counter,
 }
 
 impl Searcher {
@@ -261,6 +268,11 @@ impl Searcher {
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::LexiconCache.name()),
             ),
             rowsets: Mutex::default(),
+            spill_runs: {
+                let c = ::metrics::counter!(metric_names::INDEX_SPILL_RUNS);
+                c.increment(0);
+                c
+            },
         })
     }
 
@@ -268,7 +280,17 @@ impl Searcher {
     pub fn builders(&self) -> Vec<Arc<dyn SegmentIndexBuilder>> {
         self.definitions
             .iter()
-            .map(|d| build::builder(d.id, &d.def, d.analyzer.clone(), self.header, &self.config))
+            .map(|d| {
+                build::builder(
+                    d.id,
+                    &d.def,
+                    d.analyzer.clone(),
+                    self.header,
+                    &self.config,
+                    &self.files,
+                    &self.spill_runs,
+                )
+            })
             .collect()
     }
 
