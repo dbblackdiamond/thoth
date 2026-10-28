@@ -24,6 +24,15 @@ pub mod names {
     pub const OPS_SWEPT: &str = "thoth_ops_swept_total";
     /// Active logs sealed into Packs (counter).
     pub const SEALS: &str = "thoth_log_seals_total";
+    /// Seq covered by the PK directory's durable runs (gauge).
+    pub const PK_DIRECTORY_SEQ: &str = "thoth_pk_directory_seq";
+    /// Committed Seq minus `pk_directory_seq` (gauge).
+    pub const PK_DIRECTORY_LAG: &str = "thoth_pk_directory_lag_seqs";
+    /// Total time the writer waited for PK directory flushes, seconds (gauge). Stays 0 unless
+    /// the last-resort write stall fires.
+    pub const PK_STALL_SECONDS: &str = "thoth_pk_directory_stall_seconds";
+    /// Duration of each `get`, seconds (histogram).
+    pub const GET_SECONDS: &str = "thoth_get_seconds";
 }
 
 #[derive(Clone)]
@@ -40,6 +49,10 @@ pub(crate) struct LogMetrics {
     pub seal_pool: Gauge,
     pub seals: Counter,
     pub ops_swept: Counter,
+    pub pk_seq: Gauge,
+    pub pk_lag: Gauge,
+    pub pk_stall_seconds: Gauge,
+    pub memtable_pool: Gauge,
 }
 
 impl LogMetrics {
@@ -57,6 +70,10 @@ impl LogMetrics {
             seal_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
             seals: metrics::counter!(SEALS),
             ops_swept: metrics::counter!(OPS_SWEPT),
+            pk_seq: metrics::gauge!(PK_DIRECTORY_SEQ),
+            pk_lag: metrics::gauge!(PK_DIRECTORY_LAG),
+            pk_stall_seconds: metrics::gauge!(PK_STALL_SECONDS),
+            memtable_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Memtable.name()),
         }
     }
 }

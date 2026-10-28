@@ -169,7 +169,8 @@ fn a_crash_at_every_publish_step_leaves_the_old_or_the_new_manifest() {
             "{expected}: {points:?}"
         );
     }
-    let mut faults: Vec<(String, Box<dyn Fn(&FaultFs)>)> = Vec::new();
+    type Arm = Box<dyn Fn(&FaultFs)>;
+    let mut faults: Vec<(String, Arm)> = Vec::new();
     for p in points {
         let name = p.clone();
         faults.push((p, Box::new(move |f: &FaultFs| f.arm_crash_point(&name))));

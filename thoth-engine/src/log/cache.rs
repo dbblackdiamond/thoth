@@ -1,0 +1,146 @@
+//! A byte-budgeted LRU cache: the canonical block cache and the block directory cache.
+use metrics::Gauge;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+
+struct Entry<V> {
+    value: Arc<V>,
+    bytes: u64,
+    tick: u64,
+}
+
+struct Inner<K, V> {
+    map: HashMap<K, Entry<V>>,
+    /// Use order: oldest tick first.
+    order: BTreeMap<u64, K>,
+    tick: u64,
+    bytes: u64,
+}
+
+/// Holds at most `budget` bytes of values, by the weight the loader reports. A value heavier
+/// than the whole budget is returned but never cached.
+pub(crate) struct Lru<K, V> {
+    inner: Mutex<Inner<K, V>>,
+    budget: u64,
+    gauge: Gauge,
+}
+
+impl<K: Hash + Eq + Clone, V> Lru<K, V> {
+    pub fn new(budget: u64, gauge: Gauge) -> Self {
+        gauge.set(0.0);
+        Self {
+            inner: Mutex::new(Inner {
+                map: HashMap::new(),
+                order: BTreeMap::new(),
+                tick: 0,
+                bytes: 0,
+            }),
+            budget,
+            gauge,
+        }
+    }
+
+    /// The cached value, or `load`'s, which is cached if it fits. Loads run outside the lock, so
+    /// two readers may load the same key; the second insert replaces the first.
+    pub fn get_or_load<E>(
+        &self,
+        key: &K,
+        load: impl FnOnce() -> Result<(V, u64), E>,
+    ) -> Result<Arc<V>, E> {
+        if let Some(v) = self.get(key) {
+            return Ok(v);
+        }
+        let (value, bytes) = load()?;
+        let value = Arc::new(value);
+        if bytes <= self.budget {
+            self.insert(key.clone(), Arc::clone(&value), bytes);
+        }
+        Ok(value)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner<K, V>> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn get(&self, key: &K) -> Option<Arc<V>> {
+        let mut inner = self.lock();
+        inner.tick += 1;
+        let tick = inner.tick;
+        let entry = inner.map.get_mut(key)?;
+        let old = std::mem::replace(&mut entry.tick, tick);
+        let value = Arc::clone(&entry.value);
+        let k = inner.order.remove(&old).expect("order tracks every entry");
+        inner.order.insert(tick, k);
+        Some(value)
+    }
+
+    fn insert(&self, key: K, value: Arc<V>, bytes: u64) {
+        let mut inner = self.lock();
+        inner.tick += 1;
+        let tick = inner.tick;
+        if let Some(old) = inner.map.insert(key.clone(), Entry { value, bytes, tick }) {
+            inner.order.remove(&old.tick);
+            inner.bytes -= old.bytes;
+        }
+        inner.order.insert(tick, key);
+        inner.bytes += bytes;
+        while inner.bytes > self.budget {
+            let (_, k) = inner.order.pop_first().expect("bytes > 0 means entries");
+            let e = inner.map.remove(&k).expect("order tracks every entry");
+            inner.bytes -= e.bytes;
+        }
+        self.gauge.set(inner.bytes as f64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::Telemetry;
+
+    #[test]
+    fn random_reads_stay_under_the_budget_and_recent_values_stay_cached() {
+        let telemetry = Telemetry::new();
+        let lru = telemetry.in_scope(|| Lru::<u32, Vec<u8>>::new(1000, metrics::gauge!("lru")));
+        let mut loads = 0;
+        let mut x = 7u32;
+        for _ in 0..10_000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let key = (x >> 8) % 64;
+            let size = 1 + (key as usize * 37) % 200;
+            let v = lru
+                .get_or_load::<()>(&key, || {
+                    loads += 1;
+                    Ok((vec![key as u8; size], size as u64))
+                })
+                .unwrap();
+            assert_eq!(v.len(), size);
+            let bytes = telemetry.snapshot().gauge("lru", &[]).unwrap();
+            assert!(bytes <= 1000.0, "{bytes} over budget");
+            assert_eq!(bytes as u64, lru.lock().bytes);
+        }
+        assert!(loads < 10_000, "some reads hit");
+        // The value just used is cached: no load.
+        lru.get_or_load::<()>(&1, || Ok((vec![1], 1))).unwrap();
+        lru.get_or_load::<()>(&1, || panic!("cached")).unwrap();
+        // A value heavier than the budget is served, not cached.
+        let big = lru
+            .get_or_load::<()>(&999, || Ok((vec![0; 2000], 2000)))
+            .unwrap();
+        assert_eq!(big.len(), 2000);
+        assert!(!lru.lock().map.contains_key(&999));
+    }
+
+    #[test]
+    fn the_least_recently_used_value_is_evicted_first() {
+        let lru = Lru::<u8, u8>::new(3, metrics::gauge!("lru"));
+        for k in 0..3 {
+            lru.get_or_load::<()>(&k, || Ok((k, 1))).unwrap();
+        }
+        lru.get_or_load::<()>(&0, || panic!("cached")).unwrap();
+        lru.get_or_load::<()>(&3, || Ok((3, 1))).unwrap();
+        let cached: Vec<u8> = (0..4).filter(|k| lru.lock().map.contains_key(k)).collect();
+        assert_eq!(cached, vec![0, 2, 3], "1 was least recently used");
+    }
+}

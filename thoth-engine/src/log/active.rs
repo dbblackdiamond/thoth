@@ -43,6 +43,44 @@ pub(crate) struct Recovered {
     pub header: FileHeader,
     pub committed_seq: u64,
     pub committed_len: u64,
+    /// Sparse `(seq, offset)` frame index of the committed prefix, see [`ActiveIndex`].
+    pub index: ActiveIndex,
+}
+
+/// Where point reads start scanning the active log: a frame's Seq and offset, at least `stride`
+/// bytes apart (`pack.block_target_min_bytes`), so a read scans about one block.
+pub(crate) struct ActiveIndex {
+    pub entries: Vec<(u64, u64)>,
+    stride: u64,
+}
+
+impl ActiveIndex {
+    pub fn new(stride: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            stride,
+        }
+    }
+
+    pub fn note(&mut self, seq: u64, offset: u64) {
+        if self
+            .entries
+            .last()
+            .is_none_or(|&(_, last)| offset - last >= self.stride)
+        {
+            self.entries.push((seq, offset));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Offset of the last indexed frame at or before `seq`.
+    pub fn start_for(&self, seq: u64) -> Option<u64> {
+        let i = self.entries.partition_point(|&(s, _)| s <= seq);
+        i.checked_sub(1).map(|i| self.entries[i].1)
+    }
 }
 
 /// Opens the active log at its committed prefix. An incomplete trailing Batch or a torn tail is
@@ -52,10 +90,16 @@ pub(crate) fn recover(
     path: &Path,
     identity: &ShardIdentity,
     chunk: usize,
+    index_stride: u64,
 ) -> Result<Recovered, LogError> {
     let mut file = fs.open_append(path)?;
     let len = file.len();
-    let (header, end) = scan_log(&*file, path, len, chunk, |_| {})?;
+    let mut index = ActiveIndex::new(index_stride);
+    let (header, end) = scan_log(&*file, path, len, chunk, |offset, r| {
+        index.note(r.seq, offset)
+    })?;
+    // Frames past the committed prefix are cut below.
+    index.entries.retain(|&(seq, _)| seq <= end.committed_seq);
     check_identity(&header, identity, path)?;
     if end.committed_len < len {
         tracing::warn!(
@@ -72,6 +116,7 @@ pub(crate) fn recover(
         header,
         committed_seq: end.committed_seq,
         committed_len: end.committed_len,
+        index,
     })
 }
 
@@ -81,9 +126,9 @@ pub(crate) fn scan(
     path: &Path,
     end: u64,
     chunk: usize,
-    visit: impl FnMut(&LogRecord),
+    mut visit: impl FnMut(&LogRecord),
 ) -> Result<(), LogError> {
-    let (_, scanned) = scan_log(file, path, end, chunk, visit)?;
+    let (_, scanned) = scan_log(file, path, end, chunk, |_, r| visit(r))?;
     if scanned.committed_len != end {
         return Err(inconsistent(path, "committed range ends inside a Batch"));
     }
@@ -156,7 +201,7 @@ fn scan_log(
     path: &Path,
     end: u64,
     chunk: usize,
-    mut visit: impl FnMut(&LogRecord),
+    mut visit: impl FnMut(u64, &LogRecord),
 ) -> Result<(FileHeader, ScanEnd), LogError> {
     let header = read_header(file, path)?;
     let mut reader = FrameReader::new(file, FileHeader::LEN as u64, end, chunk);
@@ -226,7 +271,7 @@ fn scan_log(
                 batch.crc = batch_crc_append(batch.crc, frame.body_crc);
             }
         }
-        visit(record);
+        visit(frame.offset, record);
     }
     Ok((header, committed))
 }

@@ -1,0 +1,174 @@
+//! Point reads of one Revision by DocKey: the manifest's Seq ranges pick a Pack, its block
+//! directory picks a block, and one block is read, verified and decompressed through the block
+//! cache. A DocKey in the active log is found through the active log's sparse frame index.
+use super::active::{inconsistent, read_header};
+use super::cache::Lru;
+use super::frames::{FrameReader, ReadError};
+use super::pack::{decompress, dir_path, pack_path};
+use super::{LogError, Shared};
+use crate::config::BlockCodec;
+use crate::fs::Fs;
+use crate::manifest::Manifest;
+use std::path::Path;
+use thoth_format::{
+    BlockDirectory, BlockHeader, DocKey, FormatError, InlineVector, LogRecord, PayloadEncoding,
+    RecordBody,
+};
+
+/// One committed Put as `get` returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Revision {
+    pub doc_key: DocKey,
+    pub pk: Vec<u8>,
+    pub payload_encoding: PayloadEncoding,
+    pub payload: Vec<u8>,
+    pub vectors: Vec<InlineVector>,
+}
+
+pub(crate) struct PackDirectory {
+    codec: BlockCodec,
+    dir: BlockDirectory,
+}
+
+pub(crate) struct Caches {
+    /// Decompressed blocks keyed by `(pack_id, block offset)`: `memory.block_cache_bytes`.
+    pub blocks: Lru<(u64, u64), Vec<u8>>,
+    /// Decoded `.dir` files and the Pack's codec: `memory.block_dir_cache_bytes`.
+    pub dirs: Lru<u64, PackDirectory>,
+}
+
+fn corrupt(path: &Path, offset: u64, error: FormatError) -> LogError {
+    LogError::Corrupt {
+        path: path.to_owned(),
+        offset,
+        error,
+    }
+}
+
+fn read_file(fs: &dyn Fs, path: &Path) -> Result<Vec<u8>, LogError> {
+    let file = fs.open(path)?;
+    let mut buf = vec![0u8; file.len() as usize];
+    file.read_at(0, &mut buf)?;
+    Ok(buf)
+}
+
+impl Shared {
+    /// The Put at `doc_key`, which the PK directory named, so it is committed.
+    pub(crate) fn read_revision(&self, doc_key: DocKey) -> Result<Revision, LogError> {
+        let seq = doc_key.put_seq;
+        let view = self.view();
+        let manifest: &Manifest = view.snapshot.manifest();
+        let record = if seq > manifest.canonical_checkpoint() {
+            self.read_active(&view, seq)?
+        } else {
+            let pack = manifest.pack_for(seq).ok_or_else(|| {
+                inconsistent(&self.paths.segments, format!("no Pack holds Seq {seq}"))
+            })?;
+            self.read_from_pack(pack.pack_id, seq)?
+        };
+        match record.body {
+            RecordBody::Put(p) => Ok(Revision {
+                doc_key,
+                pk: p.pk,
+                payload_encoding: p.payload_encoding,
+                payload: p.payload,
+                vectors: p.vectors,
+            }),
+            _ => Err(inconsistent(
+                &self.paths.docs,
+                format!("Seq {seq} named by the PK directory is not a Put"),
+            )),
+        }
+    }
+
+    fn read_active(&self, view: &super::View, seq: u64) -> Result<LogRecord, LogError> {
+        let path = &self.paths.active;
+        let start = self
+            .active_index()
+            .start_for(seq)
+            .ok_or_else(|| inconsistent(path, format!("Seq {seq} precedes the active log")))?;
+        let end = self.committed().len;
+        let mut reader = FrameReader::new(&*view.active, start, end, self.index_stride as usize);
+        loop {
+            match reader.next_frame() {
+                Ok(Some(f)) if f.record.seq == seq => return Ok(f.record),
+                Ok(Some(f)) if f.record.seq < seq => {}
+                Ok(_) => {
+                    return Err(inconsistent(
+                        path,
+                        format!("Seq {seq} is not in the committed active log"),
+                    ))
+                }
+                Err(ReadError::Fs(e)) => return Err(e.into()),
+                Err(ReadError::Invalid { offset, error }) => {
+                    return Err(corrupt(path, offset, error))
+                }
+            }
+        }
+    }
+
+    fn read_from_pack(&self, pack_id: u64, seq: u64) -> Result<LogRecord, LogError> {
+        let fs = &*self.fs;
+        let pack = pack_path(&self.paths.segments, pack_id);
+        let dir = self.caches.dirs.get_or_load(&pack_id, || {
+            let path = dir_path(&self.paths.segments, pack_id);
+            let dir =
+                BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
+            let header = read_header(&*fs.open(&pack)?, &pack)?;
+            let codec = BlockCodec::from_id(header.block_codec).ok_or_else(|| {
+                inconsistent(&pack, format!("unknown block codec {}", header.block_codec))
+            })?;
+            let bytes = (dir.entries.len() * thoth_format::DirEntry::LEN) as u64;
+            Ok::<_, LogError>((PackDirectory { codec, dir }, bytes))
+        })?;
+        let entry = dir
+            .dir
+            .locate(seq)
+            .ok_or_else(|| inconsistent(&pack, format!("no block holds Seq {seq}")))?;
+        let block = self
+            .caches
+            .blocks
+            .get_or_load(&(pack_id, entry.offset), || {
+                let file = fs.open(&pack)?;
+                let mut head = [0u8; BlockHeader::LEN];
+                file.read_at(entry.offset, &mut head)?;
+                let block =
+                    BlockHeader::decode(&head).map_err(|e| corrupt(&pack, entry.offset, e))?;
+                let mut stored = vec![0u8; block.compressed_len as usize];
+                file.read_at(entry.offset + BlockHeader::LEN as u64, &mut stored)?;
+                block
+                    .verify(&stored)
+                    .map_err(|e| corrupt(&pack, entry.offset, e))?;
+                let raw = decompress(dir.codec, &block, stored).ok_or_else(|| {
+                    corrupt(
+                        &pack,
+                        entry.offset,
+                        FormatError::Malformed("block does not decompress"),
+                    )
+                })?;
+                let bytes = raw.len() as u64;
+                Ok::<_, LogError>((raw, bytes))
+            })?;
+        find_frame(&block, seq).map_err(|e| corrupt(&pack, entry.offset, e))
+    }
+}
+
+/// The frame with `seq` in a verified block. Frames are `len u32 | len_crc u32 | crc u32 | tag
+/// u8 | seq u64 | body` with `len` counting `tag..body`, so frames are skipped by length and
+/// only the match is decoded (and its CRCs checked again).
+fn find_frame(block: &[u8], seq: u64) -> Result<LogRecord, FormatError> {
+    const SEQ_AT: usize = 13;
+    let mut pos = 0;
+    while let Some(head) = block.get(pos..pos + SEQ_AT + 8) {
+        let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+        let at = u64::from_le_bytes(head[SEQ_AT..].try_into().unwrap());
+        if at == seq {
+            return LogRecord::decode(&block[pos..]).map(|(r, _)| r);
+        }
+        if at > seq {
+            break;
+        }
+        pos += thoth_format::limits::FRAME_HEADER_BYTES + len;
+    }
+    Err(FormatError::Malformed("the block does not hold the Seq"))
+}

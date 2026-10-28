@@ -211,7 +211,11 @@ fn stored_len(block: &BlockHeader) -> usize {
 
 /// A block whose stored length equals its raw length is raw: the writer keeps compressed bytes
 /// only when they are strictly shorter.
-fn decompress(codec: BlockCodec, block: &BlockHeader, stored: Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn decompress(
+    codec: BlockCodec,
+    block: &BlockHeader,
+    stored: Vec<u8>,
+) -> Option<Vec<u8>> {
     let raw_len = block.uncompressed_len as usize;
     if block.compressed_len == block.uncompressed_len {
         return Some(stored);

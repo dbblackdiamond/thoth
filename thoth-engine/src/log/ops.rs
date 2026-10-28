@@ -4,13 +4,16 @@
 //! Keys: `o | op_id` -> `payload_hash 32 | first_seq u64 | last_seq u64 | committed_at_ms u64`
 //! (LE); `e | committed_at_ms u64 BE | op_id` -> empty, the expiry index the sweep walks; `m` ->
 //! the last Seq applied (LE), written in the same fjall batch as the entries it covers.
+use super::pk::PkWrites;
 use super::{Ack, AppendError, LogError, Shared};
 use crate::config::EngineConfig;
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
+use fjall::{
+    Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch as WriteBatch, PersistMode,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use thoth_format::RecordBody;
+use thoth_format::{DocKey, RecordBody};
 use tokio::sync::oneshot;
 
 const OP: u8 = b'o';
@@ -142,14 +145,18 @@ impl OpDirectory {
         }
     }
 
-    /// Records committed outcomes and advances the applied Seq, in one fjall batch.
-    pub fn record(
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
+    /// Stages committed outcomes and the applied Seq into `batch`.
+    pub fn stage(
         &self,
+        batch: &mut WriteBatch,
         outcomes: &[(&[u8], [u8; 32], Ack)],
         now_ms: u64,
         applied_seq: u64,
-    ) -> Result<(), fjall::Error> {
-        let mut batch = self.db.batch();
+    ) {
         for (op_id, hash, ack) in outcomes {
             let value = [
                 &hash[..],
@@ -162,6 +169,10 @@ impl OpDirectory {
             batch.insert(&self.ops, expiry_key(now_ms, op_id), Vec::new());
         }
         batch.insert(&self.ops, APPLIED, applied_seq.to_le_bytes().to_vec());
+    }
+
+    /// Commits a batch of directory writes.
+    pub fn commit(&self, batch: WriteBatch) -> Result<(), fjall::Error> {
         batch.commit()?;
         // Hand the journal to the OS so a process crash loses nothing; a power cut may, and the
         // log replay on open restores it.
@@ -213,50 +224,78 @@ impl OpDirectory {
     }
 }
 
-/// Brings the directory up to the committed prefix by replaying the Batches it has not applied.
+/// Brings the Operation and PK directories up to the committed prefix by replaying the Batches
+/// each has not applied. Both write their entries and applied Seq in one fjall batch per Batch;
+/// a directory ahead of the log refuses to open.
 ///
-/// shortcut: replayed entries get the replay time as `committed_at`, keeping them up to one
+/// shortcut: replayed Op ids get the replay time as `committed_at`, keeping them up to one
 /// retention window longer than needed (dedupe errs toward remembering). Record the commit time
 /// in the log if a rebuild from many Packs becomes common.
-pub(crate) fn catch_up(shared: &Shared) -> Result<(), LogError> {
-    let ops = &shared.ops;
-    let applied = ops.applied_seq()?;
+pub(crate) fn catch_up(shared: &Shared, origin_shard_id: u32) -> Result<(), LogError> {
+    let (ops, pk) = (&shared.ops, &shared.pk);
     let committed = shared.committed().seq;
-    if applied > committed {
-        return Err(LogError::Inconsistent {
-            path: ops.path.clone(),
-            reason: format!(
-                "operation directory applied Seq {applied} beyond the committed Seq {committed}"
-            ),
-        });
-    }
-    if applied == committed {
-        return Ok(());
-    }
-    let now = shared.clock.now_ms();
-    let mut start = None;
-    let mut result = Ok(());
-    let mut replayed = 0u64;
-    shared.replay(applied + 1, |r| match &r.body {
-        RecordBody::BatchStart(s) => start = Some((s.op_id.clone(), s.payload_hash, r.seq)),
-        RecordBody::BatchCommit(_) => {
-            if let (Some((op_id, hash, first_seq)), Ok(())) = (start.take(), &result) {
-                let ack = Ack {
-                    first_seq,
-                    last_seq: r.seq,
-                };
-                result = ops.record(&[(&op_id, hash, ack)], now, r.seq);
-                replayed += 1;
-            }
+    let ops_applied = ops.applied_seq()?;
+    let pk_applied = pk.applied_seq()?;
+    for (what, applied) in [("operation", ops_applied), ("PK", pk_applied)] {
+        if applied > committed {
+            return Err(LogError::Inconsistent {
+                path: ops.path.clone(),
+                reason: format!(
+                    "{what} directory applied Seq {applied} beyond the committed Seq {committed}"
+                ),
+            });
         }
-        _ => {}
-    })?;
-    result?;
-    tracing::info!(
-        applied,
-        committed,
-        replayed,
-        "operation directory caught up from the log"
-    );
+    }
+    let from = ops_applied.min(pk_applied);
+    if from < committed {
+        let now = shared.clock.now_ms();
+        let mut start = None;
+        let mut writes = PkWrites::new();
+        let mut result = Ok(());
+        let mut replayed = 0u64;
+        shared.replay(from + 1, |r| match &r.body {
+            RecordBody::BatchStart(s) => {
+                start = Some((s.op_id.clone(), s.payload_hash, r.seq));
+                writes.clear();
+            }
+            RecordBody::Put(p) => {
+                let key = DocKey {
+                    origin_shard_id,
+                    put_seq: r.seq,
+                };
+                writes.insert(p.pk.clone(), Some(key));
+            }
+            RecordBody::DeleteById { pk } => {
+                writes.insert(pk.clone(), None);
+            }
+            RecordBody::BatchCommit(_) => {
+                if let (Some((op_id, hash, first_seq)), Ok(())) = (start.take(), &result) {
+                    let ack = Ack {
+                        first_seq,
+                        last_seq: r.seq,
+                    };
+                    let mut batch = ops.database().batch();
+                    if r.seq > ops_applied {
+                        ops.stage(&mut batch, &[(&op_id, hash, ack)], now, r.seq);
+                    }
+                    if r.seq > pk_applied {
+                        pk.stage(&mut batch, &writes, r.seq);
+                    }
+                    result = ops.commit(batch);
+                    replayed += 1;
+                }
+            }
+            _ => {}
+        })?;
+        result?;
+        tracing::info!(
+            ops_applied,
+            pk_applied,
+            committed,
+            replayed,
+            "directories caught up from the log"
+        );
+    }
+    pk.start(committed);
     Ok(())
 }
