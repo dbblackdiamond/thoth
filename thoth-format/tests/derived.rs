@@ -44,14 +44,14 @@ fn rowset_map_round_trips_golden_bytes() {
 #[test]
 fn the_streaming_rowset_writer_and_verifier_agree_with_the_whole_file_codec() {
     let bytes = golden("rowset.hex");
-    let mut w = RowsetWriter::new(1000);
+    let mut w = RowsetWriter::new(1000, 3);
     let mut out = derived_header(1000).encode(FileKind::Rowset).to_vec();
     w.push(key(1001), &mut out).unwrap();
     w.push(key(1005), &mut out).unwrap();
-    out.extend_from_slice(&w.finish(9, 1009));
+    out.extend_from_slice(&w.finish(9, 1009).unwrap());
     assert_eq!(out, bytes);
 
-    let mut v = RowsetVerifier::new(1000);
+    let mut v = RowsetVerifier::new(1000, 3);
     let entries = &bytes[FileHeader::LEN..bytes.len() - RowsetFooter::LEN];
     v.feed(&entries[..12]).unwrap();
     v.feed(&entries[12..]).unwrap();
@@ -63,7 +63,7 @@ fn the_streaming_rowset_writer_and_verifier_agree_with_the_whole_file_codec() {
 
 #[test]
 fn a_rowset_writer_refuses_doc_keys_out_of_order_and_leaves_its_output_alone() {
-    let mut w = RowsetWriter::new(1);
+    let mut w = RowsetWriter::new(1, 3);
     let mut out = Vec::new();
     w.push(key(5), &mut out).unwrap();
     for bad in [key(5), key(4)] {
@@ -102,7 +102,7 @@ fn a_rowset_map_rejects_every_bit_flip_truncation_and_disorder() {
 
 #[test]
 fn a_rowset_count_beyond_the_rowset_limit_is_refused_before_allocating() {
-    let v = RowsetVerifier::new(1000);
+    let v = RowsetVerifier::new(1000, 3);
     // A forged footer claiming more DocKeys than a Rowset may hold.
     let mut footer = RowsetFooter {
         rowset_id: 1,
@@ -117,7 +117,7 @@ fn a_rowset_count_beyond_the_rowset_limit_is_refused_before_allocating() {
     ));
     footer.truncate(4);
     assert!(matches!(
-        RowsetVerifier::new(1000).finish(&footer),
+        RowsetVerifier::new(1000, 3).finish(&footer),
         Err(FormatError::Truncated { .. })
     ));
 }
@@ -432,7 +432,7 @@ fn a_field_dictionary_refuses_duplicate_empty_oversize_and_too_many_names() {
         names,
         ..sample_dictionary()
     };
-    let too_many = (0..=limits::MAX_ACTIVE_FIELDS)
+    let too_many = (0..=limits::MAX_FIELD_IDS)
         .map(|i| format!("f{i}"))
         .collect();
     for (what, d) in [
@@ -516,4 +516,394 @@ mod forged_bodies {
             }
         }
     }
+}
+
+mod review_regressions {
+    //! Forged or edge-case inputs found in review: each must be refused, never panic.
+    use super::*;
+    use roaring::RoaringBitmap;
+
+    fn bitmap(xs: &[u32]) -> Vec<u8> {
+        let b: RoaringBitmap = xs.iter().copied().collect();
+        let mut v = Vec::new();
+        b.serialize_into(&mut v).unwrap();
+        v
+    }
+
+    fn file(kind: FileKind, header: FileHeader, body: &[u8]) -> Vec<u8> {
+        let mut b = header.encode(kind).to_vec();
+        b.extend_from_slice(body);
+        b.extend_from_slice(&crc32c::crc32c(body).to_le_bytes());
+        b
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vector_body(
+        layout: u8,
+        dims: u32,
+        last_seq: u64,
+        first_put_seq: u64,
+        span: u32,
+        present: &[u32],
+        invalid: &[u32],
+        rows: &[u8],
+    ) -> Vec<u8> {
+        let (p, i) = (bitmap(present), bitmap(invalid));
+        let mut body = 7u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&[layout, 0]);
+        body.extend_from_slice(&dims.to_le_bytes());
+        body.extend_from_slice(&last_seq.to_le_bytes());
+        body.extend_from_slice(&first_put_seq.to_le_bytes());
+        body.extend_from_slice(&span.to_le_bytes());
+        body.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        body.extend_from_slice(&(i.len() as u32).to_le_bytes());
+        body.extend_from_slice(&p);
+        body.extend_from_slice(&i);
+        body.extend_from_slice(rows);
+        body
+    }
+
+    fn malformed<T: std::fmt::Debug>(r: Result<T, FormatError>, what: &str) {
+        match r {
+            Err(FormatError::Malformed(_)) => {}
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_vector_offset_of_u32_max_is_refused_by_the_builder_and_the_decoder() {
+        let body = vector_body(1, 2, u64::MAX, 1, 0, &[u32::MAX], &[], &[]);
+        malformed(
+            VectorProjection::decode(&file(FileKind::VectorProjection, derived_header(1), &body)),
+            "forged dense offset u32::MAX with a wrapped span",
+        );
+        let mut v = VectorProjection::new(derived_header(1), 7, 1);
+        malformed(
+            v.push(1 + u64::from(u32::MAX), &[1.0]),
+            "builder offset u32::MAX",
+        );
+        v.push(u64::from(u32::MAX), &[1.0]).unwrap();
+        v.last_seq = u64::from(u32::MAX);
+        let back = VectorProjection::decode(&v.encode(VectorLayout::Sparse).unwrap()).unwrap();
+        assert!(matches!(
+            back.get(u64::from(u32::MAX)),
+            Some(VectorRow::Present(_))
+        ));
+    }
+
+    #[test]
+    fn row_offsets_overflowing_put_seq_are_refused() {
+        let p = bitmap(&[5]);
+        let mut body = 1u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&u64::MAX.to_le_bytes());
+        body.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+        for n in [1u32, 1, 0, p.len() as u32] {
+            body.extend_from_slice(&n.to_le_bytes());
+        }
+        body.extend_from_slice(&p);
+        body.push(1);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.push(0);
+        body.extend_from_slice(&0u32.to_le_bytes());
+        malformed(
+            FieldProjection::decode(&file(FileKind::FieldProjection, derived_header(1), &body)),
+            "field rows past u64::MAX",
+        );
+        let rows = [0u8; 8];
+        let body = vector_body(2, 2, u64::MAX, u64::MAX - 1, 6, &[5], &[], &rows);
+        malformed(
+            VectorProjection::decode(&file(FileKind::VectorProjection, derived_header(1), &body)),
+            "vector rows past u64::MAX",
+        );
+    }
+
+    #[test]
+    fn a_rowset_has_one_origin_and_strictly_increasing_put_seqs() {
+        let mixed = RowsetMap {
+            header: derived_header(1000),
+            footer: RowsetFooter {
+                rowset_id: 1,
+                last_seq: 2000,
+                count: 2,
+            },
+            doc_keys: vec![
+                DocKey {
+                    origin_shard_id: 1,
+                    put_seq: 1500,
+                },
+                DocKey {
+                    origin_shard_id: 3,
+                    put_seq: 1001,
+                },
+            ],
+        };
+        malformed(mixed.encode(), "mixed origins, put_seq going back");
+        let mut other = mixed.clone();
+        other.doc_keys = vec![DocKey {
+            origin_shard_id: 4,
+            put_seq: 1001,
+        }];
+        other.footer.count = 1;
+        malformed(other.encode(), "an origin other than the header's");
+        // Forged on disk: valid order by (origin, put_seq), wrong origin for the header.
+        let mut bytes = derived_header(1000).encode(FileKind::Rowset).to_vec();
+        let keys = [
+            DocKey {
+                origin_shard_id: 1,
+                put_seq: 1500,
+            },
+            DocKey {
+                origin_shard_id: 3,
+                put_seq: 1001,
+            },
+        ];
+        let mut crc = 0;
+        for k in keys {
+            crc = crc32c::crc32c_append(crc, &k.encode());
+            bytes.extend_from_slice(&k.encode());
+        }
+        bytes.extend_from_slice(
+            &RowsetFooter {
+                rowset_id: 1,
+                last_seq: 2000,
+                count: 2,
+            }
+            .encode(crc),
+        );
+        malformed(RowsetMap::decode(&bytes), "forged mixed-origin rowset");
+    }
+
+    #[test]
+    fn encoders_never_write_what_their_decoders_refuse() {
+        let empty = RowsetMap {
+            header: derived_header(1000),
+            footer: RowsetFooter {
+                rowset_id: 1,
+                last_seq: 5,
+                count: 0,
+            },
+            doc_keys: vec![],
+        };
+        malformed(empty.encode(), "an empty rowset ending before it starts");
+        assert!(RowsetWriter::new(1000, 3).finish(1, 5).is_err());
+        let mut p = FieldProjection::new(derived_header(1000), 1, 1000);
+        p.last_seq = 5;
+        malformed(p.encode(), "a field projection ending before it starts");
+        let mut v = VectorProjection::new(derived_header(1000), 1, 1000);
+        v.last_seq = 5;
+        malformed(
+            v.encode(VectorLayout::Sparse),
+            "a vector projection ending before it starts",
+        );
+    }
+
+    #[test]
+    fn vectors_over_the_dimension_limit_are_refused() {
+        let mut v = VectorProjection::new(derived_header(1), 7, 1);
+        let big = vec![0.0f32; limits::MAX_VECTOR_DIMS + 1];
+        assert!(matches!(
+            v.push(1, &big),
+            Err(FormatError::VectorTooLarge { .. })
+        ));
+        let dims = (limits::MAX_VECTOR_DIMS + 1) as u32;
+        let rows = vec![0u8; 4 * dims as usize];
+        let body = vector_body(2, dims, 10, 1, 1, &[0], &[], &rows);
+        malformed(
+            VectorProjection::decode(&file(FileKind::VectorProjection, derived_header(1), &body)),
+            "dims over the limit",
+        );
+    }
+
+    #[test]
+    fn a_dictionary_holds_the_whole_u16_id_space_but_no_more() {
+        let names = |n: usize| (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        let d = FieldDictionary {
+            header: dictionary_header(),
+            version: 1,
+            names: names(limits::MAX_ACTIVE_FIELDS + 1),
+        };
+        assert_eq!(
+            FieldDictionary::decode(&d.encode().unwrap()).unwrap(),
+            d,
+            "orphaned names count beyond 4,096 active"
+        );
+        let d = FieldDictionary {
+            names: names(limits::MAX_FIELD_IDS + 1),
+            ..d
+        };
+        malformed(d.encode(), "more names than u16 ids");
+    }
+
+    #[test]
+    fn decoders_refuse_non_canonical_content() {
+        // A raw CBOR value holding two items.
+        let mut p = FieldProjection::new(derived_header(1000), 4, 1001);
+        p.push(1001, &Value::Map(vec![])).unwrap();
+        p.last_seq = 1001;
+        let mut b = p.encode().unwrap();
+        // data is the last byte before the CRC: the map 0xa0. Append a second item, fix lengths.
+        let n = b.len();
+        b.insert(n - 4, 0xa0);
+        let at_data_len = FileHeader::LEN + 28;
+        b[at_data_len..at_data_len + 4].copy_from_slice(&2u32.to_le_bytes());
+        // value_ends[0] sits before the one data byte and the CRC.
+        let ends = n - 4 - 1 - 4;
+        b[ends..ends + 4].copy_from_slice(&2u32.to_le_bytes());
+        let body_end = b.len() - 4;
+        let crc = crc32c::crc32c(&b[FileHeader::LEN..body_end]);
+        b[body_end..].copy_from_slice(&crc.to_le_bytes());
+        malformed(FieldProjection::decode(&b), "two CBOR items in one value");
+        // A dense row for an absent offset that is not zero.
+        let mut rows = vec![0u8; 12];
+        rows[4] = 1;
+        let body = vector_body(1, 1, 10, 1, 3, &[0, 2], &[], &rows);
+        malformed(
+            VectorProjection::decode(&file(FileKind::VectorProjection, derived_header(1), &body)),
+            "a non-zero absent dense row",
+        );
+    }
+}
+
+mod structured_forgeries {
+    //! Valid files from the encoders, then one byte of the body replaced and the CRC fixed, so
+    //! decoding reaches every structural check. Unmutated cases decode; every accepted file is
+    //! then read in full, which must never panic.
+    use super::*;
+    use proptest::prelude::*;
+
+    fn value() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(|i| Value::Integer(i.into())),
+            any::<u64>().prop_map(|i| Value::Integer(i.into())),
+            any::<f64>().prop_map(Value::Float),
+            "[a-z]{0,6}".prop_map(Value::Text),
+            proptest::collection::vec(any::<u8>(), 0..6).prop_map(Value::Bytes),
+            proptest::collection::vec(any::<u8>(), 0..3)
+                .prop_map(|b| Value::Tag(85, Box::new(Value::Bytes(b.repeat(4))))),
+        ];
+        leaf.prop_recursive(2, 8, 3, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..3).prop_map(Value::Array),
+                proptest::collection::vec((inner.clone(), inner), 0..2).prop_map(Value::Map),
+            ]
+        })
+    }
+
+    /// `None`, or (position as a fraction of the body, replacement byte).
+    fn mutation() -> impl Strategy<Value = Option<(f64, u8)>> {
+        proptest::option::weighted(0.75, (0.0..1.0f64, any::<u8>()))
+    }
+
+    fn mutate(mut b: Vec<u8>, m: Option<(f64, u8)>) -> Vec<u8> {
+        if let Some((at, byte)) = m {
+            let body = FileHeader::LEN..b.len() - 4;
+            let i = body.start + ((body.len() as f64 * at) as usize).min(body.len() - 1);
+            b[i] = byte;
+            let crc = crc32c::crc32c(&b[body.clone()]);
+            let n = b.len();
+            b[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        }
+        b
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 2048, ..ProptestConfig::default() })]
+
+        #[test]
+        fn mutated_field_projections_never_panic_and_read_back_whole(
+            first_seq in prop_oneof![1u64..64, Just(u64::MAX - 70)],
+            rows in proptest::collection::vec((1u64..4, prop_oneof![9 => value().prop_map(Some), 1 => Just(None)]), 0..6),
+            tail in 0u64..3,
+            m in mutation(),
+        ) {
+            let mut p = FieldProjection::new(derived_header(first_seq), 1, first_seq);
+            let mut seq = first_seq;
+            for (step, v) in &rows {
+                seq += step;
+                match v {
+                    Some(v) => p.push(seq, v).unwrap(),
+                    None => p.push_invalid(seq).unwrap(),
+                }
+            }
+            p.last_seq = seq + tail;
+            let bytes = mutate(p.encode().unwrap(), m);
+            match FieldProjection::decode(&bytes) {
+                Ok(f) => {
+                    if m.is_none() {
+                        prop_assert_eq!(&f, &p);
+                    }
+                    for (s, v) in f.iter() {
+                        // Debug, not PartialEq: a NaN value never equals itself.
+                        prop_assert_eq!(format!("{:?}", f.get(s)), format!("{:?}", Some(&v)));
+                        let _ = v.to_cbor();
+                    }
+                    let _ = f.get(u64::MAX);
+                    prop_assert_eq!(f.encode().unwrap(), bytes);
+                }
+                Err(FormatError::Malformed(_) | FormatError::BadHeaderLen(_)) if m.is_some() => {}
+                Err(e) => prop_assert!(false, "{e:?} after {m:?}"),
+            }
+        }
+
+        #[test]
+        fn mutated_vector_projections_never_panic_and_read_back_whole(
+            first_seq in prop_oneof![1u64..64, Just(u64::MAX - 70)],
+            rows in proptest::collection::vec((0u64..4, prop_oneof![2usize..3, 0usize..4]), 0..8),
+            dense in any::<bool>(),
+            tail in 0u64..3,
+            m in mutation(),
+        ) {
+            let mut v = VectorProjection::new(derived_header(first_seq), 7, first_seq);
+            let mut seq = first_seq;
+            for (step, dims) in &rows {
+                seq += step;
+                v.push(seq, &vec![seq as f32; *dims]).unwrap();
+            }
+            v.last_seq = seq + tail;
+            let layout = if dense { VectorLayout::Dense } else { VectorLayout::Sparse };
+            let bytes = mutate(v.encode(layout).unwrap(), m);
+            match VectorProjection::decode(&bytes) {
+                Ok(d) => {
+                    for s in first_seq..=d.last_seq.min(first_seq + 40) {
+                        if m.is_none() {
+                            prop_assert_eq!(d.get(s), v.get(s));
+                        } else {
+                            let _ = d.get(s);
+                        }
+                    }
+                    let _ = d.get(u64::MAX);
+                    prop_assert_eq!(d.encode(d.layout()).unwrap(), bytes);
+                }
+                Err(FormatError::Malformed(_)) if m.is_some() => {}
+                Err(e) => prop_assert!(false, "{e:?} after {m:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dictionary_appends_names_at_the_next_id_and_only_extends_its_predecessors() {
+    let v2 = sample_dictionary();
+    let mut v3 = v2.clone();
+    assert_eq!(v3.append("body").unwrap(), 2);
+    assert_eq!(v3.version, 3, "an append bumps the version");
+    assert_eq!(v3.id("body"), Some(2));
+    assert!(v3.extends(&v2) && !v2.extends(&v3) && !v2.extends(&v2));
+    assert!(
+        matches!(v3.append("body"), Err(FormatError::Malformed(_))),
+        "a known name"
+    );
+    assert!(v3.append("").is_err());
+    assert_eq!(v3.version, 3, "a refused append changes nothing");
+    let mut renamed = v3.clone();
+    renamed.names[0] = "headline".into();
+    renamed.version = 4;
+    assert!(!renamed.extends(&v3), "a changed name is not an extension");
+    let mut other = v3.clone();
+    other.header.collection_id += 1;
+    other.version = 4;
+    assert!(!other.extends(&v3), "another Collection's dictionary");
 }
