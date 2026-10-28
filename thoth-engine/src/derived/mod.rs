@@ -136,6 +136,7 @@ impl Shard {
             fs: Arc::clone(&shared.fs),
             root: shared.paths.root.clone(),
             read_chunk: shared.read_chunk,
+            shared: Arc::downgrade(shared),
         }
     }
 }
