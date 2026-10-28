@@ -95,6 +95,9 @@ pub struct BatchCommit {
     pub op_id: Vec<u8>,
     pub actual_count: u32,
     pub batch_crc32c: u32,
+    /// Writer's wall clock at commit, Unix milliseconds. It starts the Op id's retention window,
+    /// so a rebuilt Operation directory keeps the original expiry. Not monotonic: clocks step.
+    pub committed_at_ms: u64,
 }
 
 mod tag {
@@ -270,6 +273,7 @@ impl LogRecord {
                 put_short_bytes(out, &b.op_id);
                 out.extend_from_slice(&b.actual_count.to_le_bytes());
                 out.extend_from_slice(&b.batch_crc32c.to_le_bytes());
+                out.extend_from_slice(&b.committed_at_ms.to_le_bytes());
             }
         }
         let len = out.len() - start - FRAME_HEADER_BYTES;
@@ -397,6 +401,7 @@ fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
                     count
                 },
                 batch_crc32c: r.u32()?,
+                committed_at_ms: r.u64()?,
             })
         }
         other => return Err(FormatError::UnknownRecordTag(other)),
