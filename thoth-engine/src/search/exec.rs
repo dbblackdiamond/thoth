@@ -8,7 +8,7 @@ use super::{
     Searcher, TextQuery,
 };
 use crate::derived::{DerivedError, RowsetReader};
-use crate::log::Shared;
+use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
@@ -17,7 +17,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 use thoth_format::{
     block_postings, decode_bitmap, decode_numeric_block, decode_postings_block, decode_skip_table,
-    skip_table_bytes, DocKey, FileHeader, FileKind, Number, Posting, SkipEntry, TermEntry,
+    skip_table_bytes, FileHeader, FileKind, Number, Posting, SkipEntry, TermEntry,
 };
 
 /// An exhausted cursor's document: above every ordinal (Rowsets hold at most 64 Mi).
@@ -33,14 +33,26 @@ struct SegmentCtx<'m> {
 }
 
 impl Searcher {
-    pub(super) fn run(&self, query: &Query, prune: bool) -> Result<Results, SearchError> {
+    pub(super) fn run(
+        &self,
+        view: &SearchView,
+        query: &Query,
+        prune: bool,
+    ) -> Result<Results, SearchError> {
         let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
         self.check(query)?;
-        let pin = shared
-            .manifests
-            .pin()
-            .expect("an open Shard has a manifest");
-        let m = pin.manifest();
+        let m = view.manifest();
+        if (m.tenant_id, m.collection_id, m.shard_id)
+            != (
+                self.header.tenant_id,
+                self.header.collection_id,
+                self.header.origin_shard_id,
+            )
+        {
+            return Err(SearchError::InvalidQuery(
+                "the view is of another Shard".into(),
+            ));
+        }
         let freshness = Freshness {
             manifest_id: m.manifest_id,
             indexed_seq: m.segment_coverage(),
@@ -59,8 +71,8 @@ impl Searcher {
                 None => None,
             };
             match &query.text {
-                Some(t) => self.text(&shared, &segments, t, filters.as_deref(), prune, &mut top)?,
-                None => filter_only(&shared, &segments, filters.as_deref(), &mut top)?,
+                Some(t) => self.text(view, &segments, t, filters.as_deref(), prune, &mut top)?,
+                None => filter_only(view, &segments, filters.as_deref(), &mut top)?,
             }
         }
         Ok(Results {
@@ -276,7 +288,7 @@ impl Searcher {
     /// The BM25 clause: per-field BM25 with boosts, statistics over every pinned Segment.
     fn text(
         &self,
-        shared: &Shared,
+        view: &SearchView,
         segments: &[SegmentCtx<'_>],
         q: &TextQuery,
         filters: Option<&[RoaringBitmap]>,
@@ -359,7 +371,7 @@ impl Searcher {
             let filter = filters.map(|f| &f[si]);
             wand(&mut cursors, filter, prune, top, |o, score, top| {
                 let key = seg.rowset.doc_key(o)?;
-                if live(shared, key)? {
+                if view.is_current(key)? {
                     top.push(Hit {
                         doc_key: key,
                         score,
@@ -394,24 +406,9 @@ fn below(upper: Bound<Number>, v: Number) -> bool {
     }
 }
 
-/// Whether the PK directory still names `key`: superseded and deleted Revisions are not, and
-/// neither is a Put canonical compaction dropped (it drops only dead ones). A Revision whose
-/// successor no Segment holds yet is not current either, so the key is absent until the
-/// successor is indexed; freshness reports the gap.
-///
-/// shortcut: reads the latest PK directory per candidate, not one snapshot taken with the pin;
-/// the engine's `SearchView` (ds2.7) brings that, and visibility generations (thoth-ng-ds2.8)
-/// replace both.
-fn live(shared: &Shared, key: DocKey) -> Result<bool, SearchError> {
-    Ok(match shared.read_put(key)? {
-        Some(revision) => shared.pk.get(&revision.pk)? == Some(key),
-        None => false,
-    })
-}
-
 /// Filter matches without a text clause: the first `k` live ones in DocKey order, score 0.
 fn filter_only(
-    shared: &Shared,
+    view: &SearchView,
     segments: &[SegmentCtx<'_>],
     filters: Option<&[RoaringBitmap]>,
     top: &mut TopK,
@@ -426,7 +423,7 @@ fn filter_only(
             };
             let Some(o) = next else { break };
             let key = seg.rowset.doc_key(o)?;
-            if live(shared, key)? {
+            if view.is_current(key)? {
                 top.push(Hit {
                     doc_key: key,
                     score: 0.0,
