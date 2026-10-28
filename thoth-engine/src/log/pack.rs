@@ -24,7 +24,7 @@ pub struct PackInfo {
     pub record_count: u64,
     pub block_count: u32,
     pub bytes: u64,
-    /// Latest commit time of the Pack's Batches, Unix ms (the seal footer's).
+    /// Largest commit time of the Pack's Batches, Unix ms (the seal footer's).
     pub max_committed_at_ms: u64,
 }
 

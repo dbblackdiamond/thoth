@@ -362,3 +362,79 @@ pub fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+
+/// The real filesystem, counting the bytes read from each path.
+#[derive(Default)]
+pub struct ReadCountingFs {
+    read: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+}
+
+impl ReadCountingFs {
+    pub fn bytes_read(&self, path: &Path) -> u64 {
+        self.read.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+}
+
+struct CountedFile {
+    inner: Box<dyn FsFile>,
+    path: PathBuf,
+    read: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+}
+
+impl Fs for ReadCountingFs {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        thoth_engine::fs::RealFs.create(path)
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(Box::new(CountedFile {
+            inner: thoth_engine::fs::RealFs.open(path)?,
+            path: path.to_owned(),
+            read: self.read.clone(),
+        }))
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        thoth_engine::fs::RealFs.open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        thoth_engine::fs::RealFs.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        thoth_engine::fs::RealFs.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        thoth_engine::fs::RealFs.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        thoth_engine::fs::RealFs.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        thoth_engine::fs::RealFs.sync_dir(dir)
+    }
+}
+
+impl FsFile for CountedFile {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.inner.append(buf)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        *self
+            .read
+            .lock()
+            .unwrap()
+            .entry(self.path.clone())
+            .or_default() += buf.len() as u64;
+        self.inner.read_at(offset, buf)
+    }
+    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), FsError> {
+        self.inner.sync_data()
+    }
+    fn sync_all(&self) -> Result<(), FsError> {
+        self.inner.sync_all()
+    }
+}
