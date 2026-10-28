@@ -549,10 +549,22 @@ fn log_with_damage_then_valid_frames(h: &Harness, gap: usize) -> (Vec<u8>, u64) 
 fn a_valid_frame_megabytes_after_corruption_refuses_to_open() {
     let h = harness();
     let (bytes, damaged_at) = log_with_damage_then_valid_frames(&h, 3 * 1024 * 1024 + 5);
-    match h.try_open(Arc::new(RealFs)).err().expect("open refuses") {
+    let telemetry = Telemetry::new();
+    let refused = telemetry.in_scope(|| h.try_open(Arc::new(RealFs)));
+    match refused.err().expect("open refuses") {
         LogError::Corrupt { offset, .. } => assert!(offset > damaged_at, "offset {offset}"),
         err => panic!("{err}"),
     }
+    // A refused open still reports how much its scan buffered.
+    let peak = telemetry
+        .snapshot()
+        .gauge(metric_names::RECOVERY_PEAK_BYTES, &[])
+        .expect("open reports its scan buffer");
+    let chunk = h.config.pack.block_target_max_bytes;
+    assert!(
+        peak > 0.0 && peak <= chunk as f64,
+        "peak {peak} over a read chunk ({chunk})"
+    );
     assert_eq!(
         std::fs::read(h.active_log()).unwrap(),
         bytes,

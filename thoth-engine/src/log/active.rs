@@ -107,8 +107,11 @@ pub(crate) fn scan_active(
 ) -> Result<Scanned, LogError> {
     let file = fs.open_append(path)?;
     let len = file.len();
-    let (header, end, peak) = scan_log(&*file, path, len, chunk, |_| {})?;
-    metrics::gauge!(super::metrics::names::RECOVERY_PEAK_BYTES).set(peak as f64);
+    let mut reader = FrameReader::new(&*file, FileHeader::LEN as u64, len, chunk);
+    let scanned = scan_log(&*file, path, &mut reader, |_| {});
+    // Reported before any refusal, so a refused open still shows what its scan held.
+    metrics::gauge!(super::metrics::names::RECOVERY_PEAK_BYTES).set(reader.peak_bytes() as f64);
+    let (header, end) = scanned?;
     check_identity(&header, identity, path)?;
     if acknowledged > end.committed_seq {
         return Err(inconsistent(
@@ -140,7 +143,8 @@ pub(crate) fn scan(
     chunk: usize,
     visit: impl FnMut(&LogRecord),
 ) -> Result<(), LogError> {
-    let (_, scanned, _) = scan_log(file, path, end, chunk, visit)?;
+    let mut reader = FrameReader::new(file, FileHeader::LEN as u64, end, chunk);
+    let (_, scanned) = scan_log(file, path, &mut reader, visit)?;
     if scanned.committed_len != end {
         return Err(inconsistent(path, "committed range ends inside a Batch"));
     }
@@ -206,17 +210,15 @@ struct OpenBatch {
     crc: u32,
 }
 
-/// Walks the frames of `[header, end)`, checking Seq order and Batch framing, and finds where
-/// the committed prefix ends.
+/// Walks the frames `reader` yields after the header, checking Seq order and Batch framing, and
+/// finds where the committed prefix ends.
 fn scan_log(
     file: &dyn FsFile,
     path: &Path,
-    end: u64,
-    chunk: usize,
+    reader: &mut FrameReader,
     mut visit: impl FnMut(&LogRecord),
-) -> Result<(FileHeader, ScanEnd, usize), LogError> {
+) -> Result<(FileHeader, ScanEnd), LogError> {
     let header = read_header(file, path)?;
-    let mut reader = FrameReader::new(file, FileHeader::LEN as u64, end, chunk);
     let mut next_seq = header.first_seq;
     let mut committed = ScanEnd {
         committed_len: FileHeader::LEN as u64,
@@ -292,7 +294,7 @@ fn scan_log(
         }
         visit(record);
     }
-    Ok((header, committed, reader.peak_bytes()))
+    Ok((header, committed))
 }
 
 /// The batch checksum is the CRC32C of the mutation frames' body CRCs, little-endian, in order.
