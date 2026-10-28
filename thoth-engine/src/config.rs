@@ -85,6 +85,9 @@ pub struct PackConfig {
     pub block_codec: BlockCodec,
     /// zstd level, used when `block_codec` is zstd.
     pub zstd_level: i32,
+    /// Packs whose directory (and open read handle) point reads keep cached: the read path's
+    /// file-descriptor budget.
+    pub max_open_packs: u32,
 }
 
 /// Pack block compression. The value written to the Pack header is [`BlockCodec::id`].
@@ -123,6 +126,7 @@ impl Default for PackConfig {
             block_target_max_bytes: limits::BLOCK_TARGET_MAX_BYTES as u64,
             block_codec: BlockCodec::Lz4,
             zstd_level: 3,
+            max_open_packs: 64,
         }
     }
 }
@@ -488,6 +492,7 @@ impl EngineConfig {
         )?;
 
         positive(pack.block_target_min_bytes, "pack.block_target_min_bytes")?;
+        positive(pack.max_open_packs.into(), "pack.max_open_packs")?;
         require(
             zstd::compression_level_range().contains(&pack.zstd_level),
             "pack.zstd_level",

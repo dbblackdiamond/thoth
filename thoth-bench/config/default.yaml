@@ -8,6 +8,7 @@ log:
 pack:
   block_target_min_bytes: 65536       # 64 KiB
   block_target_max_bytes: 262144      # 256 KiB (format ceiling)
+  max_open_packs: 64                  # Packs point reads keep open (file-descriptor budget)
 pk_directory:
   memtable_queue_depth: 2             # frozen memtables queued for flush before a write stall
 manifest:

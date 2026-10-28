@@ -350,8 +350,9 @@ impl Shard {
                 config.memory.block_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockCache.name()),
             ),
-            dirs: cache::Lru::new(
+            dirs: cache::Lru::with_max_entries(
                 config.memory.block_dir_cache_bytes,
+                config.pack.max_open_packs as usize,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockDirCache.name()),
             ),
         };

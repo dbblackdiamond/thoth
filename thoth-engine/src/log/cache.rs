@@ -23,11 +23,17 @@ struct Inner<K, V> {
 pub(crate) struct Lru<K, V> {
     inner: Mutex<Inner<K, V>>,
     budget: u64,
+    /// At most this many entries, whatever their bytes (each may hold a file handle).
+    max_entries: usize,
     gauge: Gauge,
 }
 
 impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     pub fn new(budget: u64, gauge: Gauge) -> Self {
+        Self::with_max_entries(budget, usize::MAX, gauge)
+    }
+
+    pub fn with_max_entries(budget: u64, max_entries: usize, gauge: Gauge) -> Self {
         gauge.set(0.0);
         Self {
             inner: Mutex::new(Inner {
@@ -37,6 +43,7 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
                 bytes: 0,
             }),
             budget,
+            max_entries,
             gauge,
         }
     }
@@ -85,7 +92,7 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         }
         inner.order.insert(tick, key);
         inner.bytes += bytes;
-        while inner.bytes > self.budget {
+        while inner.bytes > self.budget || inner.map.len() > self.max_entries {
             let (_, k) = inner.order.pop_first().expect("bytes > 0 means entries");
             let e = inner.map.remove(&k).expect("order tracks every entry");
             inner.bytes -= e.bytes;
@@ -142,5 +149,15 @@ mod tests {
         lru.get_or_load::<()>(&3, || Ok((3, 1))).unwrap();
         let cached: Vec<u8> = (0..4).filter(|k| lru.lock().map.contains_key(k)).collect();
         assert_eq!(cached, vec![0, 2, 3], "1 was least recently used");
+    }
+
+    #[test]
+    fn an_entry_cap_evicts_even_when_bytes_fit() {
+        let lru = Lru::<u8, u8>::with_max_entries(1000, 2, metrics::gauge!("lru"));
+        for k in 0..3 {
+            lru.get_or_load::<()>(&k, || Ok((k, 1))).unwrap();
+        }
+        let cached: Vec<u8> = (0..3).filter(|k| lru.lock().map.contains_key(k)).collect();
+        assert_eq!(cached, vec![1, 2]);
     }
 }
