@@ -528,7 +528,8 @@ impl Compactor {
         };
         debug_assert!(
             self.shared.manifests.current().is_none_or(|c| {
-                (c.packs.iter()).all(|p| !ids.contains(&p.pack_id) && p.pack_id < c.active_pack_id)
+                ids.iter().all(|id| *id < c.active_pack_id)
+                    && c.packs.iter().all(|p| !ids.contains(&p.pack_id))
             }),
             "compaction output ids must be fresh: the read caches key Packs by id (P6)"
         );
@@ -569,9 +570,8 @@ impl Compactor {
             add_packs: outputs.iter().map(|b| b.info.clone()).collect(),
             ..Default::default()
         })?;
-        // shortcut: a reader on an older pin may cache an input again after this, and its handle
-        // then holds the file's space past GC until LRU evicts it; evict at GC's deletions too
-        // if that ever matters.
+        // After the view swap: no get can resolve to an input again (it reads under the view
+        // guard, which the swap's write lock waited out), so the eviction is final (CC8).
         (self.shared.engine.caches).evict_packs(self.shared.cache_tag, &report.inputs);
         drop(staged);
         report.outputs = outputs.into_iter().map(|b| b.info).collect();

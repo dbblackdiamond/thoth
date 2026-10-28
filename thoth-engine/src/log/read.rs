@@ -117,6 +117,7 @@ impl Shared {
     /// The Put at `doc_key`, which the PK directory named, so it is committed.
     pub(crate) fn read_revision(&self, doc_key: DocKey) -> Result<Revision, LogError> {
         let seq = doc_key.put_seq;
+        // Held through read_from_pack: P6 and CC8's final eviction of replaced Packs rely on it.
         let view = self.view();
         let manifest: &Manifest = view.pin.manifest();
         let record = if seq > manifest.canonical_checkpoint() {
