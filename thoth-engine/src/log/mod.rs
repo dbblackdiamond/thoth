@@ -160,11 +160,16 @@ impl Shared {
         self.active_index.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, then the
-    /// committed prefix of the active log.
-    fn replay(&self, from_seq: u64, mut visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
-        // Copy the view under the lock, read without it, so a long replay never holds up a seal. The
-        // pin keeps the Packs from GC; the handle keeps reading this active log after a seal
+    /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, except
+    /// those `skip_pack` names, then the committed prefix of the active log.
+    fn replay(
+        &self,
+        from_seq: u64,
+        skip_pack: impl Fn(&PackInfo) -> bool,
+        mut visit: impl FnMut(&LogRecord),
+    ) -> Result<(), LogError> {
+        // Copy the view under the lock, read without it, so a long replay never holds up a seal.
+        // The pin keeps the Packs from GC; the handle keeps reading this active log after a seal
         // renames a new one over it.
         let (pin, active, committed) = {
             let view = self.view();
@@ -179,7 +184,7 @@ impl Shared {
             .manifest()
             .packs
             .iter()
-            .filter(|p| p.last_seq >= from_seq)
+            .filter(|p| p.last_seq >= from_seq && !skip_pack(p))
         {
             pack::read_pack(
                 &*self.fs,
@@ -516,7 +521,7 @@ impl Shard {
     /// Visits every committed record with `seq >= from_seq` in Seq order, for rebuilding derived
     /// state. It reads a snapshot taken when it starts, so it never holds up commits or seals.
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
-        self.shared.replay(from_seq, visit)
+        self.shared.replay(from_seq, |_| false, visit)
     }
 }
 

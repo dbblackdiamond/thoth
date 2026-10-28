@@ -3,7 +3,7 @@ use super::frames::{FrameReader, ReadError};
 use super::{LogError, ShardIdentity};
 use crate::fs::{Fs, FsFile};
 use std::path::{Path, PathBuf};
-use thoth_format::{scan_frames, FileHeader, FileKind, LogRecord, RecordBody, Tail};
+use thoth_format::{FileHeader, FileKind, LogRecord, RecordBody};
 
 pub(crate) const ACTIVE_LOG: &str = "active.log";
 /// A new active log is staged here, synced, then renamed over the old one.
@@ -150,10 +150,14 @@ pub(crate) fn scan_active(
 ) -> Result<Scanned, LogError> {
     let file = fs.open_append(path)?;
     let len = file.len();
+    let mut reader = FrameReader::new(&*file, FileHeader::LEN as u64, len, chunk);
     let mut index = ActiveIndex::new(index_stride);
-    let (header, end) = scan_log(&*file, path, len, chunk, |offset, r| {
+    let scanned = scan_log(&*file, path, &mut reader, |offset, r| {
         index.note(r.seq, offset)
-    })?;
+    });
+    // Reported before any refusal, so a refused open still shows what its scan held.
+    metrics::gauge!(super::metrics::names::RECOVERY_PEAK_BYTES).set(reader.peak_bytes() as f64);
+    let (header, end) = scanned?;
     // Frames past the committed prefix are cut below.
     index.entries.retain(|&(seq, _)| seq <= end.committed_seq);
     check_identity(&header, identity, path)?;
@@ -188,7 +192,8 @@ pub(crate) fn scan(
     chunk: usize,
     mut visit: impl FnMut(&LogRecord),
 ) -> Result<(), LogError> {
-    let (_, scanned) = scan_log(file, path, end, chunk, |_, r| visit(r))?;
+    let mut reader = FrameReader::new(file, FileHeader::LEN as u64, end, chunk);
+    let (_, scanned) = scan_log(file, path, &mut reader, |_, r| visit(r))?;
     if scanned.committed_len != end {
         return Err(inconsistent(path, "committed range ends inside a Batch"));
     }
@@ -254,17 +259,15 @@ struct OpenBatch {
     crc: u32,
 }
 
-/// Walks the frames of `[header, end)`, checking Seq order and Batch framing, and finds where
-/// the committed prefix ends.
+/// Walks the frames `reader` yields after the header, checking Seq order and Batch framing, and
+/// finds where the committed prefix ends.
 fn scan_log(
     file: &dyn FsFile,
     path: &Path,
-    end: u64,
-    chunk: usize,
+    reader: &mut FrameReader,
     mut visit: impl FnMut(u64, &LogRecord),
 ) -> Result<(FileHeader, ScanEnd), LogError> {
     let header = read_header(file, path)?;
-    let mut reader = FrameReader::new(file, FileHeader::LEN as u64, end, chunk);
     let mut next_seq = header.first_seq;
     let mut committed = ScanEnd {
         committed_len: FileHeader::LEN as u64,
@@ -276,8 +279,15 @@ fn scan_log(
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(ReadError::Fs(e)) => return Err(e.into()),
+            // A torn tail unless a valid frame follows (F5).
             Err(ReadError::Invalid { offset, error }) => {
-                classify_invalid(file, path, offset, end, error)?;
+                if reader.next_valid_frame()?.is_some() {
+                    return Err(LogError::Corrupt {
+                        path: path.to_owned(),
+                        offset,
+                        error,
+                    });
+                }
                 break;
             }
         };
@@ -339,27 +349,4 @@ fn scan_log(
 /// The batch checksum is the CRC32C of the mutation frames' body CRCs, little-endian, in order.
 pub(crate) fn batch_crc_append(crc: u32, frame_body_crc: u32) -> u32 {
     crc32c::crc32c_append(crc, &frame_body_crc.to_le_bytes())
-}
-
-/// An invalid frame is a torn tail unless a valid frame follows it (F5).
-///
-/// shortcut: reads the rest of the log into memory; bounded by `log.seal_size_bytes` plus one
-/// group, and only on the open path after a crash. Stream it if seal sizes grow.
-fn classify_invalid(
-    file: &dyn FsFile,
-    path: &Path,
-    offset: u64,
-    end: u64,
-    error: thoth_format::FormatError,
-) -> Result<(), LogError> {
-    let mut rest = vec![0u8; (end - offset) as usize];
-    file.read_at(offset, &mut rest)?;
-    match scan_frames(&rest, |_, _| {}).tail {
-        Tail::Corrupt { .. } => Err(LogError::Corrupt {
-            path: path.to_owned(),
-            offset,
-            error,
-        }),
-        Tail::Torn | Tail::Clean => Ok(()),
-    }
 }

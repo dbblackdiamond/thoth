@@ -117,10 +117,11 @@ impl BlockHeader {
 /// NO_PUT_SEQ` and is not listed in the block directory.
 pub const NO_PUT_SEQ: u64 = 0;
 
-/// The last 48 bytes of a sealed Pack.
+/// The last 56 bytes of a sealed Pack.
 ///
 /// Layout: `record_count u64 | last_seq u64 | min_put_seq u64 | max_put_seq u64 |
-/// block_count u32 | footer_len u32 | crc32c u32 | magic "PDSE"`, CRC over bytes `0..40`.
+/// max_committed_at_ms u64 | block_count u32 | footer_len u32 | crc32c u32 | magic "PDSE"`, CRC
+/// over bytes `0..48`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealFooter {
     pub record_count: u64,
@@ -129,11 +130,14 @@ pub struct SealFooter {
     /// Smallest and largest `put_seq` of the Pack's Puts: its range in the manifest.
     pub min_put_seq: u64,
     pub max_put_seq: u64,
+    /// Latest `committed_at_ms` of the Pack's BatchCommits (a max, not the last one: clocks
+    /// step back), so an Operation directory rebuild skips Packs past retention unread.
+    pub max_committed_at_ms: u64,
     pub block_count: u32,
 }
 
 impl SealFooter {
-    pub const LEN: usize = 48;
+    pub const LEN: usize = 56;
     pub const MAGIC: [u8; 4] = *b"PDSE";
 
     pub fn encode(&self) -> [u8; Self::LEN] {
@@ -142,6 +146,7 @@ impl SealFooter {
         out.extend_from_slice(&self.last_seq.to_le_bytes());
         out.extend_from_slice(&self.min_put_seq.to_le_bytes());
         out.extend_from_slice(&self.max_put_seq.to_le_bytes());
+        out.extend_from_slice(&self.max_committed_at_ms.to_le_bytes());
         out.extend_from_slice(&self.block_count.to_le_bytes());
         out.extend_from_slice(&(Self::LEN as u32).to_le_bytes());
         out.extend_from_slice(&crc32c::crc32c(&out).to_le_bytes());
@@ -164,6 +169,7 @@ impl SealFooter {
             last_seq: r.u64()?,
             min_put_seq: r.u64()?,
             max_put_seq: r.u64()?,
+            max_committed_at_ms: r.u64()?,
             block_count: r.u32()?,
         };
         let footer_len = r.u32()?;

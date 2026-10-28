@@ -143,8 +143,11 @@ impl Writer {
 
     fn write_group(&mut self, group: &mut [Request]) -> Result<Vec<Ack>, LogError> {
         let fs = &*self.shared.fs;
+        // One commit time per group, read at its start: each BatchCommit carries it, and those
+        // frames are the bytes the sync makes durable, so it cannot be read after the sync.
+        let now = self.shared.clock.now_ms();
         if self.file.len() == FileHeader::LEN as u64 {
-            self.first_batch_at = Some(self.shared.clock.now_ms());
+            self.first_batch_at = Some(now);
         }
         let mut acks = Vec::with_capacity(group.len());
         let mut frame = Vec::new();
@@ -183,6 +186,7 @@ impl Writer {
                     op_id: p.op_id.clone(),
                     actual_count: count,
                     batch_crc32c: crc,
+                    committed_at_ms: now,
                 }),
             );
             self.file.append(&frame)?;
@@ -220,7 +224,7 @@ impl Writer {
         let outcomes: Vec<_> = group
             .iter()
             .zip(&acks)
-            .map(|(r, ack)| (&r.prepared.op_id[..], r.prepared.payload_hash, *ack))
+            .map(|(r, ack)| (&r.prepared.op_id[..], r.prepared.payload_hash, *ack, now))
             .collect();
         let mut writes = PkWrites::new();
         for (request, ack) in group.iter().zip(&acks) {
@@ -236,12 +240,7 @@ impl Writer {
         let (ops, pk) = (&self.shared.ops, &self.shared.pk);
         pk.wait_for_room();
         let mut batch = ops.database().batch();
-        ops.stage(
-            &mut batch,
-            &outcomes,
-            self.shared.clock.now_ms(),
-            committed.seq,
-        );
+        ops.stage(&mut batch, &outcomes, committed.seq);
         pk.stage(&mut batch, &writes, committed.seq);
         ops.commit(batch)?;
         pk.note_committed(committed.seq);

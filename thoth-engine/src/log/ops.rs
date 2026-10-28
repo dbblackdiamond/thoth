@@ -109,8 +109,12 @@ impl OpDirectory {
             committed_at: u64_at(&v, 48),
         };
         // Expired on read; the sweep deletes it later.
-        let expired = now_ms >= record.committed_at.saturating_add(self.retention_ms);
-        Ok((!expired).then_some(record))
+        Ok((!self.expired(record.committed_at, now_ms)).then_some(record))
+    }
+
+    /// Whether an entry committed at `committed_at` is past retention at `now_ms`.
+    fn expired(&self, committed_at: u64, now_ms: u64) -> bool {
+        now_ms >= committed_at.saturating_add(self.retention_ms)
     }
 
     pub fn admit(
@@ -149,24 +153,24 @@ impl OpDirectory {
         &self.db
     }
 
-    /// Stages committed outcomes and the applied Seq into `batch`.
+    /// Stages committed outcomes `(op_id, payload_hash, ack, committed_at_ms)` and the applied
+    /// Seq into `batch`.
     pub fn stage(
         &self,
         batch: &mut WriteBatch,
-        outcomes: &[(&[u8], [u8; 32], Ack)],
-        now_ms: u64,
+        outcomes: &[(&[u8], [u8; 32], Ack, u64)],
         applied_seq: u64,
     ) {
-        for (op_id, hash, ack) in outcomes {
+        for (op_id, hash, ack, committed_at) in outcomes {
             let value = [
                 &hash[..],
                 &ack.first_seq.to_le_bytes(),
                 &ack.last_seq.to_le_bytes(),
-                &now_ms.to_le_bytes(),
+                &committed_at.to_le_bytes(),
             ]
             .concat();
             batch.insert(&self.ops, op_key(op_id), value);
-            batch.insert(&self.ops, expiry_key(now_ms, op_id), Vec::new());
+            batch.insert(&self.ops, expiry_key(*committed_at, op_id), Vec::new());
         }
         batch.insert(&self.ops, APPLIED, applied_seq.to_le_bytes().to_vec());
     }
@@ -237,12 +241,13 @@ impl OpDirectory {
 }
 
 /// Brings the Operation and PK directories up to the committed prefix by replaying the Batches
-/// each has not applied. Both write their entries and applied Seq in one fjall batch per `chunk` Batches;
-/// a directory ahead of the log refuses to open.
+/// each has not applied, `chunk` Batches per fjall batch. A directory ahead of the log refuses to
+/// open.
 ///
-/// shortcut: replayed Op ids get the replay time as `committed_at`, keeping them up to one
-/// retention window longer than needed (dedupe errs toward remembering). Record the commit time
-/// in the log if a rebuild from many Packs becomes common.
+/// Each Op id entry keeps the commit time its BatchCommit logged, so a rebuild records what the
+/// live directory recorded. A Pack whose newest commit is past retention is not read, unless the
+/// PK directory still needs its Puts: its Op id entries would read as absent, like entries the
+/// sweep already deleted.
 pub(crate) fn catch_up(
     shared: &Shared,
     origin_shard_id: u32,
@@ -265,18 +270,18 @@ pub(crate) fn catch_up(
     let from = ops_applied.min(pk_applied);
     if from < committed {
         let now = shared.clock.now_ms();
-        // Up to `chunk` Batches per fjall batch. Each directory's applied Seq is that of the last
-        // Batch it took in the chunk, so a crash mid-catch-up resumes.
+        // Each directory's applied Seq is that of the last Batch it took in the chunk, so a crash
+        // mid-catch-up resumes.
         #[derive(Default)]
         struct Chunk {
-            outcomes: Vec<(Vec<u8>, [u8; 32], Ack)>,
+            outcomes: Vec<(Vec<u8>, [u8; 32], Ack, u64)>,
             ops_seq: Option<u64>,
             writes: PkWrites,
             pk_seq: Option<u64>,
             batches: usize,
         }
         let flush = |c: &mut Chunk| -> Result<(), fjall::Error> {
-            if c.batches == 0 {
+            if c.ops_seq.is_none() && c.pk_seq.is_none() {
                 return Ok(());
             }
             pk.wait_for_room();
@@ -285,9 +290,9 @@ pub(crate) fn catch_up(
                 let outcomes: Vec<_> = c
                     .outcomes
                     .iter()
-                    .map(|(op, h, a)| (&op[..], *h, *a))
+                    .map(|(op, h, a, t)| (&op[..], *h, *a, *t))
                     .collect();
-                ops.stage(&mut batch, &outcomes, now, seq);
+                ops.stage(&mut batch, &outcomes, seq);
             }
             if let Some(seq) = c.pk_seq {
                 pk.stage(&mut batch, &c.writes, seq);
@@ -300,48 +305,61 @@ pub(crate) fn catch_up(
         let mut c = Chunk::default();
         let mut start = None;
         let mut batch_writes = PkWrites::new();
-        let mut result = Ok(());
+        let mut result: Result<(), LogError> = Ok(());
         let mut replayed = 0u64;
-        shared.replay(from + 1, |r| match &r.body {
-            RecordBody::BatchStart(s) => {
-                start = Some((s.op_id.clone(), s.payload_hash, r.seq));
-                batch_writes.clear();
-            }
-            RecordBody::Put(p) => {
-                let key = DocKey {
-                    origin_shard_id,
-                    put_seq: r.seq,
-                };
-                batch_writes.insert(p.pk.clone(), Some(key));
-            }
-            RecordBody::DeleteById { pk } => {
-                batch_writes.insert(pk.clone(), None);
-            }
-            RecordBody::BatchCommit(_) => {
-                if let (Some((op_id, hash, first_seq)), Ok(())) = (start.take(), &result) {
-                    let ack = Ack {
-                        first_seq,
-                        last_seq: r.seq,
+        shared.replay(
+            from + 1,
+            |p| p.last_seq <= pk_applied && ops.expired(p.max_committed_at_ms, now),
+            |r| match &r.body {
+                RecordBody::BatchStart(s) => {
+                    start = Some((s.op_id.clone(), s.payload_hash, r.seq));
+                    batch_writes.clear();
+                }
+                RecordBody::Put(p) => {
+                    let key = DocKey {
+                        origin_shard_id,
+                        put_seq: r.seq,
                     };
-                    if r.seq > ops_applied {
-                        c.outcomes.push((op_id, hash, ack));
-                        c.ops_seq = Some(r.seq);
-                    }
-                    if r.seq > pk_applied {
-                        // Later Batches overwrite earlier ones: the map keeps the last write.
-                        c.writes.extend(batch_writes.drain());
-                        c.pk_seq = Some(r.seq);
-                    }
-                    c.batches += 1;
-                    replayed += 1;
-                    if c.batches >= chunk {
-                        result = flush(&mut c);
+                    batch_writes.insert(p.pk.clone(), Some(key));
+                }
+                RecordBody::DeleteById { pk } => {
+                    batch_writes.insert(pk.clone(), None);
+                }
+                RecordBody::BatchCommit(commit) => {
+                    if let (Some((op_id, hash, first_seq)), Ok(())) = (start.take(), &result) {
+                        let ack = Ack {
+                            first_seq,
+                            last_seq: r.seq,
+                        };
+                        if r.seq > ops_applied {
+                            c.outcomes.push((op_id, hash, ack, commit.committed_at_ms));
+                            c.ops_seq = Some(r.seq);
+                        }
+                        if r.seq > pk_applied {
+                            // Later Batches overwrite earlier ones: the map keeps the last write.
+                            c.writes.extend(batch_writes.drain());
+                            c.pk_seq = Some(r.seq);
+                        }
+                        c.batches += 1;
+                        replayed += 1;
+                        if c.batches >= chunk {
+                            result = flush(&mut c).map_err(LogError::from).and_then(|()| {
+                                Ok(shared.fs.crash_point("ops.catch_up_flushed")?)
+                            });
+                        }
                     }
                 }
-            }
-            _ => {}
-        })?;
+                _ => {}
+            },
+        )?;
         result?;
+        // Skipped Packs count as applied too.
+        if ops_applied < committed {
+            c.ops_seq = Some(committed);
+        }
+        if pk_applied < committed {
+            c.pk_seq = Some(committed);
+        }
         flush(&mut c)?;
         tracing::info!(
             ops_applied,

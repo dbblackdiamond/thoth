@@ -29,7 +29,7 @@ fn an_acknowledged_batch_survives_reopen_with_its_seqs() {
 
 use std::io::Write;
 use std::sync::Arc;
-use thoth_engine::fs::{FaultFs, OpKind, RealFs};
+use thoth_engine::fs::{FaultFs, FsError, OpKind, RealFs};
 use thoth_engine::log::{metric_names, AppendError, LogError};
 use thoth_engine::telemetry::Telemetry;
 use thoth_format::{BatchCommit, BatchStart, FileHeader, FileKind, LogRecord, RecordBody};
@@ -177,6 +177,7 @@ fn commit(seq: u64, actual_count: u32, batch_crc32c: u32) -> LogRecord {
             op_id: b"op".to_vec(),
             actual_count,
             batch_crc32c,
+            committed_at_ms: 0,
         }),
     }
 }
@@ -469,4 +470,131 @@ fn a_writer_panic_fails_every_waiter_instead_of_hanging() {
     ));
     let closing = std::thread::spawn(move || drop(shard));
     join_within(closing, "closing the Shard");
+}
+
+fn append_bytes(path: &std::path::Path, bytes: &[u8]) {
+    let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    f.write_all(bytes).unwrap();
+}
+
+/// Deterministic noise (xorshift), so a failure replays.
+fn garbage(n: usize) -> Vec<u8> {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+#[test]
+fn a_large_garbage_tail_is_cut_while_open_buffers_one_read_chunk() {
+    // 200 MiB scans in about a second in release but a minute in debug.
+    let tail = if cfg!(debug_assertions) { 16 } else { 200 } << 20;
+    let h = harness();
+    let shard = h.open_real();
+    append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
+    drop(shard);
+    let committed_len = file_len(&h.active_log());
+    append_bytes(&h.active_log(), &garbage(1 << 20));
+    // The rest is sparse: the filesystem holds no data blocks for the zeros.
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(h.active_log())
+        .unwrap();
+    f.set_len(committed_len + tail).unwrap();
+    drop(f);
+
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    assert_eq!(ops(&committed(&shard)), ["op-1"]);
+    assert_eq!(file_len(&h.active_log()), committed_len);
+    let peak = telemetry
+        .snapshot()
+        .gauge(metric_names::RECOVERY_PEAK_BYTES, &[])
+        .expect("open reports its scan buffer");
+    let chunk = h.config.pack.block_target_max_bytes;
+    assert!(
+        peak > 0.0 && peak <= chunk as f64,
+        "peak {peak} over a read chunk ({chunk})"
+    );
+}
+
+/// An active log whose second Batch is cut inside its Put, then `gap` zero bytes, then a valid
+/// Batch.
+fn log_with_damage_then_valid_frames(h: &Harness, gap: usize) -> (Vec<u8>, u64) {
+    let shard = h.open_real();
+    append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
+    let damaged_at = file_len(&h.active_log());
+    append(&shard, "op-2", vec![put("b", b"PAYLOAD-MARK")]).unwrap();
+    let valid_start = file_len(&h.active_log());
+    append(&shard, "op-3", vec![put("c", b"3")]).unwrap();
+    drop(shard);
+    let mut bytes = std::fs::read(h.active_log()).unwrap();
+    let later = bytes.split_off(valid_start as usize);
+    let at = bytes
+        .windows(12)
+        .position(|w| w == b"PAYLOAD-MARK")
+        .unwrap();
+    bytes.truncate(at + 1);
+    bytes.resize(bytes.len() + gap, 0);
+    bytes.extend_from_slice(&later);
+    std::fs::write(h.active_log(), &bytes).unwrap();
+    (bytes, damaged_at)
+}
+
+#[test]
+fn a_valid_frame_megabytes_after_corruption_refuses_to_open() {
+    let h = harness();
+    let (bytes, damaged_at) = log_with_damage_then_valid_frames(&h, 3 * 1024 * 1024 + 5);
+    let telemetry = Telemetry::new();
+    let refused = telemetry.in_scope(|| h.try_open(Arc::new(RealFs)));
+    match refused.err().expect("open refuses") {
+        LogError::Corrupt { offset, .. } => assert!(offset > damaged_at, "offset {offset}"),
+        err => panic!("{err}"),
+    }
+    // A refused open still reports how much its scan buffered.
+    let peak = telemetry
+        .snapshot()
+        .gauge(metric_names::RECOVERY_PEAK_BYTES, &[])
+        .expect("open reports its scan buffer");
+    let chunk = h.config.pack.block_target_max_bytes;
+    assert!(
+        peak > 0.0 && peak <= chunk as f64,
+        "peak {peak} over a read chunk ({chunk})"
+    );
+    assert_eq!(
+        std::fs::read(h.active_log()).unwrap(),
+        bytes,
+        "nothing truncated"
+    );
+}
+
+#[test]
+fn a_failed_read_while_classifying_the_tail_fails_open_and_modifies_nothing() {
+    let h = harness();
+    let (bytes, _) = log_with_damage_then_valid_frames(&h, 3 * 1024 * 1024 + 5);
+    let mut failures = 0;
+    for nth in 1.. {
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        fault.fail_at(OpKind::ReadAt, nth);
+        match h.try_open(fault) {
+            Err(LogError::Fs(FsError::Injected {
+                op: OpKind::ReadAt,
+                nth: n,
+            })) => {
+                assert_eq!(n, nth);
+                failures += 1;
+            }
+            Err(LogError::Corrupt { .. }) => break,
+            Err(err) => panic!("read {nth}: {err}"),
+            Ok(_) => panic!("read {nth}: corruption opened"),
+        }
+        assert_eq!(std::fs::read(h.active_log()).unwrap(), bytes, "read {nth}");
+    }
+    // The header, the frames before the damage, then several reads across the 3 MiB gap.
+    assert!(failures > 4, "only {failures} reads");
 }

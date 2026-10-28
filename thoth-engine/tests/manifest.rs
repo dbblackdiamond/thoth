@@ -34,6 +34,7 @@ fn pack(id: u64, first_seq: u64, last_seq: u64) -> PackInfo {
         record_count: last_seq - first_seq + 1,
         block_count: 1,
         bytes: 100 * id,
+        max_committed_at_ms: 1_000 * id,
     }
 }
 
@@ -556,4 +557,52 @@ fn gc_skips_a_staged_pack_id_below_the_active_one_until_the_guard_drops() {
     drop(staged);
     s.gc().unwrap();
     assert!(!names(&d.root, "docs/segments").contains(&"doc-000004.pack".to_owned()));
+}
+
+#[test]
+fn a_manifest_written_before_packs_had_a_commit_time_still_decodes() {
+    let d = dir();
+    {
+        let s = store(Arc::new(RealFs), &d.root);
+        s.publish(genesis()).unwrap();
+        touch_pack(&RealFs, &d.root, 1);
+        s.publish(seal(pack(1, 1, 10))).unwrap();
+    }
+    // Rewrite MANIFEST-000002 without `max_committed_at_ms`, as ds2.3 before ds2.15 wrote it.
+    let path = d.root.join("MANIFEST-000002");
+    let file = std::fs::read(&path).unwrap();
+    let mut body: ciborium::Value = ciborium::from_reader(&file[16..]).unwrap();
+    let packs = body
+        .as_map_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|(k, _)| k.as_text() == Some("packs"))
+        .unwrap()
+        .1
+        .as_array_mut()
+        .unwrap();
+    for p in packs.iter_mut() {
+        p.as_map_mut()
+            .unwrap()
+            .retain(|(k, _)| k.as_text() != Some("max_committed_at_ms"));
+    }
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&body, &mut encoded).unwrap();
+    let len = (encoded.len() as u32).to_le_bytes();
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&len), &encoded);
+    let mut out = file[..8].to_vec();
+    out.extend_from_slice(&len);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&encoded);
+    std::fs::write(&path, out).unwrap();
+
+    let m = store(Arc::new(RealFs), &d.root).current().unwrap();
+    assert_eq!(m.manifest_id, 2, "no fallback: the old manifest is valid");
+    assert_eq!(
+        m.packs,
+        vec![PackInfo {
+            max_committed_at_ms: 0,
+            ..pack(1, 1, 10)
+        }]
+    );
 }

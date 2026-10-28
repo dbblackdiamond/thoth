@@ -430,3 +430,17 @@ fn reads_stay_correct_when_only_one_pack_may_stay_open() {
     let model = ingest_across_seals(&shard, 3);
     check(&shard, &model, "one open Pack at a time");
 }
+
+#[test]
+fn a_pk_rebuild_reads_packs_whose_op_ids_are_past_retention() {
+    let h = harness_with(sealing_config());
+    let shard = h.open_real();
+    let model = ingest_across_seals(&shard, 3);
+    drop(shard);
+    // Every Pack's Op ids are past retention, so the Operation directory alone would skip them.
+    h.clock
+        .advance(h.config.log.op_id_retention + std::time::Duration::from_secs(60));
+    std::fs::remove_dir_all(h.root.join("derived")).unwrap();
+    let shard = h.open_real();
+    check(&shard, &model, "rebuilt past retention");
+}
