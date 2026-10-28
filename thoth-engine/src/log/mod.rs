@@ -29,7 +29,7 @@ pub(crate) mod metrics;
 mod ops;
 pub(crate) mod pack;
 mod pk;
-mod read;
+pub(crate) mod read;
 mod writer;
 
 pub use compaction::{CompactionOutcome, CompactionReport};
@@ -194,6 +194,21 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// The Engine's Projection index cache, this Shard's tag in it, and the read granule.
+    pub(crate) fn projection_cache(
+        &self,
+    ) -> (
+        &cache::Lru<read::ProjectionKey, Box<read::ProjectionIndex>>,
+        u64,
+        usize,
+    ) {
+        (
+            &self.engine.caches.projections,
+            self.cache_tag,
+            self.engine.config.projection.read_granule_bytes as usize,
+        )
+    }
+
     fn view(&self) -> std::sync::RwLockReadGuard<'_, View> {
         self.view.read().unwrap_or_else(|p| p.into_inner())
     }

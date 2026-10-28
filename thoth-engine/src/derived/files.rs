@@ -2,13 +2,15 @@
 //! sync the directories, then publish.
 use super::DerivedError;
 use crate::fs::{Fs, FsError, FsFile};
+use crate::log::read::ProjectionIndex;
+use crate::log::Shared;
 use crate::manifest::{rowset_path, ManifestStore, ProjectionChunk, RowsetInfo, Staged};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use thoth_format::{
-    DocKey, FieldProjection, FileHeader, FileKind, FormatError, RowsetFooter, RowsetVerifier,
-    VectorProjection,
+    DocKey, FieldIndex, FieldProjection, FieldRow, FileHeader, FileKind, FormatError, RowError,
+    RowsetFooter, RowsetVerifier, VectorIndex, VectorProjection, VectorRowBuf,
 };
 
 /// Reads the derived files a manifest references.
@@ -18,6 +20,9 @@ pub struct DerivedFiles {
     pub(crate) root: PathBuf,
     /// Bytes per read when streaming a Rowset.
     pub(crate) read_chunk: usize,
+    /// For the Engine's Projection cache. Weak, so a closed Shard's state is never kept alive,
+    /// and held through each row read, so the close's release always follows its inserts.
+    pub(crate) shared: Weak<Shared>,
 }
 
 fn corrupt(path: &Path, error: FormatError) -> DerivedError {
@@ -37,8 +42,7 @@ impl DerivedFiles {
     }
 
     /// Field `field`'s Projection over `chunk`, `None` when no Put of the chunk has the field.
-    ///
-    /// shortcut: decodes the whole file; positioned column reads are thoth-ng-ds2.27.
+    /// Decodes the whole file: for scans. One row at a time is [`Self::field_row`].
     pub fn field(
         &self,
         chunk: &ProjectionChunk,
@@ -57,6 +61,123 @@ impl DerivedFiles {
             ));
         }
         Ok(Some(p))
+    }
+
+    /// Field `field` in the Put at `put_seq` of `chunk`, `None` when that Put lacks it (or is
+    /// not a Put of the chunk). Reads in place through the Engine's Projection cache.
+    pub fn field_row(
+        &self,
+        chunk: &ProjectionChunk,
+        field: u16,
+        put_seq: u64,
+    ) -> Result<Option<FieldRow>, DerivedError> {
+        if !chunk.fields.contains(&field) {
+            return Ok(None);
+        }
+        self.row(
+            chunk,
+            0,
+            field,
+            &chunk.field_path(field),
+            |buf, g| FieldIndex::verify(buf, g).map(ProjectionIndex::Field),
+            |index, read| match index {
+                ProjectionIndex::Field(i) => i.row(put_seq, read),
+                ProjectionIndex::Vector(_) => unreachable!("keyed by kind"),
+            },
+        )
+    }
+
+    /// Vector field `field`'s row for the Put at `put_seq` of `chunk`, `None` when it has
+    /// none. Reads in place through the Engine's Projection cache. A present row's length is
+    /// 4 times the chunk's dimensions.
+    pub fn vector_row(
+        &self,
+        chunk: &ProjectionChunk,
+        field: u16,
+        put_seq: u64,
+    ) -> Result<Option<VectorRowBuf>, DerivedError> {
+        if !chunk.vector_fields.contains(&field) {
+            return Ok(None);
+        }
+        self.row(
+            chunk,
+            1,
+            field,
+            &chunk.vector_path(field),
+            |buf, g| VectorIndex::verify(buf, g).map(ProjectionIndex::Vector),
+            |index, read| match index {
+                ProjectionIndex::Vector(i) => i.row(put_seq, read),
+                ProjectionIndex::Field(_) => unreachable!("keyed by kind"),
+            },
+        )
+    }
+
+    /// A row of the Projection at `rel`: the cached index (verifying the whole file on a miss),
+    /// then a positioned read. A file whose length or granules differ from the verified one
+    /// drops the index and fails the read as corrupt; the next read verifies the file again.
+    ///
+    /// shortcut: opens the file for every row; cache the handle like Pack handles if
+    /// reranking shows the open.
+    fn row<T>(
+        &self,
+        chunk: &ProjectionChunk,
+        kind: u64,
+        field: u16,
+        rel: &str,
+        verify: impl Fn(&[u8], usize) -> Result<ProjectionIndex, FormatError>,
+        read_row: impl FnOnce(
+            &ProjectionIndex,
+            &mut dyn FnMut(u64, &mut [u8]) -> Result<(), FsError>,
+        ) -> Result<Option<T>, RowError<FsError>>,
+    ) -> Result<Option<T>, DerivedError> {
+        let shared = self.shared.upgrade().ok_or(DerivedError::Closed)?;
+        let (cache, tag, granule) = shared.projection_cache();
+        let key = (tag, chunk.first_seq, kind << 16 | u64::from(field));
+        let load = || {
+            let (path, buf) = self.read_all(rel)?;
+            let index = verify(&buf, granule).map_err(|e| corrupt(&path, e))?;
+            let (first_seq, last_seq, field_id, first_put_seq) = match &index {
+                ProjectionIndex::Field(i) => {
+                    (i.header.first_seq, i.last_seq, i.field_id, i.first_put_seq)
+                }
+                ProjectionIndex::Vector(i) => {
+                    (i.header.first_seq, i.last_seq, i.field_id, i.first_put_seq)
+                }
+            };
+            if (first_seq, last_seq, field_id, first_put_seq)
+                != (chunk.first_seq, chunk.last_seq, field, chunk.first_put_seq)
+            {
+                return Err(corrupt(
+                    &path,
+                    FormatError::Malformed("names another chunk or field"),
+                ));
+            }
+            Ok::<_, DerivedError>(Box::new(index))
+        };
+        let mut index = cache.get_or_load(&key, load)?;
+        // Keyed by first_seq alone to keep keys small: another chunk from the same Seq is
+        // another file.
+        if index.last_seq() != chunk.last_seq {
+            cache.retain(|k| *k != key);
+            index = cache.get_or_load(&key, load)?;
+        }
+        let path = self.root.join(rel);
+        let file = self.fs.open(&path)?;
+        let result = if file.len() != index.file_len() {
+            Err(RowError::Format(FormatError::Malformed(
+                "Projection changed since it was verified",
+            )))
+        } else {
+            read_row(&index, &mut |offset, buf| file.read_at(offset, buf))
+        };
+        match result {
+            Ok(row) => Ok(row),
+            Err(RowError::Read(e)) => Err(e.into()),
+            Err(RowError::Format(e)) => {
+                cache.retain(|k| *k != key);
+                Err(corrupt(&path, e))
+            }
+        }
     }
 
     /// Vector field `field`'s raw rows over `chunk`, `None` when no Put of the chunk has it.

@@ -241,6 +241,9 @@ pub struct ProjectionConfig {
     /// How long a worker waits when the index-build pool has no room, or after a failure.
     #[serde(with = "humantime_serde")]
     pub backoff_interval: Duration,
+    /// A positioned row read fetches and checks whole granules of this many bytes: the cached
+    /// index of a Projection keeps one CRC32C per granule.
+    pub read_granule_bytes: u32,
 }
 
 impl Default for ProjectionConfig {
@@ -250,6 +253,7 @@ impl Default for ProjectionConfig {
             dense_vector_min_fill: 0.5,
             poll_interval: Duration::from_millis(100),
             backoff_interval: Duration::from_secs(1),
+            read_granule_bytes: 4096,
         }
     }
 }
@@ -325,6 +329,8 @@ pub struct MemoryConfig {
     pub block_cache_bytes: u64,
     /// Pack block directory cache, one per Engine.
     pub block_dir_cache_bytes: u64,
+    /// Verified Projection indexes for positioned row reads, one cache per Engine.
+    pub projection_cache_bytes: u64,
     /// BM25 lexicon and filter dictionary blocks.
     pub lexicon_cache_bytes: u64,
     /// ANN routing, codebooks and candidate buffers.
@@ -349,6 +355,7 @@ impl Default for MemoryConfig {
             op_cache_bytes: 8 * MIB,
             block_cache_bytes: 256 * MIB,
             block_dir_cache_bytes: 16 * MIB,
+            projection_cache_bytes: 16 * MIB,
             lexicon_cache_bytes: 64 * MIB,
             ann_cache_bytes: 128 * MIB,
             index_build_worker_bytes: 80 * MIB,
@@ -368,6 +375,7 @@ pub enum Pool {
     OpCache,
     BlockCache,
     BlockDirCache,
+    ProjectionCache,
     LexiconCache,
     AnnCache,
     IndexBuild,
@@ -377,12 +385,13 @@ pub enum Pool {
 }
 
 impl Pool {
-    pub const ALL: [Pool; 11] = [
+    pub const ALL: [Pool; 12] = [
         Pool::Ingest,
         Pool::Memtable,
         Pool::OpCache,
         Pool::BlockCache,
         Pool::BlockDirCache,
+        Pool::ProjectionCache,
         Pool::LexiconCache,
         Pool::AnnCache,
         Pool::IndexBuild,
@@ -399,6 +408,7 @@ impl Pool {
             Pool::OpCache => "op_cache",
             Pool::BlockCache => "block_cache",
             Pool::BlockDirCache => "block_dir_cache",
+            Pool::ProjectionCache => "projection_cache",
             Pool::LexiconCache => "lexicon_cache",
             Pool::AnnCache => "ann_cache",
             Pool::IndexBuild => "index_build",
@@ -419,6 +429,7 @@ impl Pool {
             Pool::OpCache => m.op_cache_bytes,
             Pool::BlockCache => m.block_cache_bytes,
             Pool::BlockDirCache => m.block_dir_cache_bytes,
+            Pool::ProjectionCache => m.projection_cache_bytes,
             Pool::LexiconCache => m.lexicon_cache_bytes,
             Pool::AnnCache => m.ann_cache_bytes,
             Pool::IndexBuild => m
@@ -627,6 +638,7 @@ impl EngineConfig {
             (mem.op_cache_bytes, "memory.op_cache_bytes"),
             (mem.block_cache_bytes, "memory.block_cache_bytes"),
             (mem.block_dir_cache_bytes, "memory.block_dir_cache_bytes"),
+            (mem.projection_cache_bytes, "memory.projection_cache_bytes"),
             (mem.lexicon_cache_bytes, "memory.lexicon_cache_bytes"),
             (mem.ann_cache_bytes, "memory.ann_cache_bytes"),
             (
@@ -669,6 +681,10 @@ impl EngineConfig {
         }
         let proj = &self.projection;
         positive(proj.chunk_bytes, "projection.chunk_bytes")?;
+        positive(
+            proj.read_granule_bytes.into(),
+            "projection.read_granule_bytes",
+        )?;
         require(
             proj.chunk_bytes.saturating_mul(2) <= mem.index_build_worker_bytes,
             "projection.chunk_bytes",
