@@ -806,3 +806,43 @@ fn gc_between_the_outputs_renames_and_their_publish_leaves_them_alone() {
     assert_eq!(gets(&shard), before);
     assert_gapless(&shard.packs(), shard.committed_seq());
 }
+
+#[test]
+fn compacted_inputs_leave_the_read_caches_so_gc_leaves_no_handle_on_their_deleted_files() {
+    let h = harness_with(compaction_config());
+    let shard = h.open(unsynced_fs());
+    write_rounds(&shard, 0..4);
+    shard.flush_pk_directory().unwrap();
+    drop(shard);
+    let fs = Arc::new(ReadCountingFs::default());
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open(fs.clone()));
+    // Reading every key caches blocks, .dirs and read handles of the Packs that hold them.
+    let before = gets(&shard);
+    let inputs = shard.packs();
+    let path = |p: &PackInfo| h.segments().join(format!("doc-{:06}.pack", p.pack_id));
+    assert!(inputs.iter().any(|p| fs.open_handles_at(&path(p)) > 0));
+    let pools = || {
+        let snap = telemetry.snapshot();
+        [Pool::BlockCache, Pool::BlockDirCache].map(|p| snap.pool_bytes(p).unwrap())
+    };
+    assert!(pools().iter().all(|&b| b > 0));
+    compacted(shard.compact_packs(&ids(&inputs)));
+    // Every cached entry was an input's: the publish evicted them all.
+    assert_eq!(pools(), [0, 0], "inputs' blocks or .dirs stay cached");
+    // Publish once more, so the inputs' manifest is no longer the predecessor GC keeps.
+    shard
+        .publish(thoth_engine::manifest::ManifestDelta::default())
+        .unwrap();
+    shard.gc().unwrap();
+    for p in &inputs {
+        assert!(!path(p).exists(), "GC kept Pack {}", p.pack_id);
+        assert_eq!(
+            fs.open_handles_at(&path(p)),
+            0,
+            "a cached handle keeps deleted Pack {} open",
+            p.pack_id
+        );
+    }
+    assert_eq!(gets(&shard), before);
+}

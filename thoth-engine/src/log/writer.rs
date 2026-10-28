@@ -502,6 +502,10 @@ impl Writer {
         let old = std::mem::replace(&mut self.file, file);
         let old_header = std::mem::replace(&mut self.header, next);
         if !empty {
+            debug_assert!(
+                (shared.view().pin.manifest().packs.iter()).all(|p| p.pack_id < old_header.pack_id),
+                "a sealed Pack's id must be fresh: the read caches key Packs by id (P6)"
+            );
             let job = SealJob {
                 file: old,
                 header: old_header,
