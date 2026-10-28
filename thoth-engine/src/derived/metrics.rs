@@ -16,6 +16,8 @@ pub mod names {
     pub const ROWSET_DEAD_DROPPED: &str = "thoth_rowset_dead_dropped_total";
     /// Steps that found no room in the index-build pool and backed off (counter).
     pub const BUDGET_BACKOFFS: &str = "thoth_derived_budget_backoffs_total";
+    /// Derived steps that panicked (a bug in an Index definition): the worker retried (counter).
+    pub const STEP_PANICS: &str = "thoth_derived_step_panics_total";
     /// Intersections across different Rowsets (the DocKey-join fallback); 0 in steady state.
     pub const ROWSET_JOIN_FALLBACKS: &str = "thoth_rowset_join_fallbacks_total";
 }
@@ -29,6 +31,7 @@ pub(super) struct DerivedMetrics {
     pub merges: Counter,
     pub dead_dropped: Counter,
     pub backoffs: Counter,
+    pub panics: Counter,
 }
 
 impl DerivedMetrics {
@@ -44,8 +47,15 @@ impl DerivedMetrics {
             merges: metrics::counter!(SEGMENT_MERGES),
             dead_dropped: metrics::counter!(ROWSET_DEAD_DROPPED),
             backoffs: metrics::counter!(BUDGET_BACKOFFS),
+            panics: metrics::counter!(STEP_PANICS),
         };
-        for c in [&m.invalid_payloads, &m.merges, &m.dead_dropped, &m.backoffs] {
+        for c in [
+            &m.invalid_payloads,
+            &m.merges,
+            &m.dead_dropped,
+            &m.backoffs,
+            &m.panics,
+        ] {
             c.increment(0);
         }
         m
