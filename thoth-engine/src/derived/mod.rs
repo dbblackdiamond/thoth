@@ -153,6 +153,8 @@ pub struct Deriver {
     pool: IndexBuildPool,
     /// Next Rowset (and Segment) id; above every id in the manifest or on disk.
     next_id: u64,
+    /// Steps since the last rebuild of a stale definition (`segments.refresh_every_steps`).
+    since_refresh: u32,
     metrics: metrics::DerivedMetrics,
 }
 
@@ -206,6 +208,7 @@ impl Deriver {
             builders,
             pool,
             next_id,
+            since_refresh: 0,
             metrics: metrics::DerivedMetrics::new(&shard_label(m.manifest())),
         })
     }
@@ -235,15 +238,20 @@ impl Deriver {
                 "Projections cover Seq {projected} but Segments {covered}"
             )));
         }
-        let work = if covered < sealed {
+        let (stale, refresh) = self.plan_refresh(m);
+        self.metrics.stale.set(stale as f64);
+        // Under sustained ingest builds never run out: every `refresh_every_steps`-th step
+        // rebuilds a stale entry first, so a Codebook change is not starved.
+        let due = self.since_refresh + 1 >= self.config.segments.refresh_every_steps;
+        let work = if due && refresh.is_some() {
+            refresh
+        } else if covered < sealed {
             let pack = m.pack_for(covered + 1).ok_or_else(|| {
                 DerivedError::Inconsistent(format!("no Pack holds Seq {}", covered + 1))
             })?;
             Some(Work::Build(covered + 1, pack.last_seq))
         } else {
-            self.plan_merge(m)
-                .map(Work::Merge)
-                .or_else(|| self.plan_refresh(m))
+            self.plan_merge(m).map(Work::Merge).or(refresh)
         };
         let Some(work) = work else {
             return Ok(Step::Idle);
@@ -260,6 +268,10 @@ impl Deriver {
             Work::Merge(run) => self.merge(&shared, m, run),
             Work::Refresh(segment, builder) => self.refresh(&shared, m, segment, builder),
         }?;
+        self.since_refresh = match step {
+            Step::Refreshed { .. } => 0,
+            _ => self.since_refresh + 1,
+        };
         // Report what this step published.
         if let Some(m) = shared.manifests.current() {
             self.metrics.report(&m);
@@ -307,15 +319,23 @@ impl Deriver {
             })
     }
 
-    /// The first Segment, and the first definition on it, whose entry its builder reports stale.
-    fn plan_refresh(&self, m: &Manifest) -> Option<Work> {
-        m.segments.iter().enumerate().find_map(|(s, seg)| {
-            let b = self.builders.iter().position(|b| {
-                let def = b.definition_id();
-                b.is_stale(seg.indexes.iter().find(|i| i.definition_id == def))
-            })?;
-            Some(Work::Refresh(s, b))
-        })
+    /// How many (Segment, definition) entries their builders report stale, and the first:
+    /// the first Segment's first stale definition.
+    fn plan_refresh(&self, m: &Manifest) -> (usize, Option<Work>) {
+        let mut stale = m.segments.iter().enumerate().flat_map(|(s, seg)| {
+            self.builders
+                .iter()
+                .enumerate()
+                .filter_map(move |(b, builder)| {
+                    let def = builder.definition_id();
+                    builder
+                        .is_stale(seg.indexes.iter().find(|i| i.definition_id == def))
+                        .then_some((s, b))
+                })
+        });
+        let first = stale.next();
+        let count = first.map_or(0, |_| 1 + stale.count());
+        (count, first.map(|(s, b)| Work::Refresh(s, b)))
     }
 
     /// Visits every record of the sealed Seqs `[first, last]` in Seq order.

@@ -40,7 +40,8 @@ fn sample_codebook() -> Codebook {
 
 /// The lists of `ivf_lists.hex`: list 0 holds ordinals 0 and 4, list 1 none, list 2 ordinal 2.
 fn sample_lists() -> Vec<u8> {
-    let mut w = IvfListsWriter::new(segment_header(), 7, 2, 3, 9, 3).unwrap();
+    let mut w =
+        IvfListsWriter::new(segment_header(), 7, 2, 3, sample_codebook().crc(), 9, 3).unwrap();
     let mut out = w.header_bytes().to_vec();
     w.push(0, &[0, 0, 0, 0, 1, 2], &mut out).unwrap();
     w.push(0, &[4, 0, 0, 0, 3, 4], &mut out).unwrap();
@@ -96,6 +97,7 @@ fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
             field_id: 7,
             dims: 2,
             codebook_version: 3,
+            codebook_crc: 0xfec4_89e5,
             rowset_id: 9,
             nlist: 3,
             entry_count: 3,
@@ -251,7 +253,7 @@ fn forged_lists(patch: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
 #[test]
 fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
     let n = golden("ivf_lists.hex").len();
-    let (dir, footer) = (n - 40 - 24, n - 40);
+    let (dir, footer) = (n - IvfFooter::LEN - 24, n - IvfFooter::LEN);
     let cases: Vec<(&str, Vec<u8>)> = vec![
         (
             "list ends going back",
@@ -259,7 +261,7 @@ fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
         ),
         (
             "ends disagreeing with the entry count",
-            forged_lists(|b| b[footer + 28..footer + 32].copy_from_slice(&2u32.to_le_bytes())),
+            forged_lists(|b| b[footer + 32..footer + 36].copy_from_slice(&2u32.to_le_bytes())),
         ),
         (
             "a reserved footer word set",
@@ -278,7 +280,7 @@ fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
         ),
         (
             "more entries than a Rowset holds",
-            forged_lists(|b| b[footer + 28..footer + 32].copy_from_slice(&u32::MAX.to_le_bytes())),
+            forged_lists(|b| b[footer + 32..footer + 36].copy_from_slice(&u32::MAX.to_le_bytes())),
         ),
         (
             "a length the directory does not describe",
@@ -290,9 +292,12 @@ fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
     }
     // More lists than the limit is refused from the footer alone, before reading a directory.
     let b = forged_lists(|b| {
-        b[footer + 24..footer + 28].copy_from_slice(&(MAX_IVF_LISTS as u32 + 1).to_le_bytes())
+        b[footer + 20..footer + 24].copy_from_slice(&(MAX_IVF_LISTS as u32 + 1).to_le_bytes())
     });
-    malformed(IvfFooter::decode(&b[n - 40..]), "lists over the limit");
+    malformed(
+        IvfFooter::decode(&b[n - IvfFooter::LEN..]),
+        "lists over the limit",
+    );
     // Ordinals out of order inside a list, under a recomputed list CRC.
     let mut b = golden("ivf_lists.hex");
     b[64..68].copy_from_slice(&5u32.to_le_bytes());
@@ -313,7 +318,8 @@ fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
 
 #[test]
 fn the_ivf_writer_refuses_what_the_decoder_refuses_and_leaves_its_output_alone() {
-    let mut w = IvfListsWriter::new(segment_header(), 7, 2, 3, 9, 3).unwrap();
+    let mut w =
+        IvfListsWriter::new(segment_header(), 7, 2, 3, sample_codebook().crc(), 9, 3).unwrap();
     let mut out = Vec::new();
     w.push(1, &[5, 0, 0, 0, 1, 1], &mut out).unwrap();
     let before = out.clone();
@@ -340,14 +346,14 @@ fn the_ivf_writer_refuses_what_the_decoder_refuses_and_leaves_its_output_alone()
         (2, MAX_IVF_LISTS as u32 + 1, 1),
     ] {
         malformed(
-            IvfListsWriter::new(segment_header(), 7, dims, version, 9, nlist),
+            IvfListsWriter::new(segment_header(), 7, dims, version, 0, 9, nlist),
             "bad writer parameters",
         );
     }
     let mut pack = segment_header();
     pack.pack_id = 1;
     malformed(
-        IvfListsWriter::new(pack, 7, 2, 1, 9, 1),
+        IvfListsWriter::new(pack, 7, 2, 1, 0, 9, 1),
         "a Pack-like header",
     );
 }
@@ -402,7 +408,7 @@ proptest! {
         for (o, (l, b)) in &entries {
             lists[(*l % nlist) as usize].push((*o, vec![*b; dims as usize]));
         }
-        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 1, 1, nlist).unwrap();
+        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 1, 0, 1, nlist).unwrap();
         let mut out = w.header_bytes().to_vec();
         for (l, list) in lists.iter().enumerate() {
             // In pieces of up to two entries.
@@ -431,7 +437,7 @@ proptest! {
         let i = flip.index(lists.len() - 8);
         lists[i] = bytes.first().copied().unwrap_or(0xff);
         let n = lists.len();
-        let crc = crc32c::crc32c(&lists[n - 64..n - 8]);
+        let crc = crc32c::crc32c(&lists[n - 24 - IvfFooter::LEN..n - 8]);
         lists[n - 8..n - 4].copy_from_slice(&crc.to_le_bytes());
         if let Ok(d) = IvfDirectory::decode_file(&lists) {
             for l in 0..d.footer.nlist {
@@ -449,6 +455,142 @@ proptest! {
             let mut code = Vec::new();
             c.quantize(&[1.0, 2.0], &mut code);
             let _ = (c.assign(&[1.0, 2.0]), c.code_distance(&[1.0, 2.0], &code));
+        }
+    }
+}
+
+/// Recomputes every list CRC (by the possibly forged directory, where its spans fit) and the
+/// footer CRC, so forged content reaches the content checks behind them.
+fn fix_crcs(buf: &mut [u8]) {
+    let n = buf.len();
+    if n < FileHeader::LEN + IvfFooter::LEN {
+        return;
+    }
+    let f = &buf[n - IvfFooter::LEN..];
+    let dims = u32::from_le_bytes(f[4..8].try_into().unwrap()) as usize;
+    let nlist = u32::from_le_bytes(f[20..24].try_into().unwrap()) as usize;
+    let Some(dir_at) = (n - IvfFooter::LEN)
+        .checked_sub(8 * nlist)
+        .filter(|&d| d >= FileHeader::LEN)
+    else {
+        return;
+    };
+    let mut start = 0usize;
+    for l in 0..nlist {
+        let at = dir_at + 8 * l;
+        let end = u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
+        let (a, b) = (
+            FileHeader::LEN + start.saturating_mul(4 + dims),
+            FileHeader::LEN + end.saturating_mul(4 + dims),
+        );
+        if a <= b && b <= dir_at {
+            let crc = crc32c::crc32c(&buf[a..b]);
+            buf[at + 4..at + 8].copy_from_slice(&crc.to_le_bytes());
+        }
+        start = end;
+    }
+    let crc = crc32c::crc32c(&buf[dir_at..n - 8]);
+    buf[n - 8..n - 4].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn ties_assign_to_the_lowest_list() {
+    let c = Codebook::new(
+        collection_header(),
+        1,
+        1,
+        1,
+        vec![2.0, 0.0, 2.0],
+        vec![0.0],
+        vec![1.0],
+    )
+    .unwrap();
+    // Lists 0 and 2 are equally near 2.0.
+    assert_eq!(c.assign(&[2.0]), 0);
+    assert_eq!(c.nearest_lists(&[2.0], 3), vec![0, 2, 1]);
+}
+
+#[test]
+fn an_sq8_range_spanning_most_of_f32_is_accepted_and_decodes_within_range() {
+    // -3e38..3e38 overflows f32 as max - min, but each value it stands for is finite.
+    let step = (6e38f64 / 255.0) as f32;
+    let c = Codebook::new(
+        collection_header(),
+        1,
+        1,
+        1,
+        vec![0.0],
+        vec![-3e38],
+        vec![step],
+    )
+    .unwrap();
+    let mut code = Vec::new();
+    c.quantize(&[3e38], &mut code);
+    let back = c.dequantize(&code)[0];
+    assert!(back.is_finite() && (back - 3e38).abs() <= step);
+    assert_eq!(Codebook::decode(&c.encode().unwrap()).unwrap(), c);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
+    /// Forged lists files, every CRC fixed up, are refused or decode with ordered lists.
+    #[test]
+    fn forged_lists_with_fixed_crcs_never_panic_and_keep_lists_ordered(
+        dims in 1u32..4,
+        nlist in 1u32..6,
+        entries in proptest::collection::btree_map(0u32..50, (0u32..6, any::<u8>()), 0..20),
+        patches in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
+    ) {
+        let mut lists = vec![Vec::new(); nlist as usize];
+        for (o, (l, b)) in &entries {
+            lists[(*l % nlist) as usize].push((*o, vec![*b; dims as usize]));
+        }
+        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 1, 0, 1, nlist).unwrap();
+        let mut out = w.header_bytes().to_vec();
+        for (l, list) in lists.iter().enumerate() {
+            let bytes: Vec<u8> = list.iter()
+                .flat_map(|(o, c)| o.to_le_bytes().into_iter().chain(c.iter().copied()))
+                .collect();
+            w.push(l as u32, &bytes, &mut out).unwrap();
+        }
+        out.extend_from_slice(&w.finish());
+        for (i, b) in &patches {
+            let at = FileHeader::LEN + i.index(out.len() - FileHeader::LEN);
+            out[at] = *b;
+        }
+        fix_crcs(&mut out);
+        if let Ok(d) = IvfDirectory::decode_file(&out) {
+            for l in 0..d.footer.nlist {
+                let (offset, len) = d.list_span(l);
+                let list = d.decode_list(l, &out[offset as usize..offset as usize + len]).unwrap();
+                let o: Vec<u32> = list.entries().map(|(o, _)| o).collect();
+                prop_assert!(o.windows(2).all(|w| w[0] < w[1]));
+            }
+        }
+    }
+
+    /// Forged Codebooks, CRC fixed up, are refused or decode to a Codebook that probes,
+    /// quantizes and re-encodes to itself.
+    #[test]
+    fn forged_codebooks_with_a_fixed_crc_never_panic_and_round_trip(
+        patches in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
+        q in proptest::collection::vec(-1e30f32..1e30, 2),
+    ) {
+        let mut cb = golden("codebook.hex");
+        for (i, b) in &patches {
+            let at = FileHeader::LEN + i.index(cb.len() - 4 - FileHeader::LEN);
+            cb[at] = *b;
+        }
+        let crc_at = cb.len() - 4;
+        let crc = crc32c::crc32c(&cb[FileHeader::LEN..crc_at]);
+        cb[crc_at..].copy_from_slice(&crc.to_le_bytes());
+        if let Ok(c) = Codebook::decode(&cb) {
+            prop_assert_eq!(c.crc(), crc);
+            let q: Vec<f32> = q.iter().copied().cycle().take(c.dims() as usize).collect();
+            let mut code = Vec::new();
+            c.quantize(&q, &mut code);
+            let _ = (c.assign(&q), c.nearest_lists(&q, 100), c.code_distance(&q, &code));
+            prop_assert_eq!(Codebook::decode(&c.encode().unwrap()).unwrap(), c);
         }
     }
 }

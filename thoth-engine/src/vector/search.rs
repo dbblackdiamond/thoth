@@ -1,18 +1,19 @@
-//! Nearest-neighbour search over one pinned manifest. Per Segment: probe the `nprobe` nearest
+//! Nearest-neighbour search through one [`SearchView`]: its pin and its PK-directory snapshot.
+//! Per Segment: probe the `nprobe` nearest
 //! lists when its lists are of the manifest's Codebook, keeping the `k × rerank_factor` best
 //! approximate candidates; otherwise compare every raw vector of its Seq range exactly. A
-//! candidate is checked for being the current revision when it would enter a heap, so dead
-//! revisions never crowd out live ones. Approximate candidates are then reranked against their
-//! raw vectors.
+//! candidate is checked for being the current revision in the view when it would enter a heap,
+//! so dead revisions never crowd out live ones. Approximate candidates are then reranked
+//! against their raw vectors. A raw vector the Projection holds as invalid, or in a chunk of
+//! other dimensions, is read from the canonical record.
 //!
 //! shortcut: query memory (lists read, heaps, one decoded raw-vector chunk) is not reserved
 //! from `memory.query_bytes` yet (thoth-ng-ds2.32).
-use super::{corrupt, Definition, VectorError, VectorIndex};
-use crate::log::Shard;
-use crate::manifest::{Manifest, Pin, SegmentInfo};
+use super::{canonical_vector, corrupt, Definition, VectorError, SKIPPED};
+use crate::log::SearchView;
+use crate::manifest::{Manifest, SegmentInfo};
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
-use thoth_format::limits::MAX_VECTOR_DIMS;
 use thoth_format::{
     l2_squared, Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter,
     VectorProjection, VectorRow,
@@ -77,7 +78,12 @@ impl TopK {
         self.heap.len() < self.cap || self.heap.peek().is_some_and(|w| hit < *w)
     }
 
+    /// Keeps the `cap` smallest; a DocKey already held is not taken twice (only a forged file
+    /// lists an ordinal in two lists).
     fn push(&mut self, hit: Hit) {
+        if self.heap.iter().any(|h| h.1 == hit.1) {
+            return;
+        }
         self.heap.push(hit);
         if self.heap.len() > self.cap {
             self.heap.pop();
@@ -85,34 +91,24 @@ impl TopK {
     }
 }
 
-fn floats(row: &[u8]) -> impl Iterator<Item = f32> + '_ {
+pub(super) fn floats(row: &[u8]) -> impl Iterator<Item = f32> + '_ {
     row.chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
 }
 
-/// Drops candidates that are not the current revision, counting them, before they take a
-/// heap slot.
+/// Drops candidates that are not the current revision in the view, counting them, before they
+/// take a heap slot.
 struct Visibility<'a> {
-    shard: &'a Shard,
+    view: &'a SearchView,
     excluded: u64,
 }
 
 impl Visibility<'_> {
-    /// shortcut: a candidate is current if the PK directory names it, which reads its Put to
-    /// learn the PK. A Put no Pack holds any more was compacted away, so it is dead. A merged
-    /// Segment may hold a superseded revision whose successor is not in any Segment yet; the
-    /// directory names the successor, so it is dropped too. Visibility generations replace
-    /// this (thoth-ng-ds2.8).
     fn offer(&mut self, heap: &mut TopK, hit: Hit) -> Result<(), VectorError> {
         if !heap.admits(hit) {
             return Ok(());
         }
-        let shared = self.shard.shared();
-        let current = match shared.read_put(hit.1)? {
-            Some(rev) => shared.pk.get(&rev.pk)? == Some(hit.1),
-            None => false,
-        };
-        if current {
+        if self.view.is_current(hit.1)? {
             heap.push(hit);
         } else {
             self.excluded += 1;
@@ -121,128 +117,148 @@ impl Visibility<'_> {
     }
 }
 
-/// The raw vectors of one Projection chunk at a time, for candidates in put_seq order.
+/// Raw vectors of the definition's dims, one decoded Projection chunk at a time, for keys in
+/// put_seq order; from the canonical record where the chunk cannot hold them.
 struct RawVectors<'a> {
     d: &'a Definition,
-    m: &'a Manifest,
+    view: &'a SearchView,
     chunk: Option<(usize, Option<VectorProjection>)>,
 }
 
 impl RawVectors<'_> {
-    /// The raw vector of `key`, `None` if its Put has none of `dims`.
+    /// The raw vector of `key`, `None` if its Put has none of the definition's dims.
     ///
     /// shortcut: decodes the chunk's whole file; positioned row reads are thoth-ng-ds2.27.
-    fn get(&mut self, key: DocKey, dims: usize) -> Result<Option<Vec<f32>>, VectorError> {
-        let seq = key.put_seq;
-        let i = self.m.projections.partition_point(|c| c.last_seq < seq);
-        let Some(c) = self.m.projections.get(i).filter(|c| c.first_seq <= seq) else {
+    fn get(&mut self, key: DocKey) -> Result<Option<Vec<f32>>, VectorError> {
+        let (seq, m) = (key.put_seq, self.view.manifest());
+        let i = m.projections.partition_point(|c| c.last_seq < seq);
+        let Some(c) = m.projections.get(i).filter(|c| c.first_seq <= seq) else {
             return Ok(None);
         };
         if self.chunk.as_ref().map(|(j, _)| *j) != Some(i) {
-            self.chunk = Some((i, self.d.files.vectors(c, self.d.field_id)?));
+            self.chunk = Some((i, self.d.files.vectors(c, self.d.def.field_id)?));
         }
+        let dims = self.d.def.dims;
         let p = self.chunk.as_ref().and_then(|(_, p)| p.as_ref());
-        Ok(match p.and_then(|p| p.get(seq)) {
-            Some(VectorRow::Present(row)) if row.len() == 4 * dims => Some(floats(row).collect()),
-            _ => None,
-        })
+        match p.and_then(|p| Some((p.dims(), p.get(seq)?))) {
+            None => Ok(None),
+            Some((d, VectorRow::Present(row))) if d == dims => {
+                let v: Vec<f32> = floats(row).collect();
+                Ok(v.iter().all(|x| x.is_finite()).then_some(v))
+            }
+            // Invalid, or a chunk of other dims: the canonical record decides.
+            Some(_) => canonical(self.d, self.view, key),
+        }
     }
 }
 
-impl VectorIndex {
-    /// The `k` nearest live Revisions to `query` in the Segments of `pin`. Hybrid callers pass
-    /// the same pin to every retrieval they fuse.
-    pub fn search(
-        &self,
-        shard: &Shard,
-        pin: &Pin,
-        query: &[f32],
-        k: usize,
-    ) -> Result<VectorHits, VectorError> {
-        let d = &*self.0;
-        if query.is_empty() || query.len() > MAX_VECTOR_DIMS || !query.iter().all(|x| x.is_finite())
-        {
-            return Err(VectorError::BadQuery(
-                "a query is 1..=16384 finite values".into(),
-            ));
-        }
-        let m = pin.manifest();
-        let codebook = m
-            .codebook(d.definition_id)
-            .map(|info| d.codebook_for(info))
-            .transpose()?;
-        if let Some(cb) = codebook
-            .as_ref()
-            .filter(|cb| cb.dims() as usize != query.len())
-        {
-            return Err(VectorError::BadQuery(format!(
-                "{} dimensions, the Codebook has {}",
-                query.len(),
-                cb.dims()
-            )));
-        }
-        let mut out = VectorHits {
-            hits: Vec::new(),
-            indexed_through: m.segment_coverage(),
-            exact_segments: 0,
-            excluded: 0,
-            incomplete: false,
-        };
-        if k == 0 {
-            return Ok(out);
-        }
-        let v = &d.config.vector;
-        let probes = codebook
-            .as_ref()
-            .map(|cb| cb.nearest_lists(query, v.nprobe.min(cb.nlist()) as usize));
-        let mut approx = TopK::new(k.saturating_mul(v.rerank_factor as usize));
-        let mut exact = TopK::new(k);
-        let mut vis = Visibility { shard, excluded: 0 };
-        let mut raw = RawVectors { d, m, chunk: None };
-        for s in &m.segments {
-            let lists = codebook.as_ref().and_then(|cb| {
-                let suffix = super::lists_suffix(cb.version);
-                let i = s
-                    .indexes
-                    .iter()
-                    .find(|i| i.definition_id == d.definition_id)?;
-                i.files.iter().find(|f| f.ends_with(&suffix))
-            });
-            match (lists, &codebook, &probes) {
-                (Some(rel), Some(cb), Some(probes)) => {
-                    probe(d, m, s, rel, cb, probes, query, &mut approx, &mut vis)?
-                }
-                _ => {
-                    out.exact_segments += 1;
-                    scan(d, m, s, query, &mut exact, &mut vis)?;
-                }
-            }
-        }
-        let mut candidates = approx.heap.into_vec();
-        candidates.sort_unstable_by_key(|h| h.1.put_seq);
-        for Hit(_, key) in candidates {
-            let Some(row) = raw.get(key, query.len())? else {
-                return Err(VectorError::Inconsistent(format!(
-                    "IVF lists name {key:?}, whose raw vector is missing"
-                )));
-            };
-            let hit = Hit(l2_squared(query, &row), key);
-            if exact.admits(hit) {
-                exact.push(hit);
-            }
-        }
-        let mut hits = exact.heap.into_sorted_vec();
-        // Only a forged file lists an ordinal twice; the same DocKey has the same distance.
-        hits.dedup_by_key(|h| h.1);
-        out.hits = hits.into_iter().map(|Hit(dist, key)| (key, dist)).collect();
-        out.excluded = vis.excluded;
-        out.incomplete = out.hits.len() < k
-            && codebook
-                .as_ref()
-                .zip(probes.as_ref())
-                .is_some_and(|(cb, p)| (p.len() as u32) < cb.nlist());
-        Ok(out)
+/// The DocKey of a put_seq of this Shard.
+pub(super) fn key(m: &Manifest, put_seq: u64) -> DocKey {
+    DocKey {
+        origin_shard_id: m.shard_id,
+        put_seq,
     }
+}
+
+/// `key`'s vector of the definition's dims from its canonical record.
+pub(super) fn canonical(
+    d: &Definition,
+    view: &SearchView,
+    key: DocKey,
+) -> Result<Option<Vec<f32>>, VectorError> {
+    let Some(put) = view.read_put(key)? else {
+        return Ok(None);
+    };
+    Ok(canonical_vector(&put.vectors, d.def.field_id, d.def.dims).map(<[f32]>::to_vec))
+}
+
+/// The `k` nearest live Revisions to `query` in the Segments of `view`. Hybrid callers pass the
+/// same view to every retrieval they fuse.
+pub(super) fn search(
+    d: &Definition,
+    view: &SearchView,
+    query: &[f32],
+    k: usize,
+) -> Result<VectorHits, VectorError> {
+    if query.len() != d.def.dims as usize || !query.iter().all(|x| x.is_finite()) {
+        return Err(VectorError::BadQuery(format!(
+            "a query is {} finite values, not {}",
+            d.def.dims,
+            query.len()
+        )));
+    }
+    let m = view.manifest();
+    let codebook = m
+        .codebook(d.def.definition_id)
+        .map(|info| d.codebook_for(info))
+        .transpose()?;
+    let mut out = VectorHits {
+        hits: Vec::new(),
+        indexed_through: m.segment_coverage(),
+        exact_segments: 0,
+        excluded: 0,
+        incomplete: false,
+    };
+    if k == 0 {
+        return Ok(out);
+    }
+    let v = &d.config.vector;
+    let probes = codebook
+        .as_ref()
+        .map(|cb| cb.nearest_lists(query, v.nprobe.min(cb.nlist()) as usize));
+    let mut approx = TopK::new(k.saturating_mul(v.rerank_factor as usize));
+    let mut exact = TopK::new(k);
+    let mut vis = Visibility { view, excluded: 0 };
+    for s in &m.segments {
+        let lists = codebook.as_ref().and_then(|cb| {
+            let suffix = super::lists_suffix(cb.version);
+            let i = s
+                .indexes
+                .iter()
+                .find(|i| i.definition_id == d.def.definition_id)?;
+            i.files.iter().find(|f| f.ends_with(&suffix))
+        });
+        match (lists, &codebook, &probes) {
+            (Some(rel), Some(cb), Some(probes)) => {
+                probe(d, m, s, rel, cb, probes, query, &mut approx, &mut vis)?
+            }
+            _ => {
+                out.exact_segments += 1;
+                scan(d, view, s, query, &mut exact, &mut vis)?;
+            }
+        }
+    }
+    let mut candidates = approx.heap.into_vec();
+    candidates.sort_unstable_by_key(|h| h.1.put_seq);
+    let mut raw = RawVectors {
+        d,
+        view,
+        chunk: None,
+    };
+    for Hit(_, key) in candidates {
+        let Some(row) = raw.get(key)? else {
+            return Err(VectorError::Inconsistent(format!(
+                "IVF lists name {key:?}, whose raw vector is missing"
+            )));
+        };
+        let hit = Hit(l2_squared(query, &row), key);
+        if exact.admits(hit) {
+            exact.push(hit);
+        }
+    }
+    out.hits = exact
+        .heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Hit(dist, key)| (key, dist))
+        .collect();
+    out.excluded = vis.excluded;
+    out.incomplete = out.hits.len() < k
+        && codebook
+            .as_ref()
+            .zip(probes.as_ref())
+            .is_some_and(|(cb, p)| (p.len() as u32) < cb.nlist());
+    Ok(out)
 }
 
 /// Reads one Segment's lists directory, checked against the Segment and the Codebook.
@@ -287,7 +303,8 @@ fn open_lists(
         ..d.shard_header
     };
     if *h != mine
-        || (f.field_id, f.rowset_id, f.codebook_version) != (d.field_id, s.rowset_id, cb.version)
+        || (f.field_id, f.rowset_id) != (d.def.field_id, s.rowset_id)
+        || (f.codebook_version, f.codebook_crc) != (cb.version, cb.crc())
         || (f.dims, f.nlist) != (cb.dims(), cb.nlist())
         || u64::from(f.entry_count) > doc_keys
     {
@@ -338,42 +355,83 @@ fn probe(
     Ok(())
 }
 
-/// Every raw vector of the Segment's Seq range, compared exactly. Revisions a merge dropped
-/// from the Rowset are dead, so the visibility check drops them like any other.
+/// Every raw vector of the Segment's Seq range, compared exactly: rows of the definition's
+/// dims, and invalid rows read from the canonical record. Non-finite vectors are skipped and
+/// counted. Revisions a merge dropped from the Rowset are dead, so the visibility check drops
+/// them like any other.
 fn scan(
     d: &Definition,
-    m: &Manifest,
+    view: &SearchView,
     s: &SegmentInfo,
     query: &[f32],
     exact: &mut TopK,
     vis: &mut Visibility<'_>,
 ) -> Result<(), VectorError> {
+    let (m, field) = (view.manifest(), d.def.field_id);
     let chunks = m.projections.iter().filter(|c| {
-        c.first_seq >= s.first_seq
-            && c.last_seq <= s.last_seq
-            && c.vector_fields.contains(&d.field_id)
+        c.first_seq >= s.first_seq && c.last_seq <= s.last_seq && c.vector_fields.contains(&field)
     });
+    let key = |put_seq| key(m, put_seq);
+    let mut offer = |vis: &mut Visibility<'_>, put_seq, v: &[f32]| {
+        if !v.iter().all(|x| x.is_finite()) {
+            metrics::counter!(SKIPPED).increment(1);
+            return Ok(());
+        }
+        let dist = l2_squared(query, v);
+        if !exact.may_admit(dist) {
+            return Ok(());
+        }
+        vis.offer(exact, Hit(dist, key(put_seq)))
+    };
     let mut values = Vec::with_capacity(query.len());
     for c in chunks {
-        let Some(p) = d.files.vectors(c, d.field_id)? else {
+        let Some(p) = d.files.vectors(c, field)? else {
             continue;
         };
-        if p.dims() as usize != query.len() {
-            continue;
-        }
-        for (put_seq, row) in p.rows() {
-            values.clear();
-            values.extend(floats(row));
-            let dist = l2_squared(query, &values);
-            if !exact.may_admit(dist) {
-                continue;
+        if p.dims() == d.def.dims {
+            for (put_seq, row) in p.rows() {
+                values.clear();
+                values.extend(floats(row));
+                offer(vis, put_seq, &values)?;
             }
-            let key = DocKey {
-                origin_shard_id: m.shard_id,
-                put_seq,
-            };
-            vis.offer(exact, Hit(dist, key))?;
+        } else {
+            // The chunk's first vector, and every present row with it, is of other dims.
+            metrics::counter!(SKIPPED).increment(p.rows().count() as u64);
+        }
+        // Rows of other dims than the chunk's first vector are invalid there, and may be ours.
+        for put_seq in p.invalid_rows() {
+            if let Some(v) = canonical(d, view, key(put_seq))? {
+                offer(vis, put_seq, &v)?;
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(put_seq: u64) -> DocKey {
+        DocKey {
+            origin_shard_id: 1,
+            put_seq,
+        }
+    }
+
+    #[test]
+    fn a_full_heap_admits_an_equal_distance_with_a_smaller_doc_key_and_holds_each_key_once() {
+        let mut top = TopK::new(1);
+        top.push(Hit(1.0, key(5)));
+        assert!(top.may_admit(1.0), "a tie may still win on its DocKey");
+        assert!(!top.may_admit(1.5));
+        assert!(top.admits(Hit(1.0, key(3))));
+        assert!(!top.admits(Hit(1.0, key(7))));
+        top.push(Hit(1.0, key(3)));
+        assert_eq!(top.heap.peek(), Some(&Hit(1.0, key(3))));
+        let mut two = TopK::new(2);
+        two.push(Hit(1.0, key(3)));
+        two.push(Hit(1.0, key(3)));
+        assert_eq!(two.heap.len(), 1);
+    }
 }

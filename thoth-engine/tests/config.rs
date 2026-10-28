@@ -220,6 +220,15 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("vector.kmeans_iterations", |c| {
             c.vector.kmeans_iterations = 0
         }),
+        ("vector.sq8_clip_fraction", |c| {
+            c.vector.sq8_clip_fraction = 0.5
+        }),
+        ("vector.sq8_clip_fraction", |c| {
+            c.vector.sq8_clip_fraction = -0.1
+        }),
+        ("segments.refresh_every_steps", |c| {
+            c.segments.refresh_every_steps = 0
+        }),
         ("search.rrf_k", |c| c.search.rrf_k = 0),
         ("search.freshness_target", |c| {
             c.search.freshness_target = Duration::ZERO

@@ -11,9 +11,11 @@
 //! IVF lists: `FileHeader(PDSI) | list* | directory | footer`, the header naming the Segment's
 //! origin Shard and first Seq. List `i` is its entries `(ordinal u32 | code dims × u8)`, ordinals
 //! strictly increasing. The directory is `(end u32 | crc32c u32)` per list: `end` counts the
-//! entries through list `i`, the CRC covers list `i`'s bytes. The 40-byte footer is
-//! `field_id u16 | reserved u16 | dims u32 | codebook_version u64 | rowset_id u64 | nlist u32 |
-//! entry_count u32 | crc32c u32 | "PDIE"`, the CRC over the directory and footer bytes `0..32`.
+//! entries through list `i`, the CRC covers list `i`'s bytes. The 44-byte footer is
+//! `field_id u16 | reserved u16 | dims u32 | codebook_version u64 | codebook_crc32c u32 |
+//! nlist u32 | rowset_id u64 | entry_count u32 | crc32c u32 | "PDIE"`, the CRC over the
+//! directory and footer bytes `0..36`. `codebook_crc32c` is the body CRC of the Codebook the
+//! lists were built with, so lists are never read with another Codebook of the same version.
 //! A reader reads the footer and directory, then only the lists it probes.
 use crate::codec::{check_crc, check_magic, Reader};
 use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS};
@@ -56,6 +58,8 @@ pub struct Codebook {
     centroids: Vec<f32>,
     sq_min: Vec<f32>,
     sq_step: Vec<f32>,
+    /// CRC of the encoded body: names this Codebook's content.
+    crc: u32,
 }
 
 const CODEBOOK_FIXED: usize = 2 + 1 + 1 + 4 + 8 + 4 + 4;
@@ -71,7 +75,7 @@ impl Codebook {
         sq_min: Vec<f32>,
         sq_step: Vec<f32>,
     ) -> Result<Self, FormatError> {
-        let c = Self {
+        let mut c = Self {
             header,
             field_id,
             version,
@@ -80,9 +84,16 @@ impl Codebook {
             centroids,
             sq_min,
             sq_step,
+            crc: 0,
         };
         c.check()?;
+        c.crc = crc32c::crc32c(&c.body());
         Ok(c)
+    }
+
+    /// The CRC32C of the encoded body, as the file stores it.
+    pub fn crc(&self) -> u32 {
+        self.crc
     }
 
     fn check(&self) -> Result<(), FormatError> {
@@ -118,7 +129,7 @@ impl Codebook {
             .sq_min
             .iter()
             .zip(&self.sq_step)
-            .all(|(m, s)| *s >= 0.0 && (m + 255.0 * s).is_finite());
+            .all(|(m, s)| *s >= 0.0 && sq8_value(*m, *s, 255).is_finite());
         if !range_ok {
             return malformed("SQ8 step negative or its range not finite");
         }
@@ -185,7 +196,7 @@ impl Codebook {
         code.iter()
             .zip(&self.sq_min)
             .zip(&self.sq_step)
-            .map(|((c, m), s)| m + f32::from(*c) * s)
+            .map(|((c, m), s)| sq8_value(*m, *s, *c))
             .collect()
     }
 
@@ -195,7 +206,7 @@ impl Codebook {
             .zip(code)
             .zip(self.sq_min.iter().zip(&self.sq_step))
             .map(|((x, c), (m, s))| {
-                let d = x - (m + f32::from(*c) * s);
+                let d = x - sq8_value(*m, *s, *c);
                 d * d
             })
             .sum()
@@ -204,7 +215,15 @@ impl Codebook {
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         self.check()?;
         let mut out = self.header.encode(FileKind::Codebook).to_vec();
-        let body = out.len();
+        out.extend_from_slice(&self.body());
+        out.extend_from_slice(&self.crc.to_le_bytes());
+        Ok(out)
+    }
+
+    fn body(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            CODEBOOK_FIXED + 4 * (self.centroids.len() + 2 * self.dims as usize),
+        );
         out.extend_from_slice(&self.field_id.to_le_bytes());
         out.push(self.metric.id());
         out.push(0);
@@ -220,9 +239,7 @@ impl Codebook {
         {
             out.extend_from_slice(&f.to_le_bytes());
         }
-        let crc = crc32c::crc32c(&out[body..]);
-        out.extend_from_slice(&crc.to_le_bytes());
-        Ok(out)
+        out
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, FormatError> {
@@ -235,14 +252,12 @@ impl Codebook {
             });
         }
         let body = &buf[FileHeader::LEN..buf.len() - 4];
-        check_crc(
-            body,
-            u32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap()),
-        )?;
-        Self::decode_body(header, body).map_err(behind_crc)
+        let crc = u32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap());
+        check_crc(body, crc)?;
+        Self::decode_body(header, body, crc).map_err(behind_crc)
     }
 
-    fn decode_body(header: FileHeader, body: &[u8]) -> Result<Self, FormatError> {
+    fn decode_body(header: FileHeader, body: &[u8], crc: u32) -> Result<Self, FormatError> {
         let mut r = Reader::new(body);
         let field_id = r.u16()?;
         let metric = match r.u8()? {
@@ -281,10 +296,17 @@ impl Codebook {
             centroids,
             sq_min,
             sq_step,
+            crc,
         };
         c.check()?;
         Ok(c)
     }
+}
+
+/// The value SQ8 code `c` stands for, computed in f64 so a range near f32's limits stays exact
+/// up to the final rounding.
+fn sq8_value(min: f32, step: f32, c: u8) -> f32 {
+    (f64::from(min) + f64::from(c) * f64::from(step)) as f32
 }
 
 /// The fixed tail of an IVF lists file.
@@ -293,15 +315,18 @@ pub struct IvfFooter {
     pub field_id: u16,
     pub dims: u32,
     pub codebook_version: u64,
-    pub rowset_id: u64,
+    pub codebook_crc: u32,
     pub nlist: u32,
+    pub rowset_id: u64,
     pub entry_count: u32,
 }
 
 const FOOTER_MAGIC: [u8; 4] = *b"PDIE";
+/// Footer bytes under its CRC.
+const HEAD: usize = 36;
 
 impl IvfFooter {
-    pub const LEN: usize = 40;
+    pub const LEN: usize = 44;
 
     /// Bytes of one entry: ordinal and code.
     pub fn entry_len(&self) -> usize {
@@ -330,14 +355,15 @@ impl IvfFooter {
     }
 
     /// The footer bytes up to the CRC.
-    fn head(&self) -> [u8; 32] {
-        let mut out = Vec::with_capacity(32);
+    fn head(&self) -> [u8; HEAD] {
+        let mut out = Vec::with_capacity(HEAD);
         out.extend_from_slice(&self.field_id.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&self.dims.to_le_bytes());
         out.extend_from_slice(&self.codebook_version.to_le_bytes());
-        out.extend_from_slice(&self.rowset_id.to_le_bytes());
+        out.extend_from_slice(&self.codebook_crc.to_le_bytes());
         out.extend_from_slice(&self.nlist.to_le_bytes());
+        out.extend_from_slice(&self.rowset_id.to_le_bytes());
         out.extend_from_slice(&self.entry_count.to_le_bytes());
         out.try_into().unwrap()
     }
@@ -350,8 +376,9 @@ impl IvfFooter {
         let reserved = r.u16()?;
         let dims = r.u32()?;
         let codebook_version = r.u64()?;
-        let rowset_id = r.u64()?;
+        let codebook_crc = r.u32()?;
         let nlist = r.u32()?;
+        let rowset_id = r.u64()?;
         let entry_count = r.u32()?;
         let _crc = r.u32()?;
         check_magic(r.array()?, FOOTER_MAGIC)?;
@@ -363,8 +390,9 @@ impl IvfFooter {
             field_id,
             dims,
             codebook_version,
-            rowset_id,
+            codebook_crc,
             nlist,
+            rowset_id,
             entry_count,
         };
         f.check()?;
@@ -427,8 +455,12 @@ impl IvfDirectory {
                 available: tail.len(),
             });
         }
-        let stored = u32::from_le_bytes(tail[footer_at + 32..footer_at + 36].try_into().unwrap());
-        check_crc(&tail[..footer_at + 32], stored)?;
+        let stored = u32::from_le_bytes(
+            tail[footer_at + HEAD..footer_at + HEAD + 4]
+                .try_into()
+                .unwrap(),
+        );
+        check_crc(&tail[..footer_at + HEAD], stored)?;
         let mut r = Reader::new(&tail[..footer_at]);
         let (mut ends, mut crcs) = (Vec::new(), Vec::new());
         let mut prev = 0;
@@ -549,6 +581,7 @@ impl IvfListsWriter {
         field_id: u16,
         dims: u32,
         codebook_version: u64,
+        codebook_crc: u32,
         rowset_id: u64,
         nlist: u32,
     ) -> Result<Self, FormatError> {
@@ -557,8 +590,9 @@ impl IvfListsWriter {
             field_id,
             dims,
             codebook_version,
-            rowset_id,
+            codebook_crc,
             nlist,
+            rowset_id,
             entry_count: 0,
         };
         footer.check()?;

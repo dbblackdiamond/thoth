@@ -108,8 +108,9 @@ pub(crate) fn kmeans(
             } else {
                 let far = (0..n).max_by(|a, b| dist[*a].total_cmp(&dist[*b])).unwrap();
                 c.copy_from_slice(row(far));
+                // Not taken again this round. Its assignment stays stale, so the next round
+                // sees it move and recomputes every centroid.
                 dist[far] = 0.0;
-                assign[far] = l as u32;
             }
         }
     }
@@ -127,17 +128,23 @@ fn nearest(centroids: &[f32], dims: usize, v: &[f32]) -> (u32, f32) {
     best
 }
 
-/// Per-dimension minimum and SQ8 step over the sample: 256 levels span each dimension's range.
-pub(crate) fn sq8_range(sample: &[f32], dims: usize) -> (Vec<f32>, Vec<f32>) {
-    let mut lo = vec![f32::INFINITY; dims];
-    let mut hi = vec![f32::NEG_INFINITY; dims];
-    for row in sample.chunks_exact(dims) {
-        for d in 0..dims {
-            lo[d] = lo[d].min(row[d]);
-            hi[d] = hi[d].max(row[d]);
-        }
+/// Per-dimension minimum and SQ8 step over a sample of finite rows: 256 levels span each
+/// dimension's range between the `clip` and `1 - clip` quantiles, so a few outliers do not
+/// widen every step (they quantize to the range's ends). The width is computed in f64, so a
+/// range spanning most of f32 still yields a finite step.
+pub(crate) fn sq8_range(sample: &[f32], dims: usize, clip: f64) -> (Vec<f32>, Vec<f32>) {
+    let n = sample.len() / dims;
+    let cut = ((n.saturating_sub(1)) as f64 * clip) as usize;
+    let mut column = Vec::with_capacity(n);
+    let (mut lo, mut step) = (Vec::with_capacity(dims), Vec::with_capacity(dims));
+    for d in 0..dims {
+        column.clear();
+        column.extend(sample.chunks_exact(dims).map(|row| row[d]));
+        let l = *column.select_nth_unstable_by(cut, f32::total_cmp).1;
+        let h = *column.select_nth_unstable_by(n - 1 - cut, f32::total_cmp).1;
+        lo.push(l);
+        step.push(((f64::from(h) - f64::from(l)) / 255.0) as f32);
     }
-    let step = lo.iter().zip(&hi).map(|(l, h)| (h - l) / 255.0).collect();
     (lo, step)
 }
 
@@ -186,5 +193,46 @@ mod tests {
             (30..=70).contains(&late),
             "{late} of 100 from the second half"
         );
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn lists_left_empty_by_the_seeds_take_the_farthest_rows() {
+        // Every seed is very likely a copy of A, so two lists start empty.
+        let mut sample = vec![0.0f32; 2 * 100];
+        sample.extend([100.0, 0.0, 0.0, 100.0]);
+        let mut rng = Rng::new(5);
+        let c = kmeans(&sample, 2, 3, 10, &mut rng);
+        let mut found: Vec<(i32, i32)> = c
+            .chunks_exact(2)
+            .map(|p| (p[0].round() as i32, p[1].round() as i32))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![(0, 0), (0, 100), (100, 0)],
+            "distinct centroids"
+        );
+    }
+
+    #[test]
+    fn sq8_spans_256_levels_between_the_clip_quantiles() {
+        let col: Vec<f32> = (0..=255).map(|x| x as f32).collect();
+        let (lo, step) = sq8_range(&col, 1, 0.0);
+        assert_eq!((lo[0], step[0]), (0.0, 1.0));
+        // One far outlier among 1,001 values: clipping 0.1% at each end drops one value at
+        // each end, the outlier with it, so the step stays near 1.
+        let mut col: Vec<f32> = (0..1000).map(|x| x as f32 * 0.255).collect();
+        col.push(1e30);
+        let (lo, step) = sq8_range(&col, 1, 0.001);
+        assert_eq!(lo[0], 0.255);
+        assert!((0.99..1.0).contains(&step[0]), "{}", step[0]);
+        // Finite values spanning most of f32 give a finite step.
+        let (lo, step) = sq8_range(&[-3e38, 3e38], 1, 0.001);
+        assert!(lo[0].is_finite() && step[0].is_finite() && step[0] > 0.0);
     }
 }

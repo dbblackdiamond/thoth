@@ -21,8 +21,9 @@ fb ee fd 3e                                        # header crc32c = 0x3efdeefb
 00 00                                              # reserved u16
 02 00 00 00                                        # dims u32 = 2
 03 00 00 00 00 00 00 00                            # codebook_version u64 = 3
-09 00 00 00 00 00 00 00                            # rowset_id u64 = 9
+e5 89 c4 fe                                        # codebook_crc32c u32 = 0xfec489e5: the body CRC of codebook.hex
 03 00 00 00                                        # nlist u32 = 3
+09 00 00 00 00 00 00 00                            # rowset_id u64 = 9
 03 00 00 00                                        # entry_count u32 = 3
-48 23 38 0e                                        # crc32c over the directory and footer bytes 0..32 = 0x0e382348
+52 be 5c e8                                        # crc32c over the directory and footer bytes 0..36 = 0xe85cbe52
 50 44 49 45                                        # footer magic "PDIE"
