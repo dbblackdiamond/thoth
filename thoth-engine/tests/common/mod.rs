@@ -123,10 +123,23 @@ pub fn committed(shard: &Shard) -> Vec<Committed> {
     regroup(records)
 }
 
+/// Every committed Batch from `from_seq`, a BatchStart's Seq, on.
+pub fn committed_from(shard: &Shard, from_seq: u64) -> Vec<Committed> {
+    let mut records = Vec::new();
+    shard
+        .replay(from_seq, |r: &LogRecord| records.push(r.clone()))
+        .unwrap();
+    regroup_from(records, from_seq - 1)
+}
+
 pub fn regroup(records: Vec<LogRecord>) -> Vec<Committed> {
+    regroup_from(records, 0)
+}
+
+/// Regroups records that follow Seq `prev_seq`.
+pub fn regroup_from(records: Vec<LogRecord>, mut prev_seq: u64) -> Vec<Committed> {
     let mut out: Vec<Committed> = Vec::new();
     let mut open: Option<Committed> = None;
-    let mut prev_seq = 0;
     for r in records {
         assert_eq!(r.seq, prev_seq + 1, "replayed Seqs are consecutive");
         prev_seq = r.seq;
