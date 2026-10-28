@@ -238,7 +238,7 @@ impl Writer {
             }
         }
         let (ops, pk, engine) = (&self.shared.ops, &self.shared.pk, &self.shared.engine);
-        engine.wait_for_room();
+        engine.wait_for_room()?;
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, committed.seq);
         pk.stage(&mut batch, &writes, committed.seq);
@@ -291,7 +291,9 @@ impl Writer {
         if self.sweep_pending || due {
             // One bounded batch per tick, so a large expiry backlog never stalls a group commit.
             let limit = log.op_id_sweep_batch_entries as usize;
+            self.shared.engine.wait_for_room()?;
             let (swept, examined) = self.shared.ops.sweep(now, limit)?;
+            self.shared.engine.note_batch();
             self.metrics.ops_swept.increment(swept as u64);
             if examined > 0 {
                 self.metrics.ops_sweep_batch.record(examined as f64);

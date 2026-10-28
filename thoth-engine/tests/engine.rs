@@ -230,7 +230,7 @@ fn reopening_an_engine_catches_each_shard_up_on_its_own() {
 }
 
 #[test]
-fn a_crash_in_one_shards_commit_leaves_the_others_committed_prefix_alone() {
+fn a_failed_writer_in_one_shard_leaves_the_others_committed_prefix_alone() {
     for point in ["commit.appended", "commit.synced", "commit.recorded"] {
         let m = multi(small_config());
         let fault = Arc::new(thoth_engine::fs::FaultFs::new(unsynced_fs()));
@@ -305,14 +305,32 @@ fn each_shards_pk_directory_seq_follows_only_its_own_flushes() {
         append(&b, &format!("b-{i}"), batch("b", i, 2, 64)).unwrap();
         assert!(b.pk_directory_seq() <= b.committed_seq());
     }
+    // A's flushes advance A's watermark only: B's small memtable is never the largest, so B
+    // has no table yet and its watermark stays where open put it.
+    eventually("A's watermark advances with its own flushes", || {
+        a.pk_directory_seq() > 0
+    });
+    assert_eq!(b.pk_directory_seq(), 0, "A's flushes moved B's watermark");
     append(&b, "b-big", batch("b-big", 0, 200, 200)).unwrap();
     // B's watermark reaches exactly its own committed Seq, whatever A committed meanwhile.
     eventually("B's watermark covers all of B", || {
         b.pk_directory_seq() == b.committed_seq()
     });
-    eventually("A's watermark advances with its own flushes", || {
-        a.pk_directory_seq() > 0
-    });
+    // B's later Batches sit in its memtable while A's flushes go on: B's watermark stays at
+    // the Batch its own last flush covered.
+    let flushed = b.pk_directory_seq();
+    for i in 0..5 {
+        append(&b, &format!("b-tail-{i}"), batch("b-tail", i, 2, 64)).unwrap();
+    }
+    let a_seq = a.pk_directory_seq();
+    eventually("A flushes again", || a.pk_directory_seq() > a_seq);
+    std::thread::sleep(m.config.log.maintenance_interval * 10);
+    assert_eq!(
+        b.pk_directory_seq(),
+        flushed,
+        "B's unflushed Batches counted durable"
+    );
+    assert!(flushed < b.committed_seq());
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let written = writer_a.join().unwrap();
     assert!(a.pk_directory_seq() <= a.committed_seq());
@@ -357,6 +375,153 @@ fn the_memtable_budget_holds_for_all_shards_together() {
         },
     );
     assert!(telemetry.snapshot().pool_bytes(Pool::Memtable).unwrap() > 0);
+}
+
+#[test]
+fn a_copy_of_a_running_engine_recovers_every_shards_acknowledged_batches() {
+    let m = multi(small_config());
+    let copy = m.base.join("copy");
+    let engine = m.engine();
+    let shards: Vec<_> = (1..=2)
+        .map(|id| Arc::new(m.shard(&engine, unsynced_fs(), id)))
+        .collect();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = shards
+        .iter()
+        .map(|s| {
+            let (s, stop) = (s.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut acks = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let op = format!("op-{}", acks.len());
+                    acks.push(append(&s, &op, vec![put(&op, op.as_bytes())]).unwrap());
+                }
+                acks
+            })
+        })
+        .collect();
+    eventually("both Shards committed some Batches", || {
+        shards.iter().all(|s| s.committed_seq() > 30)
+    });
+    // The shared Database is copied while both writers append: no clean close, and its
+    // journal's tail is whatever the OS held at that moment, possibly torn.
+    copy_dir(&m.base.join("directories"), &copy.join("directories"));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let acks: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+    // The logs are copied after the writers stop, so they hold every acknowledged Batch.
+    for id in 1..=2 {
+        copy_dir(&m.root(id), &copy.join(format!("shard-{id}")));
+    }
+    drop(shards);
+    drop(engine);
+
+    let engine = Engine::open(&copy.join("directories"), m.config.clone()).unwrap();
+    for (id, acks) in (1..=2).zip(acks) {
+        let root = copy.join(format!("shard-{id}"));
+        let shard = engine
+            .open_shard(unsynced_fs(), &root, identity(id), m.clock.clone())
+            .unwrap();
+        assert_eq!(committed(&shard).len(), acks.len(), "Shard {id}");
+        for (i, ack) in acks.iter().enumerate() {
+            let op = format!("op-{i}");
+            assert_eq!(
+                append(&shard, &op, vec![put(&op, op.as_bytes())]).unwrap(),
+                *ack,
+                "Shard {id}: a retry dedupes after catch-up"
+            );
+            assert_eq!(get(&shard, &op).payload, op.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn closing_shards_flushes_their_memtables_so_open_close_cycles_stay_within_budget() {
+    let mut config = small_config();
+    config.memory.memtable_bytes = 128 * 1024;
+    config.memory.op_cache_bytes = 256 * 1024;
+    config.validate().unwrap();
+    let m = multi(config.clone());
+    let engine = m.engine();
+    let bound = config.memory.memtable_bytes + config.memory.op_cache_bytes / 2;
+    for id in 0..10 {
+        let shard = m.shard(&engine, unsynced_fs(), id);
+        // About a third of the PK memtable budget each: nothing rotates while it is open, and
+        // a few closed Shards' worth would already pass the bound if they stayed resident.
+        for i in 0..20 {
+            let batch = (0..20)
+                .map(|j| put(&format!("pk-{i}-{j}-{}", "k".repeat(64)), &[7u8; 8]))
+                .collect();
+            append(&shard, &format!("op-{i}"), batch).unwrap();
+        }
+        drop(shard);
+    }
+    eventually("closed Shards' memtables flushed", || {
+        engine.write_buffer_bytes() <= bound
+    });
+}
+
+/// Makes every directory under `root` read-only (or writable again), so fjall cannot create
+/// table files: its flush worker fails and poisons the Database. Returns false when the
+/// process may write anyway (root), so the test cannot make fjall fail.
+fn set_read_only(root: &std::path::Path, read_only: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(dir: &std::path::Path, mode: u32) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                walk(&entry.path(), mode);
+            }
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    if read_only {
+        walk(root, 0o555);
+        std::fs::write(root.join("probe"), b"").is_err()
+    } else {
+        // Parents first, so the walk can list them.
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        walk(root, 0o755);
+        true
+    }
+}
+
+#[test]
+fn a_poisoned_database_fails_every_shards_writer() {
+    let mut config = small_config();
+    config.memory.memtable_bytes = 64 * 1024;
+    config.validate().unwrap();
+    let m = multi(config);
+    let engine = m.engine();
+    let a = m.shard(&engine, unsynced_fs(), 1);
+    let b = m.shard(&engine, unsynced_fs(), 2);
+    append(&b, "b-0", vec![put("b-0", b"b")]).unwrap();
+    let directories = m.base.join("directories");
+    if !set_read_only(&directories, true) {
+        set_read_only(&directories, false);
+        eprintln!("skipped: this process writes to read-only directories");
+        return;
+    }
+    // A's Batches overflow the memtable budget; the flush cannot create its table, and the
+    // worker's failure poisons the whole Database.
+    let mut failed = false;
+    for i in 0..500 {
+        let batch = (0..20)
+            .map(|j| put(&format!("a-{i}-{j}-{}", "k".repeat(64)), b"a"))
+            .collect();
+        if append(&a, &format!("a-{i}"), batch).is_err() {
+            failed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let b_result = append(&b, "b-1", vec![put("b-1", b"b")]);
+    set_read_only(&directories, false);
+    assert!(failed, "A's writer never failed");
+    assert!(
+        matches!(b_result, Err(thoth_engine::log::AppendError::Failed(_))),
+        "B's writer shares the poisoned Database: {b_result:?}"
+    );
 }
 
 fn get(shard: &Shard, pk: &str) -> thoth_engine::log::Revision {
