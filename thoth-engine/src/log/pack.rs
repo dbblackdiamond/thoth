@@ -261,6 +261,11 @@ impl PackBlocks {
         }
     }
 
+    /// Moves to the block at `offset`, as a `.dir` entry names it.
+    pub fn seek(&mut self, offset: u64) {
+        self.pos = offset;
+    }
+
     /// Reads, verifies and decompresses the block whose header [`PackBlocks::next_header`] just
     /// returned.
     pub fn read(&mut self, block: &BlockHeader) -> Result<Vec<u8>, LogError> {
@@ -376,8 +381,6 @@ impl FrameKind {
 /// A Pack written to its staged names and synced, not yet renamed into place.
 pub(crate) struct Built {
     pub info: PackInfo,
-    /// Puts in the Pack.
-    pub puts: u64,
     /// Most bytes the builder and its reader held at once.
     pub peak: usize,
 }
@@ -394,7 +397,6 @@ pub(crate) struct PackBuilder<'a> {
     block_first_put: u64,
     entries: Vec<DirEntry>,
     footer: SealFooter,
-    puts: u64,
     /// The seal reports its buffers here; compaction reserves its own bytes before each block.
     pool: Option<&'a PoolHold>,
     /// Bytes the caller's frame reader holds right now.
@@ -438,7 +440,6 @@ impl<'a> PackBuilder<'a> {
                 max_committed_at_ms: 0,
                 block_count: 0,
             },
-            puts: 0,
             pool,
             reader_bytes: 0,
             peak: 0,
@@ -491,7 +492,6 @@ impl<'a> PackBuilder<'a> {
                 f.min_put_seq = put_seq;
             }
             f.max_put_seq = put_seq;
-            self.puts += 1;
         }
         if frame.len() as u64 > max {
             // An oversized record is its own block, written straight from the reader's buffer so
@@ -596,7 +596,6 @@ impl<'a> PackBuilder<'a> {
                 bytes,
                 max_committed_at_ms: footer.max_committed_at_ms,
             },
-            puts: self.puts,
             peak: self.peak,
         })
     }

@@ -18,6 +18,8 @@ compaction:
   small_pack_count_trigger: 8         # ...or once 8 small seq-adjacent Packs exist
   small_pack_max_bytes: 67108864      # 64 MiB counts as small
   interval: 10s                       # background trigger check; 0s disables the worker
+  dead_sample_puts: 256               # Puts sampled per dead-fraction estimate
+  failed_input_skip_runs: 8           # runs that skip Packs whose compaction failed or backed off
 segments:
   merge_fan_in: 8
   max_rowset_doc_keys: 67108864       # 64 Mi DocKeys

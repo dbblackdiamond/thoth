@@ -171,16 +171,10 @@ struct Shared {
     manifests: ManifestStore,
     caches: read::Caches,
     clock: Arc<dyn Clock>,
-    /// Per-Pack Puts and Dead revisions; the writer updates them and persists them in manifests.
-    stats: Mutex<compaction::Stats>,
     engine: Arc<engine::EngineInner>,
 }
 
 impl Shared {
-    fn stats(&self) -> std::sync::MutexGuard<'_, compaction::Stats> {
-        self.stats.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
     fn view(&self) -> std::sync::RwLockReadGuard<'_, View> {
         self.view.read().unwrap_or_else(|p| p.into_inner())
     }
@@ -449,7 +443,6 @@ impl Shard {
             ),
         };
         let index = std::mem::replace(&mut recovered.index, active::ActiveIndex::new(index_stride));
-        let stats = pack_stats(&*fs, &paths.segments, &manifest)?;
         let pin = manifests.pin().expect("reconcile published a manifest");
         let shared = Arc::new(Shared {
             fs,
@@ -464,7 +457,6 @@ impl Shard {
             manifests,
             caches,
             clock,
-            stats: Mutex::new(stats),
             engine: Arc::clone(&engine),
         });
         ops::catch_up(
@@ -505,15 +497,7 @@ impl Shard {
             let compactor = Arc::clone(&compactor);
             let thread = std::thread::Builder::new()
                 .name(format!("thoth-compaction-{}", identity.shard_id))
-                .spawn(move || {
-                    while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval)
-                    {
-                        // Not fatal: a failed run leaves its inputs published; the next retries.
-                        if let Err(error) = compactor.compact() {
-                            tracing::warn!(%error, "canonical compaction failed");
-                        }
-                    }
-                })
+                .spawn(move || compaction::background(&compactor, &stopped, interval))
                 .map_err(FsError::Io)?;
             (Some(stop), Some(thread))
         };
@@ -657,33 +641,15 @@ impl Shard {
 
     /// Visits every committed record with `seq >= from_seq` in Seq order, for rebuilding derived
     /// state. It reads a snapshot taken when it starts, so it never holds up commits or seals.
+    ///
+    /// Compacted Packs (INVARIANTS CC4) no longer hold every record: Dead revisions are gone, a
+    /// DeleteById is gone once a merge included the oldest Pack, and a Batch may be missing
+    /// mutations (its framing still describes the original) or be gone whole. Seqs therefore
+    /// skip. Current revisions, Delete job records and live Batches' framing remain. A consumer
+    /// that needs more history must hold compaction's drop horizon back (thoth-ng-ds2.22).
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
         self.shared.replay(from_seq, |_| false, visit)
     }
-}
-
-/// Each listed Pack's statistics: the manifest's, or, for a Pack it lacks (adopted on open, or
-/// written before ds2.4), its Puts counted from the Pack with no Dead revisions known.
-fn pack_stats(
-    fs: &dyn Fs,
-    segments: &Path,
-    manifest: &Manifest,
-) -> Result<compaction::Stats, LogError> {
-    let mut stats = compaction::Stats::default();
-    for p in &manifest.packs {
-        let s = match manifest.pack_stats.get(&p.pack_id) {
-            Some(s) => *s,
-            None => {
-                let mut puts = 0;
-                pack::read_pack(fs, &pack::pack_path(segments, p.pack_id), |r| {
-                    puts += matches!(r.body, thoth_format::RecordBody::Put(_)) as u64
-                })?;
-                crate::manifest::PackStats { puts, dead_puts: 0 }
-            }
-        };
-        stats.packs.insert(p.pack_id, s);
-    }
-    Ok(stats)
 }
 
 fn writer_gone() -> AppendError {

@@ -7,6 +7,7 @@ use common::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use thoth_engine::config::{EngineConfig, Pool};
+use thoth_engine::fs::{FsError, FsFile};
 use thoth_engine::log::{
     metric_names, CompactionOutcome, CompactionReport, LogError, PackInfo, Shard,
 };
@@ -291,7 +292,7 @@ fn the_dead_fraction_trigger_compacts_mostly_dead_packs_even_after_a_reopen() {
 }
 
 #[test]
-fn the_small_pack_trigger_merges_a_run_of_small_packs() {
+fn the_small_pack_trigger_merges_runs_of_small_packs_capped_at_the_trigger_count() {
     let mut config = compaction_config();
     config.compaction.small_pack_count_trigger = 3;
     let h = harness_with(config);
@@ -309,8 +310,16 @@ fn the_small_pack_trigger_merges_a_run_of_small_packs() {
     let packs = shard.packs();
     let before = gets_of(&shard, 6);
     let report = compacted(shard.compact());
-    assert_eq!(report.inputs, ids(&packs), "the whole run of small Packs");
+    assert_eq!(
+        report.inputs,
+        ids(&packs[..3]),
+        "a run capped at the trigger count"
+    );
     assert_eq!(report.dead_puts, 0);
+    let report = compacted(shard.compact());
+    // The first run's output is small too: it leads the next run.
+    assert_eq!(report.inputs.len(), 3, "then the next run: {report:?}");
+    assert_eq!(report.inputs[1..], ids(&packs[3..5])[..]);
     assert_eq!(gets_of(&shard, 6), before);
     let after = shard.packs();
     assert!(after.len() < packs.len(), "{after:?}");
@@ -440,7 +449,7 @@ fn a_wholly_dead_expired_input_leaves_a_footer_only_pack_that_keeps_seq_coverage
 }
 
 #[test]
-fn a_compaction_that_does_not_fit_the_pool_backs_off_and_publishes_nothing() {
+fn a_compaction_that_does_not_fit_the_pool_backs_off_then_lets_others_run_without_resealing() {
     use thoth_format::limits::{MAX_BLOCK_BYTES, MAX_RECORD_BYTES};
     let mut config = small_config();
     config.memory.compaction_bytes = MAX_BLOCK_BYTES as u64;
@@ -452,15 +461,24 @@ fn a_compaction_that_does_not_fit_the_pool_backs_off_and_publishes_nothing() {
     // compacting it needs more than the pool's floor.
     let big = vec![7u8; MAX_RECORD_BYTES - 64];
     append(&shard, "big", vec![put("big", &big)]).unwrap();
-    append(&shard, "small", vec![put("small", b"s")]).unwrap();
     age_seal(&h, &shard);
-    append(&shard, "big-again", vec![put("big", b"no longer big")]).unwrap();
+    append(&shard, "x", vec![put("x", b"x1"), put("y", b"y1")]).unwrap();
+    age_seal(&h, &shard);
+    append(
+        &shard,
+        "again",
+        vec![put("big", b"no longer big"), put("x", b"x2")],
+    )
+    .unwrap();
     age_seal(&h, &shard);
     shard.flush_pk_directory().unwrap();
+    // Dead fractions: the big Pack 1.0, the x/y Pack 0.5, the last one 0.
     let before = shard.packs();
+    assert_eq!(before.len(), 3);
 
-    let outcome = shard.compact_packs(&[before[0].pack_id]).unwrap();
-    assert_eq!(outcome, CompactionOutcome::BackedOff);
+    // The deadest Pack does not fit: the run backs off and publishes nothing. The active log
+    // is empty after the age seal, so the id reservation rotates it and adds no Pack.
+    assert_eq!(shard.compact().unwrap(), CompactionOutcome::BackedOff);
     assert_eq!(shard.packs(), before, "nothing published");
     let m = telemetry.snapshot();
     assert_eq!(m.counter(metric_names::COMPACTION_BACKOFFS, &[]), Some(1));
@@ -474,6 +492,20 @@ fn a_compaction_that_does_not_fit_the_pool_backs_off_and_publishes_nothing() {
         staged.is_empty(),
         "the abandoned outputs are removed: {staged:?}"
     );
+
+    // The next run skips the Pack that backed off and takes the next candidate, on the ids the
+    // abandoned run reserved: no second seal although the active log now holds a Batch.
+    append(&shard, "pending", vec![put("z", b"z")]).unwrap();
+    let report = compacted(shard.compact());
+    assert_eq!(report.inputs, vec![before[1].pack_id]);
+    assert_eq!(report.dead_puts, 1);
+    let after = shard.packs();
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "no Pack added by a reservation seal"
+    );
+    assert_eq!(after[0], before[0]);
     drop(shard);
 
     let mut config = h.config.clone();
@@ -490,11 +522,77 @@ fn a_compaction_that_does_not_fit_the_pool_backs_off_and_publishes_nothing() {
         report.bytes_out < 1 << 20,
         "the dead maximal record is gone"
     );
-    assert_eq!(
-        shard.get(b"big").unwrap().unwrap().payload,
-        b"no longer big"
+    for (k, v) in [
+        ("big", &b"no longer big"[..]),
+        ("x", b"x2"),
+        ("y", b"y1"),
+        ("z", b"z"),
+    ] {
+        assert_eq!(shard.get(k.as_bytes()).unwrap().unwrap().payload, v, "{k}");
+    }
+}
+
+#[test]
+fn the_sampled_dead_fraction_estimates_a_pack_within_tolerance() {
+    // One Pack of 200 distinct keys, then every even key rewritten: exactly half its Puts die.
+    let fraction_triggers = |trigger: f64| {
+        let mut config = compaction_config();
+        config.log.seal_size_bytes = 1 << 20;
+        config.compaction.small_pack_max_bytes = 1 << 20;
+        config.compaction.small_pack_count_trigger = 1000;
+        config.compaction.dead_sample_puts = 16;
+        config.compaction.dead_fraction_trigger = trigger;
+        config.validate().unwrap();
+        let h = harness_with(config);
+        let shard = h.open_real();
+        for k in 0..200 {
+            let payload = format!("key {k} ").repeat(10);
+            append(
+                &shard,
+                &format!("a{k}"),
+                vec![put(&format!("k{k}"), payload.as_bytes())],
+            )
+            .unwrap();
+        }
+        age_seal(&h, &shard);
+        let first = shard.packs()[0].clone();
+        assert!(
+            first.block_count > 16,
+            "more blocks than the sample reads: {first:?}"
+        );
+        for k in (0..200).step_by(2) {
+            append(
+                &shard,
+                &format!("b{k}"),
+                vec![put(&format!("k{k}"), b"new")],
+            )
+            .unwrap();
+        }
+        age_seal(&h, &shard);
+        shard.flush_pk_directory().unwrap();
+        match shard.compact().unwrap() {
+            CompactionOutcome::Compacted(r) => {
+                assert_eq!(r.inputs, vec![first.pack_id]);
+                assert_eq!(
+                    (r.puts_in, r.dead_puts),
+                    (200, 100),
+                    "the run counts exactly"
+                );
+                true
+            }
+            CompactionOutcome::Idle => false,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Tolerance: an estimate of the true 0.5 lands within 0.15 of it.
+    assert!(
+        fraction_triggers(0.35),
+        "an estimate of 0.5 reaches a 0.35 trigger"
     );
-    assert_eq!(shard.get(b"small").unwrap().unwrap().payload, b"s");
+    assert!(
+        !fraction_triggers(0.65),
+        "an estimate of 0.5 stays under a 0.65 trigger"
+    );
 }
 
 #[test]
@@ -573,5 +671,135 @@ fn compaction_publishing_concurrently_with_ingest_and_seals_keeps_every_get_exac
     drop(shard);
     let shard = h.open_real();
     assert_eq!(payloads(&shard), expected_payloads(rounds - 1));
+    assert_gapless(&shard.packs(), shard.committed_seq());
+}
+
+#[test]
+fn an_output_never_splits_after_the_last_batch_into_an_empty_range() {
+    let h = harness_with(compaction_config());
+    let shard = h.open_real();
+    for k in 0..5 {
+        let payload = format!("key {k} ").repeat(30);
+        append(
+            &shard,
+            &format!("op-{k}"),
+            vec![put(&key(k), payload.as_bytes())],
+        )
+        .unwrap();
+    }
+    // A last Batch big enough that the output crosses its size target exactly at its commit.
+    let big: Vec<u8> = (0..9000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    append(&shard, "big", vec![put("big", &big)]).unwrap();
+    eventually("a size seal", || !shard.packs().is_empty());
+    shard.flush_pk_directory().unwrap();
+    let input = shard.packs()[0].clone();
+    let report = compacted(shard.compact_packs(&[input.pack_id]));
+    for o in &report.outputs {
+        assert!(
+            o.first_seq <= o.last_seq,
+            "an empty-range output: {report:?}"
+        );
+    }
+    assert_eq!(report.outputs.last().unwrap().last_seq, input.last_seq);
+    assert_eq!(shard.get(b"big").unwrap().unwrap().payload, big);
+    drop(shard);
+    let shard = h.open_real();
+    assert_gapless(&shard.packs(), shard.committed_seq());
+    assert_eq!(shard.get(b"big").unwrap().unwrap().payload, big);
+}
+
+/// Passes everything through, but holds the first call of crash point `point` until released.
+struct PauseFs {
+    inner: Arc<dyn thoth_engine::fs::Fs>,
+    point: &'static str,
+    /// (reached, released)
+    state: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl PauseFs {
+    fn wait_reached(&self) {
+        let mut s = self.state.lock().unwrap();
+        while !s.0 {
+            s = self.changed.wait(s).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+impl thoth_engine::fs::Fs for PauseFs {
+    fn create(&self, p: &std::path::Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.inner.create(p)
+    }
+    fn open(&self, p: &std::path::Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.inner.open(p)
+    }
+    fn open_append(&self, p: &std::path::Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.inner.open_append(p)
+    }
+    fn rename(&self, a: &std::path::Path, b: &std::path::Path) -> Result<(), FsError> {
+        self.inner.rename(a, b)
+    }
+    fn remove(&self, p: &std::path::Path) -> Result<(), FsError> {
+        self.inner.remove(p)
+    }
+    fn list(&self, p: &std::path::Path) -> Result<Vec<String>, FsError> {
+        self.inner.list(p)
+    }
+    fn create_dir_all(&self, p: &std::path::Path) -> Result<(), FsError> {
+        self.inner.create_dir_all(p)
+    }
+    fn sync_dir(&self, p: &std::path::Path) -> Result<(), FsError> {
+        self.inner.sync_dir(p)
+    }
+    fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        if name == self.point {
+            let mut s = self.state.lock().unwrap();
+            if !s.1 {
+                s.0 = true;
+                self.changed.notify_all();
+                while !s.1 {
+                    s = self.changed.wait(s).unwrap();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn gc_between_the_outputs_renames_and_their_publish_leaves_them_alone() {
+    let h = harness_with(compaction_config());
+    let fs = Arc::new(PauseFs {
+        inner: unsynced_fs(),
+        point: "compaction.dirs_synced",
+        state: Default::default(),
+        changed: Default::default(),
+    });
+    let shard = Arc::new(h.open(fs.clone()));
+    write_rounds(&shard, 0..3);
+    shard.flush_pk_directory().unwrap();
+    let before = gets(&shard);
+    let inputs = ids(&shard.packs());
+    let run = {
+        let shard = shard.clone();
+        std::thread::spawn(move || shard.compact_packs(&inputs))
+    };
+    // The outputs' .dirs are in place, their Packs not yet, nothing published: only staging
+    // keeps GC off them.
+    fs.wait_reached();
+    shard.gc().unwrap();
+    fs.release();
+    compacted(join_within(run, "the compaction"));
+    assert_eq!(gets(&shard), before);
+    drop(shard);
+    let shard = h.open(unsynced_fs());
+    assert_eq!(gets(&shard), before);
     assert_gapless(&shard.packs(), shard.committed_seq());
 }

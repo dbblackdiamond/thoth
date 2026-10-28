@@ -24,12 +24,14 @@ use super::pack::{self, FrameKind, PackBlocks, PackBuilder};
 use super::writer::Message;
 use super::{LogError, PackInfo, Shared};
 use crate::config::EngineConfig;
-use crate::manifest::{Manifest, ManifestDelta, PackStats, Pin};
+use crate::manifest::{Manifest, ManifestDelta, Pin};
 use metrics::{Counter, Gauge};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
-use thoth_format::limits::FRAME_HEADER_BYTES;
-use thoth_format::{DocKey, FileHeader, FormatError, LogRecord, RecordBody};
+use thoth_format::{
+    peek_frame, BlockDirectory, DocKey, FileHeader, FormatError, LogRecord, PeekedFrame,
+    RecordBody, RecordKind,
+};
 
 /// What one call to [`super::Shard::compact`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,28 +126,6 @@ impl Drop for PoolHold {
     }
 }
 
-/// Per-Pack statistics kept by the writer: Dead revisions are counted as they die, at commit.
-#[derive(Debug, Default)]
-pub(crate) struct Stats {
-    pub packs: BTreeMap<u64, PackStats>,
-    /// Dead revisions still in the active log: they move to its Pack at the seal.
-    pub active_dead: u64,
-}
-
-impl Stats {
-    /// Counts the Puts at `put_seqs` as dead, attributing each to its Pack in `manifest` or to
-    /// the active log.
-    pub fn note_dead(&mut self, manifest: &Manifest, put_seqs: &[u64]) {
-        for &seq in put_seqs {
-            if seq > manifest.canonical_checkpoint() {
-                self.active_dead += 1;
-            } else if let Some(p) = manifest.pack_for(seq) {
-                self.packs.entry(p.pack_id).or_default().dead_puts += 1;
-            }
-        }
-    }
-}
-
 pub(crate) struct CompactionMetrics {
     runs: Counter,
     backoffs: Counter,
@@ -173,8 +153,39 @@ pub(crate) struct Compactor {
     config: EngineConfig,
     pool: PoolHold,
     metrics: CompactionMetrics,
-    /// One run at a time, manual or background.
-    running: Mutex<()>,
+    /// One run at a time, manual or background; holds the run's memory between runs.
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Dead-fraction estimates by Pack id.
+    estimates: HashMap<u64, Estimate>,
+    /// Pack id -> trigger runs left to skip it, after its compaction failed or backed off.
+    skipped: HashMap<u64, u32>,
+    /// Reserved output ids no file was ever created under: reused before asking the writer.
+    spare: Vec<u64>,
+}
+
+/// A Pack's sampled dead fraction.
+#[derive(Debug, Clone, Copy)]
+struct Estimate {
+    /// Dead over checked Puts; `None` when the Pack has no Put.
+    fraction: Option<f64>,
+    /// Estimated Puts in the Pack.
+    puts: f64,
+    /// Committed Seq when sampled.
+    at_seq: u64,
+}
+
+impl Estimate {
+    /// Whether the fraction may have reached `trigger` since: every later mutation kills at
+    /// most one of the Pack's Puts.
+    fn may_reach(&self, trigger: f64, committed_seq: u64) -> bool {
+        self.fraction.is_some_and(|f| {
+            f + committed_seq.saturating_sub(self.at_seq) as f64 / self.puts.max(1.0) >= trigger
+        })
+    }
 }
 
 /// Why a run stopped early.
@@ -189,37 +200,77 @@ impl<E: Into<LogError>> From<E> for Stop {
     }
 }
 
-/// Frame tags (INVARIANTS F6) that compaction reads without decoding the whole frame.
-const PUT: u8 = 2;
-const DELETE_BY_ID: u8 = 3;
-const BATCH_START: u8 = 1;
-const BATCH_COMMIT: u8 = 7;
+const POINTS: [&str; 2] = ["compaction.pack_synced", "compaction.dir_synced"];
 
-/// One frame inside a CRC-verified block: `len u32 | len_crc u32 | crc u32 | tag u8 | seq u64 |
-/// body`, with `len` counting `tag..body`.
-struct Frame<'a> {
-    bytes: &'a [u8],
-    tag: u8,
-    seq: u64,
-    body: &'a [u8],
+/// The outputs being written: a new one starts only when a kept frame needs it, so none is ever
+/// empty past the first, and each covers its predecessor's end + 1 up to its successor's start.
+struct Outputs<'a> {
+    fs: &'a dyn crate::fs::Fs,
+    segments: &'a std::path::Path,
+    config: &'a crate::config::PackConfig,
+    template: FileHeader,
+    ids: std::iter::Copied<std::slice::Iter<'a, u64>>,
+    builder: PackBuilder<'a>,
+    done: Vec<pack::Built>,
+    /// The current output reached its size at a Batch end: the next kept frame starts another.
+    split_due: bool,
 }
 
-fn next_frame(block: &[u8]) -> Option<Frame<'_>> {
-    let len = u32::from_le_bytes(block.get(..4)?.try_into().ok()?) as usize;
-    let bytes = block.get(..FRAME_HEADER_BYTES + len)?;
-    let rest = bytes.get(FRAME_HEADER_BYTES..)?;
-    Some(Frame {
-        bytes,
-        tag: *rest.first()?,
-        seq: u64::from_le_bytes(rest.get(1..9)?.try_into().ok()?),
-        body: rest.get(9..)?,
-    })
+impl<'a> Outputs<'a> {
+    /// Adds a kept frame, after the BatchStart its Batch still owes the output.
+    fn keep(
+        &mut self,
+        start: &mut Option<(u64, Vec<u8>)>,
+        frame: &PeekedFrame<'_>,
+        kind: FrameKind,
+    ) -> Result<(), LogError> {
+        if self.split_due {
+            let first_seq = start.as_ref().map_or(frame.seq, |(seq, _)| *seq);
+            let next = FileHeader {
+                pack_id: self
+                    .ids
+                    .next()
+                    .expect("a split is due only with an id left"),
+                first_seq,
+                ..self.template
+            };
+            let next = PackBuilder::create(self.fs, self.segments, &next, self.config, None)?;
+            let full = std::mem::replace(&mut self.builder, next);
+            self.done.push(full.finish(self.fs, first_seq - 1, POINTS)?);
+            self.split_due = false;
+        }
+        if let Some((seq, bytes)) = start.take() {
+            self.builder.add(&bytes, seq, FrameKind::Other)?;
+        }
+        self.builder.add(frame.bytes, frame.seq, kind)
+    }
+
+    /// After each Batch, kept or dropped: outputs split at Batch boundaries past `target` bytes.
+    fn batch_end(&mut self, target: u64) {
+        self.split_due = self.builder.len() >= target && self.ids.len() > 0;
+    }
+
+    /// Finishes the last output at `last_seq`; returns the outputs and the ids left unused.
+    fn finish(self, last_seq: u64) -> Result<(Vec<pack::Built>, Vec<u64>), LogError> {
+        let mut done = self.done;
+        done.push(self.builder.finish(self.fs, last_seq, POINTS)?);
+        Ok((done, self.ids.collect()))
+    }
 }
 
-/// The Primary key at the start of a Put or DeleteById body: `pk_len u16 | pk`.
-fn frame_pk(body: &[u8]) -> Option<&[u8]> {
-    let len = u16::from_le_bytes(body.get(..2)?.try_into().ok()?) as usize;
-    body.get(2..2 + len)
+/// Block indices in an order that spreads any prefix across the whole range (bit reversal).
+fn spread(n: usize) -> impl Iterator<Item = usize> {
+    let size = n.next_power_of_two();
+    let bits = size.trailing_zeros();
+    (0..size)
+        .map(move |j| {
+            if bits == 0 {
+                0
+            } else {
+                j.reverse_bits() >> (usize::BITS - bits)
+            }
+        })
+        .filter(move |&i| i < n)
 }
 
 impl Compactor {
@@ -235,12 +286,12 @@ impl Compactor {
             config,
             pool,
             metrics: CompactionMetrics::new(),
-            running: Mutex::new(()),
+            state: Mutex::default(),
         }
     }
 
-    fn lock_run(&self) -> MutexGuard<'_, ()> {
-        self.running.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock_run(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn pin(&self) -> Pin {
@@ -250,22 +301,35 @@ impl Compactor {
             .expect("an open Shard always has a committed manifest")
     }
 
-    /// Compacts what a trigger selects, if anything.
+    /// Compacts what a trigger selects, if anything. Packs whose last run failed or backed off
+    /// sit out `compaction.failed_input_skip_runs` runs, so other candidates get their turn.
     pub fn compact(&self) -> Result<CompactionOutcome, LogError> {
-        let _one = self.lock_run();
+        let mut state = self.lock_run();
+        state.skipped.retain(|_, runs| {
+            *runs -= 1;
+            *runs > 0
+        });
         let pin = self.pin();
         let horizon = self.shared.pk.durable_seq();
-        let stats = self.shared.stats().packs.clone();
-        match select(pin.manifest(), horizon, &stats, &self.config) {
-            Some(inputs) => self.run(&pin, inputs),
-            None => Ok(CompactionOutcome::Idle),
+        let Some(inputs) = self.select(&mut state, pin.manifest(), horizon)? else {
+            return Ok(CompactionOutcome::Idle);
+        };
+        let outcome = self.run(&mut state, &pin, inputs.clone());
+        if !matches!(outcome, Ok(CompactionOutcome::Compacted(_))) {
+            let runs = self.config.compaction.failed_input_skip_runs;
+            if runs > 0 {
+                state
+                    .skipped
+                    .extend(inputs.iter().map(|p| (p.pack_id, runs)));
+            }
         }
+        outcome
     }
 
     /// Compacts exactly `pack_ids`: listed, seq-adjacent, and all at or below
     /// `pk_directory_seq`, or the run is refused.
     pub fn compact_packs(&self, pack_ids: &[u64]) -> Result<CompactionOutcome, LogError> {
-        let _one = self.lock_run();
+        let mut state = self.lock_run();
         let pin = self.pin();
         let m = pin.manifest();
         let refuse = |why: String| Err(LogError::CompactionRefused(why));
@@ -291,7 +355,132 @@ impl Compactor {
                 "inputs reach Seq {last}, past pk_directory_seq {horizon}"
             ));
         }
-        self.run(&pin, inputs)
+        self.run(&mut state, &pin, inputs)
+    }
+
+    /// The inputs a trigger selects among Packs at or below `horizon`, skipped ones excluded:
+    /// the Pack with the largest estimated dead fraction at or above
+    /// `compaction.dead_fraction_trigger`, else the first `compaction.small_pack_count_trigger`
+    /// seq-adjacent Packs of at most `compaction.small_pack_max_bytes`.
+    fn select(
+        &self,
+        state: &mut State,
+        m: &Manifest,
+        horizon: u64,
+    ) -> Result<Option<Vec<PackInfo>>, LogError> {
+        let c = &self.config.compaction;
+        let eligible = &m.packs[..m.packs.partition_point(|p| p.last_seq <= horizon)];
+        let listed: std::collections::HashSet<u64> = m.packs.iter().map(|p| p.pack_id).collect();
+        state.estimates.retain(|id, _| listed.contains(id));
+        let committed = self.shared.committed().seq;
+        let mut deadest: Option<(f64, &PackInfo)> = None;
+        for p in eligible
+            .iter()
+            .filter(|p| !state.skipped.contains_key(&p.pack_id))
+        {
+            let due = state
+                .estimates
+                .get(&p.pack_id)
+                .is_none_or(|e| e.may_reach(c.dead_fraction_trigger, committed));
+            if due {
+                // A full pool skips the estimate this run; the next one retries.
+                match self.estimate(p, committed)? {
+                    Some(e) => state.estimates.insert(p.pack_id, e),
+                    None => continue,
+                };
+            }
+            let Some(f) = state.estimates[&p.pack_id].fraction else {
+                continue;
+            };
+            if f >= c.dead_fraction_trigger && deadest.is_none_or(|(g, _)| f > g) {
+                deadest = Some((f, p));
+            }
+        }
+        if let Some((_, p)) = deadest {
+            return Ok(Some(vec![p.clone()]));
+        }
+        let small = |p: &PackInfo| {
+            p.bytes <= c.small_pack_max_bytes && !state.skipped.contains_key(&p.pack_id)
+        };
+        let want = c.small_pack_count_trigger as usize;
+        let mut run_start = 0;
+        for (i, p) in eligible.iter().enumerate() {
+            if !small(p) {
+                run_start = i + 1;
+            } else if i + 1 - run_start == want {
+                return Ok(Some(eligible[run_start..=i].to_vec()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the Put at `seq` of `pk` is its key's Current revision.
+    fn is_current(&self, pk: &[u8], origin_shard_id: u32, seq: u64) -> Result<bool, LogError> {
+        let doc_key = DocKey {
+            origin_shard_id,
+            put_seq: seq,
+        };
+        Ok(self.shared.pk.get(pk)? == Some(doc_key))
+    }
+
+    /// Samples `compaction.dead_sample_puts` Puts from blocks spread across the Pack (all of
+    /// them in a smaller Pack) and checks each against the PK directory. `None` when the
+    /// compaction pool cannot hold a block.
+    fn estimate(&self, p: &PackInfo, committed_seq: u64) -> Result<Option<Estimate>, LogError> {
+        let fs = &*self.shared.fs;
+        let segments = &self.shared.paths.segments;
+        let dir_path = pack::dir_path(segments, p.pack_id);
+        let dir = {
+            let file = fs.open(&dir_path)?;
+            let mut buf = vec![0u8; file.len() as usize];
+            file.read_at(0, &mut buf)?;
+            BlockDirectory::decode(&buf).map_err(|error| LogError::Corrupt {
+                path: dir_path.clone(),
+                offset: 0,
+                error,
+            })?
+        };
+        let path = pack::pack_path(segments, p.pack_id);
+        let mut blocks = PackBlocks::open(fs, &path)?;
+        let origin = blocks.header.origin_shard_id;
+        let n = dir.entries.len();
+        let want = u64::from(self.config.compaction.dead_sample_puts);
+        let (mut checked, mut dead, mut read) = (0u64, 0u64, 0usize);
+        for i in spread(n) {
+            if checked >= want {
+                break;
+            }
+            let offset = dir.entries[i].offset;
+            blocks.seek(offset);
+            let block = blocks.next_header()?.ok_or_else(|| {
+                super::active::inconsistent(&path, "a .dir entry points past the blocks")
+            })?;
+            if !self.pool.try_hold(PackBlocks::read_bytes(&block)) {
+                self.pool.try_hold(0);
+                return Ok(None);
+            }
+            let raw = blocks.read(&block)?;
+            read += 1;
+            let mut at = 0;
+            while at < raw.len() {
+                let frame = peek_frame(&raw[at..]).ok_or_else(|| malformed(&path, offset))?;
+                if let (RecordKind::Put, Some(pk)) = (frame.kind, frame.pk) {
+                    checked += 1;
+                    dead += u64::from(!self.is_current(pk, origin, frame.seq)?);
+                }
+                at += frame.bytes.len();
+            }
+        }
+        self.pool.try_hold(0);
+        Ok(Some(Estimate {
+            fraction: (checked > 0).then(|| dead as f64 / checked as f64),
+            puts: if read == 0 {
+                0.0
+            } else {
+                checked as f64 * n as f64 / read as f64
+            },
+            at_seq: committed_seq,
+        }))
     }
 
     fn ask<T>(
@@ -304,7 +493,21 @@ impl Compactor {
         rx.recv().map_err(|_| stopped())?
     }
 
-    fn run(&self, pin: &Pin, inputs: Vec<PackInfo>) -> Result<CompactionOutcome, LogError> {
+    /// `count` output ids: spare ones first, else a fresh reservation from the writer.
+    fn reserve(&self, state: &mut State, count: u64) -> Result<Vec<u64>, LogError> {
+        if state.spare.len() as u64 >= count {
+            return Ok(state.spare.drain(..count as usize).collect());
+        }
+        let first = self.ask(|reply| Message::Reserve { count, reply })?;
+        Ok((first..first + count).collect())
+    }
+
+    fn run(
+        &self,
+        state: &mut State,
+        pin: &Pin,
+        inputs: Vec<PackInfo>,
+    ) -> Result<CompactionOutcome, LogError> {
         let m = pin.manifest();
         let working = PackBuilder::working_bytes(&self.config.pack);
         // Check the fixed buffers fit before the writer seals for output ids.
@@ -316,26 +519,28 @@ impl Compactor {
         // Outputs split only past `target` bytes, so this many ids suffice unless outputs grow
         // past their inputs (another codec); the last output then absorbs the rest.
         let count = bytes_in / target + inputs.len() as u64;
-        let first_id = match self.ask(|reply| Message::Reserve { count, reply }) {
-            Ok(id) => id,
+        let ids = match self.reserve(state, count) {
+            Ok(ids) => ids,
             Err(e) => {
                 self.pool.try_hold(0);
                 return Err(e);
             }
         };
-        let ids: Vec<u64> = (first_id..first_id + count).collect();
         let staged = self.shared.manifests.stage(&ids);
         let oldest = m.packs.first().map(|p| p.pack_id) == inputs.first().map(|p| p.pack_id);
         let result = self.write_outputs(&inputs, &ids, oldest, working);
         self.pool.try_hold(0);
-        let (outputs, mut report) = match result {
+        let (outputs, unused, mut report) = match result {
             Ok(done) => done,
+            // Files may exist under these ids: they are not reused.
             Err(Stop::Failed(e)) => return Err(e),
             Err(Stop::BackOff) => {
                 self.remove_staged(&ids)?;
+                state.spare.extend(ids);
                 return Ok(self.backed_off());
             }
         };
+        state.spare.extend(unused);
         let fs = &*self.shared.fs;
         let segments = &self.shared.paths.segments;
         for b in &outputs {
@@ -352,32 +557,12 @@ impl Compactor {
         }
         fs.sync_dir(segments)?;
         fs.crash_point("compaction.segments_synced")?;
-        let stats: BTreeMap<u64, PackStats> = outputs
-            .iter()
-            .map(|b| {
-                let s = PackStats {
-                    puts: b.puts,
-                    dead_puts: 0,
-                };
-                (b.info.pack_id, s)
-            })
-            .collect();
         // Any thread may publish: the view only moves forward, so this never races a seal.
         self.shared.publish(ManifestDelta {
             remove_packs: report.inputs.clone(),
             add_packs: outputs.iter().map(|b| b.info.clone()).collect(),
-            pack_stats: Some(stats.clone()),
             ..Default::default()
         })?;
-        {
-            // Deaths the writer attributed to an input meanwhile are lost: the counts are
-            // estimates (CC1).
-            let mut s = self.shared.stats();
-            for id in &report.inputs {
-                s.packs.remove(id);
-            }
-            s.packs.extend(stats);
-        }
         drop(staged);
         report.outputs = outputs.into_iter().map(|b| b.info).collect();
         report.bytes_out = report.outputs.iter().map(|p| p.bytes).sum();
@@ -427,21 +612,21 @@ impl Compactor {
     }
 
     /// Streams the inputs into staged outputs named by `ids`, reserving each block's buffers in
-    /// the compaction pool before reading it.
+    /// the compaction pool before reading it. Returns the outputs and the ids left unused.
+    #[allow(clippy::type_complexity)]
     fn write_outputs(
         &self,
         inputs: &[PackInfo],
         ids: &[u64],
         oldest: bool,
         working: u64,
-    ) -> Result<(Vec<pack::Built>, CompactionReport), Stop> {
+    ) -> Result<(Vec<pack::Built>, Vec<u64>, CompactionReport), Stop> {
         let shared = &*self.shared;
         let fs = &*shared.fs;
         let segments = &shared.paths.segments;
         let config = &self.config.pack;
         let target = self.config.log.seal_size_bytes;
         let now = shared.clock.now_ms();
-        let points = ["compaction.pack_synced", "compaction.dir_synced"];
         let mut report = CompactionReport {
             inputs: inputs.iter().map(|p| p.pack_id).collect(),
             outputs: Vec::new(),
@@ -452,16 +637,24 @@ impl Compactor {
             records_in: 0,
             records_out: 0,
         };
+        let template = PackBlocks::open(fs, &pack::pack_path(segments, inputs[0].pack_id))?.header;
+        let origin = template.origin_shard_id;
         let mut ids = ids.iter().copied();
-        let mut outputs = Vec::new();
-        let h = PackBlocks::open(fs, &pack::pack_path(segments, inputs[0].pack_id))?.header;
-        let header = |pack_id, first_seq| FileHeader {
-            pack_id,
-            first_seq,
-            ..h
+        let first = FileHeader {
+            pack_id: ids.next().expect("at least one id"),
+            first_seq: inputs[0].first_seq,
+            ..template
         };
-        let first = header(ids.next().expect("ids"), inputs[0].first_seq);
-        let mut builder = PackBuilder::create(fs, segments, &first, config, None)?;
+        let mut out = Outputs {
+            builder: PackBuilder::create(fs, segments, &first, config, None)?,
+            fs,
+            segments,
+            config,
+            template,
+            ids,
+            done: Vec::new(),
+            split_due: false,
+        };
         // The open Batch's BatchStart, written only once something of the Batch is kept.
         let mut start: Option<(u64, Vec<u8>)> = None;
         let mut batch_kept = false;
@@ -476,55 +669,42 @@ impl Compactor {
                 let raw = blocks.read(&block)?;
                 let mut at = 0;
                 while at < raw.len() {
-                    let malformed = || LogError::Corrupt {
-                        path: path.clone(),
-                        offset: at as u64,
-                        error: FormatError::Malformed("invalid frame inside a verified block"),
-                    };
-                    let frame = next_frame(&raw[at..]).ok_or_else(malformed)?;
+                    let frame =
+                        peek_frame(&raw[at..]).ok_or_else(|| malformed(&path, at as u64))?;
                     records += 1;
-                    match frame.tag {
-                        BATCH_START => {
+                    match frame.kind {
+                        RecordKind::BatchStart => {
                             start = Some((frame.seq, frame.bytes.to_vec()));
                             batch_kept = false;
                         }
-                        PUT => {
+                        RecordKind::Put => {
                             report.puts_in += 1;
-                            let pk = frame_pk(frame.body).ok_or_else(malformed)?;
-                            let current = DocKey {
-                                origin_shard_id: h.origin_shard_id,
-                                put_seq: frame.seq,
-                            };
-                            if shared.pk.get(pk)? == Some(current) {
-                                keep(&mut builder, &mut start, &frame, FrameKind::Put)?;
+                            let pk = frame.pk.ok_or_else(|| malformed(&path, at as u64))?;
+                            if self.is_current(pk, origin, frame.seq)? {
+                                out.keep(&mut start, &frame, FrameKind::Put)?;
                                 batch_kept = true;
                             } else {
                                 report.dead_puts += 1;
                             }
                         }
                         // ADR-0005: no older Put of the key can survive outside this merge.
-                        DELETE_BY_ID if oldest => {}
-                        BATCH_COMMIT => {
-                            let (record, _) =
-                                LogRecord::decode(frame.bytes).map_err(|_| malformed())?;
+                        RecordKind::DeleteById if oldest => {}
+                        RecordKind::BatchCommit => {
+                            let (record, _) = LogRecord::decode(frame.bytes)
+                                .map_err(|_| malformed(&path, at as u64))?;
                             let RecordBody::BatchCommit(commit) = record.body else {
-                                return Err(malformed().into());
+                                return Err(malformed(&path, at as u64).into());
                             };
                             let committed_at_ms = commit.committed_at_ms;
                             if batch_kept || !shared.ops.expired(committed_at_ms, now) {
                                 let kind = FrameKind::Commit { committed_at_ms };
-                                keep(&mut builder, &mut start, &frame, kind)?;
+                                out.keep(&mut start, &frame, kind)?;
                             }
                             start = None;
-                            if builder.len() >= target && ids.len() > 0 {
-                                let next = header(ids.next().expect("checked"), frame.seq + 1);
-                                let next = PackBuilder::create(fs, segments, &next, config, None)?;
-                                let full = std::mem::replace(&mut builder, next);
-                                outputs.push(full.finish(fs, frame.seq, points)?);
-                            }
+                            out.batch_end(target);
                         }
                         _ => {
-                            keep(&mut builder, &mut start, &frame, FrameKind::Other)?;
+                            out.keep(&mut start, &frame, FrameKind::Other)?;
                             batch_kept = true;
                         }
                     }
@@ -538,61 +718,43 @@ impl Compactor {
                 )));
             }
         }
-        let last = inputs.last().expect("non-empty").last_seq;
-        outputs.push(builder.finish(fs, last, points)?);
+        let (outputs, unused) = out.finish(inputs.last().expect("non-empty").last_seq)?;
         report.records_in = inputs.iter().map(|p| p.record_count).sum();
         report.records_out = outputs.iter().map(|b| b.info.record_count).sum();
-        Ok((outputs, report))
+        Ok((outputs, unused, report))
     }
 }
 
-/// Adds a kept frame, after the BatchStart its Batch still owes the output.
-fn keep(
-    builder: &mut PackBuilder<'_>,
-    start: &mut Option<(u64, Vec<u8>)>,
-    frame: &Frame<'_>,
-    kind: FrameKind,
-) -> Result<(), LogError> {
-    if let Some((seq, bytes)) = start.take() {
-        builder.add(&bytes, seq, FrameKind::Other)?;
+fn malformed(path: &std::path::Path, offset: u64) -> LogError {
+    LogError::Corrupt {
+        path: path.to_owned(),
+        offset,
+        error: FormatError::Malformed("invalid frame inside a verified block"),
     }
-    builder.add(frame.bytes, frame.seq, kind)
 }
 
-/// The inputs a trigger selects among Packs at or below `horizon`: the Pack with the largest
-/// dead fraction at or above `compaction.dead_fraction_trigger`, else the first run of at least
-/// `compaction.small_pack_count_trigger` seq-adjacent Packs of at most
-/// `compaction.small_pack_max_bytes`.
-fn select(
-    m: &Manifest,
-    horizon: u64,
-    stats: &BTreeMap<u64, PackStats>,
-    config: &EngineConfig,
-) -> Option<Vec<PackInfo>> {
-    let c = &config.compaction;
-    let eligible = &m.packs[..m.packs.partition_point(|p| p.last_seq <= horizon)];
-    let fraction = |p: &PackInfo| {
-        let s = stats.get(&p.pack_id).copied().unwrap_or_default();
-        (s.puts > 0).then(|| s.dead_puts as f64 / s.puts as f64)
-    };
-    let deadest = eligible
-        .iter()
-        .filter_map(|p| Some((fraction(p)?, p)))
-        .filter(|(f, _)| *f >= c.dead_fraction_trigger)
-        .max_by(|a, b| a.0.total_cmp(&b.0));
-    if let Some((_, p)) = deadest {
-        return Some(vec![p.clone()]);
-    }
-    let small = |p: &PackInfo| p.bytes <= c.small_pack_max_bytes;
-    let mut run_start = 0;
-    for (i, p) in eligible.iter().enumerate() {
-        if !small(p) {
-            run_start = i + 1;
-        } else if i + 1 - run_start >= c.small_pack_count_trigger as usize
-            && eligible.get(i + 1).is_none_or(|q| !small(q))
-        {
-            return Some(eligible[run_start..=i].to_vec());
+/// The background worker: runs [`Compactor::compact`] every `interval` until `stop` closes. A
+/// failed run is logged and retried next time; a stopped writer, which no run can get past, or
+/// a panic ends the worker, logged once.
+pub(crate) fn background(
+    compactor: &Compactor,
+    stop: &mpsc::Receiver<()>,
+    interval: std::time::Duration,
+) {
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(interval) {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compactor.compact()));
+        match run {
+            Ok(Ok(_)) => {}
+            Ok(Err(error @ LogError::WriterStopped(_))) => {
+                tracing::error!(%error, "canonical compaction stopped: the writer has stopped");
+                return;
+            }
+            // Not fatal: a failed run leaves its inputs published; the next retries.
+            Ok(Err(error)) => tracing::warn!(%error, "canonical compaction failed"),
+            Err(_) => {
+                tracing::error!("canonical compaction panicked; the background worker stops");
+                return;
+            }
         }
     }
-    None
 }

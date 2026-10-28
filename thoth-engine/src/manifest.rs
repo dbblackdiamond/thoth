@@ -67,16 +67,6 @@ pub struct RetentionPin {
     pub manifest_id: u64,
 }
 
-/// Per-Pack counts that drive canonical compaction's dead-fraction trigger. Not in the Pack
-/// footer: Puts are counted when the Pack is written, Dead revisions as they die.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackStats {
-    pub puts: u64,
-    /// Puts the PK directory no longer names: superseded or deleted by id. An estimate: deaths
-    /// after the last publish are lost on a crash, and compaction outputs start at 0.
-    pub dead_puts: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub manifest_id: u64,
@@ -91,9 +81,6 @@ pub struct Manifest {
     pub ops_root: DirectoryRoot,
     pub derived_checkpoints: DerivedCheckpoints,
     pub retention_pins: Vec<RetentionPin>,
-    /// By Pack id, for listed Packs only. Manifests written before ds2.4 lack it.
-    #[serde(default)]
-    pub pack_stats: BTreeMap<u64, PackStats>,
 }
 
 impl Manifest {
@@ -114,7 +101,6 @@ impl Manifest {
             ops_root: root("ops"),
             derived_checkpoints: DerivedCheckpoints::default(),
             retention_pins: Vec::new(),
-            pack_stats: BTreeMap::new(),
         }
     }
 
@@ -182,10 +168,6 @@ pub struct ManifestDelta {
     /// Checkpoints only advance: a stale proposal keeps the newer value.
     pub committed_seq: Option<u64>,
     pub pk_directory_seq: Option<u64>,
-    /// Pack statistics to set, merged over the latest manifest's; entries of Packs not listed
-    /// afterwards are dropped. A merge, so a seal's snapshot that predates a compaction never
-    /// erases the outputs' entries.
-    pub pack_stats: Option<BTreeMap<u64, PackStats>>,
 }
 
 impl ManifestDelta {
@@ -222,11 +204,6 @@ impl ManifestDelta {
         if m.packs.iter().any(|p| p.pack_id >= m.active_pack_id) {
             return conflict("a Pack id at or above the active log's".into());
         }
-        if let Some(stats) = &self.pack_stats {
-            m.pack_stats.extend(stats.iter().map(|(id, s)| (*id, *s)));
-        }
-        let listed: BTreeSet<u64> = m.packs.iter().map(|p| p.pack_id).collect();
-        m.pack_stats.retain(|id, _| listed.contains(id));
         let c = &mut m.derived_checkpoints;
         c.committed_seq = c.committed_seq.max(self.committed_seq.unwrap_or(0));
         c.pk_directory_seq = c.pk_directory_seq.max(self.pk_directory_seq.unwrap_or(0));
