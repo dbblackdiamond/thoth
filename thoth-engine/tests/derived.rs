@@ -693,6 +693,20 @@ mod review {
             snap.gauge(metric_names::SEGMENTS, &label),
             Some(m.segments.len() as f64)
         );
+        drop(d);
+        drop(shard);
+        let snap = telemetry.snapshot();
+        for name in [
+            metric_names::PROJECTION_SEQ,
+            metric_names::PROJECTION_LAG,
+            metric_names::SEGMENTS,
+        ] {
+            assert_eq!(
+                snap.gauge(name, &label),
+                Some(0.0),
+                "{name} zeroed when the Shard closes"
+            );
+        }
     }
 
     #[test]

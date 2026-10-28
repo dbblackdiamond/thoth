@@ -381,7 +381,8 @@ pub struct Shard {
     compaction_thread: Option<std::thread::JoinHandle<()>>,
     get_seconds: ::metrics::Histogram,
     /// Zeroed on close: a closed Shard reports nothing.
-    shard_gauges: [::metrics::Gauge; 5],
+    /// This Shard's labeled gauges, the derived worker's included: its close zeroes them.
+    shard_gauges: Vec<::metrics::Gauge>,
     /// Dropped after the writer joins (fields drop after `Drop::drop`), releasing the identity.
     _slot: engine::Slot,
 }
@@ -443,7 +444,8 @@ impl Shard {
         let acknowledged = ops.applied_seq()?;
         let index_stride = config.pack.block_target_min_bytes;
         let metrics = metrics::LogMetrics::new(&identity);
-        let shard_gauges = metrics.shard_gauges();
+        let mut shard_gauges = metrics.shard_gauges().to_vec();
+        shard_gauges.extend(crate::derived::shard_gauges(&identity));
         let scanned = active::scan_active(
             &*fs,
             &paths.active,
@@ -703,12 +705,12 @@ impl Drop for Shard {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        // A Deriver may still hold the shared state: once this returns the Shard can be
-        // reopened, so its old store must never publish or collect again.
-        self.shared.manifests.close();
         for gauge in &self.shard_gauges {
             gauge.set(0.0);
         }
+        // A Deriver may still hold the shared state: once this returns the Shard can be
+        // reopened, so its old store must never publish or collect again.
+        self.shared.manifests.close();
     }
 }
 
