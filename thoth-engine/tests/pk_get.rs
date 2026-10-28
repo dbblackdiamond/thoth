@@ -343,7 +343,10 @@ fn a_malformed_pk_directory_value_fails_the_read_as_inconsistent() {
             .open()
             .unwrap();
         let ks = db
-            .keyspace("pk", fjall::KeyspaceCreateOptions::default)
+            .keyspace(
+                &IDENTITY.keyspace_name("pk"),
+                fjall::KeyspaceCreateOptions::default,
+            )
             .unwrap();
         ks.insert(b"pa", b"bad").unwrap();
         db.persist(fjall::PersistMode::SyncAll).unwrap();
