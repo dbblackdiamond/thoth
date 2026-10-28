@@ -196,13 +196,7 @@ fn a_rebuilt_pk_directory_does_not_inherit_the_old_durable_watermark() {
     let shard = h.open_real();
     let mut i = 0;
     // Tiny memtables flush constantly, so some seal records a durable checkpoint.
-    while shard
-        .snapshot()
-        .manifest()
-        .derived_checkpoints
-        .pk_directory_seq
-        == 0
-    {
+    while shard.pin().manifest().derived_checkpoints.pk_directory_seq == 0 {
         let payload = format!("payload {i} ").repeat(20);
         append(
             &shard,
@@ -218,14 +212,7 @@ fn a_rebuilt_pk_directory_does_not_inherit_the_old_durable_watermark() {
     // A large memtable keeps the rebuilt entries in memory: nothing is durable yet.
     h.config.memory.memtable_bytes = EngineConfig::default().memory.memtable_bytes;
     let shard = h.open_real();
-    assert!(
-        shard
-            .snapshot()
-            .manifest()
-            .derived_checkpoints
-            .pk_directory_seq
-            > 0
-    );
+    assert!(shard.pin().manifest().derived_checkpoints.pk_directory_seq > 0);
     assert_eq!(shard.pk_directory_seq(), 0);
     assert!(get(&shard, "pk-0").is_some());
 }

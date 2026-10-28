@@ -44,7 +44,7 @@ fn manifests(h: &Harness) -> Vec<String> {
 fn each_seal_publishes_its_pack_and_gc_drops_superseded_manifests() {
     let h = harness_with(sealing_config());
     let shard = h.open_real();
-    let first = shard.snapshot();
+    let first = shard.pin();
     assert!(first.manifest().packs.is_empty());
     let mut i = 0;
     while shard.packs().len() < 2 {
@@ -57,7 +57,7 @@ fn each_seal_publishes_its_pack_and_gc_drops_superseded_manifests() {
         .unwrap();
         i += 1;
     }
-    let now = shard.snapshot();
+    let now = shard.pin();
     let m = now.manifest();
     assert_eq!(m.packs, shard.packs());
     assert_eq!(m.active_pack_id, 3);
@@ -78,7 +78,7 @@ fn each_seal_publishes_its_pack_and_gc_drops_superseded_manifests() {
     shard.gc().unwrap();
     assert_eq!(
         manifests(&h),
-        vec![name(shard.snapshot().manifest().manifest_id)]
+        vec![name(shard.pin().manifest().manifest_id)]
     );
     assert!(!manifests(&h).contains(&name(first_id)));
 }
@@ -94,7 +94,7 @@ fn a_shard_without_a_manifest_adopts_its_packs() {
     std::fs::remove_file(h.root.join("CURRENT")).unwrap();
     let shard = h.open_real();
     assert_eq!(shard.packs(), packs);
-    assert_eq!(shard.snapshot().manifest().packs, packs);
+    assert_eq!(shard.pin().manifest().packs, packs);
 }
 
 #[test]
