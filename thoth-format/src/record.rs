@@ -124,6 +124,68 @@ impl RecordBody {
     }
 }
 
+/// The kind of a frame, read from its tag byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    BatchStart,
+    Put,
+    DeleteById,
+    DeleteByFilter,
+    DeleteDocKeys,
+    DeleteJobDone,
+    BatchCommit,
+}
+
+impl RecordKind {
+    fn from_tag(t: u8) -> Option<Self> {
+        Some(match t {
+            tag::BATCH_START => RecordKind::BatchStart,
+            tag::PUT => RecordKind::Put,
+            tag::DELETE_BY_ID => RecordKind::DeleteById,
+            tag::DELETE_BY_FILTER => RecordKind::DeleteByFilter,
+            tag::DELETE_DOC_KEYS => RecordKind::DeleteDocKeys,
+            tag::DELETE_JOB_DONE => RecordKind::DeleteJobDone,
+            tag::BATCH_COMMIT => RecordKind::BatchCommit,
+            _ => return None,
+        })
+    }
+}
+
+/// A frame's bytes, kind, Seq and, for a Put or DeleteById, Primary key, read without decoding
+/// the body or checking the CRCs: for frames inside a block whose own CRC already passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeekedFrame<'a> {
+    /// The whole frame, header included.
+    pub bytes: &'a [u8],
+    pub kind: RecordKind,
+    pub seq: u64,
+    pub pk: Option<&'a [u8]>,
+}
+
+/// Peeks at the frame at the start of `buf`. `None` if it does not fit `buf`, has an unknown
+/// tag, or a Put or DeleteById whose Primary key runs past the frame.
+pub fn peek_frame(buf: &[u8]) -> Option<PeekedFrame<'_>> {
+    let len = u32::from_le_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+    let bytes = buf.get(..FRAME_HEADER_BYTES.checked_add(len)?)?;
+    let rest = &bytes[FRAME_HEADER_BYTES..];
+    let kind = RecordKind::from_tag(*rest.first()?)?;
+    let seq = u64::from_le_bytes(rest.get(1..9)?.try_into().ok()?);
+    let pk = match kind {
+        RecordKind::Put | RecordKind::DeleteById => {
+            let body = &rest[9..];
+            let pk_len = u16::from_le_bytes(body.get(..2)?.try_into().ok()?) as usize;
+            Some(body.get(2..2 + pk_len)?)
+        }
+        _ => None,
+    };
+    Some(PeekedFrame {
+        bytes,
+        kind,
+        seq,
+        pk,
+    })
+}
+
 impl Put {
     /// Bytes counted against [`MAX_RECORD_BYTES`]: payload plus inline vector values.
     pub fn record_bytes(&self) -> usize {

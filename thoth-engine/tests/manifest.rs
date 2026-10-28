@@ -493,9 +493,9 @@ fn a_crash_at_every_gc_step_never_deletes_a_referenced_file_and_a_rerun_finishes
             );
         }
     }
-    // 5 named points, 7 removes (Packs 1, 2 and the unreferenced 4, and manifest 1) and 2
-    // directory syncs, 4 seeds each.
-    assert_eq!(crashes, 4 * (5 + 7 + 2), "every GC step was crashed");
+    // 5 named points, 7 removes (Packs 1, 2 and the unreferenced 4, and manifest 1) and 3
+    // directory syncs (segments after the Packs, after the .dirs, then the root), 4 seeds each.
+    assert_eq!(crashes, 4 * (5 + 7 + 3), "every GC step was crashed");
 }
 
 #[test]

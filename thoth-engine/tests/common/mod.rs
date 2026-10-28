@@ -23,10 +23,12 @@ pub struct Harness {
     pub config: EngineConfig,
 }
 
-/// Small blocks and a fast maintenance tick, so tests seal and age out quickly.
+/// Small blocks and a fast maintenance tick, so tests seal and age out quickly. Background
+/// compaction is off, so a test's Packs change only when it compacts them.
 pub fn small_config() -> EngineConfig {
     let mut config = EngineConfig::default();
     config.log.maintenance_interval = Duration::from_millis(2);
+    config.compaction.interval = Duration::ZERO;
     config.validate().unwrap();
     config
 }
@@ -128,10 +130,23 @@ pub fn committed(shard: &Shard) -> Vec<Committed> {
     regroup(records)
 }
 
+/// Every committed Batch from `from_seq`, a BatchStart's Seq, on.
+pub fn committed_from(shard: &Shard, from_seq: u64) -> Vec<Committed> {
+    let mut records = Vec::new();
+    shard
+        .replay(from_seq, |r: &LogRecord| records.push(r.clone()))
+        .unwrap();
+    regroup_from(records, from_seq - 1)
+}
+
 pub fn regroup(records: Vec<LogRecord>) -> Vec<Committed> {
+    regroup_from(records, 0)
+}
+
+/// Regroups records that follow Seq `prev_seq`.
+pub fn regroup_from(records: Vec<LogRecord>, mut prev_seq: u64) -> Vec<Committed> {
     let mut out: Vec<Committed> = Vec::new();
     let mut open: Option<Committed> = None;
-    let mut prev_seq = 0;
     for r in records {
         assert_eq!(r.seq, prev_seq + 1, "replayed Seqs are consecutive");
         prev_seq = r.seq;
