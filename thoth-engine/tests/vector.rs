@@ -527,6 +527,69 @@ fn a_candidate_whose_put_no_pack_holds_is_dead_and_damage_is_still_an_error() {
     }
 }
 
+/// The same through real compaction: every Put of the first Pack is upserted, compaction drops
+/// them, and the candidates the lists and the exact scan still name are dead.
+#[test]
+fn candidates_compaction_dropped_are_dead_and_search_still_matches_brute_force() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, mut model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, DEF, VEC, &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let first = shard.packs()[0].clone();
+    let in_first: Vec<String> = model
+        .keys()
+        .filter(|pk| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key.put_seq <= first.last_seq)
+        .cloned()
+        .collect();
+    assert!(!in_first.is_empty());
+    let q = model[&in_first[0]].clone();
+    let far: Vec<(String, Vec<f32>)> = in_first
+        .iter()
+        .map(|pk| (pk.clone(), vec![50.0; DIMS]))
+        .collect();
+    ingest(&h, &shard, &far);
+    model.extend(far);
+    shard.flush_pk_directory().unwrap();
+    shard.compact_packs(&[first.pack_id]).unwrap();
+    assert_ne!(
+        shard.packs()[0].pack_id,
+        first.pack_id,
+        "the first Pack was replaced"
+    );
+    let mut puts_left = 0;
+    shard
+        .replay(1, |r| {
+            puts_left += (r.seq <= first.last_seq && matches!(r.body, RecordBody::Put(_))) as u32
+        })
+        .unwrap();
+    assert_eq!(
+        puts_left, 0,
+        "compaction dropped every dead Put of the first Pack"
+    );
+
+    // The upserts are not indexed yet: the answer is brute force over what is.
+    let live_now = live(&shard, &model);
+    let exact = VectorIndex::open(&shard, DEF + 1, VEC, &h.config).unwrap();
+    for ix in [&index, &exact] {
+        let r = search(&shard, ix, &q, 5);
+        let indexed: Vec<_> = live_now
+            .iter()
+            .filter(|(k, _)| k.put_seq <= r.indexed_through)
+            .cloned()
+            .collect();
+        assert_eq!(r.hits, brute_force(&indexed, &q, 5));
+        assert!(r.excluded > 0);
+    }
+    until_idle(&mut d);
+    assert_eq!(
+        search(&shard, &index, &q, 5).hits,
+        brute_force(&live_now, &q, 5)
+    );
+}
+
 #[test]
 fn bad_queries_are_refused() {
     let h = harness_with(vector_config(8, 8, 2));
