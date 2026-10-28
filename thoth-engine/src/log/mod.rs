@@ -10,10 +10,8 @@
 //!   one [`Engine`] share its Database instead.
 use crate::clock::Clock;
 use crate::config::EngineConfig;
-use crate::config::Pool;
 use crate::fs::{Fs, FsError, FsFile};
 use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin};
-use crate::telemetry::POOL_BYTES;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
@@ -164,7 +162,8 @@ struct Shared {
     ops: ops::OpDirectory,
     pk: pk::PkDirectory,
     manifests: ManifestStore,
-    caches: read::Caches,
+    /// Leads this Shard's keys in the Engine's block and `.dir` caches.
+    cache_tag: u64,
     clock: Arc<dyn Clock>,
     engine: Arc<engine::EngineInner>,
 }
@@ -421,17 +420,6 @@ impl Shard {
             seq: recovered.committed_seq,
             len: recovered.committed_len,
         };
-        let caches = read::Caches {
-            blocks: cache::Lru::new(
-                config.memory.block_cache_bytes,
-                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockCache.name()),
-            ),
-            dirs: cache::Lru::with_max_entries(
-                config.memory.block_dir_cache_bytes,
-                config.pack.max_open_packs as usize,
-                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockDirCache.name()),
-            ),
-        };
         let index = std::mem::replace(&mut recovered.index, active::ActiveIndex::new(index_stride));
         let pin = manifests.pin().expect("reconcile published a manifest");
         let shared = Arc::new(Shared {
@@ -445,7 +433,7 @@ impl Shard {
             ops,
             pk,
             manifests,
-            caches,
+            cache_tag: slot.cache_tag,
             clock,
             engine: Arc::clone(&engine),
         });

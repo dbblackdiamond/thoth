@@ -71,9 +71,10 @@ pub struct Lru<K, V> {
 impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// Heap the cache spends per entry beyond the value's buffers: its `Arc`, its hash slot (at
     /// most 4 times oversized, see `insert`) and its use-order B-tree share. Sized from
-    /// `size_of` on std's node types for both caches (601 B for blocks, 569 B for `.dir`s), with
-    /// headroom; `tests/cache_alloc.rs` checks it against the allocator.
-    pub const ENTRY_BYTES: u64 = 640;
+    /// `size_of` on std's node types for both caches' keys, which lead with a Shard's cache tag
+    /// (707 B for blocks, 678 B for `.dir`s), with headroom; `tests/cache_alloc.rs` checks it
+    /// against the allocator.
+    pub const ENTRY_BYTES: u64 = 768;
 
     /// What `value` is charged once cached.
     pub fn charge(value: &V) -> u64 {
@@ -154,6 +155,26 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
             let e = inner.map.remove(&k).expect("order tracks every entry");
             inner.bytes -= e.bytes;
         }
+        self.settle(&mut inner);
+    }
+
+    /// Drops every entry whose key `keep` refuses. Readers holding a value keep it alive.
+    pub fn retain(&self, mut keep: impl FnMut(&K) -> bool) {
+        let mut guard = self.lock();
+        let Inner {
+            map, order, bytes, ..
+        } = &mut *guard;
+        map.retain(|k, e| {
+            keep(k) || {
+                order.remove(&e.tick);
+                *bytes -= e.bytes;
+                false
+            }
+        });
+        self.settle(&mut guard);
+    }
+
+    fn settle(&self, inner: &mut Inner<K, V>) {
         // hashbrown never shrinks on remove; this keeps ENTRY_BYTES' slot share an upper bound.
         if inner.map.capacity() > 4 * inner.map.len() {
             let len = inner.map.len();
@@ -234,5 +255,30 @@ mod tests {
         }
         let cached: Vec<u8> = (0..3).filter(|k| lru.lock().map.contains_key(k)).collect();
         assert_eq!(cached, vec![1, 2]);
+    }
+
+    #[test]
+    fn retain_drops_refused_entries_and_their_bytes() {
+        let telemetry = Telemetry::new();
+        let one = Lru::<(u8, u8), Vec<u8>>::charge(&vec![0]);
+        let lru = telemetry.in_scope(|| Lru::new(4 * one, metrics::gauge!("lru")));
+        for k in [(1, 0), (2, 0), (1, 1), (2, 1)] {
+            lru.get_or_load::<()>(&k, || Ok(vec![k.1])).unwrap();
+        }
+        lru.retain(|k| k.0 != 1);
+        assert_eq!(lru.bytes(), 2 * one);
+        assert_eq!(
+            telemetry.snapshot().gauge("lru", &[]),
+            Some(2.0 * one as f64)
+        );
+        // The use order forgot them too: two new entries fit without evicting the kept ones.
+        for k in [(3, 0), (3, 1)] {
+            lru.get_or_load::<()>(&k, || Ok(vec![k.1])).unwrap();
+        }
+        let cached = |k| lru.lock().map.contains_key(&k);
+        assert!([(2, 0), (2, 1), (3, 0), (3, 1)].into_iter().all(cached));
+        assert!(!cached((1, 0)) && !cached((1, 1)));
+        lru.get_or_load::<()>(&(4, 0), || Ok(vec![0])).unwrap();
+        assert!(!cached((2, 0)), "the oldest kept entry is evicted first");
     }
 }

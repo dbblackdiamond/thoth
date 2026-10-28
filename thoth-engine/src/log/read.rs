@@ -6,9 +6,10 @@ use super::cache::{allocated, HeapBytes, Lru};
 use super::frames::{FrameReader, ReadError};
 use super::pack::{decompress, dir_path, pack_path};
 use super::{LogError, Shared};
-use crate::config::BlockCodec;
+use crate::config::{BlockCodec, EngineConfig, Pool};
 use crate::fs::{Fs, FsFile};
 use crate::manifest::Manifest;
+use crate::telemetry::POOL_BYTES;
 use std::path::Path;
 use thoth_format::{
     BlockDirectory, BlockHeader, DocKey, FormatError, InlineVector, LogRecord, PayloadEncoding,
@@ -40,11 +41,38 @@ impl HeapBytes for PackDirectory {
     }
 }
 
+/// One per Engine, shared by its Shards. Keys lead with the reading Shard's cache tag, unique per
+/// open Shard, since every Shard numbers its Packs alike.
 pub(crate) struct Caches {
-    /// Decompressed blocks keyed by `(pack_id, block offset)`: `memory.block_cache_bytes`.
-    pub blocks: Lru<(u64, u64), Vec<u8>>,
-    /// Decoded `.dir` files and the Pack's codec: `memory.block_dir_cache_bytes`.
-    pub dirs: Lru<u64, PackDirectory>,
+    /// Decompressed blocks keyed by `(cache tag, pack_id, block offset)`:
+    /// `memory.block_cache_bytes`.
+    blocks: Lru<(u64, u64, u64), Vec<u8>>,
+    /// Decoded `.dir` files and the Pack's codec, keyed by `(cache tag, pack_id)`:
+    /// `memory.block_dir_cache_bytes`, and at most `pack.max_open_packs` entries.
+    dirs: Lru<(u64, u64), PackDirectory>,
+}
+
+impl Caches {
+    /// Creates the pools' gauges, so call it in the Engine's telemetry scope.
+    pub fn new(config: &EngineConfig) -> Self {
+        Self {
+            blocks: Lru::new(
+                config.memory.block_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockCache.name()),
+            ),
+            dirs: Lru::with_max_entries(
+                config.memory.block_dir_cache_bytes,
+                config.pack.max_open_packs as usize,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockDirCache.name()),
+            ),
+        }
+    }
+
+    /// Drops a closing Shard's entries, closing its cached Pack handles.
+    pub fn release(&self, tag: u64) {
+        self.blocks.retain(|k| k.0 != tag);
+        self.dirs.retain(|k| k.0 != tag);
+    }
 }
 
 fn corrupt(path: &Path, offset: u64, error: FormatError) -> LogError {
@@ -120,7 +148,8 @@ impl Shared {
     fn read_from_pack(&self, pack_id: u64, seq: u64) -> Result<LogRecord, LogError> {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
-        let dir = self.caches.dirs.get_or_load(&pack_id, || {
+        let caches = &self.engine.caches;
+        let dir = caches.dirs.get_or_load(&(self.cache_tag, pack_id), || {
             let path = dir_path(&self.paths.segments, pack_id);
             let dir =
                 BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
@@ -135,10 +164,9 @@ impl Shared {
             .dir
             .locate(seq)
             .ok_or_else(|| inconsistent(&pack, format!("no block holds Seq {seq}")))?;
-        let block = self
-            .caches
+        let block = caches
             .blocks
-            .get_or_load(&(pack_id, entry.offset), || {
+            .get_or_load(&(self.cache_tag, pack_id, entry.offset), || {
                 let file = &dir.file;
                 let mut head = [0u8; BlockHeader::LEN];
                 file.read_at(entry.offset, &mut head)?;
