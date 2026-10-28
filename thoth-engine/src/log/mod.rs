@@ -22,7 +22,8 @@ use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, 
 use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
 
 mod active;
-mod cache;
+#[doc(hidden)]
+pub mod cache;
 mod engine;
 mod frames;
 mod metrics;
