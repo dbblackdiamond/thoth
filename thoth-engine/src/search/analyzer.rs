@@ -5,6 +5,11 @@ use std::collections::{BTreeSet, HashMap};
 use thoth_format::limits::MAX_TERM_BYTES;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Version of the pipeline's algorithm: tokenizer rules, case mapping, stemmer. Part of every
+/// text definition's hash; bump it whenever a change (an upgraded crate or Unicode table
+/// included) could change one term, so old Segments are rebuilt under a new definition.
+pub const ANALYZER_VERSION: u32 = 1;
+
 /// Lucene's English stop set.
 pub const ENGLISH_STOP_WORDS: [&str; 33] = [
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it",
@@ -43,6 +48,7 @@ impl Default for AnalyzerConfig {
 impl AnalyzerConfig {
     /// A canonical encoding for the definition hash.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&ANALYZER_VERSION.to_le_bytes());
         out.push(self.lowercase as u8);
         out.extend_from_slice(&(self.stop_words.len() as u32).to_le_bytes());
         for w in &self.stop_words {
@@ -130,6 +136,39 @@ mod tests {
         assert_eq!(
             got,
             ["runner", "were", "run", "connect", "it", "3.14", "o'clock"]
+        );
+    }
+
+    /// Pins the pipeline's output over many scripts: a failure here means tokenization, case
+    /// mapping or stemming changed, which needs a new ANALYZER_VERSION. No Unicode
+    /// normalization runs: a combining accent stays apart from its letter.
+    #[test]
+    fn golden_terms_over_multilingual_text_are_stable() {
+        let text = "Straße MÜNCHEN naïve café İstanbul ΣΊΣΥΦΟΣ Москва 東京タワー \
+                    e\u{301}clair can't 3.14 x.org foo_bar 🦀rust running flies";
+        let got = terms(&AnalyzerConfig::default(), text);
+        assert_eq!(
+            got,
+            [
+                "straße",
+                "münchen",
+                "naïv",
+                "café",
+                "i̇stanbul",
+                "σίσυφος",
+                "москва",
+                "東",
+                "京",
+                "タワー",
+                "e\u{301}clair",
+                "can't",
+                "3.14",
+                "x.org",
+                "foo_bar",
+                "rust",
+                "run",
+                "fli",
+            ]
         );
     }
 

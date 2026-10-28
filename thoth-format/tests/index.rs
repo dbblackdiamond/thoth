@@ -105,7 +105,8 @@ fn lexicon(bytes: &[u8], f: &IndexFooter) -> Lexicon {
 
 fn page(bytes: &[u8], lex: &Lexicon, i: usize, rowset_len: u64) -> LexiconPage {
     let r = &lex.pages[i];
-    lex.decode_page(i, &bytes[r.offset as usize..][..r.len as usize], rowset_len)
+    let _ = rowset_len;
+    lex.decode_page(i, &bytes[r.offset as usize..][..r.len as usize])
         .unwrap()
 }
 
@@ -266,82 +267,125 @@ fn forged_footers_are_malformed() {
     assert!(verify_index_file(&sample_text(), FileKind::EqualityIndex).is_err());
 }
 
-/// A text index with one term whose page holds `fst` instead of the real fst, CRCs recomputed.
-fn with_forged_fst(fst: &[u8]) -> Vec<u8> {
-    let bytes = golden("text_index.hex");
-    let f = tail(&bytes, FileKind::TextIndex);
-    let lex = lexicon(&bytes, &f);
-    let r = &lex.pages[1];
-    let old = &bytes[r.offset as usize..][..r.len as usize];
-    let entries = &old[old.len() - 12..];
-    let new_page = [fst, entries].concat();
-    let mut out = bytes[..r.offset as usize].to_vec();
-    out.extend_from_slice(&new_page);
-    // Rebuild the directory with page 1's new length and CRC.
-    let mut dir = 2u32.to_le_bytes().to_vec();
-    for (i, pr) in lex.pages.iter().enumerate() {
-        let (len, crc) = if i == 1 {
-            (new_page.len() as u32, crc32c::crc32c(&new_page))
-        } else {
-            (pr.len, pr.crc)
-        };
-        dir.extend_from_slice(&(pr.first_key.len() as u16).to_le_bytes());
-        dir.extend_from_slice(&pr.first_key);
-        dir.extend_from_slice(&pr.term_count.to_le_bytes());
-        dir.extend_from_slice(&len.to_le_bytes());
-        dir.extend_from_slice(&crc.to_le_bytes());
-        dir.extend_from_slice(&pr.first_payload.to_le_bytes());
+/// A lexicon page: front-coded `(shared, suffix)` keys and `(len, count, crc)` entries.
+fn page_bytes(keys: &[(u8, &[u8])], entries: &[(u32, u32, u32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (shared, suffix) in keys {
+        out.push(*shared);
+        out.push(suffix.len() as u8);
+        out.extend_from_slice(suffix);
     }
-    let mut f2 = f;
-    f2.dir_offset = out.len() as u64;
-    f2.dir_len = dir.len() as u32;
-    f2.dir_crc = crc32c::crc32c(&dir);
-    out.extend_from_slice(&dir);
-    out.extend_from_slice(&f2.encode());
+    for (len, count, crc) in entries {
+        for v in [len, count, crc] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
     out
 }
 
+/// A forged equality index with every CRC right: `payloads`, then `pages` as
+/// `(first_key, term_count, first_payload, bytes)`, its directory and footer.
+fn assemble(doc_count: u64, payloads: &[u8], pages: &[(&[u8], u32, u64, Vec<u8>)]) -> Vec<u8> {
+    let mut out = header(1000).encode(FileKind::EqualityIndex).to_vec();
+    out.extend_from_slice(payloads);
+    let mut f = footer(2, 0, 4, doc_count, 0);
+    f.pages_offset = out.len() as u64;
+    let mut dir = (pages.len() as u32).to_le_bytes().to_vec();
+    for (key, terms, first_payload, bytes) in pages {
+        out.extend_from_slice(bytes);
+        dir.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        dir.extend_from_slice(key);
+        dir.extend_from_slice(&terms.to_le_bytes());
+        dir.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        dir.extend_from_slice(&crc32c::crc32c(bytes).to_le_bytes());
+        dir.extend_from_slice(&first_payload.to_le_bytes());
+        f.entry_count += u64::from(*terms);
+    }
+    f.dir_offset = out.len() as u64;
+    f.dir_len = dir.len() as u32;
+    f.dir_crc = crc32c::crc32c(&dir);
+    out.extend_from_slice(&dir);
+    out.extend_from_slice(&f.encode());
+    out
+}
+
+fn malformed(bytes: &[u8], what: &str) {
+    let e = verify_index_file(bytes, FileKind::EqualityIndex).unwrap_err();
+    assert!(matches!(e, FormatError::Malformed(_)), "{what}: {e:?}");
+}
+
 #[test]
-fn a_forged_fst_is_refused_and_never_panics() {
-    let real = fst::Map::from_iter([("eel", 0u64)])
-        .unwrap()
-        .into_fst()
-        .into_inner();
-    assert!(verify_index_file(&with_forged_fst(&real), FileKind::TextIndex).is_ok());
-    let other_key = fst::Map::from_iter([("emu", 0u64)])
-        .unwrap()
-        .into_fst()
-        .into_inner();
-    let other_value = fst::Map::from_iter([("eel", 1u64)])
-        .unwrap()
-        .into_fst()
-        .into_inner();
-    let two = fst::Map::from_iter([("eel", 0u64), ("elk", 1)])
-        .unwrap()
-        .into_fst()
-        .into_inner();
-    for (what, forged) in [
-        ("another key", other_key),
-        ("another value", other_value),
-        ("two keys for one entry", two),
-        ("empty", Vec::new()),
-        ("garbage", vec![0xff; 40]),
+fn forged_lexicon_structures_are_malformed() {
+    let (a, b, c) = (
+        encode_bitmap(&bitmap(&[0]), 4).unwrap(),
+        encode_bitmap(&bitmap(&[1, 2]), 4).unwrap(),
+        encode_bitmap(&bitmap(&[3]), 4).unwrap(),
+    );
+    let e = |p: &TermPayload| (p.bytes.len() as u32, p.count, p.crc);
+    let payloads = [&a.bytes[..], &b.bytes, &c.bytes].concat();
+    let (pa, pb) = (64, 64 + a.bytes.len() as u64);
+    let pc = pb + b.bytes.len() as u64;
+    // Valid: page 0 holds cat, cow; page 1 holds eel.
+    let valid = |p0: Vec<u8>, p1: Vec<u8>| {
+        assemble(4, &payloads, &[(b"cat", 2, pa, p0), (b"eel", 1, pc, p1)])
+    };
+    let p0 = page_bytes(&[(0, b"cat"), (1, b"ow")], &[e(&a), e(&b)]);
+    let p1 = page_bytes(&[(0, b"eel")], &[e(&c)]);
+    verify_index_file(&valid(p0.clone(), p1.clone()), FileKind::EqualityIndex).unwrap();
+    // A page whose keys reach the next page's first key.
+    let late = page_bytes(&[(0, b"cat"), (0, b"emu")], &[e(&a), e(&b)]);
+    malformed(&valid(late, p1.clone()), "keys past the next page");
+    // The first page's payloads start after the header.
+    malformed(
+        &assemble(
+            4,
+            &payloads,
+            &[(b"cat", 2, pa + 1, p0.clone()), (b"eel", 1, pc, p1.clone())],
+        ),
+        "first payload not at 64",
+    );
+    // Payloads without any page.
+    malformed(&assemble(4, &payloads, &[]), "payloads without a lexicon");
+    // An entry's count disagreeing with its bitmap's cardinality.
+    let wrong = page_bytes(
+        &[(0, b"cat"), (1, b"ow")],
+        &[e(&a), (b.bytes.len() as u32, 1, b.crc)],
+    );
+    malformed(&valid(wrong, p1.clone()), "bitmap cardinality");
+    // A count above the field's documents (it would make IDF negative).
+    malformed(
+        &assemble(
+            1,
+            &payloads,
+            &[(b"cat", 2, pa, p0.clone()), (b"eel", 1, pc, p1.clone())],
+        ),
+        "count above doc_count",
+    );
+    // Key encodings: a prefix longer than the previous key, a shorter prefix than shared, a
+    // key that does not increase, an empty suffix, a first key other than the directory's.
+    for (what, keys) in [
+        (
+            "shared beyond the previous key",
+            vec![(0, &b"cat"[..]), (4, b"x")],
+        ),
+        (
+            "not the longest shared prefix",
+            vec![(0, b"cat"), (0, b"cow")],
+        ),
+        ("not increasing", vec![(0, b"cat"), (2, b"a")]),
+        ("empty suffix", vec![(0, b"cat"), (3, b"")]),
+        ("first key with a prefix", vec![(1, b"cat"), (1, b"ow")]),
+        ("another first key", vec![(0, b"cap"), (2, b"t")]),
     ] {
-        let e = verify_index_file(&with_forged_fst(&forged), FileKind::TextIndex).unwrap_err();
-        assert!(matches!(e, FormatError::Malformed(_)), "{what}: {e:?}");
+        let page = page_bytes(&keys, &[e(&a), e(&b)]);
+        malformed(&valid(page, p1.clone()), what);
     }
-    // Every single-byte change of the real fst, CRCs recomputed: refused, no panic, no hang.
-    for i in 0..real.len() {
-        for v in [0u8, 1, 0x7f, 0x80, 0xff, real[i] ^ 0x10] {
-            let mut forged = real.clone();
-            if forged[i] == v {
-                continue;
-            }
-            forged[i] = v;
-            let r = verify_index_file(&with_forged_fst(&forged), FileKind::TextIndex);
-            assert!(r.is_err(), "byte {i} = {v:#x}");
-        }
-    }
+    // More terms than the page's bytes could hold.
+    let few = page_bytes(&[(0, b"cat")], &[e(&a)]);
+    malformed(
+        &assemble(4, &payloads, &[(b"cat", 1_000_000, pa, few)]),
+        "a term count no page could hold",
+    );
 }
 
 #[test]
@@ -638,7 +682,7 @@ proptest! {
                     let mut l = lex.clone();
                     l.pages[i].len = data.len() as u32;
                     l.pages[i].crc = crc;
-                    if let Ok(page) = l.decode_page(i, &data, f.rowset_len) {
+                    if let Ok(page) = l.decode_page(i, &data) {
                         let _ = page.get(b"cat");
                         let _ = page.keys();
                     }

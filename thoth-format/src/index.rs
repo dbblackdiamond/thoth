@@ -4,10 +4,12 @@
 //! (`PDSB`, BM25 postings) and the equality index (`PDSM`, Roaring bitmaps) are term indexes:
 //! - payloads: one per term, in term order, contiguous from the header's end. A text term's is
 //!   its postings ([`crate::postings`]), an equality term's its portable Roaring bitmap.
-//! - pages: the paged `fst` lexicon. A page is `fst | (len u32 | count u32 | crc32c u32) per
-//!   term`: the fst maps each term to its index in the page (0, 1, ...), and the entry gives its
-//!   payload's length, its document count and its payload CRC (for postings, the skip table's).
-//!   A payload's offset is the page's `first_payload` plus the lengths before it.
+//! - pages: the paged lexicon. A page is its terms front-coded, `(shared u8 | suffix_len u8 |
+//!   suffix)` per term with `shared` the longest prefix shared with the term before, then
+//!   `(len u32 | count u32 | crc32c u32)` per term: the payload's length, its document count
+//!   and its payload CRC (for postings, the skip table's). A payload's offset is the page's
+//!   `first_payload` plus the lengths before it. Decoding a page builds an in-memory `fst`
+//!   from its terms, so no fst bytes from a file are ever trusted.
 //! - directory: `page_count u32 | (key_len u16 | first_key | term_count u32 | page_len u32 |
 //!   page_crc u32 | first_payload u64)*`, resident while the file is open. Pages follow each
 //!   other from `pages_offset`.
@@ -166,6 +168,8 @@ const PAGE_REF_MIN_LEN: usize = 2 + 1 + 4 + 4 + 4 + 8;
 pub struct Lexicon {
     pub pages: Vec<PageRef>,
     payload_end: u64,
+    /// The footer's `doc_count`: no term is in more documents.
+    max_count: u64,
 }
 
 impl Lexicon {
@@ -226,6 +230,7 @@ impl Lexicon {
         Ok(Self {
             pages,
             payload_end: footer.pages_offset,
+            max_count: footer.doc_count,
         })
     }
 
@@ -237,12 +242,7 @@ impl Lexicon {
     }
 
     /// Decodes page `i` from its bytes.
-    pub fn decode_page(
-        &self,
-        i: usize,
-        bytes: &[u8],
-        rowset_len: u64,
-    ) -> Result<LexiconPage, FormatError> {
+    pub fn decode_page(&self, i: usize, bytes: &[u8]) -> Result<LexiconPage, FormatError> {
         let page = self
             .pages
             .get(i)
@@ -253,7 +253,7 @@ impl Lexicon {
             page,
             next.map(|p| p.first_key.as_slice()),
             next.map_or(self.payload_end, |p| p.first_payload),
-            rowset_len,
+            self.max_count,
         )
     }
 
@@ -279,7 +279,7 @@ pub struct TermEntry {
 
 const TERM_ENTRY_LEN: usize = 12;
 
-/// One decoded lexicon page: its fst and its terms' entries.
+/// One decoded lexicon page: an fst of its terms and their entries.
 pub struct LexiconPage {
     map: fst::Map<Vec<u8>>,
     entries: Vec<TermEntry>,
@@ -295,41 +295,69 @@ impl std::fmt::Debug for LexiconPage {
 
 impl LexiconPage {
     /// `next_key` is the next page's first key and `payload_end` where this page's payloads
-    /// must end: the next page's first payload, or the pages' offset for the last page.
+    /// must end: the next page's first payload, or the pages' offset for the last page. No term
+    /// may count more than `max_count` documents.
     fn decode(
         bytes: &[u8],
         page: &PageRef,
         next_key: Option<&[u8]>,
         payload_end: u64,
-        rowset_len: u64,
+        max_count: u64,
     ) -> Result<Self, FormatError> {
         if bytes.len() != page.len as usize {
             return bad("lexicon page length disagrees with the directory");
         }
         check_crc(bytes, page.crc)?;
-        let entries_len = (page.term_count as usize)
-            .checked_mul(TERM_ENTRY_LEN)
-            .filter(|&n| n < bytes.len())
-            .ok_or(FormatError::Malformed(
-                "lexicon page shorter than its entries",
-            ))?;
-        let (fst_bytes, entry_bytes) = bytes.split_at(bytes.len() - entries_len);
-        let keys = canonical_fst(fst_bytes, page.term_count as usize)?;
-        let last = keys.last().expect("a page holds at least one term");
-        if keys[0] != page.first_key || next_key.is_some_and(|n| last.as_slice() >= n) {
+        Self::decode_checked(bytes, page, next_key, payload_end, max_count).map_err(behind_crc)
+    }
+
+    fn decode_checked(
+        bytes: &[u8],
+        page: &PageRef,
+        next_key: Option<&[u8]>,
+        payload_end: u64,
+        max_count: u64,
+    ) -> Result<Self, FormatError> {
+        let n = page.term_count as usize;
+        // Every term takes at least 3 + 12 bytes: bound the allocations by bytes present.
+        if n > bytes.len() / (3 + TERM_ENTRY_LEN) {
+            return bad("lexicon page shorter than its terms");
+        }
+        let mut r = Reader::new(bytes);
+        let mut b = fst::MapBuilder::memory();
+        let mut key: Vec<u8> = Vec::new();
+        for i in 0..n {
+            let shared = r.u8()? as usize;
+            let suffix = r.u8()? as usize;
+            if (i == 0 && shared != 0) || shared > key.len() || suffix == 0 {
+                return bad("lexicon page key encoding out of range");
+            }
+            let prev = std::mem::take(&mut key);
+            key.extend_from_slice(&prev[..shared]);
+            key.extend_from_slice(r.bytes(suffix)?);
+            let lcp = prev.iter().zip(&key).take_while(|(a, b)| a == b).count();
+            if key.len() > MAX_TERM_BYTES || (i > 0 && (key <= prev || lcp != shared)) {
+                return bad("lexicon page keys not strictly increasing in shortest form");
+            }
+            if i == 0 && key != page.first_key {
+                return bad("lexicon page keys disagree with the directory");
+            }
+            b.insert(&key, i as u64)
+                .expect("keys checked strictly increasing");
+        }
+        if next_key.is_some_and(|nk| key.as_slice() >= nk) {
             return bad("lexicon page keys disagree with the directory");
         }
-        let mut r = Reader::new(entry_bytes);
-        let mut entries = Vec::with_capacity(keys.len());
+        let mut entries = Vec::with_capacity(n);
         let mut offset = page.first_payload;
-        for _ in 0..keys.len() {
+        for _ in 0..n {
             let e = TermEntry {
                 offset,
                 len: r.u32()?,
                 count: r.u32()?,
                 crc: r.u32()?,
             };
-            if e.len == 0 || e.count == 0 || u64::from(e.count) > rowset_len {
+            if e.len == 0 || e.count == 0 || u64::from(e.count) > max_count {
                 return bad("lexicon term entry out of range");
             }
             offset = offset
@@ -337,11 +365,12 @@ impl LexiconPage {
                 .ok_or(FormatError::Malformed("lexicon payloads overflow"))?;
             entries.push(e);
         }
+        r.finish()?;
         if offset != payload_end {
             return bad("lexicon page payloads do not tile their range");
         }
-        let map = fst::Map::new(fst_bytes.to_vec())
-            .map_err(|_| FormatError::Malformed("lexicon page fst does not open"))?;
+        let map = fst::Map::new(b.into_inner().expect("writing to a Vec cannot fail"))
+            .expect("the builder writes a valid fst");
         Ok(Self { map, entries })
     }
 
@@ -368,72 +397,6 @@ impl LexiconPage {
         self.map.as_fst().as_bytes().len()
             + self.entries.capacity() * std::mem::size_of::<TermEntry>()
     }
-}
-
-fn not_canonical() -> FormatError {
-    FormatError::Malformed("lexicon page fst is not one the writer builds")
-}
-
-/// The keys of an untrusted fst mapping its `n` keys to 0, 1, ... in order, refused unless
-/// rebuilding the fst from those keys gives back exactly its bytes. `fst` trusts its input and
-/// may panic on forged bytes, so the walk is bounded and its panics are caught; once the bytes
-/// are canonical, lookups are on an fst the builder wrote.
-fn canonical_fst(bytes: &[u8], n: usize) -> Result<Vec<Vec<u8>>, FormatError> {
-    let walked = std::panic::catch_unwind(|| walk_fst(bytes, n)).map_err(|_| not_canonical())?;
-    let mut pairs = walked.ok_or_else(not_canonical)?;
-    if pairs.len() != n {
-        return Err(not_canonical());
-    }
-    pairs.sort_unstable();
-    let mut b = fst::MapBuilder::memory();
-    for (i, (k, v)) in pairs.iter().enumerate() {
-        if *v != i as u64 {
-            return Err(not_canonical());
-        }
-        b.insert(k, *v).map_err(|_| not_canonical())?;
-    }
-    if b.into_inner().map_err(|_| not_canonical())? != bytes {
-        return Err(not_canonical());
-    }
-    Ok(pairs.into_iter().map(|(k, _)| k).collect())
-}
-
-/// Every `(key, value)` of an fst, depth first, or `None` once it holds more than `max_keys`
-/// keys, a key longer than [`MAX_TERM_BYTES`], or more transitions than such keys need.
-fn walk_fst(bytes: &[u8], max_keys: usize) -> Option<Vec<(Vec<u8>, u64)>> {
-    let fst = fst::raw::Fst::new(bytes).ok()?;
-    let mut budget = max_keys.checked_mul(MAX_TERM_BYTES + 1)?;
-    let mut out = Vec::new();
-    let root = fst.root();
-    if root.is_final() {
-        out.push((Vec::new(), root.final_output().value()));
-    }
-    let mut key = Vec::new();
-    let mut stack = vec![(root, 0usize, 0u64)];
-    while let Some((node, next, value)) = stack.last_mut() {
-        if *next == node.len() {
-            stack.pop();
-            key.pop();
-            continue;
-        }
-        let t = node.transition(*next);
-        *next += 1;
-        budget = budget.checked_sub(1)?;
-        if key.len() == MAX_TERM_BYTES || t.addr >= bytes.len() {
-            return None;
-        }
-        let v = value.checked_add(t.out.value())?;
-        let child = fst.node(t.addr);
-        key.push(t.inp);
-        if child.is_final() {
-            if out.len() == max_keys {
-                return None;
-            }
-            out.push((key.clone(), v.checked_add(child.final_output().value())?));
-        }
-        stack.push((child, 0, v));
-    }
-    Some(out)
 }
 
 /// What the lexicon records of a term's payload.
@@ -507,7 +470,9 @@ pub fn decode_bitmap(
 }
 
 struct OpenPage {
-    fst: fst::MapBuilder<Vec<u8>>,
+    /// Front-coded keys.
+    keys: Vec<u8>,
+    last: Vec<u8>,
     entries: Vec<u8>,
     first_key: Vec<u8>,
     terms: u32,
@@ -577,27 +542,35 @@ impl TermIndexWriter {
         if self.last_key.as_deref().is_some_and(|k| k >= key) {
             return bad("lexicon keys not strictly increasing");
         }
-        if info.len == 0 || info.count == 0 || u64::from(info.count) > self.footer.rowset_len {
-            return bad("term payload empty or beyond its Rowset");
+        if info.len == 0 || info.count == 0 || u64::from(info.count) > self.footer.doc_count {
+            return bad("term payload empty or in more documents than the field");
         }
         let full = self
             .page
             .as_ref()
-            .is_some_and(|p| p.fst.bytes_written() as usize + p.entries.len() >= self.page_bytes);
+            .is_some_and(|p| p.keys.len() + p.entries.len() >= self.page_bytes);
         if full {
             self.close_page(pages)?;
         }
         let first_payload = self.payload_end;
         let page = self.page.get_or_insert_with(|| OpenPage {
-            fst: fst::MapBuilder::memory(),
+            keys: Vec::new(),
+            last: Vec::new(),
             entries: Vec::new(),
             first_key: key.to_vec(),
             terms: 0,
             first_payload,
         });
-        page.fst
-            .insert(key, u64::from(page.terms))
-            .expect("keys arrive in order");
+        let shared = page
+            .last
+            .iter()
+            .zip(key)
+            .take_while(|(a, b)| a == b)
+            .count();
+        page.keys.push(shared as u8);
+        page.keys.push((key.len() - shared) as u8);
+        page.keys.extend_from_slice(&key[shared..]);
+        page.last = key.to_vec();
         page.terms += 1;
         for v in [info.len, info.count, info.crc] {
             page.entries.extend_from_slice(&v.to_le_bytes());
@@ -612,7 +585,7 @@ impl TermIndexWriter {
         let Some(p) = self.page.take() else {
             return Ok(());
         };
-        let mut bytes = p.fst.into_inner().expect("writing to a Vec cannot fail");
+        let mut bytes = p.keys;
         bytes.extend_from_slice(&p.entries);
         let page = PageRef {
             first_key: p.first_key,
@@ -623,13 +596,7 @@ impl TermIndexWriter {
             crc: crc32c::crc32c(&bytes),
             first_payload: p.first_payload,
         };
-        LexiconPage::decode(
-            &bytes,
-            &page,
-            None,
-            self.payload_end,
-            self.footer.rowset_len,
-        )?;
+        LexiconPage::decode(&bytes, &page, None, self.payload_end, self.footer.doc_count)?;
         self.dir
             .extend_from_slice(&(page.first_key.len() as u16).to_le_bytes());
         self.dir.extend_from_slice(&page.first_key);
@@ -647,10 +614,9 @@ impl TermIndexWriter {
     /// Bytes held: the open page and the directory.
     pub fn heap_bytes(&self) -> usize {
         self.dir.capacity()
-            + self
-                .page
-                .as_ref()
-                .map_or(0, |p| p.fst.bytes_written() as usize + p.entries.capacity())
+            + self.page.as_ref().map_or(0, |p| {
+                p.keys.capacity() + p.last.capacity() + p.entries.capacity()
+            })
     }
 
     /// Closes the last page into `pages`; returns the directory and footer, which end the file.
@@ -729,8 +695,7 @@ pub fn verify_index_file(bytes: &[u8], kind: FileKind) -> Result<IndexFooter, Fo
     }
     let lexicon = Lexicon::decode(dir, &footer)?;
     for (i, p) in lexicon.pages.iter().enumerate() {
-        let page =
-            lexicon.decode_page(i, piece(bytes, p.offset, p.len.into())?, footer.rowset_len)?;
+        let page = lexicon.decode_page(i, piece(bytes, p.offset, p.len.into())?)?;
         for e in page.entries() {
             let payload = piece(bytes, e.offset, e.len.into())?;
             match kind {

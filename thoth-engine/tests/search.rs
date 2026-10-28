@@ -8,6 +8,7 @@ use common::search::*;
 use common::*;
 use proptest::prelude::*;
 use std::ops::Bound;
+use std::sync::Arc;
 use thoth_engine::derived::{IndexBuildPool, Step};
 use thoth_engine::log::Shard;
 use thoth_engine::search::{
@@ -592,6 +593,29 @@ fn the_analyzer_configuration_is_part_of_the_definition_identity() {
         english.definition_id(),
         IndexDefinition::filter(1).definition_id()
     );
+    let no_stop_words = AnalyzerConfig {
+        stop_words: Default::default(),
+        ..Default::default()
+    };
+    let other_stop_words = AnalyzerConfig {
+        stop_words: ["the".to_string()].into(),
+        ..Default::default()
+    };
+    let case_kept = AnalyzerConfig {
+        lowercase: false,
+        ..Default::default()
+    };
+    for (what, a) in [
+        ("no stop words", no_stop_words),
+        ("other stop words", other_stop_words),
+        ("case kept", case_kept),
+    ] {
+        assert_ne!(
+            english.definition_id(),
+            IndexDefinition::text(1, a).definition_id(),
+            "{what}"
+        );
+    }
     assert_eq!(
         english.definition_id(),
         IndexDefinition::text(1, reordered).definition_id()
@@ -702,6 +726,16 @@ fn corrupt_truncated_and_misplaced_index_files_are_refused_on_read() {
         )
         .unwrap();
         refused(q, &format!("{suffix} misplaced"));
+        // The same Segment's file of another field's definition of the same kind.
+        let other_field = match suffix {
+            "-bm25" => Some(&defs[0]),
+            "-eq" => Some(&defs[3]),
+            _ => Some(&defs[2]),
+        };
+        if let Some(other) = other_field {
+            std::fs::copy(index_file(&shard, &h, other, suffix), &path).unwrap();
+            refused(q, &format!("{suffix} of another field"));
+        }
         std::fs::write(&path, &good).unwrap();
         assert_eq!(
             searcher(&h, &shard)
@@ -749,9 +783,9 @@ fn index_files(h: &Harness, shard: &Shard) -> std::collections::BTreeMap<String,
 fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_writes() {
     let mut tiny = search_config(2);
     // The worker keeps two chunks and three blocks; each of the four definitions gets a
-    // quarter of the 4 KiB left, so it spills every few documents.
+    // quarter of the 16 KiB left, so it spills every few dozen documents.
     tiny.projection.chunk_bytes =
-        (tiny.memory.index_build_worker_bytes - 3 * tiny.pack.block_target_max_bytes - 4096) / 2;
+        (tiny.memory.index_build_worker_bytes - 3 * tiny.pack.block_target_max_bytes - 16384) / 2;
     tiny.validate().unwrap();
     let ingest = |h: &Harness, shard: &Shard| {
         for i in 0..60u64 {
@@ -788,11 +822,24 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
         ingest(&h, &shard);
         let steps = derive_all(&mut deriver_for(&h, &shard, &s));
         assert!(steps.iter().any(|s| matches!(s, Step::Merged { .. })));
+        let snap = telemetry.snapshot();
         runs.push(
-            telemetry
-                .snapshot()
-                .counter(thoth_engine::search::metric_names::INDEX_SPILL_RUNS, &[])
+            snap.counter(thoth_engine::search::metric_names::INDEX_SPILL_RUNS, &[])
                 .unwrap(),
+        );
+        let peak = snap
+            .gauge(
+                thoth_engine::search::metric_names::INDEX_BUILD_PEAK_BYTES,
+                &[],
+            )
+            .unwrap();
+        // The largest share a step gives: a merge's, which holds no Projection chunk.
+        let share = (h.config.memory.index_build_worker_bytes
+            - 3 * h.config.pack.block_target_max_bytes)
+            / 4;
+        assert!(
+            peak > 0.0 && peak <= share as f64,
+            "peak {peak} of a {share}-byte share"
         );
         files.push(index_files(&h, &shard));
         for name in std::fs::read_dir(h.root.join("indexes")).unwrap() {
@@ -828,7 +875,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
         assert_matches_reference(&got.hits, &want, "spilled");
     }
     assert_eq!(runs[0], 0, "the default memory holds these Segments");
-    assert!(runs[1] > 20, "the tiny share spills: {} runs", runs[1]);
+    assert!(runs[1] > 5, "the tiny share spills: {} runs", runs[1]);
     assert_eq!(
         files[0], files[1],
         "spilling changes no byte of any index file"
@@ -1014,4 +1061,242 @@ fn a_search_on_an_old_view_does_not_see_later_deletes() {
         ..Default::default()
     };
     assert_eq!(s.search(&old, &filter_only).unwrap().hits.len(), 2);
+}
+
+/// Records the memory each build is given.
+struct MemoryProbe(u64, std::sync::Mutex<Vec<u64>>);
+
+impl thoth_engine::derived::SegmentIndexBuilder for MemoryProbe {
+    fn definition_id(&self) -> u64 {
+        self.0
+    }
+
+    fn begin(
+        &self,
+        segment: &thoth_engine::derived::SegmentBuild,
+    ) -> Result<
+        Box<dyn thoth_engine::derived::SegmentIndexBuild>,
+        thoth_engine::derived::IndexBuildError,
+    > {
+        self.1.lock().unwrap().push(segment.memory_bytes);
+        Ok(Box::new(Nothing))
+    }
+}
+
+struct Nothing;
+
+impl thoth_engine::derived::SegmentIndexBuild for Nothing {
+    fn add(
+        &mut self,
+        _: u32,
+        _: DocKey,
+        _: &Put,
+    ) -> Result<(), thoth_engine::derived::IndexBuildError> {
+        Ok(())
+    }
+
+    fn finish(
+        self: Box<Self>,
+        _: &mut thoth_engine::derived::IndexOutput<'_>,
+    ) -> Result<(), thoth_engine::derived::IndexBuildError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn each_definition_gets_an_equal_share_of_the_build_memory() {
+    let mut given = Vec::new();
+    for n in [1u64, 2, 4] {
+        let h = harness_with(search_config(64));
+        let shard = h.open_real();
+        append(&shard, "a", vec![put_doc("pk", &body("fox"))]).unwrap();
+        seal_now(&h, &shard);
+        let probes: Vec<Arc<MemoryProbe>> = (0..n)
+            .map(|i| Arc::new(MemoryProbe(100 + i, Default::default())))
+            .collect();
+        let builders = probes
+            .iter()
+            .map(|p| Arc::clone(p) as Arc<dyn thoth_engine::derived::SegmentIndexBuilder>)
+            .collect();
+        let mut d = thoth_engine::derived::Deriver::new(
+            &shard,
+            IndexBuildPool::new(&h.config),
+            builders,
+            h.config.clone(),
+        )
+        .unwrap();
+        derive_all(&mut d);
+        let shares: Vec<u64> = probes.iter().map(|p| p.1.lock().unwrap()[0]).collect();
+        assert!(shares.iter().all(|&m| m == shares[0]), "{shares:?}");
+        given.push(shares[0]);
+    }
+    assert!(given[0] > 0);
+    assert_eq!(given[1], given[0] / 2);
+    assert_eq!(given[2], given[0] / 4);
+}
+
+#[test]
+fn long_text_tags_match_exactly() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let a254 = "a".repeat(254);
+    let a255 = "a".repeat(255);
+    let b300 = "b".repeat(300);
+    let c300 = format!("{}c", "b".repeat(299));
+    let docs: Vec<_> = [&a254, &a255, &b300, &c300]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| put_doc(&format!("pk-{i}"), &[(TAG, Value::Text((*t).clone()))]))
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    for t in [&a254, &a255, &b300, &c300] {
+        let f = Filter::Eq {
+            field_id: TAG,
+            value: FilterValue::Text(t.clone()),
+        };
+        let got = s
+            .search(
+                &shard.search_view(),
+                &Query {
+                    filter: Some(f.clone()),
+                    top_k: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(got.hits.len(), 1, "len {}", t.len());
+        assert_eq!(keys(&got.hits), filter_reference(&shard, Some(&f)));
+    }
+}
+
+#[test]
+fn ties_across_segments_keep_the_lowest_doc_key() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    for i in 0..3 {
+        append(
+            &shard,
+            &format!("op-{i}"),
+            vec![put_doc(&format!("pk-{i}"), &body("fox"))],
+        )
+        .unwrap();
+        seal_now(&h, &shard);
+    }
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    assert!(shard.pin().manifest().segments.len() >= 3);
+    let q = |k| Query {
+        text: Some(text_query("fox", &[(BODY, 1.0)])),
+        top_k: k,
+        ..Default::default()
+    };
+    let all = keys(&s.search(&shard.search_view(), &q(10)).unwrap().hits);
+    assert_eq!(all.len(), 3);
+    assert!(
+        all.windows(2).all(|w| w[0] < w[1]),
+        "equal scores rank by DocKey"
+    );
+    for k in 1..=2 {
+        let view = shard.search_view();
+        assert_eq!(
+            keys(&s.search(&view, &q(k)).unwrap().hits),
+            all[..k],
+            "k={k}"
+        );
+        assert_eq!(
+            keys(&s.search_exhaustive(&view, &q(k)).unwrap().hits),
+            all[..k]
+        );
+    }
+}
+
+#[test]
+fn filters_beyond_the_depth_and_leaf_limits_are_refused() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let leaf = || Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Bool(true),
+    };
+    let mut deep = leaf();
+    for _ in 0..100_000 {
+        deep = Filter::Not(Box::new(deep));
+    }
+    let q = Query {
+        filter: Some(deep),
+        top_k: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.search(&shard.search_view(), &q),
+        Err(SearchError::InvalidQuery(_))
+    ));
+    // Dropping a 100k-deep tree recurses as deep: leak it instead.
+    std::mem::forget(q);
+    let max = h.config.text_index.max_filter_leaves as usize;
+    for (n, ok) in [(max, true), (max + 1, false)] {
+        let q = Query {
+            filter: Some(Filter::Or((0..n).map(|_| leaf()).collect())),
+            top_k: 1,
+            ..Default::default()
+        };
+        let r = s.search(&shard.search_view(), &q);
+        assert_eq!(r.is_ok(), ok, "{n} leaves: {r:?}");
+    }
+    let mut at_limit = leaf();
+    for _ in 1..h.config.text_index.max_filter_depth {
+        at_limit = Filter::Not(Box::new(at_limit));
+    }
+    let q = Query {
+        filter: Some(at_limit),
+        top_k: 1,
+        ..Default::default()
+    };
+    assert!(s.search(&shard.search_view(), &q).is_ok());
+}
+
+#[test]
+fn a_finish_whose_merge_would_outgrow_the_build_memory_fails_its_step() {
+    let mut c = search_config(64);
+    // 512 B per definition: runs spill at 256 B, and merging more than four of them needs more
+    // read pieces (at least 64 B each) than the share holds.
+    c.projection.chunk_bytes =
+        (c.memory.index_build_worker_bytes - 3 * c.pack.block_target_max_bytes - 2048) / 2;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let telemetry = Telemetry::new();
+    let shard = h.open_real();
+    let s = telemetry.in_scope(|| searcher(&h, &shard));
+    let docs: Vec<RecordBody> = (0..200)
+        .map(|i| put_doc(&format!("pk-{i}"), &body(&format!("w{i} fox"))))
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    let manifest = shard.pin().manifest().manifest_id;
+    let mut d = deriver_for(&h, &shard, &s);
+    let e = d.step().unwrap_err();
+    assert!(
+        matches!(e, thoth_engine::derived::DerivedError::IndexBuild { .. }),
+        "{e}"
+    );
+    assert_eq!(
+        shard.pin().manifest().manifest_id,
+        manifest,
+        "nothing published"
+    );
+    let peak = telemetry
+        .snapshot()
+        .gauge(
+            thoth_engine::search::metric_names::INDEX_BUILD_PEAK_BYTES,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        peak <= 512.0,
+        "the refused merge never held its buffers: {peak}"
+    );
 }

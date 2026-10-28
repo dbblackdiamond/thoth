@@ -11,8 +11,14 @@ use thoth_format::{
     TermEntry,
 };
 
-/// What the lexicon cache holds: a file's footer and directory, or one lexicon page.
-pub(crate) enum Cached {
+/// What the lexicon cache holds, with the bytes of the `String` it is keyed by.
+pub(crate) struct Cached {
+    part: Part,
+    key_bytes: u64,
+}
+
+/// A file's footer and directory, or one lexicon page.
+enum Part {
     Root {
         footer: IndexFooter,
         lexicon: Lexicon,
@@ -22,13 +28,33 @@ pub(crate) enum Cached {
 }
 
 impl HeapBytes for Cached {
+    /// Every allocation by [`allocated`] size: the key, the directory's vectors and each
+    /// first key, or the page's fst and entries.
     fn heap_bytes(&self) -> u64 {
-        allocated(match self {
-            Cached::Root {
-                lexicon, numeric, ..
-            } => lexicon.heap_bytes() + numeric.heap_bytes(),
-            Cached::Page(p) => p.heap_bytes(),
-        })
+        self.key_bytes
+            + match &self.part {
+                Part::Root {
+                    lexicon, numeric, ..
+                } => {
+                    let keys: u64 = lexicon
+                        .pages
+                        .iter()
+                        .map(|p| allocated(p.first_key.capacity()))
+                        .sum();
+                    let pages =
+                        lexicon.pages.capacity() * std::mem::size_of::<thoth_format::PageRef>();
+                    keys + allocated(pages) + allocated(numeric.heap_bytes())
+                }
+                // The fst and the entries: two allocations.
+                Part::Page(p) => allocated(p.heap_bytes()) + allocated(1),
+            }
+    }
+}
+
+fn cached(part: Part, key: &str) -> Cached {
+    Cached {
+        part,
+        key_bytes: allocated(key.len()),
     }
 }
 
@@ -70,7 +96,7 @@ impl IndexFile {
         let path = root_dir.join(rel);
         let file = fs.open(&path)?;
         let root = cache.get_or_load(&(rel.to_owned(), ROOT), || {
-            load_root(&*file, &path, expected)
+            load_root(&*file, &path, expected).map(|part| cached(part, rel))
         })?;
         Ok(Self {
             file,
@@ -85,13 +111,13 @@ impl IndexFile {
     }
 
     fn root(&self) -> (&IndexFooter, &Lexicon, &NumericDirectory) {
-        match &*self.root {
-            Cached::Root {
+        match &self.root.part {
+            Part::Root {
                 footer,
                 lexicon,
                 numeric,
             } => (footer, lexicon, numeric),
-            Cached::Page(_) => unreachable!("ROOT keys hold roots"),
+            Part::Page(_) => unreachable!("ROOT keys hold roots"),
         }
     }
 
@@ -118,7 +144,7 @@ impl IndexFile {
         key: &[u8],
         cache: &Lru<(String, u32), Cached>,
     ) -> Result<Option<TermEntry>, SearchError> {
-        let (footer, lexicon, _) = self.root();
+        let (_, lexicon, _) = self.root();
         let Some(i) = lexicon.page_for(key) else {
             return Ok(None);
         };
@@ -126,13 +152,13 @@ impl IndexFile {
             let p = &lexicon.pages[i];
             let bytes = self.read(p.offset, p.len.into())?;
             lexicon
-                .decode_page(i, &bytes, footer.rowset_len)
-                .map(Cached::Page)
+                .decode_page(i, &bytes)
+                .map(|p| cached(Part::Page(p), &self.rel))
                 .map_err(|e| corrupt(&self.path, e))
         })?;
-        match &*page {
-            Cached::Page(p) => Ok(p.get(key)),
-            Cached::Root { .. } => unreachable!("page keys hold pages"),
+        match &page.part {
+            Part::Page(p) => Ok(p.get(key)),
+            Part::Root { .. } => unreachable!("page keys hold pages"),
         }
     }
 }
@@ -147,7 +173,7 @@ fn short(path: &Path, e: FsError) -> SearchError {
     }
 }
 
-fn load_root(file: &dyn FsFile, path: &Path, expected: &Expected) -> Result<Cached, SearchError> {
+fn load_root(file: &dyn FsFile, path: &Path, expected: &Expected) -> Result<Part, SearchError> {
     let len = file.len();
     let min = (FileHeader::LEN + IndexFooter::LEN) as u64;
     if len < min {
@@ -190,7 +216,7 @@ fn load_root(file: &dyn FsFile, path: &Path, expected: &Expected) -> Result<Cach
         let l = Lexicon::decode(&dir, &footer).map_err(|e| corrupt(path, e))?;
         (l, NumericDirectory::default())
     };
-    Ok(Cached::Root {
+    Ok(Part::Root {
         footer,
         lexicon,
         numeric,

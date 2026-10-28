@@ -31,15 +31,11 @@ b0 a1 26 ab                                        # skip 0: block crc32c = 0xab
 03 00 00 00                                        # skip 0: min_len u32 = 3
 03 00 00 00                                        # skip 0: block len u32 = 3
 f4 9a f9 2f                                        # skip 0: block crc32c = 0x2ff99af4
-03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # page for "cat": fst 0.4.7 bytes mapping its 1 term(s) to 0..
-00 10 81 c5 ca 01 00 00 00 00 00 00 00 14 00 00    #   ...
-00 00 00 00 00 58 50 9e 50                         #   ...
+00 03 63 61 74                                     # page "cat" term 0: shared u8 = 0 | suffix_len u8 = 3 | suffix -> "cat"
 31 00 00 00                                        #   term entry: payload len u32 = 49
 03 00 00 00                                        #   term entry: count u32 (documents) = 3
 4e 00 b8 ab                                        #   term entry: payload crc32c (postings: of its skip table) = 0xabb8004e
-03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # page for "eel": fst 0.4.7 bytes mapping its 1 term(s) to 0..
-00 10 8f c2 c2 01 00 00 00 00 00 00 00 14 00 00    #   ...
-00 00 00 00 00 eb 3c 97 fd                         #   ...
+00 03 65 65 6c                                     # page "eel" term 0: shared u8 = 0 | suffix_len u8 = 3 | suffix -> "eel"
 17 00 00 00                                        #   term entry: payload len u32 = 23
 01 00 00 00                                        #   term entry: count u32 (documents) = 1
 54 ec c4 2c                                        #   term entry: payload crc32c (postings: of its skip table) = 0x2cc4ec54
@@ -47,14 +43,14 @@ f4 9a f9 2f                                        # skip 0: block crc32c = 0x2f
 03 00                                              #   key_len u16 = 3
 63 61 74                                           #   first_key "cat"
 01 00 00 00                                        #   term_count u32 = 1
-35 00 00 00                                        #   page_len u32 = 53
-15 65 25 74                                        #   page crc32c = 0x74256515
+11 00 00 00                                        #   page_len u32 = 17
+08 41 fb 0d                                        #   page crc32c = 0xdfb4108
 40 00 00 00 00 00 00 00                            #   first_payload u64 = 64
 03 00                                              #   key_len u16 = 3
 65 65 6c                                           #   first_key "eel"
 01 00 00 00                                        #   term_count u32 = 1
-35 00 00 00                                        #   page_len u32 = 53
-9a 7a 3b 74                                        #   page crc32c = 0x743b7a9a
+11 00 00 00                                        #   page_len u32 = 17
+3f 4e 90 1a                                        #   page crc32c = 0x1a904e3f
 71 00 00 00 00 00 00 00                            #   first_payload u64 = 113
 01 00                                              # field_id u16 = 1
 00 00                                              # flags u16 (bit 0 reserved: term positions) = 0
@@ -65,8 +61,8 @@ f4 9a f9 2f                                        # skip 0: block crc32c = 0x2f
 06 00 00 00 00 00 00 00                            # sum_len u64 = 6
 02 00 00 00 00 00 00 00                            # entry_count u64 = 2
 88 00 00 00 00 00 00 00                            # pages_offset u64 = 136
-f2 00 00 00 00 00 00 00                            # dir_offset u64 = 242
+aa 00 00 00 00 00 00 00                            # dir_offset u64 = 170
 36 00 00 00                                        # dir_len u32 = 54
-c6 87 48 ad                                        # dir_crc u32 = 2907211718
-7c eb c9 61                                        # footer crc32c over bytes 0..72 = 0x61c9eb7c
+ad 48 d6 57                                        # dir_crc u32 = 1473661101
+22 9c c5 e6                                        # footer crc32c over bytes 0..72 = 0xe6c59c22
 50 44 49 45                                        # footer magic "PDIE"

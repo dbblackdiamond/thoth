@@ -104,18 +104,39 @@ impl Searcher {
             }
         }
         if let Some(f) = &query.filter {
-            self.check_filter(f)?;
+            let mut leaves = 0;
+            self.check_filter(f, 1, &mut leaves)?;
         }
         Ok(())
     }
 
-    fn check_filter(&self, f: &Filter) -> Result<(), SearchError> {
+    /// Every leaf names a filter definition, and the tree stays within
+    /// `text_index.max_filter_depth` and `max_filter_leaves`, so evaluation's recursion and
+    /// work are bounded. `depth` is `f`'s; the check stops descending past the limit.
+    fn check_filter(&self, f: &Filter, depth: u32, leaves: &mut u32) -> Result<(), SearchError> {
+        if depth > self.config.max_filter_depth {
+            return Err(SearchError::InvalidQuery(format!(
+                "filter deeper than text_index.max_filter_depth {}",
+                self.config.max_filter_depth
+            )));
+        }
         match f {
-            Filter::And(fs) | Filter::Or(fs) => fs.iter().try_for_each(|f| self.check_filter(f)),
-            Filter::Not(f) => self.check_filter(f),
+            Filter::And(fs) | Filter::Or(fs) => fs
+                .iter()
+                .try_for_each(|f| self.check_filter(f, depth + 1, leaves)),
+            Filter::Not(f) => self.check_filter(f, depth + 1, leaves),
             Filter::Eq { field_id, .. }
             | Filter::In { field_id, .. }
-            | Filter::Range { field_id, .. } => self.definition(*field_id, false).map(drop),
+            | Filter::Range { field_id, .. } => {
+                *leaves += 1;
+                if *leaves > self.config.max_filter_leaves {
+                    return Err(SearchError::InvalidQuery(format!(
+                        "filter with more leaves than text_index.max_filter_leaves {}",
+                        self.config.max_filter_leaves
+                    )));
+                }
+                self.definition(*field_id, false).map(drop)
+            }
         }
     }
 
@@ -123,7 +144,8 @@ impl Searcher {
     fn segments<'m>(&self, m: &'m Manifest) -> Result<Vec<SegmentCtx<'m>>, SearchError> {
         let mut open = self.rowsets.lock().unwrap_or_else(|p| p.into_inner());
         open.retain(|id, _| m.rowsets.iter().any(|r| r.rowset_id == *id));
-        m.segments
+        let segments = m
+            .segments
             .iter()
             .map(|s| {
                 let info = m
@@ -150,7 +172,20 @@ impl Searcher {
                     len: info.doc_keys,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, SearchError>>()?;
+        // Ties rank by DocKey only because Segments come in DocKey order (B4).
+        if cfg!(debug_assertions) {
+            let mut last = None;
+            for c in segments.iter().filter(|c| c.len > 0) {
+                let first = c.rowset.doc_key(0)?;
+                debug_assert!(
+                    last.is_none_or(|l| l < first),
+                    "Segments out of DocKey order"
+                );
+                last = Some(c.rowset.doc_key(c.len as u32 - 1)?);
+            }
+        }
+        Ok(segments)
     }
 
     fn index_file(
