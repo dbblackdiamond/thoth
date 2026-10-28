@@ -64,6 +64,7 @@ fn over_limit_batches_are_refused_with_typed_errors_and_append_nothing() {
                 op_id: vec![],
                 actual_count: 0,
                 batch_crc32c: 0,
+                committed_at_ms: 0,
             })],
             |e| matches!(e, AppendError::NotAMutation),
         ),
