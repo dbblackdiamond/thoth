@@ -32,6 +32,7 @@ mod ops;
 pub(crate) mod pack;
 mod pk;
 mod read;
+mod view;
 mod writer;
 
 pub use compaction::{CompactionOutcome, CompactionReport};
@@ -39,6 +40,7 @@ pub use engine::Engine;
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;
 pub use read::Revision;
+pub use view::SearchView;
 
 /// Who owns a Shard's files; every file header carries it and opening checks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
