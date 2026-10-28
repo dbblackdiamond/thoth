@@ -181,6 +181,7 @@ fn batch_counts_beyond_the_batch_limit_are_refused() {
             op_id: b"o".to_vec(),
             actual_count: over,
             batch_crc32c: 0,
+            committed_at_ms: 0,
         }),
     };
     assert_eq!(
@@ -219,6 +220,7 @@ fn batch_counts_beyond_the_batch_limit_are_refused() {
             op_id: b"o".to_vec(),
             actual_count: MAX_BATCH_RECORDS as u32,
             batch_crc32c: 0,
+            committed_at_ms: 0,
         }),
     };
     assert!(encode(&at_limit).is_ok());
@@ -362,6 +364,7 @@ fn an_oversize_op_id_is_refused() {
             op_id,
             actual_count: 0,
             batch_crc32c: 0,
+            committed_at_ms: 0,
         }),
     };
     let long = vec![b'o'; MAX_OP_ID_BYTES + 1];
@@ -455,7 +458,7 @@ fn a_file_header_rejects_bad_magic_bad_crc_unknown_version_and_short_input() {
 fn a_seal_footer_rejects_bad_magic_bad_crc_and_short_input() {
     let good = golden("seal_footer.hex");
     let mut magic = good.clone();
-    magic[47] = b'X';
+    magic[SealFooter::LEN - 1] = b'X';
     assert!(matches!(
         SealFooter::decode(&magic),
         Err(FormatError::BadMagic { .. })
@@ -610,12 +613,12 @@ fn a_payload_must_be_one_map_keyed_by_u16_field_ids() {
 #[test]
 fn a_seal_footer_with_a_wrong_length_field_is_rejected() {
     let mut footer = golden("seal_footer.hex");
-    footer[36..40].copy_from_slice(&0x0001_0030u32.to_le_bytes());
-    let crc = crc32c::crc32c(&footer[..40]);
-    footer[40..44].copy_from_slice(&crc.to_le_bytes());
+    footer[44..48].copy_from_slice(&0x0001_0038u32.to_le_bytes());
+    let crc = crc32c::crc32c(&footer[..48]);
+    footer[48..52].copy_from_slice(&crc.to_le_bytes());
     assert_eq!(
         SealFooter::decode(&footer).unwrap_err(),
-        FormatError::BadHeaderLen(0x0001_0030)
+        FormatError::BadHeaderLen(0x0001_0038)
     );
 }
 
@@ -647,8 +650,8 @@ fn forged_footer(min_put_seq: u64, max_put_seq: u64, last_seq: u64) -> Vec<u8> {
     f[8..16].copy_from_slice(&last_seq.to_le_bytes());
     f[16..24].copy_from_slice(&min_put_seq.to_le_bytes());
     f[24..32].copy_from_slice(&max_put_seq.to_le_bytes());
-    let crc = crc32c::crc32c(&f[..40]);
-    f[40..44].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32c::crc32c(&f[..48]);
+    f[48..52].copy_from_slice(&crc.to_le_bytes());
     f
 }
 
