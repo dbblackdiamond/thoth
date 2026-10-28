@@ -127,12 +127,16 @@ impl Default for PackConfig {
 pub struct PkDirectoryConfig {
     /// Frozen memtables allowed to queue for flush before writes stall.
     pub memtable_queue_depth: u32,
+    /// How often a stalled writer checks whether a flush made room.
+    #[serde(with = "humantime_serde")]
+    pub stall_poll_interval: Duration,
 }
 
 impl Default for PkDirectoryConfig {
     fn default() -> Self {
         Self {
             memtable_queue_depth: 2,
+            stall_poll_interval: Duration::from_millis(1),
         }
     }
 }
@@ -494,6 +498,11 @@ impl EngineConfig {
         positive(
             self.pk_directory.memtable_queue_depth.into(),
             "pk_directory.memtable_queue_depth",
+        )?;
+        require(
+            !self.pk_directory.stall_poll_interval.is_zero(),
+            "pk_directory.stall_poll_interval",
+            || "must be greater than zero".into(),
         )?;
 
         require(

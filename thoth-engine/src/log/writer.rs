@@ -7,6 +7,7 @@
 //! the durable committed prefix.
 use super::active::{self, batch_crc_append, Recovered};
 use super::metrics::{Budget, LogMetrics};
+use super::pk::PkWrites;
 use super::{pack, Ack, AppendError, Committed, LogError, Prepared, Shared};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
@@ -14,7 +15,9 @@ use crate::manifest::ManifestDelta;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Instant;
-use thoth_format::{restamp_frame_seq, BatchCommit, BatchStart, FileHeader, LogRecord, RecordBody};
+use thoth_format::{
+    restamp_frame_seq, BatchCommit, BatchStart, DocKey, FileHeader, LogRecord, RecordBody,
+};
 use tokio::sync::OwnedSemaphorePermit;
 
 pub(crate) struct Request {
@@ -123,6 +126,7 @@ impl Writer {
         }
         let mut acks = Vec::with_capacity(group.len());
         let mut frame = Vec::new();
+        let mut indexed = Vec::new();
         for request in group.iter_mut() {
             let p = &mut request.prepared;
             let first_seq = self.next_seq;
@@ -138,10 +142,13 @@ impl Writer {
                 }),
             )?;
             self.file.append(&frame)?;
+            let base = self.file.len();
             let (mut at, mut crc) = (0usize, 0u32);
             for (i, &len) in p.frame_lens.iter().enumerate() {
                 let frame = &mut p.frames[at..at + len as usize];
-                crc = batch_crc_append(crc, restamp_frame_seq(frame, first_seq + 1 + i as u64));
+                let seq = first_seq + 1 + i as u64;
+                crc = batch_crc_append(crc, restamp_frame_seq(frame, seq));
+                indexed.push((seq, base + at as u64));
                 at += len as usize;
             }
             self.file.append(&p.frames)?;
@@ -176,6 +183,12 @@ impl Writer {
             seq: self.next_seq - 1,
             len: self.file.len(),
         };
+        {
+            let mut index = self.shared.active_index();
+            for (seq, offset) in indexed {
+                index.note(seq, offset);
+            }
+        }
         *self
             .shared
             .committed
@@ -187,16 +200,51 @@ impl Writer {
             .zip(&acks)
             .map(|(r, ack)| (&r.prepared.op_id[..], r.prepared.payload_hash, *ack))
             .collect();
-        self.shared
-            .ops
-            .record(&outcomes, self.shared.clock.now_ms(), committed.seq)?;
+        let mut writes = PkWrites::new();
+        for (request, ack) in group.iter().zip(&acks) {
+            for (i, pk, is_put) in &request.prepared.pk_writes {
+                let doc_key = DocKey {
+                    origin_shard_id: self.header.origin_shard_id,
+                    put_seq: ack.first_seq + 1 + *i as u64,
+                };
+                // Later mutations of the same key overwrite earlier ones.
+                writes.insert(pk.clone(), is_put.then_some(doc_key));
+            }
+        }
+        let (ops, pk) = (&self.shared.ops, &self.shared.pk);
+        pk.wait_for_room(&self.metrics);
+        let mut batch = ops.database().batch();
+        ops.stage(
+            &mut batch,
+            &outcomes,
+            self.shared.clock.now_ms(),
+            committed.seq,
+        );
+        pk.stage(&mut batch, &writes, committed.seq);
+        ops.commit(batch)?;
+        pk.note_committed(committed.seq);
+        self.report_pk(committed.seq);
         fs.crash_point("commit.recorded")?;
         self.metrics.groups.increment(1);
         self.metrics.group_batches.record(group.len() as f64);
         Ok(acks)
     }
 
+    fn report_pk(&self, committed_seq: u64) {
+        let durable = self.shared.pk.durable_seq();
+        self.metrics.pk_seq.set(durable as f64);
+        self.metrics
+            .pk_lag
+            .set(committed_seq.saturating_sub(durable) as f64);
+        self.metrics
+            .memtable_pool
+            .set(self.shared.pk.memtable_bytes() as f64);
+    }
+
     fn maintain(&mut self) -> Result<(), LogError> {
+        // Flushes finish in the background: advance the durable watermark between groups too.
+        self.shared.pk.poll_durable();
+        self.report_pk(self.shared.committed().seq);
         let now = self.shared.clock.now_ms();
         let log = self.config.log.clone();
         if let Some(first) = self.first_batch_at {
@@ -246,18 +294,24 @@ impl Writer {
         };
         // Readers keep the old active log through their handle until the view swap below.
         let file = active::create(fs, &shared.paths.docs, &next)?;
-        let manifest = shared.manifests.publish(ManifestDelta {
+        shared.manifests.publish(ManifestDelta {
             add_packs: vec![info],
             active_pack_id: Some(next.pack_id),
             committed_seq: Some(committed.seq),
+            pk_directory_seq: Some(shared.pk.durable_seq()),
             ..Default::default()
         })?;
+        let snapshot = shared
+            .manifests
+            .snapshot()
+            .expect("a manifest was just published");
         let reader: Arc<dyn FsFile> = Arc::from(fs.open(&shared.paths.active)?);
         let mut view = shared.view.write().unwrap_or_else(|p| p.into_inner());
         self.file = file;
         self.header = next;
-        view.manifest = manifest;
+        view.snapshot = snapshot;
         view.active = reader;
+        shared.active_index().clear();
         shared
             .committed
             .lock()

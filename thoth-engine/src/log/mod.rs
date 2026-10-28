@@ -8,23 +8,30 @@
 //! - `derived/directories/`: the fjall database holding the Operation directory (ADR-0004).
 use crate::clock::Clock;
 use crate::config::EngineConfig;
+use crate::config::Pool;
 use crate::fs::{Fs, FsError, FsFile};
 use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Snapshot};
+use crate::telemetry::POOL_BYTES;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, MAX_RECORD_BYTES};
 use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
 
 mod active;
+mod cache;
 mod frames;
 mod metrics;
 mod ops;
 pub(crate) mod pack;
+mod pk;
+mod read;
 mod writer;
 
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;
+pub use read::Revision;
 
 /// Who owns a Shard's files; every file header carries it and opening checks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +110,8 @@ impl Paths {
 /// active log. A seal does its I/O first, then takes the write side only to swap both in, so a
 /// reader holding the read side sees one consistent pair throughout.
 struct View {
-    manifest: Arc<Manifest>,
+    /// Pins the manifest, so GC keeps every Pack a reader may resolve through it.
+    snapshot: Snapshot,
     active: Arc<dyn FsFile>,
 }
 
@@ -123,8 +131,13 @@ struct Shared {
     view: RwLock<View>,
     /// Grows with each group commit; reset only while the writer holds `view`'s write side.
     committed: Mutex<Committed>,
+    /// Point-read start offsets in the committed active log; reset with the active log.
+    active_index: Mutex<active::ActiveIndex>,
+    index_stride: u64,
     ops: ops::OpDirectory,
+    pk: pk::PkDirectory,
     manifests: ManifestStore,
+    caches: read::Caches,
     clock: Arc<dyn Clock>,
 }
 
@@ -135,6 +148,10 @@ impl Shared {
 
     fn committed(&self) -> Committed {
         *self.committed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn active_index(&self) -> std::sync::MutexGuard<'_, active::ActiveIndex> {
+        self.active_index.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, then the
@@ -148,7 +165,8 @@ impl Shared {
             }
         };
         for p in view
-            .manifest
+            .snapshot
+            .manifest()
             .packs
             .iter()
             .filter(|p| p.last_seq >= from_seq)
@@ -179,6 +197,8 @@ struct Prepared {
     /// Mutation frames encoded at Seq 0; the writer restamps them.
     frames: Vec<u8>,
     frame_lens: Vec<u32>,
+    /// PK directory writes, in mutation order: (mutation index, Primary key, is a Put).
+    pk_writes: Vec<(usize, Vec<u8>, bool)>,
 }
 
 /// Checks the batch limits and encodes the mutations. The payload hash is over the frames at
@@ -209,9 +229,15 @@ fn prepare(op_id: Vec<u8>, mutations: Vec<RecordBody>) -> Result<Prepared, Appen
     }
     let mut frames = Vec::new();
     let mut frame_lens = Vec::with_capacity(mutations.len());
-    for body in mutations {
-        if matches!(body, RecordBody::BatchStart(_) | RecordBody::BatchCommit(_)) {
-            return Err(AppendError::NotAMutation);
+    let mut pk_writes = Vec::new();
+    for (i, body) in mutations.into_iter().enumerate() {
+        match &body {
+            RecordBody::BatchStart(_) | RecordBody::BatchCommit(_) => {
+                return Err(AppendError::NotAMutation)
+            }
+            RecordBody::Put(p) => pk_writes.push((i, p.pk.clone(), true)),
+            RecordBody::DeleteById { pk } => pk_writes.push((i, pk.clone(), false)),
+            _ => {}
         }
         let before = frames.len();
         LogRecord { seq: 0, body }
@@ -224,6 +250,7 @@ fn prepare(op_id: Vec<u8>, mutations: Vec<RecordBody>) -> Result<Prepared, Appen
         payload_hash: *blake3::hash(&frames).as_bytes(),
         frames,
         frame_lens,
+        pk_writes,
     })
 }
 
@@ -234,6 +261,7 @@ pub struct Shard {
     thread: Option<std::thread::JoinHandle<()>>,
     backlog: metrics::Budget,
     ingest: metrics::Budget,
+    get_seconds: ::metrics::Histogram,
 }
 
 impl Shard {
@@ -271,28 +299,53 @@ impl Shard {
             }
             active::create(&*fs, &paths.docs, &base)?;
         }
-        let recovered = active::recover(&*fs, &paths.active, &identity, read_chunk)?;
+        let index_stride = config.pack.block_target_min_bytes;
+        let mut recovered =
+            active::recover(&*fs, &paths.active, &identity, read_chunk, index_stride)?;
         let on_disk = pack::open_packs(&*fs, &paths.segments, &identity, recovered.header.pack_id)?;
         let manifests = ManifestStore::open(Arc::clone(&fs), root, identity)?;
         let manifest = reconcile(&manifests, on_disk, &recovered, &paths)?;
         let active: Arc<dyn FsFile> = Arc::from(fs.open(&paths.active)?);
 
         let ops = ops::OpDirectory::open(&root.join("derived").join("directories"), &config)?;
+        let pk = pk::PkDirectory::open(
+            ops.database(),
+            &config,
+            manifest.derived_checkpoints.pk_directory_seq,
+        )?;
         let committed = Committed {
             seq: recovered.committed_seq,
             len: recovered.committed_len,
         };
+        let caches = read::Caches {
+            blocks: cache::Lru::new(
+                config.memory.block_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockCache.name()),
+            ),
+            dirs: cache::Lru::new(
+                config.memory.block_dir_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockDirCache.name()),
+            ),
+        };
+        let index = std::mem::replace(&mut recovered.index, active::ActiveIndex::new(index_stride));
+        let snapshot = manifests
+            .snapshot()
+            .expect("reconcile published a manifest");
         let shared = Arc::new(Shared {
             fs,
             paths,
             read_chunk,
-            view: RwLock::new(View { manifest, active }),
+            view: RwLock::new(View { snapshot, active }),
             committed: Mutex::new(committed),
+            active_index: Mutex::new(index),
+            index_stride,
             ops,
+            pk,
             manifests,
+            caches,
             clock,
         });
-        ops::catch_up(&shared)?;
+        ops::catch_up(&shared, identity.shard_id)?;
         // Not fatal: garbage left behind costs disk until the next run, which recomputes.
         if let Err(error) = shared.manifests.gc() {
             tracing::warn!(%error, "manifest GC on open failed");
@@ -322,6 +375,7 @@ impl Shard {
             thread: Some(thread),
             backlog,
             ingest,
+            get_seconds: ::metrics::histogram!(metric_names::GET_SECONDS),
         })
     }
 
@@ -370,9 +424,26 @@ impl Shard {
         self.shared.committed().seq
     }
 
+    /// The Current revision of `pk`, or `None` if it was never written or is deleted. Reflects
+    /// every acknowledged Batch: the PK directory applies a group before it is acknowledged.
+    pub fn get(&self, pk: &[u8]) -> Result<Option<Revision>, LogError> {
+        let started = Instant::now();
+        let revision = match self.shared.pk.get(pk)? {
+            Some(doc_key) => Some(self.shared.read_revision(doc_key)?),
+            None => None,
+        };
+        self.get_seconds.record(started.elapsed().as_secs_f64());
+        Ok(revision)
+    }
+
+    /// Seq covered by the PK directory's durable runs (`pk_directory_seq`, ADR-0004).
+    pub fn pk_directory_seq(&self) -> u64 {
+        self.shared.pk.durable_seq()
+    }
+
     /// The committed manifest's Packs, in Seq order.
     pub fn packs(&self) -> Vec<PackInfo> {
-        self.shared.view().manifest.packs.clone()
+        self.shared.view().snapshot.manifest().packs.clone()
     }
 
     /// Pins the committed manifest: GC keeps every file it references until the pin drops.
