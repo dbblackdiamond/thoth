@@ -367,6 +367,11 @@ impl Deriver {
         Ok(out)
     }
 
+    /// Each definition's part of the bytes a step leaves for index builds: they run together.
+    fn definition_share(&self, bytes: u64) -> u64 {
+        bytes / self.builders.len().max(1) as u64
+    }
+
     fn take_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -387,11 +392,12 @@ impl Deriver {
             first_seq: first,
             last_seq: last,
             tier: 0,
-            memory_bytes: self
-                .config
-                .memory
-                .index_build_worker_bytes
-                .saturating_sub(2 * self.config.projection.chunk_bytes),
+            memory_bytes: self.definition_share(
+                self.config
+                    .memory
+                    .index_build_worker_bytes
+                    .saturating_sub(2 * self.config.projection.chunk_bytes),
+            ),
         };
         let mut staging = self.staging(shared);
         let mut rowset = RowsetFile::create(
@@ -484,7 +490,7 @@ impl Deriver {
             first_seq: first,
             last_seq: last,
             tier: inputs[0].tier + 1,
-            memory_bytes: self.config.memory.index_build_worker_bytes,
+            memory_bytes: self.definition_share(self.config.memory.index_build_worker_bytes),
         };
         let mut staging = self.staging(shared);
         let mut rowset = RowsetFile::create(

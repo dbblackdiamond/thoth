@@ -1,0 +1,48 @@
+# Equality index: header, one Roaring bitmap per value, one fst lexicon page, directory, footer.
+# "blue" -> {1}, "red" -> {0, 3}.
+50 44 53 4d                                        # magic "PDSM"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+03 00 00 00                                        # origin_shard_id u32 = 3
+00 00 00 00 00 00 00 00                            # pack_id u64 (a derived file is not a Pack) = 0
+e8 03 00 00 00 00 00 00                            # first_seq u64: the Segment's first Seq = 1000
+00 00 00 00                                        # flags u32 = 0
+00 00 00 00                                        # reserved u32 = 0
+96 6d b4 df                                        # header crc32c = 0xdfb46d96
+3a 30 00 00 01 00 00 00 00 00 00 00 10 00 00 00    # equality bitmap: portable Roaring, 1 ordinal(s), crc32c = 0x0496fbba
+01 00                                              #   ...
+3a 30 00 00 01 00 00 00 00 00 01 00 10 00 00 00    # equality bitmap: portable Roaring, 2 ordinal(s), crc32c = 0xb8aed5a2
+00 00 03 00                                        #   ...
+03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # page for "blue": fst 0.4.7 bytes mapping its 2 term(s) to 0..
+00 10 82 d3 cf 00 10 92 c2 01 00 01 05 72 62 11    #   ...
+02 02 00 00 00 00 00 00 00 20 00 00 00 00 00 00    #   ...
+00 48 b2 51 42                                     #   ...
+12 00 00 00                                        #   term entry: payload len u32 = 18
+01 00 00 00                                        #   term entry: count u32 (documents) = 1
+ba fb 96 04                                        #   term entry: payload crc32c (postings: of the skip table) = 0x496fbba
+14 00 00 00                                        #   term entry: payload len u32 = 20
+02 00 00 00                                        #   term entry: count u32 (documents) = 2
+a2 d5 ae b8                                        #   term entry: payload crc32c (postings: of the skip table) = 0xb8aed5a2
+01 00 00 00                                        # directory: page_count u32 = 1
+04 00                                              #   key_len u16 = 4
+62 6c 75 65                                        #   first_key "blue"
+02 00 00 00                                        #   term_count u32 = 2
+4d 00 00 00                                        #   page_len u32 = 77
+41 8c 35 83                                        #   page crc32c = 0x83358c41
+40 00 00 00 00 00 00 00                            #   first_payload u64 = 64
+02 00                                              # field_id u16 = 2
+00 00                                              # flags u16 (bit 0 reserved: term positions) = 0
+00 00 00 00                                        # block_size u32 = 0
+09 00 00 00 00 00 00 00                            # rowset_id u64 = 9
+04 00 00 00 00 00 00 00                            # rowset_len u64 = 4
+03 00 00 00 00 00 00 00                            # doc_count u64 = 3
+00 00 00 00 00 00 00 00                            # sum_len u64 = 0
+02 00 00 00 00 00 00 00                            # entry_count u64 = 2
+66 00 00 00 00 00 00 00                            # pages_offset u64 = 102
+b3 00 00 00 00 00 00 00                            # dir_offset u64 = 179
+1e 00 00 00                                        # dir_len u32 = 30
+c5 96 0a 12                                        # dir_crc u32 = 302683845
+44 20 7d c8                                        # footer crc32c over bytes 0..72 = 0xc87d2044
+50 44 49 45                                        # footer magic "PDIE"
