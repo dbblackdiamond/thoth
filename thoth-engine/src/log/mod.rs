@@ -49,7 +49,11 @@ impl ShardIdentity {
     /// Database: unique per identity, in fjall's documented name charset.
     #[doc(hidden)]
     pub fn keyspace_name(&self, directory: &str) -> String {
-        format!("{directory}.{}", self.label())
+        // Persisted (manifest pk_root/ops_root, every Database): never derive it from `label`.
+        format!(
+            "{directory}.{}.{:x}.{}",
+            self.tenant_id, self.collection_id, self.shard_id
+        )
     }
 
     /// `{tenant}.{collection:x}.{shard}`: the `shard` label on the gauges each Shard reports on
@@ -172,6 +176,14 @@ struct Shared {
     cache_tag: u64,
     clock: Arc<dyn Clock>,
     engine: Arc<engine::EngineInner>,
+}
+
+impl Drop for Shared {
+    /// The Shard's close already released its cache entries, but a compactor or Deriver
+    /// holding this state may have read since: release whatever it cached too.
+    fn drop(&mut self) {
+        self.engine.caches.release(self.cache_tag);
+    }
 }
 
 impl Shared {
@@ -341,6 +353,8 @@ pub struct Shard {
     tx: Option<mpsc::Sender<writer::Request>>,
     thread: Option<std::thread::JoinHandle<()>>,
     get_seconds: ::metrics::Histogram,
+    /// Zeroed on close: a closed Shard reports nothing.
+    shard_gauges: [::metrics::Gauge; 5],
     /// Dropped after the writer joins (fields drop after `Drop::drop`), releasing the identity.
     _slot: engine::Slot,
 }
@@ -399,6 +413,8 @@ impl Shard {
         // not a torn write. The PK directory's applied Seq is written in the same fjall batches.
         let acknowledged = ops.applied_seq()?;
         let index_stride = config.pack.block_target_min_bytes;
+        let metrics = metrics::LogMetrics::new(&identity);
+        let shard_gauges = metrics.shard_gauges();
         let scanned = active::scan_active(
             &*fs,
             &paths.active,
@@ -406,6 +422,7 @@ impl Shard {
             read_chunk,
             index_stride,
             acknowledged,
+            &metrics.recovery_peak,
         )?;
         let (on_disk, leftovers) =
             pack::open_packs(&*fs, &paths.segments, &identity, scanned.header())?;
@@ -453,7 +470,6 @@ impl Shard {
             tracing::warn!(%error, "manifest GC on open failed");
         }
 
-        let metrics = metrics::LogMetrics::new(&identity);
         let (tx, rx) = mpsc::channel();
         let writer = writer::Writer::new(
             Arc::clone(&shared),
@@ -471,6 +487,7 @@ impl Shard {
             tx: Some(tx),
             thread: Some(thread),
             get_seconds: ::metrics::histogram!(metric_names::GET_SECONDS),
+            shard_gauges,
             _slot: slot,
         })
     }
@@ -596,6 +613,9 @@ impl Drop for Shard {
         drop(self.tx.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        for gauge in &self.shard_gauges {
+            gauge.set(0.0);
         }
     }
 }

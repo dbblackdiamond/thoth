@@ -26,18 +26,22 @@ pub struct Revision {
     pub vectors: Vec<InlineVector>,
 }
 
-/// A Pack's decoded `.dir`, codec and open read handle. The handle lives and dies with the cache
-/// entry, so `pack.max_open_packs` bounds the read path's file descriptors.
+/// A Pack's decoded `.dir` and codec.
 pub(crate) struct PackDirectory {
     codec: BlockCodec,
     dir: BlockDirectory,
-    file: Box<dyn FsFile>,
 }
 
 impl HeapBytes for PackDirectory {
-    /// The `.dir` entries and the handle's box. A `RealFile` owns no further heap.
     fn heap_bytes(&self) -> u64 {
-        self.dir.heap_bytes() + allocated(std::mem::size_of_val(&*self.file))
+        self.dir.heap_bytes()
+    }
+}
+
+impl HeapBytes for Box<dyn FsFile> {
+    /// The handle's box. A `RealFile` owns no further heap.
+    fn heap_bytes(&self) -> u64 {
+        allocated(std::mem::size_of_val(&**self))
     }
 }
 
@@ -48,8 +52,13 @@ pub(crate) struct Caches {
     /// `memory.block_cache_bytes`.
     blocks: Lru<(u64, u64, u64), Vec<u8>>,
     /// Decoded `.dir` files and the Pack's codec, keyed by `(cache tag, pack_id)`:
-    /// `memory.block_dir_cache_bytes`, and at most `pack.max_open_packs` entries.
+    /// `memory.block_dir_cache_bytes`.
     dirs: Lru<(u64, u64), PackDirectory>,
+    /// Open Pack read handles, keyed by `(cache tag, pack_id)`: at most `pack.max_open_packs`,
+    /// the read path's file descriptors. Only block and `.dir` misses need one, so the cap never
+    /// limits how many Packs' blocks stay cached. Bounded by count, outside the pools: each
+    /// costs [`Lru::ENTRY_BYTES`] and its box.
+    handles: Lru<(u64, u64), Box<dyn FsFile>>,
 }
 
 impl Caches {
@@ -60,10 +69,14 @@ impl Caches {
                 config.memory.block_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockCache.name()),
             ),
-            dirs: Lru::with_max_entries(
+            dirs: Lru::new(
                 config.memory.block_dir_cache_bytes,
-                config.pack.max_open_packs as usize,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockDirCache.name()),
+            ),
+            handles: Lru::with_max_entries(
+                u64::MAX,
+                config.pack.max_open_packs as usize,
+                ::metrics::Gauge::noop(),
             ),
         }
     }
@@ -72,6 +85,7 @@ impl Caches {
     pub fn release(&self, tag: u64) {
         self.blocks.retain(|k| k.0 != tag);
         self.dirs.retain(|k| k.0 != tag);
+        self.handles.retain(|k| k.0 != tag);
     }
 }
 
@@ -149,16 +163,21 @@ impl Shared {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
         let caches = &self.engine.caches;
-        let dir = caches.dirs.get_or_load(&(self.cache_tag, pack_id), || {
+        let key = (self.cache_tag, pack_id);
+        let handle = || {
+            caches
+                .handles
+                .get_or_load(&key, || Ok::<_, LogError>(fs.open(&pack)?))
+        };
+        let dir = caches.dirs.get_or_load(&key, || {
             let path = dir_path(&self.paths.segments, pack_id);
             let dir =
                 BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
-            let file = fs.open(&pack)?;
-            let header = read_header(&*file, &pack)?;
+            let header = read_header(&**handle()?, &pack)?;
             let codec = BlockCodec::from_id(header.block_codec).ok_or_else(|| {
                 inconsistent(&pack, format!("unknown block codec {}", header.block_codec))
             })?;
-            Ok::<_, LogError>(PackDirectory { codec, dir, file })
+            Ok::<_, LogError>(PackDirectory { codec, dir })
         })?;
         let entry = dir
             .dir
@@ -167,7 +186,7 @@ impl Shared {
         let block = caches
             .blocks
             .get_or_load(&(self.cache_tag, pack_id, entry.offset), || {
-                let file = &dir.file;
+                let file = handle()?;
                 let mut head = [0u8; BlockHeader::LEN];
                 file.read_at(entry.offset, &mut head)?;
                 let block =
