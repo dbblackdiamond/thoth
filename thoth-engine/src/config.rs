@@ -85,8 +85,8 @@ pub struct PackConfig {
     pub block_codec: BlockCodec,
     /// zstd level, used when `block_codec` is zstd.
     pub zstd_level: i32,
-    /// Packs whose directory (and open read handle) point reads keep cached: the read path's
-    /// file-descriptor budget.
+    /// Packs whose directory (and open read handle) point reads keep cached, over every Shard
+    /// of the Engine: the read path's file-descriptor budget.
     pub max_open_packs: u32,
 }
 
@@ -278,9 +278,9 @@ pub struct MemoryConfig {
     pub memtable_bytes: u64,
     /// Operation directory lookup cache.
     pub op_cache_bytes: u64,
-    /// Canonical block cache.
+    /// Canonical block cache, one per Engine.
     pub block_cache_bytes: u64,
-    /// Pack block directory cache.
+    /// Pack block directory cache, one per Engine.
     pub block_dir_cache_bytes: u64,
     /// BM25 lexicon and filter dictionary blocks.
     pub lexicon_cache_bytes: u64,

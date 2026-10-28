@@ -1,7 +1,9 @@
 //! An Engine hosts many Shards. They share its ingest budgets (L10) and one fjall Database
 //! holding each Shard's Operation and PK directories as keyspaces of their own (ADR-0004,
-//! INVARIANTS P7). Memtable budgets and the frozen-memtable valve are engine-wide too (P4).
+//! INVARIANTS P7). Memtable budgets and the frozen-memtable valve are engine-wide too (P4), and
+//! so are the block and `.dir` caches (P6).
 use super::metrics::{names, Budget};
+use super::read::Caches;
 use super::{LogError, Shard, ShardIdentity};
 use crate::clock::Clock;
 use crate::config::{EngineConfig, Pool};
@@ -10,7 +12,7 @@ use crate::telemetry::POOL_BYTES;
 use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -34,6 +36,10 @@ pub(crate) struct EngineInner {
     pub db: Database,
     pub backlog: Budget,
     pub ingest: Budget,
+    /// The block and `.dir` caches of every Shard.
+    pub caches: Caches,
+    /// Hands each opened Shard a cache tag never used before in this Engine.
+    next_cache_tag: AtomicU64,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
     stalled: Mutex<f64>,
     /// Most frozen PK memtables seen engine-wide right after a batch.
@@ -66,6 +72,8 @@ impl Engine {
                     config.memory.ingest_bytes,
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Ingest.name()),
                 ),
+                caches: Caches::new(&config),
+                next_cache_tag: AtomicU64::new(0),
                 config,
                 db,
                 open: Mutex::default(),
@@ -99,12 +107,16 @@ pub(crate) struct Slot {
     engine: Arc<EngineInner>,
     identity: ShardIdentity,
     pub keyspaces: Keyspaces,
+    /// Leads the Shard's keys in the Engine's caches.
+    pub cache_tag: u64,
 }
 
 impl Drop for Slot {
     /// The budgets count only open Shards, so a closing Shard's memtables are rotated to flush:
     /// otherwise they would stay resident, uncounted. Errors leave them to fjall's own limits.
+    /// Its cache entries go too: no reader can reach them again, as its tag is never reused.
     fn drop(&mut self) {
+        self.engine.caches.release(self.cache_tag);
         self.engine.lock_open().remove(&self.identity);
         let _ = self.keyspaces.pk.rotate_memtable();
         let _ = self.keyspaces.ops.rotate_memtable();
@@ -137,6 +149,8 @@ impl EngineInner {
             engine: Arc::clone(self),
             identity,
             keyspaces,
+            // Relaxed: the tag need only be unique, which the read-modify-write guarantees.
+            cache_tag: self.next_cache_tag.fetch_add(1, Ordering::Relaxed),
         })
     }
 
