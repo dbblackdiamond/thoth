@@ -1,0 +1,26 @@
+# Raw-vector Projection, sparse layout: file header, body, crc32c over the body
+50 44 53 56                                        # magic "PDSV"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+03 00 00 00                                        # origin_shard_id u32 = 3
+00 00 00 00 00 00 00 00                            # pack_id u64 = 0: a derived file is not a Pack
+e8 03 00 00 00 00 00 00                            # first_seq u64 = 1000
+00 00 00 00                                        # flags u32 = 0
+00 00 00 00                                        # reserved u32
+b3 0c a2 18                                        # header crc32c = 0x18a20cb3
+07 00                                              # field_id u16 = 7
+02                                                 # layout u8 = 2 sparse: row = rank of the offset in present
+00                                                 # reserved u8
+02 00 00 00                                        # dims u32 = 2
+f1 03 00 00 00 00 00 00                            # last_seq u64 = 1009
+e9 03 00 00 00 00 00 00                            # first_put_seq u64 = 1001
+04 00 00 00                                        # span u32 = 4 put_seq offsets
+14 00 00 00                                        # present_len u32 = 20
+12 00 00 00                                        # invalid_len u32 = 18
+3a 30 00 00  01 00 00 00  00 00 01 00  10 00 00 00  00 00 03 00   # present {0, 3}
+3a 30 00 00  01 00 00 00  00 00 00 00  10 00 00 00  02 00         # invalid {2}: dims 3, not 2
+00 00 00 3f   00 00 80 bf                          # present row 0 (put_seq 1001): [0.5, -1.0]
+00 00 00 40   00 00 80 3e                          # present row 1 (put_seq 1004): [2.0, 0.25]
+fd fd b0 05                                        # crc32c over the body = 0x05b0fdfd

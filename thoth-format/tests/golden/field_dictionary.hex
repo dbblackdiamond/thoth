@@ -1,0 +1,17 @@
+# Field dictionary (collection-scoped, append-only): file header, body, crc32c over the body
+50 44 53 4b                                        # magic "PDSK"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+00 00 00 00                                        # origin_shard_id u32 = 0: owned by the Collection
+00 00 00 00 00 00 00 00                            # pack_id u64 = 0
+00 00 00 00 00 00 00 00                            # first_seq u64 = 0
+00 00 00 00                                        # flags u32 = 0
+00 00 00 00                                        # reserved u32
+c6 61 ee cb                                        # header crc32c = 0xcbee61c6
+02 00 00 00 00 00 00 00                            # version u64 = 2
+02 00 00 00                                        # count u32 = 2
+00 00   05 00   74 69 74 6c 65                     # field 0, 5 bytes: "title"
+01 00   09 00   65 6d 62 65 64 64 69 6e 67         # field 1, 9 bytes: "embedding"
+19 cd 86 c6                                        # crc32c over the body = 0xc686cd19

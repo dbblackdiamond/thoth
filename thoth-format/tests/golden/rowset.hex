@@ -1,0 +1,20 @@
+# Rowset map (rowset-{id}.map): file header, DocKeys in ordinal order, footer
+50 44 53 52                                        # magic "PDSR"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+03 00 00 00                                        # origin_shard_id u32 = 3
+00 00 00 00 00 00 00 00                            # pack_id u64 = 0: a derived file is not a Pack
+e8 03 00 00 00 00 00 00                            # first_seq u64 = 1000: first Seq of the Segment
+00 00 00 00                                        # flags u32 = 0
+00 00 00 00                                        # reserved u32
+de 8f eb f9                                        # header crc32c = 0xf9eb8fde
+03 00 00 00   e9 03 00 00 00 00 00 00              # ordinal 0 -> DocKey (3, 1001)
+03 00 00 00   ed 03 00 00 00 00 00 00              # ordinal 1 -> DocKey (3, 1005)
+09 00 00 00 00 00 00 00                            # rowset_id u64 = 9
+f1 03 00 00 00 00 00 00                            # last_seq u64 = 1009
+02 00 00 00 00 00 00 00                            # count u64 = 2
+24 00 00 00                                        # footer_len u32 = 36
+b7 74 c0 61                                        # crc32c over the entries and footer bytes 0..28 = 0x61c074b7
+50 44 52 45                                        # footer magic "PDRE"

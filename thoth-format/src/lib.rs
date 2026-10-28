@@ -6,20 +6,28 @@
 mod codec;
 mod doc_key;
 mod error;
+mod fields;
 mod header;
 pub mod limits;
 mod pack;
 mod payload;
+mod projection;
 mod record;
+mod rowset;
 mod scan;
+mod vectors;
 
 pub use doc_key::DocKey;
 pub use error::FormatError;
+pub use fields::FieldDictionary;
 pub use header::{FileHeader, FileKind, FORMAT_VERSION};
 pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload};
+pub use projection::{FieldProjection, Projected, ProjectedValue, TAG_F32_LE_ARRAY};
 pub use record::{
     frame_body_crc, restamp_frame_seq, BatchCommit, BatchStart, DeleteByFilter, DeleteDocKeys,
     DeleteJobDone, InlineVector, LogRecord, PayloadEncoding, Put, RecordBody,
 };
+pub use rowset::{RowsetFooter, RowsetMap, RowsetVerifier, RowsetWriter};
 pub use scan::{scan_frames, FrameScan, Tail};
+pub use vectors::{VectorLayout, VectorProjection, VectorRow};

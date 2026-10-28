@@ -6,7 +6,7 @@
 //! writer fails every waiting and later Batch, and the Shard must be reopened, which recovers
 //! the durable committed prefix.
 use super::active::{self, batch_crc_append, Recovered};
-use super::compaction::CompactionPool;
+use super::compaction::PoolHold;
 use super::metrics::{Budget, LogMetrics};
 use super::pk::PkWrites;
 use super::{pack, Ack, AppendError, Committed, LogError, Prepared, Shared};
@@ -47,7 +47,7 @@ pub(crate) struct Writer {
     config: EngineConfig,
     metrics: LogMetrics,
     budgets: [Budget; 2],
-    pool: Arc<CompactionPool>,
+    pool: PoolHold,
     /// When the active log received its first Batch; `None` while it is empty.
     first_batch_at: Option<u64>,
     last_sweep: u64,
@@ -64,7 +64,7 @@ impl Writer {
         config: EngineConfig,
         metrics: LogMetrics,
         budgets: [Budget; 2],
-        pool: Arc<CompactionPool>,
+        pool: PoolHold,
     ) -> Self {
         let now = shared.clock.now_ms();
         let empty = recovered.committed_len == FileHeader::LEN as u64;
@@ -288,7 +288,7 @@ impl Writer {
                 }
             }
         }
-        let (ops, pk) = (&self.shared.ops, &self.shared.pk);
+        let (ops, pk, engine) = (&self.shared.ops, &self.shared.pk, &self.shared.engine);
         for key in writes.keys() {
             if let Some(current) = pk.get(key)? {
                 dead.push(current.put_seq);
@@ -298,11 +298,12 @@ impl Writer {
             let manifest = Arc::clone(self.shared.view().pin.manifest());
             self.shared.stats().note_dead(&manifest, &dead);
         }
-        pk.wait_for_room();
+        engine.wait_for_room()?;
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, committed.seq);
         pk.stage(&mut batch, &writes, committed.seq);
         ops.commit(batch)?;
+        engine.note_batch();
         pk.note_committed(committed.seq);
         self.report_pk(committed.seq);
         fs.crash_point("commit.recorded")?;
@@ -311,21 +312,18 @@ impl Writer {
         Ok(acks)
     }
 
+    /// The memtable pool, stall and frozen peak are engine-wide: every writer reports the same.
     fn report_pk(&self, committed_seq: u64) {
-        let durable = self.shared.pk.durable_seq();
+        let (durable, engine) = (self.shared.pk.durable_seq(), &self.shared.engine);
         self.metrics.pk_seq.set(durable as f64);
         self.metrics
             .pk_lag
             .set(committed_seq.saturating_sub(durable) as f64);
         self.metrics
             .memtable_pool
-            .set(self.shared.pk.memtable_bytes() as f64);
-        self.metrics
-            .pk_stall_seconds
-            .set(self.shared.pk.stall_seconds());
-        self.metrics
-            .pk_frozen_peak
-            .set(self.shared.pk.frozen_peak() as f64);
+            .set(engine.memtable_bytes() as f64);
+        self.metrics.pk_stall_seconds.set(engine.stall_seconds());
+        self.metrics.pk_frozen_peak.set(engine.frozen_peak() as f64);
     }
 
     fn maintain(&mut self) -> Result<(), LogError> {
@@ -353,7 +351,9 @@ impl Writer {
         if self.sweep_pending || due {
             // One bounded batch per tick, so a large expiry backlog never stalls a group commit.
             let limit = log.op_id_sweep_batch_entries as usize;
+            self.shared.engine.wait_for_room()?;
             let (swept, examined) = self.shared.ops.sweep(now, limit)?;
+            self.shared.engine.note_batch();
             self.metrics.ops_swept.increment(swept as u64);
             if examined > 0 {
                 self.metrics.ops_sweep_batch.record(examined as f64);

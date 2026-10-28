@@ -1,6 +1,6 @@
 //! Sealing the active log into a Pack, reading Packs back, and listing them on open.
 use super::active::{check_identity, inconsistent, read_header};
-use super::compaction::CompactionPool;
+use super::compaction::PoolHold;
 use super::frames::{FrameReader, ReadError};
 use super::{LogError, ShardIdentity};
 use crate::config::{BlockCodec, PackConfig};
@@ -396,7 +396,7 @@ pub(crate) struct PackBuilder<'a> {
     footer: SealFooter,
     puts: u64,
     /// The seal reports its buffers here; compaction reserves its own bytes before each block.
-    pool: Option<&'a CompactionPool>,
+    pool: Option<&'a PoolHold>,
     /// Bytes the caller's frame reader holds right now.
     pub reader_bytes: usize,
     /// Most bytes held at once by the builder's and the reader's buffers.
@@ -411,7 +411,7 @@ impl<'a> PackBuilder<'a> {
         segments: &Path,
         header: &FileHeader,
         config: &'a PackConfig,
-        pool: Option<&'a CompactionPool>,
+        pool: Option<&'a PoolHold>,
     ) -> Result<Self, LogError> {
         let header = FileHeader {
             block_codec: config.block_codec.id(),
@@ -627,7 +627,7 @@ pub(crate) fn seal(
     committed_len: u64,
     segments: &Path,
     config: &PackConfig,
-    pool: &CompactionPool,
+    pool: &PoolHold,
 ) -> Result<Built, LogError> {
     let pack = pack_path(segments, header.pack_id);
     let mut builder = PackBuilder::create(fs, segments, header, config, Some(pool))?;

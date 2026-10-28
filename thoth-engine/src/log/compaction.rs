@@ -56,13 +56,14 @@ pub struct CompactionReport {
     pub records_out: u64,
 }
 
-/// The compaction pool (`memory.compaction_bytes`), shared by seals and compaction. A seal
-/// reports what it holds and is never refused: the writer must seal. Compaction reserves before
-/// it allocates and backs off when the reservation does not fit beside the seal's bytes.
+/// The compaction pool (`memory.compaction_bytes`), engine-wide: every Shard's seals and
+/// compactions hold it through a [`PoolHold`] each. A seal reports what it holds and is never
+/// refused: the writer must seal. Compaction reserves before it allocates and backs off when its
+/// reservation does not fit beside everyone else's bytes.
 pub(crate) struct CompactionPool {
     budget: u64,
-    /// (seal, compaction) bytes held.
-    held: Mutex<(u64, u64)>,
+    /// Bytes held by all holders.
+    held: Mutex<u64>,
     gauge: Gauge,
 }
 
@@ -71,30 +72,55 @@ impl CompactionPool {
         gauge.set(0.0);
         Self {
             budget,
-            held: Mutex::new((0, 0)),
+            held: Mutex::new(0),
             gauge,
         }
     }
+}
 
-    fn lock(&self) -> MutexGuard<'_, (u64, u64)> {
-        self.held.lock().unwrap_or_else(|p| p.into_inner())
+/// One holder's share of the [`CompactionPool`]: a writer's seals, or a Shard's compactions.
+pub(crate) struct PoolHold {
+    pool: Arc<CompactionPool>,
+    mine: Mutex<u64>,
+}
+
+impl PoolHold {
+    pub fn new(pool: &Arc<CompactionPool>) -> Self {
+        Self {
+            pool: Arc::clone(pool),
+            mine: Mutex::new(0),
+        }
     }
 
-    pub fn set_seal(&self, bytes: u64) {
-        let mut held = self.lock();
-        held.0 = bytes;
-        self.gauge.set((held.0 + held.1) as f64);
-    }
-
-    /// Makes compaction's reservation `bytes` if it fits beside the seal's; otherwise leaves it.
-    pub fn try_hold(&self, bytes: u64) -> bool {
-        let mut held = self.lock();
-        if held.0 + bytes > self.budget {
+    /// Makes this holder's share `bytes`; unless `force`, only if it fits the budget beside
+    /// every other holder's. Returns whether it did.
+    fn set(&self, bytes: u64, force: bool) -> bool {
+        let mut held = self.pool.held.lock().unwrap_or_else(|p| p.into_inner());
+        let mut mine = self.mine.lock().unwrap_or_else(|p| p.into_inner());
+        let others = *held - *mine;
+        if !force && others + bytes > self.pool.budget {
             return false;
         }
-        held.1 = bytes;
-        self.gauge.set((held.0 + held.1) as f64);
+        *held = others + bytes;
+        *mine = bytes;
+        self.pool.gauge.set(*held as f64);
         true
+    }
+
+    /// A seal's buffers: never refused.
+    pub fn set_seal(&self, bytes: u64) {
+        self.set(bytes, true);
+    }
+
+    /// A compaction's reservation: refused when it does not fit.
+    pub fn try_hold(&self, bytes: u64) -> bool {
+        self.set(bytes, false)
+    }
+}
+
+impl Drop for PoolHold {
+    fn drop(&mut self) {
+        self.set(0, true);
     }
 }
 
@@ -145,7 +171,7 @@ pub(crate) struct Compactor {
     shared: Arc<Shared>,
     writer: mpsc::Sender<Message>,
     config: EngineConfig,
-    pool: Arc<CompactionPool>,
+    pool: PoolHold,
     metrics: CompactionMetrics,
     /// One run at a time, manual or background.
     running: Mutex<()>,
@@ -201,7 +227,7 @@ impl Compactor {
         shared: Arc<Shared>,
         writer: mpsc::Sender<Message>,
         config: EngineConfig,
-        pool: Arc<CompactionPool>,
+        pool: PoolHold,
     ) -> Self {
         Self {
             shared,
