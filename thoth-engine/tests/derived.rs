@@ -17,13 +17,7 @@ use thoth_engine::telemetry::Telemetry;
 use thoth_format::{encode_payload, InlineVector, PayloadEncoding, Put, RecordBody, VectorLayout};
 
 fn deriver(h: &Harness, shard: &Shard, builders: Vec<Arc<dyn SegmentIndexBuilder>>) -> Deriver {
-    Deriver::new(
-        shard,
-        IndexBuildPool::new(&h.config),
-        builders,
-        h.config.clone(),
-    )
-    .unwrap()
+    Deriver::new(shard, shard.index_build_pool(), builders, h.config.clone()).unwrap()
 }
 
 fn until_idle(d: &mut Deriver) -> Vec<Step> {
@@ -577,4 +571,66 @@ fn a_sealed_range_without_puts_gets_an_empty_rowset_and_a_chunk_without_files() 
     assert_eq!(rowset.doc_keys, 0);
     assert!(shard.derived_files().rowset(rowset).unwrap().is_empty());
     check_rowsets(&shard, false);
+}
+
+#[test]
+fn shards_of_one_engine_share_its_index_build_pool() {
+    use thoth_engine::config::Pool;
+    use thoth_engine::log::{Engine, ShardIdentity};
+    let dir = tempfile::tempdir().unwrap();
+    let config = derived_config(64);
+    let telemetry = Telemetry::new();
+    let engine = telemetry
+        .in_scope(|| Engine::open(&dir.path().join("directories"), config.clone()))
+        .unwrap();
+    let clock = Arc::new(thoth_engine::clock::ManualClock::new(1_700_000_000_000));
+    let open = |shard_id: u32| {
+        let identity = ShardIdentity {
+            shard_id,
+            ..IDENTITY
+        };
+        let root = dir.path().join(format!("shard-{shard_id}"));
+        engine
+            .open_shard(
+                Arc::new(thoth_engine::fs::RealFs),
+                &root,
+                identity,
+                clock.clone(),
+            )
+            .unwrap()
+    };
+    let (a, b) = (open(1), open(2));
+    for (i, shard) in [&a, &b].into_iter().enumerate() {
+        for j in 0..40 {
+            let pk = format!("pk-{j}");
+            append(
+                shard,
+                &format!("op-{i}-{j}"),
+                vec![put(&pk, &[j as u8; 200])],
+            )
+            .unwrap();
+        }
+    }
+    clock.advance(config.log.seal_age);
+    eventually("both Shards seal", || {
+        [&a, &b]
+            .iter()
+            .all(|s| s.packs().last().map(|p| p.last_seq) == Some(s.committed_seq()))
+    });
+    let budget = Pool::IndexBuild.budget_bytes(&config);
+    let worker = config.memory.index_build_worker_bytes;
+    // Shard A's builds hold all but less than one worker's share of the Engine's pool.
+    let held = a
+        .index_build_pool()
+        .try_reserve(budget - worker + 1)
+        .unwrap();
+    let mut d = Deriver::new(&b, b.index_build_pool(), vec![], config.clone()).unwrap();
+    assert_eq!(d.step().unwrap(), Step::BackedOff, "Shard B finds no room");
+    assert_eq!(
+        telemetry.snapshot().pool_bytes(Pool::IndexBuild),
+        Some(budget - worker + 1),
+        "one engine-wide pool reports what is held"
+    );
+    drop(held);
+    assert!(matches!(d.step().unwrap(), Step::Built { .. }));
 }
