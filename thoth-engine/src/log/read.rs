@@ -66,24 +66,37 @@ impl Shared {
     /// The Put at `doc_key`, which the PK directory named, so it is committed.
     pub(crate) fn read_revision(&self, doc_key: DocKey) -> Result<Revision, LogError> {
         let seq = doc_key.put_seq;
+        self.read_put(doc_key)?
+            .ok_or_else(|| inconsistent(&self.paths.segments, format!("no Pack holds Seq {seq}")))
+    }
+
+    /// The Put at a sealed or committed `doc_key`, `None` when no Pack holds it any more: no
+    /// Pack's Seq range covers it, its `.dir` names no block for it, or the verified block it
+    /// names skips it. Compaction drops only dead revisions, so such a DocKey is dead. Damage
+    /// and I/O errors are still errors.
+    pub(crate) fn read_put(&self, doc_key: DocKey) -> Result<Option<Revision>, LogError> {
+        let seq = doc_key.put_seq;
         let view = self.view();
         let manifest: &Manifest = view.pin.manifest();
         let record = if seq > manifest.canonical_checkpoint() {
             self.read_active(&view, seq)?
         } else {
-            let pack = manifest.pack_for(seq).ok_or_else(|| {
-                inconsistent(&self.paths.segments, format!("no Pack holds Seq {seq}"))
-            })?;
-            self.read_from_pack(pack.pack_id, seq)?
+            let Some(pack) = manifest.pack_for(seq) else {
+                return Ok(None);
+            };
+            match self.read_from_pack(pack.pack_id, seq)? {
+                Some(r) => r,
+                None => return Ok(None),
+            }
         };
         match record.body {
-            RecordBody::Put(p) => Ok(Revision {
+            RecordBody::Put(p) => Ok(Some(Revision {
                 doc_key,
                 pk: p.pk,
                 payload_encoding: p.payload_encoding,
                 payload: p.payload,
                 vectors: p.vectors,
-            }),
+            })),
             _ => Err(inconsistent(
                 &self.paths.docs,
                 format!("Seq {seq} named by the PK directory is not a Put"),
@@ -117,7 +130,8 @@ impl Shared {
         }
     }
 
-    fn read_from_pack(&self, pack_id: u64, seq: u64) -> Result<LogRecord, LogError> {
+    /// `None` when the Pack holds no frame at `seq`.
+    fn read_from_pack(&self, pack_id: u64, seq: u64) -> Result<Option<LogRecord>, LogError> {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
         let dir = self.caches.dirs.get_or_load(&pack_id, || {
@@ -131,10 +145,9 @@ impl Shared {
             })?;
             Ok::<_, LogError>(PackDirectory { codec, dir, file })
         })?;
-        let entry = dir
-            .dir
-            .locate(seq)
-            .ok_or_else(|| inconsistent(&pack, format!("no block holds Seq {seq}")))?;
+        let Some(entry) = dir.dir.locate(seq) else {
+            return Ok(None);
+        };
         let block = self
             .caches
             .blocks
@@ -162,22 +175,22 @@ impl Shared {
     }
 }
 
-/// The frame with `seq` in a verified block. Frames are `len u32 | len_crc u32 | crc u32 | tag
+/// The frame with `seq` in a verified block, `None` if the block skips it. Frames are `len u32 | len_crc u32 | crc u32 | tag
 /// u8 | seq u64 | body` with `len` counting `tag..body`, so frames are skipped by length and
 /// only the match is decoded (and its CRCs checked again).
-fn find_frame(block: &[u8], seq: u64) -> Result<LogRecord, FormatError> {
+fn find_frame(block: &[u8], seq: u64) -> Result<Option<LogRecord>, FormatError> {
     const SEQ_AT: usize = 13;
     let mut pos = 0;
     while let Some(head) = block.get(pos..pos + SEQ_AT + 8) {
         let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
         let at = u64::from_le_bytes(head[SEQ_AT..].try_into().unwrap());
         if at == seq {
-            return LogRecord::decode(&block[pos..]).map(|(r, _)| r);
+            return LogRecord::decode(&block[pos..]).map(|(r, _)| Some(r));
         }
         if at > seq {
             break;
         }
         pos += thoth_format::limits::FRAME_HEADER_BYTES + len;
     }
-    Err(FormatError::Malformed("the block does not hold the Seq"))
+    Ok(None)
 }

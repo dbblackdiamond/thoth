@@ -99,14 +99,20 @@ struct Visibility<'a> {
 
 impl Visibility<'_> {
     /// shortcut: a candidate is current if the PK directory names it, which reads its Put to
-    /// learn the PK. Visibility generations replace this (thoth-ng-ds2.8).
+    /// learn the PK. A Put no Pack holds any more was compacted away, so it is dead. A merged
+    /// Segment may hold a superseded revision whose successor is not in any Segment yet; the
+    /// directory names the successor, so it is dropped too. Visibility generations replace
+    /// this (thoth-ng-ds2.8).
     fn offer(&mut self, heap: &mut TopK, hit: Hit) -> Result<(), VectorError> {
         if !heap.admits(hit) {
             return Ok(());
         }
         let shared = self.shard.shared();
-        let pk = shared.read_revision(hit.1)?.pk;
-        if shared.pk.get(&pk)? == Some(hit.1) {
+        let current = match shared.read_put(hit.1)? {
+            Some(rev) => shared.pk.get(&rev.pk)? == Some(hit.1),
+            None => false,
+        };
+        if current {
             heap.push(hit);
         } else {
             self.excluded += 1;

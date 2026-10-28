@@ -462,6 +462,71 @@ fn candidates_that_are_not_the_current_revision_are_dropped_before_they_take_a_s
     );
 }
 
+/// Compaction drops only dead revisions, so a candidate whose Put no Pack holds any more is
+/// dead, not an error. Until compaction lands, a manifest that no longer lists the first Pack
+/// is the same shape: its put_seqs resolve to no Pack's Seq range.
+#[test]
+fn a_candidate_whose_put_no_pack_holds_is_dead_and_damage_is_still_an_error() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, DEF, VEC, &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let packs = shard.packs();
+    assert!(packs.len() >= 3, "{} Packs", packs.len());
+    let first = packs[0].clone();
+    let live = live(&shard, &model);
+    let in_first = live
+        .iter()
+        .find(|(k, _)| k.put_seq <= first.last_seq)
+        .unwrap();
+    let q = in_first.1.clone();
+    assert_eq!(search(&shard, &index, &q, 5).hits[0].0, in_first.0);
+
+    shard
+        .publish(ManifestDelta {
+            remove_packs: vec![first.pack_id],
+            ..Default::default()
+        })
+        .unwrap();
+    let held: Vec<(DocKey, Vec<f32>)> = live
+        .iter()
+        .filter(|(k, _)| k.put_seq > first.last_seq)
+        .cloned()
+        .collect();
+    // Through the lists, and through the exact scan of an index without a Codebook.
+    let exact = VectorIndex::open(&shard, DEF + 1, VEC, &h.config).unwrap();
+    for ix in [&index, &exact] {
+        let r = search(&shard, ix, &q, 5);
+        assert_eq!(r.hits, brute_force(&held, &q, 5));
+        assert!(r.excluded > 0);
+    }
+
+    // Damage is still an error: on a fresh Shard whose blocks no read has cached yet, every
+    // Pack damaged every 2 KiB, so whichever candidate is checked meets a bad block.
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 120);
+    let index = VectorIndex::open(&shard, DEF, VEC, &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    for p in shard.packs() {
+        let pack = h.segments().join(format!("doc-{:06}.pack", p.pack_id));
+        let mut bytes = std::fs::read(&pack).unwrap();
+        for at in (FileHeader::LEN + 100..bytes.len() - 64).step_by(2048) {
+            bytes[at] ^= 0x40;
+        }
+        std::fs::write(&pack, &bytes).unwrap();
+    }
+    match index.search(&shard, &shard.pin(), &model["doc-0005"], 5) {
+        Err(VectorError::Log(LogError::Corrupt { .. })) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn bad_queries_are_refused() {
     let h = harness_with(vector_config(8, 8, 2));
