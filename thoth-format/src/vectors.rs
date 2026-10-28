@@ -11,6 +11,7 @@
 //! - layout 2 (sparse): one row per present offset, in order, found by rank.
 use crate::codec::Reader;
 use crate::limits::MAX_VECTOR_DIMS;
+use crate::positioned::{rank, Granules, RowError};
 use crate::projection::{behind_crc, body_under_crc, read_bitmap, rows_in_range};
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
@@ -291,5 +292,100 @@ impl VectorProjection {
         Some(VectorRow::Present(
             &self.rows[index * row..(index + 1) * row],
         ))
+    }
+}
+
+/// Fixed fields of a vector Projection's body, before its bitmaps.
+const BODY_FIXED: usize = 36;
+
+/// A vector row read in place: its little-endian f32 bytes, or invalid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VectorRowBuf {
+    Present(Vec<u8>),
+    Invalid,
+}
+
+/// What a positioned reader keeps of a verified vector Projection: its fixed fields, the row
+/// offsets and the body's granule CRCs. Rows are read in place ([`VectorIndex::row`]).
+pub struct VectorIndex {
+    pub header: FileHeader,
+    pub last_seq: u64,
+    pub field_id: u16,
+    pub first_put_seq: u64,
+    file_len: u64,
+    dims: u32,
+    layout: VectorLayout,
+    /// Ascending offsets of present and invalid rows.
+    present: Vec<u32>,
+    invalid: Vec<u32>,
+    /// Body offset of the rows.
+    rows_at: usize,
+    granules: Granules,
+}
+
+impl VectorIndex {
+    /// Verifies the whole file exactly as [`VectorProjection::decode`] does, then keeps the
+    /// index, with a CRC per `granule` bytes of the body.
+    pub fn verify(buf: &[u8], granule: usize) -> Result<Self, FormatError> {
+        let v = VectorProjection::decode(buf)?;
+        let granules = Granules::new(&buf[FileHeader::LEN..buf.len() - 4], granule)?;
+        Ok(Self {
+            header: v.header,
+            last_seq: v.last_seq,
+            field_id: v.field_id,
+            first_put_seq: v.first_put_seq,
+            file_len: buf.len() as u64,
+            dims: v.dims(),
+            layout: v.layout,
+            rows_at: BODY_FIXED + v.present.serialized_size() + v.invalid.serialized_size(),
+            present: v.present.iter().collect(),
+            invalid: v.invalid.iter().collect(),
+            granules,
+        })
+    }
+
+    pub fn dims(&self) -> u32 {
+        self.dims
+    }
+
+    /// Length of the verified file: a file of another length at its path is another file.
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    /// Byte capacity of each heap buffer the index holds, for budget accounting.
+    pub fn heap_buffers(&self) -> [usize; 3] {
+        [
+            4 * self.present.capacity(),
+            4 * self.invalid.capacity(),
+            self.granules.heap_bytes(),
+        ]
+    }
+
+    /// The vector of the Put at `put_seq`, read in place through `read` (file offset, buffer),
+    /// `None` if it has none. Reads only the granules holding the row, and refuses any whose
+    /// bytes differ from the verified file.
+    pub fn row<E>(
+        &self,
+        put_seq: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    ) -> Result<Option<VectorRowBuf>, RowError<E>> {
+        let Some((offset, found)) = rank(&self.present, self.first_put_seq, put_seq) else {
+            return Ok(None);
+        };
+        if self.invalid.binary_search(&offset).is_ok() {
+            return Ok(Some(VectorRowBuf::Invalid));
+        }
+        let Ok(r) = found else {
+            return Ok(None);
+        };
+        let row = 4 * self.dims as usize;
+        let index = match self.layout {
+            VectorLayout::Dense => offset as usize,
+            VectorLayout::Sparse => r,
+        };
+        let start = self.rows_at + index * row;
+        let bytes = self.granules.read(start, start + row, &mut read)?;
+        Ok(Some(VectorRowBuf::Present(bytes)))
     }
 }
