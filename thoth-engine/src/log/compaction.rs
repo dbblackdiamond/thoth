@@ -3,8 +3,8 @@
 //! A run pins the committed manifest, selects inputs whose Seqs are all at or below
 //! `pk_directory_seq`, asks the writer for output Pack ids (it seals or rotates the active log
 //! past them, so every output id stays below `active_pack_id`), stages those ids, streams the
-//! inputs block by block into new Packs, renames them into place, and publishes the swap through
-//! the writer, which also moves the readers' view. The inputs stay on disk until no pin reaches
+//! inputs block by block into new Packs, renames them into place, and publishes the swap, which
+//! also moves the readers' view forward. The inputs stay on disk until no pin reaches
 //! them (GC keeps the predecessor manifest, so they go one publish later).
 //!
 //! What an output keeps, in Seq order, with every DocKey unchanged:
@@ -326,12 +326,7 @@ impl Compactor {
         }
         fs.sync_dir(segments)?;
         fs.crash_point("compaction.segments_synced")?;
-        let delta = ManifestDelta {
-            remove_packs: report.inputs.clone(),
-            add_packs: outputs.iter().map(|b| b.info.clone()).collect(),
-            ..Default::default()
-        };
-        let stats = outputs
+        let stats: BTreeMap<u64, PackStats> = outputs
             .iter()
             .map(|b| {
                 let s = PackStats {
@@ -341,11 +336,22 @@ impl Compactor {
                 (b.info.pack_id, s)
             })
             .collect();
-        self.ask(|reply| Message::Publish {
-            delta,
-            stats,
-            reply,
+        // Any thread may publish: the view only moves forward, so this never races a seal.
+        self.shared.publish(ManifestDelta {
+            remove_packs: report.inputs.clone(),
+            add_packs: outputs.iter().map(|b| b.info.clone()).collect(),
+            pack_stats: Some(stats.clone()),
+            ..Default::default()
         })?;
+        {
+            // Deaths the writer attributed to an input meanwhile are lost: the counts are
+            // estimates (CC1).
+            let mut s = self.shared.stats();
+            for id in &report.inputs {
+                s.packs.remove(id);
+            }
+            s.packs.extend(stats);
+        }
         drop(staged);
         report.outputs = outputs.into_iter().map(|b| b.info).collect();
         report.bytes_out = report.outputs.iter().map(|p| p.bytes).sum();

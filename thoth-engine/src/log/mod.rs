@@ -14,7 +14,7 @@ use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, Manifest
 use crate::telemetry::POOL_BYTES;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Instant;
 use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, MAX_RECORD_BYTES};
 use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
@@ -162,6 +162,35 @@ impl Shared {
 
     fn view(&self) -> std::sync::RwLockReadGuard<'_, View> {
         self.view.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Publishes `delta` and moves the readers' view onto the result. The view's pin only
+    /// moves forward: a publisher that lost a race with a newer one (a seal, a Segment build)
+    /// leaves the newer pin in place, so any thread may publish without racing a seal.
+    fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
+        let manifest = self.manifests.publish(delta)?;
+        let pin = self.manifests.pin().expect("a manifest was just published");
+        drop(self.advance_view(pin, None));
+        Ok(manifest)
+    }
+
+    /// Under the view's write lock (which holds no I/O): installs `pin` only if its manifest is
+    /// newer than the view's, and `active` always. A pin not installed, or replaced, is
+    /// dropped, which releases it for GC. The caller keeps the guard while it resets state that
+    /// must change together with the active log.
+    fn advance_view(
+        &self,
+        pin: Pin,
+        active: Option<Arc<dyn FsFile>>,
+    ) -> RwLockWriteGuard<'_, View> {
+        let mut view = self.view.write().unwrap_or_else(|p| p.into_inner());
+        if pin.manifest().manifest_id > view.pin.manifest().manifest_id {
+            view.pin = pin;
+        }
+        if let Some(active) = active {
+            view.active = active;
+        }
+        view
     }
 
     fn committed(&self) -> Committed {
@@ -549,20 +578,19 @@ impl Shard {
             .expect("an open Shard always has a committed manifest")
     }
 
-    /// Publishes `delta` through the writer, as compaction does, and moves the readers' view
-    /// onto the result.
+    /// Publishes `delta` and moves the readers' view onto the result, as canonical compaction
+    /// and the derived worker do. Safe from any thread, concurrently with seals: the view's pin
+    /// only moves forward (M3), so a publish racing a seal never pairs the seal's new active
+    /// log with a manifest that lacks its Pack.
     #[doc(hidden)]
     pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
-        let message = writer::Message::Publish {
-            delta,
-            stats: Vec::new(),
-            reply,
-        };
-        tx.send(message).map_err(|_| writer_stopped())?;
-        rx.recv().map_err(|_| writer_stopped())??;
-        Ok(Arc::clone(self.shared.view().pin.manifest()))
+        self.shared.publish(delta)
+    }
+
+    /// Id of the manifest the readers' view pins.
+    #[doc(hidden)]
+    pub fn view_manifest_id(&self) -> u64 {
+        self.shared.view().pin.manifest().manifest_id
     }
 
     /// Runs one canonical compaction if a trigger fires on Packs at or below `pk_directory_seq`
@@ -598,10 +626,6 @@ impl Shard {
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
         self.shared.replay(from_seq, |_| false, visit)
     }
-}
-
-fn writer_stopped() -> LogError {
-    LogError::WriterStopped("the canonical log writer has stopped".into())
 }
 
 /// Each listed Pack's statistics: the manifest's, or, for a Pack it lacks (adopted on open, or
