@@ -137,7 +137,8 @@ impl Writer {
 
     fn write_group(&mut self, group: &mut [Request]) -> Result<Vec<Ack>, LogError> {
         let fs = &*self.shared.fs;
-        // One commit time per group: logged in each BatchCommit and recorded in the directory.
+        // One commit time per group, read at its start: each BatchCommit carries it, and those
+        // frames are the bytes the sync makes durable, so it cannot be read after the sync.
         let now = self.shared.clock.now_ms();
         if self.file.len() == FileHeader::LEN as u64 {
             self.first_batch_at = Some(now);

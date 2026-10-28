@@ -1,12 +1,10 @@
 //! Op id dedupe through the Operation directory.
 mod common;
 use common::*;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::clock::Clock;
-use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
+use thoth_engine::fs::{FaultFs, RealFs};
 use thoth_engine::log::{metric_names, AppendError};
 use thoth_engine::telemetry::Telemetry;
 use thoth_format::{FileHeader, RecordBody, SealFooter};
@@ -385,78 +383,88 @@ fn a_clock_stepping_back_does_not_break_expiry_after_a_rebuild() {
     append(&shard, "late", vec![put("a", b"other")]).expect("expires at its own commit time");
 }
 
-/// The real filesystem, counting the bytes read from each path.
-#[derive(Default)]
-struct ReadCountingFs {
-    read: Arc<Mutex<HashMap<PathBuf, u64>>>,
+/// Every key and value of the Operation directory, read with fjall directly: no Shard API
+/// exposes the directory's contents.
+fn directory_dump(h: &Harness) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let db = fjall::Database::builder(h.root.join("derived").join("directories"))
+        .open()
+        .unwrap();
+    let ops = db
+        .keyspace("ops", fjall::KeyspaceCreateOptions::default)
+        .unwrap();
+    ops.iter()
+        .map(|kv| {
+            let (k, v) = kv.into_inner().unwrap();
+            (k.to_vec(), v.to_vec())
+        })
+        .collect()
 }
 
-impl ReadCountingFs {
-    fn bytes_read(&self, path: &Path) -> u64 {
-        self.read.lock().unwrap().get(path).copied().unwrap_or(0)
-    }
+fn applied_seq(dump: &[(Vec<u8>, Vec<u8>)]) -> u64 {
+    let (_, v) = dump.iter().find(|(k, _)| k == b"m").expect("applied Seq");
+    u64::from_le_bytes(v[..].try_into().unwrap())
 }
 
-struct CountedFile {
-    inner: Box<dyn FsFile>,
-    path: PathBuf,
-    read: Arc<Mutex<HashMap<PathBuf, u64>>>,
+#[test]
+fn a_crash_mid_catch_up_resumes_to_the_directory_a_clean_rebuild_makes() {
+    let mut config = small_config();
+    config.log.op_directory_catch_up_batches = 1;
+    let h = harness_with(config.clone());
+    let shard = h.open(unsynced_fs());
+    let start = h.clock.now_ms();
+    let step = h.config.log.seal_age.as_millis() as u64;
+    for i in 0..5 {
+        append(&shard, &format!("op-{i}"), vec![put("a", b"1")]).unwrap();
+        seal_by_age(&h, &shard);
+    }
+    append(&shard, "op-active", vec![put("b", b"1")]).unwrap();
+    let committed = shard.committed_seq();
+    drop(shard);
+    lose_operation_directory(&h);
+    let clean = harness_with(config);
+    copy_dir(&h.root, &clean.root);
+
+    // Packs 1 and 2 are past retention and skipped; Packs 3..=5 and the active log replay, one
+    // Batch per write.
+    let now = start + step + h.config.log.op_id_retention.as_millis() as u64;
+    h.clock.set(now);
+    clean.clock.set(now);
+    let fs = Arc::new(FaultFs::new(unsynced_fs()));
+    fs.arm_crash_point("ops.catch_up_flushed");
+    assert!(
+        h.try_open(fs.clone()).is_err(),
+        "crashes after the first write"
+    );
+    let partial = applied_seq(&directory_dump(&h));
+    assert!(
+        0 < partial && partial < committed,
+        "applied {partial} of {committed}"
+    );
+
+    drop(h.open(fs.recover()));
+    drop(clean.open_real());
+    let resumed = directory_dump(&h);
+    assert_eq!(resumed, directory_dump(&clean));
+    assert_eq!(applied_seq(&resumed), committed);
 }
 
-impl Fs for ReadCountingFs {
-    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        RealFs.create(path)
+#[test]
+fn a_catch_up_over_only_expired_packs_still_reaches_the_committed_seq() {
+    let h = harness();
+    let shard = h.open(unsynced_fs());
+    for i in 0..3 {
+        append(&shard, &format!("op-{i}"), vec![delete("a")]).unwrap();
+        seal_by_age(&h, &shard);
     }
-    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        Ok(Box::new(CountedFile {
-            inner: RealFs.open(path)?,
-            path: path.to_owned(),
-            read: self.read.clone(),
-        }))
-    }
-    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        RealFs.open_append(path)
-    }
-    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
-        RealFs.rename(from, to)
-    }
-    fn remove(&self, path: &Path) -> Result<(), FsError> {
-        RealFs.remove(path)
-    }
-    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
-        RealFs.list(dir)
-    }
-    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
-        RealFs.create_dir_all(path)
-    }
-    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
-        RealFs.sync_dir(dir)
-    }
-}
+    let committed = shard.committed_seq();
+    drop(shard);
+    lose_operation_directory(&h);
 
-impl FsFile for CountedFile {
-    fn len(&self) -> u64 {
-        self.inner.len()
-    }
-    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
-        self.inner.append(buf)
-    }
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
-        *self
-            .read
-            .lock()
-            .unwrap()
-            .entry(self.path.clone())
-            .or_default() += buf.len() as u64;
-        self.inner.read_at(offset, buf)
-    }
-    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
-        self.inner.set_len(len)
-    }
-    fn sync_data(&self) -> Result<(), FsError> {
-        self.inner.sync_data()
-    }
-    fn sync_all(&self) -> Result<(), FsError> {
-        self.inner.sync_all()
-    }
+    h.clock.advance(h.config.log.op_id_retention);
+    drop(h.open_real());
+    assert_eq!(
+        directory_dump(&h),
+        [(b"m".to_vec(), committed.to_le_bytes().to_vec())],
+        "no entries, and every skipped Pack counts as applied"
+    );
 }

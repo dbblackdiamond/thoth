@@ -231,9 +231,9 @@ impl OpDirectory {
 
 /// Brings the directory up to the committed prefix by replaying the Batches it has not applied.
 ///
-/// Each entry keeps the commit time its BatchCommit logged, so a rebuild changes no expiry. A
-/// Batch already past retention is not recorded, and a Pack whose newest commit is past retention
-/// is not read at all.
+/// Each entry keeps the commit time its BatchCommit logged, so a rebuild records what the live
+/// directory recorded. A Pack whose newest commit is past retention is not read at all: its
+/// entries would read as absent, like entries the sweep already deleted.
 pub(crate) fn catch_up(shared: &Shared, chunk: usize) -> Result<(), LogError> {
     let ops = &shared.ops;
     let applied = ops.applied_seq()?;
@@ -264,8 +264,8 @@ pub(crate) fn catch_up(shared: &Shared, chunk: usize) -> Result<(), LogError> {
     };
     let mut start = None;
     let mut pending = Vec::with_capacity(chunk);
-    let mut result = Ok(());
-    let (mut replayed, mut expired) = (0u64, 0u64);
+    let mut result: Result<(), LogError> = Ok(());
+    let mut replayed = 0u64;
     shared.replay(
         applied + 1,
         |p| ops.expired(p.max_committed_at_ms, now),
@@ -273,10 +273,6 @@ pub(crate) fn catch_up(shared: &Shared, chunk: usize) -> Result<(), LogError> {
             RecordBody::BatchStart(s) => start = Some((s.op_id.clone(), s.payload_hash, r.seq)),
             RecordBody::BatchCommit(c) => {
                 if let (Some((op_id, hash, first_seq)), Ok(())) = (start.take(), &result) {
-                    if ops.expired(c.committed_at_ms, now) {
-                        expired += 1;
-                        return;
-                    }
                     let ack = Ack {
                         first_seq,
                         last_seq: r.seq,
@@ -284,7 +280,9 @@ pub(crate) fn catch_up(shared: &Shared, chunk: usize) -> Result<(), LogError> {
                     pending.push((op_id, hash, ack, c.committed_at_ms));
                     replayed += 1;
                     if pending.len() >= chunk {
-                        result = flush(&mut pending, r.seq);
+                        result = flush(&mut pending, r.seq)
+                            .map_err(LogError::from)
+                            .and_then(|()| Ok(shared.fs.crash_point("ops.catch_up_flushed")?));
                     }
                 }
             }
@@ -292,13 +290,12 @@ pub(crate) fn catch_up(shared: &Shared, chunk: usize) -> Result<(), LogError> {
         },
     )?;
     result?;
-    // Expired Batches and skipped Packs count as applied too.
+    // Skipped Packs count as applied too.
     flush(&mut pending, committed)?;
     tracing::info!(
         applied,
         committed,
         replayed,
-        expired,
         "operation directory caught up from the log"
     );
     Ok(())
