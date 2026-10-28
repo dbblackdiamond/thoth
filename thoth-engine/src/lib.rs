@@ -4,6 +4,8 @@ pub mod config;
 pub mod derived;
 pub mod fields;
 pub mod fs;
+pub mod hybrid;
 pub mod log;
 pub mod manifest;
 pub mod telemetry;
+pub mod vector;

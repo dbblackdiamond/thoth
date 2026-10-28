@@ -1,0 +1,643 @@
+//! IVF/SQ8 vector index files: a vector Index definition's Codebook, and one Segment's lists.
+//!
+//! Codebook: `FileHeader(PDSC) | body | crc32c u32`, the CRC over the body. The header's
+//! `origin_shard_id` is 0 and `first_seq` 0: a Codebook belongs to the Collection. The body is
+//! `field_id u16 | metric u8 | reserved u8 | dims u32 | version u64 | nlist u32 | reserved u32 |
+//! centroids (nlist × dims f32) | sq_min (dims f32) | sq_step (dims f32)`, little-endian.
+//! Metric 1 is squared L2. SQ8 maps `x` of dimension `d` to
+//! `clamp(round((x - sq_min[d]) / sq_step[d]), 0, 255)` (0 where the step is 0) and a code `c`
+//! back to `sq_min[d] + c × sq_step[d]`.
+//!
+//! IVF lists: `FileHeader(PDSI) | list* | directory | footer`, the header naming the Segment's
+//! origin Shard and first Seq. List `i` is its entries `(ordinal u32 | code dims × u8)`, ordinals
+//! strictly increasing. The directory is `(end u32 | crc32c u32)` per list: `end` counts the
+//! entries through list `i`, the CRC covers list `i`'s bytes. The 40-byte footer is
+//! `field_id u16 | reserved u16 | dims u32 | codebook_version u64 | rowset_id u64 | nlist u32 |
+//! entry_count u32 | crc32c u32 | "PDIE"`, the CRC over the directory and footer bytes `0..32`.
+//! A reader reads the footer and directory, then only the lists it probes.
+use crate::codec::{check_crc, check_magic, Reader};
+use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS};
+use crate::projection::behind_crc;
+use crate::rowset::check_derived_header;
+use crate::{FileHeader, FileKind, FormatError};
+
+/// The distance a Codebook was trained for and its lists are probed with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Metric {
+    /// Squared Euclidean distance.
+    L2,
+}
+
+impl Metric {
+    const fn id(self) -> u8 {
+        match self {
+            Metric::L2 => 1,
+        }
+    }
+}
+
+/// Squared Euclidean distance.
+pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+fn malformed<T>(m: &'static str) -> Result<T, FormatError> {
+    Err(FormatError::Malformed(m))
+}
+
+/// Coarse centroids and SQ8 parameters of one vector Index definition, one version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Codebook {
+    pub header: FileHeader,
+    pub field_id: u16,
+    pub version: u64,
+    pub metric: Metric,
+    dims: u32,
+    centroids: Vec<f32>,
+    sq_min: Vec<f32>,
+    sq_step: Vec<f32>,
+}
+
+const CODEBOOK_FIXED: usize = 2 + 1 + 1 + 4 + 8 + 4 + 4;
+
+impl Codebook {
+    /// `centroids` holds `nlist` rows of `dims`. Refuses what the decoder would refuse.
+    pub fn new(
+        header: FileHeader,
+        field_id: u16,
+        version: u64,
+        dims: u32,
+        centroids: Vec<f32>,
+        sq_min: Vec<f32>,
+        sq_step: Vec<f32>,
+    ) -> Result<Self, FormatError> {
+        let c = Self {
+            header,
+            field_id,
+            version,
+            metric: Metric::L2,
+            dims,
+            centroids,
+            sq_min,
+            sq_step,
+        };
+        c.check()?;
+        Ok(c)
+    }
+
+    fn check(&self) -> Result<(), FormatError> {
+        check_derived_header(&self.header)?;
+        if self.header.origin_shard_id != 0 || self.header.first_seq != 0 {
+            return malformed("a Codebook belongs to the Collection, not a Shard");
+        }
+        if self.version == 0 {
+            return malformed("Codebook versions start at 1");
+        }
+        let dims = self.dims as usize;
+        if dims == 0 || dims > MAX_VECTOR_DIMS {
+            return malformed("Codebook dims outside 1..=MAX_VECTOR_DIMS");
+        }
+        if self.centroids.is_empty()
+            || !self.centroids.len().is_multiple_of(dims)
+            || self.centroids.len() / dims > MAX_IVF_LISTS
+        {
+            return malformed("Codebook list count outside 1..=MAX_IVF_LISTS");
+        }
+        if self.sq_min.len() != dims || self.sq_step.len() != dims {
+            return malformed("SQ8 parameters of other dims");
+        }
+        if !self
+            .centroids
+            .iter()
+            .chain(&self.sq_min)
+            .all(|f| f.is_finite())
+        {
+            return malformed("Codebook values not finite");
+        }
+        let range_ok = self
+            .sq_min
+            .iter()
+            .zip(&self.sq_step)
+            .all(|(m, s)| *s >= 0.0 && (m + 255.0 * s).is_finite());
+        if !range_ok {
+            return malformed("SQ8 step negative or its range not finite");
+        }
+        Ok(())
+    }
+
+    pub fn dims(&self) -> u32 {
+        self.dims
+    }
+
+    pub fn nlist(&self) -> u32 {
+        (self.centroids.len() / self.dims as usize) as u32
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        4 * (self.centroids.capacity() + self.sq_min.capacity() + self.sq_step.capacity())
+    }
+
+    pub fn centroid(&self, list: u32) -> &[f32] {
+        let d = self.dims as usize;
+        &self.centroids[list as usize * d..(list as usize + 1) * d]
+    }
+
+    /// The list of the centroid nearest `v`, the lowest id on a tie.
+    pub fn assign(&self, v: &[f32]) -> u32 {
+        let mut best = (0, f32::INFINITY);
+        for l in 0..self.nlist() {
+            let d = l2_squared(v, self.centroid(l));
+            if d.total_cmp(&best.1).is_lt() {
+                best = (l, d);
+            }
+        }
+        best.0
+    }
+
+    /// The `n` lists whose centroids are nearest `q`, nearest first, ties by list id.
+    pub fn nearest_lists(&self, q: &[f32], n: usize) -> Vec<u32> {
+        let mut by: Vec<(f32, u32)> = (0..self.nlist())
+            .map(|l| (l2_squared(q, self.centroid(l)), l))
+            .collect();
+        by.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        by.into_iter().take(n.max(1)).map(|(_, l)| l).collect()
+    }
+
+    /// Appends `v`'s `dims` SQ8 codes to `out`. `v` must have `dims` values.
+    pub fn quantize(&self, v: &[f32], out: &mut Vec<u8>) {
+        debug_assert_eq!(v.len(), self.dims as usize);
+        out.extend(
+            v.iter()
+                .zip(&self.sq_min)
+                .zip(&self.sq_step)
+                .map(|((x, m), s)| {
+                    if *s > 0.0 {
+                        // `as` saturates, and NaN goes to 0.
+                        ((x - m) / s).round().clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    }
+                }),
+        );
+    }
+
+    pub fn dequantize(&self, code: &[u8]) -> Vec<f32> {
+        code.iter()
+            .zip(&self.sq_min)
+            .zip(&self.sq_step)
+            .map(|((c, m), s)| m + f32::from(*c) * s)
+            .collect()
+    }
+
+    /// Squared L2 distance from `q` to the vector `code` stands for.
+    pub fn code_distance(&self, q: &[f32], code: &[u8]) -> f32 {
+        q.iter()
+            .zip(code)
+            .zip(self.sq_min.iter().zip(&self.sq_step))
+            .map(|((x, c), (m, s))| {
+                let d = x - (m + f32::from(*c) * s);
+                d * d
+            })
+            .sum()
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        self.check()?;
+        let mut out = self.header.encode(FileKind::Codebook).to_vec();
+        let body = out.len();
+        out.extend_from_slice(&self.field_id.to_le_bytes());
+        out.push(self.metric.id());
+        out.push(0);
+        out.extend_from_slice(&self.dims.to_le_bytes());
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.nlist().to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for f in self
+            .centroids
+            .iter()
+            .chain(&self.sq_min)
+            .chain(&self.sq_step)
+        {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        let crc = crc32c::crc32c(&out[body..]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, FormatError> {
+        let header = FileHeader::decode(buf, FileKind::Codebook)?;
+        let needed = FileHeader::LEN + CODEBOOK_FIXED + 4;
+        if buf.len() < needed {
+            return Err(FormatError::Truncated {
+                needed,
+                available: buf.len(),
+            });
+        }
+        let body = &buf[FileHeader::LEN..buf.len() - 4];
+        check_crc(
+            body,
+            u32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap()),
+        )?;
+        Self::decode_body(header, body).map_err(behind_crc)
+    }
+
+    fn decode_body(header: FileHeader, body: &[u8]) -> Result<Self, FormatError> {
+        let mut r = Reader::new(body);
+        let field_id = r.u16()?;
+        let metric = match r.u8()? {
+            1 => Metric::L2,
+            _ => return malformed("unknown vector metric"),
+        };
+        if r.u8()? != 0 {
+            return malformed("reserved Codebook bits set");
+        }
+        let dims = r.u32()?;
+        let version = r.u64()?;
+        let nlist = r.u32()?;
+        if r.u32()? != 0 {
+            return malformed("reserved Codebook bits set");
+        }
+        if dims as usize > MAX_VECTOR_DIMS || nlist as usize > MAX_IVF_LISTS {
+            return malformed("Codebook dims or list count over the limit");
+        }
+        // Bounded by the limits above, so no overflow; allocation waits for the bytes.
+        let floats = |r: &mut Reader<'_>, n: usize| -> Result<Vec<f32>, FormatError> {
+            Ok(r.bytes(4 * n)?
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect())
+        };
+        let centroids = floats(&mut r, nlist as usize * dims as usize)?;
+        let sq_min = floats(&mut r, dims as usize)?;
+        let sq_step = floats(&mut r, dims as usize)?;
+        r.finish()?;
+        let c = Self {
+            header,
+            field_id,
+            version,
+            metric,
+            dims,
+            centroids,
+            sq_min,
+            sq_step,
+        };
+        c.check()?;
+        Ok(c)
+    }
+}
+
+/// The fixed tail of an IVF lists file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IvfFooter {
+    pub field_id: u16,
+    pub dims: u32,
+    pub codebook_version: u64,
+    pub rowset_id: u64,
+    pub nlist: u32,
+    pub entry_count: u32,
+}
+
+const FOOTER_MAGIC: [u8; 4] = *b"PDIE";
+
+impl IvfFooter {
+    pub const LEN: usize = 40;
+
+    /// Bytes of one entry: ordinal and code.
+    pub fn entry_len(&self) -> usize {
+        4 + self.dims as usize
+    }
+
+    /// Bytes of the directory in front of the footer.
+    pub fn directory_len(&self) -> usize {
+        8 * self.nlist as usize
+    }
+
+    fn check(&self) -> Result<(), FormatError> {
+        if self.dims == 0 || self.dims as usize > MAX_VECTOR_DIMS {
+            return malformed("IVF dims outside 1..=MAX_VECTOR_DIMS");
+        }
+        if self.nlist == 0 || self.nlist as usize > MAX_IVF_LISTS {
+            return malformed("IVF list count outside 1..=MAX_IVF_LISTS");
+        }
+        if u64::from(self.entry_count) > MAX_ROWSET_DOC_KEYS {
+            return malformed("more IVF entries than a Rowset holds");
+        }
+        if self.codebook_version == 0 {
+            return malformed("Codebook versions start at 1");
+        }
+        Ok(())
+    }
+
+    /// The footer bytes up to the CRC.
+    fn head(&self) -> [u8; 32] {
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(&self.field_id.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.dims.to_le_bytes());
+        out.extend_from_slice(&self.codebook_version.to_le_bytes());
+        out.extend_from_slice(&self.rowset_id.to_le_bytes());
+        out.extend_from_slice(&self.nlist.to_le_bytes());
+        out.extend_from_slice(&self.entry_count.to_le_bytes());
+        out.try_into().unwrap()
+    }
+
+    /// Decodes the last [`Self::LEN`] bytes of a file: magic and limits. The CRC needs the
+    /// directory too, so [`IvfDirectory::decode`] checks it.
+    pub fn decode(tail: &[u8]) -> Result<Self, FormatError> {
+        let mut r = Reader::new(tail);
+        let field_id = r.u16()?;
+        let reserved = r.u16()?;
+        let dims = r.u32()?;
+        let codebook_version = r.u64()?;
+        let rowset_id = r.u64()?;
+        let nlist = r.u32()?;
+        let entry_count = r.u32()?;
+        let _crc = r.u32()?;
+        check_magic(r.array()?, FOOTER_MAGIC)?;
+        r.finish()?;
+        if reserved != 0 {
+            return malformed("reserved IVF footer bits set");
+        }
+        let f = Self {
+            field_id,
+            dims,
+            codebook_version,
+            rowset_id,
+            nlist,
+            entry_count,
+        };
+        f.check()?;
+        Ok(f)
+    }
+}
+
+/// An IVF lists file's header, footer and directory: where each list lives and its CRC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IvfDirectory {
+    pub header: FileHeader,
+    pub footer: IvfFooter,
+    ends: Vec<u32>,
+    crcs: Vec<u32>,
+}
+
+/// One list's entries, checked: CRC, length and strictly increasing ordinals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IvfList<'a> {
+    bytes: &'a [u8],
+    entry_len: usize,
+}
+
+impl<'a> IvfList<'a> {
+    pub fn len(&self) -> usize {
+        self.bytes.len() / self.entry_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// `(ordinal, code)` in ordinal order.
+    pub fn entries(&self) -> impl Iterator<Item = (u32, &'a [u8])> + 'a {
+        self.bytes
+            .chunks_exact(self.entry_len)
+            .map(|e| (u32::from_le_bytes(e[..4].try_into().unwrap()), &e[4..]))
+    }
+}
+
+impl IvfDirectory {
+    /// `header` is the file's first [`FileHeader::LEN`] bytes, `tail` its last
+    /// `footer.directory_len() + IvfFooter::LEN` (the footer says how many), `file_len` its
+    /// length, which must be exactly what the directory describes.
+    pub fn decode(header: &[u8], tail: &[u8], file_len: u64) -> Result<Self, FormatError> {
+        let header = FileHeader::decode(header, FileKind::IvfLists)?;
+        check_derived_header(&header)?;
+        let footer_at = tail
+            .len()
+            .checked_sub(IvfFooter::LEN)
+            .ok_or(FormatError::Truncated {
+                needed: IvfFooter::LEN,
+                available: tail.len(),
+            })?;
+        let footer = IvfFooter::decode(&tail[footer_at..])?;
+        let needed = footer.directory_len() + IvfFooter::LEN;
+        if tail.len() != needed {
+            return Err(FormatError::Truncated {
+                needed,
+                available: tail.len(),
+            });
+        }
+        let stored = u32::from_le_bytes(tail[footer_at + 32..footer_at + 36].try_into().unwrap());
+        check_crc(&tail[..footer_at + 32], stored)?;
+        let mut r = Reader::new(&tail[..footer_at]);
+        let (mut ends, mut crcs) = (Vec::new(), Vec::new());
+        let mut prev = 0;
+        for _ in 0..footer.nlist {
+            let end = r.u32()?;
+            if end < prev {
+                return malformed("IVF list ends go back");
+            }
+            prev = end;
+            ends.push(end);
+            crcs.push(r.u32()?);
+        }
+        if prev != footer.entry_count {
+            return malformed("IVF list ends disagree with the entry count");
+        }
+        let expected = u64::from(footer.entry_count)
+            .checked_mul(footer.entry_len() as u64)
+            .and_then(|n| n.checked_add((FileHeader::LEN + needed) as u64));
+        if expected != Some(file_len) {
+            return malformed("IVF file length disagrees with its directory");
+        }
+        Ok(Self {
+            header,
+            footer,
+            ends,
+            crcs,
+        })
+    }
+
+    /// Byte offset and length of list `list` in the file.
+    pub fn list_span(&self, list: u32) -> (u64, usize) {
+        let i = list as usize;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        let len = (self.ends[i] - start) as usize * self.footer.entry_len();
+        let offset = FileHeader::LEN as u64 + u64::from(start) * self.footer.entry_len() as u64;
+        (offset, len)
+    }
+
+    /// Checks list `list`'s bytes, read from [`Self::list_span`].
+    pub fn decode_list<'a>(&self, list: u32, bytes: &'a [u8]) -> Result<IvfList<'a>, FormatError> {
+        if list >= self.footer.nlist {
+            return malformed("no such IVF list");
+        }
+        let (_, len) = self.list_span(list);
+        if bytes.len() != len {
+            return Err(FormatError::Truncated {
+                needed: len,
+                available: bytes.len(),
+            });
+        }
+        check_crc(bytes, self.crcs[list as usize])?;
+        let l = IvfList {
+            bytes,
+            entry_len: self.footer.entry_len(),
+        };
+        check_increasing(l.entries().map(|(o, _)| o))?;
+        Ok(l)
+    }
+
+    /// Decodes a whole file, every list included.
+    pub fn decode_file(buf: &[u8]) -> Result<Self, FormatError> {
+        let head = buf.get(..FileHeader::LEN).ok_or(FormatError::Truncated {
+            needed: FileHeader::LEN,
+            available: buf.len(),
+        })?;
+        let footer_at = buf
+            .len()
+            .checked_sub(IvfFooter::LEN)
+            .ok_or(FormatError::Truncated {
+                needed: IvfFooter::LEN,
+                available: buf.len(),
+            })?;
+        let footer = IvfFooter::decode(&buf[footer_at..])?;
+        let tail_at = footer_at
+            .checked_sub(footer.directory_len())
+            .filter(|&t| t >= FileHeader::LEN)
+            .ok_or(FormatError::Truncated {
+                needed: FileHeader::LEN + footer.directory_len() + IvfFooter::LEN,
+                available: buf.len(),
+            })?;
+        let d = Self::decode(head, &buf[tail_at..], buf.len() as u64)?;
+        for list in 0..d.footer.nlist {
+            let (offset, len) = d.list_span(list);
+            d.decode_list(list, &buf[offset as usize..offset as usize + len])?;
+        }
+        Ok(d)
+    }
+}
+
+fn check_increasing(ordinals: impl Iterator<Item = u32>) -> Result<(), FormatError> {
+    let mut prev: Option<u32> = None;
+    for o in ordinals {
+        if prev.is_some_and(|p| p >= o) {
+            return malformed("IVF list ordinals not strictly increasing");
+        }
+        prev = Some(o);
+    }
+    Ok(())
+}
+
+/// Streams an IVF lists file: the header, then each list's entries in list order (a list may
+/// arrive in several pieces), then the directory and footer.
+#[derive(Debug)]
+pub struct IvfListsWriter {
+    header: FileHeader,
+    footer: IvfFooter,
+    ends: Vec<u32>,
+    crcs: Vec<u32>,
+    /// The list being written, its CRC so far and its last ordinal.
+    list: u32,
+    crc: u32,
+    last: Option<u32>,
+}
+
+impl IvfListsWriter {
+    pub fn new(
+        header: FileHeader,
+        field_id: u16,
+        dims: u32,
+        codebook_version: u64,
+        rowset_id: u64,
+        nlist: u32,
+    ) -> Result<Self, FormatError> {
+        check_derived_header(&header)?;
+        let footer = IvfFooter {
+            field_id,
+            dims,
+            codebook_version,
+            rowset_id,
+            nlist,
+            entry_count: 0,
+        };
+        footer.check()?;
+        Ok(Self {
+            header,
+            footer,
+            ends: Vec::with_capacity(nlist as usize),
+            crcs: Vec::with_capacity(nlist as usize),
+            list: 0,
+            crc: 0,
+            last: None,
+        })
+    }
+
+    pub fn header_bytes(&self) -> [u8; FileHeader::LEN] {
+        self.header.encode(FileKind::IvfLists)
+    }
+
+    fn close_lists_before(&mut self, list: u32) {
+        while self.list < list {
+            self.ends.push(self.footer.entry_count);
+            self.crcs.push(self.crc);
+            self.list += 1;
+            self.crc = 0;
+            self.last = None;
+        }
+    }
+
+    /// Appends whole entries of `list` to `out`. Lists go in order; a refusal leaves `out` and
+    /// the writer as they were.
+    pub fn push(
+        &mut self,
+        list: u32,
+        entries: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), FormatError> {
+        if list < self.list || list >= self.footer.nlist {
+            return malformed("IVF lists out of order or beyond the list count");
+        }
+        let entry_len = self.footer.entry_len();
+        if !entries.len().is_multiple_of(entry_len) {
+            return malformed("partial IVF entry");
+        }
+        let n = entries.len() / entry_len;
+        let count = u64::from(self.footer.entry_count) + n as u64;
+        if count > MAX_ROWSET_DOC_KEYS {
+            return malformed("more IVF entries than a Rowset holds");
+        }
+        let last = if list == self.list { self.last } else { None };
+        check_increasing(
+            last.into_iter().chain(
+                entries
+                    .chunks_exact(entry_len)
+                    .map(|e| u32::from_le_bytes(e[..4].try_into().unwrap())),
+            ),
+        )?;
+        self.close_lists_before(list);
+        self.crc = crc32c::crc32c_append(self.crc, entries);
+        if n > 0 {
+            let e = &entries[entries.len() - entry_len..];
+            self.last = Some(u32::from_le_bytes(e[..4].try_into().unwrap()));
+        }
+        self.footer.entry_count = count as u32;
+        out.extend_from_slice(entries);
+        Ok(())
+    }
+
+    /// The directory and footer, closing every list not yet closed.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.close_lists_before(self.footer.nlist);
+        let mut out = Vec::with_capacity(self.footer.directory_len() + IvfFooter::LEN);
+        for (end, crc) in self.ends.iter().zip(&self.crcs) {
+            out.extend_from_slice(&end.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+        }
+        out.extend_from_slice(&self.footer.head());
+        let crc = crc32c::crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&FOOTER_MAGIC);
+        out
+    }
+}

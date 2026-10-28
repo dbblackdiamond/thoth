@@ -3,7 +3,8 @@
 //!
 //! A [`Deriver`] does one step at a time: build the next sealed range not yet covered (its
 //! Projection chunks, Rowset and Segment, running every [`SegmentIndexBuilder`] over it), or
-//! merge `segments.merge_fan_in` adjacent Segments of one tier, or report idle. Each step
+//! merge `segments.merge_fan_in` adjacent Segments of one tier, or rebuild one definition a
+//! [`SegmentIndexBuilder::is_stale`] reports on one Segment, or report idle. Each step
 //! reserves one index-build worker's share of the pool first and backs off when the pool has
 //! no room. Its files are staged, synced and renamed into place, then published in one
 //! [`ManifestDelta`] through [`Shard::publish`]. A crash at any point leaves the old or the
@@ -18,8 +19,8 @@ mod metrics;
 
 pub use files::{DerivedFiles, RowsetReader};
 pub use index::{
-    intersect, IndexBuildError, IndexOutput, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder,
-    SegmentMatches,
+    intersect, IndexBuildError, IndexFile, IndexOutput, SegmentBuild, SegmentIndexBuild,
+    SegmentIndexBuilder, SegmentMatches,
 };
 pub use metrics::names as metric_names;
 
@@ -33,7 +34,7 @@ use crate::manifest::{
     SegmentInfo, INDEXES_DIR, PROJECTIONS_DIR, ROWSETS_DIR, VECTORS_DIR,
 };
 use crate::telemetry::POOL_BYTES;
-use files::Staging;
+pub(crate) use files::Staging;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -121,7 +122,9 @@ pub enum Step {
         inputs: usize,
         dropped: u64,
     },
-    /// Nothing to build or merge.
+    /// Rebuilt one stale definition's entry on one Segment.
+    Refreshed { segment_id: u64, definition_id: u64 },
+    /// Nothing to build, merge or rebuild.
     Idle,
     /// The index-build pool had no room for a worker's share; nothing was done.
     BackedOff,
@@ -229,7 +232,9 @@ impl Deriver {
             })?;
             Some(Work::Build(covered + 1, pack.last_seq))
         } else {
-            self.plan_merge(m).map(Work::Merge)
+            self.plan_merge(m)
+                .map(Work::Merge)
+                .or_else(|| self.plan_refresh(m))
         };
         let Some(work) = work else {
             return Ok(Step::Idle);
@@ -244,6 +249,7 @@ impl Deriver {
         match work {
             Work::Build(first, last) => self.build(&shared, m, first, last),
             Work::Merge(run) => self.merge(&shared, m, run),
+            Work::Refresh(segment, builder) => self.refresh(&shared, m, segment, builder),
         }
     }
 
@@ -285,6 +291,17 @@ impl Deriver {
                 run.iter().all(|s| s.tier == run[0].tier)
                     && run.iter().map(size).sum::<u64>() <= self.config.segments.max_rowset_doc_keys
             })
+    }
+
+    /// The first Segment, and the first definition on it, whose entry its builder reports stale.
+    fn plan_refresh(&self, m: &Manifest) -> Option<Work> {
+        m.segments.iter().enumerate().find_map(|(s, seg)| {
+            let b = self.builders.iter().position(|b| {
+                let def = b.definition_id();
+                b.is_stale(seg.indexes.iter().find(|i| i.definition_id == def))
+            })?;
+            Some(Work::Refresh(s, b))
+        })
     }
 
     /// Visits every record of the sealed Seqs `[first, last]` in Seq order.
@@ -546,11 +563,92 @@ impl Deriver {
             dropped,
         })
     }
+
+    /// Rebuilds one definition over one Segment's Rowset, as it stands, and publishes it in
+    /// place of the definition's old entry there. The other definitions are untouched.
+    fn refresh(
+        &mut self,
+        shared: &Shared,
+        m: &Manifest,
+        segment: usize,
+        builder: usize,
+    ) -> Result<Step, DerivedError> {
+        let s = &m.segments[segment];
+        let info = m
+            .rowsets
+            .iter()
+            .find(|r| r.rowset_id == s.rowset_id)
+            .ok_or_else(|| {
+                DerivedError::Inconsistent(format!("Segment {} without its Rowset", s.segment_id))
+            })?;
+        let build = SegmentBuild {
+            segment_id: s.segment_id,
+            rowset_id: s.rowset_id,
+            first_seq: s.first_seq,
+            last_seq: s.last_seq,
+            tier: s.tier,
+            memory_bytes: self.config.memory.index_build_worker_bytes,
+        };
+        let b = &self.builders[builder];
+        let definition_id = b.definition_id();
+        let mut one = Build {
+            definition_id,
+            build: b.begin(&build).map_err(|error| DerivedError::IndexBuild {
+                definition_id,
+                error,
+            })?,
+        };
+        let mut staging = self.staging(shared);
+        let rowset = self.files.rowset(info)?;
+        let mut next = 0u32;
+        self.read_range(shared, m, s.first_seq, s.last_seq, |r| {
+            let RecordBody::Put(put) = &r.body else {
+                return Ok(());
+            };
+            if u64::from(next) < rowset.len() {
+                let key = rowset.doc_key(next)?;
+                if key.put_seq == r.seq {
+                    one.add(next, key, put)?;
+                    next += 1;
+                }
+            }
+            Ok(())
+        })?;
+        if u64::from(next) != rowset.len() {
+            return Err(DerivedError::Inconsistent(format!(
+                "Rowset {} names DocKeys its Seq range does not hold",
+                s.rowset_id
+            )));
+        }
+        let index = self
+            .finish_builds(vec![one], &mut staging, &build)?
+            .pop()
+            .expect("one definition built");
+        let old = s.indexes.iter().find(|i| i.definition_id == definition_id);
+        if old.is_some_and(|o| o.files.iter().any(|f| index.files.contains(f))) {
+            return Err(DerivedError::Inconsistent(format!(
+                "definition {definition_id} rebuilt Segment {} under a published file name",
+                s.segment_id
+            )));
+        }
+        staging.commit()?;
+        shared.publish(ManifestDelta {
+            replace_indexes: vec![(s.segment_id, index)],
+            ..Default::default()
+        })?;
+        drop(staging);
+        Ok(Step::Refreshed {
+            segment_id: s.segment_id,
+            definition_id,
+        })
+    }
 }
 
 enum Work {
     Build(u64, u64),
     Merge(std::ops::Range<usize>),
+    /// Segment and builder positions.
+    Refresh(usize, usize),
 }
 
 struct Build {
@@ -770,7 +868,7 @@ impl DerivedWorker {
                     lock(state).busy = false;
                     cv.notify_all();
                     match step {
-                        Ok(Step::Built { .. } | Step::Merged { .. }) => {}
+                        Ok(Step::Built { .. } | Step::Merged { .. } | Step::Refreshed { .. }) => {}
                         Ok(Step::Idle) => wait = Some(poll),
                         Ok(Step::BackedOff) => wait = Some(backoff),
                         Err(DerivedError::Closed) => return,

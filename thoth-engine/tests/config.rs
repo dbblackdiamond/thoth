@@ -210,6 +210,16 @@ fn validation_rejects_each_kind_of_nonsense() {
             c.vector.nprobe = c.vector.ivf_list_count + 1
         }),
         ("vector.rerank_factor", |c| c.vector.rerank_factor = 0),
+        ("vector.ivf_list_count", |c| {
+            c.vector.ivf_list_count = 1 << 17;
+            c.vector.training_sample_vectors = 1 << 17
+        }),
+        ("vector.training_sample_vectors", |c| {
+            c.vector.training_sample_vectors = c.vector.ivf_list_count - 1
+        }),
+        ("vector.kmeans_iterations", |c| {
+            c.vector.kmeans_iterations = 0
+        }),
         ("search.rrf_k", |c| c.search.rrf_k = 0),
         ("search.freshness_target", |c| {
             c.search.freshness_target = Duration::ZERO
