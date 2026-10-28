@@ -19,7 +19,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Instant;
 use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, MAX_RECORD_BYTES};
-use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
+use thoth_format::{decode_payload, FileHeader, FormatError, LogRecord, RecordBody};
 
 mod active;
 #[doc(hidden)]
@@ -299,6 +299,8 @@ fn prepare(op_id: Vec<u8>, mutations: Vec<RecordBody>) -> Result<Prepared, Appen
             if len > MAX_RECORD_BYTES {
                 return Err(AppendError::Refused(FormatError::RecordTooLarge { len }));
             }
+            // One CBOR map keyed by u16 field id (F8), so every committed payload projects.
+            decode_payload(&p.payload).map_err(AppendError::Refused)?;
             bytes += len;
         }
     }

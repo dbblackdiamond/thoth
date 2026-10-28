@@ -647,32 +647,27 @@ impl Chunk {
     ) -> Result<(), DerivedError> {
         let base = *self.first_put_seq.get_or_insert(put_seq);
         let header = d.header(m, self.first_seq);
-        match decode_payload(&put.payload) {
-            Err(error) => {
-                // shortcut: ingest does not validate payloads yet (thoth-ng-ds2.25), so such a
-                // Put projects as missing in every field; only this counter records it.
-                tracing::warn!(%error, put_seq, "payload is not a CBOR map: no field projected");
-                d.metrics.invalid_payloads.increment(1);
+        // Ingest refuses a payload that is not one CBOR map keyed by field id (L9), so a
+        // committed one that does not decode is damage: fail the build rather than skip it.
+        let entries = decode_payload(&put.payload).map_err(|e| {
+            DerivedError::Inconsistent(format!("put_seq {put_seq}: committed payload: {e}"))
+        })?;
+        let mut by_field: BTreeMap<u16, Vec<ciborium::Value>> = BTreeMap::new();
+        for (f, v) in entries {
+            by_field.entry(f).or_default().push(v);
+        }
+        for (f, values) in by_field {
+            let p = self
+                .fields
+                .entry(f)
+                .or_insert_with(|| FieldProjection::new(header, f, base));
+            let before = p.heap_bytes();
+            match &values[..] {
+                [v] => p.push(put_seq, v)?,
+                // A key twice in one map: no single value to project.
+                _ => p.push_invalid(put_seq)?,
             }
-            Ok(entries) => {
-                let mut by_field: BTreeMap<u16, Vec<ciborium::Value>> = BTreeMap::new();
-                for (f, v) in entries {
-                    by_field.entry(f).or_default().push(v);
-                }
-                for (f, values) in by_field {
-                    let p = self
-                        .fields
-                        .entry(f)
-                        .or_insert_with(|| FieldProjection::new(header, f, base));
-                    let before = p.heap_bytes();
-                    match &values[..] {
-                        [v] => p.push(put_seq, v)?,
-                        // A key twice in one map: no single value to project.
-                        _ => p.push_invalid(put_seq)?,
-                    }
-                    self.bytes = (self.bytes + p.heap_bytes()).saturating_sub(before);
-                }
-            }
+            self.bytes = (self.bytes + p.heap_bytes()).saturating_sub(before);
         }
         for v in &put.vectors {
             let p = self

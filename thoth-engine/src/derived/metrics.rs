@@ -6,8 +6,6 @@ pub mod names {
     pub const PROJECTION_SEQ: &str = "thoth_projection_seq";
     /// Sealed Seq minus `thoth_projection_seq`: projection lag (gauge).
     pub const PROJECTION_LAG: &str = "thoth_projection_lag_seqs";
-    /// Puts whose payload is not a CBOR map keyed by field id: they project no field (counter).
-    pub const PROJECTION_INVALID_PAYLOADS: &str = "thoth_projection_invalid_payloads_total";
     /// Segments in the committed manifest (gauge).
     pub const SEGMENTS: &str = "thoth_segments";
     /// Segment merges published (counter).
@@ -24,7 +22,6 @@ pub mod names {
 pub(super) struct DerivedMetrics {
     pub projection_seq: Gauge,
     pub projection_lag: Gauge,
-    pub invalid_payloads: Counter,
     pub segments: Gauge,
     pub merges: Counter,
     pub dead_dropped: Counter,
@@ -39,13 +36,12 @@ impl DerivedMetrics {
         let m = Self {
             projection_seq: metrics::gauge!(PROJECTION_SEQ),
             projection_lag: metrics::gauge!(PROJECTION_LAG),
-            invalid_payloads: metrics::counter!(PROJECTION_INVALID_PAYLOADS),
             segments: metrics::gauge!(SEGMENTS),
             merges: metrics::counter!(SEGMENT_MERGES),
             dead_dropped: metrics::counter!(ROWSET_DEAD_DROPPED),
             backoffs: metrics::counter!(BUDGET_BACKOFFS),
         };
-        for c in [&m.invalid_payloads, &m.merges, &m.dead_dropped, &m.backoffs] {
+        for c in [&m.merges, &m.dead_dropped, &m.backoffs] {
             c.increment(0);
         }
         m
