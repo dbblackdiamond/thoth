@@ -1,4 +1,7 @@
-//! Canonical log metrics and the budgets that backpressure ingest.
+//! Canonical log metrics and the budgets that backpressure ingest. Gauges a Shard reports on its
+//! own carry a `shard` label ([`super::ShardIdentity::label`]); Engine-wide ones and the counters
+//! and histograms, which sum over Shards, carry none.
+use super::ShardIdentity;
 use crate::config::Pool;
 use crate::telemetry::POOL_BYTES;
 use metrics::{Counter, Gauge, Histogram};
@@ -18,16 +21,16 @@ pub mod names {
     pub const SYNC_MICROS: &str = "thoth_log_sync_micros_total";
     /// Batches admitted and not yet resolved (gauge).
     pub const BACKLOG_BATCHES: &str = "thoth_log_backlog_batches";
-    /// Bytes of the active log, header included (gauge).
+    /// Bytes of the active log, header included (gauge, per `shard`).
     pub const ACTIVE_BYTES: &str = "thoth_log_active_bytes";
     /// Expired Op ids deleted by the sweep (counter).
     pub const OPS_SWEPT: &str = "thoth_ops_swept_total";
     /// Expiry entries examined per sweep batch (histogram).
     pub const OPS_SWEEP_BATCH_ENTRIES: &str = "thoth_ops_sweep_batch_entries";
-    /// Most bytes the last seal's working buffers held at once (gauge).
+    /// Most bytes the last seal's working buffers held at once (gauge, per `shard`).
     pub const SEAL_PEAK_BYTES: &str = "thoth_log_seal_peak_bytes";
     /// Largest read-buffer capacity the last open's scan of the active log allocated, refused
-    /// opens included (gauge). Not the process's peak memory.
+    /// opens included (gauge, per `shard`). Not the process's peak memory.
     pub const RECOVERY_PEAK_BYTES: &str = "thoth_log_recovery_peak_bytes";
     /// Times the writer waited for a background seal before rotating again (counter).
     pub const SEAL_WAITS: &str = "thoth_log_seal_waits_total";
@@ -35,9 +38,9 @@ pub mod names {
     pub const SEAL_WAITING: &str = "thoth_log_seal_waiting";
     /// Active logs sealed into Packs (counter).
     pub const SEALS: &str = "thoth_log_seals_total";
-    /// Seq covered by the PK directory's durable runs (gauge).
+    /// Seq covered by the PK directory's durable runs (gauge, per `shard`).
     pub const PK_DIRECTORY_SEQ: &str = "thoth_pk_directory_seq";
-    /// Committed Seq minus `pk_directory_seq` (gauge).
+    /// Committed Seq minus `pk_directory_seq` (gauge, per `shard`).
     pub const PK_DIRECTORY_LAG: &str = "thoth_pk_directory_lag_seqs";
     /// Total time the writer waited for PK directory flushes, seconds (gauge). Stays 0 unless
     /// the last-resort write stall fires.
@@ -67,6 +70,7 @@ pub(crate) struct LogMetrics {
     pub sync_micros: Counter,
     pub active_bytes: Gauge,
     pub seal_peak: Gauge,
+    pub recovery_peak: Gauge,
     pub seals: Counter,
     pub seal_waits: Counter,
     pub seal_waiting: Gauge,
@@ -80,22 +84,35 @@ pub(crate) struct LogMetrics {
 }
 
 impl LogMetrics {
-    pub fn new() -> Self {
+    /// The gauges labeled with this Shard, which its close zeroes.
+    pub fn shard_gauges(&self) -> [Gauge; 5] {
+        [
+            self.active_bytes.clone(),
+            self.seal_peak.clone(),
+            self.recovery_peak.clone(),
+            self.pk_seq.clone(),
+            self.pk_lag.clone(),
+        ]
+    }
+
+    pub fn new(identity: &ShardIdentity) -> Self {
         use names::*;
+        let shard = identity.label();
         Self {
             group_batches: metrics::histogram!(GROUP_BATCHES),
             groups: metrics::counter!(GROUPS),
             sync_seconds: metrics::histogram!(SYNC_SECONDS),
             syncs: metrics::counter!(SYNCS),
             sync_micros: metrics::counter!(SYNC_MICROS),
-            active_bytes: metrics::gauge!(ACTIVE_BYTES),
-            seal_peak: metrics::gauge!(SEAL_PEAK_BYTES),
+            active_bytes: metrics::gauge!(ACTIVE_BYTES, "shard" => shard.clone()),
+            seal_peak: metrics::gauge!(SEAL_PEAK_BYTES, "shard" => shard.clone()),
+            recovery_peak: metrics::gauge!(RECOVERY_PEAK_BYTES, "shard" => shard.clone()),
             seals: metrics::counter!(SEALS),
             seal_waits: metrics::counter!(SEAL_WAITS),
             seal_waiting: metrics::gauge!(SEAL_WAITING),
             ops_swept: metrics::counter!(OPS_SWEPT),
-            pk_seq: metrics::gauge!(PK_DIRECTORY_SEQ),
-            pk_lag: metrics::gauge!(PK_DIRECTORY_LAG),
+            pk_seq: metrics::gauge!(PK_DIRECTORY_SEQ, "shard" => shard.clone()),
+            pk_lag: metrics::gauge!(PK_DIRECTORY_LAG, "shard" => shard),
             pk_stall_seconds: metrics::gauge!(PK_STALL_SECONDS),
             pk_frozen_peak: metrics::gauge!(PK_FROZEN_MEMTABLES_PEAK),
             memtable_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Memtable.name()),
