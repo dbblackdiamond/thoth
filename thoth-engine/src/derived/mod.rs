@@ -35,6 +35,7 @@ use crate::manifest::{
 use crate::telemetry::POOL_BYTES;
 use files::Staging;
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -496,6 +497,7 @@ impl Deriver {
         let mut builds = self.begin_builds(&segment)?;
         let mut dropped = 0;
         let origin = m.shard_id;
+        let covered = m.segment_coverage();
         self.read_range(shared, m, first, last, |r| {
             let RecordBody::Put(put) = &r.body else {
                 return Ok(());
@@ -505,8 +507,16 @@ impl Deriver {
                 put_seq: r.seq,
             };
             // A Revision the PK directory no longer names is dead for good: a later Put gets a
-            // new DocKey. The death is committed before the directory applies it.
-            if shared.pk.get(&put.pk)? != Some(key) {
+            // new DocKey, and the mutation that killed it was committed before the directory
+            // applied it. Drop it only once no search can need it: when the key is deleted, or
+            // when its current Revision is inside a Segment already. A successor still beyond
+            // the Segments (active log, or a sealed range not built yet) keeps it, so every
+            // live key keeps a Revision in some Segment; a later merge drops it.
+            let keep = match shared.pk.get(&put.pk)? {
+                Some(current) => current == key || current.put_seq > covered,
+                None => false,
+            };
+            if !keep {
                 dropped += 1;
                 return Ok(());
             }
@@ -753,6 +763,7 @@ impl DerivedWorker {
             .spawn(move || {
                 let (state, cv) = &*c;
                 let mut wait = None;
+                let mut panicked_before = false;
                 loop {
                     let mut s = lock(state);
                     if let Some(d) = wait.take() {
@@ -766,9 +777,31 @@ impl DerivedWorker {
                     }
                     s.busy = true;
                     drop(s);
-                    let step = deriver.step();
+                    // A panicking definition must not leave `busy` set (pause would hang) nor stop
+                    // building for good: count it, back off and retry, as with any failure.
+                    let step = catch_unwind(AssertUnwindSafe(|| deriver.step()));
                     lock(state).busy = false;
                     cv.notify_all();
+                    let step = match step {
+                        Ok(step) => step,
+                        Err(panic) => {
+                            deriver.metrics.panics.increment(1);
+                            if !panicked_before {
+                                let what = panic
+                                    .downcast_ref::<&str>()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                                    .unwrap_or_default();
+                                tracing::error!(
+                                    what,
+                                    "a derived step panicked; retrying after backoff"
+                                );
+                                panicked_before = true;
+                            }
+                            wait = Some(backoff);
+                            continue;
+                        }
+                    };
                     match step {
                         Ok(Step::Built { .. } | Step::Merged { .. }) => {}
                         Ok(Step::Idle) => wait = Some(poll),
