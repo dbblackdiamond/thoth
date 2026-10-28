@@ -266,7 +266,10 @@ fn lose_only_the_operation_entries(h: &Harness) {
         .open()
         .unwrap();
     let ops = db
-        .keyspace("ops", fjall::KeyspaceCreateOptions::default)
+        .keyspace(
+            &IDENTITY.keyspace_name("ops"),
+            fjall::KeyspaceCreateOptions::default,
+        )
         .unwrap();
     let keys: Vec<_> = ops.iter().map(|kv| kv.into_inner().unwrap().0).collect();
     for k in keys {
@@ -407,7 +410,10 @@ fn directory_dump(h: &Harness) -> Vec<(Vec<u8>, Vec<u8>)> {
         .open()
         .unwrap();
     let ops = db
-        .keyspace("ops", fjall::KeyspaceCreateOptions::default)
+        .keyspace(
+            &IDENTITY.keyspace_name("ops"),
+            fjall::KeyspaceCreateOptions::default,
+        )
         .unwrap();
     ops.iter()
         .map(|kv| {

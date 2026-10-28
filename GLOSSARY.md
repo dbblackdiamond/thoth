@@ -18,6 +18,10 @@ _Avoid_: Database, index (as a container), table
 The unit of placement, replica leadership and manifest publication within a Collection.
 _Avoid_: Partition (reserved for ANN partitions), node
 
+**Engine**:
+The in-process host of Shards, of any Collections. It owns what they share: the ingest budgets, the memtable budgets and the one fjall Database holding every Shard's PK and Operation directories.
+_Avoid_: Node, instance, server
+
 **Origin shard**:
 The immutable lineage identity a Revision was first written under; preserved across shard moves and splits.
 
