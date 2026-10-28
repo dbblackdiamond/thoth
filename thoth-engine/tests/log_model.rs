@@ -1,5 +1,7 @@
 //! Reference model: after any sequence of appends, retries, Op id conflicts, power cuts, reopens,
-//! seals and retention expiry, the Shard's committed Batches equal an in-memory model's.
+//! seals and retention expiry, the Shard's committed Batches equal an in-memory model's, and
+//! `get` of every Primary key returns the model's Current revision (upserts and deletes collide
+//! on a small key space).
 mod common;
 use common::*;
 use proptest::prelude::*;
@@ -61,14 +63,60 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+const KEYS: u8 = 5;
+
+fn key(k: u8) -> String {
+    format!("pk-{}", k % KEYS)
+}
+
 fn mutations(op: u8, content: u8) -> Vec<RecordBody> {
-    let payload = format!("op {op} content {content} ").repeat(10);
     (0..=content)
         .map(|i| match i % 2 {
-            0 => put(&format!("pk-{op}-{i}"), payload.as_bytes()),
-            _ => delete(&format!("pk-{op}")),
+            0 => put(
+                &key(op + i),
+                format!("op {op} content {content} put {i} ")
+                    .repeat(10)
+                    .as_bytes(),
+            ),
+            _ => delete(&key(op * 3 + content + i)),
         })
         .collect()
+}
+
+/// The Current revision per Primary key after the model's committed Batches: (payload, put_seq).
+fn current(model: &Model) -> HashMap<String, (Vec<u8>, u64)> {
+    let mut map = HashMap::new();
+    for (op, content, ack) in &model.committed {
+        for (i, m) in mutations(*op, *content).into_iter().enumerate() {
+            match m {
+                RecordBody::Put(p) => {
+                    let pk = String::from_utf8(p.pk).unwrap();
+                    map.insert(pk, (p.payload, ack.first_seq + 1 + i as u64));
+                }
+                RecordBody::DeleteById { pk } => {
+                    map.remove(&String::from_utf8(pk).unwrap());
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    map
+}
+
+/// Every key reads as the model says. A read may fail only because the power is off, which
+/// the writer can cause in the background (an age seal reaching an armed sync).
+fn check_gets(shard: &Shard, model: &Model, fault: &FaultFs) -> Result<(), TestCaseError> {
+    let expected = current(model);
+    for k in 0..KEYS {
+        let pk = key(k);
+        let got = match shard.get(pk.as_bytes()) {
+            Ok(got) => got.map(|r| (r.payload, r.doc_key.put_seq)),
+            Err(_) if fault.crashed() => return Ok(()),
+            Err(e) => return Err(TestCaseError::fail(format!("get {pk}: {e}"))),
+        };
+        prop_assert_eq!(got, expected.get(&pk).cloned(), "get {}", pk);
+    }
+    Ok(())
 }
 
 fn model_config() -> EngineConfig {
@@ -140,7 +188,7 @@ impl Sut {
             prop_assert_eq!(&b.mutations, &mutations(*op, *content));
             prop_assert_eq!((b.first_seq, b.last_seq), (ack.first_seq, ack.last_seq));
         }
-        Ok(())
+        check_gets(self.shard(), model, &self.fault)
     }
 
     fn step(&mut self, op: &Op, model: &mut Model) -> Result<(), TestCaseError> {
@@ -171,6 +219,7 @@ impl Sut {
                     }
                 }
                 prop_assert_eq!(self.shard().committed_seq() + 1, model.next_seq().max(1));
+                check_gets(self.shard(), model, &self.fault)?;
             }
             Op::Arm(crash) => match crash {
                 Crash::NextSync => self

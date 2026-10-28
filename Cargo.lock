@@ -963,9 +963,15 @@ dependencies = [
 name = "thoth-bench"
 version = "0.1.0"
 dependencies = [
+ "ciborium",
+ "humantime-serde",
  "metrics",
+ "serde",
+ "serde_yaml_ng",
  "tempfile",
  "thoth-engine",
+ "thoth-format",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

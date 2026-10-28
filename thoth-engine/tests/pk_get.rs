@@ -180,6 +180,48 @@ fn a_pk_directory_rebuilt_from_scratch_equals_the_incremental_one() {
 }
 
 #[test]
+fn a_rebuilt_pk_directory_does_not_inherit_the_old_durable_watermark() {
+    let mut config = sealing_config();
+    config.memory.memtable_bytes = 2048;
+    let mut h = harness_with(config);
+    let shard = h.open_real();
+    let mut i = 0;
+    // Tiny memtables flush constantly, so some seal records a durable checkpoint.
+    while shard
+        .snapshot()
+        .manifest()
+        .derived_checkpoints
+        .pk_directory_seq
+        == 0
+    {
+        let payload = format!("payload {i} ").repeat(20);
+        append(
+            &shard,
+            &format!("op-{i}"),
+            vec![put(&format!("pk-{i}"), payload.as_bytes())],
+        )
+        .unwrap();
+        i += 1;
+        assert!(i < 10_000, "no durable checkpoint was ever published");
+    }
+    drop(shard);
+    std::fs::remove_dir_all(h.root.join("derived")).unwrap();
+    // A large memtable keeps the rebuilt entries in memory: nothing is durable yet.
+    h.config.memory.memtable_bytes = EngineConfig::default().memory.memtable_bytes;
+    let shard = h.open_real();
+    assert!(
+        shard
+            .snapshot()
+            .manifest()
+            .derived_checkpoints
+            .pk_directory_seq
+            > 0
+    );
+    assert_eq!(shard.pk_directory_seq(), 0);
+    assert!(get(&shard, "pk-0").is_some());
+}
+
+#[test]
 fn a_pk_directory_ahead_of_the_log_refuses_to_open() {
     let long = harness();
     let shard = long.open_real();

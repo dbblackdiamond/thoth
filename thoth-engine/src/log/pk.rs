@@ -43,7 +43,8 @@ fn entry_key(pk: &[u8]) -> Vec<u8> {
 }
 
 impl PkDirectory {
-    /// `durable_hint` is a lower bound on the durable Seq (the manifest's checkpoint).
+    /// `durable_hint` is the manifest's checkpoint. It holds only for the directory that
+    /// reported it: one that has applied less (rebuilt or replaced) starts from 0.
     pub fn open(
         db: &Database,
         config: &EngineConfig,
@@ -53,16 +54,20 @@ impl PkDirectory {
         let ks = db.keyspace("pk", || {
             KeyspaceCreateOptions::default().max_memtable_size(memtable_bytes)
         })?;
-        Ok(Self {
+        let dir = Self {
             db: db.clone(),
             ks,
             memtable_bytes,
             queue_depth: config.pk_directory.memtable_queue_depth as usize,
             stall_poll: config.pk_directory.stall_poll_interval,
             pending: Mutex::default(),
-            durable: AtomicU64::new(durable_hint),
+            durable: AtomicU64::new(0),
             stalled: Mutex::new(0.0),
-        })
+        };
+        if dir.applied_seq()? >= durable_hint {
+            dir.durable.store(durable_hint, Ordering::Relaxed);
+        }
+        Ok(dir)
     }
 
     pub fn applied_seq(&self) -> Result<u64, fjall::Error> {
