@@ -22,6 +22,10 @@ pub mod names {
     pub const ACTIVE_BYTES: &str = "thoth_log_active_bytes";
     /// Expired Op ids deleted by the sweep (counter).
     pub const OPS_SWEPT: &str = "thoth_ops_swept_total";
+    /// Expiry entries examined per sweep batch (histogram).
+    pub const OPS_SWEEP_BATCH_ENTRIES: &str = "thoth_ops_sweep_batch_entries";
+    /// Most bytes the last seal's working buffers held at once (gauge).
+    pub const SEAL_PEAK_BYTES: &str = "thoth_log_seal_peak_bytes";
     /// Active logs sealed into Packs (counter).
     pub const SEALS: &str = "thoth_log_seals_total";
     /// Seq covered by the PK directory's durable runs (gauge).
@@ -47,12 +51,14 @@ pub(crate) struct LogMetrics {
     pub ingest_pool: Gauge,
     /// Seal working buffers are charged to the compaction pool: sealing is a canonical rewrite.
     pub seal_pool: Gauge,
+    pub seal_peak: Gauge,
     pub seals: Counter,
     pub ops_swept: Counter,
     pub pk_seq: Gauge,
     pub pk_lag: Gauge,
     pub pk_stall_seconds: Gauge,
     pub memtable_pool: Gauge,
+    pub ops_sweep_batch: Histogram,
 }
 
 impl LogMetrics {
@@ -68,12 +74,14 @@ impl LogMetrics {
             active_bytes: metrics::gauge!(ACTIVE_BYTES),
             ingest_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Ingest.name()),
             seal_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
+            seal_peak: metrics::gauge!(SEAL_PEAK_BYTES),
             seals: metrics::counter!(SEALS),
             ops_swept: metrics::counter!(OPS_SWEPT),
             pk_seq: metrics::gauge!(PK_DIRECTORY_SEQ),
             pk_lag: metrics::gauge!(PK_DIRECTORY_LAG),
             pk_stall_seconds: metrics::gauge!(PK_STALL_SECONDS),
             memtable_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Memtable.name()),
+            ops_sweep_batch: metrics::histogram!(OPS_SWEEP_BATCH_ENTRIES),
         }
     }
 }

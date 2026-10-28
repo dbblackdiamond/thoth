@@ -163,20 +163,29 @@ fn get_reads_across_seal_boundaries_and_reopen() {
 
 #[test]
 fn a_pk_directory_rebuilt_from_scratch_equals_the_incremental_one() {
-    let h = harness_with(sealing_config());
-    let shard = h.open_real();
-    let model = ingest_across_seals(&shard, 3);
-    let committed = shard.committed_seq();
-    let before: Vec<_> = model.keys().map(|pk| get(&shard, pk)).collect();
-    drop(shard);
-    std::fs::remove_dir_all(h.root.join("derived")).unwrap();
-    let shard = h.open_real();
-    let after: Vec<_> = model.keys().map(|pk| get(&shard, pk)).collect();
-    assert_eq!(after, before, "same DocKeys and Revisions");
-    check(&shard, &model, "rebuilt");
-    // The rebuilt directory is current with the log and keeps up with new Batches.
-    append(&shard, "after", vec![put("new", b"n")]).unwrap();
-    assert_eq!(get(&shard, "new").unwrap().doc_key, doc_key(committed + 2));
+    // Catch-up writes several Batches per fjall batch: the last write per key must win.
+    for chunk in [
+        1,
+        3,
+        EngineConfig::default().log.op_directory_catch_up_batches,
+    ] {
+        let mut config = sealing_config();
+        config.log.op_directory_catch_up_batches = chunk;
+        let h = harness_with(config);
+        let shard = h.open_real();
+        let model = ingest_across_seals(&shard, 3);
+        let committed = shard.committed_seq();
+        let before: Vec<_> = model.keys().map(|pk| get(&shard, pk)).collect();
+        drop(shard);
+        std::fs::remove_dir_all(h.root.join("derived")).unwrap();
+        let shard = h.open_real();
+        let after: Vec<_> = model.keys().map(|pk| get(&shard, pk)).collect();
+        assert_eq!(after, before, "chunk {chunk}: same DocKeys and Revisions");
+        check(&shard, &model, &format!("rebuilt, chunk {chunk}"));
+        // The rebuilt directory is current with the log and keeps up with new Batches.
+        append(&shard, "after", vec![put("new", b"n")]).unwrap();
+        assert_eq!(get(&shard, "new").unwrap().doc_key, doc_key(committed + 2));
+    }
 }
 
 #[test]
@@ -237,7 +246,11 @@ fn a_pk_directory_ahead_of_the_log_refuses_to_open() {
     copy_dir(&long.root.join("derived"), &short.root.join("derived"));
     match short.try_open(Arc::new(RealFs)) {
         Err(LogError::Inconsistent { reason, .. }) => {
-            assert!(reason.contains("beyond the committed Seq"), "{reason}")
+            // Open reads the applied Seq before recovery (L4), so this is caught before catch-up.
+            assert!(
+                reason.contains("acknowledged") || reason.contains("beyond the committed Seq"),
+                "{reason}"
+            )
         }
         Err(e) => panic!("wrong error: {e}"),
         Ok(_) => panic!("opened with a directory ahead of the log"),

@@ -48,6 +48,9 @@ fn over_limit_batches_are_refused_with_typed_errors_and_append_nothing() {
             vec![delete("a"); MAX_BATCH_RECORDS + 1],
             |e| matches!(e, AppendError::Refused(FormatError::BatchTooLarge { .. })),
         ),
+        ("empty op id", vec![], vec![delete("a")], |e| {
+            matches!(e, AppendError::EmptyOpId)
+        }),
         (
             "op id",
             vec![b'o'; MAX_OP_ID_BYTES + 1],

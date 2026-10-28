@@ -1,6 +1,7 @@
 //! Sealing the active log into a Pack, reading Packs back, and listing them on open.
 use super::active::{check_identity, inconsistent, read_header};
 use super::frames::{FrameReader, ReadError};
+use super::metrics::LogMetrics;
 use super::{LogError, ShardIdentity};
 use crate::config::{BlockCodec, PackConfig};
 use crate::fs::{Fs, FsFile};
@@ -58,38 +59,58 @@ pub(crate) fn any_pack(fs: &dyn Fs, segments: &Path) -> Result<bool, LogError> {
         .any(|n| matches!(parse_name(n), Some((_, "pack", false)))))
 }
 
-/// Lists the sealed Packs, after removing what an interrupted seal left: staged files, and any
-/// file of the Pack being sealed from the active log (`id >= active_pack_id`). The active log
-/// still holds those records, and a later seal rewrites the Pack.
+/// The sealed Packs, and the leftovers of an interrupted seal to remove once every open check
+/// has passed. A leftover is a staged `.tmp` file (never committed), or a `.pack`/`.dir` of the
+/// active log's own `pack_id` whose header also names the active log's `first_seq`: the active
+/// log still holds those records and a later seal rewrites them. Any other file at or past the
+/// active `pack_id` means the active log went back in time: refuse rather than delete.
 pub(crate) fn open_packs(
     fs: &dyn Fs,
     segments: &Path,
     identity: &ShardIdentity,
-    active_pack_id: u64,
-) -> Result<Vec<PackInfo>, LogError> {
-    let names = fs.list(segments)?;
-    let mut removed = false;
+    active: &FileHeader,
+) -> Result<(Vec<PackInfo>, Vec<PathBuf>), LogError> {
+    let mut leftovers = Vec::new();
     let mut packs = Vec::new();
     let mut dirs = Vec::new();
-    for name in &names {
-        let Some((id, ext, is_staged)) = parse_name(name) else {
+    for name in fs.list(segments)? {
+        let Some((id, ext, is_staged)) = parse_name(&name) else {
             continue;
         };
-        if is_staged || id >= active_pack_id {
-            tracing::warn!(name, "removing the output of an interrupted seal");
-            fs.remove(&segments.join(name))?;
-            removed = true;
+        let path = segments.join(&name);
+        if is_staged {
+            leftovers.push(path);
+        } else if id >= active.pack_id {
+            let kind = match ext {
+                "pack" => FileKind::Pack,
+                _ => FileKind::BlockDirectory,
+            };
+            let file = fs.open(&path)?;
+            let mut buf = [0u8; FileHeader::LEN];
+            file.read_at(0, &mut buf)?;
+            let header = FileHeader::decode(&buf, kind).map_err(|e| corrupt(&path, 0, e))?;
+            if id != active.pack_id
+                || header.pack_id != active.pack_id
+                || header.first_seq != active.first_seq
+            {
+                return Err(inconsistent(
+                    &path,
+                    format!(
+                        "sealed file at or past the active log's pack_id {} that the active log \
+                         did not produce",
+                        active.pack_id
+                    ),
+                ));
+            }
+            leftovers.push(path);
         } else if ext == "pack" {
             packs.push(id);
         } else {
             dirs.push(id);
         }
     }
-    if removed {
-        fs.sync_dir(segments)?;
-    }
     packs.sort_unstable();
-    packs
+    let packs = packs
         .into_iter()
         .map(|id| {
             if !dirs.contains(&id) {
@@ -100,7 +121,24 @@ pub(crate) fn open_packs(
             }
             read_info(fs, &pack_path(segments, id), identity, id)
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok((packs, leftovers))
+}
+
+/// Removes the leftovers [`open_packs`] found, durably.
+pub(crate) fn remove_leftovers(
+    fs: &dyn Fs,
+    segments: &Path,
+    leftovers: &[PathBuf],
+) -> Result<(), LogError> {
+    for path in leftovers {
+        tracing::warn!(path = %path.display(), "removing the output of an interrupted seal");
+        fs.remove(path)?;
+    }
+    if !leftovers.is_empty() {
+        fs.sync_dir(segments)?;
+    }
+    Ok(())
 }
 
 fn read_info(
@@ -193,7 +231,7 @@ pub(crate) fn read_pack(
                 FormatError::Malformed("invalid frame inside a verified block"),
             ));
         }
-        pos += (BlockHeader::LEN + stored_len(&block)) as u64;
+        pos += (BlockHeader::LEN + block.compressed_len as usize) as u64;
         blocks += 1;
     }
     if blocks != footer.block_count || records != footer.record_count {
@@ -203,10 +241,6 @@ pub(crate) fn read_pack(
         ));
     }
     Ok(())
-}
-
-fn stored_len(block: &BlockHeader) -> usize {
-    block.compressed_len as usize
 }
 
 /// A block whose stored length equals its raw length is raw: the writer keeps compressed bytes
@@ -251,28 +285,48 @@ struct PackBuilder<'a> {
     entries: Vec<DirEntry>,
     footer: SealFooter,
     pool: &'a Gauge,
+    /// Bytes the frame reader holds right now.
+    reader_bytes: usize,
+    /// Most bytes held at once by the seal's buffers.
+    peak: usize,
 }
 
 impl PackBuilder<'_> {
+    /// Reports every seal buffer held now: the reader's, the block's and `transient`.
+    fn report(&mut self, transient: usize) {
+        let held = self.reader_bytes + self.block.capacity() + transient;
+        self.pool.set(held as f64);
+        self.peak = self.peak.max(held);
+    }
+
     fn add(&mut self, frame: &[u8], record: &LogRecord) -> Result<(), LogError> {
-        if !self.block.is_empty()
-            && (self.block.len() + frame.len()) as u64 > self.config.block_target_max_bytes
-        {
+        let max = self.config.block_target_max_bytes;
+        if !self.block.is_empty() && (self.block.len() + frame.len()) as u64 > max {
             self.flush()?;
         }
-        self.block.extend_from_slice(frame);
         let f = &mut self.footer;
         f.record_count += 1;
         f.last_seq = record.seq;
-        if matches!(record.body, RecordBody::Put(_)) {
-            if self.block_first_put == NO_PUT_SEQ {
-                self.block_first_put = record.seq;
-            }
+        let put_seq = match record.body {
+            RecordBody::Put(_) => record.seq,
+            _ => NO_PUT_SEQ,
+        };
+        if put_seq != NO_PUT_SEQ {
             if f.min_put_seq == NO_PUT_SEQ {
-                f.min_put_seq = record.seq;
+                f.min_put_seq = put_seq;
             }
-            f.max_put_seq = record.seq;
+            f.max_put_seq = put_seq;
         }
+        if frame.len() as u64 > max {
+            // An oversized record is its own block, written straight from the reader's buffer so
+            // it is held once. shortcut: stored raw; compress it once ds2.13 streams blocks.
+            self.report(0);
+            return self.emit(frame, put_seq, None);
+        }
+        if self.block_first_put == NO_PUT_SEQ {
+            self.block_first_put = put_seq;
+        }
+        self.block.extend_from_slice(frame);
         if self.block.len() as u64 >= self.config.block_target_min_bytes {
             self.flush()?;
         }
@@ -283,29 +337,35 @@ impl PackBuilder<'_> {
         if self.block.is_empty() {
             return Ok(());
         }
-        // shortcut: an oversized single-record block is stored raw so sealing holds one block
-        // buffer, not two; compress it once ds2.13 streams oversized blocks.
-        let compressed = if self.block.len() as u64 <= self.config.block_target_max_bytes {
-            compress(self.config, &self.block)?
-        } else {
-            None
-        };
-        self.pool
-            .set((self.block.capacity() + compressed.as_ref().map_or(0, Vec::capacity)) as f64);
-        let stored = compressed.as_deref().unwrap_or(&self.block);
-        let header = BlockHeader::new(self.block_first_put, 0, self.block.len() as u32, stored)
+        let compressed = compress(self.config, &self.block)?;
+        self.report(compressed.as_ref().map_or(0, Vec::capacity));
+        let block = std::mem::take(&mut self.block);
+        let result = self.emit(&block, self.block_first_put, compressed);
+        self.block = block;
+        self.block.clear();
+        self.block_first_put = NO_PUT_SEQ;
+        result
+    }
+
+    /// Appends one block: `compressed` if given (strictly shorter), else `raw`.
+    fn emit(
+        &mut self,
+        raw: &[u8],
+        first_put_seq: u64,
+        compressed: Option<Vec<u8>>,
+    ) -> Result<(), LogError> {
+        let stored = compressed.as_deref().unwrap_or(raw);
+        let header = BlockHeader::new(first_put_seq, 0, raw.len() as u32, stored)
             .map_err(|e| corrupt(&self.path, self.out.len(), e))?;
-        if self.block_first_put != NO_PUT_SEQ {
+        if first_put_seq != NO_PUT_SEQ {
             self.entries.push(DirEntry {
-                first_put_seq: self.block_first_put,
+                first_put_seq,
                 offset: self.out.len(),
             });
         }
         self.out.append(&header.encode())?;
         self.out.append(stored)?;
         self.footer.block_count += 1;
-        self.block.clear();
-        self.block_first_put = NO_PUT_SEQ;
         Ok(())
     }
 }
@@ -321,8 +381,9 @@ pub(crate) fn seal(
     committed_len: u64,
     segments: &Path,
     config: &PackConfig,
-    pool: &Gauge,
+    metrics: &LogMetrics,
 ) -> Result<PackInfo, LogError> {
+    let pool = &metrics.seal_pool;
     let pack = pack_path(segments, header.pack_id);
     let dir = dir_path(segments, header.pack_id);
     let pack_header = FileHeader {
@@ -346,6 +407,8 @@ pub(crate) fn seal(
             block_count: 0,
         },
         pool,
+        reader_bytes: 0,
+        peak: 0,
     };
     let chunk = config.block_target_max_bytes as usize;
     let mut reader = FrameReader::new(active, FileHeader::LEN as u64, committed_len, chunk);
@@ -358,10 +421,12 @@ pub(crate) fn seal(
                 return Err(corrupt(&staged(&pack), offset, error))
             }
         };
+        builder.reader_bytes = reader.buffered_bytes();
         builder.add(reader.last_frame_bytes(), &frame.record)?;
     }
     builder.flush()?;
     pool.set(0.0);
+    metrics.seal_peak.set(builder.peak as f64);
     let footer = builder.footer;
     let mut out = builder.out;
     out.append(&footer.encode())?;
