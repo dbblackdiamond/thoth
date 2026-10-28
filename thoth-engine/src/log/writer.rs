@@ -10,6 +10,7 @@ use super::metrics::{Budget, LogMetrics};
 use super::{pack, Ack, AppendError, Committed, LogError, Prepared, Shared};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
+use crate::manifest::ManifestDelta;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,6 +34,7 @@ pub(crate) struct Writer {
     /// When the active log received its first Batch; `None` while it is empty.
     first_batch_at: Option<u64>,
     last_sweep: u64,
+    last_gc: u64,
     failure: Option<Arc<LogError>>,
 }
 
@@ -58,6 +60,7 @@ impl Writer {
             // A recovered log's age is unknown: count it from now.
             first_batch_at: (!empty).then_some(now),
             last_sweep: now,
+            last_gc: now,
             failure: None,
         }
     }
@@ -202,6 +205,14 @@ impl Writer {
                 self.seal()?;
             }
         }
+        let gc_every = self.config.manifest.gc_interval.as_millis() as u64;
+        if now.saturating_sub(self.last_gc) >= gc_every {
+            // Not fatal: a failed GC leaves garbage, and the next run recomputes reachability.
+            if let Err(error) = self.shared.manifests.gc() {
+                tracing::warn!(%error, "manifest GC failed");
+            }
+            self.last_gc = now;
+        }
         if now.saturating_sub(self.last_sweep) >= log.op_id_sweep_interval.as_millis() as u64 {
             let swept = self.shared.ops.sweep(now)?;
             self.metrics.ops_swept.increment(swept as u64);
@@ -210,16 +221,18 @@ impl Writer {
         Ok(())
     }
 
-    /// Seals the active log into a Pack, then swaps in an empty active log.
+    /// Seals the active log into a Pack, swaps in an empty active log, publishes the Pack in a
+    /// new manifest, then swaps both into the readers' view.
     fn seal(&mut self) -> Result<(), LogError> {
         let shared = Arc::clone(&self.shared);
         let fs = &*shared.fs;
-        let committed_len = shared.committed().len;
+        let committed = shared.committed();
+        let _staged = shared.manifests.stage(&[self.header.pack_id]);
         let info = pack::seal(
             fs,
             &*self.file,
             &self.header,
-            committed_len,
+            committed.len,
             &shared.paths.segments,
             &self.config.pack,
             &self.metrics.seal_pool,
@@ -231,10 +244,20 @@ impl Writer {
             first_seq: info.last_seq + 1,
             ..self.header
         };
+        // Readers keep the old active log through their handle until the view swap below.
+        let file = active::create(fs, &shared.paths.docs, &next)?;
+        let manifest = shared.manifests.publish(ManifestDelta {
+            add_packs: vec![info],
+            active_pack_id: Some(next.pack_id),
+            committed_seq: Some(committed.seq),
+            ..Default::default()
+        })?;
+        let reader: Arc<dyn FsFile> = Arc::from(fs.open(&shared.paths.active)?);
         let mut view = shared.view.write().unwrap_or_else(|p| p.into_inner());
-        self.file = active::create(fs, &shared.paths.docs, &next)?;
+        self.file = file;
         self.header = next;
-        view.packs.push(info);
+        view.manifest = manifest;
+        view.active = reader;
         shared
             .committed
             .lock()

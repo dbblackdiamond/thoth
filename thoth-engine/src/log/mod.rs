@@ -8,7 +8,8 @@
 //! - `derived/directories/`: the fjall database holding the Operation directory (ADR-0004).
 use crate::clock::Clock;
 use crate::config::EngineConfig;
-use crate::fs::{Fs, FsError};
+use crate::fs::{Fs, FsError, FsFile};
+use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Snapshot};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,7 +20,7 @@ mod active;
 mod frames;
 mod metrics;
 mod ops;
-mod pack;
+pub(crate) mod pack;
 mod writer;
 
 pub use metrics::names as metric_names;
@@ -58,6 +59,8 @@ pub enum LogError {
     Inconsistent { path: PathBuf, reason: String },
     #[error("operation directory: {0}")]
     OpDirectory(#[from] fjall::Error),
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
 }
 
 /// Why a Batch was not acknowledged.
@@ -96,10 +99,12 @@ impl Paths {
     }
 }
 
-/// The sealed Packs. The writer takes the write side only to swap in a new active log, so a
-/// reader holding the read side reads one active log throughout.
+/// What readers resolve Seqs against: the committed manifest's Packs and a read handle on the
+/// active log. A seal does its I/O first, then takes the write side only to swap both in, so a
+/// reader holding the read side sees one consistent pair throughout.
 struct View {
-    packs: Vec<PackInfo>,
+    manifest: Arc<Manifest>,
+    active: Arc<dyn FsFile>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -119,6 +124,7 @@ struct Shared {
     /// Grows with each group commit; reset only while the writer holds `view`'s write side.
     committed: Mutex<Committed>,
     ops: ops::OpDirectory,
+    manifests: ManifestStore,
     clock: Arc<dyn Clock>,
 }
 
@@ -141,7 +147,12 @@ impl Shared {
                 visit(r)
             }
         };
-        for p in view.packs.iter().filter(|p| p.last_seq >= from_seq) {
+        for p in view
+            .manifest
+            .packs
+            .iter()
+            .filter(|p| p.last_seq >= from_seq)
+        {
             pack::read_pack(
                 &*self.fs,
                 &pack::pack_path(&self.paths.segments, p.pack_id),
@@ -149,9 +160,8 @@ impl Shared {
             )?;
         }
         if committed.seq >= from_seq {
-            let file = self.fs.open(&self.paths.active)?;
             active::scan(
-                &*file,
+                &*view.active,
                 &self.paths.active,
                 committed.len,
                 self.read_chunk,
@@ -262,8 +272,10 @@ impl Shard {
             active::create(&*fs, &paths.docs, &base)?;
         }
         let recovered = active::recover(&*fs, &paths.active, &identity, read_chunk)?;
-        let packs = pack::open_packs(&*fs, &paths.segments, &identity, recovered.header.pack_id)?;
-        check_contiguous(&packs, &recovered.header, &paths)?;
+        let on_disk = pack::open_packs(&*fs, &paths.segments, &identity, recovered.header.pack_id)?;
+        let manifests = ManifestStore::open(Arc::clone(&fs), root, identity)?;
+        let manifest = reconcile(&manifests, on_disk, &recovered, &paths)?;
+        let active: Arc<dyn FsFile> = Arc::from(fs.open(&paths.active)?);
 
         let ops = ops::OpDirectory::open(&root.join("derived").join("directories"), &config)?;
         let committed = Committed {
@@ -274,12 +286,17 @@ impl Shard {
             fs,
             paths,
             read_chunk,
-            view: RwLock::new(View { packs }),
+            view: RwLock::new(View { manifest, active }),
             committed: Mutex::new(committed),
             ops,
+            manifests,
             clock,
         });
         ops::catch_up(&shared)?;
+        // Not fatal: garbage left behind costs disk until the next run, which recomputes.
+        if let Err(error) = shared.manifests.gc() {
+            tracing::warn!(%error, "manifest GC on open failed");
+        }
 
         let metrics = metrics::LogMetrics::new();
         let backlog = metrics::Budget::new(
@@ -353,9 +370,22 @@ impl Shard {
         self.shared.committed().seq
     }
 
-    /// Sealed Packs in Seq order, for the manifest.
+    /// The committed manifest's Packs, in Seq order.
     pub fn packs(&self) -> Vec<PackInfo> {
-        self.shared.view().packs.clone()
+        self.shared.view().manifest.packs.clone()
+    }
+
+    /// Pins the committed manifest: GC keeps every file it references until the pin drops.
+    pub fn snapshot(&self) -> Snapshot {
+        self.shared
+            .manifests
+            .snapshot()
+            .expect("an open Shard always has a committed manifest")
+    }
+
+    /// Deletes files no live root reaches; also runs on open and every `manifest.gc_interval`.
+    pub fn gc(&self) -> Result<GcReport, LogError> {
+        Ok(self.shared.manifests.gc()?)
     }
 
     /// Visits every committed record with `seq >= from_seq` in Seq order, for rebuilding derived
@@ -378,6 +408,72 @@ impl Drop for Shard {
             let _ = thread.join();
         }
     }
+}
+
+/// Brings the manifest in line with the log, which is the authority, and returns it.
+///
+/// A seal publishes its Pack after the active log swap commits it, so Packs on disk at or above
+/// the manifest's `active_pack_id` (and below the active log's, see L7) are adopted. Packs below
+/// it that the manifest does not list are left to GC. Without a manifest every Pack on disk is
+/// adopted. The manifest may never be ahead of the log.
+fn reconcile(
+    store: &ManifestStore,
+    on_disk: Vec<PackInfo>,
+    recovered: &active::Recovered,
+    paths: &Paths,
+) -> Result<Arc<Manifest>, LogError> {
+    let header = &recovered.header;
+    let current = store.current();
+    let ahead = |reason: String| {
+        Err(LogError::Inconsistent {
+            path: paths.docs.clone(),
+            reason,
+        })
+    };
+    let adopt: Vec<PackInfo> = match &current {
+        None => on_disk,
+        Some(m) => {
+            if m.active_pack_id > header.pack_id
+                || m.derived_checkpoints.committed_seq > recovered.committed_seq
+            {
+                return ahead(format!(
+                    "manifest {} is ahead of the log (active Pack {}, committed Seq {})",
+                    m.manifest_id, header.pack_id, recovered.committed_seq
+                ));
+            }
+            for p in &m.packs {
+                if !on_disk.contains(p) {
+                    return ahead(format!(
+                        "manifest {} lists Pack {} which is missing or differs on disk",
+                        m.manifest_id, p.pack_id
+                    ));
+                }
+            }
+            on_disk
+                .into_iter()
+                .filter(|p| p.pack_id >= m.active_pack_id)
+                .collect()
+        }
+    };
+    let manifest = match current {
+        Some(m) if adopt.is_empty() && m.active_pack_id == header.pack_id => m,
+        _ => {
+            if !adopt.is_empty() {
+                tracing::info!(
+                    packs = adopt.len(),
+                    "adopting sealed Packs into the manifest"
+                );
+            }
+            store.publish(ManifestDelta {
+                add_packs: adopt,
+                active_pack_id: Some(header.pack_id),
+                committed_seq: Some(recovered.committed_seq),
+                ..Default::default()
+            })?
+        }
+    };
+    check_contiguous(&manifest.packs, header, paths)?;
+    Ok(manifest)
 }
 
 /// Packs and the active log must cover one gapless Seq range.

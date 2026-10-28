@@ -10,6 +10,8 @@ pack:
   block_target_max_bytes: 262144      # 256 KiB (format ceiling)
 pk_directory:
   memtable_queue_depth: 2             # frozen memtables queued for flush before a write stall
+manifest:
+  gc_interval: 30s                    # delete unreferenced Packs and manifests, besides on open
 compaction:
   dead_fraction_trigger: 0.5          # compact a Pack once half its Revisions are dead...
   small_pack_count_trigger: 8         # ...or once 8 small seq-adjacent Packs exist
