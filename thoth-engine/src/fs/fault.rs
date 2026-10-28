@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 /// [`FaultFs::recover`] rewrites the touched paths on the underlying fs to their durable state
 /// and hands it back. Unsynced bytes are dropped, or, with [`FaultFs::with_partial_writes`], a
 /// seeded random prefix of unsynced appended bytes survives, as a device may have written it.
+/// Unsynced namespace operations are dropped, or, with [`FaultFs::with_partial_dir_entries`], a
+/// seeded random subset of them survives, each whole and in order, as a journaling fs may have
+/// committed some (a rename can be durable while an earlier create is not).
 ///
 /// **Concurrency.** Every operation holds the read side of an I/O lock across its real I/O, so
 /// operations run in parallel; fault state sits behind a short-held mutex. An operation that
@@ -77,6 +80,8 @@ struct State {
     crashed: bool,
     recovered: bool,
     partial_seed: Option<u64>,
+    /// Seed for keeping a random subset of unsynced namespace operations.
+    entry_seed: Option<u64>,
     /// Inodes whose sync failed; they never become durable again.
     poisoned: HashSet<usize>,
     model: Model,
@@ -128,6 +133,46 @@ struct Model {
     inodes: Vec<Inode>,
     volatile: BTreeMap<PathBuf, usize>,
     durable: BTreeMap<PathBuf, usize>,
+    /// Namespace operations not yet made durable by a `sync_dir`, in order.
+    pending: Vec<NsOp>,
+}
+
+/// One namespace operation; a power cut keeps or drops it whole.
+enum NsOp {
+    Link(PathBuf, usize),
+    Unlink(PathBuf),
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        ino: usize,
+    },
+}
+
+impl NsOp {
+    fn in_dir(&self, dir: &Path) -> bool {
+        let p = match self {
+            NsOp::Link(p, _) | NsOp::Unlink(p) => p,
+            // shortcut: renames stay within one directory here; a cross-directory rename would
+            // need both parents synced.
+            NsOp::Rename { to, .. } => to,
+        };
+        p.parent() == Some(dir)
+    }
+
+    fn apply(&self, entries: &mut BTreeMap<PathBuf, usize>) {
+        match self {
+            NsOp::Link(p, ino) => {
+                entries.insert(p.clone(), *ino);
+            }
+            NsOp::Unlink(p) => {
+                entries.remove(p);
+            }
+            NsOp::Rename { from, to, ino } => {
+                entries.remove(from);
+                entries.insert(to.clone(), *ino);
+            }
+        }
+    }
 }
 
 impl Model {
@@ -180,6 +225,21 @@ impl Model {
                 None => self.durable.remove(&path),
             };
         }
+        self.pending.retain(|op| !op.in_dir(dir));
+    }
+
+    /// The directory entries a power cut leaves: the durable ones, plus each pending operation
+    /// that `rng` keeps (all are dropped without one).
+    fn surviving_entries(&self, rng: Option<&mut SplitMix64>) -> BTreeMap<PathBuf, usize> {
+        let mut entries = self.durable.clone();
+        if let Some(rng) = rng {
+            for op in &self.pending {
+                if rng.below(2) == 1 {
+                    op.apply(&mut entries);
+                }
+            }
+        }
+        entries
     }
 
     /// The bytes a power cut leaves for `ino`.
@@ -227,6 +287,14 @@ impl FaultFs {
     pub fn with_partial_writes(inner: Arc<dyn Fs>, seed: u64) -> Self {
         let fs = Self::new(inner);
         fs.shared.state().partial_seed = Some(seed);
+        fs
+    }
+
+    /// Like [`FaultFs::new`], but a power cut keeps a random subset of the unsynced namespace
+    /// operations (create, rename, remove), each whole and in order, chosen from `seed`.
+    pub fn with_partial_dir_entries(inner: Arc<dyn Fs>, seed: u64) -> Self {
+        let fs = Self::new(inner);
+        fs.shared.state().entry_seed = Some(seed);
         fs
     }
 
@@ -303,16 +371,20 @@ impl FaultFs {
             state.recovered = true;
             let mut rng = state.partial_seed.map(SplitMix64);
             let model = &state.model;
-            let views: BTreeMap<usize, Vec<u8>> = model
-                .durable
+            let entries = model.surviving_entries(state.entry_seed.map(SplitMix64).as_mut());
+            let views: BTreeMap<usize, Vec<u8>> = entries
                 .values()
                 .copied()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .map(|ino| (ino, model.durable_view(ino, rng.as_mut())))
                 .collect();
-            let paths: BTreeSet<&PathBuf> =
-                model.volatile.keys().chain(model.durable.keys()).collect();
+            let paths: BTreeSet<&PathBuf> = model
+                .volatile
+                .keys()
+                .chain(model.durable.keys())
+                .chain(entries.keys())
+                .collect();
             for path in paths {
                 match self.inner.remove(path) {
                     Err(e) if !is_not_found(&e) => {
@@ -320,7 +392,7 @@ impl FaultFs {
                     }
                     _ => {}
                 }
-                if let Some(ino) = model.durable.get(path) {
+                if let Some(ino) = entries.get(path) {
                     let mut f = self
                         .inner
                         .create(path)
@@ -397,6 +469,7 @@ impl Fs for FaultFs {
             self.import(&mut state.model, path)?;
             let file = self.inner.create(path)?;
             let ino = state.model.add(path, Vec::new(), false);
+            state.model.pending.push(NsOp::Link(path.to_owned(), ino));
             Ok(self.wrap(file, ino))
         })
     }
@@ -416,6 +489,11 @@ impl Fs for FaultFs {
             self.inner.rename(from, to)?;
             if let Some(ino) = state.model.volatile.remove(from) {
                 state.model.volatile.insert(to.to_owned(), ino);
+                state.model.pending.push(NsOp::Rename {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                    ino,
+                });
             }
             Ok(())
         })
@@ -426,6 +504,7 @@ impl Fs for FaultFs {
             self.import(&mut state.model, path)?;
             self.inner.remove(path)?;
             state.model.volatile.remove(path);
+            state.model.pending.push(NsOp::Unlink(path.to_owned()));
             Ok(())
         })
     }

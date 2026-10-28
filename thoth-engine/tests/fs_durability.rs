@@ -366,3 +366,42 @@ proptest! {
         }
     }
 }
+
+/// With partial directory entries on, a crash keeps a seeded subset of the unsynced namespace
+/// operations, each whole: a rename is never half applied.
+fn entry_run(seed: u64) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let fault = FaultFs::with_partial_dir_entries(Arc::new(RealFs), seed);
+    let at = |n: &str| dir.path().join(n);
+    let mut a = fault.create(&at("a")).unwrap();
+    a.append(b"A").unwrap();
+    a.sync_data().unwrap();
+    fault.sync_dir(dir.path()).unwrap();
+    let mut b = fault.create(&at("b")).unwrap();
+    b.append(b"B").unwrap();
+    b.sync_data().unwrap();
+    fault.rename(&at("a"), &at("c")).unwrap();
+    let disk = fault.recover();
+    let mut names = disk.list(dir.path()).unwrap();
+    names.sort();
+    for n in &names {
+        let want: &[u8] = if n == "b" { b"B" } else { b"A" };
+        assert_eq!(content(&*disk, &at(n)).unwrap(), want, "seed {seed}: {n}");
+    }
+    names
+}
+
+#[test]
+fn partial_dir_entries_keep_a_seeded_subset_of_whole_namespace_operations() {
+    let mut outcomes = std::collections::BTreeSet::new();
+    for seed in 0..64 {
+        let got = entry_run(seed);
+        assert_eq!(got, entry_run(seed), "seed {seed} must be reproducible");
+        outcomes.insert(got.join(","));
+    }
+    let all: std::collections::BTreeSet<String> = ["a", "a,b", "c", "b,c"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(outcomes, all, "each op survives on its own, renames whole");
+}
