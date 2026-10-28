@@ -266,14 +266,21 @@ pub struct VectorConfig {
     pub nprobe: u32,
     /// Candidates reranked against raw vectors, as a multiple of top-k.
     pub rerank_factor: u32,
+    /// Vectors sampled from the Projections to train a Codebook; at least `ivf_list_count`.
+    pub training_sample_vectors: u32,
+    /// Lloyd iterations of k-means when training a Codebook (fewer once assignments settle).
+    pub kmeans_iterations: u32,
 }
 
 impl Default for VectorConfig {
     fn default() -> Self {
         Self {
-            ivf_list_count: 1024,
+            ivf_list_count: 256,
             nprobe: 16,
             rerank_factor: 4,
+            // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
+            training_sample_vectors: 8192,
+            kmeans_iterations: 10,
         }
     }
 }
@@ -605,6 +612,22 @@ impl EngineConfig {
             "must not exceed vector.ivf_list_count".into()
         })?;
         positive(vec.rerank_factor.into(), "vector.rerank_factor")?;
+        require(
+            vec.ivf_list_count as usize <= limits::MAX_IVF_LISTS,
+            "vector.ivf_list_count",
+            || {
+                format!(
+                    "must not exceed the format limit of {}",
+                    limits::MAX_IVF_LISTS
+                )
+            },
+        )?;
+        require(
+            vec.training_sample_vectors >= vec.ivf_list_count,
+            "vector.training_sample_vectors",
+            || "must be at least vector.ivf_list_count".into(),
+        )?;
+        positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
 
         positive(mem.engine_budget_bytes, "memory.engine_budget_bytes")?;
         for (value, field) in [

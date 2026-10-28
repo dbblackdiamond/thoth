@@ -24,9 +24,11 @@ segments:
 visibility:
   consolidate_at_runs: 8
 vector:
-  ivf_list_count: 1024
+  ivf_list_count: 256
   nprobe: 16
   rerank_factor: 4
+  training_sample_vectors: 8192       # 32 MiB of 1024-dim samples
+  kmeans_iterations: 10
 search:
   rrf_k: 60
   freshness_target: 30s
