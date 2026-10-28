@@ -296,6 +296,9 @@ pub struct GcReport {
 
 struct Latest {
     current: Option<Arc<Manifest>>,
+    /// The committed manifest before `current`: a GC root, so a damaged `current` always has a
+    /// fallback whose files exist (M4).
+    previous: Option<Arc<Manifest>>,
     next_id: u64,
 }
 
@@ -345,13 +348,20 @@ impl ManifestStore {
             identity,
             latest: Mutex::new(Latest {
                 current: None,
+                previous: None,
                 next_id: ids.last().map_or(1, |id| id + 1),
             }),
             pins: Arc::default(),
         };
         if names.iter().any(|n| n == CURRENT) {
             let current = store.load_current(&ids)?;
-            lock(&store.latest).current = Some(Arc::new(current));
+            let previous = ids
+                .range(..current.manifest_id)
+                .rev()
+                .find_map(|&id| store.load(id).ok());
+            let mut latest = lock(&store.latest);
+            latest.current = Some(Arc::new(current));
+            latest.previous = previous.map(Arc::new);
         }
         Ok(store)
     }
@@ -477,7 +487,7 @@ impl ManifestStore {
         fs.crash_point("manifest.dir_synced")?;
         self.install_current(next.manifest_id)?;
         let next = Arc::new(next);
-        latest.current = Some(Arc::clone(&next));
+        latest.previous = latest.current.replace(Arc::clone(&next));
         Ok(next)
     }
 
@@ -497,7 +507,7 @@ impl ManifestStore {
     }
 
     /// Deletes every Pack, block directory and manifest that no live root reaches. Live roots
-    /// are the committed manifest, pinned manifests, the committed manifest's retention pins and
+    /// are the committed manifest and its predecessor, pinned manifests, the committed manifest's retention pins and
     /// staged Pack ids; Pack ids at or above the active log's belong to the seal protocol and
     /// are never touched, nor are `.tmp` files. A crash part-way is safe: a rerun recomputes.
     pub fn gc(&self) -> Result<GcReport, ManifestError> {
@@ -506,6 +516,7 @@ impl ManifestStore {
             return Ok(GcReport::default());
         };
         let mut roots: Vec<Arc<Manifest>> = vec![Arc::clone(&current)];
+        roots.extend(latest.previous.clone());
         let mut live_packs: BTreeSet<u64> = {
             let pins = lock(&self.pins);
             roots.extend(pins.by_id.values().map(|(_, m)| Arc::clone(m)));
