@@ -237,12 +237,13 @@ impl Writer {
                 writes.insert(pk.clone(), is_put.then_some(doc_key));
             }
         }
-        let (ops, pk) = (&self.shared.ops, &self.shared.pk);
-        pk.wait_for_room();
+        let (ops, pk, engine) = (&self.shared.ops, &self.shared.pk, &self.shared.engine);
+        engine.wait_for_room()?;
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, committed.seq);
         pk.stage(&mut batch, &writes, committed.seq);
         ops.commit(batch)?;
+        engine.note_batch();
         pk.note_committed(committed.seq);
         self.report_pk(committed.seq);
         fs.crash_point("commit.recorded")?;
@@ -251,21 +252,18 @@ impl Writer {
         Ok(acks)
     }
 
+    /// The memtable pool, stall and frozen peak are engine-wide: every writer reports the same.
     fn report_pk(&self, committed_seq: u64) {
-        let durable = self.shared.pk.durable_seq();
+        let (durable, engine) = (self.shared.pk.durable_seq(), &self.shared.engine);
         self.metrics.pk_seq.set(durable as f64);
         self.metrics
             .pk_lag
             .set(committed_seq.saturating_sub(durable) as f64);
         self.metrics
             .memtable_pool
-            .set(self.shared.pk.memtable_bytes() as f64);
-        self.metrics
-            .pk_stall_seconds
-            .set(self.shared.pk.stall_seconds());
-        self.metrics
-            .pk_frozen_peak
-            .set(self.shared.pk.frozen_peak() as f64);
+            .set(engine.memtable_bytes() as f64);
+        self.metrics.pk_stall_seconds.set(engine.stall_seconds());
+        self.metrics.pk_frozen_peak.set(engine.frozen_peak() as f64);
     }
 
     fn maintain(&mut self) -> Result<(), LogError> {
@@ -293,7 +291,9 @@ impl Writer {
         if self.sweep_pending || due {
             // One bounded batch per tick, so a large expiry backlog never stalls a group commit.
             let limit = log.op_id_sweep_batch_entries as usize;
+            self.shared.engine.wait_for_room()?;
             let (swept, examined) = self.shared.ops.sweep(now, limit)?;
+            self.shared.engine.note_batch();
             self.metrics.ops_swept.increment(swept as u64);
             if examined > 0 {
                 self.metrics.ops_sweep_batch.record(examined as f64);

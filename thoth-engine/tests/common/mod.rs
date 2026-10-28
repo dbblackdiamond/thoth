@@ -175,6 +175,8 @@ struct GateState {
     closed: bool,
     fail: bool,
     panic: bool,
+    /// Syncs a closed gate still lets through, one each.
+    passes: usize,
     /// Syncs currently blocked at the gate.
     waiting: usize,
 }
@@ -188,6 +190,12 @@ impl Gate {
         let mut s = self.state.lock().unwrap();
         s.closed = false;
         s.fail = fail;
+        self.changed.notify_all();
+    }
+
+    /// Lets `n` more syncs through while the gate stays closed.
+    pub fn allow(&self, n: usize) {
+        self.state.lock().unwrap().passes += n;
         self.changed.notify_all();
     }
 
@@ -213,8 +221,11 @@ impl Gate {
         let mut s = self.state.lock().unwrap();
         s.waiting += 1;
         self.changed.notify_all();
-        while s.closed {
+        while s.closed && s.passes == 0 {
             s = self.changed.wait(s).unwrap();
+        }
+        if s.closed {
+            s.passes -= 1;
         }
         s.waiting -= 1;
         if s.panic {

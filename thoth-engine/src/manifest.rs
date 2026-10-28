@@ -85,9 +85,10 @@ pub struct Manifest {
 
 impl Manifest {
     fn empty(identity: ShardIdentity) -> Self {
-        let root = |keyspace: &str| DirectoryRoot {
+        // The path is the one-Shard Engine's (`Shard::open`); an Engine's own may differ.
+        let root = |directory: &str| DirectoryRoot {
             path: "derived/directories".into(),
-            keyspace: keyspace.into(),
+            keyspace: identity.keyspace_name(directory),
         };
         Self {
             manifest_id: 0,

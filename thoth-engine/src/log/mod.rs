@@ -5,7 +5,9 @@
 //! Layout under the Shard directory:
 //! - `docs/active.log`: `FileHeader | frame*`. Only whole Batches inside the synced prefix count.
 //! - `docs/segments/doc-{pack_id:06}.pack` and `.dir`: sealed Packs and their block directories.
-//! - `derived/directories/`: the fjall database holding the Operation directory (ADR-0004).
+//! - `derived/directories/`: the fjall database holding the Operation and PK directories
+//!   (ADR-0004), when the Shard has an Engine of its own ([`Shard::open`]). Shards opened through
+//!   one [`Engine`] share its Database instead.
 use crate::clock::Clock;
 use crate::config::EngineConfig;
 use crate::config::Pool;
@@ -20,7 +22,9 @@ use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, 
 use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
 
 mod active;
-mod cache;
+#[doc(hidden)]
+pub mod cache;
+mod engine;
 mod frames;
 mod metrics;
 mod ops;
@@ -29,16 +33,29 @@ mod pk;
 mod read;
 mod writer;
 
+pub use engine::Engine;
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;
 pub use read::Revision;
 
 /// Who owns a Shard's files; every file header carries it and opening checks it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ShardIdentity {
     pub tenant_id: u64,
     pub collection_id: u128,
     pub shard_id: u32,
+}
+
+impl ShardIdentity {
+    /// The fjall keyspace holding this Shard's `directory` ("ops" or "pk") in its Engine's
+    /// Database: unique per identity, in fjall's documented name charset.
+    #[doc(hidden)]
+    pub fn keyspace_name(&self, directory: &str) -> String {
+        format!(
+            "{directory}.{}.{:x}.{}",
+            self.tenant_id, self.collection_id, self.shard_id
+        )
+    }
 }
 
 /// Outcome of a committed Batch: `first_seq` is its BatchStart, `last_seq` its BatchCommit.
@@ -71,6 +88,10 @@ pub enum LogError {
     /// The writer stopped (it panicked, or the Shard is closing).
     #[error("{0}")]
     WriterStopped(String),
+    /// The Engine already has a Shard of this identity open: two writers would share its
+    /// directories.
+    #[error("Shard {0:?} is already open in this engine")]
+    AlreadyOpen(ShardIdentity),
 }
 
 /// Why a Batch was not acknowledged.
@@ -145,6 +166,7 @@ struct Shared {
     manifests: ManifestStore,
     caches: read::Caches,
     clock: Arc<dyn Clock>,
+    engine: Arc<engine::EngineInner>,
 }
 
 impl Shared {
@@ -313,15 +335,16 @@ pub struct Shard {
     shared: Arc<Shared>,
     tx: Option<mpsc::Sender<writer::Request>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    backlog: metrics::Budget,
-    ingest: metrics::Budget,
     get_seconds: ::metrics::Histogram,
+    /// Dropped after the writer joins (fields drop after `Drop::drop`), releasing the identity.
+    _slot: engine::Slot,
 }
 
 impl Shard {
-    /// Opens or creates the Shard at `root`: cleans up an interrupted seal, cuts an incomplete
-    /// trailing Batch, refuses corruption, brings the Operation directory up to the committed
-    /// prefix, then starts the writer. `config` must already be validated.
+    /// Opens or creates the Shard at `root` in an [`Engine`] of its own, whose fjall Database
+    /// lives at `root/derived/directories`: cleans up an interrupted seal, cuts an incomplete
+    /// trailing Batch, refuses corruption, brings the Operation and PK directories up to the
+    /// committed prefix, then starts the writer. `config` must already be validated.
     ///
     /// Metric handles are created here, so a [`crate::telemetry::Telemetry`] scope around this
     /// call receives the writer's metrics too.
@@ -332,6 +355,19 @@ impl Shard {
         config: EngineConfig,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, LogError> {
+        Engine::open(&root.join("derived").join("directories"), config)?
+            .open_shard(fs, root, identity, clock)
+    }
+
+    fn open_in(
+        engine: Arc<engine::EngineInner>,
+        fs: Arc<dyn Fs>,
+        root: &Path,
+        identity: ShardIdentity,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, LogError> {
+        let config = engine.config.clone();
+        let slot = engine.register(identity)?;
         let paths = Paths::new(root);
         let read_chunk = config.pack.block_target_max_bytes as usize;
         fs.create_dir_all(&paths.segments)?;
@@ -353,7 +389,7 @@ impl Shard {
             }
             active::create(&*fs, &paths.docs, &base)?;
         }
-        let ops = ops::OpDirectory::open(&root.join("derived").join("directories"), &config)?;
+        let ops = ops::OpDirectory::new(&engine, slot.keyspaces.ops.clone());
         // Read before recovery may cut anything: a tail the directory saw acknowledged is damage,
         // not a torn write. The PK directory's applied Seq is written in the same fjall batches.
         let acknowledged = ops.applied_seq()?;
@@ -377,9 +413,8 @@ impl Shard {
         let active: Arc<dyn FsFile> = Arc::from(fs.open(&paths.active)?);
 
         let pk = pk::PkDirectory::open(
-            ops.database(),
-            root.join("derived").join("directories"),
-            &config,
+            slot.keyspaces.pk.clone(),
+            engine.path.clone(),
             manifest.derived_checkpoints.pk_directory_seq,
         )?;
         let committed = Committed {
@@ -412,6 +447,7 @@ impl Shard {
             manifests,
             caches,
             clock,
+            engine: Arc::clone(&engine),
         });
         ops::catch_up(
             &shared,
@@ -424,18 +460,13 @@ impl Shard {
         }
 
         let metrics = metrics::LogMetrics::new();
-        let backlog = metrics::Budget::new(
-            config.log.group_commit_max_backlog_batches.into(),
-            metrics.backlog.clone(),
-        );
-        let ingest = metrics::Budget::new(config.memory.ingest_bytes, metrics.ingest_pool.clone());
         let (tx, rx) = mpsc::channel();
         let writer = writer::Writer::new(
             Arc::clone(&shared),
             recovered,
             config,
             metrics,
-            [backlog.clone(), ingest.clone()],
+            [engine.backlog.clone(), engine.ingest.clone()],
         );
         let thread = std::thread::Builder::new()
             .name(format!("thoth-log-{}", identity.shard_id))
@@ -445,9 +476,8 @@ impl Shard {
             shared,
             tx: Some(tx),
             thread: Some(thread),
-            backlog,
-            ingest,
             get_seconds: ::metrics::histogram!(metric_names::GET_SECONDS),
+            _slot: slot,
         })
     }
 
@@ -466,8 +496,10 @@ impl Shard {
         let prepared = prepare(op_id, mutations)?;
         // Bytes first: a Batch waiting for bytes holds no backlog unit, so the backlog counts only
         // Batches whose bytes are reserved (L10).
-        let bytes = self.ingest.acquire(prepared.frames.len() as u64).await;
-        let permits = (self.backlog.acquire(1).await, bytes);
+        // Both budgets are the Engine's, shared by its Shards, and fair: first come first served.
+        let engine = &self.shared.engine;
+        let bytes = engine.ingest.acquire(prepared.frames.len() as u64).await;
+        let permits = (engine.backlog.acquire(1).await, bytes);
         let now = self.shared.clock.now_ms();
         let rx = match self
             .shared
@@ -477,8 +509,8 @@ impl Shard {
             ops::Admission::Recorded(ack) => return Ok(ack),
             ops::Admission::Wait(rx) => {
                 drop(permits);
-                self.backlog.report();
-                self.ingest.report();
+                engine.backlog.report();
+                engine.ingest.report();
                 rx
             }
             ops::Admission::Submit(rx) => {
