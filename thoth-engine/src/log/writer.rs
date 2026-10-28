@@ -317,6 +317,10 @@ impl Writer {
         // after the seal committed. It keeps seals on the same protocol as ds2.4's compaction
         // outputs, whose ids sit below active_pack_id and which only staging protects.
         let _staged = shared.manifests.stage(&[self.header.pack_id]);
+        debug_assert!(
+            (shared.view().pin.manifest().packs.iter()).all(|p| p.pack_id < self.header.pack_id),
+            "a sealed Pack's id must be fresh: the read caches key Packs by id (P6)"
+        );
         let info = pack::seal(
             fs,
             &*self.file,

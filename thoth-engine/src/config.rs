@@ -85,8 +85,8 @@ pub struct PackConfig {
     pub block_codec: BlockCodec,
     /// zstd level, used when `block_codec` is zstd.
     pub zstd_level: i32,
-    /// Packs whose directory (and open read handle) point reads keep cached, over every Shard
-    /// of the Engine: the read path's file-descriptor budget.
+    /// Pack read handles point reads keep open, over every Shard of the Engine: the read path's
+    /// file-descriptor budget. Cached blocks and `.dir`s need no handle.
     pub max_open_packs: u32,
 }
 

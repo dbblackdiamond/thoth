@@ -269,6 +269,95 @@ mod tests {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    fn identity(shard_id: u32) -> ShardIdentity {
+        ShardIdentity {
+            tenant_id: 1,
+            collection_id: 2,
+            shard_id,
+        }
+    }
+
+    #[test]
+    fn cache_tags_are_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), EngineConfig::default()).unwrap();
+        let mut tags = std::collections::HashSet::new();
+        for id in [1, 2, 1, 1, 2] {
+            let slot = engine.inner.register(identity(id)).unwrap();
+            assert!(tags.insert(slot.cache_tag), "tag {} reused", slot.cache_tag);
+        }
+    }
+
+    #[test]
+    fn a_late_read_through_a_closed_shards_state_is_released_with_it() {
+        use crate::telemetry::Telemetry;
+        use thoth_format::{DocKey, PayloadEncoding, Put, RecordBody};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig::default();
+        config.pack.block_target_min_bytes = 512;
+        config.pack.block_target_max_bytes = 2048;
+        config.log.seal_size_bytes = 4096;
+        config.compaction.small_pack_max_bytes = 4096;
+        config.validate().unwrap();
+        let telemetry = Telemetry::new();
+        let engine = telemetry.in_scope(|| Engine::open(&dir.path().join("dirs"), config));
+        let engine = engine.unwrap();
+        let clock = Arc::new(crate::clock::ManualClock::new(1_700_000_000_000));
+        let id = identity(1);
+        let shard = engine
+            .open_shard(
+                Arc::new(crate::fs::RealFs),
+                &dir.path().join("s"),
+                id,
+                clock,
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let put = RecordBody::Put(Put {
+            pk: b"k".to_vec(),
+            vectors: vec![],
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: vec![7; 5000],
+        });
+        let ack = runtime
+            .block_on(shard.append_batch(b"op".to_vec(), vec![put]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shard.packs().is_empty() {
+            assert!(Instant::now() < deadline, "no seal");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let doc_key = DocKey {
+            origin_shard_id: id.shard_id,
+            put_seq: ack.first_seq + 1,
+        };
+        let cached = || {
+            let snap = telemetry.snapshot();
+            snap.pool_bytes(Pool::BlockCache).unwrap()
+                + snap.pool_bytes(Pool::BlockDirCache).unwrap()
+        };
+        // A compactor or Deriver may hold the Shard's state past its close and still read.
+        let shared = Arc::clone(&shard.shared);
+        drop(shard);
+        assert_eq!(cached(), 0);
+        assert_eq!(
+            shared.read_revision(doc_key).unwrap().payload,
+            vec![7; 5000]
+        );
+        assert!(
+            cached() > 0,
+            "the late read cached under the closed Shard's tag"
+        );
+        drop(shared);
+        assert_eq!(
+            cached(),
+            0,
+            "entries under a dead tag outlive the Shard's state"
+        );
+    }
+
     #[test]
     fn the_valve_fails_instead_of_waiting_on_a_poisoned_database() {
         let dir = tempfile::tempdir().unwrap();
@@ -277,11 +366,6 @@ mod tests {
         config.pk_directory.memtable_queue_depth = 1;
         config.validate().unwrap();
         let engine = Engine::open(&path, config).unwrap();
-        let identity = |shard_id| ShardIdentity {
-            tenant_id: 1,
-            collection_id: 2,
-            shard_id,
-        };
         let slots: Vec<_> = (1..=2)
             .map(|id| engine.inner.register(identity(id)).unwrap())
             .collect();

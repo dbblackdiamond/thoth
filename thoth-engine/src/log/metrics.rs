@@ -58,6 +58,7 @@ pub(crate) struct LogMetrics {
     /// Seal working buffers are charged to the compaction pool: sealing is a canonical rewrite.
     pub seal_pool: Gauge,
     pub seal_peak: Gauge,
+    pub recovery_peak: Gauge,
     pub seals: Counter,
     pub ops_swept: Counter,
     pub pk_seq: Gauge,
@@ -69,6 +70,17 @@ pub(crate) struct LogMetrics {
 }
 
 impl LogMetrics {
+    /// The gauges labeled with this Shard, which its close zeroes.
+    pub fn shard_gauges(&self) -> [Gauge; 5] {
+        [
+            self.active_bytes.clone(),
+            self.seal_peak.clone(),
+            self.recovery_peak.clone(),
+            self.pk_seq.clone(),
+            self.pk_lag.clone(),
+        ]
+    }
+
     pub fn new(identity: &ShardIdentity) -> Self {
         use names::*;
         let shard = identity.label();
@@ -81,6 +93,7 @@ impl LogMetrics {
             active_bytes: metrics::gauge!(ACTIVE_BYTES, "shard" => shard.clone()),
             seal_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
             seal_peak: metrics::gauge!(SEAL_PEAK_BYTES, "shard" => shard.clone()),
+            recovery_peak: metrics::gauge!(RECOVERY_PEAK_BYTES, "shard" => shard.clone()),
             seals: metrics::counter!(SEALS),
             ops_swept: metrics::counter!(OPS_SWEPT),
             pk_seq: metrics::gauge!(PK_DIRECTORY_SEQ, "shard" => shard.clone()),

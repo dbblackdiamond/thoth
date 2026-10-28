@@ -379,9 +379,20 @@ pub fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
 pub struct ReadCountingFs {
     read: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     open: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+    opens: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
 }
 
 impl ReadCountingFs {
+    /// Read handles ever opened on files with extension `ext`.
+    pub fn opens(&self, ext: &str) -> u64 {
+        let opens = self.opens.lock().unwrap();
+        opens
+            .iter()
+            .filter(|(p, _)| p.extension().is_some_and(|e| e == ext))
+            .map(|(_, n)| n)
+            .sum()
+    }
+
     pub fn bytes_read(&self, path: &Path) -> u64 {
         self.read.lock().unwrap().get(path).copied().unwrap_or(0)
     }
@@ -424,12 +435,9 @@ impl Fs for ReadCountingFs {
     }
     fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
         let inner = thoth_engine::fs::RealFs.open(path)?;
-        *self
-            .open
-            .lock()
-            .unwrap()
-            .entry(path.to_owned())
-            .or_default() += 1;
+        for count in [&self.open, &self.opens] {
+            *count.lock().unwrap().entry(path.to_owned()).or_default() += 1;
+        }
         Ok(Box::new(CountedFile {
             inner,
             path: path.to_owned(),

@@ -71,9 +71,9 @@ pub struct Lru<K, V> {
 impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// Heap the cache spends per entry beyond the value's buffers: its `Arc`, its hash slot (at
     /// most 4 times oversized, see `insert`) and its use-order B-tree share. Sized from
-    /// `size_of` on std's node types for both caches' keys, which lead with a Shard's cache tag
-    /// (707 B for blocks, 678 B for `.dir`s), with headroom; `tests/cache_alloc.rs` checks it
-    /// against the allocator.
+    /// `size_of` on std's node types for each cache's keys, which lead with a Shard's cache tag
+    /// (707 B for blocks, 665 B for `.dir`s, 585 B for Pack handles), with headroom. A unit test
+    /// recomputes those, and `tests/cache_alloc.rs` checks the charge against the allocator.
     pub const ENTRY_BYTES: u64 = 768;
 
     /// What `value` is charged once cached.
@@ -141,12 +141,16 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     }
 
     fn insert(&self, key: K, value: Arc<V>, bytes: u64) {
+        // Declared before the guard, so removed values drop after the unlock: freeing a big
+        // block or closing a Pack handle never stalls other readers.
+        let mut removed = Vec::new();
         let mut inner = self.lock();
         inner.tick += 1;
         let tick = inner.tick;
         if let Some(old) = inner.map.insert(key.clone(), Entry { value, bytes, tick }) {
             inner.order.remove(&old.tick);
             inner.bytes -= old.bytes;
+            removed.push(old);
         }
         inner.order.insert(tick, key);
         inner.bytes += bytes;
@@ -154,24 +158,23 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
             let (_, k) = inner.order.pop_first().expect("bytes > 0 means entries");
             let e = inner.map.remove(&k).expect("order tracks every entry");
             inner.bytes -= e.bytes;
+            removed.push(e);
         }
         self.settle(&mut inner);
     }
 
-    /// Drops every entry whose key `keep` refuses. Readers holding a value keep it alive.
+    /// Drops every entry whose key `keep` refuses, after unlocking. Readers holding a value
+    /// keep it alive.
     pub fn retain(&self, mut keep: impl FnMut(&K) -> bool) {
-        let mut guard = self.lock();
-        let Inner {
-            map, order, bytes, ..
-        } = &mut *guard;
-        map.retain(|k, e| {
-            keep(k) || {
-                order.remove(&e.tick);
-                *bytes -= e.bytes;
-                false
-            }
-        });
-        self.settle(&mut guard);
+        let mut inner = self.lock();
+        let removed: Vec<_> = inner.map.extract_if(|k, _| !keep(k)).collect();
+        for (_, e) in &removed {
+            inner.order.remove(&e.tick);
+            inner.bytes -= e.bytes;
+        }
+        self.settle(&mut inner);
+        drop(inner);
+        drop(removed);
     }
 
     fn settle(&self, inner: &mut Inner<K, V>) {
@@ -255,6 +258,86 @@ mod tests {
         }
         let cached: Vec<u8> = (0..3).filter(|k| lru.lock().map.contains_key(k)).collect();
         assert_eq!(cached, vec![1, 2]);
+    }
+
+    /// std's `ArcInner<V>`, and the `BTreeMap<u64, K>` leaf and internal nodes (11 slots).
+    type ArcInner<V> = (usize, usize, V);
+    type BTreeLeaf<K> = (usize, u16, u16, [u64; 11], [K; 11]);
+    type BTreeInternal<K> = (BTreeLeaf<K>, [usize; 12]);
+
+    /// Per-entry heap from `size_of`: the `Arc`, a hash slot at 64/7 slots per entry (7/8 load,
+    /// a table shrunk once 4 times oversized, and its own rounding), and a leaf plus an internal
+    /// node shared by 5 entries, the least a B-tree node holds.
+    fn entry_bound<K, V>() -> u64 {
+        allocated(size_of::<ArcInner<V>>())
+            + (size_of::<(K, Entry<V>)>() as u64 + 1) * 64 / 7
+            + (allocated(size_of::<BTreeLeaf<K>>()) + allocated(size_of::<BTreeInternal<K>>())) / 5
+    }
+
+    #[test]
+    fn entry_bytes_covers_each_caches_size_of_bound() {
+        use crate::fs::FsFile;
+        use crate::log::read::PackDirectory;
+        let bounds = [
+            ("blocks", entry_bound::<(u64, u64, u64), Vec<u8>>()),
+            (".dirs", entry_bound::<(u64, u64), PackDirectory>()),
+            ("handles", entry_bound::<(u64, u64), Box<dyn FsFile>>()),
+        ];
+        for (cache, bound) in bounds {
+            assert!(
+                bound <= Lru::<u8, Vec<u8>>::ENTRY_BYTES,
+                "{cache}: {bound} B per entry"
+            );
+        }
+        assert_eq!(
+            bounds.map(|b| b.1),
+            [707, 665, 585],
+            "update ENTRY_BYTES' doc"
+        );
+    }
+
+    /// Counts the drops that ran while its cache's mutex was free.
+    struct Probe {
+        cache: Arc<std::sync::OnceLock<std::sync::Weak<Lru<u8, Probe>>>>,
+        unlocked_drops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl HeapBytes for Probe {
+        fn heap_bytes(&self) -> u64 {
+            0
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let lru = self.cache.get().and_then(std::sync::Weak::upgrade);
+            if lru.is_some_and(|lru| lru.inner.try_lock().is_ok()) {
+                self.unlocked_drops
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn evicted_and_released_values_drop_outside_the_lock() {
+        // A value may be a Pack handle whose close blocks, or a big block to free.
+        let cache = Arc::new(std::sync::OnceLock::new());
+        let unlocked_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lru = Arc::new(Lru::with_max_entries(u64::MAX, 2, metrics::gauge!("lru")));
+        cache.set(Arc::downgrade(&lru)).unwrap();
+        let probe = || {
+            Ok::<_, ()>(Probe {
+                cache: cache.clone(),
+                unlocked_drops: unlocked_drops.clone(),
+            })
+        };
+        for k in 0..4 {
+            drop(lru.get_or_load(&k, probe).unwrap());
+        }
+        let count = || unlocked_drops.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(count(), 2, "two evictions");
+        lru.retain(|_| false);
+        assert_eq!(count(), 4, "two released");
     }
 
     #[test]
