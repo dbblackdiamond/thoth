@@ -35,6 +35,8 @@ pub mod names {
     /// Total time the writer waited for PK directory flushes, seconds (gauge). Stays 0 unless
     /// the last-resort write stall fires.
     pub const PK_STALL_SECONDS: &str = "thoth_pk_directory_stall_seconds";
+    /// Most frozen PK memtables seen queued for flush right after a fjall batch (gauge).
+    pub const PK_FROZEN_MEMTABLES_PEAK: &str = "thoth_pk_directory_frozen_memtables_peak";
     /// Duration of each `get`, seconds (histogram).
     pub const GET_SECONDS: &str = "thoth_get_seconds";
 }
@@ -57,6 +59,7 @@ pub(crate) struct LogMetrics {
     pub pk_seq: Gauge,
     pub pk_lag: Gauge,
     pub pk_stall_seconds: Gauge,
+    pub pk_frozen_peak: Gauge,
     pub memtable_pool: Gauge,
     pub ops_sweep_batch: Histogram,
 }
@@ -80,6 +83,7 @@ impl LogMetrics {
             pk_seq: metrics::gauge!(PK_DIRECTORY_SEQ),
             pk_lag: metrics::gauge!(PK_DIRECTORY_LAG),
             pk_stall_seconds: metrics::gauge!(PK_STALL_SECONDS),
+            pk_frozen_peak: metrics::gauge!(PK_FROZEN_MEMTABLES_PEAK),
             memtable_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Memtable.name()),
             ops_sweep_batch: metrics::histogram!(OPS_SWEEP_BATCH_ENTRIES),
         }

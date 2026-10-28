@@ -234,7 +234,7 @@ impl Writer {
             }
         }
         let (ops, pk) = (&self.shared.ops, &self.shared.pk);
-        pk.wait_for_room(&self.metrics);
+        pk.wait_for_room();
         let mut batch = ops.database().batch();
         ops.stage(
             &mut batch,
@@ -261,6 +261,12 @@ impl Writer {
         self.metrics
             .memtable_pool
             .set(self.shared.pk.memtable_bytes() as f64);
+        self.metrics
+            .pk_stall_seconds
+            .set(self.shared.pk.stall_seconds());
+        self.metrics
+            .pk_frozen_peak
+            .set(self.shared.pk.frozen_peak() as f64);
     }
 
     fn maintain(&mut self) -> Result<(), LogError> {

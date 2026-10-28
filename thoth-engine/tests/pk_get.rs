@@ -359,3 +359,42 @@ fn a_malformed_pk_directory_value_fails_the_read_as_inconsistent() {
     // Other keys still read.
     assert!(shard.get(b"other").unwrap().is_none());
 }
+
+#[test]
+fn a_rebuild_from_scratch_at_a_tiny_memtable_budget_keeps_the_frozen_queue_bounded() {
+    let mut h = harness_with(sealing_config());
+    let shard = h.open(unsynced_fs());
+    for i in 0..300 {
+        let batch: Vec<_> = (0..40)
+            .map(|j| put(&format!("pk-{i}-{j}-{}", "k".repeat(480)), &[7u8; 64]))
+            .collect();
+        append(&shard, &format!("op-{i}"), batch).unwrap();
+    }
+    drop(shard);
+    std::fs::remove_dir_all(h.root.join("derived")).unwrap();
+    h.config.memory.memtable_bytes = 64 * 1024;
+    h.config.pk_directory.memtable_queue_depth = 1;
+    // Each catch-up fjall batch (4 Batches of 40 long keys) outgrows a memtable on its own.
+    h.config.log.op_directory_catch_up_batches = 4;
+    h.config.validate().unwrap();
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open(unsynced_fs()));
+    eventually("the writer reports the PK directory", || {
+        telemetry
+            .snapshot()
+            .gauge(metric_names::PK_FROZEN_MEMTABLES_PEAK, &[])
+            .is_some()
+    });
+    let peak = telemetry
+        .snapshot()
+        .gauge(metric_names::PK_FROZEN_MEMTABLES_PEAK, &[])
+        .unwrap();
+    // The valve runs before each fjall batch; that batch may freeze one more memtable.
+    assert!(peak <= 2.0, "frozen memtables peaked at {peak}");
+    assert_eq!(
+        get(&shard, &format!("pk-299-39-{}", "k".repeat(480)))
+            .unwrap()
+            .payload,
+        [7u8; 64]
+    );
+}

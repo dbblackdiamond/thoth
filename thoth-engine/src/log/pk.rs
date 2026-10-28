@@ -8,7 +8,6 @@
 //! acknowledges, so an acknowledged Put is readable at once. `pk_directory_seq` is the Seq
 //! covered by durable runs (flushed tables): every batch rewrites the meta key, and a ring maps
 //! each batch's fjall seqno to its Seq until fjall's highest persisted seqno passes it.
-use super::metrics::LogMetrics;
 use super::LogError;
 use crate::config::EngineConfig;
 use fjall::{
@@ -16,7 +15,7 @@ use fjall::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use thoth_format::DocKey;
@@ -40,6 +39,8 @@ pub(crate) struct PkDirectory {
     pending: Mutex<VecDeque<(u64, u64)>>,
     durable: AtomicU64,
     stalled: Mutex<f64>,
+    /// Most frozen memtables seen right after a batch; `memtable_queue_depth` + 1 at most.
+    frozen_peak: AtomicUsize,
 }
 
 fn entry_key(pk: &[u8]) -> Vec<u8> {
@@ -69,6 +70,7 @@ impl PkDirectory {
             pending: Mutex::default(),
             durable: AtomicU64::new(0),
             stalled: Mutex::new(0.0),
+            frozen_peak: AtomicUsize::new(0),
         };
         if dir.applied_seq()? >= durable_hint {
             dir.durable.store(durable_hint, Ordering::Relaxed);
@@ -125,6 +127,7 @@ impl PkDirectory {
     /// Records the batch just committed (all directory writes come from one thread, so the
     /// database's last seqno is that batch's) and advances the durable watermark.
     pub fn note_committed(&self, applied_seq: u64) {
+        self.note_batch();
         let seqno = self.db.seqno().saturating_sub(1);
         self.lock_pending().push_back((seqno, applied_seq));
         self.poll_durable();
@@ -160,9 +163,25 @@ impl PkDirectory {
         self.durable.load(Ordering::Acquire)
     }
 
-    /// The last-resort valve: waits while more frozen memtables queue for flush than
-    /// `pk_directory.memtable_queue_depth`, counting the wait in the stall metric.
-    pub fn wait_for_room(&self, metrics: &LogMetrics) {
+    /// Records the frozen memtables after a fjall batch (relaxed: a statistic, orders nothing).
+    pub fn note_batch(&self) {
+        self.frozen_peak
+            .fetch_max(self.ks.sealed_memtable_count(), Ordering::Relaxed);
+    }
+
+    pub fn frozen_peak(&self) -> usize {
+        self.frozen_peak.load(Ordering::Relaxed)
+    }
+
+    /// Total seconds spent in [`PkDirectory::wait_for_room`].
+    pub fn stall_seconds(&self) -> f64 {
+        *self.stalled.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The last-resort valve, before every fjall batch (commits and catch-up): waits while more
+    /// frozen memtables queue for flush than `pk_directory.memtable_queue_depth`, counting the
+    /// wait in [`PkDirectory::stall_seconds`].
+    pub fn wait_for_room(&self) {
         let started = Instant::now();
         let mut waited = false;
         while self.ks.sealed_memtable_count() > self.queue_depth {
@@ -172,7 +191,6 @@ impl PkDirectory {
         if waited {
             let mut total = self.stalled.lock().unwrap_or_else(|p| p.into_inner());
             *total += started.elapsed().as_secs_f64();
-            metrics.pk_stall_seconds.set(*total);
             tracing::warn!(
                 seconds = started.elapsed().as_secs_f64(),
                 "PK directory write stall: flushes are behind"

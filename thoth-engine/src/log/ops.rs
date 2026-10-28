@@ -279,6 +279,7 @@ pub(crate) fn catch_up(
             if c.batches == 0 {
                 return Ok(());
             }
+            pk.wait_for_room();
             let mut batch = ops.database().batch();
             if let Some(seq) = c.ops_seq {
                 let outcomes: Vec<_> = c
@@ -292,7 +293,9 @@ pub(crate) fn catch_up(
                 pk.stage(&mut batch, &c.writes, seq);
             }
             *c = Chunk::default();
-            ops.commit(batch)
+            ops.commit(batch)?;
+            pk.note_batch();
+            Ok(())
         };
         let mut c = Chunk::default();
         let mut start = None;
