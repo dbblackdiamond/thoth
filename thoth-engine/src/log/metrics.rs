@@ -42,6 +42,16 @@ pub mod names {
     pub const PK_FROZEN_MEMTABLES_PEAK: &str = "thoth_pk_directory_frozen_memtables_peak";
     /// Duration of each `get`, seconds (histogram).
     pub const GET_SECONDS: &str = "thoth_get_seconds";
+    /// Canonical compactions published (counter).
+    pub const COMPACTION_RUNS: &str = "thoth_compaction_runs_total";
+    /// Compactions abandoned because the compaction pool was full (counter).
+    pub const COMPACTION_BACKOFFS: &str = "thoth_compaction_backoffs_total";
+    /// Bytes of the Packs compactions replaced (counter).
+    pub const COMPACTION_BYTES_IN: &str = "thoth_compaction_bytes_in_total";
+    /// Bytes of the Packs compactions wrote (counter).
+    pub const COMPACTION_BYTES_OUT: &str = "thoth_compaction_bytes_out_total";
+    /// Dead revisions over Puts in the last compaction's inputs (gauge).
+    pub const COMPACTION_DEAD_RATIO: &str = "thoth_compaction_dead_ratio";
 }
 
 #[derive(Clone)]
@@ -52,8 +62,6 @@ pub(crate) struct LogMetrics {
     pub syncs: Counter,
     pub sync_micros: Counter,
     pub active_bytes: Gauge,
-    /// Seal working buffers are charged to the compaction pool: sealing is a canonical rewrite.
-    pub seal_pool: Gauge,
     pub seal_peak: Gauge,
     pub seals: Counter,
     pub ops_swept: Counter,
@@ -75,7 +83,6 @@ impl LogMetrics {
             syncs: metrics::counter!(SYNCS),
             sync_micros: metrics::counter!(SYNC_MICROS),
             active_bytes: metrics::gauge!(ACTIVE_BYTES),
-            seal_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
             seal_peak: metrics::gauge!(SEAL_PEAK_BYTES),
             seals: metrics::counter!(SEALS),
             ops_swept: metrics::counter!(OPS_SWEPT),
@@ -92,46 +99,63 @@ impl LogMetrics {
 /// A hard budget of units (bytes or Batches). Acquiring waits until enough units are free; the
 /// gauge reports the units held. One per [`super::Engine`], shared by its Shards. Fair: the
 /// semaphore serves waiters first come first served, whichever Shard they belong to.
+///
+/// The semaphore counts granules of `granule` units, the smallest that keeps the whole budget
+/// within the `u32` permits one request may take, so any budget works (4 GiB and more of
+/// bytes included). A request rounds up to whole granules; below 4 Gi units a granule is 1.
 #[derive(Clone)]
 pub(crate) struct Budget {
     sem: Arc<Semaphore>,
     total: u64,
+    granule: u64,
+    granules: u64,
     gauge: Gauge,
 }
 
 impl Budget {
     pub fn new(total: u64, gauge: Gauge) -> Self {
-        let total = total.min(Semaphore::MAX_PERMITS as u64);
+        let granule = total.div_ceil(u64::from(u32::MAX)).max(1);
+        let granules = total.div_ceil(granule);
         let budget = Self {
-            sem: Arc::new(Semaphore::new(total as usize)),
+            sem: Arc::new(Semaphore::new(granules as usize)),
             total,
+            granule,
+            granules,
             gauge,
         };
         budget.report();
         budget
     }
 
+    /// Granules for `units`, at most the whole budget.
+    fn granules(&self, units: u64) -> u32 {
+        units.div_ceil(self.granule).min(self.granules) as u32
+    }
+
     /// Holds `units`, capped at the whole budget so one maximal Batch always fits.
     pub async fn acquire(&self, units: u64) -> OwnedSemaphorePermit {
-        let units = units.min(self.total).min(u32::MAX as u64) as u32;
         let permit = Arc::clone(&self.sem)
-            .acquire_many_owned(units)
+            .acquire_many_owned(self.granules(units))
             .await
             .expect("the semaphore is never closed");
         self.report();
         permit
     }
 
-    /// Holds `units` if they are free right now.
+    /// Holds `units` if they are free right now; more than the whole budget never fits.
     pub fn try_acquire(&self, units: u64) -> Option<OwnedSemaphorePermit> {
-        let units = u32::try_from(units).ok()?;
-        let permit = Arc::clone(&self.sem).try_acquire_many_owned(units).ok()?;
+        if units > self.total {
+            return None;
+        }
+        let permit = Arc::clone(&self.sem)
+            .try_acquire_many_owned(self.granules(units))
+            .ok()?;
         self.report();
         Some(permit)
     }
 
     pub fn report(&self) {
-        self.gauge
-            .set((self.total - self.sem.available_permits() as u64) as f64);
+        let held = (self.granules - self.sem.available_permits() as u64) * self.granule;
+        self.gauge.set(held.min(self.total) as f64);
     }
 }

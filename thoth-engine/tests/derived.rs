@@ -466,21 +466,24 @@ fn concurrent_seals_and_derived_publishes_keep_every_read_working() {
     let worker = DerivedWorker::start(deriver(&h, &shard, vec![]), &h.config);
     for round in 0..40 {
         let i = round % 10;
+        let payload = encode_payload(&[(0, Value::Text(format!("v{round} ").repeat(30)))]);
         append(
             &shard,
             &format!("op-{round}"),
-            vec![put(
-                &format!("pk-{i}"),
-                format!("v{round} ").repeat(30).as_bytes(),
-            )],
+            vec![put(&format!("pk-{i}"), &payload)],
         )
         .unwrap();
         let got = shard.get(format!("pk-{i}").as_bytes()).unwrap().unwrap();
-        assert!(got.payload.starts_with(format!("v{round} ").as_bytes()));
+        assert_eq!(got.payload, payload);
         let view = shard.pin();
         assert!(view.manifest().segment_coverage() <= view.manifest().canonical_checkpoint());
     }
     drop(worker);
+    seal_now(&h, &shard);
+    let mut d = deriver(&h, &shard, vec![]);
+    until_idle(&mut d);
+    check_projections(&shard);
+    check_rowsets_hold_every_current_revision(&shard);
 }
 
 #[test]
@@ -585,4 +588,325 @@ fn a_sealed_range_without_puts_gets_an_empty_rowset_and_a_chunk_without_files() 
     assert_eq!(rowset.doc_keys, 0);
     assert!(shard.derived_files().rowset(rowset).unwrap().is_empty());
     check_rowsets(&shard, false);
+}
+
+mod review {
+    //! Tests from the ds2.5 review: findings 8-10 and 12, and paths whose mutations survived.
+    use super::*;
+    use thoth_engine::derived::DerivedError;
+    use thoth_engine::manifest::{rowset_path, ManifestDelta, ProjectionChunk};
+
+    fn one_put_per_batch(n: usize, with_field_1_until: usize) -> Vec<Vec<Mutation>> {
+        (0..n)
+            .map(|i| {
+                let mut fields: BTreeMap<u16, Value> =
+                    [(0, Value::Text(format!("{i} ").repeat(40)))].into();
+                if i < with_field_1_until {
+                    fields.insert(1, Value::Integer((i as i64).into()));
+                }
+                vec![Mutation::Put {
+                    pk: (i % 50) as u8,
+                    fields,
+                    dense: None,
+                    sparse: None,
+                }]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_leftover_staging_file_does_not_block_the_next_build() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        ingest(&h, &shard, &upserting_batches(10));
+        let mut d = deriver(&h, &shard, vec![]);
+        // A failed build whose cleanup did not run left the next Rowset's staging behind.
+        std::fs::write(h.root.join(format!("{}.tmp", rowset_path(1))), b"stale").unwrap();
+        assert!(matches!(d.step().unwrap(), Step::Built { .. }));
+        check_rowsets(&shard, false);
+    }
+
+    #[test]
+    fn a_deriver_outliving_its_shard_publishes_nothing() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        ingest(&h, &shard, &upserting_batches(10));
+        let (blocking, entered, release) = BlockingBuilder::new();
+        let mut d = deriver(&h, &shard, vec![blocking]);
+        let step = std::thread::spawn(move || d.step());
+        entered.recv().unwrap();
+        drop(shard);
+        release.send(()).unwrap();
+        let result = join_within(step, "the step ends");
+        assert!(matches!(result, Err(DerivedError::Closed)), "{result:?}");
+        // The stale step held the Shard's directories until it returned; now it reopens.
+        let reopened = h.open_real();
+        assert_eq!(
+            reopened.pin().manifest().segment_coverage(),
+            0,
+            "nothing published"
+        );
+    }
+
+    #[test]
+    fn builders_get_the_worker_share_less_the_workers_own_buffers() {
+        let h = harness_with(derived_config(2));
+        let shard = h.open_real();
+        ingest(&h, &shard, &upserting_batches(40));
+        let b = RecordingBuilder::new(1);
+        let mut d = deriver(&h, &shard, vec![Arc::new(Shared(b.clone()))]);
+        until_idle(&mut d);
+        let c = &h.config;
+        // The Rowset write buffer and a block's compressed and raw copies, plus the Projection
+        // chunk and its encoding while building from a Pack.
+        let own = 3 * c.pack.block_target_max_bytes;
+        let worker = c.memory.index_build_worker_bytes;
+        let builds = b.builds.lock().unwrap();
+        assert!(builds.iter().any(|x| x.tier > 0));
+        for x in builds.iter() {
+            let expected = match x.tier {
+                0 => worker - 2 * c.projection.chunk_bytes - own,
+                _ => worker - own,
+            };
+            assert_eq!(x.memory_bytes, expected, "tier {}", x.tier);
+        }
+    }
+
+    #[test]
+    fn derived_gauges_carry_the_shard_label_and_report_the_published_state() {
+        let h = harness_with(derived_config(2));
+        let telemetry = Telemetry::new();
+        let shard = telemetry.in_scope(|| h.open_real());
+        ingest(&h, &shard, &upserting_batches(40));
+        let mut d = telemetry.in_scope(|| deriver(&h, &shard, vec![]));
+        until_idle(&mut d);
+        let m = shard.pin().manifest().clone();
+        let snap = telemetry.snapshot();
+        let label = [("shard", "7.c011.3")];
+        assert_eq!(
+            snap.gauge(metric_names::PROJECTION_SEQ, &label),
+            Some(m.canonical_checkpoint() as f64)
+        );
+        assert_eq!(snap.gauge(metric_names::PROJECTION_LAG, &label), Some(0.0));
+        assert_eq!(
+            snap.gauge(metric_names::SEGMENTS, &label),
+            Some(m.segments.len() as f64)
+        );
+    }
+
+    #[test]
+    fn small_chunks_split_a_range_without_gaps_or_overlaps() {
+        let mut c = derived_config(64);
+        c.projection.chunk_bytes = 2048;
+        let h = harness_with(c);
+        let shard = h.open_real();
+        ingest(&h, &shard, &one_put_per_batch(60, 60));
+        let mut d = deriver(&h, &shard, vec![]);
+        until_idle(&mut d);
+        let m = shard.pin().manifest().clone();
+        assert!(
+            m.projections.len() > m.segments.len(),
+            "chunks split ranges"
+        );
+        let mut next = 1;
+        for chunk in &m.projections {
+            assert_eq!(chunk.first_seq, next);
+            next = chunk.last_seq + 1;
+        }
+        check_projections(&shard);
+    }
+
+    #[test]
+    fn a_field_that_stops_appearing_stays_covered() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        ingest(&h, &shard, &one_put_per_batch(80, 10));
+        let mut d = deriver(&h, &shard, vec![]);
+        until_idle(&mut d);
+        let m = shard.pin().manifest().clone();
+        assert!(m.segments.len() >= 2);
+        assert!(!m.projections.last().unwrap().fields.contains(&1));
+        assert_eq!(m.projection_coverage(1), m.canonical_checkpoint());
+    }
+
+    #[test]
+    fn the_dense_layout_starts_exactly_at_the_fill_threshold() {
+        for (min_fill, layout) in [
+            (2.0 / 3.0, VectorLayout::Dense),
+            (2.0 / 3.0 + f64::EPSILON, VectorLayout::Sparse),
+        ] {
+            let mut c = derived_config(64);
+            c.projection.dense_vector_min_fill = min_fill;
+            let h = harness_with(c);
+            let shard = h.open_real();
+            // Three Puts, the middle one without the vector: 2 rows over a span of 3.
+            let put = |pk: u8, dense| Mutation::Put {
+                pk,
+                fields: BTreeMap::new(),
+                dense,
+                sparse: None,
+            };
+            ingest(
+                &h,
+                &shard,
+                &[vec![
+                    put(1, Some(vec![1.0; 4])),
+                    put(2, None),
+                    put(3, Some(vec![3.0; 4])),
+                ]],
+            );
+            let mut d = deriver(&h, &shard, vec![]);
+            until_idle(&mut d);
+            let m = shard.pin().manifest().clone();
+            let v = shard
+                .derived_files()
+                .vectors(&m.projections[0], DENSE)
+                .unwrap()
+                .unwrap();
+            assert_eq!(v.layout(), layout, "min fill {min_fill}");
+        }
+    }
+
+    #[test]
+    fn new_ids_stay_above_rowset_files_already_on_disk() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        ingest(&h, &shard, &upserting_batches(10));
+        let stray = h.root.join(rowset_path(50));
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, b"left by a crashed build").unwrap();
+        let mut d = deriver(&h, &shard, vec![]);
+        d.step().unwrap();
+        assert_eq!(shard.pin().manifest().segments[0].segment_id, 51);
+    }
+
+    #[test]
+    fn projections_ahead_of_segments_are_inconsistent() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        ingest(&h, &shard, &upserting_batches(10));
+        let last = shard.packs()[0].last_seq;
+        shard
+            .publish(ManifestDelta {
+                add_projections: vec![ProjectionChunk {
+                    first_seq: 1,
+                    last_seq: last,
+                    first_put_seq: 1,
+                    fields: vec![],
+                    vector_fields: vec![],
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut d = deriver(&h, &shard, vec![]);
+        assert!(matches!(d.step(), Err(DerivedError::Inconsistent(_))));
+    }
+
+    #[test]
+    fn merges_respect_the_rowset_size_limit_and_tiers() {
+        // Two tier-0 Segments whose Rowsets together exceed the limit never merge.
+        let mut c = derived_config(2);
+        // Measure the tier-0 Rowsets with merges out of reach.
+        let h0 = harness_with(derived_config(64));
+        let shard = h0.open_real();
+        ingest(&h0, &shard, &one_put_per_batch(60, 0));
+        let sizes: Vec<u64> = {
+            let mut d = deriver(&h0, &shard, vec![]);
+            until_idle(&mut d);
+            shard
+                .pin()
+                .manifest()
+                .rowsets
+                .iter()
+                .map(|r| r.doc_keys)
+                .collect()
+        };
+        let biggest_pair = sizes.windows(2).map(|w| w[0] + w[1]).min().unwrap();
+        c.segments.max_rowset_doc_keys = biggest_pair - 1;
+        let h = harness_with(c);
+        let shard = h.open_real();
+        ingest(&h, &shard, &one_put_per_batch(60, 0));
+        let mut d = deriver(&h, &shard, vec![]);
+        let steps = until_idle(&mut d);
+        assert!(
+            steps.iter().all(|s| matches!(s, Step::Built { .. })),
+            "{steps:?}"
+        );
+
+        // A tier-1 Segment next to a tier-0 one does not merge at fan-in 2.
+        let h = harness_with(derived_config(2));
+        let shard = h.open_real();
+        for p in 0..3u8 {
+            let batch = &one_put_per_batch(1, 0)[0];
+            append(
+                &shard,
+                &format!("t-{p}"),
+                batch.iter().map(record).collect(),
+            )
+            .unwrap();
+            seal_now(&h, &shard);
+        }
+        let packs = shard.packs().len();
+        assert_eq!(packs, 3);
+        let mut d = deriver(&h, &shard, vec![]);
+        until_idle(&mut d);
+        let tiers: Vec<u32> = shard
+            .pin()
+            .manifest()
+            .segments
+            .iter()
+            .map(|s| s.tier)
+            .collect();
+        assert_eq!(tiers, vec![1, 0]);
+    }
+
+    #[test]
+    fn pause_waits_for_the_step_in_progress() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        ingest(&h, &shard, &upserting_batches(10));
+        let (blocking, entered, release) = BlockingBuilder::new();
+        let worker = Arc::new(DerivedWorker::start(
+            deriver(&h, &shard, vec![blocking]),
+            &h.config,
+        ));
+        entered.recv().unwrap();
+        let w = worker.clone();
+        let pause = std::thread::spawn(move || w.pause());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !pause.is_finished(),
+            "pause returned while a step was running"
+        );
+        release.send(()).unwrap();
+        join_within(pause, "pause returns once the step ends");
+        assert!(
+            shard.pin().manifest().segment_coverage() > 0,
+            "the step finished"
+        );
+        drop(release);
+    }
+
+    #[test]
+    fn a_derived_file_of_another_rowset_or_chunk_is_corrupt() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        ingest(&h, &shard, &one_put_per_batch(80, 80));
+        let mut d = deriver(&h, &shard, vec![]);
+        until_idle(&mut d);
+        let m = shard.pin().manifest().clone();
+        assert!(m.rowsets.len() >= 2 && m.projections.len() >= 2);
+        let (a, b) = (&m.rowsets[0], &m.rowsets[1]);
+        std::fs::copy(h.root.join(a.path()), h.root.join(b.path())).unwrap();
+        assert!(matches!(
+            shard.derived_files().rowset(b),
+            Err(DerivedError::Corrupt { .. })
+        ));
+        let (c0, c1) = (&m.projections[0], &m.projections[1]);
+        std::fs::copy(h.root.join(c0.field_path(0)), h.root.join(c1.field_path(0))).unwrap();
+        assert!(matches!(
+            shard.derived_files().field(c1, 0),
+            Err(DerivedError::Corrupt { .. })
+        ));
+    }
 }
