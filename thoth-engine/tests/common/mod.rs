@@ -389,15 +389,50 @@ pub fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
     }
 }
 
-/// The real filesystem, counting the bytes read from each path.
+/// The real filesystem, counting the bytes read from each path and the read handles open.
 #[derive(Default)]
 pub struct ReadCountingFs {
     read: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+    open: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+    opens: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
 }
 
 impl ReadCountingFs {
+    /// Read handles ever opened on files with extension `ext`.
+    pub fn opens(&self, ext: &str) -> u64 {
+        let opens = self.opens.lock().unwrap();
+        opens
+            .iter()
+            .filter(|(p, _)| p.extension().is_some_and(|e| e == ext))
+            .map(|(_, n)| n)
+            .sum()
+    }
+
     pub fn bytes_read(&self, path: &Path) -> u64 {
         self.read.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    /// Bytes read from every path under `dir`.
+    pub fn bytes_read_under(&self, dir: &Path) -> u64 {
+        let read = self.read.lock().unwrap();
+        read.iter()
+            .filter(|(p, _)| p.starts_with(dir))
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    /// Read handles open now on `path`.
+    pub fn open_handles_at(&self, path: &Path) -> u64 {
+        self.open.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    /// Read handles open now on files with extension `ext`.
+    pub fn open_handles(&self, ext: &str) -> u64 {
+        let open = self.open.lock().unwrap();
+        open.iter()
+            .filter(|(p, _)| p.extension().is_some_and(|e| e == ext))
+            .map(|(_, n)| n)
+            .sum()
     }
 }
 
@@ -405,6 +440,13 @@ struct CountedFile {
     inner: Box<dyn FsFile>,
     path: PathBuf,
     read: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+    open: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+}
+
+impl Drop for CountedFile {
+    fn drop(&mut self) {
+        *self.open.lock().unwrap().get_mut(&self.path).unwrap() -= 1;
+    }
 }
 
 impl Fs for ReadCountingFs {
@@ -412,10 +454,15 @@ impl Fs for ReadCountingFs {
         thoth_engine::fs::RealFs.create(path)
     }
     fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        let inner = thoth_engine::fs::RealFs.open(path)?;
+        for count in [&self.open, &self.opens] {
+            *count.lock().unwrap().entry(path.to_owned()).or_default() += 1;
+        }
         Ok(Box::new(CountedFile {
-            inner: thoth_engine::fs::RealFs.open(path)?,
+            inner,
             path: path.to_owned(),
             read: self.read.clone(),
+            open: self.open.clone(),
         }))
     }
     fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {

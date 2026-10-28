@@ -526,6 +526,13 @@ impl Compactor {
                 return Err(e);
             }
         };
+        debug_assert!(
+            self.shared.manifests.current().is_none_or(|c| {
+                ids.iter().all(|id| *id < c.active_pack_id)
+                    && c.packs.iter().all(|p| !ids.contains(&p.pack_id))
+            }),
+            "compaction output ids must be fresh: the read caches key Packs by id (P6)"
+        );
         let staged = self.shared.manifests.stage(&ids);
         let oldest = m.packs.first().map(|p| p.pack_id) == inputs.first().map(|p| p.pack_id);
         let result = self.write_outputs(&inputs, &ids, oldest, working);
@@ -563,6 +570,9 @@ impl Compactor {
             add_packs: outputs.iter().map(|b| b.info.clone()).collect(),
             ..Default::default()
         })?;
+        // After the view swap: no get can resolve to an input again (it reads under the view
+        // guard, which the swap's write lock waited out), so the eviction is final (CC8).
+        (self.shared.engine.caches).evict_packs(self.shared.cache_tag, &report.inputs);
         drop(staged);
         report.outputs = outputs.into_iter().map(|b| b.info).collect();
         report.bytes_out = report.outputs.iter().map(|p| p.bytes).sum();
