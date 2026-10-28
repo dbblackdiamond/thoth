@@ -68,6 +68,9 @@ pub enum LogError {
     OpDirectory(#[from] fjall::Error),
     #[error(transparent)]
     Manifest(#[from] ManifestError),
+    /// The writer stopped (it panicked, or the Shard is closing).
+    #[error("{0}")]
+    WriterStopped(String),
 }
 
 /// Why a Batch was not acknowledged.
@@ -80,6 +83,9 @@ pub enum AppendError {
     BatchBytesTooLarge { bytes: usize },
     #[error("BatchStart and BatchCommit are framing written by the log, not mutations")]
     NotAMutation,
+    /// Every Batch needs an Op id, so a retry can be recognised.
+    #[error("the op id is empty")]
+    EmptyOpId,
     /// The Op id is remembered with different content.
     #[error("op id already used for a batch with different content")]
     OpIdConflict,
@@ -157,15 +163,23 @@ impl Shared {
     /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, then the
     /// committed prefix of the active log.
     fn replay(&self, from_seq: u64, mut visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
-        let view = self.view();
-        let committed = self.committed();
+        // Snapshot under the lock, read without it, so a long replay never holds up a seal. The
+        // pin keeps the Packs from GC; the handle keeps reading this active log after a seal
+        // renames a new one over it.
+        let (snapshot, active, committed) = {
+            let view = self.view();
+            (
+                view.snapshot.clone(),
+                Arc::clone(&view.active),
+                self.committed(),
+            )
+        };
         let mut filtered = |r: &LogRecord| {
             if r.seq >= from_seq {
                 visit(r)
             }
         };
-        for p in view
-            .snapshot
+        for p in snapshot
             .manifest()
             .packs
             .iter()
@@ -179,7 +193,7 @@ impl Shared {
         }
         if committed.seq >= from_seq {
             active::scan(
-                &*view.active,
+                &*active,
                 &self.paths.active,
                 committed.len,
                 self.read_chunk,
@@ -204,6 +218,9 @@ struct Prepared {
 /// Checks the batch limits and encodes the mutations. The payload hash is over the frames at
 /// Seq 0, so it identifies the content independent of where it lands in the log.
 fn prepare(op_id: Vec<u8>, mutations: Vec<RecordBody>) -> Result<Prepared, AppendError> {
+    if op_id.is_empty() {
+        return Err(AppendError::EmptyOpId);
+    }
     if op_id.len() > MAX_OP_ID_BYTES {
         return Err(AppendError::Refused(FormatError::OpIdTooLarge {
             len: op_id.len(),
@@ -299,15 +316,29 @@ impl Shard {
             }
             active::create(&*fs, &paths.docs, &base)?;
         }
+        let ops = ops::OpDirectory::open(&root.join("derived").join("directories"), &config)?;
+        // Read before recovery may cut anything: a tail the directory saw acknowledged is damage,
+        // not a torn write. The PK directory's applied Seq is written in the same fjall batches.
+        let acknowledged = ops.applied_seq()?;
         let index_stride = config.pack.block_target_min_bytes;
-        let mut recovered =
-            active::recover(&*fs, &paths.active, &identity, read_chunk, index_stride)?;
-        let on_disk = pack::open_packs(&*fs, &paths.segments, &identity, recovered.header.pack_id)?;
+        let scanned = active::scan_active(
+            &*fs,
+            &paths.active,
+            &identity,
+            read_chunk,
+            index_stride,
+            acknowledged,
+        )?;
+        let (on_disk, leftovers) =
+            pack::open_packs(&*fs, &paths.segments, &identity, scanned.header())?;
         let manifests = ManifestStore::open(Arc::clone(&fs), root, identity)?;
-        let manifest = reconcile(&manifests, on_disk, &recovered, &paths)?;
+        // Every check passes before the log or the segments are modified. Publishing first is
+        // safe: the manifest names only the committed prefix that the cut keeps.
+        let manifest = reconcile(&manifests, on_disk, scanned.recovered(), &paths)?;
+        pack::remove_leftovers(&*fs, &paths.segments, &leftovers)?;
+        let mut recovered = scanned.cut()?;
         let active: Arc<dyn FsFile> = Arc::from(fs.open(&paths.active)?);
 
-        let ops = ops::OpDirectory::open(&root.join("derived").join("directories"), &config)?;
         let pk = pk::PkDirectory::open(
             ops.database(),
             &config,
@@ -345,7 +376,11 @@ impl Shard {
             caches,
             clock,
         });
-        ops::catch_up(&shared, identity.shard_id)?;
+        ops::catch_up(
+            &shared,
+            identity.shard_id,
+            config.log.op_directory_catch_up_batches as usize,
+        )?;
         // Not fatal: garbage left behind costs disk until the next run, which recomputes.
         if let Err(error) = shared.manifests.gc() {
             tracing::warn!(%error, "manifest GC on open failed");
@@ -382,16 +417,20 @@ impl Shard {
     /// Appends one Batch and resolves once it is durable. A retry with the same Op id and the
     /// same content inside the retention window returns the recorded outcome without appending;
     /// a retry while the first attempt is in flight waits for it.
+    ///
+    /// Any record but the `BatchStart`/`BatchCommit` framing is accepted, including the engine's
+    /// own Delete job records (`DeleteDocKeys`, `DeleteJobDone`): the delete worker (ds2.8)
+    /// appends them through this same path. Gating client batches is the caller's job.
     pub async fn append_batch(
         &self,
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
     ) -> Result<Ack, AppendError> {
         let prepared = prepare(op_id, mutations)?;
-        let permits = (
-            self.backlog.acquire(1).await,
-            self.ingest.acquire(prepared.frames.len() as u64).await,
-        );
+        // Bytes first: a Batch waiting for bytes holds no backlog unit, so the backlog counts only
+        // Batches whose bytes are reserved (L10).
+        let bytes = self.ingest.acquire(prepared.frames.len() as u64).await;
+        let permits = (self.backlog.acquire(1).await, bytes);
         let now = self.shared.clock.now_ms();
         let rx = match self
             .shared
@@ -401,6 +440,8 @@ impl Shard {
             ops::Admission::Recorded(ack) => return Ok(ack),
             ops::Admission::Wait(rx) => {
                 drop(permits);
+                self.backlog.report();
+                self.ingest.report();
                 rx
             }
             ops::Admission::Submit(rx) => {
@@ -460,16 +501,16 @@ impl Shard {
     }
 
     /// Visits every committed record with `seq >= from_seq` in Seq order, for rebuilding derived
-    /// state. A seal waits for a running replay; commits do not.
+    /// state. It reads a snapshot taken when it starts, so it never holds up commits or seals.
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
         self.shared.replay(from_seq, visit)
     }
 }
 
 fn writer_gone() -> AppendError {
-    AppendError::Failed(Arc::new(LogError::Fs(FsError::Io(std::io::Error::other(
-        "the canonical log writer has stopped",
-    )))))
+    AppendError::Failed(Arc::new(LogError::WriterStopped(
+        "the canonical log writer has stopped".into(),
+    )))
 }
 
 impl Drop for Shard {
@@ -561,7 +602,10 @@ fn check_contiguous(
         if p.first_seq != next {
             return Err(LogError::Inconsistent {
                 path: pack::pack_path(&paths.segments, p.pack_id),
-                reason: format!("Pack starts at Seq {} but {next} was expected", p.first_seq),
+                reason: format!(
+                    "Pack {} starts at Seq {} but {next} was expected",
+                    p.pack_id, p.first_seq
+                ),
             });
         }
         next = p.last_seq + 1;

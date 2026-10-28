@@ -69,7 +69,10 @@ enum Fault {
 struct State {
     counts: HashMap<OpKind, u64>,
     faults: HashMap<(OpKind, u64), Fault>,
-    armed: HashSet<String>,
+    /// Crash point name -> the hit (1-based, counted from creation) that cuts the power.
+    armed: HashMap<String, u64>,
+    /// Calls per crash point name.
+    point_hits: HashMap<String, u64>,
     seen: Vec<String>,
     crashed: bool,
     recovered: bool,
@@ -248,7 +251,24 @@ impl FaultFs {
 
     /// The next [`Fs::crash_point`] call with this name cuts the power.
     pub fn arm_crash_point(&self, name: &str) {
-        self.shared.state().armed.insert(name.to_owned());
+        let mut state = self.shared.state();
+        let next = state.point_hits.get(name).copied().unwrap_or(0) + 1;
+        state.armed.insert(name.to_owned(), next);
+    }
+
+    /// The `nth` call (1-based, counted from creation) of the crash point `name` cuts the power.
+    pub fn arm_crash_point_at(&self, name: &str, nth: u64) {
+        self.shared.state().armed.insert(name.to_owned(), nth);
+    }
+
+    /// How many times the crash point `name` has been reached.
+    pub fn crash_point_hits(&self, name: &str) -> u64 {
+        self.shared
+            .state()
+            .point_hits
+            .get(name)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Crash point names hit so far, in first-hit order: run once to enumerate a protocol's
@@ -433,7 +453,16 @@ impl Fs for FaultFs {
         if !state.seen.iter().any(|s| s == name) {
             state.seen.push(name.to_owned());
         }
-        if state.crashed || state.armed.remove(name) {
+        let hit = {
+            let hits = state.point_hits.entry(name.to_owned()).or_default();
+            *hits += 1;
+            *hits
+        };
+        let armed = state.armed.get(name) == Some(&hit);
+        if armed {
+            state.armed.remove(name);
+        }
+        if state.crashed || armed {
             tracing::warn!(name, "fault injected: power cut at crash point");
             state.crashed = true;
             return Err(FsError::Crashed);

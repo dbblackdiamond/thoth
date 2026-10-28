@@ -411,3 +411,62 @@ fn opening_another_shards_files_or_packs_without_an_active_log_is_refused() {
         "{err:?}"
     );
 }
+
+#[test]
+fn damage_to_an_acknowledged_tail_batch_refuses_to_open_instead_of_cutting_it() {
+    let h = harness();
+    let shard = h.open_real();
+    append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
+    append(&shard, "op-2", vec![put("b", b"2")]).unwrap();
+    drop(shard);
+    // A flipped bit in the last BatchCommit has no valid frame after it: it reads as a torn tail,
+    // but the Operation directory knows that Batch was acknowledged.
+    let mut bytes = std::fs::read(h.active_log()).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    std::fs::write(h.active_log(), &bytes).unwrap();
+
+    let err = h.try_open(Arc::new(RealFs)).err().expect("open refuses");
+    assert!(matches!(err, LogError::Inconsistent { .. }), "{err}");
+    assert_eq!(
+        std::fs::read(h.active_log()).unwrap(),
+        bytes,
+        "nothing truncated"
+    );
+}
+
+#[test]
+fn a_writer_panic_fails_every_waiter_instead_of_hanging() {
+    let h = harness();
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open(gate_fs.clone())));
+    gate.close();
+    let first = spawn_append(&shard, "op-0".into());
+    gate.wait_for_blocked(1);
+    let queued: Vec<_> = (1..3)
+        .map(|i| spawn_append(&shard, format!("op-{i}")))
+        .collect();
+    eventually("two batches queued behind the held sync", || {
+        telemetry
+            .snapshot()
+            .gauge(metric_names::BACKLOG_BATCHES, &[])
+            == Some(3.0)
+    });
+    // A duplicate of the held Batch waits on it. If it is admitted only after the panic, it is
+    // failed by the dead writer instead: the outcome is the same.
+    let duplicate = spawn_append(&shard, "op-0".into());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    gate.open_panicking();
+    for t in [first, duplicate].into_iter().chain(queued) {
+        let result = join_within(t, "a waiter of the panicked writer");
+        assert!(matches!(result, Err(AppendError::Failed(_))), "{result:?}");
+    }
+    let later = spawn_append(&shard, "op-9".into());
+    assert!(matches!(
+        join_within(later, "an append after the panic"),
+        Err(AppendError::Failed(_))
+    ));
+    let closing = std::thread::spawn(move || drop(shard));
+    join_within(closing, "closing the Shard");
+}

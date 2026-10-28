@@ -174,6 +174,7 @@ pub struct Gate {
 struct GateState {
     closed: bool,
     fail: bool,
+    panic: bool,
     /// Syncs currently blocked at the gate.
     waiting: usize,
 }
@@ -190,12 +191,22 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    /// Waits until `n` syncs are blocked at the gate.
-    pub fn wait_for_blocked(&self, n: usize) {
+    /// Opens the gate so that the held syncs panic, as an engine bug would.
+    pub fn open_panicking(&self) {
         let mut s = self.state.lock().unwrap();
-        while s.waiting < n {
-            s = self.changed.wait(s).unwrap();
-        }
+        s.closed = false;
+        s.panic = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until `n` syncs are blocked at the gate, failing the test after five seconds.
+    pub fn wait_for_blocked(&self, n: usize) {
+        eventually("syncs blocked at the gate", || self.blocked() >= n);
+    }
+
+    /// Syncs blocked at the gate now.
+    pub fn blocked(&self) -> usize {
+        self.state.lock().unwrap().waiting
     }
 
     fn pass(&self) -> Result<(), thoth_engine::fs::FsError> {
@@ -206,6 +217,10 @@ impl Gate {
             s = self.changed.wait(s).unwrap();
         }
         s.waiting -= 1;
+        if s.panic {
+            drop(s);
+            panic!("gate panicked the sync");
+        }
         if s.fail {
             Err(std::io::Error::other("gate failed the sync").into())
         } else {
@@ -222,6 +237,21 @@ impl GateFs {
                 inner,
                 gate: gate.clone(),
                 skip_sync: false,
+            }),
+            gate,
+        )
+    }
+}
+
+impl GateFs {
+    /// A gate over the real filesystem that skips real syncs, for under a [`FaultFs`].
+    pub fn unsynced() -> (Arc<Self>, Arc<Gate>) {
+        let gate = Arc::new(Gate::default());
+        (
+            Arc::new(Self {
+                inner: Arc::new(RealFs),
+                gate: gate.clone(),
+                skip_sync: true,
             }),
             gate,
         )
@@ -313,6 +343,12 @@ impl FsFile for GateFile {
         }
         self.inner.sync_all()
     }
+}
+
+/// Joins `thread`, failing the test if it has not finished within five seconds.
+pub fn join_within<T>(thread: std::thread::JoinHandle<T>, what: &str) -> T {
+    eventually(what, || thread.is_finished());
+    thread.join().unwrap()
 }
 
 /// Polls `cond` until it holds, failing the test after five seconds.

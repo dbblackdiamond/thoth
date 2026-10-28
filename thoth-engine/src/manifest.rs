@@ -240,6 +240,21 @@ impl Snapshot {
     }
 }
 
+impl Clone for Snapshot {
+    fn clone(&self) -> Self {
+        let id = self.manifest.manifest_id;
+        lock(&self.pins)
+            .by_id
+            .get_mut(&id)
+            .expect("a live Snapshot holds its pin")
+            .0 += 1;
+        Self {
+            manifest: Arc::clone(&self.manifest),
+            pins: Arc::clone(&self.pins),
+        }
+    }
+}
+
 impl Drop for Snapshot {
     fn drop(&mut self) {
         let mut pins = lock(&self.pins);
