@@ -1,0 +1,452 @@
+//! Sealing off the writer thread (L7): the writer rotates the active log and keeps acknowledging
+//! Batches while a background worker seals the old log into a Pack.
+mod common;
+use common::*;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use thoth_engine::config::EngineConfig;
+use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind};
+use thoth_engine::log::{metric_names, AppendError, Shard};
+use thoth_engine::telemetry::Telemetry;
+
+fn seal_config() -> EngineConfig {
+    let mut c = small_config();
+    c.pack.block_target_min_bytes = 512;
+    c.pack.block_target_max_bytes = 2048;
+    c.log.seal_size_bytes = 4096;
+    c.compaction.small_pack_max_bytes = 4096;
+    c.validate().unwrap();
+    c
+}
+
+/// The real filesystem without real syncs, which can hold one named crash point until released
+/// and fail the sync of staged Packs.
+#[derive(Default)]
+struct HookFs {
+    pause_at: Mutex<Option<&'static str>>,
+    /// (paused there now, released)
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+    fail_pack_sync: Arc<AtomicBool>,
+}
+
+impl HookFs {
+    fn pause_at(point: &'static str) -> Arc<Self> {
+        let fs = Arc::new(Self::default());
+        *fs.pause_at.lock().unwrap() = Some(point);
+        fs
+    }
+
+    fn wait_paused(&self) {
+        let mut s = self.state.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !s.0 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for the pause");
+            s = self.changed.wait_timeout(s, left).unwrap().0;
+        }
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+struct HookFile {
+    inner: Box<dyn FsFile>,
+    fail_sync: Option<Arc<AtomicBool>>,
+}
+
+impl FsFile for HookFile {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.inner.append(buf)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.inner.read_at(offset, buf)
+    }
+    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), FsError> {
+        if self
+            .fail_sync
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            return Err(std::io::Error::other("injected sync failure of a staged Pack").into());
+        }
+        Ok(())
+    }
+    fn sync_all(&self) -> Result<(), FsError> {
+        self.sync_data()
+    }
+}
+
+impl Fs for HookFs {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        let staged_pack = path.to_string_lossy().ends_with(".pack.tmp");
+        Ok(Box::new(HookFile {
+            inner: unsynced_fs().create(path)?,
+            fail_sync: staged_pack.then(|| self.fail_pack_sync.clone()),
+        }))
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        unsynced_fs().open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        unsynced_fs().open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        unsynced_fs().rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        unsynced_fs().remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        unsynced_fs().list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        unsynced_fs().create_dir_all(path)
+    }
+    fn sync_dir(&self, _: &Path) -> Result<(), FsError> {
+        Ok(())
+    }
+    fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        if *self.pause_at.lock().unwrap() == Some(name) {
+            let mut s = self.state.lock().unwrap();
+            if !s.1 {
+                s.0 = true;
+                self.changed.notify_all();
+                while !s.1 {
+                    s = self.changed.wait(s).unwrap();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn batch(i: usize) -> Vec<thoth_format::RecordBody> {
+    vec![put(
+        &format!("pk-{i}"),
+        format!("payload {i} ").repeat(40).as_bytes(),
+    )]
+}
+
+fn append_n(shard: &Shard, range: std::ops::Range<usize>) {
+    for i in range {
+        append(shard, &format!("op-{i}"), batch(i)).unwrap();
+    }
+}
+
+fn assert_readable(shard: &Shard, range: std::ops::Range<usize>, what: &str) {
+    for i in range {
+        let rev = shard.get(format!("pk-{i}").as_bytes()).unwrap();
+        let payload = rev
+            .unwrap_or_else(|| panic!("{what}: pk-{i} unreadable"))
+            .payload;
+        assert_eq!(
+            payload,
+            format!("payload {i} ").repeat(40).into_bytes(),
+            "{what}"
+        );
+    }
+}
+
+fn sealing_log(h: &Harness) -> std::path::PathBuf {
+    h.docs().join("sealing.log")
+}
+
+#[test]
+fn batches_are_acknowledged_and_readable_while_a_background_seal_is_held() {
+    let h = harness_with(seal_config());
+    let fs = HookFs::pause_at("seal.pack_synced");
+    let shard = Arc::new(h.open(fs.clone()));
+    // Enough for the active log to reach its seal size: the writer rotates, the worker seals.
+    append_n(&shard, 0..12);
+    fs.wait_paused();
+    assert!(
+        sealing_log(&h).exists(),
+        "the rotated log waits under its sealing name"
+    );
+    assert!(shard.packs().is_empty(), "the Pack is not published yet");
+    // The writer is not held up by the seal: new Batches commit, and every key reads back,
+    // from the sealing log and from the new active log.
+    append_n(&shard, 12..16);
+    assert_readable(&shard, 0..16, "while sealing");
+    let mut seqs = Vec::new();
+    shard.replay(1, |r| seqs.push(r.seq)).unwrap();
+    assert_eq!(
+        seqs,
+        (1..=shard.committed_seq()).collect::<Vec<_>>(),
+        "replay reads both logs"
+    );
+
+    fs.release();
+    eventually("the background seal publishes its Pack", || {
+        !shard.packs().is_empty()
+    });
+    eventually("the sealing log is removed", || !sealing_log(&h).exists());
+    assert_readable(&shard, 0..16, "after the seal");
+    drop(shard);
+    let shard = h.open(unsynced_fs());
+    assert_readable(&shard, 0..16, "after reopen");
+}
+
+#[test]
+fn a_log_full_again_while_its_predecessor_seals_holds_ingest_until_the_seal_finishes() {
+    let h = harness_with(seal_config());
+    let fs = HookFs::pause_at("seal.pack_synced");
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open(fs.clone())));
+    append_n(&shard, 0..12);
+    fs.wait_paused();
+    // The new active log fills up while the first seal is held: the writer waits for the seal
+    // before rotating again, and Batches queue behind it instead of growing the log further.
+    let writer = {
+        let shard = shard.clone();
+        std::thread::spawn(move || append_n(&shard, 12..40))
+    };
+    let waiting = || telemetry.snapshot().gauge(metric_names::SEAL_WAITING, &[]) == Some(1.0);
+    eventually("the writer waits for the seal", waiting);
+    let committed = shard.committed_seq();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!writer.is_finished(), "ingest is held back");
+    assert_eq!(
+        shard.committed_seq(),
+        committed,
+        "nothing commits while it waits"
+    );
+    fs.release();
+    join_within(writer, "the held Batches");
+    assert!(!waiting());
+    let waits = telemetry.snapshot().counter(metric_names::SEAL_WAITS, &[]);
+    assert!(waits >= Some(1), "{waits:?}");
+    shard.settle_seals().unwrap();
+    assert_readable(&shard, 0..40, "after the backlog drained");
+    assert!(shard.packs().len() >= 2);
+}
+
+#[test]
+fn an_fsync_failure_in_the_background_seal_fails_the_writer_and_reopen_seals_again() {
+    let h = harness_with(seal_config());
+    let fs = Arc::new(HookFs::default());
+    fs.fail_pack_sync.store(true, Ordering::SeqCst);
+    let shard = h.open(fs.clone());
+    let mut acked = 0;
+    let failure = loop {
+        match append(&shard, &format!("op-{acked}"), batch(acked)) {
+            Ok(_) => acked += 1,
+            Err(e) => break e,
+        }
+        assert!(acked < 1000, "the failed seal never stopped the writer");
+    };
+    assert!(matches!(failure, AppendError::Failed(_)), "{failure:?}");
+    assert!(shard.packs().is_empty(), "nothing was published");
+    assert!(sealing_log(&h).exists(), "the log waits to be sealed again");
+    drop(shard);
+
+    let shard = h.open(unsynced_fs());
+    assert_readable(&shard, 0..acked, "while the reopened Shard seals again");
+    shard.settle_seals().unwrap();
+    assert!(
+        !shard.packs().is_empty(),
+        "the sealing log was sealed on reopen"
+    );
+    assert!(!sealing_log(&h).exists());
+    assert_readable(&shard, 0..acked, "after the seal");
+}
+
+/// Committed Batches and `get` after recovery, against what was acknowledged.
+fn check_recovered(h: &Harness, fs: Arc<dyn Fs>, acked: usize, what: &str) {
+    let shard = h
+        .try_open(fs)
+        .unwrap_or_else(|e| panic!("{what}: recovery must open: {e}"));
+    assert_readable(&shard, 0..acked, what);
+    let mut next = 1;
+    shard
+        .replay(1, |r| {
+            assert_eq!(r.seq, next, "{what}: replay is gapless");
+            next += 1;
+        })
+        .unwrap();
+    assert_eq!(next, shard.committed_seq() + 1, "{what}");
+    shard.settle_seals().unwrap();
+    assert!(
+        !sealing_log(&h).exists(),
+        "{what}: the sealing log is sealed"
+    );
+    assert_readable(&shard, 0..acked, what);
+    let mut seq = 1;
+    for p in shard.packs() {
+        assert_eq!(p.first_seq, seq, "{what}: Packs are gapless");
+        seq = p.last_seq + 1;
+    }
+}
+
+/// Appends until a write fails (a power cut) or `n` Batches are in; returns how many acked.
+fn run_until_failure(h: &Harness, fs: Arc<dyn Fs>, n: usize) -> usize {
+    let Ok(shard) = h.try_open(fs) else { return 0 };
+    for i in 0..n {
+        if append(&shard, &format!("op-{i}"), batch(i)).is_err() {
+            return i;
+        }
+    }
+    // The last seal may still be running in the background: let it hit the fault too.
+    let _ = shard.settle_seals();
+    n
+}
+
+#[test]
+fn two_logs_at_recovery_read_back_and_the_sealing_log_is_sealed_again() {
+    let h = harness_with(seal_config());
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    // A power cut once the Pack is written: the sealing log and the new active log both hold
+    // committed Batches on reopen.
+    fault.arm_crash_point("seal.dirs_synced");
+    let shard = h.open(fault.clone());
+    let mut acked = 0;
+    while !fault.crashed() && acked < 100 {
+        if append(&shard, &format!("op-{acked}"), batch(acked)).is_err() {
+            break;
+        }
+        acked += 1;
+    }
+    assert!(
+        fault.crashed(),
+        "the background seal reached its crash point"
+    );
+    drop(shard);
+    let fs = fault.recover();
+    assert!(
+        sealing_log(&h).exists() && h.active_log().exists(),
+        "two logs on disk"
+    );
+    check_recovered(&h, fs, acked, "two logs");
+}
+
+#[test]
+fn a_rotation_cut_between_its_renames_is_rolled_back() {
+    let h = harness_with(seal_config());
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    // The active log is renamed to its sealing name durably; the next log is not in place.
+    fault.arm_crash_point("rotate.sealing_synced");
+    let acked = run_until_failure(&h, fault.clone(), 100);
+    assert!(fault.crashed());
+    let fs = fault.recover();
+    assert!(!h.active_log().exists() && sealing_log(&h).exists());
+    check_recovered(&h, fs, acked, "rolled back");
+    assert!(h.active_log().exists());
+}
+
+/// Runs independent cases on a few threads: each mostly waits on fjall's real syncs.
+fn par_for_each<T: Sync>(cases: &[T], run: impl Fn(&T) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(case) = cases.get(i) else { return };
+                run(case);
+            });
+        }
+    });
+}
+
+const BATCHES: usize = 24;
+const SEEDS: [Option<u64>; 3] = [None, Some(1), Some(2)];
+
+fn fault_fs(seed: Option<u64>) -> Arc<FaultFs> {
+    Arc::new(match seed {
+        None => FaultFs::new(unsynced_fs()),
+        Some(seed) => FaultFs::with_partial_dir_entries(unsynced_fs(), seed),
+    })
+}
+
+#[test]
+fn a_crash_at_every_point_of_rotation_background_seal_and_publish_recovers() {
+    let points: Vec<(String, u64)> = {
+        let h = harness_with(seal_config());
+        let fault = fault_fs(None);
+        assert_eq!(run_until_failure(&h, fault.clone(), BATCHES), BATCHES);
+        fault
+            .crash_points_seen()
+            .into_iter()
+            .filter(|p| {
+                ["rotate.", "seal.", "active.", "manifest.", "current."]
+                    .iter()
+                    .any(|prefix| p.starts_with(prefix))
+            })
+            .map(|p| {
+                let n = fault.crash_point_hits(&p);
+                (p, n)
+            })
+            .collect()
+    };
+    for expected in [
+        "rotate.sealing_renamed",
+        "rotate.sealing_synced",
+        "active.renamed",
+        "seal.pack_synced",
+        "seal.dirs_synced",
+        "seal.segments_synced",
+        "seal.published",
+        "seal.log_removed",
+    ] {
+        assert!(
+            points.iter().any(|(p, _)| p == expected),
+            "{expected}: {points:?}"
+        );
+    }
+    let cases: Vec<(String, u64, Option<u64>)> = points
+        .iter()
+        .flat_map(|(p, n)| (1..=*n).flat_map(move |k| SEEDS.map(|s| (p.clone(), k, s))))
+        .collect();
+    par_for_each(&cases, |(point, k, seed)| {
+        let what = format!("{point} #{k}, entry seed {seed:?}");
+        let h = harness_with(seal_config());
+        let fault = fault_fs(*seed);
+        fault.arm_crash_point_at(point, *k);
+        let acked = run_until_failure(&h, fault.clone(), BATCHES);
+        assert!(fault.crashed(), "{what} was reached");
+        check_recovered(&h, fault.recover(), acked, &what);
+    });
+}
+
+#[test]
+fn a_crash_at_every_namespace_operation_of_rotation_and_background_seal_recovers() {
+    const KINDS: [OpKind; 5] = [
+        OpKind::Create,
+        OpKind::Rename,
+        OpKind::SyncDir,
+        OpKind::Remove,
+        OpKind::SyncData,
+    ];
+    let counts: Vec<(OpKind, u64)> = {
+        let h = harness_with(seal_config());
+        let fault = fault_fs(None);
+        run_until_failure(&h, fault.clone(), BATCHES);
+        KINDS.iter().map(|&op| (op, fault.op_count(op))).collect()
+    };
+    let cases: Vec<(OpKind, u64, Option<u64>)> = counts
+        .iter()
+        .flat_map(|&(op, n)| (1..=n).flat_map(move |k| SEEDS.map(|s| (op, k, s))))
+        .collect();
+    par_for_each(&cases, |&(op, k, seed)| {
+        let what = format!("{op:?} #{k}, entry seed {seed:?}");
+        let h = harness_with(seal_config());
+        let fault = fault_fs(seed);
+        fault.crash_at(op, k);
+        let acked = run_until_failure(&h, fault.clone(), BATCHES);
+        if !fault.crashed() {
+            // The fault fires in the next open's recovery: crash there instead.
+            drop(h.try_open(fault.clone()));
+        }
+        check_recovered(&h, fault.recover(), acked, &what);
+    });
+}

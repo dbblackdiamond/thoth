@@ -29,6 +29,10 @@ pub mod names {
     /// Largest read-buffer capacity the last open's scan of the active log allocated, refused
     /// opens included (gauge). Not the process's peak memory.
     pub const RECOVERY_PEAK_BYTES: &str = "thoth_log_recovery_peak_bytes";
+    /// Times the writer waited for a background seal before rotating again (counter).
+    pub const SEAL_WAITS: &str = "thoth_log_seal_waits_total";
+    /// 1 while the writer waits for a background seal, holding ingest back (gauge).
+    pub const SEAL_WAITING: &str = "thoth_log_seal_waiting";
     /// Active logs sealed into Packs (counter).
     pub const SEALS: &str = "thoth_log_seals_total";
     /// Seq covered by the PK directory's durable runs (gauge).
@@ -64,6 +68,8 @@ pub(crate) struct LogMetrics {
     pub active_bytes: Gauge,
     pub seal_peak: Gauge,
     pub seals: Counter,
+    pub seal_waits: Counter,
+    pub seal_waiting: Gauge,
     pub ops_swept: Counter,
     pub pk_seq: Gauge,
     pub pk_lag: Gauge,
@@ -85,6 +91,8 @@ impl LogMetrics {
             active_bytes: metrics::gauge!(ACTIVE_BYTES),
             seal_peak: metrics::gauge!(SEAL_PEAK_BYTES),
             seals: metrics::counter!(SEALS),
+            seal_waits: metrics::counter!(SEAL_WAITS),
+            seal_waiting: metrics::gauge!(SEAL_WAITING),
             ops_swept: metrics::counter!(OPS_SWEPT),
             pk_seq: metrics::gauge!(PK_DIRECTORY_SEQ),
             pk_lag: metrics::gauge!(PK_DIRECTORY_LAG),

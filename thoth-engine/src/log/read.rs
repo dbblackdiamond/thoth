@@ -68,8 +68,25 @@ impl Shared {
         let seq = doc_key.put_seq;
         let view = self.view();
         let manifest: &Manifest = view.pin.manifest();
+        let sealing = view.sealing.as_deref().filter(|s| seq <= s.last_seq);
         let record = if seq > manifest.canonical_checkpoint() {
-            self.read_active(&view, seq)?
+            match sealing {
+                // Its Pack is not in this view's manifest yet: the sealing log holds the Seq.
+                Some(s) => {
+                    let start = s.index.start_for(seq).ok_or_else(|| {
+                        inconsistent(&self.paths.sealing, format!("Seq {seq} precedes the log"))
+                    })?;
+                    read_log(
+                        &*s.file,
+                        &self.paths.sealing,
+                        start,
+                        s.len,
+                        self.index_stride,
+                        seq,
+                    )?
+                }
+                None => self.read_active(&view, seq)?,
+            }
         } else {
             let pack = manifest.pack_for(seq).ok_or_else(|| {
                 inconsistent(&self.paths.segments, format!("no Pack holds Seq {seq}"))
@@ -98,23 +115,7 @@ impl Shared {
             .start_for(seq)
             .ok_or_else(|| inconsistent(path, format!("Seq {seq} precedes the active log")))?;
         let end = self.committed().len;
-        let mut reader = FrameReader::new(&*view.active, start, end, self.index_stride as usize);
-        loop {
-            match reader.next_frame() {
-                Ok(Some(f)) if f.record.seq == seq => return Ok(f.record),
-                Ok(Some(f)) if f.record.seq < seq => {}
-                Ok(_) => {
-                    return Err(inconsistent(
-                        path,
-                        format!("Seq {seq} is not in the committed active log"),
-                    ))
-                }
-                Err(ReadError::Fs(e)) => return Err(e.into()),
-                Err(ReadError::Invalid { offset, error }) => {
-                    return Err(corrupt(path, offset, error))
-                }
-            }
-        }
+        read_log(&*view.active, path, start, end, self.index_stride, seq)
     }
 
     fn read_from_pack(&self, pack_id: u64, seq: u64) -> Result<LogRecord, LogError> {
@@ -159,6 +160,33 @@ impl Shared {
                 Ok::<_, LogError>(raw)
             })?;
         find_frame(&block, seq).map_err(|e| corrupt(&pack, entry.offset, e))
+    }
+}
+
+/// The record at `seq` in a log's committed `[start, end)`, scanning forward from an indexed
+/// frame at or before it.
+fn read_log(
+    file: &dyn FsFile,
+    path: &Path,
+    start: u64,
+    end: u64,
+    chunk: u64,
+    seq: u64,
+) -> Result<LogRecord, LogError> {
+    let mut reader = FrameReader::new(file, start, end, chunk as usize);
+    loop {
+        match reader.next_frame() {
+            Ok(Some(f)) if f.record.seq == seq => return Ok(f.record),
+            Ok(Some(f)) if f.record.seq < seq => {}
+            Ok(_) => {
+                return Err(inconsistent(
+                    path,
+                    format!("Seq {seq} is not in the committed log"),
+                ))
+            }
+            Err(ReadError::Fs(e)) => return Err(e.into()),
+            Err(ReadError::Invalid { offset, error }) => return Err(corrupt(path, offset, error)),
+        }
     }
 }
 

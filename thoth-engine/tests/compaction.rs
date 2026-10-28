@@ -48,6 +48,8 @@ fn write_rounds(shard: &Shard, rounds: std::ops::Range<usize>) {
             append(shard, &format!("r{r}-del"), deletes).unwrap();
         }
     }
+    // Size seals run in the background: let them publish, so the Packs are stable.
+    shard.settle_seals().unwrap();
 }
 
 /// `get` of every key: (payload, put_seq), or None.
@@ -96,6 +98,7 @@ fn age_seal(h: &Harness, shard: &Shard) {
     static FILLERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let i = FILLERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     append(shard, &format!("filler-{i}"), vec![delete("never-written")]).unwrap();
+    shard.settle_seals().unwrap();
     let n = shard.packs().len();
     h.clock.advance(h.config.log.seal_age);
     eventually("an age seal", || shard.packs().len() > n);
