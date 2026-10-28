@@ -734,6 +734,33 @@ fn concurrent_reads_across_shards_evict_within_the_budgets() {
     assert!(fs.open_handles("pack") <= 2);
 }
 
+#[test]
+fn each_shard_reports_its_own_log_gauges_under_its_shard_label() {
+    let m = multi(sealing_config());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let a = telemetry.in_scope(|| m.shard(&engine, unsynced_fs(), 1));
+    let b = telemetry.in_scope(|| m.shard(&engine, unsynced_fs(), 2));
+    fill_packs(&a, "a", 2);
+    append(&b, "op", vec![put("k", b"b")]).unwrap();
+    use thoth_engine::log::metric_names::*;
+    let gauge = |name: &str, id: u32| {
+        let label = identity(id).label();
+        telemetry.snapshot().gauge(name, &[("shard", &label)])
+    };
+    for (shard, id) in [(&a, 1), (&b, 2)] {
+        for name in [ACTIVE_BYTES, RECOVERY_PEAK_BYTES, PK_DIRECTORY_LAG] {
+            assert!(gauge(name, id).is_some(), "{name} of Shard {id}");
+        }
+        eventually("the watermark gauge follows the Shard's", || {
+            gauge(PK_DIRECTORY_SEQ, id) == Some(shard.pk_directory_seq() as f64)
+        });
+    }
+    // A sealed and B did not: one Shard's report never stands in for another's.
+    assert!(gauge(SEAL_PEAK_BYTES, 1).unwrap() > 0.0);
+    assert_eq!(gauge(SEAL_PEAK_BYTES, 2), Some(0.0));
+}
+
 fn get(shard: &Shard, pk: &str) -> thoth_engine::log::Revision {
     shard.get(pk.as_bytes()).unwrap().expect("pk readable")
 }

@@ -156,7 +156,8 @@ pub(crate) fn scan_active(
         index.note(r.seq, offset)
     });
     // Reported before any refusal, so a refused open still shows what its scan held.
-    metrics::gauge!(super::metrics::names::RECOVERY_PEAK_BYTES).set(reader.peak_bytes() as f64);
+    metrics::gauge!(super::metrics::names::RECOVERY_PEAK_BYTES, "shard" => identity.label())
+        .set(reader.peak_bytes() as f64);
     let (header, end) = scanned?;
     // Frames past the committed prefix are cut below.
     index.entries.retain(|&(seq, _)| seq <= end.committed_seq);
