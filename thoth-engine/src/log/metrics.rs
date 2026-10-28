@@ -127,6 +127,14 @@ impl Budget {
         permit
     }
 
+    /// Holds `units` if they are free right now.
+    pub fn try_acquire(&self, units: u64) -> Option<OwnedSemaphorePermit> {
+        let units = u32::try_from(units).ok()?;
+        let permit = Arc::clone(&self.sem).try_acquire_many_owned(units).ok()?;
+        self.report();
+        Some(permit)
+    }
+
     pub fn report(&self) {
         self.gauge
             .set((self.total - self.sem.available_permits() as u64) as f64);
