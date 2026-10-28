@@ -125,16 +125,24 @@ fn run_ingest_get(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Re
     .map_err(Failure::Run)?;
     csv.flush().map_err(|e| Failure::Run(e.to_string()))?;
     eprintln!(
-        "ingest-get: {} docs in {:.1} s ({:.0} docs/s), {} gets, {} misses, {} mismatches",
+        "ingest-get: {} docs and {} rewrites in {:.1} s ({:.0} docs/s), {} gets, {} misses, \
+         {} stale, {} resurrected, {} mismatches",
         report.docs_acked,
+        report.rewrites_acked,
         report.ingest_seconds,
         report.docs_acked as f64 / report.ingest_seconds.max(1e-9),
         report.gets,
         report.misses,
+        report.stale,
+        report.resurrected,
         report.mismatches
     );
-    if report.misses + report.mismatches > 0 {
-        return Err(Failure::Run("reads disagree with what was written".into()));
+    let failures = report.gate_failures();
+    if !failures.is_empty() {
+        return Err(Failure::Run(format!(
+            "gate failed: {}",
+            failures.join("; ")
+        )));
     }
     Ok(())
 }

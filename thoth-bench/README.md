@@ -4,15 +4,21 @@ Gate harness for the thoth storage engine.
 
 ## ingest-get (first gate: ingest + exact point reads)
 
-Writers ingest `docs` documents, each a CBOR payload (`payload_bytes` of blob plus its Primary
-key) and one f32 vector of `vector_dims`, in Batches of `batch_docs` from `ingest_threads`
-threads. Meanwhile `get_threads` readers `get` random acknowledged Primary keys. Every read is
-checked against the document's deterministic content, and a final pass reads every document.
-The run fails (exit 1) on any miss or mismatch.
+Writers ingest `docs` documents, each a CBOR payload (`payload_bytes` of blob, its Primary key
+and its version) and one f32 vector of `vector_dims`, in Batches of `batch_docs` from
+`ingest_threads` threads. After every `rewrite_every` new Batches, a writer rewrites one of its
+own earlier Batches in one Batch: each document gets a new version, is deleted, or, if deleted,
+is revived. Meanwhile `get_threads` readers `get` random acknowledged Primary keys. Every read
+is checked against the latest acknowledged version of its document, and a final pass reads
+every document.
 
-Each `tick_interval` appends one CSV row: docs acknowledged, gets, committed Seq,
+The run fails (exit 1) on any miss, stale version, resurrected delete or mismatch, if
+`pk_directory_stall_seconds` is ever above 0, or if any pool is ever above its budget.
+
+The CSV starts with tick 0, taken before the Shard opens: the RSS baseline. Then each
+`tick_interval` appends one row: docs and rewrites acknowledged, gets, committed Seq,
 `pk_directory_seq` and its lag, `pk_directory_stall_seconds`, `get` p50 and p99 (cumulative,
-seconds), process RSS (`ps -o rss`), and `thoth_pool_bytes` of every pool.
+seconds), process RSS (`ps -o rss`), and for every pool its `thoth_pool_bytes` and budget.
 
 Workload YAML (every field optional; unknown fields are errors):
 
@@ -23,6 +29,7 @@ payload_bytes: 1000
 vector_dims: 1024
 ingest_threads: 8
 get_threads: 4
+rewrite_every: 4
 seed: 42
 tick_interval: 1s
 ```
@@ -39,8 +46,8 @@ cargo build --release -p thoth-bench
   --csv ingest-get.csv
 ```
 
-Gate checks on the CSV: `pk_stall_seconds` stays 0, every `pool_*_bytes` stays within its
-budget, and RSS stays within `memory.engine_budget_bytes` plus the binary's baseline.
+The run checks the stall and the pool budgets itself. Check RSS on the CSV by hand: it must stay
+within `memory.engine_budget_bytes` plus the tick-0 baseline.
 
 On macOS, `ps` RSS overstates memory under random reads. The allocator keeps freed medium
 allocations resident until the OS reclaims them, so RSS can exceed the live heap several-fold.
