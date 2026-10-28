@@ -71,10 +71,8 @@ pub enum DerivedError {
 
 /// The index-build pool (`memory.index_build_worker_bytes` × `memory.index_build_workers`),
 /// shared by every worker that builds derived state. Reported as `thoth_pool_bytes{pool=
-/// index_build}`: the bytes workers reserved.
-///
-/// shortcut: one per caller, not per Engine, so each Shard's Deriver gets a whole pool
-/// (thoth-ng-ds2.30).
+/// index_build}`: the bytes workers reserved. An [`crate::log::Engine`] owns one for all its
+/// Shards ([`Shard::index_build_pool`]); [`IndexBuildPool::new`] makes a standalone one.
 #[derive(Clone)]
 pub struct IndexBuildPool(Budget);
 
@@ -92,7 +90,7 @@ impl Drop for Reservation {
 }
 
 impl IndexBuildPool {
-    /// Metric handles bind to the recorder in scope here.
+    /// A pool of its own, outside any Engine. Metric handles bind to the recorder in scope.
     pub fn new(config: &EngineConfig) -> Self {
         Self(Budget::new(
             Pool::IndexBuild.budget_bytes(config),
@@ -128,6 +126,11 @@ pub enum Step {
 }
 
 impl Shard {
+    /// Its Engine's index-build pool, shared by every Shard of that Engine.
+    pub fn index_build_pool(&self) -> IndexBuildPool {
+        IndexBuildPool(self.shared().engine.index_build.clone())
+    }
+
     /// Reads the derived files this Shard's manifests reference.
     pub fn derived_files(&self) -> DerivedFiles {
         let shared = self.shared();

@@ -168,7 +168,7 @@ pub(crate) struct Shared {
     pub manifests: Arc<ManifestStore>,
     caches: read::Caches,
     clock: Arc<dyn Clock>,
-    engine: Arc<engine::EngineInner>,
+    pub engine: Arc<engine::EngineInner>,
 }
 
 impl Shared {
