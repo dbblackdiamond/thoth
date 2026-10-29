@@ -122,11 +122,13 @@ fn queries() -> Vec<Query> {
             text: Some(text("fox")),
             top_k: 100,
             filter: None,
+            vector: None,
         },
         Query {
             text: Some(text("quick dog zebra")),
             top_k: 100,
             filter: None,
+            vector: None,
         },
         Query {
             text: Some(text("dogs")),
@@ -135,6 +137,7 @@ fn queries() -> Vec<Query> {
                 field_id: TAG,
                 value: FilterValue::Text("red".into()),
             }),
+            vector: None,
         },
         Query {
             text: None,
@@ -144,6 +147,7 @@ fn queries() -> Vec<Query> {
                 lower: Bound::Excluded(Number::Float(1.5)),
                 upper: Bound::Included(Number::Int(5)),
             }),
+            vector: None,
         },
     ]
 }

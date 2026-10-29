@@ -17,7 +17,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 use thoth_format::{
     block_postings, decode_bitmap, decode_numeric_block, decode_postings_block, decode_skip_table,
-    skip_table_bytes, FileHeader, FileKind, Number, Posting, SkipEntry, TermEntry,
+    skip_table_bytes, DocKey, FileHeader, FileKind, Number, Posting, SkipEntry, TermEntry,
 };
 
 /// An exhausted cursor's document: above every ordinal (Rowsets hold at most 64 Mi).
@@ -70,9 +70,33 @@ impl Searcher {
                 ),
                 None => None,
             };
-            match &query.text {
-                Some(t) => self.text(view, &segments, t, filters.as_deref(), prune, &mut top)?,
-                None => filter_only(view, &segments, filters.as_deref(), &mut top)?,
+            match (&query.text, &query.vector) {
+                (Some(t), None) => {
+                    self.text(view, &segments, t, filters.as_deref(), prune, &mut top)?
+                }
+                (None, None) => filter_only(view, &segments, filters.as_deref(), &mut top)?,
+                (text, Some(v)) => {
+                    // Each clause ranks its own top k through the same view; RRF fuses them.
+                    let mut lists = Vec::with_capacity(2);
+                    if let Some(t) = text {
+                        let mut ranked = TopK::new(query.top_k);
+                        self.text(view, &segments, t, filters.as_deref(), prune, &mut ranked)?;
+                        lists.push(ranked.into_hits().into_iter().map(|h| h.doc_key).collect());
+                    }
+                    lists.push(nearest(
+                        view,
+                        &segments,
+                        v,
+                        filters.as_deref(),
+                        query.top_k,
+                    )?);
+                    let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
+                    let hits = crate::hybrid::rrf(&lists, self.rrf_k, query.top_k)
+                        .into_iter()
+                        .map(|(doc_key, score)| Hit { doc_key, score })
+                        .collect();
+                    return Ok(Results { hits, freshness });
+                }
             }
         }
         Ok(Results {
@@ -439,6 +463,38 @@ fn below(upper: Bound<Number>, v: Number) -> bool {
         Bound::Included(x) => matches!(v.cmp_exact(x), Some(Ordering::Less | Ordering::Equal)),
         Bound::Excluded(x) => v.cmp_exact(x) == Some(Ordering::Less),
     }
+}
+
+/// The vector clause's nearest `k` through `view`, nearest first, without those the filter
+/// excludes.
+///
+/// shortcut: the filter applies after the nearest `k` are found, so fewer than `k` may remain;
+/// filter-aware ANN is thoth-ng-ds2.34.
+fn nearest(
+    view: &SearchView,
+    segments: &[SegmentCtx<'_>],
+    v: &super::VectorQuery,
+    filters: Option<&[RoaringBitmap]>,
+    k: usize,
+) -> Result<Vec<DocKey>, SearchError> {
+    let found = v.index.search(view, &v.vector, k)?;
+    let mut out = Vec::with_capacity(found.hits.len());
+    for (key, _) in found.hits {
+        let keep = match filters {
+            None => true,
+            Some(f) => {
+                let i = segments.partition_point(|s| s.info.last_seq < key.put_seq);
+                match segments.get(i).filter(|s| s.info.first_seq <= key.put_seq) {
+                    Some(s) => s.rowset.ordinal_of(key)?.is_some_and(|o| f[i].contains(o)),
+                    None => false,
+                }
+            }
+        };
+        if keep {
+            out.push(key);
+        }
+    }
+    Ok(out)
 }
 
 /// Filter matches without a text clause: the first `k` live ones in DocKey order, score 0.

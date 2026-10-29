@@ -215,7 +215,7 @@ proptest! {
         corpus(&h, &shard, &s, &batches, 4);
         for (text, k, boost, f) in queries {
             let tq = text_query(&text, &[(TITLE, boost), (BODY, 1.0)]);
-            let q = Query { text: Some(tq.clone()), filter: f.clone(), top_k: k };
+            let q = Query { text: Some(tq.clone()), filter: f.clone(), top_k: k, ..Default::default() };
             let wand = s.search(&shard.search_view(), &q).unwrap();
             let exhaustive = s.search_exhaustive(&shard.search_view(), &q).unwrap();
             prop_assert_eq!(&wand, &exhaustive, "{:?}", q);
@@ -496,6 +496,7 @@ fn queries_are_validated_and_uncovered_segments_are_reported() {
         text,
         filter,
         top_k,
+        vector: None,
     };
     for (what, query) in [
         ("top_k", q(None, None, 10_001)),
@@ -865,6 +866,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
                     text: Some(tq.clone()),
                     filter: Some(f.clone()),
                     top_k: 1000,
+                    vector: None,
                 },
             )
             .unwrap();
@@ -929,6 +931,7 @@ fn searches_run_concurrently_with_builds_merges_and_gc() {
             value: FilterValue::Text("blue".into()),
         }))),
         top_k: 5,
+        vector: None,
     };
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
@@ -1299,4 +1302,88 @@ fn a_finish_whose_merge_would_outgrow_the_build_memory_fails_its_step() {
         peak <= 512.0,
         "the refused merge never held its buffers: {peak}"
     );
+}
+
+#[test]
+fn hybrid_results_are_rrf_over_the_clauses_lists_from_one_view() {
+    use thoth_engine::search::VectorQuery;
+    use thoth_engine::vector::{VectorDefinition, VectorIndex};
+    use thoth_format::{InlineVector, Metric};
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let docs: Vec<RecordBody> = (0..40u32)
+        .map(|i| {
+            RecordBody::Put(Put {
+                pk: format!("pk-{i}").into_bytes(),
+                vectors: vec![InlineVector {
+                    field_id: DENSE,
+                    values: vec![i as f32, (i % 7) as f32, 1.0, -(i as f32) / 3.0],
+                }],
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: encode_payload(&[
+                    (
+                        BODY,
+                        Value::Text(format!("fox {}", WORDS[i as usize % WORDS.len()])),
+                    ),
+                    (TAG, Value::Text(["red", "blue"][i as usize % 2].into())),
+                ]),
+            })
+        })
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    let def = VectorDefinition {
+        definition_id: 77,
+        field_id: DENSE,
+        dims: 4,
+        metric: Metric::L2,
+    };
+    // No Codebook yet: every Segment is searched exactly.
+    let index = VectorIndex::open(&shard, def, &h.config).unwrap();
+    let probe = vec![12.0, 5.0, 1.0, -4.0];
+    let red = Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text("red".into()),
+    };
+    for filter in [None, Some(red)] {
+        let view = shard.search_view();
+        let k = 8;
+        let text = Query {
+            text: Some(text_query("fox dogs quick", &[(BODY, 1.0)])),
+            filter: filter.clone(),
+            top_k: k,
+            ..Default::default()
+        };
+        let bm25 = keys(&s.search(&view, &text).unwrap().hits);
+        let allowed = filter_reference(&shard, filter.as_ref());
+        let nearest: Vec<DocKey> = index
+            .search(&view, &probe, k)
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| allowed.contains(key))
+            .collect();
+        let want = thoth_engine::hybrid::rrf(&[&bm25, &nearest], h.config.search.rrf_k, k);
+        let hybrid = Query {
+            vector: Some(VectorQuery {
+                index: index.clone(),
+                vector: probe.clone(),
+            }),
+            ..text.clone()
+        };
+        let got = s.search(&view, &hybrid).unwrap();
+        let got: Vec<(DocKey, f64)> = got.hits.iter().map(|h| (h.doc_key, h.score)).collect();
+        assert_eq!(got, want, "filter {filter:?}");
+        assert!(!bm25.is_empty() && !nearest.is_empty());
+        // The vector clause alone is RRF over its one list.
+        let alone = Query {
+            text: None,
+            ..hybrid.clone()
+        };
+        let got = keys(&s.search(&view, &alone).unwrap().hits);
+        assert_eq!(got, nearest);
+    }
 }
