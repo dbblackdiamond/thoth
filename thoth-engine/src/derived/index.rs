@@ -4,8 +4,8 @@
 use super::files::{DerivedFiles, Staging};
 use super::metrics::names;
 use super::DerivedError;
-use crate::fs::FsError;
-use crate::manifest::INDEXES_DIR;
+use crate::fs::{FsError, FsFile};
+use crate::manifest::{SegmentIndex, INDEXES_DIR};
 use roaring::RoaringBitmap;
 use std::collections::BTreeSet;
 use thoth_format::{DocKey, Put};
@@ -18,8 +18,8 @@ pub struct SegmentBuild {
     pub first_seq: u64,
     pub last_seq: u64,
     pub tier: u32,
-    /// Working memory the build may hold: the part of the worker's index-build reservation
-    /// that the worker's own buffers leave.
+    /// Working memory this definition's build may hold: its equal share of the part of the
+    /// worker's index-build reservation that the worker's own buffers leave.
     pub memory_bytes: u64,
 }
 
@@ -29,6 +29,9 @@ pub enum IndexBuildError {
     Fs(#[from] FsError),
     #[error("{0}")]
     Failed(String),
+    /// The build needs more than its share of memory; it fails, and the step backs off.
+    #[error("the build needs {needed} bytes of its {budget}-byte share")]
+    OverBudget { needed: u64, budget: u64 },
 }
 
 /// One Index definition: builds its files over a Segment's Rowset.
@@ -36,6 +39,13 @@ pub trait SegmentIndexBuilder: Send + Sync {
     fn definition_id(&self) -> u64;
     /// Starts a build over `segment`, for a Segment built from a Pack or for a merge.
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError>;
+    /// Whether a Segment's entry for this definition (`None`: it has none) must be rebuilt,
+    /// for instance because it was built against an older Codebook. The worker rebuilds stale
+    /// entries once nothing is left to build or merge. A rebuild must write new file names.
+    fn is_stale(&self, index: Option<&SegmentIndex>) -> bool {
+        let _ = index;
+        false
+    }
 }
 
 /// One definition's build over one Segment.
@@ -48,15 +58,38 @@ pub trait SegmentIndexBuild: Send {
 
 /// Where a definition writes its files: staged, synced, then published with the Segment.
 pub struct IndexOutput<'a> {
-    pub(super) staging: &'a mut Staging,
-    pub(super) prefix: String,
-    pub(super) files: Vec<String>,
+    pub(crate) staging: &'a mut Staging,
+    pub(crate) prefix: String,
+    pub(crate) files: Vec<String>,
+}
+
+/// One file a definition streams through [`IndexOutput::create`].
+pub struct IndexFile(Box<dyn FsFile>);
+
+impl IndexFile {
+    pub fn append(&mut self, bytes: &[u8]) -> Result<(), IndexBuildError> {
+        Ok(self.0.append(bytes)?)
+    }
+
+    /// Syncs the file; it is published with the Segment.
+    pub fn finish(self) -> Result<(), IndexBuildError> {
+        Ok(self.0.sync_data()?)
+    }
 }
 
 impl IndexOutput<'_> {
     /// Writes and syncs one file, named `{definition}-{segment}-{name}` under `indexes/`.
     /// Returns its path relative to the Shard directory.
     pub fn write(&mut self, name: &str, bytes: &[u8]) -> Result<String, IndexBuildError> {
+        let (rel, mut file) = self.create(name)?;
+        file.append(bytes)?;
+        file.finish()?;
+        Ok(rel)
+    }
+
+    /// Starts a file named as [`Self::write`] names it, for a definition that streams it
+    /// rather than holding it whole. Returns its path relative to the Shard directory.
+    pub fn create(&mut self, name: &str) -> Result<(String, IndexFile), IndexBuildError> {
         if name.is_empty() || name.contains('/') || name.ends_with(".tmp") {
             return Err(IndexBuildError::Failed(format!(
                 "bad index file name {name:?}"
@@ -66,12 +99,12 @@ impl IndexOutput<'_> {
         if self.files.contains(&rel) {
             return Err(IndexBuildError::Failed(format!("{rel} written twice")));
         }
-        self.staging.write_all(&rel, bytes).map_err(|e| match e {
+        let file = self.staging.create(&rel).map_err(|e| match e {
             DerivedError::Fs(e) => IndexBuildError::Fs(e),
             other => IndexBuildError::Failed(other.to_string()),
         })?;
         self.files.push(rel.clone());
-        Ok(rel)
+        Ok((rel, IndexFile(file)))
     }
 }
 
