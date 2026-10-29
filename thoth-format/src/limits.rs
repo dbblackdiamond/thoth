@@ -38,3 +38,5 @@ pub const MAX_FIELD_NAME_BYTES: usize = 256;
 /// Names a field dictionary may ever hold, orphaned ones included: the whole `u16` id space.
 /// At most [`MAX_ACTIVE_FIELDS`] of them are active, which the schema enforces.
 pub const MAX_FIELD_IDS: usize = 1 << 16;
+/// Coarse centroids per Codebook, which keeps an IVF list directory at most 512 KiB.
+pub const MAX_IVF_LISTS: usize = 1 << 16;

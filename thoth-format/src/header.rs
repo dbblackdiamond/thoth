@@ -19,6 +19,10 @@ pub enum FileKind {
     VectorProjection,
     /// A Collection's field dictionary version.
     FieldDictionary,
+    /// A vector Index definition's Codebook version: coarse centroids and SQ8 parameters.
+    Codebook,
+    /// One Segment's IVF lists of (ordinal, SQ8 code).
+    IvfLists,
 }
 
 impl FileKind {
@@ -30,6 +34,8 @@ impl FileKind {
             FileKind::FieldProjection => *b"PDSF",
             FileKind::VectorProjection => *b"PDSV",
             FileKind::FieldDictionary => *b"PDSK",
+            FileKind::Codebook => *b"PDSC",
+            FileKind::IvfLists => *b"PDSI",
         }
     }
 }

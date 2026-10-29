@@ -213,6 +213,9 @@ pub struct SegmentConfig {
     pub max_rowset_doc_keys: u64,
     /// Merge before query fan-out exceeds this many Segments per Shard.
     pub max_segments_per_shard: u32,
+    /// While builds or merges are pending, every this-many-th step rebuilds a stale Index
+    /// definition instead, so a Codebook change is not starved by sustained ingest.
+    pub refresh_every_steps: u32,
 }
 
 impl Default for SegmentConfig {
@@ -221,6 +224,7 @@ impl Default for SegmentConfig {
             merge_fan_in: 8,
             max_rowset_doc_keys: limits::MAX_ROWSET_DOC_KEYS,
             max_segments_per_shard: 64,
+            refresh_every_steps: 4,
         }
     }
 }
@@ -279,14 +283,25 @@ pub struct VectorConfig {
     pub nprobe: u32,
     /// Candidates reranked against raw vectors, as a multiple of top-k.
     pub rerank_factor: u32,
+    /// Vectors sampled from the Projections to train a Codebook; at least `ivf_list_count`.
+    pub training_sample_vectors: u32,
+    /// Lloyd iterations of k-means when training a Codebook (fewer once assignments settle).
+    pub kmeans_iterations: u32,
+    /// SQ8 spans each dimension between the sample's quantiles at this fraction and one minus
+    /// it, so a few outliers do not widen every step. In `[0, 0.5)`.
+    pub sq8_clip_fraction: f64,
 }
 
 impl Default for VectorConfig {
     fn default() -> Self {
         Self {
-            ivf_list_count: 1024,
+            ivf_list_count: 256,
             nprobe: 16,
             rerank_factor: 4,
+            // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
+            training_sample_vectors: 8192,
+            kmeans_iterations: 10,
+            sq8_clip_fraction: 0.001,
         }
     }
 }
@@ -608,6 +623,10 @@ impl EngineConfig {
         )?;
 
         positive(
+            seg.refresh_every_steps.into(),
+            "segments.refresh_every_steps",
+        )?;
+        positive(
             self.visibility.consolidate_at_runs.into(),
             "visibility.consolidate_at_runs",
         )?;
@@ -619,6 +638,27 @@ impl EngineConfig {
             "must not exceed vector.ivf_list_count".into()
         })?;
         positive(vec.rerank_factor.into(), "vector.rerank_factor")?;
+        require(
+            vec.ivf_list_count as usize <= limits::MAX_IVF_LISTS,
+            "vector.ivf_list_count",
+            || {
+                format!(
+                    "must not exceed the format limit of {}",
+                    limits::MAX_IVF_LISTS
+                )
+            },
+        )?;
+        require(
+            vec.training_sample_vectors >= vec.ivf_list_count,
+            "vector.training_sample_vectors",
+            || "must be at least vector.ivf_list_count".into(),
+        )?;
+        positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
+        require(
+            (0.0..0.5).contains(&vec.sq8_clip_fraction),
+            "vector.sq8_clip_fraction",
+            || "must be in [0, 0.5)".into(),
+        )?;
 
         positive(mem.engine_budget_bytes, "memory.engine_budget_bytes")?;
         for (value, field) in [
