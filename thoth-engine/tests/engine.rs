@@ -1,4 +1,5 @@
-//! Several Shards under one Engine share its ingest budgets and its fjall Database (ds2.16).
+//! Several Shards under one Engine share its ingest budgets and its fjall Database (ds2.16), and
+//! its block and `.dir` caches (ds2.21).
 mod common;
 use common::*;
 use std::path::PathBuf;
@@ -169,6 +170,47 @@ fn a_shard_identity_opens_once_per_engine() {
     }
     drop(first);
     drop(m.shard(&engine, Arc::new(RealFs), 1));
+}
+
+#[test]
+fn keyspace_names_are_the_persisted_ones() {
+    // The manifest's pk_root and ops_root, and every existing Database, hold these names.
+    assert_eq!(IDENTITY.keyspace_name("pk"), "pk.7.c011.3");
+    assert_eq!(IDENTITY.keyspace_name("ops"), "ops.7.c011.3");
+}
+
+#[test]
+fn identities_differing_in_one_field_never_share_directories() {
+    let m = multi(small_config());
+    let engine = m.engine();
+    let ids = [
+        IDENTITY,
+        ShardIdentity {
+            collection_id: IDENTITY.collection_id + 1,
+            ..IDENTITY
+        },
+        ShardIdentity {
+            tenant_id: IDENTITY.tenant_id + 1,
+            ..IDENTITY
+        },
+    ];
+    let shards: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let root = m.base.join(format!("identity-{i}"));
+            engine
+                .open_shard(unsynced_fs(), &root, id, m.clock.clone())
+                .unwrap()
+        })
+        .collect();
+    // One Op id, different content: a shared Operation directory would refuse it as a conflict.
+    for (i, shard) in shards.iter().enumerate() {
+        append(shard, "op", vec![put("k", format!("{i}").as_bytes())]).unwrap();
+    }
+    for (i, shard) in shards.iter().enumerate() {
+        assert_eq!(get(shard, "k").payload, cbor_payload(format!("{i}")));
+    }
 }
 
 #[test]
@@ -526,6 +568,409 @@ fn a_poisoned_database_fails_every_shards_writer() {
         matches!(b_result, Err(thoth_engine::log::AppendError::Failed(_))),
         "B's writer shares the poisoned Database: {b_result:?}"
     );
+}
+
+/// Small blocks and seals, so a few Batches make several Packs.
+fn sealing_config() -> EngineConfig {
+    let mut c = small_config();
+    c.pack.block_target_min_bytes = 512;
+    c.pack.block_target_max_bytes = 2048;
+    c.log.seal_size_bytes = 4096;
+    c.compaction.small_pack_max_bytes = 4096;
+    c.validate().unwrap();
+    c
+}
+
+type Model = Vec<(String, Vec<u8>)>;
+
+/// Puts a new pk per Batch, with a payload naming `tag`, until the Shard has `packs` Packs, so
+/// reads touch every Pack. Tags of one length lay two Shards' Packs out byte for byte alike, so
+/// their blocks share offsets too.
+fn fill_packs(shard: &Shard, tag: &str, packs: usize) -> Model {
+    let mut model = Vec::new();
+    let mut i = 0;
+    while shard.packs().len() < packs {
+        let pk = format!("pk-{i}");
+        let payload = format!("{tag} {i} ").repeat(1 + i % 7).into_bytes();
+        append(shard, &format!("op-{i}"), vec![put(&pk, &payload)]).unwrap();
+        model.push((pk, payload));
+        i += 1;
+    }
+    model
+}
+
+fn read_all(shard: &Shard, model: &Model) {
+    for (pk, payload) in model {
+        assert_eq!(get(shard, pk).payload, cbor_payload(payload), "{pk}");
+    }
+}
+
+#[test]
+fn shards_with_the_same_pack_ids_read_only_their_own_blocks() {
+    let m = multi(sealing_config());
+    let engine = m.engine();
+    let a = m.shard(&engine, unsynced_fs(), 1);
+    let b = m.shard(&engine, unsynced_fs(), 2);
+    let model_a = fill_packs(&a, "a", 3);
+    let model_b = fill_packs(&b, "b", 3);
+    let ids = |s: &Shard| s.packs().iter().map(|p| p.pack_id).collect::<Vec<_>>();
+    assert_eq!(ids(&a), ids(&b), "both Shards number their Packs alike");
+    // Interleaved: each Shard's reads come after the other's cached the same (pack, offset).
+    for _ in 0..2 {
+        read_all(&a, &model_a);
+        read_all(&b, &model_b);
+    }
+}
+
+/// Opens Shards `ids` on `fs`, each filled by `fill` beforehand on a fast unsynced filesystem.
+fn filled_shards(
+    m: &Multi,
+    engine: &Engine,
+    ids: std::ops::RangeInclusive<u32>,
+    fill: impl Fn(&Shard, u32) -> Model,
+) -> Vec<Model> {
+    ids.map(|id| fill(&m.shard(engine, unsynced_fs(), id), id))
+        .collect()
+}
+
+#[test]
+fn one_block_cache_budget_covers_every_shard_of_the_engine() {
+    let config = big_block_config();
+    let budget = config.memory.block_cache_bytes;
+    let m = multi(config);
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    // About 31 MiB of 1 MiB blocks per Shard: one or two Shards fit the budget, three do not.
+    let models = filled_shards(&m, &engine, 1..=3, |shard, id| fill_big(shard, id, 30));
+    let fs = Arc::new(ReadCountingFs::default());
+    let shards: Vec<_> = (1..=3).map(|id| m.shard(&engine, fs.clone(), id)).collect();
+    let pack_reads = |id: u32| fs.bytes_read_under(&m.root(id).join("docs/segments"));
+    let cached = || telemetry.snapshot().pool_bytes(Pool::BlockCache).unwrap();
+    read_all(&shards[0], &models[0]);
+    let first = pack_reads(1);
+    read_all(&shards[0], &models[0]);
+    assert_eq!(
+        pack_reads(1),
+        first,
+        "Shard 1's blocks fit the budget alone"
+    );
+    for (shard, model) in shards.iter().zip(&models).skip(1) {
+        read_all(shard, model);
+        assert!(cached() <= budget, "{} cached over {budget}", cached());
+    }
+    // The other two Shards' reads took the room: Shard 1 reads its Packs again.
+    read_all(&shards[0], &models[0]);
+    assert!(pack_reads(1) > first, "Shard 1's blocks stayed cached");
+    assert!(cached() <= budget, "{} cached over {budget}", cached());
+    assert!(cached() > budget / 2);
+}
+
+#[test]
+fn the_open_pack_cap_holds_for_every_shard_together() {
+    let mut config = sealing_config();
+    config.pack.max_open_packs = 2;
+    let m = multi(config);
+    let engine = m.engine();
+    let models = filled_shards(&m, &engine, 1..=3, |shard, id| {
+        fill_packs(shard, &format!("{id}"), 3)
+    });
+    let fs = Arc::new(ReadCountingFs::default());
+    let shards: Vec<_> = (1..=3).map(|id| m.shard(&engine, fs.clone(), id)).collect();
+    for (shard, model) in shards.iter().zip(&models) {
+        for (pk, payload) in model {
+            assert_eq!(get(shard, pk).payload, cbor_payload(payload), "{pk}");
+            assert!(fs.open_handles("pack") <= 2, "{}", fs.open_handles("pack"));
+        }
+    }
+    assert!(fs.open_handles("pack") > 0);
+    assert!(fs.opens("pack") > 2, "nine Packs went through two handles");
+}
+
+#[test]
+fn the_dir_cache_budget_holds_for_every_shard_together() {
+    let mut config = sealing_config();
+    // About three small .dirs (ENTRY_BYTES plus a few entries each), under a cap that never binds.
+    config.memory.block_dir_cache_bytes = 3000;
+    config.pack.max_open_packs = 64;
+    config.validate().unwrap();
+    let m = multi(config.clone());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let models = filled_shards(&m, &engine, 1..=3, |shard, id| {
+        fill_packs(shard, &format!("{id}"), 3)
+    });
+    let fs = Arc::new(ReadCountingFs::default());
+    let shards: Vec<_> = (1..=3).map(|id| m.shard(&engine, fs.clone(), id)).collect();
+    let mut first_pass = 0;
+    for pass in 0..2 {
+        for (shard, model) in shards.iter().zip(&models) {
+            read_all(shard, model);
+            let dirs = telemetry
+                .snapshot()
+                .pool_bytes(Pool::BlockDirCache)
+                .unwrap();
+            assert!(
+                0 < dirs && dirs <= config.memory.block_dir_cache_bytes,
+                "{dirs}"
+            );
+        }
+        if pass == 0 {
+            first_pass = fs.opens("dir");
+        }
+    }
+    assert!(
+        fs.opens("dir") > first_pass,
+        "nine .dirs fit a budget of about three"
+    );
+}
+
+#[test]
+fn cached_blocks_of_more_packs_than_the_open_pack_cap_are_read_without_opening_files() {
+    let mut config = sealing_config();
+    config.pack.max_open_packs = 2;
+    let m = multi(config);
+    let engine = m.engine();
+    let models = filled_shards(&m, &engine, 1..=2, |shard, id| {
+        fill_packs(shard, &format!("{id}"), 3)
+    });
+    let fs = Arc::new(ReadCountingFs::default());
+    let shards: Vec<_> = (1..=2).map(|id| m.shard(&engine, fs.clone(), id)).collect();
+    for (shard, model) in shards.iter().zip(&models) {
+        read_all(shard, model);
+    }
+    let opens = || fs.opens("pack") + fs.opens("dir");
+    let before = opens();
+    // Six Packs over a cap of two: every block and .dir is cached, so no file opens.
+    for (shard, model) in shards.iter().zip(&models) {
+        read_all(shard, model);
+    }
+    assert_eq!(opens(), before, "cache hits reopened files");
+}
+
+#[test]
+fn a_closed_shards_cache_entries_are_released() {
+    let m = multi(sealing_config());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let (fs_a, fs_b) = (
+        Arc::new(ReadCountingFs::default()),
+        Arc::new(ReadCountingFs::default()),
+    );
+    let a = m.shard(&engine, fs_a.clone(), 1);
+    let b = m.shard(&engine, fs_b.clone(), 2);
+    let model_a = fill_packs(&a, "a", 3);
+    let model_b = fill_packs(&b, "b", 3);
+    let pools = || {
+        let snap = telemetry.snapshot();
+        [Pool::BlockCache, Pool::BlockDirCache].map(|p| snap.pool_bytes(p).unwrap())
+    };
+    read_all(&b, &model_b);
+    let b_only = pools();
+    read_all(&a, &model_a);
+    assert!(pools()[0] > b_only[0] && pools()[1] > b_only[1]);
+    assert!(fs_a.open_handles("pack") > 0 && fs_b.open_handles("pack") > 0);
+    drop(a);
+    assert_eq!(pools(), b_only, "Shard 1's entries outlive it");
+    assert_eq!(
+        fs_a.open_handles("pack"),
+        0,
+        "Shard 1's Pack handles stay open"
+    );
+    assert!(fs_b.open_handles("pack") > 0);
+    drop(b);
+    assert_eq!(pools(), [0, 0]);
+    assert_eq!(
+        fs_b.open_handles("pack"),
+        0,
+        "Shard 2's Pack handles stay open"
+    );
+    // A reopened Shard reads its own Packs afresh.
+    let a = m.shard(&engine, unsynced_fs(), 1);
+    read_all(&a, &model_a);
+}
+
+#[test]
+fn compacting_one_shard_evicts_only_its_own_packs() {
+    let m = multi(sealing_config());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let fs_b = Arc::new(ReadCountingFs::default());
+    let a = m.shard(&engine, unsynced_fs(), 1);
+    let b = m.shard(&engine, fs_b.clone(), 2);
+    let model_a = fill_packs(&a, "a", 3);
+    let model_b = fill_packs(&b, "b", 3);
+    let inputs: Vec<u64> = a.packs().iter().map(|p| p.pack_id).collect();
+    assert_eq!(
+        b.packs().iter().map(|p| p.pack_id).collect::<Vec<_>>(),
+        inputs
+    );
+    let pools = || {
+        let snap = telemetry.snapshot();
+        [Pool::BlockCache, Pool::BlockDirCache].map(|p| snap.pool_bytes(p).unwrap())
+    };
+    read_all(&b, &model_b);
+    let (b_only, b_handles) = (pools(), fs_b.open_handles("pack"));
+    assert!(b_only.iter().all(|&v| v > 0) && b_handles > 0);
+    read_all(&a, &model_a);
+    a.flush_pk_directory().unwrap();
+    match a.compact_packs(&inputs).unwrap() {
+        thoth_engine::log::CompactionOutcome::Compacted(_) => {}
+        other => panic!("not compacted: {other:?}"),
+    }
+    // A's inputs share B's pack ids: only A's entries go.
+    assert_eq!(
+        pools(),
+        b_only,
+        "compacting Shard 1 evicted Shard 2's entries"
+    );
+    assert_eq!(fs_b.open_handles("pack"), b_handles);
+    read_all(&a, &model_a);
+    read_all(&b, &model_b);
+}
+
+/// 1 MiB blocks in Packs of about 8 MiB under the smallest block cache allowed, which `n` per
+/// Shard over three Shards outgrow.
+fn big_block_config() -> EngineConfig {
+    let mut config = small_config();
+    config.memory.block_cache_bytes = thoth_format::limits::MAX_BLOCK_BYTES as u64;
+    config.log.seal_size_bytes = 8 << 20;
+    config.compaction.small_pack_max_bytes = config.log.seal_size_bytes;
+    config.validate().unwrap();
+    config
+}
+
+/// `n` Puts of 1 MiB, one per Batch, each payload naming its Shard and pk.
+fn fill_big(shard: &Shard, id: u32, n: usize) -> Model {
+    (0..n)
+        .map(|i| {
+            let pk = format!("big-{i}");
+            let mut payload = format!("{id} {pk} ").into_bytes();
+            payload.resize(1 << 20, id as u8);
+            append(shard, &pk, vec![put(&pk, &payload)]).unwrap();
+            (pk, payload)
+        })
+        .collect()
+}
+
+#[test]
+fn concurrent_reads_across_shards_evict_within_the_budgets() {
+    let mut config = big_block_config();
+    config.pack.max_open_packs = 2;
+    config.memory.block_dir_cache_bytes = 3000;
+    config.validate().unwrap();
+    let m = multi(config.clone());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let models = Arc::new(filled_shards(&m, &engine, 1..=3, |shard, id| {
+        fill_big(shard, id, 25)
+    }));
+    let fs = Arc::new(ReadCountingFs::default());
+    let shards: Arc<Vec<_>> =
+        Arc::new((1..=3).map(|id| m.shard(&engine, fs.clone(), id)).collect());
+    const READERS: u64 = 4;
+    let readers: Vec<_> = (0..READERS)
+        .map(|t| {
+            let (shards, models, fs) = (shards.clone(), models.clone(), fs.clone());
+            std::thread::spawn(move || {
+                let mut x = 0x9e37_79b9_7f4a_7c15 ^ (t + 1);
+                for _ in 0..60 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let s = (x % 3) as usize;
+                    let (pk, payload) = &models[s][(x >> 8) as usize % models[s].len()];
+                    assert!(&get(&shards[s], pk).payload == payload, "Shard {s} {pk}");
+                    // A get holds the handle it loads, evicted or not, until it returns.
+                    let open = fs.open_handles("pack");
+                    assert!(open <= 2 + READERS, "{open} Pack handles open");
+                }
+            })
+        })
+        .collect();
+    for r in readers {
+        r.join().unwrap();
+    }
+    let snap = telemetry.snapshot();
+    let dirs = snap.pool_bytes(Pool::BlockDirCache).unwrap();
+    assert!(
+        0 < dirs && dirs <= config.memory.block_dir_cache_bytes,
+        "{dirs}"
+    );
+    let blocks = snap.pool_bytes(Pool::BlockCache).unwrap();
+    assert!(
+        0 < blocks && blocks <= config.memory.block_cache_bytes,
+        "{blocks}"
+    );
+    let read: u64 = (1..=3)
+        .map(|id| fs.bytes_read_under(&m.root(id).join("docs/segments")))
+        .sum();
+    assert!(
+        read > config.memory.block_cache_bytes,
+        "{read} B of Pack reads never outgrew the block cache"
+    );
+    assert!(fs.open_handles("pack") <= 2);
+}
+
+#[test]
+fn each_shard_reports_its_own_log_gauges_under_its_shard_label() {
+    let m = multi(sealing_config());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let a = telemetry.in_scope(|| m.shard(&engine, unsynced_fs(), 1));
+    let b = telemetry.in_scope(|| m.shard(&engine, unsynced_fs(), 2));
+    fill_packs(&a, "a", 2);
+    append(&b, "op", vec![put("k", b"b")]).unwrap();
+    use thoth_engine::log::metric_names::*;
+    let gauge = |name: &str, id: u32| {
+        let label = identity(id).label();
+        telemetry.snapshot().gauge(name, &[("shard", &label)])
+    };
+    for (shard, id) in [(&a, 1), (&b, 2)] {
+        for name in [ACTIVE_BYTES, RECOVERY_PEAK_BYTES, PK_DIRECTORY_LAG] {
+            assert!(gauge(name, id).is_some(), "{name} of Shard {id}");
+        }
+        eventually("the watermark gauge follows the Shard's", || {
+            gauge(PK_DIRECTORY_SEQ, id) == Some(shard.pk_directory_seq() as f64)
+        });
+    }
+    // A sealed and B did not: one Shard's report never stands in for another's.
+    assert!(gauge(SEAL_PEAK_BYTES, 1).unwrap() > 0.0);
+    assert_eq!(gauge(SEAL_PEAK_BYTES, 2), Some(0.0));
+}
+
+#[test]
+fn a_closed_shards_log_gauges_drop_to_zero() {
+    use thoth_engine::log::metric_names::*;
+    let m = multi(sealing_config());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let a = m.shard(&engine, unsynced_fs(), 1);
+    append(&a, "tail", vec![put("tail", b"x")]).unwrap();
+    drop(a);
+    // Reopened, A's scan reads its active log: a non-zero recovery peak.
+    let a = telemetry.in_scope(|| m.shard(&engine, unsynced_fs(), 1));
+    let b = telemetry.in_scope(|| m.shard(&engine, unsynced_fs(), 2));
+    fill_packs(&a, "a", 2);
+    fill_packs(&b, "b", 2);
+    let names = [
+        ACTIVE_BYTES,
+        SEAL_PEAK_BYTES,
+        RECOVERY_PEAK_BYTES,
+        PK_DIRECTORY_SEQ,
+        PK_DIRECTORY_LAG,
+    ];
+    let gauges = |id: u32| {
+        let snap = telemetry.snapshot();
+        let label = identity(id).label();
+        names.map(|n| snap.gauge(n, &[("shard", &label)]).unwrap())
+    };
+    // All but pk_directory_seq are non-zero: nothing is flushed yet.
+    let a_open = gauges(1);
+    assert!([0, 1, 2, 4].iter().all(|&i| a_open[i] > 0.0), "{a_open:?}");
+    let b_before = gauges(2);
+    drop(a);
+    assert_eq!(gauges(1), [0.0; 5], "a closed Shard keeps reporting");
+    assert_eq!(gauges(2), b_before, "closing A moved B's gauges");
 }
 
 fn get(shard: &Shard, pk: &str) -> thoth_engine::log::Revision {

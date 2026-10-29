@@ -71,3 +71,14 @@ impl DerivedMetrics {
         m
     }
 }
+
+/// Handles on the derived gauges of `shard` (a `ShardIdentity::label`), for the Shard to zero
+/// when it closes: the same series as a Deriver's under the same recorder.
+pub(crate) fn shard_gauges(shard: &str) -> [Gauge; 3] {
+    use names::*;
+    [
+        metrics::gauge!(PROJECTION_SEQ, "shard" => shard.to_owned()),
+        metrics::gauge!(PROJECTION_LAG, "shard" => shard.to_owned()),
+        metrics::gauge!(SEGMENTS, "shard" => shard.to_owned()),
+    ]
+}
