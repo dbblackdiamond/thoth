@@ -313,3 +313,134 @@ fn a_panicking_definition_does_not_hang_pause() {
         "nothing was published"
     );
 }
+
+mod follow_review {
+    //! Regressions from the ds2.5-follow review: pool fairness, rebuilt chunk names.
+    use super::*;
+    use std::time::{Duration, Instant};
+    use thoth_engine::derived::DerivedWorker;
+    use thoth_engine::log::{Engine, ShardIdentity};
+
+    /// The shared pool is taken with `try_reserve` and a backoff: a Shard with a backlog releases
+    /// and retakes its share within microseconds, so another Shard that backs off for
+    /// `projection.backoff_interval` almost never finds room until the busy one is idle.
+    #[test]
+    fn a_busy_shard_does_not_starve_another_of_the_shared_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = derived_config(64);
+        config.memory.index_build_workers = 1;
+        config.projection.backoff_interval = Duration::from_millis(100);
+        config.validate().unwrap();
+        let engine = Engine::open(&dir.path().join("directories"), config.clone()).unwrap();
+        let clock = Arc::new(thoth_engine::clock::ManualClock::new(1_700_000_000_000));
+        let open = |shard_id: u32| {
+            engine
+                .open_shard(
+                    Arc::new(thoth_engine::fs::RealFs),
+                    &dir.path().join(format!("shard-{shard_id}")),
+                    ShardIdentity {
+                        shard_id,
+                        ..IDENTITY
+                    },
+                    clock.clone(),
+                )
+                .unwrap()
+        };
+        let (a, b) = (open(1), open(2));
+        for j in 0..240 {
+            append(
+                &a,
+                &format!("a-{j}"),
+                vec![put(&format!("pk-{j}"), &[1u8; 1000])],
+            )
+            .unwrap();
+        }
+        append(&b, "b", vec![put("pk", b"x")]).unwrap();
+        clock.advance(config.log.seal_age);
+        eventually("both seal", || {
+            [&a, &b]
+                .iter()
+                .all(|s| s.packs().last().map(|p| p.last_seq) == Some(s.committed_seq()))
+        });
+        let sealed_a = a.pin().manifest().canonical_checkpoint();
+        let wa = DerivedWorker::start(
+            Deriver::new(&a, a.index_build_pool(), vec![], config.clone()).unwrap(),
+            &config,
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        let wb = DerivedWorker::start(
+            Deriver::new(&b, b.index_build_pool(), vec![], config.clone()).unwrap(),
+            &config,
+        );
+        let start = Instant::now();
+        while b.pin().manifest().segment_coverage() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(60), "B never built");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let a_covered = a.pin().manifest().segment_coverage();
+        eprintln!(
+            "B built after {:?}; A had covered {a_covered} of {sealed_a} ({} Packs)",
+            start.elapsed(),
+            a.packs().len()
+        );
+        drop((wa, wb));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "B waited {:?} for one build while A drained its backlog",
+            start.elapsed()
+        );
+    }
+
+    fn idle(d: &mut Deriver) {
+        while !matches!(d.step().unwrap(), thoth_engine::derived::Step::Idle) {}
+    }
+
+    /// A rollback's rebuild writes Projection chunks under the same Seq-ranged names, renaming over
+    /// files that older manifests still reference (a reader's pin, M4's predecessor). After
+    /// canonical compaction dropped dead Puts, the rebuilt file differs: the pinned reader's
+    /// published file changed under it (principle 9).
+    #[test]
+    fn a_rollback_rebuild_never_rewrites_a_file_a_pinned_manifest_references() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        for i in 0..60u32 {
+            let batch = vec![
+                put("a", &[i as u8; 500]),
+                put(&format!("u{i}"), &[i as u8; 500]),
+            ];
+            append(&shard, &format!("op-{i}"), batch).unwrap();
+        }
+        seal_now(&h, &shard);
+        let mut d =
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap();
+        idle(&mut d);
+        drop(d);
+        let old = shard.pin();
+        let chunk = old.manifest().projections[0].clone();
+        let files = shard.derived_files();
+        let read = |p: Option<thoth_format::FieldProjection>| {
+            p.map(|p| format!("{:?}", p.get(chunk.first_put_seq)))
+        };
+        let before = read(files.field(&chunk, 0).unwrap());
+        assert!(
+            before.as_deref().is_some_and(|v| v.starts_with("Some")),
+            "{before:?}"
+        );
+        shard.flush_pk_directory().unwrap();
+        let first_pack = shard.packs()[0].pack_id;
+        shard.compact_packs(&[first_pack]).unwrap();
+        let seg0 = old.manifest().segments[0].rowset_id;
+        std::fs::remove_file(h.root.join(thoth_engine::manifest::rowset_path(seg0))).unwrap();
+        let mut d =
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap();
+        idle(&mut d);
+        let after = files
+            .field(&chunk, 0)
+            .unwrap_or_else(|e| panic!("the pinned manifest's chunk no longer reads: {e}"));
+        assert_eq!(
+            read(after),
+            before,
+            "the pinned manifest's published chunk changed under it"
+        );
+    }
+}
