@@ -1660,7 +1660,7 @@ fn lists_naming_another_first_seq_collection_or_codebook_content_are_corrupt() {
         }),
     ];
     for (what, edit) in edits {
-        patch_lists(&path, |b| edit(b));
+        patch_lists(&path, edit);
         match index.search(&shard.search_view(), q, 3) {
             Err(VectorError::Corrupt { .. }) => {}
             other => panic!("{what}: {other:?}"),
