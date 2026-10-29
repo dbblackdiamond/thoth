@@ -124,38 +124,63 @@ impl LogMetrics {
 /// A hard budget of units (bytes or Batches). Acquiring waits until enough units are free; the
 /// gauge reports the units held. One per [`super::Engine`], shared by its Shards. Fair: the
 /// semaphore serves waiters first come first served, whichever Shard they belong to.
+///
+/// The semaphore counts granules of `granule` units, the smallest that keeps the whole budget
+/// within the `u32` permits one request may take, so any budget works (4 GiB and more of
+/// bytes included). A request rounds up to whole granules; below 4 Gi units a granule is 1.
 #[derive(Clone)]
 pub(crate) struct Budget {
     sem: Arc<Semaphore>,
     total: u64,
+    granule: u64,
+    granules: u64,
     gauge: Gauge,
 }
 
 impl Budget {
     pub fn new(total: u64, gauge: Gauge) -> Self {
-        let total = total.min(Semaphore::MAX_PERMITS as u64);
+        let granule = total.div_ceil(u64::from(u32::MAX)).max(1);
+        let granules = total.div_ceil(granule);
         let budget = Self {
-            sem: Arc::new(Semaphore::new(total as usize)),
+            sem: Arc::new(Semaphore::new(granules as usize)),
             total,
+            granule,
+            granules,
             gauge,
         };
         budget.report();
         budget
     }
 
+    /// Granules for `units`, at most the whole budget.
+    fn granules(&self, units: u64) -> u32 {
+        units.div_ceil(self.granule).min(self.granules) as u32
+    }
+
     /// Holds `units`, capped at the whole budget so one maximal Batch always fits.
     pub async fn acquire(&self, units: u64) -> OwnedSemaphorePermit {
-        let units = units.min(self.total).min(u32::MAX as u64) as u32;
         let permit = Arc::clone(&self.sem)
-            .acquire_many_owned(units)
+            .acquire_many_owned(self.granules(units))
             .await
             .expect("the semaphore is never closed");
         self.report();
         permit
     }
 
+    /// Holds `units` if they are free right now; more than the whole budget never fits.
+    pub fn try_acquire(&self, units: u64) -> Option<OwnedSemaphorePermit> {
+        if units > self.total {
+            return None;
+        }
+        let permit = Arc::clone(&self.sem)
+            .try_acquire_many_owned(self.granules(units))
+            .ok()?;
+        self.report();
+        Some(permit)
+    }
+
     pub fn report(&self) {
-        self.gauge
-            .set((self.total - self.sem.available_permits() as u64) as f64);
+        let held = (self.granules - self.sem.available_permits() as u64) * self.granule;
+        self.gauge.set(held.min(self.total) as f64);
     }
 }

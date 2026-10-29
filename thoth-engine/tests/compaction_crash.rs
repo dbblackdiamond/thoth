@@ -64,6 +64,8 @@ fn setup(h: &Harness, fs: Arc<dyn Fs>, empty_active: bool) -> (Shard, Vec<PackIn
         eventually("an age seal", || shard.packs().len() > n);
     }
     shard.flush_pk_directory().unwrap();
+    // Seals run in the background: none may still be in flight once the faults are armed.
+    shard.settle_seals().unwrap();
     let packs = shard.packs();
     assert!(packs.len() >= 2, "{packs:?}");
     let before = gets(&shard);
@@ -78,6 +80,8 @@ fn compact(shard: &Shard, inputs: &[PackInfo]) {
     if shard.compact_packs(&ids).is_ok() && shard.publish(ManifestDelta::default()).is_ok() {
         let _ = shard.gc();
     }
+    // The id reservation's rotation is sealed in the background: inside the window too.
+    let _ = shard.settle_seals();
 }
 
 fn check(h: &Harness, fs: Arc<dyn Fs>, inputs: &[PackInfo], before: &Gets, what: &str) {

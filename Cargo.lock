@@ -1011,6 +1011,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "proptest",
+ "roaring",
  "serde",
  "serde_yaml_ng",
  "tempfile",

@@ -117,12 +117,22 @@ impl Shared {
     /// The Put at `doc_key`, which the PK directory named, so it is committed.
     pub(crate) fn read_revision(&self, doc_key: DocKey) -> Result<Revision, LogError> {
         let seq = doc_key.put_seq;
+        self.read_put(doc_key)?
+            .ok_or_else(|| inconsistent(&self.paths.segments, format!("no Pack holds Seq {seq}")))
+    }
+
+    /// The Put at a sealed or committed `doc_key`, `None` when no Pack holds it any more: no
+    /// Pack's Seq range covers it, its `.dir` names no block for it, or the verified block it
+    /// names skips it. Compaction drops only dead revisions, so such a DocKey is dead. Damage
+    /// and I/O errors are still errors.
+    pub(crate) fn read_put(&self, doc_key: DocKey) -> Result<Option<Revision>, LogError> {
+        let seq = doc_key.put_seq;
         // Held through read_from_pack: P6 and CC8's final eviction of replaced Packs rely on it.
         let view = self.view();
         let manifest: &Manifest = view.pin.manifest();
         let sealing = view.sealing.as_deref().filter(|s| seq <= s.last_seq);
         let record = if seq > manifest.canonical_checkpoint() {
-            match sealing {
+            Some(match sealing {
                 // Its Pack is not in this view's manifest yet: the sealing log holds the Seq.
                 Some(s) => {
                     let start = s.index.start_for(seq).ok_or_else(|| {
@@ -138,26 +148,71 @@ impl Shared {
                     )?
                 }
                 None => self.read_active(&view, seq)?,
-            }
+            })
         } else {
-            let pack = manifest.pack_for(seq).ok_or_else(|| {
-                inconsistent(&self.paths.segments, format!("no Pack holds Seq {seq}"))
-            })?;
-            self.read_from_pack(pack.pack_id, seq)?
+            match manifest.pack_for(seq) {
+                Some(pack) => self.read_from_pack(pack.pack_id, seq)?,
+                None => None,
+            }
         };
-        match record.body {
-            RecordBody::Put(p) => Ok(Revision {
-                doc_key,
-                pk: p.pk,
-                payload_encoding: p.payload_encoding,
-                payload: p.payload,
-                vectors: p.vectors,
-            }),
-            _ => Err(inconsistent(
-                &self.paths.docs,
-                format!("Seq {seq} named by the PK directory is not a Put"),
-            )),
-        }
+        record
+            .map(|r| put_of(doc_key, r, &self.paths.docs))
+            .transpose()
+    }
+
+    /// [`Self::read_put`] through `manifest`'s Packs, which the caller keeps pinned, so a
+    /// reader holding an older pin reads the Packs it pinned. A Pack the readers' view no
+    /// longer lists (a compaction input) is read without the caches, as replays read, so CC8's
+    /// final eviction holds. A put_seq past `manifest`'s Packs is `None`: it is in no Pack of
+    /// the pin, so it is not current as of it.
+    pub(crate) fn read_put_in(
+        &self,
+        manifest: &Manifest,
+        doc_key: DocKey,
+    ) -> Result<Option<Revision>, LogError> {
+        let seq = doc_key.put_seq;
+        let Some(pack) = manifest.pack_for(seq) else {
+            return Ok(None);
+        };
+        let view = self.view();
+        let current = view
+            .pin
+            .manifest()
+            .packs
+            .iter()
+            .any(|p| p.pack_id == pack.pack_id);
+        let record = if current {
+            self.read_from_pack(pack.pack_id, seq)?
+        } else {
+            drop(view);
+            self.read_from_pack_uncached(pack.pack_id, seq)?
+        };
+        record
+            .map(|r| put_of(doc_key, r, &self.paths.docs))
+            .transpose()
+    }
+
+    /// A Pack's frame at `seq` read straight from disk, `None` if the Pack does not hold it.
+    fn read_from_pack_uncached(
+        &self,
+        pack_id: u64,
+        seq: u64,
+    ) -> Result<Option<LogRecord>, LogError> {
+        let fs = &*self.fs;
+        let pack = pack_path(&self.paths.segments, pack_id);
+        let path = dir_path(&self.paths.segments, pack_id);
+        let dir =
+            BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
+        let file = fs.open(&pack)?;
+        let header = read_header(&*file, &pack)?;
+        let codec = BlockCodec::from_id(header.block_codec).ok_or_else(|| {
+            inconsistent(&pack, format!("unknown block codec {}", header.block_codec))
+        })?;
+        let Some(entry) = dir.locate(seq) else {
+            return Ok(None);
+        };
+        let raw = read_block(&*file, &pack, codec, entry.offset)?;
+        find_frame(&raw, seq).map_err(|e| corrupt(&pack, entry.offset, e))
     }
 
     fn read_active(&self, view: &super::View, seq: u64) -> Result<LogRecord, LogError> {
@@ -170,7 +225,8 @@ impl Shared {
         read_log(&*view.active, path, start, end, self.index_stride, seq)
     }
 
-    fn read_from_pack(&self, pack_id: u64, seq: u64) -> Result<LogRecord, LogError> {
+    /// `None` when the Pack holds no frame at `seq`.
+    fn read_from_pack(&self, pack_id: u64, seq: u64) -> Result<Option<LogRecord>, LogError> {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
         let caches = &self.engine.caches;
@@ -190,31 +246,13 @@ impl Shared {
             })?;
             Ok::<_, LogError>(PackDirectory { codec, dir })
         })?;
-        let entry = dir
-            .dir
-            .locate(seq)
-            .ok_or_else(|| inconsistent(&pack, format!("no block holds Seq {seq}")))?;
+        let Some(entry) = dir.dir.locate(seq) else {
+            return Ok(None);
+        };
         let block = caches
             .blocks
             .get_or_load(&(self.cache_tag, pack_id, entry.offset), || {
-                let file = handle()?;
-                let mut head = [0u8; BlockHeader::LEN];
-                file.read_at(entry.offset, &mut head)?;
-                let block =
-                    BlockHeader::decode(&head).map_err(|e| corrupt(&pack, entry.offset, e))?;
-                let mut stored = vec![0u8; block.compressed_len as usize];
-                file.read_at(entry.offset + BlockHeader::LEN as u64, &mut stored)?;
-                block
-                    .verify(&stored)
-                    .map_err(|e| corrupt(&pack, entry.offset, e))?;
-                let raw = decompress(dir.codec, &block, stored).ok_or_else(|| {
-                    corrupt(
-                        &pack,
-                        entry.offset,
-                        FormatError::Malformed("block does not decompress"),
-                    )
-                })?;
-                Ok::<_, LogError>(raw)
+                read_block(&**handle()?, &pack, dir.codec, entry.offset)
             })?;
         find_frame(&block, seq).map_err(|e| corrupt(&pack, entry.offset, e))
     }
@@ -247,22 +285,66 @@ fn read_log(
     }
 }
 
-/// The frame with `seq` in a verified block. Frames are `len u32 | len_crc u32 | crc u32 | tag
+/// The Put `record` is, as the Revision of `doc_key`; any other record is `Inconsistent`.
+fn put_of(doc_key: DocKey, record: LogRecord, docs: &Path) -> Result<Revision, LogError> {
+    match record.body {
+        RecordBody::Put(p) => Ok(Revision {
+            doc_key,
+            pk: p.pk,
+            payload_encoding: p.payload_encoding,
+            payload: p.payload,
+            vectors: p.vectors,
+        }),
+        _ => Err(inconsistent(
+            docs,
+            format!(
+                "Seq {} named by the PK directory is not a Put",
+                doc_key.put_seq
+            ),
+        )),
+    }
+}
+
+/// The block at `offset` of `file`, read, verified and decompressed.
+fn read_block(
+    file: &dyn FsFile,
+    pack: &Path,
+    codec: BlockCodec,
+    offset: u64,
+) -> Result<Vec<u8>, LogError> {
+    let mut head = [0u8; BlockHeader::LEN];
+    file.read_at(offset, &mut head)?;
+    let block = BlockHeader::decode(&head).map_err(|e| corrupt(pack, offset, e))?;
+    let mut stored = vec![0u8; block.compressed_len as usize];
+    file.read_at(offset + BlockHeader::LEN as u64, &mut stored)?;
+    block
+        .verify(&stored)
+        .map_err(|e| corrupt(pack, offset, e))?;
+    decompress(codec, &block, stored).ok_or_else(|| {
+        corrupt(
+            pack,
+            offset,
+            FormatError::Malformed("block does not decompress"),
+        )
+    })
+}
+
+/// The frame with `seq` in a verified block, `None` if the block skips it. Frames are `len u32 | len_crc u32 | crc u32 | tag
 /// u8 | seq u64 | body` with `len` counting `tag..body`, so frames are skipped by length and
 /// only the match is decoded (and its CRCs checked again).
-fn find_frame(block: &[u8], seq: u64) -> Result<LogRecord, FormatError> {
+fn find_frame(block: &[u8], seq: u64) -> Result<Option<LogRecord>, FormatError> {
     const SEQ_AT: usize = 13;
     let mut pos = 0;
     while let Some(head) = block.get(pos..pos + SEQ_AT + 8) {
         let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
         let at = u64::from_le_bytes(head[SEQ_AT..].try_into().unwrap());
         if at == seq {
-            return LogRecord::decode(&block[pos..]).map(|(r, _)| r);
+            return LogRecord::decode(&block[pos..]).map(|(r, _)| Some(r));
         }
         if at > seq {
             break;
         }
         pos += thoth_format::limits::FRAME_HEADER_BYTES + len;
     }
-    Err(FormatError::Malformed("the block does not hold the Seq"))
+    Ok(None)
 }
