@@ -370,6 +370,74 @@ mod tests {
         assert!(reader.prefix.unwrap().hashed <= 4 * bytes.len() as u64);
     }
 
+    #[test]
+    fn claims_that_jump_between_blocks_cost_a_bounded_hashing_per_candidate() {
+        // Every 8 bytes a header claims a fitting length that jumps between blocks, so the range
+        // end's cursor rereads and rehashes up to one block per candidate.
+        let n = 1 << 20;
+        let mut bytes = Vec::with_capacity(n);
+        for k in 0u32.. {
+            if bytes.len() + 8 > n {
+                break;
+            }
+            let remaining = (n - bytes.len()).saturating_sub(13) as u32;
+            let len = (k.wrapping_mul(2_654_435_761) % 4096 * 1000 + 300).min(remaining);
+            bytes.extend_from_slice(&forged_header(len)[..8]);
+        }
+        let file = MemFile(bytes.clone());
+        let mut reader = FrameReader::new(&file, 0, file.len(), 64 * 1024);
+        assert_eq!(scan_with(&mut reader, n).tail, Tail::Torn);
+        let hashed = reader.prefix.unwrap().hashed;
+        assert!(hashed <= 64 * n as u64, "{hashed} bytes hashed");
+    }
+
+    #[test]
+    fn checkpoint_memory_follows_the_claims_not_the_tail() {
+        // A run of 64 KiB claims every 8 bytes across 4 MiB: checkpoints behind the candidate
+        // are dropped.
+        let run = forged_header(64 << 10)[..8].repeat((4 << 20) / 8);
+        let file = MemFile(run.clone());
+        let mut reader = FrameReader::new(&file, 0, file.len(), 64 * 1024);
+        assert_eq!(scan_with(&mut reader, run.len()).tail, Tail::Torn);
+        let checkpoints = reader.prefix.unwrap().checkpoint_bytes();
+        assert!(checkpoints <= 4096, "{checkpoints} bytes of checkpoints");
+
+        // Two 1 MiB claims 6 MiB apart: the gap between them is neither laid nor hashed.
+        let mut bytes = vec![0; 8 << 20];
+        let claim = forged_header(1 << 20);
+        bytes[1..13].copy_from_slice(&claim);
+        bytes[(6 << 20)..(6 << 20) + 12].copy_from_slice(&claim);
+        let file = MemFile(bytes.clone());
+        let mut reader = FrameReader::new(&file, 0, file.len(), 64 * 1024);
+        assert_eq!(scan_with(&mut reader, bytes.len()).tail, Tail::Torn);
+        let prefix = reader.prefix.unwrap();
+        let (checkpoints, hashed) = (prefix.checkpoint_bytes(), prefix.hashed);
+        assert!(
+            checkpoints <= 2 * (1 << 20) / 64,
+            "{checkpoints} bytes of checkpoints"
+        );
+        assert!(hashed <= 3 << 20, "{hashed} bytes hashed");
+    }
+
+    #[test]
+    fn review_a_valid_frame_checked_after_a_longer_claim_in_its_block_is_found() {
+        // The range end's cursor, left past a valid frame's end by a longer claim in the same
+        // block, must rewind to the block's checkpoint.
+        for n in 0..300usize {
+            let valid = frame(1, &vec![7; n]);
+            let claim = (valid.len() + 5) as u32;
+            let mut bytes = vec![0xA5u8; 3];
+            bytes.extend_from_slice(&forged_header(claim));
+            let at = bytes.len() as u64;
+            bytes.extend_from_slice(&valid);
+            bytes.extend_from_slice(&[0x5A; 5]);
+            let file = MemFile(bytes.clone());
+            let mut reader = FrameReader::new(&file, 0, file.len(), 64);
+            assert!(reader.next_frame().is_err());
+            assert_eq!(reader.next_valid_frame().unwrap(), Some(at), "payload {n}");
+        }
+    }
+
     /// Bytes that pass the length CRC and claim `len` body bytes, so the reader must refill.
     fn forged_header(len: u32) -> Vec<u8> {
         let len = len.to_le_bytes();
