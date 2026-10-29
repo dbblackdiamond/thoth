@@ -846,3 +846,62 @@ fn compacted_inputs_leave_the_read_caches_so_gc_leaves_no_handle_on_their_delete
     }
     assert_eq!(gets(&shard), before);
 }
+
+#[test]
+fn a_manifest_fallback_adopts_the_sealed_pack_that_follows_and_never_a_compaction_output() {
+    let h = harness_with(compaction_config());
+    let shard = h.open_real();
+    write_rounds(&shard, 0..4);
+    shard.flush_pk_directory().unwrap();
+    let before = gets(&shard);
+    let inputs = shard.packs();
+    // A Batch in the active log, so the reservation rotates it rather than only replacing it.
+    append(&shard, "tail", vec![delete("never-written")]).unwrap();
+    // The reservation rotates the active log: its Pack is sealed and published after the
+    // compaction's manifest, so the newest manifests are the seal's, then the compaction's.
+    let report = compacted(shard.compact_packs(&ids(&inputs)));
+    shard.settle_seals().unwrap();
+    let after = shard.packs();
+    let sealed: Vec<PackInfo> = after
+        .iter()
+        .filter(|p| p.first_seq > inputs.last().unwrap().last_seq)
+        .cloned()
+        .collect();
+    assert!(!sealed.is_empty(), "the reservation sealed the active log");
+    drop(shard);
+
+    // Corrupt both: the fallback is the reservation's manifest, which lists the inputs and
+    // neither the outputs nor the sealed Pack.
+    let mut names: Vec<_> = std::fs::read_dir(&h.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("MANIFEST-"))
+        .collect();
+    names.sort();
+    for name in &names[names.len() - 2..] {
+        let path = h.root.join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x40;
+        std::fs::write(&path, bytes).unwrap();
+    }
+    let shard = h.open_real();
+    let packs = shard.packs();
+    let outputs = ids(&report.outputs);
+    assert!(
+        packs.iter().all(|p| !outputs.contains(&p.pack_id)),
+        "a compaction output covers listed Seqs and is never adopted: {packs:?}"
+    );
+    assert_eq!(
+        &packs[..inputs.len()],
+        &inputs[..],
+        "the fallback lists the inputs"
+    );
+    assert_eq!(
+        &packs[inputs.len()..],
+        &sealed[..],
+        "the sealed Pack that follows is adopted"
+    );
+    assert_gapless(&packs, shard.committed_seq());
+    assert_eq!(gets(&shard), before);
+}

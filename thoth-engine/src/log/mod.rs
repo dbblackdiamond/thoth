@@ -25,12 +25,14 @@ pub mod cache;
 mod compaction;
 mod engine;
 mod frames;
-mod metrics;
+pub(crate) mod metrics;
 mod ops;
 pub(crate) mod pack;
 mod pk;
+mod prefix_crc;
 mod read;
 mod sealer;
+mod view;
 mod writer;
 
 pub use compaction::{CompactionOutcome, CompactionReport};
@@ -38,6 +40,7 @@ pub use engine::Engine;
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;
 pub use read::Revision;
+pub use view::SearchView;
 
 /// Who owns a Shard's files; every file header carries it and opening checks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -130,18 +133,20 @@ pub enum AppendError {
     Failed(Arc<LogError>),
 }
 
-struct Paths {
+pub(crate) struct Paths {
+    pub root: PathBuf,
     docs: PathBuf,
     active: PathBuf,
     /// A rotated active log until its background seal is published.
     sealing: PathBuf,
-    segments: PathBuf,
+    pub segments: PathBuf,
 }
 
 impl Paths {
     fn new(root: &Path) -> Self {
         let docs = root.join("docs");
         Self {
+            root: root.to_owned(),
             active: docs.join(active::ACTIVE_LOG),
             sealing: docs.join(active::SEALING_LOG),
             segments: docs.join("segments"),
@@ -180,11 +185,11 @@ struct Committed {
     len: u64,
 }
 
-struct Shared {
-    fs: Arc<dyn Fs>,
-    paths: Paths,
+pub(crate) struct Shared {
+    pub fs: Arc<dyn Fs>,
+    pub paths: Paths,
     /// Frame reads fetch at least this many bytes.
-    read_chunk: usize,
+    pub read_chunk: usize,
     view: RwLock<View>,
     /// Grows with each group commit; reset only while the writer holds `view`'s write side.
     committed: Mutex<Committed>,
@@ -192,12 +197,15 @@ struct Shared {
     active_index: Mutex<active::ActiveIndex>,
     index_stride: u64,
     ops: ops::OpDirectory,
-    pk: pk::PkDirectory,
-    manifests: ManifestStore,
+    pub pk: pk::PkDirectory,
+    pub manifests: Arc<ManifestStore>,
     /// Leads this Shard's keys in the Engine's block and `.dir` caches.
     cache_tag: u64,
     clock: Arc<dyn Clock>,
     engine: Arc<engine::EngineInner>,
+    /// One lock per vector Index definition, held across a Codebook install and the staging
+    /// sweep at open, by every handle of this Shard.
+    install_locks: Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
 }
 
 impl Drop for Shared {
@@ -209,6 +217,12 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// The install lock of vector Index definition `definition_id` on this Shard.
+    pub(crate) fn install_lock(&self, definition_id: u64) -> Arc<Mutex<()>> {
+        let mut locks = self.install_locks.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(locks.entry(definition_id).or_default())
+    }
+
     fn view(&self) -> std::sync::RwLockReadGuard<'_, View> {
         self.view.read().unwrap_or_else(|p| p.into_inner())
     }
@@ -216,7 +230,7 @@ impl Shared {
     /// Publishes `delta` and moves the readers' view onto the result. The view's pin only
     /// moves forward: a publisher that lost a race with a newer one (a seal, a Segment build)
     /// leaves the newer pin in place, so any thread may publish without racing a seal.
-    fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
+    pub(crate) fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
         let manifest = self.manifests.publish(delta)?;
         let pin = self.manifests.pin().expect("a manifest was just published");
         drop(self.advance_view(pin, None));
@@ -403,7 +417,8 @@ pub struct Shard {
     compaction_thread: Option<std::thread::JoinHandle<()>>,
     get_seconds: ::metrics::Histogram,
     /// Zeroed on close: a closed Shard reports nothing.
-    shard_gauges: [::metrics::Gauge; 5],
+    /// This Shard's labeled gauges, the derived worker's included: its close zeroes them.
+    shard_gauges: Vec<::metrics::Gauge>,
     /// Dropped after the writer joins (fields drop after `Drop::drop`), releasing the identity.
     _slot: engine::Slot,
 }
@@ -438,6 +453,8 @@ impl Shard {
         let slot = engine.register(identity)?;
         let paths = Paths::new(root);
         let read_chunk = config.pack.block_target_max_bytes as usize;
+        // shortcut: the new `docs/` and `docs/segments/` are not dir-synced into their parents;
+        // FaultFs counts directories durable at once, so no test shows the gap (ds2.5 review 11).
         fs.create_dir_all(&paths.segments)?;
         let base = FileHeader {
             tenant_id: identity.tenant_id,
@@ -463,7 +480,8 @@ impl Shard {
         let acknowledged = ops.applied_seq()?;
         let index_stride = config.pack.block_target_min_bytes;
         let metrics = metrics::LogMetrics::new(&identity);
-        let shard_gauges = metrics.shard_gauges();
+        let mut shard_gauges = metrics.shard_gauges().to_vec();
+        shard_gauges.extend(crate::derived::shard_gauges(&identity));
         let scanned = active::scan_active(
             &*fs,
             &paths.active,
@@ -567,10 +585,11 @@ impl Shard {
             index_stride,
             ops,
             pk,
-            manifests,
+            manifests: Arc::new(manifests),
             cache_tag: slot.cache_tag,
             clock,
             engine: Arc::clone(&engine),
+            install_locks: Mutex::default(),
         });
         ops::catch_up(
             &shared,
@@ -731,6 +750,10 @@ impl Shard {
         rx.recv().map_err(|_| stopped())?
     }
 
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
     /// Id of the manifest the readers' view pins.
     #[doc(hidden)]
     pub fn view_manifest_id(&self) -> u64 {
@@ -798,6 +821,9 @@ impl Drop for Shard {
         for gauge in &self.shard_gauges {
             gauge.set(0.0);
         }
+        // A Deriver may still hold the shared state: once this returns the Shard can be
+        // reopened, so its old store must never publish or collect again.
+        self.shared.manifests.close();
     }
 }
 

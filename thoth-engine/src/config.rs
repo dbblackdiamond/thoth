@@ -25,6 +25,7 @@ pub struct EngineConfig {
     pub manifest: ManifestConfig,
     pub compaction: CompactionConfig,
     pub segments: SegmentConfig,
+    pub projection: ProjectionConfig,
     pub visibility: VisibilityConfig,
     pub vector: VectorConfig,
     pub search: SearchConfig,
@@ -212,6 +213,9 @@ pub struct SegmentConfig {
     pub max_rowset_doc_keys: u64,
     /// Merge before query fan-out exceeds this many Segments per Shard.
     pub max_segments_per_shard: u32,
+    /// While builds or merges are pending, every this-many-th step rebuilds a stale Index
+    /// definition instead, so a Codebook change is not starved by sustained ingest.
+    pub refresh_every_steps: u32,
 }
 
 impl Default for SegmentConfig {
@@ -220,6 +224,36 @@ impl Default for SegmentConfig {
             merge_fan_in: 8,
             max_rowset_doc_keys: limits::MAX_ROWSET_DOC_KEYS,
             max_segments_per_shard: 64,
+            refresh_every_steps: 4,
+        }
+    }
+}
+
+/// The derived worker: Projections, Rowsets and Segments built from sealed Packs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProjectionConfig {
+    /// A Projection chunk is written once its columns hold this many bytes. Encoding copies
+    /// them, so twice this must fit one index-build worker's budget.
+    pub chunk_bytes: u64,
+    /// A vector Projection is dense (row at `put_seq - first_put_seq`) at or above this fill
+    /// ratio of present rows over its put_seq span, sparse below it.
+    pub dense_vector_min_fill: f64,
+    /// How often an idle worker looks for new sealed Packs and due merges.
+    #[serde(with = "humantime_serde")]
+    pub poll_interval: Duration,
+    /// How long a worker waits when the index-build pool has no room, or after a failure.
+    #[serde(with = "humantime_serde")]
+    pub backoff_interval: Duration,
+}
+
+impl Default for ProjectionConfig {
+    fn default() -> Self {
+        Self {
+            chunk_bytes: 16 * MIB,
+            dense_vector_min_fill: 0.5,
+            poll_interval: Duration::from_millis(100),
+            backoff_interval: Duration::from_secs(1),
         }
     }
 }
@@ -249,14 +283,25 @@ pub struct VectorConfig {
     pub nprobe: u32,
     /// Candidates reranked against raw vectors, as a multiple of top-k.
     pub rerank_factor: u32,
+    /// Vectors sampled from the Projections to train a Codebook; at least `ivf_list_count`.
+    pub training_sample_vectors: u32,
+    /// Lloyd iterations of k-means when training a Codebook (fewer once assignments settle).
+    pub kmeans_iterations: u32,
+    /// SQ8 spans each dimension between the sample's quantiles at this fraction and one minus
+    /// it, so a few outliers do not widen every step. In `[0, 0.5)`.
+    pub sq8_clip_fraction: f64,
 }
 
 impl Default for VectorConfig {
     fn default() -> Self {
         Self {
-            ivf_list_count: 1024,
+            ivf_list_count: 256,
             nprobe: 16,
             rerank_factor: 4,
+            // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
+            training_sample_vectors: 8192,
+            kmeans_iterations: 10,
+            sq8_clip_fraction: 0.001,
         }
     }
 }
@@ -578,6 +623,10 @@ impl EngineConfig {
         )?;
 
         positive(
+            seg.refresh_every_steps.into(),
+            "segments.refresh_every_steps",
+        )?;
+        positive(
             self.visibility.consolidate_at_runs.into(),
             "visibility.consolidate_at_runs",
         )?;
@@ -589,6 +638,27 @@ impl EngineConfig {
             "must not exceed vector.ivf_list_count".into()
         })?;
         positive(vec.rerank_factor.into(), "vector.rerank_factor")?;
+        require(
+            vec.ivf_list_count as usize <= limits::MAX_IVF_LISTS,
+            "vector.ivf_list_count",
+            || {
+                format!(
+                    "must not exceed the format limit of {}",
+                    limits::MAX_IVF_LISTS
+                )
+            },
+        )?;
+        require(
+            vec.training_sample_vectors >= vec.ivf_list_count,
+            "vector.training_sample_vectors",
+            || "must be at least vector.ivf_list_count".into(),
+        )?;
+        positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
+        require(
+            (0.0..0.5).contains(&vec.sq8_clip_fraction),
+            "vector.sq8_clip_fraction",
+            || "must be in [0, 0.5)".into(),
+        )?;
 
         positive(mem.engine_budget_bytes, "memory.engine_budget_bytes")?;
         for (value, field) in [
@@ -637,6 +707,29 @@ impl EngineConfig {
                 )
             })?;
         }
+        let proj = &self.projection;
+        positive(proj.chunk_bytes, "projection.chunk_bytes")?;
+        require(
+            proj.chunk_bytes.saturating_mul(2) <= mem.index_build_worker_bytes,
+            "projection.chunk_bytes",
+            || "twice it must fit memory.index_build_worker_bytes".into(),
+        )?;
+        require(
+            (0.0..=1.0).contains(&proj.dense_vector_min_fill),
+            "projection.dense_vector_min_fill",
+            || "must be in [0, 1]".into(),
+        )?;
+        require(
+            !proj.poll_interval.is_zero(),
+            "projection.poll_interval",
+            || "must be greater than zero".into(),
+        )?;
+        require(
+            !proj.backoff_interval.is_zero(),
+            "projection.backoff_interval",
+            || "must be greater than zero".into(),
+        )?;
+
         let total = self.pool_total_bytes();
         require(
             total <= mem.engine_budget_bytes,
