@@ -215,3 +215,54 @@ fn peek_frame_reads_kind_seq_and_primary_key_of_every_record_type() {
     delete[21..23].copy_from_slice(&100u16.to_le_bytes());
     assert!(peek_frame(&delete).is_none());
 }
+
+fn cbor_value() -> impl Strategy<Value = ciborium::Value> {
+    use ciborium::Value;
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        any::<i64>().prop_map(|i| Value::Integer(i.into())),
+        any::<f64>().prop_map(Value::Float),
+        ".{0,8}".prop_map(Value::Text),
+        bytes(8).prop_map(Value::Bytes),
+    ];
+    leaf.prop_recursive(3, 16, 4, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+            proptest::collection::vec((inner.clone(), inner.clone()), 0..3).prop_map(Value::Map),
+            (0u64..100, inner).prop_map(|(t, v)| Value::Tag(t, Box::new(v))),
+        ]
+    })
+}
+
+proptest! {
+    /// Ingest validates with `validate_payload` and the Projection builder decodes with
+    /// `decode_payload`: they must accept exactly the same payloads, or a committed Put fails
+    /// its build.
+    #[test]
+    fn payload_validation_accepts_exactly_what_decoding_accepts(
+        top in prop_oneof![
+            proptest::collection::vec((any::<u16>().prop_map(|k| ciborium::Value::Integer(k.into())), cbor_value()), 0..4)
+                .prop_map(ciborium::Value::Map),
+            proptest::collection::vec((cbor_value(), cbor_value()), 0..3).prop_map(ciborium::Value::Map),
+            cbor_value(),
+        ],
+        cut in any::<prop::sample::Index>(),
+        tail in bytes(3),
+    ) {
+        let mut b = Vec::new();
+        ciborium::into_writer(&top, &mut b).unwrap();
+        for candidate in [b.clone(), b[..cut.index(b.len() + 1)].to_vec(), [&b[..], &tail].concat()] {
+            prop_assert_eq!(
+                validate_payload(&candidate).is_ok(),
+                decode_payload(&candidate).is_ok(),
+                "{:02x?}", candidate
+            );
+        }
+    }
+
+    #[test]
+    fn payload_validation_agrees_with_decoding_on_arbitrary_bytes(garbage in bytes(64)) {
+        prop_assert_eq!(validate_payload(&garbage).is_ok(), decode_payload(&garbage).is_ok());
+    }
+}

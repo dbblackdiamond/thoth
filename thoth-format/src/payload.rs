@@ -39,3 +39,37 @@ pub fn decode_payload(bytes: &[u8]) -> Result<Vec<(u16, Value)>, FormatError> {
         })
         .collect()
 }
+
+/// Checks that `bytes` is what [`decode_payload`] accepts, without building any value: one map
+/// with `u16` integer keys and well-formed values, nothing after it. Memory stays bounded by
+/// ciborium's scratch buffer and its recursion limit, plus one string at a time, whatever the
+/// payload holds. A bignum key that fits is a field id here as in `decode_payload`.
+pub fn validate_payload(bytes: &[u8]) -> Result<(), FormatError> {
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    struct Shape;
+    impl<'de> serde::Deserialize<'de> for Shape {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Fields;
+            impl<'de> Visitor<'de> for Fields {
+                type Value = Shape;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a map keyed by u16 field ids")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Shape, A::Error> {
+                    while m.next_key::<u16>()?.is_some() {
+                        m.next_value::<IgnoredAny>()?;
+                    }
+                    Ok(Shape)
+                }
+            }
+            d.deserialize_map(Fields)
+        }
+    }
+    let mut rest = bytes;
+    ciborium::from_reader::<Shape, _>(&mut rest)
+        .map_err(|e| FormatError::InvalidPayload(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(FormatError::TrailingBytes(rest.len()));
+    }
+    Ok(())
+}
