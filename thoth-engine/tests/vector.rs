@@ -1,0 +1,1727 @@
+//! IVF/SQ8 vector search over a Shard: Codebook training and installation, per-Segment lists
+//! built, merged and rebuilt on a version change, nprobe probing with visibility pushdown and
+//! raw-vector rerank, measured against brute force; budgets, corruption and power cuts.
+mod common;
+use ciborium::Value;
+use common::derived::*;
+use common::*;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use thoth_engine::config::EngineConfig;
+use thoth_engine::derived::{metric_names, Deriver, IndexBuildPool, SegmentIndexBuilder, Step};
+use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
+use thoth_engine::log::{LogError, Shard};
+use thoth_engine::manifest::{CodebookInfo, ManifestDelta, ManifestError, SegmentIndex};
+use thoth_engine::telemetry::{Telemetry, POOL_BYTES};
+use thoth_engine::vector::{VectorDefinition, VectorError, VectorIndex, CODEBOOK_LOADS, SKIPPED};
+use thoth_format::{
+    encode_payload, l2_squared, Codebook, DocKey, FileHeader, FileKind, InlineVector, IvfDirectory,
+    IvfListsWriter, Metric, PayloadEncoding, Put, RecordBody,
+};
+
+const VEC: u16 = DENSE;
+const DIMS: usize = 1024;
+const DEF: u64 = 77;
+
+fn vdef(definition_id: u64, field_id: u16) -> VectorDefinition {
+    VectorDefinition {
+        definition_id,
+        field_id,
+        dims: DIMS as u32,
+        metric: Metric::L2,
+    }
+}
+
+/// Seals every 512 KiB (about 120 documents of one 1024-dim vector), merges at `fan_in`.
+fn vector_config(fan_in: u32, nlist: u32, nprobe: u32) -> EngineConfig {
+    let mut c = derived_config(fan_in);
+    c.log.seal_size_bytes = 512 * 1024;
+    c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
+    c.vector.ivf_list_count = nlist;
+    c.vector.nprobe = nprobe;
+    c.vector.training_sample_vectors = 4096;
+    c.vector.kmeans_iterations = 10;
+    c.vector.rerank_factor = 4;
+    c.validate().unwrap();
+    c
+}
+
+/// SplitMix64, for reproducible datasets.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in [-1, 1).
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    }
+
+    /// Roughly normal, standard deviation `sigma` (sum of four uniforms).
+    fn noise(&mut self, sigma: f32) -> f32 {
+        (0..4).map(|_| self.unit()).sum::<f32>() * sigma * (3.0f32 / 4.0).sqrt()
+    }
+}
+
+/// `n` vectors around `clusters` random centers in [-1, 1]^DIMS, noise `sigma` per dimension.
+fn clustered(rng: &mut Rng, n: usize, clusters: usize, sigma: f32) -> Vec<Vec<f32>> {
+    let centers: Vec<Vec<f32>> = (0..clusters)
+        .map(|_| (0..DIMS).map(|_| rng.unit()).collect())
+        .collect();
+    (0..n)
+        .map(|i| {
+            let c = &centers[i % clusters];
+            c.iter().map(|x| x + rng.noise(sigma)).collect()
+        })
+        .collect()
+}
+
+fn doc(pk: &str, vector: &[f32]) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: pk.as_bytes().to_vec(),
+        vectors: vec![InlineVector {
+            field_id: VEC,
+            values: vector.to_vec(),
+        }],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[(0, Value::Text(pk.into()))]),
+    })
+}
+
+/// Puts `docs` (pk, vector) in Batches of 25 (about 100 KiB), then seals the remainder.
+fn ingest(h: &Harness, shard: &Shard, docs: &[(String, Vec<f32>)]) {
+    ingest_in(h, shard, docs, 25)
+}
+
+fn ingest_in(h: &Harness, shard: &Shard, docs: &[(String, Vec<f32>)], batch: usize) {
+    for (i, batch) in docs.chunks(batch).enumerate() {
+        let n = shard.committed_seq();
+        let mutations = batch.iter().map(|(pk, v)| doc(pk, v)).collect();
+        append(shard, &format!("op-{n}-{i}"), mutations).unwrap();
+    }
+    seal_now(h, shard);
+}
+
+fn deriver(h: &Harness, shard: &Shard, index: &VectorIndex) -> Deriver {
+    let builder: Arc<dyn SegmentIndexBuilder> = Arc::new(index.clone());
+    Deriver::new(
+        shard,
+        IndexBuildPool::new(&h.config),
+        vec![builder],
+        h.config.clone(),
+    )
+    .unwrap()
+}
+
+fn until_idle(d: &mut Deriver) -> Vec<Step> {
+    let mut steps = Vec::new();
+    loop {
+        match d.step().unwrap() {
+            Step::Idle => return steps,
+            Step::BackedOff => panic!("unexpected backoff"),
+            s => steps.push(s),
+        }
+    }
+}
+
+/// Trains the next Codebook from the Shard's Projections and installs it.
+fn train_and_install(h: &Harness, shard: &Shard, index: &VectorIndex) -> u64 {
+    let cb = index.train(shard, &IndexBuildPool::new(&h.config)).unwrap();
+    let version = cb.version();
+    index.install(shard, cb).unwrap();
+    version
+}
+
+/// Current revisions and their vectors, by DocKey.
+fn live(shard: &Shard, docs: &BTreeMap<String, Vec<f32>>) -> Vec<(DocKey, Vec<f32>)> {
+    docs.iter()
+        .map(|(pk, v)| {
+            (
+                shard.get(pk.as_bytes()).unwrap().unwrap().doc_key,
+                v.clone(),
+            )
+        })
+        .collect()
+}
+
+fn brute_force(live: &[(DocKey, Vec<f32>)], q: &[f32], k: usize) -> Vec<(DocKey, f32)> {
+    let mut all: Vec<(DocKey, f32)> = live
+        .iter()
+        .map(|(key, v)| (*key, l2_squared(q, v)))
+        .collect();
+    all.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    all.truncate(k);
+    all
+}
+
+fn search(
+    shard: &Shard,
+    index: &VectorIndex,
+    q: &[f32],
+    k: usize,
+) -> thoth_engine::vector::VectorHits {
+    index.search(&shard.search_view(), q, k).unwrap()
+}
+
+/// Every Segment's entry for the definition is one lists file of Codebook `version`.
+fn assert_lists_of(shard: &Shard, version: u64) -> Vec<String> {
+    let pin = shard.pin();
+    let mut files = Vec::new();
+    for s in &pin.manifest().segments {
+        let i = s.indexes.iter().find(|i| i.definition_id == DEF).unwrap();
+        assert_eq!(i.files.len(), 1, "Segment {}", s.segment_id);
+        assert!(
+            i.files[0].ends_with(&format!("-ivf-v{version:06}.lists")),
+            "Segment {}: {:?}",
+            s.segment_id,
+            i.files
+        );
+        files.push(i.files[0].clone());
+    }
+    files
+}
+
+/// Recall@10 against brute force at nprobe 1, 2 and 4 of `nlist`, over queries that are not
+/// in the data, each searched through its own view.
+fn recall_by_nprobe(
+    h: &Harness,
+    shard: &Shard,
+    live: &[(DocKey, Vec<f32>)],
+    queries: &[Vec<f32>],
+) -> Vec<f64> {
+    [1, 2, 4]
+        .iter()
+        .map(|&nprobe| {
+            let mut c = h.config.clone();
+            c.vector.nprobe = nprobe;
+            let index = VectorIndex::open(shard, vdef(DEF, VEC), &c).unwrap();
+            let found: usize = queries
+                .iter()
+                .map(|q| {
+                    let truth = brute_force(live, q, 10);
+                    let r = search(shard, &index, q, 10);
+                    assert_eq!(r.exact_segments, 0);
+                    // Reranked distances are exact.
+                    for (key, dist) in &r.hits {
+                        let v = &live.iter().find(|(k, _)| k == key).unwrap().1;
+                        assert_eq!(*dist, l2_squared(q, v));
+                    }
+                    r.hits.iter().filter(|h| truth.contains(h)).count()
+                })
+                .sum();
+            found as f64 / (10 * queries.len()) as f64
+        })
+        .collect()
+}
+
+/// Ingests `vectors`, checks exact search equals brute force before any Codebook, then trains,
+/// rebuilds and returns recall@10 at nprobe 1, 2, 4.
+fn measure(h: &Harness, vectors: &[Vec<f32>], queries: &[Vec<f32>]) -> Vec<f64> {
+    let shard = h.open_real();
+    let docs: Vec<(String, Vec<f32>)> = vectors
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{i:05}"), v.clone()))
+        .collect();
+    ingest_in(h, &shard, &docs, 200);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(h, &shard, &index);
+    until_idle(&mut d);
+    let model: BTreeMap<String, Vec<f32>> = docs.into_iter().collect();
+    let live = live(&shard, &model);
+    let segments = shard.pin().manifest().segments.len() as u32;
+    assert!(segments >= 2, "{segments} Segments");
+    for q in &queries[..3] {
+        let r = search(&shard, &index, q, 10);
+        assert_eq!(r.exact_segments, segments);
+        assert_eq!(r.hits, brute_force(&live, q, 10));
+    }
+    assert_eq!(train_and_install(h, &shard, &index), 1);
+    let steps = until_idle(&mut d);
+    assert_eq!(
+        steps.len(),
+        segments as usize,
+        "every Segment's lists are rebuilt"
+    );
+    assert_lists_of(&shard, 1);
+    recall_by_nprobe(h, &shard, &live, queries)
+}
+
+/// 4,000 vectors around 64 centers with noise 1.8 per dimension, so clusters overlap; queries
+/// are fresh draws around the centers, not data points. Measured (seeded, so exact): 0.9025,
+/// 0.9325, 0.9625 at nprobe 1, 2, 4 of 32 lists.
+#[test]
+fn recall_at_10_on_clustered_data_grows_with_nprobe_and_reaches_0_95_at_4_of_32() {
+    let h = harness_with(vector_config(4, 32, 4));
+    let mut rng = Rng(42);
+    let centers: Vec<Vec<f32>> = (0..64)
+        .map(|_| (0..DIMS).map(|_| rng.unit()).collect())
+        .collect();
+    let sigma = 1.8;
+    let around = |rng: &mut Rng, c: &Vec<f32>| -> Vec<f32> {
+        c.iter().map(|x| x + rng.noise(sigma)).collect()
+    };
+    let vectors: Vec<Vec<f32>> = (0..4000)
+        .map(|i| around(&mut rng, &centers[i % 64]))
+        .collect();
+    let queries: Vec<Vec<f32>> = (0..40)
+        .map(|i| around(&mut rng, &centers[i * 7 % 64]))
+        .collect();
+    let r = measure(&h, &vectors, &queries);
+    println!("clustered recall@10 at nprobe 1, 2, 4 of 32: {r:?}");
+    assert!(r[0] < r[1] && r[1] < r[2], "{r:?}");
+    assert!(r[2] >= 0.95, "{r:?}");
+}
+
+/// 2,000 uniform vectors in [-1, 1]^1024 and uniform queries: no cluster to find, so probing
+/// a few of 32 lists misses most neighbours. Measured (seeded): 0.0775, 0.15, 0.265 at nprobe
+/// 1, 2, 4.
+#[test]
+fn recall_at_10_on_unclustered_data_grows_with_nprobe() {
+    let h = harness_with(vector_config(4, 32, 4));
+    let mut rng = Rng(43);
+    let mut uniform = |n: usize| -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|_| (0..DIMS).map(|_| rng.unit()).collect())
+            .collect()
+    };
+    let (vectors, queries) = (uniform(2000), uniform(40));
+    let r = measure(&h, &vectors, &queries);
+    println!("unclustered recall@10 at nprobe 1, 2, 4 of 32: {r:?}");
+    assert!(r[0] < r[1] && r[1] < r[2], "{r:?}");
+    assert!(r[2] >= 0.2, "{r:?}");
+}
+
+/// A small Shard with `packs` sealed Packs of 1024-dim vectors over 8 clusters.
+fn small_shard(h: &Harness, n: usize) -> (Shard, BTreeMap<String, Vec<f32>>) {
+    let shard = h.open_real();
+    let mut rng = Rng(7);
+    let docs: Vec<(String, Vec<f32>)> = clustered(&mut rng, n, 8, 0.4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{i:04}"), v))
+        .collect();
+    ingest(h, &shard, &docs);
+    (shard, docs.into_iter().collect())
+}
+
+#[test]
+fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_ones() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    assert_eq!(train_and_install(&h, &shard, &index), 1);
+    until_idle(&mut d);
+    let v1 = assert_lists_of(&shard, 1);
+    let live = live(&shard, &model);
+    let q = &model["doc-0003"];
+    let before = search(&shard, &index, q, 5);
+
+    // A reader pinned on v1 keeps its lists and Codebook through the change.
+    let old = shard.search_view();
+    assert_eq!(train_and_install(&h, &shard, &index), 2);
+    let steps = until_idle(&mut d);
+    assert_eq!(steps.len(), v1.len());
+    let v2 = assert_lists_of(&shard, 2);
+    assert!(
+        v1.iter().all(|f| !v2.contains(f)),
+        "a rebuild writes new files"
+    );
+    let m = shard.pin().manifest().clone();
+    assert_eq!(
+        m.codebooks,
+        vec![CodebookInfo {
+            definition_id: DEF,
+            field_id: VEC,
+            version: 2,
+            crc32c: index.codebook().unwrap().unwrap().crc(),
+        }]
+    );
+    assert_eq!(index.search(&old, q, 5).unwrap(), before);
+    // nprobe = nlist and a deep rerank: exact, whatever the Codebook.
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
+    assert_eq!(before.hits, brute_force(&live, q, 5));
+
+    // Once nothing pins v1, GC removes its lists and Codebook.
+    drop(old);
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.gc().unwrap();
+    for f in v1.iter().chain([&CodebookInfo {
+        definition_id: DEF,
+        field_id: VEC,
+        version: 1,
+        crc32c: 0,
+    }
+    .path()])
+    {
+        assert!(!h.root.join(f).exists(), "{f} survived GC");
+    }
+    for f in v2.iter().chain([&m.codebooks[0].path()]) {
+        assert!(h.root.join(f).exists(), "{f} was collected");
+    }
+    // A reopened index loads v2 and finds nothing stale.
+    let reopened = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    assert_eq!(reopened.codebook().unwrap().unwrap().version(), 2);
+    assert!(until_idle(&mut deriver(&h, &shard, &reopened)).is_empty());
+}
+
+#[test]
+fn merged_segments_keep_lists_of_the_current_codebook_over_live_revisions_only() {
+    let h = harness_with(vector_config(2, 8, 8));
+    let (shard, mut model) = small_shard(&h, 240);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    // Upsert a third of the documents with new vectors and delete a few: four more Packs.
+    let mut rng = Rng(9);
+    let fresh: Vec<(String, Vec<f32>)> = clustered(&mut rng, 80, 8, 0.4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{:04}", i * 3), v))
+        .collect();
+    ingest(&h, &shard, &fresh);
+    for (pk, v) in &fresh {
+        model.insert(pk.clone(), v.clone());
+    }
+    append(
+        &shard,
+        "deletes",
+        (0..5)
+            .map(|i| delete(&format!("doc-{:04}", i * 7 + 1)))
+            .collect(),
+    )
+    .unwrap();
+    for i in 0..5 {
+        model.remove(&format!("doc-{:04}", i * 7 + 1));
+    }
+    ingest(&h, &shard, &[("pad".into(), vec![0.0; DIMS])]);
+    model.insert("pad".into(), vec![0.0; DIMS]);
+    let steps = until_idle(&mut d);
+    assert!(
+        steps
+            .iter()
+            .any(|s| matches!(s, Step::Merged { dropped, .. } if *dropped > 0)),
+        "{steps:?}"
+    );
+    let pin = shard.pin();
+    assert!(pin.manifest().segments.iter().any(|s| s.tier > 0));
+    assert_lists_of(&shard, 1);
+    // A merged Segment's lists hold exactly its Rowset's live entries.
+    let files = shard.derived_files();
+    for s in pin.manifest().segments.iter().filter(|s| s.tier > 0) {
+        let info = pin
+            .manifest()
+            .rowsets
+            .iter()
+            .find(|r| r.rowset_id == s.rowset_id)
+            .unwrap();
+        let rel = &s.indexes[0].files[0];
+        let bytes = std::fs::read(h.root.join(rel)).unwrap();
+        let dir = IvfDirectory::decode_file(&bytes).unwrap();
+        assert_eq!(u64::from(dir.footer.entry_count), info.doc_keys);
+        assert_eq!(dir.footer.rowset_id, s.rowset_id);
+        let rowset = files.rowset(info).unwrap();
+        for key in rowset.doc_keys().unwrap() {
+            assert!(
+                live(&shard, &model).iter().any(|(k, _)| *k == key),
+                "{key:?} is dead"
+            );
+        }
+    }
+    let live = live(&shard, &model);
+    for pk in ["doc-0000", "doc-0010", "doc-0100", "pad"] {
+        let q = &model[pk];
+        assert_eq!(
+            search(&shard, &index, q, 8).hits,
+            brute_force(&live, q, 8),
+            "{pk}"
+        );
+    }
+}
+
+#[test]
+fn candidates_that_are_not_the_current_revision_are_dropped_before_they_take_a_slot() {
+    let h = harness_with(vector_config(8, 8, 2));
+    let (shard, mut model) = small_shard(&h, 200);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let q = model["doc-0000"].clone();
+    let nearest = brute_force(&live(&shard, &model), &q, 6);
+    // Kill the six nearest: three deleted, three upserted far away (indexed later, not yet).
+    let pk_of = |key: &DocKey| {
+        model
+            .keys()
+            .find(|pk| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key == *key)
+            .unwrap()
+            .clone()
+    };
+    let killed: Vec<String> = nearest.iter().map(|(k, _)| pk_of(k)).collect();
+    let mut batch = Vec::new();
+    for (i, pk) in killed.iter().enumerate() {
+        if i % 2 == 0 {
+            batch.push(delete(pk));
+            model.remove(pk);
+        } else {
+            batch.push(doc(pk, &vec![50.0; DIMS]));
+            model.insert(pk.clone(), vec![50.0; DIMS]);
+        }
+    }
+    append(&shard, "kill", batch).unwrap();
+    let r = search(&shard, &index, &q, 6);
+    assert_eq!(r.hits.len(), 6);
+    assert!(r.excluded >= 6, "{} excluded", r.excluded);
+    let killed_keys: Vec<DocKey> = nearest.iter().map(|(k, _)| *k).collect();
+    assert!(r.hits.iter().all(|(k, _)| !killed_keys.contains(k)));
+    // The upserts are past the indexed Seqs: not searchable yet, and reported so.
+    assert!(r.indexed_through < shard.committed_seq());
+    let indexed: BTreeMap<String, Vec<f32>> = model
+        .iter()
+        .filter(|(pk, _)| !killed.contains(pk))
+        .map(|(pk, v)| (pk.clone(), v.clone()))
+        .collect();
+    let truth = brute_force(&live(&shard, &indexed), &q, 6);
+    let found = r.hits.iter().filter(|h| truth.contains(h)).count();
+    assert!(
+        found >= 5,
+        "{found} of 6 live nearest found: {:?} vs {truth:?}",
+        r.hits
+    );
+}
+
+/// Compaction drops only dead revisions, so a candidate whose Put no Pack holds any more is
+/// dead, not an error. Until compaction lands, a manifest that no longer lists the first Pack
+/// is the same shape: its put_seqs resolve to no Pack's Seq range.
+#[test]
+fn a_candidate_whose_put_no_pack_holds_is_dead_and_damage_is_still_an_error() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let packs = shard.packs();
+    assert!(packs.len() >= 3, "{} Packs", packs.len());
+    let first = packs[0].clone();
+    let live = live(&shard, &model);
+    let in_first = live
+        .iter()
+        .find(|(k, _)| k.put_seq <= first.last_seq)
+        .unwrap();
+    let q = in_first.1.clone();
+    assert_eq!(search(&shard, &index, &q, 5).hits[0].0, in_first.0);
+
+    shard
+        .publish(ManifestDelta {
+            remove_packs: vec![first.pack_id],
+            ..Default::default()
+        })
+        .unwrap();
+    let held: Vec<(DocKey, Vec<f32>)> = live
+        .iter()
+        .filter(|(k, _)| k.put_seq > first.last_seq)
+        .cloned()
+        .collect();
+    // Through the lists, and through the exact scan of an index without a Codebook.
+    let exact = VectorIndex::open(&shard, vdef(DEF + 1, VEC), &h.config).unwrap();
+    for ix in [&index, &exact] {
+        let r = search(&shard, ix, &q, 5);
+        assert_eq!(r.hits, brute_force(&held, &q, 5));
+        assert!(r.excluded > 0);
+    }
+
+    // Damage is still an error: on a fresh Shard whose blocks no read has cached yet, every
+    // Pack damaged every 2 KiB, so whichever candidate is checked meets a bad block.
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 120);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    for p in shard.packs() {
+        let pack = h.segments().join(format!("doc-{:06}.pack", p.pack_id));
+        let mut bytes = std::fs::read(&pack).unwrap();
+        for at in (FileHeader::LEN + 100..bytes.len() - 64).step_by(2048) {
+            bytes[at] ^= 0x40;
+        }
+        std::fs::write(&pack, &bytes).unwrap();
+    }
+    match index.search(&shard.search_view(), &model["doc-0005"], 5) {
+        Err(VectorError::Log(LogError::Corrupt { .. })) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The same through real compaction: every Put of the first Pack is upserted, compaction drops
+/// them, and the candidates the lists and the exact scan still name are dead.
+#[test]
+fn candidates_compaction_dropped_are_dead_and_search_still_matches_brute_force() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, mut model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let first = shard.packs()[0].clone();
+    let in_first: Vec<String> = model
+        .keys()
+        .filter(|pk| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key.put_seq <= first.last_seq)
+        .cloned()
+        .collect();
+    assert!(!in_first.is_empty());
+    let q = model[&in_first[0]].clone();
+    let far: Vec<(String, Vec<f32>)> = in_first
+        .iter()
+        .map(|pk| (pk.clone(), vec![50.0; DIMS]))
+        .collect();
+    ingest(&h, &shard, &far);
+    model.extend(far);
+    shard.flush_pk_directory().unwrap();
+    shard.compact_packs(&[first.pack_id]).unwrap();
+    assert_ne!(
+        shard.packs()[0].pack_id,
+        first.pack_id,
+        "the first Pack was replaced"
+    );
+    let mut puts_left = 0;
+    shard
+        .replay(1, |r| {
+            puts_left += (r.seq <= first.last_seq && matches!(r.body, RecordBody::Put(_))) as u32
+        })
+        .unwrap();
+    assert_eq!(
+        puts_left, 0,
+        "compaction dropped every dead Put of the first Pack"
+    );
+
+    // The upserts are not indexed yet: the answer is brute force over what is.
+    let live_now = live(&shard, &model);
+    let exact = VectorIndex::open(&shard, vdef(DEF + 1, VEC), &h.config).unwrap();
+    for ix in [&index, &exact] {
+        let r = search(&shard, ix, &q, 5);
+        let indexed: Vec<_> = live_now
+            .iter()
+            .filter(|(k, _)| k.put_seq <= r.indexed_through)
+            .cloned()
+            .collect();
+        assert_eq!(r.hits, brute_force(&indexed, &q, 5));
+        assert!(r.excluded > 0);
+    }
+    until_idle(&mut d);
+    assert_eq!(
+        search(&shard, &index, &q, 5).hits,
+        brute_force(&live_now, &q, 5)
+    );
+}
+
+#[test]
+fn bad_queries_are_refused() {
+    let h = harness_with(vector_config(8, 8, 2));
+    let (shard, _) = small_shard(&h, 60);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    for q in [vec![], vec![f32::NAN; DIMS], vec![1.0; 16385]] {
+        assert!(matches!(
+            index.search(&shard.search_view(), &q, 3),
+            Err(VectorError::BadQuery(_))
+        ));
+    }
+    train_and_install(&h, &shard, &index);
+    assert!(matches!(
+        index.search(&shard.search_view(), &[1.0; 3], 3),
+        Err(VectorError::BadQuery(_))
+    ));
+    assert!(search(&shard, &index, &[0.0; DIMS], 0).hits.is_empty());
+}
+
+#[test]
+fn training_respects_the_budgets_and_installs_refuse_what_does_not_advance_or_fit() {
+    let h = harness_with(vector_config(8, 8, 2));
+    let (shard, _) = small_shard(&h, 60);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    // Nothing projected yet: nothing to sample.
+    let pool = IndexBuildPool::new(&h.config);
+    assert!(matches!(
+        index.train(&shard, &pool),
+        Err(VectorError::NotEnoughVectors { have: 0, need: 8 })
+    ));
+    until_idle(&mut deriver(&h, &shard, &index));
+    // Every worker's share held: training backs off, and runs once a share is free.
+    let budget = h.config.memory.index_build_worker_bytes;
+    let held: Vec<_> = (0..h.config.memory.index_build_workers)
+        .map(|_| pool.try_reserve(budget).unwrap())
+        .collect();
+    assert!(matches!(
+        index.train(&shard, &pool),
+        Err(VectorError::BackedOff)
+    ));
+    drop(held);
+    let cb = index.train(&shard, &pool).unwrap();
+    // A sample larger than one worker's share is refused before it is taken.
+    let mut big = h.config.clone();
+    big.vector.training_sample_vectors = 1 << 20;
+    let greedy = VectorIndex::open(&shard, vdef(DEF, VEC), &big).unwrap();
+    assert!(matches!(
+        greedy.train(&shard, &pool),
+        Err(VectorError::TrainingOverBudget { .. })
+    ));
+    // More lists than vectors.
+    let mut many = h.config.clone();
+    many.vector.ivf_list_count = 100;
+    let sparse = VectorIndex::open(&shard, vdef(DEF, VEC), &many).unwrap();
+    assert!(matches!(
+        sparse.train(&shard, &pool),
+        Err(VectorError::NotEnoughVectors {
+            have: 60,
+            need: 100
+        })
+    ));
+    // A Codebook over the ANN cache budget, or of another field, is refused.
+    let mut tight = h.config.clone();
+    tight.memory.ann_cache_bytes = 1024;
+    let small = VectorIndex::open(&shard, vdef(DEF, VEC), &tight).unwrap();
+    assert!(matches!(
+        small.install(&shard, cb.clone()),
+        Err(VectorError::CodebookOverBudget { .. })
+    ));
+    let other = VectorIndex::open(&shard, vdef(DEF, VEC + 1), &h.config).unwrap();
+    assert!(matches!(
+        other.install(&shard, cb.clone()),
+        Err(VectorError::Refused(_))
+    ));
+    assert!(shard.pin().manifest().codebooks.is_empty());
+    // Versions only advance: installing v1 twice is refused and changes nothing, and the
+    // manifest refuses a non-advancing Codebook from any publisher.
+    index.install(&shard, cb.clone()).unwrap();
+    assert!(matches!(
+        index.install(&shard, cb.clone()),
+        Err(VectorError::Refused(_))
+    ));
+    let again = shard.publish(ManifestDelta {
+        add_codebooks: vec![shard.pin().manifest().codebooks[0].clone()],
+        ..Default::default()
+    });
+    assert!(matches!(
+        again,
+        Err(LogError::Manifest(ManifestError::Conflict(_)))
+    ));
+    assert_eq!(index.codebook().unwrap().unwrap().version(), 1);
+    // A rebuilt index on a Segment that is not listed conflicts too.
+    let conflict = shard.publish(ManifestDelta {
+        replace_indexes: vec![(
+            999,
+            SegmentIndex {
+                definition_id: DEF,
+                rowset_id: 999,
+                files: vec![],
+            },
+        )],
+        ..Default::default()
+    });
+    assert!(matches!(
+        conflict,
+        Err(LogError::Manifest(ManifestError::Conflict(_)))
+    ));
+}
+
+#[test]
+fn a_corrupt_lists_file_or_codebook_fails_the_read_instead_of_answering() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 120);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let q = &model["doc-0001"];
+    let lists = assert_lists_of(&shard, 1);
+    let path = h.root.join(&lists[0]);
+    let good = std::fs::read(&path).unwrap();
+    // A flipped byte in a list, in the directory, and in the footer.
+    for at in [FileHeader::LEN + 3, good.len() - 30, good.len() - 2] {
+        let mut b = good.clone();
+        b[at] ^= 0x10;
+        std::fs::write(&path, &b).unwrap();
+        match index.search(&shard.search_view(), q, 3) {
+            Err(VectorError::Corrupt { path: p, .. }) => assert_eq!(p, path, "byte {at}"),
+            other => panic!("byte {at}: {other:?}"),
+        }
+    }
+    std::fs::write(&path, &good[..good.len() - 1]).unwrap();
+    assert!(matches!(
+        index.search(&shard.search_view(), q, 3),
+        Err(VectorError::Corrupt { .. })
+    ));
+    std::fs::write(&path, &good).unwrap();
+    search(&shard, &index, q, 3);
+    // A corrupt Codebook refuses to load.
+    let cb = h.root.join(shard.pin().manifest().codebooks[0].path());
+    let mut b = std::fs::read(&cb).unwrap();
+    b[80] ^= 1;
+    std::fs::write(&cb, &b).unwrap();
+    assert!(matches!(
+        VectorIndex::open(&shard, vdef(DEF, VEC), &h.config),
+        Err(VectorError::Corrupt { .. })
+    ));
+}
+
+// ---- Power cuts ----
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), target).unwrap();
+        }
+    }
+}
+
+/// Four sealed Packs; the first two already have Segments built without a Codebook.
+fn crash_template() -> (Harness, BTreeMap<String, Vec<f32>>) {
+    let mut c = vector_config(8, 4, 4);
+    c.log.seal_size_bytes = 64 * 1024;
+    c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open(unsynced_fs());
+    let mut rng = Rng(3);
+    let docs: Vec<(String, Vec<f32>)> = clustered(&mut rng, 56, 4, 0.4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{i:03}"), v))
+        .collect();
+    for (i, batch) in docs.chunks(14).enumerate() {
+        append(
+            &shard,
+            &format!("op-{i}"),
+            batch.iter().map(|(pk, v)| doc(pk, v)).collect(),
+        )
+        .unwrap();
+        seal_now(&h, &shard);
+    }
+    assert_eq!(shard.packs().len(), 4);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    for _ in 0..2 {
+        assert!(matches!(d.step().unwrap(), Step::Built { .. }));
+    }
+    (h, docs.into_iter().collect())
+}
+
+/// Installs a Codebook unless one is, then derives to idle. Stops at the first failure.
+fn install_and_derive(h: &Harness, shard: &Shard) {
+    let Ok(index) = VectorIndex::open(shard, vdef(DEF, VEC), &h.config) else {
+        return;
+    };
+    if index.codebook().ok().flatten().is_none() {
+        let Ok(cb) = index.train(shard, &IndexBuildPool::new(&h.config)) else {
+            return;
+        };
+        if index.install(shard, cb).is_err() {
+            return;
+        }
+    }
+    let builder: Arc<dyn SegmentIndexBuilder> = Arc::new(index);
+    let Ok(mut d) = Deriver::new(
+        shard,
+        IndexBuildPool::new(&h.config),
+        vec![builder],
+        h.config.clone(),
+    ) else {
+        return;
+    };
+    while let Ok(Step::Built { .. } | Step::Merged { .. } | Step::Refreshed { .. }) = d.step() {}
+}
+
+/// The recovered manifest references only whole files; a rerun builds every Segment's lists
+/// of the installed Codebook, search answers exactly, and GC leaves nothing unreferenced.
+fn check_recovered(h: &Harness, fs: Arc<dyn Fs>, model: &BTreeMap<String, Vec<f32>>, what: &str) {
+    let shard = h
+        .try_open(fs)
+        .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+    {
+        let pin = shard.pin();
+        let m = pin.manifest();
+        assert!(m.codebooks.len() <= 1, "{what}");
+        if !m.codebooks.is_empty() {
+            VectorIndex::open(&shard, vdef(DEF, VEC), &h.config)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        for s in &m.segments {
+            for f in s.indexes.iter().flat_map(|i| &i.files) {
+                let bytes =
+                    std::fs::read(h.root.join(f)).unwrap_or_else(|e| panic!("{what}: {f}: {e}"));
+                IvfDirectory::decode_file(&bytes).unwrap_or_else(|e| panic!("{what}: {f}: {e}"));
+            }
+        }
+    }
+    install_and_derive(h, &shard);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let version = index
+        .codebook()
+        .unwrap()
+        .unwrap_or_else(|| panic!("{what}: no Codebook"))
+        .version();
+    assert_eq!(version, 1, "{what}");
+    assert_eq!(assert_lists_of(&shard, 1).len(), 4, "{what}");
+    let live = live(&shard, model);
+    for pk in ["doc-000", "doc-031"] {
+        let q = &model[pk];
+        assert_eq!(
+            search(&shard, &index, q, 4).hits,
+            brute_force(&live, q, 4),
+            "{what}: {pk}"
+        );
+    }
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.gc().unwrap();
+    let referenced: Vec<String> = shard.pin().manifest().derived_files().collect();
+    for name in std::fs::read_dir(h.root.join("indexes")).unwrap() {
+        let name = name.unwrap().file_name().into_string().unwrap();
+        assert!(
+            referenced.contains(&format!("indexes/{name}")),
+            "{what}: indexes/{name} left behind"
+        );
+    }
+}
+
+const DURABLE_KINDS: [OpKind; 6] = [
+    OpKind::Create,
+    OpKind::Append,
+    OpKind::SyncData,
+    OpKind::Rename,
+    OpKind::SyncDir,
+    OpKind::Remove,
+];
+
+#[test]
+fn a_crash_at_every_step_of_an_install_build_and_rebuild_recovers_and_reruns_to_current_lists() {
+    let (template, model) = crash_template();
+    let fresh = || {
+        let h = harness_with(template.config.clone());
+        copy_dir(&template.root, &h.root);
+        h
+    };
+    // Count each kind of operation of an uninterrupted run, after the Shard opens.
+    let h = fresh();
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let shard = h.open(fault.clone());
+    let base: Vec<u64> = DURABLE_KINDS.iter().map(|k| fault.op_count(*k)).collect();
+    install_and_derive(&h, &shard);
+    let points = fault.crash_points_seen();
+    let counts: Vec<u64> = DURABLE_KINDS.iter().map(|k| fault.op_count(*k)).collect();
+    drop(shard);
+    check_recovered(&h, Arc::new(RealFs), &model, "uninterrupted");
+    assert!(points.iter().any(|p| p == "codebook.synced"), "{points:?}");
+
+    let mut cuts = 0;
+    for name in points.iter().filter(|p| {
+        p.starts_with("codebook") || p.starts_with("derived") || p.starts_with("segment")
+    }) {
+        let h = fresh();
+        let fault = Arc::new(FaultFs::with_partial_dir_entries(Arc::new(RealFs), 11));
+        let shard = h.open(fault.clone());
+        fault.arm_crash_point(name);
+        install_and_derive(&h, &shard);
+        drop(shard);
+        check_recovered(&h, fault.recover(), &model, &format!("crash point {name}"));
+        cuts += 1;
+    }
+    for (i, kind) in DURABLE_KINDS.iter().enumerate() {
+        for nth in base[i] + 1..=counts[i] {
+            let h = fresh();
+            let fault = Arc::new(FaultFs::with_partial_dir_entries(Arc::new(RealFs), nth));
+            let shard = h.open(fault.clone());
+            fault.crash_at(*kind, nth);
+            install_and_derive(&h, &shard);
+            drop(shard);
+            check_recovered(&h, fault.recover(), &model, &format!("{kind:?} #{nth}"));
+            cuts += 1;
+        }
+    }
+    assert!(cuts > 50, "{cuts} cuts");
+}
+
+// ---- Review regressions (ds2.7 review) ----
+
+/// Rewrites a lists file through `edit` of its lists, keeping its header and footer fields.
+fn rewrite_lists(path: &std::path::Path, edit: impl FnOnce(&mut Vec<Vec<(u32, Vec<u8>)>>)) {
+    let bytes = std::fs::read(path).unwrap();
+    let d = IvfDirectory::decode_file(&bytes).unwrap();
+    let mut lists: Vec<Vec<(u32, Vec<u8>)>> = (0..d.footer.nlist)
+        .map(|l| {
+            let (offset, len) = d.list_span(l);
+            d.decode_list(l, &bytes[offset as usize..offset as usize + len])
+                .unwrap()
+                .entries()
+                .map(|(o, c)| (o, c.to_vec()))
+                .collect()
+        })
+        .collect();
+    edit(&mut lists);
+    let f = d.footer;
+    let mut w = IvfListsWriter::new(
+        d.header,
+        f.field_id,
+        f.dims,
+        f.codebook_version,
+        f.codebook_crc,
+        f.rowset_id,
+        f.nlist,
+    )
+    .unwrap();
+    let mut out = w.header_bytes().to_vec();
+    for (l, list) in lists.iter().enumerate() {
+        let entries: Vec<u8> = list
+            .iter()
+            .flat_map(|(o, c)| o.to_le_bytes().into_iter().chain(c.iter().copied()))
+            .collect();
+        w.push(l as u32, &entries, &mut out).unwrap();
+    }
+    out.extend_from_slice(&w.finish());
+    std::fs::write(path, out).unwrap();
+}
+
+/// An indexed Shard: `n` documents, every Segment's lists of Codebook v1.
+fn indexed(h: &Harness, n: usize) -> (Shard, BTreeMap<String, Vec<f32>>, VectorIndex, Deriver) {
+    let (shard, model) = small_shard(h, n);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(h, &shard, &index);
+    until_idle(&mut d);
+    (shard, model, index, d)
+}
+
+/// A vector of other dims first in a chunk makes the chunk's other rows invalid there: the
+/// exact scan and the rerank read them from the canonical record, and the wrong one is
+/// skipped and counted.
+#[test]
+fn vectors_of_other_dims_first_in_a_chunk_leave_the_rest_searchable() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let telemetry = Telemetry::new();
+    let (shard, mut model) = small_shard(&h, 200);
+    let mut rng = Rng(99);
+    let mut docs = vec![("bad".to_string(), vec![1.0f32; 3])];
+    for (i, v) in clustered(&mut rng, 60, 8, 0.4).into_iter().enumerate() {
+        docs.push((format!("late-{i:04}"), v));
+    }
+    ingest(&h, &shard, &docs);
+    model.extend(docs[1..].iter().cloned());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    let live = live(&shard, &model);
+    let q = docs[5].1.clone();
+    let truth = brute_force(&live, &q, 5);
+    assert_eq!(
+        telemetry.in_scope(|| search(&shard, &index, &q, 5)).hits,
+        truth
+    );
+    train_and_install(&h, &shard, &index);
+    telemetry.in_scope(|| until_idle(&mut d));
+    assert_eq!(search(&shard, &index, &q, 5).hits, truth);
+    let skipped = telemetry.snapshot().counter(SKIPPED, &[]).unwrap_or(0);
+    assert!(
+        skipped >= 2,
+        "the 3-dim vector is skipped by the scan and the builds: {skipped}"
+    );
+}
+
+#[test]
+fn training_samples_only_vectors_of_the_definitions_dims() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let shard = h.open_real();
+    let mut rng = Rng(7);
+    let mut docs = vec![("bad".to_string(), vec![1.0f32; 3])];
+    for (i, v) in clustered(&mut rng, 200, 8, 0.4).into_iter().enumerate() {
+        docs.push((format!("doc-{i:04}"), v));
+    }
+    ingest(&h, &shard, &docs);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    let cb = index
+        .train(&shard, &IndexBuildPool::new(&h.config))
+        .unwrap();
+    assert_eq!(cb.dims() as usize, DIMS);
+    // A Codebook of other dims than the definition's is refused.
+    let three = VectorIndex::open(
+        &shard,
+        VectorDefinition {
+            dims: 3,
+            ..vdef(DEF, VEC)
+        },
+        &h.config,
+    )
+    .unwrap();
+    assert!(matches!(
+        three.install(&shard, cb),
+        Err(VectorError::Refused(_))
+    ));
+}
+
+#[test]
+fn non_finite_vectors_are_skipped_by_exact_scans_builds_and_training_and_counted() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let telemetry = Telemetry::new();
+    let (shard, model) = small_shard(&h, 100);
+    let neg_nan = f32::from_bits(0xffc0_0000);
+    ingest(
+        &h,
+        &shard,
+        &[
+            ("nan".to_string(), vec![neg_nan; DIMS]),
+            ("inf".to_string(), vec![f32::INFINITY; DIMS]),
+        ],
+    );
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    let q = model["doc-0003"].clone();
+    let live = live(&shard, &model);
+    let r = telemetry.in_scope(|| search(&shard, &index, &q, 3));
+    assert_eq!(r.hits, brute_force(&live, &q, 3));
+    assert_eq!(telemetry.snapshot().counter(SKIPPED, &[]), Some(2));
+    // Training leaves them out; the builds skip and count them again.
+    train_and_install(&h, &shard, &index);
+    let cb = index.codebook().unwrap().unwrap();
+    assert_eq!(cb.dims() as usize, DIMS);
+    telemetry.in_scope(|| until_idle(&mut d));
+    assert_eq!(telemetry.snapshot().counter(SKIPPED, &[]), Some(4));
+    assert_eq!(
+        search(&shard, &index, &q, 3).hits,
+        brute_force(&live, &q, 3)
+    );
+}
+
+#[test]
+fn training_succeeds_on_finite_vectors_spanning_most_of_f32() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, model) = small_shard(&h, 100);
+    ingest(
+        &h,
+        &shard,
+        &[
+            ("hi".to_string(), vec![3e38; DIMS]),
+            ("lo".to_string(), vec![-3e38; DIMS]),
+        ],
+    );
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let q = model["doc-0003"].clone();
+    let hits = search(&shard, &index, &q, 3).hits;
+    assert_eq!(hits[0].0, shard.get(b"doc-0003").unwrap().unwrap().doc_key);
+}
+
+#[test]
+fn a_codebook_installed_through_another_handle_reaches_the_derivers_builds() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, model) = small_shard(&h, 200);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    let admin = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    train_and_install(&h, &shard, &admin);
+    let segments = shard.pin().manifest().segments.len();
+    assert_eq!(until_idle(&mut d).len(), segments);
+    assert_lists_of(&shard, 1);
+    for ix in [&index, &admin] {
+        assert_eq!(search(&shard, ix, &model["doc-0003"], 3).exact_segments, 0);
+    }
+}
+
+#[test]
+fn a_search_view_is_unaffected_by_later_deletes_and_upserts() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, model) = small_shard(&h, 100);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    let view = shard.search_view();
+    let q = model["doc-0003"].clone();
+    let before = index.search(&view, &q, 3).unwrap();
+    append(
+        &shard,
+        "del",
+        vec![delete("doc-0003"), doc("doc-0004", &[9.0; DIMS])],
+    )
+    .unwrap();
+    assert_eq!(index.search(&view, &q, 3).unwrap(), before);
+    let now = search(&shard, &index, &q, 3);
+    assert_ne!(now.hits, before.hits);
+    assert!(now.excluded >= 2);
+}
+
+#[test]
+fn stale_definitions_are_rebuilt_while_builds_are_still_pending() {
+    let mut c = vector_config(64, 4, 4);
+    c.log.seal_size_bytes = 64 * 1024;
+    c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
+    c.segments.refresh_every_steps = 3;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let telemetry = Telemetry::new();
+    let (shard, _) = small_shard(&h, 300);
+    assert!(shard.packs().len() >= 10, "{} Packs", shard.packs().len());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = telemetry.in_scope(|| deriver(&h, &shard, &index));
+    for _ in 0..3 {
+        assert!(matches!(d.step().unwrap(), Step::Built { .. }));
+    }
+    train_and_install(&h, &shard, &index);
+    // Packs are still waiting, as under sustained ingest: every third step is a rebuild.
+    let steps: Vec<Step> = (0..6)
+        .map(|_| telemetry.in_scope(|| d.step().unwrap()))
+        .collect();
+    let refreshed = steps
+        .iter()
+        .filter(|s| matches!(s, Step::Refreshed { .. }))
+        .count();
+    let built = steps
+        .iter()
+        .filter(|s| matches!(s, Step::Built { .. }))
+        .count();
+    assert_eq!((refreshed, built), (2, 4), "{steps:?}");
+    let stale = telemetry
+        .snapshot()
+        .gauge(metric_names::STALE_INDEXES, &[("shard", "7.c011.3")]);
+    assert_eq!(
+        stale,
+        Some(1.0),
+        "one of the three Segments built without a Codebook is left"
+    );
+    until_idle(&mut d);
+    assert_lists_of(&shard, 1);
+}
+
+#[test]
+fn segments_built_before_the_definition_was_registered_get_lists() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, _) = small_shard(&h, 200);
+    until_idle(
+        &mut Deriver::new(
+            &shard,
+            IndexBuildPool::new(&h.config),
+            vec![],
+            h.config.clone(),
+        )
+        .unwrap(),
+    );
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    train_and_install(&h, &shard, &index);
+    let segments = shard.pin().manifest().segments.len();
+    assert!(shard
+        .pin()
+        .manifest()
+        .segments
+        .iter()
+        .all(|s| s.indexes.is_empty()));
+    assert_eq!(until_idle(&mut deriver(&h, &shard, &index)).len(), segments);
+    assert_lists_of(&shard, 1);
+}
+
+/// A builder that reports every entry stale and rebuilds under its first file name.
+struct AlwaysStale(Shared);
+
+impl SegmentIndexBuilder for AlwaysStale {
+    fn definition_id(&self) -> u64 {
+        self.0.definition_id()
+    }
+
+    fn begin(
+        &self,
+        segment: &thoth_engine::derived::SegmentBuild,
+    ) -> Result<
+        Box<dyn thoth_engine::derived::SegmentIndexBuild>,
+        thoth_engine::derived::IndexBuildError,
+    > {
+        self.0.begin(segment)
+    }
+
+    fn is_stale(&self, _: Option<&SegmentIndex>) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_rebuild_under_a_published_file_name_fails_before_renaming_anything() {
+    let mut c = vector_config(64, 8, 8);
+    c.segments.refresh_every_steps = u32::MAX;
+    let h = harness_with(c);
+    let (shard, _) = small_shard(&h, 60);
+    let builder: Arc<dyn SegmentIndexBuilder> =
+        Arc::new(AlwaysStale(Shared(RecordingBuilder::new(5))));
+    let mut d = Deriver::new(
+        &shard,
+        IndexBuildPool::new(&h.config),
+        vec![builder],
+        h.config.clone(),
+    )
+    .unwrap();
+    let mut step = d.step();
+    while matches!(step, Ok(Step::Built { .. })) {
+        step = d.step();
+    }
+    let before = shard.pin().manifest().clone();
+    let keys = h.root.join(&before.segments[0].indexes[0].files[0]);
+    let bytes = std::fs::read(&keys).unwrap();
+    match step {
+        Err(thoth_engine::derived::DerivedError::Inconsistent(m)) => {
+            assert!(m.contains("published file name"), "{m}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // Again, now that nothing else is left: still refused, nothing renamed or published.
+    assert!(d.step().is_err());
+    assert_eq!(shard.pin().manifest().segments, before.segments);
+    assert_eq!(std::fs::read(&keys).unwrap(), bytes);
+}
+
+#[test]
+fn lists_of_another_segment_or_a_codebook_of_another_collection_are_corrupt() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, model, index, _d) = indexed(&h, 400);
+    let lists = assert_lists_of(&shard, 1);
+    assert!(lists.len() >= 2);
+    let q = &model["doc-0001"];
+    let good = std::fs::read(h.root.join(&lists[1])).unwrap();
+    std::fs::copy(h.root.join(&lists[0]), h.root.join(&lists[1])).unwrap();
+    assert!(matches!(
+        index.search(&shard.search_view(), q, 3),
+        Err(VectorError::Corrupt { .. })
+    ));
+    std::fs::write(h.root.join(&lists[1]), &good).unwrap();
+    // The same body (so the same CRC) under another Collection's header.
+    let info = shard.pin().manifest().codebooks[0].clone();
+    let path = h.root.join(info.path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    let mut header = FileHeader::decode(&bytes, FileKind::Codebook).unwrap();
+    header.collection_id += 1;
+    bytes[..FileHeader::LEN].copy_from_slice(&header.encode(FileKind::Codebook));
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        VectorIndex::open(&shard, vdef(DEF, VEC), &h.config),
+        Err(VectorError::Corrupt { .. })
+    ));
+    // A Codebook of the same version but other content: the lists name another CRC.
+    let other = Codebook::new(
+        FileHeader {
+            collection_id: header.collection_id - 1,
+            ..header
+        },
+        VEC,
+        info.version,
+        DIMS as u32,
+        vec![0.0; DIMS],
+        vec![0.0; DIMS],
+        vec![1.0; DIMS],
+    )
+    .unwrap();
+    std::fs::write(&path, other.encode().unwrap()).unwrap();
+    assert!(matches!(
+        VectorIndex::open(&shard, vdef(DEF, VEC), &h.config),
+        Err(VectorError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn an_ordinal_beyond_the_rowset_or_more_entries_than_it_holds_are_corrupt() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, model, index, _d) = indexed(&h, 200);
+    let pin = shard.pin();
+    let s = &pin.manifest().segments[0];
+    let doc_keys = pin.manifest().rowsets[0].doc_keys as u32;
+    let path = h.root.join(&s.indexes[0].files[0]);
+    let good = std::fs::read(&path).unwrap();
+    let rowset = shard
+        .derived_files()
+        .rowset(&pin.manifest().rowsets[0])
+        .unwrap();
+    // The query's own entry, the nearest, renumbered past the Rowset.
+    let q_key = rowset.doc_key(doc_keys - 1).unwrap();
+    let pk = model
+        .keys()
+        .find(|pk| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key == q_key)
+        .unwrap();
+    let q = model[pk].clone();
+    rewrite_lists(&path, |lists| {
+        for l in lists.iter_mut() {
+            if let Some(e) = l.iter_mut().find(|e| e.0 == doc_keys - 1) {
+                e.0 = doc_keys;
+            }
+        }
+    });
+    assert!(matches!(
+        index.search(&shard.search_view(), &q, 1),
+        Err(VectorError::Corrupt { .. })
+    ));
+    // One entry more than the Rowset holds, far from every query, in the last list.
+    std::fs::write(&path, &good).unwrap();
+    rewrite_lists(&path, |lists| {
+        lists
+            .last_mut()
+            .unwrap()
+            .push((doc_keys + 7, vec![255; DIMS]));
+    });
+    assert!(matches!(
+        index.search(&shard.search_view(), &q, 1),
+        Err(VectorError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn an_ordinal_listed_twice_is_one_hit() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, model, index, _d) = indexed(&h, 200);
+    let pin = shard.pin();
+    let info = &pin.manifest().rowsets[0];
+    let rowset = shard.derived_files().rowset(info).unwrap();
+    let x = rowset.doc_key(3).unwrap();
+    let pk = model
+        .keys()
+        .find(|pk| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key == x)
+        .unwrap();
+    let q = model[pk].clone();
+    // Ordinal 3 also in a second list; one other entry leaves, so the count still fits.
+    rewrite_lists(
+        &h.root.join(&pin.manifest().segments[0].indexes[0].files[0]),
+        |lists| {
+            let home = lists
+                .iter()
+                .position(|l| l.iter().any(|e| e.0 == 3))
+                .unwrap();
+            let entry = lists[home].iter().find(|e| e.0 == 3).unwrap().clone();
+            let other = (home + 1) % lists.len();
+            let gone = lists
+                .iter()
+                .enumerate()
+                .find_map(|(i, l)| l.iter().position(|e| e.0 != 3).map(|j| (i, j)))
+                .unwrap();
+            lists[gone.0].remove(gone.1);
+            lists[other].push(entry);
+            lists[other].sort_by_key(|e| e.0);
+        },
+    );
+    let hits = search(&shard, &index, &q, 5).hits;
+    assert_eq!(hits.len(), 5);
+    assert_eq!(hits[0], (x, 0.0));
+    let mut keys: Vec<DocKey> = hits.iter().map(|h| h.0).collect();
+    keys.dedup();
+    assert_eq!(keys.len(), 5, "{hits:?}");
+}
+
+#[test]
+fn fewer_hits_than_k_with_lists_left_unprobed_is_incomplete() {
+    let h = harness_with(vector_config(64, 8, 1));
+    let (shard, model, index, _d) = indexed(&h, 120);
+    let q = &model["doc-0002"];
+    let r = search(&shard, &index, q, 1000);
+    assert!(r.hits.len() < 120 && r.incomplete, "{} hits", r.hits.len());
+    let mut all = h.config.clone();
+    all.vector.nprobe = 8;
+    let full = VectorIndex::open(&shard, vdef(DEF, VEC), &all).unwrap();
+    let r = search(&shard, &full, q, 1000);
+    assert_eq!((r.hits.len(), r.incomplete), (120, false));
+}
+
+#[test]
+fn ann_cache_bytes_sum_over_definitions_and_old_codebook_reads_are_counted() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let telemetry = Telemetry::new();
+    let (shard, model) = small_shard(&h, 200);
+    let (a, b) = telemetry.in_scope(|| {
+        (
+            VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap(),
+            VectorIndex::open(&shard, vdef(DEF + 1, VEC), &h.config).unwrap(),
+        )
+    });
+    let mut d = deriver(&h, &shard, &a);
+    until_idle(&mut d);
+    telemetry.in_scope(|| {
+        train_and_install(&h, &shard, &a);
+        train_and_install(&h, &shard, &b);
+    });
+    let one = a.codebook().unwrap().unwrap().heap_bytes() as f64;
+    let two = one + b.codebook().unwrap().unwrap().heap_bytes() as f64;
+    let pool = |t: &Telemetry| t.snapshot().gauge(POOL_BYTES, &[("pool", "ann_cache")]);
+    assert_eq!(pool(&telemetry), Some(two));
+    // A view on v1 after v2 reads v1 from disk, once per search, counted.
+    until_idle(&mut d);
+    let old = shard.search_view();
+    telemetry.in_scope(|| train_and_install(&h, &shard, &a));
+    let before = telemetry
+        .snapshot()
+        .counter(CODEBOOK_LOADS, &[])
+        .unwrap_or(0);
+    telemetry.in_scope(|| a.search(&old, &model["doc-0001"], 3).unwrap());
+    assert_eq!(
+        telemetry.snapshot().counter(CODEBOOK_LOADS, &[]),
+        Some(before + 1)
+    );
+    drop(b);
+    assert!(
+        pool(&telemetry).unwrap() < two,
+        "a dropped definition releases its charge"
+    );
+}
+
+// ---- Verification review regressions ----
+
+#[test]
+fn concurrent_installs_through_two_handles_publish_exactly_one_codebook() {
+    for round in 0..4 {
+        let h = harness_with(vector_config(64, 8, 8));
+        let (shard, _) = small_shard(&h, 100);
+        let a = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+        until_idle(&mut deriver(&h, &shard, &a));
+        let mut other = h.config.clone();
+        other.vector.training_sample_vectors = 50;
+        let b = VectorIndex::open(&shard, vdef(DEF, VEC), &other).unwrap();
+        let pool = IndexBuildPool::new(&h.config);
+        let (ca, cb) = (
+            a.train(&shard, &pool).unwrap(),
+            b.train(&shard, &pool).unwrap(),
+        );
+        assert_ne!(ca.crc(), cb.crc());
+        let barrier = std::sync::Barrier::new(2);
+        let (ra, rb) = std::thread::scope(|s| {
+            let ta = s.spawn(|| {
+                barrier.wait();
+                a.install(&shard, ca)
+            });
+            let tb = s.spawn(|| {
+                barrier.wait();
+                b.install(&shard, cb)
+            });
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+        assert!(
+            ra.is_ok() != rb.is_ok(),
+            "round {round}: exactly one wins: {ra:?} {rb:?}"
+        );
+        for r in [ra, rb].into_iter().filter_map(Result::err) {
+            assert!(matches!(r, VectorError::Refused(_)), "round {round}: {r:?}");
+        }
+        let reopened = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+        assert_eq!(reopened.codebook().unwrap().unwrap().version(), 1);
+    }
+}
+
+#[test]
+fn training_succeeds_at_plus_and_minus_f32_max() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, _) = small_shard(&h, 100);
+    ingest(
+        &h,
+        &shard,
+        &[
+            ("hi".to_string(), vec![f32::MAX; DIMS]),
+            ("lo".to_string(), vec![-f32::MAX; DIMS]),
+        ],
+    );
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    index
+        .train(&shard, &IndexBuildPool::new(&h.config))
+        .unwrap();
+}
+
+/// Fails every rebuild: is stale everywhere, and fails to begin on a Segment it already built.
+struct FailingRefresh {
+    inner: Shared,
+    built: std::sync::Mutex<Vec<u64>>,
+}
+
+impl SegmentIndexBuilder for FailingRefresh {
+    fn definition_id(&self) -> u64 {
+        self.inner.definition_id()
+    }
+
+    fn begin(
+        &self,
+        segment: &thoth_engine::derived::SegmentBuild,
+    ) -> Result<
+        Box<dyn thoth_engine::derived::SegmentIndexBuild>,
+        thoth_engine::derived::IndexBuildError,
+    > {
+        let mut built = self.built.lock().unwrap();
+        if built.contains(&segment.segment_id) {
+            return Err(thoth_engine::derived::IndexBuildError::Failed(
+                "rebuild fails".into(),
+            ));
+        }
+        built.push(segment.segment_id);
+        self.inner.begin(segment)
+    }
+
+    fn is_stale(&self, _: Option<&SegmentIndex>) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_refresh_that_keeps_failing_still_leaves_builds_their_turns() {
+    let mut c = vector_config(64, 4, 4);
+    c.log.seal_size_bytes = 64 * 1024;
+    c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
+    c.segments.refresh_every_steps = 2;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let (shard, _) = small_shard(&h, 200);
+    let packs = shard.packs().len();
+    assert!(packs >= 6, "{packs} Packs");
+    let builder: Arc<dyn SegmentIndexBuilder> = Arc::new(FailingRefresh {
+        inner: Shared(RecordingBuilder::new(5)),
+        built: Default::default(),
+    });
+    let mut d = Deriver::new(
+        &shard,
+        IndexBuildPool::new(&h.config),
+        vec![builder],
+        h.config.clone(),
+    )
+    .unwrap();
+    let (mut built, mut failed) = (0, 0);
+    for _ in 0..4 * packs {
+        match d.step() {
+            Ok(Step::Built { .. }) => built += 1,
+            Err(_) => failed += 1,
+            other => panic!("{other:?}"),
+        }
+        if built == packs {
+            break;
+        }
+    }
+    assert_eq!(built, packs, "{failed} failed refreshes starved the builds");
+    assert!(failed > 0);
+    assert_eq!(
+        shard.pin().manifest().segment_coverage(),
+        shard.pin().manifest().canonical_checkpoint()
+    );
+}
+
+/// A byte edit of a file.
+type Edit = fn(&mut Vec<u8>);
+
+/// Rewrites bytes of a lists file, then its header CRC and its footer CRC.
+fn patch_lists(path: &std::path::Path, patch: impl FnOnce(&mut Vec<u8>)) {
+    let mut b = std::fs::read(path).unwrap();
+    patch(&mut b);
+    let header = FileHeader::decode(&b[..FileHeader::LEN], FileKind::IvfLists);
+    if header.is_err() {
+        let crc = crc32c::crc32c(&b[..60]);
+        b[60..64].copy_from_slice(&crc.to_le_bytes());
+    }
+    let n = b.len();
+    let nlist = u32::from_le_bytes(b[n - 24..n - 20].try_into().unwrap()) as usize;
+    let crc = crc32c::crc32c(&b[n - 44 - 8 * nlist..n - 8]);
+    b[n - 8..n - 4].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn lists_naming_another_first_seq_collection_or_codebook_content_are_corrupt() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, model, index, _d) = indexed(&h, 120);
+    let path = h.root.join(&assert_lists_of(&shard, 1)[0]);
+    let good = std::fs::read(&path).unwrap();
+    let q = &model["doc-0001"];
+    let edits: [(&str, Edit); 3] = [
+        // Header first_seq at byte 44, collection_id at 16.
+        ("first_seq", |b| b[44] ^= 1),
+        ("collection", |b| b[16] ^= 1),
+        // Footer codebook_crc32c at footer + 16.
+        ("codebook CRC", |b| {
+            let at = b.len() - 44 + 16;
+            b[at] ^= 1
+        }),
+    ];
+    for (what, edit) in edits {
+        patch_lists(&path, edit);
+        match index.search(&shard.search_view(), q, 3) {
+            Err(VectorError::Corrupt { .. }) => {}
+            other => panic!("{what}: {other:?}"),
+        }
+        std::fs::write(&path, &good).unwrap();
+    }
+    search(&shard, &index, q, 3);
+}
+
+/// One Pack, one chunk: its first vector of other dims makes every other row invalid, so
+/// training samples only from the canonical records.
+#[test]
+fn training_reads_invalid_rows_from_the_canonical_record_when_no_chunk_has_our_dims() {
+    let mut c = vector_config(64, 8, 8);
+    c.log.seal_size_bytes = 8 * 1024 * 1024;
+    c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
+    c.projection.chunk_bytes = 16 * 1024 * 1024;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let mut rng = Rng(5);
+    let mut docs = vec![("bad".to_string(), vec![1.0f32; 3])];
+    for (i, v) in clustered(&mut rng, 40, 8, 0.4).into_iter().enumerate() {
+        docs.push((format!("doc-{i:04}"), v));
+    }
+    ingest_in(&h, &shard, &docs, 41);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    assert_eq!(shard.pin().manifest().projections.len(), 1);
+    let mut need = h.config.clone();
+    need.vector.ivf_list_count = 40;
+    need.vector.nprobe = 40;
+    need.vector.training_sample_vectors = 40;
+    let exact = VectorIndex::open(&shard, vdef(DEF, VEC), &need).unwrap();
+    // 40 lists need all 40 good vectors: every one came from a canonical record.
+    assert_eq!(
+        exact
+            .train(&shard, &IndexBuildPool::new(&need))
+            .unwrap()
+            .nlist(),
+        40
+    );
+    need.vector.ivf_list_count = 41;
+    need.vector.training_sample_vectors = 41;
+    let more = VectorIndex::open(&shard, vdef(DEF, VEC), &need).unwrap();
+    assert!(matches!(
+        more.train(&shard, &IndexBuildPool::new(&need)),
+        Err(VectorError::NotEnoughVectors { have: 40, need: 41 })
+    ));
+}
+
+#[test]
+fn a_codebook_file_longer_than_the_ann_cache_is_refused_before_it_is_read() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, _, index, _d) = indexed(&h, 120);
+    let heap = index.codebook().unwrap().unwrap().heap_bytes() as u64;
+    let mut tight = h.config.clone();
+    // Holds the Codebook in memory, not its file (header, fields and CRC besides).
+    tight.memory.ann_cache_bytes = heap + 8;
+    assert!(matches!(
+        VectorIndex::open(&shard, vdef(DEF, VEC), &tight),
+        Err(VectorError::CodebookOverBudget { .. })
+    ));
+}
