@@ -1,0 +1,120 @@
+//! The hook Index definitions plug into: every Segment build and every merge runs every
+//! registered [`SegmentIndexBuilder`] over the new Segment's Rowset, in lockstep, so every
+//! definition on a Segment shares its ordinals (the shared-rowset rule).
+use super::files::{DerivedFiles, Staging};
+use super::metrics::names;
+use super::DerivedError;
+use crate::fs::FsError;
+use crate::manifest::INDEXES_DIR;
+use roaring::RoaringBitmap;
+use std::collections::BTreeSet;
+use thoth_format::{DocKey, Put};
+
+/// The Segment a build is for. A Segment's id is its Rowset's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentBuild {
+    pub segment_id: u64,
+    pub rowset_id: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub tier: u32,
+    /// Working memory the build may hold: the part of the worker's index-build reservation
+    /// that the worker's own buffers leave.
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IndexBuildError {
+    #[error(transparent)]
+    Fs(#[from] FsError),
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// One Index definition: builds its files over a Segment's Rowset.
+pub trait SegmentIndexBuilder: Send + Sync {
+    fn definition_id(&self) -> u64;
+    /// Starts a build over `segment`, for a Segment built from a Pack or for a merge.
+    fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError>;
+}
+
+/// One definition's build over one Segment.
+pub trait SegmentIndexBuild: Send {
+    /// Every Rowset entry, in ordinal order, with its canonical Put.
+    fn add(&mut self, ordinal: u32, doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError>;
+    /// Writes the definition's files through `out`. A failure leaves the old Segments serving.
+    fn finish(self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError>;
+}
+
+/// Where a definition writes its files: staged, synced, then published with the Segment.
+pub struct IndexOutput<'a> {
+    pub(super) staging: &'a mut Staging,
+    pub(super) prefix: String,
+    pub(super) files: Vec<String>,
+}
+
+impl IndexOutput<'_> {
+    /// Writes and syncs one file, named `{definition}-{segment}-{name}` under `indexes/`.
+    /// Returns its path relative to the Shard directory.
+    pub fn write(&mut self, name: &str, bytes: &[u8]) -> Result<String, IndexBuildError> {
+        if name.is_empty() || name.contains('/') || name.ends_with(".tmp") {
+            return Err(IndexBuildError::Failed(format!(
+                "bad index file name {name:?}"
+            )));
+        }
+        let rel = format!("{INDEXES_DIR}/{}-{name}", self.prefix);
+        if self.files.contains(&rel) {
+            return Err(IndexBuildError::Failed(format!("{rel} written twice")));
+        }
+        self.staging.write_all(&rel, bytes).map_err(|e| match e {
+            DerivedError::Fs(e) => IndexBuildError::Fs(e),
+            other => IndexBuildError::Failed(other.to_string()),
+        })?;
+        self.files.push(rel.clone());
+        Ok(rel)
+    }
+}
+
+/// One Index definition's matches on one Segment, as ordinals of a Rowset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentMatches {
+    pub rowset_id: u64,
+    pub ordinals: RoaringBitmap,
+}
+
+/// Intersects two definitions' matches, in `a`'s Rowset. Under the shared-rowset rule both use
+/// the Segment's Rowset and this is ordinal equality. Matches over different Rowsets take the
+/// DocKey-join fallback, a correctness path only: it reads both Rowsets and is counted in
+/// `thoth_rowset_join_fallbacks_total`, which tests assert stays 0 in normal operation.
+pub fn intersect(
+    files: &DerivedFiles,
+    a: &SegmentMatches,
+    b: &SegmentMatches,
+) -> Result<SegmentMatches, DerivedError> {
+    if a.rowset_id == b.rowset_id {
+        return Ok(SegmentMatches {
+            rowset_id: a.rowset_id,
+            ordinals: &a.ordinals & &b.ordinals,
+        });
+    }
+    metrics::counter!(names::ROWSET_JOIN_FALLBACKS).increment(1);
+    let (ra, rb) = (
+        files.open_rowset(a.rowset_id)?,
+        files.open_rowset(b.rowset_id)?,
+    );
+    let keys: BTreeSet<DocKey> = b
+        .ordinals
+        .iter()
+        .map(|o| rb.doc_key(o))
+        .collect::<Result<_, _>>()?;
+    let mut ordinals = RoaringBitmap::new();
+    for o in &a.ordinals {
+        if keys.contains(&ra.doc_key(o)?) {
+            ordinals.insert(o);
+        }
+    }
+    Ok(SegmentMatches {
+        rowset_id: a.rowset_id,
+        ordinals,
+    })
+}
