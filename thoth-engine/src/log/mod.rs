@@ -29,6 +29,7 @@ pub(crate) mod metrics;
 mod ops;
 pub(crate) mod pack;
 mod pk;
+mod prefix_crc;
 mod read;
 mod view;
 mod writer;
