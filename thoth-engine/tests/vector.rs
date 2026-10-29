@@ -1623,6 +1623,9 @@ fn a_refresh_that_keeps_failing_still_leaves_builds_their_turns() {
     );
 }
 
+/// A byte edit of a file.
+type Edit = fn(&mut Vec<u8>);
+
 /// Rewrites bytes of a lists file, then its header CRC and its footer CRC.
 fn patch_lists(path: &std::path::Path, patch: impl FnOnce(&mut Vec<u8>)) {
     let mut b = std::fs::read(path).unwrap();
@@ -1646,18 +1649,15 @@ fn lists_naming_another_first_seq_collection_or_codebook_content_are_corrupt() {
     let path = h.root.join(&assert_lists_of(&shard, 1)[0]);
     let good = std::fs::read(&path).unwrap();
     let q = &model["doc-0001"];
-    let edits: [(&str, Box<dyn Fn(&mut Vec<u8>)>); 3] = [
+    let edits: [(&str, Edit); 3] = [
         // Header first_seq at byte 44, collection_id at 16.
-        ("first_seq", Box::new(|b| b[44] ^= 1)),
-        ("collection", Box::new(|b| b[16] ^= 1)),
+        ("first_seq", |b| b[44] ^= 1),
+        ("collection", |b| b[16] ^= 1),
         // Footer codebook_crc32c at footer + 16.
-        (
-            "codebook CRC",
-            Box::new(|b| {
-                let at = b.len() - 44 + 16;
-                b[at] ^= 1
-            }),
-        ),
+        ("codebook CRC", |b| {
+            let at = b.len() - 44 + 16;
+            b[at] ^= 1
+        }),
     ];
     for (what, edit) in edits {
         patch_lists(&path, |b| edit(b));
