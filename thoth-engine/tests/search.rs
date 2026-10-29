@@ -1,0 +1,1572 @@
+//! BM25 and filter indexes built as Segment index definitions, and `search(Query)`: scores
+//! against a brute-force BM25, block-max WAND against exhaustive scoring, filters against a
+//! brute-force evaluator, merges, upserts and deletes, freshness, corrupt files and budgets.
+mod common;
+use ciborium::Value;
+use common::derived::*;
+use common::search::*;
+use common::*;
+use proptest::prelude::*;
+use std::ops::Bound;
+use std::sync::Arc;
+use thoth_engine::derived::{IndexBuildPool, Step};
+use thoth_engine::log::Shard;
+use thoth_engine::search::{
+    AnalyzerConfig, FieldBoost, Filter, FilterValue, IndexDefinition, Number, Query, SearchError,
+    Searcher, TextQuery,
+};
+use thoth_engine::telemetry::Telemetry;
+use thoth_format::{encode_payload, DocKey, PayloadEncoding, Put, RecordBody};
+
+const WORDS: [&str; 14] = [
+    "the", "quick", "brown", "fox", "foxes", "jumps", "jumping", "over", "lazy", "dog", "dogs",
+    "run", "running", "zebra",
+];
+
+/// A document: title and body text (the body sometimes an array, a number, or twice), a tag
+/// (text, bool or an array of them) and a number (int, float or an array).
+#[derive(Debug, Clone)]
+struct Doc {
+    fields: Vec<(u16, Value)>,
+}
+
+fn text(max: usize) -> impl Strategy<Value = String> {
+    proptest::collection::vec(proptest::sample::select(&WORDS[..]), 0..max)
+        .prop_map(|w| w.join(" "))
+}
+
+fn tag() -> impl Strategy<Value = Value> {
+    let one = prop_oneof![
+        proptest::sample::select(&["red", "green", "blue", "Red"][..])
+            .prop_map(|s| Value::Text(s.into())),
+        any::<bool>().prop_map(Value::Bool),
+    ];
+    prop_oneof![
+        3 => one.clone(),
+        1 => proptest::collection::vec(one, 0..3).prop_map(Value::Array),
+    ]
+}
+
+fn num() -> impl Strategy<Value = Value> {
+    let one = prop_oneof![
+        (-6i64..6).prop_map(|i| Value::Integer(i.into())),
+        prop_oneof![
+            Just(-0.0f64),
+            Just(2.5),
+            Just(-1.5),
+            Just(3.0),
+            Just(f64::NAN)
+        ]
+        .prop_map(Value::Float),
+        Just(Value::Integer(u64::MAX.into())),
+    ];
+    prop_oneof![
+        3 => one.clone(),
+        1 => proptest::collection::vec(one, 0..3).prop_map(Value::Array),
+    ]
+}
+
+fn doc() -> impl Strategy<Value = Doc> {
+    let body = prop_oneof![
+        6 => text(12).prop_map(Value::Text),
+        2 => proptest::collection::vec(text(5), 0..3)
+            .prop_map(|v| Value::Array(v.into_iter().map(Value::Text).collect())),
+        1 => Just(Value::Integer(7.into())),
+    ];
+    (
+        proptest::option::weighted(0.8, text(5)),
+        proptest::option::weighted(0.9, body),
+        proptest::option::weighted(0.8, tag()),
+        proptest::option::weighted(0.8, num()),
+        proptest::bool::weighted(0.05),
+    )
+        .prop_map(|(title, body, tag, num, twice)| {
+            let mut fields = Vec::new();
+            if let Some(t) = title {
+                fields.push((TITLE, Value::Text(t)));
+            }
+            if let Some(b) = body {
+                if twice {
+                    fields.push((BODY, b.clone()));
+                }
+                fields.push((BODY, b));
+            }
+            if let Some(t) = tag {
+                fields.push((TAG, t));
+            }
+            if let Some(n) = num {
+                fields.push((NUM, n));
+            }
+            Doc { fields }
+        })
+}
+
+#[derive(Debug, Clone)]
+enum Mutation {
+    Put(u8, Doc),
+    Delete(u8),
+}
+
+fn mutation() -> impl Strategy<Value = Mutation> {
+    prop_oneof![
+        9 => (0u8..40, doc()).prop_map(|(pk, d)| Mutation::Put(pk, d)),
+        1 => (0u8..40).prop_map(Mutation::Delete),
+    ]
+}
+
+fn record(m: &Mutation) -> RecordBody {
+    match m {
+        Mutation::Put(pk, d) => RecordBody::Put(Put {
+            pk: format!("pk-{pk}").into_bytes(),
+            vectors: vec![],
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: encode_payload(&d.fields),
+        }),
+        Mutation::Delete(pk) => delete(&format!("pk-{pk}")),
+    }
+}
+
+/// Ingests `batches`, sealing every `seal_every` of them, then derives until idle.
+fn corpus(h: &Harness, shard: &Shard, s: &Searcher, batches: &[Vec<Mutation>], seal_every: usize) {
+    for (i, b) in batches.iter().enumerate() {
+        append(shard, &format!("op-{i}"), b.iter().map(record).collect()).unwrap();
+        if (i + 1) % seal_every == 0 {
+            seal_now(h, shard);
+        }
+    }
+    seal_now(h, shard);
+    let mut d = deriver_for(h, shard, s);
+    derive_all(&mut d);
+}
+
+fn text_query(text: &str, fields: &[(u16, f64)]) -> TextQuery {
+    TextQuery {
+        text: text.into(),
+        fields: fields
+            .iter()
+            .map(|&(field_id, boost)| FieldBoost { field_id, boost })
+            .collect(),
+    }
+}
+
+fn keys(hits: &[thoth_engine::search::Hit]) -> Vec<DocKey> {
+    hits.iter().map(|h| h.doc_key).collect()
+}
+
+fn filter() -> impl Strategy<Value = Filter> {
+    let value = prop_oneof![
+        proptest::sample::select(&["red", "green", "blue", "Red", "none"][..])
+            .prop_map(|s| FilterValue::Text(s.into())),
+        any::<bool>().prop_map(FilterValue::Bool),
+        (-7i64..7).prop_map(FilterValue::Int),
+        prop_oneof![Just(2.5f64), Just(-0.0), Just(3.0), Just(f64::NAN)]
+            .prop_map(FilterValue::Float),
+    ];
+    let number = prop_oneof![
+        (-7i64..7).prop_map(Number::Int),
+        prop_oneof![
+            Just(2.5f64),
+            Just(-1.5),
+            Just(0.0),
+            Just(f64::NAN),
+            Just(1e300)
+        ]
+        .prop_map(Number::Float),
+    ];
+    let bound = prop_oneof![
+        Just(Bound::Unbounded),
+        number.clone().prop_map(Bound::Included),
+        number.prop_map(Bound::Excluded),
+    ];
+    let field = prop_oneof![Just(TAG), Just(NUM)];
+    let leaf = prop_oneof![
+        (field.clone(), value.clone()).prop_map(|(field_id, value)| Filter::Eq { field_id, value }),
+        (field.clone(), proptest::collection::vec(value, 0..3))
+            .prop_map(|(field_id, values)| Filter::In { field_id, values }),
+        (field, bound.clone(), bound).prop_map(|(field_id, lower, upper)| Filter::Range {
+            field_id,
+            lower,
+            upper
+        }),
+    ];
+    leaf.prop_recursive(3, 12, 3, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..3).prop_map(Filter::And),
+            proptest::collection::vec(inner.clone(), 0..3).prop_map(Filter::Or),
+            inner.prop_map(|f| Filter::Not(Box::new(f))),
+        ]
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 8, ..ProptestConfig::default() })]
+
+    /// Over random corpora with upserts, deletes and merges: block-max WAND returns exactly
+    /// what exhaustive scoring returns, bit for bit, and both equal brute-force BM25.
+    #[test]
+    fn wand_top_k_equals_exhaustive_top_k_and_brute_force_bm25(
+        batches in proptest::collection::vec(proptest::collection::vec(mutation(), 1..6), 20..50),
+        queries in proptest::collection::vec(
+            (text(4), 1usize..12, 0.25f64..4.0, proptest::option::weighted(0.3, filter())), 12),
+    ) {
+        let h = harness_with(search_config(2));
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        corpus(&h, &shard, &s, &batches, 4);
+        for (text, k, boost, f) in queries {
+            let tq = text_query(&text, &[(TITLE, boost), (BODY, 1.0)]);
+            let q = Query { text: Some(tq.clone()), filter: f.clone(), top_k: k, ..Default::default() };
+            let wand = s.search(&shard.search_view(), &q).unwrap();
+            let exhaustive = s.search_exhaustive(&shard.search_view(), &q).unwrap();
+            prop_assert_eq!(&wand, &exhaustive, "{:?}", q);
+            let mut want = bm25_reference(&shard, &h.config, &tq);
+            if let Some(f) = &f {
+                let allowed = filter_reference(&shard, Some(f));
+                want.retain(|(k, _)| allowed.contains(k));
+            }
+            // Ties at the cut are DocKey order in both; compare the whole list where it fits.
+            let all = s.search(&shard.search_view(), &Query { top_k: 10_000, ..q.clone() }).unwrap();
+            assert_matches_reference(&all.hits, &want, &format!("{q:?}"));
+            prop_assert_eq!(keys(&wand.hits), keys(&all.hits[..k.min(all.hits.len())]));
+        }
+    }
+
+    /// Filters over random documents equal a brute-force evaluator of the same AST.
+    #[test]
+    fn filters_equal_a_brute_force_evaluator(
+        batches in proptest::collection::vec(proptest::collection::vec(mutation(), 1..6), 20..50),
+        filters in proptest::collection::vec(filter(), 24),
+    ) {
+        let h = harness_with(search_config(3));
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        corpus(&h, &shard, &s, &batches, 5);
+        for f in filters {
+            let got = s.search(&shard.search_view(), &Query { filter: Some(f.clone()), top_k: 10_000, ..Default::default() }).unwrap();
+            prop_assert_eq!(keys(&got.hits), filter_reference(&shard, Some(&f)), "{:?}", f);
+            prop_assert!(got.hits.iter().all(|h| h.score == 0.0));
+        }
+    }
+}
+
+fn put_doc(pk: &str, fields: &[(u16, Value)]) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: pk.into(),
+        vectors: vec![],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(fields),
+    })
+}
+
+fn body(t: &str) -> Vec<(u16, Value)> {
+    vec![(BODY, Value::Text(t.into()))]
+}
+
+fn search_body(s: &Searcher, shard: &Shard, text: &str) -> Vec<DocKey> {
+    let q = Query {
+        text: Some(text_query(text, &[(BODY, 1.0)])),
+        top_k: 100,
+        ..Default::default()
+    };
+    keys(&s.search(&shard.search_view(), &q).unwrap().hits)
+}
+
+#[test]
+fn merges_keep_every_index_equal_to_the_reference() {
+    let h = harness_with(search_config(2));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    for i in 0..48u64 {
+        let words = WORDS[(i as usize) % WORDS.len()];
+        let fields = vec![
+            (TITLE, Value::Text(format!("{words} title"))),
+            (
+                BODY,
+                Value::Text(format!("{} {words}", WORDS[(i as usize * 7) % WORDS.len()])),
+            ),
+            (TAG, Value::Text(["red", "blue"][i as usize % 2].into())),
+            (NUM, Value::Integer((i as i64 % 9).into())),
+        ];
+        let mut batch = vec![put_doc(&format!("pk-{}", i % 20), &fields)];
+        if i % 9 == 4 {
+            batch.push(delete(&format!("pk-{}", (i + 3) % 20)));
+        }
+        append(&shard, &format!("op-{i}"), batch).unwrap();
+        if i % 6 == 5 {
+            seal_now(&h, &shard);
+        }
+    }
+    seal_now(&h, &shard);
+    let mut d = deriver_for(&h, &shard, &s);
+    let steps = derive_all(&mut d);
+    assert!(
+        steps
+            .iter()
+            .any(|s| matches!(s, Step::Merged { dropped, .. } if *dropped > 0)),
+        "merges drop dead revisions: {steps:?}"
+    );
+    let pin = shard.pin();
+    assert!(pin.manifest().segments.iter().any(|s| s.tier >= 2));
+    drop(pin);
+    for text in ["fox", "quick dogs", "running zebra title", "the"] {
+        let tq = text_query(text, &[(TITLE, 2.0), (BODY, 1.0)]);
+        let got = s
+            .search(
+                &shard.search_view(),
+                &Query {
+                    text: Some(tq.clone()),
+                    top_k: 1000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_matches_reference(&got.hits, &bm25_reference(&shard, &h.config, &tq), text);
+    }
+    for f in [
+        Filter::Eq {
+            field_id: TAG,
+            value: FilterValue::Text("red".into()),
+        },
+        Filter::Range {
+            field_id: NUM,
+            lower: Bound::Included(Number::Int(2)),
+            upper: Bound::Excluded(Number::Float(6.5)),
+        },
+        Filter::Not(Box::new(Filter::In {
+            field_id: NUM,
+            values: vec![FilterValue::Int(1), FilterValue::Float(3.0)],
+        })),
+    ] {
+        let got = s
+            .search(
+                &shard.search_view(),
+                &Query {
+                    filter: Some(f.clone()),
+                    top_k: 1000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(keys(&got.hits), filter_reference(&shard, Some(&f)), "{f:?}");
+    }
+}
+
+#[test]
+fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
+    let h = harness_with(search_config(2));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let mut d = deriver_for(&h, &shard, &s);
+    let first = append(
+        &shard,
+        "a",
+        vec![
+            put_doc("pk-a", &body("red fox")),
+            put_doc("pk-b", &body("old fox")),
+        ],
+    )
+    .unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut d);
+    let fox_a = DocKey {
+        origin_shard_id: IDENTITY.shard_id,
+        put_seq: first.first_seq + 1,
+    };
+    assert_eq!(search_body(&s, &shard, "fox").len(), 2);
+    // Upsert pk-a and delete pk-b: committed but not indexed yet.
+    let second = append(
+        &shard,
+        "b",
+        vec![put_doc("pk-a", &body("blue whale")), delete("pk-b")],
+    )
+    .unwrap();
+    let r = s
+        .search(
+            &shard.search_view(),
+            &Query {
+                text: Some(text_query("fox", &[(BODY, 1.0)])),
+                top_k: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        r.hits.is_empty(),
+        "superseded and deleted Revisions are excluded: {r:?}"
+    );
+    assert_eq!(r.freshness.indexed_seq, first.last_seq);
+    assert_eq!(r.freshness.committed_seq, second.last_seq);
+    assert!(
+        search_body(&s, &shard, "whale").is_empty(),
+        "the unindexed tail is not searched"
+    );
+    seal_now(&h, &shard);
+    derive_all(&mut d);
+    let whale = DocKey {
+        origin_shard_id: IDENTITY.shard_id,
+        put_seq: second.first_seq + 1,
+    };
+    assert_eq!(search_body(&s, &shard, "whale"), [whale]);
+    assert!(search_body(&s, &shard, "fox").is_empty());
+    assert_ne!(whale, fox_a);
+    let r = s
+        .search(
+            &shard.search_view(),
+            &Query {
+                top_k: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        keys(&r.hits),
+        [whale],
+        "a match-all query sees live Revisions only"
+    );
+    assert_eq!(r.freshness.indexed_seq, second.last_seq);
+    assert_eq!(r.freshness.manifest_id, shard.pin().manifest().manifest_id);
+}
+
+#[test]
+fn multi_field_scores_sum_per_field_bm25_with_boosts() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let docs = [
+        vec![
+            (TITLE, Value::Text("fox".into())),
+            (BODY, Value::Text("lazy dog".into())),
+        ],
+        vec![
+            (TITLE, Value::Text("dog".into())),
+            (BODY, Value::Text("quick fox fox".into())),
+        ],
+        vec![(BODY, Value::Text("fox".into()))],
+    ];
+    let batch: Vec<RecordBody> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| put_doc(&format!("pk-{i}"), f))
+        .collect();
+    append(&shard, "a", batch).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    for boosts in [[1.0, 1.0], [10.0, 1.0], [0.1, 3.0]] {
+        let tq = text_query("foxes dog", &[(TITLE, boosts[0]), (BODY, boosts[1])]);
+        let got = s
+            .search(
+                &shard.search_view(),
+                &Query {
+                    text: Some(tq.clone()),
+                    top_k: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let want = bm25_reference(&shard, &h.config, &tq);
+        assert_eq!(want.len(), 3);
+        assert_matches_reference(&got.hits, &want, &format!("{boosts:?}"));
+    }
+    // A boost scales its field's share linearly.
+    let one = |b: f64| {
+        s.search(
+            &shard.search_view(),
+            &Query {
+                text: Some(text_query("fox", &[(TITLE, b)])),
+                top_k: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .hits[0]
+            .score
+    };
+    assert!((one(3.0) - 3.0 * one(1.0)).abs() < 1e-12);
+}
+
+#[test]
+fn queries_are_validated_and_uncovered_segments_are_reported() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    append(&shard, "a", vec![put_doc("pk", &body("fox"))]).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    let q = |text: Option<TextQuery>, filter: Option<Filter>, top_k| Query {
+        text,
+        filter,
+        top_k,
+        vector: None,
+    };
+    for (what, query) in [
+        ("top_k", q(None, None, 10_001)),
+        ("no fields", q(Some(text_query("fox", &[])), None, 1)),
+        (
+            "zero boost",
+            q(Some(text_query("fox", &[(BODY, 0.0)])), None, 1),
+        ),
+        (
+            "NaN boost",
+            q(Some(text_query("fox", &[(BODY, f64::NAN)])), None, 1),
+        ),
+        (
+            "field twice",
+            q(
+                Some(text_query("fox", &[(BODY, 1.0), (BODY, 2.0)])),
+                None,
+                1,
+            ),
+        ),
+    ] {
+        assert!(
+            matches!(
+                s.search(&shard.search_view(), &query),
+                Err(SearchError::InvalidQuery(_))
+            ),
+            "{what}"
+        );
+    }
+    assert!(matches!(
+        s.search(
+            &shard.search_view(),
+            &q(Some(text_query("fox", &[(TAG, 1.0)])), None, 1)
+        ),
+        Err(SearchError::NotIndexed { field_id: TAG, .. })
+    ));
+    let eq = Filter::Eq {
+        field_id: BODY,
+        value: FilterValue::Bool(true),
+    };
+    assert!(matches!(
+        s.search(
+            &shard.search_view(),
+            &q(None, Some(Filter::Not(Box::new(eq))), 1)
+        ),
+        Err(SearchError::NotIndexed { field_id: BODY, .. })
+    ));
+    assert!(s
+        .search(
+            &shard.search_view(),
+            &q(Some(text_query("fox", &[(BODY, 1.0)])), None, 0)
+        )
+        .unwrap()
+        .hits
+        .is_empty());
+    // Only stop words: nothing to score.
+    assert!(search_body(&s, &shard, "the and of").is_empty());
+    // A definition registered after the Segment was built does not cover it.
+    let mut defs = definitions();
+    defs.push(IndexDefinition::text(9, AnalyzerConfig::default()));
+    let later = Searcher::new(&shard, defs, &h.config).unwrap();
+    assert!(matches!(
+        later.search(
+            &shard.search_view(),
+            &q(Some(text_query("fox", &[(9, 1.0)])), None, 1)
+        ),
+        Err(SearchError::NotCovered { .. })
+    ));
+    assert!(Searcher::new(
+        &shard,
+        vec![IndexDefinition::filter(1), IndexDefinition::filter(1)],
+        &h.config
+    )
+    .is_err());
+}
+
+#[test]
+fn the_analyzer_configuration_is_part_of_the_definition_identity() {
+    let english = IndexDefinition::text(1, AnalyzerConfig::default());
+    let unstemmed = IndexDefinition::text(
+        1,
+        AnalyzerConfig {
+            stemmer: None,
+            ..Default::default()
+        },
+    );
+    let mut reordered = AnalyzerConfig::default();
+    reordered.stop_words = reordered.stop_words.into_iter().rev().collect();
+    assert_ne!(english.definition_id(), unstemmed.definition_id());
+    assert_ne!(
+        english.definition_id(),
+        IndexDefinition::text(2, AnalyzerConfig::default()).definition_id()
+    );
+    assert_ne!(
+        english.definition_id(),
+        IndexDefinition::filter(1).definition_id()
+    );
+    let no_stop_words = AnalyzerConfig {
+        stop_words: Default::default(),
+        ..Default::default()
+    };
+    let other_stop_words = AnalyzerConfig {
+        stop_words: ["the".to_string()].into(),
+        ..Default::default()
+    };
+    let case_kept = AnalyzerConfig {
+        lowercase: false,
+        ..Default::default()
+    };
+    for (what, a) in [
+        ("no stop words", no_stop_words),
+        ("other stop words", other_stop_words),
+        ("case kept", case_kept),
+    ] {
+        assert_ne!(
+            english.definition_id(),
+            IndexDefinition::text(1, a).definition_id(),
+            "{what}"
+        );
+    }
+    assert_eq!(
+        english.definition_id(),
+        IndexDefinition::text(1, reordered).definition_id()
+    );
+}
+
+/// The first index file of `kind`'s definition on the first Segment.
+fn index_file(
+    shard: &Shard,
+    h: &Harness,
+    definition: &IndexDefinition,
+    suffix: &str,
+) -> std::path::PathBuf {
+    let pin = shard.pin();
+    let seg = &pin.manifest().segments[0];
+    let id = definition.definition_id();
+    let i = seg.indexes.iter().find(|i| i.definition_id == id).unwrap();
+    h.root
+        .join(i.files.iter().find(|f| f.ends_with(suffix)).unwrap())
+}
+
+#[test]
+fn corrupt_truncated_and_misplaced_index_files_are_refused_on_read() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let docs: Vec<RecordBody> = (0..30)
+        .map(|i| {
+            put_doc(
+                &format!("pk-{i}"),
+                &[
+                    (BODY, Value::Text(format!("fox {}", WORDS[i % WORDS.len()]))),
+                    (TAG, Value::Text("red".into())),
+                    (NUM, Value::Integer((i as i64).into())),
+                ],
+            )
+        })
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    append(&shard, "b", vec![put_doc("pk-x", &body("fox"))]).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    // Each query reads every piece of its file: every term's page and every postings block
+    // (exhaustively), the one bitmap, every numeric block.
+    let text_q = Query {
+        text: Some(text_query(&WORDS.join(" "), &[(BODY, 1.0)])),
+        top_k: 5,
+        ..Default::default()
+    };
+    let eq_q = Query {
+        filter: Some(Filter::Eq {
+            field_id: TAG,
+            value: FilterValue::Text("red".into()),
+        }),
+        top_k: 5,
+        ..Default::default()
+    };
+    let num_q = Query {
+        filter: Some(Filter::Range {
+            field_id: NUM,
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+        }),
+        top_k: 5,
+        ..Default::default()
+    };
+    let defs = definitions();
+    let cases: [(&IndexDefinition, &str, &Query); 3] = [
+        (&defs[1], "-bm25", &text_q),
+        (&defs[2], "-eq", &eq_q),
+        (&defs[3], "-num", &num_q),
+    ];
+    let refused = |q: &Query, what: &str| {
+        let e = searcher(&h, &shard)
+            .search_exhaustive(&shard.search_view(), q)
+            .unwrap_err();
+        assert!(matches!(e, SearchError::Corrupt { .. }), "{what}: {e}");
+    };
+    for (def, suffix, q) in cases {
+        let want = searcher(&h, &shard)
+            .search_exhaustive(&shard.search_view(), q)
+            .unwrap();
+        assert!(!want.hits.is_empty());
+        let path = index_file(&shard, &h, def, suffix);
+        let good = std::fs::read(&path).unwrap();
+        for at in 0..good.len() {
+            let mut bytes = good.clone();
+            bytes[at] ^= 0x40;
+            std::fs::write(&path, &bytes).unwrap();
+            refused(q, &format!("{suffix} byte {at}"));
+        }
+        std::fs::write(&path, &good[..good.len() - 7]).unwrap();
+        refused(q, &format!("{suffix} truncated"));
+        // Another Segment's file of the same definition, whole and valid, in its place.
+        let pin = shard.pin();
+        let other = &pin.manifest().segments[1];
+        let id = def.definition_id();
+        let theirs = other
+            .indexes
+            .iter()
+            .find(|i| i.definition_id == id)
+            .unwrap();
+        std::fs::copy(
+            h.root
+                .join(theirs.files.iter().find(|f| f.ends_with(suffix)).unwrap()),
+            &path,
+        )
+        .unwrap();
+        refused(q, &format!("{suffix} misplaced"));
+        // The same Segment's file of another field's definition of the same kind.
+        let other_field = match suffix {
+            "-bm25" => Some(&defs[0]),
+            "-eq" => Some(&defs[3]),
+            _ => Some(&defs[2]),
+        };
+        if let Some(other) = other_field {
+            std::fs::copy(index_file(&shard, &h, other, suffix), &path).unwrap();
+            refused(q, &format!("{suffix} of another field"));
+        }
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(
+            searcher(&h, &shard)
+                .search_exhaustive(&shard.search_view(), q)
+                .unwrap(),
+            want
+        );
+    }
+}
+
+#[test]
+fn an_exhausted_index_build_pool_backs_off_and_building_resumes_once_it_has_room() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    append(&shard, "a", vec![put_doc("pk", &body("fox"))]).unwrap();
+    seal_now(&h, &shard);
+    let pool = IndexBuildPool::new(&h.config);
+    let held = pool
+        .try_reserve(
+            h.config.memory.index_build_worker_bytes * h.config.memory.index_build_workers as u64,
+        )
+        .unwrap();
+    let mut d =
+        thoth_engine::derived::Deriver::new(&shard, pool, s.builders(), h.config.clone()).unwrap();
+    assert_eq!(d.step().unwrap(), Step::BackedOff);
+    assert!(search_body(&s, &shard, "fox").is_empty());
+    drop(held);
+    derive_all(&mut d);
+    assert_eq!(search_body(&s, &shard, "fox").len(), 1);
+}
+
+/// Every index file of the Shard's Segments, by name.
+fn index_files(h: &Harness, shard: &Shard) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let pin = shard.pin();
+    pin.manifest()
+        .segments
+        .iter()
+        .flat_map(|s| s.indexes.iter().flat_map(|i| i.files.iter()))
+        .map(|f| (f.clone(), std::fs::read(h.root.join(f)).unwrap()))
+        .collect()
+}
+
+#[test]
+fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_writes() {
+    let mut tiny = search_config(2);
+    // The worker keeps two chunks and three blocks; each of the four definitions gets a
+    // quarter of the 16 KiB left, so it spills every few dozen documents.
+    tiny.projection.chunk_bytes =
+        (tiny.memory.index_build_worker_bytes - 3 * tiny.pack.block_target_max_bytes - 16384) / 2;
+    tiny.validate().unwrap();
+    let ingest = |h: &Harness, shard: &Shard| {
+        for i in 0..60u64 {
+            let fields = [
+                (TITLE, Value::Text(WORDS[i as usize % WORDS.len()].into())),
+                (
+                    BODY,
+                    Value::Text(format!(
+                        "{} w{i} {} fox",
+                        WORDS[(i as usize * 7) % WORDS.len()],
+                        WORDS[(i as usize * 3) % WORDS.len()]
+                    )),
+                ),
+                (TAG, Value::Text(format!("t{}", i % 9))),
+                (NUM, Value::Integer((i as i64 % 17 - 8).into())),
+            ];
+            let mut batch = vec![put_doc(&format!("pk-{}", i % 23), &fields)];
+            if i % 11 == 6 {
+                batch.push(delete(&format!("pk-{}", (i + 5) % 23)));
+            }
+            append(shard, &format!("op-{i}"), batch).unwrap();
+            if i % 15 == 14 {
+                seal_now(h, shard);
+            }
+        }
+    };
+    let mut runs = Vec::new();
+    let mut files = Vec::new();
+    for config in [search_config(2), tiny] {
+        let h = harness_with(config);
+        let telemetry = Telemetry::new();
+        let shard = h.open_real();
+        let s = telemetry.in_scope(|| searcher(&h, &shard));
+        ingest(&h, &shard);
+        let steps = derive_all(&mut deriver_for(&h, &shard, &s));
+        assert!(steps.iter().any(|s| matches!(s, Step::Merged { .. })));
+        let snap = telemetry.snapshot();
+        runs.push(
+            snap.counter(thoth_engine::search::metric_names::INDEX_SPILL_RUNS, &[])
+                .unwrap(),
+        );
+        let peak = snap
+            .gauge(
+                thoth_engine::search::metric_names::INDEX_BUILD_PEAK_BYTES,
+                &[],
+            )
+            .unwrap();
+        // The largest share a step gives: a merge's, which holds no Projection chunk.
+        let share = (h.config.memory.index_build_worker_bytes
+            - 3 * h.config.pack.block_target_max_bytes)
+            / 4;
+        assert!(
+            peak > 0.0 && peak <= share as f64,
+            "peak {peak} of a {share}-byte share"
+        );
+        files.push(index_files(&h, &shard));
+        for name in std::fs::read_dir(h.root.join("indexes")).unwrap() {
+            let name = name.unwrap().file_name().into_string().unwrap();
+            assert!(!name.ends_with(".tmp"), "{name} left behind");
+        }
+        let tq = text_query("fox quick w7 dogs", &[(TITLE, 2.0), (BODY, 1.0)]);
+        let f = Filter::And(vec![
+            Filter::Not(Box::new(Filter::Eq {
+                field_id: TAG,
+                value: FilterValue::Text("t3".into()),
+            })),
+            Filter::Range {
+                field_id: NUM,
+                lower: Bound::Included(Number::Int(-4)),
+                upper: Bound::Unbounded,
+            },
+        ]);
+        let got = s
+            .search(
+                &shard.search_view(),
+                &Query {
+                    text: Some(tq.clone()),
+                    filter: Some(f.clone()),
+                    top_k: 1000,
+                    vector: None,
+                },
+            )
+            .unwrap();
+        let mut want = bm25_reference(&shard, &h.config, &tq);
+        let allowed = filter_reference(&shard, Some(&f));
+        want.retain(|(k, _)| allowed.contains(k));
+        assert!(!want.is_empty());
+        assert_matches_reference(&got.hits, &want, "spilled");
+    }
+    assert_eq!(runs[0], 0, "the default memory holds these Segments");
+    assert!(runs[1] > 5, "the tiny share spills: {} runs", runs[1]);
+    assert_eq!(
+        files[0], files[1],
+        "spilling changes no byte of any index file"
+    );
+}
+
+#[test]
+fn the_lexicon_cache_stays_within_its_pool_and_reports_it() {
+    let mut c = search_config(64);
+    c.memory.lexicon_cache_bytes = 8 * 1024;
+    let h = harness_with(c);
+    let telemetry = Telemetry::new();
+    let shard = h.open_real();
+    let s = telemetry.in_scope(|| searcher(&h, &shard));
+    let docs: Vec<RecordBody> = (0..200)
+        .map(|i| put_doc(&format!("pk-{i}"), &body(&format!("t{i} t{} fox", i * 7))))
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    for i in 0..200 {
+        // Document i holds t{i} and t{7i}.
+        let want = 1 + usize::from(i % 7 == 0 && i != 0);
+        assert_eq!(
+            search_body(&s, &shard, &format!("t{i}")).len(),
+            want,
+            "t{i}"
+        );
+        let bytes = telemetry
+            .snapshot()
+            .pool_bytes(thoth_engine::config::Pool::LexiconCache)
+            .unwrap();
+        assert!(bytes > 0 && bytes <= 8 * 1024, "{bytes}");
+    }
+}
+
+#[test]
+fn searches_run_concurrently_with_builds_merges_and_gc() {
+    fn send_sync<T: Send + Sync>(_: &T) {}
+    let h = harness_with(search_config(2));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    send_sync(&s);
+    let worker =
+        thoth_engine::derived::DerivedWorker::start(deriver_for(&h, &shard, &s), &h.config);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let fox = Query {
+        text: Some(text_query("fox dog", &[(TITLE, 1.5), (BODY, 1.0)])),
+        filter: Some(Filter::Not(Box::new(Filter::Eq {
+            field_id: TAG,
+            value: FilterValue::Text("blue".into()),
+        }))),
+        top_k: 5,
+        vector: None,
+    };
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut runs = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let r = s.search(&shard.search_view(), &fox).unwrap();
+                assert!(r.freshness.indexed_seq <= r.freshness.committed_seq);
+                if runs % 8 == 0 {
+                    shard.gc().unwrap();
+                }
+                runs += 1;
+            }
+            runs
+        });
+        for i in 0..24u64 {
+            let fields = [
+                (TITLE, Value::Text(WORDS[i as usize % WORDS.len()].into())),
+                (
+                    BODY,
+                    Value::Text(format!("fox {}", WORDS[(i as usize * 5) % WORDS.len()])),
+                ),
+                (TAG, Value::Text(["red", "blue"][i as usize % 2].into())),
+            ];
+            append(
+                &shard,
+                &format!("op-{i}"),
+                vec![put_doc(&format!("pk-{}", i % 13), &fields)],
+            )
+            .unwrap();
+            if i % 6 == 5 {
+                seal_now(&h, &shard);
+            }
+        }
+        let committed = shard.committed_seq();
+        eventually("the indexes catch up and merge", || {
+            let pin = shard.pin();
+            pin.manifest().segment_coverage() == committed && pin.manifest().segments.len() <= 2
+        });
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(reader.join().unwrap() > 0);
+    });
+    drop(worker);
+    let mut want = bm25_reference(&shard, &h.config, fox.text.as_ref().unwrap());
+    let allowed = filter_reference(&shard, fox.filter.as_ref());
+    want.retain(|(k, _)| allowed.contains(k));
+    let all = s
+        .search(
+            &shard.search_view(),
+            &Query {
+                top_k: 100,
+                ..fox.clone()
+            },
+        )
+        .unwrap();
+    assert_matches_reference(&all.hits, &want, "after the catch-up");
+}
+
+#[test]
+fn search_over_packs_compaction_emptied_of_dead_puts_returns_live_revisions_only() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let mut d = deriver_for(&h, &shard, &s);
+    let mut last = Vec::new();
+    for round in 0..3 {
+        let batch: Vec<RecordBody> = (0..8)
+            .map(|i| put_doc(&format!("pk-{i}"), &body(&format!("fox round{round}"))))
+            .collect();
+        let ack = append(&shard, &format!("op-{round}"), batch).unwrap();
+        last = (1..=8)
+            .map(|i| DocKey {
+                origin_shard_id: IDENTITY.shard_id,
+                put_seq: ack.first_seq + i,
+            })
+            .collect();
+        seal_now(&h, &shard);
+    }
+    derive_all(&mut d);
+    assert_eq!(search_body(&s, &shard, "fox"), last);
+    shard.flush_pk_directory().unwrap();
+    let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    let outcome = shard.compact_packs(&inputs).unwrap();
+    assert!(
+        matches!(&outcome, thoth_engine::log::CompactionOutcome::Compacted(r) if r.dead_puts == 16),
+        "{outcome:?}"
+    );
+    // The tier-0 Segments still index the dead Puts, whose records are gone.
+    assert_eq!(search_body(&s, &shard, "fox"), last);
+    assert_eq!(search_body(&s, &shard, "round0"), Vec::<DocKey>::new());
+    let all = s
+        .search(
+            &shard.search_view(),
+            &Query {
+                top_k: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(keys(&all.hits), last);
+}
+
+#[test]
+fn a_search_on_an_old_view_does_not_see_later_deletes() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    append(
+        &shard,
+        "a",
+        vec![put_doc("pk-a", &body("fox")), put_doc("pk-b", &body("fox"))],
+    )
+    .unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    let fox = Query {
+        text: Some(text_query("fox", &[(BODY, 1.0)])),
+        top_k: 10,
+        ..Default::default()
+    };
+    let old = shard.search_view();
+    append(&shard, "b", vec![delete("pk-a")]).unwrap();
+    assert_eq!(
+        s.search(&old, &fox).unwrap().hits.len(),
+        2,
+        "the old view's snapshot"
+    );
+    assert_eq!(s.search(&shard.search_view(), &fox).unwrap().hits.len(), 1);
+    let filter_only = Query {
+        top_k: 10,
+        ..Default::default()
+    };
+    assert_eq!(s.search(&old, &filter_only).unwrap().hits.len(), 2);
+}
+
+/// Records the memory each build is given.
+struct MemoryProbe(u64, std::sync::Mutex<Vec<u64>>);
+
+impl thoth_engine::derived::SegmentIndexBuilder for MemoryProbe {
+    fn definition_id(&self) -> u64 {
+        self.0
+    }
+
+    fn begin(
+        &self,
+        segment: &thoth_engine::derived::SegmentBuild,
+    ) -> Result<
+        Box<dyn thoth_engine::derived::SegmentIndexBuild>,
+        thoth_engine::derived::IndexBuildError,
+    > {
+        self.1.lock().unwrap().push(segment.memory_bytes);
+        Ok(Box::new(Nothing))
+    }
+}
+
+struct Nothing;
+
+impl thoth_engine::derived::SegmentIndexBuild for Nothing {
+    fn add(
+        &mut self,
+        _: u32,
+        _: DocKey,
+        _: &Put,
+    ) -> Result<(), thoth_engine::derived::IndexBuildError> {
+        Ok(())
+    }
+
+    fn finish(
+        self: Box<Self>,
+        _: &mut thoth_engine::derived::IndexOutput<'_>,
+    ) -> Result<(), thoth_engine::derived::IndexBuildError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn each_definition_gets_an_equal_share_of_the_build_memory() {
+    let mut given = Vec::new();
+    for n in [1u64, 2, 4] {
+        let h = harness_with(search_config(64));
+        let shard = h.open_real();
+        append(&shard, "a", vec![put_doc("pk", &body("fox"))]).unwrap();
+        seal_now(&h, &shard);
+        let probes: Vec<Arc<MemoryProbe>> = (0..n)
+            .map(|i| Arc::new(MemoryProbe(100 + i, Default::default())))
+            .collect();
+        let builders = probes
+            .iter()
+            .map(|p| Arc::clone(p) as Arc<dyn thoth_engine::derived::SegmentIndexBuilder>)
+            .collect();
+        let mut d = thoth_engine::derived::Deriver::new(
+            &shard,
+            IndexBuildPool::new(&h.config),
+            builders,
+            h.config.clone(),
+        )
+        .unwrap();
+        derive_all(&mut d);
+        let shares: Vec<u64> = probes.iter().map(|p| p.1.lock().unwrap()[0]).collect();
+        assert!(shares.iter().all(|&m| m == shares[0]), "{shares:?}");
+        given.push(shares[0]);
+    }
+    assert!(given[0] > 0);
+    assert_eq!(given[1], given[0] / 2);
+    assert_eq!(given[2], given[0] / 4);
+}
+
+#[test]
+fn long_text_tags_match_exactly() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let a254 = "a".repeat(254);
+    let a255 = "a".repeat(255);
+    let b300 = "b".repeat(300);
+    let c300 = format!("{}c", "b".repeat(299));
+    let docs: Vec<_> = [&a254, &a255, &b300, &c300]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| put_doc(&format!("pk-{i}"), &[(TAG, Value::Text((*t).clone()))]))
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    for t in [&a254, &a255, &b300, &c300] {
+        let f = Filter::Eq {
+            field_id: TAG,
+            value: FilterValue::Text(t.clone()),
+        };
+        let got = s
+            .search(
+                &shard.search_view(),
+                &Query {
+                    filter: Some(f.clone()),
+                    top_k: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(got.hits.len(), 1, "len {}", t.len());
+        assert_eq!(keys(&got.hits), filter_reference(&shard, Some(&f)));
+    }
+}
+
+#[test]
+fn ties_across_segments_keep_the_lowest_doc_key() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    for i in 0..3 {
+        append(
+            &shard,
+            &format!("op-{i}"),
+            vec![put_doc(&format!("pk-{i}"), &body("fox"))],
+        )
+        .unwrap();
+        seal_now(&h, &shard);
+    }
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    assert!(shard.pin().manifest().segments.len() >= 3);
+    let q = |k| Query {
+        text: Some(text_query("fox", &[(BODY, 1.0)])),
+        top_k: k,
+        ..Default::default()
+    };
+    let all = keys(&s.search(&shard.search_view(), &q(10)).unwrap().hits);
+    assert_eq!(all.len(), 3);
+    assert!(
+        all.windows(2).all(|w| w[0] < w[1]),
+        "equal scores rank by DocKey"
+    );
+    for k in 1..=2 {
+        let view = shard.search_view();
+        assert_eq!(
+            keys(&s.search(&view, &q(k)).unwrap().hits),
+            all[..k],
+            "k={k}"
+        );
+        assert_eq!(
+            keys(&s.search_exhaustive(&view, &q(k)).unwrap().hits),
+            all[..k]
+        );
+    }
+}
+
+#[test]
+fn filters_beyond_the_depth_and_leaf_limits_are_refused() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let leaf = || Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Bool(true),
+    };
+    let mut deep = leaf();
+    for _ in 0..100_000 {
+        deep = Filter::Not(Box::new(deep));
+    }
+    let q = Query {
+        filter: Some(deep),
+        top_k: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.search(&shard.search_view(), &q),
+        Err(SearchError::InvalidQuery(_))
+    ));
+    // Dropping a 100k-deep tree recurses as deep: leak it instead.
+    std::mem::forget(q);
+    let max = h.config.text_index.max_filter_leaves as usize;
+    for (n, ok) in [(max, true), (max + 1, false)] {
+        let q = Query {
+            filter: Some(Filter::Or((0..n).map(|_| leaf()).collect())),
+            top_k: 1,
+            ..Default::default()
+        };
+        let r = s.search(&shard.search_view(), &q);
+        assert_eq!(r.is_ok(), ok, "{n} leaves: {r:?}");
+    }
+    let mut at_limit = leaf();
+    for _ in 1..h.config.text_index.max_filter_depth {
+        at_limit = Filter::Not(Box::new(at_limit));
+    }
+    let q = Query {
+        filter: Some(at_limit),
+        top_k: 1,
+        ..Default::default()
+    };
+    assert!(s.search(&shard.search_view(), &q).is_ok());
+}
+
+#[test]
+fn a_finish_whose_merge_would_outgrow_the_build_memory_fails_its_step() {
+    let mut c = search_config(64);
+    // 512 B per definition: runs spill at 256 B, and merging more than four of them needs more
+    // read pieces (at least 64 B each) than the share holds.
+    c.projection.chunk_bytes =
+        (c.memory.index_build_worker_bytes - 3 * c.pack.block_target_max_bytes - 2048) / 2;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let telemetry = Telemetry::new();
+    let shard = h.open_real();
+    let s = telemetry.in_scope(|| searcher(&h, &shard));
+    let docs: Vec<RecordBody> = (0..200)
+        .map(|i| put_doc(&format!("pk-{i}"), &body(&format!("w{i} fox"))))
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    let manifest = shard.pin().manifest().manifest_id;
+    let mut d = deriver_for(&h, &shard, &s);
+    let e = d.step().unwrap_err();
+    assert!(
+        matches!(e, thoth_engine::derived::DerivedError::IndexBuild { .. }),
+        "{e}"
+    );
+    assert_eq!(
+        shard.pin().manifest().manifest_id,
+        manifest,
+        "nothing published"
+    );
+    let peak = telemetry
+        .snapshot()
+        .gauge(
+            thoth_engine::search::metric_names::INDEX_BUILD_PEAK_BYTES,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        peak <= 512.0,
+        "the refused merge never held its buffers: {peak}"
+    );
+}
+
+#[test]
+fn hybrid_results_are_rrf_over_the_clauses_lists_from_one_view() {
+    use thoth_engine::search::VectorQuery;
+    use thoth_engine::vector::{VectorDefinition, VectorIndex};
+    use thoth_format::{InlineVector, Metric};
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let docs: Vec<RecordBody> = (0..40u32)
+        .map(|i| {
+            RecordBody::Put(Put {
+                pk: format!("pk-{i}").into_bytes(),
+                vectors: vec![InlineVector {
+                    field_id: DENSE,
+                    values: vec![i as f32, (i % 7) as f32, 1.0, -(i as f32) / 3.0],
+                }],
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: encode_payload(&[
+                    (
+                        BODY,
+                        Value::Text(format!("fox {}", WORDS[i as usize % WORDS.len()])),
+                    ),
+                    (TAG, Value::Text(["red", "blue"][i as usize % 2].into())),
+                ]),
+            })
+        })
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s));
+    let def = VectorDefinition {
+        definition_id: 77,
+        field_id: DENSE,
+        dims: 4,
+        metric: Metric::L2,
+    };
+    // No Codebook yet: every Segment is searched exactly.
+    let index = VectorIndex::open(&shard, def, &h.config).unwrap();
+    let probe = vec![12.0, 5.0, 1.0, -4.0];
+    let red = Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text("red".into()),
+    };
+    for filter in [None, Some(red)] {
+        let view = shard.search_view();
+        let k = 8;
+        let text = Query {
+            text: Some(text_query("fox dogs quick", &[(BODY, 1.0)])),
+            filter: filter.clone(),
+            top_k: k,
+            ..Default::default()
+        };
+        let bm25 = keys(&s.search(&view, &text).unwrap().hits);
+        let allowed = filter_reference(&shard, filter.as_ref());
+        let nearest: Vec<DocKey> = index
+            .search(&view, &probe, k)
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| allowed.contains(key))
+            .collect();
+        let want = thoth_engine::hybrid::rrf(&[&bm25, &nearest], h.config.search.rrf_k, k);
+        let hybrid = Query {
+            vector: Some(VectorQuery {
+                index: index.clone(),
+                vector: probe.clone(),
+            }),
+            ..text.clone()
+        };
+        let got = s.search(&view, &hybrid).unwrap();
+        let got: Vec<(DocKey, f64)> = got.hits.iter().map(|h| (h.doc_key, h.score)).collect();
+        assert_eq!(got, want, "filter {filter:?}");
+        assert!(!bm25.is_empty() && !nearest.is_empty());
+        // The vector clause alone is RRF over its one list.
+        let alone = Query {
+            text: None,
+            ..hybrid.clone()
+        };
+        let got = keys(&s.search(&view, &alone).unwrap().hits);
+        assert_eq!(got, nearest);
+    }
+}
+
+fn vector_doc(i: u32, v: [f32; 4], text: &str, tag: &str) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: format!("pk-{i}").into_bytes(),
+        vectors: vec![thoth_format::InlineVector {
+            field_id: DENSE,
+            values: v.to_vec(),
+        }],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[
+            (BODY, Value::Text(text.into())),
+            (TAG, Value::Text(tag.into())),
+        ]),
+    })
+}
+
+fn vector_def() -> thoth_engine::vector::VectorDefinition {
+    thoth_engine::vector::VectorDefinition {
+        definition_id: 77,
+        field_id: DENSE,
+        dims: 4,
+        metric: thoth_format::Metric::L2,
+    }
+}
+
+fn vector_query(index: &thoth_engine::vector::VectorIndex, v: Vec<f32>, k: usize) -> Query {
+    Query {
+        vector: Some(thoth_engine::search::VectorQuery {
+            index: index.clone(),
+            vector: v,
+        }),
+        top_k: k,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_vector_index_of_another_shard_is_refused() {
+    use thoth_engine::vector::{VectorError, VectorIndex};
+    let build = |h: &Harness, shard: &Shard, base: f32| {
+        let s = searcher(h, shard);
+        let docs: Vec<_> = (0..20u32)
+            .map(|i| vector_doc(i, [base + i as f32, 0.0, 0.0, 0.0], "fox", "red"))
+            .collect();
+        append(shard, "a", docs).unwrap();
+        seal_now(h, shard);
+        derive_all(&mut deriver_for(h, shard, &s));
+        s
+    };
+    let ha = harness_with(search_config(64));
+    let a = ha.open_real();
+    let sa = build(&ha, &a, 0.0);
+    // Another Shard with the same identity: only the Shard itself tells them apart.
+    let hb = harness_with(search_config(64));
+    let b = hb.open_real();
+    build(&hb, &b, 1000.0);
+    let index_b = VectorIndex::open(&b, vector_def(), &hb.config).unwrap();
+    assert!(matches!(
+        index_b.search(&a.search_view(), &[0.0; 4], 3),
+        Err(VectorError::BadQuery(_))
+    ));
+    let r = sa.search(&a.search_view(), &vector_query(&index_b, vec![0.0; 4], 5));
+    assert!(r.is_err(), "{r:?}");
+    let index_a = VectorIndex::open(&a, vector_def(), &ha.config).unwrap();
+    assert_eq!(
+        index_a
+            .search(&a.search_view(), &[0.0; 4], 3)
+            .unwrap()
+            .hits
+            .len(),
+        3
+    );
+    // A view of another Shard is refused by the Searcher too.
+    assert!(matches!(
+        sa.search(
+            &b.search_view(),
+            &Query {
+                top_k: 1,
+                ..Default::default()
+            }
+        ),
+        Err(SearchError::InvalidQuery(_))
+    ));
+    // A vector clause of the wrong dimensions is refused even when nothing is asked for.
+    for k in [0, 5] {
+        assert!(matches!(
+            sa.search(&a.search_view(), &vector_query(&index_a, vec![1.0; 3], k)),
+            Err(SearchError::InvalidQuery(_))
+        ));
+    }
+    assert!(matches!(
+        sa.search(
+            &a.search_view(),
+            &vector_query(&index_a, vec![f32::NAN; 4], 0)
+        ),
+        Err(SearchError::InvalidQuery(_))
+    ));
+}
+
+#[test]
+fn a_definition_id_is_pinned_for_the_default_english_analyzer() {
+    // Any change to what the hash covers, ANALYZER_VERSION included, changes this value.
+    assert_eq!(
+        IndexDefinition::text(1, AnalyzerConfig::default()).definition_id(),
+        GOLDEN_DEFINITION_ID
+    );
+    // Same number of stop words, one different.
+    let mut swapped = AnalyzerConfig::default();
+    swapped.stop_words.remove("the");
+    swapped.stop_words.insert("zzz".into());
+    assert_eq!(
+        swapped.stop_words.len(),
+        AnalyzerConfig::default().stop_words.len()
+    );
+    assert_ne!(
+        IndexDefinition::text(1, swapped).definition_id(),
+        GOLDEN_DEFINITION_ID
+    );
+}
+
+const GOLDEN_DEFINITION_ID: u64 = 6_211_449_241_953_352_902;
+
+#[test]
+fn hybrid_over_several_segments_with_dead_revisions_is_rrf_of_live_lists() {
+    use thoth_engine::vector::VectorIndex;
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let mut d = deriver_for(&h, &shard, &s);
+    for round in 0..3u32 {
+        let mut batch: Vec<RecordBody> = (0..12u32)
+            .map(|i| {
+                let v = [(i + round) as f32, round as f32, 0.0, 1.0];
+                vector_doc(
+                    i,
+                    v,
+                    &format!("fox r{round} {}", WORDS[i as usize % 5]),
+                    "red",
+                )
+            })
+            .collect();
+        batch.push(delete(&format!("pk-{}", round * 4)));
+        append(&shard, &format!("op-{round}"), batch).unwrap();
+        seal_now(&h, &shard);
+        derive_all(&mut d);
+    }
+    assert!(shard.pin().manifest().segments.len() >= 3);
+    let index = VectorIndex::open(&shard, vector_def(), &h.config).unwrap();
+    let view = shard.search_view();
+    let k = 10;
+    let text = Query {
+        text: Some(text_query("fox quick r1", &[(BODY, 1.0)])),
+        top_k: k,
+        ..Default::default()
+    };
+    let bm25 = keys(&s.search(&view, &text).unwrap().hits);
+    let nearest: Vec<DocKey> = index
+        .search(&view, &[3.0, 1.0, 0.0, 1.0], k)
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let want = thoth_engine::hybrid::rrf(&[&bm25, &nearest], h.config.search.rrf_k, k);
+    let hybrid = Query {
+        text: text.text.clone(),
+        ..vector_query(&index, vec![3.0, 1.0, 0.0, 1.0], k)
+    };
+    let got: Vec<(DocKey, f64)> = s
+        .search(&view, &hybrid)
+        .unwrap()
+        .hits
+        .iter()
+        .map(|h| (h.doc_key, h.score))
+        .collect();
+    assert_eq!(got, want);
+    let live = filter_reference(&shard, None);
+    assert!(
+        got.iter().all(|(key, _)| live.contains(key)),
+        "only live Revisions"
+    );
+    assert!(!bm25.is_empty() && nearest.len() == k);
+}

@@ -5,13 +5,16 @@
 
 mod codec;
 mod doc_key;
+mod docvalues;
 mod error;
 mod fields;
 mod header;
+mod index;
 mod ivf;
 pub mod limits;
 mod pack;
 mod payload;
+mod postings;
 mod projection;
 mod record;
 mod rowset;
@@ -19,12 +22,24 @@ mod scan;
 mod vectors;
 
 pub use doc_key::DocKey;
+pub use docvalues::{
+    decode_numeric_block, encode_numeric_index, Number, NumericBlockRef, NumericDirectory,
+    NumericIndexWriter,
+};
 pub use error::FormatError;
 pub use fields::FieldDictionary;
 pub use header::{FileHeader, FileKind, FORMAT_VERSION};
+pub use index::{
+    decode_bitmap, encode_bitmap, encode_term_index, verify_index_file, IndexFooter, Lexicon,
+    LexiconPage, PageRef, PayloadInfo, TermEntry, TermIndexWriter, TermPayload,
+};
 pub use ivf::{l2_squared, Codebook, IvfDirectory, IvfFooter, IvfList, IvfListsWriter, Metric};
 pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload};
+pub use postings::{
+    block_count, block_postings, decode_postings_block, decode_skip_table, encode_postings,
+    skip_table_bytes, skip_table_len, Posting, PostingsWriter, SkipEntry, SKIP_ENTRY_LEN,
+};
 pub use projection::{FieldProjection, Projected, ProjectedValue, TAG_F32_LE_ARRAY};
 pub use record::{
     frame_body_crc, peek_frame, restamp_frame_seq, BatchCommit, BatchStart, DeleteByFilter,

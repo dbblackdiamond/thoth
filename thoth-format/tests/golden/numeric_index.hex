@@ -1,0 +1,51 @@
+# Numeric docvalues: header, (key | ordinal) blocks of at most 2, directory, footer.
+# Ints -5@1, 7@0, 7@3 (one run of two blocks), then float 2.5@2.
+50 44 53 4e                                        # magic "PDSN"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+03 00 00 00                                        # origin_shard_id u32 = 3
+00 00 00 00 00 00 00 00                            # pack_id u64 (a derived file is not a Pack) = 0
+e8 03 00 00 00 00 00 00                            # first_seq u64: the Segment's first Seq = 1000
+00 00 00 00                                        # flags u32 = 0
+00 00 00 00                                        # reserved u32 = 0
+3f ea cf 54                                        # header crc32c = 0x54cfea3f
+fb ff ff ff ff ff ff 7f                            # int key u64 of -5
+01 00 00 00                                        #   ordinal u32 = 1
+07 00 00 00 00 00 00 80                            # int key u64 of 7
+00 00 00 00                                        #   ordinal u32 = 0
+07 00 00 00 00 00 00 80                            # int key u64 of 7
+03 00 00 00                                        #   ordinal u32 = 3
+00 00 00 00 00 00 04 c0                            # float key u64 of 2.5
+02 00 00 00                                        #   ordinal u32 = 2
+03 00 00 00                                        # directory: block_count u32 = 3
+01                                                 #   kind u8 (1 int, 2 float) = 1
+02 00 00 00                                        #   count u32 = 2
+fb ff ff ff ff ff ff 7f                            #   first_key u64 = 0x7ffffffffffffffb
+07 00 00 00 00 00 00 80                            #   last_key u64 = 0x8000000000000007
+29 43 df 2d                                        #   block crc32c = 0x2ddf4329
+01                                                 #   kind u8 (1 int, 2 float) = 1
+01 00 00 00                                        #   count u32 = 1
+07 00 00 00 00 00 00 80                            #   first_key u64 = 0x8000000000000007
+07 00 00 00 00 00 00 80                            #   last_key u64 = 0x8000000000000007
+a8 c5 b5 b1                                        #   block crc32c = 0xb1b5c5a8
+02                                                 #   kind u8 (1 int, 2 float) = 2
+01 00 00 00                                        #   count u32 = 1
+00 00 00 00 00 00 04 c0                            #   first_key u64 = 0xc004000000000000
+00 00 00 00 00 00 04 c0                            #   last_key u64 = 0xc004000000000000
+59 1e 01 7f                                        #   block crc32c = 0x7f011e59
+03 00                                              # field_id u16 = 3
+00 00                                              # flags u16 (bit 0 reserved: term positions) = 0
+02 00 00 00                                        # block_size u32 = 2
+09 00 00 00 00 00 00 00                            # rowset_id u64 = 9
+04 00 00 00 00 00 00 00                            # rowset_len u64 = 4
+04 00 00 00 00 00 00 00                            # doc_count u64 = 4
+00 00 00 00 00 00 00 00                            # sum_len u64 = 0
+04 00 00 00 00 00 00 00                            # entry_count u64 = 4
+70 00 00 00 00 00 00 00                            # pages_offset u64 = 112
+70 00 00 00 00 00 00 00                            # dir_offset u64 = 112
+4f 00 00 00                                        # dir_len u32 = 79
+03 9c 9a 52                                        # dir_crc u32 = 1385864195
+be bd b1 e4                                        # footer crc32c over bytes 0..72 = 0xe4b1bdbe
+50 44 49 45                                        # footer magic "PDIE"

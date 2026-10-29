@@ -180,6 +180,11 @@ pub(super) fn search(
     query: &[f32],
     k: usize,
 ) -> Result<VectorHits, VectorError> {
+    if !view.is_of(&d.store) {
+        return Err(VectorError::BadQuery(
+            "the view is of another Shard than the index".into(),
+        ));
+    }
     if query.len() != d.def.dims as usize || !query.iter().all(|x| x.is_finite()) {
         return Err(VectorError::BadQuery(format!(
             "a query is {} finite values, not {}",
