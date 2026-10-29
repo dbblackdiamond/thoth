@@ -274,6 +274,29 @@ impl VectorProjection {
         Ok(())
     }
 
+    /// Every present row in put_seq order, as `(put_seq, little-endian f32 bytes)`.
+    pub fn rows(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        let row = 4 * self.dims() as usize;
+        self.present.iter().enumerate().map(move |(rank, offset)| {
+            let index = match self.layout {
+                VectorLayout::Dense => offset as usize,
+                VectorLayout::Sparse => rank,
+            };
+            // `check` keeps every offset's put_seq inside the file's range.
+            (
+                self.first_put_seq + u64::from(offset),
+                &self.rows[index * row..(index + 1) * row],
+            )
+        })
+    }
+
+    /// The put_seqs of invalid rows, in order: read their vectors from the canonical record.
+    pub fn invalid_rows(&self) -> impl Iterator<Item = u64> + '_ {
+        self.invalid
+            .iter()
+            .map(|o| self.first_put_seq + u64::from(o))
+    }
+
     /// The vector of the Put at `put_seq`, `None` if it has none (or is not a Put).
     pub fn get(&self, put_seq: u64) -> Option<VectorRow<'_>> {
         let offset = u32::try_from(put_seq.checked_sub(self.first_put_seq)?).ok()?;
