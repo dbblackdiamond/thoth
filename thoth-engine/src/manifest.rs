@@ -32,6 +32,13 @@ pub enum ManifestError {
     /// No valid manifest can be loaded, or one belongs to another Shard.
     #[error("{path}: {reason}")]
     Corrupt { path: PathBuf, reason: String },
+    /// A publish failed at or after renaming `CURRENT`, so which manifest is committed is in
+    /// doubt: the store refuses every later publish and GC until it is reopened (S3, M2).
+    #[error("a manifest publish is in doubt; reopen the Shard: {0}")]
+    InDoubt(String),
+    /// The Shard owning this store was closed; nothing was published or deleted.
+    #[error("the Shard is closed")]
+    Closed,
     /// A delta does not apply to the latest manifest; nothing was published.
     #[error("manifest delta conflicts with the latest manifest: {0}")]
     Conflict(String),
@@ -42,6 +49,90 @@ pub enum ManifestError {
 pub struct DirectoryRoot {
     pub path: String,
     pub keyspace: String,
+}
+
+/// One seq range of Projections, built from sealed Packs: every field and vector field that
+/// occurs in its Puts has one file. A field without a file holds no value in the range.
+/// Validity depends only on the Seq range, never on Pack ids, so canonical compaction leaves
+/// it valid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionChunk {
+    pub first_seq: u64,
+    pub last_seq: u64,
+    /// Row offsets in the chunk's files are relative to it.
+    pub first_put_seq: u64,
+    pub fields: Vec<u16>,
+    pub vector_fields: Vec<u16>,
+}
+
+/// Directories of derived files, relative to the Shard directory. GC sweeps exactly these.
+pub const PROJECTIONS_DIR: &str = "derived/projections";
+pub const VECTORS_DIR: &str = "derived/vectors";
+pub const ROWSETS_DIR: &str = "derived/rowsets";
+pub const INDEXES_DIR: &str = "indexes";
+const DERIVED_DIRS: [&str; 4] = [PROJECTIONS_DIR, VECTORS_DIR, ROWSETS_DIR, INDEXES_DIR];
+
+impl ProjectionChunk {
+    pub fn field_path(&self, field: u16) -> String {
+        format!(
+            "{PROJECTIONS_DIR}/f{field:05}-{:020}-{:020}.col",
+            self.first_seq, self.last_seq
+        )
+    }
+
+    pub fn vector_path(&self, field: u16) -> String {
+        format!(
+            "{VECTORS_DIR}/v{field:05}-{:020}-{:020}.vec",
+            self.first_seq, self.last_seq
+        )
+    }
+
+    fn files(&self) -> impl Iterator<Item = String> + '_ {
+        let fields = self.fields.iter().map(|&f| self.field_path(f));
+        fields.chain(self.vector_fields.iter().map(|&f| self.vector_path(f)))
+    }
+}
+
+/// A Rowset: the immutable ordinal -> DocKey map of one Segment, in `rowset-{id}.map`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowsetInfo {
+    pub rowset_id: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub doc_keys: u64,
+}
+
+impl RowsetInfo {
+    pub fn path(&self) -> String {
+        rowset_path(self.rowset_id)
+    }
+}
+
+pub fn rowset_path(rowset_id: u64) -> String {
+    format!("{ROWSETS_DIR}/rowset-{rowset_id:06}.map")
+}
+
+/// One Index definition's files on one Segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentIndex {
+    pub definition_id: u64,
+    /// Always the Segment's Rowset (the shared-rowset rule); publishing anything else is refused.
+    pub rowset_id: u64,
+    /// Paths relative to the Shard directory, under [`INDEXES_DIR`].
+    pub files: Vec<String>,
+}
+
+/// The unit of index build and merge: its Rowset and every Index definition built over it.
+/// A Segment's id is its Rowset's id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentInfo {
+    pub segment_id: u64,
+    pub rowset_id: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    /// Size tier: 0 for a Segment built from a Pack, `t + 1` for a merge of tier `t`.
+    pub tier: u32,
+    pub indexes: Vec<SegmentIndex>,
 }
 
 /// Progress of derived state, each a Seq of the Canonical log.
@@ -81,6 +172,15 @@ pub struct Manifest {
     pub ops_root: DirectoryRoot,
     pub derived_checkpoints: DerivedCheckpoints,
     pub retention_pins: Vec<RetentionPin>,
+    /// Projection chunks in Seq order, gapless from Seq 1 over sealed Seqs.
+    #[serde(default)]
+    pub projections: Vec<ProjectionChunk>,
+    /// One per Segment.
+    #[serde(default)]
+    pub rowsets: Vec<RowsetInfo>,
+    /// Segments in Seq order, gapless from Seq 1 over sealed Seqs.
+    #[serde(default)]
+    pub segments: Vec<SegmentInfo>,
 }
 
 impl Manifest {
@@ -101,7 +201,36 @@ impl Manifest {
             ops_root: root("ops"),
             derived_checkpoints: DerivedCheckpoints::default(),
             retention_pins: Vec::new(),
+            projections: Vec::new(),
+            rowsets: Vec::new(),
+            segments: Vec::new(),
         }
+    }
+
+    /// Last Seq whose Puts have `field` projected. A field no chunk has seen is absent from
+    /// every projected Put, so it is covered as far as the chunks go.
+    pub fn projection_coverage(&self, field: u16) -> u64 {
+        let c = &self.derived_checkpoints.projection_seq;
+        match c.iter().find(|(f, _)| *f == u32::from(field)) {
+            Some(&(_, seq)) => seq,
+            None => self.projections.last().map_or(0, |p| p.last_seq),
+        }
+    }
+
+    /// Last Seq covered by Segments, 0 without any.
+    pub fn segment_coverage(&self) -> u64 {
+        self.segments.last().map_or(0, |s| s.last_seq)
+    }
+
+    /// Every derived file this manifest references, relative to the Shard directory.
+    pub fn derived_files(&self) -> impl Iterator<Item = String> + '_ {
+        let projections = self.projections.iter().flat_map(ProjectionChunk::files);
+        let rowsets = self.rowsets.iter().map(RowsetInfo::path);
+        let indexes = self
+            .segments
+            .iter()
+            .flat_map(|s| s.indexes.iter().flat_map(|i| i.files.iter().cloned()));
+        projections.chain(rowsets).chain(indexes)
     }
 
     /// Last Seq held by the Packs, 0 without any.
@@ -168,6 +297,14 @@ pub struct ManifestDelta {
     /// Checkpoints only advance: a stale proposal keeps the newer value.
     pub committed_seq: Option<u64>,
     pub pk_directory_seq: Option<u64>,
+    /// Projection chunks to append; the result stays gapless over sealed Seqs.
+    pub add_projections: Vec<ProjectionChunk>,
+    /// Per-field projection coverage; each only advances.
+    pub projection_seq: Vec<(u32, u64)>,
+    /// Segments (with their Rowsets) that must be listed; they leave, Rowsets included.
+    pub remove_segments: Vec<u64>,
+    pub add_rowsets: Vec<RowsetInfo>,
+    pub add_segments: Vec<SegmentInfo>,
 }
 
 impl ManifestDelta {
@@ -207,8 +344,95 @@ impl ManifestDelta {
         let c = &mut m.derived_checkpoints;
         c.committed_seq = c.committed_seq.max(self.committed_seq.unwrap_or(0));
         c.pk_directory_seq = c.pk_directory_seq.max(self.pk_directory_seq.unwrap_or(0));
+        for &(field, seq) in &self.projection_seq {
+            match c.projection_seq.iter_mut().find(|(f, _)| *f == field) {
+                Some(entry) => entry.1 = entry.1.max(seq),
+                None => c.projection_seq.push((field, seq)),
+            }
+        }
+        c.projection_seq.sort_unstable();
+        self.apply_derived(base, &mut m)?;
         Ok(m)
     }
+
+    fn apply_derived(&self, base: &Manifest, m: &mut Manifest) -> Result<(), ManifestError> {
+        let conflict = |m: String| Err(ManifestError::Conflict(m));
+        let sealed = m.canonical_checkpoint();
+        m.projections.extend(self.add_projections.iter().cloned());
+        m.projections.sort_by_key(|p| p.first_seq);
+        let ranges = m.projections.iter().map(|p| (p.first_seq, p.last_seq));
+        if let Err(e) = gapless(ranges, sealed) {
+            return conflict(format!("Projection chunks: {e}"));
+        }
+        for id in &self.remove_segments {
+            let Some(i) = m.segments.iter().position(|s| s.segment_id == *id) else {
+                return conflict(format!(
+                    "Segment {id} is not in manifest {}",
+                    base.manifest_id
+                ));
+            };
+            let gone = m.segments.remove(i);
+            m.rowsets.retain(|r| r.rowset_id != gone.rowset_id);
+        }
+        for r in &self.add_rowsets {
+            if m.rowsets.iter().any(|q| q.rowset_id == r.rowset_id) {
+                return conflict(format!("Rowset {} is already listed", r.rowset_id));
+            }
+            m.rowsets.push(r.clone());
+        }
+        for s in &self.add_segments {
+            if m.segments.iter().any(|q| q.segment_id == s.segment_id) {
+                return conflict(format!("Segment {} is already listed", s.segment_id));
+            }
+            m.segments.push(s.clone());
+        }
+        m.segments.sort_by_key(|s| s.first_seq);
+        m.rowsets.sort_by_key(|r| r.first_seq);
+        if let Err(e) = gapless(m.segments.iter().map(|s| (s.first_seq, s.last_seq)), sealed) {
+            return conflict(format!("Segments: {e}"));
+        }
+        if m.rowsets.len() != m.segments.len() {
+            return conflict("every Rowset belongs to exactly one Segment".into());
+        }
+        for s in &m.segments {
+            let Some(r) = m.rowsets.iter().find(|r| r.rowset_id == s.rowset_id) else {
+                return conflict(format!("Segment {} without its Rowset", s.segment_id));
+            };
+            if (r.first_seq, r.last_seq) != (s.first_seq, s.last_seq) {
+                return conflict(format!(
+                    "Rowset {} spans other Seqs than its Segment",
+                    r.rowset_id
+                ));
+            }
+            if let Some(i) = s.indexes.iter().find(|i| i.rowset_id != s.rowset_id) {
+                return conflict(format!(
+                    "shared-rowset rule: definition {} on Segment {} uses Rowset {}, not {}",
+                    i.definition_id, s.segment_id, i.rowset_id, s.rowset_id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ranges in order, gapless from Seq 1, ending at or before `sealed`.
+fn gapless(ranges: impl Iterator<Item = (u64, u64)>, sealed: u64) -> Result<(), String> {
+    let mut next = 1;
+    for (first, last) in ranges {
+        if first != next || last < first {
+            return Err(format!(
+                "[{first}, {last}] leaves a gap or overlap at Seq {next}"
+            ));
+        }
+        next = last + 1;
+    }
+    if next - 1 > sealed {
+        return Err(format!(
+            "reaches Seq {} beyond the sealed Seq {sealed}",
+            next - 1
+        ));
+    }
+    Ok(())
 }
 
 fn manifest_name(id: u64) -> String {
@@ -228,6 +452,8 @@ struct Pins {
     by_id: HashMap<u64, (usize, Arc<Manifest>)>,
     /// Pack id -> staging guards holding it.
     staged: BTreeMap<u64, usize>,
+    /// Derived file (relative to the Shard directory) -> staging guards holding it.
+    staged_files: BTreeMap<String, usize>,
 }
 
 /// A reader's hold on one manifest and every file it references. Dropping it releases the pin.
@@ -273,19 +499,27 @@ impl Drop for Pin {
 /// Keeps Pack files that are written but not yet published out of GC's reach.
 pub struct Staged {
     ids: Vec<u64>,
+    files: Vec<String>,
     pins: Arc<Mutex<Pins>>,
+}
+
+fn release<K: Ord>(map: &mut BTreeMap<K, usize>, key: &K) {
+    if let Some(n) = map.get_mut(key) {
+        *n -= 1;
+        if *n == 0 {
+            map.remove(key);
+        }
+    }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
         let mut pins = lock(&self.pins);
         for id in &self.ids {
-            if let Some(n) = pins.staged.get_mut(id) {
-                *n -= 1;
-                if *n == 0 {
-                    pins.staged.remove(id);
-                }
-            }
+            release(&mut pins.staged, id);
+        }
+        for f in &self.files {
+            release(&mut pins.staged_files, f);
         }
     }
 }
@@ -294,6 +528,8 @@ impl Drop for Staged {
 pub struct GcReport {
     pub packs_removed: usize,
     pub manifests_removed: usize,
+    /// Projection, Rowset and index files.
+    pub derived_removed: usize,
 }
 
 struct Latest {
@@ -302,6 +538,22 @@ struct Latest {
     /// fallback whose files exist (M4).
     previous: Option<Arc<Manifest>>,
     next_id: u64,
+    /// Set by a publish that failed at or after the `CURRENT` rename.
+    in_doubt: Option<String>,
+    /// Set when the owning Shard closes.
+    closed: bool,
+}
+
+impl Latest {
+    fn usable(&self) -> Result<(), ManifestError> {
+        if self.closed {
+            return Err(ManifestError::Closed);
+        }
+        match &self.in_doubt {
+            Some(reason) => Err(ManifestError::InDoubt(reason.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 pub struct ManifestStore {
@@ -352,6 +604,8 @@ impl ManifestStore {
                 current: None,
                 previous: None,
                 next_id: ids.last().map_or(1, |id| id + 1),
+                in_doubt: None,
+                closed: false,
             }),
             pins: Arc::default(),
         };
@@ -433,6 +687,12 @@ impl ManifestStore {
         Ok(m)
     }
 
+    /// Refuses every later publish and GC. Taken under the publisher lock, so it waits for one
+    /// in progress.
+    pub fn close(&self) {
+        lock(&self.latest).closed = true;
+    }
+
     /// The committed manifest; `None` before the first publish.
     pub fn current(&self) -> Option<Arc<Manifest>> {
         lock(&self.latest).current.clone()
@@ -462,6 +722,21 @@ impl ManifestStore {
         }
         Staged {
             ids: pack_ids.to_vec(),
+            files: Vec::new(),
+            pins: Arc::clone(&self.pins),
+        }
+    }
+
+    /// Marks derived files (paths relative to the Shard directory) as being staged for
+    /// publication: GC leaves them alone until the guard drops.
+    pub fn stage_files(&self, files: &[String]) -> Staged {
+        let mut pins = lock(&self.pins);
+        for f in files {
+            *pins.staged_files.entry(f.clone()).or_default() += 1;
+        }
+        Staged {
+            ids: Vec::new(),
+            files: files.to_vec(),
             pins: Arc::clone(&self.pins),
         }
     }
@@ -469,6 +744,7 @@ impl ManifestStore {
     /// Applies `delta` to the latest manifest and commits the result durably.
     pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, ManifestError> {
         let mut latest = lock(&self.latest);
+        latest.usable()?;
         let base = latest
             .current
             .as_deref()
@@ -487,7 +763,12 @@ impl ManifestStore {
         fs.crash_point("manifest.synced")?;
         fs.sync_dir(&self.root)?;
         fs.crash_point("manifest.dir_synced")?;
-        self.install_current(next.manifest_id)?;
+        if let Err(e) = self.install_current(next.manifest_id) {
+            if let ManifestError::InDoubt(reason) = &e {
+                latest.in_doubt = Some(reason.clone());
+            }
+            return Err(e);
+        }
         let next = Arc::new(next);
         latest.previous = latest.current.replace(Arc::clone(&next));
         Ok(next)
@@ -506,11 +787,15 @@ impl ManifestStore {
         file.sync_data()?;
         drop(file);
         fs.crash_point("current.synced")?;
+        // A rename that fails has no effect. Once it succeeded, a failure leaves the old or the
+        // new manifest committed, and the store cannot tell which until it reopens.
         fs.rename(&tmp, &self.root.join(CURRENT))?;
-        fs.crash_point("current.renamed")?;
-        fs.sync_dir(&self.root)?;
-        fs.crash_point("current.dir_synced")?;
-        Ok(())
+        let after_rename = || -> Result<(), FsError> {
+            fs.crash_point("current.renamed")?;
+            fs.sync_dir(&self.root)?;
+            fs.crash_point("current.dir_synced")
+        };
+        after_rename().map_err(|e| ManifestError::InDoubt(e.to_string()))
     }
 
     /// Deletes every Pack, block directory and manifest that no live root reaches. Live roots
@@ -518,22 +803,28 @@ impl ManifestStore {
     /// are never touched, nor are `.tmp` files. A crash part-way is safe: a rerun recomputes.
     pub fn gc(&self) -> Result<GcReport, ManifestError> {
         let latest = lock(&self.latest);
+        // In doubt, the files of a manifest `CURRENT` may name are not known to be live.
+        latest.usable()?;
         let Some(current) = latest.current.clone() else {
             return Ok(GcReport::default());
         };
         let mut roots: Vec<Arc<Manifest>> = vec![Arc::clone(&current)];
         roots.extend(latest.previous.clone());
-        let mut live_packs: BTreeSet<u64> = {
-            let pins = lock(&self.pins);
-            roots.extend(pins.by_id.values().map(|(_, m)| Arc::clone(m)));
-            pins.staged.keys().copied().collect()
-        };
+        roots.extend(lock(&self.pins).by_id.values().map(|(_, m)| Arc::clone(m)));
+        let (mut live_packs, mut live_files) = (BTreeSet::new(), BTreeSet::new());
+        // Staging is checked at each removal, not snapshotted here: a worker stages a file,
+        // then writes and renames it into place while GC runs. A file GC lists was renamed
+        // after its staging began, so a guard still held is seen; one dropped since then
+        // belongs to a failed build, because publishing waits for GC (one publisher lock).
+        let staged_pack = |id: u64| lock(&self.pins).staged.contains_key(&id);
+        let staged_file = |rel: &str| lock(&self.pins).staged_files.contains_key(rel);
         // shortcut: `retention_pins` has no producer yet (ds2.8 Delete jobs, ds2.9 backfills);
         // the one that adds them also makes them GC roots here.
         let mut live_manifests = BTreeSet::new();
         for m in &roots {
             live_manifests.insert(m.manifest_id);
             live_packs.extend(m.packs.iter().map(|p| p.pack_id));
+            live_files.extend(m.derived_files());
         }
 
         let fs = &*self.fs;
@@ -541,7 +832,7 @@ impl ManifestStore {
         let mut dead: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         for name in fs.list(&self.segments)? {
             if let Some((id, _, false)) = parse_name(&name) {
-                if id < current.active_pack_id && !live_packs.contains(&id) {
+                if id < current.active_pack_id && !live_packs.contains(&id) && !staged_pack(id) {
                     dead.entry(id).or_default().push(name);
                 }
             }
@@ -565,6 +856,26 @@ impl ManifestStore {
             if removed || !pack {
                 fs.sync_dir(&self.segments)?;
                 fs.crash_point("gc.segments_synced")?;
+            }
+        }
+        for dir in DERIVED_DIRS {
+            let names = match fs.list(&self.root.join(dir)) {
+                Err(e) if is_not_found(&e) => continue,
+                other => other?,
+            };
+            let mut removed = false;
+            for name in names.iter().filter(|n| !n.ends_with(".tmp")) {
+                let rel = format!("{dir}/{name}");
+                if !live_files.contains(&rel) && !staged_file(&rel) {
+                    fs.remove(&self.root.join(&rel))?;
+                    report.derived_removed += 1;
+                    removed = true;
+                    fs.crash_point("gc.derived_removed")?;
+                }
+            }
+            if removed {
+                fs.sync_dir(&self.root.join(dir))?;
+                fs.crash_point("gc.derived_synced")?;
             }
         }
         for name in fs.list(&self.root)? {
