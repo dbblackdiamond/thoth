@@ -31,6 +31,12 @@ impl SearchView {
         &self.pin
     }
 
+    /// Whether the view is of the Shard whose manifests `store` holds: the same Shard, not
+    /// just the same identity.
+    pub(crate) fn is_of(&self, store: &Arc<crate::manifest::ManifestStore>) -> bool {
+        Arc::ptr_eq(&self.shared.manifests, store)
+    }
+
     pub fn manifest(&self) -> &Arc<Manifest> {
         self.pin.manifest()
     }
