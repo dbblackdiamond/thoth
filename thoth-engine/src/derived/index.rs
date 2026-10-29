@@ -29,6 +29,9 @@ pub enum IndexBuildError {
     Fs(#[from] FsError),
     #[error("{0}")]
     Failed(String),
+    /// The build needs more than its share of memory; it fails, and the step backs off.
+    #[error("the build needs {needed} bytes of its {budget}-byte share")]
+    OverBudget { needed: u64, budget: u64 },
 }
 
 /// One Index definition: builds its files over a Segment's Rowset.

@@ -185,6 +185,9 @@ pub(crate) struct Shared {
     cache_tag: u64,
     clock: Arc<dyn Clock>,
     engine: Arc<engine::EngineInner>,
+    /// One lock per vector Index definition, held across a Codebook install and the staging
+    /// sweep at open, by every handle of this Shard.
+    install_locks: Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
 }
 
 impl Drop for Shared {
@@ -196,6 +199,12 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// The install lock of vector Index definition `definition_id` on this Shard.
+    pub(crate) fn install_lock(&self, definition_id: u64) -> Arc<Mutex<()>> {
+        let mut locks = self.install_locks.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(locks.entry(definition_id).or_default())
+    }
+
     fn view(&self) -> std::sync::RwLockReadGuard<'_, View> {
         self.view.read().unwrap_or_else(|p| p.into_inner())
     }
@@ -477,6 +486,7 @@ impl Shard {
             cache_tag: slot.cache_tag,
             clock,
             engine: Arc::clone(&engine),
+            install_locks: Mutex::default(),
         });
         ops::catch_up(
             &shared,

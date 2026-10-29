@@ -263,15 +263,16 @@ impl Deriver {
             self.metrics.backoffs.increment(1);
             return Ok(Step::BackedOff);
         };
+        // Counted when chosen, so a refresh that keeps failing still leaves builds their turns.
+        self.since_refresh = match work {
+            Work::Refresh(..) => 0,
+            _ => self.since_refresh.saturating_add(1),
+        };
         let step = match work {
             Work::Build(first, last) => self.build(&shared, m, first, last),
             Work::Merge(run) => self.merge(&shared, m, run),
             Work::Refresh(segment, builder) => self.refresh(&shared, m, segment, builder),
         }?;
-        self.since_refresh = match step {
-            Step::Refreshed { .. } => 0,
-            _ => self.since_refresh + 1,
-        };
         // Report what this step published.
         if let Some(m) = shared.manifests.current() {
             self.metrics.report(&m);

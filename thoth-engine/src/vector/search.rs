@@ -211,7 +211,7 @@ pub(super) fn search(
     let mut vis = Visibility { view, excluded: 0 };
     for s in &m.segments {
         let lists = codebook.as_ref().and_then(|cb| {
-            let suffix = super::lists_suffix(cb.version);
+            let suffix = super::lists_suffix(cb.version());
             let i = s
                 .indexes
                 .iter()
@@ -304,7 +304,7 @@ fn open_lists(
     };
     if *h != mine
         || (f.field_id, f.rowset_id) != (d.def.field_id, s.rowset_id)
-        || (f.codebook_version, f.codebook_crc) != (cb.version, cb.crc())
+        || (f.codebook_version, f.codebook_crc) != (cb.version(), cb.crc())
         || (f.dims, f.nlist) != (cb.dims(), cb.nlist())
         || u64::from(f.entry_count) > doc_keys
     {

@@ -116,8 +116,9 @@ pub(crate) struct Definition {
     config: EngineConfig,
     /// The newest Codebook seen: installed here, or read from a newer manifest.
     codebook: Mutex<Option<Arc<Codebook>>>,
-    /// Serializes this handle's installs, so each checks the version it publishes over.
-    install: Mutex<()>,
+    /// The Shard's install lock for this definition: every handle's installs, and the staging
+    /// sweep at open, run one at a time, so each checks the version it publishes over.
+    install: Arc<Mutex<()>>,
     /// Verified Rowsets of recent searches, by id (ids are never reused).
     rowsets: Mutex<HashMap<u64, Arc<RowsetReader>>>,
     ann_bytes: metrics::Gauge,
@@ -136,7 +137,7 @@ impl Definition {
     fn remember(&self, c: Arc<Codebook>) -> Arc<Codebook> {
         let mut held = lock(&self.codebook);
         match held.as_ref() {
-            Some(h) if h.version >= c.version => Arc::clone(h),
+            Some(h) if h.version() >= c.version() => Arc::clone(h),
             old => {
                 let freed = old.map_or(0, |h| h.heap_bytes());
                 self.ann_bytes
@@ -153,7 +154,7 @@ impl Definition {
         let held = lock(&self.codebook).clone();
         let m = self.store.current();
         match m.as_ref().and_then(|m| m.codebook(self.def.definition_id)) {
-            Some(info) if held.as_ref().is_none_or(|h| h.version < info.version) => {
+            Some(info) if held.as_ref().is_none_or(|h| h.version() < info.version) => {
                 Ok(Some(self.remember(self.codebook_for(info)?)))
             }
             _ => Ok(held),
@@ -176,16 +177,16 @@ impl Definition {
     /// from disk and checked against `info`, the Collection and the definition.
     fn codebook_for(&self, info: &CodebookInfo) -> Result<Arc<Codebook>, VectorError> {
         let held = lock(&self.codebook).clone();
-        if let Some(c) = held.filter(|c| (c.version, c.crc()) == (info.version, info.crc32c)) {
+        if let Some(c) = held.filter(|c| (c.version(), c.crc()) == (info.version, info.crc32c)) {
             return Ok(c);
         }
         metrics::counter!(CODEBOOK_LOADS).increment(1);
         let (path, buf) = self.read(&info.path())?;
         let c = Codebook::decode(&buf).map_err(|e| corrupt(path.clone(), e))?;
         let owner = |h: &FileHeader| (h.tenant_id, h.collection_id);
-        if (c.field_id, c.version, c.crc()) != (info.field_id, info.version, info.crc32c)
-            || owner(&c.header) != owner(&self.shard_header)
-            || (c.dims(), c.metric) != (self.def.dims, self.def.metric)
+        if (c.field_id(), c.version(), c.crc()) != (info.field_id, info.version, info.crc32c)
+            || owner(c.header()) != owner(&self.shard_header)
+            || (c.dims(), c.metric()) != (self.def.dims, self.def.metric)
         {
             return Err(corrupt(
                 path,
@@ -240,6 +241,8 @@ impl VectorIndex {
         let pin = shard.pin();
         let m = pin.manifest();
         let files = shard.derived_files();
+        let install = shard.shared().install_lock(def.definition_id);
+        let sweep = lock(&install);
         let dir = files.root.join(INDEXES_DIR);
         files.fs.create_dir_all(&dir)?;
         let staged = format!("cb-d{:06}-", def.definition_id);
@@ -248,6 +251,7 @@ impl VectorIndex {
                 files.fs.remove(&dir.join(n))?;
             }
         }
+        drop(sweep);
         let d = Definition {
             def,
             files,
@@ -262,7 +266,7 @@ impl VectorIndex {
             },
             config: config.clone(),
             codebook: Mutex::new(None),
-            install: Mutex::new(()),
+            install,
             rowsets: Mutex::default(),
             ann_bytes: metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
         };
@@ -363,9 +367,9 @@ impl VectorIndex {
     pub fn install(&self, shard: &Shard, codebook: Codebook) -> Result<(), VectorError> {
         let d = &*self.0;
         let owner = |h: &FileHeader| (h.tenant_id, h.collection_id);
-        if codebook.field_id != d.def.field_id
-            || owner(&codebook.header) != owner(&d.shard_header)
-            || (codebook.dims(), codebook.metric) != (d.def.dims, d.def.metric)
+        if codebook.field_id() != d.def.field_id
+            || owner(codebook.header()) != owner(&d.shard_header)
+            || (codebook.dims(), codebook.metric()) != (d.def.dims, d.def.metric)
         {
             return Err(VectorError::Refused(
                 "a Codebook of another field, Collection, dims or metric".into(),
@@ -381,7 +385,7 @@ impl VectorIndex {
         let info = CodebookInfo {
             definition_id: d.def.definition_id,
             field_id: d.def.field_id,
-            version: codebook.version,
+            version: codebook.version(),
             crc32c: codebook.crc(),
         };
         let _serial = lock(&d.install);
@@ -389,10 +393,10 @@ impl VectorIndex {
             .store
             .current()
             .and_then(|m| m.codebook(d.def.definition_id).map(|c| c.version));
-        if installed.is_some_and(|v| v >= codebook.version) {
+        if installed.is_some_and(|v| v >= codebook.version()) {
             return Err(VectorError::Refused(format!(
                 "Codebook v{} does not advance the installed v{}",
-                codebook.version,
+                codebook.version(),
                 installed.unwrap_or(0)
             )));
         }
@@ -465,7 +469,7 @@ impl SegmentIndexBuilder for VectorIndex {
                 return false;
             }
         };
-        let suffix = lists_suffix(cb.version);
+        let suffix = lists_suffix(cb.version());
         !index.is_some_and(|i| matches!(&i.files[..], [f] if f.ends_with(&suffix)))
     }
 }
@@ -513,17 +517,17 @@ mod tests {
             },
             config: EngineConfig::default(),
             codebook: Mutex::new(None),
-            install: Mutex::new(()),
+            install: Arc::default(),
             rowsets: Mutex::default(),
             ann_bytes: metrics::gauge!("unused"),
         };
-        assert_eq!(d.remember(cb(2)).version, 2);
+        assert_eq!(d.remember(cb(2)).version(), 2);
         assert_eq!(
-            d.remember(cb(1)).version,
+            d.remember(cb(1)).version(),
             2,
             "an older one never replaces it"
         );
-        assert_eq!(d.remember(cb(3)).version, 3);
-        assert_eq!(lock(&d.codebook).as_ref().unwrap().version, 3);
+        assert_eq!(d.remember(cb(3)).version(), 3);
+        assert_eq!(lock(&d.codebook).as_ref().unwrap().version(), 3);
     }
 }
