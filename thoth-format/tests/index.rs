@@ -344,6 +344,20 @@ fn forged_lexicon_structures_are_malformed() {
         ),
         "first payload not at 64",
     );
+    // A junk byte before the payloads, every offset after it consistent: only the rule that
+    // the first page's payloads start at byte 64 refuses it.
+    let shifted = [&[0u8][..], &payloads].concat();
+    malformed(
+        &assemble(
+            4,
+            &shifted,
+            &[
+                (b"cat", 2, pa + 1, p0.clone()),
+                (b"eel", 1, pc + 1, p1.clone()),
+            ],
+        ),
+        "an unreferenced byte before the first payload",
+    );
     // Payloads without any page.
     malformed(&assemble(4, &payloads, &[]), "payloads without a lexicon");
     // An entry's count disagreeing with its bitmap's cardinality.

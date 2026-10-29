@@ -222,3 +222,79 @@ fn load_root(file: &dyn FsFile, path: &Path, expected: &Expected) -> Result<Part
         numeric,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thoth_format::{encode_bitmap, encode_term_index};
+
+    /// A one-page equality index over `keys`, with its lexicon and page decoded.
+    fn index(keys: &[&[u8]]) -> (IndexFooter, Lexicon, LexiconPage) {
+        let header = FileHeader {
+            tenant_id: 1,
+            collection_id: 2,
+            origin_shard_id: 3,
+            pack_id: 0,
+            first_seq: 1,
+            block_codec: 0,
+        };
+        let footer = IndexFooter {
+            field_id: 2,
+            rowset_id: 1,
+            rowset_len: 4,
+            doc_count: 4,
+            ..Default::default()
+        };
+        let one = encode_bitmap(&[1u32].into_iter().collect(), 4).unwrap();
+        let terms: Vec<(&[u8], &thoth_format::TermPayload)> =
+            keys.iter().map(|k| (*k, &one)).collect();
+        let bytes = encode_term_index(FileKind::EqualityIndex, header, footer, 1, &terms).unwrap();
+        let f = IndexFooter::decode(
+            &bytes[bytes.len() - IndexFooter::LEN..],
+            bytes.len() as u64,
+            FileKind::EqualityIndex,
+        )
+        .unwrap();
+        let lexicon =
+            Lexicon::decode(&bytes[f.dir_offset as usize..][..f.dir_len as usize], &f).unwrap();
+        let p = &lexicon.pages[0];
+        let page = lexicon
+            .decode_page(0, &bytes[p.offset as usize..][..p.len as usize])
+            .unwrap();
+        (f, lexicon, page)
+    }
+
+    #[test]
+    fn cached_parts_are_charged_their_key_and_every_first_key() {
+        let (footer, lexicon, page) = index(&[b"a", b"b"]);
+        let short = "k";
+        let long = "k".repeat(5000);
+        let page_bytes = |key: &str| cached(Part::Page(index(&[b"a"]).2), key).heap_bytes();
+        assert_eq!(
+            page_bytes(&long) - page_bytes(short),
+            allocated(5000) - allocated(1),
+            "the String key is charged"
+        );
+        drop(page);
+        // A page per term (page_bytes 1): two first keys, each its own allocation.
+        let root = |l: Lexicon| {
+            cached(
+                Part::Root {
+                    footer,
+                    lexicon: l,
+                    numeric: NumericDirectory::default(),
+                },
+                short,
+            )
+            .heap_bytes()
+        };
+        let long_key = vec![b'z'; 200];
+        let (_, wide, _) = index(&[b"a", &long_key]);
+        assert_eq!(lexicon.pages.len(), 2);
+        assert_eq!(
+            root(wide) - root(lexicon),
+            allocated(200) - allocated(1),
+            "each first key is charged"
+        );
+    }
+}

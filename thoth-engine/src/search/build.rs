@@ -791,3 +791,161 @@ impl SegmentIndexBuild for FilterBuild {
         self.finish_numeric(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::derived::Staging;
+    use crate::fs::{Fs, RealFs};
+    use crate::log::ShardIdentity;
+    use crate::manifest::ManifestStore;
+    use crate::search::AnalyzerConfig;
+    use thoth_format::{encode_payload, PayloadEncoding};
+
+    const IDENTITY: ShardIdentity = ShardIdentity {
+        tenant_id: 1,
+        collection_id: 2,
+        shard_id: 3,
+    };
+
+    fn common(root: &std::path::Path, block_docs: u32) -> Common {
+        Common {
+            id: 1,
+            field_id: 0,
+            header: FileHeader {
+                tenant_id: 1,
+                collection_id: 2,
+                origin_shard_id: 3,
+                pack_id: 0,
+                first_seq: 0,
+                block_codec: 0,
+            },
+            config: TextIndexConfig {
+                postings_block_docs: block_docs,
+                ..TextIndexConfig::default()
+            },
+            files: DerivedFiles {
+                fs: Arc::new(RealFs),
+                root: root.to_owned(),
+                read_chunk: 4096,
+            },
+            metrics: Arc::new(BuildMetrics::new()),
+        }
+    }
+
+    fn segment(memory_bytes: u64) -> SegmentBuild {
+        SegmentBuild {
+            segment_id: 1,
+            rowset_id: 1,
+            first_seq: 1,
+            last_seq: 100_000,
+            tier: 0,
+            memory_bytes,
+        }
+    }
+
+    fn put(value: Option<Value>) -> Put {
+        let fields: Vec<(u16, Value)> = value.into_iter().map(|v| (0, v)).collect();
+        Put {
+            pk: b"pk".to_vec(),
+            vectors: vec![],
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: encode_payload(&fields),
+        }
+    }
+
+    /// Feeds `puts` in ordinal order and finishes the build into staging under `root`.
+    fn run(
+        root: &std::path::Path,
+        mut build: Box<dyn SegmentIndexBuild>,
+        puts: impl Iterator<Item = Put>,
+    ) -> Result<(), IndexBuildError> {
+        let key = |put_seq| DocKey {
+            origin_shard_id: 3,
+            put_seq,
+        };
+        for (i, p) in puts.enumerate() {
+            build.add(i as u32, key(i as u64 + 1), &p)?;
+        }
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        fs.create_dir_all(&root.join(INDEXES_DIR)).unwrap();
+        let store = Arc::new(ManifestStore::open(Arc::clone(&fs), root, IDENTITY).unwrap());
+        let mut staging = Staging::new(fs, root.to_owned(), store);
+        let mut out = IndexOutput {
+            staging: &mut staging,
+            prefix: "d1-s000001".into(),
+            files: Vec::new(),
+        };
+        build.finish(&mut out)
+    }
+
+    #[test]
+    fn a_merge_plan_beyond_the_share_is_refused_before_it_is_allocated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seg = Segment::new(&common(dir.path(), 128), &segment(1000));
+        // A piece is a quarter of the share over runs + 2, at least 64 bytes.
+        assert_eq!(seg.merge_piece(1).unwrap(), 83);
+        assert!(seg.merge_piece(14).is_err(), "16 pieces of 64 B");
+        seg.held = 800;
+        assert!(seg.merge_piece(1).is_err(), "what memory holds counts too");
+    }
+
+    #[test]
+    fn numbers_are_charged_by_the_capacity_they_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = common(dir.path(), 128);
+        let mut b = FilterBuild {
+            seg: Segment::new(&c, &segment(1 << 30)),
+            equality: BTreeMap::new(),
+            numbers: Vec::new(),
+            equality_runs: Vec::new(),
+            numeric_runs: Vec::new(),
+            equality_docs: 0,
+            numeric_docs: 0,
+        };
+        for i in 0..100u32 {
+            b.add(
+                i,
+                DocKey {
+                    origin_shard_id: 3,
+                    put_seq: u64::from(i) + 1,
+                },
+                &put(Some(Value::Integer(i.into()))),
+            )
+            .unwrap();
+        }
+        let size = std::mem::size_of::<NumericEntry>();
+        assert_eq!(b.seg.held as usize, b.numbers.capacity() * size);
+    }
+
+    #[test]
+    fn a_terms_skip_table_counts_toward_the_finish() {
+        // One term in 1000 documents, one posting per block: a 20 KB skip table beside 12 KB of
+        // postings. Without the table the finish would fit 40 KB; with it, it needs about 57 KB.
+        let puts = || (0..1000).map(|_| put(Some(Value::Text("t".into()))));
+        for (memory, ok) in [(40_000, false), (60_000, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let builder = TextBuilder {
+                common: common(dir.path(), 1),
+                analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+            };
+            let build = builder.begin(&segment(memory)).unwrap();
+            let r = run(dir.path(), build, puts());
+            assert_eq!(r.is_ok(), ok, "{memory} B: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_values_bitmap_counts_toward_the_finish() {
+        // One value in every other one of 8000 documents: an 8 KB bitmap, held whole and once
+        // more encoded, beside 16 KB of entries.
+        let puts = || (0..8000).map(|i| put((i % 2 == 0).then(|| Value::Text("red".into()))));
+        for (memory, ok) in [(34_000, false), (100_000, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let builder = FilterBuilder(common(dir.path(), 128));
+            let build = builder.begin(&segment(memory)).unwrap();
+            let r = run(dir.path(), build, puts());
+            assert_eq!(r.is_ok(), ok, "{memory} B: {r:?}");
+        }
+    }
+}
