@@ -18,6 +18,8 @@ pub mod names {
     pub const DERIVED_ROLLBACKS: &str = "thoth_derived_rollbacks_total";
     /// Derived steps that panicked (a bug in an Index definition): the worker retried (counter).
     pub const STEP_PANICS: &str = "thoth_derived_step_panics_total";
+    /// (Segment, definition) entries a builder reports stale, as of the last step (gauge).
+    pub const STALE_INDEXES: &str = "thoth_stale_segment_indexes";
     /// Intersections across different Rowsets (the DocKey-join fallback); 0 in steady state.
     pub const ROWSET_JOIN_FALLBACKS: &str = "thoth_rowset_join_fallbacks_total";
 }
@@ -27,6 +29,7 @@ pub(super) struct DerivedMetrics {
     pub projection_seq: Gauge,
     pub projection_lag: Gauge,
     pub segments: Gauge,
+    pub stale: Gauge,
     pub merges: Counter,
     pub dead_dropped: Counter,
     pub backoffs: Counter,
@@ -52,7 +55,8 @@ impl DerivedMetrics {
         let m = Self {
             projection_seq: metrics::gauge!(PROJECTION_SEQ, "shard" => shard.clone()),
             projection_lag: metrics::gauge!(PROJECTION_LAG, "shard" => shard.clone()),
-            segments: metrics::gauge!(SEGMENTS, "shard" => shard),
+            segments: metrics::gauge!(SEGMENTS, "shard" => shard.clone()),
+            stale: metrics::gauge!(STALE_INDEXES, "shard" => shard),
             merges: metrics::counter!(SEGMENT_MERGES),
             dead_dropped: metrics::counter!(ROWSET_DEAD_DROPPED),
             backoffs: metrics::counter!(BUDGET_BACKOFFS),

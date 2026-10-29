@@ -10,7 +10,7 @@
 //! each batch's fjall seqno to its Seq until this keyspace's highest persisted seqno passes it.
 //! The memtable budget and the write stall are the Engine's (`engine.rs`).
 use super::LogError;
-use fjall::{AbstractTree, Keyspace, OwnedWriteBatch as WriteBatch};
+use fjall::{AbstractTree, Keyspace, OwnedWriteBatch as WriteBatch, Readable, Snapshot};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,12 +81,21 @@ impl PkDirectory {
 
     /// A value that is not a DocKey is damage outside the engine: `Inconsistent`, never a panic.
     pub fn get(&self, pk: &[u8]) -> Result<Option<DocKey>, LogError> {
-        let Some(v) = self.ks.get(entry_key(pk))? else {
+        self.decode(self.ks.get(entry_key(pk))?)
+    }
+
+    fn decode(&self, v: Option<fjall::UserValue>) -> Result<Option<DocKey>, LogError> {
+        let Some(v) = v else {
             return Ok(None);
         };
         DocKey::decode(&v)
             .map(Some)
             .map_err(|e| self.malformed(format!("entry of {} bytes is not a DocKey: {e}", v.len())))
+    }
+
+    /// [`Self::get`] as of `snapshot`, a snapshot of this directory's Database.
+    pub fn get_at(&self, snapshot: &Snapshot, pk: &[u8]) -> Result<Option<DocKey>, LogError> {
+        self.decode(snapshot.get(&self.ks, entry_key(pk))?)
     }
 
     pub fn stage(&self, batch: &mut WriteBatch, writes: &PkWrites, applied_seq: u64) {
