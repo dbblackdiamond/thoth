@@ -72,8 +72,11 @@ fn a_codebook_round_trips_golden_bytes() {
     assert_eq!(sample_codebook().encode().unwrap(), bytes);
     let c = Codebook::decode(&bytes).unwrap();
     assert_eq!(c, sample_codebook());
-    assert_eq!((c.dims(), c.nlist(), c.version, c.field_id), (2, 2, 3, 7));
-    assert_eq!(c.metric, Metric::L2);
+    assert_eq!(
+        (c.dims(), c.nlist(), c.version(), c.field_id()),
+        (2, 2, 3, 7)
+    );
+    assert_eq!(c.metric(), Metric::L2);
     assert_eq!(c.centroid(1), &[10.0, 10.0]);
 }
 
@@ -206,10 +209,22 @@ fn a_checksummed_codebook_with_impossible_content_is_malformed() {
         Codebook::decode(&forged_codebook(&[(80, &u32::MAX.to_le_bytes())])),
         "a list count no file holds",
     );
-    // A Codebook belongs to the Collection.
-    let mut shard_owned = sample_codebook();
-    shard_owned.header.origin_shard_id = 3;
-    malformed(shard_owned.encode(), "a Shard-owned codebook");
+    // A Codebook belongs to the Collection, and is immutable once built: its CRC names it.
+    let shard_owned = Codebook::new(
+        segment_header(),
+        7,
+        3,
+        2,
+        vec![0.0; 4],
+        vec![0.0; 2],
+        vec![1.0; 2],
+    );
+    malformed(shard_owned, "a Shard-owned codebook");
+    let c = sample_codebook();
+    assert_eq!(
+        Codebook::decode(&c.encode().unwrap()).unwrap().crc(),
+        c.crc()
+    );
 }
 
 #[test]

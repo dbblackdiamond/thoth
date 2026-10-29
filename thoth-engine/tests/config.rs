@@ -226,6 +226,9 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("vector.sq8_clip_fraction", |c| {
             c.vector.sq8_clip_fraction = -0.1
         }),
+        ("vector.sq8_clip_fraction", |c| {
+            c.vector.sq8_clip_fraction = f64::NAN
+        }),
         ("segments.refresh_every_steps", |c| {
             c.segments.refresh_every_steps = 0
         }),

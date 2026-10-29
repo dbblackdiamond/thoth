@@ -47,13 +47,14 @@ fn malformed<T>(m: &'static str) -> Result<T, FormatError> {
     Err(FormatError::Malformed(m))
 }
 
-/// Coarse centroids and SQ8 parameters of one vector Index definition, one version.
+/// Coarse centroids and SQ8 parameters of one vector Index definition, one version. Immutable
+/// once built, so its cached CRC always names its content.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Codebook {
-    pub header: FileHeader,
-    pub field_id: u16,
-    pub version: u64,
-    pub metric: Metric,
+    header: FileHeader,
+    field_id: u16,
+    version: u64,
+    metric: Metric,
     dims: u32,
     centroids: Vec<f32>,
     sq_min: Vec<f32>,
@@ -94,6 +95,22 @@ impl Codebook {
     /// The CRC32C of the encoded body, as the file stores it.
     pub fn crc(&self) -> u32 {
         self.crc
+    }
+
+    pub fn header(&self) -> &FileHeader {
+        &self.header
+    }
+
+    pub fn field_id(&self) -> u16 {
+        self.field_id
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn metric(&self) -> Metric {
+        self.metric
     }
 
     fn check(&self) -> Result<(), FormatError> {

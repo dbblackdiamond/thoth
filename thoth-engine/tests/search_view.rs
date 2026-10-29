@@ -29,6 +29,9 @@ fn a_search_view_keeps_the_liveness_it_was_taken_with() {
     assert!(!new.is_current(b).unwrap());
     assert!(new.is_current(b2).unwrap());
     assert!(new.is_current(c).unwrap());
+    // A Put after the view, in no Pack it pins, is not current as of it.
+    append(&shard, "3", vec![put("d", &[0xa0])]).unwrap();
+    assert!(!new.is_current(key("d")).unwrap());
     assert_eq!(
         new.manifest().manifest_id,
         shard.pin().manifest().manifest_id

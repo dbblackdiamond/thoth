@@ -146,16 +146,14 @@ impl Shared {
     /// [`Self::read_put`] through `manifest`'s Packs, which the caller keeps pinned, so a
     /// reader holding an older pin reads the Packs it pinned. A Pack the readers' view no
     /// longer lists (a compaction input) is read without the caches, as replays read, so CC8's
-    /// final eviction holds. Seqs past `manifest`'s Packs go to the current view.
+    /// final eviction holds. A put_seq past `manifest`'s Packs is `None`: it is in no Pack of
+    /// the pin, so it is not current as of it.
     pub(crate) fn read_put_in(
         &self,
         manifest: &Manifest,
         doc_key: DocKey,
     ) -> Result<Option<Revision>, LogError> {
         let seq = doc_key.put_seq;
-        if seq > manifest.canonical_checkpoint() {
-            return self.read_put(doc_key);
-        }
         let Some(pack) = manifest.pack_for(seq) else {
             return Ok(None);
         };

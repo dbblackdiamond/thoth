@@ -107,6 +107,15 @@ impl IvfBuild {
         }
         spill.runs.push(Run { offset, counts });
         self.held = self.counts_bytes();
+        // The runs' counts stay in memory: once they alone fill half the share, every entry
+        // would spill a run of its own.
+        let budget = self.segment.memory_bytes / 2;
+        if self.held as u64 >= budget {
+            return Err(IndexBuildError::OverBudget {
+                needed: self.held as u64,
+                budget,
+            });
+        }
         Ok(())
     }
 }
@@ -138,13 +147,13 @@ impl SegmentIndexBuild for IvfBuild {
             header,
             self.index.def.field_id,
             cb.dims(),
-            cb.version,
+            cb.version(),
             cb.crc(),
             self.segment.rowset_id,
             cb.nlist(),
         )
         .map_err(failed)?;
-        let (_, mut file) = out.create(&lists_suffix(cb.version)[1..])?;
+        let (_, mut file) = out.create(&lists_suffix(cb.version())[1..])?;
         file.append(&writer.header_bytes())?;
         let (entry_len, piece) = (self.entry_len(), self.piece_bytes());
         let empty = Vec::new();
@@ -268,7 +277,7 @@ mod tests {
             shard_header,
             config: EngineConfig::default(),
             codebook: Mutex::new(Some(Arc::clone(&codebook))),
-            install: Mutex::new(()),
+            install: Arc::default(),
             rowsets: Mutex::default(),
             ann_bytes: metrics::gauge!("unused"),
         });
@@ -325,9 +334,9 @@ mod tests {
     fn a_build_that_spills_runs_writes_the_file_an_unspilled_one_writes() {
         let dir = tempfile::tempdir().unwrap();
         let (whole, none, _) = build(&dir.path().join("a"), 1 << 30);
-        let (spilled, runs, left) = build(&dir.path().join("b"), 64);
+        let (spilled, runs, left) = build(&dir.path().join("b"), 512);
         assert_eq!(none, 0);
-        assert!(runs > 10, "a 64-byte build spills many runs: {runs}");
+        assert!(runs > 3, "a 512-byte share spills several runs: {runs}");
         assert_eq!(spilled, whole);
         assert!(left.is_empty(), "spill runs left behind: {left:?}");
         let d = IvfDirectory::decode_file(&whole).unwrap();
@@ -344,5 +353,93 @@ mod tests {
             total += list.len();
         }
         assert_eq!(total, 240);
+    }
+
+    #[test]
+    fn spill_counts_filling_half_the_share_fail_the_build_as_over_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        let root = dir.path();
+        fs.create_dir_all(&root.join(INDEXES_DIR)).unwrap();
+        let header = FileHeader {
+            tenant_id: 1,
+            collection_id: 2,
+            origin_shard_id: 0,
+            pack_id: 0,
+            first_seq: 0,
+            block_codec: 0,
+        };
+        // 1,024 lists: each run's counts take 4 KiB, against a 16 KiB share.
+        let nlist = 1024;
+        let codebook = Arc::new(
+            Codebook::new(
+                header,
+                9,
+                1,
+                1,
+                (0..nlist).map(|i| i as f32).collect(),
+                vec![0.0],
+                vec![4.0],
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(ManifestStore::open(Arc::clone(&fs), root, IDENTITY).unwrap());
+        let d = Arc::new(Definition {
+            def: VectorDefinition {
+                definition_id: 5,
+                field_id: 9,
+                dims: 1,
+                metric: Metric::L2,
+            },
+            files: DerivedFiles {
+                fs: Arc::clone(&fs),
+                root: root.to_owned(),
+                read_chunk: 4096,
+            },
+            store,
+            shard_header: FileHeader {
+                origin_shard_id: 3,
+                ..header
+            },
+            config: EngineConfig::default(),
+            codebook: Mutex::new(Some(Arc::clone(&codebook))),
+            install: Arc::default(),
+            rowsets: Mutex::default(),
+            ann_bytes: metrics::gauge!("unused"),
+        });
+        let segment = SegmentBuild {
+            segment_id: 4,
+            rowset_id: 4,
+            first_seq: 10,
+            last_seq: 100_000,
+            tier: 0,
+            memory_bytes: 16 * 1024,
+        };
+        let mut b = IvfBuild::new(d, codebook, &segment);
+        let failure = (0..100_000u32).find_map(|i| {
+            let put = Put {
+                pk: vec![],
+                vectors: vec![InlineVector {
+                    field_id: 9,
+                    values: vec![(i % nlist) as f32],
+                }],
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: vec![0xa0],
+            };
+            let key = DocKey {
+                origin_shard_id: 3,
+                put_seq: 10 + u64::from(i),
+            };
+            b.add(i, key, &put).err()
+        });
+        match failure {
+            Some(IndexBuildError::OverBudget { needed, budget }) => {
+                assert_eq!(budget, 8 * 1024);
+                assert!(needed >= budget);
+                // Counts are charged: at most two runs' worth fit beside the entries.
+                assert!(b.runs() <= 2, "{} runs", b.runs());
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
