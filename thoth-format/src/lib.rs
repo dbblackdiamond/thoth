@@ -10,6 +10,7 @@ mod error;
 mod fields;
 mod header;
 mod index;
+mod ivf;
 pub mod limits;
 mod pack;
 mod payload;
@@ -32,6 +33,7 @@ pub use index::{
     decode_bitmap, encode_bitmap, encode_term_index, verify_index_file, IndexFooter, Lexicon,
     LexiconPage, PageRef, PayloadInfo, TermEntry, TermIndexWriter, TermPayload,
 };
+pub use ivf::{l2_squared, Codebook, IvfDirectory, IvfFooter, IvfList, IvfListsWriter, Metric};
 pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload};
 pub use postings::{

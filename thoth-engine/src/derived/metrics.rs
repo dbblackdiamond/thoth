@@ -18,6 +18,8 @@ pub mod names {
     pub const BUDGET_BACKOFFS: &str = "thoth_derived_budget_backoffs_total";
     /// Derived steps that panicked (a bug in an Index definition): the worker retried (counter).
     pub const STEP_PANICS: &str = "thoth_derived_step_panics_total";
+    /// (Segment, definition) entries a builder reports stale, as of the last step (gauge).
+    pub const STALE_INDEXES: &str = "thoth_stale_segment_indexes";
     /// Intersections across different Rowsets (the DocKey-join fallback); 0 in steady state.
     pub const ROWSET_JOIN_FALLBACKS: &str = "thoth_rowset_join_fallbacks_total";
 }
@@ -28,6 +30,7 @@ pub(super) struct DerivedMetrics {
     pub projection_lag: Gauge,
     pub invalid_payloads: Counter,
     pub segments: Gauge,
+    pub stale: Gauge,
     pub merges: Counter,
     pub dead_dropped: Counter,
     pub backoffs: Counter,
@@ -53,7 +56,8 @@ impl DerivedMetrics {
             projection_seq: metrics::gauge!(PROJECTION_SEQ, "shard" => shard.clone()),
             projection_lag: metrics::gauge!(PROJECTION_LAG, "shard" => shard.clone()),
             invalid_payloads: metrics::counter!(PROJECTION_INVALID_PAYLOADS),
-            segments: metrics::gauge!(SEGMENTS, "shard" => shard),
+            segments: metrics::gauge!(SEGMENTS, "shard" => shard.clone()),
+            stale: metrics::gauge!(STALE_INDEXES, "shard" => shard),
             merges: metrics::counter!(SEGMENT_MERGES),
             dead_dropped: metrics::counter!(ROWSET_DEAD_DROPPED),
             backoffs: metrics::counter!(BUDGET_BACKOFFS),
@@ -70,4 +74,15 @@ impl DerivedMetrics {
         }
         m
     }
+}
+
+/// Handles on the derived gauges of `shard` (a `ShardIdentity::label`), for the Shard to zero
+/// when it closes: the same series as a Deriver's under the same recorder.
+pub(crate) fn shard_gauges(shard: &str) -> [Gauge; 3] {
+    use names::*;
+    [
+        metrics::gauge!(PROJECTION_SEQ, "shard" => shard.to_owned()),
+        metrics::gauge!(PROJECTION_LAG, "shard" => shard.to_owned()),
+        metrics::gauge!(SEGMENTS, "shard" => shard.to_owned()),
+    ]
 }
