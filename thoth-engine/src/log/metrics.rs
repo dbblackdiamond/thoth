@@ -176,3 +176,43 @@ impl Budget {
         self.gauge.set(held.min(self.total) as f64);
     }
 }
+
+#[cfg(test)]
+mod budget_tests {
+    use super::Budget;
+
+    fn budget(total: u64) -> Budget {
+        Budget::new(total, metrics::gauge!("test_budget"))
+    }
+
+    #[test]
+    fn a_budget_beyond_u32_units_rounds_requests_up_to_whole_granules() {
+        // 5 GiB + 1 byte: a granule is 2 bytes and the budget G = ceil(total / 2) granules, so
+        // 3 bytes take 2 granules. total - 1 bytes are G - 1 granules: they would fit only if
+        // the 3 bytes had rounded down to 1.
+        let total = (5u64 << 30) + 1;
+        let b = budget(total);
+        let three = b.try_acquire(3).expect("fits");
+        assert!(
+            b.try_acquire(total - 1).is_none(),
+            "3 bytes rounded down to one granule"
+        );
+        let rest = b
+            .try_acquire(total - 3)
+            .expect("the G - 2 granules left fit");
+        drop((three, rest));
+        let all = b
+            .try_acquire(total)
+            .expect("the whole budget fits once released");
+        drop(all);
+    }
+
+    #[test]
+    fn a_request_over_the_whole_budget_never_fits() {
+        let b = budget(1000);
+        assert!(b.try_acquire(1001).is_none());
+        assert!(b.try_acquire(1000).is_some());
+        let big = budget((5u64 << 30) + 1);
+        assert!(big.try_acquire((5u64 << 30) + 2).is_none());
+    }
+}

@@ -8,6 +8,9 @@ pub mod names {
     pub const PROJECTION_LAG: &str = "thoth_projection_lag_seqs";
     /// Segments in the committed manifest (gauge).
     pub const SEGMENTS: &str = "thoth_segments";
+    /// Puts committed before ingest validated payloads (ds2.25) whose payload does not decode:
+    /// they project no field (counter).
+    pub const PROJECTION_INVALID_PAYLOADS: &str = "thoth_projection_invalid_payloads_total";
     /// Segment merges published (counter).
     pub const SEGMENT_MERGES: &str = "thoth_segment_merges_total";
     /// Dead revisions merges dropped from Rowsets (counter).
@@ -30,6 +33,7 @@ pub(super) struct DerivedMetrics {
     pub projection_lag: Gauge,
     pub segments: Gauge,
     pub stale: Gauge,
+    pub invalid_payloads: Counter,
     pub merges: Counter,
     pub dead_dropped: Counter,
     pub backoffs: Counter,
@@ -57,6 +61,7 @@ impl DerivedMetrics {
             projection_lag: metrics::gauge!(PROJECTION_LAG, "shard" => shard.clone()),
             segments: metrics::gauge!(SEGMENTS, "shard" => shard.clone()),
             stale: metrics::gauge!(STALE_INDEXES, "shard" => shard),
+            invalid_payloads: metrics::counter!(PROJECTION_INVALID_PAYLOADS),
             merges: metrics::counter!(SEGMENT_MERGES),
             dead_dropped: metrics::counter!(ROWSET_DEAD_DROPPED),
             backoffs: metrics::counter!(BUDGET_BACKOFFS),
@@ -64,6 +69,7 @@ impl DerivedMetrics {
             rollbacks: metrics::counter!(DERIVED_ROLLBACKS),
         };
         for c in [
+            &m.invalid_payloads,
             &m.merges,
             &m.dead_dropped,
             &m.backoffs,

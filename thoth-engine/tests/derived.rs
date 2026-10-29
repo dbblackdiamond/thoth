@@ -383,7 +383,7 @@ fn an_exhausted_index_build_pool_backs_off_and_building_resumes_once_it_has_room
     let telemetry = Telemetry::new();
     let shard = telemetry.in_scope(|| h.open_real());
     ingest(&h, &shard, &upserting_batches(20));
-    let pool = telemetry.in_scope(|| IndexBuildPool::new(&h.config));
+    let pool = shard.index_build_pool();
     let mut d = telemetry
         .in_scope(|| Deriver::new(&shard, pool.clone(), vec![], h.config.clone()).unwrap());
     let budget = thoth_engine::config::Pool::IndexBuild.budget_bytes(&h.config);
@@ -656,6 +656,7 @@ fn a_missing_derived_file_rolls_back_to_its_segment_and_the_worker_rebuilds_it()
         "the last Rowset",
         "an index file",
         "a Projection chunk of the first Segment",
+        "a vector chunk of the last Segment",
     ] {
         let h = harness_with(derived_config(2));
         let telemetry = Telemetry::new();
@@ -665,6 +666,15 @@ fn a_missing_derived_file_rolls_back_to_its_segment_and_the_worker_rebuilds_it()
         let (gone, rollback_to) = match damage {
             "the last Rowset" => (rowset_path(last.rowset_id), last.first_seq - 1),
             "an index file" => (last.indexes[0].files[0].clone(), last.first_seq - 1),
+            "a vector chunk of the last Segment" => {
+                let c = before
+                    .projections
+                    .iter()
+                    .rfind(|c| !c.vector_fields.is_empty())
+                    .unwrap();
+                assert!(c.first_seq >= last.first_seq);
+                (c.vector_path(c.vector_fields[0]), last.first_seq - 1)
+            }
             _ => {
                 let c = before
                     .projections
@@ -1077,4 +1087,68 @@ mod review {
             Err(DerivedError::Corrupt { .. })
         ));
     }
+}
+
+#[test]
+fn a_put_committed_before_payload_validation_projects_nothing_and_is_counted() {
+    let h = harness_with(derived_config(64));
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    // Stands in for a Put committed before ds2.25, when ingest did not validate payloads.
+    let old = RecordBody::Put(Put {
+        pk: b"old".to_vec(),
+        vectors: vec![InlineVector {
+            field_id: DENSE,
+            values: vec![1.0; 4],
+        }],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: vec![0xff, 0x00],
+    });
+    let ack =
+        block_on(shard.append_batch_unvalidated(b"old".to_vec(), vec![old, put("new", b"v")]))
+            .unwrap();
+    seal_now(&h, &shard);
+    let mut d = telemetry.in_scope(|| deriver(&h, &shard, vec![]));
+    until_idle(&mut d);
+    let m = shard.pin().manifest().clone();
+    assert_eq!(
+        m.segment_coverage(),
+        m.canonical_checkpoint(),
+        "the build went through"
+    );
+    let chunk = &m.projections[0];
+    let files = shard.derived_files();
+    let field = files.field(chunk, 0).unwrap().unwrap();
+    assert_eq!(
+        field.get(ack.first_seq + 1),
+        None,
+        "no field of the old Put"
+    );
+    assert!(field.get(ack.first_seq + 2).is_some());
+    let vectors = files.vectors(chunk, DENSE).unwrap().unwrap();
+    assert!(
+        vectors.get(ack.first_seq + 1).is_some(),
+        "its inline vector still projects"
+    );
+    assert_eq!(
+        telemetry
+            .snapshot()
+            .counter(metric_names::PROJECTION_INVALID_PAYLOADS, &[]),
+        Some(1)
+    );
+    check_rowsets(&shard, false);
+}
+
+#[test]
+fn a_standalone_pool_reports_apart_from_the_engines() {
+    use thoth_engine::config::Pool;
+    let h = harness_with(derived_config(64));
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    let standalone = telemetry.in_scope(|| IndexBuildPool::new(&h.config));
+    let _held = standalone.try_reserve(1000).unwrap();
+    let snap = telemetry.snapshot();
+    assert_eq!(snap.pool_bytes(Pool::IndexBuild), Some(0), "the Engine's pool holds nothing");
+    let _engine_held = shard.index_build_pool().try_reserve(2000).unwrap();
+    assert_eq!(telemetry.snapshot().pool_bytes(Pool::IndexBuild), Some(2000));
 }

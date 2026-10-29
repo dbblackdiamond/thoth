@@ -74,7 +74,7 @@ pub enum DerivedError {
 /// The index-build pool (`memory.index_build_worker_bytes` × `memory.index_build_workers`),
 /// shared by every worker that builds derived state. Reported as `thoth_pool_bytes{pool=
 /// index_build}`: the bytes workers reserved. An [`crate::log::Engine`] owns one for all its
-/// Shards ([`Shard::index_build_pool`]); [`IndexBuildPool::new`] makes a standalone one.
+/// Shards ([`Shard::index_build_pool`]).
 #[derive(Clone)]
 pub struct IndexBuildPool(Budget);
 
@@ -92,11 +92,15 @@ impl Drop for Reservation {
 }
 
 impl IndexBuildPool {
-    /// A pool of its own, outside any Engine. Metric handles bind to the recorder in scope.
+    /// A pool of its own, outside any Engine, for tests: production work takes the Engine's
+    /// ([`Shard::index_build_pool`]), so every Shard shares one budget. Its gauge carries
+    /// `owner="standalone"`, apart from the Engine pool's series. Metric handles bind to the
+    /// recorder in scope.
+    #[doc(hidden)]
     pub fn new(config: &EngineConfig) -> Self {
         Self(Budget::new(
             Pool::IndexBuild.budget_bytes(config),
-            ::metrics::gauge!(POOL_BYTES, "pool" => Pool::IndexBuild.name()),
+            ::metrics::gauge!(POOL_BYTES, "pool" => Pool::IndexBuild.name(), "owner" => "standalone"),
         ))
     }
 
@@ -172,6 +176,9 @@ impl Deriver {
         builders: Vec<Arc<dyn SegmentIndexBuilder>>,
         config: EngineConfig,
     ) -> Result<Self, DerivedError> {
+        // Pin before listing: a file published after the pin is merely unreferenced by it,
+        // while one listed before a publish could look missing to a later pin.
+        let m = shard.pin();
         let files = shard.derived_files();
         let fs = &*files.fs;
         let mut next_id = 1;
@@ -207,7 +214,6 @@ impl Deriver {
         // durable at once, so no test shows it, but a power cut could lose a new one.
         fs.sync_dir(&files.root.join("derived"))?;
         fs.sync_dir(&files.root)?;
-        let m = shard.pin();
         for r in &m.manifest().rowsets {
             next_id = next_id.max(r.rowset_id + 1);
         }
@@ -852,11 +858,16 @@ impl Chunk {
     ) -> Result<(), DerivedError> {
         let base = *self.first_put_seq.get_or_insert(put_seq);
         let header = d.header(m, self.first_seq);
-        // Ingest refuses a payload that is not one CBOR map keyed by field id (L9), so a
-        // committed one that does not decode is damage: fail the build rather than skip it.
-        let entries = decode_payload(&put.payload).map_err(|e| {
-            DerivedError::Inconsistent(format!("put_seq {put_seq}: committed payload: {e}"))
-        })?;
+        // Ingest refuses a payload that is not one CBOR map keyed by field id (L9), but a Put
+        // committed before it did (ds2.25) may hold one: it projects no field, and is counted.
+        let entries = match decode_payload(&put.payload) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(%error, put_seq, "a committed payload is not a CBOR map: no field projected");
+                d.metrics.invalid_payloads.increment(1);
+                Vec::new()
+            }
+        };
         let mut by_field: BTreeMap<u16, Vec<ciborium::Value>> = BTreeMap::new();
         for (f, v) in entries {
             by_field.entry(f).or_default().push(v);

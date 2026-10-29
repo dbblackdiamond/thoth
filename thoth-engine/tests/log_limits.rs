@@ -121,3 +121,44 @@ fn a_payload_that_is_not_one_cbor_map_keyed_by_field_id_is_refused_and_appends_n
     ));
     block_on(shard.append_batch(b"op".to_vec(), vec![raw_put("ok", valid)])).unwrap();
 }
+
+fn hostile_raw(payload: Vec<u8>) -> RecordBody {
+    RecordBody::Put(thoth_format::Put {
+        pk: b"k".to_vec(),
+        vectors: vec![],
+        payload_encoding: thoth_format::PayloadEncoding::Cbor,
+        payload,
+    })
+}
+
+/// Hostile shapes: deep nesting, an array claiming 2^64 items, an indefinite map never closed,
+/// key bounds. Each is refused (or accepted, for key 65535 and a bignum 3) without a panic.
+#[test]
+fn hostile_payload_shapes_are_refused_without_panicking() {
+    let h = harness();
+    let shard = h.open_real();
+    let mut deep = vec![0xa1, 0x00];
+    deep.extend(std::iter::repeat_n(0x81, 100_000));
+    deep.push(0x00);
+    let mut huge_claim = vec![0xa1, 0x00, 0x9b];
+    huge_claim.extend_from_slice(&u64::MAX.to_be_bytes());
+    let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+        ("deep nesting", deep, false),
+        ("array claiming 2^64 items", huge_claim, false),
+        ("indefinite map never closed", vec![0xbf, 0x00, 0x00], false),
+        ("key 65535", vec![0xa1, 0x19, 0xff, 0xff, 0x00], true),
+        (
+            "key 65536",
+            vec![0xa1, 0x1a, 0x00, 0x01, 0x00, 0x00, 0x00],
+            false,
+        ),
+        ("key -1", vec![0xa1, 0x20, 0x00], false),
+        ("float key", vec![0xa1, 0xf9, 0x3c, 0x00, 0x00], false),
+        // A bignum that fits is field 3 for validation and for the Projection decode alike.
+        ("bignum key 3", vec![0xa1, 0xc2, 0x41, 0x03, 0x00], true),
+    ];
+    for (i, (what, payload, ok)) in cases.into_iter().enumerate() {
+        let r = append(&shard, &format!("op-{i}"), vec![hostile_raw(payload)]);
+        assert_eq!(r.is_ok(), ok, "{what}: {r:?}");
+    }
+}
