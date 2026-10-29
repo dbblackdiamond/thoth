@@ -879,7 +879,10 @@ fn concurrent_reads_across_shards_evict_within_the_budgets() {
                     x ^= x << 17;
                     let s = (x % 3) as usize;
                     let (pk, payload) = &models[s][(x >> 8) as usize % models[s].len()];
-                    assert!(&get(&shards[s], pk).payload == payload, "Shard {s} {pk}");
+                    assert!(
+                        get(&shards[s], pk).payload == cbor_payload(payload),
+                        "Shard {s} {pk}"
+                    );
                     // A get holds the handle it loads, evicted or not, until it returns.
                     let open = fs.open_handles("pack");
                     assert!(open <= 2 + READERS, "{open} Pack handles open");

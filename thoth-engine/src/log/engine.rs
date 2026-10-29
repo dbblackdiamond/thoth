@@ -329,11 +329,12 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        let payload = thoth_format::encode_payload(&[(0, ciborium::Value::Bytes(vec![7; 5000]))]);
         let put = RecordBody::Put(Put {
             pk: b"k".to_vec(),
             vectors: vec![],
             payload_encoding: PayloadEncoding::Cbor,
-            payload: vec![7; 5000],
+            payload: payload.clone(),
         });
         let ack = runtime
             .block_on(shard.append_batch(b"op".to_vec(), vec![put]))
@@ -354,7 +355,7 @@ mod tests {
         };
         // A compactor or Deriver may hold the Shard's state past its close and still read.
         let shared = Arc::clone(&shard.shared);
-        assert_eq!(shard.get(b"k").unwrap().unwrap().payload, vec![7; 5000]);
+        assert_eq!(shard.get(b"k").unwrap().unwrap().payload, payload);
         assert!(cached() > 0);
         drop(shard);
         assert_eq!(
@@ -362,10 +363,7 @@ mod tests {
             0,
             "the close kept its entries: the state is still alive"
         );
-        assert_eq!(
-            shared.read_revision(doc_key).unwrap().payload,
-            vec![7; 5000]
-        );
+        assert_eq!(shared.read_revision(doc_key).unwrap().payload, payload);
         assert!(
             cached() > 0,
             "the late read cached under the closed Shard's tag"
