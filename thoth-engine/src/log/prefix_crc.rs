@@ -2,6 +2,7 @@
 //! candidate's body CRC without hashing its body (ds2.19).
 
 use crate::fs::{FsError, FsFile};
+use std::collections::VecDeque;
 
 /// Spacing of the checkpoints. Each holds 4 bytes, so a 64 MiB range needs 1 MiB of them, and a
 /// range CRC hashes at most one block of this size at each end.
@@ -9,13 +10,16 @@ const CHECKPOINT_BYTES: u64 = 256;
 /// Bytes read at a time while laying checkpoints.
 const LAY_READ_BYTES: usize = 16 * CHECKPOINT_BYTES as usize;
 
-/// CRC32Cs of ranges of `[base, end)` of a file. Checkpoints are laid lazily, only as far as a
-/// range asked for, so each byte is read and hashed once to lay them.
+/// CRC32Cs of ranges of `[base, end)` of a file, asked for at non-decreasing starts. Checkpoints
+/// are laid lazily, only as far as a range asked for, so each byte is read and hashed once to lay
+/// them. Those before the last start are dropped, and a start past the laid ones starts afresh
+/// there, so they cover at most one claimed frame: `MAX_FRAME_BYTES / 64` bytes.
 #[derive(Default)]
 pub(crate) struct PrefixCrcs {
     base: u64,
-    /// `checkpoints[j]` is the CRC of `[base, base + j * CHECKPOINT_BYTES)`.
-    checkpoints: Vec<u32>,
+    /// `checkpoints[j - first]` is the CRC of `[base, base + j * CHECKPOINT_BYTES)`.
+    checkpoints: VecDeque<u32>,
+    first: usize,
     lay_buf: Vec<u8>,
     /// One per range end: the frame search asks for ranges at increasing starts, so each end
     /// mostly advances inside the block it read last.
@@ -37,11 +41,16 @@ struct Cursor {
 
 impl PrefixCrcs {
     pub fn new(base: u64) -> Self {
-        Self {
-            base,
-            checkpoints: vec![0],
-            ..Self::default()
-        }
+        let mut crcs = Self::default();
+        crcs.restart(base);
+        crcs
+    }
+
+    fn restart(&mut self, base: u64) {
+        (self.base, self.first) = (base, 0);
+        self.checkpoints.clear();
+        self.checkpoints.push_back(0);
+        self.cursors.iter_mut().for_each(|c| c.block_at = None);
     }
 
     /// Bytes the checkpoints hold.
@@ -58,6 +67,14 @@ impl PrefixCrcs {
         start: u64,
         len: u32,
     ) -> Result<u32, FsError> {
+        let j = ((start - self.base) / CHECKPOINT_BYTES) as usize;
+        if j >= self.first + self.checkpoints.len() {
+            // Past the laid checkpoints: start afresh rather than lay over the gap.
+            self.restart(start);
+        } else {
+            self.checkpoints.drain(..j - self.first);
+            self.first = j;
+        }
         let head = self.prefix(file, end, 0, start)?;
         let tail = self.prefix(file, end, 1, start + len as u64)?;
         Ok(tail ^ shift(head, len))
@@ -81,9 +98,9 @@ impl PrefixCrcs {
                 .resize(CHECKPOINT_BYTES.min(end - block_at) as usize, 0);
             file.read_at(block_at, &mut c.block)?;
             c.block_at = Some(block_at);
-            (c.at, c.crc) = (block_at, self.checkpoints[j]);
+            (c.at, c.crc) = (block_at, self.checkpoints[j - self.first]);
         } else if c.at > at {
-            (c.at, c.crc) = (block_at, self.checkpoints[j]);
+            (c.at, c.crc) = (block_at, self.checkpoints[j - self.first]);
         }
         let bytes = &c.block[(c.at - block_at) as usize..(at - block_at) as usize];
         c.crc = crc32c::crc32c_append(c.crc, bytes);
@@ -97,15 +114,16 @@ impl PrefixCrcs {
 
     /// Lays checkpoints up to index `j`, whose offset must not pass `end`.
     fn lay(&mut self, file: &dyn FsFile, end: u64, j: usize) -> Result<(), FsError> {
-        while self.checkpoints.len() <= j {
-            let from = self.base + (self.checkpoints.len() - 1) as u64 * CHECKPOINT_BYTES;
+        while self.first + self.checkpoints.len() <= j {
+            let laid = self.first + self.checkpoints.len() - 1;
+            let from = self.base + laid as u64 * CHECKPOINT_BYTES;
             // Whole blocks only: a checkpoint at `j` means at least one whole block fits.
             let blocks = (LAY_READ_BYTES as u64).min(end - from) / CHECKPOINT_BYTES;
             self.lay_buf.resize((blocks * CHECKPOINT_BYTES) as usize, 0);
             file.read_at(from, &mut self.lay_buf)?;
             for block in self.lay_buf.chunks_exact(CHECKPOINT_BYTES as usize) {
-                let crc = crc32c::crc32c_append(*self.checkpoints.last().unwrap(), block);
-                self.checkpoints.push(crc);
+                let crc = crc32c::crc32c_append(*self.checkpoints.back().unwrap(), block);
+                self.checkpoints.push_back(crc);
             }
             #[cfg(test)]
             {
@@ -168,6 +186,41 @@ static ZEROS: [[u32; 256]; 4] = {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn shift_is_exact_at_edge_lengths() {
+        let lens = [
+            0u32,
+            1,
+            2,
+            255,
+            256,
+            257,
+            65535,
+            65536,
+            65537,
+            1 << 24,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        for len in lens {
+            for crc in [0u32, 1, 0xFFFF_FFFF, 0xDEAD_BEEF] {
+                assert_eq!(
+                    shift(crc, len),
+                    crc32c::crc32c_combine(crc, 0, len as usize),
+                    "{len}"
+                );
+            }
+        }
+        let data: Vec<u8> = (0..1100u32).map(|i| (i * 7 + 3) as u8).collect();
+        for a in [0usize, 1, 255, 256, 257, 512] {
+            for b in [0usize, 1, 255, 256, 257, 512] {
+                let (x, y) = data[..a + b].split_at(a);
+                let combined = shift(crc32c::crc32c(x), b as u32) ^ crc32c::crc32c(y);
+                assert_eq!(combined, crc32c::crc32c(&data[..a + b]), "{a} {b}");
+            }
+        }
+    }
 
     proptest! {
         #[test]
