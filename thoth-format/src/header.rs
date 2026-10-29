@@ -25,6 +25,10 @@ pub enum FileKind {
     EqualityIndex,
     /// One field's numbers sorted by value over one Segment.
     NumericIndex,
+    /// A vector Index definition's Codebook version: coarse centroids and SQ8 parameters.
+    Codebook,
+    /// One Segment's IVF lists of (ordinal, SQ8 code).
+    IvfLists,
 }
 
 impl FileKind {
@@ -39,6 +43,8 @@ impl FileKind {
             FileKind::TextIndex => *b"PDSB",
             FileKind::EqualityIndex => *b"PDSM",
             FileKind::NumericIndex => *b"PDSN",
+            FileKind::Codebook => *b"PDSC",
+            FileKind::IvfLists => *b"PDSI",
         }
     }
 }

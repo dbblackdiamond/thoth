@@ -43,3 +43,5 @@ pub const MAX_FIELD_IDS: usize = 1 << 16;
 pub const MAX_TERM_BYTES: usize = 255;
 /// Entries per postings block or numeric block: bounds what one block read allocates.
 pub const MAX_INDEX_BLOCK_ENTRIES: u32 = 1 << 16;
+/// Coarse centroids per Codebook, which keeps an IVF list directory at most 512 KiB.
+pub const MAX_IVF_LISTS: usize = 1 << 16;
