@@ -25,6 +25,7 @@ pub struct EngineConfig {
     pub manifest: ManifestConfig,
     pub compaction: CompactionConfig,
     pub segments: SegmentConfig,
+    pub projection: ProjectionConfig,
     pub visibility: VisibilityConfig,
     pub vector: VectorConfig,
     pub search: SearchConfig,
@@ -220,6 +221,35 @@ impl Default for SegmentConfig {
             merge_fan_in: 8,
             max_rowset_doc_keys: limits::MAX_ROWSET_DOC_KEYS,
             max_segments_per_shard: 64,
+        }
+    }
+}
+
+/// The derived worker: Projections, Rowsets and Segments built from sealed Packs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProjectionConfig {
+    /// A Projection chunk is written once its columns hold this many bytes. Encoding copies
+    /// them, so twice this must fit one index-build worker's budget.
+    pub chunk_bytes: u64,
+    /// A vector Projection is dense (row at `put_seq - first_put_seq`) at or above this fill
+    /// ratio of present rows over its put_seq span, sparse below it.
+    pub dense_vector_min_fill: f64,
+    /// How often an idle worker looks for new sealed Packs and due merges.
+    #[serde(with = "humantime_serde")]
+    pub poll_interval: Duration,
+    /// How long a worker waits when the index-build pool has no room, or after a failure.
+    #[serde(with = "humantime_serde")]
+    pub backoff_interval: Duration,
+}
+
+impl Default for ProjectionConfig {
+    fn default() -> Self {
+        Self {
+            chunk_bytes: 16 * MIB,
+            dense_vector_min_fill: 0.5,
+            poll_interval: Duration::from_millis(100),
+            backoff_interval: Duration::from_secs(1),
         }
     }
 }
@@ -637,6 +667,29 @@ impl EngineConfig {
                 )
             })?;
         }
+        let proj = &self.projection;
+        positive(proj.chunk_bytes, "projection.chunk_bytes")?;
+        require(
+            proj.chunk_bytes.saturating_mul(2) <= mem.index_build_worker_bytes,
+            "projection.chunk_bytes",
+            || "twice it must fit memory.index_build_worker_bytes".into(),
+        )?;
+        require(
+            (0.0..=1.0).contains(&proj.dense_vector_min_fill),
+            "projection.dense_vector_min_fill",
+            || "must be in [0, 1]".into(),
+        )?;
+        require(
+            !proj.poll_interval.is_zero(),
+            "projection.poll_interval",
+            || "must be greater than zero".into(),
+        )?;
+        require(
+            !proj.backoff_interval.is_zero(),
+            "projection.backoff_interval",
+            || "must be greater than zero".into(),
+        )?;
+
         let total = self.pool_total_bytes();
         require(
             total <= mem.engine_budget_bytes,

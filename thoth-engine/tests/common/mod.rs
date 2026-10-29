@@ -1,5 +1,6 @@
 //! Shared harness for Shard tests: a temp shard directory, a manual clock, small configs.
 #![allow(dead_code)]
+pub mod derived;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
