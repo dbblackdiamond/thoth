@@ -135,6 +135,27 @@ pub struct SegmentInfo {
     pub indexes: Vec<SegmentIndex>,
 }
 
+/// One vector Index definition's Codebook version, in `indexes/cb-d{definition}-v{version}.cbk`.
+/// The Codebook belongs to the Collection; each Shard keeps the copy its lists are built with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodebookInfo {
+    pub definition_id: u64,
+    pub field_id: u16,
+    pub version: u64,
+    /// The Codebook file's body CRC, which its lists also record: names its content.
+    #[serde(default)]
+    pub crc32c: u32,
+}
+
+impl CodebookInfo {
+    pub fn path(&self) -> String {
+        format!(
+            "{INDEXES_DIR}/cb-d{:06}-v{:06}.cbk",
+            self.definition_id, self.version
+        )
+    }
+}
+
 /// Progress of derived state, each a Seq of the Canonical log.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedCheckpoints {
@@ -181,6 +202,9 @@ pub struct Manifest {
     /// Segments in Seq order, gapless from Seq 1 over sealed Seqs.
     #[serde(default)]
     pub segments: Vec<SegmentInfo>,
+    /// The installed Codebook of each vector Index definition: one version each.
+    #[serde(default)]
+    pub codebooks: Vec<CodebookInfo>,
 }
 
 impl Manifest {
@@ -204,6 +228,7 @@ impl Manifest {
             projections: Vec::new(),
             rowsets: Vec::new(),
             segments: Vec::new(),
+            codebooks: Vec::new(),
         }
     }
 
@@ -230,7 +255,15 @@ impl Manifest {
             .segments
             .iter()
             .flat_map(|s| s.indexes.iter().flat_map(|i| i.files.iter().cloned()));
-        projections.chain(rowsets).chain(indexes)
+        let codebooks = self.codebooks.iter().map(CodebookInfo::path);
+        projections.chain(rowsets).chain(indexes).chain(codebooks)
+    }
+
+    /// The installed Codebook of `definition_id`.
+    pub fn codebook(&self, definition_id: u64) -> Option<&CodebookInfo> {
+        self.codebooks
+            .iter()
+            .find(|c| c.definition_id == definition_id)
     }
 
     /// Last Seq held by the Packs, 0 without any.
@@ -309,6 +342,10 @@ pub struct ManifestDelta {
     /// coverage to it, before anything is added. It must be a boundary of both lists. The one
     /// way coverage goes back: a repair after derived files went missing (J4).
     pub derived_rollback: Option<u64>,
+    /// A rebuilt definition on a listed Segment: replaces that definition's entry there.
+    pub replace_indexes: Vec<(u64, SegmentIndex)>,
+    /// Codebooks to install; each replaces its definition's, whose version it must exceed.
+    pub add_codebooks: Vec<CodebookInfo>,
 }
 
 impl ManifestDelta {
@@ -408,6 +445,37 @@ impl ManifestDelta {
                 return conflict(format!("Segment {} is already listed", s.segment_id));
             }
             m.segments.push(s.clone());
+        }
+        for (segment_id, index) in &self.replace_indexes {
+            let Some(s) = m.segments.iter_mut().find(|s| s.segment_id == *segment_id) else {
+                return conflict(format!(
+                    "Segment {segment_id} is not listed to rebuild an index on"
+                ));
+            };
+            match s
+                .indexes
+                .iter_mut()
+                .find(|i| i.definition_id == index.definition_id)
+            {
+                Some(i) => *i = index.clone(),
+                None => s.indexes.push(index.clone()),
+            }
+        }
+        for c in &self.add_codebooks {
+            match m
+                .codebooks
+                .iter_mut()
+                .find(|o| o.definition_id == c.definition_id)
+            {
+                Some(o) if o.version >= c.version || o.field_id != c.field_id => {
+                    return conflict(format!(
+                        "Codebook {} v{} does not advance v{} of field {}",
+                        c.definition_id, c.version, o.version, o.field_id
+                    ));
+                }
+                Some(o) => *o = c.clone(),
+                None => m.codebooks.push(c.clone()),
+            }
         }
         m.segments.sort_by_key(|s| s.first_seq);
         m.rowsets.sort_by_key(|r| r.first_seq);

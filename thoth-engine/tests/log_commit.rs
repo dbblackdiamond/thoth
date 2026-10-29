@@ -530,9 +530,8 @@ fn a_large_garbage_tail_is_cut_while_open_buffers_one_read_chunk() {
     );
 }
 
-/// An active log whose second Batch is cut inside its Put, then `gap` zero bytes, then a valid
-/// Batch.
-fn log_with_damage_then_valid_frames(h: &Harness, gap: usize) -> (Vec<u8>, u64) {
+/// An active log whose second Batch is cut inside its Put, then `gap`, then a valid Batch.
+fn log_with_damage_then_valid_frames(h: &Harness, gap: &[u8]) -> (Vec<u8>, u64) {
     let shard = h.open_real();
     append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
     let damaged_at = file_len(&h.active_log());
@@ -547,7 +546,7 @@ fn log_with_damage_then_valid_frames(h: &Harness, gap: usize) -> (Vec<u8>, u64) 
         .position(|w| w == b"PAYLOAD-MARK")
         .unwrap();
     bytes.truncate(at + 1);
-    bytes.resize(bytes.len() + gap, 0);
+    bytes.extend_from_slice(gap);
     bytes.extend_from_slice(&later);
     std::fs::write(h.active_log(), &bytes).unwrap();
     (bytes, damaged_at)
@@ -556,7 +555,7 @@ fn log_with_damage_then_valid_frames(h: &Harness, gap: usize) -> (Vec<u8>, u64) 
 #[test]
 fn a_valid_frame_megabytes_after_corruption_refuses_to_open() {
     let h = harness();
-    let (bytes, damaged_at) = log_with_damage_then_valid_frames(&h, 3 * 1024 * 1024 + 5);
+    let (bytes, damaged_at) = log_with_damage_then_valid_frames(&h, &vec![0; 3 * 1024 * 1024 + 5]);
     let telemetry = Telemetry::new();
     let refused = telemetry.in_scope(|| h.try_open(Arc::new(RealFs)));
     match refused.err().expect("open refuses") {
@@ -586,7 +585,7 @@ fn a_valid_frame_megabytes_after_corruption_refuses_to_open() {
 #[test]
 fn a_failed_read_while_classifying_the_tail_fails_open_and_modifies_nothing() {
     let h = harness();
-    let (bytes, _) = log_with_damage_then_valid_frames(&h, 3 * 1024 * 1024 + 5);
+    let (bytes, _) = log_with_damage_then_valid_frames(&h, &vec![0; 3 * 1024 * 1024 + 5]);
     let mut failures = 0;
     for nth in 1.. {
         let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
@@ -607,4 +606,34 @@ fn a_failed_read_while_classifying_the_tail_fails_open_and_modifies_nothing() {
     }
     // The header, the frames before the damage, then several reads across the 3 MiB gap.
     assert!(failures > 4, "only {failures} reads");
+}
+
+#[test]
+fn a_failed_read_while_checking_forged_claims_fails_open_and_modifies_nothing() {
+    // Every 8 bytes a header passes its length CRC and claims 2 KiB, which fits: checking each
+    // body CRC reads prefix-CRC checkpoints and blocks ahead of the scan (ds2.19).
+    let len = 2048u32.to_le_bytes();
+    let unit = [&len[..], &crc32c::crc32c(&len).to_le_bytes()].concat();
+    let h = harness();
+    let (bytes, _) = log_with_damage_then_valid_frames(&h, &unit.repeat(1024));
+    let mut failures = 0;
+    for nth in 1.. {
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        fault.fail_at(OpKind::ReadAt, nth);
+        match h.try_open(fault) {
+            Err(LogError::Fs(FsError::Injected {
+                op: OpKind::ReadAt,
+                nth: n,
+            })) => {
+                assert_eq!(n, nth);
+                failures += 1;
+            }
+            Err(LogError::Corrupt { .. }) => break,
+            Err(err) => panic!("read {nth}: {err}"),
+            Ok(_) => panic!("read {nth}: corruption opened"),
+        }
+        assert_eq!(std::fs::read(h.active_log()).unwrap(), bytes, "read {nth}");
+    }
+    // Well past the few reads the scan itself needs for 8 KiB: the checkpoint and block reads.
+    assert!(failures > 40, "only {failures} reads");
 }
