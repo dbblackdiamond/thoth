@@ -37,6 +37,7 @@ use crate::fs::FsError;
 use crate::log::cache::Lru;
 use crate::log::{LogError, SearchView, Shard, Shared};
 use crate::telemetry::POOL_BYTES;
+use crate::vector::{VectorError, VectorIndex};
 use ciborium::Value;
 use read::Cached;
 use serde::{Deserialize, Serialize};
@@ -99,13 +100,32 @@ impl IndexDefinition {
 }
 
 /// A search request over one Shard.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Query {
-    /// The BM25 clause; without one, the filter's matches come back in DocKey order, score 0.
+    /// The BM25 clause; without it or a vector clause, the filter's matches come back in
+    /// DocKey order, score 0.
     pub text: Option<TextQuery>,
+    /// The nearest-neighbour clause. With it, every ranked clause's top `top_k` is fused by
+    /// reciprocal rank (`search.rrf_k`), and hits carry RRF scores.
+    pub vector: Option<VectorQuery>,
     /// Restricts every clause; `None` matches everything.
     pub filter: Option<Filter>,
     pub top_k: usize,
+}
+
+/// Nearest neighbours of `vector` in one vector Index definition.
+#[derive(Clone)]
+pub struct VectorQuery {
+    pub index: VectorIndex,
+    pub vector: Vec<f32>,
+}
+
+impl std::fmt::Debug for VectorQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VectorQuery")
+            .field("dims", &self.vector.len())
+            .finish()
+    }
 }
 
 /// Query text scored over several fields: the sum of each field's BM25 times its boost.
@@ -182,6 +202,8 @@ pub enum SearchError {
     #[error(transparent)]
     Log(#[from] LogError),
     #[error(transparent)]
+    Vector(#[from] VectorError),
+    #[error(transparent)]
     Derived(#[from] DerivedError),
     #[error("{path}: {error}")]
     Corrupt { path: PathBuf, error: FormatError },
@@ -212,6 +234,7 @@ pub struct Searcher {
     /// The identity every index file's header carries; `first_seq` is set per Segment.
     header: FileHeader,
     config: TextIndexConfig,
+    rrf_k: u32,
     definitions: Vec<Definition>,
     /// Lexicon directories and pages: `memory.lexicon_cache_bytes`.
     cache: Lru<(String, u32), Cached>,
@@ -264,6 +287,7 @@ impl Searcher {
                 block_codec: 0,
             },
             config: config.text_index.clone(),
+            rrf_k: config.search.rrf_k,
             definitions: defs,
             cache: Lru::new(
                 config.memory.lexicon_cache_bytes,
