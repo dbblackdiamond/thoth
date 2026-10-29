@@ -97,6 +97,10 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// The production caches' keys: `(cache tag, pack_id, offset)` and `(cache tag, pack_id)`.
+type BlockKey = (u64, u64, u64);
+type DirKey = (u64, u64);
+
 fn live() -> i64 {
     LIVE.with(Cell::get)
 }
@@ -118,7 +122,8 @@ impl Rng {
 
 /// Overcharge bounds hold on macOS and glibc. glibc runs higher (blocks 1.12x, `.dir`s 1.48x
 /// measured on glibc 2.41, against 1.01x and 1.05x on macOS) because `allocated` rounds to
-/// macOS's 32 KiB medium quantum, and tiny values pay the flat `ENTRY_BYTES` (about 3x).
+/// macOS's 32 KiB medium quantum, and tiny values pay the flat `ENTRY_BYTES` (about 3x; 2.67x
+/// on macOS with the Shard-tagged keys of ds2.21, not yet measured on glibc).
 ///
 /// Runs `reads` random loads through `lru` and checks, after each, that the charge covers the
 /// heap the thread holds beyond `base`. Returns the largest charge per real byte seen once the
@@ -151,10 +156,10 @@ fn check_charges<K: std::hash::Hash + Eq + Clone, V: thoth_engine::log::cache::H
 fn the_block_cache_charges_what_the_allocator_holds_under_random_reads() {
     const KIB: u64 = 1024;
     let base = live();
-    let lru = Lru::<(u64, u64), Vec<u8>>::new(8 * 1024 * KIB, metrics::gauge!("blocks"));
+    let lru = Lru::<BlockKey, Vec<u8>>::new(8 * 1024 * KIB, metrics::gauge!("blocks"));
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let ratio = check_charges(&lru, base, 5_000, || {
-        let key = (rng.below(4), rng.below(128));
+        let key = (rng.below(2), rng.below(4), rng.below(128));
         // Mostly block-sized values (64 KiB to a little past 256 KiB), some Pack-tail blocks.
         let len = match rng.below(10) {
             0 => 1 + rng.below(1000),
@@ -171,7 +176,7 @@ fn the_block_cache_charges_what_the_allocator_holds_under_random_reads() {
 #[test]
 fn the_block_dir_cache_charges_what_the_allocator_holds_under_random_reads() {
     let base = live();
-    let lru = Lru::<u64, BlockDirectory>::with_max_entries(1 << 20, 64, metrics::gauge!("dirs"));
+    let lru = Lru::<DirKey, BlockDirectory>::with_max_entries(1 << 20, 64, metrics::gauge!("dirs"));
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let header = FileHeader {
         tenant_id: 1,
@@ -188,7 +193,10 @@ fn the_block_dir_cache_charges_what_the_allocator_holds_under_random_reads() {
             first_put_seq: i,
             offset: i,
         }));
-        (rng.below(256), BlockDirectory { header, entries })
+        (
+            (rng.below(2), rng.below(256)),
+            BlockDirectory { header, entries },
+        )
     });
     assert!(ratio < 1.6, "charges {ratio:.2}x what the allocator holds");
 }
@@ -196,11 +204,11 @@ fn the_block_dir_cache_charges_what_the_allocator_holds_under_random_reads() {
 #[test]
 fn tiny_values_over_many_keys_are_charged_their_entry_overhead() {
     let base = live();
-    let lru = Lru::<(u64, u64), Vec<u8>>::new(1 << 20, metrics::gauge!("tiny"));
+    let lru = Lru::<BlockKey, Vec<u8>>::new(1 << 20, metrics::gauge!("tiny"));
     let mut rng = Rng(0xd1b5_4a32_d192_ed03);
     let ratio = check_charges(&lru, base, 20_000, || {
         let value = vec![7; 1 + rng.below(8) as usize];
-        ((rng.below(4), rng.below(1 << 16)), value)
+        ((rng.below(2), rng.below(4), rng.below(1 << 16)), value)
     });
     assert!(ratio < 3.5, "charges {ratio:.2}x what the allocator holds");
 }
