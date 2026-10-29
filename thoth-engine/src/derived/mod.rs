@@ -104,6 +104,20 @@ impl IndexBuildPool {
         ))
     }
 
+    /// Waits up to `timeout` for `bytes`, served in arrival order before any later
+    /// `try_reserve`, so a worker that backed off is not starved by a busy one.
+    pub(crate) fn reserve_within(
+        &self,
+        bytes: u64,
+        timeout: std::time::Duration,
+    ) -> Option<Reservation> {
+        let permit = self.0.acquire_within(bytes, timeout)?;
+        Some(Reservation {
+            permit: Some(permit),
+            pool: self.0.clone(),
+        })
+    }
+
     /// Holds `bytes` if they are free now; never waits.
     pub fn try_reserve(&self, bytes: u64) -> Option<Reservation> {
         let permit = self.0.try_acquire(bytes)?;
@@ -218,13 +232,16 @@ impl Deriver {
             next_id = next_id.max(r.rowset_id + 1);
         }
         let metrics = metrics::DerivedMetrics::new(&shard_label(m.manifest()));
-        if let Some(to) = rollback_point(m.manifest(), |f| present.contains(f)) {
+        let (rollback, lost_codebooks) = repair(m.manifest(), |f| present.contains(f));
+        if rollback.is_some() || !lost_codebooks.is_empty() {
             tracing::warn!(
-                rollback_to = to,
+                rollback_to = rollback,
+                ?lost_codebooks,
                 "derived files the manifest references are missing: rolling back to rebuild"
             );
             shard.publish(ManifestDelta {
-                derived_rollback: Some(to),
+                derived_rollback: rollback,
+                remove_codebooks: lost_codebooks,
                 ..Default::default()
             })?;
             metrics.rollbacks.increment(1);
@@ -243,14 +260,19 @@ impl Deriver {
 
     /// Builds the next sealed range, or merges one tier, or reports idle or a backoff.
     pub fn step(&mut self) -> Result<Step, DerivedError> {
-        self.step_inner().map_err(|e| match e {
+        self.step_with(None)
+    }
+
+    /// A step on `reservation` if given, else on one taken without waiting.
+    fn step_with(&mut self, reservation: Option<Reservation>) -> Result<Step, DerivedError> {
+        self.step_inner(reservation).map_err(|e| match e {
             DerivedError::Log(LogError::Manifest(ManifestError::Closed))
             | DerivedError::Manifest(ManifestError::Closed) => DerivedError::Closed,
             other => other,
         })
     }
 
-    fn step_inner(&mut self) -> Result<Step, DerivedError> {
+    fn step_inner(&mut self, reservation: Option<Reservation>) -> Result<Step, DerivedError> {
         let shared = self.shared.upgrade().ok_or(DerivedError::Closed)?;
         let pin = shared
             .manifests
@@ -284,10 +306,10 @@ impl Deriver {
         let Some(work) = work else {
             return Ok(Step::Idle);
         };
-        let Some(_reservation) = self
-            .pool
-            .try_reserve(self.config.memory.index_build_worker_bytes)
-        else {
+        let Some(_reservation) = reservation.or_else(|| {
+            self.pool
+                .try_reserve(self.config.memory.index_build_worker_bytes)
+        }) else {
             self.metrics.backoffs.increment(1);
             return Ok(Step::BackedOff);
         };
@@ -492,7 +514,7 @@ impl Deriver {
         )?;
         let mut builds = self.begin_builds(&segment)?;
         let mut chunks = Vec::new();
-        let mut chunk = Chunk::new(first);
+        let mut chunk = Chunk::new(first, id);
         let origin = m.shard_id;
         let chunk_bytes = self.config.projection.chunk_bytes as usize;
         self.read_range(shared, m, first, last, |r| {
@@ -511,7 +533,7 @@ impl Deriver {
             // shortcut: checked after each Put, so one record's columns can overshoot the
             // chunk (thoth-ng-ds2.29).
             if chunk.bytes >= chunk_bytes {
-                let full = std::mem::replace(&mut chunk, Chunk::new(r.seq + 1));
+                let full = std::mem::replace(&mut chunk, Chunk::new(r.seq + 1, id));
                 chunks.push(full.write(self, &mut staging, r.seq)?);
             }
             Ok(())
@@ -726,20 +748,34 @@ impl Deriver {
     }
 }
 
-/// The Seq to roll derived state back to so that every file it still references exists: just
-/// before the first Segment whose Rowset or index files are missing, or that holds a
-/// Projection chunk with a missing file. `None` when nothing is missing.
-fn rollback_point(m: &Manifest, exists: impl Fn(&str) -> bool) -> Option<u64> {
+/// What a Deriver repairs at start so that every file the manifest references exists:
+/// Codebooks whose file is missing leave the manifest, and derived state rolls back to just
+/// before the first Segment whose Rowset or index files are missing, that holds a Projection
+/// chunk with a missing file, or whose index files were built against a missing Codebook.
+fn repair(m: &Manifest, exists: impl Fn(&str) -> bool) -> (Option<u64>, Vec<u64>) {
+    let lost: Vec<u64> = m
+        .codebooks
+        .iter()
+        .filter(|c| !exists(&c.path()))
+        .map(|c| c.definition_id)
+        .collect();
     let segment_ok = |s: &SegmentInfo| {
         exists(&rowset_path(s.rowset_id))
-            && s.indexes.iter().flat_map(|i| &i.files).all(|f| exists(f))
+            && s.indexes.iter().all(|i| {
+                i.files.iter().all(|f| exists(f))
+                    && (i.files.is_empty() || !lost.contains(&i.definition_id))
+            })
             && m.projections
                 .iter()
                 .filter(|c| c.first_seq >= s.first_seq && c.last_seq <= s.last_seq)
                 .all(|c| c.files().all(|f| exists(&f)))
     };
-    let damaged = m.segments.iter().find(|s| !segment_ok(s))?;
-    Some(damaged.first_seq - 1)
+    let rollback = m
+        .segments
+        .iter()
+        .find(|s| !segment_ok(s))
+        .map(|s| s.first_seq - 1);
+    (rollback, lost)
 }
 
 /// The `shard` label of per-Shard gauges (`ShardIdentity::label`).
@@ -836,16 +872,19 @@ struct Chunk {
     vectors: BTreeMap<u16, VectorProjection>,
     /// Heap bytes of every column, tracked as fields grow.
     bytes: usize,
+    /// The build's Segment id, in the files' names.
+    generation: u64,
 }
 
 impl Chunk {
-    fn new(first_seq: u64) -> Self {
+    fn new(first_seq: u64, generation: u64) -> Self {
         Self {
             first_seq,
             first_put_seq: None,
             fields: BTreeMap::new(),
             vectors: BTreeMap::new(),
             bytes: 0,
+            generation,
         }
     }
 
@@ -910,6 +949,7 @@ impl Chunk {
             first_put_seq: self.first_put_seq.unwrap_or(self.first_seq),
             fields: self.fields.keys().copied().collect(),
             vector_fields: self.vectors.keys().copied().collect(),
+            generation: self.generation,
         };
         for (f, mut p) in self.fields {
             p.last_seq = last_seq;
@@ -965,6 +1005,10 @@ impl DerivedWorker {
                 let (state, cv) = &*c;
                 let mut wait = None;
                 let mut panicked_before = false;
+                // After a backoff the worker queues for its share instead of sleeping, so the
+                // pool goes round in arrival order across Shards.
+                let mut queue_for_share = false;
+                let share = deriver.config.memory.index_build_worker_bytes;
                 loop {
                     let mut s = lock(state);
                     if let Some(d) = wait.take() {
@@ -978,9 +1022,22 @@ impl DerivedWorker {
                     }
                     s.busy = true;
                     drop(s);
+                    let reservation = if std::mem::take(&mut queue_for_share) {
+                        match deriver.pool.reserve_within(share, backoff) {
+                            Some(r) => Some(r),
+                            None => {
+                                lock(state).busy = false;
+                                cv.notify_all();
+                                queue_for_share = true;
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     // A panicking definition must not leave `busy` set (pause would hang) nor stop
                     // building for good: count it, back off and retry, as with any failure.
-                    let step = catch_unwind(AssertUnwindSafe(|| deriver.step()));
+                    let step = catch_unwind(AssertUnwindSafe(|| deriver.step_with(reservation)));
                     lock(state).busy = false;
                     cv.notify_all();
                     let step = match step {
@@ -1006,7 +1063,7 @@ impl DerivedWorker {
                     match step {
                         Ok(Step::Built { .. } | Step::Merged { .. } | Step::Refreshed { .. }) => {}
                         Ok(Step::Idle) => wait = Some(poll),
-                        Ok(Step::BackedOff) => wait = Some(backoff),
+                        Ok(Step::BackedOff) => queue_for_share = true,
                         Err(DerivedError::Closed) => return,
                         Err(error) => {
                             tracing::warn!(%error, "derived step failed; retrying after backoff");

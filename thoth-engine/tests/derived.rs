@@ -972,6 +972,7 @@ mod review {
                     first_put_seq: 1,
                     fields: vec![],
                     vector_fields: vec![],
+                    generation: 0,
                 }],
                 ..Default::default()
             })
@@ -1148,7 +1149,14 @@ fn a_standalone_pool_reports_apart_from_the_engines() {
     let standalone = telemetry.in_scope(|| IndexBuildPool::new(&h.config));
     let _held = standalone.try_reserve(1000).unwrap();
     let snap = telemetry.snapshot();
-    assert_eq!(snap.pool_bytes(Pool::IndexBuild), Some(0), "the Engine's pool holds nothing");
+    assert_eq!(
+        snap.pool_bytes(Pool::IndexBuild),
+        Some(0),
+        "the Engine's pool holds nothing"
+    );
     let _engine_held = shard.index_build_pool().try_reserve(2000).unwrap();
-    assert_eq!(telemetry.snapshot().pool_bytes(Pool::IndexBuild), Some(2000));
+    assert_eq!(
+        telemetry.snapshot().pool_bytes(Pool::IndexBuild),
+        Some(2000)
+    );
 }

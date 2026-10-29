@@ -57,6 +57,7 @@ fn chunk(first_seq: u64, last_seq: u64, fields: &[u16]) -> ProjectionChunk {
         first_put_seq: first_seq + 1,
         fields: fields.to_vec(),
         vector_fields: vec![],
+        generation: 0,
     }
 }
 

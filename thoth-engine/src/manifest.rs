@@ -63,6 +63,11 @@ pub struct ProjectionChunk {
     pub first_put_seq: u64,
     pub fields: Vec<u16>,
     pub vector_fields: Vec<u16>,
+    /// The build that wrote the files (its Segment id), part of their names: a rebuild of the
+    /// same Seqs writes new files and never renames over ones an older manifest still
+    /// references (principle 9). 0, in manifests written before it existed, names none.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Directories of derived files, relative to the Shard directory. GC sweeps exactly these.
@@ -74,17 +79,18 @@ const DERIVED_DIRS: [&str; 4] = [PROJECTIONS_DIR, VECTORS_DIR, ROWSETS_DIR, INDE
 
 impl ProjectionChunk {
     pub fn field_path(&self, field: u16) -> String {
-        format!(
-            "{PROJECTIONS_DIR}/f{field:05}-{:020}-{:020}.col",
-            self.first_seq, self.last_seq
-        )
+        format!("{PROJECTIONS_DIR}/f{field:05}-{}.col", self.name_suffix())
     }
 
     pub fn vector_path(&self, field: u16) -> String {
-        format!(
-            "{VECTORS_DIR}/v{field:05}-{:020}-{:020}.vec",
-            self.first_seq, self.last_seq
-        )
+        format!("{VECTORS_DIR}/v{field:05}-{}.vec", self.name_suffix())
+    }
+
+    fn name_suffix(&self) -> String {
+        match self.generation {
+            0 => format!("{:020}-{:020}", self.first_seq, self.last_seq),
+            g => format!("{:020}-{:020}-g{g:06}", self.first_seq, self.last_seq),
+        }
     }
 
     pub(crate) fn files(&self) -> impl Iterator<Item = String> + '_ {
@@ -346,6 +352,9 @@ pub struct ManifestDelta {
     pub replace_indexes: Vec<(u64, SegmentIndex)>,
     /// Codebooks to install; each replaces its definition's, whose version it must exceed.
     pub add_codebooks: Vec<CodebookInfo>,
+    /// Definitions whose Codebook leaves the manifest: its file is lost (R8). Applied before
+    /// `add_codebooks`.
+    pub remove_codebooks: Vec<u64>,
 }
 
 impl ManifestDelta {
@@ -461,6 +470,8 @@ impl ManifestDelta {
                 None => s.indexes.push(index.clone()),
             }
         }
+        m.codebooks
+            .retain(|c| !self.remove_codebooks.contains(&c.definition_id));
         for c in &self.add_codebooks {
             match m
                 .codebooks

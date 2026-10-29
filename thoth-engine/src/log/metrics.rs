@@ -171,6 +171,32 @@ impl Budget {
         Some(permit)
     }
 
+    /// Waits for `units` in the semaphore's FIFO order, for at most `timeout`: a waiter is
+    /// served before any later `try_acquire`, so a busy holder cannot keep retaking them.
+    pub fn acquire_within(
+        &self,
+        units: u64,
+        timeout: std::time::Duration,
+    ) -> Option<OwnedSemaphorePermit> {
+        if units > self.total {
+            return None;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a current-thread runtime builds");
+        let sem = Arc::clone(&self.sem);
+        let granules = self.granules(units);
+        let permit = runtime
+            .block_on(async {
+                tokio::time::timeout(timeout, sem.acquire_many_owned(granules)).await
+            })
+            .ok()?
+            .expect("the semaphore is never closed");
+        self.report();
+        Some(permit)
+    }
+
     pub fn report(&self) {
         let held = (self.granules - self.sem.available_permits() as u64) * self.granule;
         self.gauge.set(held.min(self.total) as f64);

@@ -22,7 +22,7 @@ ciborium.workspace = true
 roaring.workspace = true
 lz4_flex.workspace = true
 zstd.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true

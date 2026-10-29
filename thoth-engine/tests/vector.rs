@@ -1725,3 +1725,42 @@ fn a_codebook_file_longer_than_the_ann_cache_is_refused_before_it_is_read() {
         Err(VectorError::CodebookOverBudget { .. })
     ));
 }
+
+#[test]
+fn a_lost_indexes_directory_drops_its_codebook_rolls_back_and_rebuilds_until_a_retrain() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    drop(d);
+    assert_eq!(shard.pin().manifest().codebooks.len(), 1);
+    // The Codebook and every lists file go with the directory.
+    std::fs::remove_dir_all(h.root.join("indexes")).unwrap();
+    std::fs::create_dir(h.root.join("indexes")).unwrap();
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    let m = shard.pin().manifest().clone();
+    assert!(
+        m.codebooks.is_empty(),
+        "the missing Codebook is dropped: {:?}",
+        m.codebooks
+    );
+    assert_eq!(m.segment_coverage(), 0, "every Segment held lists of it");
+    until_idle(&mut d);
+    let m = shard.pin().manifest().clone();
+    assert_eq!(
+        m.segment_coverage(),
+        m.canonical_checkpoint(),
+        "rebuilt without a Codebook"
+    );
+    // A retrain installs a new Codebook and every Segment gets its lists again.
+    let version = train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    assert_lists_of(&shard, version);
+    let live = live(&shard, &model);
+    let q = &model["doc-0003"];
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
+}

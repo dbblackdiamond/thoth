@@ -271,7 +271,19 @@ impl VectorIndex {
             ann_bytes: metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
         };
         if let Some(info) = m.codebook(def.definition_id) {
-            d.remember(d.codebook_for(info)?);
+            match d.codebook_for(info) {
+                Ok(cb) => {
+                    d.remember(cb);
+                }
+                // Lost with its directory: the Deriver drops it from the manifest and rolls
+                // back what was built against it (R8); a retrain installs a new one.
+                Err(VectorError::Fs(crate::fs::FsError::Io(e)))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    tracing::warn!(path = info.path(), "the manifest's Codebook is missing");
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(Self(Arc::new(d)))
     }
