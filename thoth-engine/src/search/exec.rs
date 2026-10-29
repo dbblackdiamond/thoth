@@ -42,13 +42,7 @@ impl Searcher {
         let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
         self.check(query)?;
         let m = view.manifest();
-        if (m.tenant_id, m.collection_id, m.shard_id)
-            != (
-                self.header.tenant_id,
-                self.header.collection_id,
-                self.header.origin_shard_id,
-            )
-        {
+        if !view.is_of(&shared.manifests) {
             return Err(SearchError::InvalidQuery(
                 "the view is of another Shard".into(),
             ));
@@ -125,6 +119,15 @@ impl Searcher {
                     return bad(format!("field {} twice", f.field_id));
                 }
                 self.definition(f.field_id, true)?;
+            }
+        }
+        if let Some(v) = &query.vector {
+            let dims = v.index.definition().dims as usize;
+            if v.vector.len() != dims || !v.vector.iter().all(|x| x.is_finite()) {
+                return bad(format!(
+                    "a vector clause is {dims} finite values, not {}",
+                    v.vector.len()
+                ));
             }
         }
         if let Some(f) = &query.filter {

@@ -1387,3 +1387,186 @@ fn hybrid_results_are_rrf_over_the_clauses_lists_from_one_view() {
         assert_eq!(got, nearest);
     }
 }
+
+fn vector_doc(i: u32, v: [f32; 4], text: &str, tag: &str) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: format!("pk-{i}").into_bytes(),
+        vectors: vec![thoth_format::InlineVector {
+            field_id: DENSE,
+            values: v.to_vec(),
+        }],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[
+            (BODY, Value::Text(text.into())),
+            (TAG, Value::Text(tag.into())),
+        ]),
+    })
+}
+
+fn vector_def() -> thoth_engine::vector::VectorDefinition {
+    thoth_engine::vector::VectorDefinition {
+        definition_id: 77,
+        field_id: DENSE,
+        dims: 4,
+        metric: thoth_format::Metric::L2,
+    }
+}
+
+fn vector_query(index: &thoth_engine::vector::VectorIndex, v: Vec<f32>, k: usize) -> Query {
+    Query {
+        vector: Some(thoth_engine::search::VectorQuery {
+            index: index.clone(),
+            vector: v,
+        }),
+        top_k: k,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_vector_index_of_another_shard_is_refused() {
+    use thoth_engine::vector::{VectorError, VectorIndex};
+    let build = |h: &Harness, shard: &Shard, base: f32| {
+        let s = searcher(h, shard);
+        let docs: Vec<_> = (0..20u32)
+            .map(|i| vector_doc(i, [base + i as f32, 0.0, 0.0, 0.0], "fox", "red"))
+            .collect();
+        append(shard, "a", docs).unwrap();
+        seal_now(h, shard);
+        derive_all(&mut deriver_for(h, shard, &s));
+        s
+    };
+    let ha = harness_with(search_config(64));
+    let a = ha.open_real();
+    let sa = build(&ha, &a, 0.0);
+    // Another Shard with the same identity: only the Shard itself tells them apart.
+    let hb = harness_with(search_config(64));
+    let b = hb.open_real();
+    build(&hb, &b, 1000.0);
+    let index_b = VectorIndex::open(&b, vector_def(), &hb.config).unwrap();
+    assert!(matches!(
+        index_b.search(&a.search_view(), &[0.0; 4], 3),
+        Err(VectorError::BadQuery(_))
+    ));
+    let r = sa.search(&a.search_view(), &vector_query(&index_b, vec![0.0; 4], 5));
+    assert!(r.is_err(), "{r:?}");
+    let index_a = VectorIndex::open(&a, vector_def(), &ha.config).unwrap();
+    assert_eq!(
+        index_a
+            .search(&a.search_view(), &[0.0; 4], 3)
+            .unwrap()
+            .hits
+            .len(),
+        3
+    );
+    // A view of another Shard is refused by the Searcher too.
+    assert!(matches!(
+        sa.search(
+            &b.search_view(),
+            &Query {
+                top_k: 1,
+                ..Default::default()
+            }
+        ),
+        Err(SearchError::InvalidQuery(_))
+    ));
+    // A vector clause of the wrong dimensions is refused even when nothing is asked for.
+    for k in [0, 5] {
+        assert!(matches!(
+            sa.search(&a.search_view(), &vector_query(&index_a, vec![1.0; 3], k)),
+            Err(SearchError::InvalidQuery(_))
+        ));
+    }
+    assert!(matches!(
+        sa.search(
+            &a.search_view(),
+            &vector_query(&index_a, vec![f32::NAN; 4], 0)
+        ),
+        Err(SearchError::InvalidQuery(_))
+    ));
+}
+
+#[test]
+fn a_definition_id_is_pinned_for_the_default_english_analyzer() {
+    // Any change to what the hash covers, ANALYZER_VERSION included, changes this value.
+    assert_eq!(
+        IndexDefinition::text(1, AnalyzerConfig::default()).definition_id(),
+        GOLDEN_DEFINITION_ID
+    );
+    // Same number of stop words, one different.
+    let mut swapped = AnalyzerConfig::default();
+    swapped.stop_words.remove("the");
+    swapped.stop_words.insert("zzz".into());
+    assert_eq!(
+        swapped.stop_words.len(),
+        AnalyzerConfig::default().stop_words.len()
+    );
+    assert_ne!(
+        IndexDefinition::text(1, swapped).definition_id(),
+        GOLDEN_DEFINITION_ID
+    );
+}
+
+const GOLDEN_DEFINITION_ID: u64 = 6_211_449_241_953_352_902;
+
+#[test]
+fn hybrid_over_several_segments_with_dead_revisions_is_rrf_of_live_lists() {
+    use thoth_engine::vector::VectorIndex;
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let mut d = deriver_for(&h, &shard, &s);
+    for round in 0..3u32 {
+        let mut batch: Vec<RecordBody> = (0..12u32)
+            .map(|i| {
+                let v = [(i + round) as f32, round as f32, 0.0, 1.0];
+                vector_doc(
+                    i,
+                    v,
+                    &format!("fox r{round} {}", WORDS[i as usize % 5]),
+                    "red",
+                )
+            })
+            .collect();
+        batch.push(delete(&format!("pk-{}", round * 4)));
+        append(&shard, &format!("op-{round}"), batch).unwrap();
+        seal_now(&h, &shard);
+        derive_all(&mut d);
+    }
+    assert!(shard.pin().manifest().segments.len() >= 3);
+    let index = VectorIndex::open(&shard, vector_def(), &h.config).unwrap();
+    let view = shard.search_view();
+    let k = 10;
+    let text = Query {
+        text: Some(text_query("fox quick r1", &[(BODY, 1.0)])),
+        top_k: k,
+        ..Default::default()
+    };
+    let bm25 = keys(&s.search(&view, &text).unwrap().hits);
+    let nearest: Vec<DocKey> = index
+        .search(&view, &[3.0, 1.0, 0.0, 1.0], k)
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let want = thoth_engine::hybrid::rrf(&[&bm25, &nearest], h.config.search.rrf_k, k);
+    let hybrid = Query {
+        text: text.text.clone(),
+        ..vector_query(&index, vec![3.0, 1.0, 0.0, 1.0], k)
+    };
+    let got: Vec<(DocKey, f64)> = s
+        .search(&view, &hybrid)
+        .unwrap()
+        .hits
+        .iter()
+        .map(|h| (h.doc_key, h.score))
+        .collect();
+    assert_eq!(got, want);
+    let live = filter_reference(&shard, None);
+    assert!(
+        got.iter().all(|(key, _)| live.contains(key)),
+        "only live Revisions"
+    );
+    assert!(!bm25.is_empty() && nearest.len() == k);
+}
