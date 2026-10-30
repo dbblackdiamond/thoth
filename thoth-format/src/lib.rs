@@ -19,6 +19,7 @@ mod projection;
 mod record;
 mod rowset;
 mod scan;
+mod tombstones;
 mod vectors;
 
 pub use doc_key::DocKey;
@@ -48,4 +49,8 @@ pub use record::{
 };
 pub use rowset::{RowsetFooter, RowsetMap, RowsetVerifier, RowsetWriter};
 pub use scan::{scan_frames, FrameScan, Tail};
+pub use tombstones::{
+    decode_tombstone_block, encode_tombstones, TombstoneBlockRef, TombstoneDirectory,
+    TombstoneWriter,
+};
 pub use vectors::{VectorLayout, VectorProjection, VectorRow};
