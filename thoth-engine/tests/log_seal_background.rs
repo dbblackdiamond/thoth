@@ -481,7 +481,7 @@ fn hold_next_seal(h: &Harness, shard: &Shard, fs: &HookFs, op: &str) {
 fn first_pack(shard: &Shard) -> u64 {
     append_n(shard, 0..12);
     shard.settle_seals().unwrap();
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(shard, &seal_config());
     shard.packs()[0].pack_id
 }
 
@@ -774,7 +774,7 @@ fn a_parked_reservation_is_served_before_the_next_size_rotation_under_backpressu
         i += 1;
         shard.settle_seals().unwrap();
     }
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let inputs: Vec<u64> = shard.packs().iter().take(2).map(|p| p.pack_id).collect();
     // Hold every seal; rotate once so a seal is in flight; leave a Batch in the new log, so the
     // reservation parks.

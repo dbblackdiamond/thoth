@@ -426,7 +426,7 @@ mod follow_review {
             before.as_deref().is_some_and(|v| v.starts_with("Some")),
             "{before:?}"
         );
-        shard.flush_pk_directory().unwrap();
+        flush_for_compaction(&shard, &h.config);
         let first_pack = shard.packs()[0].pack_id;
         shard.compact_packs(&[first_pack]).unwrap();
         let seg0 = old.manifest().segments[0].rowset_id;

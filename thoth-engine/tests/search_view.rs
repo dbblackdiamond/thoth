@@ -65,7 +65,7 @@ fn an_old_view_reads_compacted_inputs_without_caching_them() {
     seal_now(&h, &shard);
     append(&shard, "2", vec![put("c", &[0xa0])]).unwrap();
     seal_now(&h, &shard);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let a = shard.get(b"a").unwrap().unwrap().doc_key;
     let view = shard.search_view_latest();
     let input = shard.packs()[0].clone();

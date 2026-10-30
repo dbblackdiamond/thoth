@@ -596,7 +596,7 @@ fn candidates_compaction_dropped_are_dead_and_search_still_matches_brute_force()
         .collect();
     ingest(&h, &shard, &far);
     model.extend(far);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     shard.compact_packs(&[first.pack_id]).unwrap();
     assert_ne!(
         shard.packs()[0].pack_id,

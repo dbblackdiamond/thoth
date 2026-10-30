@@ -63,7 +63,7 @@ fn setup(h: &Harness, fs: Arc<dyn Fs>, empty_active: bool) -> (Shard, Vec<PackIn
         h.clock.advance(h.config.log.seal_age);
         eventually("an age seal", || shard.packs().len() > n);
     }
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     // Seals run in the background: none may still be in flight once the faults are armed.
     shard.settle_seals().unwrap();
     let packs = shard.packs();
@@ -107,7 +107,7 @@ fn check(h: &Harness, fs: Arc<dyn Fs>, inputs: &[PackInfo], before: &Gets, what:
         "{what}: the old or the new Pack set, not a mix: {covering:?} vs {old:?}"
     );
     // The system keeps working: another compaction of the same range runs.
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let range: Vec<PackInfo> = packs.into_iter().filter(|p| p.last_seq <= end).collect();
     compact(&shard, &range);
     assert_eq!(

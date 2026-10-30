@@ -1,4 +1,4 @@
-//! Canonical compaction (ADR-0005): seq-adjacent Packs at or below `pk_directory_seq` are
+//! Canonical compaction (ADR-0005): seq-adjacent Packs at or below the compaction horizon are
 //! rewritten without their Dead revisions, published through the writer, and the inputs are
 //! retained until unpinned. `get` of every Primary key is identical before and after, across
 //! reopens and power cuts, and the Packs keep covering one gapless Seq range.
@@ -12,6 +12,7 @@ use thoth_engine::log::{
     metric_names, CompactionOutcome, CompactionReport, LogError, PackInfo, Shard,
 };
 use thoth_engine::telemetry::Telemetry;
+use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
 use thoth_format::{LogRecord, RecordBody, NO_PUT_SEQ};
 
 fn compaction_config() -> EngineConfig {
@@ -133,7 +134,7 @@ fn compaction_drops_dead_revisions_and_every_get_is_unchanged() {
     let telemetry = Telemetry::new();
     let shard = telemetry.in_scope(|| h.open_real());
     write_rounds(&shard, 0..4);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let before = gets(&shard);
     let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
     assert!(inputs.len() >= 4, "the scenario seals several Packs");
@@ -199,7 +200,7 @@ fn a_delete_by_id_is_carried_unless_the_oldest_pack_is_in_the_merge_and_a_rebuil
     append(&shard, "o", vec![put("other", b"x")]).unwrap();
     append(&shard, "d", vec![delete("victim")]).unwrap();
     age_seal(&h, &shard);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let packs = shard.packs();
     assert_eq!(packs.len(), 2);
 
@@ -221,7 +222,7 @@ fn a_delete_by_id_is_carried_unless_the_oldest_pack_is_in_the_merge_and_a_rebuil
     );
 
     // With the oldest Pack in the merge, the Put and its tombstone both go.
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let packs = shard.packs();
     compacted(shard.compact_packs(&ids(&packs[..2])));
     assert_eq!(records_of(&shard, "victim"), (0, 0), "both dropped");
@@ -251,7 +252,7 @@ fn inputs_past_pk_directory_seq_or_not_seq_adjacent_are_refused() {
     };
     refused(shard.compact_packs(&ids(&packs)));
     assert_eq!(shard.compact().unwrap(), CompactionOutcome::Idle);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     refused(shard.compact_packs(&[packs[0].pack_id, packs[2].pack_id]));
     refused(shard.compact_packs(&[packs[1].pack_id, packs[0].pack_id]));
     refused(shard.compact_packs(&[999_999]));
@@ -268,7 +269,7 @@ fn the_dead_fraction_trigger_compacts_mostly_dead_packs_even_after_a_reopen() {
     write_rounds(&shard, 0..1);
     age_seal(&h, &shard);
     let first_round = ids(&shard.packs());
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     assert_eq!(
         shard.compact().unwrap(),
         CompactionOutcome::Idle,
@@ -283,7 +284,7 @@ fn the_dead_fraction_trigger_compacts_mostly_dead_packs_even_after_a_reopen() {
     // The counts are persisted with each seal's manifest.
     drop(shard);
     let shard = h.open_real();
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let mut compacted_ids = Vec::new();
     while let CompactionOutcome::Compacted(report) = shard.compact().unwrap() {
         assert_eq!(report.inputs.len(), 1, "one Pack per dead-fraction run");
@@ -315,7 +316,7 @@ fn the_small_pack_trigger_merges_runs_of_small_packs_capped_at_the_trigger_count
         .unwrap();
         age_seal(&h, &shard);
     }
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let packs = shard.packs();
     let before = gets_of(&shard, 6);
     let report = compacted(shard.compact());
@@ -351,7 +352,7 @@ fn a_pinned_reader_keeps_reading_the_inputs_during_and_after_compaction() {
     let h = harness_with(compaction_config());
     let shard = Arc::new(h.open_real());
     write_rounds(&shard, 0..4);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let history = replayed(&shard);
     let before = gets(&shard);
     let inputs = shard.packs();
@@ -423,7 +424,7 @@ fn a_wholly_dead_expired_input_leaves_a_footer_only_pack_that_keeps_seq_coverage
     let dead = shard.packs();
     write_rounds(&shard, 1..2);
     age_seal(&h, &shard);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let before = gets(&shard);
 
     // Inside retention the framing stays: the Operation directory rebuild needs the Op ids.
@@ -480,7 +481,7 @@ fn a_compaction_that_does_not_fit_the_pool_backs_off_then_lets_others_run_withou
     )
     .unwrap();
     age_seal(&h, &shard);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     // Dead fractions: the big Pack 1.0, the x/y Pack 0.5, the last one 0.
     let before = shard.packs();
     assert_eq!(before.len(), 3);
@@ -524,7 +525,7 @@ fn a_compaction_that_does_not_fit_the_pool_backs_off_then_lets_others_run_withou
     let mut h = h;
     h.config = config;
     let shard = h.open_real();
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let report = compacted(shard.compact_packs(&[before[0].pack_id]));
     assert_eq!(report.dead_puts, 1);
     assert!(
@@ -582,7 +583,7 @@ fn the_sampled_dead_fraction_estimates_a_pack_within_tolerance() {
             .unwrap();
         }
         age_seal(&h, &shard);
-        shard.flush_pk_directory().unwrap();
+        flush_for_compaction(&shard, &h.config);
         match shard.compact().unwrap() {
             CompactionOutcome::Compacted(r) => {
                 assert_eq!(r.inputs, vec![first.pack_id]);
@@ -620,7 +621,7 @@ fn the_background_worker_compacts_once_a_trigger_fires() {
     // Nothing is eligible until the PK directory's runs are durable.
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert_eq!(shard.packs(), packs);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     eventually("a background compaction", || {
         shard.packs().iter().any(|p| !packs.contains(p))
     });
@@ -656,12 +657,14 @@ fn compaction_publishing_concurrently_with_ingest_and_seals_keeps_every_get_exac
     let telemetry = Telemetry::new();
     let shard = Arc::new(telemetry.in_scope(|| h.open_real()));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Keeps pk_directory_seq close behind, so the background worker always has inputs.
+    // Keeps the compaction horizon close behind, so the background worker always has inputs.
     let flusher = {
-        let (shard, stop) = (shard.clone(), stop.clone());
+        let (shard, stop, config) = (shard.clone(), stop.clone(), h.config.clone());
         std::thread::spawn(move || {
+            let mut w = VisibilityWorker::new(&shard, None, config).unwrap();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 shard.flush_pk_directory().unwrap();
+                while w.step(&shard).unwrap() != VisibilityStep::Idle {}
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         })
@@ -706,7 +709,7 @@ fn an_output_never_splits_after_the_last_batch_into_an_empty_range() {
         .collect();
     append(&shard, "big", vec![put("big", &big)]).unwrap();
     eventually("a size seal", || !shard.packs().is_empty());
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let input = shard.packs()[0].clone();
     let report = compacted(shard.compact_packs(&[input.pack_id]));
     for o in &report.outputs {
@@ -806,7 +809,7 @@ fn gc_between_the_outputs_renames_and_their_publish_leaves_them_alone() {
     });
     let shard = Arc::new(h.open(fs.clone()));
     write_rounds(&shard, 0..3);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     let before = gets(&shard);
     let inputs = ids(&shard.packs());
     let run = {
@@ -831,7 +834,7 @@ fn compacted_inputs_leave_the_read_caches_so_gc_leaves_no_handle_on_their_delete
     let h = harness_with(compaction_config());
     let shard = h.open(unsynced_fs());
     write_rounds(&shard, 0..4);
-    shard.flush_pk_directory().unwrap();
+    flush_for_compaction(&shard, &h.config);
     drop(shard);
     let fs = Arc::new(ReadCountingFs::default());
     let telemetry = Telemetry::new();
@@ -882,7 +885,7 @@ fn a_manifest_fallback_adopts_by_seq_continuity_never_a_compaction_output() {
         });
         let shard = Arc::new(h.open(fs.clone()));
         write_rounds(&shard, 0..4);
-        shard.flush_pk_directory().unwrap();
+        flush_for_compaction(&shard, &h.config);
         let before = gets(&shard);
         let inputs = shard.packs();
         // A Batch in the active log, so the reservation rotates it rather than only replacing it.
@@ -993,7 +996,7 @@ fn a_manifest_fallback_after_a_partly_installed_spare_id_output_still_opens() {
             }
         }
         shard.settle_seals().unwrap();
-        shard.flush_pk_directory().unwrap();
+        flush_for_compaction(&shard, &h.config);
         // Run 1 leaves spare ids, which are below every Pack sealed after its reservation.
         let first: Vec<u64> = shard.packs().iter().take(4).map(|p| p.pack_id).collect();
         compacted(shard.compact_packs(&first));
@@ -1013,7 +1016,7 @@ fn a_manifest_fallback_after_a_partly_installed_spare_id_output_still_opens() {
             shard.settle_seals().unwrap();
         }
         let sealed = shard.packs().last().unwrap().clone();
-        shard.flush_pk_directory().unwrap();
+        flush_for_compaction(&shard, &h.config);
         let before = keys(&shard);
         // Run 2 compacts it into spare ids: a power cut lands between its outputs' renames.
         fault.arm_crash_point("compaction.pack_renamed");
