@@ -10,9 +10,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use thoth_engine::fs::{FaultFs, Fs, OpKind};
-use thoth_engine::log::Shard;
+use thoth_engine::log::{LogError, Shard};
 use thoth_engine::search::{Filter, FilterValue, Searcher};
-use thoth_engine::visibility::{submit_delete_job, VisibilityStep, VisibilityWorker};
+use thoth_engine::visibility::{
+    submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
+};
 use thoth_format::{encode_payload, DocKey, PayloadEncoding, Put, RecordBody};
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -333,4 +335,87 @@ fn a_failed_write_while_publishing_a_generation_publishes_nothing_and_a_reopen_r
         }
     }
     assert!(failed >= 6, "faults fired in {failed} cases");
+}
+
+/// Review D3: a power cut after a generation is published but before the `vis` keyspace is
+/// applied leaves `vis` behind the manifest, and the reopened worker replays that range from
+/// the log. A compaction run in between must keep every Put the replay needs: if it dropped
+/// X1 (dead by the PK directory once X2 is durable there), the replay would never map pk-x to
+/// X1, consuming X2 would exclude nothing, and Snapshot search would hold pk-x twice.
+#[test]
+fn compaction_between_a_cut_and_the_workers_replay_keeps_what_the_replay_needs() {
+    let h = harness_with(search_config(64));
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let shard = h.try_open(fault.clone()).unwrap();
+    append(&shard, "a", vec![doc("pk-x", "red"), doc("pk-y", "red")]).unwrap();
+    seal_now(&h, &shard);
+    let x1 = shard.get(b"pk-x").unwrap().unwrap().doc_key;
+    fault.arm_crash_point_at("visibility.published", 1);
+    let s = Arc::new(searcher(&h, &shard));
+    let mut w = VisibilityWorker::new(&shard, Some(s), h.config.clone()).unwrap();
+    assert!(w.step(&shard).is_err() && fault.crashed());
+    drop((w, shard));
+
+    let shard = h.try_open(fault.recover()).unwrap();
+    let m = shard.pin().manifest().clone();
+    assert!(
+        m.derived_checkpoints.visibility_seq >= x1.put_seq,
+        "the generation consuming X1 was published before the cut"
+    );
+    append(&shard, "b", vec![doc("pk-x", "blue")]).unwrap();
+    seal_now(&h, &shard);
+    shard.flush_pk_directory().unwrap();
+    let x2 = shard.get(b"pk-x").unwrap().unwrap().doc_key;
+    let packs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    // Refused or partial is fine; dropping X1 before the replay is not.
+    let early = shard.compact_packs(&packs);
+    eprintln!("compaction before the replay: {early:?}");
+    work(&h, &shard, &|| false).unwrap();
+    // Index X2, so X1's deferred exclusion counts, and let the worker activate it.
+    let s = Arc::new(searcher(&h, &shard));
+    let mut d = deriver_for(&h, &shard, &s);
+    while d.step().unwrap() != thoth_engine::derived::Step::Idle {}
+    let mut w = VisibilityWorker::new(&shard, Some(s), h.config.clone()).unwrap();
+    while w.step(&shard).unwrap() != VisibilityStep::Idle {}
+    let view = shard.search_view();
+    assert!(view.is_current(x2).unwrap());
+    assert!(
+        !view.is_current(x1).unwrap(),
+        "X1 resurrected next to X2: the replay missed a Put compaction dropped"
+    );
+    // Caught up and durable: the same compaction may now drop X1, and nothing changes.
+    shard.compact_packs(&packs).unwrap();
+    let view = shard.search_view();
+    assert!(view.is_current(x2).unwrap() && !view.is_current(x1).unwrap());
+}
+
+/// The `vis` keyspace is applied only after its generation is durable, so one ahead of the
+/// manifest means the manifest went back (damage, a restored copy). Rebuilding it from the log
+/// would miss the Puts compaction has dropped since, so the worker refuses to start instead.
+#[test]
+fn a_visibility_directory_ahead_of_the_manifest_is_refused_never_rebuilt() {
+    let mut c = search_config(64);
+    c.visibility.step_records = 2;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open(unsynced_fs());
+    let docs = (0..4).map(|i| doc(&format!("pk-{i}"), "red")).collect();
+    append(&shard, "a", docs).unwrap();
+    let seq = |s: &Shard| s.pin().manifest().derived_checkpoints.visibility_seq;
+    let mut w = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    w.step(&shard).unwrap();
+    let (first, current) = (seq(&shard), std::fs::read(h.root.join("CURRENT")).unwrap());
+    while w.step(&shard).unwrap() != VisibilityStep::Idle {}
+    assert!(seq(&shard) > first);
+    drop((w, shard));
+    // The manifest goes back a generation; `vis` stays applied through the later one.
+    std::fs::write(h.root.join("CURRENT"), current).unwrap();
+    let shard = h.open(unsynced_fs());
+    assert_eq!(seq(&shard), first);
+    let r = VisibilityWorker::new(&shard, None, h.config.clone());
+    assert!(
+        matches!(r, Err(VisibilityError::Log(LogError::Inconsistent { .. }))),
+        "{:?}",
+        r.err()
+    );
 }
