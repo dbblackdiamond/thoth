@@ -10,7 +10,7 @@ use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
-use thoth_engine::log::Shard;
+use thoth_engine::log::{AppendError, LogError, Shard, RESERVED_OP_ID_PREFIX};
 use thoth_engine::search::{Filter, FilterValue, Query, Searcher};
 use thoth_engine::visibility::{
     submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
@@ -926,4 +926,102 @@ fn payload_resolution_never_passes_the_cut() {
     t.index();
     run(&mut w, &t.shard);
     assert_eq!(t.search_all(), [t.key("pk-b")], "pk-b shows once indexed");
+}
+
+/// Review D3: compaction keeps every Put the visibility worker has not durably consumed, so a
+/// lagging worker, or one replaying after a crash, still reads each Put it must exclude.
+#[test]
+fn compaction_never_drops_puts_the_visibility_worker_has_not_durably_consumed() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "red")]).unwrap();
+    t.index();
+    let a1 = t.key("pk-a");
+    // A2 kills A1 and the PK directory durably says so, but the worker has consumed neither.
+    append(&t.shard, "b", vec![doc("pk-a", "blue")]).unwrap();
+    t.index();
+    t.shard.flush_pk_directory().unwrap();
+    let a2 = t.key("pk-a");
+    let packs: Vec<u64> = t.shard.packs().iter().map(|p| p.pack_id).collect();
+    assert!(
+        matches!(
+            t.shard.compact_packs(&packs),
+            Err(LogError::CompactionRefused(_))
+        ),
+        "A1 is dead by the PK directory, but the worker has yet to read it"
+    );
+    let mut w = t.worker();
+    t.finish(&mut w);
+    let want = BTreeSet::from([a2, t.key("pk-b")]);
+    assert_eq!(t.search_all().into_iter().collect::<BTreeSet<_>>(), want);
+    assert!(!visible(&t.shard, [a1]).contains(&a1));
+    // Consumed durably: now compaction may drop A1, and nothing changes.
+    t.shard.compact_packs(&packs).unwrap();
+    assert_eq!(t.search_all().into_iter().collect::<BTreeSet<_>>(), want);
+}
+
+fn tagged(tag: &str) -> Filter {
+    Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text(tag.into()),
+    }
+}
+
+/// Review M3: client Batches cannot take the engine's Op id prefix, so a client Op id named
+/// like a job's append neither dedupes onto it nor stalls the job.
+#[test]
+fn client_batches_may_not_take_the_engines_op_id_prefix() {
+    let t = setup();
+    let reserved = [RESERVED_OP_ID_PREFIX, b"delete-job-1"].concat();
+    assert!(matches!(
+        block_on(t.shard.append_batch(reserved, vec![doc("pk-a", "red")])),
+        Err(AppendError::ReservedOpId)
+    ));
+    append(&t.shard, "delete-job-1", vec![doc("pk-a", "red")]).unwrap();
+    append(&t.shard, "delete-job-1-done", vec![doc("pk-b", "blue")]).unwrap();
+    t.submit(1, &red());
+    let mut w = t.worker();
+    t.finish(&mut w);
+    assert_eq!(t.search_all(), [t.key("pk-b")]);
+}
+
+/// Review M2: the cut is the Seq just before the command, so a retry after other commits is
+/// the same Batch and returns the first Ack; another filter under the job id is a conflict.
+#[test]
+fn a_delete_job_retried_after_other_commits_returns_its_first_ack() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    let submit = |f: &Filter| block_on(submit_delete_job(&t.shard, &t.h.config, 7, f));
+    let first = submit(&red()).unwrap();
+    append(&t.shard, "b", vec![doc("pk-b", "red")]).unwrap();
+    assert_eq!(submit(&red()).unwrap(), first);
+    assert!(submit(&tagged("blue")).is_err());
+    let mut w = t.worker();
+    t.finish(&mut w);
+    assert_eq!(
+        t.search_all(),
+        [t.key("pk-b")],
+        "pk-b came after the command"
+    );
+}
+
+/// Review M4: a job whose predicate the worker can no longer read is aborted, never resolved
+/// and never blocking: the jobs after it run.
+#[test]
+fn a_job_whose_predicate_no_longer_decodes_aborts_and_the_next_job_runs() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.submit(1, &Filter::Or(vec![red(), tagged("blue")]));
+    t.submit(2, &red());
+    let mut tight = t.h.config.clone();
+    tight.text_index.max_filter_leaves = 1;
+    tight.validate().unwrap();
+    let mut w = VisibilityWorker::new(&t.shard, Some(Arc::clone(&t.searcher)), tight).unwrap();
+    let steps = t.finish(&mut w);
+    assert!(
+        steps
+            .iter()
+            .any(|s| matches!(s, VisibilityStep::Aborted { job_id: 1, .. })),
+        "{steps:?}"
+    );
+    assert_eq!(t.search_all(), [t.key("pk-b")], "job 1 deleted nothing");
 }
