@@ -34,6 +34,8 @@ vector:
   training_sample_vectors: 8192       # 32 MiB of 1024-dim samples
   kmeans_iterations: 10
   sq8_clip_fraction: 0.001            # quantiles SQ8 spans: outliers clip to the ends
+  exact_filter_max_docs: 4096         # a filter this selective is searched exactly...
+  exact_filter_max_decode_bytes: 67108864 # ...if its raw-vector chunks decode within 64 MiB
 search:
   rrf_k: 60
   freshness_target: 30s
