@@ -106,12 +106,14 @@ impl IndexBuildPool {
 
     /// Waits up to `timeout` for `bytes`, served in arrival order before any later
     /// `try_reserve`, so a worker that backed off is not starved by a busy one.
+    /// Gives up early when `cancel` is notified.
     pub(crate) fn reserve_within(
         &self,
         bytes: u64,
         timeout: std::time::Duration,
+        cancel: Option<&tokio::sync::Notify>,
     ) -> Option<Reservation> {
-        let permit = self.0.acquire_within(bytes, timeout)?;
+        let permit = self.0.acquire_within(bytes, timeout, cancel)?;
         Some(Reservation {
             permit: Some(permit),
             pool: self.0.clone(),
@@ -241,7 +243,7 @@ impl Deriver {
             );
             shard.publish(ManifestDelta {
                 derived_rollback: rollback,
-                remove_codebooks: lost_codebooks,
+                lose_codebooks: lost_codebooks,
                 ..Default::default()
             })?;
             metrics.rollbacks.increment(1);
@@ -749,21 +751,21 @@ impl Deriver {
 }
 
 /// What a Deriver repairs at start so that every file the manifest references exists:
-/// Codebooks whose file is missing leave the manifest, and derived state rolls back to just
+/// Codebooks whose file is missing are marked lost, and derived state rolls back to just
 /// before the first Segment whose Rowset or index files are missing, that holds a Projection
 /// chunk with a missing file, or whose index files were built against a missing Codebook.
-fn repair(m: &Manifest, exists: impl Fn(&str) -> bool) -> (Option<u64>, Vec<u64>) {
-    let lost: Vec<u64> = m
+fn repair(m: &Manifest, exists: impl Fn(&str) -> bool) -> (Option<u64>, Vec<(u64, u64)>) {
+    let lost: Vec<(u64, u64)> = m
         .codebooks
         .iter()
-        .filter(|c| !exists(&c.path()))
-        .map(|c| c.definition_id)
+        .filter(|c| !c.lost && !exists(&c.path()))
+        .map(|c| (c.definition_id, c.version))
         .collect();
     let segment_ok = |s: &SegmentInfo| {
         exists(&rowset_path(s.rowset_id))
             && s.indexes.iter().all(|i| {
                 i.files.iter().all(|f| exists(f))
-                    && (i.files.is_empty() || !lost.contains(&i.definition_id))
+                    && (i.files.is_empty() || !lost.iter().any(|&(d, _)| d == i.definition_id))
             })
             && m.projections
                 .iter()
@@ -984,6 +986,8 @@ struct Control {
 /// its Shard.
 pub struct DerivedWorker {
     control: Arc<(Mutex<Control>, Condvar)>,
+    /// Ends a wait for a share early, so pause and drop return promptly.
+    wake: Arc<tokio::sync::Notify>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -994,6 +998,8 @@ fn lock(m: &Mutex<Control>) -> std::sync::MutexGuard<'_, Control> {
 impl DerivedWorker {
     pub fn start(mut deriver: Deriver, config: &EngineConfig) -> Self {
         let control: Arc<(Mutex<Control>, Condvar)> = Arc::default();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let w = Arc::clone(&wake);
         let (poll, backoff) = (
             config.projection.poll_interval,
             config.projection.backoff_interval,
@@ -1023,7 +1029,7 @@ impl DerivedWorker {
                     s.busy = true;
                     drop(s);
                     let reservation = if std::mem::take(&mut queue_for_share) {
-                        match deriver.pool.reserve_within(share, backoff) {
+                        match deriver.pool.reserve_within(share, backoff, Some(&w)) {
                             Some(r) => Some(r),
                             None => {
                                 lock(state).busy = false;
@@ -1075,6 +1081,7 @@ impl DerivedWorker {
             .expect("spawning the derived worker");
         Self {
             control,
+            wake,
             thread: Some(thread),
         }
     }
@@ -1084,6 +1091,8 @@ impl DerivedWorker {
         let (state, cv) = &*self.control;
         let mut s = lock(state);
         s.paused = true;
+        // A wait for a share ends at once; a step in progress is waited for.
+        self.wake.notify_one();
         while s.busy {
             s = cv.wait(s).unwrap_or_else(|p| p.into_inner());
         }
@@ -1101,6 +1110,7 @@ impl Drop for DerivedWorker {
         let (state, cv) = &*self.control;
         lock(state).stop = true;
         cv.notify_all();
+        self.wake.notify_one();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

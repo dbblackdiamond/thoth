@@ -403,3 +403,81 @@ fn a_rowset_without_its_segment_is_refused() {
     );
     assert!(reason.contains("exactly one Segment"), "{reason}");
 }
+
+fn cb(version: u64) -> thoth_engine::manifest::CodebookInfo {
+    thoth_engine::manifest::CodebookInfo {
+        definition_id: 77,
+        field_id: 100,
+        version,
+        crc32c: version as u32,
+        lost: false,
+    }
+}
+
+#[test]
+fn losing_a_codebook_never_drops_a_newer_install() {
+    let d = dir();
+    let s = sealed(&d, Arc::new(RealFs));
+    s.publish(ManifestDelta {
+        add_codebooks: vec![cb(1)],
+        ..Default::default()
+    })
+    .unwrap();
+    // A Deriver pinned v1 and found its file missing; an install of v2 lands first.
+    s.publish(ManifestDelta {
+        add_codebooks: vec![cb(2)],
+        ..Default::default()
+    })
+    .unwrap();
+    let m = s
+        .publish(ManifestDelta {
+            lose_codebooks: vec![(77, 1)],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        m.codebooks,
+        vec![cb(2)],
+        "the newer Codebook stays, not lost"
+    );
+    assert_eq!(m.codebook(77), Some(&cb(2)));
+}
+
+#[test]
+fn a_lost_codebook_keeps_its_version_as_the_floor() {
+    let d = dir();
+    let s = sealed(&d, Arc::new(RealFs));
+    s.publish(ManifestDelta {
+        add_codebooks: vec![cb(3)],
+        ..Default::default()
+    })
+    .unwrap();
+    let m = s
+        .publish(ManifestDelta {
+            lose_codebooks: vec![(77, 3)],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        m.codebook(77),
+        None,
+        "a lost Codebook is none to builds and searches"
+    );
+    assert_eq!(m.codebook_version_floor(77), 3);
+    for v in [1, 3] {
+        conflict(
+            s.publish(ManifestDelta {
+                add_codebooks: vec![cb(v)],
+                ..Default::default()
+            }),
+            "a version at or below the lost one",
+        );
+    }
+    let m = s
+        .publish(ManifestDelta {
+            add_codebooks: vec![cb(4)],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m.codebook(77), Some(&cb(4)));
+}
