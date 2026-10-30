@@ -184,7 +184,7 @@ pub(crate) struct Shared {
     /// The visibility worker's lagging PK directory (`visibility`).
     pub vis: fjall::Keyspace,
     /// Each Segment's excluded put_seqs per visibility generation: `memory.query_bytes`.
-    pub(crate) visibility_cache: cache::Lru<(u64, u64), view::Excluded>,
+    pub(crate) visibility_cache: cache::Lru<(u64, u64, u64), view::Excluded>,
     pub manifests: Arc<ManifestStore>,
     /// Leads this Shard's keys in the Engine's block and `.dir` caches.
     cache_tag: u64,

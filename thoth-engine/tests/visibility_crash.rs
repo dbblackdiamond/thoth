@@ -73,7 +73,7 @@ fn template() -> Harness {
             break;
         }
     }
-    block_on(submit_delete_job(&shard, &s, 9, &red())).unwrap();
+    block_on(submit_delete_job(&shard, &h.config, 9, &red())).unwrap();
     h
 }
 
@@ -128,7 +128,7 @@ fn work(h: &Harness, shard: &Shard, cut: &dyn Fn() -> bool) -> Result<(), String
         VisibilityWorker::new(shard, Some(Arc::clone(&s)), h.config.clone()).map_err(|x| e(&x))?;
     for _ in 0..200 {
         match w.step(shard).map_err(|x| e(&x))? {
-            VisibilityStep::Idle | VisibilityStep::Waiting { .. } => {
+            VisibilityStep::Idle => {
                 let m = shard.pin().manifest().clone();
                 if m.visibility.pending_jobs.is_empty()
                     && m.derived_checkpoints.visibility_seq >= shard.committed_seq()
