@@ -123,13 +123,13 @@ impl IvfBuild {
 impl SegmentIndexBuild for IvfBuild {
     fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
         let def = &self.index.def;
-        let Some(v) = canonical_vector(&put.vectors, def.field_id, def.dims) else {
+        let Some(v) = canonical_vector(&put.vectors, def) else {
             return Ok(());
         };
-        let list = &mut self.lists[self.codebook.assign(v) as usize];
+        let list = &mut self.lists[self.codebook.assign(&v) as usize];
         let before = list.capacity();
         list.extend_from_slice(&ordinal.to_le_bytes());
-        self.codebook.quantize(v, list);
+        self.codebook.quantize(&v, list);
         self.held += list.capacity() - before;
         if self.held as u64 >= self.segment.memory_bytes / 2 {
             self.spill()?;

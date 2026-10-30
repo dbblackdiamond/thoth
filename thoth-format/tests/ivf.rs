@@ -175,7 +175,8 @@ fn a_checksummed_codebook_with_impossible_content_is_malformed() {
     // centroids 88, sq_min 104, sq_step 112.
     let nan = f32::NAN.to_le_bytes();
     let cases: &[(&str, Patches)] = &[
-        ("an unknown metric", &[(66, &[2])]),
+        ("an unknown metric", &[(66, &[4])]),
+        ("metric 0", &[(66, &[0])]),
         ("a reserved byte set", &[(67, &[1])]),
         ("a reserved word set", &[(84, &[1])]),
         ("version 0", &[(72, &[0])]),
@@ -607,5 +608,96 @@ proptest! {
             let _ = (c.assign(&q), c.nearest_lists(&q, 100), c.code_distance(&q, &code));
             prop_assert_eq!(Codebook::decode(&c.encode().unwrap()).unwrap(), c);
         }
+    }
+}
+
+#[test]
+fn codebooks_of_each_metric_round_trip_golden_bytes() {
+    for (fixture, metric, id) in [
+        ("codebook.hex", Metric::L2, 1),
+        ("codebook_inner_product.hex", Metric::InnerProduct, 2),
+        ("codebook_cosine.hex", Metric::Cosine, 3),
+    ] {
+        let bytes = golden(fixture);
+        assert_eq!(bytes[66], id, "{fixture}: the metric byte");
+        let c = sample_codebook().with_metric(metric);
+        assert_eq!(c.encode().unwrap(), bytes, "{fixture}");
+        let back = Codebook::decode(&bytes).unwrap();
+        assert_eq!((back.metric(), back.crc()), (metric, c.crc()), "{fixture}");
+        assert_eq!(Metric::from_id(id), Some(metric));
+    }
+    assert_ne!(
+        sample_codebook().crc(),
+        sample_codebook().with_metric(Metric::Cosine).crc(),
+        "the metric is part of the Codebook's identity"
+    );
+    assert_eq!(Metric::from_id(0), None);
+    assert_eq!(Metric::from_id(4), None);
+}
+
+#[test]
+fn each_metric_prepares_and_measures_vectors_smaller_nearer() {
+    let (q, near, far) = ([1.0f32, 0.0], [2.0f32, 0.1], [-1.0f32, 0.0]);
+    for m in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+        let p = |v: &[f32]| m.prepare(v).unwrap().into_owned();
+        let (q, near, far) = (p(&q), p(&near), p(&far));
+        assert!(m.distance(&q, &near) < m.distance(&q, &far), "{m:?}");
+    }
+    assert_eq!(Metric::L2.distance(&[1.0, 2.0], &[3.0, 2.0]), 4.0);
+    assert_eq!(
+        Metric::InnerProduct.distance(&[1.0, 2.0], &[3.0, 2.0]),
+        -7.0
+    );
+    // Cosine compares directions: a vector and its multiple are at distance 0.
+    let c = Metric::Cosine;
+    let (a, b) = (
+        c.prepare(&[3.0, 4.0]).unwrap(),
+        c.prepare(&[30.0, 40.0]).unwrap(),
+    );
+    assert!(c.distance(&a, &b).abs() < 1e-6);
+    assert_eq!(&a[..], &[0.6, 0.8]);
+    // A zero, overflowing or non-finite vector cannot be prepared.
+    assert!(c.prepare(&[0.0, 0.0]).is_none());
+    assert!(
+        c.prepare(&[f32::MAX, f32::MAX]).is_some(),
+        "the norm is taken in f64"
+    );
+    for m in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+        assert!(m.prepare(&[1.0, f32::NAN]).is_none(), "{m:?}");
+    }
+    assert!(Metric::L2.prepare(&[0.0, 0.0]).is_some());
+    assert!(Metric::InnerProduct.prepare(&[0.0, 0.0]).is_some());
+}
+
+proptest! {
+    /// Under every metric the code distance is the metric's distance to the dequantized
+    /// vector, and lists are assigned by the metric.
+    #[test]
+    fn code_distance_and_assignment_follow_the_metric(
+        m in prop_oneof![Just(Metric::L2), Just(Metric::InnerProduct), Just(Metric::Cosine)],
+        v in proptest::collection::vec(-1.0f32..1.0, 4),
+        q in proptest::collection::vec(-1.0f32..1.0, 4),
+        centroids in proptest::collection::vec(-1.0f32..1.0, 12),
+    ) {
+        let c = Codebook::new(
+            collection_header(), 1, 1, 4, centroids, vec![-1.0; 4], vec![2.0 / 255.0; 4],
+        ).unwrap().with_metric(m);
+        prop_assume!(m.prepare(&v).is_some() && m.prepare(&q).is_some());
+        let (v, q) = (m.prepare(&v).unwrap(), m.prepare(&q).unwrap());
+        let mut code = Vec::new();
+        c.quantize(&v, &mut code);
+        let exact = m.distance(&q, &c.dequantize(&code));
+        prop_assert!((c.code_distance(&q, &code) - exact).abs() <= 1e-4 * (1.0 + exact.abs()));
+        let best = (0..c.nlist())
+            .map(|l| match m {
+                Metric::InnerProduct => -c.centroid(l).iter().zip(&v[..]).map(|(a, b)| a * b).sum::<f32>(),
+                _ => l2_squared(&v, c.centroid(l)),
+            })
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+            .unwrap()
+            .0 as u32;
+        prop_assert_eq!(c.assign(&v), best);
+        prop_assert_eq!(c.nearest_lists(&v, 1)[0], best);
     }
 }

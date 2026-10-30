@@ -77,25 +77,26 @@ impl Searcher {
                         self.text(view, &segments, t, filters.as_deref(), prune, &mut ranked)?;
                         lists.push(ranked.into_hits().into_iter().map(|h| h.doc_key).collect());
                     }
-                    lists.push(nearest(
-                        view,
-                        &segments,
-                        v,
-                        filters.as_deref(),
-                        query.top_k,
-                    )?);
+                    let found = nearest(view, v, filters.as_deref(), query.top_k)?;
+                    let incomplete = found.incomplete;
+                    lists.push(found.hits.into_iter().map(|(key, _)| key).collect());
                     let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
                     let hits = crate::hybrid::rrf(&lists, self.rrf_k, query.top_k)
                         .into_iter()
                         .map(|(doc_key, score)| Hit { doc_key, score })
                         .collect();
-                    return Ok(Results { hits, freshness });
+                    return Ok(Results {
+                        hits,
+                        freshness,
+                        incomplete,
+                    });
                 }
             }
         }
         Ok(Results {
             hits: top.into_hits(),
             freshness,
+            incomplete: false,
         })
     }
 
@@ -468,36 +469,19 @@ fn below(upper: Bound<Number>, v: Number) -> bool {
     }
 }
 
-/// The vector clause's nearest `k` through `view`, nearest first, without those the filter
-/// excludes.
-///
-/// shortcut: the filter applies after the nearest `k` are found, so fewer than `k` may remain;
-/// filter-aware ANN is thoth-ng-ds2.34.
+/// The vector clause's nearest `k` through `view` among the filter's matches. The filter goes
+/// into the vector search, which answers few matches exactly and probes wider for many, so a
+/// selective filter never empties the list while matches exist.
 fn nearest(
     view: &SearchView,
-    segments: &[SegmentCtx<'_>],
     v: &super::VectorQuery,
     filters: Option<&[RoaringBitmap]>,
     k: usize,
-) -> Result<Vec<DocKey>, SearchError> {
-    let found = v.index.search(view, &v.vector, k)?;
-    let mut out = Vec::with_capacity(found.hits.len());
-    for (key, _) in found.hits {
-        let keep = match filters {
-            None => true,
-            Some(f) => {
-                let i = segments.partition_point(|s| s.info.last_seq < key.put_seq);
-                match segments.get(i).filter(|s| s.info.first_seq <= key.put_seq) {
-                    Some(s) => s.rowset.ordinal_of(key)?.is_some_and(|o| f[i].contains(o)),
-                    None => false,
-                }
-            }
-        };
-        if keep {
-            out.push(key);
-        }
-    }
-    Ok(out)
+) -> Result<crate::vector::VectorHits, SearchError> {
+    Ok(match filters {
+        Some(f) => v.index.search_filtered(view, &v.vector, k, f)?,
+        None => v.index.search(view, &v.vector, k)?,
+    })
 }
 
 /// Filter matches without a text clause: the first `k` live ones in DocKey order, score 0.

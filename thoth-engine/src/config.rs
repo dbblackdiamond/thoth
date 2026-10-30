@@ -291,6 +291,12 @@ pub struct VectorConfig {
     /// SQ8 spans each dimension between the sample's quantiles at this fraction and one minus
     /// it, so a few outliers do not widen every step. In `[0, 0.5)`.
     pub sq8_clip_fraction: f64,
+    /// A filtered vector search compares the raw vectors of every match exactly when the
+    /// filter matches at most this many DocKeys, instead of probing lists.
+    pub exact_filter_max_docs: u32,
+    /// A filtered vector search short of `k` hits widens its probe, doubling `nprobe`, up to
+    /// this many lists; still short, it reports `incomplete`. At least `nprobe`.
+    pub filtered_max_nprobe: u32,
 }
 
 impl Default for VectorConfig {
@@ -303,6 +309,8 @@ impl Default for VectorConfig {
             training_sample_vectors: 8192,
             kmeans_iterations: 10,
             sq8_clip_fraction: 0.001,
+            exact_filter_max_docs: 4096,
+            filtered_max_nprobe: 64,
         }
     }
 }
@@ -693,6 +701,11 @@ impl EngineConfig {
             || "must be at least vector.ivf_list_count".into(),
         )?;
         positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
+        require(
+            vec.filtered_max_nprobe >= vec.nprobe,
+            "vector.filtered_max_nprobe",
+            || "must be at least vector.nprobe".into(),
+        )?;
         require(
             (0.0..0.5).contains(&vec.sq8_clip_fraction),
             "vector.sq8_clip_fraction",
