@@ -1156,3 +1156,101 @@ fn the_shards_own_worker_hides_deletes_completes_jobs_and_lets_compaction_run() 
         lag(metric_names::VISIBILITY_LAG) == 0.0 && lag(metric_names::COMPACTION_HORIZON_LAG) == 0.0
     });
 }
+
+/// The lag gauges follow the committed log and the worker within a maintenance tick, with the
+/// Shard's own worker off: committed minus `visibility_seq` and minus the horizon (VG9).
+#[test]
+fn the_lag_gauges_follow_commits_and_steps() {
+    use thoth_engine::log::metric_names;
+    use thoth_engine::telemetry::Telemetry;
+    let h = harness_with(config());
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    let label = IDENTITY.label();
+    let lag = |name| {
+        telemetry
+            .snapshot()
+            .gauge(name, &[("shard", label.as_str())])
+            .unwrap()
+    };
+    append(
+        &shard,
+        "a",
+        (0..4).map(|i| doc(&format!("pk-{i}"), "red")).collect(),
+    )
+    .unwrap();
+    let committed = shard.committed_seq() as f64;
+    eventually("the writer's report", || {
+        lag(metric_names::VISIBILITY_LAG) == committed
+    });
+    assert_eq!(lag(metric_names::COMPACTION_HORIZON_LAG), committed);
+    let mut w = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    run(&mut w, &shard);
+    eventually("the worker caught up", || {
+        lag(metric_names::VISIBILITY_LAG) == 0.0
+    });
+    // The PK directory is not flushed yet: the horizon still lags.
+    assert_eq!(lag(metric_names::COMPACTION_HORIZON_LAG), committed);
+    shard.flush_pk_directory().unwrap();
+    eventually("the horizon caught up", || {
+        lag(metric_names::COMPACTION_HORIZON_LAG) == 0.0
+    });
+}
+
+/// A caller's worker steps from its own thread while the Shard's runs, under ingest: they take
+/// turns, so neither fails, and the generation excludes exactly the dead Revisions (VG9).
+#[test]
+fn a_callers_worker_and_the_shards_take_turns() {
+    let mut c = config();
+    c.visibility.interval = std::time::Duration::from_millis(1);
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = Arc::new(h.open_real());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let caller = {
+        let (shard, stop, config) = (shard.clone(), stop.clone(), h.config.clone());
+        std::thread::spawn(move || {
+            let mut steps = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut w = VisibilityWorker::new(&shard, None, config.clone()).unwrap();
+                for _ in 0..20 {
+                    w.step(&shard).unwrap();
+                    steps += 1;
+                }
+            }
+            steps
+        })
+    };
+    for i in 0..200 {
+        let op = format!("op-{i}");
+        let k = format!("pk-{}", i % 13);
+        let body = if i % 5 == 4 {
+            delete(&k)
+        } else {
+            doc(&k, "red")
+        };
+        append(&shard, &op, vec![body]).unwrap();
+        if i % 50 == 49 {
+            seal_now(&h, &shard);
+        }
+    }
+    eventually("the workers catch up", || {
+        shard.pin().manifest().derived_checkpoints.visibility_seq == shard.committed_seq()
+    });
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(join_within(caller, "the caller's worker") > 0);
+    // Index everything so deferred exclusions count, then let the Shard's worker activate them.
+    seal_now(&h, &shard);
+    let s = searcher(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    eventually("the deferred runs activate", || {
+        let m = shard.pin().manifest().clone();
+        m.visibility
+            .deferred
+            .iter()
+            .all(|d| d.activate_at > m.segment_coverage())
+    });
+    let all = puts(&shard);
+    let live: BTreeSet<DocKey> = all.iter().filter(|(_, c)| *c).map(|(k, _)| *k).collect();
+    assert_eq!(visible(&shard, all.iter().map(|(k, _)| *k)), live);
+}
