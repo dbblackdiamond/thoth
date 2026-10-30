@@ -14,6 +14,7 @@ mod ivf;
 pub mod limits;
 mod pack;
 mod payload;
+mod positioned;
 mod postings;
 mod projection;
 mod record;
@@ -36,11 +37,14 @@ pub use index::{
 pub use ivf::{l2_squared, Codebook, IvfDirectory, IvfFooter, IvfList, IvfListsWriter, Metric};
 pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload, validate_payload};
+pub use positioned::RowError;
 pub use postings::{
     block_count, block_postings, decode_postings_block, decode_skip_table, encode_postings,
     skip_table_bytes, skip_table_len, Posting, PostingsWriter, SkipEntry, SKIP_ENTRY_LEN,
 };
-pub use projection::{FieldProjection, Projected, ProjectedValue, TAG_F32_LE_ARRAY};
+pub use projection::{
+    FieldIndex, FieldProjection, FieldRow, Projected, ProjectedValue, TAG_F32_LE_ARRAY,
+};
 pub use record::{
     frame_body_crc, peek_frame, restamp_frame_seq, BatchCommit, BatchStart, DeleteByFilter,
     DeleteDocKeys, DeleteJobDone, InlineVector, LogRecord, PayloadEncoding, PeekedFrame, Put,
@@ -48,4 +52,4 @@ pub use record::{
 };
 pub use rowset::{RowsetFooter, RowsetMap, RowsetVerifier, RowsetWriter};
 pub use scan::{scan_frames, FrameScan, Tail};
-pub use vectors::{VectorLayout, VectorProjection, VectorRow};
+pub use vectors::{VectorIndex, VectorLayout, VectorProjection, VectorRow, VectorRowBuf};

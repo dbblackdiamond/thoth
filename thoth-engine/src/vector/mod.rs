@@ -562,6 +562,7 @@ mod tests {
                 fs: Arc::clone(&fs),
                 root: dir.path().to_owned(),
                 read_chunk: 4096,
+                shared: std::sync::Weak::new(),
             },
             store: Arc::new(ManifestStore::open(fs, dir.path(), identity).unwrap()),
             shard_header: FileHeader {

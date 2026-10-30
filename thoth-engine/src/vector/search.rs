@@ -25,8 +25,7 @@ use std::collections::BinaryHeap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use thoth_format::{
-    Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter, Metric, VectorProjection,
-    VectorRow,
+    Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter, Metric, VectorRowBuf,
 };
 
 /// What [`VectorIndex::search`] found.
@@ -133,33 +132,27 @@ impl Visibility<'_> {
     }
 }
 
-/// Raw vectors of the definition's dims, one decoded Projection chunk at a time, for keys in
-/// put_seq order; from the canonical record where the chunk cannot hold them.
+/// Raw vectors of the definition's dims, one row at a time through the Engine's Projection
+/// cache (INVARIANTS J6); from the canonical record where the chunk cannot hold them.
 struct RawVectors<'a> {
     d: &'a Definition,
     view: &'a SearchView,
-    chunk: Option<(usize, Option<VectorProjection>)>,
 }
 
 impl RawVectors<'_> {
     /// The raw vector of `key`, `None` if its Put has none of the definition's dims.
-    ///
-    /// shortcut: decodes the chunk's whole file; positioned row reads are thoth-ng-ds2.27.
-    fn get(&mut self, key: DocKey) -> Result<Option<Vec<f32>>, VectorError> {
+    fn get(&self, key: DocKey) -> Result<Option<Vec<f32>>, VectorError> {
         let (seq, m) = (key.put_seq, self.view.manifest());
         let i = m.projections.partition_point(|c| c.last_seq < seq);
         let Some(c) = m.projections.get(i).filter(|c| c.first_seq <= seq) else {
             return Ok(None);
         };
-        if self.chunk.as_ref().map(|(j, _)| *j) != Some(i) {
-            self.chunk = Some((i, self.d.files.vectors(c, self.d.def.field_id)?));
-        }
-        let dims = self.d.def.dims;
-        let p = self.chunk.as_ref().and_then(|(_, p)| p.as_ref());
-        match p.and_then(|p| Some((p.dims(), p.get(seq)?))) {
+        // A present row holds the chunk's dims: 4 bytes each.
+        let row_len = 4 * self.d.def.dims as usize;
+        match self.d.files.vector_row(c, self.d.def.field_id, seq)? {
             None => Ok(None),
-            Some((d, VectorRow::Present(row))) if d == dims => {
-                let v: Vec<f32> = floats(row).collect();
+            Some(VectorRowBuf::Present(row)) if row.len() == row_len => {
+                let v: Vec<f32> = floats(&row).collect();
                 let prepared = self.d.def.metric.prepare(&v).map(Cow::into_owned);
                 if prepared.is_none() {
                     metrics::counter!(QUERY_SKIPPED).increment(1);
@@ -247,11 +240,7 @@ pub(super) fn search(
     }
     let v = &d.config.vector;
     let mut vis = Visibility { view, excluded: 0 };
-    let mut raw = RawVectors {
-        d,
-        view,
-        chunk: None,
-    };
+    let mut raw = RawVectors { d, view };
     let mut exact = TopK::new(k);
     if let Some(f) = filter {
         let all: Vec<(&SegmentInfo, &RoaringBitmap)> = m.segments.iter().zip(f).collect();
@@ -348,7 +337,8 @@ pub(super) fn search(
 /// `vector.exact_filter_max_decode_bytes`. `None` when it does not fit.
 ///
 /// shortcut: the decode bound is a config cap, not a reservation from `memory.query_bytes`
-/// (thoth-ng-ds2.32); positioned row reads (thoth-ng-ds2.27) would make it per row.
+/// (thoth-ng-ds2.32). Row reads are positioned once a chunk's index is cached (J6), but a
+/// cache miss still reads and verifies the whole chunk (thoth-ng-ds2.40), so the cap stays.
 fn exact_plan(
     d: &Definition,
     m: &Manifest,

@@ -12,6 +12,7 @@ use crate::clock::Clock;
 use crate::config::EngineConfig;
 use crate::fs::{Fs, FsError, FsFile};
 use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
@@ -30,7 +31,8 @@ mod ops;
 pub(crate) mod pack;
 mod pk;
 mod prefix_crc;
-mod read;
+pub(crate) mod read;
+mod sealer;
 mod view;
 mod writer;
 
@@ -136,6 +138,8 @@ pub(crate) struct Paths {
     pub root: PathBuf,
     docs: PathBuf,
     active: PathBuf,
+    /// A rotated active log until its background seal is published.
+    sealing: PathBuf,
     pub segments: PathBuf,
 }
 
@@ -145,6 +149,7 @@ impl Paths {
         Self {
             root: root.to_owned(),
             active: docs.join(active::ACTIVE_LOG),
+            sealing: docs.join(active::SEALING_LOG),
             segments: docs.join("segments"),
             docs,
         }
@@ -157,7 +162,20 @@ impl Paths {
 struct View {
     /// Pins the manifest, so GC keeps every Pack a reader may resolve through it.
     pin: Pin,
+    /// A rotated log whose Pack is not in the view's manifest yet: it holds the Seqs between
+    /// the manifest's last Pack and the active log.
+    sealing: Option<Arc<SealingLog>>,
     active: Arc<dyn FsFile>,
+}
+
+/// A rotated active log, read by `get` and replays until its background seal is published.
+struct SealingLog {
+    file: Arc<dyn FsFile>,
+    /// Its last Seq, a BatchCommit's.
+    last_seq: u64,
+    /// Its length, every byte committed.
+    len: u64,
+    index: active::ActiveIndex,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -200,6 +218,21 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// The Engine's Projection index cache, this Shard's tag in it, and the read granule.
+    pub(crate) fn projection_cache(
+        &self,
+    ) -> (
+        &cache::Lru<read::ProjectionKey, Box<read::ProjectionIndex>>,
+        u64,
+        usize,
+    ) {
+        (
+            &self.engine.caches.projections,
+            self.cache_tag,
+            self.engine.config.projection.read_granule_bytes as usize,
+        )
+    }
+
     /// The install lock of vector Index definition `definition_id` on this Shard.
     pub(crate) fn install_lock(&self, definition_id: u64) -> Arc<Mutex<()>> {
         let mut locks = self.install_locks.lock().unwrap_or_else(|p| p.into_inner());
@@ -262,9 +295,15 @@ impl Shared {
         // Copy the view under the lock, read without it, so a long replay never holds up a seal.
         // The pin keeps the Packs from GC; the handle keeps reading this active log after a seal
         // renames a new one over it.
-        let (pin, active, committed) = {
+        let (pin, sealing, active, committed) = {
             let view = self.view();
-            (view.pin.clone(), Arc::clone(&view.active), self.committed())
+            let sealing = view.sealing.clone();
+            (
+                view.pin.clone(),
+                sealing,
+                Arc::clone(&view.active),
+                self.committed(),
+            )
         };
         let mut filtered = |r: &LogRecord| {
             if r.seq >= from_seq {
@@ -284,8 +323,24 @@ impl Shared {
             )?;
         }
         // Between a seal's publish and its view swap, a newer pin may already list the Pack
-        // while the old active log still holds its records: read each Seq from one place.
-        let sealed = pin.manifest().canonical_checkpoint();
+        // while the old log still holds its records: read each Seq from one place.
+        let mut sealed = pin.manifest().canonical_checkpoint();
+        if let Some(s) = sealing.filter(|s| s.last_seq > sealed) {
+            if s.last_seq >= from_seq {
+                active::scan(
+                    &*s.file,
+                    &self.paths.sealing,
+                    s.len,
+                    self.read_chunk,
+                    &mut |r: &LogRecord| {
+                        if r.seq > sealed {
+                            filtered(r)
+                        }
+                    },
+                )?;
+            }
+            sealed = s.last_seq;
+        }
         if committed.seq >= from_seq.max(sealed + 1) {
             active::scan(
                 &*active,
@@ -440,8 +495,8 @@ impl Shard {
             first_seq: 1,
             block_codec: 0,
         };
-        let has_active = active::prepare_dir(&*fs, &paths.docs)?;
-        if !has_active {
+        let logs = active::prepare_dir(&*fs, &paths.docs)?;
+        if !logs.active {
             if pack::any_pack(&*fs, &paths.segments)? {
                 return Err(LogError::Inconsistent {
                     path: paths.active.clone(),
@@ -467,13 +522,59 @@ impl Shard {
             acknowledged,
             &metrics.recovery_peak,
         )?;
+        // A sealing log is a rotated active log: only committed Batches, followed by the active
+        // log's. Its Pack may be written, published, or neither.
+        let sealing = if logs.sealing {
+            // Its scan is not the open's recovery work: the gauge stays the active log's.
+            let peak = ::metrics::Gauge::noop();
+            let s = active::scan_active(
+                &*fs,
+                &paths.sealing,
+                &identity,
+                read_chunk,
+                index_stride,
+                0,
+                &peak,
+            )?
+            .whole()?;
+            if s.header.pack_id >= scanned.header().pack_id {
+                return Err(LogError::Inconsistent {
+                    path: paths.sealing.clone(),
+                    reason: format!(
+                        "sealing log of Pack {} is not below the active log's {}",
+                        s.header.pack_id,
+                        scanned.header().pack_id
+                    ),
+                });
+            }
+            Some(s)
+        } else {
+            None
+        };
         let (on_disk, leftovers) =
             pack::open_packs(&*fs, &paths.segments, &identity, scanned.header())?;
         let manifests = ManifestStore::open(Arc::clone(&fs), root, identity)?;
         // Every check passes before the log or the segments are modified. Publishing first is
         // safe: the manifest names only the committed prefix that the cut keeps.
-        let manifest = reconcile(&manifests, on_disk, scanned.recovered(), &paths)?;
+        let manifest = reconcile(
+            &manifests,
+            on_disk,
+            sealing.as_ref(),
+            scanned.recovered(),
+            &paths,
+        )?;
         pack::remove_leftovers(&*fs, &paths.segments, &leftovers)?;
+        // A sealing log whose Seqs the manifest's Packs already cover was published before the
+        // crash, its removal lost; otherwise the writer's seal worker seals it again.
+        let sealing = match sealing {
+            Some(s) if manifest.canonical_checkpoint() >= s.committed_seq => {
+                tracing::info!("removing a sealing log whose Pack is published");
+                fs.remove(&paths.sealing)?;
+                fs.sync_dir(&paths.docs)?;
+                None
+            }
+            other => other,
+        };
         let mut recovered = scanned.cut()?;
         let active: Arc<dyn FsFile> = Arc::from(fs.open(&paths.active)?);
 
@@ -488,11 +589,28 @@ impl Shard {
         };
         let index = std::mem::replace(&mut recovered.index, active::ActiveIndex::new(index_stride));
         let pin = manifests.pin().expect("reconcile published a manifest");
+        let (sealing_view, sealing) = match sealing {
+            Some(mut s) => {
+                let index = std::mem::replace(&mut s.index, active::ActiveIndex::new(index_stride));
+                let view = SealingLog {
+                    file: Arc::from(fs.open(&paths.sealing)?),
+                    last_seq: s.committed_seq,
+                    len: s.committed_len,
+                    index,
+                };
+                (Some(Arc::new(view)), Some(s))
+            }
+            None => (None, None),
+        };
         let shared = Arc::new(Shared {
             fs,
             paths,
             read_chunk,
-            view: RwLock::new(View { pin, active }),
+            view: RwLock::new(View {
+                pin,
+                sealing: sealing_view,
+                active,
+            }),
             committed: Mutex::new(committed),
             active_index: Mutex::new(index),
             index_stride,
@@ -525,11 +643,12 @@ impl Shard {
         let writer = writer::Writer::new(
             Arc::clone(&shared),
             recovered,
+            sealing,
             config,
             metrics,
             [engine.backlog.clone(), engine.ingest.clone()],
             compaction::PoolHold::new(&engine.compaction),
-        );
+        )?;
         let thread = std::thread::Builder::new()
             .name(format!("thoth-log-{}", identity.shard_id))
             .spawn(move || writer.run(rx))
@@ -665,6 +784,19 @@ impl Shard {
         self.shared.publish(delta)
     }
 
+    /// Waits until every background seal started before the call has published its Pack. For
+    /// tests and tools; a failed seal fails the writer and is returned. A rotation the writer
+    /// starts in the same pass, after a Batch committed alongside, may be sealing afterwards.
+    #[doc(hidden)]
+    pub fn settle_seals(&self) -> Result<(), LogError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        let stopped = || LogError::WriterStopped("the canonical log writer has stopped".into());
+        tx.send(writer::Message::Settle { reply })
+            .map_err(|_| stopped())?;
+        rx.recv().map_err(|_| stopped())?
+    }
+
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.shared
     }
@@ -751,6 +883,7 @@ impl Drop for Shard {
 fn reconcile(
     store: &ManifestStore,
     on_disk: Vec<PackInfo>,
+    sealing: Option<&active::Recovered>,
     recovered: &active::Recovered,
     paths: &Paths,
 ) -> Result<Arc<Manifest>, LogError> {
@@ -762,8 +895,8 @@ fn reconcile(
             reason,
         })
     };
-    let adopt: Vec<PackInfo> = match &current {
-        None => on_disk,
+    match &current {
+        None => {}
         Some(m) => {
             if m.active_pack_id > header.pack_id
                 || m.derived_checkpoints.committed_seq > recovered.committed_seq
@@ -781,15 +914,18 @@ fn reconcile(
                     ));
                 }
             }
-            on_disk
-                .into_iter()
-                .filter(|p| p.pack_id >= m.active_pack_id)
-                .collect()
         }
-    };
-    // Check before publishing, so a refused open leaves no manifest behind.
+    }
+    // Unlisted Packs on disk that continue the listed Seq range exactly up to a log are the
+    // output of a seal whose publish did not happen, or whose manifest the fallback lost (M4).
     let listed = current.as_ref().map_or(&[][..], |m| &m.packs[..]);
-    check_contiguous(&[listed, &adopt[..]].concat(), header, paths)?;
+    let next = listed.last().map_or(1, |p| p.last_seq + 1);
+    // The chain must end where a log starts: the sealing log's first Seq, or the active log's.
+    let ends = [sealing.map(|s| s.header.first_seq), Some(header.first_seq)];
+    let active_pack_id = current.as_ref().map_or(0, |m| m.active_pack_id);
+    let adopt = adoption_chain(&on_disk, listed, next, &ends, active_pack_id).unwrap_or_default();
+    // Check before publishing, so a refused open leaves no manifest behind.
+    check_contiguous(&[listed, &adopt[..]].concat(), sealing, header, paths)?;
     let manifest = match current {
         Some(m) if adopt.is_empty() && m.active_pack_id == header.pack_id => m,
         _ => {
@@ -810,10 +946,73 @@ fn reconcile(
     Ok(manifest)
 }
 
-/// Packs and the active log must cover one gapless Seq range from Seq 1. Pack ids are not
-/// anchored: compaction replaces Packs with new ids over the same Seq range.
+/// The unlisted Packs to adopt, in Seq order, from Seq `next` to one of `ends`, or `None` when
+/// no chain gets there. A depth-first search: at each Seq the candidates are the unlisted Packs
+/// starting there, ids at or above `active_pack_id` first (a seal's, whose publish was lost),
+/// then lower ids (a seal Pack below a reservation's active id, or a compaction output on spare
+/// ids, which may be one of several outputs only partly renamed into place). A candidate is
+/// kept only if the chain through it reaches a log, so a partial output never strands open.
+fn adoption_chain(
+    on_disk: &[PackInfo],
+    listed: &[PackInfo],
+    next: u64,
+    ends: &[Option<u64>],
+    active_pack_id: u64,
+) -> Option<Vec<PackInfo>> {
+    let mut search = AdoptionSearch {
+        on_disk,
+        listed,
+        ends,
+        active_pack_id,
+        dead_ends: HashSet::new(),
+        calls: 0,
+    };
+    search.from(next)
+}
+
+/// [`adoption_chain`]'s depth-first search. A Seq from which no chain reaches a log is
+/// remembered, so each Seq is searched once and the search is linear in the candidates.
+struct AdoptionSearch<'a> {
+    on_disk: &'a [PackInfo],
+    listed: &'a [PackInfo],
+    ends: &'a [Option<u64>],
+    active_pack_id: u64,
+    dead_ends: HashSet<u64>,
+    calls: usize,
+}
+
+impl AdoptionSearch<'_> {
+    fn from(&mut self, next: u64) -> Option<Vec<PackInfo>> {
+        self.calls += 1;
+        if self.dead_ends.contains(&next) {
+            return None;
+        }
+        let mut candidates: Vec<&PackInfo> = self
+            .on_disk
+            .iter()
+            .filter(|p| p.first_seq == next && !self.listed.iter().any(|l| l.pack_id == p.pack_id))
+            .collect();
+        candidates.sort_by_key(|p| (p.pack_id < self.active_pack_id, p.pack_id));
+        for p in candidates {
+            if let Some(mut rest) = self.from(p.last_seq + 1) {
+                rest.insert(0, p.clone());
+                return Some(rest);
+            }
+        }
+        if self.ends.contains(&Some(next)) {
+            return Some(Vec::new());
+        }
+        self.dead_ends.insert(next);
+        None
+    }
+}
+
+/// Packs, a sealing log their Packs do not cover yet, and the active log must cover one gapless
+/// Seq range from Seq 1. Pack ids are not anchored: compaction replaces Packs with new ids over
+/// the same Seq range.
 fn check_contiguous(
     packs: &[PackInfo],
+    sealing: Option<&active::Recovered>,
     active: &FileHeader,
     paths: &Paths,
 ) -> Result<(), LogError> {
@@ -830,6 +1029,18 @@ fn check_contiguous(
         }
         next = p.last_seq + 1;
     }
+    if let Some(s) = sealing.filter(|s| s.committed_seq >= next) {
+        if s.header.first_seq != next {
+            return Err(LogError::Inconsistent {
+                path: paths.sealing.clone(),
+                reason: format!(
+                    "sealing log starts at Seq {} but {next} was expected",
+                    s.header.first_seq
+                ),
+            });
+        }
+        next = s.committed_seq + 1;
+    }
     if active.first_seq != next {
         return Err(LogError::Inconsistent {
             path: paths.active.clone(),
@@ -840,4 +1051,96 @@ fn check_contiguous(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+
+    fn pack(pack_id: u64, first_seq: u64, last_seq: u64) -> PackInfo {
+        PackInfo {
+            pack_id,
+            first_seq,
+            last_seq,
+            min_put_seq: first_seq,
+            max_put_seq: last_seq,
+            record_count: last_seq - first_seq + 1,
+            block_count: 1,
+            bytes: 100,
+            max_committed_at_ms: 0,
+        }
+    }
+
+    fn ids(chain: Option<Vec<PackInfo>>) -> Option<Vec<u64>> {
+        chain.map(|c| c.iter().map(|p| p.pack_id).collect())
+    }
+
+    const ACTIVE: u64 = 10;
+
+    #[test]
+    fn a_preferred_candidate_that_strands_the_chain_is_backtracked_out_of() {
+        // Pack 12 (at or above the active id, tried first) is a partial output: nothing
+        // continues it. The lower id 5 reaches the active log.
+        let disk = [pack(12, 101, 150), pack(5, 101, 200)];
+        let got = adoption_chain(&disk, &[], 101, &[None, Some(201)], ACTIVE);
+        assert_eq!(ids(got), Some(vec![5]));
+    }
+
+    #[test]
+    fn of_two_complete_chains_the_preferred_one_wins() {
+        let disk = [pack(5, 101, 200), pack(12, 101, 150), pack(13, 151, 200)];
+        let got = adoption_chain(&disk, &[], 101, &[None, Some(201)], ACTIVE);
+        assert_eq!(ids(got), Some(vec![12, 13]));
+    }
+
+    #[test]
+    fn without_a_chain_to_a_log_nothing_is_adopted() {
+        let disk = [pack(12, 101, 150), pack(5, 101, 180)];
+        assert_eq!(
+            adoption_chain(&disk, &[], 101, &[None, Some(201)], ACTIVE),
+            None
+        );
+        // No unlisted Pack at all, and the active log starts right there: nothing to adopt.
+        assert_eq!(
+            ids(adoption_chain(&[], &[], 101, &[None, Some(101)], ACTIVE)),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn a_chain_may_end_where_the_sealing_log_starts_and_listed_packs_are_never_candidates() {
+        let listed = [pack(3, 1, 100)];
+        let disk = [pack(3, 1, 100), pack(4, 101, 150)];
+        let got = adoption_chain(&disk, &listed, 101, &[Some(151), Some(301)], ACTIVE);
+        assert_eq!(ids(got), Some(vec![4]));
+        // A listed Pack is never a candidate, even where it would continue the chain.
+        let listed = [pack(4, 101, 150)];
+        let got = adoption_chain(&disk, &listed, 101, &[None, Some(151)], ACTIVE);
+        assert_eq!(got, None, "listed Pack 4 is not adopted again");
+    }
+
+    #[test]
+    fn many_candidates_meeting_at_a_dead_end_are_searched_once_each() {
+        // 12 Seq points with two candidates each, all converging on a Seq with no way on:
+        // 2^12 paths, each Seq searched once.
+        let disk: Vec<PackInfo> = (0..12u64)
+            .flat_map(|l| {
+                [
+                    pack(100 + 2 * l, 1 + 10 * l, 10 + 10 * l),
+                    pack(101 + 2 * l, 1 + 10 * l, 10 + 10 * l),
+                ]
+            })
+            .collect();
+        let ends = [None, Some(10_000)];
+        let mut search = AdoptionSearch {
+            on_disk: &disk,
+            listed: &[],
+            ends: &ends,
+            active_pack_id: ACTIVE,
+            dead_ends: HashSet::new(),
+            calls: 0,
+        };
+        assert_eq!(search.from(1), None);
+        assert!(search.calls <= 2 * disk.len() + 1, "{} calls", search.calls);
+    }
 }
