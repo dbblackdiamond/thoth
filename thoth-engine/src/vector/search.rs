@@ -7,16 +7,15 @@
 //! against their raw vectors. A raw vector the Projection holds as invalid, or in a chunk of
 //! other dimensions, is read from the canonical record.
 //!
-//! shortcut: query memory (lists read, heaps, one decoded raw-vector chunk) is not reserved
-//! from `memory.query_bytes` yet (thoth-ng-ds2.32).
+//! shortcut: query memory (lists read, heaps, one decoded raw-vector chunk of an exact scan) is
+//! not reserved from `memory.query_bytes` yet (thoth-ng-ds2.32).
 use super::{canonical_vector, corrupt, Definition, VectorError, SKIPPED};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
 use thoth_format::{
-    l2_squared, Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter,
-    VectorProjection, VectorRow,
+    l2_squared, Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter, VectorRowBuf,
 };
 
 /// What [`VectorIndex::search`] found.
@@ -117,33 +116,27 @@ impl Visibility<'_> {
     }
 }
 
-/// Raw vectors of the definition's dims, one decoded Projection chunk at a time, for keys in
-/// put_seq order; from the canonical record where the chunk cannot hold them.
+/// Raw vectors of the definition's dims, one row at a time through the Engine's Projection
+/// cache (INVARIANTS J6); from the canonical record where the chunk cannot hold them.
 struct RawVectors<'a> {
     d: &'a Definition,
     view: &'a SearchView,
-    chunk: Option<(usize, Option<VectorProjection>)>,
 }
 
 impl RawVectors<'_> {
     /// The raw vector of `key`, `None` if its Put has none of the definition's dims.
-    ///
-    /// shortcut: decodes the chunk's whole file; positioned row reads are thoth-ng-ds2.27.
-    fn get(&mut self, key: DocKey) -> Result<Option<Vec<f32>>, VectorError> {
+    fn get(&self, key: DocKey) -> Result<Option<Vec<f32>>, VectorError> {
         let (seq, m) = (key.put_seq, self.view.manifest());
         let i = m.projections.partition_point(|c| c.last_seq < seq);
         let Some(c) = m.projections.get(i).filter(|c| c.first_seq <= seq) else {
             return Ok(None);
         };
-        if self.chunk.as_ref().map(|(j, _)| *j) != Some(i) {
-            self.chunk = Some((i, self.d.files.vectors(c, self.d.def.field_id)?));
-        }
-        let dims = self.d.def.dims;
-        let p = self.chunk.as_ref().and_then(|(_, p)| p.as_ref());
-        match p.and_then(|p| Some((p.dims(), p.get(seq)?))) {
+        // A present row holds the chunk's dims: 4 bytes each.
+        let row_len = 4 * self.d.def.dims as usize;
+        match self.d.files.vector_row(c, self.d.def.field_id, seq)? {
             None => Ok(None),
-            Some((d, VectorRow::Present(row))) if d == dims => {
-                let v: Vec<f32> = floats(row).collect();
+            Some(VectorRowBuf::Present(row)) if row.len() == row_len => {
+                let v: Vec<f32> = floats(&row).collect();
                 Ok(v.iter().all(|x| x.is_finite()).then_some(v))
             }
             // Invalid, or a chunk of other dims: the canonical record decides.
@@ -235,11 +228,7 @@ pub(super) fn search(
     }
     let mut candidates = approx.heap.into_vec();
     candidates.sort_unstable_by_key(|h| h.1.put_seq);
-    let mut raw = RawVectors {
-        d,
-        view,
-        chunk: None,
-    };
+    let raw = RawVectors { d, view };
     for Hit(_, key) in candidates {
         let Some(row) = raw.get(key)? else {
             return Err(VectorError::Inconsistent(format!(

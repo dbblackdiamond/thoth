@@ -265,3 +265,100 @@ fn a_zero_granule_is_refused() {
     assert!(FieldIndex::verify(&bytes, 0).is_err());
     assert!(VectorIndex::verify(&vector_file(&[], VectorLayout::Sparse), 0).is_err());
 }
+
+/// Writes `patch` at body offset `at` and fixes the CRC: a forgery only the checks can refuse.
+fn forge(bytes: &[u8], at: usize, patch: &[u8]) -> Vec<u8> {
+    let mut b = bytes.to_vec();
+    let at = FileHeader::LEN + at;
+    b[at..at + patch.len()].copy_from_slice(patch);
+    let n = b.len();
+    let crc = crc32c::crc32c(&b[FileHeader::LEN..n - 4]);
+    b[n - 4..].copy_from_slice(&crc.to_le_bytes());
+    b
+}
+
+#[test]
+fn forged_body_headers_bitmaps_and_row_ends_are_refused_as_the_whole_decoder_refuses() {
+    let rows: Vec<_> = (0..6)
+        .map(|i| Some(Some(Value::Integer(i.into()))))
+        .collect();
+    let (_, bytes) = field_file(&rows);
+    // Body: field_id u16 | reserved u16 | last_seq u64 | first_put_seq u64 | row_count u32 |
+    // value_count u32 | data_len u32 | present_len u32 | present | row_kinds | row_ends | ...
+    let present_len = u32::from_le_bytes(bytes[FileHeader::LEN + 32..][..4].try_into().unwrap());
+    let row_ends = 36 + present_len as usize + rows.len();
+    let forgeries = [
+        ("reserved bits", forge(&bytes, 2, &[1, 0])),
+        ("row count", forge(&bytes, 20, &7u32.to_le_bytes())),
+        (
+            "data length past the body",
+            forge(&bytes, 28, &u32::MAX.to_le_bytes()),
+        ),
+        (
+            "first_put_seq below the range",
+            forge(&bytes, 12, &1u64.to_le_bytes()),
+        ),
+        ("a bitmap byte", forge(&bytes, 36 + 2, &[0xff])),
+        (
+            "the last row's end past its column",
+            forge(&bytes, row_ends + 4 * 5, &9u32.to_le_bytes()),
+        ),
+        (
+            "a row end out of order",
+            forge(&bytes, row_ends, &4u32.to_le_bytes()),
+        ),
+    ];
+    for (what, forged) in forgeries {
+        let whole = FieldProjection::decode(&forged).expect_err(what);
+        assert!(
+            matches!(
+                whole,
+                FormatError::Malformed(_) | FormatError::Truncated { .. }
+            ),
+            "{what}: {whole:?}"
+        );
+        assert_eq!(FieldIndex::verify(&forged, 16).err(), Some(whole), "{what}");
+    }
+    // Without the CRC fixed, both see the bad checksum.
+    let mut torn = bytes.clone();
+    torn[FileHeader::LEN + 21] ^= 1;
+    let whole = FieldProjection::decode(&torn).unwrap_err();
+    assert!(matches!(whole, FormatError::BadCrc { .. }));
+    assert_eq!(FieldIndex::verify(&torn, 16).err(), Some(whole));
+
+    let vectors = vector_file(
+        &[Some(vec![1.0]), None, Some(vec![2.0])],
+        VectorLayout::Sparse,
+    );
+    // Vector body: field_id u16 | layout u8 | reserved u8 | dims u32 | last_seq u64 |
+    // first_put_seq u64 | span u32 | present_len u32 | invalid_len u32 | present | invalid | rows
+    for (what, at, patch) in [
+        ("layout", 2, &[9u8][..]),
+        ("dims", 4, &2u32.to_le_bytes()[..]),
+        ("span", 24, &1u32.to_le_bytes()[..]),
+        ("a bitmap byte", 36 + 2, &[0xff][..]),
+    ] {
+        let forged = forge(&vectors, at, patch);
+        let whole = VectorProjection::decode(&forged).expect_err(what);
+        assert_eq!(
+            VectorIndex::verify(&forged, 16).err(),
+            Some(whole),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn put_seqs_outside_the_rows_read_nothing() {
+    let (_, bytes) = field_file(&[Some(Some(Value::Bool(true)))]);
+    let index = FieldIndex::verify(&bytes, 8).unwrap();
+    let untouched = |_: u64, _: &mut [u8]| -> Result<(), &str> { panic!("read") };
+    for seq in [0, 100, 102, 101 + (1 << 32), u64::MAX] {
+        assert!(index.row(seq, untouched).unwrap().is_none(), "{seq}");
+    }
+    let vectors = vector_file(&[Some(vec![1.0])], VectorLayout::Dense);
+    let index = VectorIndex::verify(&vectors, 8).unwrap();
+    for seq in [0, 100, 102, 101 + (1 << 32), u64::MAX] {
+        assert!(index.row(seq, untouched).unwrap().is_none(), "{seq}");
+    }
+}
