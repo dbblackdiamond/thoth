@@ -74,6 +74,8 @@ struct State {
     faults: HashMap<(OpKind, u64), Fault>,
     /// Crash point name -> the hit (1-based, counted from creation) that cuts the power.
     armed: HashMap<String, u64>,
+    /// Crash point name -> the hit that fails, without cutting the power.
+    failing: HashMap<String, u64>,
     /// Calls per crash point name.
     point_hits: HashMap<String, u64>,
     seen: Vec<String>,
@@ -329,6 +331,12 @@ impl FaultFs {
         self.shared.state().armed.insert(name.to_owned(), nth);
     }
 
+    /// The `nth` call (1-based, counted from creation) of the crash point `name` fails, and
+    /// the power stays on: the protocol stops there as if its next operation had failed.
+    pub fn fail_crash_point_at(&self, name: &str, nth: u64) {
+        self.shared.state().failing.insert(name.to_owned(), nth);
+    }
+
     /// How many times the crash point `name` has been reached.
     pub fn crash_point_hits(&self, name: &str) -> u64 {
         self.shared
@@ -545,6 +553,13 @@ impl Fs for FaultFs {
             tracing::warn!(name, "fault injected: power cut at crash point");
             state.crashed = true;
             return Err(FsError::Crashed);
+        }
+        if state.failing.get(name) == Some(&hit) {
+            state.failing.remove(name);
+            tracing::warn!(name, "fault injected: failure at crash point");
+            return Err(FsError::Io(std::io::Error::other(
+                "injected failure at a crash point",
+            )));
         }
         Ok(())
     }

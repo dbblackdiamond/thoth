@@ -207,6 +207,10 @@ pub(crate) struct Shared {
     /// The Seq `vis` is durably applied through: compaction keeps every Put past it, which
     /// the worker's recovery replays (VG3).
     pub(crate) vis_durable: std::sync::atomic::AtomicU64,
+    /// Held across each visibility worker step, so a Shard's workers take turns.
+    pub(crate) visibility_turn: Mutex<()>,
+    /// Committed Seq minus `visibility_seq`, and minus the compaction horizon (per `shard`).
+    visibility_lag: [::metrics::Gauge; 2],
     /// Each Segment's excluded put_seqs per visibility generation: `memory.query_bytes`.
     pub(crate) visibility_cache: cache::Lru<(u64, u64, u64), view::Excluded>,
     pub manifests: Arc<ManifestStore>,
@@ -234,6 +238,20 @@ impl Shared {
     pub(crate) fn compaction_horizon(&self) -> u64 {
         let vis = self.vis_durable.load(std::sync::atomic::Ordering::Acquire);
         self.pk.durable_seq().min(vis)
+    }
+
+    /// Sets the visibility lag gauges against `committed_seq`: the writer's on each commit and
+    /// maintenance tick, so they trail a worker's step by at most `log.maintenance_interval`.
+    pub(crate) fn report_visibility(&self, committed_seq: u64) {
+        let visibility_seq = self
+            .view()
+            .pin
+            .manifest()
+            .derived_checkpoints
+            .visibility_seq;
+        let [generation, horizon] = &self.visibility_lag;
+        generation.set(committed_seq.saturating_sub(visibility_seq) as f64);
+        horizon.set(committed_seq.saturating_sub(self.compaction_horizon()) as f64);
     }
 
     /// The Engine's Projection index cache, this Shard's tag in it, and the read granule.
@@ -468,6 +486,9 @@ pub struct Shard {
     /// Stops the background compaction worker when dropped.
     compaction_stop: Option<mpsc::Sender<()>>,
     compaction_thread: Option<std::thread::JoinHandle<()>>,
+    /// Stops the background visibility worker when dropped.
+    visibility_stop: Option<mpsc::Sender<()>>,
+    visibility_thread: Option<std::thread::JoinHandle<()>>,
     get_seconds: ::metrics::Histogram,
     /// Zeroed on close: a closed Shard reports nothing.
     /// This Shard's labeled gauges, the derived worker's included: its close zeroes them.
@@ -640,6 +661,8 @@ impl Shard {
             pk,
             vis: slot.keyspaces.vis.clone(),
             vis_durable: crate::visibility::durable_applied(&slot.keyspaces.vis)?.into(),
+            visibility_turn: Mutex::default(),
+            visibility_lag: metrics.visibility_lag.clone(),
             visibility_cache: cache::Lru::new(
                 config.memory.query_bytes,
                 ::metrics::gauge!(crate::telemetry::POOL_BYTES, "pool" => crate::config::Pool::Query.name()),
@@ -668,6 +691,7 @@ impl Shard {
             compaction::PoolHold::new(&engine.compaction),
         ));
         let interval = config.compaction.interval;
+        let visibility = (config.visibility.interval, config.clone());
         let writer = writer::Writer::new(
             Arc::clone(&shared),
             recovered,
@@ -692,6 +716,26 @@ impl Shard {
                 .map_err(FsError::Io)?;
             (Some(stop), Some(thread))
         };
+        let (visibility_stop, visibility_thread) = if visibility.0.is_zero() {
+            (None, None)
+        } else {
+            let (stop, stopped) = mpsc::channel::<()>();
+            let handle = ShardHandle {
+                shared: Arc::clone(&shared),
+                tx: tx.clone(),
+            };
+            let failures = ::metrics::counter!(
+                metric_names::VISIBILITY_FAILURES,
+                "shard" => identity.label()
+            );
+            let thread = std::thread::Builder::new()
+                .name(format!("thoth-visibility-{}", identity.shard_id))
+                .spawn(move || {
+                    crate::visibility::background(&handle, visibility.1, &stopped, &failures)
+                })
+                .map_err(FsError::Io)?;
+            (Some(stop), Some(thread))
+        };
         Ok(Self {
             shared,
             tx: Some(tx),
@@ -699,6 +743,8 @@ impl Shard {
             compactor: Some(compactor),
             compaction_stop,
             compaction_thread,
+            visibility_stop,
+            visibility_thread,
             get_seconds: ::metrics::histogram!(metric_names::GET_SECONDS),
             shard_gauges,
             _slot: slot,
@@ -730,8 +776,15 @@ impl Shard {
         name: &str,
         mutations: Vec<RecordBody>,
     ) -> Result<Ack, AppendError> {
-        let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
-        self.append_prepared(prepare(op_id, mutations, true)?).await
+        self.handle().append_engine_batch(name, mutations).await
+    }
+
+    /// The state and writer the visibility worker steps on.
+    pub(crate) fn handle(&self) -> ShardHandle {
+        ShardHandle {
+            shared: Arc::clone(&self.shared),
+            tx: self.tx.clone().expect("sender lives as long as the Shard"),
+        }
     }
 
     /// [`Shard::append_batch`] without payload validation: writes what a Shard held before
@@ -747,39 +800,8 @@ impl Shard {
     }
 
     async fn append_prepared(&self, prepared: Prepared) -> Result<Ack, AppendError> {
-        // Bytes first: a Batch waiting for bytes holds no backlog unit, so the backlog counts only
-        // Batches whose bytes are reserved (L10).
-        // Both budgets are the Engine's, shared by its Shards, and fair: first come first served.
-        let engine = &self.shared.engine;
-        let bytes = engine.ingest.acquire(prepared.frames.len() as u64).await;
-        let permits = (engine.backlog.acquire(1).await, bytes);
-        let now = self.shared.clock.now_ms();
-        let rx = match self
-            .shared
-            .ops
-            .admit(&prepared.op_id, prepared.payload_hash, now)?
-        {
-            ops::Admission::Recorded(ack) => return Ok(ack),
-            ops::Admission::Wait(rx) => {
-                drop(permits);
-                engine.backlog.report();
-                engine.ingest.report();
-                rx
-            }
-            ops::Admission::Submit(rx) => {
-                let op_id = prepared.op_id.clone();
-                let request = writer::Request {
-                    prepared,
-                    _permits: permits,
-                };
-                let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
-                if tx.send(writer::Message::Batch(request)).is_err() {
-                    self.shared.ops.resolve(&op_id, &Err(writer_gone()));
-                }
-                rx
-            }
-        };
-        rx.await.unwrap_or_else(|_| Err(writer_gone()))
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        append_prepared(&self.shared, tx, prepared).await
     }
 
     /// Last committed Seq.
@@ -902,6 +924,65 @@ impl Shard {
     }
 }
 
+/// Admits `prepared` against the Operation directory and hands it to the writer.
+async fn append_prepared(
+    shared: &Shared,
+    tx: &mpsc::Sender<writer::Message>,
+    prepared: Prepared,
+) -> Result<Ack, AppendError> {
+    // Bytes first: a Batch waiting for bytes holds no backlog unit, so the backlog counts only
+    // Batches whose bytes are reserved (L10).
+    // Both budgets are the Engine's, shared by its Shards, and fair: first come first served.
+    let engine = &shared.engine;
+    let bytes = engine.ingest.acquire(prepared.frames.len() as u64).await;
+    let permits = (engine.backlog.acquire(1).await, bytes);
+    let now = shared.clock.now_ms();
+    let rx = match shared
+        .ops
+        .admit(&prepared.op_id, prepared.payload_hash, now)?
+    {
+        ops::Admission::Recorded(ack) => return Ok(ack),
+        ops::Admission::Wait(rx) => {
+            drop(permits);
+            engine.backlog.report();
+            engine.ingest.report();
+            rx
+        }
+        ops::Admission::Submit(rx) => {
+            let op_id = prepared.op_id.clone();
+            let request = writer::Request {
+                prepared,
+                _permits: permits,
+            };
+            if tx.send(writer::Message::Batch(request)).is_err() {
+                shared.ops.resolve(&op_id, &Err(writer_gone()));
+            }
+            rx
+        }
+    };
+    rx.await.unwrap_or_else(|_| Err(writer_gone()))
+}
+
+/// What the visibility worker needs of a Shard: its state, and its writer for the engine's own
+/// Batches. Holding one keeps the writer running: the Shard joins the worker that holds it first.
+#[derive(Clone)]
+pub(crate) struct ShardHandle {
+    pub(crate) shared: Arc<Shared>,
+    tx: mpsc::Sender<writer::Message>,
+}
+
+impl ShardHandle {
+    /// [`Shard::append_engine_batch`].
+    pub(crate) async fn append_engine_batch(
+        &self,
+        name: &str,
+        mutations: Vec<RecordBody>,
+    ) -> Result<Ack, AppendError> {
+        let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
+        append_prepared(&self.shared, &self.tx, prepare(op_id, mutations, true)?).await
+    }
+}
+
 fn writer_gone() -> AppendError {
     AppendError::Failed(Arc::new(LogError::WriterStopped(
         "the canonical log writer has stopped".into(),
@@ -910,6 +991,11 @@ fn writer_gone() -> AppendError {
 
 impl Drop for Shard {
     fn drop(&mut self) {
+        // The visibility worker appends through the writer: it stops first.
+        drop(self.visibility_stop.take());
+        if let Some(thread) = self.visibility_thread.take() {
+            let _ = thread.join();
+        }
         drop(self.compaction_stop.take());
         if let Some(thread) = self.compaction_thread.take() {
             let _ = thread.join();
