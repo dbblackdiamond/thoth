@@ -260,6 +260,10 @@ impl Shared {
         *self.committed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(crate) fn committed_seq(&self) -> u64 {
+        self.committed().seq
+    }
+
     fn active_index(&self) -> std::sync::MutexGuard<'_, active::ActiveIndex> {
         self.active_index.lock().unwrap_or_else(|p| p.into_inner())
     }

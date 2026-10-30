@@ -7,5 +7,6 @@ pub mod fs;
 pub mod hybrid;
 pub mod log;
 pub mod manifest;
+pub mod search;
 pub mod telemetry;
 pub mod vector;

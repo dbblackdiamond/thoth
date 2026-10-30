@@ -1,0 +1,951 @@
+//! The text and filter definitions' [`SegmentIndexBuilder`]s, within each build's
+//! `memory_bytes`. A build collects entries in memory and, once they reach half its memory,
+//! appends them sorted by key as a run to its one spill file (`.tmp`, which GC and the next
+//! Deriver's cleanup know). Finishing merges the runs and what is left in memory by key and
+//! streams the index file; lexicon pages that outgrow a read piece wait in the spill file
+//! too. Ordinals arrive in order, so a key's entries in run 1, run 2, ..., then memory are
+//! already in ordinal order.
+use super::{
+    equality_key, field_values, filter_value, Analyzer, FilterValue, IndexDefinition, IndexKind,
+};
+use crate::config::TextIndexConfig;
+use crate::derived::{
+    DerivedFiles, IndexBuildError, IndexFile, IndexOutput, SegmentBuild, SegmentIndexBuild,
+    SegmentIndexBuilder,
+};
+use crate::fs::{FsError, FsFile};
+use crate::manifest::INDEXES_DIR;
+use ciborium::Value;
+use metrics::{Counter, Gauge};
+use roaring::RoaringBitmap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use thoth_format::{
+    encode_bitmap, DocKey, FileHeader, FileKind, FormatError, IndexFooter, Number,
+    NumericIndexWriter, Posting, PostingsWriter, Put, TermIndexWriter,
+};
+
+/// File names under the definition's prefix.
+pub(crate) const TEXT_FILE: &str = "bm25";
+pub(crate) const EQUALITY_FILE: &str = "eq";
+pub(crate) const NUMERIC_FILE: &str = "num";
+
+/// Heap a new key costs beyond its bytes: its map node and entry vector or bitmap.
+const KEY_OVERHEAD: u64 = 96;
+/// Smallest read piece, however many runs share the build's memory.
+const MIN_PIECE: usize = 64;
+
+pub(super) fn builder(
+    id: u64,
+    def: &IndexDefinition,
+    analyzer: Option<Arc<Analyzer>>,
+    header: FileHeader,
+    config: &TextIndexConfig,
+    files: &DerivedFiles,
+    metrics: &Arc<BuildMetrics>,
+) -> Arc<dyn SegmentIndexBuilder> {
+    let common = Common {
+        id,
+        field_id: def.field_id,
+        header,
+        config: config.clone(),
+        files: files.clone(),
+        metrics: Arc::clone(metrics),
+    };
+    match (&def.kind, analyzer) {
+        (IndexKind::Text(_), Some(analyzer)) => Arc::new(TextBuilder { common, analyzer }),
+        _ => Arc::new(FilterBuilder(common)),
+    }
+}
+
+#[derive(Clone)]
+struct Common {
+    id: u64,
+    field_id: u16,
+    header: FileHeader,
+    config: TextIndexConfig,
+    files: DerivedFiles,
+    metrics: Arc<BuildMetrics>,
+}
+
+/// What every build of a Searcher's definitions reports.
+pub(crate) struct BuildMetrics {
+    spill_runs: Counter,
+    /// The largest heap any build held, its buffers included.
+    peak: AtomicU64,
+    peak_gauge: Gauge,
+}
+
+impl BuildMetrics {
+    /// Metric handles bind to the recorder in scope here.
+    pub fn new() -> Self {
+        let spill_runs = metrics::counter!(super::metric_names::INDEX_SPILL_RUNS);
+        spill_runs.increment(0);
+        Self {
+            spill_runs,
+            peak: AtomicU64::new(0),
+            peak_gauge: metrics::gauge!(super::metric_names::INDEX_BUILD_PEAK_BYTES),
+        }
+    }
+}
+
+fn failed(e: FormatError) -> IndexBuildError {
+    IndexBuildError::Failed(format!("encoding an index file: {e}"))
+}
+
+fn corrupt_spill() -> IndexBuildError {
+    IndexBuildError::Failed("a spill run ends inside a record".into())
+}
+
+/// A build's one spill file: runs, then lexicon pages, appended; read back by position.
+struct Spill {
+    files: DerivedFiles,
+    rel: String,
+    file: Option<Box<dyn FsFile>>,
+    len: u64,
+}
+
+impl Spill {
+    fn new(common: &Common, segment: &SegmentBuild) -> Self {
+        Self {
+            files: common.files.clone(),
+            rel: format!(
+                "{INDEXES_DIR}/d{}-s{:06}-spill.tmp",
+                common.id, segment.segment_id
+            ),
+            file: None,
+            len: 0,
+        }
+    }
+
+    /// Appends `bytes`, creating the file first; returns where they start.
+    fn append(&mut self, bytes: &[u8]) -> Result<u64, IndexBuildError> {
+        if self.file.is_none() {
+            let path = self.files.root.join(&self.rel);
+            // A leftover of a step whose cleanup failed would make `create` refuse.
+            match self.files.fs.remove(&path) {
+                Ok(()) => {}
+                Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            self.file = Some(self.files.fs.create(&path)?);
+        }
+        let at = self.len;
+        self.file.as_mut().expect("created above").append(bytes)?;
+        self.len += bytes.len() as u64;
+        Ok(at)
+    }
+
+    /// Copies `[from, len)` to `out` in pieces.
+    fn copy_to(&self, from: u64, out: &mut IndexFile, piece: usize) -> Result<(), IndexBuildError> {
+        let mut r = RunReader::new(from, self.len - from);
+        while r.pos < r.end {
+            let n = piece.min((r.end - r.pos) as usize);
+            out.append(r.take(self, n, piece)?)?;
+        }
+        Ok(())
+    }
+
+    fn file(&self) -> Result<&dyn FsFile, IndexBuildError> {
+        self.file.as_deref().ok_or_else(corrupt_spill)
+    }
+}
+
+impl Drop for Spill {
+    fn drop(&mut self) {
+        if self.file.take().is_none() {
+            return;
+        }
+        // Best effort: whatever stays behind is removed when the next Deriver starts.
+        match self.files.fs.remove(&self.files.root.join(&self.rel)) {
+            Ok(()) | Err(FsError::Crashed) => {}
+            Err(error) => tracing::warn!(%error, rel = self.rel, "removing a spill file failed"),
+        }
+    }
+}
+
+/// Sequential reads of one run `[pos, end)` of the spill file, a piece at a time.
+struct RunReader {
+    pos: u64,
+    end: u64,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl RunReader {
+    fn new(offset: u64, len: u64) -> Self {
+        Self {
+            pos: offset,
+            end: offset + len,
+            buf: Vec::new(),
+            at: 0,
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.at == self.buf.len() && self.pos == self.end
+    }
+
+    /// The next `n` bytes of the run.
+    fn take(&mut self, spill: &Spill, n: usize, piece: usize) -> Result<&[u8], IndexBuildError> {
+        if self.buf.len() - self.at < n {
+            self.buf.drain(..self.at);
+            self.at = 0;
+            let want = (n - self.buf.len())
+                .max(piece)
+                .min((self.end - self.pos) as usize);
+            if self.buf.len() + want < n {
+                return Err(corrupt_spill());
+            }
+            let start = self.buf.len();
+            self.buf.resize(start + want, 0);
+            spill.file()?.read_at(self.pos, &mut self.buf[start..])?;
+            self.pos += want as u64;
+        }
+        let out = &self.buf[self.at..self.at + n];
+        self.at += n;
+        Ok(out)
+    }
+
+    fn u16(&mut self, spill: &Spill, piece: usize) -> Result<u16, IndexBuildError> {
+        Ok(u16::from_le_bytes(
+            self.take(spill, 2, piece)?.try_into().unwrap(),
+        ))
+    }
+
+    fn u32(&mut self, spill: &Spill, piece: usize) -> Result<u32, IndexBuildError> {
+        Ok(u32::from_le_bytes(
+            self.take(spill, 4, piece)?.try_into().unwrap(),
+        ))
+    }
+
+    /// The next record's key (`key_len u16 | key`), `None` at the run's end.
+    fn key(&mut self, spill: &Spill, piece: usize) -> Result<Option<Vec<u8>>, IndexBuildError> {
+        if self.done() {
+            return Ok(None);
+        }
+        let n = self.u16(spill, piece)? as usize;
+        Ok(Some(self.take(spill, n, piece)?.to_vec()))
+    }
+}
+
+/// Bytes the run readers buffer.
+fn buffered(readers: &[RunReader]) -> usize {
+    readers.iter().map(|r| r.buf.capacity()).sum()
+}
+
+/// Appends a keyed record's head.
+fn put_key(buf: &mut Vec<u8>, key: &[u8]) {
+    buf.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    buf.extend_from_slice(key);
+}
+
+/// What one build holds and where its spilled runs are.
+struct Segment {
+    common: Common,
+    segment: SegmentBuild,
+    /// Heap the in-memory entries hold.
+    held: u64,
+    /// Rowset entries seen: every ordinal is below it.
+    rowset_len: u64,
+    spill: Spill,
+}
+
+impl Segment {
+    fn new(common: &Common, segment: &SegmentBuild) -> Self {
+        Self {
+            common: common.clone(),
+            segment: segment.clone(),
+            held: 0,
+            rowset_len: 0,
+            spill: Spill::new(common, segment),
+        }
+    }
+
+    fn header(&self) -> FileHeader {
+        FileHeader {
+            first_seq: self.segment.first_seq,
+            ..self.common.header
+        }
+    }
+
+    fn footer(&self, block_size: u32, doc_count: u64, sum_len: u64) -> IndexFooter {
+        IndexFooter {
+            field_id: self.common.field_id,
+            block_size,
+            rowset_id: self.segment.rowset_id,
+            rowset_len: self.rowset_len,
+            doc_count,
+            sum_len,
+            ..Default::default()
+        }
+    }
+
+    fn see(&mut self, ordinal: u32) -> Result<(), IndexBuildError> {
+        if u64::from(ordinal) != self.rowset_len {
+            return Err(IndexBuildError::Failed(format!(
+                "ordinal {ordinal} out of order"
+            )));
+        }
+        self.rowset_len += 1;
+        Ok(())
+    }
+
+    /// Records that the build holds `bytes`, refusing more than its memory.
+    ///
+    /// shortcut: one merge pass; a finish whose runs' read pieces, at their floor, outgrow the
+    /// share fails its step rather than merging in passes (thoth-ng-ds2.36).
+    fn track(&self, bytes: u64) -> Result<(), IndexBuildError> {
+        if bytes > self.segment.memory_bytes {
+            return Err(IndexBuildError::Failed(format!(
+                "index build needs {bytes} bytes, more than its {}",
+                self.segment.memory_bytes
+            )));
+        }
+        let m = &self.common.metrics;
+        // Relaxed: a statistic; nothing is ordered by it.
+        let peak = m.peak.fetch_max(bytes, Ordering::Relaxed).max(bytes);
+        m.peak_gauge.set(peak as f64);
+        Ok(())
+    }
+
+    /// Whether the entries in memory have reached half the build's memory: time to spill.
+    fn full(&self) -> bool {
+        self.held >= self.segment.memory_bytes / 2
+    }
+
+    /// Bytes per read or write when `sources` runs are merged: together at most a quarter of
+    /// the build's memory, beside what the writers hold.
+    fn piece(&self, sources: usize) -> usize {
+        ((self.segment.memory_bytes as usize / 4) / (sources + 2)).max(MIN_PIECE)
+    }
+
+    /// The piece for merging `runs` runs, once the buffers it plans (a piece per run, and the
+    /// output and pages buffers) fit the build beside what memory still holds.
+    fn merge_piece(&self, runs: usize) -> Result<usize, IndexBuildError> {
+        let piece = self.piece(runs);
+        self.track(self.held + ((runs + 2) * piece) as u64)?;
+        Ok(piece)
+    }
+
+    /// Appends `records` (already sorted) as one run; returns its `(offset, len)`.
+    fn spill_run(
+        &mut self,
+        mut write: impl FnMut(&mut Vec<u8>, &mut Spill, usize) -> Result<(), IndexBuildError>,
+    ) -> Result<(u64, u64), IndexBuildError> {
+        let piece = self.piece(0);
+        let start = self.spill.len;
+        let mut buf = Vec::with_capacity(piece);
+        write(&mut buf, &mut self.spill, piece)?;
+        self.track(self.held + buf.capacity() as u64)?;
+        self.spill.append(&buf)?;
+        self.held = 0;
+        self.common.metrics.spill_runs.increment(1);
+        Ok((start, self.spill.len - start))
+    }
+}
+
+/// Appends `buf` to `spill` once it holds a piece.
+fn flush_into(buf: &mut Vec<u8>, spill: &mut Spill, piece: usize) -> Result<(), IndexBuildError> {
+    if buf.len() >= piece {
+        spill.append(buf)?;
+        buf.clear();
+    }
+    Ok(())
+}
+
+/// Appends `buf` to `file` once it holds a piece.
+fn flush_out(buf: &mut Vec<u8>, file: &mut IndexFile, piece: usize) -> Result<(), IndexBuildError> {
+    if buf.len() >= piece {
+        file.append(buf)?;
+        buf.clear();
+    }
+    Ok(())
+}
+
+/// The smallest key among the runs' current keys and memory's next one.
+fn smallest<'a>(runs: &'a [Option<Vec<u8>>], memory: Option<&'a [u8]>) -> Option<Vec<u8>> {
+    runs.iter()
+        .flatten()
+        .map(Vec::as_slice)
+        .chain(memory)
+        .min()
+        .map(<[u8]>::to_vec)
+}
+
+/// Streams a term index's lexicon pages and footer after its payloads: pages that outgrew a
+/// piece were parked in the spill file from `pages_at`.
+fn finish_term_index(
+    w: TermIndexWriter,
+    seg: &mut Segment,
+    file: &mut IndexFile,
+    buf: &mut Vec<u8>,
+    mut pages: Vec<u8>,
+    pages_at: u64,
+    piece: usize,
+) -> Result<(), IndexBuildError> {
+    let tail = w.finish(&mut pages).map_err(failed)?;
+    file.append(buf)?;
+    buf.clear();
+    if seg.spill.len > pages_at {
+        seg.spill.copy_to(pages_at, file, piece)?;
+    }
+    file.append(&pages)?;
+    file.append(&tail)?;
+    Ok(())
+}
+
+struct TextBuilder {
+    common: Common,
+    analyzer: Arc<Analyzer>,
+}
+
+impl SegmentIndexBuilder for TextBuilder {
+    fn definition_id(&self) -> u64 {
+        self.common.id
+    }
+
+    fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
+        Ok(Box::new(TextBuild {
+            seg: Segment::new(&self.common, segment),
+            analyzer: Arc::clone(&self.analyzer),
+            postings: BTreeMap::new(),
+            runs: Vec::new(),
+            doc_count: 0,
+            sum_len: 0,
+        }))
+    }
+}
+
+/// A text build's run records: `key_len u16 | key | count u32 | (ordinal | tf | len) u32s`.
+struct TextBuild {
+    seg: Segment,
+    analyzer: Arc<Analyzer>,
+    postings: BTreeMap<String, Vec<Posting>>,
+    runs: Vec<(u64, u64)>,
+    doc_count: u64,
+    sum_len: u64,
+}
+
+impl TextBuild {
+    fn spill(&mut self) -> Result<(), IndexBuildError> {
+        let postings = std::mem::take(&mut self.postings);
+        let run = self.seg.spill_run(|buf, spill, piece| {
+            for (term, list) in &postings {
+                put_key(buf, term.as_bytes());
+                buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                for p in list {
+                    for v in [p.ordinal, p.tf, p.len] {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    flush_into(buf, spill, piece)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.runs.push(run);
+        Ok(())
+    }
+}
+
+impl SegmentIndexBuild for TextBuild {
+    fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
+        self.seg.see(ordinal)?;
+        let values = field_values(put, self.seg.common.field_id);
+        let texts = values.iter().filter_map(|v| match v {
+            Value::Text(t) => Some(t.as_str()),
+            _ => None,
+        });
+        let (tf, len) = self.analyzer.term_frequencies(texts);
+        if len == 0 {
+            return Ok(());
+        }
+        self.doc_count += 1;
+        self.sum_len += u64::from(len);
+        for (term, tf) in tf {
+            let charge = if self.postings.contains_key(&term) {
+                0
+            } else {
+                term.len() as u64 + KEY_OVERHEAD
+            };
+            let list = self.postings.entry(term).or_default();
+            let cap = list.capacity();
+            list.push(Posting { ordinal, tf, len });
+            let grown = (list.capacity() - cap) * std::mem::size_of::<Posting>();
+            self.seg.held += charge + grown as u64;
+        }
+        self.seg.track(self.seg.held)?;
+        if self.seg.full() {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+        let block = self.seg.common.config.postings_block_docs;
+        let rowset_len = self.seg.rowset_len;
+        let mut w = TermIndexWriter::new(
+            FileKind::TextIndex,
+            self.seg.header(),
+            self.seg.footer(block, self.doc_count, self.sum_len),
+            self.seg.common.config.lexicon_page_bytes,
+        )
+        .map_err(failed)?;
+        let piece = self.seg.merge_piece(self.runs.len())?;
+        let (_, mut file) = out.create(TEXT_FILE)?;
+        let mut buf = w.header_bytes().to_vec();
+        let mut pages = Vec::new();
+        let pages_at = self.seg.spill.len;
+        let mut readers: Vec<RunReader> = self
+            .runs
+            .iter()
+            .map(|&(o, l)| RunReader::new(o, l))
+            .collect();
+        let mut keys = Vec::with_capacity(readers.len());
+        for r in &mut readers {
+            keys.push(r.key(&self.seg.spill, piece)?);
+        }
+        // What memory still holds, released term by term: counted whole, an upper bound.
+        let held = self.seg.held;
+        let mut memory = std::mem::take(&mut self.postings).into_iter().peekable();
+        while let Some(key) = smallest(&keys, memory.peek().map(|(t, _)| t.as_bytes())) {
+            let mut pw = PostingsWriter::new(block, rowset_len).map_err(failed)?;
+            for (r, k) in readers.iter_mut().zip(&mut keys) {
+                if k.as_deref() != Some(&key[..]) {
+                    continue;
+                }
+                for _ in 0..r.u32(&self.seg.spill, piece)? {
+                    let b = r.take(&self.seg.spill, 12, piece)?;
+                    let v = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+                    let p = Posting {
+                        ordinal: v(0),
+                        tf: v(4),
+                        len: v(8),
+                    };
+                    pw.push(p, &mut buf).map_err(failed)?;
+                    flush_out(&mut buf, &mut file, piece)?;
+                }
+                *k = r.key(&self.seg.spill, piece)?;
+            }
+            if memory.peek().is_some_and(|(t, _)| t.as_bytes() == key) {
+                for p in memory.next().expect("peeked").1 {
+                    pw.push(p, &mut buf).map_err(failed)?;
+                    flush_out(&mut buf, &mut file, piece)?;
+                }
+            }
+            // A term's skip table (20 B per block) is held whole until it is written.
+            let skips = pw.heap_bytes();
+            let info = pw.finish(&mut buf).map_err(failed)?;
+            w.add(&key, &info, &mut pages).map_err(failed)?;
+            let buffers = buffered(&readers) + buf.capacity() + pages.capacity();
+            self.seg
+                .track(held + (buffers + skips + w.heap_bytes()) as u64)?;
+            flush_out(&mut buf, &mut file, piece)?;
+            flush_into(&mut pages, &mut self.seg.spill, piece)?;
+        }
+        finish_term_index(
+            w,
+            &mut self.seg,
+            &mut file,
+            &mut buf,
+            pages,
+            pages_at,
+            piece,
+        )?;
+        file.finish()
+    }
+}
+
+struct FilterBuilder(Common);
+
+impl SegmentIndexBuilder for FilterBuilder {
+    fn definition_id(&self) -> u64 {
+        self.0.id
+    }
+
+    fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
+        Ok(Box::new(FilterBuild {
+            seg: Segment::new(&self.0, segment),
+            equality: BTreeMap::new(),
+            numbers: Vec::new(),
+            equality_runs: Vec::new(),
+            numeric_runs: Vec::new(),
+            equality_docs: 0,
+            numeric_docs: 0,
+        }))
+    }
+}
+
+/// A filter build's runs: equality records `key_len u16 | key | len u32 | portable Roaring
+/// bitmap`, numeric records `kind u8 | key u64 | ordinal u32` in [`Number::sort_key`] order.
+struct FilterBuild {
+    seg: Segment,
+    equality: BTreeMap<Vec<u8>, RoaringBitmap>,
+    numbers: Vec<NumericEntry>,
+    equality_runs: Vec<(u64, u64)>,
+    numeric_runs: Vec<(u64, u64)>,
+    equality_docs: u64,
+    numeric_docs: u64,
+}
+
+const NUMERIC_RECORD: usize = 13;
+/// A numeric entry as builds sort it: `(Number::sort_key, ordinal)`.
+type NumericEntry = ((u8, u64), u32);
+
+impl FilterBuild {
+    fn spill(&mut self) -> Result<(), IndexBuildError> {
+        let equality = std::mem::take(&mut self.equality);
+        let mut numbers = std::mem::take(&mut self.numbers);
+        numbers.sort_unstable();
+        numbers.dedup();
+        let run = self.seg.spill_run(|buf, spill, piece| {
+            for (key, b) in &equality {
+                put_key(buf, key);
+                buf.extend_from_slice(&(b.serialized_size() as u32).to_le_bytes());
+                b.serialize_into(&mut *buf)
+                    .expect("writing to a Vec cannot fail");
+                flush_into(buf, spill, piece)?;
+            }
+            Ok(())
+        })?;
+        self.equality_runs.push(run);
+        let run = self.seg.spill_run(|buf, spill, piece| {
+            for ((kind, key), o) in &numbers {
+                buf.push(*kind);
+                buf.extend_from_slice(&key.to_le_bytes());
+                buf.extend_from_slice(&o.to_le_bytes());
+                flush_into(buf, spill, piece)?;
+            }
+            Ok(())
+        })?;
+        self.numeric_runs.push(run);
+        Ok(())
+    }
+
+    fn finish_equality(&mut self, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+        let seg = &mut self.seg;
+        let rowset_len = seg.rowset_len;
+        let mut w = TermIndexWriter::new(
+            FileKind::EqualityIndex,
+            seg.header(),
+            seg.footer(0, self.equality_docs, 0),
+            seg.common.config.lexicon_page_bytes,
+        )
+        .map_err(failed)?;
+        let piece = seg.merge_piece(self.equality_runs.len())?;
+        let (_, mut file) = out.create(EQUALITY_FILE)?;
+        let mut buf = w.header_bytes().to_vec();
+        let mut pages = Vec::new();
+        let pages_at = seg.spill.len;
+        let mut readers: Vec<RunReader> = self
+            .equality_runs
+            .iter()
+            .map(|&(o, l)| RunReader::new(o, l))
+            .collect();
+        let mut keys = Vec::with_capacity(readers.len());
+        for r in &mut readers {
+            keys.push(r.key(&seg.spill, piece)?);
+        }
+        let held = seg.held;
+        let mut memory = std::mem::take(&mut self.equality).into_iter().peekable();
+        while let Some(key) = smallest(&keys, memory.peek().map(|(k, _)| k.as_slice())) {
+            // shortcut: one value's bitmap is held whole, up to an eighth of the Rowset's
+            // ordinals in bytes (thoth-ng-ds2.36).
+            let mut bitmap = RoaringBitmap::new();
+            for (r, k) in readers.iter_mut().zip(&mut keys) {
+                if k.as_deref() != Some(&key[..]) {
+                    continue;
+                }
+                let n = r.u32(&seg.spill, piece)? as usize;
+                let bytes = r.take(&seg.spill, n, piece)?;
+                bitmap |= RoaringBitmap::deserialize_from(bytes).map_err(|_| corrupt_spill())?;
+                *k = r.key(&seg.spill, piece)?;
+            }
+            if memory.peek().is_some_and(|(k, _)| *k == key) {
+                bitmap |= memory.next().expect("peeked").1;
+            }
+            bitmap.optimize();
+            let payload = encode_bitmap(&bitmap, rowset_len).map_err(failed)?;
+            w.add(&key, &payload.info().map_err(failed)?, &mut pages)
+                .map_err(failed)?;
+            buf.extend_from_slice(&payload.bytes);
+            // One value's bitmap is held whole, and once more encoded.
+            let buffers = buffered(&readers) + buf.capacity() + pages.capacity();
+            let bitmap_bytes = 2 * bitmap.serialized_size();
+            seg.track(held + (buffers + bitmap_bytes + w.heap_bytes()) as u64)?;
+            flush_out(&mut buf, &mut file, piece)?;
+            flush_into(&mut pages, &mut seg.spill, piece)?;
+        }
+        finish_term_index(w, seg, &mut file, &mut buf, pages, pages_at, piece)?;
+        file.finish()
+    }
+
+    fn finish_numeric(&mut self, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+        let seg = &self.seg;
+        let mut w = NumericIndexWriter::new(
+            seg.header(),
+            seg.footer(
+                seg.common.config.numeric_block_entries,
+                self.numeric_docs,
+                0,
+            ),
+        )
+        .map_err(failed)?;
+        let piece = seg.merge_piece(self.numeric_runs.len())?;
+        let (_, mut file) = out.create(NUMERIC_FILE)?;
+        let mut buf = w.header_bytes().to_vec();
+        let mut readers: Vec<RunReader> = self
+            .numeric_runs
+            .iter()
+            .map(|&(o, l)| RunReader::new(o, l))
+            .collect();
+        let mut memory = std::mem::take(&mut self.numbers);
+        memory.sort_unstable();
+        let mut memory = memory.into_iter();
+        // The next entry of each source, the memory last, merged smallest first.
+        let mut heap = BinaryHeap::new();
+        let next_run = |r: &mut RunReader| -> Result<Option<NumericEntry>, IndexBuildError> {
+            if r.done() {
+                return Ok(None);
+            }
+            let b = r.take(&seg.spill, NUMERIC_RECORD, piece)?;
+            let key = u64::from_le_bytes(b[1..9].try_into().unwrap());
+            let o = u32::from_le_bytes(b[9..13].try_into().unwrap());
+            Ok(Some(((b[0], key), o)))
+        };
+        for (i, r) in readers.iter_mut().enumerate() {
+            if let Some(e) = next_run(r)? {
+                heap.push(Reverse((e, i)));
+            }
+        }
+        let mem_source = readers.len();
+        if let Some(e) = memory.next() {
+            heap.push(Reverse((e, mem_source)));
+        }
+        let mut last = None;
+        while let Some(Reverse((e, source))) = heap.pop() {
+            if last != Some(e) {
+                let ((kind, key), o) = e;
+                let n = Number::from_sort_key(kind, key).map_err(failed)?;
+                w.push(n, o, &mut buf).map_err(failed)?;
+                let buffers = buffered(&readers) + buf.capacity() + w.heap_bytes();
+                seg.track(seg.held + buffers as u64)?;
+                flush_out(&mut buf, &mut file, piece)?;
+                last = Some(e);
+            }
+            let next = match source {
+                s if s == mem_source => memory.next(),
+                s => next_run(&mut readers[s])?,
+            };
+            if let Some(e) = next {
+                heap.push(Reverse((e, source)));
+            }
+        }
+        let tail = w.finish(&mut buf).map_err(failed)?;
+        file.append(&buf)?;
+        file.append(&tail)?;
+        file.finish()
+    }
+}
+
+impl SegmentIndexBuild for FilterBuild {
+    fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
+        self.seg.see(ordinal)?;
+        let (mut eq, mut num) = (false, false);
+        for v in field_values(put, self.seg.common.field_id) {
+            let Some(v) = filter_value(&v) else { continue };
+            let n = match v {
+                FilterValue::Int(i) => Number::Int(i),
+                FilterValue::Float(f) => Number::Float(f),
+                ref other => {
+                    let key = equality_key(other).expect("text and bools have keys");
+                    self.seg.held += if self.equality.contains_key(&key) {
+                        4
+                    } else {
+                        key.len() as u64 + KEY_OVERHEAD
+                    };
+                    self.equality.entry(key).or_default().insert(ordinal);
+                    eq = true;
+                    continue;
+                }
+            };
+            let cap = self.numbers.capacity();
+            self.numbers.push((n.sort_key(), ordinal));
+            self.seg.held +=
+                ((self.numbers.capacity() - cap) * std::mem::size_of::<NumericEntry>()) as u64;
+            num = true;
+        }
+        self.equality_docs += eq as u64;
+        self.numeric_docs += num as u64;
+        self.seg.track(self.seg.held)?;
+        if self.seg.full() {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+        self.finish_equality(out)?;
+        self.finish_numeric(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::derived::Staging;
+    use crate::fs::{Fs, RealFs};
+    use crate::log::ShardIdentity;
+    use crate::manifest::ManifestStore;
+    use crate::search::AnalyzerConfig;
+    use thoth_format::{encode_payload, PayloadEncoding};
+
+    const IDENTITY: ShardIdentity = ShardIdentity {
+        tenant_id: 1,
+        collection_id: 2,
+        shard_id: 3,
+    };
+
+    fn common(root: &std::path::Path, block_docs: u32) -> Common {
+        Common {
+            id: 1,
+            field_id: 0,
+            header: FileHeader {
+                tenant_id: 1,
+                collection_id: 2,
+                origin_shard_id: 3,
+                pack_id: 0,
+                first_seq: 0,
+                block_codec: 0,
+            },
+            config: TextIndexConfig {
+                postings_block_docs: block_docs,
+                ..TextIndexConfig::default()
+            },
+            files: DerivedFiles {
+                fs: Arc::new(RealFs),
+                root: root.to_owned(),
+                read_chunk: 4096,
+            },
+            metrics: Arc::new(BuildMetrics::new()),
+        }
+    }
+
+    fn segment(memory_bytes: u64) -> SegmentBuild {
+        SegmentBuild {
+            segment_id: 1,
+            rowset_id: 1,
+            first_seq: 1,
+            last_seq: 100_000,
+            tier: 0,
+            memory_bytes,
+        }
+    }
+
+    fn put(value: Option<Value>) -> Put {
+        let fields: Vec<(u16, Value)> = value.into_iter().map(|v| (0, v)).collect();
+        Put {
+            pk: b"pk".to_vec(),
+            vectors: vec![],
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: encode_payload(&fields),
+        }
+    }
+
+    /// Feeds `puts` in ordinal order and finishes the build into staging under `root`.
+    fn run(
+        root: &std::path::Path,
+        mut build: Box<dyn SegmentIndexBuild>,
+        puts: impl Iterator<Item = Put>,
+    ) -> Result<(), IndexBuildError> {
+        let key = |put_seq| DocKey {
+            origin_shard_id: 3,
+            put_seq,
+        };
+        for (i, p) in puts.enumerate() {
+            build.add(i as u32, key(i as u64 + 1), &p)?;
+        }
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        fs.create_dir_all(&root.join(INDEXES_DIR)).unwrap();
+        let store = Arc::new(ManifestStore::open(Arc::clone(&fs), root, IDENTITY).unwrap());
+        let mut staging = Staging::new(fs, root.to_owned(), store);
+        let mut out = IndexOutput {
+            staging: &mut staging,
+            prefix: "d1-s000001".into(),
+            files: Vec::new(),
+        };
+        build.finish(&mut out)
+    }
+
+    #[test]
+    fn a_merge_plan_beyond_the_share_is_refused_before_it_is_allocated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seg = Segment::new(&common(dir.path(), 128), &segment(1000));
+        // A piece is a quarter of the share over runs + 2, at least 64 bytes.
+        assert_eq!(seg.merge_piece(1).unwrap(), 83);
+        assert!(seg.merge_piece(14).is_err(), "16 pieces of 64 B");
+        seg.held = 800;
+        assert!(seg.merge_piece(1).is_err(), "what memory holds counts too");
+    }
+
+    #[test]
+    fn numbers_are_charged_by_the_capacity_they_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = common(dir.path(), 128);
+        let mut b = FilterBuild {
+            seg: Segment::new(&c, &segment(1 << 30)),
+            equality: BTreeMap::new(),
+            numbers: Vec::new(),
+            equality_runs: Vec::new(),
+            numeric_runs: Vec::new(),
+            equality_docs: 0,
+            numeric_docs: 0,
+        };
+        for i in 0..100u32 {
+            b.add(
+                i,
+                DocKey {
+                    origin_shard_id: 3,
+                    put_seq: u64::from(i) + 1,
+                },
+                &put(Some(Value::Integer(i.into()))),
+            )
+            .unwrap();
+        }
+        let size = std::mem::size_of::<NumericEntry>();
+        assert_eq!(b.seg.held as usize, b.numbers.capacity() * size);
+    }
+
+    #[test]
+    fn a_terms_skip_table_counts_toward_the_finish() {
+        // One term in 1000 documents, one posting per block: a 20 KB skip table beside 12 KB of
+        // postings. Without the table the finish would fit 40 KB; with it, it needs about 57 KB.
+        let puts = || (0..1000).map(|_| put(Some(Value::Text("t".into()))));
+        for (memory, ok) in [(40_000, false), (60_000, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let builder = TextBuilder {
+                common: common(dir.path(), 1),
+                analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+            };
+            let build = builder.begin(&segment(memory)).unwrap();
+            let r = run(dir.path(), build, puts());
+            assert_eq!(r.is_ok(), ok, "{memory} B: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_values_bitmap_counts_toward_the_finish() {
+        // One value in every other one of 8000 documents: an 8 KB bitmap, held whole and once
+        // more encoded, beside 16 KB of entries.
+        let puts = || (0..8000).map(|i| put((i % 2 == 0).then(|| Value::Text("red".into()))));
+        for (memory, ok) in [(34_000, false), (100_000, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let builder = FilterBuilder(common(dir.path(), 128));
+            let build = builder.begin(&segment(memory)).unwrap();
+            let r = run(dir.path(), build, puts());
+            assert_eq!(r.is_ok(), ok, "{memory} B: {r:?}");
+        }
+    }
+}
