@@ -181,11 +181,15 @@ pub(crate) struct Shared {
     index_stride: u64,
     ops: ops::OpDirectory,
     pub pk: pk::PkDirectory,
+    /// The visibility worker's lagging PK directory (`visibility`).
+    pub vis: fjall::Keyspace,
+    /// Each Segment's excluded put_seqs per visibility generation: `memory.query_bytes`.
+    pub(crate) visibility_cache: cache::Lru<(u64, u64), view::Excluded>,
     pub manifests: Arc<ManifestStore>,
     /// Leads this Shard's keys in the Engine's block and `.dir` caches.
     cache_tag: u64,
     clock: Arc<dyn Clock>,
-    engine: Arc<engine::EngineInner>,
+    pub(crate) engine: Arc<engine::EngineInner>,
     /// One lock per vector Index definition, held across a Codebook install and the staging
     /// sweep at open, by every handle of this Shard.
     install_locks: Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
@@ -253,7 +257,7 @@ impl Shared {
 
     /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, except
     /// those `skip_pack` names, then the committed prefix of the active log.
-    fn replay(
+    pub(crate) fn replay(
         &self,
         from_seq: u64,
         skip_pack: impl Fn(&PackInfo) -> bool,
@@ -487,6 +491,11 @@ impl Shard {
             index_stride,
             ops,
             pk,
+            vis: slot.keyspaces.vis.clone(),
+            visibility_cache: cache::Lru::new(
+                config.memory.query_bytes,
+                ::metrics::gauge!(crate::telemetry::POOL_BYTES, "pool" => crate::config::Pool::Query.name()),
+            ),
             manifests: Arc::new(manifests),
             cache_tag: slot.cache_tag,
             clock,
@@ -605,11 +614,28 @@ impl Shard {
     pub fn get(&self, pk: &[u8]) -> Result<Option<Revision>, LogError> {
         let started = Instant::now();
         let revision = match self.shared.pk.get(pk)? {
+            // A completed Delete job leaves the directory naming the Revision: it is gone.
+            Some(doc_key) if self.deleted_by_job(doc_key)? => None,
             Some(doc_key) => Some(self.shared.read_revision(doc_key)?),
             None => None,
         };
         self.get_seconds.record(started.elapsed().as_secs_f64());
         Ok(revision)
+    }
+
+    /// Whether a completed Delete job of the current visibility generation holds `doc_key`.
+    fn deleted_by_job(&self, doc_key: thoth_format::DocKey) -> Result<bool, LogError> {
+        let pin = self.shared.view().pin.clone();
+        let jobs = &pin.manifest().visibility.jobs;
+        if jobs.files().all(|r| r.count == 0) {
+            return Ok(false);
+        }
+        crate::visibility::contains(
+            &*self.shared.fs,
+            &self.shared.paths.root,
+            jobs,
+            doc_key.put_seq,
+        )
     }
 
     /// Seq covered by the PK directory's durable runs (`pk_directory_seq`, ADR-0004).

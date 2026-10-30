@@ -26,6 +26,14 @@ const DONE: u32 = u32::MAX;
 /// whose exact score reaches the threshold.
 const BOUND_SLACK: f64 = 1.0 + 1e-9;
 
+/// One Segment's matches of a filter.
+pub(crate) struct SegmentMatch {
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub rowset: Arc<RowsetReader>,
+    pub ordinals: RoaringBitmap,
+}
+
 struct SegmentCtx<'m> {
     info: &'m SegmentInfo,
     rowset: Arc<RowsetReader>,
@@ -51,6 +59,7 @@ impl Searcher {
             manifest_id: m.manifest_id,
             indexed_seq: m.segment_coverage(),
             committed_seq: shared.committed_seq(),
+            visibility_seq: m.derived_checkpoints.visibility_seq,
         };
         let mut top = TopK::new(query.top_k);
         if query.top_k > 0 {
@@ -140,7 +149,12 @@ impl Searcher {
     /// Every leaf names a filter definition, and the tree stays within
     /// `text_index.max_filter_depth` and `max_filter_leaves`, so evaluation's recursion and
     /// work are bounded. `depth` is `f`'s; the check stops descending past the limit.
-    fn check_filter(&self, f: &Filter, depth: u32, leaves: &mut u32) -> Result<(), SearchError> {
+    pub(crate) fn check_filter(
+        &self,
+        f: &Filter,
+        depth: u32,
+        leaves: &mut u32,
+    ) -> Result<(), SearchError> {
         if depth > self.config.max_filter_depth {
             return Err(SearchError::InvalidQuery(format!(
                 "filter deeper than text_index.max_filter_depth {}",
@@ -213,6 +227,28 @@ impl Searcher {
             }
         }
         Ok(segments)
+    }
+
+    /// Each pinned Segment's ordinals matching `f`, with its Seq range and Rowset: what a
+    /// Delete job resolves.
+    pub(crate) fn segment_matches(
+        &self,
+        m: &Manifest,
+        f: &Filter,
+    ) -> Result<Vec<SegmentMatch>, SearchError> {
+        let mut leaves = 0;
+        self.check_filter(f, 1, &mut leaves)?;
+        self.segments(m)?
+            .iter()
+            .map(|s| {
+                Ok(SegmentMatch {
+                    first_seq: s.info.first_seq,
+                    last_seq: s.info.last_seq,
+                    rowset: Arc::clone(&s.rowset),
+                    ordinals: self.eval(f, s)?,
+                })
+            })
+            .collect()
     }
 
     fn index_file(

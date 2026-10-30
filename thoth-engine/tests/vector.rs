@@ -166,7 +166,7 @@ fn search(
     q: &[f32],
     k: usize,
 ) -> thoth_engine::vector::VectorHits {
-    index.search(&shard.search_view(), q, k).unwrap()
+    index.search(&shard.search_view_latest(), q, k).unwrap()
 }
 
 /// Every Segment's entry for the definition is one lists file of Codebook `version`.
@@ -326,7 +326,7 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
     let before = search(&shard, &index, q, 5);
 
     // A reader pinned on v1 keeps its lists and Codebook through the change.
-    let old = shard.search_view();
+    let old = shard.search_view_latest();
     assert_eq!(train_and_install(&h, &shard, &index), 2);
     let steps = until_idle(&mut d);
     assert_eq!(steps.len(), v1.len());
@@ -561,7 +561,7 @@ fn a_candidate_whose_put_no_pack_holds_is_dead_and_damage_is_still_an_error() {
         }
         std::fs::write(&pack, &bytes).unwrap();
     }
-    match index.search(&shard.search_view(), &model["doc-0005"], 5) {
+    match index.search(&shard.search_view_latest(), &model["doc-0005"], 5) {
         Err(VectorError::Log(LogError::Corrupt { .. })) => {}
         other => panic!("{other:?}"),
     }
@@ -638,13 +638,13 @@ fn bad_queries_are_refused() {
     until_idle(&mut deriver(&h, &shard, &index));
     for q in [vec![], vec![f32::NAN; DIMS], vec![1.0; 16385]] {
         assert!(matches!(
-            index.search(&shard.search_view(), &q, 3),
+            index.search(&shard.search_view_latest(), &q, 3),
             Err(VectorError::BadQuery(_))
         ));
     }
     train_and_install(&h, &shard, &index);
     assert!(matches!(
-        index.search(&shard.search_view(), &[1.0; 3], 3),
+        index.search(&shard.search_view_latest(), &[1.0; 3], 3),
         Err(VectorError::BadQuery(_))
     ));
     assert!(search(&shard, &index, &[0.0; DIMS], 0).hits.is_empty());
@@ -758,14 +758,14 @@ fn a_corrupt_lists_file_or_codebook_fails_the_read_instead_of_answering() {
         let mut b = good.clone();
         b[at] ^= 0x10;
         std::fs::write(&path, &b).unwrap();
-        match index.search(&shard.search_view(), q, 3) {
+        match index.search(&shard.search_view_latest(), q, 3) {
             Err(VectorError::Corrupt { path: p, .. }) => assert_eq!(p, path, "byte {at}"),
             other => panic!("byte {at}: {other:?}"),
         }
     }
     std::fs::write(&path, &good[..good.len() - 1]).unwrap();
     assert!(matches!(
-        index.search(&shard.search_view(), q, 3),
+        index.search(&shard.search_view_latest(), q, 3),
         Err(VectorError::Corrupt { .. })
     ));
     std::fs::write(&path, &good).unwrap();
@@ -1160,7 +1160,7 @@ fn a_search_view_is_unaffected_by_later_deletes_and_upserts() {
     let (shard, model) = small_shard(&h, 100);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     until_idle(&mut deriver(&h, &shard, &index));
-    let view = shard.search_view();
+    let view = shard.search_view_latest();
     let q = model["doc-0003"].clone();
     let before = index.search(&view, &q, 3).unwrap();
     append(
@@ -1310,7 +1310,7 @@ fn lists_of_another_segment_or_a_codebook_of_another_collection_are_corrupt() {
     let good = std::fs::read(h.root.join(&lists[1])).unwrap();
     std::fs::copy(h.root.join(&lists[0]), h.root.join(&lists[1])).unwrap();
     assert!(matches!(
-        index.search(&shard.search_view(), q, 3),
+        index.search(&shard.search_view_latest(), q, 3),
         Err(VectorError::Corrupt { .. })
     ));
     std::fs::write(h.root.join(&lists[1]), &good).unwrap();
@@ -1375,7 +1375,7 @@ fn an_ordinal_beyond_the_rowset_or_more_entries_than_it_holds_are_corrupt() {
         }
     });
     assert!(matches!(
-        index.search(&shard.search_view(), &q, 1),
+        index.search(&shard.search_view_latest(), &q, 1),
         Err(VectorError::Corrupt { .. })
     ));
     // One entry more than the Rowset holds, far from every query, in the last list.
@@ -1387,7 +1387,7 @@ fn an_ordinal_beyond_the_rowset_or_more_entries_than_it_holds_are_corrupt() {
             .push((doc_keys + 7, vec![255; DIMS]));
     });
     assert!(matches!(
-        index.search(&shard.search_view(), &q, 1),
+        index.search(&shard.search_view_latest(), &q, 1),
         Err(VectorError::Corrupt { .. })
     ));
 }
@@ -1470,7 +1470,7 @@ fn ann_cache_bytes_sum_over_definitions_and_old_codebook_reads_are_counted() {
     assert_eq!(pool(&telemetry), Some(two));
     // A view on v1 after v2 reads v1 from disk, once per search, counted.
     until_idle(&mut d);
-    let old = shard.search_view();
+    let old = shard.search_view_latest();
     telemetry.in_scope(|| train_and_install(&h, &shard, &a));
     let before = telemetry
         .snapshot()
@@ -1661,7 +1661,7 @@ fn lists_naming_another_first_seq_collection_or_codebook_content_are_corrupt() {
     ];
     for (what, edit) in edits {
         patch_lists(&path, edit);
-        match index.search(&shard.search_view(), q, 3) {
+        match index.search(&shard.search_view_latest(), q, 3) {
             Err(VectorError::Corrupt { .. }) => {}
             other => panic!("{what}: {other:?}"),
         }

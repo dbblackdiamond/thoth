@@ -348,6 +348,6 @@ fn a_failed_sync_of_an_index_file_publishes_nothing_and_a_later_step_succeeds() 
         manifest,
         "nothing published"
     );
-    derive_all(&mut d);
+    derive_all(&mut d, &shard);
     check_search(&h, &shard, "after the failed sync");
 }

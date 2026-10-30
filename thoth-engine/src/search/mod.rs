@@ -17,10 +17,12 @@
 //! its manifest pin. Visibility generations (ds2.8) replace the check.
 mod analyzer;
 mod build;
+mod codec;
 mod exec;
 mod read;
 
 pub use analyzer::{Analyzer, AnalyzerConfig, Language, ENGLISH_STOP_WORDS};
+pub use codec::{decode_filter, encode_filter};
 
 pub mod metric_names {
     /// Runs index builds spilled to disk because their entries reached half the build's memory
@@ -193,6 +195,9 @@ pub struct Freshness {
     pub manifest_id: u64,
     pub indexed_seq: u64,
     pub committed_seq: u64,
+    /// The visibility generation excludes what mutations through this Seq killed; later
+    /// kills show until the visibility worker consumes them (or with a latest-exclusions view).
+    pub visibility_seq: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -314,6 +319,30 @@ impl Searcher {
                 )
             })
             .collect()
+    }
+
+    /// The filter definitions `f` reads, by id: a Delete job's frozen interpretation.
+    pub(crate) fn filter_definitions(&self, f: &Filter) -> Result<Vec<u64>, SearchError> {
+        let mut ids = Vec::new();
+        let mut stack = vec![f];
+        while let Some(f) = stack.pop() {
+            match f {
+                Filter::And(fs) | Filter::Or(fs) => stack.extend(fs),
+                Filter::Not(f) => stack.push(f),
+                Filter::Eq { field_id, .. }
+                | Filter::In { field_id, .. }
+                | Filter::Range { field_id, .. } => ids.push(self.definition(*field_id, false)?.id),
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Whether the Searcher has every definition of `ids`.
+    pub(crate) fn has_definitions(&self, ids: &[u64]) -> bool {
+        ids.iter()
+            .all(|id| self.definitions.iter().any(|d| d.id == *id))
     }
 
     fn definition(&self, field_id: u16, text: bool) -> Result<&Definition, SearchError> {

@@ -70,7 +70,84 @@ pub const PROJECTIONS_DIR: &str = "derived/projections";
 pub const VECTORS_DIR: &str = "derived/vectors";
 pub const ROWSETS_DIR: &str = "derived/rowsets";
 pub const INDEXES_DIR: &str = "indexes";
-const DERIVED_DIRS: [&str; 4] = [PROJECTIONS_DIR, VECTORS_DIR, ROWSETS_DIR, INDEXES_DIR];
+pub const VISIBILITY_DIR: &str = "visibility";
+const DERIVED_DIRS: [&str; 5] = [
+    PROJECTIONS_DIR,
+    VECTORS_DIR,
+    ROWSETS_DIR,
+    INDEXES_DIR,
+    VISIBILITY_DIR,
+];
+
+/// One run of excluded put_seqs (a `PDST` file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TombstoneRun {
+    pub run_id: u64,
+    pub count: u64,
+    /// Smallest and largest put_seq, both 0 when empty.
+    pub first: u64,
+    pub last: u64,
+}
+
+impl TombstoneRun {
+    pub fn path(&self) -> String {
+        format!("{VISIBILITY_DIR}/run-{:06}.tsr", self.run_id)
+    }
+}
+
+/// Exclusions as a consolidated base and the runs added since.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TombstoneSet {
+    pub base: Option<TombstoneRun>,
+    pub runs: Vec<TombstoneRun>,
+}
+
+impl TombstoneSet {
+    pub fn files(&self) -> impl Iterator<Item = &TombstoneRun> {
+        self.base.iter().chain(&self.runs)
+    }
+}
+
+/// A Delete job the visibility worker has seen the command of but not its `DeleteJobDone`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingJob {
+    pub job_id: u64,
+    pub snapshot_cut: u64,
+    /// Seq of the `DeleteByFilter` command.
+    pub command_seq: u64,
+    pub predicate: Vec<u8>,
+    pub schema: Vec<u8>,
+    /// `DeleteDocKeys` chunks consumed so far, in order.
+    pub chunks: u32,
+    pub resolved: u64,
+    /// BLAKE3 chained over the chunks' keys: `h(previous | keys)`.
+    pub digest: Vec<u8>,
+    /// Largest put_seq resolved so far: resolution resumes after it.
+    pub last_put_seq: Option<u64>,
+    /// The chunks' keys, not yet visible.
+    pub runs: Vec<TombstoneRun>,
+}
+
+/// A visibility generation: what search excludes. `direct` holds superseded and
+/// deleted-by-id Revisions, `jobs` the keys of completed Delete jobs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibilityState {
+    pub generation: u64,
+    pub direct: TombstoneSet,
+    pub jobs: TombstoneSet,
+    pub pending_jobs: Vec<PendingJob>,
+    pub completed_jobs: Vec<u64>,
+}
+
+impl VisibilityState {
+    /// Every run file the generation references, pending jobs' included.
+    pub fn files(&self) -> impl Iterator<Item = &TombstoneRun> {
+        self.direct
+            .files()
+            .chain(self.jobs.files())
+            .chain(self.pending_jobs.iter().flat_map(|j| &j.runs))
+    }
+}
 
 impl ProjectionChunk {
     pub fn field_path(&self, field: u16) -> String {
@@ -205,6 +282,9 @@ pub struct Manifest {
     /// The installed Codebook of each vector Index definition: one version each.
     #[serde(default)]
     pub codebooks: Vec<CodebookInfo>,
+    /// The visibility generation search reads.
+    #[serde(default)]
+    pub visibility: VisibilityState,
 }
 
 impl Manifest {
@@ -229,6 +309,7 @@ impl Manifest {
             rowsets: Vec::new(),
             segments: Vec::new(),
             codebooks: Vec::new(),
+            visibility: VisibilityState::default(),
         }
     }
 
@@ -256,7 +337,12 @@ impl Manifest {
             .iter()
             .flat_map(|s| s.indexes.iter().flat_map(|i| i.files.iter().cloned()));
         let codebooks = self.codebooks.iter().map(CodebookInfo::path);
-        projections.chain(rowsets).chain(indexes).chain(codebooks)
+        let visibility = self.visibility.files().map(TombstoneRun::path);
+        projections
+            .chain(rowsets)
+            .chain(indexes)
+            .chain(codebooks)
+            .chain(visibility)
     }
 
     /// The installed Codebook of `definition_id`.
@@ -342,6 +428,10 @@ pub struct ManifestDelta {
     pub replace_indexes: Vec<(u64, SegmentIndex)>,
     /// Codebooks to install; each replaces its definition's, whose version it must exceed.
     pub add_codebooks: Vec<CodebookInfo>,
+    /// The next visibility generation, whole: its `generation` must be the latest's + 1.
+    pub visibility: Option<VisibilityState>,
+    /// Only advances.
+    pub visibility_seq: Option<u64>,
 }
 
 impl ManifestDelta {
@@ -381,6 +471,16 @@ impl ManifestDelta {
         let c = &mut m.derived_checkpoints;
         c.committed_seq = c.committed_seq.max(self.committed_seq.unwrap_or(0));
         c.pk_directory_seq = c.pk_directory_seq.max(self.pk_directory_seq.unwrap_or(0));
+        c.visibility_seq = c.visibility_seq.max(self.visibility_seq.unwrap_or(0));
+        if let Some(v) = &self.visibility {
+            if v.generation != base.visibility.generation + 1 {
+                return conflict(format!(
+                    "visibility generation {} does not follow {}",
+                    v.generation, base.visibility.generation
+                ));
+            }
+            m.visibility = v.clone();
+        }
         for &(field, seq) in &self.projection_seq {
             match c.projection_seq.iter_mut().find(|(f, _)| *f == field) {
                 Some(entry) => entry.1 = entry.1.max(seq),
