@@ -1099,3 +1099,60 @@ fn a_delete_by_id_hides_a_chain_of_deferred_upserts_built_across_restarts() {
     run(&mut w, &t.shard);
     assert_eq!(t.search_all(), [t.key("pk-b")]);
 }
+
+/// With no `VisibilityWorker` of the caller's, the Shard's own one hides a delete from
+/// Snapshot search, completes a Delete job, lets background compaction run and brings the lag
+/// gauges back to zero (thoth-ng-api).
+#[test]
+fn the_shards_own_worker_hides_deletes_completes_jobs_and_lets_compaction_run() {
+    use thoth_engine::log::metric_names;
+    use thoth_engine::telemetry::Telemetry;
+    let mut c = config();
+    c.visibility.interval = std::time::Duration::from_millis(1);
+    c.compaction.interval = std::time::Duration::from_millis(1);
+    c.compaction.small_pack_count_trigger = 2;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    append(
+        &t.shard,
+        "a",
+        vec![doc("pk-a", "red"), doc("pk-b", "blue"), doc("pk-c", "red")],
+    )
+    .unwrap();
+    t.index();
+    let b = t.key("pk-b");
+    append(&t.shard, "b", vec![delete("pk-b")]).unwrap();
+    eventually("the delete leaves Snapshot search", || {
+        !t.search_all().contains(&b)
+    });
+    t.submit(1, &red());
+    eventually("the Delete job completes", || {
+        let v = t.shard.pin().manifest().visibility.clone();
+        v.pending_jobs.is_empty() && v.completed_jobs.contains(&1)
+    });
+    assert_eq!(t.search_all(), [], "every red match deleted");
+    assert!(t.shard.get(b"pk-a").unwrap().is_none());
+    // Two Packs below the PK directory; the horizon follows the worker.
+    t.index();
+    t.shard.flush_pk_directory().unwrap();
+    eventually("a background compaction", || {
+        telemetry
+            .snapshot()
+            .counter(metric_names::COMPACTION_RUNS, &[])
+            .is_some_and(|n| n >= 1)
+    });
+    let shard = IDENTITY.label();
+    let lag = |name| {
+        telemetry
+            .snapshot()
+            .gauge(name, &[("shard", shard.as_str())])
+            .unwrap()
+    };
+    eventually("the lag gauges at zero", || {
+        lag(metric_names::VISIBILITY_LAG) == 0.0 && lag(metric_names::COMPACTION_HORIZON_LAG) == 0.0
+    });
+}

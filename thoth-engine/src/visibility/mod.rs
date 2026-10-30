@@ -20,8 +20,11 @@
 //!
 //! Each step stages and syncs its run files, publishes the generation, then applies the `vis`
 //! keyspace with the Seq it reached. On open a keyspace behind the manifest replays forward
-//! (the generation is already published); one ahead of it (a publish that did not survive a
-//! crash) is rebuilt from the log.
+//! (the generation is already published); one ahead of it means the manifest went back, and
+//! the worker refuses to open (`Inconsistent`).
+//!
+//! `Shard::open` runs a worker in the background ([`background`]) unless `visibility.interval`
+//! is 0: Snapshot search, Delete jobs and compaction all wait for it (VG9).
 mod runs;
 
 pub(crate) use runs::{header as run_header, Runs};
@@ -29,7 +32,7 @@ pub(crate) use runs::{header as run_header, Runs};
 use crate::config::EngineConfig;
 use crate::derived::{DerivedError, DerivedFiles, Staging};
 use crate::fs::FsError;
-use crate::log::{Ack, AppendError, LogError, Shard, Shared};
+use crate::log::{Ack, AppendError, LogError, Shard, ShardHandle, Shared};
 use crate::manifest::{
     ManifestDelta, PendingJob, TombstoneRun, TombstoneSet, VisibilityState, VISIBILITY_DIR,
 };
@@ -316,7 +319,8 @@ pub async fn submit_delete_job(
 }
 
 /// Builds the Shard's visibility generations and resolves its Delete jobs, one step at a time.
-/// One worker per Shard: a second one's publish of a stale generation is refused (`Conflict`).
+/// The Shard runs one of its own unless `visibility.interval` is 0 (VG9). Workers of a Shard
+/// take turns: each step and each open holds the Shard's `visibility_turn`.
 pub struct VisibilityWorker {
     files: DerivedFiles,
     config: EngineConfig,
@@ -336,7 +340,16 @@ impl VisibilityWorker {
         searcher: Option<Arc<Searcher>>,
         config: EngineConfig,
     ) -> Result<Self, VisibilityError> {
-        let files = shard.derived_files();
+        Self::open(&shard.handle(), searcher, config)
+    }
+
+    fn open(
+        h: &ShardHandle,
+        searcher: Option<Arc<Searcher>>,
+        config: EngineConfig,
+    ) -> Result<Self, VisibilityError> {
+        let _turn = lock(&h.shared.visibility_turn);
+        let files = DerivedFiles::of(&h.shared);
         let fs = &*files.fs;
         let dir = files.root.join(VISIBILITY_DIR);
         fs.create_dir_all(&dir)?;
@@ -348,7 +361,11 @@ impl VisibilityWorker {
         if !staged.is_empty() {
             fs.sync_dir(&dir)?;
         }
-        let pin = shard.pin();
+        let pin = h
+            .shared
+            .manifests
+            .pin()
+            .expect("an open Shard has a manifest");
         let m = pin.manifest();
         let on_disk = names.iter().filter_map(|n| {
             n.strip_prefix("run-")?
@@ -366,9 +383,9 @@ impl VisibilityWorker {
             searcher,
             header,
             next_run,
-            store: Arc::clone(&shard.shared().manifests),
+            store: Arc::clone(&h.shared.manifests),
         };
-        w.recover(shard.shared(), m.derived_checkpoints.visibility_seq)?;
+        w.recover(&h.shared, m.derived_checkpoints.visibility_seq)?;
         Ok(w)
     }
 
@@ -444,7 +461,21 @@ impl VisibilityWorker {
 
     /// Consumes the log, or consolidates, or resolves a Delete job, or reports idle.
     pub fn step(&mut self, shard: &Shard) -> Result<VisibilityStep, VisibilityError> {
-        let shared = shard.shared();
+        self.step_on(&shard.handle())
+    }
+
+    /// [`Self::step`], in turn with the Shard's other workers, then reports the lag.
+    fn step_on(&mut self, h: &ShardHandle) -> Result<VisibilityStep, VisibilityError> {
+        let step = {
+            let _turn = lock(&h.shared.visibility_turn);
+            self.step_in_turn(h)
+        };
+        h.shared.report_visibility(h.shared.committed_seq());
+        step
+    }
+
+    fn step_in_turn(&mut self, h: &ShardHandle) -> Result<VisibilityStep, VisibilityError> {
+        let shared = &*h.shared;
         if !Arc::ptr_eq(&shared.manifests, &self.store) {
             return Err(VisibilityError::OtherShard);
         }
@@ -479,7 +510,7 @@ impl VisibilityWorker {
             }
         }
         match m.visibility.pending_jobs.first() {
-            Some(job) => self.resolve(shard, m, job),
+            Some(job) => self.resolve(h, m, job),
             None => Ok(VisibilityStep::Idle),
         }
     }
@@ -724,11 +755,11 @@ impl VisibilityWorker {
     /// Appends the next chunk of `job`'s resolved keys, or its completion.
     fn resolve(
         &mut self,
-        shard: &Shard,
+        h: &ShardHandle,
         m: &crate::manifest::Manifest,
         job: &PendingJob,
     ) -> Result<VisibilityStep, VisibilityError> {
-        let shared = shard.shared();
+        let shared = &*h.shared;
         let fail = |reason: String| VisibilityError::Job {
             job_id: job.job_id,
             reason,
@@ -752,7 +783,7 @@ impl VisibilityWorker {
                     outcome_digest: [0; 32],
                 });
                 let op = format!("delete-job-{}-done", job.job_id);
-                block_on(shard.append_engine_batch(&op, vec![done]))?;
+                block_on(h.append_engine_batch(&op, vec![done]))?;
                 return Ok(VisibilityStep::Aborted {
                     job_id: job.job_id,
                     reason,
@@ -842,7 +873,63 @@ impl VisibilityWorker {
                 },
             )
         };
-        block_on(shard.append_engine_batch(&op, vec![body]))?;
+        block_on(h.append_engine_batch(&op, vec![body]))?;
         Ok(step)
+    }
+}
+
+fn lock(m: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The Shard's own visibility worker: steps back to back while there is work, polls every
+/// `visibility.interval` when idle, and after a failure or a panic reopens the worker (its
+/// `recover` brings `vis` back to the manifest) after the same wait. A failed writer ends it,
+/// logged once. Returns once `stop` is dropped.
+///
+/// shortcut: it has no Searcher, so Delete jobs resolve from the payloads, never the filter
+/// indexes (same keys, more reads); give it the Shard's definitions once the Shard knows them.
+pub(crate) fn background(
+    h: &ShardHandle,
+    config: EngineConfig,
+    stop: &std::sync::mpsc::Receiver<()>,
+) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::mpsc::RecvTimeoutError;
+    let interval = config.visibility.interval;
+    let mut worker: Option<VisibilityWorker> = None;
+    let (mut wait, mut panicked_before) = (std::time::Duration::ZERO, false);
+    while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(wait) {
+        let step = catch_unwind(AssertUnwindSafe(|| {
+            let w = match &mut worker {
+                Some(w) => w,
+                None => worker.insert(VisibilityWorker::open(h, None, config.clone())?),
+            };
+            w.step_on(h)
+        }));
+        wait = match step {
+            Ok(Ok(VisibilityStep::Idle)) => interval,
+            Ok(Ok(_)) => std::time::Duration::ZERO,
+            Ok(Err(
+                error @ (VisibilityError::Append(AppendError::Failed(_))
+                | VisibilityError::Log(LogError::WriterStopped(_))),
+            )) => {
+                tracing::error!(%error, "the visibility worker stopped: the writer has failed");
+                return;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "visibility step failed; reopening after the interval");
+                worker = None;
+                interval
+            }
+            Err(_) => {
+                if !panicked_before {
+                    tracing::error!("a visibility step panicked; reopening after the interval");
+                    panicked_before = true;
+                }
+                worker = None;
+                interval
+            }
+        };
     }
 }

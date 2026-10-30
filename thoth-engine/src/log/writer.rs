@@ -382,6 +382,7 @@ impl Writer {
         self.metrics
             .pk_lag
             .set(committed_seq.saturating_sub(durable) as f64);
+        self.shared.report_visibility(committed_seq);
         self.metrics
             .memtable_pool
             .set(engine.memtable_bytes() as f64);

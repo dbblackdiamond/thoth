@@ -26,11 +26,13 @@ pub struct Harness {
 }
 
 /// Small blocks and a fast maintenance tick, so tests seal and age out quickly. Background
-/// compaction is off, so a test's Packs change only when it compacts them.
+/// compaction and visibility are off, so a test's Packs and generations change only when it
+/// compacts or steps a `VisibilityWorker`.
 pub fn small_config() -> EngineConfig {
     let mut config = EngineConfig::default();
     config.log.maintenance_interval = Duration::from_millis(2);
     config.compaction.interval = Duration::ZERO;
+    config.visibility.interval = Duration::ZERO;
     config.validate().unwrap();
     config
 }

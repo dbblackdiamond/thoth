@@ -42,6 +42,11 @@ pub mod names {
     pub const PK_DIRECTORY_SEQ: &str = "thoth_pk_directory_seq";
     /// Committed Seq minus `pk_directory_seq` (gauge, per `shard`).
     pub const PK_DIRECTORY_LAG: &str = "thoth_pk_directory_lag_seqs";
+    /// Committed Seq minus `visibility_seq`: what search does not exclude yet (gauge, per
+    /// `shard`). Grows without bound when no visibility worker runs.
+    pub const VISIBILITY_LAG: &str = "thoth_visibility_lag_seqs";
+    /// Committed Seq minus the compaction horizon (gauge, per `shard`).
+    pub const COMPACTION_HORIZON_LAG: &str = "thoth_compaction_horizon_lag_seqs";
     /// Total time the writer waited for PK directory flushes, seconds (gauge). Stays 0 unless
     /// the last-resort write stall fires.
     pub const PK_STALL_SECONDS: &str = "thoth_pk_directory_stall_seconds";
@@ -77,6 +82,8 @@ pub(crate) struct LogMetrics {
     pub ops_swept: Counter,
     pub pk_seq: Gauge,
     pub pk_lag: Gauge,
+    /// [`names::VISIBILITY_LAG`] and [`names::COMPACTION_HORIZON_LAG`], set through `Shared`.
+    pub visibility_lag: [Gauge; 2],
     pub pk_stall_seconds: Gauge,
     pub pk_frozen_peak: Gauge,
     pub memtable_pool: Gauge,
@@ -85,13 +92,15 @@ pub(crate) struct LogMetrics {
 
 impl LogMetrics {
     /// The gauges labeled with this Shard, which its close zeroes.
-    pub fn shard_gauges(&self) -> [Gauge; 5] {
+    pub fn shard_gauges(&self) -> [Gauge; 7] {
         [
             self.active_bytes.clone(),
             self.seal_peak.clone(),
             self.recovery_peak.clone(),
             self.pk_seq.clone(),
             self.pk_lag.clone(),
+            self.visibility_lag[0].clone(),
+            self.visibility_lag[1].clone(),
         ]
     }
 
@@ -112,7 +121,11 @@ impl LogMetrics {
             seal_waiting: metrics::gauge!(SEAL_WAITING),
             ops_swept: metrics::counter!(OPS_SWEPT),
             pk_seq: metrics::gauge!(PK_DIRECTORY_SEQ, "shard" => shard.clone()),
-            pk_lag: metrics::gauge!(PK_DIRECTORY_LAG, "shard" => shard),
+            pk_lag: metrics::gauge!(PK_DIRECTORY_LAG, "shard" => shard.clone()),
+            visibility_lag: [
+                metrics::gauge!(VISIBILITY_LAG, "shard" => shard.clone()),
+                metrics::gauge!(COMPACTION_HORIZON_LAG, "shard" => shard),
+            ],
             pk_stall_seconds: metrics::gauge!(PK_STALL_SECONDS),
             pk_frozen_peak: metrics::gauge!(PK_FROZEN_MEMTABLES_PEAK),
             memtable_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Memtable.name()),

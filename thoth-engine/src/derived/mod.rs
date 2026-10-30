@@ -157,8 +157,13 @@ impl Shard {
 
     /// Reads the derived files this Shard's manifests reference.
     pub fn derived_files(&self) -> DerivedFiles {
-        let shared = self.shared();
-        DerivedFiles {
+        DerivedFiles::of(self.shared())
+    }
+}
+
+impl DerivedFiles {
+    pub(crate) fn of(shared: &Arc<Shared>) -> Self {
+        Self {
             fs: Arc::clone(&shared.fs),
             root: shared.paths.root.clone(),
             read_chunk: shared.read_chunk,
