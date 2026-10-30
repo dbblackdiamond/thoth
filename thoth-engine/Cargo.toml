@@ -20,11 +20,19 @@ blake3.workspace = true
 crc32c.workspace = true
 ciborium.workspace = true
 roaring.workspace = true
+fst.workspace = true
+rust-stemmers.workspace = true
+unicode-segmentation.workspace = true
 lz4_flex.workspace = true
 zstd.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
 
+[features]
+# Test-only API that bypasses ingest validation; never enable outside tests.
+test-util = []
+
 [dev-dependencies]
+thoth-engine = { path = ".", features = ["test-util"] }
 tempfile.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }

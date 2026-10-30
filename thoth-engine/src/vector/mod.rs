@@ -430,6 +430,11 @@ impl VectorIndex {
         Ok(())
     }
 
+    /// What the index indexes.
+    pub fn definition(&self) -> VectorDefinition {
+        self.0.def
+    }
+
     /// Searches through `view`: see [`search`].
     pub fn search(
         &self,
