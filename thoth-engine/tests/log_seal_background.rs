@@ -166,7 +166,7 @@ fn assert_readable(shard: &Shard, range: std::ops::Range<usize>, what: &str) {
             .payload;
         assert_eq!(
             payload,
-            format!("payload {i} ").repeat(40).into_bytes(),
+            cbor_payload(format!("payload {i} ").repeat(40)),
             "{what}"
         );
     }
@@ -528,7 +528,7 @@ fn ingest_keeps_acknowledging_while_a_reservation_waits_for_the_seal_in_flight()
     assert_readable(&shard, 0..12, "after the reservation");
     for j in 0..5 {
         let got = shard.get(format!("small-{j}").as_bytes()).unwrap();
-        assert_eq!(got.unwrap().payload, b"s");
+        assert_eq!(got.unwrap().payload, cbor_payload(b"s"));
     }
 }
 
@@ -554,7 +554,10 @@ fn a_reservation_on_an_empty_active_log_does_not_wait_for_the_seal_in_flight() {
     fs.release();
     shard.settle_seals().unwrap();
     assert_readable(&shard, 0..12, "after both");
-    assert_eq!(shard.get(b"held").unwrap().unwrap().payload, b"held");
+    assert_eq!(
+        shard.get(b"held").unwrap().unwrap().payload,
+        cbor_payload(b"held")
+    );
     let mut seq = 1;
     for p in shard.packs() {
         assert_eq!(p.first_seq, seq, "Packs are gapless");
@@ -562,7 +565,10 @@ fn a_reservation_on_an_empty_active_log_does_not_wait_for_the_seal_in_flight() {
     }
     drop(shard);
     let shard = h.open(unsynced_fs());
-    assert_eq!(shard.get(b"held").unwrap().unwrap().payload, b"held");
+    assert_eq!(
+        shard.get(b"held").unwrap().unwrap().payload,
+        cbor_payload(b"held")
+    );
 }
 
 /// A copy of a sealing log, taken while its seal is held, and the Shard after the seal finished.
@@ -648,7 +654,10 @@ fn a_failed_seal_keeps_its_pack_staged_against_gc_after_a_reservation() {
     }
     let shard = h.open(unsynced_fs());
     assert_readable(&shard, 0..12, "after reopen");
-    assert_eq!(shard.get(b"pending").unwrap().unwrap().payload, b"x");
+    assert_eq!(
+        shard.get(b"pending").unwrap().unwrap().payload,
+        cbor_payload(b"x")
+    );
 }
 
 #[test]
