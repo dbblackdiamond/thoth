@@ -31,7 +31,7 @@ mod ops;
 pub(crate) mod pack;
 mod pk;
 mod prefix_crc;
-mod read;
+pub(crate) mod read;
 mod sealer;
 mod view;
 mod writer;
@@ -218,6 +218,21 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// The Engine's Projection index cache, this Shard's tag in it, and the read granule.
+    pub(crate) fn projection_cache(
+        &self,
+    ) -> (
+        &cache::Lru<read::ProjectionKey, Box<read::ProjectionIndex>>,
+        u64,
+        usize,
+    ) {
+        (
+            &self.engine.caches.projections,
+            self.cache_tag,
+            self.engine.config.projection.read_granule_bytes as usize,
+        )
+    }
+
     /// The install lock of vector Index definition `definition_id` on this Shard.
     pub(crate) fn install_lock(&self, definition_id: u64) -> Arc<Mutex<()>> {
         let mut locks = self.install_locks.lock().unwrap_or_else(|p| p.into_inner());

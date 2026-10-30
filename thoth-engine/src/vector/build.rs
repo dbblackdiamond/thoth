@@ -272,6 +272,7 @@ mod tests {
                 fs: Arc::clone(&fs),
                 root: root.to_owned(),
                 read_chunk: 4096,
+                shared: std::sync::Weak::new(),
             },
             store: Arc::clone(&store),
             shard_header,
@@ -395,6 +396,7 @@ mod tests {
                 fs: Arc::clone(&fs),
                 root: root.to_owned(),
                 read_chunk: 4096,
+                shared: std::sync::Weak::new(),
             },
             store,
             shard_header: FileHeader {
