@@ -28,7 +28,7 @@ fn put_vec(pk: &str, payload: &[u8], v: f32) -> RecordBody {
             values: vec![v, -v, 0.5],
         }],
         payload_encoding: PayloadEncoding::Cbor,
-        payload: payload.to_vec(),
+        payload: cbor_payload(payload),
     })
 }
 
@@ -58,7 +58,7 @@ fn an_acknowledged_put_is_immediately_readable() {
     assert_eq!(rev.doc_key, doc_key(ack.first_seq + 2));
     assert_eq!(rev.pk, b"a");
     assert_eq!(rev.payload_encoding, PayloadEncoding::Cbor);
-    assert_eq!(rev.payload, b"payload-a");
+    assert_eq!(rev.payload, cbor_payload(b"payload-a"));
     assert_eq!(
         rev.vectors,
         vec![InlineVector {
@@ -66,7 +66,7 @@ fn an_acknowledged_put_is_immediately_readable() {
             values: vec![2.0, -2.0, 0.5]
         }]
     );
-    assert_eq!(get(&shard, "z").unwrap().payload, b"zz");
+    assert_eq!(get(&shard, "z").unwrap().payload, cbor_payload(b"zz"));
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn an_upsert_returns_the_newer_revision_and_the_old_doc_key_is_dead() {
     let second = append(&shard, "op-2", vec![put("a", b"new")]).unwrap();
     let new = get(&shard, "a").unwrap();
     assert_eq!(new.doc_key, doc_key(second.first_seq + 1));
-    assert_eq!(new.payload, b"new");
+    assert_eq!(new.payload, cbor_payload(b"new"));
     assert_ne!(
         new.doc_key, old.doc_key,
         "the old Revision is no longer current"
@@ -92,8 +92,8 @@ fn an_upsert_returns_the_newer_revision_and_the_old_doc_key_is_dead() {
         vec![put("b", b"1"), put("b", b"2"), delete("a"), put("a", b"3")],
     )
     .unwrap();
-    assert_eq!(get(&shard, "b").unwrap().payload, b"2");
-    assert_eq!(get(&shard, "a").unwrap().payload, b"3");
+    assert_eq!(get(&shard, "b").unwrap().payload, cbor_payload(b"2"));
+    assert_eq!(get(&shard, "a").unwrap().payload, cbor_payload(b"3"));
 }
 
 #[test]
@@ -104,12 +104,12 @@ fn delete_by_id_reads_none_and_a_later_put_revives_the_key() {
     append(&shard, "op-2", vec![delete("a"), delete("never")]).unwrap();
     assert_eq!(get(&shard, "a"), None);
     assert_eq!(get(&shard, "never"), None);
-    assert_eq!(get(&shard, "b").unwrap().payload, b"y");
+    assert_eq!(get(&shard, "b").unwrap().payload, cbor_payload(b"y"));
     append(&shard, "op-3", vec![put("a", b"again")]).unwrap();
-    assert_eq!(get(&shard, "a").unwrap().payload, b"again");
+    assert_eq!(get(&shard, "a").unwrap().payload, cbor_payload(b"again"));
     drop(shard);
     let shard = h.open_real();
-    assert_eq!(get(&shard, "a").unwrap().payload, b"again");
+    assert_eq!(get(&shard, "a").unwrap().payload, cbor_payload(b"again"));
 }
 
 /// Writes Batches until `packs` Packs are sealed, upserting and deleting along the way.
@@ -121,7 +121,7 @@ fn ingest_across_seals(shard: &Shard, packs: usize) -> BTreeMap<String, Option<V
         let pk = format!("pk-{}", i % 23);
         let payload = format!("payload {i} ").repeat(1 + i % 7).into_bytes();
         let mut batch = vec![put(&pk, &payload)];
-        model.insert(pk, Some(payload));
+        model.insert(pk, Some(cbor_payload(&payload)));
         if i % 5 == 4 {
             let gone = format!("pk-{}", (i * 7) % 23);
             batch.push(delete(&gone));
@@ -134,7 +134,7 @@ fn ingest_across_seals(shard: &Shard, packs: usize) -> BTreeMap<String, Option<V
     for j in 0..3 {
         let pk = format!("tail-{j}");
         append(shard, &format!("tail-op-{j}"), vec![put(&pk, b"tail")]).unwrap();
-        model.insert(pk, Some(b"tail".to_vec()));
+        model.insert(pk, Some(cbor_payload(b"tail")));
     }
     model
 }
@@ -296,7 +296,7 @@ fn sustained_ingest_at_a_small_memtable_budget_never_stalls_and_reports_its_pool
         pks.push(format!("pk-{i}-0-{}", "k".repeat(64)));
     }
     for pk in pks.iter().step_by(17) {
-        assert_eq!(get(&shard, pk).unwrap().payload, [7u8; 64]);
+        assert_eq!(get(&shard, pk).unwrap().payload, cbor_payload([7u8; 64]));
     }
     let snap = telemetry.snapshot();
     assert_eq!(
@@ -328,7 +328,10 @@ fn sustained_ingest_at_a_small_memtable_budget_never_stalls_and_reports_its_pool
     );
     drop(shard);
     let shard = h.open_real();
-    assert_eq!(get(&shard, &pks[0]).unwrap().payload, [7u8; 64]);
+    assert_eq!(
+        get(&shard, &pks[0]).unwrap().payload,
+        cbor_payload([7u8; 64])
+    );
 }
 
 #[test]
@@ -398,7 +401,7 @@ fn a_rebuild_from_scratch_at_a_tiny_memtable_budget_keeps_the_frozen_queue_bound
         get(&shard, &format!("pk-299-39-{}", "k".repeat(480)))
             .unwrap()
             .payload,
-        [7u8; 64]
+        cbor_payload([7u8; 64])
     );
 }
 
