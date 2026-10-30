@@ -274,6 +274,12 @@ pub struct VisibilityConfig {
     pub delete_chunk_keys: u32,
     /// Put_seqs per block of a Tombstone run.
     pub run_block_keys: u32,
+    /// How often the Shard's background visibility worker polls when idle, and waits after a
+    /// failure; zero disables it, leaving `VisibilityWorker` to the caller. Without a worker,
+    /// Snapshot search never excludes a delete or an upsert's predecessor, Delete jobs never
+    /// resolve and compaction never drops anything.
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
 }
 
 impl Default for VisibilityConfig {
@@ -283,6 +289,7 @@ impl Default for VisibilityConfig {
             step_records: 10_000,
             delete_chunk_keys: 10_000,
             run_block_keys: 1024,
+            interval: Duration::from_millis(20),
         }
     }
 }

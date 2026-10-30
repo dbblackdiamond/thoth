@@ -27,6 +27,7 @@ segments:
   refresh_every_steps: 4              # a stale definition's rebuild every 4th step under ingest
 visibility:
   consolidate_at_runs: 8
+  interval: 20ms                      # background worker poll when idle; 0s disables it
 vector:
   ivf_list_count: 256
   nprobe: 16
