@@ -127,30 +127,28 @@ fn work(h: &Harness, shard: &Shard, cut: &dyn Fn() -> bool) -> Result<(), String
     let mut w =
         VisibilityWorker::new(shard, Some(Arc::clone(&s)), h.config.clone()).map_err(|x| e(&x))?;
     for _ in 0..200 {
-        match w.step(shard).map_err(|x| e(&x))? {
-            VisibilityStep::Idle => {
-                let m = shard.pin().manifest().clone();
-                if m.visibility.pending_jobs.is_empty()
-                    && m.derived_checkpoints.visibility_seq >= shard.committed_seq()
-                {
-                    return Ok(());
-                }
-                // After a power cut the writer cannot seal: stop rather than wait for it.
-                if cut() {
-                    return Err("cut".into());
-                }
-                seal(h, shard, cut)?;
-                let mut d = thoth_engine::derived::Deriver::new(
-                    shard,
-                    thoth_engine::derived::IndexBuildPool::new(&h.config),
-                    s.builders(),
-                    h.config.clone(),
-                )
-                .map_err(|x| e(&x))?;
-                while d.step().map_err(|x| e(&x))? != thoth_engine::derived::Step::Idle {}
-            }
-            _ => {}
+        if w.step(shard).map_err(|x| e(&x))? != VisibilityStep::Idle {
+            continue;
         }
+        let m = shard.pin().manifest().clone();
+        if m.visibility.pending_jobs.is_empty()
+            && m.derived_checkpoints.visibility_seq >= shard.committed_seq()
+        {
+            return Ok(());
+        }
+        // After a power cut the writer cannot seal: stop rather than wait for it.
+        if cut() {
+            return Err("cut".into());
+        }
+        seal(h, shard, cut)?;
+        let mut d = thoth_engine::derived::Deriver::new(
+            shard,
+            thoth_engine::derived::IndexBuildPool::new(&h.config),
+            s.builders(),
+            h.config.clone(),
+        )
+        .map_err(|x| e(&x))?;
+        while d.step().map_err(|x| e(&x))? != thoth_engine::derived::Step::Idle {}
     }
     Err("the worker never went idle".into())
 }
