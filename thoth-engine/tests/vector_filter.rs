@@ -42,7 +42,9 @@ fn config(nprobe: u32, exact_max: u32, widest: u32) -> EngineConfig {
     c.vector.kmeans_iterations = 20;
     c.vector.rerank_factor = 4;
     c.vector.exact_filter_max_docs = exact_max;
-    c.vector.filtered_max_nprobe = widest;
+    // Lists probed under a filter widen to `widest` = nprobe × the expansion.
+    assert_eq!(widest % nprobe, 0);
+    c.text_index.vector_candidate_expansion = widest / nprobe;
     c.validate().unwrap();
     c
 }
@@ -373,12 +375,12 @@ fn a_non_finite_matching_vector_is_skipped_and_counted() {
 fn a_filter_of_another_shape_than_the_views_segments_is_refused() {
     let f = Fixture::new(config(1, 8, 1), Metric::L2, &[3]);
     let view = f.shard.search_view();
-    let r = f.index.search_filtered(&view, &PROBE, 5, &[]);
+    let r = f.index.search_filtered(&view, &PROBE, 5, &[], 1);
     assert!(matches!(r, Err(VectorError::BadQuery(_))), "{r:?}");
     let segments = view.manifest().segments.len();
     let mut beyond = vec![roaring::RoaringBitmap::new(); segments];
     beyond[0].insert(u32::MAX - 1);
-    let r = f.index.search_filtered(&view, &PROBE, 5, &beyond);
+    let r = f.index.search_filtered(&view, &PROBE, 5, &beyond, 1);
     assert!(matches!(r, Err(VectorError::BadQuery(_))), "{r:?}");
     let hits = f
         .index
@@ -387,6 +389,7 @@ fn a_filter_of_another_shape_than_the_views_segments_is_refused() {
             &PROBE,
             5,
             &vec![roaring::RoaringBitmap::new(); segments],
+            1,
         )
         .unwrap();
     assert!(hits.hits.is_empty() && hits.filter_exact && !hits.incomplete);

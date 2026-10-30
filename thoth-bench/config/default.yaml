@@ -35,7 +35,6 @@ vector:
   kmeans_iterations: 10
   sq8_clip_fraction: 0.001            # quantiles SQ8 spans: outliers clip to the ends
   exact_filter_max_docs: 4096         # a filter this selective is searched exactly
-  filtered_max_nprobe: 64             # widest probe of a filtered search before `incomplete`
 search:
   rrf_k: 60
   freshness_target: 30s
