@@ -1,0 +1,338 @@
+//! Power cuts and I/O failures while the visibility worker publishes generations and resolves
+//! a Delete job: recovery finds an old or a new generation, a rerun completes the job, nothing
+//! once excluded becomes visible again, and the result equals an uninterrupted run's.
+mod common;
+use ciborium::Value;
+use common::derived::*;
+use common::search::*;
+use common::*;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+use thoth_engine::fs::{FaultFs, Fs, OpKind};
+use thoth_engine::log::Shard;
+use thoth_engine::search::{Filter, FilterValue, Searcher};
+use thoth_engine::visibility::{submit_delete_job, VisibilityStep, VisibilityWorker};
+use thoth_format::{encode_payload, DocKey, PayloadEncoding, Put, RecordBody};
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), target).unwrap();
+        }
+    }
+}
+
+fn doc(pk: &str, tag: &str) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: pk.into(),
+        vectors: vec![],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[(TAG, Value::Text(tag.into()))]),
+    })
+}
+
+fn red() -> Filter {
+    Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text("red".into()),
+    }
+}
+
+/// Indexed documents, upserts and deletes the worker has not consumed, and a submitted job
+/// over the red ones: the run publishes several generations, chunks the job and completes it.
+fn template() -> Harness {
+    let mut c = search_config(64);
+    c.visibility.step_records = 9;
+    c.visibility.consolidate_at_runs = 3;
+    c.visibility.delete_chunk_keys = 3;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open(unsynced_fs());
+    let s = searcher(&h, &shard);
+    let docs: Vec<RecordBody> = (0..12)
+        .map(|i| doc(&format!("pk-{i}"), if i % 3 == 0 { "blue" } else { "red" }))
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    for i in 0..6 {
+        let mut b = vec![doc(&format!("pk-{}", i * 2), "red")];
+        if i % 2 == 1 {
+            b.push(delete(&format!("pk-{}", i + 6)));
+        }
+        append(&shard, &format!("u-{i}"), b).unwrap();
+    }
+    seal_now(&h, &shard);
+    let mut d = deriver_for(&h, &shard, &s);
+    loop {
+        if d.step().unwrap() == thoth_engine::derived::Step::Idle {
+            break;
+        }
+    }
+    block_on(submit_delete_job(&shard, &s, 9, &red())).unwrap();
+    h
+}
+
+fn fresh(t: &Harness) -> Harness {
+    let h = harness_with(t.config.clone());
+    copy_dir(&t.root, &h.root);
+    h
+}
+
+/// Every Put of the log.
+fn put_keys(shard: &Shard) -> Vec<DocKey> {
+    puts_through(shard, u64::MAX)
+        .into_iter()
+        .map(|(seq, _)| DocKey {
+            origin_shard_id: IDENTITY.shard_id,
+            put_seq: seq,
+        })
+        .collect()
+}
+
+fn excluded(shard: &Shard) -> BTreeSet<DocKey> {
+    let view = shard.search_view();
+    put_keys(shard)
+        .into_iter()
+        .filter(|k| !view.is_current(*k).unwrap())
+        .collect()
+}
+
+/// Seals what the active log holds, as `seal_now`, but gives up once the fault has cut power.
+fn seal(h: &Harness, shard: &Shard, cut: &dyn Fn() -> bool) -> Result<(), String> {
+    let committed = shard.committed_seq();
+    h.clock.advance(h.config.log.seal_age);
+    let started = std::time::Instant::now();
+    while shard.packs().last().is_none_or(|p| p.last_seq != committed) {
+        if cut() {
+            return Err("cut while sealing".into());
+        }
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            panic!("timed out waiting for the active log to seal");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// Runs the worker until the job is complete and the generation reaches the log, sealing and
+/// indexing whenever it is idle or waits; stops at the first error (a cut or a fault).
+fn work(h: &Harness, shard: &Shard, cut: &dyn Fn() -> bool) -> Result<(), String> {
+    let e = |e: &dyn std::fmt::Display| e.to_string();
+    let s = Arc::new(Searcher::new(shard, definitions(), &h.config).map_err(|x| e(&x))?);
+    let mut w =
+        VisibilityWorker::new(shard, Some(Arc::clone(&s)), h.config.clone()).map_err(|x| e(&x))?;
+    for _ in 0..200 {
+        match w.step(shard).map_err(|x| e(&x))? {
+            VisibilityStep::Idle | VisibilityStep::Waiting { .. } => {
+                let m = shard.pin().manifest().clone();
+                if m.visibility.pending_jobs.is_empty()
+                    && m.derived_checkpoints.visibility_seq >= shard.committed_seq()
+                {
+                    return Ok(());
+                }
+                // After a power cut the writer cannot seal: stop rather than wait for it.
+                if cut() {
+                    return Err("cut".into());
+                }
+                seal(h, shard, cut)?;
+                let mut d = thoth_engine::derived::Deriver::new(
+                    shard,
+                    thoth_engine::derived::IndexBuildPool::new(&h.config),
+                    s.builders(),
+                    h.config.clone(),
+                )
+                .map_err(|x| e(&x))?;
+                while d.step().map_err(|x| e(&x))? != thoth_engine::derived::Step::Idle {}
+            }
+            _ => {}
+        }
+    }
+    Err("the worker never went idle".into())
+}
+
+/// After recovery: what was excluded stays excluded, a rerun reaches `expected`, the job is
+/// complete, get agrees, and GC leaves no visibility file unreferenced.
+fn check(h: &Harness, fs: Arc<dyn Fs>, expected: &BTreeSet<DocKey>, what: &str) {
+    let shard = h
+        .try_open(fs)
+        .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+    let recovered = excluded(&shard);
+    assert!(recovered.is_subset(expected), "{what}: wrongly excluded");
+    work(h, &shard, &|| false).unwrap_or_else(|e| panic!("{what}: rerun: {e}"));
+    let after = excluded(&shard);
+    assert!(recovered.is_subset(&after), "{what}: an exclusion was lost");
+    assert_eq!(
+        &after, expected,
+        "{what}: the rerun reaches the same generation"
+    );
+    assert_eq!(
+        shard.pin().manifest().visibility.completed_jobs,
+        [9],
+        "{what}"
+    );
+    for i in 0..12 {
+        let pk = format!("pk-{i}");
+        if let Some(r) = shard.get(pk.as_bytes()).unwrap() {
+            assert!(
+                !after.contains(&r.doc_key),
+                "{what}: get returns excluded {pk}"
+            );
+        }
+    }
+    shard.publish(Default::default()).unwrap();
+    shard.publish(Default::default()).unwrap();
+    shard.gc().unwrap();
+    let listed: Vec<String> = shard
+        .pin()
+        .manifest()
+        .visibility
+        .files()
+        .map(|r| r.path())
+        .collect();
+    for n in std::fs::read_dir(h.root.join("visibility")).unwrap() {
+        let n = n.unwrap().file_name().into_string().unwrap();
+        assert!(
+            listed.contains(&format!("visibility/{n}")),
+            "{what}: {n} left behind"
+        );
+    }
+}
+
+/// Opens the Shard on `fault`, arms it, runs the worker.
+fn run(h: &Harness, fault: &Arc<FaultFs>, arm: impl FnOnce()) {
+    let Ok(shard) = h.try_open(fault.clone()) else {
+        return;
+    };
+    arm();
+    let _ = work(h, &shard, &|| fault.crashed());
+}
+
+#[test]
+fn a_crash_at_every_step_of_visibility_and_a_delete_job_recovers_without_resurrection() {
+    let t = template();
+    let (expected, points, counts) = {
+        let h = fresh(&t);
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let mut before = Vec::new();
+        let mut start = Vec::new();
+        run(&h, &fault, || {
+            before = fault
+                .crash_points_seen()
+                .iter()
+                .map(|p| (p.clone(), fault.crash_point_hits(p)))
+                .collect();
+            start = OpKind::ALL
+                .iter()
+                .map(|&k| (k, fault.op_count(k)))
+                .collect();
+        });
+        let points: Vec<(String, u64, u64)> = fault
+            .crash_points_seen()
+            .into_iter()
+            .map(|p| {
+                let base = before.iter().find(|(q, _)| *q == p).map_or(0, |(_, n)| *n);
+                let n = fault.crash_point_hits(&p);
+                (p, base, n - base)
+            })
+            .filter(|(_, _, n)| *n > 0)
+            .collect();
+        let counts: Vec<(OpKind, u64, u64)> = start
+            .iter()
+            .map(|&(k, base)| (k, base, fault.op_count(k) - base))
+            .collect();
+        let shard = h.open(unsynced_fs());
+        let expected = excluded(&shard);
+        assert_eq!(shard.pin().manifest().visibility.completed_jobs, [9]);
+        assert!(expected.len() > 6, "{expected:?}");
+        (expected, points, counts)
+    };
+    for p in [
+        "visibility.runs_synced",
+        "visibility.published",
+        "visibility.directory_applied",
+        "visibility.consolidated",
+        "commit.synced",
+        "manifest.synced",
+    ] {
+        assert!(
+            points.iter().any(|(q, _, _)| q == p),
+            "{p} not reached: {points:?}"
+        );
+    }
+    let mut cuts = 0;
+    for (point, base, n) in &points {
+        for nth in 1..=*n {
+            let h = fresh(&t);
+            let fault = Arc::new(FaultFs::with_partial_dir_entries(unsynced_fs(), nth));
+            run(&h, &fault, || fault.arm_crash_point_at(point, base + nth));
+            assert!(fault.crashed(), "{point} #{nth}");
+            check(&h, fault.recover(), &expected, &format!("{point} #{nth}"));
+            cuts += 1;
+        }
+    }
+    for (op, base, n) in &counts {
+        if ![
+            OpKind::Create,
+            OpKind::Append,
+            OpKind::SyncData,
+            OpKind::Rename,
+            OpKind::SyncDir,
+        ]
+        .contains(op)
+        {
+            continue;
+        }
+        // A spread of each kind: every named point above already cuts each step's boundaries.
+        let stride = if *op == OpKind::Append { 8 } else { 3 };
+        for nth in (1..=*n).step_by(stride) {
+            let h = fresh(&t);
+            let fault = Arc::new(FaultFs::with_partial_dir_entries(unsynced_fs(), nth));
+            run(&h, &fault, || fault.crash_at(*op, base + nth));
+            check(&h, fault.recover(), &expected, &format!("{op:?} #{nth}"));
+            cuts += 1;
+        }
+    }
+    eprintln!("{cuts} power cuts checked");
+}
+
+#[test]
+fn a_failed_write_while_publishing_a_generation_publishes_nothing_and_a_reopen_recovers() {
+    let t = template();
+    let expected = {
+        let h = fresh(&t);
+        let shard = h.open(unsynced_fs());
+        work(&h, &shard, &|| false).unwrap();
+        excluded(&shard)
+    };
+    let mut failed = 0;
+    for op in [OpKind::SyncData, OpKind::Rename, OpKind::SyncDir] {
+        for nth in 1..=4 {
+            let h = fresh(&t);
+            let fault = Arc::new(FaultFs::new(unsynced_fs()));
+            let shard = h.try_open(fault.clone()).unwrap();
+            let manifest = shard.pin().manifest().manifest_id;
+            fault.fail_at(op, fault.op_count(op) + nth);
+            let first = work(&h, &shard, &|| false);
+            let what = format!("{op:?} #{nth}");
+            if first.is_err() {
+                failed += 1;
+                // A failed sync is final for the store that saw it (S3): reopen.
+                let excluded_before = excluded(&shard);
+                assert!(excluded_before.is_subset(&expected), "{what}");
+                assert!(shard.pin().manifest().manifest_id >= manifest);
+                drop(shard);
+                let shard = h.try_open(fault.clone()).unwrap();
+                work(&h, &shard, &|| false).unwrap_or_else(|e| panic!("{what}: after reopen: {e}"));
+                assert_eq!(excluded(&shard), expected, "{what}");
+            } else {
+                assert_eq!(excluded(&shard), expected, "{what}");
+            }
+        }
+    }
+    assert!(failed >= 6, "faults fired in {failed} cases");
+}

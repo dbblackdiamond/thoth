@@ -129,6 +129,25 @@ fn vis_apply(
     Ok(())
 }
 
+/// Counts `chunk` into `job`'s progress if it is the next chunk; a chunk out of order is a
+/// retry of one already counted.
+fn absorb(job: &mut PendingJob, chunk: &DeleteDocKeys) -> bool {
+    if chunk.chunk_id != job.chunks {
+        return false;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&job.digest);
+    for k in &chunk.doc_keys {
+        h.update(&k.encode());
+    }
+    job.digest = h.finalize().as_bytes().to_vec();
+    job.chunks += 1;
+    job.resolved += chunk.doc_keys.len() as u64;
+    let max = chunk.doc_keys.iter().map(|k| k.put_seq).max();
+    job.last_put_seq = job.last_put_seq.max(max);
+    true
+}
+
 /// Polls `f` on this thread until it completes. The log's append futures need no runtime.
 fn block_on<F: Future>(f: F) -> F::Output {
     struct Unpark(std::thread::Thread);
@@ -176,6 +195,7 @@ pub async fn submit_delete_job(
 }
 
 /// Builds the Shard's visibility generations and resolves its Delete jobs, one step at a time.
+/// One worker per Shard: a second one's publish of a stale generation is refused (`Conflict`).
 pub struct VisibilityWorker {
     files: DerivedFiles,
     config: EngineConfig,
@@ -302,10 +322,15 @@ impl VisibilityWorker {
             .pin()
             .expect("an open Shard has a manifest");
         let m = pin.manifest();
+        // Above every run the manifest lists, whoever wrote it.
+        let listed = m.visibility.files().map(|r| r.run_id).max().unwrap_or(0);
+        self.next_run = self.next_run.max(listed + 1);
         let from = m.derived_checkpoints.visibility_seq;
-        let committed = shared.committed_seq();
-        if committed > from {
-            let through = committed.min(from + u64::from(self.config.visibility.step_records));
+        // Only what the Segments cover: a Revision is excluded once its successor is
+        // searchable, so a key never drops out of search while its new Revision is unindexed.
+        let reach = shared.committed_seq().min(m.segment_coverage());
+        if reach > from {
+            let through = reach.min(from + u64::from(self.config.visibility.step_records));
             return self.apply(shared, &m.visibility, from, through);
         }
         let limit = self.config.visibility.consolidate_at_runs as usize;
@@ -410,20 +435,9 @@ impl VisibilityWorker {
                         else {
                             return;
                         };
-                        // A chunk out of order is a retry of one already consumed.
-                        if c.chunk_id != job.chunks || done.contains(&c.job_id) {
+                        if done.contains(&c.job_id) || !absorb(job, c) {
                             return;
                         }
-                        let mut h = blake3::Hasher::new();
-                        h.update(&job.digest);
-                        for k in &c.doc_keys {
-                            h.update(&k.encode());
-                        }
-                        job.digest = h.finalize().as_bytes().to_vec();
-                        job.chunks += 1;
-                        job.resolved += c.doc_keys.len() as u64;
-                        let max = c.doc_keys.iter().map(|k| k.put_seq).max();
-                        job.last_put_seq = job.last_put_seq.max(max);
                         job_keys
                             .entry(c.job_id)
                             .or_default()
@@ -553,6 +567,25 @@ impl VisibilityWorker {
         if m.segment_coverage() < cut {
             return Ok(VisibilityStep::Waiting { job_id: job.job_id });
         }
+        // The generation has consumed the log only as far as the Segments cover: count the
+        // job's chunks logged since, and wait if its completion is logged already.
+        let mut job = job.clone();
+        let mut logged_done = false;
+        shared.replay(
+            m.derived_checkpoints.visibility_seq + 1,
+            |_| false,
+            |r| match &r.body {
+                RecordBody::DeleteDocKeys(c) if c.job_id == job.job_id => {
+                    absorb(&mut job, c);
+                }
+                RecordBody::DeleteJobDone(d) if d.job_id == job.job_id => logged_done = true,
+                _ => {}
+            },
+        )?;
+        if logged_done {
+            return Ok(VisibilityStep::Waiting { job_id: job.job_id });
+        }
+        let job = &job;
         let limit = self.config.visibility.delete_chunk_keys as usize;
         let mut keys = Vec::new();
         // shortcut: each chunk evaluates the filter on every Segment again; resuming within

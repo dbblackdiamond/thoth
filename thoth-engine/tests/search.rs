@@ -397,13 +397,13 @@ fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
     );
     assert_eq!(r.freshness.indexed_seq, first.last_seq);
     assert_eq!(r.freshness.committed_seq, second.last_seq);
+    // The generation waits for the Segments: pk-a's new Revision is unindexed, so its old one
+    // still shows rather than the key dropping out of search.
     settle(&shard);
-    let r = s.search(&shard.search_view(), &fox_q).unwrap();
-    assert!(
-        r.hits.is_empty(),
-        "the next generation excludes them: {r:?}"
+    assert_eq!(
+        s.search(&shard.search_view(), &fox_q).unwrap().hits.len(),
+        2
     );
-    assert_eq!(r.freshness.visibility_seq, second.last_seq);
     assert!(
         search_body(&s, &shard, "whale").is_empty(),
         "the unindexed tail is not searched"
@@ -1074,7 +1074,8 @@ fn a_search_on_an_old_view_does_not_see_later_deletes() {
             .len(),
         1
     );
-    settle(&shard);
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     assert_eq!(s.search(&shard.search_view(), &fox).unwrap().hits.len(), 1);
     assert_eq!(
         s.search(&old, &fox).unwrap().hits.len(),
