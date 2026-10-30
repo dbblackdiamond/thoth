@@ -28,6 +28,7 @@ use crate::manifest::{
     CodebookInfo, Manifest, ManifestDelta, ManifestStore, SegmentIndex, INDEXES_DIR,
 };
 use crate::telemetry::POOL_BYTES;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -95,16 +96,21 @@ pub struct VectorDefinition {
 
 /// `field_id`'s vector of `dims` finite values in `put`, `None` if it has none: absent, there
 /// twice (an invalid Projection row), of other dims, or not finite. The last two are counted.
-fn canonical_vector(vectors: &[InlineVector], field_id: u16, dims: u32) -> Option<&[f32]> {
-    let mut of_field = vectors.iter().filter(|v| v.field_id == field_id);
+fn canonical_vector<'v>(
+    vectors: &'v [InlineVector],
+    def: &VectorDefinition,
+) -> Option<Cow<'v, [f32]>> {
+    let mut of_field = vectors.iter().filter(|v| v.field_id == def.field_id);
     let (Some(v), None) = (of_field.next(), of_field.next()) else {
         return None;
     };
-    if v.values.len() != dims as usize || !v.values.iter().all(|x| x.is_finite()) {
+    let prepared = (v.values.len() == def.dims as usize)
+        .then(|| def.metric.prepare(&v.values))
+        .flatten();
+    if prepared.is_none() {
         metrics::counter!(SKIPPED).increment(1);
-        return None;
     }
-    Some(&v.values)
+    prepared
 }
 
 pub(crate) struct Definition {
@@ -347,8 +353,8 @@ impl VectorIndex {
                 for (_, row) in p.rows() {
                     values.clear();
                     values.extend(search::floats(row));
-                    if values.iter().all(|x| x.is_finite()) {
-                        sample.offer(&values, &mut rng);
+                    if let Some(v) = d.def.metric.prepare(&values) {
+                        sample.offer(&v, &mut rng);
                     }
                 }
             }
@@ -371,9 +377,10 @@ impl VectorIndex {
             origin_shard_id: 0,
             ..d.shard_header
         };
-        Ok(Codebook::new(
-            header, field, version, d.def.dims, centroids, min, step,
-        )?)
+        Ok(
+            Codebook::new(header, field, version, d.def.dims, centroids, min, step)?
+                .with_metric(d.def.metric),
+        )
     }
 
     /// Writes `codebook` into the Shard and publishes it as this definition's Codebook. Its
@@ -440,14 +447,30 @@ impl VectorIndex {
         self.0.def
     }
 
-    /// Searches through `view`: see [`search`].
+    /// The `k` nearest live Revisions to `query` in the Segments of `view`.
     pub fn search(
         &self,
         view: &SearchView,
         query: &[f32],
         k: usize,
     ) -> Result<VectorHits, VectorError> {
-        search::search(&self.0, view, query, k)
+        search::search(&self.0, view, query, k, None)
+    }
+
+    /// The `k` nearest live Revisions to `query` among a filter's matches: `filter` holds one
+    /// bitmap of matching ordinals per Segment of the view's manifest, in its order (the
+    /// filter indexes' output on the same Rowsets). A filter matching at most
+    /// `vector.exact_filter_max_docs` DocKeys is answered exactly over them; a wider one probes
+    /// lists with the filter applied, widening up to `vector.filtered_max_nprobe` lists while
+    /// fewer than `k` hits come back, and reports `incomplete` when that budget runs out.
+    pub fn search_filtered(
+        &self,
+        view: &SearchView,
+        query: &[f32],
+        k: usize,
+        filter: &[roaring::RoaringBitmap],
+    ) -> Result<VectorHits, VectorError> {
+        search::search(&self.0, view, query, k, Some(filter))
     }
 }
 
