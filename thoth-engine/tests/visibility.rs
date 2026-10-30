@@ -1015,3 +1015,87 @@ fn a_job_whose_predicate_no_longer_decodes_aborts_and_the_next_job_runs() {
     );
     assert_eq!(t.search_all(), [t.key("pk-b")], "job 1 deleted nothing");
 }
+
+/// pk-a X1 (red) is consumed; a Delete job on red is submitted, then X2 (blue) supersedes X1,
+/// sealed and unindexed. With `consumed` the worker consumes the job and X2 before the
+/// compaction, else the compaction runs first. The worker has no Searcher, so the job resolves
+/// from the payloads: X1's Put must survive the compaction for the job to find it.
+fn job_match_across_a_compaction(compact: bool, consumed: bool) -> (Vec<DocKey>, DocKey) {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.index();
+    let x1 = t.key("pk-a");
+    let mut w = VisibilityWorker::new(&t.shard, None, t.h.config.clone()).unwrap();
+    run(&mut w, &t.shard);
+    t.submit(9, &red());
+    append(&t.shard, "b", vec![doc("pk-a", "blue")]).unwrap();
+    seal_now(&t.h, &t.shard);
+    if consumed {
+        // Consume the log, the job command included, but stop before resolving.
+        let caught_up = |t: &Setup| {
+            t.shard.committed_seq() <= t.shard.pin().manifest().derived_checkpoints.visibility_seq
+        };
+        while !caught_up(&t) {
+            w.step(&t.shard).unwrap();
+        }
+        assert_eq!(t.shard.pin().manifest().visibility.pending_jobs.len(), 1);
+    }
+    if compact {
+        t.shard.flush_pk_directory().unwrap();
+        let first = t.shard.packs()[0].clone();
+        assert!(first.last_seq >= x1.put_seq, "{first:?}");
+        t.shard.compact_packs(&[first.pack_id]).unwrap();
+    }
+    run(&mut w, &t.shard);
+    assert!(t.shard.pin().manifest().visibility.pending_jobs.is_empty());
+    (t.search_all(), x1)
+}
+
+#[test]
+fn a_delete_job_finds_its_match_without_a_compaction() {
+    let (all, x1) = job_match_across_a_compaction(false, true);
+    assert!(!all.contains(&x1), "{all:?}");
+}
+
+#[test]
+fn compaction_keeps_a_put_a_pending_delete_job_resolves_from_the_payloads() {
+    let (all, x1) = job_match_across_a_compaction(true, true);
+    assert!(!all.contains(&x1), "the job's match shows: {all:?}");
+}
+
+#[test]
+fn compaction_keeps_a_put_a_delete_job_not_yet_consumed_resolves_from_the_payloads() {
+    let (all, x1) = job_match_across_a_compaction(true, false);
+    assert!(!all.contains(&x1), "the job's match shows: {all:?}");
+}
+
+/// A chain A1 -> A2 -> A3 of upserts, built across worker restarts (the chain round-trips
+/// through `vis`), then a DeleteById hides every Revision at once (D1).
+#[test]
+fn a_delete_by_id_hides_a_chain_of_deferred_upserts_built_across_restarts() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "red")]).unwrap();
+    t.index();
+    let a1 = t.key("pk-a");
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    append(&t.shard, "b", vec![doc("pk-a", "red")]).unwrap();
+    run(&mut w, &t.shard);
+    t.index();
+    run(&mut w, &t.shard);
+    let a2 = t.key("pk-a");
+    assert!(!t.search_all().contains(&a1) && t.search_all().contains(&a2));
+    let mut w = t.worker();
+    append(&t.shard, "c", vec![doc("pk-a", "red")]).unwrap();
+    run(&mut w, &t.shard);
+    assert!(
+        t.search_all().contains(&a2),
+        "still shown while its successor is uncovered"
+    );
+    append(&t.shard, "d", vec![delete("pk-a")]).unwrap();
+    run(&mut w, &t.shard);
+    assert_eq!(t.search_all(), [t.key("pk-b")]);
+    t.index();
+    run(&mut w, &t.shard);
+    assert_eq!(t.search_all(), [t.key("pk-b")]);
+}

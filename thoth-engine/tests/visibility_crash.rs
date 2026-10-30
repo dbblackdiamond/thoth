@@ -389,6 +389,55 @@ fn compaction_between_a_cut_and_the_workers_replay_keeps_what_the_replay_needs()
     assert!(view.is_current(x2).unwrap() && !view.is_current(x1).unwrap());
 }
 
+/// As above, compacting only the first Pack, which the horizon admits unless `vis_durable`
+/// starts from the manifest's `visibility_seq` instead of the `vis` keyspace at open.
+#[test]
+fn compacting_the_first_pack_between_a_cut_and_the_replay_keeps_what_the_replay_needs() {
+    let h = harness_with(search_config(64));
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let shard = h.try_open(fault.clone()).unwrap();
+    append(&shard, "a", vec![doc("pk-x", "red"), doc("pk-y", "red")]).unwrap();
+    seal_now(&h, &shard);
+    let x1 = shard.get(b"pk-x").unwrap().unwrap().doc_key;
+    fault.arm_crash_point_at("visibility.published", 1);
+    let s = Arc::new(searcher(&h, &shard));
+    let mut w = VisibilityWorker::new(&shard, Some(s), h.config.clone()).unwrap();
+    assert!(w.step(&shard).is_err() && fault.crashed());
+    drop((w, shard));
+
+    let shard = h.try_open(fault.recover()).unwrap();
+    let m = shard.pin().manifest().clone();
+    assert!(
+        m.derived_checkpoints.visibility_seq >= x1.put_seq,
+        "the generation consuming X1 was published before the cut"
+    );
+    append(&shard, "b", vec![doc("pk-x", "blue")]).unwrap();
+    seal_now(&h, &shard);
+    shard.flush_pk_directory().unwrap();
+    let x2 = shard.get(b"pk-x").unwrap().unwrap().doc_key;
+    let packs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    // Refused or partial is fine; dropping X1 before the replay is not.
+    assert!(packs.len() > 1, "{packs:?}");
+    let _ = shard.compact_packs(&packs[..1]);
+    work(&h, &shard, &|| false).unwrap();
+    // Index X2, so X1's deferred exclusion counts, and let the worker activate it.
+    let s = Arc::new(searcher(&h, &shard));
+    let mut d = deriver_for(&h, &shard, &s);
+    while d.step().unwrap() != thoth_engine::derived::Step::Idle {}
+    let mut w = VisibilityWorker::new(&shard, Some(s), h.config.clone()).unwrap();
+    while w.step(&shard).unwrap() != VisibilityStep::Idle {}
+    let view = shard.search_view();
+    assert!(view.is_current(x2).unwrap());
+    assert!(
+        !view.is_current(x1).unwrap(),
+        "X1 resurrected next to X2: the replay missed a Put compaction dropped"
+    );
+    // Caught up and durable: the same compaction may now drop X1, and nothing changes.
+    shard.compact_packs(&packs).unwrap();
+    let view = shard.search_view();
+    assert!(view.is_current(x2).unwrap() && !view.is_current(x1).unwrap());
+}
+
 /// The `vis` keyspace is applied only after its generation is durable, so one ahead of the
 /// manifest means the manifest went back (damage, a restored copy). Rebuilding it from the log
 /// would miss the Puts compaction has dropped since, so the worker refuses to start instead.
