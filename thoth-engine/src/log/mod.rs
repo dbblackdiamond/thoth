@@ -128,6 +128,9 @@ pub enum AppendError {
     /// The Op id is remembered with different content.
     #[error("op id already used for a batch with different content")]
     OpIdConflict,
+    /// Op ids starting with [`RESERVED_OP_ID_PREFIX`] are the engine's own.
+    #[error("op ids starting with the reserved prefix are the engine's")]
+    ReservedOpId,
     /// The writer failed (a failed sync is fatal) or the Operation directory failed. The Batch
     /// may or may not be durable: reopen the Shard and retry with the same Op id.
     #[error("canonical log failed: {0}")]
@@ -199,6 +202,13 @@ pub(crate) struct Shared {
     index_stride: u64,
     ops: ops::OpDirectory,
     pub pk: pk::PkDirectory,
+    /// The visibility worker's lagging PK directory (`visibility`).
+    pub vis: fjall::Keyspace,
+    /// The Seq `vis` is durably applied through: compaction keeps every Put past it, which
+    /// the worker's recovery replays (VG3).
+    pub(crate) vis_durable: std::sync::atomic::AtomicU64,
+    /// Each Segment's excluded put_seqs per visibility generation: `memory.query_bytes`.
+    pub(crate) visibility_cache: cache::Lru<(u64, u64, u64), view::Excluded>,
     pub manifests: Arc<ManifestStore>,
     /// Leads this Shard's keys in the Engine's block and `.dir` caches.
     cache_tag: u64,
@@ -218,6 +228,14 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// The Seq compaction may drop dead Puts through: the PK directory's durable runs name
+    /// their successors, and the visibility worker has durably consumed them, so neither
+    /// replays a dropped Put.
+    pub(crate) fn compaction_horizon(&self) -> u64 {
+        let vis = self.vis_durable.load(std::sync::atomic::Ordering::Acquire);
+        self.pk.durable_seq().min(vis)
+    }
+
     /// The Engine's Projection index cache, this Shard's tag in it, and the read granule.
     pub(crate) fn projection_cache(
         &self,
@@ -286,7 +304,7 @@ impl Shared {
 
     /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, except
     /// those `skip_pack` names, then the committed prefix of the active log.
-    fn replay(
+    pub(crate) fn replay(
         &self,
         from_seq: u64,
         skip_pack: impl Fn(&PackInfo) -> bool,
@@ -368,6 +386,10 @@ struct Prepared {
     /// PK directory writes, in mutation order: (mutation index, Primary key, is a Put).
     pk_writes: Vec<(usize, Vec<u8>, bool)>,
 }
+
+/// Leads the Op ids of the Batches the engine appends itself (Delete jobs); client Batches
+/// may not use it, so neither dedupes onto the other.
+pub const RESERVED_OP_ID_PREFIX: &[u8] = b"\0thoth/";
 
 /// Checks the batch limits and encodes the mutations. The payload hash is over the frames at
 /// Seq 0, so it identifies the content independent of where it lands in the log.
@@ -616,6 +638,12 @@ impl Shard {
             index_stride,
             ops,
             pk,
+            vis: slot.keyspaces.vis.clone(),
+            vis_durable: crate::visibility::durable_applied(&slot.keyspaces.vis)?.into(),
+            visibility_cache: cache::Lru::new(
+                config.memory.query_bytes,
+                ::metrics::gauge!(crate::telemetry::POOL_BYTES, "pool" => crate::config::Pool::Query.name()),
+            ),
             manifests: Arc::new(manifests),
             cache_tag: slot.cache_tag,
             clock,
@@ -689,6 +717,20 @@ impl Shard {
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
     ) -> Result<Ack, AppendError> {
+        if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
+            return Err(AppendError::ReservedOpId);
+        }
+        self.append_prepared(prepare(op_id, mutations, true)?).await
+    }
+
+    /// [`Shard::append_batch`] for the engine's own Batches: `name` follows
+    /// [`RESERVED_OP_ID_PREFIX`] in the Op id.
+    pub(crate) async fn append_engine_batch(
+        &self,
+        name: &str,
+        mutations: Vec<RecordBody>,
+    ) -> Result<Ack, AppendError> {
+        let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
         self.append_prepared(prepare(op_id, mutations, true)?).await
     }
 
@@ -750,11 +792,23 @@ impl Shard {
     pub fn get(&self, pk: &[u8]) -> Result<Option<Revision>, LogError> {
         let started = Instant::now();
         let revision = match self.shared.pk.get(pk)? {
+            // A completed Delete job leaves the directory naming the Revision: it is gone.
+            Some(doc_key) if self.deleted_by_job(doc_key)? => None,
             Some(doc_key) => Some(self.shared.read_revision(doc_key)?),
             None => None,
         };
         self.get_seconds.record(started.elapsed().as_secs_f64());
         Ok(revision)
+    }
+
+    /// Whether a completed Delete job of the current visibility generation holds `doc_key`.
+    fn deleted_by_job(&self, doc_key: thoth_format::DocKey) -> Result<bool, LogError> {
+        let pin = self.shared.view().pin.clone();
+        let m = pin.manifest();
+        // Cached as one set over every Seq, under a Segment id none takes.
+        let whole = (u64::MAX, 0, u64::MAX);
+        self.shared
+            .excludes(m, &[&m.visibility.jobs], &[], Some(whole), doc_key.put_seq)
     }
 
     /// Seq covered by the PK directory's durable runs (`pk_directory_seq`, ADR-0004).

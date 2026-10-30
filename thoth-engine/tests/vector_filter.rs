@@ -145,7 +145,7 @@ impl Fixture {
             .train(&f.shard, &IndexBuildPool::new(&f.h.config))
             .unwrap();
         f.index.install(&f.shard, cb).unwrap();
-        derive_all(&mut f.deriver);
+        derive_all(&mut f.deriver, &f.shard);
         f
     }
 
@@ -172,7 +172,7 @@ impl Fixture {
 
     fn seal_and_derive(&mut self) {
         seal_now(&self.h, &self.shard);
-        derive_all(&mut self.deriver);
+        derive_all(&mut self.deriver, &self.shard);
     }
 
     fn query(&self, q: &[f32], filter: Option<Filter>, k: usize) -> Query {
@@ -188,7 +188,10 @@ impl Fixture {
     }
 
     fn search(&self, q: &Query) -> thoth_engine::search::Results {
-        self.searcher.search(&self.shard.search_view(), q).unwrap()
+        // LatestExclusions: a delete or supersede counts before the visibility worker runs (VG6).
+        self.searcher
+            .search(&self.shard.search_view_latest(), q)
+            .unwrap()
     }
 
     /// The live indexed matches of `filter`, nearest `q` first by `metric`, at most `k`.
@@ -665,7 +668,7 @@ fn widening_counts_each_excluded_candidate_once() {
     .unwrap();
     let hits = f
         .index
-        .search_filtered(&f.shard.search_view(), &PROBE, 10, &bits, 8)
+        .search_filtered(&f.shard.search_view_latest(), &PROBE, 10, &bits, 8)
         .unwrap();
     assert_eq!(hits.hits.len(), 4);
     assert_eq!(

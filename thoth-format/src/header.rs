@@ -29,6 +29,8 @@ pub enum FileKind {
     Codebook,
     /// One Segment's IVF lists of (ordinal, SQ8 code).
     IvfLists,
+    /// One run of a visibility generation: excluded put_seqs, sorted.
+    Tombstones,
 }
 
 impl FileKind {
@@ -45,6 +47,7 @@ impl FileKind {
             FileKind::NumericIndex => *b"PDSN",
             FileKind::Codebook => *b"PDSC",
             FileKind::IvfLists => *b"PDSI",
+            FileKind::Tombstones => *b"PDST",
         }
     }
 }

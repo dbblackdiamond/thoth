@@ -9,6 +9,7 @@ use thoth_engine::derived::{Deriver, IndexBuildPool, Step};
 use thoth_engine::search::{
     Analyzer, AnalyzerConfig, Filter, FilterValue, IndexDefinition, Number, Searcher, TextQuery,
 };
+use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
 use thoth_format::{decode_payload, DocKey, Put};
 
 pub const TITLE: u16 = 0;
@@ -49,15 +50,25 @@ pub fn deriver_for(h: &Harness, shard: &Shard, s: &Searcher) -> Deriver {
     .unwrap()
 }
 
-pub fn derive_all(d: &mut Deriver) -> Vec<Step> {
+/// Builds and merges until idle, then brings the visibility generation up to the log.
+pub fn derive_all(d: &mut Deriver, shard: &Shard) -> Vec<Step> {
     let mut steps = Vec::new();
     loop {
         match d.step().unwrap() {
-            Step::Idle => return steps,
+            Step::Idle => break,
             Step::BackedOff => panic!("unexpected backoff"),
             s => steps.push(s),
         }
     }
+    settle(shard);
+    steps
+}
+
+/// Runs a visibility worker until it has nothing left to do (Delete jobs resolve on
+/// payloads without a Searcher).
+pub fn settle(shard: &Shard) {
+    let mut w = VisibilityWorker::new(shard, None, EngineConfig::default()).unwrap();
+    while w.step(shard).unwrap() != VisibilityStep::Idle {}
 }
 
 /// What a field holds, as the indexes read it: one value or a top-level array's elements;

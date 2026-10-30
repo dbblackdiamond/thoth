@@ -136,7 +136,7 @@ fn corpus(h: &Harness, shard: &Shard, s: &Searcher, batches: &[Vec<Mutation>], s
     }
     seal_now(h, shard);
     let mut d = deriver_for(h, shard, s);
-    derive_all(&mut d);
+    derive_all(&mut d, shard);
 }
 
 fn text_query(text: &str, fields: &[(u16, f64)]) -> TextQuery {
@@ -298,7 +298,7 @@ fn merges_keep_every_index_equal_to_the_reference() {
     }
     seal_now(&h, &shard);
     let mut d = deriver_for(&h, &shard, &s);
-    let steps = derive_all(&mut d);
+    let steps = derive_all(&mut d, &shard);
     assert!(
         steps
             .iter()
@@ -367,7 +367,7 @@ fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
     )
     .unwrap();
     seal_now(&h, &shard);
-    derive_all(&mut d);
+    derive_all(&mut d, &shard);
     let fox_a = DocKey {
         origin_shard_id: IDENTITY.shard_id,
         put_seq: first.first_seq + 1,
@@ -380,28 +380,36 @@ fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
         vec![put_doc("pk-a", &body("blue whale")), delete("pk-b")],
     )
     .unwrap();
-    let r = s
-        .search(
-            &shard.search_view(),
-            &Query {
-                text: Some(text_query("fox", &[(BODY, 1.0)])),
-                top_k: 10,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let fox_q = Query {
+        text: Some(text_query("fox", &[(BODY, 1.0)])),
+        top_k: 10,
+        ..Default::default()
+    };
+    // Snapshot: the pinned generation has not consumed the upsert and the delete yet.
+    let r = s.search(&shard.search_view(), &fox_q).unwrap();
+    assert_eq!(r.hits.len(), 2, "{r:?}");
+    assert_eq!(r.freshness.visibility_seq, first.last_seq);
+    // LatestExclusions: the PK snapshot already names neither.
+    let r = s.search(&shard.search_view_latest(), &fox_q).unwrap();
     assert!(
         r.hits.is_empty(),
         "superseded and deleted Revisions are excluded: {r:?}"
     );
     assert_eq!(r.freshness.indexed_seq, first.last_seq);
     assert_eq!(r.freshness.committed_seq, second.last_seq);
+    // The delete excludes pk-b at once; pk-a's upsert waits for the Segments: its new
+    // Revision is unindexed, so its old one still shows rather than the key dropping out.
+    settle(&shard);
+    assert_eq!(
+        keys(&s.search(&shard.search_view(), &fox_q).unwrap().hits),
+        [fox_a]
+    );
     assert!(
         search_body(&s, &shard, "whale").is_empty(),
         "the unindexed tail is not searched"
     );
     seal_now(&h, &shard);
-    derive_all(&mut d);
+    derive_all(&mut d, &shard);
     let whale = DocKey {
         origin_shard_id: IDENTITY.shard_id,
         put_seq: second.first_seq + 1,
@@ -450,7 +458,7 @@ fn multi_field_scores_sum_per_field_bm25_with_boosts() {
         .collect();
     append(&shard, "a", batch).unwrap();
     seal_now(&h, &shard);
-    derive_all(&mut deriver_for(&h, &shard, &s));
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     for boosts in [[1.0, 1.0], [10.0, 1.0], [0.1, 3.0]] {
         let tq = text_query("foxes dog", &[(TITLE, boosts[0]), (BODY, boosts[1])]);
         let got = s
@@ -491,7 +499,7 @@ fn queries_are_validated_and_uncovered_segments_are_reported() {
     let s = searcher(&h, &shard);
     append(&shard, "a", vec![put_doc("pk", &body("fox"))]).unwrap();
     seal_now(&h, &shard);
-    derive_all(&mut deriver_for(&h, &shard, &s));
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     let q = |text: Option<TextQuery>, filter: Option<Filter>, top_k| Query {
         text,
         filter,
@@ -659,7 +667,7 @@ fn corrupt_truncated_and_misplaced_index_files_are_refused_on_read() {
     seal_now(&h, &shard);
     append(&shard, "b", vec![put_doc("pk-x", &body("fox"))]).unwrap();
     seal_now(&h, &shard);
-    derive_all(&mut deriver_for(&h, &shard, &s));
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     // Each query reads every piece of its file: every term's page and every postings block
     // (exhaustively), the one bitmap, every numeric block.
     let text_q = Query {
@@ -765,7 +773,7 @@ fn an_exhausted_index_build_pool_backs_off_and_building_resumes_once_it_has_room
     assert_eq!(d.step().unwrap(), Step::BackedOff);
     assert!(search_body(&s, &shard, "fox").is_empty());
     drop(held);
-    derive_all(&mut d);
+    derive_all(&mut d, &shard);
     assert_eq!(search_body(&s, &shard, "fox").len(), 1);
 }
 
@@ -821,7 +829,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
         let shard = h.open_real();
         let s = telemetry.in_scope(|| searcher(&h, &shard));
         ingest(&h, &shard);
-        let steps = derive_all(&mut deriver_for(&h, &shard, &s));
+        let steps = derive_all(&mut deriver_for(&h, &shard, &s), &shard);
         assert!(steps.iter().any(|s| matches!(s, Step::Merged { .. })));
         let snap = telemetry.snapshot();
         runs.push(
@@ -897,7 +905,7 @@ fn the_lexicon_cache_stays_within_its_pool_and_reports_it() {
         .collect();
     append(&shard, "a", docs).unwrap();
     seal_now(&h, &shard);
-    derive_all(&mut deriver_for(&h, &shard, &s));
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     for i in 0..200 {
         // Document i holds t{i} and t{7i}.
         let want = 1 + usize::from(i % 7 == 0 && i != 0);
@@ -1009,7 +1017,7 @@ fn search_over_packs_compaction_emptied_of_dead_puts_returns_live_revisions_only
             .collect();
         seal_now(&h, &shard);
     }
-    derive_all(&mut d);
+    derive_all(&mut d, &shard);
     assert_eq!(search_body(&s, &shard, "fox"), last);
     shard.flush_pk_directory().unwrap();
     let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
@@ -1045,7 +1053,7 @@ fn a_search_on_an_old_view_does_not_see_later_deletes() {
     )
     .unwrap();
     seal_now(&h, &shard);
-    derive_all(&mut deriver_for(&h, &shard, &s));
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     let fox = Query {
         text: Some(text_query("fox", &[(BODY, 1.0)])),
         top_k: 10,
@@ -1058,7 +1066,22 @@ fn a_search_on_an_old_view_does_not_see_later_deletes() {
         2,
         "the old view's snapshot"
     );
+    assert_eq!(s.search(&shard.search_view(), &fox).unwrap().hits.len(), 2);
+    assert_eq!(
+        s.search(&shard.search_view_latest(), &fox)
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     assert_eq!(s.search(&shard.search_view(), &fox).unwrap().hits.len(), 1);
+    assert_eq!(
+        s.search(&old, &fox).unwrap().hits.len(),
+        2,
+        "still the old view's"
+    );
     let filter_only = Query {
         top_k: 10,
         ..Default::default()
@@ -1128,7 +1151,7 @@ fn each_definition_gets_an_equal_share_of_the_build_memory() {
             h.config.clone(),
         )
         .unwrap();
-        derive_all(&mut d);
+        derive_all(&mut d, &shard);
         let shares: Vec<u64> = probes.iter().map(|p| p.1.lock().unwrap()[0]).collect();
         assert!(shares.iter().all(|&m| m == shares[0]), "{shares:?}");
         given.push(shares[0]);
@@ -1154,7 +1177,7 @@ fn long_text_tags_match_exactly() {
         .collect();
     append(&shard, "a", docs).unwrap();
     seal_now(&h, &shard);
-    derive_all(&mut deriver_for(&h, &shard, &s));
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     for t in [&a254, &a255, &b300, &c300] {
         let f = Filter::Eq {
             field_id: TAG,
@@ -1189,7 +1212,7 @@ fn ties_across_segments_keep_the_lowest_doc_key() {
         .unwrap();
         seal_now(&h, &shard);
     }
-    derive_all(&mut deriver_for(&h, &shard, &s));
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     assert!(shard.pin().manifest().segments.len() >= 3);
     let q = |k| Query {
         text: Some(text_query("fox", &[(BODY, 1.0)])),
@@ -1333,7 +1356,7 @@ fn hybrid_results_are_rrf_over_the_clauses_lists_from_one_view() {
         .collect();
     append(&shard, "a", docs).unwrap();
     seal_now(&h, &shard);
-    derive_all(&mut deriver_for(&h, &shard, &s));
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
     let def = VectorDefinition {
         definition_id: 77,
         field_id: DENSE,
@@ -1435,7 +1458,7 @@ fn a_vector_index_of_another_shard_is_refused() {
             .collect();
         append(shard, "a", docs).unwrap();
         seal_now(h, shard);
-        derive_all(&mut deriver_for(h, shard, &s));
+        derive_all(&mut deriver_for(h, shard, &s), shard);
         s
     };
     let ha = harness_with(search_config(64));
@@ -1533,7 +1556,7 @@ fn hybrid_over_several_segments_with_dead_revisions_is_rrf_of_live_lists() {
         batch.push(delete(&format!("pk-{}", round * 4)));
         append(&shard, &format!("op-{round}"), batch).unwrap();
         seal_now(&h, &shard);
-        derive_all(&mut d);
+        derive_all(&mut d, &shard);
     }
     assert!(shard.pin().manifest().segments.len() >= 3);
     let index = VectorIndex::open(&shard, vector_def(), &h.config).unwrap();
