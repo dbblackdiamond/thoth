@@ -13,17 +13,12 @@ use thoth_engine::derived::{
     SegmentMatches, Step,
 };
 use thoth_engine::log::Shard;
+use thoth_engine::manifest::rowset_path;
 use thoth_engine::telemetry::Telemetry;
 use thoth_format::{encode_payload, InlineVector, PayloadEncoding, Put, RecordBody, VectorLayout};
 
 fn deriver(h: &Harness, shard: &Shard, builders: Vec<Arc<dyn SegmentIndexBuilder>>) -> Deriver {
-    Deriver::new(
-        shard,
-        IndexBuildPool::new(&h.config),
-        builders,
-        h.config.clone(),
-    )
-    .unwrap()
+    Deriver::new(shard, shard.index_build_pool(), builders, h.config.clone()).unwrap()
 }
 
 fn until_idle(d: &mut Deriver) -> Vec<Step> {
@@ -211,11 +206,10 @@ fn vector_projections_are_dense_where_most_puts_have_the_field_and_sparse_elsewh
 }
 
 #[test]
-fn a_duplicated_field_is_invalid_and_an_undecodable_payload_projects_nothing() {
+fn a_duplicated_field_is_invalid_and_an_undecodable_payload_never_commits() {
     let h = harness_with(derived_config(64));
-    let telemetry = Telemetry::new();
-    let shard = telemetry.in_scope(|| h.open_real());
-    // A CBOR map with field 0 twice, and a payload that is not CBOR at all.
+    let shard = h.open_real();
+    // A CBOR map with field 0 twice decodes, so it commits; a payload that is not CBOR does not.
     let dup = vec![0xa2, 0x00, 0x01, 0x00, 0x02];
     let raw = |pk: &str, payload: Vec<u8>| {
         RecordBody::Put(Put {
@@ -225,14 +219,13 @@ fn a_duplicated_field_is_invalid_and_an_undecodable_payload_projects_nothing() {
             payload,
         })
     };
-    let ack = append(
-        &shard,
-        "a",
-        vec![raw("dup", dup), raw("junk", vec![0xff, 0x00])],
-    )
-    .unwrap();
+    assert!(matches!(
+        append(&shard, "junk", vec![raw("junk", vec![0xff, 0x00])]),
+        Err(thoth_engine::log::AppendError::Refused(_))
+    ));
+    let ack = append(&shard, "a", vec![raw("dup", dup)]).unwrap();
     seal_now(&h, &shard);
-    let mut d = telemetry.in_scope(|| deriver(&h, &shard, vec![]));
+    let mut d = deriver(&h, &shard, vec![]);
     until_idle(&mut d);
     let pin = shard.pin();
     let chunk = &pin.manifest().projections[0];
@@ -240,12 +233,6 @@ fn a_duplicated_field_is_invalid_and_an_undecodable_payload_projects_nothing() {
     assert_eq!(
         p.get(ack.first_seq + 1),
         Some(thoth_format::Projected::Invalid)
-    );
-    assert_eq!(p.get(ack.first_seq + 2), None);
-    let snap = telemetry.snapshot();
-    assert_eq!(
-        snap.counter(metric_names::PROJECTION_INVALID_PAYLOADS, &[]),
-        Some(1)
     );
     check_rowsets(&shard, false);
 }
@@ -396,7 +383,7 @@ fn an_exhausted_index_build_pool_backs_off_and_building_resumes_once_it_has_room
     let telemetry = Telemetry::new();
     let shard = telemetry.in_scope(|| h.open_real());
     ingest(&h, &shard, &upserting_batches(20));
-    let pool = telemetry.in_scope(|| IndexBuildPool::new(&h.config));
+    let pool = shard.index_build_pool();
     let mut d = telemetry
         .in_scope(|| Deriver::new(&shard, pool.clone(), vec![], h.config.clone()).unwrap());
     let budget = thoth_engine::config::Pool::IndexBuild.budget_bytes(&h.config);
@@ -474,7 +461,7 @@ fn concurrent_seals_and_derived_publishes_keep_every_read_working() {
         )
         .unwrap();
         let got = shard.get(format!("pk-{i}").as_bytes()).unwrap().unwrap();
-        assert_eq!(got.payload, payload);
+        assert_eq!(got.payload, cbor_payload(&payload));
         let view = shard.pin();
         assert!(view.manifest().segment_coverage() <= view.manifest().canonical_checkpoint());
     }
@@ -590,6 +577,183 @@ fn a_sealed_range_without_puts_gets_an_empty_rowset_and_a_chunk_without_files() 
     check_rowsets(&shard, false);
 }
 
+#[test]
+fn shards_of_one_engine_share_its_index_build_pool() {
+    use thoth_engine::config::Pool;
+    use thoth_engine::log::{Engine, ShardIdentity};
+    let dir = tempfile::tempdir().unwrap();
+    let config = derived_config(64);
+    let telemetry = Telemetry::new();
+    let engine = telemetry
+        .in_scope(|| Engine::open(&dir.path().join("directories"), config.clone()))
+        .unwrap();
+    let clock = Arc::new(thoth_engine::clock::ManualClock::new(1_700_000_000_000));
+    let open = |shard_id: u32| {
+        let identity = ShardIdentity {
+            shard_id,
+            ..IDENTITY
+        };
+        let root = dir.path().join(format!("shard-{shard_id}"));
+        engine
+            .open_shard(
+                Arc::new(thoth_engine::fs::RealFs),
+                &root,
+                identity,
+                clock.clone(),
+            )
+            .unwrap()
+    };
+    let (a, b) = (open(1), open(2));
+    for (i, shard) in [&a, &b].into_iter().enumerate() {
+        for j in 0..40 {
+            let pk = format!("pk-{j}");
+            append(
+                shard,
+                &format!("op-{i}-{j}"),
+                vec![put(&pk, &[j as u8; 200])],
+            )
+            .unwrap();
+        }
+    }
+    clock.advance(config.log.seal_age);
+    eventually("both Shards seal", || {
+        [&a, &b]
+            .iter()
+            .all(|s| s.packs().last().map(|p| p.last_seq) == Some(s.committed_seq()))
+    });
+    let budget = Pool::IndexBuild.budget_bytes(&config);
+    let worker = config.memory.index_build_worker_bytes;
+    // Shard A's builds hold all but less than one worker's share of the Engine's pool.
+    let held = a
+        .index_build_pool()
+        .try_reserve(budget - worker + 1)
+        .unwrap();
+    let mut d = Deriver::new(&b, b.index_build_pool(), vec![], config.clone()).unwrap();
+    assert_eq!(d.step().unwrap(), Step::BackedOff, "Shard B finds no room");
+    assert_eq!(
+        telemetry.snapshot().pool_bytes(Pool::IndexBuild),
+        Some(budget - worker + 1),
+        "one engine-wide pool reports what is held"
+    );
+    drop(held);
+    assert!(matches!(d.step().unwrap(), Step::Built { .. }));
+}
+
+/// Builds to idle with merges, so Segments of several tiers cover the sealed Seqs.
+fn built(h: &Harness) -> (Shard, Arc<RecordingBuilder>) {
+    let shard = h.open_real();
+    ingest(h, &shard, &upserting_batches(80));
+    let b = RecordingBuilder::new(1);
+    let mut d = deriver(h, &shard, vec![Arc::new(Shared(b.clone()))]);
+    until_idle(&mut d);
+    assert!(shard.pin().manifest().segments.len() >= 2);
+    (shard, b)
+}
+
+#[test]
+fn a_missing_derived_file_rolls_back_to_its_segment_and_the_worker_rebuilds_it() {
+    for damage in [
+        "the last Rowset",
+        "an index file",
+        "a Projection chunk of the first Segment",
+        "a vector chunk of the last Segment",
+    ] {
+        let h = harness_with(derived_config(2));
+        let telemetry = Telemetry::new();
+        let (shard, builder) = telemetry.in_scope(|| built(&h));
+        let before = shard.pin().manifest().clone();
+        let (last, first) = (before.segments.last().unwrap(), &before.segments[0]);
+        let (gone, rollback_to) = match damage {
+            "the last Rowset" => (rowset_path(last.rowset_id), last.first_seq - 1),
+            "an index file" => (last.indexes[0].files[0].clone(), last.first_seq - 1),
+            "a vector chunk of the last Segment" => {
+                let c = before
+                    .projections
+                    .iter()
+                    .rfind(|c| !c.vector_fields.is_empty())
+                    .unwrap();
+                assert!(c.first_seq >= last.first_seq);
+                (c.vector_path(c.vector_fields[0]), last.first_seq - 1)
+            }
+            _ => {
+                let c = before
+                    .projections
+                    .iter()
+                    .find(|c| !c.fields.is_empty())
+                    .unwrap();
+                assert!(c.last_seq <= first.last_seq);
+                (c.field_path(c.fields[0]), 0)
+            }
+        };
+        std::fs::remove_file(h.root.join(&gone)).unwrap();
+        let mut d =
+            telemetry.in_scope(|| deriver(&h, &shard, vec![Arc::new(Shared(builder.clone()))]));
+        let m = shard.pin().manifest().clone();
+        assert_eq!(m.segment_coverage(), rollback_to, "{damage}");
+        assert_eq!(m.projection_coverage(0), rollback_to, "{damage}");
+        let kept: Vec<_> = before
+            .segments
+            .iter()
+            .filter(|s| s.last_seq <= rollback_to)
+            .collect();
+        assert_eq!(
+            m.segments.iter().collect::<Vec<_>>(),
+            kept,
+            "{damage}: undamaged Segments stay"
+        );
+        let snap = telemetry.snapshot();
+        assert_eq!(
+            snap.counter(metric_names::DERIVED_ROLLBACKS, &[]),
+            Some(1),
+            "{damage}"
+        );
+        until_idle(&mut d);
+        let m = shard.pin().manifest().clone();
+        assert_eq!(
+            m.segment_coverage(),
+            m.canonical_checkpoint(),
+            "{damage}: rebuilt"
+        );
+        check_projections(&shard);
+        check_rowsets(&shard, true);
+        for s in &m.segments {
+            for f in s.indexes.iter().flat_map(|i| &i.files) {
+                assert!(h.root.join(f).exists(), "{damage}: {f}");
+            }
+        }
+        // An undamaged start publishes nothing.
+        let id = shard.pin().manifest().manifest_id;
+        drop(d);
+        drop(deriver(&h, &shard, vec![Arc::new(Shared(builder.clone()))]));
+        assert_eq!(shard.pin().manifest().manifest_id, id, "{damage}");
+    }
+}
+
+#[test]
+fn a_rollback_that_fails_to_publish_fails_the_deriver_and_the_next_one_repairs() {
+    use thoth_engine::fs::{FaultFs, OpKind};
+    let h = harness_with(derived_config(2));
+    let fault = Arc::new(FaultFs::new(Arc::new(thoth_engine::fs::RealFs)));
+    let shard = h.open(fault.clone());
+    ingest(&h, &shard, &upserting_batches(40));
+    let mut d = deriver(&h, &shard, vec![]);
+    until_idle(&mut d);
+    drop(d);
+    let m = shard.pin().manifest().clone();
+    let last = m.segments.last().unwrap();
+    std::fs::remove_file(h.root.join(rowset_path(last.rowset_id))).unwrap();
+    // The rollback's manifest create fails: nothing is published.
+    fault.fail_at(OpKind::Create, fault.op_count(OpKind::Create) + 1);
+    assert!(Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).is_err());
+    assert_eq!(shard.pin().manifest().segments, m.segments);
+    let mut d = deriver(&h, &shard, vec![]);
+    assert_eq!(
+        shard.pin().manifest().segment_coverage(),
+        last.first_seq - 1
+    );
+    until_idle(&mut d);
+    check_rowsets(&shard, true);
+}
 mod review {
     //! Tests from the ds2.5 review: findings 8-10 and 12, and paths whose mutations survived.
     use super::*;
@@ -808,6 +972,7 @@ mod review {
                     first_put_seq: 1,
                     fields: vec![],
                     vector_fields: vec![],
+                    generation: 0,
                 }],
                 ..Default::default()
             })
@@ -923,4 +1088,75 @@ mod review {
             Err(DerivedError::Corrupt { .. })
         ));
     }
+}
+
+#[test]
+fn a_put_committed_before_payload_validation_projects_nothing_and_is_counted() {
+    let h = harness_with(derived_config(64));
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    // Stands in for a Put committed before ds2.25, when ingest did not validate payloads.
+    let old = RecordBody::Put(Put {
+        pk: b"old".to_vec(),
+        vectors: vec![InlineVector {
+            field_id: DENSE,
+            values: vec![1.0; 4],
+        }],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: vec![0xff, 0x00],
+    });
+    let ack =
+        block_on(shard.append_batch_unvalidated(b"old".to_vec(), vec![old, put("new", b"v")]))
+            .unwrap();
+    seal_now(&h, &shard);
+    let mut d = telemetry.in_scope(|| deriver(&h, &shard, vec![]));
+    until_idle(&mut d);
+    let m = shard.pin().manifest().clone();
+    assert_eq!(
+        m.segment_coverage(),
+        m.canonical_checkpoint(),
+        "the build went through"
+    );
+    let chunk = &m.projections[0];
+    let files = shard.derived_files();
+    let field = files.field(chunk, 0).unwrap().unwrap();
+    assert_eq!(
+        field.get(ack.first_seq + 1),
+        None,
+        "no field of the old Put"
+    );
+    assert!(field.get(ack.first_seq + 2).is_some());
+    let vectors = files.vectors(chunk, DENSE).unwrap().unwrap();
+    assert!(
+        vectors.get(ack.first_seq + 1).is_some(),
+        "its inline vector still projects"
+    );
+    assert_eq!(
+        telemetry
+            .snapshot()
+            .counter(metric_names::PROJECTION_INVALID_PAYLOADS, &[]),
+        Some(1)
+    );
+    check_rowsets(&shard, false);
+}
+
+#[test]
+fn a_standalone_pool_reports_apart_from_the_engines() {
+    use thoth_engine::config::Pool;
+    let h = harness_with(derived_config(64));
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    let standalone = telemetry.in_scope(|| IndexBuildPool::new(&h.config));
+    let _held = standalone.try_reserve(1000).unwrap();
+    let snap = telemetry.snapshot();
+    assert_eq!(
+        snap.pool_bytes(Pool::IndexBuild),
+        Some(0),
+        "the Engine's pool holds nothing"
+    );
+    let _engine_held = shard.index_build_pool().try_reserve(2000).unwrap();
+    assert_eq!(
+        telemetry.snapshot().pool_bytes(Pool::IndexBuild),
+        Some(2000)
+    );
 }
