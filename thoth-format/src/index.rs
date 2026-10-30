@@ -140,6 +140,12 @@ impl IndexFooter {
             FileKind::NumericIndex => {
                 blocks && self.sum_len == 0 && self.pages_offset == self.dir_offset
             }
+            FileKind::Tombstones => {
+                blocks
+                    && self.sum_len == 0
+                    && self.pages_offset == self.dir_offset
+                    && (self.rowset_id, self.rowset_len, self.doc_count) == (0, 0, 0)
+            }
             _ => false,
         };
         if !ok {
@@ -686,6 +692,13 @@ pub fn verify_index_file(bytes: &[u8], kind: FileKind) -> Result<IndexFooter, Fo
     }
     let footer = IndexFooter::decode(&bytes[len - IndexFooter::LEN..], len as u64, kind)?;
     let dir = piece(bytes, footer.dir_offset, footer.dir_len.into())?;
+    if kind == FileKind::Tombstones {
+        for b in &crate::tombstones::TombstoneDirectory::decode(dir, &footer)?.blocks {
+            let block = piece(bytes, b.offset, b.len.into())?;
+            crate::tombstones::decode_tombstone_block(block, b)?;
+        }
+        return Ok(footer);
+    }
     if kind == FileKind::NumericIndex {
         for b in &NumericDirectory::decode(dir, &footer)?.blocks {
             let block = piece(bytes, b.offset, b.byte_len())?;
