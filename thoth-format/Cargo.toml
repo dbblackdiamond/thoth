@@ -8,7 +8,9 @@ publish.workspace = true
 
 [dependencies]
 ciborium.workspace = true
+serde.workspace = true
 roaring.workspace = true
+fst.workspace = true
 crc32c.workspace = true
 thiserror.workspace = true
 

@@ -8,15 +8,54 @@ use thoth_format::{FileHeader, FileKind, LogRecord, RecordBody};
 pub(crate) const ACTIVE_LOG: &str = "active.log";
 /// A new active log is staged here, synced, then renamed over the old one.
 const NEXT_LOG: &str = "active.log.next";
+/// A rotated active log waits here while the background worker seals it into a Pack.
+pub(crate) const SEALING_LOG: &str = "sealing.log";
 
-/// Removes a staged next log left by a crash; returns whether an active log exists.
-pub(crate) fn prepare_dir(fs: &dyn Fs, docs: &Path) -> Result<bool, LogError> {
-    let names = fs.list(docs)?;
-    if names.iter().any(|n| n == NEXT_LOG) {
+/// What the docs directory holds once [`prepare_dir`] has repaired it.
+pub(crate) struct Logs {
+    pub active: bool,
+    pub sealing: bool,
+}
+
+/// Repairs what a crash can leave of a rotation, before anything is read: a rotation whose
+/// second rename was lost (a sealing log but no active log) is rolled back by renaming the
+/// sealing log back, since no Batch can have reached a new active log before the rotation was
+/// durable. Then a staged next log is removed.
+pub(crate) fn prepare_dir(fs: &dyn Fs, docs: &Path) -> Result<Logs, LogError> {
+    let mut names = fs.list(docs)?;
+    let has = |names: &[String], n: &str| names.iter().any(|m| m == n);
+    if !has(&names, ACTIVE_LOG) && has(&names, SEALING_LOG) {
+        tracing::warn!("rolling back an interrupted rotation of the active log");
+        fs.rename(&docs.join(SEALING_LOG), &docs.join(ACTIVE_LOG))?;
+        fs.sync_dir(docs)?;
+        names = fs.list(docs)?;
+    }
+    if has(&names, NEXT_LOG) {
         fs.remove(&docs.join(NEXT_LOG))?;
         fs.sync_dir(docs)?;
     }
-    Ok(names.iter().any(|n| n == ACTIVE_LOG))
+    Ok(Logs {
+        active: has(&names, ACTIVE_LOG),
+        sealing: has(&names, SEALING_LOG),
+    })
+}
+
+/// Rotates the active log: stages the next one, renames the active log to its sealing name and
+/// makes that durable, then installs the next one. The directory sync between the renames keeps
+/// a power cut that loses the first rename from letting the second overwrite the old log (S5).
+pub(crate) fn rotate(
+    fs: &dyn Fs,
+    docs: &Path,
+    header: &FileHeader,
+) -> Result<Box<dyn FsFile>, LogError> {
+    let file = stage(fs, docs, header)?;
+    fs.rename(&docs.join(ACTIVE_LOG), &docs.join(SEALING_LOG))?;
+    fs.crash_point("rotate.sealing_renamed")?;
+    fs.sync_dir(docs)?;
+    fs.crash_point("rotate.sealing_synced")?;
+    install(fs, docs)?;
+    finish(fs, docs)?;
+    Ok(file)
 }
 
 /// Installs an empty active log holding only `header`: [`stage`], [`install`], [`finish`].
@@ -93,10 +132,6 @@ impl ActiveIndex {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
     /// Offset of the last indexed frame at or before `seq`.
     pub fn start_for(&self, seq: u64) -> Option<u64> {
         let i = self.entries.partition_point(|&(s, _)| s <= seq);
@@ -118,6 +153,18 @@ impl Scanned {
 
     pub fn recovered(&self) -> &Recovered {
         &self.recovered
+    }
+
+    /// The scanned log as it is, for a sealing log, which holds only whole committed Batches:
+    /// it was synced before its rotation. Anything after them is damage, not a torn write.
+    pub fn whole(self) -> Result<Recovered, LogError> {
+        if self.recovered.committed_len != self.len {
+            return Err(inconsistent(
+                &self.path,
+                "the sealing log has bytes past its last committed Batch",
+            ));
+        }
+        Ok(self.recovered)
     }
 
     /// Cuts an incomplete trailing Batch or a torn tail, durably.

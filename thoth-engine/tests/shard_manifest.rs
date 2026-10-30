@@ -28,6 +28,8 @@ fn fill(h: &Harness, packs: usize) {
         .unwrap();
         i += 1;
     }
+    // A later rotation may still be sealing: let it publish, so the Packs are stable.
+    shard.settle_seals().unwrap();
 }
 
 fn manifests(h: &Harness) -> Vec<String> {
@@ -57,12 +59,15 @@ fn each_seal_publishes_its_pack_and_gc_drops_superseded_manifests() {
         .unwrap();
         i += 1;
     }
+    // A later rotation may still be sealing in the background.
+    shard.settle_seals().unwrap();
     let now = shard.pin();
     let m = now.manifest();
     assert_eq!(m.packs, shard.packs());
-    assert_eq!(m.active_pack_id, 3);
+    let last = m.packs.last().unwrap();
+    assert_eq!(m.active_pack_id, last.pack_id + 1);
     assert!(m.manifest_id >= first.manifest().manifest_id + 2);
-    assert_eq!(m.derived_checkpoints.committed_seq, m.packs[1].last_seq);
+    assert_eq!(m.derived_checkpoints.committed_seq, last.last_seq);
 
     shard.gc().unwrap();
     let kept = manifests(&h);
@@ -160,7 +165,7 @@ fn gc_during_a_replay_never_deletes_a_pack_the_replay_still_reads() {
     let h = harness_with(sealing_config());
     fill(&h, 2);
     let shard = h.open_real();
-    let last = shard.packs()[1].pack_id;
+    let last = shard.packs().last().unwrap().pack_id;
     let committed = shard.committed_seq();
     let pack_file = h.segments().join(format!("doc-{last:06}.pack"));
     let (entered, entered_rx) = mpsc::channel();
@@ -182,16 +187,17 @@ fn gc_during_a_replay_never_deletes_a_pack_the_replay_still_reads() {
         entered_rx.recv().unwrap();
         // The replay is inside the first Pack. Drop the last one from the manifest, as compaction
         // drops replaced Packs, and publish again so no committed manifest lists it.
-        shard
+        let published = shard
             .publish(ManifestDelta {
                 remove_packs: vec![last],
                 ..Default::default()
             })
-            .unwrap();
-        shard.publish(ManifestDelta::default()).unwrap();
-        shard.gc().unwrap();
+            .and_then(|_| shard.publish(ManifestDelta::default()))
+            .and_then(|_| shard.gc());
         let kept = pack_file.exists();
+        // Release the replay before any assertion, so a failure reports instead of hanging.
         go.send(()).unwrap();
+        published.unwrap();
         assert!(kept, "the replay's pin keeps the Pack it still reads");
         let seqs = replay.join().unwrap().expect("the replay reads every Pack");
         assert_eq!(seqs, (1..=committed).collect::<Vec<_>>());
@@ -232,8 +238,9 @@ fn gc_after_a_committed_seal_whose_publish_failed_keeps_the_pack() {
     let h = harness_with(sealing_config());
     let shard = h.open_real();
     let m = shard.pin().manifest().clone();
-    // The seal's publish meets a file under its manifest name and fails, after the active log
-    // swap committed the Pack. The writer stops; the Pack is unlisted and its staging is gone.
+    // The background seal's publish meets a file under its manifest name and fails, after the
+    // Pack is written. The writer stops; the Pack is unlisted, and the failed seal keeps it
+    // staged.
     std::fs::write(
         h.root.join(format!("MANIFEST-{:06}", m.manifest_id + 1)),
         b"in the way",
@@ -260,22 +267,23 @@ fn gc_after_a_committed_seal_whose_publish_failed_keeps_the_pack() {
         .join(format!("doc-{:06}.pack", m.active_pack_id));
     assert!(pack.exists(), "the seal wrote its Pack");
     shard.gc().unwrap();
-    assert!(
-        pack.exists(),
-        "GC never deletes a Pack id at or above the manifest's active one"
-    );
+    assert!(pack.exists(), "GC never deletes a staged Pack");
+    assert!(h.docs().join("sealing.log").exists(), "the log is kept");
     drop(shard);
     let shard = h.open_real();
     assert_eq!(shard.packs().len(), 1, "open adopts the Pack");
+    assert!(
+        !h.docs().join("sealing.log").exists(),
+        "and drops the redundant log"
+    );
     for (pk, payload) in &acked {
         let got = shard.get(pk.as_bytes()).unwrap().expect("acknowledged");
-        assert_eq!(&got.payload, payload.as_bytes());
+        assert_eq!(got.payload, cbor_payload(payload.as_bytes()));
     }
 }
 
-/// Blocks the first `open` of the active log once armed. A seal opens the new active log for
-/// readers between publishing its manifest and swapping the readers' view, so this holds a
-/// seal exactly there.
+/// Holds the first `seal.published` crash point once armed: the background seal has published
+/// its manifest and not yet moved the readers' view, so this holds a seal exactly there.
 struct HoldActiveOpen {
     inner: std::sync::Arc<dyn thoth_engine::fs::Fs>,
     armed: std::sync::atomic::AtomicBool,
@@ -294,9 +302,10 @@ impl thoth_engine::fs::Fs for HoldActiveOpen {
         &self,
         p: &std::path::Path,
     ) -> Result<Box<dyn thoth_engine::fs::FsFile>, thoth_engine::fs::FsError> {
-        if p.ends_with("docs/active.log")
-            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
+        self.inner.open(p)
+    }
+    fn crash_point(&self, name: &str) -> Result<(), thoth_engine::fs::FsError> {
+        if name == "seal.published" && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.entered
                 .lock()
                 .unwrap()
@@ -306,7 +315,7 @@ impl thoth_engine::fs::Fs for HoldActiveOpen {
                 .unwrap();
             self.release.lock().unwrap().take().unwrap().recv().unwrap();
         }
-        self.inner.open(p)
+        Ok(())
     }
     fn open_append(
         &self,
@@ -407,13 +416,13 @@ fn a_publish_between_a_seals_manifest_and_its_view_swap_keeps_the_newest_pin_and
     let newer = shard.publish(ManifestDelta::default()).unwrap();
     assert_eq!(shard.view_manifest_id(), newer.manifest_id);
     release.send(()).unwrap();
-    // The writer finishes the seal before it takes the next Batch.
+    // The writer finishes the rotation before it takes the next Batch.
     append(&shard, "after", vec![put("tail", b"in the new active log")]).unwrap();
-    assert_eq!(
-        shard.view_manifest_id(),
-        newer.manifest_id,
-        "the seal's older pin did not replace the newer one"
+    assert!(
+        shard.view_manifest_id() >= newer.manifest_id,
+        "the rotation's older pin did not replace the newer one"
     );
+    shard.settle_seals().unwrap();
     assert_eq!(shard.packs().len(), 1);
     assert_eq!(
         shard
@@ -421,11 +430,11 @@ fn a_publish_between_a_seals_manifest_and_its_view_swap_keeps_the_newest_pin_and
             .unwrap()
             .expect("read from the new active log")
             .payload,
-        b"in the new active log"
+        cbor_payload(b"in the new active log")
     );
     assert_eq!(
         shard.get(b"sealed").unwrap().unwrap().payload,
-        b"in the Pack"
+        cbor_payload(b"in the Pack")
     );
 
     // The pins the view let go (its own old one, and the seal's never installed) are released:

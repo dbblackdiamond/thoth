@@ -29,6 +29,7 @@ pub struct EngineConfig {
     pub visibility: VisibilityConfig,
     pub vector: VectorConfig,
     pub search: SearchConfig,
+    pub text_index: TextIndexConfig,
     pub memory: MemoryConfig,
 }
 
@@ -213,6 +214,9 @@ pub struct SegmentConfig {
     pub max_rowset_doc_keys: u64,
     /// Merge before query fan-out exceeds this many Segments per Shard.
     pub max_segments_per_shard: u32,
+    /// While builds or merges are pending, every this-many-th step rebuilds a stale Index
+    /// definition instead, so a Codebook change is not starved by sustained ingest.
+    pub refresh_every_steps: u32,
 }
 
 impl Default for SegmentConfig {
@@ -221,6 +225,7 @@ impl Default for SegmentConfig {
             merge_fan_in: 8,
             max_rowset_doc_keys: limits::MAX_ROWSET_DOC_KEYS,
             max_segments_per_shard: 64,
+            refresh_every_steps: 4,
         }
     }
 }
@@ -283,14 +288,25 @@ pub struct VectorConfig {
     pub nprobe: u32,
     /// Candidates reranked against raw vectors, as a multiple of top-k.
     pub rerank_factor: u32,
+    /// Vectors sampled from the Projections to train a Codebook; at least `ivf_list_count`.
+    pub training_sample_vectors: u32,
+    /// Lloyd iterations of k-means when training a Codebook (fewer once assignments settle).
+    pub kmeans_iterations: u32,
+    /// SQ8 spans each dimension between the sample's quantiles at this fraction and one minus
+    /// it, so a few outliers do not widen every step. In `[0, 0.5)`.
+    pub sq8_clip_fraction: f64,
 }
 
 impl Default for VectorConfig {
     fn default() -> Self {
         Self {
-            ivf_list_count: 1024,
+            ivf_list_count: 256,
             nprobe: 16,
             rerank_factor: 4,
+            // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
+            training_sample_vectors: 8192,
+            kmeans_iterations: 10,
+            sq8_clip_fraction: 0.001,
         }
     }
 }
@@ -310,6 +326,44 @@ impl Default for SearchConfig {
         Self {
             rrf_k: 60,
             freshness_target: Duration::from_secs(30),
+        }
+    }
+}
+
+/// BM25 text indexes and filter indexes (ADR-0003): their file layout and query-time scoring.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TextIndexConfig {
+    /// BM25 term-frequency saturation.
+    pub bm25_k1: f64,
+    /// BM25 length normalization, in [0, 1].
+    pub bm25_b: f64,
+    /// Postings per block: the unit of block-max WAND skipping and of a postings read.
+    pub postings_block_docs: u32,
+    /// A lexicon page closes once its fst and entries reach this size; pages are what the
+    /// lexicon cache holds.
+    pub lexicon_page_bytes: u32,
+    /// Entries per numeric docvalue block: the unit of a range read.
+    pub numeric_block_entries: u32,
+    /// Largest `top_k` a query may ask for.
+    pub max_top_k: u32,
+    /// Deepest filter tree a query may send: bounds evaluation's recursion.
+    pub max_filter_depth: u32,
+    /// Most leaves (`Eq`, `In`, `Range`) in one query's filter.
+    pub max_filter_leaves: u32,
+}
+
+impl Default for TextIndexConfig {
+    fn default() -> Self {
+        Self {
+            bm25_k1: 1.2,
+            bm25_b: 0.75,
+            postings_block_docs: 128,
+            lexicon_page_bytes: 16 * KIB as u32,
+            numeric_block_entries: 1024,
+            max_top_k: 10_000,
+            max_filter_depth: 64,
+            max_filter_leaves: 1024,
         }
     }
 }
@@ -619,6 +673,10 @@ impl EngineConfig {
         )?;
 
         positive(
+            seg.refresh_every_steps.into(),
+            "segments.refresh_every_steps",
+        )?;
+        positive(
             self.visibility.consolidate_at_runs.into(),
             "visibility.consolidate_at_runs",
         )?;
@@ -630,6 +688,62 @@ impl EngineConfig {
             "must not exceed vector.ivf_list_count".into()
         })?;
         positive(vec.rerank_factor.into(), "vector.rerank_factor")?;
+        require(
+            vec.ivf_list_count as usize <= limits::MAX_IVF_LISTS,
+            "vector.ivf_list_count",
+            || {
+                format!(
+                    "must not exceed the format limit of {}",
+                    limits::MAX_IVF_LISTS
+                )
+            },
+        )?;
+        require(
+            vec.training_sample_vectors >= vec.ivf_list_count,
+            "vector.training_sample_vectors",
+            || "must be at least vector.ivf_list_count".into(),
+        )?;
+        positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
+        require(
+            (0.0..0.5).contains(&vec.sq8_clip_fraction),
+            "vector.sq8_clip_fraction",
+            || "must be in [0, 0.5)".into(),
+        )?;
+
+        let text = &self.text_index;
+        require(
+            text.bm25_k1.is_finite() && text.bm25_k1 >= 0.0,
+            "text_index.bm25_k1",
+            || "must be finite and at least 0".into(),
+        )?;
+        require(
+            (0.0..=1.0).contains(&text.bm25_b),
+            "text_index.bm25_b",
+            || "must be in [0, 1]".into(),
+        )?;
+        for (value, field) in [
+            (text.postings_block_docs, "text_index.postings_block_docs"),
+            (
+                text.numeric_block_entries,
+                "text_index.numeric_block_entries",
+            ),
+        ] {
+            require(
+                (1..=limits::MAX_INDEX_BLOCK_ENTRIES).contains(&value),
+                field,
+                || format!("must be in 1..={}", limits::MAX_INDEX_BLOCK_ENTRIES),
+            )?;
+        }
+        positive(
+            text.lexicon_page_bytes.into(),
+            "text_index.lexicon_page_bytes",
+        )?;
+        positive(text.max_top_k.into(), "text_index.max_top_k")?;
+        positive(text.max_filter_depth.into(), "text_index.max_filter_depth")?;
+        positive(
+            text.max_filter_leaves.into(),
+            "text_index.max_filter_leaves",
+        )?;
 
         positive(mem.engine_budget_bytes, "memory.engine_budget_bytes")?;
         for (value, field) in [

@@ -63,6 +63,11 @@ pub struct ProjectionChunk {
     pub first_put_seq: u64,
     pub fields: Vec<u16>,
     pub vector_fields: Vec<u16>,
+    /// The build that wrote the files (its Segment id), part of their names: a rebuild of the
+    /// same Seqs writes new files and never renames over ones an older manifest still
+    /// references (principle 9). 0, in manifests written before it existed, names none.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Directories of derived files, relative to the Shard directory. GC sweeps exactly these.
@@ -74,20 +79,21 @@ const DERIVED_DIRS: [&str; 4] = [PROJECTIONS_DIR, VECTORS_DIR, ROWSETS_DIR, INDE
 
 impl ProjectionChunk {
     pub fn field_path(&self, field: u16) -> String {
-        format!(
-            "{PROJECTIONS_DIR}/f{field:05}-{:020}-{:020}.col",
-            self.first_seq, self.last_seq
-        )
+        format!("{PROJECTIONS_DIR}/f{field:05}-{}.col", self.name_suffix())
     }
 
     pub fn vector_path(&self, field: u16) -> String {
-        format!(
-            "{VECTORS_DIR}/v{field:05}-{:020}-{:020}.vec",
-            self.first_seq, self.last_seq
-        )
+        format!("{VECTORS_DIR}/v{field:05}-{}.vec", self.name_suffix())
     }
 
-    fn files(&self) -> impl Iterator<Item = String> + '_ {
+    fn name_suffix(&self) -> String {
+        match self.generation {
+            0 => format!("{:020}-{:020}", self.first_seq, self.last_seq),
+            g => format!("{:020}-{:020}-g{g:06}", self.first_seq, self.last_seq),
+        }
+    }
+
+    pub(crate) fn files(&self) -> impl Iterator<Item = String> + '_ {
         let fields = self.fields.iter().map(|&f| self.field_path(f));
         fields.chain(self.vector_fields.iter().map(|&f| self.vector_path(f)))
     }
@@ -133,6 +139,31 @@ pub struct SegmentInfo {
     /// Size tier: 0 for a Segment built from a Pack, `t + 1` for a merge of tier `t`.
     pub tier: u32,
     pub indexes: Vec<SegmentIndex>,
+}
+
+/// One vector Index definition's Codebook version, in `indexes/cb-d{definition}-v{version}.cbk`.
+/// The Codebook belongs to the Collection; each Shard keeps the copy its lists are built with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodebookInfo {
+    pub definition_id: u64,
+    pub field_id: u16,
+    pub version: u64,
+    /// The Codebook file's body CRC, which its lists also record: names its content.
+    #[serde(default)]
+    pub crc32c: u32,
+    /// The file was lost (R8): builds and searches have no Codebook, but the entry stays so
+    /// its version remains the floor the next install must exceed (V1).
+    #[serde(default)]
+    pub lost: bool,
+}
+
+impl CodebookInfo {
+    pub fn path(&self) -> String {
+        format!(
+            "{INDEXES_DIR}/cb-d{:06}-v{:06}.cbk",
+            self.definition_id, self.version
+        )
+    }
 }
 
 /// Progress of derived state, each a Seq of the Canonical log.
@@ -181,6 +212,9 @@ pub struct Manifest {
     /// Segments in Seq order, gapless from Seq 1 over sealed Seqs.
     #[serde(default)]
     pub segments: Vec<SegmentInfo>,
+    /// The installed Codebook of each vector Index definition: one version each.
+    #[serde(default)]
+    pub codebooks: Vec<CodebookInfo>,
 }
 
 impl Manifest {
@@ -204,6 +238,7 @@ impl Manifest {
             projections: Vec::new(),
             rowsets: Vec::new(),
             segments: Vec::new(),
+            codebooks: Vec::new(),
         }
     }
 
@@ -230,7 +265,28 @@ impl Manifest {
             .segments
             .iter()
             .flat_map(|s| s.indexes.iter().flat_map(|i| i.files.iter().cloned()));
-        projections.chain(rowsets).chain(indexes)
+        let codebooks = self
+            .codebooks
+            .iter()
+            .filter(|c| !c.lost)
+            .map(CodebookInfo::path);
+        projections.chain(rowsets).chain(indexes).chain(codebooks)
+    }
+
+    /// The installed Codebook of `definition_id`.
+    /// The definition's Codebook, `None` if it has none or it was lost.
+    pub fn codebook(&self, definition_id: u64) -> Option<&CodebookInfo> {
+        self.codebooks
+            .iter()
+            .find(|c| c.definition_id == definition_id && !c.lost)
+    }
+
+    /// The version any next Codebook of the definition must exceed, a lost one's included.
+    pub fn codebook_version_floor(&self, definition_id: u64) -> u64 {
+        self.codebooks
+            .iter()
+            .find(|c| c.definition_id == definition_id)
+            .map_or(0, |c| c.version)
     }
 
     /// Last Seq held by the Packs, 0 without any.
@@ -294,6 +350,9 @@ pub struct ManifestDelta {
     pub add_packs: Vec<PackInfo>,
     /// Never goes back, and stays above every Pack id.
     pub active_pack_id: Option<u64>,
+    /// Raises `active_pack_id` to at least this, keeping a higher one: for a background seal,
+    /// which a compaction reservation may have overtaken (L7, CC3).
+    pub min_active_pack_id: Option<u64>,
     /// Checkpoints only advance: a stale proposal keeps the newer value.
     pub committed_seq: Option<u64>,
     pub pk_directory_seq: Option<u64>,
@@ -305,6 +364,18 @@ pub struct ManifestDelta {
     pub remove_segments: Vec<u64>,
     pub add_rowsets: Vec<RowsetInfo>,
     pub add_segments: Vec<SegmentInfo>,
+    /// Drops every Projection chunk, Segment and Rowset past this Seq, and clamps projection
+    /// coverage to it, before anything is added. It must be a boundary of both lists. The one
+    /// way coverage goes back: a repair after derived files went missing (J4).
+    pub derived_rollback: Option<u64>,
+    /// A rebuilt definition on a listed Segment: replaces that definition's entry there.
+    pub replace_indexes: Vec<(u64, SegmentIndex)>,
+    /// Codebooks to install; each replaces its definition's, whose version it must exceed.
+    pub add_codebooks: Vec<CodebookInfo>,
+    /// `(definition, version)` Codebooks whose file is lost (R8): marked lost if that is still
+    /// the definition's version, so a newer install meanwhile is untouched. Applied before
+    /// `add_codebooks`.
+    pub lose_codebooks: Vec<(u64, u64)>,
 }
 
 impl ManifestDelta {
@@ -338,12 +409,21 @@ impl ManifestDelta {
             }
             m.active_pack_id = active;
         }
+        if let Some(at_least) = self.min_active_pack_id {
+            m.active_pack_id = m.active_pack_id.max(at_least);
+        }
         if m.packs.iter().any(|p| p.pack_id >= m.active_pack_id) {
             return conflict("a Pack id at or above the active log's".into());
         }
         let c = &mut m.derived_checkpoints;
         c.committed_seq = c.committed_seq.max(self.committed_seq.unwrap_or(0));
         c.pk_directory_seq = c.pk_directory_seq.max(self.pk_directory_seq.unwrap_or(0));
+        if let Some(to) = self.derived_rollback {
+            // Before this delta's own coverage advances.
+            for entry in &mut c.projection_seq {
+                entry.1 = entry.1.min(to);
+            }
+        }
         for &(field, seq) in &self.projection_seq {
             match c.projection_seq.iter_mut().find(|(f, _)| *f == field) {
                 Some(entry) => entry.1 = entry.1.max(seq),
@@ -358,6 +438,19 @@ impl ManifestDelta {
     fn apply_derived(&self, base: &Manifest, m: &mut Manifest) -> Result<(), ManifestError> {
         let conflict = |m: String| Err(ManifestError::Conflict(m));
         let sealed = m.canonical_checkpoint();
+        if let Some(to) = self.derived_rollback {
+            let splits = |first: u64, last: u64| first <= to && to < last;
+            if m.segments.iter().any(|s| splits(s.first_seq, s.last_seq))
+                || m.projections
+                    .iter()
+                    .any(|c| splits(c.first_seq, c.last_seq))
+            {
+                return conflict(format!("rollback to Seq {to} is not a derived boundary"));
+            }
+            m.segments.retain(|s| s.last_seq <= to);
+            m.rowsets.retain(|r| r.last_seq <= to);
+            m.projections.retain(|c| c.last_seq <= to);
+        }
         m.projections.extend(self.add_projections.iter().cloned());
         m.projections.sort_by_key(|p| p.first_seq);
         let ranges = m.projections.iter().map(|p| (p.first_seq, p.last_seq));
@@ -385,6 +478,42 @@ impl ManifestDelta {
                 return conflict(format!("Segment {} is already listed", s.segment_id));
             }
             m.segments.push(s.clone());
+        }
+        for (segment_id, index) in &self.replace_indexes {
+            let Some(s) = m.segments.iter_mut().find(|s| s.segment_id == *segment_id) else {
+                return conflict(format!(
+                    "Segment {segment_id} is not listed to rebuild an index on"
+                ));
+            };
+            match s
+                .indexes
+                .iter_mut()
+                .find(|i| i.definition_id == index.definition_id)
+            {
+                Some(i) => *i = index.clone(),
+                None => s.indexes.push(index.clone()),
+            }
+        }
+        for c in &mut m.codebooks {
+            if self.lose_codebooks.contains(&(c.definition_id, c.version)) {
+                c.lost = true;
+            }
+        }
+        for c in &self.add_codebooks {
+            match m
+                .codebooks
+                .iter_mut()
+                .find(|o| o.definition_id == c.definition_id)
+            {
+                Some(o) if o.version >= c.version || o.field_id != c.field_id => {
+                    return conflict(format!(
+                        "Codebook {} v{} does not advance v{} of field {}",
+                        c.definition_id, c.version, o.version, o.field_id
+                    ));
+                }
+                Some(o) => *o = c.clone(),
+                None => m.codebooks.push(c.clone()),
+            }
         }
         m.segments.sort_by_key(|s| s.first_seq);
         m.rowsets.sort_by_key(|r| r.first_seq);

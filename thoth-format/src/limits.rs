@@ -38,3 +38,10 @@ pub const MAX_FIELD_NAME_BYTES: usize = 256;
 /// Names a field dictionary may ever hold, orphaned ones included: the whole `u16` id space.
 /// At most [`MAX_ACTIVE_FIELDS`] of them are active, which the schema enforces.
 pub const MAX_FIELD_IDS: usize = 1 << 16;
+/// A term in a lexicon: an analyzed token or an encoded filter value, in bytes. Longer tokens
+/// are dropped by the analyzer; longer filter values are not indexed.
+pub const MAX_TERM_BYTES: usize = 255;
+/// Entries per postings block or numeric block: bounds what one block read allocates.
+pub const MAX_INDEX_BLOCK_ENTRIES: u32 = 1 << 16;
+/// Coarse centroids per Codebook, which keeps an IVF list directory at most 512 KiB.
+pub const MAX_IVF_LISTS: usize = 1 << 16;
