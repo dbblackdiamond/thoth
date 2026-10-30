@@ -313,3 +313,259 @@ fn a_panicking_definition_does_not_hang_pause() {
         "nothing was published"
     );
 }
+
+mod follow_review {
+    //! Regressions from the ds2.5-follow review: pool fairness, rebuilt chunk names.
+    use super::*;
+    use std::time::{Duration, Instant};
+    use thoth_engine::derived::DerivedWorker;
+    use thoth_engine::log::{Engine, ShardIdentity};
+
+    /// The shared pool is taken with `try_reserve` and a backoff: a Shard with a backlog releases
+    /// and retakes its share within microseconds, so another Shard that backs off for
+    /// `projection.backoff_interval` almost never finds room until the busy one is idle.
+    #[test]
+    fn a_busy_shard_does_not_starve_another_of_the_shared_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = derived_config(64);
+        config.memory.index_build_workers = 1;
+        config.projection.backoff_interval = Duration::from_millis(100);
+        config.validate().unwrap();
+        let engine = Engine::open(&dir.path().join("directories"), config.clone()).unwrap();
+        let clock = Arc::new(thoth_engine::clock::ManualClock::new(1_700_000_000_000));
+        let open = |shard_id: u32| {
+            engine
+                .open_shard(
+                    Arc::new(thoth_engine::fs::RealFs),
+                    &dir.path().join(format!("shard-{shard_id}")),
+                    ShardIdentity {
+                        shard_id,
+                        ..IDENTITY
+                    },
+                    clock.clone(),
+                )
+                .unwrap()
+        };
+        let (a, b) = (open(1), open(2));
+        for j in 0..240 {
+            append(
+                &a,
+                &format!("a-{j}"),
+                vec![put(&format!("pk-{j}"), &[1u8; 1000])],
+            )
+            .unwrap();
+        }
+        append(&b, "b", vec![put("pk", b"x")]).unwrap();
+        clock.advance(config.log.seal_age);
+        eventually("both seal", || {
+            [&a, &b]
+                .iter()
+                .all(|s| s.packs().last().map(|p| p.last_seq) == Some(s.committed_seq()))
+        });
+        let sealed_a = a.pin().manifest().canonical_checkpoint();
+        let wa = DerivedWorker::start(
+            Deriver::new(&a, a.index_build_pool(), vec![], config.clone()).unwrap(),
+            &config,
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        let wb = DerivedWorker::start(
+            Deriver::new(&b, b.index_build_pool(), vec![], config.clone()).unwrap(),
+            &config,
+        );
+        let start = Instant::now();
+        while b.pin().manifest().segment_coverage() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(60), "B never built");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let a_covered = a.pin().manifest().segment_coverage();
+        eprintln!(
+            "B built after {:?}; A had covered {a_covered} of {sealed_a} ({} Packs)",
+            start.elapsed(),
+            a.packs().len()
+        );
+        drop((wa, wb));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "B waited {:?} for one build while A drained its backlog",
+            start.elapsed()
+        );
+    }
+
+    fn idle(d: &mut Deriver) {
+        while !matches!(d.step().unwrap(), thoth_engine::derived::Step::Idle) {}
+    }
+
+    /// A rollback's rebuild writes Projection chunks under the same Seq-ranged names, renaming over
+    /// files that older manifests still reference (a reader's pin, M4's predecessor). After
+    /// canonical compaction dropped dead Puts, the rebuilt file differs: the pinned reader's
+    /// published file changed under it (principle 9).
+    #[test]
+    fn a_rollback_rebuild_never_rewrites_a_file_a_pinned_manifest_references() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        for i in 0..60u32 {
+            let batch = vec![
+                put("a", &[i as u8; 500]),
+                put(&format!("u{i}"), &[i as u8; 500]),
+            ];
+            append(&shard, &format!("op-{i}"), batch).unwrap();
+        }
+        seal_now(&h, &shard);
+        let mut d =
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap();
+        idle(&mut d);
+        drop(d);
+        let old = shard.pin();
+        let chunk = old.manifest().projections[0].clone();
+        let files = shard.derived_files();
+        let read = |p: Option<thoth_format::FieldProjection>| {
+            p.map(|p| format!("{:?}", p.get(chunk.first_put_seq)))
+        };
+        let before = read(files.field(&chunk, 0).unwrap());
+        assert!(
+            before.as_deref().is_some_and(|v| v.starts_with("Some")),
+            "{before:?}"
+        );
+        shard.flush_pk_directory().unwrap();
+        let first_pack = shard.packs()[0].pack_id;
+        shard.compact_packs(&[first_pack]).unwrap();
+        let seg0 = old.manifest().segments[0].rowset_id;
+        std::fs::remove_file(h.root.join(thoth_engine::manifest::rowset_path(seg0))).unwrap();
+        let mut d =
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap();
+        idle(&mut d);
+        let after = files
+            .field(&chunk, 0)
+            .unwrap_or_else(|e| panic!("the pinned manifest's chunk no longer reads: {e}"));
+        assert_eq!(
+            read(after),
+            before,
+            "the pinned manifest's published chunk changed under it"
+        );
+    }
+}
+
+mod verify {
+    //! Regressions from the ds2.5-follow verification: pause while queued, pin before listing.
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use thoth_engine::derived::DerivedWorker;
+
+    #[test]
+    fn pause_returns_promptly_while_the_worker_is_queued_for_its_share() {
+        let mut c = derived_config(64);
+        c.projection.backoff_interval = Duration::from_secs(3);
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        append(&shard, "a", vec![put("a", b"x")]).unwrap();
+        seal_now(&h, &shard);
+        let budget = thoth_engine::config::Pool::IndexBuild.budget_bytes(&h.config);
+        let held = shard.index_build_pool().try_reserve(budget).unwrap();
+        let w = DerivedWorker::start(
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap(),
+            &h.config,
+        );
+        std::thread::sleep(Duration::from_millis(200)); // backed off once, now queued
+        let t = Instant::now();
+        w.pause();
+        let paused = t.elapsed();
+        let t = Instant::now();
+        drop(w);
+        let dropped = t.elapsed();
+        drop(held);
+        assert!(
+            paused < Duration::from_millis(500),
+            "pause waited {paused:?}"
+        );
+        assert!(
+            dropped < Duration::from_millis(500),
+            "drop waited {dropped:?}"
+        );
+    }
+
+    /// RealFs whose first `list` of a derived directory runs a hook.
+    struct ListHook {
+        armed: AtomicBool,
+        hook: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    impl Fs for ListHook {
+        fn create(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.create(p)
+        }
+        fn open(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open(p)
+        }
+        fn open_append(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open_append(p)
+        }
+        fn rename(&self, a: &Path, b: &Path) -> Result<(), FsError> {
+            RealFs.rename(a, b)
+        }
+        fn remove(&self, p: &Path) -> Result<(), FsError> {
+            RealFs.remove(p)
+        }
+        fn list(&self, d: &Path) -> Result<Vec<String>, FsError> {
+            let names = RealFs.list(d)?;
+            if d.ends_with("derived/projections") && self.armed.swap(false, Ordering::SeqCst) {
+                (self.hook.get().unwrap())();
+            }
+            Ok(names)
+        }
+        fn create_dir_all(&self, p: &Path) -> Result<(), FsError> {
+            RealFs.create_dir_all(p)
+        }
+        fn sync_dir(&self, d: &Path) -> Result<(), FsError> {
+            RealFs.sync_dir(d)
+        }
+    }
+
+    /// A build published while a Deriver starts lists its directories: the starting Deriver
+    /// pinned first, so the new Segment's files are not in its pin and nothing looks missing.
+    #[test]
+    fn a_build_published_while_a_deriver_lists_its_files_is_not_rolled_back() {
+        let h = harness_with(derived_config(64));
+        let fs = Arc::new(ListHook {
+            armed: AtomicBool::new(false),
+            hook: OnceLock::new(),
+        });
+        let shard = Arc::new(h.open(fs.clone()));
+        for p in 0..2 {
+            append(&shard, &format!("p{p}"), vec![put(&format!("k{p}"), b"x")]).unwrap();
+            seal_now(&h, &shard);
+        }
+        let first = Arc::new(Mutex::new(
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap(),
+        ));
+        assert!(matches!(
+            first.lock().unwrap().step().unwrap(),
+            Step::Built { .. }
+        ));
+        {
+            let first = first.clone();
+            let _ = fs.hook.set(Box::new(move || {
+                // Another worker of this Shard publishes the second Segment right now.
+                assert!(matches!(
+                    first.lock().unwrap().step().unwrap(),
+                    Step::Built { .. }
+                ));
+            }));
+        }
+        fs.armed.store(true, Ordering::SeqCst);
+        let telemetry = thoth_engine::telemetry::Telemetry::new();
+        let _second = telemetry.in_scope(|| {
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap()
+        });
+        assert!(!fs.armed.load(Ordering::SeqCst), "the hook ran");
+        let m = shard.pin().manifest().clone();
+        assert_eq!(m.segments.len(), 2, "nothing rolled back");
+        assert_eq!(
+            telemetry
+                .snapshot()
+                .counter(thoth_engine::derived::metric_names::DERIVED_ROLLBACKS, &[]),
+            Some(0)
+        );
+    }
+}

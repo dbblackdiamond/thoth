@@ -132,7 +132,13 @@ impl DerivedFiles {
     ) -> Result<Option<T>, DerivedError> {
         let shared = self.shared.upgrade().ok_or(DerivedError::Closed)?;
         let (cache, tag, granule) = shared.projection_cache();
-        let key = (tag, chunk.first_seq, kind << 16 | u64::from(field));
+        // A rebuild of the same Seqs is another file: its generation (a Segment id, far below
+        // 2^47) shares the last word with the kind and field.
+        let key = (
+            tag,
+            chunk.first_seq,
+            chunk.generation << 17 | kind << 16 | u64::from(field),
+        );
         let load = || {
             let (path, buf) = self.read_all(rel)?;
             let index = verify(&buf, granule).map_err(|e| corrupt(&path, e))?;

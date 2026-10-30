@@ -24,12 +24,16 @@ segments:
   merge_fan_in: 8
   max_rowset_doc_keys: 67108864       # 64 Mi DocKeys
   max_segments_per_shard: 64
+  refresh_every_steps: 4              # a stale definition's rebuild every 4th step under ingest
 visibility:
   consolidate_at_runs: 8
 vector:
-  ivf_list_count: 1024
+  ivf_list_count: 256
   nprobe: 16
   rerank_factor: 4
+  training_sample_vectors: 8192       # 32 MiB of 1024-dim samples
+  kmeans_iterations: 10
+  sq8_clip_fraction: 0.001            # quantiles SQ8 spans: outliers clip to the ends
 search:
   rrf_k: 60
   freshness_target: 30s
