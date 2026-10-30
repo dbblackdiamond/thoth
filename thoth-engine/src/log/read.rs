@@ -12,8 +12,8 @@ use crate::manifest::Manifest;
 use crate::telemetry::POOL_BYTES;
 use std::path::Path;
 use thoth_format::{
-    BlockDirectory, BlockHeader, DocKey, FormatError, InlineVector, LogRecord, PayloadEncoding,
-    RecordBody,
+    BlockDirectory, BlockHeader, DocKey, FieldIndex, FormatError, InlineVector, LogRecord,
+    PayloadEncoding, RecordBody, VectorIndex,
 };
 
 /// One committed Put as `get` returns it.
@@ -38,6 +38,43 @@ impl HeapBytes for PackDirectory {
     }
 }
 
+/// A verified Projection's index, cached for positioned row reads.
+pub(crate) enum ProjectionIndex {
+    Field(FieldIndex),
+    Vector(VectorIndex),
+}
+
+impl ProjectionIndex {
+    pub fn last_seq(&self) -> u64 {
+        match self {
+            ProjectionIndex::Field(i) => i.last_seq,
+            ProjectionIndex::Vector(i) => i.last_seq,
+        }
+    }
+
+    pub fn file_len(&self) -> u64 {
+        match self {
+            ProjectionIndex::Field(i) => i.file_len(),
+            ProjectionIndex::Vector(i) => i.file_len(),
+        }
+    }
+}
+
+impl HeapBytes for Box<ProjectionIndex> {
+    /// The box and each buffer the index holds.
+    fn heap_bytes(&self) -> u64 {
+        let buffers: u64 = match &**self {
+            ProjectionIndex::Field(i) => i.heap_buffers().into_iter().map(allocated).sum(),
+            ProjectionIndex::Vector(i) => i.heap_buffers().into_iter().map(allocated).sum(),
+        };
+        allocated(std::mem::size_of::<ProjectionIndex>()) + buffers
+    }
+}
+
+/// Keys the Projection cache: `(cache tag, chunk first_seq, generation << 17 | kind << 16 |
+/// field id)`, kind 0 for a field Projection and 1 for a vector one.
+pub(crate) type ProjectionKey = (u64, u64, u64);
+
 impl HeapBytes for Box<dyn FsFile> {
     /// The handle's box. A `RealFile` owns no further heap.
     fn heap_bytes(&self) -> u64 {
@@ -59,6 +96,8 @@ pub(crate) struct Caches {
     /// limits how many Packs' blocks stay cached. Bounded by count, outside the pools: each
     /// costs [`Lru::ENTRY_BYTES`] and its box.
     handles: Lru<(u64, u64), Box<dyn FsFile>>,
+    /// Verified Projection indexes for positioned row reads: `memory.projection_cache_bytes`.
+    pub projections: Lru<ProjectionKey, Box<ProjectionIndex>>,
 }
 
 impl Caches {
@@ -78,6 +117,10 @@ impl Caches {
                 config.pack.max_open_packs as usize,
                 ::metrics::Gauge::noop(),
             ),
+            projections: Lru::new(
+                config.memory.projection_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::ProjectionCache.name()),
+            ),
         }
     }
 
@@ -86,6 +129,7 @@ impl Caches {
         self.blocks.retain(|k| k.0 != tag);
         self.dirs.retain(|k| k.0 != tag);
         self.handles.retain(|k| k.0 != tag);
+        self.projections.retain(|k| k.0 != tag);
     }
 
     /// Drops one Shard's entries for `pack_ids`, closing their handles, so a replaced Pack's
@@ -130,8 +174,25 @@ impl Shared {
         // Held through read_from_pack: P6 and CC8's final eviction of replaced Packs rely on it.
         let view = self.view();
         let manifest: &Manifest = view.pin.manifest();
+        let sealing = view.sealing.as_deref().filter(|s| seq <= s.last_seq);
         let record = if seq > manifest.canonical_checkpoint() {
-            Some(self.read_active(&view, seq)?)
+            Some(match sealing {
+                // Its Pack is not in this view's manifest yet: the sealing log holds the Seq.
+                Some(s) => {
+                    let start = s.index.start_for(seq).ok_or_else(|| {
+                        inconsistent(&self.paths.sealing, format!("Seq {seq} precedes the log"))
+                    })?;
+                    read_log(
+                        &*s.file,
+                        &self.paths.sealing,
+                        start,
+                        s.len,
+                        self.index_stride,
+                        seq,
+                    )?
+                }
+                None => self.read_active(&view, seq)?,
+            })
         } else {
             match manifest.pack_for(seq) {
                 Some(pack) => self.read_from_pack(pack.pack_id, seq)?,
@@ -205,23 +266,7 @@ impl Shared {
             .start_for(seq)
             .ok_or_else(|| inconsistent(path, format!("Seq {seq} precedes the active log")))?;
         let end = self.committed().len;
-        let mut reader = FrameReader::new(&*view.active, start, end, self.index_stride as usize);
-        loop {
-            match reader.next_frame() {
-                Ok(Some(f)) if f.record.seq == seq => return Ok(f.record),
-                Ok(Some(f)) if f.record.seq < seq => {}
-                Ok(_) => {
-                    return Err(inconsistent(
-                        path,
-                        format!("Seq {seq} is not in the committed active log"),
-                    ))
-                }
-                Err(ReadError::Fs(e)) => return Err(e.into()),
-                Err(ReadError::Invalid { offset, error }) => {
-                    return Err(corrupt(path, offset, error))
-                }
-            }
-        }
+        read_log(&*view.active, path, start, end, self.index_stride, seq)
     }
 
     /// `None` when the Pack holds no frame at `seq`.
@@ -254,6 +299,33 @@ impl Shared {
                 read_block(&**handle()?, &pack, dir.codec, entry.offset)
             })?;
         find_frame(&block, seq).map_err(|e| corrupt(&pack, entry.offset, e))
+    }
+}
+
+/// The record at `seq` in a log's committed `[start, end)`, scanning forward from an indexed
+/// frame at or before it.
+fn read_log(
+    file: &dyn FsFile,
+    path: &Path,
+    start: u64,
+    end: u64,
+    chunk: u64,
+    seq: u64,
+) -> Result<LogRecord, LogError> {
+    let mut reader = FrameReader::new(file, start, end, chunk as usize);
+    loop {
+        match reader.next_frame() {
+            Ok(Some(f)) if f.record.seq == seq => return Ok(f.record),
+            Ok(Some(f)) if f.record.seq < seq => {}
+            Ok(_) => {
+                return Err(inconsistent(
+                    path,
+                    format!("Seq {seq} is not in the committed log"),
+                ))
+            }
+            Err(ReadError::Fs(e)) => return Err(e.into()),
+            Err(ReadError::Invalid { offset, error }) => return Err(corrupt(path, offset, error)),
+        }
     }
 }
 
