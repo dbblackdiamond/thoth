@@ -39,3 +39,63 @@ pub fn decode_payload(bytes: &[u8]) -> Result<Vec<(u16, Value)>, FormatError> {
         })
         .collect()
 }
+
+/// Checks that `bytes` is what [`decode_payload`] accepts, without building any value: one map
+/// with `u16` integer keys and well-formed values, nothing after it. Memory stays bounded by
+/// ciborium's scratch buffer and its recursion limit, plus one string at a time, whatever the
+/// payload holds. A bignum key that fits is a field id here as in `decode_payload`.
+pub fn validate_payload(bytes: &[u8]) -> Result<(), FormatError> {
+    use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+    // `deserialize_any` everywhere a tag would matter: ciborium reports a tag as an enum, which
+    // these visitors refuse, as `decode_payload` refuses a tagged map or key.
+    struct Key;
+    impl<'de> serde::Deserialize<'de> for Key {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Id;
+            impl<'de> Visitor<'de> for Id {
+                type Value = Key;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a u16 field id")
+                }
+                fn visit_u64<E: Error>(self, v: u64) -> Result<Key, E> {
+                    u16::try_from(v)
+                        .map(|_| Key)
+                        .map_err(|_| E::custom("field id beyond u16"))
+                }
+                // A bignum key (tag 2) that fits, which `decode_payload` reads as an integer.
+                fn visit_u128<E: Error>(self, v: u128) -> Result<Key, E> {
+                    u16::try_from(v)
+                        .map(|_| Key)
+                        .map_err(|_| E::custom("field id beyond u16"))
+                }
+            }
+            d.deserialize_any(Id)
+        }
+    }
+    struct Shape;
+    impl<'de> serde::Deserialize<'de> for Shape {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Fields;
+            impl<'de> Visitor<'de> for Fields {
+                type Value = Shape;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a map keyed by u16 field ids")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Shape, A::Error> {
+                    while m.next_key::<Key>()?.is_some() {
+                        m.next_value::<IgnoredAny>()?;
+                    }
+                    Ok(Shape)
+                }
+            }
+            d.deserialize_any(Fields)
+        }
+    }
+    let mut rest = bytes;
+    ciborium::from_reader::<Shape, _>(&mut rest)
+        .map_err(|e| FormatError::InvalidPayload(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(FormatError::TrailingBytes(rest.len()));
+    }
+    Ok(())
+}
