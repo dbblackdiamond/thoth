@@ -45,6 +45,25 @@ impl<'a> Reader<'a> {
         Ok(u128::from_le_bytes(self.array()?))
     }
 
+    /// A LEB128 `u32` in its shortest form; anything longer or overflowing is `Malformed`.
+    pub(crate) fn varint(&mut self) -> Result<u32, FormatError> {
+        let mut v = 0u32;
+        for i in 0..5 {
+            let b = self.u8()?;
+            if i == 4 && b > 0x0f {
+                return Err(FormatError::Malformed("varint overflows u32"));
+            }
+            v |= u32::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                if b == 0 && i > 0 {
+                    return Err(FormatError::Malformed("varint not in its shortest form"));
+                }
+                return Ok(v);
+            }
+        }
+        unreachable!("the fifth byte either ends the varint or is refused")
+    }
+
     pub(crate) fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }
@@ -56,6 +75,14 @@ impl<'a> Reader<'a> {
             n => Err(FormatError::TrailingBytes(n)),
         }
     }
+}
+
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
 }
 
 pub(crate) fn check_crc(covered: &[u8], stored: u32) -> Result<(), FormatError> {
