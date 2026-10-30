@@ -104,7 +104,9 @@ fn publish(
     let built = pack::seal(fs, file, header, len, &shared.paths.segments, config, pool)?;
     metrics.seal_peak.set(built.peak as f64);
     let last_seq = built.info.last_seq;
-    // The directories must not depend on the sealing log once it is gone.
+    // Defensive: the PK and Operation directories share one fjall batch and journal, and catch-up
+    // rebuilds both from the published Pack, so nothing depends on this sync; it only bounds
+    // that work after a power cut.
     shared.ops.persist()?;
     shared.manifests.publish(ManifestDelta {
         add_packs: vec![built.info],
