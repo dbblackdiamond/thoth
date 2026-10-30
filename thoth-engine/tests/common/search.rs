@@ -64,16 +64,11 @@ pub fn derive_all(d: &mut Deriver, shard: &Shard) -> Vec<Step> {
     steps
 }
 
-/// Runs a visibility worker until it has nothing left to do (Delete jobs wait without a
-/// Searcher).
+/// Runs a visibility worker until it has nothing left to do (Delete jobs resolve on
+/// payloads without a Searcher).
 pub fn settle(shard: &Shard) {
     let mut w = VisibilityWorker::new(shard, None, EngineConfig::default()).unwrap();
-    loop {
-        match w.step(shard).unwrap() {
-            VisibilityStep::Idle => return,
-            _ => {}
-        }
-    }
+    while w.step(shard).unwrap() != VisibilityStep::Idle {}
 }
 
 /// What a field holds, as the indexes read it: one value or a top-level array's elements;
