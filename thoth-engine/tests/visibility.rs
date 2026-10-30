@@ -310,7 +310,7 @@ fn a_delete_job_completes_while_the_deriver_is_paused_and_a_pinned_view_keeps_it
     seal_now(&s.h, &s.shard);
     append(&s.shard, "c", vec![doc("pk-e", "red")]).unwrap();
     let pinned = s.shard.search_view();
-    s.submit(1, &red());
+    let first = block_on(submit_delete_job(&s.shard, &s.h.config, 1, &red())).unwrap();
     let mut w = s.worker();
     let steps = run(&mut w, &s.shard);
     assert!(
@@ -338,8 +338,18 @@ fn a_delete_job_completes_while_the_deriver_is_paused_and_a_pinned_view_keeps_it
     s.index();
     let hits = s.search_all();
     assert_eq!(hits.len(), 1, "only pk-b: {hits:?}");
-    // Another submission under the same job id has another cut: an Op id conflict, no job.
-    let again = block_on(submit_delete_job(&s.shard, &s.h.config, 1, &red()));
+    // A retry after other commits is the same command: its first outcome, nothing appended.
+    let committed = s.shard.committed_seq();
+    let again = block_on(submit_delete_job(&s.shard, &s.h.config, 1, &red())).unwrap();
+    assert_eq!(again, first);
+    assert_eq!(s.shard.committed_seq(), committed);
+    // The same job id with another filter is an Op id conflict, no job.
+    let again = block_on(submit_delete_job(
+        &s.shard,
+        &s.h.config,
+        1,
+        &Filter::Not(Box::new(red())),
+    ));
     assert!(
         matches!(
             again,
@@ -813,4 +823,107 @@ fn coverage_between_two_upserts_of_one_step_excludes_exactly_the_covered_ones_pr
     let mut all = t.search_all();
     all.sort();
     assert_eq!(all, [a1, b1]);
+}
+
+impl Setup {
+    fn key(&self, pk: &str) -> DocKey {
+        self.shard.get(pk.as_bytes()).unwrap().unwrap().doc_key
+    }
+
+    fn search_latest(&self) -> Vec<DocKey> {
+        let q = Query {
+            top_k: 1000,
+            ..Default::default()
+        };
+        self.searcher
+            .search(&self.shard.search_view_latest(), &q)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|h| h.doc_key)
+            .collect()
+    }
+}
+
+#[test]
+fn a_delete_by_id_after_an_upsert_no_segment_covers_hides_every_revision_at_once() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "red")]).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    let a1 = t.key("pk-a");
+    assert!(t.search_all().contains(&a1));
+    // In one step, and across steps: A2 uncovered defers A1; deleting the key excludes both.
+    append(
+        &t.shard,
+        "b",
+        vec![doc("pk-a", "blue"), doc("pk-a", "green")],
+    )
+    .unwrap();
+    run(&mut w, &t.shard);
+    append(&t.shard, "c", vec![delete("pk-a")]).unwrap();
+    run(&mut w, &t.shard);
+    assert!(t.shard.get(b"pk-a").unwrap().is_none());
+    assert!(!t.search_latest().contains(&a1));
+    assert!(
+        !t.search_all().contains(&a1),
+        "a deleted key shows its old Revision in a Snapshot search"
+    );
+    // A reopened worker replays nothing new and keeps it so; indexing changes nothing.
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    t.finish(&mut w);
+    assert_eq!(t.search_all(), [t.key("pk-b")]);
+}
+
+#[test]
+fn a_job_match_upserted_after_the_cut_is_excluded_once_the_job_completes() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    let a1 = t.key("pk-a");
+    t.submit(9, &red());
+    append(&t.shard, "b", vec![doc("pk-a", "blue")]).unwrap();
+    run(&mut w, &t.shard);
+    assert_eq!(t.shard.pin().manifest().visibility.completed_jobs, [9]);
+    let a2 = t.key("pk-a");
+    let all = t.search_all();
+    assert!(
+        !all.contains(&a1),
+        "the job's match, red and live at its cut, shows after the job completed: {all:?}"
+    );
+    t.index();
+    run(&mut w, &t.shard);
+    let mut all = t.search_all();
+    all.sort();
+    let mut want = [a2, t.key("pk-b")];
+    want.sort();
+    assert_eq!(all, want, "the re-put after the cut is not the job's");
+}
+
+#[test]
+fn payload_resolution_never_passes_the_cut() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    t.index();
+    let mut w = VisibilityWorker::new(&t.shard, None, t.h.config.clone()).unwrap();
+    run(&mut w, &t.shard);
+    t.submit(3, &red());
+    append(&t.shard, "b", vec![doc("pk-b", "red")]).unwrap();
+    run(&mut w, &t.shard);
+    assert_eq!(t.shard.pin().manifest().visibility.completed_jobs, [3]);
+    assert!(
+        t.shard.get(b"pk-a").unwrap().is_none(),
+        "pk-a was the job's"
+    );
+    assert!(
+        t.shard.get(b"pk-b").unwrap().is_some(),
+        "pk-b was put after the cut"
+    );
+    t.index();
+    run(&mut w, &t.shard);
+    assert_eq!(t.search_all(), [t.key("pk-b")], "pk-b shows once indexed");
 }

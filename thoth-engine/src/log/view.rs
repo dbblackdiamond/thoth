@@ -2,19 +2,71 @@
 //! what is excluded, and a snapshot of the PK directory taken with it. Every liveness check of
 //! a search, and of every clause of one hybrid query, goes through the same view, so a later
 //! commit never changes its answer.
-use super::cache::{allocated, HeapBytes};
+use super::cache::{self, allocated, HeapBytes};
 use super::{LogError, Revision, Shard, Shared};
 use crate::manifest::{Manifest, Pin};
 use roaring::RoaringTreemap;
 use std::sync::Arc;
 use thoth_format::DocKey;
 
-/// One Segment's excluded put_seqs under one visibility generation, built on first use.
-pub(crate) struct Excluded(RoaringTreemap);
+/// One Segment's excluded put_seqs under one visibility generation, built on first use, or
+/// the note that they exceed the cache, so each key reads the runs instead.
+pub(crate) enum Excluded {
+    Set(RoaringTreemap),
+    TooLarge,
+}
 
 impl HeapBytes for Excluded {
     fn heap_bytes(&self) -> u64 {
-        allocated(self.0.serialized_size())
+        match self {
+            Excluded::Set(s) => allocated(s.serialized_size()),
+            Excluded::TooLarge => 0,
+        }
+    }
+}
+
+impl Shared {
+    /// Whether `m`'s visibility generation excludes `put_seq` through `sets` and the deferred
+    /// runs: through their put_seqs in `[lo, hi]`, cached under `segment` while they fit
+    /// `memory.query_bytes`, else by reading the runs for this key alone.
+    pub(crate) fn excludes(
+        &self,
+        m: &Manifest,
+        sets: &[&crate::manifest::TombstoneSet],
+        deferred: &[crate::manifest::DeferredRun],
+        segment: Option<(u64, u64, u64)>,
+        put_seq: u64,
+    ) -> Result<bool, LogError> {
+        let v = &m.visibility;
+        let mut files = sets
+            .iter()
+            .flat_map(|s| s.files())
+            .chain(deferred.iter().map(|d| &d.run));
+        if files.all(|r| r.count == 0) {
+            return Ok(false);
+        }
+        let coverage = m.segment_coverage();
+        let runs = crate::visibility::Runs {
+            fs: &*self.fs,
+            root: &self.paths.root,
+            header: crate::visibility::run_header(m),
+        };
+        let Some((segment_id, lo, hi)) = segment else {
+            return runs.contains(sets, deferred, coverage, put_seq);
+        };
+        // A deferred Revision counts once coverage reaches its killer, so the subset changes
+        // with coverage up to the latest killer.
+        let key = (v.generation, segment_id, v.deferred_horizon(coverage));
+        let set = self.visibility_cache.get_or_load(&key, || {
+            let set = Excluded::Set(runs.collect(sets, deferred, coverage, lo, hi)?);
+            let fits = cache::Lru::<(u64, u64, u64), Excluded>::charge(&set)
+                <= self.visibility_cache.budget();
+            Ok::<_, LogError>(if fits { set } else { Excluded::TooLarge })
+        })?;
+        match &*set {
+            Excluded::Set(s) => Ok(s.contains(put_seq)),
+            Excluded::TooLarge => runs.contains(sets, deferred, coverage, put_seq),
+        }
     }
 }
 
@@ -90,45 +142,14 @@ impl SearchView {
     fn excluded(&self, key: DocKey) -> Result<bool, LogError> {
         let m = self.pin.manifest();
         let v = &m.visibility;
-        let coverage = m.segment_coverage();
-        let sets = [&v.direct, &v.jobs];
-        let deferred = &v.deferred;
-        let files = || {
-            sets.iter()
-                .flat_map(|s| s.files())
-                .chain(deferred.iter().map(|d| &d.run))
-        };
-        if files().all(|r| r.count == 0) {
-            return Ok(false);
-        }
-        let shared = &*self.shared;
-        let (fs, root) = (&*shared.fs, &shared.paths.root);
         let i = m.segments.partition_point(|s| s.last_seq < key.put_seq);
-        let Some(s) = m.segments.get(i).filter(|s| s.first_seq <= key.put_seq) else {
-            for set in sets {
-                if crate::visibility::contains(fs, root, set, key.put_seq)? {
-                    return Ok(true);
-                }
-            }
-            return crate::visibility::contains_deferred(fs, root, deferred, coverage, key.put_seq);
-        };
-        // A deferred Revision counts once coverage reaches its killer, so the subset changes
-        // with coverage up to the latest killer.
-        let cache_key = (v.generation, s.segment_id, v.deferred_horizon(coverage));
-        let set = shared.visibility_cache.get_or_load(&cache_key, || {
-            let mut out = crate::visibility::collect(fs, root, &sets, s.first_seq, s.last_seq)?;
-            crate::visibility::collect_deferred(
-                fs,
-                root,
-                deferred,
-                coverage,
-                s.first_seq,
-                s.last_seq,
-                &mut out,
-            )?;
-            Ok::<_, LogError>(Excluded(out))
-        })?;
-        Ok(set.0.contains(key.put_seq))
+        let segment = m
+            .segments
+            .get(i)
+            .filter(|s| s.first_seq <= key.put_seq)
+            .map(|s| (s.segment_id, s.first_seq, s.last_seq));
+        self.shared
+            .excludes(m, &[&v.direct, &v.jobs], &v.deferred, segment, key.put_seq)
     }
 
     /// The Put at `key` through the pinned Packs, `None` if no pinned Pack holds it.

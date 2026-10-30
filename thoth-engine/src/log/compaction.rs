@@ -310,7 +310,7 @@ impl Compactor {
             *runs > 0
         });
         let pin = self.pin();
-        let horizon = self.shared.pk.durable_seq();
+        let horizon = self.shared.compaction_horizon();
         let Some(inputs) = self.select(&mut state, pin.manifest(), horizon)? else {
             return Ok(CompactionOutcome::Idle);
         };
@@ -348,11 +348,12 @@ impl Compactor {
             return refuse(format!("{pack_ids:?} are not seq-adjacent listed Packs"));
         }
         let inputs: Vec<PackInfo> = inputs.cloned().collect();
-        let horizon = self.shared.pk.durable_seq();
+        let horizon = self.shared.compaction_horizon();
         let last = inputs.last().expect("non-empty").last_seq;
         if last > horizon {
             return refuse(format!(
-                "inputs reach Seq {last}, past pk_directory_seq {horizon}"
+                "inputs reach Seq {last}, past the compaction horizon {horizon} \
+                 (pk_directory_seq and the visibility directory's durable Seq)"
             ));
         }
         self.run(&mut state, &pin, inputs)
