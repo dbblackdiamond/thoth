@@ -490,7 +490,7 @@ fn a_delete_racing_ingest_of_the_same_keys_never_deletes_a_revision_put_after_it
         let pk = format!("pk-{i}");
         let got = s.shard.get(pk.as_bytes()).unwrap();
         // A key upserted after the cut is back; one never upserted is deleted.
-        let upserted = (0..5).any(|round: u32| (i + round) % 3 == 0);
+        let upserted = (0..5).any(|round: u32| (i + round).is_multiple_of(3));
         assert_eq!(got.is_some(), upserted, "{pk}");
     }
 }
