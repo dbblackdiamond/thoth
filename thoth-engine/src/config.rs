@@ -365,6 +365,9 @@ pub struct TextIndexConfig {
     pub max_filter_depth: u32,
     /// Most leaves (`Eq`, `In`, `Range`) in one query's filter.
     pub max_filter_leaves: u32,
+    /// A hybrid query's vector clause widens to at most this many times `top_k` candidates
+    /// when exclusions or the filter leave fewer than `top_k`.
+    pub vector_candidate_expansion: u32,
 }
 
 impl Default for TextIndexConfig {
@@ -378,6 +381,7 @@ impl Default for TextIndexConfig {
             max_top_k: 10_000,
             max_filter_depth: 64,
             max_filter_leaves: 1024,
+            vector_candidate_expansion: 4,
         }
     }
 }
@@ -696,11 +700,6 @@ impl EngineConfig {
             "visibility.run_block_keys",
             || format!("must be in 1..={}", limits::MAX_INDEX_BLOCK_ENTRIES),
         )?;
-        require(
-            vis.working_bytes() <= mem.delete_worker_bytes,
-            "visibility.step_records",
-            || "a step's working set must fit memory.delete_worker_bytes".into(),
-        )?;
 
         let vec = &self.vector;
         positive(vec.ivf_list_count.into(), "vector.ivf_list_count")?;
@@ -765,6 +764,10 @@ impl EngineConfig {
             text.max_filter_leaves.into(),
             "text_index.max_filter_leaves",
         )?;
+        positive(
+            text.vector_candidate_expansion.into(),
+            "text_index.vector_candidate_expansion",
+        )?;
 
         positive(mem.engine_budget_bytes, "memory.engine_budget_bytes")?;
         for (value, field) in [
@@ -786,6 +789,11 @@ impl EngineConfig {
         ] {
             positive(value, field)?;
         }
+        require(
+            self.visibility.working_bytes() <= mem.delete_worker_bytes,
+            "visibility.step_records",
+            || "a step's working set must fit memory.delete_worker_bytes".into(),
+        )?;
         require(
             mem.ingest_bytes >= limits::MAX_BATCH_BYTES as u64,
             "memory.ingest_bytes",

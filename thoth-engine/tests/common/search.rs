@@ -70,7 +70,7 @@ pub fn settle(shard: &Shard) {
     let mut w = VisibilityWorker::new(shard, None, EngineConfig::default()).unwrap();
     loop {
         match w.step(shard).unwrap() {
-            VisibilityStep::Idle | VisibilityStep::Waiting { .. } => return,
+            VisibilityStep::Idle => return,
             _ => {}
         }
     }

@@ -180,6 +180,10 @@ pub struct Results {
     /// Best first: score descending, then DocKey ascending.
     pub hits: Vec<Hit>,
     pub freshness: Freshness,
+    /// Fewer than `top_k` hits although more may exist: the vector clause's candidates ran
+    /// out within `text_index.vector_candidate_expansion` with lists unprobed or candidates
+    /// excluded. Never set for BM25 and filters, which visit every candidate.
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -321,7 +325,7 @@ impl Searcher {
             .collect()
     }
 
-    /// The filter definitions `f` reads, by id: a Delete job's frozen interpretation.
+    /// The filter definitions `f` reads, by id.
     pub(crate) fn filter_definitions(&self, f: &Filter) -> Result<Vec<u64>, SearchError> {
         let mut ids = Vec::new();
         let mut stack = vec![f];
@@ -337,12 +341,6 @@ impl Searcher {
         ids.sort_unstable();
         ids.dedup();
         Ok(ids)
-    }
-
-    /// Whether the Searcher has every definition of `ids`.
-    pub(crate) fn has_definitions(&self, ids: &[u64]) -> bool {
-        ids.iter()
-            .all(|id| self.definitions.iter().any(|d| d.id == *id))
     }
 
     fn definition(&self, field_id: u16, text: bool) -> Result<&Definition, SearchError> {
@@ -412,5 +410,61 @@ pub(crate) fn filter_value(v: &Value) -> Option<FilterValue> {
         Value::Float(f) if f.is_nan() => None,
         Value::Float(f) => Some(FilterValue::Float(if *f == 0.0 { 0.0 } else { *f })),
         _ => None,
+    }
+}
+
+/// Whether `put` matches `f`, evaluated on its payload with the filter indexes' semantics: what
+/// a Delete job resolves where no filter index covers.
+pub(crate) fn put_matches(f: &Filter, put: &Put) -> bool {
+    fn equal(a: &FilterValue, b: &FilterValue) -> bool {
+        let num = |v: &FilterValue| match *v {
+            FilterValue::Int(i) => Some(Number::Int(i)),
+            FilterValue::Float(f) => Some(Number::Float(f)),
+            _ => None,
+        };
+        match (num(a), num(b)) {
+            (Some(x), Some(y)) => x.cmp_exact(y) == Some(std::cmp::Ordering::Equal),
+            (None, None) => a == b,
+            _ => false,
+        }
+    }
+    fn inside(n: Number, lower: Bound<Number>, upper: Bound<Number>) -> bool {
+        use std::cmp::Ordering::*;
+        let lo = match lower {
+            Bound::Unbounded => true,
+            Bound::Included(x) => matches!(n.cmp_exact(x), Some(Greater | Equal)),
+            Bound::Excluded(x) => n.cmp_exact(x) == Some(Greater),
+        };
+        let hi = match upper {
+            Bound::Unbounded => true,
+            Bound::Included(x) => matches!(n.cmp_exact(x), Some(Less | Equal)),
+            Bound::Excluded(x) => n.cmp_exact(x) == Some(Less),
+        };
+        lo && hi
+    }
+    let held = |field: u16| -> Vec<FilterValue> {
+        field_values(put, field)
+            .iter()
+            .filter_map(filter_value)
+            .collect()
+    };
+    match f {
+        Filter::And(fs) => fs.iter().all(|f| put_matches(f, put)),
+        Filter::Or(fs) => fs.iter().any(|f| put_matches(f, put)),
+        Filter::Not(f) => !put_matches(f, put),
+        Filter::Eq { field_id, value } => held(*field_id).iter().any(|v| equal(v, value)),
+        Filter::In { field_id, values } => {
+            let h = held(*field_id);
+            values.iter().any(|w| h.iter().any(|v| equal(v, w)))
+        }
+        Filter::Range {
+            field_id,
+            lower,
+            upper,
+        } => held(*field_id).iter().any(|v| match *v {
+            FilterValue::Int(i) => inside(Number::Int(i), *lower, *upper),
+            FilterValue::Float(x) => inside(Number::Float(x), *lower, *upper),
+            _ => false,
+        }),
     }
 }

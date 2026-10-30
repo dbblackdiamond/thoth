@@ -90,24 +90,27 @@ impl SearchView {
     fn excluded(&self, key: DocKey) -> Result<bool, LogError> {
         let m = self.pin.manifest();
         let v = &m.visibility;
-        if v.direct.files().chain(v.jobs.files()).all(|r| r.count == 0) {
+        let deferred = v.active_deferred(m.segment_coverage());
+        let sets = [&v.direct, &v.jobs, &deferred];
+        if sets.iter().flat_map(|s| s.files()).all(|r| r.count == 0) {
             return Ok(false);
         }
         let shared = &*self.shared;
         let (fs, root) = (&*shared.fs, &shared.paths.root);
         let i = m.segments.partition_point(|s| s.last_seq < key.put_seq);
         let Some(s) = m.segments.get(i).filter(|s| s.first_seq <= key.put_seq) else {
-            return Ok(
-                crate::visibility::contains(fs, root, &v.direct, key.put_seq)?
-                    || crate::visibility::contains(fs, root, &v.jobs, key.put_seq)?,
-            );
+            for set in sets {
+                if crate::visibility::contains(fs, root, set, key.put_seq)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         };
-        let set = shared
-            .visibility_cache
-            .get_or_load(&(v.generation, s.segment_id), || {
-                crate::visibility::collect(fs, root, &[&v.direct, &v.jobs], s.first_seq, s.last_seq)
-                    .map(Excluded)
-            })?;
+        // Deferred runs only activate as coverage grows, so their count names the subset.
+        let cache_key = (v.generation, s.segment_id, deferred.runs.len() as u64);
+        let set = shared.visibility_cache.get_or_load(&cache_key, || {
+            crate::visibility::collect(fs, root, &sets, s.first_seq, s.last_seq).map(Excluded)
+        })?;
         Ok(set.0.contains(key.put_seq))
     }
 

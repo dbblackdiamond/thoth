@@ -86,25 +86,28 @@ impl Searcher {
                         self.text(view, &segments, t, filters.as_deref(), prune, &mut ranked)?;
                         lists.push(ranked.into_hits().into_iter().map(|h| h.doc_key).collect());
                     }
-                    lists.push(nearest(
-                        view,
-                        &segments,
-                        v,
-                        filters.as_deref(),
-                        query.top_k,
-                    )?);
+                    let budget = query.top_k * self.config.vector_candidate_expansion as usize;
+                    let (near, incomplete) =
+                        nearest(view, &segments, v, filters.as_deref(), query.top_k, budget)?;
+                    lists.push(near);
                     let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
                     let hits = crate::hybrid::rrf(&lists, self.rrf_k, query.top_k)
                         .into_iter()
                         .map(|(doc_key, score)| Hit { doc_key, score })
                         .collect();
-                    return Ok(Results { hits, freshness });
+                    return Ok(Results {
+                        hits,
+                        freshness,
+                        incomplete,
+                    });
                 }
             }
         }
+        // BM25 and filters visit every candidate: fewer than k hits is all there is.
         Ok(Results {
             hits: top.into_hits(),
             freshness,
+            incomplete: false,
         })
     }
 
@@ -505,20 +508,45 @@ fn below(upper: Bound<Number>, v: Number) -> bool {
 }
 
 /// The vector clause's nearest `k` through `view`, nearest first, without those the filter
-/// excludes.
+/// excludes, and whether fewer than `k` came back although more might exist. The vector
+/// index already drops what the view excludes; when the filter leaves fewer than `k`, the
+/// clause asks for twice as many, up to `budget` candidates.
 ///
-/// shortcut: the filter applies after the nearest `k` are found, so fewer than `k` may remain;
-/// filter-aware ANN is thoth-ng-ds2.34.
+/// shortcut: the filter applies after the nearest are found; filter-aware ANN is
+/// thoth-ng-ds2.34.
 fn nearest(
     view: &SearchView,
     segments: &[SegmentCtx<'_>],
     v: &super::VectorQuery,
     filters: Option<&[RoaringBitmap]>,
     k: usize,
+    budget: usize,
+) -> Result<(Vec<DocKey>, bool), SearchError> {
+    let mut ask = k;
+    loop {
+        let found = v.index.search(view, &v.vector, ask)?;
+        // Fewer than asked, every list probed: the index holds no more.
+        let exhausted = found.hits.len() < ask && !found.incomplete;
+        let mut out = filtered(segments, filters, found.hits.into_iter().map(|h| h.0))?;
+        if out.len() >= k || exhausted {
+            out.truncate(k);
+            return Ok((out, false));
+        }
+        if ask >= budget {
+            return Ok((out, true));
+        }
+        ask = (ask * 2).min(budget);
+    }
+}
+
+/// The keys the filter admits, in order.
+fn filtered(
+    segments: &[SegmentCtx<'_>],
+    filters: Option<&[RoaringBitmap]>,
+    keys: impl Iterator<Item = DocKey>,
 ) -> Result<Vec<DocKey>, SearchError> {
-    let found = v.index.search(view, &v.vector, k)?;
-    let mut out = Vec::with_capacity(found.hits.len());
-    for (key, _) in found.hits {
+    let mut out = Vec::new();
+    for key in keys {
         let keep = match filters {
             None => true,
             Some(f) => {

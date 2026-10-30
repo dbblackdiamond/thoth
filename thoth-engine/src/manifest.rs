@@ -128,8 +128,18 @@ pub struct PendingJob {
     pub runs: Vec<TombstoneRun>,
 }
 
+/// Revisions superseded by Puts the Segments did not cover yet: excluded only once they do,
+/// so a key never drops out of search while its new Revision is unindexed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredRun {
+    pub run: TombstoneRun,
+    /// The latest Seq of a Put that superseded one of the run's Revisions.
+    pub activate_at: u64,
+}
+
 /// A visibility generation: what search excludes. `direct` holds superseded and
-/// deleted-by-id Revisions, `jobs` the keys of completed Delete jobs.
+/// deleted-by-id Revisions, `jobs` the keys of completed Delete jobs, and `deferred` runs
+/// that count once `segment_coverage` reaches their `activate_at`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisibilityState {
     pub generation: u64,
@@ -137,15 +147,31 @@ pub struct VisibilityState {
     pub jobs: TombstoneSet,
     pub pending_jobs: Vec<PendingJob>,
     pub completed_jobs: Vec<u64>,
+    #[serde(default)]
+    pub deferred: Vec<DeferredRun>,
 }
 
 impl VisibilityState {
+    /// The deferred runs active under `coverage`.
+    pub fn active_deferred(&self, coverage: u64) -> TombstoneSet {
+        TombstoneSet {
+            base: None,
+            runs: self
+                .deferred
+                .iter()
+                .filter(|d| d.activate_at <= coverage)
+                .map(|d| d.run.clone())
+                .collect(),
+        }
+    }
+
     /// Every run file the generation references, pending jobs' included.
     pub fn files(&self) -> impl Iterator<Item = &TombstoneRun> {
         self.direct
             .files()
             .chain(self.jobs.files())
             .chain(self.pending_jobs.iter().flat_map(|j| &j.runs))
+            .chain(self.deferred.iter().map(|d| &d.run))
     }
 }
 
