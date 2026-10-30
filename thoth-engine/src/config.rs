@@ -268,13 +268,31 @@ impl Default for ProjectionConfig {
 pub struct VisibilityConfig {
     /// Consolidate Tombstone runs into the base once this many accumulate.
     pub consolidate_at_runs: u32,
+    /// Committed records one visibility step consumes at most: bounds its working set.
+    pub step_records: u32,
+    /// DocKeys per `DeleteDocKeys` chunk a Delete job appends.
+    pub delete_chunk_keys: u32,
+    /// Put_seqs per block of a Tombstone run.
+    pub run_block_keys: u32,
 }
 
 impl Default for VisibilityConfig {
     fn default() -> Self {
         Self {
             consolidate_at_runs: 8,
+            step_records: 10_000,
+            delete_chunk_keys: 10_000,
+            run_block_keys: 1024,
         }
+    }
+}
+
+impl VisibilityConfig {
+    /// What one visibility step or Delete job chunk holds at most: each record's Primary key
+    /// and DocKeys in the step's overlay, and a chunk's keys.
+    pub fn working_bytes(&self) -> u64 {
+        u64::from(self.step_records) * (limits::MAX_PK_BYTES as u64 + 64)
+            + u64::from(self.delete_chunk_keys) * 64
     }
 }
 
@@ -688,9 +706,18 @@ impl EngineConfig {
             seg.refresh_every_steps.into(),
             "segments.refresh_every_steps",
         )?;
-        positive(
-            self.visibility.consolidate_at_runs.into(),
+        let vis = &self.visibility;
+        require(
+            vis.consolidate_at_runs >= 2,
             "visibility.consolidate_at_runs",
+            || "consolidating needs at least two runs".into(),
+        )?;
+        positive(vis.step_records.into(), "visibility.step_records")?;
+        positive(vis.delete_chunk_keys.into(), "visibility.delete_chunk_keys")?;
+        require(
+            (1..=limits::MAX_INDEX_BLOCK_ENTRIES).contains(&vis.run_block_keys),
+            "visibility.run_block_keys",
+            || format!("must be in 1..={}", limits::MAX_INDEX_BLOCK_ENTRIES),
         )?;
 
         let vec = &self.vector;
@@ -786,6 +813,11 @@ impl EngineConfig {
         ] {
             positive(value, field)?;
         }
+        require(
+            self.visibility.working_bytes() <= mem.delete_worker_bytes,
+            "visibility.step_records",
+            || "a step's working set must fit memory.delete_worker_bytes".into(),
+        )?;
         require(
             mem.ingest_bytes >= limits::MAX_BATCH_BYTES as u64,
             "memory.ingest_bytes",

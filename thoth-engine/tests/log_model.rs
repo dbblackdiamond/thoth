@@ -12,6 +12,7 @@ use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::{FaultFs, Fs, OpKind};
 use thoth_engine::log::{metric_names, Ack, AppendError, Shard};
 use thoth_engine::telemetry::Telemetry;
+use thoth_engine::visibility::{VisibilityError, VisibilityStep, VisibilityWorker};
 use thoth_format::RecordBody;
 
 #[derive(Debug, Clone)]
@@ -368,6 +369,17 @@ impl Sut {
                 // Inputs end at or below pk_directory_seq, which never passes the committed Seq.
                 model.compacted_through = self.shard().committed_seq();
                 self.shard().flush_pk_directory().unwrap();
+                // Compaction keeps every Put the visibility worker has not durably consumed (CC2).
+                let consumed = (|| {
+                    let mut w = VisibilityWorker::new(self.shard(), None, self.h.config.clone())?;
+                    while w.step(self.shard())? != VisibilityStep::Idle {}
+                    Ok::<_, VisibilityError>(())
+                })();
+                match consumed {
+                    Ok(()) => {}
+                    Err(_) if self.fault.crashed() => return self.reopen(model),
+                    Err(e) => prop_assert!(false, "visibility worker failed: {e}"),
+                }
                 match self.shard().compact() {
                     Ok(outcome) => {
                         if std::env::var_os("THOTH_MODEL_TRACE").is_some() {

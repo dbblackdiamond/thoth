@@ -1,0 +1,848 @@
+//! Visibility generations and delete-by-filter (ADR-0006).
+//!
+//! A [`VisibilityWorker`] consumes the committed log past `visibility_seq` and publishes the
+//! next visibility generation `V` through the manifest:
+//! - Every Put or DeleteById kills the key's previous Revision. The worker keeps its own
+//!   lagging copy of the PK directory, the `vis` keyspace (pk -> DocKey as of
+//!   `visibility_seq`), so it knows that Revision exactly without any lookup on the writer.
+//!   A Revision killed by a DeleteById, or by a Put the Segments cover, joins `V.direct`; one
+//!   killed by a Put no Segment covers yet joins a deferred run with that Put's Seq, and
+//!   counts once the Segments cover the Put: a key never drops out of search while its new
+//!   Revision is unindexed, nor shows twice once it is.
+//! - A `DeleteByFilter` becomes a pending job; its `DeleteDocKeys` chunks become the job's runs,
+//!   invisible until its `DeleteJobDone` moves them into `V.jobs` in one generation.
+//! - Once runs of a set reach `visibility.consolidate_at_runs`, they merge into its base.
+//! - With no log left to consume, it resolves a pending job: the filter indexes answer for
+//!   the Segments up to the job's snapshot cut S, and every Put's payload above them (a
+//!   lagging Deriver, or no filter index at all), so indexing never stalls a job. It keeps each
+//!   match at or below S that is not dead now (ADR-0006) and appends the next
+//!   `DeleteDocKeys` chunk, or `DeleteJobDone`.
+//!
+//! Each step stages and syncs its run files, publishes the generation, then applies the `vis`
+//! keyspace with the Seq it reached. On open a keyspace behind the manifest replays forward
+//! (the generation is already published); one ahead of it (a publish that did not survive a
+//! crash) is rebuilt from the log.
+mod runs;
+
+pub(crate) use runs::{header as run_header, Runs};
+
+use crate::config::EngineConfig;
+use crate::derived::{DerivedError, DerivedFiles, Staging};
+use crate::fs::FsError;
+use crate::log::{Ack, AppendError, LogError, Shard, Shared};
+use crate::manifest::{
+    ManifestDelta, PendingJob, TombstoneRun, TombstoneSet, VisibilityState, VISIBILITY_DIR,
+};
+use crate::search::{decode_filter, encode_filter, put_matches, Filter, SearchError, Searcher};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use thoth_format::{
+    DeleteByFilter, DeleteDocKeys, DeleteJobDone, DocKey, FileHeader, LogRecord, RecordBody,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum VisibilityError {
+    #[error(transparent)]
+    Log(#[from] LogError),
+    #[error(transparent)]
+    Fs(#[from] FsError),
+    #[error(transparent)]
+    Derived(#[from] DerivedError),
+    #[error(transparent)]
+    Search(#[from] SearchError),
+    #[error(transparent)]
+    Append(#[from] AppendError),
+    #[error("Delete job {job_id}: {reason}")]
+    Job { job_id: u64, reason: String },
+    #[error("the worker belongs to another Shard")]
+    OtherShard,
+}
+
+/// What one [`VisibilityWorker::step`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisibilityStep {
+    /// Consumed the log through `through` and published the generation.
+    Applied {
+        through: u64,
+    },
+    /// Merged a set's runs into its base.
+    Consolidated,
+    /// Moved deferred runs the Segments now cover into the direct exclusions.
+    Activated,
+    /// Appended a `DeleteDocKeys` chunk of `keys` keys.
+    Resolved {
+        job_id: u64,
+        keys: usize,
+    },
+    /// Appended the job's `DeleteJobDone`; the next step activates it.
+    Resolving {
+        job_id: u64,
+    },
+    /// Appended an aborting `DeleteJobDone`: the job's predicate cannot be read any more, so
+    /// the next step drops its chunks unseen and the jobs after it proceed.
+    Aborted {
+        job_id: u64,
+        reason: String,
+    },
+    Idle,
+}
+
+/// The `resolved_count` of a `DeleteJobDone` that aborts its job.
+const ABORTED: u64 = u64::MAX;
+
+const ENTRY: u8 = b'p';
+const APPLIED: &[u8] = b"m";
+
+fn entry_key(pk: &[u8]) -> Vec<u8> {
+    [&[ENTRY][..], pk].concat()
+}
+
+/// A Primary key's Revision as of `visibility_seq`, and its predecessors that only deferred
+/// entries exclude, oldest first, as `(put_seq, killer)`: a direct kill of the Revision takes
+/// them along, so none shows again while its killer is excluded but uncovered.
+#[derive(Debug, Clone)]
+struct Current {
+    key: DocKey,
+    deferred: Vec<(u64, u64)>,
+}
+
+impl Current {
+    fn new(key: DocKey) -> Self {
+        Self {
+            key,
+            deferred: Vec::new(),
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.key.encode().to_vec();
+        for &(v, k) in &self.deferred {
+            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&k.to_le_bytes());
+        }
+        out
+    }
+
+    fn decode(v: &[u8]) -> Option<Self> {
+        let (key, rest) = v.split_at_checked(DocKey::ENCODED_LEN)?;
+        if rest.len() % 16 != 0 {
+            return None;
+        }
+        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
+        Some(Self {
+            key: DocKey::decode(key).ok()?,
+            deferred: rest
+                .chunks_exact(16)
+                .map(|c| (word(&c[..8]), word(&c[8..])))
+                .collect(),
+        })
+    }
+}
+
+/// What a Put of `next`, or a DeleteById (`None`), does to the key's `prev`: a Revision whose
+/// killer no Segment covers (past `coverage`) is deferred and joins the chain; any other kill
+/// excludes it and its chain now.
+fn supersede(
+    prev: Option<Current>,
+    next: Option<DocKey>,
+    coverage: u64,
+    killed: &mut Vec<u64>,
+    deferred: &mut Vec<(u64, u64)>,
+) -> Option<Current> {
+    match (prev, next) {
+        (Some(mut p), Some(n)) if n.put_seq > coverage => {
+            let entry = (p.key.put_seq, n.put_seq);
+            deferred.push(entry);
+            p.deferred.push(entry);
+            Some(Current {
+                key: n,
+                deferred: p.deferred,
+            })
+        }
+        (Some(p), next) => {
+            killed.push(p.key.put_seq);
+            killed.extend(p.deferred.iter().map(|e| e.0));
+            next.map(Current::new)
+        }
+        (None, next) => next.map(Current::new),
+    }
+}
+
+fn vis_get(shared: &Shared, pk: &[u8]) -> Result<Option<Current>, LogError> {
+    let Some(v) = shared.vis.get(entry_key(pk))? else {
+        return Ok(None);
+    };
+    Current::decode(&v)
+        .map(Some)
+        .ok_or_else(|| LogError::Inconsistent {
+            path: shared.paths.root.clone(),
+            reason: "visibility directory entry is not a DocKey and its chain".into(),
+        })
+}
+
+fn vis_applied(shared: &Shared) -> Result<u64, LogError> {
+    applied_in(&shared.vis).map_err(|e| match e {
+        Some(e) => e,
+        None => LogError::Inconsistent {
+            path: shared.paths.root.clone(),
+            reason: "visibility directory applied Seq is not 8 bytes".into(),
+        },
+    })
+}
+
+fn applied_in(vis: &fjall::Keyspace) -> Result<u64, Option<LogError>> {
+    match vis.get(APPLIED).map_err(|e| Some(e.into()))? {
+        None => Ok(0),
+        Some(v) => <[u8; 8]>::try_from(&v[..])
+            .map(u64::from_le_bytes)
+            .map_err(|_| None),
+    }
+}
+
+/// The applied Seq `vis` holds at open, durable since it was read back: a malformed one
+/// counts as 0 here, and the worker refuses it.
+pub(crate) fn durable_applied(vis: &fjall::Keyspace) -> Result<u64, LogError> {
+    match applied_in(vis) {
+        Ok(seq) => Ok(seq),
+        Err(None) => Ok(0),
+        Err(Some(e)) => Err(e),
+    }
+}
+
+/// Writes `overlay` and the applied Seq to the `vis` keyspace in one batch.
+fn vis_apply(
+    shared: &Shared,
+    overlay: &HashMap<Vec<u8>, Option<Current>>,
+    applied: u64,
+) -> Result<(), LogError> {
+    let mut batch = shared.engine.db.batch();
+    for (pk, current) in overlay {
+        match current {
+            Some(c) => batch.insert(&shared.vis, entry_key(pk), c.encode()),
+            None => batch.remove(&shared.vis, entry_key(pk)),
+        }
+    }
+    batch.insert(&shared.vis, APPLIED, applied.to_le_bytes().to_vec());
+    batch.commit()?;
+    shared.engine.note_batch();
+    shared.engine.db.persist(fjall::PersistMode::SyncData)?;
+    // Release: pairs with compaction's Acquire; it orders nothing else.
+    shared
+        .vis_durable
+        .fetch_max(applied, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Moves the deferred runs whose every killer `coverage` reaches into `direct`.
+fn activate(v: &mut VisibilityState, coverage: u64) {
+    let (active, waiting): (Vec<_>, Vec<_>) = v
+        .deferred
+        .drain(..)
+        .partition(|d| d.activate_at <= coverage);
+    v.deferred = waiting;
+    v.direct.runs.extend(active.into_iter().map(|d| d.run));
+}
+
+/// Counts `chunk` into `job`'s progress if it is the next chunk; a chunk out of order is a
+/// retry of one already counted.
+fn absorb(job: &mut PendingJob, chunk: &DeleteDocKeys) -> bool {
+    if chunk.chunk_id != job.chunks {
+        return false;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&job.digest);
+    for k in &chunk.doc_keys {
+        h.update(&k.encode());
+    }
+    job.digest = h.finalize().as_bytes().to_vec();
+    job.chunks += 1;
+    job.resolved += chunk.doc_keys.len() as u64;
+    let max = chunk.doc_keys.iter().map(|k| k.put_seq).max();
+    job.last_put_seq = job.last_put_seq.max(max);
+    true
+}
+
+/// Polls `f` on this thread until it completes. The log's append futures need no runtime.
+fn block_on<F: Future>(f: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let std::task::Poll::Ready(out) = f.as_mut().poll(&mut cx) {
+            return out;
+        }
+        std::thread::park();
+    }
+}
+
+/// The filter interpretation a `DeleteByFilter` carries: the Filter codec, version 1. Equality
+/// and ranges compare values exactly, so no analyzer is involved.
+const SCHEMA_V1: &[u8] = &[0x81, 0x01];
+
+/// A `DeleteByFilter` cut meaning the Seq just before the command itself.
+const CUT_AT_COMMAND: u64 = 0;
+
+/// Appends a `DeleteByFilter` command: a Delete job over the Revisions live just before the
+/// command, its snapshot cut. The filter must fit `text_index.max_filter_depth` and
+/// `max_filter_leaves`. The Op id is the job's and the command does not depend on when it is
+/// sent, so a retry inside the dedupe window returns the first outcome; the same job id with
+/// another filter is an Op id conflict, so a job id runs once.
+pub async fn submit_delete_job(
+    shard: &Shard,
+    config: &EngineConfig,
+    job_id: u64,
+    filter: &Filter,
+) -> Result<Ack, VisibilityError> {
+    let predicate = encode_filter(filter);
+    let text = &config.text_index;
+    decode_filter(&predicate, text.max_filter_depth, text.max_filter_leaves)
+        .map_err(|reason| VisibilityError::Job { job_id, reason })?;
+    let command = RecordBody::DeleteByFilter(DeleteByFilter {
+        job_id,
+        snapshot_cut: CUT_AT_COMMAND,
+        schema: SCHEMA_V1.to_vec(),
+        predicate,
+    });
+    Ok(shard
+        .append_engine_batch(&format!("delete-job-{job_id}"), vec![command])
+        .await?)
+}
+
+/// Builds the Shard's visibility generations and resolves its Delete jobs, one step at a time.
+/// One worker per Shard: a second one's publish of a stale generation is refused (`Conflict`).
+pub struct VisibilityWorker {
+    files: DerivedFiles,
+    config: EngineConfig,
+    searcher: Option<Arc<Searcher>>,
+    header: FileHeader,
+    next_run: u64,
+    /// Identifies the Shard the worker was opened on.
+    store: Arc<crate::manifest::ManifestStore>,
+}
+
+impl VisibilityWorker {
+    /// Removes staging an earlier run left, and brings the `vis` keyspace to the manifest's
+    /// `visibility_seq`. With a `searcher` holding the filter definitions a job reads, its
+    /// covered Segments resolve through the filter indexes; otherwise through the payloads.
+    pub fn new(
+        shard: &Shard,
+        searcher: Option<Arc<Searcher>>,
+        config: EngineConfig,
+    ) -> Result<Self, VisibilityError> {
+        let files = shard.derived_files();
+        let fs = &*files.fs;
+        let dir = files.root.join(VISIBILITY_DIR);
+        fs.create_dir_all(&dir)?;
+        let names = fs.list(&dir)?;
+        let staged: Vec<&String> = names.iter().filter(|n| n.ends_with(".tmp")).collect();
+        for n in &staged {
+            fs.remove(&dir.join(n))?;
+        }
+        if !staged.is_empty() {
+            fs.sync_dir(&dir)?;
+        }
+        let pin = shard.pin();
+        let m = pin.manifest();
+        let on_disk = names.iter().filter_map(|n| {
+            n.strip_prefix("run-")?
+                .split('.')
+                .next()?
+                .parse::<u64>()
+                .ok()
+        });
+        let listed = m.visibility.files().map(|r| r.run_id);
+        let next_run = on_disk.chain(listed).max().map_or(1, |id| id + 1);
+        let header = run_header(m);
+        let w = Self {
+            files,
+            config,
+            searcher,
+            header,
+            next_run,
+            store: Arc::clone(&shard.shared().manifests),
+        };
+        w.recover(shard.shared(), m.derived_checkpoints.visibility_seq)?;
+        Ok(w)
+    }
+
+    /// Brings the `vis` keyspace to `visibility_seq` without producing exclusions. Every Put
+    /// replayed keeps its predecessor in the chain, as if no Segment covered it: a later
+    /// direct kill then excludes it again at worst. Compaction keeps every Put past the
+    /// durable applied Seq (`Shared::vis_durable`), so the replay reads them all.
+    fn recover(&self, shared: &Shared, visibility_seq: u64) -> Result<(), VisibilityError> {
+        let mut applied = vis_applied(shared)?;
+        if applied > visibility_seq {
+            // `vis` is applied only after its generation is durable: the manifest went back.
+            // Rebuilding from the log would miss the Puts compaction has dropped since.
+            return Err(VisibilityError::Log(LogError::Inconsistent {
+                path: shared.paths.root.clone(),
+                reason: format!(
+                    "visibility directory applied through Seq {applied}, past the manifest's \
+                     visibility_seq {visibility_seq}"
+                ),
+            }));
+        }
+        while applied < visibility_seq {
+            let through =
+                (applied + u64::from(self.config.visibility.step_records)).min(visibility_seq);
+            let mut overlay: HashMap<Vec<u8>, Option<Current>> = HashMap::new();
+            let mut failed = None;
+            let (mut killed, mut deferred) = (Vec::new(), Vec::new());
+            shared.replay(
+                applied + 1,
+                |p| p.first_seq > through,
+                |r| {
+                    if r.seq > through || failed.is_some() {
+                        return;
+                    }
+                    let (pk, next) = match &r.body {
+                        RecordBody::Put(p) => (&p.pk, Some(self.key(r.seq))),
+                        RecordBody::DeleteById { pk } => (pk, None),
+                        _ => return,
+                    };
+                    let prev = match overlay.remove(pk) {
+                        Some(c) => c,
+                        None => match vis_get(shared, pk) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                failed = Some(e);
+                                return;
+                            }
+                        },
+                    };
+                    let now = supersede(prev, next, 0, &mut killed, &mut deferred);
+                    overlay.insert(pk.clone(), now);
+                },
+            )?;
+            if let Some(e) = failed {
+                return Err(e.into());
+            }
+            vis_apply(shared, &overlay, through)?;
+            applied = through;
+        }
+        Ok(())
+    }
+
+    fn key(&self, put_seq: u64) -> DocKey {
+        DocKey {
+            origin_shard_id: self.header.origin_shard_id,
+            put_seq,
+        }
+    }
+
+    fn take_run(&mut self) -> u64 {
+        self.next_run += 1;
+        self.next_run - 1
+    }
+
+    /// Consumes the log, or consolidates, or resolves a Delete job, or reports idle.
+    pub fn step(&mut self, shard: &Shard) -> Result<VisibilityStep, VisibilityError> {
+        let shared = shard.shared();
+        if !Arc::ptr_eq(&shared.manifests, &self.store) {
+            return Err(VisibilityError::OtherShard);
+        }
+        let pin = shared
+            .manifests
+            .pin()
+            .expect("an open Shard has a manifest");
+        let m = pin.manifest();
+        // Above every run the manifest lists, whoever wrote it.
+        let listed = m.visibility.files().map(|r| r.run_id).max().unwrap_or(0);
+        self.next_run = self.next_run.max(listed + 1);
+        let from = m.derived_checkpoints.visibility_seq;
+        let coverage = m.segment_coverage();
+        let committed = shared.committed_seq();
+        if committed > from {
+            let through = committed.min(from + u64::from(self.config.visibility.step_records));
+            return self.apply(shared, &m.visibility, from, through, coverage);
+        }
+        if m.visibility
+            .deferred
+            .iter()
+            .any(|d| d.activate_at <= coverage)
+        {
+            return self.activate(shared, &m.visibility, coverage);
+        }
+        let limit = self.config.visibility.consolidate_at_runs as usize;
+        for jobs in [false, true] {
+            let v = &m.visibility;
+            let set = if jobs { &v.jobs } else { &v.direct };
+            if set.runs.len() >= limit {
+                return self.consolidate(shared, v, jobs);
+            }
+        }
+        match m.visibility.pending_jobs.first() {
+            Some(job) => self.resolve(shard, m, job),
+            None => Ok(VisibilityStep::Idle),
+        }
+    }
+
+    fn staging(&self, shared: &Shared) -> Staging {
+        Staging::new(
+            Arc::clone(&self.files.fs),
+            self.files.root.clone(),
+            Arc::clone(&shared.manifests),
+        )
+    }
+
+    fn write_run(
+        &mut self,
+        staging: &mut Staging,
+        put_seqs: impl IntoIterator<Item = u64>,
+    ) -> Result<TombstoneRun, DerivedError> {
+        self.write_entries(staging, put_seqs.into_iter().map(|s| (s, 0)), false)
+    }
+
+    fn write_entries(
+        &mut self,
+        staging: &mut Staging,
+        entries: impl IntoIterator<Item = (u64, u64)>,
+        deferred: bool,
+    ) -> Result<TombstoneRun, DerivedError> {
+        let id = self.take_run();
+        runs::write(
+            staging,
+            self.header,
+            self.config.visibility.run_block_keys,
+            id,
+            entries,
+            deferred,
+            self.files.read_chunk,
+        )
+    }
+
+    /// Moves the deferred runs `coverage` activates into `direct`, and publishes.
+    fn activate(
+        &mut self,
+        shared: &Shared,
+        base: &VisibilityState,
+        coverage: u64,
+    ) -> Result<VisibilityStep, VisibilityError> {
+        let mut v = base.clone();
+        v.generation += 1;
+        activate(&mut v, coverage);
+        shared.publish(ManifestDelta {
+            visibility: Some(v),
+            ..Default::default()
+        })?;
+        Ok(VisibilityStep::Activated)
+    }
+
+    /// Consumes `(from, through]`: exclusions, job commands, chunks and completions. A Put
+    /// past `coverage` excludes its predecessor through a deferred run, active once the
+    /// Segments cover it.
+    fn apply(
+        &mut self,
+        shared: &Shared,
+        base: &VisibilityState,
+        from: u64,
+        through: u64,
+        coverage: u64,
+    ) -> Result<VisibilityStep, VisibilityError> {
+        let mut v = base.clone();
+        v.generation += 1;
+        let mut overlay: HashMap<Vec<u8>, Option<Current>> = HashMap::new();
+        let mut killed: Vec<u64> = Vec::new();
+        let mut deferred: Vec<(u64, u64)> = Vec::new();
+        let mut job_keys: HashMap<u64, Vec<u64>> = HashMap::new();
+        // Completed jobs, and whether each aborted.
+        let mut done: Vec<(u64, bool)> = Vec::new();
+        let mut failed: Option<LogError> = None;
+        shared.replay(
+            from + 1,
+            |p| p.first_seq > through,
+            |r: &LogRecord| {
+                if r.seq > through || failed.is_some() {
+                    return;
+                }
+                let mut kill = |pk: &[u8], next: Option<DocKey>| {
+                    let prev = match overlay.remove(pk) {
+                        Some(c) => c,
+                        None => match vis_get(shared, pk) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                failed = Some(e);
+                                return;
+                            }
+                        },
+                    };
+                    let now = supersede(prev, next, coverage, &mut killed, &mut deferred);
+                    overlay.insert(pk.to_vec(), now);
+                };
+                match &r.body {
+                    RecordBody::Put(p) => kill(&p.pk, Some(self.key(r.seq))),
+                    RecordBody::DeleteById { pk } => kill(pk, None),
+                    RecordBody::DeleteByFilter(c) => {
+                        let known = v.completed_jobs.contains(&c.job_id)
+                            || v.pending_jobs.iter().any(|j| j.job_id == c.job_id);
+                        if !known {
+                            v.pending_jobs.push(PendingJob {
+                                job_id: c.job_id,
+                                snapshot_cut: match c.snapshot_cut {
+                                    CUT_AT_COMMAND => r.seq - 1,
+                                    cut => cut,
+                                },
+                                command_seq: r.seq,
+                                predicate: c.predicate.clone(),
+                                schema: c.schema.clone(),
+                                chunks: 0,
+                                resolved: 0,
+                                digest: vec![0; 32],
+                                last_put_seq: None,
+                                runs: Vec::new(),
+                            });
+                        }
+                    }
+                    RecordBody::DeleteDocKeys(c) => {
+                        let Some(job) = v.pending_jobs.iter_mut().find(|j| j.job_id == c.job_id)
+                        else {
+                            return;
+                        };
+                        if done.iter().any(|d| d.0 == c.job_id) || !absorb(job, c) {
+                            return;
+                        }
+                        job_keys
+                            .entry(c.job_id)
+                            .or_default()
+                            .extend(c.doc_keys.iter().map(|k| k.put_seq));
+                    }
+                    RecordBody::DeleteJobDone(d) => {
+                        if v.pending_jobs.iter().any(|j| j.job_id == d.job_id)
+                            && !done.iter().any(|e| e.0 == d.job_id)
+                        {
+                            done.push((d.job_id, d.resolved_count == ABORTED));
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        )?;
+        if let Some(e) = failed {
+            return Err(e.into());
+        }
+        let mut staging = self.staging(shared);
+        killed.sort_unstable();
+        killed.dedup();
+        if !killed.is_empty() {
+            let run = self.write_run(&mut staging, killed)?;
+            v.direct.runs.push(run);
+        }
+        deferred.sort_unstable();
+        deferred.dedup_by_key(|e| e.0);
+        if !deferred.is_empty() {
+            let activate_at = deferred.iter().map(|e| e.1).max().expect("not empty");
+            let run = self.write_entries(&mut staging, deferred, true)?;
+            v.deferred
+                .push(crate::manifest::DeferredRun { run, activate_at });
+        }
+        activate(&mut v, coverage);
+        let mut job_ids: Vec<u64> = job_keys.keys().copied().collect();
+        job_ids.sort_unstable();
+        for id in job_ids {
+            let mut keys = job_keys.remove(&id).expect("listed");
+            keys.sort_unstable();
+            keys.dedup();
+            let run = self.write_run(&mut staging, keys)?;
+            let job = v
+                .pending_jobs
+                .iter_mut()
+                .find(|j| j.job_id == id)
+                .expect("chunks only of pending jobs");
+            job.runs.push(run);
+        }
+        for (id, aborted) in done {
+            let i = v
+                .pending_jobs
+                .iter()
+                .position(|j| j.job_id == id)
+                .expect("done only of pending jobs");
+            let job = v.pending_jobs.remove(i);
+            if !aborted {
+                v.jobs.runs.extend(job.runs);
+            }
+            v.completed_jobs.push(id);
+        }
+        self.files.fs.crash_point("visibility.runs_synced")?;
+        staging.commit()?;
+        shared.publish(ManifestDelta {
+            visibility: Some(v),
+            visibility_seq: Some(through),
+            ..Default::default()
+        })?;
+        drop(staging);
+        self.files.fs.crash_point("visibility.published")?;
+        vis_apply(shared, &overlay, through)?;
+        self.files.fs.crash_point("visibility.directory_applied")?;
+        Ok(VisibilityStep::Applied { through })
+    }
+
+    /// Merges the base and runs of `direct` or `jobs` into one new base.
+    fn consolidate(
+        &mut self,
+        shared: &Shared,
+        base: &VisibilityState,
+        jobs: bool,
+    ) -> Result<VisibilityStep, VisibilityError> {
+        let mut v = base.clone();
+        v.generation += 1;
+        let set: &mut TombstoneSet = if jobs { &mut v.jobs } else { &mut v.direct };
+        let inputs: Vec<TombstoneRun> = set.files().cloned().collect();
+        let refs: Vec<&TombstoneRun> = inputs.iter().collect();
+        let mut staging = self.staging(shared);
+        let mut failed = None;
+        let runs = Runs {
+            fs: &*self.files.fs,
+            root: &self.files.root,
+            header: self.header,
+        };
+        let merged = runs
+            .merged(&refs)?
+            .map_while(|k| k.map_err(|e| failed = Some(e)).ok());
+        let run = self.write_run(&mut staging, merged)?;
+        if let Some(e) = failed {
+            return Err(e.into());
+        }
+        set.base = Some(run);
+        set.runs.clear();
+        self.files.fs.crash_point("visibility.consolidated")?;
+        staging.commit()?;
+        shared.publish(ManifestDelta {
+            visibility: Some(v),
+            ..Default::default()
+        })?;
+        drop(staging);
+        Ok(VisibilityStep::Consolidated)
+    }
+
+    /// Appends the next chunk of `job`'s resolved keys, or its completion.
+    fn resolve(
+        &mut self,
+        shard: &Shard,
+        m: &crate::manifest::Manifest,
+        job: &PendingJob,
+    ) -> Result<VisibilityStep, VisibilityError> {
+        let shared = shard.shared();
+        let fail = |reason: String| VisibilityError::Job {
+            job_id: job.job_id,
+            reason,
+        };
+        let text = &self.config.text_index;
+        let filter = match job.schema == SCHEMA_V1 {
+            false => Err("an unknown filter schema".to_string()),
+            true => decode_filter(
+                &job.predicate,
+                text.max_filter_depth,
+                text.max_filter_leaves,
+            ),
+        };
+        let filter = match filter {
+            Ok(f) => f,
+            Err(reason) => {
+                tracing::warn!(job_id = job.job_id, reason, "aborting a Delete job");
+                let done = RecordBody::DeleteJobDone(DeleteJobDone {
+                    job_id: job.job_id,
+                    resolved_count: ABORTED,
+                    outcome_digest: [0; 32],
+                });
+                let op = format!("delete-job-{}-done", job.job_id);
+                block_on(shard.append_engine_batch(&op, vec![done]))?;
+                return Ok(VisibilityStep::Aborted {
+                    job_id: job.job_id,
+                    reason,
+                });
+            }
+        };
+        let cut = job.snapshot_cut;
+        let limit = self.config.visibility.delete_chunk_keys as usize;
+        let after = job.last_put_seq.unwrap_or(0);
+        // Every match at or below S, dead or not: a Revision superseded after S may be
+        // excluded only through a deferred entry, and excluding a dead one again is harmless
+        // (ADR-0006).
+        let mut keys = Vec::new();
+        // Up to here the filter indexes answer; past it, the payloads.
+        let mut indexed_to = 0;
+        let searcher = self
+            .searcher
+            .as_ref()
+            .filter(|s| s.filter_definitions(&filter).is_ok());
+        if let Some(searcher) = searcher {
+            indexed_to = m.segment_coverage().min(cut);
+            // shortcut: each chunk evaluates the filter on every Segment again; resuming
+            // within the matches is thoth-ng-ds2.36.
+            'segments: for s in searcher.segment_matches(m, &filter)? {
+                if s.first_seq > indexed_to || s.last_seq <= after {
+                    continue;
+                }
+                for o in &s.ordinals {
+                    let key = s.rowset.doc_key(o).map_err(SearchError::from)?;
+                    if key.put_seq > indexed_to {
+                        break;
+                    }
+                    if key.put_seq <= after {
+                        continue;
+                    }
+                    keys.push(key);
+                    if keys.len() == limit {
+                        break 'segments;
+                    }
+                }
+            }
+        }
+        if keys.len() < limit && indexed_to < cut {
+            // The Seqs no Segment covers (a lagging or paused Deriver, or no filter index at
+            // all): every Put's payload, in order, never past the cut.
+            shared.replay(
+                indexed_to.max(after) + 1,
+                |p| p.first_seq > cut,
+                |r| {
+                    if r.seq > cut || keys.len() >= limit {
+                        return;
+                    }
+                    if let RecordBody::Put(p) = &r.body {
+                        if put_matches(&filter, p) {
+                            keys.push(self.key(r.seq));
+                        }
+                    }
+                },
+            )?;
+        }
+        let (op, body, step) = if keys.is_empty() {
+            (
+                format!("delete-job-{}-done", job.job_id),
+                RecordBody::DeleteJobDone(DeleteJobDone {
+                    job_id: job.job_id,
+                    resolved_count: job.resolved,
+                    outcome_digest: job
+                        .digest
+                        .clone()
+                        .try_into()
+                        .map_err(|_| fail("digest of other length".into()))?,
+                }),
+                VisibilityStep::Resolving { job_id: job.job_id },
+            )
+        } else {
+            let n = keys.len();
+            (
+                format!("delete-job-{}-chunk-{}", job.job_id, job.chunks),
+                RecordBody::DeleteDocKeys(DeleteDocKeys {
+                    job_id: job.job_id,
+                    chunk_id: job.chunks,
+                    doc_keys: keys,
+                }),
+                VisibilityStep::Resolved {
+                    job_id: job.job_id,
+                    keys: n,
+                },
+            )
+        };
+        block_on(shard.append_engine_batch(&op, vec![body]))?;
+        Ok(step)
+    }
+}

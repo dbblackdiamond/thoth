@@ -1,0 +1,40 @@
+# Tombstone run (visibility generation): header, put_seq blocks, directory, footer.
+# Put_seqs 5, 7 and 300 of origin Shard 3, two per block.
+50 44 53 54                                        # magic "PDST"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+03 00 00 00                                        # origin_shard_id u32 = 3
+00 00 00 00 00 00 00 00                            # pack_id u64 = 0 (a derived file is not a Pack)
+01 00 00 00 00 00 00 00                            # first_seq u64 = 1
+00 00 00 00                                        # flags u32 = 0
+00 00 00 00                                        # reserved u32 = 0
+dd 65 6f fc                                        # header crc32c over bytes 0..60
+05 02                                              # block 0: put_seq 5 (absolute), then gap 2 -> 7 (LEB128)
+ac 02                                              # block 1: put_seq 300 (LEB128 0xac 0x02)
+02 00 00 00                                        # directory: block_count u32 = 2
+05 00 00 00 00 00 00 00                            #   block 0: first u64 = 5
+07 00 00 00 00 00 00 00                            #   block 0: last u64 = 7
+02 00 00 00                                        #   block 0: count u32 = 2
+02 00 00 00                                        #   block 0: len u32 = 2
+8e fe 72 4d                                        #   block 0: crc32c = 0x4d72fe8e
+2c 01 00 00 00 00 00 00                            #   block 1: first u64 = 300
+2c 01 00 00 00 00 00 00                            #   block 1: last u64 = 300
+01 00 00 00                                        #   block 1: count u32 = 1
+02 00 00 00                                        #   block 1: len u32 = 2
+ba bc 8c 47                                        #   block 1: crc32c = 0x478cbcba
+00 00                                              # field_id u16 = 0
+00 00                                              # flags u16 = 0
+02 00 00 00                                        # block_size u32 = 2
+00 00 00 00 00 00 00 00                            # rowset_id u64 = 0
+00 00 00 00 00 00 00 00                            # rowset_len u64 = 0
+00 00 00 00 00 00 00 00                            # doc_count u64 = 0
+00 00 00 00 00 00 00 00                            # sum_len u64 = 0
+03 00 00 00 00 00 00 00                            # entry_count u64 = 3
+44 00 00 00 00 00 00 00                            # pages_offset u64 = 68 (no pages: the directory)
+44 00 00 00 00 00 00 00                            # dir_offset u64 = 68
+3c 00 00 00                                        # dir_len u32 = 60
+1e dc c3 cb                                        # dir_crc u32
+44 50 59 c1                                        # footer crc32c over bytes 0..72
+50 44 49 45                                        # footer magic "PDIE"

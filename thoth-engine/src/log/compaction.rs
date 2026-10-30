@@ -309,12 +309,13 @@ impl Compactor {
             *runs -= 1;
             *runs > 0
         });
+        // Before the pin: the pin then lists every job the visibility directory has consumed.
+        let horizon = self.shared.compaction_horizon();
         let pin = self.pin();
-        let horizon = self.shared.pk.durable_seq();
         let Some(inputs) = self.select(&mut state, pin.manifest(), horizon)? else {
             return Ok(CompactionOutcome::Idle);
         };
-        let outcome = self.run(&mut state, &pin, inputs.clone());
+        let outcome = self.run(&mut state, &pin, horizon, inputs.clone());
         if !matches!(outcome, Ok(CompactionOutcome::Compacted(_))) {
             let runs = self.config.compaction.failed_input_skip_runs;
             if runs > 0 {
@@ -330,6 +331,7 @@ impl Compactor {
     /// `pk_directory_seq`, or the run is refused.
     pub fn compact_packs(&self, pack_ids: &[u64]) -> Result<CompactionOutcome, LogError> {
         let mut state = self.lock_run();
+        let horizon = self.shared.compaction_horizon();
         let pin = self.pin();
         let m = pin.manifest();
         let refuse = |why: String| Err(LogError::CompactionRefused(why));
@@ -348,14 +350,14 @@ impl Compactor {
             return refuse(format!("{pack_ids:?} are not seq-adjacent listed Packs"));
         }
         let inputs: Vec<PackInfo> = inputs.cloned().collect();
-        let horizon = self.shared.pk.durable_seq();
         let last = inputs.last().expect("non-empty").last_seq;
         if last > horizon {
             return refuse(format!(
-                "inputs reach Seq {last}, past pk_directory_seq {horizon}"
+                "inputs reach Seq {last}, past the compaction horizon {horizon} \
+                 (pk_directory_seq and the visibility directory's durable Seq)"
             ));
         }
-        self.run(&mut state, &pin, inputs)
+        self.run(&mut state, &pin, horizon, inputs)
     }
 
     /// The inputs a trigger selects among Packs at or below `horizon`, skipped ones excluded:
@@ -421,6 +423,30 @@ impl Compactor {
             put_seq: seq,
         };
         Ok(self.shared.pk.get(pk)? == Some(doc_key))
+    }
+
+    /// Whether the dead-or-current Put at `seq` of `pk` must be kept: it is Current, or it was
+    /// superseded by a Put past `through`, so a Delete job whose cut it was live at, consumed
+    /// or not yet, may still resolve it from the payloads (VG5). A deleted key's Put goes: the
+    /// DeleteById excludes it directly, consumed before any job resolves.
+    fn keeps(
+        &self,
+        pk: &[u8],
+        origin_shard_id: u32,
+        seq: u64,
+        through: u64,
+    ) -> Result<bool, LogError> {
+        Ok(match self.shared.pk.get(pk)? {
+            Some(current) => {
+                current.put_seq > through
+                    || current
+                        == DocKey {
+                            origin_shard_id,
+                            put_seq: seq,
+                        }
+            }
+            None => false,
+        })
     }
 
     /// Samples `compaction.dead_sample_puts` Puts from blocks spread across the Pack (all of
@@ -506,9 +532,17 @@ impl Compactor {
         &self,
         state: &mut State,
         pin: &Pin,
+        horizon: u64,
         inputs: Vec<PackInfo>,
     ) -> Result<CompactionOutcome, LogError> {
         let m = pin.manifest();
+        // A pending job resolves its matches live at its cut from the payloads (VG5).
+        let through = m
+            .visibility
+            .pending_jobs
+            .iter()
+            .map(|j| j.snapshot_cut)
+            .fold(horizon, u64::min);
         let working = PackBuilder::working_bytes(&self.config.pack);
         // Check the fixed buffers fit before the writer seals for output ids.
         if !self.pool.try_hold(working) {
@@ -535,7 +569,7 @@ impl Compactor {
         );
         let staged = self.shared.manifests.stage(&ids);
         let oldest = m.packs.first().map(|p| p.pack_id) == inputs.first().map(|p| p.pack_id);
-        let result = self.write_outputs(&inputs, &ids, oldest, working);
+        let result = self.write_outputs(&inputs, &ids, oldest, through, working);
         self.pool.try_hold(0);
         let (outputs, unused, mut report) = match result {
             Ok(done) => done,
@@ -629,6 +663,7 @@ impl Compactor {
         inputs: &[PackInfo],
         ids: &[u64],
         oldest: bool,
+        through: u64,
         working: u64,
     ) -> Result<(Vec<pack::Built>, Vec<u64>, CompactionReport), Stop> {
         let shared = &*self.shared;
@@ -690,7 +725,7 @@ impl Compactor {
                         RecordKind::Put => {
                             report.puts_in += 1;
                             let pk = frame.pk.ok_or_else(|| malformed(&path, at as u64))?;
-                            if self.is_current(pk, origin, frame.seq)? {
+                            if self.keeps(pk, origin, frame.seq, through)? {
                                 out.keep(&mut start, &frame, FrameKind::Put)?;
                                 batch_kept = true;
                             } else {

@@ -1,0 +1,1101 @@
+//! Visibility generations and Delete jobs: the generation excludes exactly the dead Revisions
+//! the log has killed, a Delete job removes exactly the matches live at its snapshot cut and
+//! becomes visible at once, pinned views keep their generation, and get honors completed jobs.
+mod common;
+use ciborium::Value;
+use common::derived::*;
+use common::search::*;
+use common::*;
+use proptest::prelude::*;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use thoth_engine::config::EngineConfig;
+use thoth_engine::log::{AppendError, LogError, Shard, RESERVED_OP_ID_PREFIX};
+use thoth_engine::search::{Filter, FilterValue, Query, Searcher};
+use thoth_engine::visibility::{
+    submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
+};
+use thoth_format::{encode_payload, DocKey, PayloadEncoding, Put, RecordBody};
+
+/// Small steps, runs, chunks and blocks, so a few dozen mutations use every path.
+fn config() -> EngineConfig {
+    let mut c = search_config(64);
+    c.visibility.step_records = 7;
+    c.visibility.consolidate_at_runs = 3;
+    c.visibility.delete_chunk_keys = 3;
+    c.visibility.run_block_keys = 2;
+    c.validate().unwrap();
+    c
+}
+
+fn doc(pk: &str, tag: &str) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: pk.into(),
+        vectors: vec![],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[
+            (BODY, Value::Text(format!("fox {pk}"))),
+            (TAG, Value::Text(tag.into())),
+        ]),
+    })
+}
+
+fn red() -> Filter {
+    Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text("red".into()),
+    }
+}
+
+/// Steps until idle or waiting; returns the steps.
+fn run(w: &mut VisibilityWorker, shard: &Shard) -> Vec<VisibilityStep> {
+    let mut steps = Vec::new();
+    loop {
+        let s = w.step(shard).unwrap();
+        let stop = s == VisibilityStep::Idle;
+        steps.push(s);
+        if stop {
+            return steps;
+        }
+    }
+}
+
+/// Every Put the log holds, and whether the PK directory names it.
+fn puts(shard: &Shard) -> Vec<(DocKey, bool)> {
+    puts_through(shard, u64::MAX)
+        .into_iter()
+        .map(|(seq, p)| {
+            let key = DocKey {
+                origin_shard_id: IDENTITY.shard_id,
+                put_seq: seq,
+            };
+            let current = shard.get(&p.pk).unwrap().map(|r| r.doc_key) == Some(key);
+            (key, current)
+        })
+        .collect()
+}
+
+fn visible(shard: &Shard, keys: impl IntoIterator<Item = DocKey>) -> BTreeSet<DocKey> {
+    let view = shard.search_view();
+    keys.into_iter()
+        .filter(|k| view.is_current(*k).unwrap())
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Put(u8),
+    Delete(u8),
+    Seal,
+    Step,
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        6 => (0u8..8).prop_map(Op::Put),
+        2 => (0u8..8).prop_map(Op::Delete),
+        1 => Just(Op::Seal),
+        2 => Just(Op::Step),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 16, ..ProptestConfig::default() })]
+
+    /// After the worker catches up, the generation excludes exactly the Revisions the PK
+    /// directory no longer names; steps interleaved with mutations, restarts and
+    /// consolidations never change that.
+    #[test]
+    fn the_generation_excludes_exactly_the_dead_revisions(ops in proptest::collection::vec(op(), 1..60)) {
+        let h = harness_with(config());
+        let shard = h.open_real();
+        let mut w = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+        for (i, op) in ops.iter().enumerate() {
+            match op {
+                Op::Put(k) => { append(&shard, &format!("op-{i}"), vec![doc(&format!("pk-{k}"), "red")]).unwrap(); }
+                Op::Delete(k) => { append(&shard, &format!("op-{i}"), vec![delete(&format!("pk-{k}"))]).unwrap(); }
+                // Sealing an empty log has nothing to wait for.
+                Op::Seal if shard.committed_seq() > 0 => seal_now(&h, &shard),
+                Op::Seal => {}
+                Op::Step => {
+                    w.step(&shard).unwrap();
+                    // A restart recovers the worker from the manifest and its directory.
+                    w = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+                }
+            }
+        }
+        // Nothing past the Segments is consumed yet; index everything, then catch up.
+        if shard.committed_seq() > 0 {
+            seal_now(&h, &shard);
+        }
+        let s = searcher(&h, &shard);
+        derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+        run(&mut w, &shard);
+        let all = puts(&shard);
+        let live: BTreeSet<DocKey> = all.iter().filter(|(_, c)| *c).map(|(k, _)| *k).collect();
+        prop_assert_eq!(visible(&shard, all.iter().map(|(k, _)| *k)), live);
+        let v = shard.pin().manifest().visibility.clone();
+        prop_assert!(v.direct.runs.len() < h.config.visibility.consolidate_at_runs as usize);
+    }
+}
+
+struct Setup {
+    h: Harness,
+    shard: Shard,
+    searcher: Arc<Searcher>,
+}
+
+fn setup() -> Setup {
+    let h = harness_with(config());
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    Setup { h, shard, searcher }
+}
+
+impl Setup {
+    /// Runs the worker to idle with no job pending, then indexes everything and runs it
+    /// again, so deferred exclusions of upserts activate too.
+    fn finish(&self, w: &mut VisibilityWorker) -> Vec<VisibilityStep> {
+        let mut steps = run(w, &self.shard);
+        assert!(
+            self.shard
+                .pin()
+                .manifest()
+                .visibility
+                .pending_jobs
+                .is_empty(),
+            "a job never completed: {steps:?}"
+        );
+        self.index();
+        steps.extend(run(w, &self.shard));
+        steps
+    }
+
+    /// Seals and builds Segments; the visibility worker is left alone.
+    fn index(&self) {
+        seal_now(&self.h, &self.shard);
+        let mut d = deriver_for(&self.h, &self.shard, &self.searcher);
+        while d.step().unwrap() != thoth_engine::derived::Step::Idle {}
+    }
+
+    fn worker(&self) -> VisibilityWorker {
+        VisibilityWorker::new(
+            &self.shard,
+            Some(Arc::clone(&self.searcher)),
+            self.h.config.clone(),
+        )
+        .unwrap()
+    }
+
+    fn submit(&self, job: u64, f: &Filter) -> u64 {
+        block_on(submit_delete_job(&self.shard, &self.h.config, job, f))
+            .unwrap()
+            .last_seq
+    }
+
+    fn search_all(&self) -> Vec<DocKey> {
+        let q = Query {
+            top_k: 1000,
+            ..Default::default()
+        };
+        self.searcher
+            .search(&self.shard.search_view(), &q)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|h| h.doc_key)
+            .collect()
+    }
+}
+
+#[test]
+fn a_delete_job_removes_exactly_the_matches_live_at_its_cut_and_shows_at_once() {
+    let s = setup();
+    // pk-0..9: even ones red. pk-1 is superseded red before the cut; pk-2 deleted by id.
+    let docs: Vec<RecordBody> = (0..10)
+        .map(|i| doc(&format!("pk-{i}"), if i % 2 == 0 { "red" } else { "blue" }))
+        .collect();
+    append(&s.shard, "a", docs).unwrap();
+    append(&s.shard, "b", vec![doc("pk-1", "red"), delete("pk-2")]).unwrap();
+    s.index();
+    let cut = s.shard.committed_seq();
+    // Red and live at the cut: pk-0, pk-4, pk-6, pk-8 and pk-1's second Revision.
+    let at_cut = |pk: &str| s.shard.get(pk.as_bytes()).unwrap().unwrap().doc_key;
+    let deleted: BTreeSet<DocKey> = ["pk-0", "pk-1", "pk-6", "pk-8"].map(at_cut).into();
+    let submitted = s.submit(7, &red());
+    // After the cut: pk-11 red is new, pk-4 is upserted (its red Revision is dead now).
+    append(
+        &s.shard,
+        "c",
+        vec![doc("pk-11", "red"), doc("pk-4", "blue")],
+    )
+    .unwrap();
+    s.index();
+    let mut w = s.worker();
+    // Let the generation consume the log first; resolution starts once it has.
+    let mut first = w.step(&s.shard).unwrap();
+    while matches!(
+        first,
+        VisibilityStep::Applied { .. } | VisibilityStep::Activated | VisibilityStep::Consolidated
+    ) {
+        first = w.step(&s.shard).unwrap();
+    }
+    assert!(
+        matches!(first, VisibilityStep::Resolved { .. }),
+        "{first:?}"
+    );
+    let before = s.search_all();
+    let mut chunks = 1;
+    for _ in 0..50 {
+        match w.step(&s.shard).unwrap() {
+            VisibilityStep::Resolved { keys, .. } => {
+                chunks += 1;
+                assert!(keys <= 3);
+                // Chunks are logged, and indexing lets the worker consume them, but none is
+                // visible before the job completes.
+                assert_eq!(s.search_all(), before, "no partial job is visible");
+                s.index();
+                assert_eq!(s.search_all(), before, "no partial job is visible");
+            }
+            VisibilityStep::Idle => break,
+            _ => {}
+        }
+    }
+    assert!(chunks >= 2, "{chunks} chunks");
+    let v = s.shard.pin().manifest().visibility.clone();
+    assert_eq!(v.completed_jobs, [7]);
+    assert!(v.pending_jobs.is_empty());
+    // pk-4's red Revision was live at the cut but is dead now: the job leaves it alone.
+    let after: BTreeSet<DocKey> = s.search_all().into_iter().collect();
+    for k in &deleted {
+        assert!(!after.contains(k), "{k:?} deleted");
+    }
+    assert!(
+        after.len() + deleted.len() == before.len(),
+        "{before:?} -> {after:?}"
+    );
+    for pk in ["pk-0", "pk-1", "pk-6", "pk-8"] {
+        assert!(
+            s.shard.get(pk.as_bytes()).unwrap().is_none(),
+            "{pk} is deleted for get too"
+        );
+    }
+    for pk in ["pk-11", "pk-4", "pk-3"] {
+        assert!(
+            s.shard.get(pk.as_bytes()).unwrap().is_some(),
+            "{pk} survives"
+        );
+    }
+    assert!(submitted > cut);
+    // A Revision put after the cut with the same key survives a later job's predecessor too.
+    append(&s.shard, "d", vec![doc("pk-0", "red")]).unwrap();
+    s.finish(&mut w);
+    assert!(
+        s.shard.get(b"pk-0").unwrap().is_some(),
+        "a re-put after the job is live"
+    );
+    assert!(s
+        .search_all()
+        .iter()
+        .any(|k| s.shard.get(b"pk-0").unwrap().unwrap().doc_key == *k));
+}
+
+#[test]
+fn a_delete_job_completes_while_the_deriver_is_paused_and_a_pinned_view_keeps_its_generation() {
+    let s = setup();
+    append(&s.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    s.index();
+    // The Deriver stops here: the rest is in no Segment, sealed or not.
+    append(&s.shard, "b", vec![doc("pk-c", "red"), doc("pk-d", "red")]).unwrap();
+    seal_now(&s.h, &s.shard);
+    append(&s.shard, "c", vec![doc("pk-e", "red")]).unwrap();
+    let pinned = s.shard.search_view();
+    let first = block_on(submit_delete_job(&s.shard, &s.h.config, 1, &red())).unwrap();
+    let mut w = s.worker();
+    let steps = run(&mut w, &s.shard);
+    assert!(
+        steps
+            .iter()
+            .any(|st| matches!(st, VisibilityStep::Resolving { job_id: 1 })),
+        "{steps:?}"
+    );
+    let v = s.shard.pin().manifest().visibility.clone();
+    assert_eq!(v.completed_jobs, [1], "no indexing needed");
+    for pk in ["pk-a", "pk-c", "pk-d", "pk-e"] {
+        assert!(
+            s.shard.get(pk.as_bytes()).unwrap().is_none(),
+            "{pk} deleted"
+        );
+    }
+    assert!(s.shard.get(b"pk-b").unwrap().is_some());
+    let red_key = puts(&s.shard)[0].0;
+    assert!(
+        pinned.is_current(red_key).unwrap(),
+        "the pinned view predates the job"
+    );
+    assert!(!s.shard.search_view().is_current(red_key).unwrap());
+    // Once indexed, search agrees.
+    s.index();
+    let hits = s.search_all();
+    assert_eq!(hits.len(), 1, "only pk-b: {hits:?}");
+    // A retry after other commits is the same command: its first outcome, nothing appended.
+    let committed = s.shard.committed_seq();
+    let again = block_on(submit_delete_job(&s.shard, &s.h.config, 1, &red())).unwrap();
+    assert_eq!(again, first);
+    assert_eq!(s.shard.committed_seq(), committed);
+    // The same job id with another filter is an Op id conflict, no job.
+    let again = block_on(submit_delete_job(
+        &s.shard,
+        &s.h.config,
+        1,
+        &Filter::Not(Box::new(red())),
+    ));
+    assert!(
+        matches!(
+            again,
+            Err(VisibilityError::Append(
+                thoth_engine::log::AppendError::OpIdConflict
+            ))
+        ),
+        "{again:?}"
+    );
+    s.finish(&mut w);
+    assert_eq!(s.shard.pin().manifest().visibility.completed_jobs, [1]);
+}
+
+/// Resolves job 1 (red, or a number at most 4) over the same mutations, with `indexed`
+/// Batches indexed first and `searcher` deciding whether filter indexes answer at all;
+/// returns the job's resolved keys.
+fn resolve_with(indexed: usize, with_searcher: bool) -> BTreeSet<DocKey> {
+    let s = setup();
+    let docs = |base: usize| -> Vec<RecordBody> {
+        (base..base + 6)
+            .map(|i| {
+                RecordBody::Put(Put {
+                    pk: format!("pk-{}", i % 9).into_bytes(),
+                    vectors: vec![],
+                    payload_encoding: PayloadEncoding::Cbor,
+                    payload: encode_payload(&[
+                        (TAG, Value::Text(["red", "blue", "green"][i % 3].into())),
+                        (NUM, Value::Integer(((i % 7) as i64).into())),
+                    ]),
+                })
+            })
+            .collect()
+    };
+    for b in 0..4 {
+        append(&s.shard, &format!("b-{b}"), docs(b * 5)).unwrap();
+        if b < indexed {
+            s.index();
+        }
+    }
+    let f = Filter::Or(vec![
+        red(),
+        Filter::Range {
+            field_id: NUM,
+            lower: std::ops::Bound::Unbounded,
+            upper: std::ops::Bound::Included(thoth_engine::search::Number::Int(1)),
+        },
+    ]);
+    s.submit(1, &f);
+    let searcher = with_searcher.then(|| Arc::clone(&s.searcher));
+    let mut w = VisibilityWorker::new(&s.shard, searcher, s.h.config.clone()).unwrap();
+    run(&mut w, &s.shard);
+    assert_eq!(s.shard.pin().manifest().visibility.completed_jobs, [1]);
+    // A job's keys: the log's current Revisions the generation excludes.
+    let mut latest = std::collections::HashMap::new();
+    s.shard
+        .replay(1, |r| match &r.body {
+            RecordBody::Put(p) => {
+                latest.insert(p.pk.clone(), r.seq);
+            }
+            RecordBody::DeleteById { pk } => {
+                latest.remove(pk);
+            }
+            _ => {}
+        })
+        .unwrap();
+    let view = s.shard.search_view();
+    latest
+        .into_values()
+        .map(|seq| DocKey {
+            origin_shard_id: IDENTITY.shard_id,
+            put_seq: seq,
+        })
+        .filter(|k| !view.is_current(*k).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_job_resolves_the_same_keys_through_indexes_an_uncovered_tail_or_payloads_alone() {
+    let all_indexed = resolve_with(4, true);
+    assert!(!all_indexed.is_empty());
+    assert_eq!(
+        resolve_with(2, true),
+        all_indexed,
+        "a Segment and an uncovered tail"
+    );
+    assert_eq!(resolve_with(0, true), all_indexed, "nothing indexed");
+    assert_eq!(
+        resolve_with(4, false),
+        all_indexed,
+        "no filter indexes: payloads"
+    );
+    // A Searcher without the filter's definitions resolves through the payloads too.
+    let s = setup();
+    append(&s.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    s.index();
+    s.submit(1, &red());
+    let bare = Arc::new(Searcher::new(&s.shard, vec![], &s.h.config).unwrap());
+    let mut w = VisibilityWorker::new(&s.shard, Some(bare), s.h.config.clone()).unwrap();
+    run(&mut w, &s.shard);
+    assert!(s.shard.get(b"pk-a").unwrap().is_none());
+    // A worker of another Shard is refused.
+    let other_h = harness_with(config());
+    let other_shard = other_h.open_real();
+    assert!(matches!(
+        w.step(&other_shard),
+        Err(VisibilityError::OtherShard)
+    ));
+}
+
+#[test]
+fn runs_consolidate_into_the_base_and_reads_see_the_same_exclusions() {
+    let s = setup();
+    for i in 0..12 {
+        append(
+            &s.shard,
+            &format!("op-{i}"),
+            vec![doc(&format!("pk-{}", i % 3), "red")],
+        )
+        .unwrap();
+        s.index();
+        let mut w = VisibilityWorker::new(&s.shard, None, s.h.config.clone()).unwrap();
+        w.step(&s.shard).unwrap();
+    }
+    let mut w = s.worker();
+    let steps = run(&mut w, &s.shard);
+    let v = s.shard.pin().manifest().visibility.clone();
+    assert!(v.direct.base.is_some(), "{steps:?}");
+    assert!(v.direct.runs.len() < 3);
+    let all = puts(&s.shard);
+    let live: BTreeSet<DocKey> = all.iter().filter(|(_, c)| *c).map(|(k, _)| *k).collect();
+    assert_eq!(live.len(), 3);
+    assert_eq!(visible(&s.shard, all.iter().map(|(k, _)| *k)), live);
+    // Old run files go once no manifest references them.
+    s.shard.publish(Default::default()).unwrap();
+    s.shard.publish(Default::default()).unwrap();
+    s.shard.gc().unwrap();
+    let names: Vec<String> = std::fs::read_dir(s.h.root.join("visibility"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let listed: Vec<String> = v.files().map(|r| r.path()).collect();
+    for n in names {
+        assert!(
+            listed.contains(&format!("visibility/{n}")),
+            "{n} left behind"
+        );
+    }
+}
+
+#[test]
+fn compaction_dropping_dead_puts_keeps_the_generation_and_search_correct() {
+    let s = setup();
+    for round in 0..3 {
+        let batch: Vec<RecordBody> = (0..6).map(|i| doc(&format!("pk-{i}"), "red")).collect();
+        append(&s.shard, &format!("op-{round}"), batch).unwrap();
+        append(
+            &s.shard,
+            &format!("del-{round}"),
+            vec![delete(&format!("pk-{round}"))],
+        )
+        .unwrap();
+        s.index();
+    }
+    let mut w = s.worker();
+    run(&mut w, &s.shard);
+    let expected = s.search_all();
+    s.shard.flush_pk_directory().unwrap();
+    let inputs: Vec<u64> = s.shard.packs().iter().map(|p| p.pack_id).collect();
+    s.shard.compact_packs(&inputs).unwrap();
+    assert_eq!(
+        s.search_all(),
+        expected,
+        "dropped dead Puts stay excluded, nothing is read"
+    );
+    // The worker restarts on the compacted log and keeps going.
+    append(&s.shard, "late", vec![doc("pk-5", "blue")]).unwrap();
+    let mut w = s.worker();
+    s.finish(&mut w);
+    assert_eq!(
+        visible(&s.shard, expected.iter().copied()).len(),
+        expected.len() - 1
+    );
+}
+
+#[test]
+fn a_delete_racing_ingest_of_the_same_keys_never_deletes_a_revision_put_after_its_cut() {
+    let s = setup();
+    let docs: Vec<RecordBody> = (0..20).map(|i| doc(&format!("pk-{i}"), "red")).collect();
+    append(&s.shard, "a", docs).unwrap();
+    s.index();
+    let cut = s.submit(3, &red()) - 2;
+    let mut w = s.worker();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for round in 0..5 {
+                let batch: Vec<RecordBody> = (0..20)
+                    .filter(|i| (i + round) % 3 == 0)
+                    .map(|i| doc(&format!("pk-{i}"), "red"))
+                    .collect();
+                append(&s.shard, &format!("r-{round}"), batch).unwrap();
+            }
+        });
+        // Resolve while the writer upserts the same keys.
+        for _ in 0..20 {
+            if w.step(&s.shard).unwrap() == VisibilityStep::Idle {
+                break;
+            }
+        }
+        writer.join().unwrap();
+    });
+    s.finish(&mut w);
+    let v = s.shard.pin().manifest().visibility.clone();
+    assert_eq!(v.completed_jobs, [3]);
+    for (key, current) in puts(&s.shard) {
+        if key.put_seq > cut {
+            // Put after the cut: never the job's, so the current ones stay visible.
+            if current {
+                assert!(
+                    visible(&s.shard, [key]).contains(&key),
+                    "{key:?} put after the cut"
+                );
+            }
+        } else {
+            assert!(
+                !visible(&s.shard, [key]).contains(&key),
+                "{key:?} was live at the cut or dead"
+            );
+        }
+    }
+    for i in 0..20 {
+        let pk = format!("pk-{i}");
+        let got = s.shard.get(pk.as_bytes()).unwrap();
+        // A key upserted after the cut is back; one never upserted is deleted.
+        let upserted = (0..5).any(|round: u32| (i + round).is_multiple_of(3));
+        assert_eq!(got.is_some(), upserted, "{pk}");
+    }
+}
+
+#[test]
+fn vector_and_hybrid_search_exclude_through_the_same_generation() {
+    use thoth_engine::search::VectorQuery;
+    use thoth_engine::vector::{VectorDefinition, VectorIndex};
+    use thoth_format::{InlineVector, Metric};
+    let s = setup();
+    let docs: Vec<RecordBody> = (0..10u32)
+        .map(|i| {
+            RecordBody::Put(Put {
+                pk: format!("pk-{i}").into_bytes(),
+                vectors: vec![InlineVector {
+                    field_id: DENSE,
+                    values: vec![i as f32, 0.0, 0.0, 0.0],
+                }],
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: encode_payload(&[
+                    (BODY, Value::Text("fox".into())),
+                    (TAG, Value::Text(["red", "blue"][i as usize % 2].into())),
+                ]),
+            })
+        })
+        .collect();
+    append(&s.shard, "a", docs).unwrap();
+    s.index();
+    s.submit(1, &red());
+    let mut w = s.worker();
+    s.finish(&mut w);
+    let def = VectorDefinition {
+        definition_id: 77,
+        field_id: DENSE,
+        dims: 4,
+        metric: Metric::L2,
+    };
+    let index = VectorIndex::open(&s.shard, def, &s.h.config).unwrap();
+    let view = s.shard.search_view();
+    let nearest = index.search(&view, &[0.0; 4], 10).unwrap().hits;
+    assert_eq!(nearest.len(), 5, "only the blue ones: {nearest:?}");
+    let hybrid = Query {
+        text: Some(thoth_engine::search::TextQuery {
+            text: "fox".into(),
+            fields: vec![thoth_engine::search::FieldBoost {
+                field_id: BODY,
+                boost: 1.0,
+            }],
+        }),
+        vector: Some(VectorQuery {
+            index,
+            vector: vec![0.0; 4],
+        }),
+        top_k: 10,
+        ..Default::default()
+    };
+    let hits = s.searcher.search(&view, &hybrid).unwrap().hits;
+    assert_eq!(hits.len(), 5);
+    assert!(hits.iter().all(|h| view.is_current(h.doc_key).unwrap()));
+}
+
+#[test]
+fn when_deleted_candidates_dominate_search_probes_on_or_says_it_is_incomplete() {
+    use thoth_engine::search::{FieldBoost, TextQuery, VectorQuery};
+    use thoth_engine::vector::{VectorDefinition, VectorIndex};
+    use thoth_format::{InlineVector, Metric};
+    let mut c = config();
+    c.vector.ivf_list_count = 4;
+    c.vector.nprobe = 1;
+    c.vector.training_sample_vectors = 4096;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    let s = Setup { h, shard, searcher };
+    // Four tight clusters of 20; cluster 0 is mostly red, the rest blue.
+    let docs: Vec<RecordBody> = (0..80u32)
+        .map(|i| {
+            let (cluster, j) = (i / 20, i % 20);
+            let base = cluster as f32 * 100.0;
+            let tag = if cluster == 0 && j >= 3 {
+                "red"
+            } else {
+                "blue"
+            };
+            RecordBody::Put(Put {
+                pk: format!("pk-{i}").into_bytes(),
+                vectors: vec![InlineVector {
+                    field_id: DENSE,
+                    values: vec![base + j as f32 * 0.01, base, 0.0, 0.0],
+                }],
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: encode_payload(&[
+                    (BODY, Value::Text("fox".into())),
+                    (TAG, Value::Text(tag.into())),
+                ]),
+            })
+        })
+        .collect();
+    append(&s.shard, "a", docs).unwrap();
+    s.index();
+    let def = VectorDefinition {
+        definition_id: 77,
+        field_id: DENSE,
+        dims: 4,
+        metric: Metric::L2,
+    };
+    let index = VectorIndex::open(&s.shard, def, &s.h.config).unwrap();
+    let vq = |k| Query {
+        vector: Some(VectorQuery {
+            index: index.clone(),
+            vector: vec![0.0; 4],
+        }),
+        top_k: k,
+        ..Default::default()
+    };
+    // Exact segments, a filter keeping 3 of cluster 0's 20 nearest: the filter is pushed down
+    // (V7), so the search reaches the next cluster's blues without widening and is complete.
+    let blue = Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text("blue".into()),
+    };
+    let filtered = Query {
+        filter: Some(blue),
+        ..vq(5)
+    };
+    let r = s
+        .searcher
+        .search(&s.shard.search_view(), &filtered)
+        .unwrap();
+    assert_eq!((r.hits.len(), r.incomplete), (5, false));
+    // Delete cluster 0's red documents (17 of its 20) and index the deletes.
+    s.submit(1, &red());
+    let mut w = s.worker();
+    s.finish(&mut w);
+    // BM25 visits every candidate: fewer hits than asked is everything, never incomplete.
+    let fox = Query {
+        text: Some(TextQuery {
+            text: "fox".into(),
+            fields: vec![FieldBoost {
+                field_id: BODY,
+                boost: 1.0,
+            }],
+        }),
+        top_k: 1000,
+        ..Default::default()
+    };
+    let r = s.searcher.search(&s.shard.search_view(), &fox).unwrap();
+    assert_eq!(r.hits.len(), 63);
+    assert!(!r.incomplete);
+    // IVF with one probed list: cluster 0's list now holds 3 live documents.
+    let cb = index
+        .train(
+            &s.shard,
+            &thoth_engine::derived::IndexBuildPool::new(&s.h.config),
+        )
+        .unwrap();
+    index.install(&s.shard, cb).unwrap();
+    let mut d = thoth_engine::derived::Deriver::new(
+        &s.shard,
+        thoth_engine::derived::IndexBuildPool::new(&s.h.config),
+        vec![Arc::new(index.clone())],
+        s.h.config.clone(),
+    )
+    .unwrap();
+    while d.step().unwrap() != thoth_engine::derived::Step::Idle {}
+    let r = s.searcher.search(&s.shard.search_view(), &vq(5)).unwrap();
+    assert!(
+        r.hits.len() == 5 || r.incomplete,
+        "fewer than k is flagged: {} hits, incomplete {}",
+        r.hits.len(),
+        r.incomplete
+    );
+    assert!(r
+        .hits
+        .iter()
+        .all(|h| s.shard.search_view().is_current(h.doc_key).unwrap()));
+}
+
+#[test]
+fn coverage_between_two_upserts_of_one_step_excludes_exactly_the_covered_ones_predecessor() {
+    let mut c = config();
+    c.visibility.step_records = 100;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    let key = |seq| DocKey {
+        origin_shard_id: IDENTITY.shard_id,
+        put_seq: seq,
+    };
+    let old = append(
+        &t.shard,
+        "old",
+        vec![doc("pk-a", "red"), doc("pk-b", "red")],
+    )
+    .unwrap();
+    t.index();
+    let new_a = append(&t.shard, "new-a", vec![doc("pk-a", "blue")]).unwrap();
+    // Sealed, so the Segments can reach pk-a's upsert and not pk-b's.
+    seal_now(&t.h, &t.shard);
+    let new_b = append(&t.shard, "new-b", vec![doc("pk-b", "blue")]).unwrap();
+    let mut w = t.worker();
+    // One step consumes both upserts while no Segment covers either: one deferred run.
+    run(&mut w, &t.shard);
+    assert_eq!(t.shard.pin().manifest().visibility.deferred.len(), 1);
+    // A batch's Puts follow its opening marker.
+    let (a0, b0) = (key(old.first_seq + 1), key(old.first_seq + 2));
+    let (a1, b1) = (key(new_a.first_seq + 1), key(new_b.first_seq + 1));
+    let mut all = t.search_all();
+    all.sort();
+    assert_eq!(
+        all,
+        [a0, b0],
+        "upserts no Segment covers keep the old Revisions"
+    );
+    let mut d = deriver_for(&t.h, &t.shard, &t.searcher);
+    while d.step().unwrap() != thoth_engine::derived::Step::Idle {}
+    let coverage = t.shard.pin().manifest().segment_coverage();
+    assert!((a1.put_seq..b1.put_seq).contains(&coverage), "{coverage}");
+    // pk-a's new Revision is indexed, so its old one is out; pk-b keeps its old one. No step
+    // ran since: the view alone decides, and each key shows once.
+    let mut all = t.search_all();
+    all.sort();
+    assert_eq!(all, [b0, a1]);
+    t.index();
+    let mut all = t.search_all();
+    all.sort();
+    assert_eq!(all, [a1, b1]);
+}
+
+impl Setup {
+    fn key(&self, pk: &str) -> DocKey {
+        self.shard.get(pk.as_bytes()).unwrap().unwrap().doc_key
+    }
+
+    fn search_latest(&self) -> Vec<DocKey> {
+        let q = Query {
+            top_k: 1000,
+            ..Default::default()
+        };
+        self.searcher
+            .search(&self.shard.search_view_latest(), &q)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|h| h.doc_key)
+            .collect()
+    }
+}
+
+#[test]
+fn a_delete_by_id_after_an_upsert_no_segment_covers_hides_every_revision_at_once() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "red")]).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    let a1 = t.key("pk-a");
+    assert!(t.search_all().contains(&a1));
+    // In one step, and across steps: A2 uncovered defers A1; deleting the key excludes both.
+    append(
+        &t.shard,
+        "b",
+        vec![doc("pk-a", "blue"), doc("pk-a", "green")],
+    )
+    .unwrap();
+    run(&mut w, &t.shard);
+    append(&t.shard, "c", vec![delete("pk-a")]).unwrap();
+    run(&mut w, &t.shard);
+    assert!(t.shard.get(b"pk-a").unwrap().is_none());
+    assert!(!t.search_latest().contains(&a1));
+    assert!(
+        !t.search_all().contains(&a1),
+        "a deleted key shows its old Revision in a Snapshot search"
+    );
+    // A reopened worker replays nothing new and keeps it so; indexing changes nothing.
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    t.finish(&mut w);
+    assert_eq!(t.search_all(), [t.key("pk-b")]);
+}
+
+#[test]
+fn a_job_match_upserted_after_the_cut_is_excluded_once_the_job_completes() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    let a1 = t.key("pk-a");
+    t.submit(9, &red());
+    append(&t.shard, "b", vec![doc("pk-a", "blue")]).unwrap();
+    run(&mut w, &t.shard);
+    assert_eq!(t.shard.pin().manifest().visibility.completed_jobs, [9]);
+    let a2 = t.key("pk-a");
+    let all = t.search_all();
+    assert!(
+        !all.contains(&a1),
+        "the job's match, red and live at its cut, shows after the job completed: {all:?}"
+    );
+    t.index();
+    run(&mut w, &t.shard);
+    let mut all = t.search_all();
+    all.sort();
+    let mut want = [a2, t.key("pk-b")];
+    want.sort();
+    assert_eq!(all, want, "the re-put after the cut is not the job's");
+}
+
+#[test]
+fn payload_resolution_never_passes_the_cut() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    t.index();
+    let mut w = VisibilityWorker::new(&t.shard, None, t.h.config.clone()).unwrap();
+    run(&mut w, &t.shard);
+    t.submit(3, &red());
+    append(&t.shard, "b", vec![doc("pk-b", "red")]).unwrap();
+    run(&mut w, &t.shard);
+    assert_eq!(t.shard.pin().manifest().visibility.completed_jobs, [3]);
+    assert!(
+        t.shard.get(b"pk-a").unwrap().is_none(),
+        "pk-a was the job's"
+    );
+    assert!(
+        t.shard.get(b"pk-b").unwrap().is_some(),
+        "pk-b was put after the cut"
+    );
+    t.index();
+    run(&mut w, &t.shard);
+    assert_eq!(t.search_all(), [t.key("pk-b")], "pk-b shows once indexed");
+}
+
+/// Review D3: compaction keeps every Put the visibility worker has not durably consumed, so a
+/// lagging worker, or one replaying after a crash, still reads each Put it must exclude.
+#[test]
+fn compaction_never_drops_puts_the_visibility_worker_has_not_durably_consumed() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "red")]).unwrap();
+    t.index();
+    let a1 = t.key("pk-a");
+    // A2 kills A1 and the PK directory durably says so, but the worker has consumed neither.
+    append(&t.shard, "b", vec![doc("pk-a", "blue")]).unwrap();
+    t.index();
+    t.shard.flush_pk_directory().unwrap();
+    let a2 = t.key("pk-a");
+    let packs: Vec<u64> = t.shard.packs().iter().map(|p| p.pack_id).collect();
+    assert!(
+        matches!(
+            t.shard.compact_packs(&packs),
+            Err(LogError::CompactionRefused(_))
+        ),
+        "A1 is dead by the PK directory, but the worker has yet to read it"
+    );
+    let mut w = t.worker();
+    t.finish(&mut w);
+    let want = BTreeSet::from([a2, t.key("pk-b")]);
+    assert_eq!(t.search_all().into_iter().collect::<BTreeSet<_>>(), want);
+    assert!(!visible(&t.shard, [a1]).contains(&a1));
+    // Consumed durably: now compaction may drop A1, and nothing changes.
+    t.shard.compact_packs(&packs).unwrap();
+    assert_eq!(t.search_all().into_iter().collect::<BTreeSet<_>>(), want);
+}
+
+fn tagged(tag: &str) -> Filter {
+    Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text(tag.into()),
+    }
+}
+
+/// Review M3: client Batches cannot take the engine's Op id prefix, so a client Op id named
+/// like a job's append neither dedupes onto it nor stalls the job.
+#[test]
+fn client_batches_may_not_take_the_engines_op_id_prefix() {
+    let t = setup();
+    let reserved = [RESERVED_OP_ID_PREFIX, b"delete-job-1"].concat();
+    assert!(matches!(
+        block_on(t.shard.append_batch(reserved, vec![doc("pk-a", "red")])),
+        Err(AppendError::ReservedOpId)
+    ));
+    append(&t.shard, "delete-job-1", vec![doc("pk-a", "red")]).unwrap();
+    append(&t.shard, "delete-job-1-done", vec![doc("pk-b", "blue")]).unwrap();
+    t.submit(1, &red());
+    let mut w = t.worker();
+    t.finish(&mut w);
+    assert_eq!(t.search_all(), [t.key("pk-b")]);
+}
+
+/// Review M2: the cut is the Seq just before the command, so a retry after other commits is
+/// the same Batch and returns the first Ack; another filter under the job id is a conflict.
+#[test]
+fn a_delete_job_retried_after_other_commits_returns_its_first_ack() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    let submit = |f: &Filter| block_on(submit_delete_job(&t.shard, &t.h.config, 7, f));
+    let first = submit(&red()).unwrap();
+    append(&t.shard, "b", vec![doc("pk-b", "red")]).unwrap();
+    assert_eq!(submit(&red()).unwrap(), first);
+    assert!(submit(&tagged("blue")).is_err());
+    let mut w = t.worker();
+    t.finish(&mut w);
+    assert_eq!(
+        t.search_all(),
+        [t.key("pk-b")],
+        "pk-b came after the command"
+    );
+}
+
+/// Review M4: a job whose predicate the worker can no longer read is aborted, never resolved
+/// and never blocking: the jobs after it run.
+#[test]
+fn a_job_whose_predicate_no_longer_decodes_aborts_and_the_next_job_runs() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.submit(1, &Filter::Or(vec![red(), tagged("blue")]));
+    t.submit(2, &red());
+    let mut tight = t.h.config.clone();
+    tight.text_index.max_filter_leaves = 1;
+    tight.validate().unwrap();
+    let mut w = VisibilityWorker::new(&t.shard, Some(Arc::clone(&t.searcher)), tight).unwrap();
+    let steps = t.finish(&mut w);
+    assert!(
+        steps
+            .iter()
+            .any(|s| matches!(s, VisibilityStep::Aborted { job_id: 1, .. })),
+        "{steps:?}"
+    );
+    assert_eq!(t.search_all(), [t.key("pk-b")], "job 1 deleted nothing");
+}
+
+/// pk-a X1 (red) is consumed; a Delete job on red is submitted, then X2 (blue) supersedes X1,
+/// sealed and unindexed. With `consumed` the worker consumes the job and X2 before the
+/// compaction, else the compaction runs first. The worker has no Searcher, so the job resolves
+/// from the payloads: X1's Put must survive the compaction for the job to find it.
+fn job_match_across_a_compaction(compact: bool, consumed: bool) -> (Vec<DocKey>, DocKey) {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.index();
+    let x1 = t.key("pk-a");
+    let mut w = VisibilityWorker::new(&t.shard, None, t.h.config.clone()).unwrap();
+    run(&mut w, &t.shard);
+    t.submit(9, &red());
+    append(&t.shard, "b", vec![doc("pk-a", "blue")]).unwrap();
+    seal_now(&t.h, &t.shard);
+    if consumed {
+        // Consume the log, the job command included, but stop before resolving.
+        let caught_up = |t: &Setup| {
+            t.shard.committed_seq() <= t.shard.pin().manifest().derived_checkpoints.visibility_seq
+        };
+        while !caught_up(&t) {
+            w.step(&t.shard).unwrap();
+        }
+        assert_eq!(t.shard.pin().manifest().visibility.pending_jobs.len(), 1);
+    }
+    if compact {
+        t.shard.flush_pk_directory().unwrap();
+        let first = t.shard.packs()[0].clone();
+        assert!(first.last_seq >= x1.put_seq, "{first:?}");
+        t.shard.compact_packs(&[first.pack_id]).unwrap();
+    }
+    run(&mut w, &t.shard);
+    assert!(t.shard.pin().manifest().visibility.pending_jobs.is_empty());
+    (t.search_all(), x1)
+}
+
+#[test]
+fn a_delete_job_finds_its_match_without_a_compaction() {
+    let (all, x1) = job_match_across_a_compaction(false, true);
+    assert!(!all.contains(&x1), "{all:?}");
+}
+
+#[test]
+fn compaction_keeps_a_put_a_pending_delete_job_resolves_from_the_payloads() {
+    let (all, x1) = job_match_across_a_compaction(true, true);
+    assert!(!all.contains(&x1), "the job's match shows: {all:?}");
+}
+
+#[test]
+fn compaction_keeps_a_put_a_delete_job_not_yet_consumed_resolves_from_the_payloads() {
+    let (all, x1) = job_match_across_a_compaction(true, false);
+    assert!(!all.contains(&x1), "the job's match shows: {all:?}");
+}
+
+/// A chain A1 -> A2 -> A3 of upserts, built across worker restarts (the chain round-trips
+/// through `vis`), then a DeleteById hides every Revision at once (D1).
+#[test]
+fn a_delete_by_id_hides_a_chain_of_deferred_upserts_built_across_restarts() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "red")]).unwrap();
+    t.index();
+    let a1 = t.key("pk-a");
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    append(&t.shard, "b", vec![doc("pk-a", "red")]).unwrap();
+    run(&mut w, &t.shard);
+    t.index();
+    run(&mut w, &t.shard);
+    let a2 = t.key("pk-a");
+    assert!(!t.search_all().contains(&a1) && t.search_all().contains(&a2));
+    let mut w = t.worker();
+    append(&t.shard, "c", vec![doc("pk-a", "red")]).unwrap();
+    run(&mut w, &t.shard);
+    assert!(
+        t.search_all().contains(&a2),
+        "still shown while its successor is uncovered"
+    );
+    append(&t.shard, "d", vec![delete("pk-a")]).unwrap();
+    run(&mut w, &t.shard);
+    assert_eq!(t.search_all(), [t.key("pk-b")]);
+    t.index();
+    run(&mut w, &t.shard);
+    assert_eq!(t.search_all(), [t.key("pk-b")]);
+}

@@ -812,7 +812,7 @@ fn compacting_one_shard_evicts_only_its_own_packs() {
     let (b_only, b_handles) = (pools(), fs_b.open_handles("pack"));
     assert!(b_only.iter().all(|&v| v > 0) && b_handles > 0);
     read_all(&a, &model_a);
-    a.flush_pk_directory().unwrap();
+    flush_for_compaction(&a, &m.config);
     match a.compact_packs(&inputs).unwrap() {
         thoth_engine::log::CompactionOutcome::Compacted(_) => {}
         other => panic!("not compacted: {other:?}"),

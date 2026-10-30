@@ -17,10 +17,12 @@
 //! its manifest pin. Visibility generations (ds2.8) replace the check.
 mod analyzer;
 mod build;
+mod codec;
 mod exec;
 mod read;
 
 pub use analyzer::{Analyzer, AnalyzerConfig, Language, ENGLISH_STOP_WORDS};
+pub use codec::{decode_filter, encode_filter};
 
 pub mod metric_names {
     /// Runs index builds spilled to disk because their entries reached half the build's memory
@@ -197,6 +199,9 @@ pub struct Freshness {
     pub manifest_id: u64,
     pub indexed_seq: u64,
     pub committed_seq: u64,
+    /// The visibility generation excludes what mutations through this Seq killed; later
+    /// kills show until the visibility worker consumes them (or with a latest-exclusions view).
+    pub visibility_seq: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -320,6 +325,24 @@ impl Searcher {
             .collect()
     }
 
+    /// The filter definitions `f` reads, by id.
+    pub(crate) fn filter_definitions(&self, f: &Filter) -> Result<Vec<u64>, SearchError> {
+        let mut ids = Vec::new();
+        let mut stack = vec![f];
+        while let Some(f) = stack.pop() {
+            match f {
+                Filter::And(fs) | Filter::Or(fs) => stack.extend(fs),
+                Filter::Not(f) => stack.push(f),
+                Filter::Eq { field_id, .. }
+                | Filter::In { field_id, .. }
+                | Filter::Range { field_id, .. } => ids.push(self.definition(*field_id, false)?.id),
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
     fn definition(&self, field_id: u16, text: bool) -> Result<&Definition, SearchError> {
         self.definitions
             .iter()
@@ -387,5 +410,61 @@ pub(crate) fn filter_value(v: &Value) -> Option<FilterValue> {
         Value::Float(f) if f.is_nan() => None,
         Value::Float(f) => Some(FilterValue::Float(if *f == 0.0 { 0.0 } else { *f })),
         _ => None,
+    }
+}
+
+/// Whether `put` matches `f`, evaluated on its payload with the filter indexes' semantics: what
+/// a Delete job resolves where no filter index covers.
+pub(crate) fn put_matches(f: &Filter, put: &Put) -> bool {
+    fn equal(a: &FilterValue, b: &FilterValue) -> bool {
+        let num = |v: &FilterValue| match *v {
+            FilterValue::Int(i) => Some(Number::Int(i)),
+            FilterValue::Float(f) => Some(Number::Float(f)),
+            _ => None,
+        };
+        match (num(a), num(b)) {
+            (Some(x), Some(y)) => x.cmp_exact(y) == Some(std::cmp::Ordering::Equal),
+            (None, None) => a == b,
+            _ => false,
+        }
+    }
+    fn inside(n: Number, lower: Bound<Number>, upper: Bound<Number>) -> bool {
+        use std::cmp::Ordering::*;
+        let lo = match lower {
+            Bound::Unbounded => true,
+            Bound::Included(x) => matches!(n.cmp_exact(x), Some(Greater | Equal)),
+            Bound::Excluded(x) => n.cmp_exact(x) == Some(Greater),
+        };
+        let hi = match upper {
+            Bound::Unbounded => true,
+            Bound::Included(x) => matches!(n.cmp_exact(x), Some(Less | Equal)),
+            Bound::Excluded(x) => n.cmp_exact(x) == Some(Less),
+        };
+        lo && hi
+    }
+    let held = |field: u16| -> Vec<FilterValue> {
+        field_values(put, field)
+            .iter()
+            .filter_map(filter_value)
+            .collect()
+    };
+    match f {
+        Filter::And(fs) => fs.iter().all(|f| put_matches(f, put)),
+        Filter::Or(fs) => fs.iter().any(|f| put_matches(f, put)),
+        Filter::Not(f) => !put_matches(f, put),
+        Filter::Eq { field_id, value } => held(*field_id).iter().any(|v| equal(v, value)),
+        Filter::In { field_id, values } => {
+            let h = held(*field_id);
+            values.iter().any(|w| h.iter().any(|v| equal(v, w)))
+        }
+        Filter::Range {
+            field_id,
+            lower,
+            upper,
+        } => held(*field_id).iter().any(|v| match *v {
+            FilterValue::Int(i) => inside(Number::Int(i), *lower, *upper),
+            FilterValue::Float(x) => inside(Number::Float(x), *lower, *upper),
+            _ => false,
+        }),
     }
 }
