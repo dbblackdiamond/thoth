@@ -269,7 +269,7 @@ fn gc_after_a_committed_seal_whose_publish_failed_keeps_the_pack() {
     assert_eq!(shard.packs().len(), 1, "open adopts the Pack");
     for (pk, payload) in &acked {
         let got = shard.get(pk.as_bytes()).unwrap().expect("acknowledged");
-        assert_eq!(&got.payload, payload.as_bytes());
+        assert_eq!(got.payload, cbor_payload(payload.as_bytes()));
     }
 }
 
@@ -421,11 +421,11 @@ fn a_publish_between_a_seals_manifest_and_its_view_swap_keeps_the_newest_pin_and
             .unwrap()
             .expect("read from the new active log")
             .payload,
-        b"in the new active log"
+        cbor_payload(b"in the new active log")
     );
     assert_eq!(
         shard.get(b"sealed").unwrap().unwrap().payload,
-        b"in the Pack"
+        cbor_payload(b"in the Pack")
     );
 
     // The pins the view let go (its own old one, and the seal's never installed) are released:

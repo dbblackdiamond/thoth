@@ -36,7 +36,7 @@ pub use index::{
 };
 pub use ivf::{l2_squared, Codebook, IvfDirectory, IvfFooter, IvfList, IvfListsWriter, Metric};
 pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
-pub use payload::{decode_payload, encode_payload};
+pub use payload::{decode_payload, encode_payload, validate_payload};
 pub use postings::{
     block_count, block_postings, decode_postings_block, decode_skip_table, encode_postings,
     skip_table_bytes, skip_table_len, Posting, PostingsWriter, SkipEntry, SKIP_ENTRY_LEN,

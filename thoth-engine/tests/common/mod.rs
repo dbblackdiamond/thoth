@@ -80,13 +80,19 @@ impl Harness {
     }
 }
 
-pub fn put(pk: &str, payload: &[u8]) -> RecordBody {
+/// A Put of `bytes`, carried as the payload's field 0 so the payload is a valid CBOR map (F8).
+pub fn put(pk: &str, bytes: &[u8]) -> RecordBody {
     RecordBody::Put(Put {
         pk: pk.as_bytes().to_vec(),
         vectors: vec![],
         payload_encoding: PayloadEncoding::Cbor,
-        payload: payload.to_vec(),
+        payload: cbor_payload(bytes),
     })
+}
+
+/// The payload [`put`] stores for `bytes`: `{0: bytes}`.
+pub fn cbor_payload(bytes: impl AsRef<[u8]>) -> Vec<u8> {
+    thoth_format::encode_payload(&[(0, ciborium::Value::Bytes(bytes.as_ref().to_vec()))])
 }
 
 pub fn delete(pk: &str) -> RecordBody {

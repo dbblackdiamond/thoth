@@ -271,7 +271,19 @@ impl VectorIndex {
             ann_bytes: metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
         };
         if let Some(info) = m.codebook(def.definition_id) {
-            d.remember(d.codebook_for(info)?);
+            match d.codebook_for(info) {
+                Ok(cb) => {
+                    d.remember(cb);
+                }
+                // Lost with its directory: the Deriver drops it from the manifest and rolls
+                // back what was built against it (R8); a retrain installs a new one.
+                Err(VectorError::Fs(crate::fs::FsError::Io(e)))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    tracing::warn!(path = info.path(), "the manifest's Codebook is missing");
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(Self(Arc::new(d)))
     }
@@ -304,12 +316,15 @@ impl VectorIndex {
         if needed > budget {
             return Err(VectorError::TrainingOverBudget { needed, budget });
         }
-        let Some(_reservation) = pool.try_reserve(budget) else {
+        // In line with the derived workers (FIFO), so queued builds cannot starve a training.
+        let wait = d.config.projection.backoff_interval;
+        let Some(_reservation) = pool.reserve_within(budget, wait, None) else {
             return Err(VectorError::BackedOff);
         };
         let view = shard.search_view();
         let m = view.manifest();
-        let version = m.codebook(d.def.definition_id).map_or(1, |c| c.version + 1);
+        // Above a lost Codebook's version too: versions only advance (V1).
+        let version = m.codebook_version_floor(d.def.definition_id) + 1;
         let mut rng = kmeans::Rng::new(d.def.definition_id ^ version.rotate_left(32));
         let mut sample = kmeans::Reservoir {
             dims,
@@ -387,12 +402,14 @@ impl VectorIndex {
             field_id: d.def.field_id,
             version: codebook.version(),
             crc32c: codebook.crc(),
+            lost: false,
         };
         let _serial = lock(&d.install);
         let installed = d
             .store
             .current()
-            .and_then(|m| m.codebook(d.def.definition_id).map(|c| c.version));
+            .map(|m| m.codebook_version_floor(d.def.definition_id))
+            .filter(|&v| v > 0);
         if installed.is_some_and(|v| v >= codebook.version()) {
             return Err(VectorError::Refused(format!(
                 "Codebook v{} does not advance the installed v{}",
