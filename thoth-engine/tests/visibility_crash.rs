@@ -468,3 +468,128 @@ fn a_visibility_directory_ahead_of_the_manifest_is_refused_never_rebuilt() {
         r.err()
     );
 }
+
+/// The Shard's own worker meets a `vis` keyspace ahead of the manifest: only a reopened Shard
+/// clears that, so it stops after one failure instead of retrying every interval (VG9).
+#[test]
+fn the_shards_worker_stops_on_a_visibility_directory_ahead_of_the_manifest() {
+    use thoth_engine::log::metric_names;
+    use thoth_engine::telemetry::Telemetry;
+    let mut c = search_config(64);
+    c.visibility.step_records = 2;
+    c.validate().unwrap();
+    let mut h = harness_with(c);
+    let shard = h.open(unsynced_fs());
+    append(
+        &shard,
+        "a",
+        (0..4).map(|i| doc(&format!("pk-{i}"), "red")).collect(),
+    )
+    .unwrap();
+    let mut w = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    w.step(&shard).unwrap();
+    let current = std::fs::read(h.root.join("CURRENT")).unwrap();
+    while w.step(&shard).unwrap() != VisibilityStep::Idle {}
+    drop((w, shard));
+    std::fs::write(h.root.join("CURRENT"), current).unwrap();
+    h.config.visibility.interval = std::time::Duration::from_millis(1);
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open(unsynced_fs()));
+    let label = IDENTITY.label();
+    let failures = || {
+        telemetry
+            .snapshot()
+            .counter(
+                metric_names::VISIBILITY_FAILURES,
+                &[("shard", label.as_str())],
+            )
+            .unwrap_or(0)
+    };
+    eventually("the worker's failure", || failures() >= 1);
+    // At 1 ms, a retrying worker would fail dozens of times by now.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(failures(), 1);
+    drop(shard);
+}
+
+/// The keys current in Snapshot search once the Shard's own worker caught up on four Puts, a
+/// delete and an upsert; with `fail`, its first step fails between publishing a generation and
+/// applying `vis`. Also returns the worker's failure count.
+fn background_run(fail: bool) -> (BTreeSet<DocKey>, Option<u64>) {
+    use thoth_engine::log::metric_names;
+    use thoth_engine::telemetry::Telemetry;
+    let mut c = search_config(64);
+    c.visibility.step_records = 2;
+    c.visibility.interval = std::time::Duration::from_millis(1);
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    if fail {
+        fault.fail_crash_point_at("visibility.published", 1);
+    }
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open(fault.clone()));
+    append(
+        &shard,
+        "a",
+        (0..4).map(|i| doc(&format!("pk-{i}"), "red")).collect(),
+    )
+    .unwrap();
+    append(&shard, "b", vec![delete("pk-1"), doc("pk-2", "blue")]).unwrap();
+    eventually("the worker catches up", || {
+        shard.pin().manifest().derived_checkpoints.visibility_seq == shard.committed_seq()
+    });
+    assert!(!fault.crashed());
+    let view = shard.search_view();
+    let current = put_keys(&shard)
+        .into_iter()
+        .filter(|k| view.is_current(*k).unwrap())
+        .collect();
+    let label = IDENTITY.label();
+    let failures = telemetry.snapshot().counter(
+        metric_names::VISIBILITY_FAILURES,
+        &[("shard", label.as_str())],
+    );
+    (current, failures)
+}
+
+/// A step of the Shard's own worker fails between publishing a generation and applying `vis`:
+/// it reopens, `recover` replays the generation forward, and it excludes exactly what an
+/// uninterrupted run does (VG9).
+#[test]
+fn the_shards_worker_reopens_after_a_step_fails_before_applying_vis() {
+    let (expected, none) = background_run(false);
+    assert_eq!(none.unwrap_or(0), 0);
+    let (current, failures) = background_run(true);
+    assert_eq!(failures, Some(1), "the injected failure, once");
+    assert_eq!(current, expected);
+    assert_eq!(
+        expected.len(),
+        4,
+        "pk-1 deleted; pk-2's old Revision waits for indexing"
+    );
+}
+
+/// Worker A publishes a generation and fails before applying `vis`; worker B, opened before,
+/// must not step from the manifest with `vis` behind it (later Puts would miss their
+/// predecessors): it reports `Behind`, and a reopened B catches up.
+#[test]
+fn a_worker_refuses_to_step_past_another_workers_failed_apply() {
+    let h = harness_with(search_config(64));
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let shard = h.open(fault.clone());
+    append(&shard, "a", vec![doc("pk-x", "red")]).unwrap();
+    let mut b = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    let mut a = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    fault.fail_crash_point_at("visibility.published", 1);
+    assert!(a.step(&shard).is_err() && !fault.crashed());
+    append(&shard, "b", vec![doc("pk-x", "blue")]).unwrap();
+    let r = b.step(&shard);
+    assert!(matches!(r, Err(VisibilityError::Behind { .. })), "{r:?}");
+    let mut b = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    while b.step(&shard).unwrap() != VisibilityStep::Idle {}
+    assert_eq!(
+        shard.pin().manifest().derived_checkpoints.visibility_seq,
+        shard.committed_seq()
+    );
+}

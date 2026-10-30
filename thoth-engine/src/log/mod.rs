@@ -240,7 +240,8 @@ impl Shared {
         self.pk.durable_seq().min(vis)
     }
 
-    /// Sets the visibility lag gauges against `committed_seq`.
+    /// Sets the visibility lag gauges against `committed_seq`: the writer's on each commit and
+    /// maintenance tick, so they trail a worker's step by at most `log.maintenance_interval`.
     pub(crate) fn report_visibility(&self, committed_seq: u64) {
         let visibility_seq = self
             .view()
@@ -723,9 +724,15 @@ impl Shard {
                 shared: Arc::clone(&shared),
                 tx: tx.clone(),
             };
+            let failures = ::metrics::counter!(
+                metric_names::VISIBILITY_FAILURES,
+                "shard" => identity.label()
+            );
             let thread = std::thread::Builder::new()
                 .name(format!("thoth-visibility-{}", identity.shard_id))
-                .spawn(move || crate::visibility::background(&handle, visibility.1, &stopped))
+                .spawn(move || {
+                    crate::visibility::background(&handle, visibility.1, &stopped, &failures)
+                })
                 .map_err(FsError::Io)?;
             (Some(stop), Some(thread))
         };

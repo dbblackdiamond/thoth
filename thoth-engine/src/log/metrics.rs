@@ -47,6 +47,9 @@ pub mod names {
     pub const VISIBILITY_LAG: &str = "thoth_visibility_lag_seqs";
     /// Committed Seq minus the compaction horizon (gauge, per `shard`).
     pub const COMPACTION_HORIZON_LAG: &str = "thoth_compaction_horizon_lag_seqs";
+    /// Failed steps of the Shard's background visibility worker, the last one included when an
+    /// error only a reopened Shard clears stops it (counter, per `shard`).
+    pub const VISIBILITY_FAILURES: &str = "thoth_visibility_failures_total";
     /// Total time the writer waited for PK directory flushes, seconds (gauge). Stays 0 unless
     /// the last-resort write stall fires.
     pub const PK_STALL_SECONDS: &str = "thoth_pk_directory_stall_seconds";
