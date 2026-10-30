@@ -156,6 +156,10 @@ fn hostile_payload_shapes_are_refused_without_panicking() {
         ("float key", vec![0xa1, 0xf9, 0x3c, 0x00, 0x00], false),
         // A bignum that fits is field 3 for validation and for the Projection decode alike.
         ("bignum key 3", vec![0xa1, 0xc2, 0x41, 0x03, 0x00], true),
+        // A tag on the map or on a key is no map keyed by field id, for both paths.
+        ("tagged map", vec![0xc0, 0xa0], false),
+        ("tagged key", vec![0xa1, 0xc0, 0x03, 0x00], false),
+        ("tagged value", vec![0xa1, 0x03, 0xc0, 0x00], true),
     ];
     for (i, (what, payload, ok)) in cases.into_iter().enumerate() {
         let r = append(&shard, &format!("op-{i}"), vec![hostile_raw(payload)]);
