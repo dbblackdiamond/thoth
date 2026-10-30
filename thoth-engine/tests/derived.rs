@@ -141,6 +141,7 @@ proptest! {
         let steps = until_idle(&mut d);
         prop_assert_eq!(steps.len(), shard.packs().len(), "one Segment per sealed Pack");
         check_projections(&shard);
+        check_projection_rows(&shard);
         check_rowsets(&shard, false);
     }
 }

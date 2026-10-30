@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use thoth_engine::derived::{
     IndexBuildError, IndexOutput, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder,
 };
-use thoth_format::{decode_payload, DocKey, Put, VectorRow};
+use thoth_format::{decode_payload, DocKey, Put, VectorRow, VectorRowBuf};
 
 pub const DENSE: u16 = 100;
 pub const SPARSE: u16 = 101;
@@ -201,6 +201,50 @@ pub fn check_projections(shard: &Shard) {
                     ),
                     other => panic!("put_seq {put_seq} vector {f}: {other:?}"),
                 }
+            }
+        }
+    }
+}
+
+/// Positioned row reads (J6) return what the whole file holds: every Put, and Seqs that are
+/// not Puts or lie outside the chunk.
+pub fn check_projection_rows(shard: &Shard) {
+    let pin = shard.pin();
+    let files = shard.derived_files();
+    let puts = puts_through(shard, u64::MAX);
+    for chunk in &pin.manifest().projections {
+        let fields: Vec<_> = (0..8u16)
+            .map(|f| (f, files.field(chunk, f).unwrap()))
+            .collect();
+        let vectors: Vec<_> = [DENSE, SPARSE]
+            .into_iter()
+            .map(|f| (f, files.vectors(chunk, f).unwrap()))
+            .collect();
+        let edges = [chunk.first_seq, chunk.last_seq, chunk.last_seq + 1];
+        let seqs = puts
+            .iter()
+            .map(|(s, _)| *s)
+            .filter(|s| (chunk.first_seq..=chunk.last_seq).contains(s));
+        for seq in seqs.chain(edges) {
+            for (f, projection) in &fields {
+                let whole = projection.as_ref().and_then(|p| p.get(seq));
+                let row = files.field_row(chunk, *f, seq).unwrap();
+                assert_eq!(
+                    format!("{whole:?}"),
+                    format!("{:?}", row.as_ref().map(|r| r.get())),
+                    "row read of seq {seq} field {f}"
+                );
+            }
+            for (f, projection) in &vectors {
+                let whole = projection
+                    .as_ref()
+                    .and_then(|p| p.get(seq))
+                    .map(|r| match r {
+                        VectorRow::Present(b) => VectorRowBuf::Present(b.to_vec()),
+                        VectorRow::Invalid => VectorRowBuf::Invalid,
+                    });
+                let row = files.vector_row(chunk, *f, seq).unwrap();
+                assert_eq!(whole, row, "row read of seq {seq} vector {f}");
             }
         }
     }
