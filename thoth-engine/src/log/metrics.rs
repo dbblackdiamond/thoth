@@ -171,8 +171,85 @@ impl Budget {
         Some(permit)
     }
 
+    /// Waits for `units` in the semaphore's FIFO order, for at most `timeout`, or until
+    /// `cancel` is notified: a waiter is served before any later `try_acquire`, so a busy holder
+    /// cannot keep retaking them.
+    pub fn acquire_within(
+        &self,
+        units: u64,
+        timeout: std::time::Duration,
+        cancel: Option<&tokio::sync::Notify>,
+    ) -> Option<OwnedSemaphorePermit> {
+        if units > self.total {
+            return None;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a current-thread runtime builds");
+        let sem = Arc::clone(&self.sem);
+        let granules = self.granules(units);
+        let permit = runtime.block_on(async {
+            let cancelled = async {
+                match cancel {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                permit = sem.acquire_many_owned(granules) => {
+                    Some(permit.expect("the semaphore is never closed"))
+                }
+                _ = tokio::time::sleep(timeout) => None,
+                _ = cancelled => None,
+            }
+        })?;
+        self.report();
+        Some(permit)
+    }
+
     pub fn report(&self) {
         let held = (self.granules - self.sem.available_permits() as u64) * self.granule;
         self.gauge.set(held.min(self.total) as f64);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::Budget;
+
+    fn budget(total: u64) -> Budget {
+        Budget::new(total, metrics::gauge!("test_budget"))
+    }
+
+    #[test]
+    fn a_budget_beyond_u32_units_rounds_requests_up_to_whole_granules() {
+        // 5 GiB + 1 byte: a granule is 2 bytes and the budget G = ceil(total / 2) granules, so
+        // 3 bytes take 2 granules. total - 1 bytes are G - 1 granules: they would fit only if
+        // the 3 bytes had rounded down to 1.
+        let total = (5u64 << 30) + 1;
+        let b = budget(total);
+        let three = b.try_acquire(3).expect("fits");
+        assert!(
+            b.try_acquire(total - 1).is_none(),
+            "3 bytes rounded down to one granule"
+        );
+        let rest = b
+            .try_acquire(total - 3)
+            .expect("the G - 2 granules left fit");
+        drop((three, rest));
+        let all = b
+            .try_acquire(total)
+            .expect("the whole budget fits once released");
+        drop(all);
+    }
+
+    #[test]
+    fn a_request_over_the_whole_budget_never_fits() {
+        let b = budget(1000);
+        assert!(b.try_acquire(1001).is_none());
+        assert!(b.try_acquire(1000).is_some());
+        let big = budget((5u64 << 30) + 1);
+        assert!(big.try_acquire((5u64 << 30) + 2).is_none());
     }
 }

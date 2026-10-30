@@ -1034,6 +1034,7 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "thiserror",
+ "thoth-engine",
  "thoth-format",
  "tokio",
  "tracing",
@@ -1050,6 +1051,7 @@ dependencies = [
  "fst",
  "proptest",
  "roaring",
+ "serde",
  "thiserror",
 ]
 

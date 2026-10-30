@@ -1,7 +1,8 @@
 //! An Engine hosts many Shards. They share its ingest budgets (L10) and one fjall Database
 //! holding each Shard's Operation and PK directories as keyspaces of their own (ADR-0004,
 //! INVARIANTS P7). Memtable budgets and the frozen-memtable valve are engine-wide too (P4), and
-//! so are the block and `.dir` caches (P6).
+//! so are the compaction pool (CC6), the block and `.dir` caches (P6), and the index-build pool
+//! the derived workers reserve from (R5).
 use super::compaction::CompactionPool;
 use super::metrics::{names, Budget};
 use super::read::Caches;
@@ -45,6 +46,8 @@ pub(crate) struct EngineInner {
     next_cache_tag: AtomicU64,
     /// Seals' and compactions' buffers, all Shards' (INVARIANTS C2, CC6).
     pub compaction: Arc<CompactionPool>,
+    /// The index-build pool every Shard's derived worker and backfill reserves from.
+    pub index_build: Budget,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
     stalled: Mutex<f64>,
     /// Most frozen PK memtables seen engine-wide right after a batch.
@@ -83,6 +86,10 @@ impl Engine {
                     config.memory.compaction_bytes,
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
                 )),
+                index_build: Budget::new(
+                    Pool::IndexBuild.budget_bytes(&config),
+                    ::metrics::gauge!(POOL_BYTES, "pool" => Pool::IndexBuild.name()),
+                ),
                 config,
                 db,
                 open: Mutex::default(),
@@ -330,11 +337,12 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        let payload = thoth_format::encode_payload(&[(0, ciborium::Value::Bytes(vec![7; 5000]))]);
         let put = RecordBody::Put(Put {
             pk: b"k".to_vec(),
             vectors: vec![],
             payload_encoding: PayloadEncoding::Cbor,
-            payload: vec![7; 5000],
+            payload: payload.clone(),
         });
         let ack = runtime
             .block_on(shard.append_batch(b"op".to_vec(), vec![put]))
@@ -355,7 +363,7 @@ mod tests {
         };
         // A compactor or Deriver may hold the Shard's state past its close and still read.
         let shared = Arc::clone(&shard.shared);
-        assert_eq!(shard.get(b"k").unwrap().unwrap().payload, vec![7; 5000]);
+        assert_eq!(shard.get(b"k").unwrap().unwrap().payload, payload);
         assert!(cached() > 0);
         drop(shard);
         assert_eq!(
@@ -363,10 +371,7 @@ mod tests {
             0,
             "the close kept its entries: the state is still alive"
         );
-        assert_eq!(
-            shared.read_revision(doc_key).unwrap().payload,
-            vec![7; 5000]
-        );
+        assert_eq!(shared.read_revision(doc_key).unwrap().payload, payload);
         assert!(
             cached() > 0,
             "the late read cached under the closed Shard's tag"

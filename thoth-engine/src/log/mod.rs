@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Instant;
 use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, MAX_RECORD_BYTES};
-use thoth_format::{FileHeader, FormatError, LogRecord, RecordBody};
+use thoth_format::{validate_payload, FileHeader, FormatError, LogRecord, RecordBody};
 
 mod active;
 #[doc(hidden)]
@@ -189,7 +189,7 @@ pub(crate) struct Shared {
     /// Leads this Shard's keys in the Engine's block and `.dir` caches.
     cache_tag: u64,
     clock: Arc<dyn Clock>,
-    pub(crate) engine: Arc<engine::EngineInner>,
+    pub engine: Arc<engine::EngineInner>,
     /// One lock per vector Index definition, held across a Codebook install and the staging
     /// sweep at open, by every handle of this Shard.
     install_locks: Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
@@ -320,7 +320,11 @@ struct Prepared {
 
 /// Checks the batch limits and encodes the mutations. The payload hash is over the frames at
 /// Seq 0, so it identifies the content independent of where it lands in the log.
-fn prepare(op_id: Vec<u8>, mutations: Vec<RecordBody>) -> Result<Prepared, AppendError> {
+fn prepare(
+    op_id: Vec<u8>,
+    mutations: Vec<RecordBody>,
+    validate_payloads: bool,
+) -> Result<Prepared, AppendError> {
     if op_id.is_empty() {
         return Err(AppendError::EmptyOpId);
     }
@@ -346,6 +350,13 @@ fn prepare(op_id: Vec<u8>, mutations: Vec<RecordBody>) -> Result<Prepared, Appen
     }
     if bytes > MAX_BATCH_BYTES {
         return Err(AppendError::BatchBytesTooLarge { bytes });
+    }
+    // One CBOR map keyed by u16 field id (F8), so every committed payload projects. Checked
+    // after the cheaper size limits, and without building values: memory stays bounded.
+    for m in mutations.iter().filter(|_| validate_payloads) {
+        if let RecordBody::Put(p) = m {
+            validate_payload(&p.payload).map_err(AppendError::Refused)?;
+        }
     }
     let mut frames = Vec::new();
     let mut frame_lens = Vec::with_capacity(mutations.len());
@@ -568,7 +579,22 @@ impl Shard {
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
     ) -> Result<Ack, AppendError> {
-        let prepared = prepare(op_id, mutations)?;
+        self.append_prepared(prepare(op_id, mutations, true)?).await
+    }
+
+    /// [`Shard::append_batch`] without payload validation: writes what a Shard held before
+    /// ingest validated payloads (ds2.25), so tests can cover such Puts.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn append_batch_unvalidated(
+        &self,
+        op_id: Vec<u8>,
+        mutations: Vec<RecordBody>,
+    ) -> Result<Ack, AppendError> {
+        self.append_prepared(prepare(op_id, mutations, false)?)
+            .await
+    }
+
+    async fn append_prepared(&self, prepared: Prepared) -> Result<Ack, AppendError> {
         // Bytes first: a Batch waiting for bytes holds no backlog unit, so the backlog counts only
         // Batches whose bytes are reserved (L10).
         // Both budgets are the Engine's, shared by its Shards, and fair: first come first served.

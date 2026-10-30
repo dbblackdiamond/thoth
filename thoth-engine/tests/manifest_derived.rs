@@ -57,6 +57,7 @@ fn chunk(first_seq: u64, last_seq: u64, fields: &[u16]) -> ProjectionChunk {
         first_put_seq: first_seq + 1,
         fields: fields.to_vec(),
         vector_fields: vec![],
+        generation: 0,
     }
 }
 
@@ -345,6 +346,51 @@ fn a_crash_at_every_derived_gc_step_never_deletes_a_referenced_file() {
 }
 
 #[test]
+fn a_derived_rollback_drops_everything_past_a_segment_boundary_and_clamps_coverage() {
+    let d = dir();
+    let s = sealed(&d, Arc::new(RealFs));
+    s.publish(ManifestDelta {
+        add_projections: vec![chunk(1, 10, &[0]), chunk(11, 20, &[0, 1])],
+        projection_seq: vec![(0, 20), (1, 20)],
+        ..add(&[segment(1, 1, 10, 0), segment(2, 11, 20, 0)])
+    })
+    .unwrap();
+    for (what, at) in [("inside a Segment", 5), ("inside the other", 15)] {
+        let reason = conflict(
+            s.publish(ManifestDelta {
+                derived_rollback: Some(at),
+                ..Default::default()
+            }),
+            what,
+        );
+        assert!(reason.contains("boundary"), "{reason}");
+    }
+    let m = s
+        .publish(ManifestDelta {
+            derived_rollback: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m.segments, vec![segment(1, 1, 10, 0).1]);
+    assert_eq!(m.rowsets, vec![segment(1, 1, 10, 0).0]);
+    assert_eq!(m.projections, vec![chunk(1, 10, &[0])]);
+    assert_eq!(m.projection_coverage(0), 10);
+    assert_eq!(
+        m.projection_coverage(1),
+        10,
+        "rolled back, not only advanced"
+    );
+    let m = s
+        .publish(ManifestDelta {
+            derived_rollback: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(m.segments.is_empty() && m.rowsets.is_empty() && m.projections.is_empty());
+    assert_eq!(m.projection_coverage(0), 0);
+}
+
+#[test]
 fn a_rowset_without_its_segment_is_refused() {
     let d = dir();
     let s = sealed(&d, Arc::new(RealFs));
@@ -356,4 +402,82 @@ fn a_rowset_without_its_segment_is_refused() {
         "an orphan Rowset",
     );
     assert!(reason.contains("exactly one Segment"), "{reason}");
+}
+
+fn cb(version: u64) -> thoth_engine::manifest::CodebookInfo {
+    thoth_engine::manifest::CodebookInfo {
+        definition_id: 77,
+        field_id: 100,
+        version,
+        crc32c: version as u32,
+        lost: false,
+    }
+}
+
+#[test]
+fn losing_a_codebook_never_drops_a_newer_install() {
+    let d = dir();
+    let s = sealed(&d, Arc::new(RealFs));
+    s.publish(ManifestDelta {
+        add_codebooks: vec![cb(1)],
+        ..Default::default()
+    })
+    .unwrap();
+    // A Deriver pinned v1 and found its file missing; an install of v2 lands first.
+    s.publish(ManifestDelta {
+        add_codebooks: vec![cb(2)],
+        ..Default::default()
+    })
+    .unwrap();
+    let m = s
+        .publish(ManifestDelta {
+            lose_codebooks: vec![(77, 1)],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        m.codebooks,
+        vec![cb(2)],
+        "the newer Codebook stays, not lost"
+    );
+    assert_eq!(m.codebook(77), Some(&cb(2)));
+}
+
+#[test]
+fn a_lost_codebook_keeps_its_version_as_the_floor() {
+    let d = dir();
+    let s = sealed(&d, Arc::new(RealFs));
+    s.publish(ManifestDelta {
+        add_codebooks: vec![cb(3)],
+        ..Default::default()
+    })
+    .unwrap();
+    let m = s
+        .publish(ManifestDelta {
+            lose_codebooks: vec![(77, 3)],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        m.codebook(77),
+        None,
+        "a lost Codebook is none to builds and searches"
+    );
+    assert_eq!(m.codebook_version_floor(77), 3);
+    for v in [1, 3] {
+        conflict(
+            s.publish(ManifestDelta {
+                add_codebooks: vec![cb(v)],
+                ..Default::default()
+            }),
+            "a version at or below the lost one",
+        );
+    }
+    let m = s
+        .publish(ManifestDelta {
+            add_codebooks: vec![cb(4)],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m.codebook(77), Some(&cb(4)));
 }
