@@ -24,29 +24,15 @@ bd close <id>         # Complete work
 
 ## Session Completion
 
-**When ending a work session**, you MUST complete ALL steps below. Work is NOT complete until `git push` succeeds.
+This repo has **no git remote** and beads is local-only: never `git push` or `bd dolt push`. Work is complete when it is committed locally.
 
-**MANDATORY WORKFLOW:**
+When ending a work session:
 
-1. **File issues for remaining work** - Create issues for anything that needs follow-up
-2. **Run quality gates** (if code changed) - Tests, linters, builds
+1. **File issues for remaining work** - `bd create` for anything that needs follow-up
+2. **Run quality gates** (if code changed) - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
 3. **Update issue status** - Close finished work, update in-progress items
-4. **PUSH TO REMOTE** - This is MANDATORY:
-   ```bash
-   git pull --rebase
-   bd dolt push
-   git push
-   git status  # MUST show "up to date with origin"
-   ```
-5. **Clean up** - Clear stashes, prune remote branches
-6. **Verify** - All changes committed AND pushed
-7. **Hand off** - Provide context for next session
-
-**CRITICAL RULES:**
-- Work is NOT complete until `git push` succeeds
-- NEVER stop before pushing - that leaves work stranded locally
-- NEVER say "ready to push when you are" - YOU must push
-- If push fails, resolve and retry until it succeeds
+4. **Commit** - Nothing uncommitted left in your worktree (a `WIP` commit beats lost work; never `git stash`, the stash is shared across worktrees)
+5. **Hand off** - Provide context for next session
 <!-- END BEADS INTEGRATION -->
 
 

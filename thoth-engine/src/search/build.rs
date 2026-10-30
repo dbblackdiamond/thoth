@@ -828,6 +828,7 @@ mod tests {
                 fs: Arc::new(RealFs),
                 root: root.to_owned(),
                 read_chunk: 4096,
+                shared: std::sync::Weak::new(),
             },
             metrics: Arc::new(BuildMetrics::new()),
         }

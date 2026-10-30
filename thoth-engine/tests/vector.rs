@@ -13,7 +13,9 @@ use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{LogError, Shard};
 use thoth_engine::manifest::{CodebookInfo, ManifestDelta, ManifestError, SegmentIndex};
 use thoth_engine::telemetry::{Telemetry, POOL_BYTES};
-use thoth_engine::vector::{VectorDefinition, VectorError, VectorIndex, CODEBOOK_LOADS, SKIPPED};
+use thoth_engine::vector::{
+    VectorDefinition, VectorError, VectorIndex, CODEBOOK_LOADS, QUERY_SKIPPED, SKIPPED,
+};
 use thoth_format::{
     encode_payload, l2_squared, Codebook, DocKey, FileHeader, FileKind, InlineVector, IvfDirectory,
     IvfListsWriter, Metric, PayloadEncoding, Put, RecordBody,
@@ -1044,11 +1046,10 @@ fn vectors_of_other_dims_first_in_a_chunk_leave_the_rest_searchable() {
     train_and_install(&h, &shard, &index);
     telemetry.in_scope(|| until_idle(&mut d));
     assert_eq!(search(&shard, &index, &q, 5).hits, truth);
-    let skipped = telemetry.snapshot().counter(SKIPPED, &[]).unwrap_or(0);
-    assert!(
-        skipped >= 2,
-        "the 3-dim vector is skipped by the scan and the builds: {skipped}"
-    );
+    // The 3-dim vector is skipped by the scan (a query) and by the builds, counted apart.
+    let snap = telemetry.snapshot();
+    assert!(snap.counter(QUERY_SKIPPED, &[]).unwrap_or(0) >= 1);
+    assert!(snap.counter(SKIPPED, &[]).unwrap_or(0) >= 1);
 }
 
 #[test]
@@ -1104,13 +1105,15 @@ fn non_finite_vectors_are_skipped_by_exact_scans_builds_and_training_and_counted
     let live = live(&shard, &model);
     let r = telemetry.in_scope(|| search(&shard, &index, &q, 3));
     assert_eq!(r.hits, brute_force(&live, &q, 3));
-    assert_eq!(telemetry.snapshot().counter(SKIPPED, &[]), Some(2));
+    assert_eq!(telemetry.snapshot().counter(QUERY_SKIPPED, &[]), Some(2));
+    assert_eq!(telemetry.snapshot().counter(SKIPPED, &[]), None);
     // Training leaves them out; the builds skip and count them again.
     train_and_install(&h, &shard, &index);
     let cb = index.codebook().unwrap().unwrap();
     assert_eq!(cb.dims() as usize, DIMS);
     telemetry.in_scope(|| until_idle(&mut d));
-    assert_eq!(telemetry.snapshot().counter(SKIPPED, &[]), Some(4));
+    assert_eq!(telemetry.snapshot().counter(SKIPPED, &[]), Some(2));
+    assert_eq!(telemetry.snapshot().counter(QUERY_SKIPPED, &[]), Some(2));
     assert_eq!(
         search(&shard, &index, &q, 3).hits,
         brute_force(&live, &q, 3)

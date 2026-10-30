@@ -72,8 +72,9 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// Heap the cache spends per entry beyond the value's buffers: its `Arc`, its hash slot (at
     /// most 4 times oversized, see `insert`) and its use-order B-tree share. Sized from
     /// `size_of` on std's node types for each cache's keys, which lead with a Shard's cache tag
-    /// (707 B for blocks, 665 B for `.dir`s, 585 B for Pack handles), with headroom. A unit test
-    /// recomputes those, and `tests/cache_alloc.rs` checks the charge against the allocator.
+    /// (707 B for blocks, 665 B for `.dir`s, 585 B for Pack handles, 691 B for Projection
+    /// indexes), with headroom. A unit test recomputes those, and `tests/cache_alloc.rs` checks
+    /// the charge against the allocator.
     pub const ENTRY_BYTES: u64 = 768;
 
     /// What `value` is charged once cached.
@@ -286,6 +287,10 @@ mod tests {
             ("blocks", entry_bound::<(u64, u64, u64), Vec<u8>>()),
             (".dirs", entry_bound::<(u64, u64), PackDirectory>()),
             ("handles", entry_bound::<(u64, u64), Box<dyn FsFile>>()),
+            (
+                "projections",
+                entry_bound::<(u64, u64, u64), Box<crate::log::read::ProjectionIndex>>(),
+            ),
         ];
         for (cache, bound) in bounds {
             assert!(
@@ -295,7 +300,7 @@ mod tests {
         }
         assert_eq!(
             bounds.map(|b| b.1),
-            [707, 665, 585],
+            [707, 665, 585, 691],
             "update ENTRY_BYTES' doc"
         );
     }

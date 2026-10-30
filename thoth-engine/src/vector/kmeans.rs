@@ -236,3 +236,108 @@ mod more_tests {
         assert!(lo[0].is_finite() && step[0].is_finite() && step[0] > 0.0);
     }
 }
+
+#[cfg(test)]
+mod partition_tests {
+    use super::*;
+    use thoth_format::{Codebook, FileHeader, Metric};
+
+    /// Standard normal, by Box-Muller.
+    fn gauss(rng: &mut Rng) -> f32 {
+        let u = |rng: &mut Rng| ((rng.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+        let (a, b) = (u(rng), u(rng));
+        ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
+    }
+
+    /// `n` Gaussian vectors of `dims`, each rescaled to a norm drawn from 0.2..3.
+    fn mixed_norms(rng: &mut Rng, n: usize, dims: usize) -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|_| {
+                let v: Vec<f32> = (0..dims).map(|_| gauss(rng)).collect();
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let target = 0.2 + 2.8 * ((rng.next() >> 40) as f32 / (1u64 << 24) as f32);
+                v.iter().map(|x| x / norm * target).collect()
+            })
+            .collect()
+    }
+
+    /// Recall@10 when probing `nprobe` of 32 lists, candidates ranked exactly by the metric.
+    fn partition_recall(metric: Metric, nprobe: usize) -> f64 {
+        let (dims, nlist, k) = (16, 32, 10);
+        let mut rng = Rng::new(11);
+        let data = mixed_norms(&mut rng, 4000, dims);
+        let queries = mixed_norms(&mut rng, 50, dims);
+        let prepared: Vec<Vec<f32>> = data
+            .iter()
+            .map(|v| metric.prepare(v).unwrap().into_owned())
+            .collect();
+        let sample: Vec<f32> = prepared.iter().flatten().copied().collect();
+        let centroids = kmeans(&sample, dims, nlist, 20, &mut rng);
+        let header = FileHeader {
+            tenant_id: 1,
+            collection_id: 1,
+            origin_shard_id: 0,
+            pack_id: 0,
+            first_seq: 0,
+            block_codec: 0,
+        };
+        let cb = Codebook::new(
+            header,
+            1,
+            1,
+            dims as u32,
+            centroids,
+            vec![0.0; dims],
+            vec![1.0; dims],
+        )
+        .unwrap()
+        .with_metric(metric);
+        let lists: Vec<u32> = prepared.iter().map(|v| cb.assign(v)).collect();
+        let mut found = 0;
+        for q in &queries {
+            let q = metric.prepare(q).unwrap();
+            let rank = |ids: &mut Vec<usize>| {
+                ids.sort_by(|a, b| {
+                    metric
+                        .distance(&q, &prepared[*a])
+                        .total_cmp(&metric.distance(&q, &prepared[*b]))
+                        .then(a.cmp(b))
+                });
+                ids.truncate(k);
+            };
+            let mut truth: Vec<usize> = (0..prepared.len()).collect();
+            rank(&mut truth);
+            let probes = cb.nearest_lists(&q, nprobe);
+            let mut got: Vec<usize> = (0..prepared.len())
+                .filter(|i| probes.contains(&lists[*i]))
+                .collect();
+            rank(&mut got);
+            found += got.iter().filter(|i| truth.contains(i)).count();
+        }
+        found as f64 / (k * queries.len()) as f64
+    }
+
+    /// 4,000 16-dim Gaussian vectors with norms in 0.2..3, unclustered, so every metric is at
+    /// its hardest. Measured (seeded): L2 0.736, cosine 0.700, inner product 0.628. For inner
+    /// product, assigning lists by L2 cells instead of `-v·c` measured the same over six seeds
+    /// (0.653 against 0.659 mean recall, one list of a third of the vectors against empty
+    /// lists), as did MIPS-to-L2 augmentation (0.624) and radius-bound probing (0.656); plain
+    /// k-means also beat spherical k-means for cosine (0.700 against 0.688). So training stays
+    /// plain k-means for every metric, and only distances follow the metric.
+    #[test]
+    fn lists_partition_well_for_every_metric_at_4_of_32() {
+        for (metric, floor) in [
+            (Metric::L2, 0.7),
+            (Metric::Cosine, 0.65),
+            (Metric::InnerProduct, 0.6),
+        ] {
+            let r = partition_recall(metric, 4);
+            println!("{metric:?} recall@10 at 4 of 32: {r}");
+            assert!(r >= floor, "{metric:?} recall@10 {r} below {floor}");
+            assert!(
+                r < partition_recall(metric, 16),
+                "{metric:?}: more lists find more"
+            );
+        }
+    }
+}

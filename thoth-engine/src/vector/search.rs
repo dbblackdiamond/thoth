@@ -7,22 +7,32 @@
 //! against their raw vectors. A raw vector the Projection holds as invalid, or in a chunk of
 //! other dimensions, is read from the canonical record.
 //!
+//! Under a filter (one bitmap of matching ordinals per Segment, from the filter indexes on the
+//! same Rowsets), the search never finds the nearest `k` and filters them after: when the
+//! filter matches at most `vector.exact_filter_max_docs` DocKeys, their raw vectors are
+//! compared exactly, which is complete; otherwise the filter is pushed into list probing, and
+//! while fewer than `k` hits come back the probe widens, doubling `nprobe` up to the caller's
+//! expansion times `nprobe`. A result still short with lists left unprobed is `incomplete`.
+//!
 //! shortcut: query memory (lists read, heaps, one decoded raw-vector chunk) is not reserved
 //! from `memory.query_bytes` yet (thoth-ng-ds2.32).
-use super::{canonical_vector, corrupt, Definition, VectorError, SKIPPED};
+use super::{canonical_vector, corrupt, Definition, VectorError, QUERY_SKIPPED};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
+use roaring::RoaringBitmap;
+use std::borrow::Cow;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use thoth_format::{
-    l2_squared, Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter,
-    VectorProjection, VectorRow,
+    Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter, Metric, VectorRowBuf,
 };
 
 /// What [`VectorIndex::search`] found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorHits {
-    /// Nearest first, as `(DocKey, squared L2 distance)`; ties by DocKey.
+    /// Nearest first, as `(DocKey, distance)` by the definition's metric (squared L2, negated
+    /// inner product, or one minus the cosine); ties by DocKey.
     pub hits: Vec<(DocKey, f32)>,
     /// The last Seq the searched Segments cover: later Puts are not searchable yet.
     pub indexed_through: u64,
@@ -30,8 +40,12 @@ pub struct VectorHits {
     pub exact_segments: u32,
     /// Candidates dropped because they are not the current revision.
     pub excluded: u64,
-    /// Fewer than `k` hits, although some lists were not probed.
+    /// Fewer than `k` hits, although some lists were not probed: the probe budget ran out.
     pub incomplete: bool,
+    /// The filter matched few enough DocKeys that all of them were compared exactly.
+    pub filter_exact: bool,
+    /// Lists probed per Segment with current lists, after any widening (0 without lists).
+    pub probed_lists: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,6 +66,7 @@ impl PartialOrd for Hit {
 }
 
 /// The `cap` smallest hits.
+#[derive(Clone)]
 struct TopK {
     cap: usize,
     heap: BinaryHeap<Hit>,
@@ -117,37 +132,35 @@ impl Visibility<'_> {
     }
 }
 
-/// Raw vectors of the definition's dims, one decoded Projection chunk at a time, for keys in
-/// put_seq order; from the canonical record where the chunk cannot hold them.
+/// Raw vectors of the definition's dims, one row at a time through the Engine's Projection
+/// cache (INVARIANTS J6); from the canonical record where the chunk cannot hold them.
 struct RawVectors<'a> {
     d: &'a Definition,
     view: &'a SearchView,
-    chunk: Option<(usize, Option<VectorProjection>)>,
 }
 
 impl RawVectors<'_> {
     /// The raw vector of `key`, `None` if its Put has none of the definition's dims.
-    ///
-    /// shortcut: decodes the chunk's whole file; positioned row reads are thoth-ng-ds2.27.
-    fn get(&mut self, key: DocKey) -> Result<Option<Vec<f32>>, VectorError> {
+    fn get(&self, key: DocKey) -> Result<Option<Vec<f32>>, VectorError> {
         let (seq, m) = (key.put_seq, self.view.manifest());
         let i = m.projections.partition_point(|c| c.last_seq < seq);
         let Some(c) = m.projections.get(i).filter(|c| c.first_seq <= seq) else {
             return Ok(None);
         };
-        if self.chunk.as_ref().map(|(j, _)| *j) != Some(i) {
-            self.chunk = Some((i, self.d.files.vectors(c, self.d.def.field_id)?));
-        }
-        let dims = self.d.def.dims;
-        let p = self.chunk.as_ref().and_then(|(_, p)| p.as_ref());
-        match p.and_then(|p| Some((p.dims(), p.get(seq)?))) {
+        // A present row holds the chunk's dims: 4 bytes each.
+        let row_len = 4 * self.d.def.dims as usize;
+        match self.d.files.vector_row(c, self.d.def.field_id, seq)? {
             None => Ok(None),
-            Some((d, VectorRow::Present(row))) if d == dims => {
-                let v: Vec<f32> = floats(row).collect();
-                Ok(v.iter().all(|x| x.is_finite()).then_some(v))
+            Some(VectorRowBuf::Present(row)) if row.len() == row_len => {
+                let v: Vec<f32> = floats(&row).collect();
+                let prepared = self.d.def.metric.prepare(&v).map(Cow::into_owned);
+                if prepared.is_none() {
+                    metrics::counter!(QUERY_SKIPPED).increment(1);
+                }
+                Ok(prepared)
             }
             // Invalid, or a chunk of other dims: the canonical record decides.
-            Some(_) => canonical(self.d, self.view, key),
+            Some(_) => canonical(self.d, self.view, key, QUERY_SKIPPED),
         }
     }
 }
@@ -165,34 +178,50 @@ pub(super) fn canonical(
     d: &Definition,
     view: &SearchView,
     key: DocKey,
+    skipped: &'static str,
 ) -> Result<Option<Vec<f32>>, VectorError> {
     let Some(put) = view.read_put(key)? else {
         return Ok(None);
     };
-    Ok(canonical_vector(&put.vectors, d.def.field_id, d.def.dims).map(<[f32]>::to_vec))
+    Ok(canonical_vector(&put.vectors, &d.def, skipped).map(Cow::into_owned))
 }
 
-/// The `k` nearest live Revisions to `query` in the Segments of `view`. Hybrid callers pass the
-/// same view to every retrieval they fuse.
+/// The `k` nearest live Revisions to `query` in the Segments of `view`, among the matches of
+/// `filter` (one bitmap of ordinals per Segment of the view's manifest, in its order) if
+/// given. Hybrid callers pass the same view to every retrieval they fuse.
 pub(super) fn search(
     d: &Definition,
     view: &SearchView,
     query: &[f32],
     k: usize,
+    filter: Option<(&[RoaringBitmap], u32)>,
 ) -> Result<VectorHits, VectorError> {
+    let (filter, expansion) = match filter {
+        Some((f, e)) => (Some(f), e.max(1)),
+        None => (None, 1),
+    };
     if !view.is_of(&d.store) {
         return Err(VectorError::BadQuery(
             "the view is of another Shard than the index".into(),
         ));
     }
-    if query.len() != d.def.dims as usize || !query.iter().all(|x| x.is_finite()) {
-        return Err(VectorError::BadQuery(format!(
-            "a query is {} finite values, not {}",
-            d.def.dims,
-            query.len()
-        )));
-    }
+    let metric = d.def.metric;
+    let q = (query.len() == d.def.dims as usize)
+        .then(|| metric.prepare(query))
+        .flatten()
+        .ok_or_else(|| {
+            VectorError::BadQuery(format!(
+                "a query is {} finite values (of non-zero length under cosine), not {}",
+                d.def.dims,
+                query.len()
+            ))
+        })?;
     let m = view.manifest();
+    if filter.is_some_and(|f| f.len() != m.segments.len()) {
+        return Err(VectorError::BadQuery(
+            "a filter is one bitmap per Segment of the view".into(),
+        ));
+    }
     let codebook = m
         .codebook(d.def.definition_id)
         .map(|info| d.codebook_for(info))
@@ -203,54 +232,188 @@ pub(super) fn search(
         exact_segments: 0,
         excluded: 0,
         incomplete: false,
+        filter_exact: false,
+        probed_lists: 0,
     };
     if k == 0 {
         return Ok(out);
     }
     let v = &d.config.vector;
-    let probes = codebook
-        .as_ref()
-        .map(|cb| cb.nearest_lists(query, v.nprobe.min(cb.nlist()) as usize));
-    let mut approx = TopK::new(k.saturating_mul(v.rerank_factor as usize));
-    let mut exact = TopK::new(k);
     let mut vis = Visibility { view, excluded: 0 };
-    for s in &m.segments {
-        let lists = codebook.as_ref().and_then(|cb| {
-            let suffix = super::lists_suffix(cb.version());
-            let i = s
-                .indexes
-                .iter()
-                .find(|i| i.definition_id == d.def.definition_id)?;
-            i.files.iter().find(|f| f.ends_with(&suffix))
-        });
-        match (lists, &codebook, &probes) {
-            (Some(rel), Some(cb), Some(probes)) => {
-                probe(d, m, s, rel, cb, probes, query, &mut approx, &mut vis)?
-            }
-            _ => {
-                out.exact_segments += 1;
-                scan(d, view, s, query, &mut exact, &mut vis)?;
-            }
+    let mut raw = RawVectors { d, view };
+    let mut exact = TopK::new(k);
+    if let Some(f) = filter {
+        let all: Vec<(&SegmentInfo, &RoaringBitmap)> = m.segments.iter().zip(f).collect();
+        if let Some(keys) = exact_plan(d, m, &all)? {
+            exact_keys(d, &keys, &q, &mut raw, &mut exact, &mut vis)?;
+            out.filter_exact = true;
+            out.exact_segments = m.segments.len() as u32;
+            return Ok(finish(out, exact, vis));
         }
     }
-    let mut candidates = approx.heap.into_vec();
-    candidates.sort_unstable_by_key(|h| h.1.put_seq);
-    let mut raw = RawVectors {
-        d,
-        view,
-        chunk: None,
-    };
-    for Hit(_, key) in candidates {
-        let Some(row) = raw.get(key)? else {
-            return Err(VectorError::Inconsistent(format!(
-                "IVF lists name {key:?}, whose raw vector is missing"
+    fn lists_of<'s>(
+        d: &Definition,
+        codebook: Option<&Arc<Codebook>>,
+        s: &'s SegmentInfo,
+    ) -> Option<&'s String> {
+        let cb = codebook?;
+        let suffix = super::lists_suffix(cb.version());
+        let i = s
+            .indexes
+            .iter()
+            .find(|i| i.definition_id == d.def.definition_id)?;
+        i.files.iter().find(|f| f.ends_with(&suffix))
+    }
+    let lists_of = |s| lists_of(d, codebook.as_ref(), s);
+    for (i, s) in m.segments.iter().enumerate() {
+        if lists_of(s).is_some() {
+            continue;
+        }
+        out.exact_segments += 1;
+        match filter {
+            Some(f) => exact_over(d, m, s, &f[i], &q, &mut raw, &mut exact, &mut vis)?,
+            None => scan(d, view, s, &q, &mut exact, &mut vis)?,
+        }
+    }
+    if let Some(cb) = &codebook {
+        let nlist = cb.nlist();
+        let mut nprobe = v.nprobe.min(nlist);
+        let widest = nprobe.saturating_mul(expansion).min(nlist);
+        let order = cb.nearest_lists(&q, widest as usize);
+        let mut approx = TopK::new(k.saturating_mul(v.rerank_factor as usize));
+        // The filter's matches the probed lists held, per Segment.
+        let mut seen = vec![RoaringBitmap::new(); m.segments.len()];
+        let mut done = 0;
+        loop {
+            // Each round probes only the lists it adds.
+            let new = &order[done..nprobe as usize];
+            for (i, s) in m.segments.iter().enumerate() {
+                if let Some(rel) = lists_of(s) {
+                    let only = filter.map(|f| (&f[i], &mut seen[i]));
+                    probe(d, m, s, rel, cb, new, &q, only, &mut approx, &mut vis)?;
+                }
+            }
+            done = nprobe as usize;
+            let have = exact.heap.len() + approx.heap.len();
+            if filter.is_none() || have >= k || nprobe >= widest {
+                break;
+            }
+            nprobe = nprobe.saturating_mul(2).min(widest);
+        }
+        out.probed_lists = done as u32;
+        rerank(approx, &mut raw, &q, metric, &mut exact)?;
+        if exact.heap.len() < k && (done as u32) < nlist {
+            out.incomplete = match filter {
+                None => true,
+                Some(f) => {
+                    // Matches no probed list held (unprobed lists, or no vector to index):
+                    // compared exactly when they fit, else the answer may miss them.
+                    let unseen: Vec<(&SegmentInfo, RoaringBitmap)> = m
+                        .segments
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| lists_of(s).is_some())
+                        .map(|(i, s)| (s, &f[i] - &seen[i]))
+                        .filter(|(_, b)| !b.is_empty())
+                        .collect();
+                    let unseen: Vec<(&SegmentInfo, &RoaringBitmap)> =
+                        unseen.iter().map(|(s, b)| (*s, b)).collect();
+                    match exact_plan(d, m, &unseen)? {
+                        Some(keys) => {
+                            exact_keys(d, &keys, &q, &mut raw, &mut exact, &mut vis)?;
+                            false
+                        }
+                        None => true,
+                    }
+                }
+            };
+        }
+    }
+    Ok(finish(out, exact, vis))
+}
+
+/// The DocKeys of `matches`, in DocKey order, if comparing them all exactly fits the query:
+/// at most `vector.exact_filter_max_docs` of them, whose raw-vector chunks decode within
+/// `vector.exact_filter_max_decode_bytes`. `None` when it does not fit.
+///
+/// shortcut: the decode bound is a config cap, not a reservation from `memory.query_bytes`
+/// (thoth-ng-ds2.32). Row reads are positioned once a chunk's index is cached (J6), but a
+/// cache miss still reads and verifies the whole chunk (thoth-ng-ds2.40), so the cap stays.
+fn exact_plan(
+    d: &Definition,
+    m: &Manifest,
+    matches: &[(&SegmentInfo, &RoaringBitmap)],
+) -> Result<Option<Vec<DocKey>>, VectorError> {
+    let v = &d.config.vector;
+    let count: u64 = matches.iter().map(|(_, b)| b.len()).sum();
+    if count > u64::from(v.exact_filter_max_docs) {
+        return Ok(None);
+    }
+    let mut keys = Vec::with_capacity(count as usize);
+    for (s, bits) in matches {
+        if bits.is_empty() {
+            continue;
+        }
+        let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
+        if bits.max().is_some_and(|o| u64::from(o) >= doc_keys) {
+            return Err(VectorError::BadQuery(format!(
+                "a filter ordinal beyond Segment {}'s {doc_keys} entries",
+                s.segment_id
             )));
-        };
-        let hit = Hit(l2_squared(query, &row), key);
-        if exact.admits(hit) {
-            exact.push(hit);
+        }
+        for o in *bits {
+            keys.push(rowset.doc_key(o)?);
         }
     }
+    let field = d.def.field_id;
+    let (mut bytes, mut last) = (0u64, None);
+    for key in &keys {
+        let i = m.projections.partition_point(|c| c.last_seq < key.put_seq);
+        if last == Some(i) {
+            continue;
+        }
+        last = Some(i);
+        let Some(c) = m
+            .projections
+            .get(i)
+            .filter(|c| c.vector_fields.contains(&field))
+        else {
+            continue;
+        };
+        bytes += d
+            .files
+            .fs
+            .open(&d.files.root.join(c.vector_path(field)))?
+            .len();
+        if bytes > v.exact_filter_max_decode_bytes {
+            return Ok(None);
+        }
+    }
+    Ok(Some(keys))
+}
+
+/// `keys`, in DocKey order, compared exactly against their raw vectors.
+fn exact_keys(
+    d: &Definition,
+    keys: &[DocKey],
+    q: &[f32],
+    raw: &mut RawVectors<'_>,
+    exact: &mut TopK,
+    vis: &mut Visibility<'_>,
+) -> Result<(), VectorError> {
+    for &key in keys {
+        let Some(v) = raw.get(key)? else {
+            continue;
+        };
+        let dist = d.def.metric.distance(q, &v);
+        if exact.may_admit(dist) {
+            vis.offer(exact, Hit(dist, key))?;
+        }
+    }
+    Ok(())
+}
+
+fn finish(mut out: VectorHits, exact: TopK, vis: Visibility<'_>) -> VectorHits {
     out.hits = exact
         .heap
         .into_sorted_vec()
@@ -258,12 +421,66 @@ pub(super) fn search(
         .map(|Hit(dist, key)| (key, dist))
         .collect();
     out.excluded = vis.excluded;
-    out.incomplete = out.hits.len() < k
-        && codebook
-            .as_ref()
-            .zip(probes.as_ref())
-            .is_some_and(|(cb, p)| (p.len() as u32) < cb.nlist());
-    Ok(out)
+    out
+}
+
+/// Reranks approximate candidates against their raw vectors into `exact`.
+fn rerank(
+    approx: TopK,
+    raw: &mut RawVectors<'_>,
+    q: &[f32],
+    metric: Metric,
+    exact: &mut TopK,
+) -> Result<(), VectorError> {
+    let mut candidates = approx.heap.into_vec();
+    candidates.sort_unstable_by_key(|h| h.1.put_seq);
+    for Hit(_, key) in candidates {
+        let Some(row) = raw.get(key)? else {
+            return Err(VectorError::Inconsistent(format!(
+                "IVF lists name {key:?}, whose raw vector is missing"
+            )));
+        };
+        let hit = Hit(metric.distance(q, &row), key);
+        if exact.admits(hit) {
+            exact.push(hit);
+        }
+    }
+    Ok(())
+}
+
+/// The filter's matches on one Segment, compared exactly against their raw vectors.
+#[allow(clippy::too_many_arguments)]
+fn exact_over(
+    d: &Definition,
+    m: &Manifest,
+    s: &SegmentInfo,
+    matches: &RoaringBitmap,
+    q: &[f32],
+    raw: &mut RawVectors<'_>,
+    exact: &mut TopK,
+    vis: &mut Visibility<'_>,
+) -> Result<(), VectorError> {
+    if matches.is_empty() {
+        return Ok(());
+    }
+    let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
+    if matches.max().is_some_and(|o| u64::from(o) >= doc_keys) {
+        return Err(VectorError::BadQuery(format!(
+            "a filter ordinal beyond Segment {}'s {doc_keys} entries",
+            s.segment_id
+        )));
+    }
+    for o in matches {
+        let key = rowset.doc_key(o)?;
+        let Some(v) = raw.get(key)? else {
+            continue;
+        };
+        let dist = d.def.metric.distance(q, &v);
+        if exact.may_admit(dist) {
+            vis.offer(exact, Hit(dist, key))?;
+        }
+    }
+    Ok(())
 }
 
 /// Reads one Segment's lists directory, checked against the Segment and the Codebook.
@@ -330,6 +547,7 @@ fn probe(
     cb: &Codebook,
     probes: &[u32],
     query: &[f32],
+    mut only: Option<(&RoaringBitmap, &mut RoaringBitmap)>,
     approx: &mut TopK,
     vis: &mut Visibility<'_>,
 ) -> Result<(), VectorError> {
@@ -344,6 +562,12 @@ fn probe(
             .decode_list(l, &buf)
             .map_err(|e| corrupt(path.clone(), e))?;
         for (ordinal, code) in list.entries() {
+            if let Some((f, seen)) = only.as_mut() {
+                if !f.contains(ordinal) {
+                    continue;
+                }
+                seen.insert(ordinal);
+            }
             let dist = cb.code_distance(query, code);
             if !approx.may_admit(dist) {
                 continue;
@@ -377,12 +601,13 @@ fn scan(
         c.first_seq >= s.first_seq && c.last_seq <= s.last_seq && c.vector_fields.contains(&field)
     });
     let key = |put_seq| key(m, put_seq);
+    let metric = d.def.metric;
     let mut offer = |vis: &mut Visibility<'_>, put_seq, v: &[f32]| {
-        if !v.iter().all(|x| x.is_finite()) {
-            metrics::counter!(SKIPPED).increment(1);
+        let Some(v) = metric.prepare(v) else {
+            metrics::counter!(QUERY_SKIPPED).increment(1);
             return Ok(());
-        }
-        let dist = l2_squared(query, v);
+        };
+        let dist = metric.distance(query, &v);
         if !exact.may_admit(dist) {
             return Ok(());
         }
@@ -401,11 +626,11 @@ fn scan(
             }
         } else {
             // The chunk's first vector, and every present row with it, is of other dims.
-            metrics::counter!(SKIPPED).increment(p.rows().count() as u64);
+            metrics::counter!(QUERY_SKIPPED).increment(p.rows().count() as u64);
         }
         // Rows of other dims than the chunk's first vector are invalid there, and may be ours.
         for put_seq in p.invalid_rows() {
-            if let Some(v) = canonical(d, view, key(put_seq))? {
+            if let Some(v) = canonical(d, view, key(put_seq), QUERY_SKIPPED)? {
                 offer(vis, put_seq, &v)?;
             }
         }
