@@ -1,4 +1,4 @@
-//! A SearchView answers liveness from the PK directory as of when it was taken, whatever
+//! A latest-exclusions SearchView answers liveness from the PK directory as of when it was taken, whatever
 //! commits after it, and through the Packs its pin holds.
 mod common;
 use common::derived::seal_now;
@@ -18,13 +18,13 @@ fn a_search_view_keeps_the_liveness_it_was_taken_with() {
     seal_now(&h, &shard);
     let key = |pk: &str| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key;
     let (a, b, c) = (key("a"), key("b"), key("c"));
-    let old = shard.search_view();
+    let old = shard.search_view_latest();
     append(&shard, "2", vec![delete("a"), put("b", &[0xa1])]).unwrap();
     seal_now(&h, &shard);
     let b2 = key("b");
     assert!(old.is_current(a).unwrap(), "a later delete is not seen");
     assert!(old.is_current(b).unwrap(), "a later upsert is not seen");
-    let new = shard.search_view();
+    let new = shard.search_view_latest();
     assert!(!new.is_current(a).unwrap());
     assert!(!new.is_current(b).unwrap());
     assert!(new.is_current(b2).unwrap());
@@ -44,7 +44,7 @@ fn a_search_view_keeps_the_liveness_it_was_taken_with() {
             ..Default::default()
         })
         .unwrap();
-    assert!(!shard.search_view().is_current(c).unwrap());
+    assert!(!shard.search_view_latest().is_current(c).unwrap());
     // The old view still reads through the Packs it pinned.
     assert!(old.is_current(c).unwrap());
 }
@@ -67,7 +67,7 @@ fn an_old_view_reads_compacted_inputs_without_caching_them() {
     seal_now(&h, &shard);
     shard.flush_pk_directory().unwrap();
     let a = shard.get(b"a").unwrap().unwrap().doc_key;
-    let view = shard.search_view();
+    let view = shard.search_view_latest();
     let input = shard.packs()[0].clone();
     shard.compact_packs(&[input.pack_id]).unwrap();
     let pools = || {
@@ -81,7 +81,7 @@ fn an_old_view_reads_compacted_inputs_without_caching_them() {
     );
     assert_eq!(pools(), cached, "the input was not cached again");
     assert!(
-        shard.search_view().is_current(a).unwrap(),
+        shard.search_view_latest().is_current(a).unwrap(),
         "and the output holds it too"
     );
     drop(view);

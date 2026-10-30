@@ -28,6 +28,8 @@ pub struct Engine {
 pub(crate) struct Keyspaces {
     pub ops: Keyspace,
     pub pk: Keyspace,
+    /// The visibility worker's lagging copy of the PK directory (ds2.8).
+    pub vis: Keyspace,
 }
 
 pub(crate) struct EngineInner {
@@ -127,6 +129,7 @@ impl Drop for Slot {
         self.engine.lock_open().remove(&self.identity);
         let _ = self.keyspaces.pk.rotate_memtable();
         let _ = self.keyspaces.ops.rotate_memtable();
+        let _ = self.keyspaces.vis.rotate_memtable();
     }
 }
 
@@ -144,6 +147,9 @@ impl EngineInner {
                 KeyspaceCreateOptions::default().max_memtable_size(ops_memtable)
             })?,
             pk: self.db.keyspace(&identity.keyspace_name("pk"), || {
+                KeyspaceCreateOptions::default().max_memtable_size(pk_memtable)
+            })?,
+            vis: self.db.keyspace(&identity.keyspace_name("vis"), || {
                 KeyspaceCreateOptions::default().max_memtable_size(pk_memtable)
             })?,
         };
@@ -212,7 +218,9 @@ impl EngineInner {
         let open = self.open_keyspaces();
         let pk: Vec<_> = open.iter().map(|k| &k.pk).collect();
         let ops: Vec<_> = open.iter().map(|k| &k.ops).collect();
-        rotate_over_budget(&pk, self.config.memory.memtable_bytes);
+        // The visibility copies are PK directories too: one budget for both.
+        let directories: Vec<_> = open.iter().flat_map(|k| [&k.pk, &k.vis]).collect();
+        rotate_over_budget(&directories, self.config.memory.memtable_bytes);
         rotate_over_budget(&ops, self.config.memory.op_cache_bytes / 2);
         let frozen = pk.iter().map(|k| k.sealed_memtable_count()).sum();
         // Relaxed: a statistic, orders nothing.

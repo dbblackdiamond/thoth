@@ -1,10 +1,22 @@
-//! The consistent view one search reads: a manifest pin and a snapshot of the PK directory
-//! taken with it. Every liveness check of a search, and of every clause of one hybrid query,
-//! goes through the same view, so a later commit never changes its answer.
+//! The consistent view one search reads: a manifest pin, whose visibility generation decides
+//! what is excluded, and a snapshot of the PK directory taken with it. Every liveness check of
+//! a search, and of every clause of one hybrid query, goes through the same view, so a later
+//! commit never changes its answer.
+use super::cache::{allocated, HeapBytes};
 use super::{LogError, Revision, Shard, Shared};
 use crate::manifest::{Manifest, Pin};
+use roaring::RoaringTreemap;
 use std::sync::Arc;
 use thoth_format::DocKey;
+
+/// One Segment's excluded put_seqs under one visibility generation, built on first use.
+pub(crate) struct Excluded(RoaringTreemap);
+
+impl HeapBytes for Excluded {
+    fn heap_bytes(&self) -> u64 {
+        allocated(self.0.serialized_size())
+    }
+}
 
 /// One search's pin and PK-directory snapshot. Holding it keeps the pinned files on disk and
 /// the snapshot's directory versions in fjall, so keep it for one query only.
@@ -12,16 +24,31 @@ pub struct SearchView {
     shared: Arc<Shared>,
     pin: Pin,
     pk: fjall::Snapshot,
+    /// Also exclude what the PK snapshot no longer names (`LatestExclusions`).
+    latest: bool,
 }
 
 impl Shard {
-    /// Pins the committed manifest and snapshots the PK directory with it.
+    /// Pins the committed manifest and snapshots the PK directory with it. Exclusions are the
+    /// pinned visibility generation's (`Snapshot`): a Revision killed by a mutation the
+    /// visibility worker has not consumed yet still shows.
     pub fn search_view(&self) -> SearchView {
+        self.view_of(false)
+    }
+
+    /// As [`Self::search_view`], and also excludes every Revision the PK snapshot no longer
+    /// names (`LatestExclusions`): one Put read and one directory lookup per candidate.
+    pub fn search_view_latest(&self) -> SearchView {
+        self.view_of(true)
+    }
+
+    fn view_of(&self, latest: bool) -> SearchView {
         let pin = self.pin();
         SearchView {
             pk: self.shared.engine.db.snapshot(),
             shared: Arc::clone(&self.shared),
             pin,
+            latest,
         }
     }
 }
@@ -41,16 +68,47 @@ impl SearchView {
         self.pin.manifest()
     }
 
-    /// Whether `key` is its Primary key's Current revision in this view. A Revision whose Put
-    /// no pinned Pack holds was compacted away, so it is not.
-    ///
-    /// shortcut: reads the Put to learn its Primary key; visibility generations replace this
-    /// (thoth-ng-ds2.8).
+    /// Whether `key` is visible in this view: not excluded by the pinned visibility
+    /// generation and, for a `LatestExclusions` view, still its Primary key's Current revision
+    /// in the PK snapshot (a Revision whose Put no pinned Pack holds was compacted away, so it
+    /// is not).
     pub fn is_current(&self, key: DocKey) -> Result<bool, LogError> {
+        if self.excluded(key)? {
+            return Ok(false);
+        }
+        if !self.latest {
+            return Ok(true);
+        }
         let Some(revision) = self.shared.read_put_in(self.pin.manifest(), key)? else {
             return Ok(false);
         };
         Ok(self.shared.pk.get_at(&self.pk, &revision.pk)? == Some(key))
+    }
+
+    /// Whether the pinned generation excludes `key`: through the lazily built set of its
+    /// Segment, or the runs themselves for a key no Segment holds.
+    fn excluded(&self, key: DocKey) -> Result<bool, LogError> {
+        let m = self.pin.manifest();
+        let v = &m.visibility;
+        if v.direct.files().chain(v.jobs.files()).all(|r| r.count == 0) {
+            return Ok(false);
+        }
+        let shared = &*self.shared;
+        let (fs, root) = (&*shared.fs, &shared.paths.root);
+        let i = m.segments.partition_point(|s| s.last_seq < key.put_seq);
+        let Some(s) = m.segments.get(i).filter(|s| s.first_seq <= key.put_seq) else {
+            return Ok(
+                crate::visibility::contains(fs, root, &v.direct, key.put_seq)?
+                    || crate::visibility::contains(fs, root, &v.jobs, key.put_seq)?,
+            );
+        };
+        let set = shared
+            .visibility_cache
+            .get_or_load(&(v.generation, s.segment_id), || {
+                crate::visibility::collect(fs, root, &[&v.direct, &v.jobs], s.first_seq, s.last_seq)
+                    .map(Excluded)
+            })?;
+        Ok(set.0.contains(key.put_seq))
     }
 
     /// The Put at `key` through the pinned Packs, `None` if no pinned Pack holds it.
