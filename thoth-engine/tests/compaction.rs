@@ -48,6 +48,8 @@ fn write_rounds(shard: &Shard, rounds: std::ops::Range<usize>) {
             append(shard, &format!("r{r}-del"), deletes).unwrap();
         }
     }
+    // Size seals run in the background: let them publish, so the Packs are stable.
+    shard.settle_seals().unwrap();
 }
 
 /// `get` of every key: (payload, put_seq), or None.
@@ -96,6 +98,7 @@ fn age_seal(h: &Harness, shard: &Shard) {
     static FILLERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let i = FILLERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     append(shard, &format!("filler-{i}"), vec![delete("never-written")]).unwrap();
+    shard.settle_seals().unwrap();
     let n = shard.packs().len();
     h.clock.advance(h.config.log.seal_age);
     eventually("an age seal", || shard.packs().len() > n);
@@ -730,6 +733,8 @@ fn an_output_never_splits_after_the_last_batch_into_an_empty_range() {
 struct PauseFs {
     inner: Arc<dyn thoth_engine::fs::Fs>,
     point: &'static str,
+    /// Pauses only while armed.
+    armed: std::sync::atomic::AtomicBool,
     /// (reached, released)
     state: std::sync::Mutex<(bool, bool)>,
     changed: std::sync::Condvar,
@@ -775,7 +780,7 @@ impl thoth_engine::fs::Fs for PauseFs {
         self.inner.sync_dir(p)
     }
     fn crash_point(&self, name: &str) -> Result<(), FsError> {
-        if name == self.point {
+        if name == self.point && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
             let mut s = self.state.lock().unwrap();
             if !s.1 {
                 s.0 = true;
@@ -795,6 +800,7 @@ fn gc_between_the_outputs_renames_and_their_publish_leaves_them_alone() {
     let fs = Arc::new(PauseFs {
         inner: unsynced_fs(),
         point: "compaction.dirs_synced",
+        armed: std::sync::atomic::AtomicBool::new(true),
         state: Default::default(),
         changed: Default::default(),
     });
@@ -858,4 +864,170 @@ fn compacted_inputs_leave_the_read_caches_so_gc_leaves_no_handle_on_their_delete
         );
     }
     assert_eq!(gets(&shard), before);
+}
+
+#[test]
+fn a_manifest_fallback_adopts_by_seq_continuity_never_a_compaction_output() {
+    // Two fallbacks, each from the same history: a reservation published a high active id, the
+    // compaction published, then the reservation's rotated log was sealed and published.
+    for rotted in [1, 2] {
+        let what = format!("{rotted} newest manifests rotted");
+        let h = harness_with(compaction_config());
+        let fs = Arc::new(PauseFs {
+            inner: unsynced_fs(),
+            point: "seal.pack_synced",
+            armed: std::sync::atomic::AtomicBool::new(false),
+            state: Default::default(),
+            changed: Default::default(),
+        });
+        let shard = Arc::new(h.open(fs.clone()));
+        write_rounds(&shard, 0..4);
+        shard.flush_pk_directory().unwrap();
+        let before = gets(&shard);
+        let inputs = shard.packs();
+        // A Batch in the active log, so the reservation rotates it rather than only replacing it.
+        append(&shard, "tail", vec![delete("never-written")]).unwrap();
+        // The rotated log's seal waits until the compaction has published: the seal's manifest
+        // comes last, and the compaction's predecessor is the reservation's.
+        fs.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let run = {
+            let (shard, inputs) = (shard.clone(), ids(&inputs));
+            std::thread::spawn(move || shard.compact_packs(&inputs))
+        };
+        fs.wait_reached();
+        let report = compacted(join_within(run, "the compaction"));
+        fs.release();
+        shard.settle_seals().unwrap();
+        let after = shard.packs();
+        let sealed: Vec<PackInfo> = after
+            .iter()
+            .filter(|p| p.first_seq > inputs.last().unwrap().last_seq)
+            .cloned()
+            .collect();
+        assert_eq!(
+            sealed.len(),
+            1,
+            "{what}: the reservation sealed the active log"
+        );
+        let reserved_active = shard.pin().manifest().active_pack_id;
+        drop(shard);
+
+        // The seal's manifest rots: the fallback is the compaction's, which lists the outputs
+        // but not the sealed Pack, whose id is below its reserved active one. With the
+        // compaction's rotted too, it is the reservation's, which lists the inputs: the outputs
+        // start inside the listed Seqs and are never adopted.
+        corrupt_newest_manifests(&h, rotted);
+        let shard = h
+            .try_open(unsynced_fs())
+            .unwrap_or_else(|e| panic!("{what}: open adopts by Seq continuity: {e}"));
+        let packs = shard.packs();
+        let listed = if rotted == 1 {
+            &report.outputs
+        } else {
+            &inputs
+        };
+        assert_eq!(&packs[..listed.len()], &listed[..], "{what}");
+        assert_eq!(
+            &packs[listed.len()..],
+            &sealed[..],
+            "{what}: the sealed Pack is adopted"
+        );
+        assert!(
+            sealed[0].pack_id < reserved_active,
+            "{what}: below the reserved active id"
+        );
+        assert_gapless(&packs, shard.committed_seq());
+        assert_eq!(gets(&shard), before, "{what}");
+    }
+}
+
+/// Bytes of the newest `MANIFEST-*` flipped, as bit rot would.
+fn corrupt_newest_manifests(h: &Harness, n: usize) {
+    let mut names: Vec<_> = std::fs::read_dir(&h.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("MANIFEST-"))
+        .collect();
+    names.sort();
+    for name in &names[names.len() - n..] {
+        let path = h.root.join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x40;
+        std::fs::write(&path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn a_manifest_fallback_after_a_partly_installed_spare_id_output_still_opens() {
+    use thoth_engine::config::BlockCodec;
+    use thoth_engine::fs::FaultFs;
+    let mut config = compaction_config();
+    config.pack.block_codec = BlockCodec::None;
+    config.validate().unwrap();
+    let keys = |shard: &Shard| -> Vec<Option<Vec<u8>>> {
+        (0..10)
+            .map(|k| {
+                shard
+                    .get(format!("k{k}").as_bytes())
+                    .unwrap()
+                    .map(|r| r.payload)
+            })
+            .collect()
+    };
+    for seed in 0..12u64 {
+        let what = format!("entry seed {seed}");
+        let h = harness_with(config.clone());
+        let fault = Arc::new(FaultFs::with_partial_dir_entries(unsynced_fs(), seed));
+        let shard = h.open(fault.clone());
+        // Rewrites: the early Packs are mostly dead.
+        for r in 0..4 {
+            for k in 0..10 {
+                let payload = format!("r{r} ").repeat(60);
+                append(
+                    &shard,
+                    &format!("r{r}k{k}"),
+                    vec![put(&format!("k{k}"), payload.as_bytes())],
+                )
+                .unwrap();
+            }
+        }
+        shard.settle_seals().unwrap();
+        shard.flush_pk_directory().unwrap();
+        // Run 1 leaves spare ids, which are below every Pack sealed after its reservation.
+        let first: Vec<u64> = shard.packs().iter().take(4).map(|p| p.pack_id).collect();
+        compacted(shard.compact_packs(&first));
+        shard.settle_seals().unwrap();
+        // A fresh, wholly live Pack sealed after run 1.
+        let n = shard.packs().len();
+        let mut i = 0;
+        while shard.packs().len() == n {
+            let payload = format!("v{i} ").repeat(60);
+            append(
+                &shard,
+                &format!("live{i}"),
+                vec![put(&format!("live{i}"), payload.as_bytes())],
+            )
+            .unwrap();
+            i += 1;
+            shard.settle_seals().unwrap();
+        }
+        let sealed = shard.packs().last().unwrap().clone();
+        shard.flush_pk_directory().unwrap();
+        let before = keys(&shard);
+        // Run 2 compacts it into spare ids: a power cut lands between its outputs' renames.
+        fault.arm_crash_point("compaction.pack_renamed");
+        let _ = shard.compact_packs(&[sealed.pack_id]);
+        drop(shard);
+        let fs = fault.recover();
+        // The manifest that published the sealed Pack rots: open falls back to its predecessor,
+        // which does not list it, and finds the sealed Pack and a partial output both starting
+        // where its Packs end.
+        corrupt_newest_manifests(&h, 1);
+        let shard = h
+            .try_open(fs)
+            .unwrap_or_else(|e| panic!("{what}: recovery must open: {e}"));
+        assert_eq!(keys(&shard), before, "{what}");
+        assert_gapless(&shard.packs(), shard.committed_seq());
+    }
 }

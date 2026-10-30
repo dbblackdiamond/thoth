@@ -151,6 +151,9 @@ fn fill_until_sealed(shard: &Shard, packs: usize) -> usize {
         n += 1;
         assert!(n < 1000, "never sealed");
     }
+    // A rotation after the last Pack may still be sealing in the background: let it publish,
+    // so the Packs are stable.
+    shard.settle_seals().unwrap();
     n
 }
 

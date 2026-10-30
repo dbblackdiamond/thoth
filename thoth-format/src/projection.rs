@@ -14,6 +14,7 @@
 //!   (UTF-8), 5 bytes, 6 f32 array (CBOR tag 85, little-endian), 7 any other CBOR value, raw.
 //! - `value_ends` (u32 per value): cumulative byte end of each value in `data`.
 use crate::codec::{check_crc, Reader};
+use crate::positioned::{rank, Granules, RowError};
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
 use ciborium::Value;
@@ -345,15 +346,8 @@ impl FieldProjection {
             return bad("projection offsets not ascending to their column's end");
         }
         let mut start = 0;
-        for (k, &end) in self.row_kinds.iter().zip(&self.row_ends) {
-            let n = end as usize - start;
-            let ok = match *k {
-                kind::SINGLE => n == 1,
-                kind::MULTI => true,
-                kind::INVALID => n == 0,
-                _ => false,
-            };
-            if !ok {
+        for (&k, &end) in self.row_kinds.iter().zip(&self.row_ends) {
+            if !kind_fits(k, end as usize - start) {
                 return bad("projection row kind disagrees with its values");
             }
             start = end as usize;
@@ -366,45 +360,10 @@ impl FieldProjection {
 
     fn value(&self, i: usize) -> Result<ProjectedValue<'_>, FormatError> {
         let start = i.checked_sub(1).map_or(0, |j| self.value_ends[j] as usize);
-        let b = &self.data[start..self.value_ends[i] as usize];
-        let fixed = |n: usize| {
-            if b.len() == n {
-                Ok(b)
-            } else {
-                Err(FormatError::Malformed("projected value of the wrong width"))
-            }
-        };
-        Ok(match self.value_types[i] {
-            ty::NULL => {
-                fixed(0)?;
-                ProjectedValue::Null
-            }
-            ty::INT => ProjectedValue::Int(i64::from_le_bytes(fixed(8)?.try_into().unwrap())),
-            ty::FLOAT => ProjectedValue::Float(f64::from_le_bytes(fixed(8)?.try_into().unwrap())),
-            ty::BOOL => match fixed(1)?[0] {
-                0 => ProjectedValue::Bool(false),
-                1 => ProjectedValue::Bool(true),
-                _ => return Err(FormatError::Malformed("projected bool not 0 or 1")),
-            },
-            ty::TEXT => ProjectedValue::Text(
-                std::str::from_utf8(b)
-                    .map_err(|_| FormatError::Malformed("projected text not UTF-8"))?,
-            ),
-            ty::BYTES => ProjectedValue::Bytes(b),
-            ty::F32_ARRAY if b.len().is_multiple_of(4) => ProjectedValue::F32Array(b),
-            ty::CBOR => {
-                let mut rest = b;
-                ciborium::de::from_reader_with_recursion_limit::<Value, _>(&mut rest, CBOR_DEPTH)
-                    .map_err(|_| FormatError::Malformed("projected CBOR value does not decode"))?;
-                if !rest.is_empty() {
-                    return Err(FormatError::Malformed(
-                        "projected CBOR value is not one item",
-                    ));
-                }
-                ProjectedValue::Cbor(b)
-            }
-            _ => return Err(FormatError::Malformed("unknown projected value type")),
-        })
+        decode_value(
+            self.value_types[i],
+            &self.data[start..self.value_ends[i] as usize],
+        )
     }
 
     fn row(&self, r: usize) -> Projected<'_> {
@@ -434,6 +393,213 @@ impl FieldProjection {
             .enumerate()
             .map(|(r, o)| (self.first_put_seq + u64::from(o), self.row(r)))
     }
+}
+
+/// What a positioned reader keeps of a verified field Projection: its fixed fields, the row
+/// offsets and the body's granule CRCs. Rows are read in place ([`FieldIndex::row`]).
+pub struct FieldIndex {
+    pub header: FileHeader,
+    pub last_seq: u64,
+    pub field_id: u16,
+    pub first_put_seq: u64,
+    file_len: u64,
+    /// Row offsets (`put_seq - first_put_seq`), ascending: row `r` is `present[r]`.
+    present: Vec<u32>,
+    /// Body offsets of the columns.
+    kinds_at: usize,
+    row_ends_at: usize,
+    types_at: usize,
+    value_ends_at: usize,
+    data_at: usize,
+    granules: Granules,
+}
+
+impl FieldIndex {
+    /// Verifies the whole file exactly as [`FieldProjection::decode`] does, then keeps the
+    /// index, with a CRC per `granule` bytes of the body.
+    pub fn verify(buf: &[u8], granule: usize) -> Result<Self, FormatError> {
+        let p = FieldProjection::decode(buf)?;
+        let granules = Granules::new(&buf[FileHeader::LEN..buf.len() - 4], granule)?;
+        let (rows, values) = (p.row_kinds.len(), p.value_types.len());
+        let kinds_at = BODY_FIXED + p.present.serialized_size();
+        let row_ends_at = kinds_at + rows;
+        let types_at = row_ends_at + 4 * rows;
+        let value_ends_at = types_at + values;
+        Ok(Self {
+            header: p.header,
+            last_seq: p.last_seq,
+            field_id: p.field_id,
+            first_put_seq: p.first_put_seq,
+            file_len: buf.len() as u64,
+            present: p.present.iter().collect(),
+            kinds_at,
+            row_ends_at,
+            types_at,
+            value_ends_at,
+            data_at: value_ends_at + 4 * values,
+            granules,
+        })
+    }
+
+    /// Length of the verified file: a file of another length at its path is another file.
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    /// Byte capacity of each heap buffer the index holds, for budget accounting.
+    pub fn heap_buffers(&self) -> [usize; 2] {
+        [4 * self.present.capacity(), self.granules.heap_bytes()]
+    }
+
+    /// The field in the Put at `put_seq`, read in place through `read` (file offset, buffer),
+    /// `None` if that Put lacks it. Reads only the granules holding the row's column entries
+    /// and values, and refuses any whose bytes differ from the verified file.
+    pub fn row<E>(
+        &self,
+        put_seq: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    ) -> Result<Option<FieldRow>, RowError<E>> {
+        let Some((_, Ok(r))) = rank(&self.present, self.first_put_seq, put_seq) else {
+            return Ok(None);
+        };
+        let g = &self.granules;
+        let kind = g.read(self.kinds_at + r, self.kinds_at + r + 1, &mut read)?[0];
+        let ends = g.read_u32s(
+            self.row_ends_at + 4 * r.saturating_sub(1),
+            r.min(1) + 1,
+            &mut read,
+        )?;
+        let (a, b) = match ends[..] {
+            [end] => (0, end as usize),
+            [start, end] => (start as usize, end as usize),
+            _ => unreachable!("one or two row ends were read"),
+        };
+        if a > b || !kind_fits(kind, b - a) {
+            return Err(
+                FormatError::Malformed("projection row kind disagrees with its values").into(),
+            );
+        }
+        let types = g.read(self.types_at + a, self.types_at + b, &mut read)?;
+        let value_ends = g.read_u32s(
+            self.value_ends_at + 4 * a.saturating_sub(1),
+            b - a + a.min(1),
+            &mut read,
+        )?;
+        let (start, ends) = match a {
+            0 => (0, &value_ends[..]),
+            _ => (value_ends[0], &value_ends[1..]),
+        };
+        // The granules match the verified file, so this holds; checked so a bug cannot panic.
+        if ends.first().is_some_and(|&e| e < start) || ends.windows(2).any(|w| w[0] > w[1]) {
+            return Err(FormatError::Malformed("projection offsets not ascending").into());
+        }
+        let end = ends.last().copied().unwrap_or(start);
+        let rel: Vec<u32> = ends.iter().map(|&e| e - start).collect();
+        let data = g.read(
+            self.data_at + start as usize,
+            self.data_at + end as usize,
+            &mut read,
+        )?;
+        let row = FieldRow {
+            kind,
+            types,
+            ends: rel,
+            data,
+        };
+        for i in 0..row.types.len() {
+            row.value(i)?;
+        }
+        Ok(Some(row))
+    }
+}
+
+/// One row of a field Projection read in place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldRow {
+    kind: u8,
+    types: Vec<u8>,
+    /// Each value's end in `data`.
+    ends: Vec<u32>,
+    data: Vec<u8>,
+}
+
+impl FieldRow {
+    fn value(&self, i: usize) -> Result<ProjectedValue<'_>, FormatError> {
+        let start = i.checked_sub(1).map_or(0, |j| self.ends[j] as usize);
+        decode_value(self.types[i], &self.data[start..self.ends[i] as usize])
+    }
+
+    pub fn get(&self) -> Projected<'_> {
+        // Checked when the row was read.
+        let mut values = (0..self.types.len()).map(|i| self.value(i).expect("checked"));
+        match self.kind {
+            kind::SINGLE => Projected::Single(values.next().expect("one value")),
+            kind::MULTI => Projected::Multi(values.collect()),
+            _ => Projected::Invalid,
+        }
+    }
+
+    /// The CBOR value the payload held, `None` when invalid.
+    pub fn to_cbor(&self) -> Result<Option<Value>, FormatError> {
+        self.get().to_cbor()
+    }
+
+    /// Heap bytes the row holds.
+    pub fn heap_bytes(&self) -> usize {
+        self.types.capacity() + 4 * self.ends.capacity() + self.data.capacity()
+    }
+}
+
+/// Whether a row of `kind` may hold `n` values.
+fn kind_fits(k: u8, n: usize) -> bool {
+    match k {
+        kind::SINGLE => n == 1,
+        kind::MULTI => true,
+        kind::INVALID => n == 0,
+        _ => false,
+    }
+}
+
+/// One value of type `t` from its bytes `b`, checked as decode checks it.
+fn decode_value(t: u8, b: &[u8]) -> Result<ProjectedValue<'_>, FormatError> {
+    let fixed = |n: usize| {
+        if b.len() == n {
+            Ok(b)
+        } else {
+            Err(FormatError::Malformed("projected value of the wrong width"))
+        }
+    };
+    Ok(match t {
+        ty::NULL => {
+            fixed(0)?;
+            ProjectedValue::Null
+        }
+        ty::INT => ProjectedValue::Int(i64::from_le_bytes(fixed(8)?.try_into().unwrap())),
+        ty::FLOAT => ProjectedValue::Float(f64::from_le_bytes(fixed(8)?.try_into().unwrap())),
+        ty::BOOL => match fixed(1)?[0] {
+            0 => ProjectedValue::Bool(false),
+            1 => ProjectedValue::Bool(true),
+            _ => return Err(FormatError::Malformed("projected bool not 0 or 1")),
+        },
+        ty::TEXT => ProjectedValue::Text(
+            std::str::from_utf8(b)
+                .map_err(|_| FormatError::Malformed("projected text not UTF-8"))?,
+        ),
+        ty::BYTES => ProjectedValue::Bytes(b),
+        ty::F32_ARRAY if b.len().is_multiple_of(4) => ProjectedValue::F32Array(b),
+        ty::CBOR => {
+            let mut rest = b;
+            ciborium::de::from_reader_with_recursion_limit::<Value, _>(&mut rest, CBOR_DEPTH)
+                .map_err(|_| FormatError::Malformed("projected CBOR value does not decode"))?;
+            if !rest.is_empty() {
+                return Err(FormatError::Malformed(
+                    "projected CBOR value is not one item",
+                ));
+            }
+            ProjectedValue::Cbor(b)
+        }
+        _ => return Err(FormatError::Malformed("unknown projected value type")),
+    })
 }
 
 /// `first_seq <= first_put_seq`, `first_seq <= last_seq`, and the largest row offset lands at

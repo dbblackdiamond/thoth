@@ -34,6 +34,8 @@ vector:
   training_sample_vectors: 8192       # 32 MiB of 1024-dim samples
   kmeans_iterations: 10
   sq8_clip_fraction: 0.001            # quantiles SQ8 spans: outliers clip to the ends
+  exact_filter_max_docs: 4096         # a filter this selective is searched exactly...
+  exact_filter_max_decode_bytes: 67108864 # ...if its raw-vector chunks decode within 64 MiB
 search:
   rrf_k: 60
   freshness_target: 30s
@@ -44,6 +46,7 @@ memory:                               # pools must sum to at most engine_budget_
   op_cache_bytes: 8388608
   block_cache_bytes: 268435456        # holds at least the largest block
   block_dir_cache_bytes: 16777216
+  projection_cache_bytes: 16777216
   lexicon_cache_bytes: 67108864
   ann_cache_bytes: 134217728
   index_build_worker_bytes: 83886080  # 80 MiB x index_build_workers; holds the largest block

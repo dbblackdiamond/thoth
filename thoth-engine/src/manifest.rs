@@ -458,6 +458,9 @@ pub struct ManifestDelta {
     pub add_packs: Vec<PackInfo>,
     /// Never goes back, and stays above every Pack id.
     pub active_pack_id: Option<u64>,
+    /// Raises `active_pack_id` to at least this, keeping a higher one: for a background seal,
+    /// which a compaction reservation may have overtaken (L7, CC3).
+    pub min_active_pack_id: Option<u64>,
     /// Checkpoints only advance: a stale proposal keeps the newer value.
     pub committed_seq: Option<u64>,
     pub pk_directory_seq: Option<u64>,
@@ -517,6 +520,9 @@ impl ManifestDelta {
                 return conflict(format!("active Pack id {active} < {}", m.active_pack_id));
             }
             m.active_pack_id = active;
+        }
+        if let Some(at_least) = self.min_active_pack_id {
+            m.active_pack_id = m.active_pack_id.max(at_least);
         }
         if m.packs.iter().any(|p| p.pack_id >= m.active_pack_id) {
             return conflict("a Pack id at or above the active log's".into());
