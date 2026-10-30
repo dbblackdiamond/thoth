@@ -762,3 +762,55 @@ fn when_deleted_candidates_dominate_search_probes_on_or_says_it_is_incomplete() 
         .iter()
         .all(|h| s.shard.search_view().is_current(h.doc_key).unwrap()));
 }
+
+#[test]
+fn coverage_between_two_upserts_of_one_step_excludes_exactly_the_covered_ones_predecessor() {
+    let mut c = config();
+    c.visibility.step_records = 100;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    let key = |seq| DocKey {
+        origin_shard_id: IDENTITY.shard_id,
+        put_seq: seq,
+    };
+    let old = append(
+        &t.shard,
+        "old",
+        vec![doc("pk-a", "red"), doc("pk-b", "red")],
+    )
+    .unwrap();
+    t.index();
+    let new_a = append(&t.shard, "new-a", vec![doc("pk-a", "blue")]).unwrap();
+    // Sealed, so the Segments can reach pk-a's upsert and not pk-b's.
+    seal_now(&t.h, &t.shard);
+    let new_b = append(&t.shard, "new-b", vec![doc("pk-b", "blue")]).unwrap();
+    let mut w = t.worker();
+    // One step consumes both upserts while no Segment covers either: one deferred run.
+    run(&mut w, &t.shard);
+    assert_eq!(t.shard.pin().manifest().visibility.deferred.len(), 1);
+    // A batch's Puts follow its opening marker.
+    let (a0, b0) = (key(old.first_seq + 1), key(old.first_seq + 2));
+    let (a1, b1) = (key(new_a.first_seq + 1), key(new_b.first_seq + 1));
+    let mut all = t.search_all();
+    all.sort();
+    assert_eq!(
+        all,
+        [a0, b0],
+        "upserts no Segment covers keep the old Revisions"
+    );
+    let mut d = deriver_for(&t.h, &t.shard, &t.searcher);
+    while d.step().unwrap() != thoth_engine::derived::Step::Idle {}
+    let coverage = t.shard.pin().manifest().segment_coverage();
+    assert!((a1.put_seq..b1.put_seq).contains(&coverage), "{coverage}");
+    // pk-a's new Revision is indexed, so its old one is out; pk-b keeps its old one. No step
+    // ran since: the view alone decides, and each key shows once.
+    let mut all = t.search_all();
+    all.sort();
+    assert_eq!(all, [b0, a1]);
+    t.index();
+    let mut all = t.search_all();
+    all.sort();
+    assert_eq!(all, [a1, b1]);
+}

@@ -6,8 +6,9 @@
 //!   lagging copy of the PK directory, the `vis` keyspace (pk -> DocKey as of
 //!   `visibility_seq`), so it knows that Revision exactly without any lookup on the writer.
 //!   A Revision killed by a DeleteById, or by a Put the Segments cover, joins `V.direct`; one
-//!   killed by a Put no Segment covers yet joins a deferred run, active once the Segments
-//!   cover the Put, so a key never drops out of search while its new Revision is unindexed.
+//!   killed by a Put no Segment covers yet joins a deferred run with that Put's Seq, and
+//!   counts once the Segments cover the Put: a key never drops out of search while its new
+//!   Revision is unindexed, nor shows twice once it is.
 //! - A `DeleteByFilter` becomes a pending job; its `DeleteDocKeys` chunks become the job's runs,
 //!   invisible until its `DeleteJobDone` moves them into `V.jobs` in one generation.
 //! - Once runs of a set reach `visibility.consolidate_at_runs`, they merge into its base.
@@ -23,7 +24,7 @@
 //! crash) is rebuilt from the log.
 mod runs;
 
-pub(crate) use runs::{collect, contains};
+pub(crate) use runs::{collect, collect_deferred, contains, contains_deferred};
 
 use crate::config::EngineConfig;
 use crate::derived::{DerivedError, DerivedFiles, Staging};
@@ -131,7 +132,7 @@ fn vis_apply(
     Ok(())
 }
 
-/// Moves the deferred runs `coverage` activates into `direct`.
+/// Moves the deferred runs whose every killer `coverage` reaches into `direct`.
 fn activate(v: &mut VisibilityState, coverage: u64) {
     let (active, waiting): (Vec<_>, Vec<_>) = v
         .deferred
@@ -382,13 +383,23 @@ impl VisibilityWorker {
         staging: &mut Staging,
         put_seqs: impl IntoIterator<Item = u64>,
     ) -> Result<TombstoneRun, DerivedError> {
+        self.write_entries(staging, put_seqs.into_iter().map(|s| (s, 0)), false)
+    }
+
+    fn write_entries(
+        &mut self,
+        staging: &mut Staging,
+        entries: impl IntoIterator<Item = (u64, u64)>,
+        deferred: bool,
+    ) -> Result<TombstoneRun, DerivedError> {
         let id = self.take_run();
         runs::write(
             staging,
             self.header,
             self.config.visibility.run_block_keys,
             id,
-            put_seqs,
+            entries,
+            deferred,
             self.files.read_chunk,
         )
     }
@@ -425,8 +436,7 @@ impl VisibilityWorker {
         v.generation += 1;
         let mut overlay: HashMap<Vec<u8>, Option<DocKey>> = HashMap::new();
         let mut killed: Vec<u64> = Vec::new();
-        let mut deferred: Vec<u64> = Vec::new();
-        let mut activate_at = 0;
+        let mut deferred: Vec<(u64, u64)> = Vec::new();
         let mut job_keys: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut done: Vec<u64> = Vec::new();
         let mut failed: Option<LogError> = None;
@@ -450,8 +460,7 @@ impl VisibilityWorker {
                     };
                     match (prev, next) {
                         (Some(p), Some(n)) if n.put_seq > coverage => {
-                            deferred.push(p.put_seq);
-                            activate_at = activate_at.max(n.put_seq);
+                            deferred.push((p.put_seq, n.put_seq));
                         }
                         (Some(p), _) => killed.push(p.put_seq),
                         (None, _) => {}
@@ -514,9 +523,10 @@ impl VisibilityWorker {
             v.direct.runs.push(run);
         }
         deferred.sort_unstable();
-        deferred.dedup();
+        deferred.dedup_by_key(|e| e.0);
         if !deferred.is_empty() {
-            let run = self.write_run(&mut staging, deferred)?;
+            let activate_at = deferred.iter().map(|e| e.1).max().expect("not empty");
+            let run = self.write_entries(&mut staging, deferred, true)?;
             v.deferred
                 .push(crate::manifest::DeferredRun { run, activate_at });
         }

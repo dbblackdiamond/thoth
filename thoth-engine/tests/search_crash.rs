@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use thoth_engine::derived::Step;
 use thoth_engine::fs::{FaultFs, Fs, OpKind};
-use thoth_engine::log::Shard;
+use thoth_engine::log::{SearchView, Shard};
 use thoth_engine::search::{FieldBoost, Filter, FilterValue, Number, Query, TextQuery};
 use thoth_format::{encode_payload, PayloadEncoding, Put, RecordBody};
 
@@ -154,10 +154,15 @@ fn queries() -> Vec<Query> {
 
 /// Search over the recovered state equals the references, wherever recovery left coverage.
 fn check_search(h: &Harness, shard: &Shard, what: &str) {
+    check_search_in(h, shard, || shard.search_view(), what);
+}
+
+/// The reference is "indexed and live now", what a LatestExclusions view shows (VG6).
+fn check_search_in(h: &Harness, shard: &Shard, view: impl Fn() -> SearchView, what: &str) {
     let s = searcher(h, shard);
     for q in queries() {
         let got = s
-            .search(&shard.search_view(), &q)
+            .search(&view(), &q)
             .unwrap_or_else(|e| panic!("{what}: {q:?}: {e}"));
         let allowed = filter_reference(shard, q.filter.as_ref());
         match &q.text {
@@ -194,7 +199,14 @@ fn check(
         "{what}: coverage regressed"
     );
     if full {
-        check_search(h, &shard, &format!("{what} (recovered)"));
+        // No visibility worker runs here, so a Snapshot view excludes only what merges dropped;
+        // the Segments a cut left unmerged still hold dead Revisions.
+        check_search_in(
+            h,
+            &shard,
+            || shard.search_view_latest(),
+            &format!("{what} (recovered)"),
+        );
     }
     derive(h, &shard);
     let pin = shard.pin();

@@ -3,12 +3,12 @@
 use crate::derived::{DerivedError, Staging};
 use crate::fs::{Fs, FsError, FsFile};
 use crate::log::LogError;
-use crate::manifest::{TombstoneRun, TombstoneSet};
+use crate::manifest::{DeferredRun, TombstoneRun, TombstoneSet};
 use roaring::RoaringTreemap;
 use std::path::Path;
 use thoth_format::{
-    decode_tombstone_block, FileHeader, FileKind, FormatError, IndexFooter, TombstoneBlockRef,
-    TombstoneDirectory, TombstoneWriter,
+    decode_tombstone_block, decode_tombstone_entries, FileHeader, FileKind, FormatError,
+    IndexFooter, TombstoneBlockRef, TombstoneDirectory, TombstoneWriter,
 };
 
 fn corrupt(path: &Path, error: FormatError) -> LogError {
@@ -91,6 +91,15 @@ impl RunFile {
         decode_tombstone_block(&bytes, b).map_err(|e| corrupt(&self.path, e))
     }
 
+    /// The block's `(put_seq, killer)` entries (killer 0 outside a deferred run).
+    pub fn entries(&self, b: &TombstoneBlockRef) -> Result<Vec<(u64, u64)>, LogError> {
+        let mut bytes = vec![0u8; b.len as usize];
+        self.file
+            .read_at(b.offset, &mut bytes)
+            .map_err(|e| short(&self.path, e))?;
+        decode_tombstone_entries(&bytes, b).map_err(|e| corrupt(&self.path, e))
+    }
+
     /// Whether the run holds `put_seq`: one block read at most.
     pub fn contains(&self, put_seq: u64) -> Result<bool, LogError> {
         match self.dir.overlapping(put_seq, put_seq).first() {
@@ -121,6 +130,46 @@ pub(crate) fn collect(
     Ok(out)
 }
 
+/// Every put_seq inside `[lo, hi]` of `deferred` runs whose killer `coverage` reaches.
+pub(crate) fn collect_deferred(
+    fs: &dyn Fs,
+    root: &Path,
+    deferred: &[DeferredRun],
+    coverage: u64,
+    lo: u64,
+    hi: u64,
+    out: &mut RoaringTreemap,
+) -> Result<(), LogError> {
+    for run in deferred.iter().map(|d| &d.run) {
+        if run.count == 0 || run.last < lo || run.first > hi {
+            continue;
+        }
+        let f = RunFile::open(fs, root, run)?;
+        for b in f.dir.overlapping(lo, hi) {
+            out.extend(
+                f.entries(b)?
+                    .into_iter()
+                    .filter(|&(s, k)| (lo..=hi).contains(&s) && k <= coverage)
+                    .map(|(s, _)| s),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether a `deferred` run holds `put_seq` with a killer `coverage` reaches.
+pub(crate) fn contains_deferred(
+    fs: &dyn Fs,
+    root: &Path,
+    deferred: &[DeferredRun],
+    coverage: u64,
+    put_seq: u64,
+) -> Result<bool, LogError> {
+    let mut out = RoaringTreemap::new();
+    collect_deferred(fs, root, deferred, coverage, put_seq, put_seq, &mut out)?;
+    Ok(!out.is_empty())
+}
+
 /// Whether any run of `set` holds `put_seq`.
 pub(crate) fn contains(
     fs: &dyn Fs,
@@ -139,13 +188,15 @@ pub(crate) fn contains(
     Ok(false)
 }
 
-/// Stages a run of `put_seqs` (strictly increasing) under `run_id`.
+/// Stages a run of `(put_seq, killer)` entries (put_seqs strictly increasing) under
+/// `run_id`; the killers are written only for a `deferred` run.
 pub(crate) fn write(
     staging: &mut Staging,
     header: FileHeader,
     block_keys: u32,
     run_id: u64,
-    put_seqs: impl IntoIterator<Item = u64>,
+    entries: impl IntoIterator<Item = (u64, u64)>,
+    deferred: bool,
     flush_at: usize,
 ) -> Result<TombstoneRun, DerivedError> {
     let mut run = TombstoneRun {
@@ -154,11 +205,17 @@ pub(crate) fn write(
         first: 0,
         last: 0,
     };
-    let mut w = TombstoneWriter::new(header, block_keys)?;
+    let mut w = match deferred {
+        true => TombstoneWriter::deferred(header, block_keys)?,
+        false => TombstoneWriter::new(header, block_keys)?,
+    };
     let mut file = staging.create(&run.path())?;
     let mut buf = w.header_bytes().to_vec();
-    for s in put_seqs {
-        w.push(s, &mut buf)?;
+    for (s, killer) in entries {
+        match deferred {
+            true => w.push_killed(s, killer, &mut buf)?,
+            false => w.push(s, &mut buf)?,
+        }
         if run.count == 0 {
             run.first = s;
         }
