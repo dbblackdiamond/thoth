@@ -9,12 +9,13 @@ use super::active::{self, batch_crc_append, Recovered};
 use super::compaction::PoolHold;
 use super::metrics::{Budget, LogMetrics};
 use super::pk::PkWrites;
-use super::{pack, Ack, AppendError, Committed, LogError, Prepared, Shared};
+use super::sealer::{self, SealJob};
+use super::{Ack, AppendError, Committed, LogError, Prepared, Shared};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
 use crate::manifest::ManifestDelta;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Instant;
 use thoth_format::{
@@ -31,11 +32,16 @@ pub(crate) struct Request {
 /// What the writer serves. Compaction's requests go through it so they never race a seal.
 pub(crate) enum Message {
     Batch(Request),
-    /// Reserve `count` Pack ids below the next active log's: the writer seals the active log (or
-    /// rotates it, when empty) to an id past them, and replies with the first one.
+    /// Reserve `count` Pack ids below the next active log's: the writer rotates the active log (or
+    /// replaces it, when empty) to an id past them, and replies with the first one. Parked while
+    /// a seal is in flight and the active log is not empty.
     Reserve {
         count: u64,
         reply: SyncSender<Result<u64, LogError>>,
+    },
+    /// Reply once the background seal in flight, if any, has finished; parked meanwhile.
+    Settle {
+        reply: SyncSender<Result<(), LogError>>,
     },
 }
 
@@ -47,7 +53,13 @@ pub(crate) struct Writer {
     config: EngineConfig,
     metrics: LogMetrics,
     budgets: [Budget; 2],
-    pool: PoolHold,
+    seal_tx: Option<mpsc::Sender<SealJob>>,
+    seal_done: mpsc::Receiver<Result<(), LogError>>,
+    seal_thread: Option<std::thread::JoinHandle<()>>,
+    /// A rotated log is being sealed in the background.
+    sealing: bool,
+    /// Reservations and settles waiting for the seal in flight.
+    parked: Vec<Message>,
     /// When the active log received its first Batch; `None` while it is empty.
     first_batch_at: Option<u64>,
     last_sweep: u64,
@@ -61,15 +73,26 @@ impl Writer {
     pub fn new(
         shared: Arc<Shared>,
         recovered: Recovered,
+        sealing: Option<Recovered>,
         config: EngineConfig,
         metrics: LogMetrics,
         budgets: [Budget; 2],
         pool: PoolHold,
-    ) -> Self {
+    ) -> Result<Self, LogError> {
         let now = shared.clock.now_ms();
         let empty = recovered.committed_len == FileHeader::LEN as u64;
         metrics.active_bytes.set(recovered.committed_len as f64);
-        Self {
+        let (seal_tx, jobs) = mpsc::channel();
+        let (done, seal_done) = mpsc::channel();
+        let seal_thread = {
+            let (shared, pack, metrics) =
+                (Arc::clone(&shared), config.pack.clone(), metrics.clone());
+            std::thread::Builder::new()
+                .name(format!("thoth-seal-{}", recovered.header.origin_shard_id))
+                .spawn(move || sealer::run(shared, pack, pool, metrics, jobs, done))
+                .map_err(crate::fs::FsError::Io)?
+        };
+        let mut writer = Self {
             shared,
             file: recovered.file,
             header: recovered.header,
@@ -77,14 +100,30 @@ impl Writer {
             config,
             metrics,
             budgets,
-            pool,
+            seal_tx: Some(seal_tx),
+            seal_done,
+            seal_thread: Some(seal_thread),
+            sealing: false,
+            parked: Vec::new(),
             // A recovered log's age is unknown: count it from now.
             first_batch_at: (!empty).then_some(now),
             last_sweep: now,
             last_gc: now,
             sweep_pending: false,
             failure: None,
+        };
+        // A log rotated before the crash whose Pack was not published: seal it again.
+        if let Some(s) = sealing {
+            let job = SealJob {
+                staged: writer.shared.manifests.stage(&[s.header.pack_id]),
+                active_pack_id: writer.header.pack_id,
+                file: s.file,
+                header: s.header,
+                len: s.committed_len,
+            };
+            writer.send_seal(job)?;
         }
+        Ok(writer)
     }
 
     /// Serves until the Shard is dropped. A panic is caught and turned into a writer failure, so
@@ -102,6 +141,11 @@ impl Writer {
             let error = AppendError::Failed(Arc::clone(self.failure.as_ref().unwrap()));
             self.shared.ops.fail_all(&error);
             self.budgets.iter().for_each(Budget::report);
+        }
+        // Closing: the seal in flight finishes and publishes; nothing new is queued.
+        drop(self.seal_tx.take());
+        if let Some(thread) = self.seal_thread.take() {
+            let _ = thread.join();
         }
     }
 
@@ -140,25 +184,57 @@ impl Writer {
             .map(|e| LogError::WriterStopped(format!("the canonical log writer failed: {e}")))
     }
 
+    /// Serves a reservation or a settle, or parks it while a seal is in flight, so the writer
+    /// never waits for a seal on their behalf. A reservation on an empty active log needs no
+    /// sealing log and is served at once.
     fn serve_compaction(&mut self, request: Message) {
-        match request {
+        if let Some(e) = self.stopped() {
+            return reply_err(request, e);
+        }
+        let waits = match &request {
             Message::Batch(_) => unreachable!("Batches are grouped"),
+            Message::Reserve { .. } => self.sealing && !self.active_empty(),
+            Message::Settle { .. } => self.sealing,
+        };
+        if waits {
+            self.parked.push(request);
+            return;
+        }
+        match request {
             Message::Reserve { count, reply } => {
-                let outcome = match self.stopped() {
-                    Some(e) => Err(e),
-                    None => self.seal(count).map_err(|e| {
-                        self.fail(e);
-                        self.stopped().expect("just failed")
-                    }),
-                };
+                let outcome = self.rotate(count).map_err(|e| {
+                    self.fail(e);
+                    self.stopped().expect("just failed")
+                });
                 let _ = reply.send(outcome);
             }
+            Message::Settle { reply } => {
+                let _ = reply.send(Ok(()));
+            }
+            Message::Batch(_) => unreachable!("Batches are grouped"),
         }
+    }
+
+    /// Serves the parked requests whose seal has finished, in arrival order; a reservation
+    /// whose rotation starts another seal parks the ones behind it again.
+    fn serve_parked(&mut self) {
+        for request in std::mem::take(&mut self.parked) {
+            self.serve_compaction(request);
+        }
+    }
+
+    fn active_empty(&self) -> bool {
+        self.shared.committed().len == FileHeader::LEN as u64
     }
 
     fn fail(&mut self, error: LogError) {
         tracing::error!(%error, "canonical log writer failed; the Shard must be reopened");
         self.failure = Some(Arc::new(error));
+        // Parked requests would otherwise never be answered.
+        let stopped = self.stopped().expect("just failed");
+        for request in std::mem::take(&mut self.parked) {
+            reply_err(request, LogError::WriterStopped(stopped.to_string()));
+        }
     }
 
     fn commit_group(&mut self, mut group: Vec<Request>) {
@@ -317,12 +393,24 @@ impl Writer {
         // Flushes finish in the background: advance the durable watermark between groups too.
         self.shared.pk.poll_durable();
         self.report_pk(self.shared.committed().seq);
+        self.poll_seal()?;
+        if !self.sealing {
+            self.serve_parked();
+        }
         let now = self.shared.clock.now_ms();
         let log = self.config.log.clone();
+        // A full log waits for the seal in flight; parked requests go first, so a parked
+        // reservation's rotation (which also empties the full log) is never overtaken.
+        if self.sealing && self.file.len() >= log.seal_size_bytes {
+            self.wait_for_seal()?;
+            self.serve_parked();
+        }
         if let Some(first) = self.first_batch_at {
             let aged = now.saturating_sub(first) >= log.seal_age.as_millis() as u64;
-            if aged || self.file.len() >= log.seal_size_bytes {
-                self.seal(0)?;
+            // A log full again while the last seal runs waits for it (backpressure); one only
+            // aged waits for the next tick instead.
+            if self.file.len() >= log.seal_size_bytes || (aged && !self.sealing) {
+                self.rotate(0)?;
             }
         }
         let gc_every = self.config.manifest.gc_interval.as_millis() as u64;
@@ -353,81 +441,142 @@ impl Writer {
         Ok(())
     }
 
-    /// Seals the active log into a Pack, swaps in an empty active log, publishes the Pack in a
-    /// new manifest, then swaps both into the readers' view. The new active log's id is
-    /// `reserve` past the next one; those ids are compaction's, returned as the first. An empty
-    /// active log is not sealed but rotated, its own id then being the first reserved.
-    fn seal(&mut self, reserve: u64) -> Result<u64, LogError> {
+    /// Reports a finished background seal, if one finished: its failure fails the writer.
+    fn poll_seal(&mut self) -> Result<(), LogError> {
+        match self.seal_done.try_recv() {
+            Ok(outcome) => {
+                self.sealing = false;
+                outcome
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Waits for the background seal in flight, if any: at most one log is sealing.
+    fn wait_for_seal(&mut self) -> Result<(), LogError> {
+        if !self.sealing {
+            return Ok(());
+        }
+        self.metrics.seal_waits.increment(1);
+        self.metrics.seal_waiting.set(1.0);
+        let outcome = self.seal_done.recv().unwrap_or_else(|_| {
+            Err(LogError::WriterStopped(
+                "the background seal worker stopped".into(),
+            ))
+        });
+        self.metrics.seal_waiting.set(0.0);
+        self.sealing = false;
+        outcome
+    }
+
+    /// Rotates the active log and hands the old one to the background seal worker; an empty
+    /// active log is only replaced. The new active log's id is `reserve` past the next one;
+    /// those ids are compaction's, returned as the first (CC3). Waits for a seal still in
+    /// flight first, so a log reaching its seal size again before the last seal finished holds
+    /// ingest back here.
+    fn rotate(&mut self, reserve: u64) -> Result<u64, LogError> {
         let shared = Arc::clone(&self.shared);
         let fs = &*shared.fs;
+        let empty = self.active_empty();
+        // An empty active log is only replaced: no second sealing log, so no wait.
+        if !empty {
+            self.wait_for_seal()?;
+        }
         let committed = shared.committed();
-        let empty = committed.len == FileHeader::LEN as u64;
-        // Redundant today: GC never touches ids at or above the manifest's active_pack_id, which
-        // this one is, and it must not rely on the guard alone, which drops on the error path
-        // after the seal committed. It keeps seals on the same protocol as compaction's outputs,
-        // whose ids sit below active_pack_id and which only staging protects.
-        let _staged = shared.manifests.stage(&[self.header.pack_id]);
-        debug_assert!(
-            (shared.view().pin.manifest().packs.iter()).all(|p| p.pack_id < self.header.pack_id),
-            "a sealed Pack's id must be fresh: the read caches key Packs by id (P6)"
-        );
-        let built = if empty {
-            None
-        } else {
-            let built = pack::seal(
-                fs,
-                &*self.file,
-                &self.header,
-                committed.len,
-                &shared.paths.segments,
-                &self.config.pack,
-                &self.pool,
-            )?;
-            self.metrics.seal_peak.set(built.peak as f64);
-            // The directory must not depend on this log once it is gone.
-            shared.ops.persist()?;
-            Some(built)
-        };
         let first_reserved = self.header.pack_id + u64::from(!empty);
         let next = FileHeader {
             pack_id: first_reserved + reserve,
-            first_seq: built
-                .as_ref()
-                .map_or(self.header.first_seq, |b| b.info.last_seq + 1),
+            first_seq: committed.seq + 1,
             ..self.header
         };
-        // Readers keep the old active log through their handle until the view swap below.
-        let file = active::create(fs, &shared.paths.docs, &next)?;
-        shared.manifests.publish(ManifestDelta {
-            add_packs: built.into_iter().map(|b| b.info).collect(),
-            active_pack_id: Some(next.pack_id),
-            committed_seq: Some(committed.seq),
-            pk_directory_seq: Some(shared.pk.durable_seq()),
-            ..Default::default()
-        })?;
+        // Readers keep the old log through their handle until the view swap below.
+        let file = if empty {
+            active::create(fs, &shared.paths.docs, &next)?
+        } else {
+            active::rotate(fs, &shared.paths.docs, &next)?
+        };
+        // Reserved ids need the new active Pack id published before any of them can name a file
+        // (CC3). Otherwise the seal publishes it with the Pack, whose id the manifest's active
+        // one still covers, so GC leaves the Pack alone meanwhile (M6).
+        if reserve > 0 {
+            shared.manifests.publish(ManifestDelta {
+                active_pack_id: Some(next.pack_id),
+                committed_seq: Some(committed.seq),
+                pk_directory_seq: Some(shared.pk.durable_seq()),
+                ..Default::default()
+            })?;
+        }
         let pin = shared
             .manifests
             .pin()
-            .expect("a manifest was just published");
+            .expect("an open Shard always has a committed manifest");
         let reader: Arc<dyn FsFile> = Arc::from(fs.open(&shared.paths.active)?);
-        // The new active log, its index and committed length always go in together. The pin
-        // only if no newer manifest (which also lists this Pack) was published meanwhile.
-        let view = shared.advance_view(pin, Some(reader));
-        self.file = file;
-        self.header = next;
-        shared.active_index().clear();
+        let sealing = if empty {
+            None
+        } else {
+            Some(Arc::from(fs.open(&shared.paths.sealing)?))
+        };
+        // The new active log, its index and committed length, and the sealing log always go
+        // in together. The pin only if no newer manifest was published meanwhile.
+        let mut view = shared.advance_view(pin, Some(reader));
+        let index = std::mem::replace(
+            &mut *shared.active_index(),
+            active::ActiveIndex::new(shared.index_stride),
+        );
+        if let Some(file) = sealing {
+            view.sealing = Some(Arc::new(super::SealingLog {
+                file,
+                last_seq: committed.seq,
+                len: committed.len,
+                index,
+            }));
+        }
         shared
             .committed
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .len = FileHeader::LEN as u64;
         drop(view);
-        self.first_batch_at = None;
+        let old = std::mem::replace(&mut self.file, file);
+        let old_header = std::mem::replace(&mut self.header, next);
         if !empty {
-            self.metrics.seals.increment(1);
+            debug_assert!(
+                (shared.view().pin.manifest().packs.iter()).all(|p| p.pack_id < old_header.pack_id),
+                "a sealed Pack's id must be fresh: the read caches key Packs by id (P6)"
+            );
+            let job = SealJob {
+                file: old,
+                header: old_header,
+                len: committed.len,
+                active_pack_id: next.pack_id,
+                staged: shared.manifests.stage(&[old_header.pack_id]),
+            };
+            self.send_seal(job)?;
         }
+        self.first_batch_at = None;
         self.metrics.active_bytes.set(FileHeader::LEN as f64);
         Ok(first_reserved)
+    }
+
+    fn send_seal(&mut self, job: SealJob) -> Result<(), LogError> {
+        let tx = self.seal_tx.as_ref().expect("lives as long as the writer");
+        tx.send(job)
+            .map_err(|_| LogError::WriterStopped("the background seal worker stopped".into()))?;
+        self.sealing = true;
+        Ok(())
+    }
+}
+
+/// Answers a reservation or a settle with `error`.
+fn reply_err(request: Message, error: LogError) {
+    match request {
+        Message::Reserve { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        Message::Settle { reply } => {
+            let _ = reply.send(Err(error));
+        }
+        Message::Batch(_) => unreachable!("Batches are grouped"),
     }
 }
 
