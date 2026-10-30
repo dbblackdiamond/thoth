@@ -119,6 +119,10 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         Ok(value)
     }
 
+    pub fn budget(&self) -> u64 {
+        self.budget
+    }
+
     /// Bytes charged for the cached entries.
     pub fn bytes(&self) -> u64 {
         self.lock().bytes

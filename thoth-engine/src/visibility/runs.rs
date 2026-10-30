@@ -3,12 +3,12 @@
 use crate::derived::{DerivedError, Staging};
 use crate::fs::{Fs, FsError, FsFile};
 use crate::log::LogError;
-use crate::manifest::{DeferredRun, TombstoneRun, TombstoneSet};
+use crate::manifest::{DeferredRun, Manifest, TombstoneRun, TombstoneSet};
 use roaring::RoaringTreemap;
 use std::path::Path;
 use thoth_format::{
-    decode_tombstone_block, decode_tombstone_entries, FileHeader, FileKind, FormatError,
-    IndexFooter, TombstoneBlockRef, TombstoneDirectory, TombstoneWriter,
+    decode_tombstone_entries, FileHeader, FileKind, FormatError, IndexFooter, TombstoneBlockRef,
+    TombstoneDirectory, TombstoneWriter,
 };
 
 fn corrupt(path: &Path, error: FormatError) -> LogError {
@@ -29,6 +29,25 @@ fn short(path: &Path, e: FsError) -> LogError {
     }
 }
 
+/// The header every run of the Shard `m` describes carries.
+pub(crate) fn header(m: &Manifest) -> FileHeader {
+    FileHeader {
+        tenant_id: m.tenant_id,
+        collection_id: m.collection_id,
+        origin_shard_id: m.shard_id,
+        pack_id: 0,
+        first_seq: 0,
+        block_codec: 0,
+    }
+}
+
+/// Where a Shard's runs live and the header each must carry.
+pub(crate) struct Runs<'a> {
+    pub fs: &'a dyn Fs,
+    pub root: &'a Path,
+    pub header: FileHeader,
+}
+
 /// One open run: its file and verified directory.
 pub(crate) struct RunFile {
     file: Box<dyn FsFile>,
@@ -37,8 +56,13 @@ pub(crate) struct RunFile {
 }
 
 impl RunFile {
-    /// Opens `run` and checks it is the run the manifest lists.
-    pub fn open(fs: &dyn Fs, root: &Path, run: &TombstoneRun) -> Result<Self, LogError> {
+    /// Opens `run` and checks it is the run the manifest lists, of the Shard `expect` names.
+    pub fn open(
+        fs: &dyn Fs,
+        root: &Path,
+        expect: &FileHeader,
+        run: &TombstoneRun,
+    ) -> Result<Self, LogError> {
         let path = root.join(run.path());
         let file = fs.open(&path)?;
         let len = file.len();
@@ -54,7 +78,14 @@ impl RunFile {
         }
         let mut head = [0u8; FileHeader::LEN];
         file.read_at(0, &mut head).map_err(|e| short(&path, e))?;
-        FileHeader::decode(&head, FileKind::Tombstones).map_err(|e| corrupt(&path, e))?;
+        let found =
+            FileHeader::decode(&head, FileKind::Tombstones).map_err(|e| corrupt(&path, e))?;
+        if found != *expect {
+            return Err(corrupt(
+                &path,
+                FormatError::Malformed("tombstone run of another Shard"),
+            ));
+        }
         let mut tail = [0u8; IndexFooter::LEN];
         file.read_at(len - IndexFooter::LEN as u64, &mut tail)
             .map_err(|e| short(&path, e))?;
@@ -84,11 +115,7 @@ impl RunFile {
     }
 
     pub fn block(&self, b: &TombstoneBlockRef) -> Result<Vec<u64>, LogError> {
-        let mut bytes = vec![0u8; b.len as usize];
-        self.file
-            .read_at(b.offset, &mut bytes)
-            .map_err(|e| short(&self.path, e))?;
-        decode_tombstone_block(&bytes, b).map_err(|e| corrupt(&self.path, e))
+        Ok(self.entries(b)?.into_iter().map(|(s, _)| s).collect())
     }
 
     /// The block's `(put_seq, killer)` entries (killer 0 outside a deferred run).
@@ -99,93 +126,82 @@ impl RunFile {
             .map_err(|e| short(&self.path, e))?;
         decode_tombstone_entries(&bytes, b).map_err(|e| corrupt(&self.path, e))
     }
-
-    /// Whether the run holds `put_seq`: one block read at most.
-    pub fn contains(&self, put_seq: u64) -> Result<bool, LogError> {
-        match self.dir.overlapping(put_seq, put_seq).first() {
-            Some(b) => Ok(self.block(b)?.binary_search(&put_seq).is_ok()),
-            None => Ok(false),
-        }
-    }
 }
 
-/// Every put_seq of `sets` inside `[lo, hi]`.
-pub(crate) fn collect(
-    fs: &dyn Fs,
-    root: &Path,
-    sets: &[&TombstoneSet],
-    lo: u64,
-    hi: u64,
-) -> Result<RoaringTreemap, LogError> {
-    let mut out = RoaringTreemap::new();
-    for run in sets.iter().flat_map(|s| s.files()) {
-        if run.count == 0 || run.last < lo || run.first > hi {
-            continue;
-        }
-        let f = RunFile::open(fs, root, run)?;
-        for b in f.dir.overlapping(lo, hi) {
-            out.extend(f.block(b)?.into_iter().filter(|s| (lo..=hi).contains(s)));
-        }
+impl Runs<'_> {
+    fn open(&self, run: &TombstoneRun) -> Result<RunFile, LogError> {
+        RunFile::open(self.fs, self.root, &self.header, run)
     }
-    Ok(out)
-}
 
-/// Every put_seq inside `[lo, hi]` of `deferred` runs whose killer `coverage` reaches.
-pub(crate) fn collect_deferred(
-    fs: &dyn Fs,
-    root: &Path,
-    deferred: &[DeferredRun],
-    coverage: u64,
-    lo: u64,
-    hi: u64,
-    out: &mut RoaringTreemap,
-) -> Result<(), LogError> {
-    for run in deferred.iter().map(|d| &d.run) {
-        if run.count == 0 || run.last < lo || run.first > hi {
-            continue;
+    /// Every put_seq inside `[lo, hi]` of `sets`, and of `deferred` runs whose entry's
+    /// killer `coverage` reaches.
+    pub fn collect(
+        &self,
+        sets: &[&TombstoneSet],
+        deferred: &[DeferredRun],
+        coverage: u64,
+        lo: u64,
+        hi: u64,
+    ) -> Result<RoaringTreemap, LogError> {
+        let mut out = RoaringTreemap::new();
+        let runs = sets
+            .iter()
+            .flat_map(|s| s.files().map(|r| (r, false)))
+            .chain(deferred.iter().map(|d| (&d.run, true)));
+        for (run, deferred) in runs {
+            if run.count == 0 || run.last < lo || run.first > hi {
+                continue;
+            }
+            let f = self.open(run)?;
+            for b in f.dir.overlapping(lo, hi) {
+                out.extend(
+                    f.entries(b)?
+                        .into_iter()
+                        .filter(|&(s, k)| (lo..=hi).contains(&s) && (!deferred || k <= coverage))
+                        .map(|(s, _)| s),
+                );
+            }
         }
-        let f = RunFile::open(fs, root, run)?;
-        for b in f.dir.overlapping(lo, hi) {
-            out.extend(
-                f.entries(b)?
-                    .into_iter()
-                    .filter(|&(s, k)| (lo..=hi).contains(&s) && k <= coverage)
-                    .map(|(s, _)| s),
-            );
-        }
+        Ok(out)
     }
-    Ok(())
-}
 
-/// Whether a `deferred` run holds `put_seq` with a killer `coverage` reaches.
-pub(crate) fn contains_deferred(
-    fs: &dyn Fs,
-    root: &Path,
-    deferred: &[DeferredRun],
-    coverage: u64,
-    put_seq: u64,
-) -> Result<bool, LogError> {
-    let mut out = RoaringTreemap::new();
-    collect_deferred(fs, root, deferred, coverage, put_seq, put_seq, &mut out)?;
-    Ok(!out.is_empty())
-}
-
-/// Whether any run of `set` holds `put_seq`.
-pub(crate) fn contains(
-    fs: &dyn Fs,
-    root: &Path,
-    set: &TombstoneSet,
-    put_seq: u64,
-) -> Result<bool, LogError> {
-    for run in set.files() {
-        if run.count > 0
-            && (run.first..=run.last).contains(&put_seq)
-            && RunFile::open(fs, root, run)?.contains(put_seq)?
-        {
-            return Ok(true);
-        }
+    /// Whether [`Self::collect`] holds `put_seq`: one block read per run at most.
+    pub fn contains(
+        &self,
+        sets: &[&TombstoneSet],
+        deferred: &[DeferredRun],
+        coverage: u64,
+        put_seq: u64,
+    ) -> Result<bool, LogError> {
+        Ok(self
+            .collect(sets, deferred, coverage, put_seq, put_seq)?
+            .contains(put_seq))
     }
-    Ok(false)
+
+    /// Every put_seq of `runs`, merged in order without duplicates: what a consolidation
+    /// writes.
+    pub fn merged(
+        &self,
+        runs: &[&TombstoneRun],
+    ) -> Result<impl Iterator<Item = Result<u64, LogError>>, LogError> {
+        let files: Vec<RunFile> = runs
+            .iter()
+            .filter(|r| r.count > 0)
+            .map(|r| self.open(r))
+            .collect::<Result<_, _>>()?;
+        Ok(Merge {
+            cursors: files
+                .into_iter()
+                .map(|f| Cursor {
+                    file: f,
+                    block: 0,
+                    keys: Vec::new(),
+                    at: 0,
+                })
+                .collect(),
+            last: None,
+        })
+    }
 }
 
 /// Stages a run of `(put_seq, killer)` entries (put_seqs strictly increasing) under
@@ -231,31 +247,6 @@ pub(crate) fn write(
     file.append(&buf)?;
     file.sync_data()?;
     Ok(run)
-}
-
-/// Every put_seq of `runs`, merged in order without duplicates: what a consolidation writes.
-pub(crate) fn merged(
-    fs: &dyn Fs,
-    root: &Path,
-    runs: &[&TombstoneRun],
-) -> Result<impl Iterator<Item = Result<u64, LogError>>, LogError> {
-    let files: Vec<RunFile> = runs
-        .iter()
-        .filter(|r| r.count > 0)
-        .map(|r| RunFile::open(fs, root, r))
-        .collect::<Result<_, _>>()?;
-    Ok(Merge {
-        cursors: files
-            .into_iter()
-            .map(|f| Cursor {
-                file: f,
-                block: 0,
-                keys: Vec::new(),
-                at: 0,
-            })
-            .collect(),
-        last: None,
-    })
 }
 
 struct Cursor {
