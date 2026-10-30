@@ -688,16 +688,47 @@ proptest! {
         c.quantize(&v, &mut code);
         let exact = m.distance(&q, &c.dequantize(&code));
         prop_assert!((c.code_distance(&q, &code) - exact).abs() <= 1e-4 * (1.0 + exact.abs()));
+        let argmin = |f: &dyn Fn(u32) -> f32| (0..c.nlist())
+            .map(f)
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+            .unwrap()
+            .0 as u32;
+        let by_metric = |x: &[f32], l: u32| match m {
+            Metric::InnerProduct => -c.centroid(l).iter().zip(x).map(|(a, b)| a * b).sum::<f32>(),
+            _ => l2_squared(x, c.centroid(l)),
+        };
+        prop_assert_eq!(c.nearest_lists(&q, 1)[0], argmin(&|l| by_metric(&q, l)));
         let best = (0..c.nlist())
-            .map(|l| match m {
-                Metric::InnerProduct => -c.centroid(l).iter().zip(&v[..]).map(|(a, b)| a * b).sum::<f32>(),
-                _ => l2_squared(&v, c.centroid(l)),
-            })
+            .map(|l| by_metric(&v, l))
             .enumerate()
             .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
             .unwrap()
             .0 as u32;
         prop_assert_eq!(c.assign(&v), best);
-        prop_assert_eq!(c.nearest_lists(&v, 1)[0], best);
     }
+}
+
+#[test]
+fn inner_product_ties_at_zero_do_not_depend_on_the_sign_of_zero() {
+    let ip = Metric::InnerProduct;
+    // -1 × 0.0 sums to -0.0; -1 × -0.0 to 0.0: both are a zero product.
+    let (a, b) = (ip.distance(&[-1.0], &[0.0]), ip.distance(&[-1.0], &[-0.0]));
+    assert_eq!(a.total_cmp(&b), std::cmp::Ordering::Equal, "{a} vs {b}");
+    let c = Codebook::new(
+        collection_header(),
+        1,
+        1,
+        1,
+        vec![0.0],
+        vec![0.0],
+        vec![0.0],
+    )
+    .unwrap()
+    .with_metric(ip);
+    let (x, y) = (
+        c.code_distance(&[-1.0], &[0]),
+        c.code_distance(&[1.0], &[0]),
+    );
+    assert_eq!(x.total_cmp(&y), std::cmp::Ordering::Equal, "{x} vs {y}");
 }

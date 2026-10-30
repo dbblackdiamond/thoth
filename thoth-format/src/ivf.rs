@@ -83,7 +83,8 @@ impl Metric {
     pub fn distance(self, q: &[f32], v: &[f32]) -> f32 {
         match self {
             Metric::L2 => l2_squared(q, v),
-            Metric::InnerProduct => -dot(q, v),
+            // `+ 0.0` turns -0.0 into 0.0, so equal products tie and DocKeys decide.
+            Metric::InnerProduct => -dot(q, v) + 0.0,
             Metric::Cosine => 1.0 - dot(q, v),
         }
     }
@@ -236,14 +237,14 @@ impl Codebook {
     /// Distance from a prepared vector to list `l`'s centroid: L2 for L2 and for cosine, whose
     /// vectors are unit, so the nearest centroid is the most similar; the negated inner
     /// product for inner product.
-    fn centroid_distance(&self, v: &[f32], l: u32) -> f32 {
+    fn centroid_distance(&self, q: &[f32], l: u32) -> f32 {
         match self.metric {
-            Metric::L2 | Metric::Cosine => l2_squared(v, self.centroid(l)),
-            Metric::InnerProduct => -dot(v, self.centroid(l)),
+            Metric::L2 | Metric::Cosine => l2_squared(q, self.centroid(l)),
+            Metric::InnerProduct => -dot(q, self.centroid(l)) + 0.0,
         }
     }
 
-    /// The list of the centroid nearest `v`, the lowest id on a tie.
+    /// The list of the centroid nearest `v` by the metric, the lowest id on a tie.
     pub fn assign(&self, v: &[f32]) -> u32 {
         let mut best = (0, f32::INFINITY);
         for l in 0..self.nlist() {
@@ -255,7 +256,8 @@ impl Codebook {
         best.0
     }
 
-    /// The `n` lists whose centroids are nearest `q`, nearest first, ties by list id.
+    /// The `n` lists whose centroids are nearest a prepared query `q` by the metric, nearest
+    /// first, ties by list id.
     pub fn nearest_lists(&self, q: &[f32], n: usize) -> Vec<u32> {
         let mut by: Vec<(f32, u32)> = (0..self.nlist())
             .map(|l| (self.centroid_distance(q, l), l))
@@ -299,7 +301,7 @@ impl Codebook {
             .map(|((x, c), (m, s))| (*x, sq8_value(*m, *s, *c)));
         match self.metric {
             Metric::L2 => values.map(|(x, y)| (x - y) * (x - y)).sum(),
-            Metric::InnerProduct => -values.map(|(x, y)| x * y).sum::<f32>(),
+            Metric::InnerProduct => -values.map(|(x, y)| x * y).sum::<f32>() + 0.0,
             Metric::Cosine => 1.0 - values.map(|(x, y)| x * y).sum::<f32>(),
         }
     }
