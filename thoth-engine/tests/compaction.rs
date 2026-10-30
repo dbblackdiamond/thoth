@@ -215,7 +215,10 @@ fn a_delete_by_id_is_carried_unless_the_oldest_pack_is_in_the_merge_and_a_rebuil
         None,
         "a rebuilt PK directory does not resurrect the deleted key"
     );
-    assert_eq!(shard.get(b"other").unwrap().unwrap().payload, b"x");
+    assert_eq!(
+        shard.get(b"other").unwrap().unwrap().payload,
+        cbor_payload(b"x")
+    );
 
     // With the oldest Pack in the merge, the Put and its tombstone both go.
     shard.flush_pk_directory().unwrap();
@@ -226,7 +229,10 @@ fn a_delete_by_id_is_carried_unless_the_oldest_pack_is_in_the_merge_and_a_rebuil
     lose_directories(&h);
     let shard = h.open_real();
     assert_eq!(shard.get(b"victim").unwrap(), None);
-    assert_eq!(shard.get(b"other").unwrap().unwrap().payload, b"x");
+    assert_eq!(
+        shard.get(b"other").unwrap().unwrap().payload,
+        cbor_payload(b"x")
+    );
     assert_gapless(&shard.packs(), shard.committed_seq());
 }
 
@@ -531,7 +537,11 @@ fn a_compaction_that_does_not_fit_the_pool_backs_off_then_lets_others_run_withou
         ("y", b"y1"),
         ("z", b"z"),
     ] {
-        assert_eq!(shard.get(k.as_bytes()).unwrap().unwrap().payload, v, "{k}");
+        assert_eq!(
+            shard.get(k.as_bytes()).unwrap().unwrap().payload,
+            cbor_payload(v),
+            "{k}"
+        );
     }
 }
 
@@ -625,7 +635,7 @@ fn expected_payloads(last: usize) -> BTreeMap<String, Option<Vec<u8>>> {
         .map(|k| {
             let deleted = last % 2 == 1 && k % 3 == 0;
             let payload = format!("round {last} key {k} ").repeat(20).into_bytes();
-            (key(k), (!deleted).then_some(payload))
+            (key(k), (!deleted).then(|| cbor_payload(payload)))
         })
         .collect()
 }
@@ -706,11 +716,17 @@ fn an_output_never_splits_after_the_last_batch_into_an_empty_range() {
         );
     }
     assert_eq!(report.outputs.last().unwrap().last_seq, input.last_seq);
-    assert_eq!(shard.get(b"big").unwrap().unwrap().payload, big);
+    assert_eq!(
+        shard.get(b"big").unwrap().unwrap().payload,
+        cbor_payload(&big)
+    );
     drop(shard);
     let shard = h.open_real();
     assert_gapless(&shard.packs(), shard.committed_seq());
-    assert_eq!(shard.get(b"big").unwrap().unwrap().payload, big);
+    assert_eq!(
+        shard.get(b"big").unwrap().unwrap().payload,
+        cbor_payload(&big)
+    );
 }
 
 /// Passes everything through, but holds the first call of crash point `point` until released.

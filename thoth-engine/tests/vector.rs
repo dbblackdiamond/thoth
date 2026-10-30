@@ -343,6 +343,7 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
             field_id: VEC,
             version: 2,
             crc32c: index.codebook().unwrap().unwrap().crc(),
+            lost: false,
         }]
     );
     assert_eq!(index.search(&old, q, 5).unwrap(), before);
@@ -360,6 +361,7 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
         field_id: VEC,
         version: 1,
         crc32c: 0,
+        lost: false,
     }
     .path()])
     {
@@ -1724,4 +1726,65 @@ fn a_codebook_file_longer_than_the_ann_cache_is_refused_before_it_is_read() {
         VectorIndex::open(&shard, vdef(DEF, VEC), &tight),
         Err(VectorError::CodebookOverBudget { .. })
     ));
+}
+
+#[test]
+fn a_lost_indexes_directory_drops_its_codebook_rolls_back_and_rebuilds_until_a_retrain() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    drop(d);
+    assert_eq!(shard.pin().manifest().codebooks.len(), 1);
+    // The Codebook and every lists file go with the directory.
+    std::fs::remove_dir_all(h.root.join("indexes")).unwrap();
+    std::fs::create_dir(h.root.join("indexes")).unwrap();
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    let m = shard.pin().manifest().clone();
+    assert!(m.codebook(DEF).is_none(), "the missing Codebook is lost");
+    assert!(m.codebooks.iter().all(|c| c.lost), "{:?}", m.codebooks);
+    assert_eq!(m.segment_coverage(), 0, "every Segment held lists of it");
+    until_idle(&mut d);
+    let m = shard.pin().manifest().clone();
+    assert_eq!(
+        m.segment_coverage(),
+        m.canonical_checkpoint(),
+        "rebuilt without a Codebook"
+    );
+    // A retrain installs a new Codebook and every Segment gets its lists again.
+    let version = train_and_install(&h, &shard, &index);
+    assert_eq!(version, 2, "versions keep advancing past the lost one");
+    until_idle(&mut d);
+    assert_lists_of(&shard, version);
+    let live = live(&shard, &model);
+    let q = &model["doc-0003"];
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
+}
+
+#[test]
+fn training_waits_its_turn_for_the_pool_instead_of_backing_off() {
+    let mut c = vector_config(8, 8, 8);
+    // Training waits up to one backoff for its turn.
+    c.projection.backoff_interval = std::time::Duration::from_secs(2);
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let (shard, _) = small_shard(&h, 200);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    let budget = thoth_engine::config::Pool::IndexBuild.budget_bytes(&h.config);
+    let pool = shard.index_build_pool();
+    let held = pool.try_reserve(budget).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(held);
+    });
+    let cb = index
+        .train(&shard, &pool)
+        .expect("trains once the holder releases");
+    assert_eq!(cb.version(), 1);
+    release.join().unwrap();
 }
