@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 990dd04f9f8c0f7430f8d49f477a90cb2b0f904d1ed647020f7eef576bc1a0af # shrinks to ops = [Append { op: 1, content: 1 }, AgeSeal, Append { op: 3, content: 1 }, HeldGroup { k: 4, tear_at: 8, keep: 17 }, Append { op: 5, content: 2 }, Arm(TearAppend { which: 3, keep: 19 }), Arm(TearAppend { which: 2, keep: 36 }), Append { op: 3, content: 1 }, Reopen, Append { op: 1, content: 0 }, Append { op: 1, content: 0 }, Append { op: 0, content: 2 }, Append { op: 5, content: 0 }, Append { op: 0, content: 0 }, Reopen, Compact, Append { op: 4, content: 0 }, Append { op: 5, content: 0 }, Append { op: 1, content: 0 }, Compact, Append { op: 5, content: 2 }, Append { op: 2, content: 1 }, Append { op: 2, content: 2 }, Append { op: 1, content: 1 }, Append { op: 3, content: 1 }, Compact, Append { op: 4, content: 1 }]

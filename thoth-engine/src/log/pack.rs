@@ -649,6 +649,10 @@ pub(crate) fn seal(
     let built = builder.finish(fs, last_seq, ["seal.pack_synced", "seal.dir_synced"])?;
     install(fs, segments, header.pack_id, "dir")?;
     fs.crash_point("seal.dir_renamed")?;
+    // The Pack's id is below the active log's, where open lists Packs and refuses one without
+    // its .dir, and a power cut may keep any subset of unsynced renames (S5).
+    fs.sync_dir(segments)?;
+    fs.crash_point("seal.dirs_synced")?;
     install(fs, segments, header.pack_id, "pack")?;
     fs.crash_point("seal.pack_renamed")?;
     fs.sync_dir(segments)?;

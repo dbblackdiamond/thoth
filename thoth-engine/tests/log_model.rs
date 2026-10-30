@@ -295,6 +295,9 @@ impl Sut {
             let shard = shard.clone();
             std::thread::spawn(move || (op, append(&shard, &op_name(op), mutations(op, 0))))
         };
+        // The gate holds every sync: a background seal in flight would block there too. A failed
+        // one has failed the writer, which the first Batch below then reports.
+        let _ = self.shard().settle_seals();
         self.gate.close();
         let first = spawn(self.shard(), ops[0]);
         eventually("the first batch at the gate, or failed", || {
