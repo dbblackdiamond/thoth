@@ -45,7 +45,33 @@ pub fn decode_payload(bytes: &[u8]) -> Result<Vec<(u16, Value)>, FormatError> {
 /// ciborium's scratch buffer and its recursion limit, plus one string at a time, whatever the
 /// payload holds. A bignum key that fits is a field id here as in `decode_payload`.
 pub fn validate_payload(bytes: &[u8]) -> Result<(), FormatError> {
-    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+    // `deserialize_any` everywhere a tag would matter: ciborium reports a tag as an enum, which
+    // these visitors refuse, as `decode_payload` refuses a tagged map or key.
+    struct Key;
+    impl<'de> serde::Deserialize<'de> for Key {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Id;
+            impl<'de> Visitor<'de> for Id {
+                type Value = Key;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a u16 field id")
+                }
+                fn visit_u64<E: Error>(self, v: u64) -> Result<Key, E> {
+                    u16::try_from(v)
+                        .map(|_| Key)
+                        .map_err(|_| E::custom("field id beyond u16"))
+                }
+                // A bignum key (tag 2) that fits, which `decode_payload` reads as an integer.
+                fn visit_u128<E: Error>(self, v: u128) -> Result<Key, E> {
+                    u16::try_from(v)
+                        .map(|_| Key)
+                        .map_err(|_| E::custom("field id beyond u16"))
+                }
+            }
+            d.deserialize_any(Id)
+        }
+    }
     struct Shape;
     impl<'de> serde::Deserialize<'de> for Shape {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -56,13 +82,13 @@ pub fn validate_payload(bytes: &[u8]) -> Result<(), FormatError> {
                     f.write_str("a map keyed by u16 field ids")
                 }
                 fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Shape, A::Error> {
-                    while m.next_key::<u16>()?.is_some() {
+                    while m.next_key::<Key>()?.is_some() {
                         m.next_value::<IgnoredAny>()?;
                     }
                     Ok(Shape)
                 }
             }
-            d.deserialize_map(Fields)
+            d.deserialize_any(Fields)
         }
     }
     let mut rest = bytes;

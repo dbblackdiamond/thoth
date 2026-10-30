@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 0cb8706de15a69d3ffa10ad66927c7746ab764ccf8a8b54cd78ab0cb7b06695d # shrinks to records = [LogRecord { seq: 0, body: BatchCommit(BatchCommit { op_id: [], actual_count: 10001, batch_crc32c: 0 }) }]
+cc eb810619eeaabd528af780997608eb0ff432a69973308a980dd26e6020850fd2 # shrinks to top = Tag(0, Map([])), cut = Index(0), tail = []
