@@ -461,16 +461,19 @@ impl VectorIndex {
     /// bitmap of matching ordinals per Segment of the view's manifest, in its order (the
     /// filter indexes' output on the same Rowsets). A filter matching at most
     /// `vector.exact_filter_max_docs` DocKeys is answered exactly over them; a wider one probes
-    /// lists with the filter applied, widening up to `vector.filtered_max_nprobe` lists while
-    /// fewer than `k` hits come back, and reports `incomplete` when that budget runs out.
+    /// lists with the filter applied, doubling the lists probed up to `expansion` times
+    /// `vector.nprobe` while fewer than `k` hits come back, and reports `incomplete` when that
+    /// budget runs out with lists unprobed. Hybrid queries pass
+    /// `text_index.vector_candidate_expansion`.
     pub fn search_filtered(
         &self,
         view: &SearchView,
         query: &[f32],
         k: usize,
         filter: &[roaring::RoaringBitmap],
+        expansion: u32,
     ) -> Result<VectorHits, VectorError> {
-        search::search(&self.0, view, query, k, Some(filter))
+        search::search(&self.0, view, query, k, Some((filter, expansion)))
     }
 }
 

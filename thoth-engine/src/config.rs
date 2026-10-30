@@ -294,9 +294,6 @@ pub struct VectorConfig {
     /// A filtered vector search compares the raw vectors of every match exactly when the
     /// filter matches at most this many DocKeys, instead of probing lists.
     pub exact_filter_max_docs: u32,
-    /// A filtered vector search short of `k` hits widens its probe, doubling `nprobe`, up to
-    /// this many lists; still short, it reports `incomplete`. At least `nprobe`.
-    pub filtered_max_nprobe: u32,
 }
 
 impl Default for VectorConfig {
@@ -310,7 +307,6 @@ impl Default for VectorConfig {
             kmeans_iterations: 10,
             sq8_clip_fraction: 0.001,
             exact_filter_max_docs: 4096,
-            filtered_max_nprobe: 64,
         }
     }
 }
@@ -355,6 +351,9 @@ pub struct TextIndexConfig {
     pub max_filter_depth: u32,
     /// Most leaves (`Eq`, `In`, `Range`) in one query's filter.
     pub max_filter_leaves: u32,
+    /// A hybrid query's vector clause widens to at most this many times `top_k` candidates
+    /// when exclusions or the filter leave fewer than `top_k`.
+    pub vector_candidate_expansion: u32,
 }
 
 impl Default for TextIndexConfig {
@@ -368,6 +367,7 @@ impl Default for TextIndexConfig {
             max_top_k: 10_000,
             max_filter_depth: 64,
             max_filter_leaves: 1024,
+            vector_candidate_expansion: 4,
         }
     }
 }
@@ -702,11 +702,6 @@ impl EngineConfig {
         )?;
         positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
         require(
-            vec.filtered_max_nprobe >= vec.nprobe,
-            "vector.filtered_max_nprobe",
-            || "must be at least vector.nprobe".into(),
-        )?;
-        require(
             (0.0..0.5).contains(&vec.sq8_clip_fraction),
             "vector.sq8_clip_fraction",
             || "must be in [0, 0.5)".into(),
@@ -745,6 +740,10 @@ impl EngineConfig {
         positive(
             text.max_filter_leaves.into(),
             "text_index.max_filter_leaves",
+        )?;
+        positive(
+            text.vector_candidate_expansion.into(),
+            "text_index.vector_candidate_expansion",
         )?;
 
         positive(mem.engine_budget_bytes, "memory.engine_budget_bytes")?;

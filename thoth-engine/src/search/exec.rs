@@ -77,7 +77,8 @@ impl Searcher {
                         self.text(view, &segments, t, filters.as_deref(), prune, &mut ranked)?;
                         lists.push(ranked.into_hits().into_iter().map(|h| h.doc_key).collect());
                     }
-                    let found = nearest(view, v, filters.as_deref(), query.top_k)?;
+                    let expansion = self.config.vector_candidate_expansion;
+                    let found = nearest(view, v, filters.as_deref(), query.top_k, expansion)?;
                     let incomplete = found.incomplete;
                     lists.push(found.hits.into_iter().map(|(key, _)| key).collect());
                     let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
@@ -470,16 +471,18 @@ fn below(upper: Bound<Number>, v: Number) -> bool {
 }
 
 /// The vector clause's nearest `k` through `view` among the filter's matches. The filter goes
-/// into the vector search, which answers few matches exactly and probes wider for many, so a
-/// selective filter never empties the list while matches exist.
+/// into the vector search, which answers few matches exactly and otherwise probes with the
+/// filter applied, widening up to `expansion` times its lists, so a selective filter never
+/// empties the list while matches exist.
 fn nearest(
     view: &SearchView,
     v: &super::VectorQuery,
     filters: Option<&[RoaringBitmap]>,
     k: usize,
+    expansion: u32,
 ) -> Result<crate::vector::VectorHits, SearchError> {
     Ok(match filters {
-        Some(f) => v.index.search_filtered(view, &v.vector, k, f)?,
+        Some(f) => v.index.search_filtered(view, &v.vector, k, f, expansion)?,
         None => v.index.search(view, &v.vector, k)?,
     })
 }

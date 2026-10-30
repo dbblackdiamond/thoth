@@ -178,10 +178,9 @@ pub struct Results {
     /// Best first: score descending, then DocKey ascending.
     pub hits: Vec<Hit>,
     pub freshness: Freshness,
-    /// A clause came back with fewer than `top_k` hits because its budget ran out, not
-    /// because fewer documents match: for the vector clause, a filtered probe that reached
-    /// `vector.filtered_max_nprobe` lists with lists left unprobed. The hits are the best
-    /// found, but not a complete top k. Seqs past `freshness.indexed_seq` are a separate gap.
+    /// Fewer than `top_k` hits although more may exist: the vector clause's candidates ran
+    /// out within `text_index.vector_candidate_expansion` with lists unprobed or candidates
+    /// excluded. Never set for BM25 and filters, which visit every candidate.
     pub incomplete: bool,
 }
 

@@ -11,9 +11,8 @@
 //! same Rowsets), the search never finds the nearest `k` and filters them after: when the
 //! filter matches at most `vector.exact_filter_max_docs` DocKeys, their raw vectors are
 //! compared exactly, which is complete; otherwise the filter is pushed into list probing, and
-//! while fewer than `k` hits come back the probe widens, doubling `nprobe` up to
-//! `vector.filtered_max_nprobe`. A result still short with lists left unprobed is
-//! `incomplete`.
+//! while fewer than `k` hits come back the probe widens, doubling `nprobe` up to the caller's
+//! expansion times `nprobe`. A result still short with lists left unprobed is `incomplete`.
 //!
 //! shortcut: query memory (lists read, heaps, one decoded raw-vector chunk) is not reserved
 //! from `memory.query_bytes` yet (thoth-ng-ds2.32).
@@ -197,8 +196,12 @@ pub(super) fn search(
     view: &SearchView,
     query: &[f32],
     k: usize,
-    filter: Option<&[RoaringBitmap]>,
+    filter: Option<(&[RoaringBitmap], u32)>,
 ) -> Result<VectorHits, VectorError> {
+    let (filter, expansion) = match filter {
+        Some((f, e)) => (Some(f), e.max(1)),
+        None => (None, 1),
+    };
     if !view.is_of(&d.store) {
         return Err(VectorError::BadQuery(
             "the view is of another Shard than the index".into(),
@@ -283,10 +286,7 @@ pub(super) fn search(
     if let Some(cb) = &codebook {
         let nlist = cb.nlist();
         let mut nprobe = v.nprobe.min(nlist);
-        let widest = match filter {
-            Some(_) => v.filtered_max_nprobe.clamp(nprobe, nlist),
-            None => nprobe,
-        };
+        let widest = nprobe.saturating_mul(expansion).min(nlist);
         loop {
             let probes = cb.nearest_lists(&q, nprobe as usize);
             let mut approx = TopK::new(k.saturating_mul(v.rerank_factor as usize));
