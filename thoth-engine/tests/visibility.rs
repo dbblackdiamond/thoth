@@ -700,9 +700,8 @@ fn when_deleted_candidates_dominate_search_probes_on_or_says_it_is_incomplete() 
         top_k: k,
         ..Default::default()
     };
-    // Exact segments, a filter keeping 3 of cluster 0's 20 nearest. Widening to 4 x k = 20
-    // candidates finds only those 3: fewer than k, flagged. At 8 x k it reaches the next
-    // cluster's blues: complete.
+    // Exact segments, a filter keeping 3 of cluster 0's 20 nearest: the filter is pushed down
+    // (V7), so the search reaches the next cluster's blues without widening and is complete.
     let blue = Filter::Eq {
         field_id: TAG,
         value: FilterValue::Text("blue".into()),
@@ -715,16 +714,7 @@ fn when_deleted_candidates_dominate_search_probes_on_or_says_it_is_incomplete() 
         .searcher
         .search(&s.shard.search_view(), &filtered)
         .unwrap();
-    assert_eq!((r.hits.len(), r.incomplete), (3, true));
-    let mut wide = s.h.config.clone();
-    wide.text_index.vector_candidate_expansion = 8;
-    let wider = Searcher::new(&s.shard, definitions(), &wide).unwrap();
-    let r = wider.search(&s.shard.search_view(), &filtered).unwrap();
-    assert_eq!(
-        (r.hits.len(), r.incomplete),
-        (5, false),
-        "widening probes past the reds"
-    );
+    assert_eq!((r.hits.len(), r.incomplete), (5, false));
     // Delete cluster 0's red documents (17 of its 20) and index the deletes.
     s.submit(1, &red());
     let mut w = s.worker();
