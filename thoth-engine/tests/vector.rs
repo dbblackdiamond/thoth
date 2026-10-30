@@ -1745,11 +1745,8 @@ fn a_lost_indexes_directory_drops_its_codebook_rolls_back_and_rebuilds_until_a_r
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     let mut d = deriver(&h, &shard, &index);
     let m = shard.pin().manifest().clone();
-    assert!(
-        m.codebooks.is_empty(),
-        "the missing Codebook is dropped: {:?}",
-        m.codebooks
-    );
+    assert!(m.codebook(DEF).is_none(), "the missing Codebook is lost");
+    assert!(m.codebooks.iter().all(|c| c.lost), "{:?}", m.codebooks);
     assert_eq!(m.segment_coverage(), 0, "every Segment held lists of it");
     until_idle(&mut d);
     let m = shard.pin().manifest().clone();
@@ -1760,6 +1757,7 @@ fn a_lost_indexes_directory_drops_its_codebook_rolls_back_and_rebuilds_until_a_r
     );
     // A retrain installs a new Codebook and every Segment gets its lists again.
     let version = train_and_install(&h, &shard, &index);
+    assert_eq!(version, 2, "versions keep advancing past the lost one");
     until_idle(&mut d);
     assert_lists_of(&shard, version);
     let live = live(&shard, &model);
