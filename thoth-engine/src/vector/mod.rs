@@ -35,9 +35,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use thoth_format::limits::MAX_VECTOR_DIMS;
 use thoth_format::{Codebook, DocKey, FileHeader, FormatError, InlineVector, Metric, Put};
 
-/// Vectors left out of builds and exact scans: of other dimensions than the definition's, or
-/// not finite (counter). They are never search candidates.
+/// Vectors builds and training left out: of other dimensions than the definition's, not
+/// finite, or zero under cosine (counter, once per document per build). They are never ANN
+/// candidates.
 pub const SKIPPED: &str = "thoth_vector_skipped_total";
+/// The same vectors met by exact comparisons at query time (counter, once per query that
+/// meets one).
+pub const QUERY_SKIPPED: &str = "thoth_vector_query_skipped_total";
 /// Codebooks read from disk because the cached one is another version (counter).
 pub const CODEBOOK_LOADS: &str = "thoth_vector_codebook_loads_total";
 
@@ -99,6 +103,7 @@ pub struct VectorDefinition {
 fn canonical_vector<'v>(
     vectors: &'v [InlineVector],
     def: &VectorDefinition,
+    skipped: &'static str,
 ) -> Option<Cow<'v, [f32]>> {
     let mut of_field = vectors.iter().filter(|v| v.field_id == def.field_id);
     let (Some(v), None) = (of_field.next(), of_field.next()) else {
@@ -108,7 +113,7 @@ fn canonical_vector<'v>(
         .then(|| def.metric.prepare(&v.values))
         .flatten();
     if prepared.is_none() {
-        metrics::counter!(SKIPPED).increment(1);
+        metrics::counter!(skipped).increment(1);
     }
     prepared
 }
@@ -359,7 +364,7 @@ impl VectorIndex {
                 }
             }
             for put_seq in p.invalid_rows() {
-                if let Some(v) = search::canonical(d, &view, search::key(m, put_seq))? {
+                if let Some(v) = search::canonical(d, &view, search::key(m, put_seq), SKIPPED)? {
                     sample.offer(&v, &mut rng);
                 }
             }
