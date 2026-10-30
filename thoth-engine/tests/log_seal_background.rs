@@ -681,3 +681,175 @@ fn op_ids_survive_a_seal_and_a_lost_directory_journal() {
     }
     assert_readable(&shard, 0..12, "after the rebuild");
 }
+
+/// Holds every seal at `seal.pack_synced` while `held`, letting `permits` through one at a time.
+#[derive(Default)]
+struct SealGate {
+    /// (held, permits)
+    state: Mutex<(bool, u32)>,
+    changed: Condvar,
+}
+
+impl SealGate {
+    fn hold(&self, held: bool) {
+        self.state.lock().unwrap().0 = held;
+        self.changed.notify_all();
+    }
+
+    fn let_one_through(&self) {
+        self.state.lock().unwrap().1 += 1;
+        self.changed.notify_all();
+    }
+}
+
+/// Stops holding seals when dropped, so a failing test fails instead of hanging.
+struct Unhold(Arc<SealGate>);
+
+impl Drop for Unhold {
+    fn drop(&mut self) {
+        self.0.hold(false);
+    }
+}
+
+struct SealGateFs(Arc<SealGate>);
+
+impl Fs for SealGateFs {
+    fn create(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        unsynced_fs().create(p)
+    }
+    fn open(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        unsynced_fs().open(p)
+    }
+    fn open_append(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        unsynced_fs().open_append(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> Result<(), FsError> {
+        unsynced_fs().rename(a, b)
+    }
+    fn remove(&self, p: &Path) -> Result<(), FsError> {
+        unsynced_fs().remove(p)
+    }
+    fn list(&self, p: &Path) -> Result<Vec<String>, FsError> {
+        unsynced_fs().list(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> Result<(), FsError> {
+        unsynced_fs().create_dir_all(p)
+    }
+    fn sync_dir(&self, _: &Path) -> Result<(), FsError> {
+        Ok(())
+    }
+    fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        if name == "seal.pack_synced" {
+            let mut s = self.0.state.lock().unwrap();
+            while s.0 && s.1 == 0 {
+                s = self.0.changed.wait(s).unwrap();
+            }
+            if s.0 {
+                s.1 -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_parked_reservation_is_served_before_the_next_size_rotation_under_backpressure() {
+    let h = harness_with(seal_config());
+    let gate = Arc::new(SealGate::default());
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open(Arc::new(SealGateFs(gate.clone())))));
+    let _unhold = Unhold(gate.clone());
+    let put_i = |s: &Shard, i: usize| {
+        let payload = format!("payload {i} ").repeat(40);
+        append(
+            s,
+            &format!("op-{i}"),
+            vec![put(&format!("pk-{}", i % 50), payload.as_bytes())],
+        )
+        .unwrap();
+    };
+    let mut i = 0;
+    while shard.packs().len() < 3 {
+        put_i(&shard, i);
+        i += 1;
+        shard.settle_seals().unwrap();
+    }
+    shard.flush_pk_directory().unwrap();
+    let inputs: Vec<u64> = shard.packs().iter().take(2).map(|p| p.pack_id).collect();
+    // Hold every seal; rotate once so a seal is in flight; leave a Batch in the new log, so the
+    // reservation parks.
+    gate.hold(true);
+    while !sealing_log(&h).exists() {
+        put_i(&shard, i);
+        i += 1;
+    }
+    put_i(&shard, i);
+    i += 1;
+    let compaction = {
+        let shard = shard.clone();
+        std::thread::spawn(move || shard.compact_packs(&inputs))
+    };
+    // Sustained ingest fills the log: the writer waits for the held seal.
+    let ingest = {
+        let (shard, start) = (shard.clone(), i);
+        std::thread::spawn(move || {
+            for j in start..start + 200 {
+                put_i(&shard, j);
+            }
+        })
+    };
+    eventually("the writer waits for the held seal", || {
+        telemetry.snapshot().gauge(metric_names::SEAL_WAITING, &[]) == Some(1.0)
+    });
+    assert!(!compaction.is_finished(), "the reservation is parked");
+    // One seal through: the parked reservation goes before the full log's own rotation, so
+    // the compaction finishes while every later seal is still held.
+    gate.let_one_through();
+    let outcome = join_within(
+        compaction,
+        "the reservation served before the next rotation",
+    );
+    assert!(
+        matches!(
+            outcome,
+            Ok(thoth_engine::log::CompactionOutcome::Compacted(_))
+        ),
+        "{outcome:?}"
+    );
+    gate.hold(false);
+    join_within(ingest, "the remaining ingest");
+    shard.settle_seals().unwrap();
+}
+
+#[test]
+fn a_parked_reservation_gets_the_failure_when_the_seal_fails_the_writer() {
+    let h = harness_with(seal_config());
+    let fs = Arc::new(HookFs::default());
+    let shard = Arc::new(h.open(fs.clone()));
+    let _release = fs.release_on_drop();
+    let first = first_pack(&shard);
+    hold_next_seal(&h, &shard, &fs, "held");
+    append(&shard, "pending", vec![put("pending", b"x")]).unwrap();
+    // The held seal's publish will meet files under the next manifest names and fail.
+    let m = shard.pin().manifest().manifest_id;
+    for id in [m + 1, m + 2] {
+        std::fs::write(h.root.join(format!("MANIFEST-{id:06}")), b"in the way").unwrap();
+    }
+    let compaction = {
+        let shard = shard.clone();
+        std::thread::spawn(move || shard.compact_packs(&[first]))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        !compaction.is_finished(),
+        "the reservation is parked behind the held seal"
+    );
+    fs.release();
+    // The failed seal fails the writer, which answers every parked request instead of leaving
+    // the compaction waiting forever.
+    let outcome = join_within(compaction, "the parked reservation's answer");
+    assert!(
+        matches!(outcome, Err(thoth_engine::log::LogError::WriterStopped(_))),
+        "{outcome:?}"
+    );
+}

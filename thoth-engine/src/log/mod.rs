@@ -12,6 +12,7 @@ use crate::clock::Clock;
 use crate::config::EngineConfig;
 use crate::fs::{Fs, FsError, FsFile};
 use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
@@ -943,20 +944,52 @@ fn adoption_chain(
     ends: &[Option<u64>],
     active_pack_id: u64,
 ) -> Option<Vec<PackInfo>> {
-    let mut candidates: Vec<&PackInfo> = on_disk
-        .iter()
-        .filter(|p| p.first_seq == next && !listed.iter().any(|l| l.pack_id == p.pack_id))
-        .collect();
-    candidates.sort_by_key(|p| (p.pack_id < active_pack_id, p.pack_id));
-    for p in candidates {
-        if let Some(mut rest) =
-            adoption_chain(on_disk, listed, p.last_seq + 1, ends, active_pack_id)
-        {
-            rest.insert(0, p.clone());
-            return Some(rest);
+    let mut search = AdoptionSearch {
+        on_disk,
+        listed,
+        ends,
+        active_pack_id,
+        dead_ends: HashSet::new(),
+        calls: 0,
+    };
+    search.from(next)
+}
+
+/// [`adoption_chain`]'s depth-first search. A Seq from which no chain reaches a log is
+/// remembered, so each Seq is searched once and the search is linear in the candidates.
+struct AdoptionSearch<'a> {
+    on_disk: &'a [PackInfo],
+    listed: &'a [PackInfo],
+    ends: &'a [Option<u64>],
+    active_pack_id: u64,
+    dead_ends: HashSet<u64>,
+    calls: usize,
+}
+
+impl AdoptionSearch<'_> {
+    fn from(&mut self, next: u64) -> Option<Vec<PackInfo>> {
+        self.calls += 1;
+        if self.dead_ends.contains(&next) {
+            return None;
         }
+        let mut candidates: Vec<&PackInfo> = self
+            .on_disk
+            .iter()
+            .filter(|p| p.first_seq == next && !self.listed.iter().any(|l| l.pack_id == p.pack_id))
+            .collect();
+        candidates.sort_by_key(|p| (p.pack_id < self.active_pack_id, p.pack_id));
+        for p in candidates {
+            if let Some(mut rest) = self.from(p.last_seq + 1) {
+                rest.insert(0, p.clone());
+                return Some(rest);
+            }
+        }
+        if self.ends.contains(&Some(next)) {
+            return Some(Vec::new());
+        }
+        self.dead_ends.insert(next);
+        None
     }
-    ends.contains(&Some(next)).then(Vec::new)
 }
 
 /// Packs, a sealing log their Packs do not cover yet, and the active log must cover one gapless
@@ -1003,4 +1036,96 @@ fn check_contiguous(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+
+    fn pack(pack_id: u64, first_seq: u64, last_seq: u64) -> PackInfo {
+        PackInfo {
+            pack_id,
+            first_seq,
+            last_seq,
+            min_put_seq: first_seq,
+            max_put_seq: last_seq,
+            record_count: last_seq - first_seq + 1,
+            block_count: 1,
+            bytes: 100,
+            max_committed_at_ms: 0,
+        }
+    }
+
+    fn ids(chain: Option<Vec<PackInfo>>) -> Option<Vec<u64>> {
+        chain.map(|c| c.iter().map(|p| p.pack_id).collect())
+    }
+
+    const ACTIVE: u64 = 10;
+
+    #[test]
+    fn a_preferred_candidate_that_strands_the_chain_is_backtracked_out_of() {
+        // Pack 12 (at or above the active id, tried first) is a partial output: nothing
+        // continues it. The lower id 5 reaches the active log.
+        let disk = [pack(12, 101, 150), pack(5, 101, 200)];
+        let got = adoption_chain(&disk, &[], 101, &[None, Some(201)], ACTIVE);
+        assert_eq!(ids(got), Some(vec![5]));
+    }
+
+    #[test]
+    fn of_two_complete_chains_the_preferred_one_wins() {
+        let disk = [pack(5, 101, 200), pack(12, 101, 150), pack(13, 151, 200)];
+        let got = adoption_chain(&disk, &[], 101, &[None, Some(201)], ACTIVE);
+        assert_eq!(ids(got), Some(vec![12, 13]));
+    }
+
+    #[test]
+    fn without_a_chain_to_a_log_nothing_is_adopted() {
+        let disk = [pack(12, 101, 150), pack(5, 101, 180)];
+        assert_eq!(
+            adoption_chain(&disk, &[], 101, &[None, Some(201)], ACTIVE),
+            None
+        );
+        // No unlisted Pack at all, and the active log starts right there: nothing to adopt.
+        assert_eq!(
+            ids(adoption_chain(&[], &[], 101, &[None, Some(101)], ACTIVE)),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn a_chain_may_end_where_the_sealing_log_starts_and_listed_packs_are_never_candidates() {
+        let listed = [pack(3, 1, 100)];
+        let disk = [pack(3, 1, 100), pack(4, 101, 150)];
+        let got = adoption_chain(&disk, &listed, 101, &[Some(151), Some(301)], ACTIVE);
+        assert_eq!(ids(got), Some(vec![4]));
+        // A listed Pack is never a candidate, even where it would continue the chain.
+        let listed = [pack(4, 101, 150)];
+        let got = adoption_chain(&disk, &listed, 101, &[None, Some(151)], ACTIVE);
+        assert_eq!(got, None, "listed Pack 4 is not adopted again");
+    }
+
+    #[test]
+    fn many_candidates_meeting_at_a_dead_end_are_searched_once_each() {
+        // 12 Seq points with two candidates each, all converging on a Seq with no way on:
+        // 2^12 paths, each Seq searched once.
+        let disk: Vec<PackInfo> = (0..12u64)
+            .flat_map(|l| {
+                [
+                    pack(100 + 2 * l, 1 + 10 * l, 10 + 10 * l),
+                    pack(101 + 2 * l, 1 + 10 * l, 10 + 10 * l),
+                ]
+            })
+            .collect();
+        let ends = [None, Some(10_000)];
+        let mut search = AdoptionSearch {
+            on_disk: &disk,
+            listed: &[],
+            ends: &ends,
+            active_pack_id: ACTIVE,
+            dead_ends: HashSet::new(),
+            calls: 0,
+        };
+        assert_eq!(search.from(1), None);
+        assert!(search.calls <= 2 * disk.len() + 1, "{} calls", search.calls);
+    }
 }

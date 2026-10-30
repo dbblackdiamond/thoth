@@ -399,6 +399,12 @@ impl Writer {
         }
         let now = self.shared.clock.now_ms();
         let log = self.config.log.clone();
+        // A full log waits for the seal in flight; parked requests go first, so a parked
+        // reservation's rotation (which also empties the full log) is never overtaken.
+        if self.sealing && self.file.len() >= log.seal_size_bytes {
+            self.wait_for_seal()?;
+            self.serve_parked();
+        }
         if let Some(first) = self.first_batch_at {
             let aged = now.saturating_sub(first) >= log.seal_age.as_millis() as u64;
             // A log full again while the last seal runs waits for it (backpressure); one only
