@@ -25,7 +25,7 @@ rust-stemmers.workspace = true
 unicode-segmentation.workspace = true
 lz4_flex.workspace = true
 zstd.workspace = true
-tokio = { workspace = true, features = ["sync", "rt", "time"] }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 
 [features]
 # Test-only API that bypasses ingest validation; never enable outside tests.

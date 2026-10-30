@@ -151,6 +151,10 @@ pub struct CodebookInfo {
     /// The Codebook file's body CRC, which its lists also record: names its content.
     #[serde(default)]
     pub crc32c: u32,
+    /// The file was lost (R8): builds and searches have no Codebook, but the entry stays so
+    /// its version remains the floor the next install must exceed (V1).
+    #[serde(default)]
+    pub lost: bool,
 }
 
 impl CodebookInfo {
@@ -261,15 +265,28 @@ impl Manifest {
             .segments
             .iter()
             .flat_map(|s| s.indexes.iter().flat_map(|i| i.files.iter().cloned()));
-        let codebooks = self.codebooks.iter().map(CodebookInfo::path);
+        let codebooks = self
+            .codebooks
+            .iter()
+            .filter(|c| !c.lost)
+            .map(CodebookInfo::path);
         projections.chain(rowsets).chain(indexes).chain(codebooks)
     }
 
     /// The installed Codebook of `definition_id`.
+    /// The definition's Codebook, `None` if it has none or it was lost.
     pub fn codebook(&self, definition_id: u64) -> Option<&CodebookInfo> {
         self.codebooks
             .iter()
+            .find(|c| c.definition_id == definition_id && !c.lost)
+    }
+
+    /// The version any next Codebook of the definition must exceed, a lost one's included.
+    pub fn codebook_version_floor(&self, definition_id: u64) -> u64 {
+        self.codebooks
+            .iter()
             .find(|c| c.definition_id == definition_id)
+            .map_or(0, |c| c.version)
     }
 
     /// Last Seq held by the Packs, 0 without any.
@@ -352,9 +369,10 @@ pub struct ManifestDelta {
     pub replace_indexes: Vec<(u64, SegmentIndex)>,
     /// Codebooks to install; each replaces its definition's, whose version it must exceed.
     pub add_codebooks: Vec<CodebookInfo>,
-    /// Definitions whose Codebook leaves the manifest: its file is lost (R8). Applied before
+    /// `(definition, version)` Codebooks whose file is lost (R8): marked lost if that is still
+    /// the definition's version, so a newer install meanwhile is untouched. Applied before
     /// `add_codebooks`.
-    pub remove_codebooks: Vec<u64>,
+    pub lose_codebooks: Vec<(u64, u64)>,
 }
 
 impl ManifestDelta {
@@ -470,8 +488,11 @@ impl ManifestDelta {
                 None => s.indexes.push(index.clone()),
             }
         }
-        m.codebooks
-            .retain(|c| !self.remove_codebooks.contains(&c.definition_id));
+        for c in &mut m.codebooks {
+            if self.lose_codebooks.contains(&(c.definition_id, c.version)) {
+                c.lost = true;
+            }
+        }
         for c in &self.add_codebooks {
             match m
                 .codebooks

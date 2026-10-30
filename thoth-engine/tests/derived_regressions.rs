@@ -444,3 +444,128 @@ mod follow_review {
         );
     }
 }
+
+mod verify {
+    //! Regressions from the ds2.5-follow verification: pause while queued, pin before listing.
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use thoth_engine::derived::DerivedWorker;
+
+    #[test]
+    fn pause_returns_promptly_while_the_worker_is_queued_for_its_share() {
+        let mut c = derived_config(64);
+        c.projection.backoff_interval = Duration::from_secs(3);
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        append(&shard, "a", vec![put("a", b"x")]).unwrap();
+        seal_now(&h, &shard);
+        let budget = thoth_engine::config::Pool::IndexBuild.budget_bytes(&h.config);
+        let held = shard.index_build_pool().try_reserve(budget).unwrap();
+        let w = DerivedWorker::start(
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap(),
+            &h.config,
+        );
+        std::thread::sleep(Duration::from_millis(200)); // backed off once, now queued
+        let t = Instant::now();
+        w.pause();
+        let paused = t.elapsed();
+        let t = Instant::now();
+        drop(w);
+        let dropped = t.elapsed();
+        drop(held);
+        assert!(
+            paused < Duration::from_millis(500),
+            "pause waited {paused:?}"
+        );
+        assert!(
+            dropped < Duration::from_millis(500),
+            "drop waited {dropped:?}"
+        );
+    }
+
+    /// RealFs whose first `list` of a derived directory runs a hook.
+    struct ListHook {
+        armed: AtomicBool,
+        hook: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    impl Fs for ListHook {
+        fn create(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.create(p)
+        }
+        fn open(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open(p)
+        }
+        fn open_append(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open_append(p)
+        }
+        fn rename(&self, a: &Path, b: &Path) -> Result<(), FsError> {
+            RealFs.rename(a, b)
+        }
+        fn remove(&self, p: &Path) -> Result<(), FsError> {
+            RealFs.remove(p)
+        }
+        fn list(&self, d: &Path) -> Result<Vec<String>, FsError> {
+            let names = RealFs.list(d)?;
+            if d.ends_with("derived/projections") && self.armed.swap(false, Ordering::SeqCst) {
+                (self.hook.get().unwrap())();
+            }
+            Ok(names)
+        }
+        fn create_dir_all(&self, p: &Path) -> Result<(), FsError> {
+            RealFs.create_dir_all(p)
+        }
+        fn sync_dir(&self, d: &Path) -> Result<(), FsError> {
+            RealFs.sync_dir(d)
+        }
+    }
+
+    /// A build published while a Deriver starts lists its directories: the starting Deriver
+    /// pinned first, so the new Segment's files are not in its pin and nothing looks missing.
+    #[test]
+    fn a_build_published_while_a_deriver_lists_its_files_is_not_rolled_back() {
+        let h = harness_with(derived_config(64));
+        let fs = Arc::new(ListHook {
+            armed: AtomicBool::new(false),
+            hook: OnceLock::new(),
+        });
+        let shard = Arc::new(h.open(fs.clone()));
+        for p in 0..2 {
+            append(&shard, &format!("p{p}"), vec![put(&format!("k{p}"), b"x")]).unwrap();
+            seal_now(&h, &shard);
+        }
+        let first = Arc::new(Mutex::new(
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap(),
+        ));
+        assert!(matches!(
+            first.lock().unwrap().step().unwrap(),
+            Step::Built { .. }
+        ));
+        {
+            let first = first.clone();
+            let _ = fs.hook.set(Box::new(move || {
+                // Another worker of this Shard publishes the second Segment right now.
+                assert!(matches!(
+                    first.lock().unwrap().step().unwrap(),
+                    Step::Built { .. }
+                ));
+            }));
+        }
+        fs.armed.store(true, Ordering::SeqCst);
+        let telemetry = thoth_engine::telemetry::Telemetry::new();
+        let _second = telemetry.in_scope(|| {
+            Deriver::new(&shard, shard.index_build_pool(), vec![], h.config.clone()).unwrap()
+        });
+        assert!(!fs.armed.load(Ordering::SeqCst), "the hook ran");
+        let m = shard.pin().manifest().clone();
+        assert_eq!(m.segments.len(), 2, "nothing rolled back");
+        assert_eq!(
+            telemetry
+                .snapshot()
+                .counter(thoth_engine::derived::metric_names::DERIVED_ROLLBACKS, &[]),
+            Some(0)
+        );
+    }
+}
