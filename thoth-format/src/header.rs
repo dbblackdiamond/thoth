@@ -19,6 +19,12 @@ pub enum FileKind {
     VectorProjection,
     /// A Collection's field dictionary version.
     FieldDictionary,
+    /// One text field's BM25 postings and lexicon over one Segment.
+    TextIndex,
+    /// One field's equality bitmaps (text and bool values) and lexicon over one Segment.
+    EqualityIndex,
+    /// One field's numbers sorted by value over one Segment.
+    NumericIndex,
     /// A vector Index definition's Codebook version: coarse centroids and SQ8 parameters.
     Codebook,
     /// One Segment's IVF lists of (ordinal, SQ8 code).
@@ -34,6 +40,9 @@ impl FileKind {
             FileKind::FieldProjection => *b"PDSF",
             FileKind::VectorProjection => *b"PDSV",
             FileKind::FieldDictionary => *b"PDSK",
+            FileKind::TextIndex => *b"PDSB",
+            FileKind::EqualityIndex => *b"PDSM",
+            FileKind::NumericIndex => *b"PDSN",
             FileKind::Codebook => *b"PDSC",
             FileKind::IvfLists => *b"PDSI",
         }
