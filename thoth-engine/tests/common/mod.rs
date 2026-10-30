@@ -9,6 +9,7 @@ use thoth_engine::clock::ManualClock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::{Fs, RealFs};
 use thoth_engine::log::{Ack, AppendError, Shard, ShardIdentity};
+use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
 use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
 
 pub const IDENTITY: ShardIdentity = ShardIdentity {
@@ -99,6 +100,14 @@ pub fn delete(pk: &str) -> RecordBody {
     RecordBody::DeleteById {
         pk: pk.as_bytes().to_vec(),
     }
+}
+
+/// Flushes the PK directory and runs the visibility worker to idle: compaction drops a dead
+/// Put only once both have durably consumed it (CC2).
+pub fn flush_for_compaction(shard: &Shard, config: &EngineConfig) {
+    shard.flush_pk_directory().unwrap();
+    let mut w = VisibilityWorker::new(shard, None, config.clone()).unwrap();
+    while w.step(shard).unwrap() != VisibilityStep::Idle {}
 }
 
 pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
