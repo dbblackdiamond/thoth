@@ -108,7 +108,7 @@ fn publish(
     shared.ops.persist()?;
     shared.manifests.publish(ManifestDelta {
         add_packs: vec![built.info],
-        active_pack_id: Some(active_pack_id),
+        min_active_pack_id: Some(active_pack_id),
         committed_seq: Some(last_seq),
         pk_directory_seq: Some(shared.pk.durable_seq()),
         ..Default::default()
