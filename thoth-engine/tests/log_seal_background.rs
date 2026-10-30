@@ -52,6 +52,20 @@ impl HookFs {
         self.state.lock().unwrap().1 = true;
         self.changed.notify_all();
     }
+
+    /// Releases the pause when dropped. Declared after the Shard, it drops first, also when an
+    /// assertion fails: otherwise the Shard's drop would wait forever for the paused seal.
+    fn release_on_drop(self: &Arc<Self>) -> ReleaseOnDrop {
+        ReleaseOnDrop(Arc::clone(self))
+    }
+}
+
+struct ReleaseOnDrop(Arc<HookFs>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 struct HookFile {
@@ -167,6 +181,7 @@ fn batches_are_acknowledged_and_readable_while_a_background_seal_is_held() {
     let h = harness_with(seal_config());
     let fs = HookFs::pause_at("seal.pack_synced");
     let shard = Arc::new(h.open(fs.clone()));
+    let _release = fs.release_on_drop();
     // Enough for the active log to reach its seal size: the writer rotates, the worker seals.
     append_n(&shard, 0..12);
     fs.wait_paused();
@@ -204,6 +219,7 @@ fn a_log_full_again_while_its_predecessor_seals_holds_ingest_until_the_seal_fini
     let fs = HookFs::pause_at("seal.pack_synced");
     let telemetry = Telemetry::new();
     let shard = Arc::new(telemetry.in_scope(|| h.open(fs.clone())));
+    let _release = fs.release_on_drop();
     append_n(&shard, 0..12);
     fs.wait_paused();
     // The new active log fills up while the first seal is held: the writer waits for the seal
@@ -449,4 +465,210 @@ fn a_crash_at_every_namespace_operation_of_rotation_and_background_seal_recovers
         }
         check_recovered(&h, fault.recover(), acked, &what);
     });
+}
+
+/// Holds the next seal: one Batch, then an age rotation, so the active log is empty while the
+/// seal waits at `seal.pack_synced`.
+fn hold_next_seal(h: &Harness, shard: &Shard, fs: &HookFs, op: &str) {
+    shard.settle_seals().unwrap();
+    *fs.pause_at.lock().unwrap() = Some("seal.pack_synced");
+    append(shard, op, vec![put(op, b"held")]).unwrap();
+    h.clock.advance(h.config.log.seal_age);
+    fs.wait_paused();
+}
+
+/// A first Pack, sealed, published and below `pk_directory_seq`, for a compaction to take.
+fn first_pack(shard: &Shard) -> u64 {
+    append_n(shard, 0..12);
+    shard.settle_seals().unwrap();
+    shard.flush_pk_directory().unwrap();
+    shard.packs()[0].pack_id
+}
+
+#[test]
+fn ingest_keeps_acknowledging_while_a_reservation_waits_for_the_seal_in_flight() {
+    let h = harness_with(seal_config());
+    let fs = Arc::new(HookFs::default());
+    let shard = Arc::new(h.open(fs.clone()));
+    let _release = fs.release_on_drop();
+    let first = first_pack(&shard);
+    hold_next_seal(&h, &shard, &fs, "held");
+    // A Batch in the new active log: the reservation needs a rotation, which must wait for the
+    // held seal. It is parked, and the writer keeps committing.
+    append(&shard, "pending", vec![put("pending", b"x")]).unwrap();
+    let compaction = {
+        let shard = shard.clone();
+        std::thread::spawn(move || shard.compact_packs(&[first]))
+    };
+    let ingest = {
+        let shard = shard.clone();
+        std::thread::spawn(move || {
+            for j in 0..5 {
+                append(
+                    &shard,
+                    &format!("small-{j}"),
+                    vec![put(&format!("small-{j}"), b"s")],
+                )
+                .unwrap();
+            }
+        })
+    };
+    join_within(ingest, "Batches acknowledged while a reservation waits");
+    assert!(
+        !compaction.is_finished(),
+        "the reservation waits for the seal"
+    );
+    fs.release();
+    let outcome = join_within(compaction, "the compaction once the seal finished").unwrap();
+    assert!(
+        matches!(outcome, thoth_engine::log::CompactionOutcome::Compacted(_)),
+        "{outcome:?}"
+    );
+    shard.settle_seals().unwrap();
+    assert_readable(&shard, 0..12, "after the reservation");
+    for j in 0..5 {
+        let got = shard.get(format!("small-{j}").as_bytes()).unwrap();
+        assert_eq!(got.unwrap().payload, b"s");
+    }
+}
+
+#[test]
+fn a_reservation_on_an_empty_active_log_does_not_wait_for_the_seal_in_flight() {
+    let h = harness_with(seal_config());
+    let fs = Arc::new(HookFs::default());
+    let shard = Arc::new(h.open(fs.clone()));
+    let _release = fs.release_on_drop();
+    let first = first_pack(&shard);
+    hold_next_seal(&h, &shard, &fs, "held");
+    // The active log is empty: the reservation only replaces it and needs no sealing log.
+    let compaction = {
+        let shard = shard.clone();
+        std::thread::spawn(move || shard.compact_packs(&[first]))
+    };
+    let outcome = join_within(compaction, "a reservation that needs no seal").unwrap();
+    assert!(
+        matches!(outcome, thoth_engine::log::CompactionOutcome::Compacted(_)),
+        "{outcome:?}"
+    );
+    // The held seal publishes after a reservation raised the active Pack id past its own.
+    fs.release();
+    shard.settle_seals().unwrap();
+    assert_readable(&shard, 0..12, "after both");
+    assert_eq!(shard.get(b"held").unwrap().unwrap().payload, b"held");
+    let mut seq = 1;
+    for p in shard.packs() {
+        assert_eq!(p.first_seq, seq, "Packs are gapless");
+        seq = p.last_seq + 1;
+    }
+    drop(shard);
+    let shard = h.open(unsynced_fs());
+    assert_eq!(shard.get(b"held").unwrap().unwrap().payload, b"held");
+}
+
+/// A copy of a sealing log, taken while its seal is held, and the Shard after the seal finished.
+fn sealing_log_copy(h: &Harness) -> Vec<u8> {
+    let fs = HookFs::pause_at("seal.pack_synced");
+    let shard = h.open(fs.clone());
+    let release = fs.release_on_drop();
+    append_n(&shard, 0..12);
+    fs.wait_paused();
+    let copy = std::fs::read(sealing_log(h)).unwrap();
+    drop(release);
+    shard.settle_seals().unwrap();
+    copy
+}
+
+#[test]
+fn a_sealing_log_with_bytes_past_its_last_batch_refuses_to_open() {
+    let h = harness_with(seal_config());
+    let mut copy = sealing_log_copy(&h);
+    copy.extend_from_slice(&[0xAB; 100]);
+    std::fs::write(sealing_log(&h), copy).unwrap();
+    match h.try_open(unsynced_fs()) {
+        Err(thoth_engine::log::LogError::Inconsistent { reason, .. }) => {
+            assert!(reason.contains("past its last committed Batch"), "{reason}")
+        }
+        other => panic!(
+            "a damaged sealing log must refuse to open: {:?}",
+            other.err()
+        ),
+    }
+}
+
+#[test]
+fn a_sealing_log_not_below_the_active_log_refuses_to_open() {
+    use thoth_format::{FileHeader, FileKind};
+    let h = harness_with(seal_config());
+    let mut copy = sealing_log_copy(&h);
+    let mut header = FileHeader::decode(&copy[..FileHeader::LEN], FileKind::Pack).unwrap();
+    header.pack_id = 999;
+    copy[..FileHeader::LEN].copy_from_slice(&header.encode(FileKind::Pack));
+    std::fs::write(sealing_log(&h), copy).unwrap();
+    match h.try_open(unsynced_fs()) {
+        Err(thoth_engine::log::LogError::Inconsistent { reason, .. }) => {
+            assert!(reason.contains("not below the active log"), "{reason}")
+        }
+        other => panic!(
+            "a misplaced sealing log must refuse to open: {:?}",
+            other.err()
+        ),
+    }
+}
+
+#[test]
+fn a_failed_seal_keeps_its_pack_staged_against_gc_after_a_reservation() {
+    let h = harness_with(seal_config());
+    let shard = h.open(unsynced_fs());
+    let first = first_pack(&shard);
+    append(&shard, "pending", vec![put("pending", b"x")]).unwrap();
+    let m = shard.pin().manifest().clone();
+    // The active log becomes Pack `sealed`. The reservation publishes the next manifest with a
+    // higher active id; the seal's and the compaction's publishes then meet files in the way.
+    let sealed = m.active_pack_id;
+    for id in [m.manifest_id + 2, m.manifest_id + 3] {
+        std::fs::write(h.root.join(format!("MANIFEST-{id:06}")), b"in the way").unwrap();
+    }
+    let _ = shard.compact_packs(&[first]);
+    assert!(shard.settle_seals().is_err(), "the seal's publish failed");
+    let pack = h.segments().join(format!("doc-{sealed:06}.pack"));
+    assert!(pack.exists(), "the failed seal wrote its Pack");
+    assert!(
+        shard.pin().manifest().active_pack_id > sealed,
+        "below the active id"
+    );
+    shard.gc().unwrap();
+    assert!(
+        pack.exists(),
+        "GC never deletes a failed seal's staged Pack"
+    );
+    drop(shard);
+    // GC may already have removed them: names of no live manifest.
+    for id in [m.manifest_id + 2, m.manifest_id + 3] {
+        let _ = std::fs::remove_file(h.root.join(format!("MANIFEST-{id:06}")));
+    }
+    let shard = h.open(unsynced_fs());
+    assert_readable(&shard, 0..12, "after reopen");
+    assert_eq!(shard.get(b"pending").unwrap().unwrap().payload, b"x");
+}
+
+#[test]
+fn op_ids_survive_a_seal_and_a_lost_directory_journal() {
+    // FaultFs does not model fjall's files: losing the derived directories whole is the worst a
+    // power cut can do to them. The sealed Pack then holds the Batches the directory rebuilds.
+    let h = harness_with(seal_config());
+    let shard = h.open(unsynced_fs());
+    let mut acks = Vec::new();
+    for i in 0..12 {
+        acks.push(append(&shard, &format!("op-{i}"), batch(i)).unwrap());
+    }
+    shard.settle_seals().unwrap();
+    assert!(!shard.packs().is_empty() && !sealing_log(&h).exists());
+    drop(shard);
+    std::fs::remove_dir_all(h.root.join("derived")).unwrap();
+    let shard = h.open(unsynced_fs());
+    for (i, ack) in acks.iter().enumerate() {
+        let retry = append(&shard, &format!("op-{i}"), batch(i)).unwrap();
+        assert_eq!(&retry, ack, "op-{i} dedupes after the rebuild");
+    }
+    assert_readable(&shard, 0..12, "after the rebuild");
 }

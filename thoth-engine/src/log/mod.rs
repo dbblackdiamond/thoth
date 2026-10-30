@@ -738,8 +738,9 @@ impl Shard {
         self.shared.publish(delta)
     }
 
-    /// Waits until no background seal is in flight: every rotated log's Pack is published. For
-    /// tests and tools; a failed seal fails the writer and is returned.
+    /// Waits until every background seal started before the call has published its Pack. For
+    /// tests and tools; a failed seal fails the writer and is returned. A rotation the writer
+    /// starts in the same pass, after a Batch committed alongside, may be sealing afterwards.
     #[doc(hidden)]
     pub fn settle_seals(&self) -> Result<(), LogError> {
         let (reply, rx) = mpsc::sync_channel(1);
@@ -869,20 +870,14 @@ fn reconcile(
             }
         }
     }
-    // Packs on disk that continue the listed Seq range exactly are the output of a seal whose
-    // publish did not happen, or whose manifest was lost (M4): adopt them, one after another.
-    // Anything else unlisted (a compaction's unpublished outputs, its replaced inputs) covers
-    // listed Seqs and is left to GC.
+    // Unlisted Packs on disk that continue the listed Seq range exactly up to a log are the
+    // output of a seal whose publish did not happen, or whose manifest the fallback lost (M4).
     let listed = current.as_ref().map_or(&[][..], |m| &m.packs[..]);
-    let mut next = listed.last().map_or(1, |p| p.last_seq + 1);
-    let mut adopt = Vec::new();
-    while let Some(p) = on_disk
-        .iter()
-        .find(|p| p.first_seq == next && !listed.iter().any(|l| l.pack_id == p.pack_id))
-    {
-        next = p.last_seq + 1;
-        adopt.push(p.clone());
-    }
+    let next = listed.last().map_or(1, |p| p.last_seq + 1);
+    // The chain must end where a log starts: the sealing log's first Seq, or the active log's.
+    let ends = [sealing.map(|s| s.header.first_seq), Some(header.first_seq)];
+    let active_pack_id = current.as_ref().map_or(0, |m| m.active_pack_id);
+    let adopt = adoption_chain(&on_disk, listed, next, &ends, active_pack_id).unwrap_or_default();
     // Check before publishing, so a refused open leaves no manifest behind.
     check_contiguous(&[listed, &adopt[..]].concat(), sealing, header, paths)?;
     let manifest = match current {
@@ -903,6 +898,35 @@ fn reconcile(
         }
     };
     Ok(manifest)
+}
+
+/// The unlisted Packs to adopt, in Seq order, from Seq `next` to one of `ends`, or `None` when
+/// no chain gets there. A depth-first search: at each Seq the candidates are the unlisted Packs
+/// starting there, ids at or above `active_pack_id` first (a seal's, whose publish was lost),
+/// then lower ids (a seal Pack below a reservation's active id, or a compaction output on spare
+/// ids, which may be one of several outputs only partly renamed into place). A candidate is
+/// kept only if the chain through it reaches a log, so a partial output never strands open.
+fn adoption_chain(
+    on_disk: &[PackInfo],
+    listed: &[PackInfo],
+    next: u64,
+    ends: &[Option<u64>],
+    active_pack_id: u64,
+) -> Option<Vec<PackInfo>> {
+    let mut candidates: Vec<&PackInfo> = on_disk
+        .iter()
+        .filter(|p| p.first_seq == next && !listed.iter().any(|l| l.pack_id == p.pack_id))
+        .collect();
+    candidates.sort_by_key(|p| (p.pack_id < active_pack_id, p.pack_id));
+    for p in candidates {
+        if let Some(mut rest) =
+            adoption_chain(on_disk, listed, p.last_seq + 1, ends, active_pack_id)
+        {
+            rest.insert(0, p.clone());
+            return Some(rest);
+        }
+    }
+    ends.contains(&Some(next)).then(Vec::new)
 }
 
 /// Packs, a sealing log their Packs do not cover yet, and the active log must cover one gapless

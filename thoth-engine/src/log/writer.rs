@@ -32,13 +32,14 @@ pub(crate) struct Request {
 /// What the writer serves. Compaction's requests go through it so they never race a seal.
 pub(crate) enum Message {
     Batch(Request),
-    /// Reserve `count` Pack ids below the next active log's: the writer seals the active log (or
-    /// rotates it, when empty) to an id past them, and replies with the first one.
+    /// Reserve `count` Pack ids below the next active log's: the writer rotates the active log (or
+    /// replaces it, when empty) to an id past them, and replies with the first one. Parked while
+    /// a seal is in flight and the active log is not empty.
     Reserve {
         count: u64,
         reply: SyncSender<Result<u64, LogError>>,
     },
-    /// Reply once no background seal is in flight.
+    /// Reply once the background seal in flight, if any, has finished; parked meanwhile.
     Settle {
         reply: SyncSender<Result<(), LogError>>,
     },
@@ -57,6 +58,8 @@ pub(crate) struct Writer {
     seal_thread: Option<std::thread::JoinHandle<()>>,
     /// A rotated log is being sealed in the background.
     sealing: bool,
+    /// Reservations and settles waiting for the seal in flight.
+    parked: Vec<Message>,
     /// When the active log received its first Batch; `None` while it is empty.
     first_batch_at: Option<u64>,
     last_sweep: u64,
@@ -101,6 +104,7 @@ impl Writer {
             seal_done,
             seal_thread: Some(seal_thread),
             sealing: false,
+            parked: Vec::new(),
             // A recovered log's age is unknown: count it from now.
             first_batch_at: (!empty).then_some(now),
             last_sweep: now,
@@ -180,35 +184,57 @@ impl Writer {
             .map(|e| LogError::WriterStopped(format!("the canonical log writer failed: {e}")))
     }
 
+    /// Serves a reservation or a settle, or parks it while a seal is in flight, so the writer
+    /// never waits for a seal on their behalf. A reservation on an empty active log needs no
+    /// sealing log and is served at once.
     fn serve_compaction(&mut self, request: Message) {
-        match request {
+        if let Some(e) = self.stopped() {
+            return reply_err(request, e);
+        }
+        let waits = match &request {
             Message::Batch(_) => unreachable!("Batches are grouped"),
+            Message::Reserve { .. } => self.sealing && !self.active_empty(),
+            Message::Settle { .. } => self.sealing,
+        };
+        if waits {
+            self.parked.push(request);
+            return;
+        }
+        match request {
             Message::Reserve { count, reply } => {
-                let outcome = match self.stopped() {
-                    Some(e) => Err(e),
-                    None => self.rotate(count).map_err(|e| {
-                        self.fail(e);
-                        self.stopped().expect("just failed")
-                    }),
-                };
+                let outcome = self.rotate(count).map_err(|e| {
+                    self.fail(e);
+                    self.stopped().expect("just failed")
+                });
                 let _ = reply.send(outcome);
             }
             Message::Settle { reply } => {
-                let outcome = match self.stopped() {
-                    Some(e) => Err(e),
-                    None => self.wait_for_seal().map_err(|e| {
-                        self.fail(e);
-                        self.stopped().expect("just failed")
-                    }),
-                };
-                let _ = reply.send(outcome);
+                let _ = reply.send(Ok(()));
             }
+            Message::Batch(_) => unreachable!("Batches are grouped"),
         }
+    }
+
+    /// Serves the parked requests whose seal has finished, in arrival order; a reservation
+    /// whose rotation starts another seal parks the ones behind it again.
+    fn serve_parked(&mut self) {
+        for request in std::mem::take(&mut self.parked) {
+            self.serve_compaction(request);
+        }
+    }
+
+    fn active_empty(&self) -> bool {
+        self.shared.committed().len == FileHeader::LEN as u64
     }
 
     fn fail(&mut self, error: LogError) {
         tracing::error!(%error, "canonical log writer failed; the Shard must be reopened");
         self.failure = Some(Arc::new(error));
+        // Parked requests would otherwise never be answered.
+        let stopped = self.stopped().expect("just failed");
+        for request in std::mem::take(&mut self.parked) {
+            reply_err(request, LogError::WriterStopped(stopped.to_string()));
+        }
     }
 
     fn commit_group(&mut self, mut group: Vec<Request>) {
@@ -368,6 +394,9 @@ impl Writer {
         self.shared.pk.poll_durable();
         self.report_pk(self.shared.committed().seq);
         self.poll_seal()?;
+        if !self.sealing {
+            self.serve_parked();
+        }
         let now = self.shared.clock.now_ms();
         let log = self.config.log.clone();
         if let Some(first) = self.first_batch_at {
@@ -440,11 +469,14 @@ impl Writer {
     /// flight first, so a log reaching its seal size again before the last seal finished holds
     /// ingest back here.
     fn rotate(&mut self, reserve: u64) -> Result<u64, LogError> {
-        self.wait_for_seal()?;
         let shared = Arc::clone(&self.shared);
         let fs = &*shared.fs;
+        let empty = self.active_empty();
+        // An empty active log is only replaced: no second sealing log, so no wait.
+        if !empty {
+            self.wait_for_seal()?;
+        }
         let committed = shared.committed();
-        let empty = committed.len == FileHeader::LEN as u64;
         let first_reserved = self.header.pack_id + u64::from(!empty);
         let next = FileHeader {
             pack_id: first_reserved + reserve,
@@ -526,6 +558,19 @@ impl Writer {
             .map_err(|_| LogError::WriterStopped("the background seal worker stopped".into()))?;
         self.sealing = true;
         Ok(())
+    }
+}
+
+/// Answers a reservation or a settle with `error`.
+fn reply_err(request: Message, error: LogError) {
+    match request {
+        Message::Reserve { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        Message::Settle { reply } => {
+            let _ = reply.send(Err(error));
+        }
+        Message::Batch(_) => unreachable!("Batches are grouped"),
     }
 }
 
