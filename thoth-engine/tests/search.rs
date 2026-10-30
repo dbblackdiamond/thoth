@@ -397,12 +397,12 @@ fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
     );
     assert_eq!(r.freshness.indexed_seq, first.last_seq);
     assert_eq!(r.freshness.committed_seq, second.last_seq);
-    // The generation waits for the Segments: pk-a's new Revision is unindexed, so its old one
-    // still shows rather than the key dropping out of search.
+    // The delete excludes pk-b at once; pk-a's upsert waits for the Segments: its new
+    // Revision is unindexed, so its old one still shows rather than the key dropping out.
     settle(&shard);
     assert_eq!(
-        s.search(&shard.search_view(), &fox_q).unwrap().hits.len(),
-        2
+        keys(&s.search(&shard.search_view(), &fox_q).unwrap().hits),
+        [fox_a]
     );
     assert!(
         search_body(&s, &shard, "whale").is_empty(),
@@ -1381,14 +1381,24 @@ fn hybrid_results_are_rrf_over_the_clauses_lists_from_one_view() {
         };
         let bm25 = keys(&s.search(&view, &text).unwrap().hits);
         let allowed = filter_reference(&shard, filter.as_ref());
-        let nearest: Vec<DocKey> = index
-            .search(&view, &probe, k)
-            .unwrap()
-            .hits
-            .into_iter()
-            .map(|(key, _)| key)
-            .filter(|key| allowed.contains(key))
-            .collect();
+        // The vector clause widens its ask while the filter leaves fewer than k (VG8).
+        let budget = k * h.config.text_index.vector_candidate_expansion as usize;
+        let mut ask = k;
+        let nearest: Vec<DocKey> = loop {
+            let found = index.search(&view, &probe, ask).unwrap();
+            let exhausted = found.hits.len() < ask && !found.incomplete;
+            let mut out: Vec<DocKey> = found
+                .hits
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| allowed.contains(key))
+                .collect();
+            if out.len() >= k || exhausted || ask >= budget {
+                out.truncate(k);
+                break out;
+            }
+            ask = (ask * 2).min(budget);
+        };
         let want = thoth_engine::hybrid::rrf(&[&bm25, &nearest], h.config.search.rrf_k, k);
         let hybrid = Query {
             vector: Some(VectorQuery {

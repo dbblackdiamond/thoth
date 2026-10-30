@@ -90,9 +90,15 @@ impl SearchView {
     fn excluded(&self, key: DocKey) -> Result<bool, LogError> {
         let m = self.pin.manifest();
         let v = &m.visibility;
-        let deferred = v.active_deferred(m.segment_coverage());
-        let sets = [&v.direct, &v.jobs, &deferred];
-        if sets.iter().flat_map(|s| s.files()).all(|r| r.count == 0) {
+        let coverage = m.segment_coverage();
+        let sets = [&v.direct, &v.jobs];
+        let deferred = &v.deferred;
+        let files = || {
+            sets.iter()
+                .flat_map(|s| s.files())
+                .chain(deferred.iter().map(|d| &d.run))
+        };
+        if files().all(|r| r.count == 0) {
             return Ok(false);
         }
         let shared = &*self.shared;
@@ -104,12 +110,23 @@ impl SearchView {
                     return Ok(true);
                 }
             }
-            return Ok(false);
+            return crate::visibility::contains_deferred(fs, root, deferred, coverage, key.put_seq);
         };
-        // Deferred runs only activate as coverage grows, so their count names the subset.
-        let cache_key = (v.generation, s.segment_id, deferred.runs.len() as u64);
+        // A deferred Revision counts once coverage reaches its killer, so the subset changes
+        // with coverage up to the latest killer.
+        let cache_key = (v.generation, s.segment_id, v.deferred_horizon(coverage));
         let set = shared.visibility_cache.get_or_load(&cache_key, || {
-            crate::visibility::collect(fs, root, &sets, s.first_seq, s.last_seq).map(Excluded)
+            let mut out = crate::visibility::collect(fs, root, &sets, s.first_seq, s.last_seq)?;
+            crate::visibility::collect_deferred(
+                fs,
+                root,
+                deferred,
+                coverage,
+                s.first_seq,
+                s.last_seq,
+                &mut out,
+            )?;
+            Ok::<_, LogError>(Excluded(out))
         })?;
         Ok(set.0.contains(key.put_seq))
     }

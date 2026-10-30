@@ -145,6 +145,7 @@ impl IndexFooter {
                     && self.sum_len == 0
                     && self.pages_offset == self.dir_offset
                     && (self.rowset_id, self.rowset_len, self.doc_count) == (0, 0, 0)
+                    && self.field_id <= 1
             }
             _ => false,
         };

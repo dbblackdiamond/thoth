@@ -137,14 +137,16 @@ pub struct PendingJob {
 /// so a key never drops out of search while its new Revision is unindexed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeferredRun {
+    /// A deferred run file: each Revision with the Seq of the Put that superseded it, which
+    /// excludes it once `segment_coverage` reaches that Seq.
     pub run: TombstoneRun,
-    /// The latest Seq of a Put that superseded one of the run's Revisions.
+    /// The latest of those Seqs: from there on the whole run moves into `direct`.
     pub activate_at: u64,
 }
 
 /// A visibility generation: what search excludes. `direct` holds superseded and
 /// deleted-by-id Revisions, `jobs` the keys of completed Delete jobs, and `deferred` runs
-/// that count once `segment_coverage` reaches their `activate_at`.
+/// whose Revisions count once `segment_coverage` reaches the Put that superseded each.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisibilityState {
     pub generation: u64,
@@ -157,17 +159,11 @@ pub struct VisibilityState {
 }
 
 impl VisibilityState {
-    /// The deferred runs active under `coverage`.
-    pub fn active_deferred(&self, coverage: u64) -> TombstoneSet {
-        TombstoneSet {
-            base: None,
-            runs: self
-                .deferred
-                .iter()
-                .filter(|d| d.activate_at <= coverage)
-                .map(|d| d.run.clone())
-                .collect(),
-        }
+    /// How far `coverage` activates the deferred runs: past their latest killer, nothing
+    /// more changes; 0 without deferred runs.
+    pub fn deferred_horizon(&self, coverage: u64) -> u64 {
+        let latest = self.deferred.iter().map(|d| d.activate_at).max();
+        latest.map_or(0, |l| l.min(coverage))
     }
 
     /// Every run file the generation references, pending jobs' included.

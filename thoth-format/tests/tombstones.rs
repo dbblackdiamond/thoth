@@ -22,15 +22,42 @@ fn sample() -> Vec<u8> {
 }
 
 fn read_all(bytes: &[u8]) -> Vec<u64> {
+    read_entries(bytes).into_iter().map(|(s, _)| s).collect()
+}
+
+fn read_entries(bytes: &[u8]) -> Vec<(u64, u64)> {
     let f = verify_index_file(bytes, FileKind::Tombstones).unwrap();
     let dir = TombstoneDirectory::decode(&bytes[f.dir_offset as usize..][..f.dir_len as usize], &f)
         .unwrap();
     dir.blocks
         .iter()
         .flat_map(|b| {
-            decode_tombstone_block(&bytes[b.offset as usize..][..b.len as usize], b).unwrap()
+            decode_tombstone_entries(&bytes[b.offset as usize..][..b.len as usize], b).unwrap()
         })
         .collect()
+}
+
+fn encode_deferred(block: u32, entries: &[(u64, u64)]) -> Result<Vec<u8>, FormatError> {
+    let mut w = TombstoneWriter::deferred(header(), block)?;
+    let mut out = w.header_bytes().to_vec();
+    for &(s, k) in entries {
+        w.push_killed(s, k, &mut out)?;
+    }
+    let tail = w.finish(&mut out)?;
+    out.extend_from_slice(&tail);
+    Ok(out)
+}
+
+#[test]
+fn deferred_runs_carry_each_killer_and_refuse_a_killer_not_after_its_tombstone() {
+    let bytes = encode_deferred(2, &[(5, 9), (7, 8), (300, u64::MAX)]).unwrap();
+    assert_eq!(read_entries(&bytes), [(5, 9), (7, 8), (300, u64::MAX)]);
+    assert_eq!(read_entries(&sample()), [(5, 0), (7, 0), (300, 0)]);
+    assert!(encode_deferred(2, &[(5, 5)]).is_err());
+    let mut plain = TombstoneWriter::new(header(), 2).unwrap();
+    assert!(plain.push_killed(5, 9, &mut Vec::new()).is_err());
+    let mut deferred = TombstoneWriter::deferred(header(), 2).unwrap();
+    assert!(deferred.push(5, &mut Vec::new()).is_err());
 }
 
 #[test]
@@ -77,6 +104,7 @@ fn forged_blocks_and_directories_are_malformed() {
             offset: 64,
             len: b.len() as u32,
             crc: crc32c::crc32c(b),
+            deferred: false,
         };
         decode_tombstone_block(b, &r)
     };
@@ -191,8 +219,15 @@ proptest! {
     }
 
     #[test]
-    fn checksummed_forged_blocks_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..80), first in any::<u64>(), last in any::<u64>(), count in 0u32..40) {
-        let r = TombstoneBlockRef { first, last, count, offset: 64, len: bytes.len() as u32, crc: crc32c::crc32c(&bytes) };
+    fn deferred_runs_round_trip(seqs in proptest::collection::btree_map(0..u64::MAX, 1..u64::MAX, 0..300), block in 1u32..20) {
+        let entries: Vec<(u64, u64)> = seqs.into_iter().map(|(s, d)| (s, s.saturating_add(d).max(s + 1))).collect();
+        let bytes = encode_deferred(block, &entries).unwrap();
+        prop_assert_eq!(read_entries(&bytes), entries);
+    }
+
+    #[test]
+    fn checksummed_forged_blocks_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..80), first in any::<u64>(), last in any::<u64>(), count in 0u32..40, deferred in any::<bool>()) {
+        let r = TombstoneBlockRef { first, last, count, offset: 64, len: bytes.len() as u32, crc: crc32c::crc32c(&bytes), deferred };
         let _ = decode_tombstone_block(&bytes, &r);
     }
 }

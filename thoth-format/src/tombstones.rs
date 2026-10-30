@@ -1,9 +1,11 @@
 //! A visibility generation's run: the put_seqs of excluded DocKeys of one Shard (the header's
 //! origin), sorted. Layout (`PDST`): `FileHeader | blocks | directory | IndexFooter` (see
-//! [`crate::index`]; rowset fields 0, `block_size` keys per block, `entry_count` keys).
+//! [`crate::index`]; rowset fields 0, `block_size` keys per block, `entry_count` keys,
+//! `field_id` 1 for a deferred run, 0 otherwise).
 //!
 //! A block is up to `block_size` put_seqs as LEB128 `u64`s, the first absolute and the rest
-//! gaps of at least 1; every block but the last is full. The directory, resident while a run
+//! gaps of at least 1; in a deferred run each is followed by the distance (at least 1) to the
+//! Seq of the Put that killed it. Every block but the last is full. The directory, resident while a run
 //! is read, is `block_count u32 | (first u64 | last u64 | count u32 | len u32 | crc32c u32)*`,
 //! blocks following each other from the header's end, strictly increasing across blocks.
 use crate::codec::{check_crc, put_varint64, Reader};
@@ -17,7 +19,7 @@ fn bad<T>(m: &'static str) -> Result<T, FormatError> {
 }
 
 const BLOCK_REF_LEN: usize = 28;
-/// A put_seq takes 1 to 10 bytes.
+/// A put_seq takes 1 to 10 bytes, and so does a deferred entry's killer distance.
 const KEY_MAX: usize = 10;
 
 /// One block as the directory lists it.
@@ -29,6 +31,8 @@ pub struct TombstoneBlockRef {
     pub offset: u64,
     pub len: u32,
     pub crc: u32,
+    /// Each entry carries its killer's Seq (the footer's `field_id` is 1).
+    pub deferred: bool,
 }
 
 /// The resident block directory of a run.
@@ -52,6 +56,8 @@ impl TombstoneDirectory {
         let mut blocks: Vec<TombstoneBlockRef> =
             Vec::with_capacity(n.min(r.remaining() / BLOCK_REF_LEN));
         let (mut offset, mut keys) = (FileHeader::LEN as u64, 0u64);
+        let deferred = footer.field_id == 1;
+        let per_entry = if deferred { 2 * KEY_MAX } else { KEY_MAX };
         for _ in 0..n {
             let b = TombstoneBlockRef {
                 first: r.u64()?,
@@ -60,14 +66,16 @@ impl TombstoneDirectory {
                 offset,
                 len: r.u32()?,
                 crc: r.u32()?,
+                deferred,
             };
             let ordered = match blocks.last() {
                 None => true,
                 Some(p) => p.count == footer.block_size && p.last < b.first,
             };
             let span = b.last - b.first.min(b.last);
-            let len_ok =
-                (b.count as usize..=b.count as usize * KEY_MAX).contains(&(b.len as usize));
+            let len_ok = (b.count as usize * (1 + usize::from(deferred))
+                ..=b.count as usize * per_entry)
+                .contains(&(b.len as usize));
             if !ordered
                 || b.count == 0
                 || b.count > footer.block_size
@@ -105,6 +113,18 @@ pub fn decode_tombstone_block(
     bytes: &[u8],
     block: &TombstoneBlockRef,
 ) -> Result<Vec<u64>, FormatError> {
+    Ok(decode_tombstone_entries(bytes, block)?
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect())
+}
+
+/// Decodes one block's `(put_seq, killer Seq)` entries; the killer is 0 outside a deferred
+/// run.
+pub fn decode_tombstone_entries(
+    bytes: &[u8],
+    block: &TombstoneBlockRef,
+) -> Result<Vec<(u64, u64)>, FormatError> {
     if bytes.len() != block.len as usize {
         return bad("tombstone block length disagrees with the directory");
     }
@@ -112,24 +132,33 @@ pub fn decode_tombstone_block(
     decode_block_checked(bytes, block).map_err(behind_crc)
 }
 
-fn decode_block_checked(bytes: &[u8], block: &TombstoneBlockRef) -> Result<Vec<u64>, FormatError> {
+fn decode_block_checked(
+    bytes: &[u8],
+    block: &TombstoneBlockRef,
+) -> Result<Vec<(u64, u64)>, FormatError> {
     let mut r = Reader::new(bytes);
     let mut out = Vec::with_capacity(block.count as usize);
     let mut prev: Option<u64> = None;
+    let overflow = || FormatError::Malformed("tombstone put_seq overflows");
     for _ in 0..block.count {
         let v = r.varint64()?;
         let seq = match prev {
             None => v,
             Some(_) if v == 0 => return bad("tombstone gap of zero"),
-            Some(p) => p
-                .checked_add(v)
-                .ok_or(FormatError::Malformed("tombstone put_seq overflows"))?,
+            Some(p) => p.checked_add(v).ok_or_else(overflow)?,
         };
-        out.push(seq);
+        let killer = match block.deferred {
+            false => 0,
+            true => match r.varint64()? {
+                0 => return bad("tombstone killed by itself"),
+                d => seq.checked_add(d).ok_or_else(overflow)?,
+            },
+        };
+        out.push((seq, killer));
         prev = Some(seq);
     }
     r.finish()?;
-    if out.first() != Some(&block.first) || prev != Some(block.last) {
+    if out.first().map(|e| e.0) != Some(block.first) || prev != Some(block.last) {
         return bad("tombstone block disagrees with the directory");
     }
     Ok(out)
@@ -151,6 +180,13 @@ pub struct TombstoneWriter {
 }
 
 impl TombstoneWriter {
+    /// A deferred run: every entry is pushed with its killer ([`Self::push_killed`]).
+    pub fn deferred(header: FileHeader, block_size: u32) -> Result<Self, FormatError> {
+        let mut w = Self::new(header, block_size)?;
+        w.footer.field_id = 1;
+        Ok(w)
+    }
+
     /// `block_size` put_seqs per block.
     pub fn new(header: FileHeader, block_size: u32) -> Result<Self, FormatError> {
         check_derived_header(&header)?;
@@ -180,12 +216,43 @@ impl TombstoneWriter {
     /// Adds the next put_seq; a filled block is appended to `out`. A refused one changes
     /// nothing.
     pub fn push(&mut self, put_seq: u64, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        if self.footer.field_id == 1 {
+            return bad("a deferred run's entries carry their killer");
+        }
+        self.push_entry(put_seq, None, out)
+    }
+
+    /// Adds the next put_seq of a deferred run with the Seq of the Put that killed it.
+    pub fn push_killed(
+        &mut self,
+        put_seq: u64,
+        killer: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FormatError> {
+        if self.footer.field_id != 1 {
+            return bad("only a deferred run's entries carry a killer");
+        }
+        if killer <= put_seq {
+            return bad("a tombstone's killer follows it");
+        }
+        self.push_entry(put_seq, Some(killer), out)
+    }
+
+    fn push_entry(
+        &mut self,
+        put_seq: u64,
+        killer: Option<u64>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FormatError> {
         let gap = match self.prev {
             Some(p) if p >= put_seq => return bad("tombstones not strictly increasing"),
             Some(p) if self.count > 0 => put_seq - p,
             _ => put_seq,
         };
         put_varint64(&mut self.block, gap);
+        if let Some(k) = killer {
+            put_varint64(&mut self.block, k - put_seq);
+        }
         self.first.get_or_insert(put_seq);
         self.prev = Some(put_seq);
         self.count += 1;
@@ -207,6 +274,7 @@ impl TombstoneWriter {
             offset: self.end,
             len: self.block.len() as u32,
             crc: crc32c::crc32c(&self.block),
+            deferred: self.footer.field_id == 1,
         };
         decode_tombstone_block(&self.block, &b)?;
         for v in [b.first, b.last] {

@@ -50,7 +50,7 @@ pub use record::{
 pub use rowset::{RowsetFooter, RowsetMap, RowsetVerifier, RowsetWriter};
 pub use scan::{scan_frames, FrameScan, Tail};
 pub use tombstones::{
-    decode_tombstone_block, encode_tombstones, TombstoneBlockRef, TombstoneDirectory,
-    TombstoneWriter,
+    decode_tombstone_block, decode_tombstone_entries, encode_tombstones, TombstoneBlockRef,
+    TombstoneDirectory, TombstoneWriter,
 };
 pub use vectors::{VectorLayout, VectorProjection, VectorRow};
