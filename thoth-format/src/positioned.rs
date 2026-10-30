@@ -100,3 +100,30 @@ pub(crate) fn rank(
     let offset = u32::try_from(put_seq.checked_sub(first_put_seq)?).ok()?;
     Some((offset, offsets.binary_search(&offset)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slice_past_the_body_or_reversed_is_refused_without_reading() {
+        let body: Vec<u8> = (0..100).collect();
+        let g = Granules::new(&body, 16).unwrap();
+        let mut never = |_: u64, _: &mut [u8]| -> Result<(), ()> { panic!("read") };
+        for (start, end) in [(90, 101), (101, 101), (50, 40), (usize::MAX, usize::MAX)] {
+            assert!(
+                matches!(g.read(start, end, &mut never), Err(RowError::Format(_))),
+                "{start}..{end}"
+            );
+        }
+        // In range: whole granules are read, the slice returned. The last granule is short.
+        let mut read = |off: u64, buf: &mut [u8]| -> Result<(), ()> {
+            let at = off as usize - FileHeader::LEN;
+            buf.copy_from_slice(&body[at..at + buf.len()]);
+            Ok(())
+        };
+        assert_eq!(g.read(30, 99, &mut read).unwrap(), body[30..99]);
+        assert_eq!(g.read(0, 100, &mut read).unwrap(), body);
+        assert!(g.read(7, 7, &mut never).unwrap().is_empty());
+    }
+}
