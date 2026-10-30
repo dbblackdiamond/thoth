@@ -1,0 +1,714 @@
+//! Vector search under selective filters, and the inner-product and cosine metrics. A filter
+//! matching few DocKeys is answered exactly over them; a wider one probes lists with the
+//! filter applied and widens within budget, reporting `incomplete` when the budget runs out.
+mod common;
+use ciborium::Value;
+use common::derived::*;
+use common::search::*;
+use common::*;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use thoth_engine::config::EngineConfig;
+use thoth_engine::derived::{Deriver, IndexBuildPool, SegmentIndexBuilder};
+use thoth_engine::log::Shard;
+use thoth_engine::search::{
+    FieldBoost, Filter, FilterValue, Query, SearchError, Searcher, TextQuery, VectorQuery,
+};
+use thoth_engine::telemetry::Telemetry;
+use thoth_engine::vector::{
+    VectorDefinition, VectorError, VectorHits, VectorIndex, QUERY_SKIPPED, SKIPPED,
+};
+use thoth_format::{
+    encode_payload, DocKey, InlineVector, Metric, PayloadEncoding, Put, RecordBody,
+};
+
+const DEF: u64 = 91;
+const DIMS: usize = 4;
+/// Eight clusters, far apart: a list per cluster once trained with eight lists.
+const CENTERS: [[f32; DIMS]; 8] = [
+    [0.0, 0.0, 0.0, 9.0],
+    [50.0, 0.0, 0.0, 9.0],
+    [0.0, 50.0, 0.0, 9.0],
+    [0.0, 0.0, 50.0, 9.0],
+    [50.0, 50.0, 0.0, 9.0],
+    [50.0, 0.0, 50.0, 9.0],
+    [0.0, 50.0, 50.0, 9.0],
+    [50.0, 50.0, 50.0, 9.0],
+];
+
+fn config(nprobe: u32, exact_max: u32, widest: u32) -> EngineConfig {
+    let mut c = search_config(64);
+    c.vector.ivf_list_count = 8;
+    c.vector.nprobe = nprobe;
+    c.vector.training_sample_vectors = 64;
+    c.vector.kmeans_iterations = 20;
+    c.vector.rerank_factor = 4;
+    c.vector.exact_filter_max_docs = exact_max;
+    // Lists probed under a filter widen to `widest` = nprobe × the expansion.
+    assert_eq!(widest % nprobe, 0);
+    c.text_index.vector_candidate_expansion = widest / nprobe;
+    c.validate().unwrap();
+    c
+}
+
+fn vdef(metric: Metric) -> VectorDefinition {
+    VectorDefinition {
+        definition_id: DEF,
+        field_id: DENSE,
+        dims: DIMS as u32,
+        metric,
+    }
+}
+
+/// Document `i`: a vector near `CENTERS[i % 8]`, "fox" text, and tag `tag`.
+fn doc(i: u32, v: &[f32], tag: &str) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: format!("pk-{i}").into_bytes(),
+        vectors: vec![InlineVector {
+            field_id: DENSE,
+            values: v.to_vec(),
+        }],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[
+            (BODY, Value::Text(format!("fox {}", i % 5))),
+            (TAG, Value::Text(tag.into())),
+        ]),
+    })
+}
+
+fn near(i: u32) -> Vec<f32> {
+    let c = CENTERS[i as usize % 8];
+    let j = i as f32 / 100.0;
+    vec![c[0] + j, c[1] - j, c[2] + j / 2.0, c[3]]
+}
+
+struct Fixture {
+    h: Harness,
+    shard: Shard,
+    searcher: Searcher,
+    index: VectorIndex,
+    deriver: Deriver,
+    /// pk index -> vector, of every Put written.
+    vectors: BTreeMap<u32, Vec<f32>>,
+}
+
+impl Fixture {
+    /// 160 documents; those `rare` names get tag "rare", the rest "common". Trained and
+    /// indexed with eight lists, one per cluster.
+    fn new(config: EngineConfig, metric: Metric, rare: &[u32]) -> Self {
+        Self::build(config, metric, rare, true)
+    }
+
+    /// As `new`, without training: no Segment has lists.
+    fn untrained(config: EngineConfig, metric: Metric, rare: &[u32]) -> Self {
+        Self::build(config, metric, rare, false)
+    }
+
+    fn build(config: EngineConfig, metric: Metric, rare: &[u32], train: bool) -> Self {
+        let h = harness_with(config);
+        let shard = h.open_real();
+        let searcher = Searcher::new(&shard, definitions(), &h.config).unwrap();
+        let index = VectorIndex::open(&shard, vdef(metric), &h.config).unwrap();
+        let mut builders = searcher.builders();
+        builders.push(Arc::new(index.clone()) as Arc<dyn SegmentIndexBuilder>);
+        let deriver = Deriver::new(
+            &shard,
+            IndexBuildPool::new(&h.config),
+            builders,
+            h.config.clone(),
+        )
+        .unwrap();
+        let mut f = Self {
+            h,
+            shard,
+            searcher,
+            index,
+            deriver,
+            vectors: BTreeMap::new(),
+        };
+        let docs: Vec<(u32, Vec<f32>, &str)> = (0..160)
+            .map(|i| {
+                (
+                    i,
+                    near(i),
+                    if rare.contains(&i) { "rare" } else { "common" },
+                )
+            })
+            .collect();
+        f.write(&docs);
+        f.seal_and_derive();
+        if !train {
+            return f;
+        }
+        let cb = f
+            .index
+            .train(&f.shard, &IndexBuildPool::new(&f.h.config))
+            .unwrap();
+        f.index.install(&f.shard, cb).unwrap();
+        derive_all(&mut f.deriver);
+        f
+    }
+
+    /// An empty vector writes a document without the vector field.
+    fn write(&mut self, docs: &[(u32, Vec<f32>, &str)]) {
+        let n = self.shard.committed_seq();
+        let batch = docs
+            .iter()
+            .map(|(i, v, t)| {
+                let mut d = doc(*i, v, t);
+                if v.is_empty() {
+                    if let RecordBody::Put(p) = &mut d {
+                        p.vectors.clear();
+                    }
+                }
+                d
+            })
+            .collect();
+        append(&self.shard, &format!("op-{n}"), batch).unwrap();
+        for (i, v, _) in docs {
+            self.vectors.insert(*i, v.clone());
+        }
+    }
+
+    fn seal_and_derive(&mut self) {
+        seal_now(&self.h, &self.shard);
+        derive_all(&mut self.deriver);
+    }
+
+    fn query(&self, q: &[f32], filter: Option<Filter>, k: usize) -> Query {
+        Query {
+            vector: Some(VectorQuery {
+                index: self.index.clone(),
+                vector: q.to_vec(),
+            }),
+            filter,
+            top_k: k,
+            ..Default::default()
+        }
+    }
+
+    fn search(&self, q: &Query) -> thoth_engine::search::Results {
+        self.searcher.search(&self.shard.search_view(), q).unwrap()
+    }
+
+    /// The live indexed matches of `filter`, nearest `q` first by `metric`, at most `k`.
+    fn brute_force(
+        &self,
+        metric: Metric,
+        q: &[f32],
+        filter: Option<&Filter>,
+        k: usize,
+    ) -> Vec<DocKey> {
+        let q = metric.prepare(q).unwrap();
+        let mut all: Vec<(f32, DocKey)> = filter_reference(&self.shard, filter)
+            .into_iter()
+            .filter_map(|key| {
+                let pk = self.pk_of(key);
+                let v = &self.vectors[&pk];
+                let v = metric.prepare(v).filter(|_| v.len() == DIMS)?.into_owned();
+                Some((metric.distance(&q, &v), key))
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        all.into_iter().take(k).map(|(_, key)| key).collect()
+    }
+
+    fn pk_of(&self, key: DocKey) -> u32 {
+        let r = self
+            .shard
+            .search_view()
+            .manifest()
+            .packs
+            .iter()
+            .any(|p| p.first_seq <= key.put_seq && key.put_seq <= p.last_seq);
+        assert!(r, "{key:?} is in a Pack");
+        *self
+            .vectors
+            .keys()
+            .find(|i| {
+                self.shard
+                    .get(format!("pk-{i}").as_bytes())
+                    .unwrap()
+                    .is_some_and(|rev| rev.doc_key == key)
+            })
+            .unwrap_or_else(|| panic!("no current pk names {key:?}"))
+    }
+}
+
+fn tag(t: &str) -> Filter {
+    Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text(t.into()),
+    }
+}
+
+fn keys(r: &thoth_engine::search::Results) -> Vec<DocKey> {
+    r.hits.iter().map(|h| h.doc_key).collect()
+}
+
+/// The probe is near cluster 0, the rare documents are in clusters 3..8: one list probed, a
+/// filter applied after the nearest k would return nothing.
+const PROBE: [f32; DIMS] = [0.0, 0.0, 0.0, 9.0];
+
+#[test]
+fn a_filter_matching_few_documents_is_searched_exactly_over_them() {
+    let rare = [3, 13, 21];
+    let f = Fixture::new(config(1, 8, 1), Metric::L2, &rare);
+    // Unfiltered, one list probed: only cluster 0's documents.
+    let all = f.search(&f.query(&PROBE, None, 5));
+    assert_eq!(keys(&all), f.brute_force(Metric::L2, &PROBE, None, 5));
+    for (filter, want) in [
+        (tag("none"), 0),
+        (Filter::And(vec![tag("rare"), tag("common")]), 0),
+        (tag("rare"), 3),
+    ] {
+        let r = f.search(&f.query(&PROBE, Some(filter.clone()), 5));
+        assert_eq!(r.hits.len(), want, "{filter:?}");
+        assert_eq!(
+            keys(&r),
+            f.brute_force(Metric::L2, &PROBE, Some(&filter), 5)
+        );
+        assert!(
+            !r.incomplete,
+            "an exact answer over every match is complete"
+        );
+    }
+    // One match.
+    let one = Fixture::new(config(1, 8, 1), Metric::L2, &[13]);
+    let r = one.search(&one.query(&PROBE, Some(tag("rare")), 5));
+    assert_eq!(
+        keys(&r),
+        one.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 5)
+    );
+    assert_eq!(r.hits.len(), 1);
+}
+
+#[test]
+fn a_filter_just_above_the_threshold_probes_with_it_and_widens_until_k_hits() {
+    // Five matches in five clusters, one more than the exact threshold.
+    let rare = [3, 12, 21, 30, 39];
+    let f = Fixture::new(config(1, 4, 8), Metric::L2, &rare);
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 5));
+    assert_eq!(
+        keys(&r),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 5)
+    );
+    assert!(!r.incomplete);
+    // At the threshold it is exact again.
+    let f = Fixture::new(config(1, 5, 1), Metric::L2, &rare);
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 5));
+    assert_eq!(
+        keys(&r),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 5)
+    );
+    assert!(!r.incomplete);
+}
+
+#[test]
+fn an_exhausted_probe_budget_reports_incomplete_never_a_complete_top_k() {
+    let rare = [3, 12, 21, 30, 39];
+    // Exact threshold below the matches, and no room to widen past one list.
+    let f = Fixture::new(config(1, 4, 1), Metric::L2, &rare);
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 5));
+    let want = f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 5);
+    assert!(r.hits.len() < 5, "{:?}", r.hits);
+    assert!(r.incomplete);
+    assert!(
+        keys(&r).iter().all(|k| want.contains(k)),
+        "what it found matches"
+    );
+    // Room for every list: complete.
+    let f = Fixture::new(config(1, 4, 8), Metric::L2, &rare);
+    assert!(!f.search(&f.query(&PROBE, Some(tag("rare")), 5)).incomplete);
+}
+
+#[test]
+fn the_fallback_skips_deleted_superseded_and_unindexed_matches() {
+    let rare = [3, 13, 21, 29];
+    let mut f = Fixture::new(config(1, 8, 1), Metric::L2, &rare);
+    let before = keys(&f.search(&f.query(&PROBE, Some(tag("rare")), 5)));
+    assert_eq!(before.len(), 4);
+    // Delete one match, supersede another into the unindexed tail, add a new match there.
+    append(&f.shard, "kill", vec![delete("pk-3")]).unwrap();
+    f.write(&[(13, near(13), "rare"), (500, PROBE.to_vec(), "rare")]);
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 5));
+    assert!(r.freshness.indexed_seq < r.freshness.committed_seq);
+    // Only 21 and 29 are live and indexed; the tail is reported by freshness, not incomplete.
+    assert_eq!(r.hits.len(), 2, "{:?}", r.hits);
+    assert!(!r.incomplete);
+    assert_eq!(
+        keys(&r),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 5)
+    );
+    // Once indexed, the new revisions are found.
+    f.seal_and_derive();
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 5));
+    assert_eq!(r.hits.len(), 4);
+    assert_eq!(
+        keys(&r),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 5)
+    );
+}
+
+#[test]
+fn hybrid_with_a_selective_filter_fuses_the_matching_documents() {
+    let rare = [3, 13, 21];
+    let f = Fixture::new(config(1, 8, 1), Metric::L2, &rare);
+    let filter = tag("rare");
+    let text = Query {
+        text: Some(TextQuery {
+            text: "fox".into(),
+            fields: vec![FieldBoost {
+                field_id: BODY,
+                boost: 1.0,
+            }],
+        }),
+        filter: Some(filter.clone()),
+        top_k: 5,
+        ..Default::default()
+    };
+    let view = f.shard.search_view();
+    let bm25 = keys(&f.searcher.search(&view, &text).unwrap());
+    let nearest = f.brute_force(Metric::L2, &PROBE, Some(&filter), 5);
+    assert_eq!(nearest.len(), 3, "the vector list holds every match");
+    let hybrid = Query {
+        text: text.text.clone(),
+        ..f.query(&PROBE, Some(filter), 5)
+    };
+    let got = f.searcher.search(&view, &hybrid).unwrap();
+    let want = thoth_engine::hybrid::rrf(&[&bm25, &nearest], f.h.config.search.rrf_k, 5);
+    let got_pairs: Vec<(DocKey, f64)> = got.hits.iter().map(|h| (h.doc_key, h.score)).collect();
+    assert_eq!(got_pairs, want);
+    assert_eq!(got.hits.len(), 3);
+    assert!(!got.incomplete);
+}
+
+#[test]
+fn a_non_finite_matching_vector_is_skipped_and_counted() {
+    let telemetry = Telemetry::new();
+    let mut f = Fixture::new(config(1, 8, 1), Metric::L2, &[3, 13]);
+    f.write(&[(600, vec![f32::NAN; DIMS], "rare")]);
+    telemetry.in_scope(|| f.seal_and_derive());
+    let r = telemetry.in_scope(|| f.search(&f.query(&PROBE, Some(tag("rare")), 5)));
+    assert_eq!(
+        keys(&r),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 5)
+    );
+    assert_eq!(r.hits.len(), 2, "the NaN match is never a hit");
+    // The build skipped it once; the query's exact pass meets it again, counted apart.
+    let snap = telemetry.snapshot();
+    assert!(snap.counter(SKIPPED, &[]).unwrap_or(0) >= 1);
+    let before = snap.counter(QUERY_SKIPPED, &[]).unwrap_or(0);
+    let builds = snap.counter(SKIPPED, &[]);
+    telemetry.in_scope(|| f.search(&f.query(&PROBE, Some(tag("rare")), 5)));
+    let snap = telemetry.snapshot();
+    assert_eq!(snap.counter(QUERY_SKIPPED, &[]), Some(before + 1));
+    assert_eq!(
+        snap.counter(SKIPPED, &[]),
+        builds,
+        "queries never count as builds"
+    );
+}
+
+#[test]
+fn a_filter_of_another_shape_than_the_views_segments_is_refused() {
+    let f = Fixture::new(config(1, 8, 1), Metric::L2, &[3]);
+    let view = f.shard.search_view();
+    let r = f.index.search_filtered(&view, &PROBE, 5, &[], 1);
+    assert!(matches!(r, Err(VectorError::BadQuery(_))), "{r:?}");
+    let segments = view.manifest().segments.len();
+    let mut beyond = vec![roaring::RoaringBitmap::new(); segments];
+    beyond[0].insert(u32::MAX - 1);
+    let r = f.index.search_filtered(&view, &PROBE, 5, &beyond, 1);
+    assert!(matches!(r, Err(VectorError::BadQuery(_))), "{r:?}");
+    let hits = f
+        .index
+        .search_filtered(
+            &view,
+            &PROBE,
+            5,
+            &vec![roaring::RoaringBitmap::new(); segments],
+            1,
+        )
+        .unwrap();
+    assert!(hits.hits.is_empty() && hits.filter_exact && !hits.incomplete);
+}
+
+// ---- Metrics ----
+
+/// Exact search before training, and lists probed in full after it, equal brute force by
+/// the metric; so do filtered searches.
+#[test]
+fn inner_product_and_cosine_rank_by_their_metric_exactly_and_through_lists() {
+    for metric in [Metric::InnerProduct, Metric::Cosine, Metric::L2] {
+        let f = Fixture::new(config(8, 0, 8), metric, &[3, 13, 21, 29, 37]);
+        for q in [
+            PROBE.to_vec(),
+            vec![10.0, 40.0, 5.0, 9.0],
+            vec![-3.0, 1.0, 50.0, 2.0],
+        ] {
+            let r = f.search(&f.query(&q, None, 6));
+            assert_eq!(
+                keys(&r),
+                f.brute_force(metric, &q, None, 6),
+                "{metric:?} {q:?}"
+            );
+            let r = f.search(&f.query(&q, Some(tag("rare")), 3));
+            assert_eq!(
+                keys(&r),
+                f.brute_force(metric, &q, Some(&tag("rare")), 3),
+                "{metric:?} filtered {q:?}"
+            );
+        }
+        let view = f.shard.search_view();
+        let hits = f.index.search(&view, &PROBE, 3).unwrap();
+        assert_eq!(hits.exact_segments, 0, "{metric:?}: lists were probed");
+    }
+}
+
+#[test]
+fn a_cosine_zero_vector_is_never_indexed_or_queried() {
+    let telemetry = Telemetry::new();
+    let mut f = Fixture::new(config(8, 0, 8), Metric::Cosine, &[]);
+    f.write(&[(700, vec![0.0; DIMS], "common")]);
+    telemetry.in_scope(|| f.seal_and_derive());
+    assert!(telemetry.snapshot().counter(SKIPPED, &[]).unwrap_or(0) >= 1);
+    let r = f.search(&f.query(&PROBE, None, 200));
+    assert_eq!(r.hits.len(), 160, "every document but the zero vector");
+    let zero = f
+        .searcher
+        .search(&f.shard.search_view(), &f.query(&[0.0; DIMS], None, 3));
+    assert!(
+        matches!(zero, Err(SearchError::Vector(VectorError::BadQuery(_)))),
+        "{zero:?}"
+    );
+}
+
+#[test]
+fn a_metric_mismatch_between_definition_and_codebook_is_refused() {
+    let f = Fixture::new(config(8, 0, 8), Metric::L2, &[]);
+    let cb = f.index.codebook().unwrap().unwrap();
+    // A handle of the same definition id under another metric cannot read the L2 Codebook.
+    let cosine = VectorIndex::open(&f.shard, vdef(Metric::Cosine), &f.h.config);
+    assert!(
+        matches!(cosine, Err(VectorError::Corrupt { .. })),
+        "{:?}",
+        cosine.err()
+    );
+    // A cosine definition refuses an L2 Codebook.
+    let other = VectorIndex::open(
+        &f.shard,
+        VectorDefinition {
+            definition_id: DEF + 1,
+            ..vdef(Metric::Cosine)
+        },
+        &f.h.config,
+    )
+    .unwrap();
+    let r = other.install(&f.shard, (*cb).clone());
+    assert!(matches!(r, Err(VectorError::Refused(_))), "{r:?}");
+}
+
+#[test]
+fn a_codebook_with_a_corrupt_metric_byte_is_refused() {
+    let f = Fixture::new(config(8, 0, 8), Metric::L2, &[]);
+    let info = f.shard.pin().manifest().codebooks[0].clone();
+    let path = f.h.root.join(info.path());
+    let mut b = std::fs::read(&path).unwrap();
+    b[66] = 9;
+    let n = b.len();
+    let crc = crc32c::crc32c(&b[64..n - 4]);
+    b[n - 4..].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, &b).unwrap();
+    let r = VectorIndex::open(&f.shard, vdef(Metric::L2), &f.h.config);
+    assert!(
+        matches!(r, Err(VectorError::Corrupt { .. })),
+        "{:?}",
+        r.err()
+    );
+}
+
+// ---- Review regressions (notes/38) ----
+
+impl Fixture {
+    /// One bitmap of `filter`'s live indexed matches per Segment of `view`.
+    fn bitmaps(
+        &self,
+        view: &thoth_engine::log::SearchView,
+        filter: &Filter,
+    ) -> Vec<roaring::RoaringBitmap> {
+        let m = view.manifest();
+        let files = self.shard.derived_files();
+        let matches = filter_reference(&self.shard, Some(filter));
+        m.segments
+            .iter()
+            .map(|s| {
+                let info = m
+                    .rowsets
+                    .iter()
+                    .find(|r| r.rowset_id == s.rowset_id)
+                    .unwrap();
+                let rowset = files.rowset(info).unwrap();
+                matches
+                    .iter()
+                    .filter(|k| (s.first_seq..=s.last_seq).contains(&k.put_seq))
+                    .map(|k| rowset.ordinal_of(*k).unwrap().unwrap())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn filtered(
+        &self,
+        index: &VectorIndex,
+        filter: &Filter,
+        k: usize,
+        expansion: u32,
+    ) -> VectorHits {
+        let view = self.shard.search_view();
+        let bits = self.bitmaps(&view, filter);
+        index
+            .search_filtered(&view, &PROBE, k, &bits, expansion)
+            .unwrap()
+    }
+}
+
+/// Every match is in the probed lists, but fewer than k exist: complete, not incomplete.
+#[test]
+fn fewer_matches_than_k_all_in_the_probed_lists_is_complete() {
+    // Five matches in cluster 0, beside the probe; four is the exact threshold; 2 of 8 lists.
+    let mut f = Fixture::new(config(2, 4, 2), Metric::L2, &[0, 8, 16, 24, 32]);
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 10));
+    assert_eq!(r.hits.len(), 5);
+    assert_eq!(
+        keys(&r),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 10)
+    );
+    assert!(!r.incomplete, "fewer documents match: that is all there is");
+    // A match without the vector field is in no list: it is compared exactly, still complete.
+    f.write(&[(900, vec![], "rare")]);
+    f.seal_and_derive();
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 10));
+    assert_eq!(r.hits.len(), 5);
+    assert!(!r.incomplete);
+}
+
+/// Matches outside the probed lists: finished exactly when they fit, else incomplete.
+#[test]
+fn unseen_matches_are_compared_exactly_when_they_fit_and_make_the_result_incomplete_otherwise() {
+    let rare = [0, 8, 16, 24, 32, 3, 12, 21, 30, 39];
+    // Ten matches > 4: probing; 2 lists hold the five near the probe; five more are unseen.
+    let f = Fixture::new(config(2, 4, 2), Metric::L2, &rare);
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 10));
+    assert_eq!(r.hits.len(), 5, "{:?}", r.hits);
+    assert!(
+        r.incomplete,
+        "five unseen matches do not fit the exact threshold"
+    );
+    // Exact threshold 9: the whole filter does not fit, the five unseen do.
+    let f = Fixture::new(config(2, 9, 2), Metric::L2, &rare);
+    let hits = f.filtered(&f.index, &tag("rare"), 10, 1);
+    assert!(!hits.filter_exact && !hits.incomplete);
+    assert_eq!(hits.probed_lists, 2);
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 10));
+    assert_eq!(
+        keys(&r),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 10)
+    );
+    assert!(!r.incomplete);
+}
+
+/// N14: over the exact threshold, Segments without lists compare only the filter's matches.
+#[test]
+fn a_filtered_search_over_segments_without_lists_returns_only_matches() {
+    let rare = [3, 12, 21, 30, 39];
+    let f = Fixture::untrained(config(1, 2, 1), Metric::L2, &rare);
+    let hits = f.filtered(&f.index, &tag("rare"), 10, 1);
+    assert!(
+        !hits.filter_exact,
+        "five matches are over the threshold of two"
+    );
+    assert_eq!(
+        hits.exact_segments as usize,
+        f.shard.pin().manifest().segments.len()
+    );
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 10));
+    assert_eq!(
+        keys(&r),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 10)
+    );
+    assert!(!r.incomplete);
+}
+
+/// N1: short of k with every list probed is complete.
+#[test]
+fn a_short_result_with_every_list_probed_is_complete() {
+    let f = Fixture::new(config(1, 4, 8), Metric::L2, &[3, 12, 21, 30, 39]);
+    let hits = f.filtered(&f.index, &tag("rare"), 10, 8);
+    assert_eq!((hits.hits.len(), hits.probed_lists), (5, 8));
+    assert!(!hits.incomplete && !hits.filter_exact);
+}
+
+/// Widening probes only the lists it adds: candidates are checked once, not once per round.
+#[test]
+fn widening_counts_each_excluded_candidate_once() {
+    let rare = [3, 12, 21, 30, 39, 48];
+    let f = Fixture::new(config(1, 4, 8), Metric::L2, &rare);
+    // The filter index still lists matches deleted after the Segments were built.
+    let bits = f.bitmaps(&f.shard.search_view(), &tag("rare"));
+    // pk-48 is in the probe's own list, which every round used to probe again.
+    append(
+        &f.shard,
+        "kill",
+        ["pk-48", "pk-3"].iter().map(|p| delete(p)).collect(),
+    )
+    .unwrap();
+    let hits = f
+        .index
+        .search_filtered(&f.shard.search_view(), &PROBE, 10, &bits, 8)
+        .unwrap();
+    assert_eq!(hits.hits.len(), 4);
+    assert_eq!(
+        hits.excluded, 2,
+        "each dead match counted once over every round"
+    );
+    assert!(hits.probed_lists > 1);
+}
+
+/// The exact path decodes the raw-vector chunks its matches fall in: over the decode budget
+/// it probes with the filter instead, with the same completeness rule.
+#[test]
+fn an_exact_path_over_its_decode_budget_falls_back_to_filtered_probing() {
+    let mut c = config(1, 64, 8);
+    c.projection.chunk_bytes = 1024;
+    c.validate().unwrap();
+    // One match every 20 documents: they fall in many chunks.
+    let rare: Vec<u32> = (0..160).step_by(20).map(|i| i + 3).collect();
+    let f = Fixture::new(c.clone(), Metric::L2, &rare);
+    let chunks = f.shard.pin().manifest().projections.len();
+    assert!(chunks >= 6, "{chunks} chunks");
+    let sizes: Vec<u64> = std::fs::read_dir(f.h.root.join("derived/vectors"))
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .collect();
+    let largest = *sizes.iter().max().unwrap();
+    assert!(
+        f.filtered(&f.index, &tag("rare"), 10, 8).filter_exact,
+        "within the default budget"
+    );
+    // Room for two chunks only.
+    let mut tight = c;
+    tight.vector.exact_filter_max_decode_bytes = 2 * largest;
+    let index = VectorIndex::open(&f.shard, vdef(Metric::L2), &tight).unwrap();
+    let hits = f.filtered(&index, &tag("rare"), 10, 8);
+    assert!(!hits.filter_exact);
+    let want = f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 10);
+    assert_eq!(hits.hits.iter().map(|h| h.0).collect::<Vec<_>>(), want);
+    assert!(!hits.incomplete, "every list probed");
+    // No room to widen, and the unseen matches do not fit the decode budget either.
+    let short = f.filtered(&index, &tag("rare"), 10, 1);
+    assert!(
+        short.hits.len() < rare.len() && short.incomplete,
+        "{short:?}"
+    );
+}

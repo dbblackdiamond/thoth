@@ -178,6 +178,10 @@ pub struct Results {
     /// Best first: score descending, then DocKey ascending.
     pub hits: Vec<Hit>,
     pub freshness: Freshness,
+    /// Fewer than `top_k` hits although more may exist: the vector clause's candidates ran
+    /// out within `text_index.vector_candidate_expansion` with lists unprobed or candidates
+    /// excluded. Never set for BM25 and filters, which visit every candidate.
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

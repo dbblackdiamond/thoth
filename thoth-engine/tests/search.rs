@@ -1358,13 +1358,15 @@ fn hybrid_results_are_rrf_over_the_clauses_lists_from_one_view() {
         };
         let bm25 = keys(&s.search(&view, &text).unwrap().hits);
         let allowed = filter_reference(&shard, filter.as_ref());
+        // The vector clause ranks the nearest k among the filter's matches (ds2.34).
         let nearest: Vec<DocKey> = index
-            .search(&view, &probe, k)
+            .search(&view, &probe, 40)
             .unwrap()
             .hits
             .into_iter()
             .map(|(key, _)| key)
             .filter(|key| allowed.contains(key))
+            .take(k)
             .collect();
         let want = thoth_engine::hybrid::rrf(&[&bm25, &nearest], h.config.search.rrf_k, k);
         let hybrid = Query {

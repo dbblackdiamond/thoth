@@ -4,7 +4,7 @@
 //! `origin_shard_id` is 0 and `first_seq` 0: a Codebook belongs to the Collection. The body is
 //! `field_id u16 | metric u8 | reserved u8 | dims u32 | version u64 | nlist u32 | reserved u32 |
 //! centroids (nlist × dims f32) | sq_min (dims f32) | sq_step (dims f32)`, little-endian.
-//! Metric 1 is squared L2. SQ8 maps `x` of dimension `d` to
+//! Metric 1 is squared L2, 2 inner product, 3 cosine ([`Metric`]). SQ8 maps `x` of dimension `d` to
 //! `clamp(round((x - sq_min[d]) / sq_step[d]), 0, 255)` (0 where the step is 0) and a code `c`
 //! back to `sq_min[d] + c × sq_step[d]`.
 //!
@@ -23,17 +23,69 @@ use crate::projection::behind_crc;
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
 
-/// The distance a Codebook was trained for and its lists are probed with.
+/// The distance a Codebook was trained for and its lists are probed with. Every distance is
+/// "smaller is nearer": squared L2, the negated inner product, or one minus the cosine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Metric {
     /// Squared Euclidean distance.
     L2,
+    /// `-(q · v)`: the largest inner product is nearest. Vectors are taken as they are.
+    InnerProduct,
+    /// `1 - cos(q, v)`. Vectors are compared by direction: indexes, Codebooks and queries hold
+    /// them normalized, and a zero vector has no direction, so it is never indexed or queried.
+    Cosine,
 }
 
 impl Metric {
-    const fn id(self) -> u8 {
+    pub const fn id(self) -> u8 {
         match self {
             Metric::L2 => 1,
+            Metric::InnerProduct => 2,
+            Metric::Cosine => 3,
+        }
+    }
+
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Metric::L2),
+            2 => Some(Metric::InnerProduct),
+            3 => Some(Metric::Cosine),
+            _ => None,
+        }
+    }
+
+    /// `v` as this metric indexes and queries it: cosine normalizes it to unit length. `None`
+    /// for a vector the metric cannot take: one with a non-finite value, or a cosine vector of
+    /// zero (or overflowing) length.
+    pub fn prepare(self, v: &[f32]) -> Option<std::borrow::Cow<'_, [f32]>> {
+        if !v.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        match self {
+            Metric::L2 | Metric::InnerProduct => Some(std::borrow::Cow::Borrowed(v)),
+            Metric::Cosine => {
+                let norm = v
+                    .iter()
+                    .map(|x| f64::from(*x) * f64::from(*x))
+                    .sum::<f64>()
+                    .sqrt();
+                if !(norm > 0.0 && norm.is_finite()) {
+                    return None;
+                }
+                Some(std::borrow::Cow::Owned(
+                    v.iter().map(|x| (f64::from(*x) / norm) as f32).collect(),
+                ))
+            }
+        }
+    }
+
+    /// The distance from a prepared query `q` to a prepared vector `v`.
+    pub fn distance(self, q: &[f32], v: &[f32]) -> f32 {
+        match self {
+            Metric::L2 => l2_squared(q, v),
+            // `+ 0.0` turns -0.0 into 0.0, so equal products tie and DocKeys decide.
+            Metric::InnerProduct => -dot(q, v) + 0.0,
+            Metric::Cosine => 1.0 - dot(q, v),
         }
     }
 }
@@ -41,6 +93,10 @@ impl Metric {
 /// Squared Euclidean distance.
 pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 fn malformed<T>(m: &'static str) -> Result<T, FormatError> {
@@ -90,6 +146,14 @@ impl Codebook {
         c.check()?;
         c.crc = crc32c::crc32c(&c.body());
         Ok(c)
+    }
+
+    /// The same Codebook for `metric`, its CRC recomputed. Centroids and SQ8 parameters must
+    /// have been trained on vectors the metric prepared.
+    pub fn with_metric(mut self, metric: Metric) -> Self {
+        self.metric = metric;
+        self.crc = crc32c::crc32c(&self.body());
+        self
     }
 
     /// The CRC32C of the encoded body, as the file stores it.
@@ -170,11 +234,21 @@ impl Codebook {
         &self.centroids[list as usize * d..(list as usize + 1) * d]
     }
 
-    /// The list of the centroid nearest `v`, the lowest id on a tie.
+    /// Distance from a prepared vector to list `l`'s centroid: L2 for L2 and for cosine, whose
+    /// vectors are unit, so the nearest centroid is the most similar; the negated inner
+    /// product for inner product.
+    fn centroid_distance(&self, q: &[f32], l: u32) -> f32 {
+        match self.metric {
+            Metric::L2 | Metric::Cosine => l2_squared(q, self.centroid(l)),
+            Metric::InnerProduct => -dot(q, self.centroid(l)) + 0.0,
+        }
+    }
+
+    /// The list of the centroid nearest `v` by the metric, the lowest id on a tie.
     pub fn assign(&self, v: &[f32]) -> u32 {
         let mut best = (0, f32::INFINITY);
         for l in 0..self.nlist() {
-            let d = l2_squared(v, self.centroid(l));
+            let d = self.centroid_distance(v, l);
             if d.total_cmp(&best.1).is_lt() {
                 best = (l, d);
             }
@@ -182,10 +256,11 @@ impl Codebook {
         best.0
     }
 
-    /// The `n` lists whose centroids are nearest `q`, nearest first, ties by list id.
+    /// The `n` lists whose centroids are nearest a prepared query `q` by the metric, nearest
+    /// first, ties by list id.
     pub fn nearest_lists(&self, q: &[f32], n: usize) -> Vec<u32> {
         let mut by: Vec<(f32, u32)> = (0..self.nlist())
-            .map(|l| (l2_squared(q, self.centroid(l)), l))
+            .map(|l| (self.centroid_distance(q, l), l))
             .collect();
         by.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         by.into_iter().take(n.max(1)).map(|(_, l)| l).collect()
@@ -217,16 +292,18 @@ impl Codebook {
             .collect()
     }
 
-    /// Squared L2 distance from `q` to the vector `code` stands for.
+    /// The metric's distance from a prepared query `q` to the vector `code` stands for.
     pub fn code_distance(&self, q: &[f32], code: &[u8]) -> f32 {
-        q.iter()
+        let values = q
+            .iter()
             .zip(code)
             .zip(self.sq_min.iter().zip(&self.sq_step))
-            .map(|((x, c), (m, s))| {
-                let d = x - sq8_value(*m, *s, *c);
-                d * d
-            })
-            .sum()
+            .map(|((x, c), (m, s))| (*x, sq8_value(*m, *s, *c)));
+        match self.metric {
+            Metric::L2 => values.map(|(x, y)| (x - y) * (x - y)).sum(),
+            Metric::InnerProduct => -values.map(|(x, y)| x * y).sum::<f32>() + 0.0,
+            Metric::Cosine => 1.0 - values.map(|(x, y)| x * y).sum::<f32>(),
+        }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
@@ -277,9 +354,8 @@ impl Codebook {
     fn decode_body(header: FileHeader, body: &[u8], crc: u32) -> Result<Self, FormatError> {
         let mut r = Reader::new(body);
         let field_id = r.u16()?;
-        let metric = match r.u8()? {
-            1 => Metric::L2,
-            _ => return malformed("unknown vector metric"),
+        let Some(metric) = Metric::from_id(r.u8()?) else {
+            return malformed("unknown vector metric");
         };
         if r.u8()? != 0 {
             return malformed("reserved Codebook bits set");
