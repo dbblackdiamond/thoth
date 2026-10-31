@@ -1,7 +1,9 @@
 //! A byte-budgeted LRU cache: the canonical block cache and the block directory cache. Each
 //! entry is charged the heap its value owns plus the heap the cache spends on the entry, both
 //! as the allocator rounds them.
-use metrics::Gauge;
+use crate::config::Pool;
+use crate::telemetry::{CACHE_HITS, CACHE_MISSES};
+use metrics::{Counter, Gauge};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::mem::size_of;
@@ -66,6 +68,8 @@ pub struct Lru<K, V> {
     /// At most this many entries, whatever their bytes (each may hold a file handle).
     max_entries: usize,
     gauge: Gauge,
+    hits: Counter,
+    misses: Counter,
 }
 
 impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
@@ -99,7 +103,17 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
             budget,
             max_entries,
             gauge,
+            hits: Counter::noop(),
+            misses: Counter::noop(),
         }
+    }
+
+    /// Counts `get`s, `get_or_load`'s included, in [`CACHE_HITS`] and [`CACHE_MISSES`] labelled
+    /// with `pool`. Call it in the telemetry scope that should receive them.
+    pub fn counted(mut self, pool: Pool) -> Self {
+        self.hits = metrics::counter!(CACHE_HITS, "pool" => pool.name());
+        self.misses = metrics::counter!(CACHE_MISSES, "pool" => pool.name());
+        self
     }
 
     /// The cached value, or `load`'s, which is cached if it fits. Loads run outside the lock, so
@@ -138,7 +152,11 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         let mut inner = self.lock();
         inner.tick += 1;
         let tick = inner.tick;
-        let entry = inner.map.get_mut(key)?;
+        let Some(entry) = inner.map.get_mut(key) else {
+            self.misses.increment(1);
+            return None;
+        };
+        self.hits.increment(1);
         let old = std::mem::replace(&mut entry.tick, tick);
         let value = Arc::clone(&entry.value);
         let k = inner.order.remove(&old).expect("order tracks every entry");
@@ -393,5 +411,23 @@ mod tests {
         assert!(!cached((1, 0)) && !cached((1, 1)));
         lru.get_or_load::<()>(&(4, 0), || Ok(vec![0])).unwrap();
         assert!(!cached((2, 0)), "the oldest kept entry is evicted first");
+    }
+
+    #[test]
+    fn a_counted_cache_reports_its_hits_and_misses_under_its_pool() {
+        use crate::config::Pool;
+        use crate::telemetry::{CACHE_HITS, CACHE_MISSES};
+        let telemetry = Telemetry::new();
+        let lru = telemetry.in_scope(|| {
+            Lru::<u8, Vec<u8>>::new(1 << 20, metrics::gauge!("lru")).counted(Pool::BlockCache)
+        });
+        lru.get_or_load::<()>(&1, || Ok(vec![1])).unwrap();
+        lru.get_or_load::<()>(&1, || Ok(vec![1])).unwrap();
+        lru.get(&1);
+        lru.get(&2);
+        let snap = telemetry.snapshot();
+        let pool = [("pool", Pool::BlockCache.name())];
+        assert_eq!(snap.counter(CACHE_HITS, &pool), Some(2));
+        assert_eq!(snap.counter(CACHE_MISSES, &pool), Some(2));
     }
 }

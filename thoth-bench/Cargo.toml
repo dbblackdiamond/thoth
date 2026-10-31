@@ -13,6 +13,7 @@ ciborium.workspace = true
 serde.workspace = true
 serde_yaml_ng.workspace = true
 humantime-serde.workspace = true
+libc.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 metrics.workspace = true

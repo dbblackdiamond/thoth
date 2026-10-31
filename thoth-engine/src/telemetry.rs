@@ -13,6 +13,10 @@ use std::sync::Arc;
 pub const POOL_BYTES: &str = "thoth_pool_bytes";
 /// Configured budget of a pool, labelled `pool`.
 pub const POOL_BUDGET_BYTES: &str = "thoth_pool_budget_bytes";
+/// Lookups a pool's cache answered from memory, labelled `pool` (counter).
+pub const CACHE_HITS: &str = "thoth_cache_hits_total";
+/// Lookups a pool's cache did not hold, labelled `pool` (counter).
+pub const CACHE_MISSES: &str = "thoth_cache_misses_total";
 
 pub fn record_pool_bytes(pool: Pool, bytes: u64) {
     metrics::gauge!(POOL_BYTES, "pool" => pool.name()).set(bytes as f64);

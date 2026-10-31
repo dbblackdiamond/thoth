@@ -5,6 +5,7 @@
 //! hybrid and filter queries. Every read and every search hit is checked against a reference
 //! model; each tick appends one CSV row and one [`Sample`] the pass criteria judge.
 use crate::dataset::{splitmix, Dataset};
+use crate::usage::{usage, CountingFs, FsIo, Usage, GROUPS};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -14,14 +15,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::SystemClock;
 use thoth_engine::config::{EngineConfig, Pool};
+use thoth_engine::derived::metric_names as derived_names;
 use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{metric_names, Ack, Engine, Revision, Shard, ShardIdentity};
+use thoth_engine::search::metric_names as search_names;
 use thoth_engine::search::{
     AnalyzerConfig, FieldBoost, Filter, FilterValue, Freshness, Hit, IndexDefinition, Query,
     SearchError, Searcher, TextQuery, VectorQuery,
 };
-use thoth_engine::telemetry::{record_pool_budgets, Telemetry};
+use thoth_engine::telemetry::{
+    record_pool_budgets, MetricsSnapshot, Telemetry, CACHE_HITS, CACHE_MISSES,
+};
 use thoth_engine::vector::{VectorDefinition, VectorError, VectorIndex};
 use thoth_engine::visibility::submit_delete_job;
 use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
@@ -902,6 +907,12 @@ fn csv_header() -> String {
         "harness_bytes",
         "engine_resident_bytes",
         "unaccounted_bytes",
+        "heap_in_use_bytes",
+        "cpu_total_cores",
+        "disk_read_bytes_per_s",
+        "disk_write_bytes_per_s",
+        "fs_read_bytes_per_get",
+        "fs_read_bytes_per_search",
     ]
     .map(String::from)
     .to_vec();
@@ -909,7 +920,159 @@ fn csv_header() -> String {
         cols.push(format!("pool_{}_bytes", p.name()));
         cols.push(format!("pool_{}_budget_bytes", p.name()));
     }
+    for g in GROUPS {
+        cols.push(format!("cpu_{g}_cores"));
+    }
+    for g in GROUPS {
+        cols.push(format!("fs_read_{g}_bytes_per_s"));
+        cols.push(format!("fs_write_{g}_bytes_per_s"));
+    }
+    for (col, _, _) in ENGINE_RATES {
+        cols.push(col.into());
+    }
+    for p in CACHED {
+        cols.push(format!("cache_{}_hit_ratio", p.name()));
+        cols.push(format!("cache_{}_misses_per_s", p.name()));
+    }
     cols.join(",")
+}
+
+/// Engine counters reported per second: column, counter, scale.
+const ENGINE_RATES: [(&str, &str, f64); 8] = [
+    ("log_syncs_per_s", metric_names::SYNCS, 1.0),
+    ("log_sync_seconds_per_s", metric_names::SYNC_MICROS, 1e-6),
+    ("log_seals_per_s", metric_names::SEALS, 1.0),
+    ("compaction_runs_per_s", metric_names::COMPACTION_RUNS, 1.0),
+    (
+        "compaction_bytes_in_per_s",
+        metric_names::COMPACTION_BYTES_IN,
+        1.0,
+    ),
+    (
+        "compaction_bytes_out_per_s",
+        metric_names::COMPACTION_BYTES_OUT,
+        1.0,
+    ),
+    ("segment_merges_per_s", derived_names::SEGMENT_MERGES, 1.0),
+    (
+        "index_spill_runs_per_s",
+        search_names::INDEX_SPILL_RUNS,
+        1.0,
+    ),
+];
+
+/// The pools whose caches count hits and misses.
+const CACHED: [Pool; 6] = [
+    Pool::BlockCache,
+    Pool::BlockDirCache,
+    Pool::ProjectionCache,
+    Pool::LexiconCache,
+    Pool::AnnCache,
+    Pool::Query,
+];
+
+/// Cumulative values at the previous tick, which per-tick rates are taken against.
+struct Totals {
+    at: Instant,
+    usage: Usage,
+    fs_read: [u64; GROUPS.len()],
+    fs_written: [u64; GROUPS.len()],
+    /// [`ENGINE_RATES`], then each [`CACHED`] pool's hits and misses.
+    counters: Vec<u64>,
+    gets: u64,
+    searches: u64,
+}
+
+impl Totals {
+    fn now(snap: &MetricsSnapshot, io: &FsIo, gets: u64, searches: u64) -> Self {
+        let counter = |name: &str, labels: &[(&str, &str)]| snap.counter(name, labels).unwrap_or(0);
+        let mut counters: Vec<u64> = ENGINE_RATES
+            .iter()
+            .map(|(_, n, _)| counter(n, &[]))
+            .collect();
+        for p in CACHED {
+            counters.push(counter(CACHE_HITS, &[("pool", p.name())]));
+            counters.push(counter(CACHE_MISSES, &[("pool", p.name())]));
+        }
+        Self {
+            at: Instant::now(),
+            usage: usage(),
+            fs_read: io.read_bytes(),
+            fs_written: io.written_bytes(),
+            counters,
+            gets,
+            searches,
+        }
+    }
+
+    /// The columns after the pools', then those [`csv_header`] puts before the pools, which
+    /// `row` gets in that order.
+    fn rates(&self, prev: &Totals) -> (Vec<String>, Vec<String>) {
+        let secs = self.at.duration_since(prev.at).as_secs_f64().max(1e-9);
+        let rate = |now: u64, then: u64| (now.saturating_sub(then) as f64 / secs).to_string();
+        let per = |bytes: u64, ops: u64| (bytes as f64 / ops.max(1) as f64).to_string();
+        let (u, p) = (&self.usage, &prev.usage);
+        let reads = |g: &str| {
+            let i = GROUPS.iter().position(|x| *x == g).expect("a group");
+            self.fs_read[i].saturating_sub(prev.fs_read[i])
+        };
+        let before = vec![
+            u.heap_in_use_bytes.to_string(),
+            ((u.cpu_seconds - p.cpu_seconds).max(0.0) / secs).to_string(),
+            rate(u.disk_read_bytes, p.disk_read_bytes),
+            rate(u.disk_written_bytes, p.disk_written_bytes),
+            per(reads("reader"), self.gets.saturating_sub(prev.gets)),
+            per(
+                reads("searcher"),
+                self.searches.saturating_sub(prev.searches),
+            ),
+        ];
+        // An exited thread takes its CPU time out of its group: clamp at zero.
+        let mut after: Vec<String> = (0..GROUPS.len())
+            .map(|i| {
+                ((u.group_cpu_seconds[i] - p.group_cpu_seconds[i]).max(0.0) / secs).to_string()
+            })
+            .collect();
+        for i in 0..GROUPS.len() {
+            after.push(rate(self.fs_read[i], prev.fs_read[i]));
+            after.push(rate(self.fs_written[i], prev.fs_written[i]));
+        }
+        let delta: Vec<u64> = self
+            .counters
+            .iter()
+            .zip(&prev.counters)
+            .map(|(a, b)| a.saturating_sub(*b))
+            .collect();
+        for (d, (_, _, scale)) in delta.iter().zip(ENGINE_RATES) {
+            after.push((*d as f64 * scale / secs).to_string());
+        }
+        for hm in delta[ENGINE_RATES.len()..].chunks(2) {
+            let lookups = hm[0] + hm[1];
+            let ratio = if lookups == 0 {
+                0.0
+            } else {
+                hm[0] as f64 / lookups as f64
+            };
+            after.push(ratio.to_string());
+            after.push((hm[1] as f64 / secs).to_string());
+        }
+        (before, after)
+    }
+}
+
+/// Spawns a thread named for the per-thread-group CPU and I/O columns ([`GROUPS`]).
+fn spawn_named<'s, F>(
+    scope: &'s std::thread::Scope<'s, '_>,
+    name: String,
+    f: F,
+) -> std::thread::ScopedJoinHandle<'s, Result<(), String>>
+where
+    F: FnOnce() -> Result<(), String> + Send + 's,
+{
+    std::thread::Builder::new()
+        .name(name)
+        .spawn_scoped(scope, f)
+        .expect("spawn a soak thread")
 }
 
 /// Runs the workload against new Shards under `dir`, writing CSV rows to `csv`.
@@ -922,6 +1085,9 @@ pub fn run(
     csv: &mut dyn Write,
 ) -> Result<Report, String> {
     let started = Instant::now();
+    let fs = CountingFs::new(fs);
+    let io = fs.io();
+    let fs: Arc<dyn Fs> = Arc::new(fs);
     let w = |e: std::io::Error| e.to_string();
     writeln!(csv, "{}", csv_header()).map_err(w)?;
     let budgets: Vec<u64> = Pool::ALL.iter().map(|p| p.budget_bytes(&engine)).collect();
@@ -1010,8 +1176,12 @@ pub fn run(
     };
     let done = AtomicBool::new(false);
     let s = &soak;
+    let mut totals = Totals::now(&telemetry.snapshot(), &io, 0, 0);
     let mut sample = |report: &mut Report| -> Result<(), String> {
         let snap = telemetry.snapshot();
+        let now = Totals::now(&snap, &io, load(&s.n.gets), load(&s.n.searches));
+        let (before, after) = now.rates(&totals);
+        totals = now;
         let stall = snap
             .gauge(metric_names::PK_STALL_SECONDS, &[])
             .unwrap_or(0.0);
@@ -1049,10 +1219,12 @@ pub fn run(
             engine_resident.to_string(),
             (engine_resident - pools.iter().sum::<u64>() as i64).to_string(),
         ];
+        row.extend(before);
         for (bytes, budget) in pools.iter().zip(&budgets) {
             row.push(bytes.to_string());
             row.push(budget.to_string());
         }
+        row.extend(after);
         report.samples.push(Sample {
             docs,
             engine_resident,
@@ -1064,12 +1236,18 @@ pub fn run(
     std::thread::scope(|scope| -> Result<(), String> {
         let done = &done;
         let writers: Vec<_> = (0..c.ingest_threads)
-            .map(|t| scope.spawn(move || s.writer(t)))
+            .map(|t| spawn_named(scope, format!("soak-writer-{t}"), move || s.writer(t)))
             .collect();
         let others: Vec<_> = (0..c.get_threads)
-            .map(|t| scope.spawn(move || s.reader(t, done)))
-            .chain((0..c.search_threads).map(|t| scope.spawn(move || s.searcher(t, done))))
-            .chain([scope.spawn(move || s.trainer(done))])
+            .map(|t| spawn_named(scope, format!("soak-reader-{t}"), move || s.reader(t, done)))
+            .chain((0..c.search_threads).map(|t| {
+                spawn_named(scope, format!("soak-searcher-{t}"), move || {
+                    s.searcher(t, done)
+                })
+            }))
+            .chain([spawn_named(scope, "soak-trainer".into(), move || {
+                s.trainer(done)
+            })])
             .collect();
         let mut last = Instant::now();
         let mut ticked = Ok(());
@@ -1092,16 +1270,14 @@ pub fn run(
     let next = AtomicU64::new(0);
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..c.get_threads.max(1))
-            .map(|_| {
-                scope.spawn(|| -> Result<(), String> {
-                    loop {
-                        let d = next.fetch_add(1, Ordering::Relaxed);
-                        if d >= c.docs {
-                            return Ok(());
-                        }
-                        let st = s.state(d).load(Ordering::Acquire);
-                        s.verify_get(d, st, s.get(d)?);
+            .map(|t| {
+                spawn_named(scope, format!("soak-reader-{t}"), || loop {
+                    let d = next.fetch_add(1, Ordering::Relaxed);
+                    if d >= c.docs {
+                        return Ok(());
                     }
+                    let st = s.state(d).load(Ordering::Acquire);
+                    s.verify_get(d, st, s.get(d)?);
                 })
             })
             .collect();

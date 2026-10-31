@@ -85,6 +85,17 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         "unaccounted_bytes",
         "pool_lexicon_cache_bytes",
         "pool_ann_cache_budget_bytes",
+        "heap_in_use_bytes",
+        "cpu_total_cores",
+        "cpu_compaction_cores",
+        "disk_write_bytes_per_s",
+        "fs_read_reader_bytes_per_s",
+        "fs_write_log_bytes_per_s",
+        "fs_read_bytes_per_get",
+        "log_syncs_per_s",
+        "compaction_bytes_in_per_s",
+        "cache_block_cache_hit_ratio",
+        "cache_lexicon_cache_misses_per_s",
     ] {
         assert!(header.contains(&col), "{col}: {header:?}");
     }
@@ -100,6 +111,26 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
     assert_eq!(at(last, "docs_acked"), "1200");
     assert_eq!(at(last, "delete_jobs"), report.delete_jobs.to_string());
     assert_eq!(report.samples.len(), rows.len() - 1, "one Sample per tick");
+    // Who spent CPU and moved bytes: some tick saw each of these busy.
+    let busy = |name: &str| {
+        rows[1..]
+            .iter()
+            .any(|r| at(r, name).parse::<f64>().unwrap() > 0.0)
+    };
+    for col in [
+        "cpu_total_cores",
+        "cpu_writer_cores",
+        "cpu_reader_cores",
+        "fs_write_log_bytes_per_s",
+        "fs_read_reader_bytes_per_s",
+        "fs_read_searcher_bytes_per_s",
+        "fs_read_bytes_per_get",
+        "log_syncs_per_s",
+        "cache_block_cache_hit_ratio",
+        "heap_in_use_bytes",
+    ] {
+        assert!(busy(col), "{col} never above zero");
+    }
 }
 
 #[test]

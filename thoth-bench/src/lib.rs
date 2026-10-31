@@ -3,3 +3,4 @@ pub mod dataset;
 pub mod ingest_get;
 pub mod plot;
 pub mod soak;
+pub mod usage;

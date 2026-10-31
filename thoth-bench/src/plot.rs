@@ -13,11 +13,15 @@ const COLORS: [&str; 12] = [
 type Keep = fn(&str) -> bool;
 
 /// Panels: a title and which columns it plots.
-const PANELS: [(&str, Keep); 4] = [
+const PANELS: [(&str, Keep); 13] = [
     ("memory (bytes)", |c| {
         matches!(
             c,
-            "rss_bytes" | "resident_bytes" | "engine_resident_bytes" | "unaccounted_bytes"
+            "rss_bytes"
+                | "resident_bytes"
+                | "engine_resident_bytes"
+                | "unaccounted_bytes"
+                | "heap_in_use_bytes"
         )
     }),
     ("pools (bytes)", |c| {
@@ -27,6 +31,34 @@ const PANELS: [(&str, Keep); 4] = [
         c.ends_with("_p99_s") || c.ends_with("_p50_s")
     }),
     ("write stall (s)", |c| c == "pk_stall_seconds"),
+    ("CPU by thread group (cores)", |c| {
+        c.starts_with("cpu_") && c.ends_with("_cores")
+    }),
+    ("process disk I/O (bytes/s)", |c| {
+        c.starts_with("disk_") && c.ends_with("_bytes_per_s")
+    }),
+    ("Fs reads by thread group (bytes/s)", |c| {
+        c.starts_with("fs_read_") && c.ends_with("_bytes_per_s")
+    }),
+    ("Fs writes by thread group (bytes/s)", |c| {
+        c.starts_with("fs_write_") && c.ends_with("_bytes_per_s")
+    }),
+    ("Fs bytes read per operation", |c| {
+        c.starts_with("fs_read_bytes_per_")
+    }),
+    ("compaction (bytes/s)", |c| {
+        c.starts_with("compaction_bytes_")
+    }),
+    ("engine events (per s)", |c| {
+        c.ends_with("_per_s")
+            && ["log_", "compaction_runs", "segment_", "index_"]
+                .iter()
+                .any(|p| c.starts_with(p))
+    }),
+    ("cache hit ratio", |c| c.ends_with("_hit_ratio")),
+    ("cache misses (per s)", |c| {
+        c.starts_with("cache_") && c.ends_with("_misses_per_s")
+    }),
 ];
 
 pub fn svg(csv: &str) -> Result<String, String> {
@@ -44,7 +76,10 @@ pub fn svg(csv: &str) -> Result<String, String> {
     let panels: Vec<(&str, Vec<usize>)> = PANELS
         .iter()
         .map(|(title, keep)| {
-            let cols = (0..header.len()).filter(|&i| keep(header[i])).collect();
+            // Columns that stay zero are left out: idle thread groups clutter the legend.
+            let cols = (0..header.len())
+                .filter(|&i| keep(header[i]) && rows.iter().any(|r| r[i] != 0.0))
+                .collect();
             (*title, cols)
         })
         .filter(|(_, cols): &(&str, Vec<usize>)| !cols.is_empty())

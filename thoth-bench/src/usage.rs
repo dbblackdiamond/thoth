@@ -1,0 +1,292 @@
+//! Where the process spends CPU, disk and heap, for the soak's per-tick columns: CPU seconds per
+//! thread group (named by thread name), the process's disk bytes and CPU seconds, the
+//! allocator's heap, and, through [`CountingFs`], the bytes each thread group moved through the
+//! engine's [`Fs`]. Figures a platform does not report stay zero.
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use thoth_engine::fs::{Fs, FsError, FsFile};
+
+/// Thread groups, in column order; a thread belongs to the first whose prefix its name starts
+/// with. Prefixes fit Linux's 15-byte thread names.
+const PREFIXES: [(&str, &str); 11] = [
+    ("log", "thoth-log-"),
+    ("seal", "thoth-seal-"),
+    ("compaction", "thoth-compactio"),
+    ("visibility", "thoth-visibilit"),
+    ("derived", "thoth-derived"),
+    ("fjall", "fjall:"),
+    ("writer", "soak-writer"),
+    ("reader", "soak-reader"),
+    ("searcher", "soak-searcher"),
+    ("trainer", "soak-trainer"),
+    ("other", ""),
+];
+
+pub const GROUPS: [&str; PREFIXES.len()] = {
+    let mut g = [""; PREFIXES.len()];
+    let mut i = 0;
+    while i < g.len() {
+        g[i] = PREFIXES[i].0;
+        i += 1;
+    }
+    g
+};
+
+/// Index in [`GROUPS`] of a thread named `name`.
+pub fn group_of(name: &str) -> usize {
+    PREFIXES
+        .iter()
+        .position(|(_, p)| name.starts_with(p))
+        .expect("the last prefix matches every name")
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Usage {
+    /// User and system CPU seconds of the process since it started.
+    pub cpu_seconds: f64,
+    /// User and system CPU seconds of each group's live threads, in [`GROUPS`] order. A thread's
+    /// time leaves its group when the thread exits.
+    pub group_cpu_seconds: [f64; GROUPS.len()],
+    /// Bytes the process read from and wrote to storage devices, page-cache hits excluded.
+    pub disk_read_bytes: u64,
+    pub disk_written_bytes: u64,
+    /// Bytes the allocator handed out and not freed, zeroed allocations whose pages were never
+    /// touched included: it can exceed resident memory.
+    pub heap_in_use_bytes: u64,
+}
+
+pub fn usage() -> Usage {
+    let mut u = Usage::default();
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage fills the zeroed C struct it is given.
+        let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) } == 0 {
+            let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+            u.cpu_seconds = secs(r.ru_utime) + secs(r.ru_stime);
+        }
+    }
+    sample(&mut u);
+    u
+}
+
+#[cfg(target_os = "macos")]
+fn sample(u: &mut Usage) {
+    use libc::{c_int, proc_pidinfo, proc_threadinfo, PROC_PIDTHREADINFO};
+    const PROC_PIDLISTTHREADS: c_int = 6;
+    let pid = std::process::id() as c_int;
+    let mut ids = vec![0u64; 4096];
+    // SAFETY: proc_pidinfo writes at most the given byte size into the buffer.
+    let n = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDLISTTHREADS,
+            0,
+            ids.as_mut_ptr().cast(),
+            (ids.len() * 8) as c_int,
+        )
+    };
+    let size = std::mem::size_of::<proc_threadinfo>() as c_int;
+    for &id in &ids[..n.max(0) as usize / 8] {
+        // SAFETY: as above, into one zeroed C struct of that size.
+        let mut t: proc_threadinfo = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTHREADINFO,
+                id,
+                (&mut t as *mut proc_threadinfo).cast(),
+                size,
+            )
+        };
+        if got == size {
+            let name: Vec<u8> = t
+                .pth_name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as u8)
+                .collect();
+            let group = group_of(std::str::from_utf8(&name).unwrap_or(""));
+            // Nanoseconds, unlike rusage_info's Mach ticks.
+            u.group_cpu_seconds[group] += (t.pth_user_time + t.pth_system_time) as f64 * 1e-9;
+        }
+    }
+    // SAFETY: flavor RUSAGE_INFO_V2 writes one rusage_info_v2.
+    let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V2,
+            (&mut ri as *mut libc::rusage_info_v2).cast(),
+        )
+    };
+    if ok == 0 {
+        u.disk_read_bytes = ri.ri_diskio_bytesread;
+        u.disk_written_bytes = ri.ri_diskio_byteswritten;
+    }
+    // SAFETY: a null zone sums every zone's statistics into the struct.
+    let mut m: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut m) };
+    u.heap_in_use_bytes = m.size_in_use as u64;
+}
+
+#[cfg(target_os = "linux")]
+fn sample(u: &mut Usage) {
+    // SAFETY: sysconf only reads a constant.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    for task in std::fs::read_dir("/proc/self/task")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
+            continue;
+        };
+        // `tid (comm) state ...`: comm may hold spaces and parentheses, so cut at the last ')'.
+        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+            continue;
+        };
+        // utime and stime are fields 14 and 15; the first after the comm is field 3.
+        let ticks: u64 = stat[close + 1..]
+            .split_whitespace()
+            .skip(11)
+            .take(2)
+            .filter_map(|v| v.parse::<u64>().ok())
+            .sum();
+        u.group_cpu_seconds[group_of(&stat[open + 1..close])] += ticks as f64 / hz;
+    }
+    for line in std::fs::read_to_string("/proc/self/io")
+        .unwrap_or_default()
+        .lines()
+    {
+        let value = |v: &str| v.trim().parse().unwrap_or(0);
+        if let Some(v) = line.strip_prefix("read_bytes:") {
+            u.disk_read_bytes = value(v);
+        } else if let Some(v) = line.strip_prefix("write_bytes:") {
+            u.disk_written_bytes = value(v);
+        }
+    }
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: mallinfo2 only reads glibc's arena statistics.
+        let m = unsafe { libc::mallinfo2() };
+        u.heap_in_use_bytes = (m.uordblks + m.hblkhd) as u64;
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn sample(_: &mut Usage) {}
+
+/// Bytes read and appended through a [`CountingFs`], per thread group in [`GROUPS`] order.
+/// Logical bytes: page-cache hits count, and fjall's PK directory, which does its own I/O,
+/// does not.
+#[derive(Default)]
+pub struct FsIo {
+    read: [AtomicU64; GROUPS.len()],
+    written: [AtomicU64; GROUPS.len()],
+}
+
+impl FsIo {
+    pub fn read_bytes(&self) -> [u64; GROUPS.len()] {
+        self.read.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    pub fn written_bytes(&self) -> [u64; GROUPS.len()] {
+        self.written.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn add(counters: &[AtomicU64; GROUPS.len()], n: usize) {
+        thread_local! {
+            static GROUP: usize = group_of(std::thread::current().name().unwrap_or(""));
+        }
+        // Relaxed: each counter is read on its own, like a metrics counter.
+        GROUP.with(|g| counters[*g].fetch_add(n as u64, Ordering::Relaxed));
+    }
+}
+
+/// An [`Fs`] that charges every read and append to the calling thread's group.
+pub struct CountingFs {
+    inner: Arc<dyn Fs>,
+    io: Arc<FsIo>,
+}
+
+impl CountingFs {
+    pub fn new(inner: Arc<dyn Fs>) -> Self {
+        Self {
+            inner,
+            io: Arc::default(),
+        }
+    }
+
+    pub fn io(&self) -> Arc<FsIo> {
+        Arc::clone(&self.io)
+    }
+
+    fn wrap(&self, file: Box<dyn FsFile>) -> Box<dyn FsFile> {
+        Box::new(CountingFile {
+            inner: file,
+            io: self.io(),
+        })
+    }
+}
+
+impl Fs for CountingFs {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(self.wrap(self.inner.create(path)?))
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(self.wrap(self.inner.open(path)?))
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(self.wrap(self.inner.open_append(path)?))
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        self.inner.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        self.inner.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        self.inner.sync_dir(dir)
+    }
+    fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        self.inner.crash_point(name)
+    }
+}
+
+struct CountingFile {
+    inner: Box<dyn FsFile>,
+    io: Arc<FsIo>,
+}
+
+impl FsFile for CountingFile {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.inner.append(buf)?;
+        FsIo::add(&self.io.written, buf.len());
+        Ok(())
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.inner.read_at(offset, buf)?;
+        FsIo::add(&self.io.read, buf.len());
+        Ok(())
+    }
+    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), FsError> {
+        self.inner.sync_data()
+    }
+    fn sync_all(&self) -> Result<(), FsError> {
+        self.inner.sync_all()
+    }
+}
