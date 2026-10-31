@@ -116,11 +116,13 @@ impl Caches {
             blocks: Lru::new(
                 config.memory.block_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockCache.name()),
-            ),
+            )
+            .counted(Pool::BlockCache),
             dirs: Lru::new(
                 config.memory.block_dir_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockDirCache.name()),
-            ),
+            )
+            .counted(Pool::BlockDirCache),
             handles: Lru::with_max_entries(
                 u64::MAX,
                 config.pack.max_open_packs as usize,
@@ -129,19 +131,23 @@ impl Caches {
             projections: Lru::new(
                 config.memory.projection_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::ProjectionCache.name()),
-            ),
+            )
+            .counted(Pool::ProjectionCache),
             lexicons: Lru::new(
                 config.memory.lexicon_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::LexiconCache.name()),
-            ),
+            )
+            .counted(Pool::LexiconCache),
             codebooks: Lru::new(
                 config.memory.ann_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
-            ),
+            )
+            .counted(Pool::AnnCache),
             exclusions: Lru::new(
                 config.memory.query_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Query.name()),
-            ),
+            )
+            .counted(Pool::Query),
         }
     }
 

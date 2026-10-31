@@ -155,8 +155,30 @@ The CSV starts with tick 0, the resident baseline, then one row per `tick_interv
 ingest and while the indexes catch up): progress,
 `pk_stall_seconds`, the per-tick p99 of gets, searches and commits, `resident_bytes`,
 `harness_bytes`, `engine_resident_bytes`, `unaccounted_bytes` (negative while pools hold
-reservations not yet touched), and every pool's bytes and budget. `--plot` draws the memory,
-pool, latency and stall columns against `docs_acked` into one SVG (any workload's CSV plots).
+reservations not yet touched), and every pool's bytes and budget. Then where the time and the
+bytes go, as rates over the tick:
+
+- `heap_in_use_bytes`: what the allocator handed out and not freed (macOS
+  `malloc_zone_statistics`, glibc `mallinfo2`). It counts zeroed allocations never touched, so
+  it can exceed resident memory.
+- `cpu_total_cores` (`getrusage`) and `cpu_<group>_cores` per thread group, by thread name:
+  `log`, `seal`, `compaction`, `visibility`, `derived`, `fjall`, the harness's `writer`,
+  `reader`, `searcher` and `trainer`, and `other`. A thread's time leaves its group when it
+  exits.
+- `disk_read_bytes_per_s` and `disk_write_bytes_per_s`: the process's device I/O, page-cache
+  hits excluded (`proc_pid_rusage` v2, `/proc/self/io`).
+- `fs_read_<group>_bytes_per_s` and `fs_write_<group>_bytes_per_s`: bytes each thread group read
+  and appended through the engine's `Fs`, page-cache hits included; fjall's I/O is not in them.
+  `fs_read_bytes_per_get` and `fs_read_bytes_per_search` divide the readers' and searchers'
+  bytes by their operations: read amplification.
+- The engine's counters per second: log syncs and seconds spent syncing, seals, compaction runs
+  and bytes in and out, Segment merges and index spill runs.
+- `cache_<pool>_hit_ratio` and `cache_<pool>_misses_per_s` for the block, block directory,
+  Projection, lexicon, ANN and query caches (`thoth_cache_hits_total` and
+  `thoth_cache_misses_total`, labelled `pool`).
+
+`--plot` draws these against `docs_acked` into one SVG, a panel per kind, leaving out columns
+that stay zero (any workload's CSV plots).
 
 Resident bytes are the physical footprint on macOS (`proc_pid_rusage`; `ps` RSS overstates under
 random reads, see above) and `VmRSS` on Linux.

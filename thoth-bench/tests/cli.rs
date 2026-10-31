@@ -188,6 +188,7 @@ fn the_soak_workload_writes_a_csv_and_a_plot_and_reports_its_checks() {
         "{svg}"
     );
     assert!(svg.contains("pool_memtable_bytes") && svg.contains("get_p99_s"));
+    assert!(svg.contains("CPU by thread group") && svg.contains("cpu_writer_cores"));
 }
 
 #[test]
