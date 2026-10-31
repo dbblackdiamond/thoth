@@ -1,0 +1,5 @@
+# The full gate workload (ADR-0001): 100M documents of ~1 KiB Zipfian text and one 1024-dim
+# Gaussian-mixture vector each. Run it at each of gate-512m.yaml, default.yaml (1 GiB) and
+# gate-4g.yaml. Omitted fields take the defaults (README.md).
+docs: 100000000
+settle_timeout: 1h

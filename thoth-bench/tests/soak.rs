@@ -1,0 +1,124 @@
+//! The soak gate workload at small N: concurrent ingest, rewrites, Delete jobs, gets and
+//! BM25/ANN/hybrid/filter searches across seals agree with the reference model, on one Shard
+//! and on two sharing an Engine, and every tick reports the gate's columns.
+use std::sync::Arc;
+use std::time::Duration;
+use thoth_bench::soak::{run, Report, SoakConfig};
+use thoth_engine::config::EngineConfig;
+use thoth_engine::fs::RealFs;
+use thoth_engine::telemetry::Telemetry;
+
+fn small_engine() -> EngineConfig {
+    let mut c = EngineConfig::default();
+    c.pack.block_target_min_bytes = 16 * 1024;
+    c.pack.block_target_max_bytes = 64 * 1024;
+    c.log.seal_size_bytes = 256 * 1024;
+    c.log.seal_age = Duration::from_millis(200);
+    c.log.maintenance_interval = Duration::from_millis(5);
+    c.compaction.small_pack_max_bytes = 256 * 1024;
+    c.compaction.interval = Duration::from_millis(50);
+    c.projection.poll_interval = Duration::from_millis(5);
+    c.memory.memtable_bytes = 256 * 1024;
+    c.vector.ivf_list_count = 8;
+    c.vector.nprobe = 2;
+    c.vector.training_sample_vectors = 200;
+    c.validate().unwrap();
+    c
+}
+
+fn soak(shards: u32) -> (Report, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let workload = SoakConfig::from_yaml(&format!(
+        "docs: 1200\nbatch_docs: 10\npayload_bytes: 200\nvector_dims: 16\nvector_clusters: 8\n\
+         vocab_size: 500\nshards: {shards}\ningest_threads: 4\nget_threads: 2\nsearch_threads: 2\n\
+         rewrite_every: 2\ndelete_every: 5\nfinal_search_checks: 200\ntick_interval: 20ms\n\
+         settle_timeout: 30s\n"
+    ))
+    .unwrap();
+    let telemetry = Telemetry::new();
+    let mut csv = Vec::new();
+    let report = run(
+        Arc::new(RealFs),
+        dir.path(),
+        small_engine(),
+        &workload,
+        &telemetry,
+        &mut csv,
+    )
+    .unwrap();
+    (report, String::from_utf8(csv).unwrap())
+}
+
+fn check(report: &Report) {
+    assert_eq!(report.docs_acked, 1200);
+    assert!(report.rewrites_acked > 10, "{report:?}");
+    assert!(report.delete_jobs > 5, "{report:?}");
+    assert!(report.gets >= 1200, "the final pass reads every document");
+    assert!(report.searches >= 200, "{report:?}");
+    assert!(
+        report.search_checked > 500,
+        "filter checks judged documents: {report:?}"
+    );
+    // Memory criteria are judged at gate scale; at this size only correctness and the stall are.
+    let failures: Vec<String> = report
+        .gate_failures()
+        .into_iter()
+        .filter(|f| !f.contains("grew") && !f.contains("resident memory"))
+        .collect();
+    assert_eq!(failures, Vec::<String>::new(), "{report:?}");
+}
+
+#[test]
+fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
+    let (report, csv) = soak(1);
+    check(&report);
+    let mut lines = csv.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    for col in [
+        "delete_jobs",
+        "searches",
+        "get_p99_s",
+        "search_p99_s",
+        "commit_p99_s",
+        "resident_bytes",
+        "engine_resident_bytes",
+        "unaccounted_bytes",
+        "pool_lexicon_cache_bytes",
+        "pool_ann_cache_budget_bytes",
+    ] {
+        assert!(header.contains(&col), "{col}: {header:?}");
+    }
+    let rows: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+    assert!(rows.len() >= 3 && rows.iter().all(|r| r.len() == header.len()));
+    let at = |row: &Vec<&str>, name: &str| -> String {
+        row[header.iter().position(|h| *h == name).unwrap()].to_string()
+    };
+    // Tick 0 is the resident baseline before the Engine opened.
+    assert_eq!(at(&rows[0], "tick"), "0");
+    assert!(at(&rows[0], "resident_bytes").parse::<u64>().unwrap() > 0);
+    let last = rows.last().unwrap();
+    assert_eq!(at(last, "docs_acked"), "1200");
+    assert_eq!(at(last, "delete_jobs"), report.delete_jobs.to_string());
+    assert_eq!(report.samples.len(), rows.len() - 1, "one Sample per tick");
+}
+
+#[test]
+fn a_soak_on_two_shards_of_one_engine_reads_and_searches_exactly_what_was_written() {
+    let (report, _) = soak(2);
+    check(&report);
+    assert!(report.max_commit_p99 > 0.0);
+}
+
+#[test]
+fn a_soak_config_rejects_unknown_fields_and_zero_sizes() {
+    assert!(SoakConfig::from_yaml("dokcs: 5\n").is_err());
+    assert!(SoakConfig::from_yaml("shards: 0\n").is_err());
+    assert!(SoakConfig::from_yaml("criteria:\n  slack: 1\n").is_err());
+    assert_eq!(SoakConfig::from_yaml("").unwrap(), SoakConfig::default());
+    let c = SoakConfig::from_yaml("criteria:\n  rss_slack_bytes: 7\n").unwrap();
+    assert_eq!(c.criteria.rss_slack_bytes, 7);
+    assert_eq!(
+        c.criteria.max_slope_fraction, 0.05,
+        "the rest keep defaults"
+    );
+}

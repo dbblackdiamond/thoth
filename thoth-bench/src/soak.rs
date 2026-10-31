@@ -1,0 +1,1115 @@
+//! The `soak` gate workload (ADR-0001): Zipfian text and Gaussian-mixture vectors ingested into
+//! `shards` Shards of one Engine by concurrent writers, which also rewrite their own earlier
+//! Batches (new versions, deletes, revivals) and periodically delete one of them with a Delete
+//! job (`cohort == b`). Meanwhile readers `get` random documents, and searchers run BM25, ANN,
+//! hybrid and filter queries. Every read and every search hit is checked against a reference
+//! model; each tick appends one CSV row and one [`Sample`] the pass criteria judge.
+use crate::dataset::{splitmix, Dataset};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use thoth_engine::clock::SystemClock;
+use thoth_engine::config::{EngineConfig, Pool};
+use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
+use thoth_engine::fs::Fs;
+use thoth_engine::log::{metric_names, Ack, Engine, Revision, Shard, ShardIdentity};
+use thoth_engine::search::{
+    AnalyzerConfig, FieldBoost, Filter, FilterValue, Freshness, Hit, IndexDefinition, Query,
+    SearchError, Searcher, TextQuery, VectorQuery,
+};
+use thoth_engine::telemetry::{record_pool_budgets, Telemetry};
+use thoth_engine::vector::{VectorDefinition, VectorError, VectorIndex};
+use thoth_engine::visibility::submit_delete_job;
+use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
+
+const BODY: u16 = 1;
+/// The document's Batch number: what Delete jobs and filter checks select.
+const COHORT: u16 = 2;
+const VERSION: u16 = 3;
+const VECTOR_FIELD: u16 = 4;
+/// Noise around each mixture centroid, whose components are standard normal.
+const SPREAD: f64 = 0.5;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SoakConfig {
+    pub docs: u64,
+    pub batch_docs: u64,
+    /// Bytes of each document's Zipfian text; the CBOR payload is a little larger.
+    pub payload_bytes: usize,
+    pub vector_dims: usize,
+    pub vector_clusters: usize,
+    pub vocab_size: usize,
+    pub zipf_s: f64,
+    /// Shards of the one Engine; Batch `b` goes to Shard `b % shards`.
+    pub shards: u32,
+    pub ingest_threads: usize,
+    pub get_threads: usize,
+    pub search_threads: usize,
+    /// After every this many new Batches, a writer rewrites one of its earlier Batches: each
+    /// document gets a new version, is deleted, or, if deleted, revived. 0 = never.
+    pub rewrite_every: u64,
+    /// After every this many new Batches, a writer deletes one of its earlier Batches with a
+    /// Delete job. 0 = never.
+    pub delete_every: u64,
+    pub search_top_k: usize,
+    /// Filter checks after the run, on Batches drawn at random.
+    pub final_search_checks: u64,
+    pub seed: u64,
+    #[serde(with = "humantime_serde")]
+    pub tick_interval: Duration,
+    /// How long Delete jobs, and then the indexes, may take to catch up after ingest.
+    #[serde(with = "humantime_serde")]
+    pub settle_timeout: Duration,
+    pub criteria: Criteria,
+}
+
+/// Limits of the pass criteria besides the zero-tolerance ones.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Criteria {
+    /// Engine resident memory may exceed `memory.engine_budget_bytes` by this much.
+    pub rss_slack_bytes: u64,
+    /// Over the second half of the run, a pool may grow by this fraction of its budget, and
+    /// memory no pool accounts for by this fraction of the engine budget.
+    pub max_slope_fraction: f64,
+    /// The median per-tick `get` p99 of the last quarter of ticks may be this many times that
+    /// of the second quarter.
+    pub max_get_p99_growth: f64,
+}
+
+impl Default for Criteria {
+    fn default() -> Self {
+        Self {
+            rss_slack_bytes: 0,
+            max_slope_fraction: 0.05,
+            max_get_p99_growth: 2.0,
+        }
+    }
+}
+
+impl Default for SoakConfig {
+    fn default() -> Self {
+        Self {
+            docs: 1_000_000,
+            batch_docs: 100,
+            payload_bytes: 1000,
+            vector_dims: 1024,
+            vector_clusters: 64,
+            vocab_size: 50_000,
+            zipf_s: 1.0,
+            shards: 1,
+            ingest_threads: 8,
+            get_threads: 4,
+            search_threads: 2,
+            rewrite_every: 4,
+            delete_every: 50,
+            search_top_k: 10,
+            final_search_checks: 1000,
+            seed: 42,
+            tick_interval: Duration::from_secs(1),
+            settle_timeout: Duration::from_secs(120),
+            criteria: Criteria::default(),
+        }
+    }
+}
+
+impl SoakConfig {
+    pub fn from_yaml(yaml: &str) -> Result<Self, String> {
+        let c: Self = if yaml.trim().is_empty() {
+            Self::default()
+        } else {
+            serde_yaml_ng::from_str(yaml).map_err(|e| e.to_string())?
+        };
+        if [c.docs, c.batch_docs, c.shards.into()].contains(&0)
+            || [
+                c.ingest_threads,
+                c.vector_dims,
+                c.vector_clusters,
+                c.vocab_size,
+            ]
+            .contains(&0)
+            || c.search_top_k == 0
+            || c.tick_interval.is_zero()
+        {
+            return Err(
+                "docs, batch_docs, shards, ingest_threads, vector_dims, vector_clusters, \
+                        vocab_size, search_top_k and tick_interval must be > 0"
+                    .into(),
+            );
+        }
+        Ok(c)
+    }
+}
+
+/// One tick's measurements the criteria judge.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sample {
+    pub docs: u64,
+    /// Resident bytes less the tick-0 baseline and the harness's own growth.
+    pub engine_resident: i64,
+    /// Bytes per pool, in [`Pool::ALL`] order.
+    pub pools: Vec<u64>,
+    /// p99 of the `get`s since the previous tick; `None` without any.
+    pub get_p99: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Report {
+    pub docs_acked: u64,
+    pub rewrites_acked: u64,
+    pub delete_jobs: u64,
+    pub gets: u64,
+    /// A live document read as absent.
+    pub misses: u64,
+    /// An older version of a document came back.
+    pub stale: u64,
+    /// A deleted document came back.
+    pub resurrected: u64,
+    /// Bytes that match no version of the document.
+    pub mismatches: u64,
+    pub searches: u64,
+    /// Documents a filter check could judge: settled, and within the view's indexed and
+    /// visibility Seqs.
+    pub search_checked: u64,
+    /// A live, indexed document a filter check did not return.
+    pub search_misses: u64,
+    /// A hit on a Revision the view's generation must exclude.
+    pub search_stale: u64,
+    /// Hits on a Seq no acknowledged Batch held yet, during the run (an ack in flight).
+    pub unmapped_hits: u64,
+    /// Hits on a Seq no acknowledged Batch holds, after the run.
+    pub phantom_hits: u64,
+    /// Shards that never trained a Codebook: their ANN searches all ran exactly.
+    pub untrained_shards: u64,
+    pub ingest_seconds: f64,
+    pub max_stall_seconds: f64,
+    /// Most per-tick commit p99 seen.
+    pub max_commit_p99: f64,
+    pub engine_budget: u64,
+    /// Budget per pool, in [`Pool::ALL`] order.
+    pub budgets: Vec<u64>,
+    pub samples: Vec<Sample>,
+    pub criteria: Criteria,
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Least-squares growth of `y` across the docs `samples` span; `None` below 4 samples.
+fn growth(samples: &[&Sample], y: impl Fn(&Sample) -> f64) -> Option<f64> {
+    if samples.len() < 4 {
+        return None;
+    }
+    let n = samples.len() as f64;
+    let mx = samples.iter().map(|s| s.docs as f64).sum::<f64>() / n;
+    let my = samples.iter().map(|s| y(s)).sum::<f64>() / n;
+    let (mut cov, mut var) = (0.0, 0.0);
+    for s in samples {
+        let dx = s.docs as f64 - mx;
+        cov += dx * (y(s) - my);
+        var += dx * dx;
+    }
+    let span = samples.last()?.docs - samples.first()?.docs;
+    (var > 0.0).then(|| cov / var * span as f64)
+}
+
+impl Report {
+    /// Why the gate fails; empty when it passes.
+    pub fn gate_failures(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (what, n) in [
+            ("get misses", self.misses),
+            ("stale gets", self.stale),
+            ("resurrected gets", self.resurrected),
+            ("mismatched gets", self.mismatches),
+            ("search misses", self.search_misses),
+            ("stale search hits", self.search_stale),
+            ("phantom search hits", self.phantom_hits),
+            ("Shards without a Codebook", self.untrained_shards),
+        ] {
+            if n > 0 {
+                out.push(format!("{n} {what}"));
+            }
+        }
+        if self.max_stall_seconds > 0.0 {
+            out.push(format!(
+                "PK directory write stall of {:.3} s",
+                self.max_stall_seconds
+            ));
+        }
+        for (i, &budget) in self.budgets.iter().enumerate() {
+            let peak = self.samples.iter().map(|s| s.pools[i]).max().unwrap_or(0);
+            if peak > budget {
+                out.push(format!(
+                    "pool {} peaked at {peak} bytes, over its {budget} budget",
+                    Pool::ALL[i].name()
+                ));
+            }
+        }
+        let cap = self.engine_budget + self.criteria.rss_slack_bytes;
+        if let Some(peak) = self.samples.iter().map(|s| s.engine_resident).max() {
+            if peak > cap as i64 {
+                out.push(format!(
+                    "engine resident memory peaked at {peak} bytes, over its {cap} cap"
+                ));
+            }
+        }
+        // Slopes over the second half: caches fill during the first.
+        let last = self.samples.last().map_or(0, |s| s.docs);
+        let half: Vec<&Sample> = self.samples.iter().filter(|s| s.docs * 2 >= last).collect();
+        let span = half.last().map_or(0, |s| s.docs) - half.first().map_or(0, |s| s.docs);
+        let frac = self.criteria.max_slope_fraction;
+        for (i, &budget) in self.budgets.iter().enumerate() {
+            if let Some(g) = growth(&half, |s| s.pools[i] as f64) {
+                if g > frac * budget as f64 {
+                    out.push(format!(
+                        "pool {} grew {g:.0} bytes over the last {span} docs",
+                        Pool::ALL[i].name()
+                    ));
+                }
+            }
+        }
+        let unaccounted =
+            |s: &Sample| (s.engine_resident - s.pools.iter().sum::<u64>() as i64) as f64;
+        if let Some(g) = growth(&half, unaccounted) {
+            if g > frac * self.engine_budget as f64 {
+                out.push(format!(
+                    "unaccounted memory grew {g:.0} bytes over the last {span} docs"
+                ));
+            }
+        }
+        let p99: Vec<f64> = self.samples.iter().filter_map(|s| s.get_p99).collect();
+        if p99.len() >= 8 {
+            let q = p99.len() / 4;
+            let (base, end) = (
+                median(p99[q..2 * q].to_vec()),
+                median(p99[p99.len() - q..].to_vec()),
+            );
+            if end > self.criteria.max_get_p99_growth * base {
+                out.push(format!("get p99 grew from {base:.6} s to {end:.6} s"));
+            }
+        }
+        out
+    }
+}
+
+/// Resident bytes of this process: the physical footprint on macOS (whose RSS counts freed
+/// allocations the OS has not reclaimed), `VmRSS` on Linux, else `ps`.
+pub fn resident_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        }
+        // rusage_info_v0: a 16-byte uuid, then ten u64s; ri_phys_footprint is the eighth.
+        let mut info = [0u64; 12];
+        // SAFETY: flavor 0 (RUSAGE_INFO_V0) writes one 96-byte rusage_info_v0, the buffer's size.
+        if unsafe { proc_pid_rusage(std::process::id() as i32, 0, info.as_mut_ptr()) } == 0 {
+            return Some(info[9]);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let kib = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
+        if let Some(kib) = kib {
+            return Some(kib * 1024);
+        }
+    }
+    crate::ingest_get::rss_bytes()
+}
+
+/// Per-document model state: the Seq of its latest mutation `<< 24`, its version `<< 2`,
+/// `DELETED`, `IN_FLIGHT`; 0 = never acknowledged. Only the writer that inserted a document
+/// mutates it: it sets `IN_FLIGHT` before appending and stores the new state after the ack
+/// (Release), so a reader that sees the same settled state before and after (Acquire) knows
+/// what the read must return. A document a Delete job takes stays `IN_FLIGHT` until the job
+/// completes; its Seq is then the `visibility_seq` the completion was seen at.
+const IN_FLIGHT: u64 = 1;
+const DELETED: u64 = 2;
+const VERSION_BITS: u64 = (1 << 22) - 1;
+
+fn pack(seq: u64, version: u64, flags: u64) -> u64 {
+    assert!(version <= VERSION_BITS && seq < 1 << 40);
+    seq << 24 | version << 2 | flags
+}
+
+fn version(s: u64) -> u64 {
+    (s >> 2) & VERSION_BITS
+}
+
+fn seq(s: u64) -> u64 {
+    s >> 24
+}
+
+fn settled(s: u64) -> bool {
+    s != 0 && s & IN_FLIGHT == 0
+}
+
+#[derive(Default)]
+struct Counters {
+    gets: AtomicU64,
+    misses: AtomicU64,
+    stale: AtomicU64,
+    resurrected: AtomicU64,
+    mismatches: AtomicU64,
+    searches: AtomicU64,
+    search_checked: AtomicU64,
+    search_misses: AtomicU64,
+    search_stale: AtomicU64,
+    unmapped: AtomicU64,
+    phantoms: AtomicU64,
+    docs_acked: AtomicU64,
+    rewrites_acked: AtomicU64,
+    delete_jobs: AtomicU64,
+}
+
+fn add(c: &AtomicU64, n: u64) {
+    c.fetch_add(n, Ordering::Relaxed);
+}
+
+fn load(c: &AtomicU64) -> u64 {
+    c.load(Ordering::Relaxed)
+}
+
+/// Latencies since the last drain, one buffer per thread so threads never contend.
+struct Window(Vec<Mutex<Vec<f64>>>);
+
+impl Window {
+    fn new(threads: usize) -> Self {
+        Self((0..threads).map(|_| Mutex::default()).collect())
+    }
+
+    fn push(&self, thread: usize, since: Instant) {
+        self.0[thread]
+            .lock()
+            .unwrap()
+            .push(since.elapsed().as_secs_f64());
+    }
+
+    fn drain_p99(&self) -> Option<f64> {
+        let mut all: Vec<f64> = self
+            .0
+            .iter()
+            .flat_map(|b| std::mem::take(&mut *b.lock().unwrap()))
+            .collect();
+        if all.is_empty() {
+            return None;
+        }
+        all.sort_by(f64::total_cmp);
+        Some(all[(all.len() * 99).div_ceil(100) - 1])
+    }
+}
+
+/// One Shard with its indexes and derived worker.
+struct ShardRig {
+    /// Declared first: dropped before the Shard.
+    _worker: DerivedWorker,
+    shard: Shard,
+    searcher: Searcher,
+    index: VectorIndex,
+    /// Acknowledged Batches of documents, `first_seq -> b`: maps a hit's put_seq to its
+    /// document. New Batches and rewrites hold `docs_of(b)` in order, one record each.
+    batches: Mutex<BTreeMap<u64, u64>>,
+    acked_docs: AtomicU64,
+    trained: AtomicBool,
+}
+
+struct Soak<'a> {
+    c: &'a SoakConfig,
+    engine: &'a EngineConfig,
+    data: Dataset,
+    rigs: Vec<ShardRig>,
+    state: Vec<AtomicU64>,
+    next_batch: AtomicU64,
+    n: Counters,
+    get_lat: Window,
+    search_lat: Window,
+    commit_lat: Window,
+}
+
+fn pk(doc: u64) -> Vec<u8> {
+    format!("doc-{doc:010}").into_bytes()
+}
+
+impl Soak<'_> {
+    fn batches(&self) -> u64 {
+        self.c.docs.div_ceil(self.c.batch_docs)
+    }
+
+    fn docs_of(&self, b: u64) -> std::ops::Range<u64> {
+        b * self.c.batch_docs..((b + 1) * self.c.batch_docs).min(self.c.docs)
+    }
+
+    fn rig_of(&self, b: u64) -> &ShardRig {
+        &self.rigs[(b % self.rigs.len() as u64) as usize]
+    }
+
+    fn state(&self, doc: u64) -> &AtomicU64 {
+        &self.state[doc as usize]
+    }
+
+    /// Deterministic content of `version` of `doc`: (payload, vector).
+    fn content(&self, doc: u64, version: u64) -> (Vec<u8>, Vec<f32>) {
+        let mut x = self.c.seed ^ doc.wrapping_mul(0xA24B_AED4_963E_E407) ^ version << 48;
+        let body = self.data.text(&mut x, self.c.payload_bytes);
+        let payload = encode_payload(&[
+            (BODY, ciborium::Value::Text(body)),
+            (
+                COHORT,
+                ciborium::Value::Integer((doc / self.c.batch_docs).into()),
+            ),
+            (VERSION, ciborium::Value::Integer(version.into())),
+        ]);
+        (payload, self.data.vector(&mut x))
+    }
+
+    fn put(&self, doc: u64, version: u64) -> RecordBody {
+        let (payload, values) = self.content(doc, version);
+        RecordBody::Put(Put {
+            pk: pk(doc),
+            vectors: vec![InlineVector {
+                field_id: VECTOR_FIELD,
+                values,
+            }],
+            payload_encoding: PayloadEncoding::Cbor,
+            payload,
+        })
+    }
+
+    fn matches(&self, doc: u64, version: u64, r: &Revision) -> bool {
+        let (payload, values) = self.content(doc, version);
+        r.pk == pk(doc)
+            && r.payload == payload
+            && matches!(&r.vectors[..], [v] if v.field_id == VECTOR_FIELD && v.values == values)
+    }
+
+    fn get(&self, doc: u64) -> Result<Option<Revision>, String> {
+        let rig = self.rig_of(doc / self.c.batch_docs);
+        rig.shard
+            .get(&pk(doc))
+            .map_err(|e| format!("get doc {doc}: {e}"))
+    }
+
+    /// Checks a read of `doc` against its settled `state`, counting what is wrong.
+    fn verify_get(&self, doc: u64, state: u64, got: Option<Revision>) {
+        let n = &self.n;
+        add(&n.gets, 1);
+        let v = version(state);
+        let counter = match (got, state & DELETED != 0) {
+            (None, true) => return,
+            (None, false) => &n.misses,
+            (Some(_), true) => &n.resurrected,
+            (Some(r), false) if self.matches(doc, v, &r) => return,
+            (Some(r), false) if (1..v).any(|old| self.matches(doc, old, &r)) => &n.stale,
+            (Some(_), false) => &n.mismatches,
+        };
+        add(counter, 1);
+    }
+
+    /// The document a hit's put_seq belongs to, if an acknowledged Batch holds it.
+    fn doc_of(&self, rig: &ShardRig, put_seq: u64) -> Option<u64> {
+        let batches = rig.batches.lock().unwrap();
+        let (&first, &b) = batches.range(..put_seq).next_back()?;
+        let docs = self.docs_of(b);
+        let doc = docs.start + (put_seq - first - 1);
+        docs.contains(&doc).then_some(doc)
+    }
+
+    /// Checks every hit against the model, as `(doc, put_seq)`: a hit on a document whose
+    /// latest mutation the view has both indexed and consumed must be that mutation's Put.
+    /// After the run (`settled_run`), an unmapped hit is a phantom.
+    fn check_hits(
+        &self,
+        rig: &ShardRig,
+        hits: &[Hit],
+        f: &Freshness,
+        settled_run: bool,
+    ) -> Vec<(u64, u64)> {
+        let horizon = f.indexed_seq.min(f.visibility_seq);
+        let mut out = Vec::new();
+        for h in hits {
+            let p = h.doc_key.put_seq;
+            let Some(doc) = self.doc_of(rig, p) else {
+                add(
+                    if settled_run {
+                        &self.n.phantoms
+                    } else {
+                        &self.n.unmapped
+                    },
+                    1,
+                );
+                continue;
+            };
+            out.push((doc, p));
+            let s = self.state(doc).load(Ordering::Acquire);
+            if settled(s) && seq(s) <= horizon && (s & DELETED != 0 || seq(s) != p) {
+                add(&self.n.search_stale, 1);
+            }
+        }
+        out
+    }
+
+    /// One query of kind `kind % 4` (BM25, ANN, hybrid, filter check) from state `x`.
+    fn search(&self, kind: u64, x: &mut u64, settled_run: bool) -> Result<(), String> {
+        *x = splitmix(*x);
+        let started = self.next_batch.load(Ordering::Relaxed).min(self.batches());
+        if started == 0 {
+            return Ok(());
+        }
+        let b = *x % started;
+        let rig = self.rig_of(b);
+        let mut q = Query {
+            top_k: self.c.search_top_k,
+            ..Query::default()
+        };
+        let text = |x: &mut u64| TextQuery {
+            text: (0..1 + *x % 3)
+                .map(|_| self.data.word(x))
+                .collect::<Vec<_>>()
+                .join(" "),
+            fields: vec![FieldBoost {
+                field_id: BODY,
+                boost: 1.0,
+            }],
+        };
+        let vector = |x: &mut u64| VectorQuery {
+            index: rig.index.clone(),
+            vector: self.data.vector(x),
+        };
+        match kind % 4 {
+            0 => q.text = Some(text(x)),
+            1 => q.vector = Some(vector(x)),
+            2 => {
+                q.text = Some(text(x));
+                q.vector = Some(vector(x));
+            }
+            _ => {
+                q.filter = Some(Filter::Eq {
+                    field_id: COHORT,
+                    value: FilterValue::Int(b as i64),
+                });
+                q.top_k = self.c.batch_docs as usize;
+            }
+        }
+        let results = match rig.searcher.search(&rig.shard.search_view(), &q) {
+            Ok(r) => r,
+            Err(SearchError::IndexNotReady { .. }) => return Ok(()),
+            Err(e) => return Err(format!("search {q:?}: {e}")),
+        };
+        add(&self.n.searches, 1);
+        let hits = self.check_hits(rig, &results.hits, &results.freshness, settled_run);
+        if q.filter.is_none() {
+            return Ok(());
+        }
+        let f = results.freshness;
+        let horizon = f.indexed_seq.min(f.visibility_seq);
+        for d in self.docs_of(b) {
+            let s = self.state(d).load(Ordering::Acquire);
+            if !settled(s) || seq(s) > horizon {
+                continue;
+            }
+            add(&self.n.search_checked, 1);
+            if s & DELETED == 0 && !hits.contains(&(d, seq(s))) {
+                add(&self.n.search_misses, 1);
+            }
+        }
+        Ok(())
+    }
+
+    fn append(
+        &self,
+        t: usize,
+        rt: &tokio::runtime::Runtime,
+        rig: &ShardRig,
+        op: String,
+        batch: Vec<RecordBody>,
+    ) -> Result<Ack, String> {
+        let since = Instant::now();
+        let ack = rt
+            .block_on(rig.shard.append_batch(op.clone().into_bytes(), batch))
+            .map_err(|e| format!("{op}: {e}"))?;
+        self.commit_lat.push(t, since);
+        Ok(ack)
+    }
+
+    /// Settles the Delete jobs of `pending` (target Batches) that completed.
+    fn poll_jobs(&self, pending: &mut Vec<u64>) {
+        pending.retain(|&target| {
+            let pin = self.rig_of(target).shard.pin();
+            let m = pin.manifest();
+            if !m.visibility.completed_jobs.contains(&(target + 1)) {
+                return true;
+            }
+            let at = m.derived_checkpoints.visibility_seq;
+            for d in self.docs_of(target) {
+                let s = self.state(d).load(Ordering::Relaxed);
+                self.state(d)
+                    .store(pack(at, version(s), DELETED), Ordering::Release);
+            }
+            add(&self.n.delete_jobs, 1);
+            false
+        });
+    }
+
+    fn writer(&self, t: usize) -> Result<(), String> {
+        let c = self.c;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut x = c.seed ^ (t as u64 + 1) << 40;
+        let (mut own, mut pending, mut new) = (Vec::new(), Vec::new(), 0u64);
+        loop {
+            self.poll_jobs(&mut pending);
+            let b = self.next_batch.fetch_add(1, Ordering::Relaxed);
+            if b >= self.batches() {
+                break;
+            }
+            let rig = self.rig_of(b);
+            let batch = self.docs_of(b).map(|d| self.put(d, 1)).collect();
+            let ack = self.append(t, &rt, rig, format!("b{b}"), batch)?;
+            rig.batches.lock().unwrap().insert(ack.first_seq, b);
+            for (i, d) in self.docs_of(b).enumerate() {
+                // Release: a reader that sees the state reads after the ack.
+                let s = pack(ack.first_seq + 1 + i as u64, 1, 0);
+                self.state(d).store(s, Ordering::Release);
+            }
+            let count = self.docs_of(b).count() as u64;
+            add(&self.n.docs_acked, count);
+            add(&rig.acked_docs, count);
+            own.push(b);
+            new += 1;
+            if c.rewrite_every > 0 && new.is_multiple_of(c.rewrite_every) {
+                x = splitmix(x);
+                let target = own[(x % own.len() as u64) as usize];
+                let rig = self.rig_of(target);
+                let (mut next, mut batch) = (Vec::new(), Vec::new());
+                for d in self.docs_of(target) {
+                    let s = self.state(d).load(Ordering::Relaxed);
+                    x = splitmix(x);
+                    let (v, deleted) = if s & DELETED == 0 && x.is_multiple_of(3) {
+                        batch.push(RecordBody::DeleteById { pk: pk(d) });
+                        (version(s), DELETED)
+                    } else {
+                        batch.push(self.put(d, version(s) + 1));
+                        (version(s) + 1, 0)
+                    };
+                    self.state(d).store(s | IN_FLIGHT, Ordering::Release);
+                    next.push((d, v, deleted));
+                }
+                let ack = self.append(t, &rt, rig, format!("r{b}"), batch)?;
+                rig.batches.lock().unwrap().insert(ack.first_seq, target);
+                for (i, (d, v, deleted)) in next.into_iter().enumerate() {
+                    let s = pack(ack.first_seq + 1 + i as u64, v, deleted);
+                    self.state(d).store(s, Ordering::Release);
+                }
+                add(&self.n.rewrites_acked, 1);
+            }
+            if c.delete_every > 0 && new.is_multiple_of(c.delete_every) {
+                x = splitmix(x);
+                let target = own.swap_remove((x % own.len() as u64) as usize);
+                for d in self.docs_of(target) {
+                    self.state(d).fetch_or(IN_FLIGHT, Ordering::Release);
+                }
+                let filter = Filter::Eq {
+                    field_id: COHORT,
+                    value: FilterValue::Int(target as i64),
+                };
+                let shard = &self.rig_of(target).shard;
+                rt.block_on(submit_delete_job(shard, self.engine, target + 1, &filter))
+                    .map_err(|e| format!("delete job of Batch {target}: {e}"))?;
+                pending.push(target);
+            }
+        }
+        let deadline = Instant::now() + c.settle_timeout;
+        while !pending.is_empty() {
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "Delete jobs of Batches {pending:?} did not complete"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            self.poll_jobs(&mut pending);
+        }
+        Ok(())
+    }
+
+    fn reader(&self, t: usize, done: &AtomicBool) -> Result<(), String> {
+        let mut x = self.c.seed ^ (t as u64 + 1) << 32;
+        while !done.load(Ordering::Relaxed) {
+            x = splitmix(x);
+            let started =
+                (self.next_batch.load(Ordering::Relaxed) * self.c.batch_docs).min(self.c.docs);
+            if started == 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            let doc = x % started;
+            // Acquire: pairs with the writer's Release after each ack.
+            let before = self.state(doc).load(Ordering::Acquire);
+            if !settled(before) {
+                std::thread::yield_now();
+                continue;
+            }
+            let since = Instant::now();
+            let got = self.get(doc)?;
+            self.get_lat.push(t, since);
+            if self.state(doc).load(Ordering::Acquire) != before {
+                continue; // rewritten during the read: either answer is allowed
+            }
+            self.verify_get(doc, before, got);
+        }
+        Ok(())
+    }
+
+    fn searcher(&self, t: usize, done: &AtomicBool) -> Result<(), String> {
+        let mut x = self.c.seed ^ (t as u64 + 1) << 24;
+        let mut kind = t as u64;
+        while !done.load(Ordering::Relaxed) {
+            let since = Instant::now();
+            self.search(kind, &mut x, false)?;
+            self.search_lat.push(t, since);
+            kind += 1;
+        }
+        Ok(())
+    }
+
+    /// Trains and installs each Shard's Codebook once it holds enough vectors.
+    fn trainer(&self, done: &AtomicBool) -> Result<(), String> {
+        let per_shard = self.c.docs / self.rigs.len() as u64;
+        let after = u64::from(self.engine.vector.training_sample_vectors).min(per_shard / 2);
+        while !done.load(Ordering::Relaxed)
+            && self.rigs.iter().any(|n| !n.trained.load(Ordering::Relaxed))
+        {
+            for rig in self
+                .rigs
+                .iter()
+                .filter(|n| !n.trained.load(Ordering::Relaxed))
+            {
+                if load(&rig.acked_docs) < after {
+                    continue;
+                }
+                match rig.index.train(&rig.shard, &rig.shard.index_build_pool()) {
+                    Ok(cb) => {
+                        rig.index
+                            .install(&rig.shard, cb)
+                            .map_err(|e| format!("install Codebook: {e}"))?;
+                        rig.trained.store(true, Ordering::Relaxed);
+                    }
+                    // Not projected yet, or the build pool is busy: retry.
+                    Err(VectorError::NotEnoughVectors { .. } | VectorError::BackedOff) => {}
+                    Err(e) => return Err(format!("train Codebook: {e}")),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    /// Waits until every Shard's indexes and visibility generation cover all it committed,
+    /// calling `tick` every `tick_interval` meanwhile.
+    fn settle(&self, tick: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        let deadline = Instant::now() + self.c.settle_timeout;
+        let mut last = Instant::now();
+        for rig in &self.rigs {
+            let committed = rig.shard.committed_seq();
+            loop {
+                let pin = rig.shard.pin();
+                let m = pin.manifest();
+                if m.segment_coverage() >= committed
+                    && m.derived_checkpoints.visibility_seq >= committed
+                {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    return Err(format!(
+                        "indexes reached Seq {} and visibility Seq {} of {committed} within {:?}",
+                        m.segment_coverage(),
+                        m.derived_checkpoints.visibility_seq,
+                        self.c.settle_timeout
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                if last.elapsed() >= self.c.tick_interval {
+                    last = Instant::now();
+                    tick()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes the harness holds besides the per-document model, which the baseline includes.
+    fn harness_bytes(&self) -> u64 {
+        // A BTreeMap entry of two u64s, with node overhead.
+        let entries: usize = self
+            .rigs
+            .iter()
+            .map(|n| n.batches.lock().unwrap().len())
+            .sum();
+        entries as u64 * 32
+    }
+}
+
+fn csv_header() -> String {
+    let mut cols = [
+        "tick",
+        "elapsed_s",
+        "docs_acked",
+        "rewrites_acked",
+        "delete_jobs",
+        "gets",
+        "searches",
+        "committed_seq",
+        "pk_stall_seconds",
+        "get_p99_s",
+        "search_p99_s",
+        "commit_p99_s",
+        "resident_bytes",
+        "harness_bytes",
+        "engine_resident_bytes",
+        "unaccounted_bytes",
+    ]
+    .map(String::from)
+    .to_vec();
+    for p in Pool::ALL {
+        cols.push(format!("pool_{}_bytes", p.name()));
+        cols.push(format!("pool_{}_budget_bytes", p.name()));
+    }
+    cols.join(",")
+}
+
+/// Runs the workload against new Shards under `dir`, writing CSV rows to `csv`.
+pub fn run(
+    fs: Arc<dyn Fs>,
+    dir: &Path,
+    engine: EngineConfig,
+    c: &SoakConfig,
+    telemetry: &Telemetry,
+    csv: &mut dyn Write,
+) -> Result<Report, String> {
+    let started = Instant::now();
+    let w = |e: std::io::Error| e.to_string();
+    writeln!(csv, "{}", csv_header()).map_err(w)?;
+    let budgets: Vec<u64> = Pool::ALL.iter().map(|p| p.budget_bytes(&engine)).collect();
+    // The model is written through before the baseline, so the baseline holds it whole.
+    let state: Vec<AtomicU64> = (0..c.docs).map(|_| AtomicU64::new(0)).collect();
+    let data = Dataset::new(
+        c.seed,
+        c.vocab_size,
+        c.zipf_s,
+        c.vector_dims,
+        c.vector_clusters,
+        SPREAD,
+    );
+    let baseline = resident_bytes().unwrap_or(0);
+    let row0: Vec<String> = csv_header()
+        .split(',')
+        .map(|col| match col {
+            "resident_bytes" => baseline.to_string(),
+            budget if budget.ends_with("_budget_bytes") => {
+                let pool = Pool::ALL
+                    .iter()
+                    .position(|p| col == format!("pool_{}_budget_bytes", p.name()));
+                budgets[pool.expect("every budget column is a pool's")].to_string()
+            }
+            _ => "0".into(),
+        })
+        .collect();
+    writeln!(csv, "{}", row0.join(",")).map_err(w)?;
+
+    let rigs = telemetry.in_scope(|| -> Result<Vec<ShardRig>, String> {
+        record_pool_budgets(&engine);
+        let e = Engine::open(&dir.join("directories"), engine.clone())
+            .map_err(|e| format!("open Engine: {e}"))?;
+        (0..c.shards)
+            .map(|i| {
+                let identity = ShardIdentity {
+                    tenant_id: 1,
+                    collection_id: 1,
+                    shard_id: i + 1,
+                };
+                let root = dir.join(format!("shard-{}", i + 1));
+                let shard = e
+                    .open_shard(Arc::clone(&fs), &root, identity, Arc::new(SystemClock))
+                    .map_err(|e| format!("open Shard {}: {e}", i + 1))?;
+                let defs = vec![
+                    IndexDefinition::text(BODY, AnalyzerConfig::default()),
+                    IndexDefinition::filter(COHORT),
+                ];
+                let searcher = Searcher::new(&shard, defs, &engine).map_err(|e| e.to_string())?;
+                let def = VectorDefinition::new(VECTOR_FIELD, c.vector_dims as u32, Metric::L2);
+                let index = VectorIndex::open(&shard, def, &engine).map_err(|e| e.to_string())?;
+                let mut builders = searcher.builders();
+                builders.push(Arc::new(index.clone()) as Arc<dyn SegmentIndexBuilder>);
+                let deriver =
+                    Deriver::new(&shard, shard.index_build_pool(), builders, engine.clone())
+                        .map_err(|e| e.to_string())?;
+                Ok(ShardRig {
+                    _worker: DerivedWorker::start(deriver, &engine),
+                    shard,
+                    searcher,
+                    index,
+                    batches: Mutex::default(),
+                    acked_docs: AtomicU64::new(0),
+                    trained: AtomicBool::new(false),
+                })
+            })
+            .collect()
+    })?;
+    let soak = Soak {
+        c,
+        engine: &engine,
+        data,
+        rigs,
+        state,
+        next_batch: AtomicU64::new(0),
+        n: Counters::default(),
+        get_lat: Window::new(c.get_threads),
+        search_lat: Window::new(c.search_threads.max(1)),
+        commit_lat: Window::new(c.ingest_threads),
+    };
+    let mut report = Report {
+        engine_budget: engine.memory.engine_budget_bytes,
+        budgets: budgets.clone(),
+        criteria: c.criteria,
+        ..Report::default()
+    };
+    let done = AtomicBool::new(false);
+    let s = &soak;
+    let mut sample = |report: &mut Report| -> Result<(), String> {
+        let snap = telemetry.snapshot();
+        let stall = snap
+            .gauge(metric_names::PK_STALL_SECONDS, &[])
+            .unwrap_or(0.0);
+        report.max_stall_seconds = report.max_stall_seconds.max(stall);
+        let (get_p99, search_p99, commit_p99) = (
+            s.get_lat.drain_p99(),
+            s.search_lat.drain_p99(),
+            s.commit_lat.drain_p99(),
+        );
+        report.max_commit_p99 = report.max_commit_p99.max(commit_p99.unwrap_or(0.0));
+        let resident = resident_bytes().unwrap_or(0);
+        let harness = s.harness_bytes();
+        let engine_resident = resident as i64 - baseline as i64 - harness as i64;
+        let pools: Vec<u64> = Pool::ALL
+            .iter()
+            .map(|p| snap.pool_bytes(*p).unwrap_or(0))
+            .collect();
+        let docs = load(&s.n.docs_acked);
+        let committed: u64 = s.rigs.iter().map(|r| r.shard.committed_seq()).sum();
+        let mut row = vec![
+            (report.samples.len() + 1).to_string(),
+            format!("{:.3}", started.elapsed().as_secs_f64()),
+            docs.to_string(),
+            load(&s.n.rewrites_acked).to_string(),
+            load(&s.n.delete_jobs).to_string(),
+            load(&s.n.gets).to_string(),
+            load(&s.n.searches).to_string(),
+            committed.to_string(),
+            stall.to_string(),
+            get_p99.unwrap_or(0.0).to_string(),
+            search_p99.unwrap_or(0.0).to_string(),
+            commit_p99.unwrap_or(0.0).to_string(),
+            resident.to_string(),
+            harness.to_string(),
+            engine_resident.to_string(),
+            (engine_resident - pools.iter().sum::<u64>() as i64).to_string(),
+        ];
+        for (bytes, budget) in pools.iter().zip(&budgets) {
+            row.push(bytes.to_string());
+            row.push(budget.to_string());
+        }
+        report.samples.push(Sample {
+            docs,
+            engine_resident,
+            pools,
+            get_p99,
+        });
+        writeln!(csv, "{}", row.join(",")).map_err(w)
+    };
+    std::thread::scope(|scope| -> Result<(), String> {
+        let done = &done;
+        let writers: Vec<_> = (0..c.ingest_threads)
+            .map(|t| scope.spawn(move || s.writer(t)))
+            .collect();
+        let others: Vec<_> = (0..c.get_threads)
+            .map(|t| scope.spawn(move || s.reader(t, done)))
+            .chain((0..c.search_threads).map(|t| scope.spawn(move || s.searcher(t, done))))
+            .chain([scope.spawn(move || s.trainer(done))])
+            .collect();
+        let mut last = Instant::now();
+        let mut ticked = Ok(());
+        while ticked.is_ok() && !writers.iter().all(|h| h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(5).min(c.tick_interval));
+            if last.elapsed() >= c.tick_interval {
+                last = Instant::now();
+                ticked = sample(&mut report);
+            }
+        }
+        report.ingest_seconds = started.elapsed().as_secs_f64();
+        let wrote = writers.into_iter().try_for_each(|h| h.join().unwrap());
+        done.store(true, Ordering::Relaxed);
+        let others = others.into_iter().try_for_each(|h| h.join().unwrap());
+        ticked.and(wrote).and(others)
+    })?;
+    soak.settle(&mut || sample(&mut report))?;
+    // Final pass: every document reads back as its last acknowledged version, or as deleted,
+    // and filter checks on random Batches, now that every hit's Batch is acknowledged.
+    let next = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..c.get_threads.max(1))
+            .map(|_| {
+                scope.spawn(|| -> Result<(), String> {
+                    loop {
+                        let d = next.fetch_add(1, Ordering::Relaxed);
+                        if d >= c.docs {
+                            return Ok(());
+                        }
+                        let st = s.state(d).load(Ordering::Acquire);
+                        s.verify_get(d, st, s.get(d)?);
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().try_for_each(|h| h.join().unwrap())
+    })?;
+    let mut x = c.seed ^ 0x5EA4C4;
+    for i in 0..c.final_search_checks {
+        // Every fourth a filter check; the others check their hits.
+        s.search(i, &mut x, true)?;
+    }
+    sample(&mut report)?;
+    let n = &soak.n;
+    Ok(Report {
+        docs_acked: load(&n.docs_acked),
+        rewrites_acked: load(&n.rewrites_acked),
+        delete_jobs: load(&n.delete_jobs),
+        gets: load(&n.gets),
+        misses: load(&n.misses),
+        stale: load(&n.stale),
+        resurrected: load(&n.resurrected),
+        mismatches: load(&n.mismatches),
+        searches: load(&n.searches),
+        search_checked: load(&n.search_checked),
+        search_misses: load(&n.search_misses),
+        search_stale: load(&n.search_stale),
+        unmapped_hits: load(&n.unmapped),
+        phantom_hits: load(&n.phantoms),
+        untrained_shards: soak
+            .rigs
+            .iter()
+            .filter(|r| !r.trained.load(Ordering::Relaxed))
+            .count() as u64,
+        ..report
+    })
+}

@@ -861,9 +861,11 @@ impl Shard {
         Ok(revision)
     }
 
-    /// Whether a completed Delete job of the current visibility generation holds `doc_key`.
+    /// Whether a completed Delete job of the latest published visibility generation holds
+    /// `doc_key`. Not the readers' view, which moves only after a publish: once any pin shows
+    /// a job completed, `get` must not return what it deleted.
     fn deleted_by_job(&self, doc_key: thoth_format::DocKey) -> Result<bool, LogError> {
-        let pin = self.shared.view().pin.clone();
+        let pin = self.pin();
         let m = pin.manifest();
         // Cached as one set over every Seq, under a Segment id none takes.
         let whole = (u64::MAX, 0, u64::MAX);

@@ -1,0 +1,16 @@
+# Gate engine budget of 4 GiB; omitted fields take default.yaml's values.
+memory:
+  engine_budget_bytes: 4294967296     # 4 GiB
+  ingest_bytes: 83886080
+  memtable_bytes: 67108864            # x (1 + memtable_queue_depth)
+  op_cache_bytes: 16777216
+  block_cache_bytes: 1073741824
+  block_dir_cache_bytes: 67108864
+  projection_cache_bytes: 67108864
+  lexicon_cache_bytes: 268435456
+  ann_cache_bytes: 1073741824
+  index_build_worker_bytes: 83886080
+  index_build_workers: 4
+  delete_worker_bytes: 33554432
+  query_bytes: 268435456
+  compaction_bytes: 83886080

@@ -54,3 +54,109 @@ allocations resident until the OS reclaims them, so RSS can exceed the live heap
 `vmmap -summary <pid>` reports the true "Physical footprint". On Linux, RSS is accurate.
 
 A test runs the same workload at small N on every `cargo test` (`tests/ingest_get.rs`).
+
+## soak (the full gate, ADR-0001)
+
+`shards` Shards share one Engine (Batch `b` goes to Shard `b % shards`). Each Shard has a BM25
+index on the text, a filter index on the cohort (the document's Batch number), an IVF/SQ8
+vector index (L2) and a derived worker; its Codebook is trained once the Shard holds
+`vector.training_sample_vectors` documents (or half its share, if fewer).
+
+Documents are generated deterministically from `seed`, the document and its version:
+`payload_bytes` of text drawn from a vocabulary of `vocab_size` synthetic words with Zipf
+exponent `zipf_s`, the cohort and the version in the CBOR payload, and one f32 vector of
+`vector_dims` drawn around one of `vector_clusters` standard-normal centroids (noise 0.5).
+
+`ingest_threads` writers ingest `docs` documents in Batches of `batch_docs`. After every
+`rewrite_every` new Batches a writer rewrites one of its earlier Batches (new version, delete
+or revival per document), and after every `delete_every` it deletes one with a Delete job
+(`cohort == b`), which it then never touches again. Meanwhile `get_threads` readers `get` random
+documents and `search_threads` searchers cycle through BM25 (1 to 3 Zipfian words), ANN (a fresh
+mixture point), hybrid (both) and a filter check (`cohort == b`, every document of the Batch),
+all at `search_top_k` except the filter check.
+
+What is checked, against a model of each document's latest acknowledged mutation and its Seq:
+
+- every `get` returns the latest version, or nothing if deleted (a Delete job's documents count
+  as deleted once its completion is published, and are not judged before);
+- a search hit on a document whose latest mutation the view has both indexed (`indexed_seq`)
+  and consumed (`visibility_seq`) must be that mutation's Put: otherwise it is stale;
+- a filter check returns every such document that is live;
+- after ingest, every Delete job completes and the indexes and the visibility generation catch
+  up with the log (within `settle_timeout`), every document is read once more, and
+  `final_search_checks` searches run, where a hit no acknowledged Batch holds is a phantom.
+
+Pass criteria (`gate_failures`, exit 1 if any fails):
+
+- zero get misses, stale or resurrected gets, mismatches, search misses, stale search hits and
+  phantom hits, and every Shard trained its Codebook (else ANN only ever searched exactly);
+- `pk_directory_stall_seconds` always 0;
+- every pool always within its budget;
+- engine resident memory (resident bytes less the tick-0 baseline, which holds the harness's
+  per-document model, less the harness's Batch maps) always within
+  `memory.engine_budget_bytes + criteria.rss_slack_bytes`;
+- over the second half of the run (by documents), the least-squares growth of each pool stays
+  within `criteria.max_slope_fraction` of its budget, and that of the memory no pool accounts
+  for (engine resident less the pools) within that fraction of the engine budget;
+- the median per-tick `get` p99 of the last quarter of ticks is at most
+  `criteria.max_get_p99_growth` times that of the second quarter.
+
+The commit p99 (per tick, of each writer's appends) is reported, not judged: compare it, and the
+stall, across `shards` (thoth-ng-ds2.16).
+
+Workload YAML (every field optional; unknown fields are errors), with the defaults:
+
+```yaml
+docs: 1000000
+batch_docs: 100
+payload_bytes: 1000
+vector_dims: 1024
+vector_clusters: 64
+vocab_size: 50000
+zipf_s: 1.0
+shards: 1
+ingest_threads: 8
+get_threads: 4
+search_threads: 2
+rewrite_every: 4
+delete_every: 50
+search_top_k: 10
+final_search_checks: 1000
+seed: 42
+tick_interval: 1s
+settle_timeout: 120s
+criteria:
+  rss_slack_bytes: 0
+  max_slope_fraction: 0.05
+  max_get_p99_growth: 2.0
+```
+
+Run the gate at each budget, in release mode, on an empty data directory:
+
+```bash
+cargo build --release -p thoth-bench
+for budget in gate-512m default gate-4g; do
+  ./target/release/thoth-bench \
+    --config thoth-bench/config/$budget.yaml \
+    --workload soak \
+    --workload-config thoth-bench/config/gate-soak.yaml \
+    --data-dir /path/to/empty/dir-$budget \
+    --csv soak-$budget.csv --plot soak-$budget.svg
+done
+```
+
+For the Shard sweep, run the same workload with `shards: 1`, `2`, `4` and `8` (one Engine, so
+one fjall Database and journal) and compare `commit_p99_s` and `pk_stall_seconds` across runs.
+
+The CSV starts with tick 0, the resident baseline, then one row per `tick_interval` (during
+ingest and while the indexes catch up): progress,
+`pk_stall_seconds`, the per-tick p99 of gets, searches and commits, `resident_bytes`,
+`harness_bytes`, `engine_resident_bytes`, `unaccounted_bytes` (negative while pools hold
+reservations not yet touched), and every pool's bytes and budget. `--plot` draws the memory,
+pool, latency and stall columns against `docs_acked` into one SVG (any workload's CSV plots).
+
+Resident bytes are the physical footprint on macOS (`proc_pid_rusage`; `ps` RSS overstates under
+random reads, see above) and `VmRSS` on Linux.
+
+A test runs the workload at small N on one and two Shards on every `cargo test`
+(`tests/soak.rs`); the criteria are tested on hand-made samples (`tests/soak_criteria.rs`).

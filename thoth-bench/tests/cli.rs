@@ -56,6 +56,20 @@ fn the_shipped_default_config_loads() {
 }
 
 #[test]
+fn the_shipped_gate_budgets_load() {
+    for (file, budget) in [
+        ("gate-512m.yaml", 536870912u64),
+        ("gate-4g.yaml", 4294967296),
+    ] {
+        let path = format!("{}/config/{file}", env!("CARGO_MANIFEST_DIR"));
+        let config =
+            thoth_engine::config::EngineConfig::from_yaml(&std::fs::read_to_string(&path).unwrap())
+                .unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(config.memory.engine_budget_bytes, budget, "{file}");
+    }
+}
+
+#[test]
 fn a_missing_config_flag_is_a_usage_error() {
     let out = bench(&[]);
     assert_eq!(out.status.code(), Some(2));
@@ -127,6 +141,56 @@ fn the_ingest_get_workload_writes_a_csv_and_reports_its_reads() {
 }
 
 #[test]
+fn the_soak_workload_writes_a_csv_and_a_plot_and_reports_its_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    // Seals soon, so the indexes catch up quickly after ingest.
+    let config = write_config(
+        &dir,
+        "log:\n  seal_age: 200ms\n  maintenance_interval: 5ms\n",
+    );
+    let workload = dir.path().join("workload.yaml");
+    std::fs::write(
+        &workload,
+        "docs: 60\nbatch_docs: 5\npayload_bytes: 100\nvector_dims: 8\nvocab_size: 100\n\
+         ingest_threads: 2\nget_threads: 1\nsearch_threads: 1\ndelete_every: 0\n\
+         final_search_checks: 8\ntick_interval: 10ms\n",
+    )
+    .unwrap();
+    let csv = dir.path().join("out.csv");
+    let plot = dir.path().join("out.svg");
+    let out = bench(&[
+        "--config",
+        &config,
+        "--workload",
+        "soak",
+        "--workload-config",
+        workload.to_str().unwrap(),
+        "--data-dir",
+        dir.path().join("data").to_str().unwrap(),
+        "--csv",
+        csv.to_str().unwrap(),
+        "--plot",
+        plot.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // At this size only correctness is judged: memory criteria need gate-scale runs.
+    assert!(stderr.contains("soak: 60 docs"), "{stderr}");
+    assert!(
+        stderr.contains("0 misses, 0 stale, 0 resurrected, 0 mismatches")
+            && stderr.contains("0 search misses, 0 stale hits, 0 phantoms"),
+        "{stderr}"
+    );
+    let csv = std::fs::read_to_string(csv).unwrap();
+    assert!(csv.starts_with("tick,elapsed_s,docs_acked,"), "{csv}");
+    let svg = std::fs::read_to_string(plot).unwrap();
+    assert!(
+        svg.starts_with("<svg") && svg.contains("<polyline"),
+        "{svg}"
+    );
+    assert!(svg.contains("pool_memtable_bytes") && svg.contains("get_p99_s"));
+}
+
+#[test]
 fn workload_flags_are_checked() {
     assert_eq!(
         bench(&["--config", "x", "--workload", "nope", "--data-dir", "d"])
@@ -140,5 +204,21 @@ fn workload_flags_are_checked() {
             .code(),
         Some(2),
         "--data-dir is required"
+    );
+    assert_eq!(
+        bench(&[
+            "--config",
+            "x",
+            "--workload",
+            "soak",
+            "--data-dir",
+            "d",
+            "--plot",
+            "p.svg"
+        ])
+        .status
+        .code(),
+        Some(2),
+        "--plot needs --csv"
     );
 }
