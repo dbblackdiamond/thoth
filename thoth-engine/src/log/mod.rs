@@ -407,6 +407,9 @@ struct Prepared {
     frame_lens: Vec<u32>,
     /// PK directory writes, in mutation order: (mutation index, Primary key, is a Put).
     pk_writes: Vec<(usize, Vec<u8>, bool)>,
+    /// A vector the registered definitions refuse (SC7). Decided after the Op id is admitted,
+    /// so a retry of a Batch committed before a registration still gets its Ack.
+    refused: Option<AppendError>,
 }
 
 /// Leads the Op ids of the Batches the engine appends itself (Delete jobs); client Batches
@@ -455,7 +458,8 @@ fn prepare(
         }
     }
     // A vector the field's registered definitions would skip never commits.
-    for m in mutations.iter().filter(|_| !vector_rules.is_empty()) {
+    let mut refused = None;
+    'puts: for m in mutations.iter().filter(|_| !vector_rules.is_empty()) {
         if let RecordBody::Put(p) = m {
             for v in &p.vectors {
                 for &(_, dims) in vector_rules.iter().filter(|(f, _)| *f == v.field_id) {
@@ -466,10 +470,11 @@ fn prepare(
                     } else {
                         continue;
                     };
-                    return Err(AppendError::InvalidVector {
+                    refused = Some(AppendError::InvalidVector {
                         field_id: v.field_id,
                         reason,
                     });
+                    break 'puts;
                 }
             }
         }
@@ -498,6 +503,7 @@ fn prepare(
         frames,
         frame_lens,
         pk_writes,
+        refused,
     })
 }
 
@@ -979,6 +985,11 @@ async fn append_prepared(
             engine.backlog.report();
             engine.ingest.report();
             rx
+        }
+        ops::Admission::Submit(_) if prepared.refused.is_some() => {
+            let refused = prepared.refused.expect("checked");
+            shared.ops.resolve(&prepared.op_id, &Err(refused.clone()));
+            return Err(refused);
         }
         ops::Admission::Submit(rx) => {
             let op_id = prepared.op_id.clone();

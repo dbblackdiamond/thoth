@@ -194,6 +194,9 @@ pub struct Deriver {
     made: BTreeMap<u64, Arc<dyn SegmentIndexBuilder>>,
     /// Shared by the text and filter builders it makes.
     build_metrics: Arc<crate::search::build::BuildMetrics>,
+    /// Definitions whose builder could not be made, logged once each: skipped, so one bad
+    /// definition never stops the others.
+    unbuildable: std::collections::BTreeSet<u64>,
     /// This step's builders: given and made, for the definitions the schema has not retired.
     builders: Vec<Arc<dyn SegmentIndexBuilder>>,
     pool: IndexBuildPool,
@@ -277,6 +280,7 @@ impl Deriver {
             config,
             given: builders,
             made: BTreeMap::new(),
+            unbuildable: Default::default(),
             build_metrics: Arc::new(crate::search::build::BuildMetrics::new()),
             builders: Vec::new(),
             pool,
@@ -316,7 +320,7 @@ impl Deriver {
                 "Projections cover Seq {projected} but Segments {covered}"
             )));
         }
-        self.schedule(&shared, m)?;
+        self.schedule(&shared, m);
         // Cheap and needs no worker's share: no file is written.
         let retired: Vec<u64> = m
             .schema
@@ -380,7 +384,7 @@ impl Deriver {
     }
 
     /// This step's builders, in the schema's order after the given ones.
-    fn schedule(&mut self, shared: &Arc<Shared>, m: &Manifest) -> Result<(), DerivedError> {
+    fn schedule(&mut self, shared: &Arc<Shared>, m: &Manifest) {
         let retired = |id: u64| m.schema.index(id).is_some_and(|i| i.retired);
         let mut builders: Vec<Arc<dyn SegmentIndexBuilder>> = self
             .given
@@ -397,17 +401,27 @@ impl Deriver {
             }
             let b = match self.made.get(&i.definition_id) {
                 Some(b) => Arc::clone(b),
-                None => {
-                    let b = self.make(shared, m, i)?;
-                    self.made.insert(i.definition_id, Arc::clone(&b));
-                    b
-                }
+                None => match self.make(shared, m, i) {
+                    Ok(b) => {
+                        self.made.insert(i.definition_id, Arc::clone(&b));
+                        b
+                    }
+                    Err(error) => {
+                        if self.unbuildable.insert(i.definition_id) {
+                            tracing::error!(
+                                %error,
+                                definition_id = i.definition_id,
+                                "an Index definition cannot be built; drop it"
+                            );
+                        }
+                        continue;
+                    }
+                },
             };
             builders.push(b);
         }
         self.made.retain(|id, _| !retired(*id));
         self.builders = builders;
-        Ok(())
     }
 
     fn make(
@@ -899,9 +913,12 @@ impl Deriver {
 impl Deriver {
     /// Feeds every Rowset entry of `s` to `add`, with a Put that holds only what `input`
     /// reads, taken from the Segment's Projections: a backfill never reads the Packs, so
-    /// canonical compaction changes nothing for it. An invalid vector row is read from its
-    /// canonical record, and one compaction dropped is dead and holds nothing; an invalid field
-    /// row (the key twice) holds nothing, as for every definition.
+    /// canonical compaction changes nothing for it. A Revision compaction dropped is fed as
+    /// holding nothing, as the Pack path feeds it: it is looked for in the Packs only when the
+    /// visibility generation excludes it, since compaction drops only what it excludes (a
+    /// dropped one whose exclusion is still deferred is visible, and fed as projected). An
+    /// invalid vector row is read from its canonical record; an invalid field row (the key
+    /// twice) holds nothing, as for every definition.
     fn read_projected(
         &self,
         shared: &Shared,
@@ -944,6 +961,14 @@ impl Deriver {
                 payload_encoding: PayloadEncoding::Cbor,
                 payload: empty.clone(),
             };
+            let v = &m.visibility;
+            let segment = Some((s.segment_id, s.first_seq, s.last_seq));
+            if shared.excludes(m, &[&v.direct, &v.jobs], &v.deferred, segment, key.put_seq)?
+                && shared.read_put_in(m, key)?.is_none()
+            {
+                add(o, key, &put)?;
+                continue;
+            }
             match input {
                 BuildInput::Field(f) => {
                     let row = fields.as_ref().and_then(|p| p.get(key.put_seq));
