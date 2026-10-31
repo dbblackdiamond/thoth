@@ -74,8 +74,8 @@ pub struct SoakConfig {
 pub struct Criteria {
     /// Engine resident memory may exceed `memory.engine_budget_bytes` by this much.
     pub rss_slack_bytes: u64,
-    /// Over the second half of the run, a pool may grow by this fraction of its budget, and
-    /// memory no pool accounts for by this fraction of the engine budget.
+    /// Over the second half of the run, a reservation pool may grow by this fraction of its
+    /// budget, and memory no pool accounts for by this fraction of the engine budget.
     pub max_slope_fraction: f64,
     /// The median per-tick `get` p99 of the last quarter of ticks may be this many times that
     /// of the second quarter.
@@ -202,22 +202,43 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// Least-squares growth of `y` across the docs `samples` span; `None` below 4 samples.
+/// Windows of the upper envelope [`growth`] fits.
+const ENVELOPE_WINDOWS: usize = 8;
+
+/// Least-squares growth, across the docs `samples` span, of the upper envelope of `y`: its
+/// maximum in each of [`ENVELOPE_WINDOWS`] runs of ticks, at the run's last docs, so a sawtooth
+/// whose peaks stay level (rotating memtables, reservations) does not grow. `None` below
+/// [`ENVELOPE_WINDOWS`] ticks.
 fn growth(samples: &[&Sample], y: impl Fn(&Sample) -> f64) -> Option<f64> {
-    if samples.len() < 4 {
+    if samples.len() < ENVELOPE_WINDOWS {
         return None;
     }
-    let n = samples.len() as f64;
-    let mx = samples.iter().map(|s| s.docs as f64).sum::<f64>() / n;
-    let my = samples.iter().map(|s| y(s)).sum::<f64>() / n;
+    let points: Vec<(f64, f64)> = samples
+        .chunks(samples.len().div_ceil(ENVELOPE_WINDOWS))
+        .map(|w| {
+            let peak = w.iter().map(|s| y(s)).fold(f64::MIN, f64::max);
+            (w.last().unwrap().docs as f64, peak)
+        })
+        .collect();
+    let n = points.len() as f64;
+    let mx = points.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = points.iter().map(|p| p.1).sum::<f64>() / n;
     let (mut cov, mut var) = (0.0, 0.0);
-    for s in samples {
-        let dx = s.docs as f64 - mx;
-        cov += dx * (y(s) - my);
-        var += dx * dx;
+    for (x, y) in &points {
+        cov += (x - mx) * (y - my);
+        var += (x - mx) * (x - mx);
     }
     let span = samples.last()?.docs - samples.first()?.docs;
     (var > 0.0).then(|| cov / var * span as f64)
+}
+
+/// Pools whose bytes are reservations and buffers, judged by slope. The LRU caches fill to
+/// their budgets by design; only their cap is judged.
+fn judged_by_slope(p: Pool) -> bool {
+    matches!(
+        p,
+        Pool::Ingest | Pool::Memtable | Pool::IndexBuild | Pool::DeleteWorker | Pool::Compaction
+    )
 }
 
 impl Report {
@@ -261,12 +282,15 @@ impl Report {
                 ));
             }
         }
-        // Slopes over the second half: caches fill during the first.
+        // Slopes over the second half, past the warm-up.
         let last = self.samples.last().map_or(0, |s| s.docs);
         let half: Vec<&Sample> = self.samples.iter().filter(|s| s.docs * 2 >= last).collect();
         let span = half.last().map_or(0, |s| s.docs) - half.first().map_or(0, |s| s.docs);
         let frac = self.criteria.max_slope_fraction;
         for (i, &budget) in self.budgets.iter().enumerate() {
+            if !judged_by_slope(Pool::ALL[i]) {
+                continue;
+            }
             if let Some(g) = growth(&half, |s| s.pools[i] as f64) {
                 if g > frac * budget as f64 {
                     out.push(format!(

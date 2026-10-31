@@ -104,6 +104,9 @@ pub(crate) struct Caches {
     /// Each vector Index definition's newest Codebook, keyed by `(cache tag, definition id)`:
     /// `memory.ann_cache_bytes`.
     pub codebooks: Lru<(u64, u64), thoth_format::Codebook>,
+    /// Each Segment's excluded put_seqs per visibility generation, keyed by
+    /// `(cache tag, generation, segment id, deferred horizon)`: `memory.query_bytes`.
+    pub exclusions: Lru<(u64, u64, u64, u64), super::view::Excluded>,
 }
 
 impl Caches {
@@ -135,6 +138,10 @@ impl Caches {
                 config.memory.ann_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
             ),
+            exclusions: Lru::new(
+                config.memory.query_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Query.name()),
+            ),
         }
     }
 
@@ -146,6 +153,7 @@ impl Caches {
         self.projections.retain(|k| k.0 != tag);
         self.lexicons.retain(|k| k.0 != tag);
         self.codebooks.retain(|k| k.0 != tag);
+        self.exclusions.retain(|k| k.0 != tag);
     }
 
     /// Drops one Shard's entries for `pack_ids`, closing their handles, so a replaced Pack's
