@@ -118,11 +118,15 @@ A Revision's `u32` position within one Rowset. Meaningful only together with its
 _Avoid_: Doc id, row number, physical position
 
 **Index definition**:
-One indexable interpretation of one field: `(field, index kind, definition hash)`. Has its own lifecycle and coverage.
+One indexable interpretation of one field: `(field, index kind, definition hash)`. Has its own lifecycle and coverage: Registered, Backfilling, Active (every Segment carries it), Retired.
 _Avoid_: Index (when the generation is meant), mapping
 
 **Backfill**:
 Building a new or changed Index definition over existing Rowsets from Projections, while the previous definition keeps serving.
+
+**Schema**:
+A Shard's active fields and registered Index definitions, kept in its manifest.
+_Avoid_: Mapping
 _Avoid_: Reindex, rebuild (reserved for merges)
 
 **Analyzer**:

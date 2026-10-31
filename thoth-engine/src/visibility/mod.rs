@@ -834,7 +834,7 @@ impl VisibilityWorker {
         let searcher = self
             .searcher
             .as_ref()
-            .filter(|s| s.filter_definitions(&filter).is_ok());
+            .filter(|s| s.filter_ready(m, &filter));
         if let Some(searcher) = searcher {
             indexed_to = m.segment_coverage().min(cut);
             // shortcut: each chunk evaluates the filter on every Segment again; resuming

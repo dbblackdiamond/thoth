@@ -493,7 +493,7 @@ fn multi_field_scores_sum_per_field_bm25_with_boosts() {
 }
 
 #[test]
-fn queries_are_validated_and_uncovered_segments_are_reported() {
+fn queries_are_validated_and_unready_definitions_are_reported() {
     let h = harness_with(search_config(64));
     let shard = h.open_real();
     let s = searcher(&h, &shard);
@@ -562,7 +562,7 @@ fn queries_are_validated_and_uncovered_segments_are_reported() {
         .is_empty());
     // Only stop words: nothing to score.
     assert!(search_body(&s, &shard, "the and of").is_empty());
-    // A definition registered after the Segment was built does not cover it.
+    // A definition registered after the Segment was built is not ready until backfilled.
     let mut defs = definitions();
     defs.push(IndexDefinition::text(9, AnalyzerConfig::default()));
     let later = Searcher::new(&shard, defs, &h.config).unwrap();
@@ -571,7 +571,7 @@ fn queries_are_validated_and_uncovered_segments_are_reported() {
             &shard.search_view(),
             &q(Some(text_query("fox", &[(9, 1.0)])), None, 1)
         ),
-        Err(SearchError::NotCovered { .. })
+        Err(SearchError::IndexNotReady { field_id: 9, .. })
     ));
     assert!(Searcher::new(
         &shard,
