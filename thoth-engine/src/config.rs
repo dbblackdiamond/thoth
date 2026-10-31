@@ -280,6 +280,11 @@ pub struct VisibilityConfig {
     /// resolve and compaction never drops anything.
     #[serde(with = "humantime_serde")]
     pub interval: Duration,
+    /// How long a Delete job whose filter the indexes answer waits for the Segments to cover
+    /// more of its Seqs before resolving the rest from the payloads: a lagging Deriver costs
+    /// the job a wait, not a read of every unindexed Put. Zero reads them at once.
+    #[serde(with = "humantime_serde")]
+    pub index_wait: Duration,
 }
 
 impl Default for VisibilityConfig {
@@ -290,6 +295,7 @@ impl Default for VisibilityConfig {
             delete_chunk_keys: 10_000,
             run_block_keys: 1024,
             interval: Duration::from_millis(20),
+            index_wait: Duration::from_secs(30),
         }
     }
 }

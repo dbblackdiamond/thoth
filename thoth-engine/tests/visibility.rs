@@ -1308,3 +1308,103 @@ fn a_callers_worker_and_the_shards_take_turns() {
     let live: BTreeSet<DocKey> = all.iter().filter(|(_, c)| *c).map(|(k, _)| *k).collect();
     assert_eq!(visible(&shard, all.iter().map(|(k, _)| *k)), live);
 }
+
+/// A Shard whose filter definitions are indexed through four Batches, with a red document
+/// sealed after them that no Segment covers yet, a Delete job on red submitted, and Delete
+/// jobs waiting up to `index_wait` for the indexes.
+fn lagging_index(index_wait: std::time::Duration) -> (Setup, Arc<ReadCountingFs>) {
+    let mut c = config();
+    c.visibility.index_wait = index_wait;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let fs = Arc::new(ReadCountingFs::default());
+    let shard = h.open(fs.clone());
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    for b in 0..4 {
+        let docs = (0..6)
+            .map(|i| doc(&format!("pk-{b}-{i}"), ["red", "blue"][i % 2]))
+            .collect();
+        append(&t.shard, &format!("b{b}"), docs).unwrap();
+    }
+    t.index();
+    append(&t.shard, "tail", vec![doc("pk-tail", "red")]).unwrap();
+    seal_now(&t.h, &t.shard);
+    t.submit(1, &red());
+    (t, fs)
+}
+
+fn deleted_every_red(t: &Setup) {
+    assert!(
+        t.shard.get(b"pk-tail").unwrap().is_none(),
+        "the tail's match"
+    );
+    for b in 0..4 {
+        for i in 0..6 {
+            let got = t.shard.get(format!("pk-{b}-{i}").as_bytes()).unwrap();
+            assert_eq!(got.is_none(), i % 2 == 0, "pk-{b}-{i}");
+        }
+    }
+}
+
+/// While the Deriver lags, a Delete job whose filter the indexes answer resolves the covered
+/// Segments, then waits for the rest instead of reading every unindexed Put's payload
+/// (ds2.49); once the Segments cover its cut it completes from the indexes alone.
+#[test]
+fn a_delete_job_waits_for_the_indexes_instead_of_reading_unindexed_payloads() {
+    let (t, fs) = lagging_index(std::time::Duration::from_secs(3600));
+    let packs = t.h.root.join("docs").join("segments");
+    let mut w = t.worker();
+    let submitted = t.shard.committed_seq();
+    let consumed = |t: &Setup| t.shard.pin().manifest().derived_checkpoints.visibility_seq;
+    while consumed(&t) < submitted {
+        w.step(&t.shard).unwrap();
+    }
+    // From here only a payload read of the sealed tail would read a Pack.
+    let read = fs.bytes_read_under(&packs);
+    let mut steps = Vec::new();
+    while !matches!(steps.last(), Some(VisibilityStep::Waiting { .. })) {
+        steps.push(w.step(&t.shard).unwrap());
+        assert!(steps.len() < 100, "{steps:?}");
+    }
+    assert_eq!(
+        fs.bytes_read_under(&packs),
+        read,
+        "no payload read while waiting: {steps:?}"
+    );
+    assert_eq!(t.shard.pin().manifest().visibility.pending_jobs.len(), 1);
+    assert_eq!(
+        w.step(&t.shard).unwrap(),
+        VisibilityStep::Waiting { job_id: 1 }
+    );
+    t.index();
+    run(&mut w, &t.shard);
+    assert!(t
+        .shard
+        .pin()
+        .manifest()
+        .visibility
+        .completed_jobs
+        .contains(&1));
+    deleted_every_red(&t);
+}
+
+/// A Deriver that covers nothing more for `index_wait` (paused, or not running) leaves the job
+/// to the payloads, so it still completes.
+#[test]
+fn a_delete_job_reads_the_payloads_once_the_indexes_stop_advancing() {
+    let wait = std::time::Duration::from_secs(30);
+    let (t, _) = lagging_index(wait);
+    let mut w = t.worker();
+    while w.step(&t.shard).unwrap() != (VisibilityStep::Waiting { job_id: 1 }) {}
+    t.h.clock.advance(wait);
+    run(&mut w, &t.shard);
+    assert!(t
+        .shard
+        .pin()
+        .manifest()
+        .visibility
+        .completed_jobs
+        .contains(&1));
+    deleted_every_red(&t);
+}

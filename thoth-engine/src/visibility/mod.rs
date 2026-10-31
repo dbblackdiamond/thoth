@@ -117,6 +117,11 @@ pub enum VisibilityStep {
         job_id: u64,
         reason: String,
     },
+    /// The job's next matches are in Seqs no Segment covers yet: it waits for the Deriver
+    /// (`visibility.index_wait`).
+    Waiting {
+        job_id: u64,
+    },
     Idle,
 }
 
@@ -358,6 +363,9 @@ pub struct VisibilityWorker {
     next_run: u64,
     /// Identifies the Shard the worker was opened on.
     store: Arc<crate::manifest::ManifestStore>,
+    /// The job waiting for the indexes, the coverage it saw, and since when (Shard clock, ms)
+    /// coverage has not advanced.
+    waiting: Option<(u64, u64, u64)>,
 }
 
 impl VisibilityWorker {
@@ -413,6 +421,7 @@ impl VisibilityWorker {
             header,
             next_run,
             store: Arc::clone(&h.shared.manifests),
+            waiting: None,
         };
         w.recover(&h.shared, m.derived_checkpoints.visibility_seq)?;
         Ok(w)
@@ -784,6 +793,19 @@ impl VisibilityWorker {
         Ok(VisibilityStep::Consolidated)
     }
 
+    /// Whether `job` should keep waiting for the Segments, which cover it through
+    /// `indexed_to`: until they stop covering more for `visibility.index_wait`.
+    fn still_waiting(&mut self, shared: &Shared, job: &PendingJob, indexed_to: u64) -> bool {
+        let now = shared.clock.now_ms();
+        let since = match self.waiting {
+            Some((id, seen, since)) if id == job.job_id && seen >= indexed_to => since,
+            _ => now,
+        };
+        self.waiting = Some((job.job_id, indexed_to, since));
+        std::time::Duration::from_millis(now.saturating_sub(since))
+            < self.config.visibility.index_wait
+    }
+
     /// Appends the next chunk of `job`'s resolved keys, or its completion.
     fn resolve(
         &mut self,
@@ -858,7 +880,12 @@ impl VisibilityWorker {
                 }
             }
         }
-        if keys.len() < limit && indexed_to < cut {
+        let wait =
+            searcher.is_some() && indexed_to < cut && self.still_waiting(shared, job, indexed_to);
+        if keys.is_empty() && wait {
+            return Ok(VisibilityStep::Waiting { job_id: job.job_id });
+        }
+        if keys.len() < limit && indexed_to < cut && !wait {
             // The Seqs no Segment covers (a lagging or paused Deriver, or no filter index at
             // all): every Put's payload, in order, never past the cut.
             shared.replay(
@@ -949,7 +976,7 @@ pub(crate) fn background(
             Ok(Ok(step)) => {
                 failed_in_a_row = 0;
                 wait = match step {
-                    VisibilityStep::Idle => interval,
+                    VisibilityStep::Idle | VisibilityStep::Waiting { .. } => interval,
                     _ => Duration::ZERO,
                 };
                 continue;

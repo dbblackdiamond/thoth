@@ -28,6 +28,7 @@ segments:
 visibility:
   consolidate_at_runs: 8
   interval: 20ms                      # background worker poll when idle; 0s disables it
+  index_wait: 30s                     # a Delete job waits this long for stalled indexes, then reads payloads
 vector:
   ivf_list_count: 256
   nprobe: 16
