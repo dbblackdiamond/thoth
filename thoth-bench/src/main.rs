@@ -5,17 +5,25 @@
 //! `thoth-bench --config <engine.yaml> --workload ingest-get --data-dir <dir>
 //! [--workload-config <workload.yaml>] [--csv <out.csv>]` runs the ingest + get gate workload
 //! (see README.md), writing one CSV row per tick, and fails if any read was wrong.
+//!
+//! `thoth-bench --config <engine.yaml> --workload soak --data-dir <dir>
+//! [--workload-config <workload.yaml>] [--csv <out.csv> [--plot <out.svg>]]` runs the full gate
+//! soak (see README.md) and fails unless every pass criterion holds.
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 use thoth_bench::ingest_get::{self, IngestGetConfig};
+use thoth_bench::plot;
+use thoth_bench::soak::{self, SoakConfig};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::RealFs;
 use thoth_engine::telemetry::{record_pool_budgets, Telemetry};
 
 const USAGE: &str = "usage: thoth-bench --config <engine.yaml> [--ticks N] [--interval-ms MS]
        thoth-bench --config <engine.yaml> --workload ingest-get --data-dir <dir> \
-[--workload-config <workload.yaml>] [--csv <out.csv>]";
+[--workload-config <workload.yaml>] [--csv <out.csv>]
+       thoth-bench --config <engine.yaml> --workload soak --data-dir <dir> \
+[--workload-config <workload.yaml>] [--csv <out.csv> [--plot <out.svg>]]";
 
 struct Args {
     config: String,
@@ -25,6 +33,7 @@ struct Args {
     workload_config: Option<String>,
     data_dir: Option<String>,
     csv: Option<String>,
+    plot: Option<String>,
 }
 
 /// Exit 2: bad command line. Exit 1: the run itself failed.
@@ -36,6 +45,7 @@ enum Failure {
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
     let (mut config, mut ticks, mut interval_ms) = (None, 1u64, 1000u64);
     let (mut workload, mut workload_config, mut data_dir, mut csv) = (None, None, None, None);
+    let mut plot = None;
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -53,16 +63,20 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
             "--workload-config" => workload_config = Some(value()?),
             "--data-dir" => data_dir = Some(value()?),
             "--csv" => csv = Some(value()?),
+            "--plot" => plot = Some(value()?),
             _ => return Err(Failure::Usage(format!("unknown argument {flag}"))),
         }
     }
     let config = config.ok_or_else(|| Failure::Usage("--config is required".into()))?;
     match workload.as_deref() {
-        None | Some("ingest-get") => {}
+        None | Some("ingest-get" | "soak") => {}
         Some(w) => return Err(Failure::Usage(format!("unknown workload {w}"))),
     }
     if workload.is_some() && data_dir.is_none() {
         return Err(Failure::Usage("--workload needs --data-dir".into()));
+    }
+    if plot.is_some() && csv.is_none() {
+        return Err(Failure::Usage("--plot needs --csv".into()));
     }
     Ok(Args {
         config,
@@ -72,6 +86,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
         workload_config,
         data_dir,
         csv,
+        plot,
     })
 }
 
@@ -88,8 +103,11 @@ fn run(args: Args) -> Result<(), Failure> {
         .map_err(|e| Failure::Run(e.to_string()))?;
     record_pool_budgets(&config);
     tracing::info!(config = %args.config, budget = config.memory.engine_budget_bytes, "bench started");
-    if args.workload.is_some() {
-        return run_ingest_get(args, config, &telemetry);
+    match args.workload.as_deref() {
+        Some("soak") => return run_soak(args, config, &telemetry),
+        // parse_args admits only ingest-get besides soak.
+        Some(_) => return run_ingest_get(args, config, &telemetry),
+        None => {}
     }
     for tick in 1..=args.ticks {
         if tick > 1 {
@@ -107,12 +125,7 @@ fn run_ingest_get(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Re
             .map_err(|e| Failure::Run(format!("{path}: {e}")))?,
         None => IngestGetConfig::default(),
     };
-    let mut csv: Box<dyn std::io::Write> = match &args.csv {
-        Some(path) => Box::new(std::io::BufWriter::new(
-            std::fs::File::create(path).map_err(|e| Failure::Run(format!("{path}: {e}")))?,
-        )),
-        None => Box::new(std::io::stdout()),
-    };
+    let mut csv = csv_out(&args)?;
     let dir = std::path::PathBuf::from(args.data_dir.expect("checked by parse_args"));
     let report = ingest_get::run(
         Arc::new(RealFs),
@@ -138,6 +151,74 @@ fn run_ingest_get(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Re
         report.mismatches
     );
     let failures = report.gate_failures();
+    if !failures.is_empty() {
+        return Err(Failure::Run(format!(
+            "gate failed: {}",
+            failures.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn csv_out(args: &Args) -> Result<Box<dyn std::io::Write>, Failure> {
+    Ok(match &args.csv {
+        Some(path) => Box::new(std::io::BufWriter::new(
+            std::fs::File::create(path).map_err(|e| Failure::Run(format!("{path}: {e}")))?,
+        )),
+        None => Box::new(std::io::stdout()),
+    })
+}
+
+fn run_soak(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(), Failure> {
+    let workload = match &args.workload_config {
+        Some(path) => {
+            SoakConfig::from_yaml(&read(path)?).map_err(|e| Failure::Run(format!("{path}: {e}")))?
+        }
+        None => SoakConfig::default(),
+    };
+    let mut csv = csv_out(&args)?;
+    let dir = std::path::PathBuf::from(args.data_dir.as_deref().expect("checked by parse_args"));
+    let r = soak::run(
+        Arc::new(RealFs),
+        &dir,
+        config,
+        &workload,
+        telemetry,
+        &mut *csv,
+    )
+    .map_err(Failure::Run)?;
+    csv.flush().map_err(|e| Failure::Run(e.to_string()))?;
+    drop(csv);
+    if let (Some(csv_path), Some(out)) = (&args.csv, &args.plot) {
+        let svg =
+            plot::svg(&read(csv_path)?).map_err(|e| Failure::Run(format!("{csv_path}: {e}")))?;
+        std::fs::write(out, svg).map_err(|e| Failure::Run(format!("{out}: {e}")))?;
+    }
+    eprintln!(
+        "soak: {} docs, {} rewrites and {} Delete jobs in {:.1} s ({:.0} docs/s) on {} Shards, \
+         commit p99 up to {:.3} s; {} gets: {} misses, {} stale, {} resurrected, {} mismatches; \
+         {} searches, {} documents checked: {} search misses, {} stale hits, {} phantoms \
+         ({} hits on Batches not acknowledged yet)",
+        r.docs_acked,
+        r.rewrites_acked,
+        r.delete_jobs,
+        r.ingest_seconds,
+        r.docs_acked as f64 / r.ingest_seconds.max(1e-9),
+        workload.shards,
+        r.max_commit_p99,
+        r.gets,
+        r.misses,
+        r.stale,
+        r.resurrected,
+        r.mismatches,
+        r.searches,
+        r.search_checked,
+        r.search_misses,
+        r.search_stale,
+        r.phantom_hits,
+        r.unmapped_hits,
+    );
+    let failures = r.gate_failures();
     if !failures.is_empty() {
         return Err(Failure::Run(format!(
             "gate failed: {}",

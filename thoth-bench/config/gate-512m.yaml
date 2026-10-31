@@ -1,0 +1,17 @@
+# Gate engine budget of 512 MiB; omitted fields take default.yaml's values. The four pools that
+# hold a whole block stay at 80 MiB (thoth-ng-ds2.13 lifts that floor); the caches shrink.
+memory:
+  engine_budget_bytes: 536870912     # 512 MiB
+  ingest_bytes: 83886080
+  memtable_bytes: 16777216            # x (1 + memtable_queue_depth)
+  op_cache_bytes: 8388608
+  block_cache_bytes: 83886080
+  block_dir_cache_bytes: 8388608
+  projection_cache_bytes: 8388608
+  lexicon_cache_bytes: 33554432
+  ann_cache_bytes: 33554432
+  index_build_worker_bytes: 83886080
+  index_build_workers: 1
+  delete_worker_bytes: 16777216
+  query_bytes: 33554432
+  compaction_bytes: 83886080

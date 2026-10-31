@@ -4,6 +4,7 @@
 //! the latest acknowledged version of its document, and a final pass reads them all. Each tick
 //! appends one CSV row of engine metrics, budgets and process RSS; tick 0 is taken before the
 //! Shard opens, as the RSS baseline.
+use crate::dataset::splitmix;
 use serde::Deserialize;
 use std::io::Write;
 use std::path::Path;
@@ -122,13 +123,6 @@ impl Report {
         }
         out
     }
-}
-
-fn splitmix(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 fn pk(doc: u64) -> Vec<u8> {
@@ -268,6 +262,8 @@ pub fn run(
 ) -> Result<Report, String> {
     let started = Instant::now();
     writeln!(csv, "{}", csv_header()).map_err(|e| e.to_string())?;
+    // The model is written through before the baseline, so the baseline holds it whole.
+    let state: Vec<Doc> = (0..c.docs).map(|_| Doc(AtomicU64::new(0))).collect();
     // Tick 0: the RSS baseline before the Shard opens.
     let baseline = [
         "0".to_string(),
@@ -299,7 +295,6 @@ pub fn run(
     let batches = c.docs.div_ceil(c.batch_docs);
     let docs_of = |b: u64| b * c.batch_docs..((b + 1) * c.batch_docs).min(c.docs);
     let next_batch = AtomicU64::new(0);
-    let state: Vec<Doc> = (0..c.docs).map(|_| Doc(AtomicU64::new(0))).collect();
     let docs_acked = AtomicU64::new(0);
     let rewrites_acked = AtomicU64::new(0);
     let done = std::sync::atomic::AtomicBool::new(false);
