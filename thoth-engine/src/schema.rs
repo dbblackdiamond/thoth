@@ -27,7 +27,7 @@ use crate::log::{LogError, Shard};
 use crate::manifest::{Manifest, ManifestError};
 use crate::search::{IndexDefinition, IndexKind};
 use serde::{Deserialize, Serialize};
-use thoth_format::limits::MAX_ACTIVE_FIELDS;
+use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_VECTOR_DIMS};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schema {
@@ -116,6 +116,11 @@ impl Schema {
                     return Ok(());
                 }
                 if let IndexKind::Vector { dims, .. } = definition.kind {
+                    if dims == 0 || dims as usize > MAX_VECTOR_DIMS {
+                        return Err(format!(
+                            "{dims} dimensions; a vector definition has 1..={MAX_VECTOR_DIMS}"
+                        ));
+                    }
                     // Ingest refuses a vector any registered definition of its field refuses.
                     let other = self.live().find(|i| {
                         i.definition.field_id == definition.field_id

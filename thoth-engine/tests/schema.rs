@@ -53,8 +53,13 @@ fn doc(i: usize) -> RecordBody {
 
 /// Sealed Packs `rounds` of 8 documents each, two of them upserts of the round before's.
 fn ingest(h: &Harness, shard: &Shard, rounds: std::ops::Range<usize>) {
+    ingest_keys(h, shard, rounds, 6);
+}
+
+/// Sealed Packs `rounds` of 8 documents each, the keys of round `r` from `r * stride`.
+fn ingest_keys(h: &Harness, shard: &Shard, rounds: std::ops::Range<usize>, stride: usize) {
     for r in rounds {
-        let batch = (0..8).map(|i| doc(r * 6 + i)).collect();
+        let batch = (0..8).map(|i| doc(r * stride + i)).collect();
         append(shard, &format!("op-{r}"), batch).unwrap();
         seal_now(h, shard);
     }
@@ -114,7 +119,9 @@ fn a_definition_added_online_is_backfilled_from_projections_and_serves_once_acti
         &h.config,
     )
     .unwrap();
-    ingest(&h, &shard, 0..3);
+    // No dead Revisions: a backfill then never reads a Pack (it checks the Packs only for
+    // Revisions the visibility generation excludes).
+    ingest_keys(&h, &shard, 0..3, 8);
     let mut d = deriver_for(&h, &shard, &s);
     derive_all(&mut d, &shard);
     let segments = shard.pin().manifest().segments.len();
@@ -163,6 +170,37 @@ fn a_definition_added_online_is_backfilled_from_projections_and_serves_once_acti
         s.search(&shard.search_view(), &title_query("fox")),
         Err(SearchError::IndexNotReady { .. })
     ));
+    // The filter covers no Segment yet: a partial search matches nothing, and says so.
+    let red = Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text("red".into()),
+    };
+    let by_tag = Query {
+        filter: Some(red.clone()),
+        top_k: 100,
+        ..Default::default()
+    };
+    let partial = s.search_partial(&shard.search_view(), &by_tag).unwrap();
+    assert!(partial.hits.is_empty() && partial.incomplete);
+    // A hybrid partial search too, though the vector clause itself is complete.
+    let vectors = thoth_engine::vector::VectorIndex::open(
+        &shard,
+        thoth_engine::vector::VectorDefinition::new(DENSE, 4, Metric::L2),
+        &h.config,
+    )
+    .unwrap();
+    let hybrid = Query {
+        vector: Some(thoth_engine::search::VectorQuery {
+            index: vectors,
+            vector: vec![0.0; 4],
+        }),
+        ..title_query("fox")
+    };
+    assert!(
+        s.search_partial(&shard.search_view(), &hybrid)
+            .unwrap()
+            .incomplete
+    );
 
     let backfills = steps(&mut d);
     assert_eq!(backfills.len(), 2 * segments - 1, "{backfills:?}");
@@ -181,10 +219,6 @@ fn a_definition_added_online_is_backfilled_from_projections_and_serves_once_acti
     let want = bm25_reference(&shard, &h.config, &title_query("fox").text.unwrap());
     assert!(!want.is_empty());
     assert_matches_reference(&got.hits, &want, "backfilled BM25");
-    let red = Filter::Eq {
-        field_id: TAG,
-        value: FilterValue::Text("red".into()),
-    };
     let got = s
         .search(
             &shard.search_view(),
@@ -198,7 +232,7 @@ fn a_definition_added_online_is_backfilled_from_projections_and_serves_once_acti
     assert_eq!(keys(&got), filter_reference(&shard, Some(&red)));
 
     // New Segments carry it from the start.
-    ingest(&h, &shard, 3..4);
+    ingest_keys(&h, &shard, 3..4, 8);
     let built = steps(&mut d);
     assert!(matches!(built[..], [Step::Built { .. }]), "{built:?}");
     assert_eq!(state(&shard, title), IndexState::Active);
@@ -307,6 +341,12 @@ fn a_dropped_index_and_an_orphaned_field_stop_serving_at_once_and_can_come_back(
             definitions: vec![tag]
         }]
     );
+    let live = IndexDefinition::filter(NUM).definition_id();
+    let r = shard.publish(thoth_engine::manifest::ManifestDelta {
+        remove_indexes: vec![live],
+        ..Default::default()
+    });
+    assert!(r.is_err(), "only a retired definition's entries leave");
     assert!(matches!(
         shard.drop_index(12345),
         Err(SchemaError::Refused(_))
@@ -464,16 +504,22 @@ fn ingest_refuses_vectors_a_registered_vector_definition_would_skip() {
 fn a_registered_vector_definition_is_built_by_the_deriver_and_backfilled() {
     let h = harness_with(derived_config(64));
     let shard = h.open_real();
+    // Each chunk's first vector has 3 dims (ingested before the registration), so the 4-dim
+    // rows after it are invalid Projection rows, read from their canonical records.
     for r in 0..2u32 {
         let batch = (0..6u32)
             .map(|i| {
                 let x = (r * 6 + i) as f32;
+                let values = match i {
+                    0 => vec![x, 1.0, 0.0],
+                    _ => vec![x, 1.0, 0.0, 0.0],
+                };
                 put_doc(
                     &format!("v-{r}-{i}"),
                     &[],
                     vec![InlineVector {
                         field_id: DENSE,
-                        values: vec![x, 1.0, 0.0, 0.0],
+                        values,
                     }],
                 )
             })
@@ -493,7 +539,7 @@ fn a_registered_vector_definition_is_built_by_the_deriver_and_backfilled() {
     assert!(steps(&mut d).is_empty());
     let mut c = h.config.clone();
     c.vector.ivf_list_count = 2;
-    c.vector.training_sample_vectors = 12;
+    c.vector.training_sample_vectors = 10;
     let cb = thoth_engine::vector::VectorIndex::open(&shard, def, &c)
         .unwrap()
         .train(&shard, &shard.index_build_pool())
@@ -512,7 +558,12 @@ fn a_registered_vector_definition_is_built_by_the_deriver_and_backfilled() {
     let hits = index
         .search(&shard.search_view(), &[3.0, 1.0, 0.0, 0.0], 3)
         .unwrap();
-    assert_eq!(hits.hits.len(), 3);
+    assert_eq!(hits.exact_segments, 0, "every Segment has lists");
+    assert_eq!(hits.hits.len(), 3, "{hits:?}");
+    assert_eq!(
+        hits.hits[0].1, 0.0,
+        "v-0-3 itself, from its canonical record"
+    );
 }
 
 /// A Puts-reading definition registered by no schema, stale wherever it has no entry: records
@@ -731,4 +782,163 @@ fn a_delete_job_on_a_backfilling_filter_resolves_from_the_payloads() {
         .unwrap();
     assert!(!all.hits.is_empty());
     assert!(all.hits.iter().all(|hit| !reds.contains(&hit.doc_key)));
+}
+
+fn title_doc(pk: &str, t: &str) -> RecordBody {
+    put_doc(pk, &[(TITLE, Value::Text(t.into()))], vec![])
+}
+
+fn fox_scores(s: &Searcher, shard: &Shard) -> Vec<f64> {
+    let mut v: Vec<f64> = s
+        .search(&shard.search_view(), &title_query("fox"))
+        .unwrap()
+        .hits
+        .iter()
+        .map(|h| h.score)
+        .collect();
+    v.sort_by(f64::total_cmp);
+    v
+}
+
+/// A Revision canonical compaction dropped holds nothing in a backfill, as in a rebuild from
+/// the Packs: N, df and avgdl are those of the same live data without it (notes/43 P1).
+#[test]
+fn a_backfill_after_compaction_scores_as_if_the_dropped_revision_never_was() {
+    let run = |with_dead: bool| -> Vec<f64> {
+        let h = harness_with(search_config(64));
+        let shard = h.open_real();
+        let s = Searcher::new(
+            &shard,
+            vec![IndexDefinition::text(BODY, AnalyzerConfig::default())],
+            &h.config,
+        )
+        .unwrap();
+        let mut d = deriver_for(&h, &shard, &s);
+        let mut first = vec![title_doc("a", "fox"), title_doc("b", "dog")];
+        if with_dead {
+            first.push(title_doc("x", &"fox ".repeat(8)));
+        }
+        append(&shard, "op-0", first).unwrap();
+        seal_now(&h, &shard);
+        append(&shard, "op-1", vec![title_doc("x", "fox")]).unwrap();
+        seal_now(&h, &shard);
+        derive_all(&mut d, &shard);
+        if with_dead {
+            flush_for_compaction(&shard, &h.config);
+            let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+            let o = shard.compact_packs(&inputs).unwrap();
+            assert!(
+                matches!(&o, thoth_engine::log::CompactionOutcome::Compacted(r) if r.dead_puts == 1),
+                "{o:?}"
+            );
+        }
+        shard
+            .add_index(IndexDefinition::text(TITLE, AnalyzerConfig::default()))
+            .unwrap();
+        steps(&mut d);
+        fox_scores(&s, &shard)
+    };
+    let (dead, clean) = (run(true), run(false));
+    assert_eq!(dead.len(), 2);
+    assert_eq!(dead, clean);
+}
+
+/// A retry of a Batch committed before a vector registration is its duplicate, not refused
+/// (notes/43 P2); a new Batch with the same vector is refused.
+#[test]
+fn a_retry_of_a_batch_committed_before_a_vector_registration_gets_its_ack() {
+    let h = harness();
+    let shard = h.open_real();
+    let batch = |pk: &str| {
+        vec![put_doc(
+            pk,
+            &[],
+            vec![InlineVector {
+                field_id: DENSE,
+                values: vec![1.0; 3],
+            }],
+        )]
+    };
+    let first = append(&shard, "op-retry", batch("k")).unwrap();
+    shard
+        .add_index(IndexDefinition::vector(DENSE, 4, Metric::L2))
+        .unwrap();
+    assert_eq!(append(&shard, "op-retry", batch("k")).unwrap(), first);
+    assert!(matches!(
+        append(&shard, "op-new", batch("j")),
+        Err(AppendError::InvalidVector { .. })
+    ));
+    // The refused Op id is not remembered: fixed content goes through under it.
+    let fixed = vec![put_doc(
+        "j",
+        &[],
+        vec![InlineVector {
+            field_id: DENSE,
+            values: vec![1.0; 4],
+        }],
+    )];
+    append(&shard, "op-new", fixed).unwrap();
+}
+
+/// A vector definition no build could take is refused; one whose builder cannot be made is
+/// skipped, never stopping the others (notes/43 P3).
+#[test]
+fn an_unbuildable_vector_definition_is_refused_or_skipped() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    for dims in [0u32, 16_385] {
+        assert!(matches!(
+            shard.add_index(IndexDefinition::vector(DENSE, dims, Metric::L2)),
+            Err(SchemaError::Refused(_))
+        ));
+    }
+    let s = searcher(&h, &shard);
+    let def = thoth_engine::vector::VectorDefinition::new(DENSE, 4, Metric::L2);
+    shard
+        .add_index(IndexDefinition::vector(DENSE, 4, Metric::L2))
+        .unwrap();
+    // Its Codebook's file is damaged: the Deriver cannot open the definition.
+    let mut c = h.config.clone();
+    c.vector.ivf_list_count = 1;
+    c.vector.training_sample_vectors = 4;
+    append(
+        &shard,
+        "v",
+        (0..4)
+            .map(|i| {
+                put_doc(
+                    &format!("v{i}"),
+                    &[],
+                    vec![InlineVector {
+                        field_id: DENSE,
+                        values: vec![i as f32; 4],
+                    }],
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    seal_now(&h, &shard);
+    let index = thoth_engine::vector::VectorIndex::open(&shard, def, &c).unwrap();
+    let mut d = deriver_for(&h, &shard, &s);
+    steps(&mut d);
+    let cb = index.train(&shard, &shard.index_build_pool()).unwrap();
+    index.install(&shard, cb).unwrap();
+    let info = shard
+        .pin()
+        .manifest()
+        .codebook(def.definition_id)
+        .unwrap()
+        .clone();
+    let path = h.root.join(info.path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&path, bytes).unwrap();
+    let mut fresh = deriver_for(&h, &shard, &s);
+    ingest(&h, &shard, 0..1);
+    let built = steps(&mut fresh);
+    assert!(matches!(built[..], [Step::Built { .. }]), "{built:?}");
+    let title = IndexDefinition::text(TITLE, AnalyzerConfig::default()).definition_id();
+    assert_eq!(state(&shard, title), IndexState::Active);
 }
