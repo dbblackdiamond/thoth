@@ -16,12 +16,18 @@ pub(crate) enum Excluded {
     TooLarge,
 }
 
+/// What an exclusion entry's wide key adds to the cache's flat `ENTRY_BYTES`: 818 B per entry
+/// by `size_of` (a unit test recomputes it) against 768.
+pub(crate) const EXCLUSION_ENTRY_EXTRA: u64 = 64;
+
 impl HeapBytes for Excluded {
+    /// The set's bytes and [`EXCLUSION_ENTRY_EXTRA`].
     fn heap_bytes(&self) -> u64 {
-        match self {
-            Excluded::Set(s) => allocated(s.serialized_size()),
-            Excluded::TooLarge => 0,
-        }
+        EXCLUSION_ENTRY_EXTRA
+            + match self {
+                Excluded::Set(s) => allocated(s.serialized_size()),
+                Excluded::TooLarge => 0,
+            }
     }
 }
 
@@ -56,11 +62,16 @@ impl Shared {
         };
         // A deferred Revision counts once coverage reaches its killer, so the subset changes
         // with coverage up to the latest killer.
-        let key = (v.generation, segment_id, v.deferred_horizon(coverage));
-        let set = self.visibility_cache.get_or_load(&key, || {
+        let key = (
+            self.cache_tag,
+            v.generation,
+            segment_id,
+            v.deferred_horizon(coverage),
+        );
+        let cache = &self.engine.caches.exclusions;
+        let set = cache.get_or_load(&key, || {
             let set = Excluded::Set(runs.collect(sets, deferred, coverage, lo, hi)?);
-            let fits = cache::Lru::<(u64, u64, u64), Excluded>::charge(&set)
-                <= self.visibility_cache.budget();
+            let fits = cache::Lru::<(u64, u64, u64, u64), Excluded>::charge(&set) <= cache.budget();
             Ok::<_, LogError>(if fits { set } else { Excluded::TooLarge })
         })?;
         match &*set {

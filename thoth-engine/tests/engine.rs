@@ -12,6 +12,7 @@ use thoth_engine::log::{Engine, Shard, ShardIdentity};
 use thoth_engine::search::{AnalyzerConfig, IndexDefinition, Searcher};
 use thoth_engine::telemetry::Telemetry;
 use thoth_engine::vector::{VectorDefinition, VectorIndex};
+use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
 use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
 
 /// An engine directory holding the shared fjall Database and one root per Shard.
@@ -997,8 +998,9 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// A Shard of `m`'s Engine with 40 indexed documents: text on field 0, a 4-dim vector on
-/// `common::derived::DENSE`, sealed, built into Segments, and a Codebook trained and installed.
+/// A Shard of `m`'s Engine with 40 indexed documents, one deleted: text on field 0, a 4-dim
+/// vector on `common::derived::DENSE`, sealed, built into Segments, a Codebook trained and
+/// installed, and the visibility generation up to date.
 fn indexed_shard(m: &Multi, engine: &Engine, id: u32) -> (Shard, Searcher, VectorIndex) {
     use thoth_engine::derived::{Deriver, SegmentIndexBuilder, Step};
     let shard = m.shard(engine, Arc::new(RealFs), id);
@@ -1030,6 +1032,8 @@ fn indexed_shard(m: &Multi, engine: &Engine, id: u32) -> (Shard, Searcher, Vecto
             .collect();
         append(&shard, &format!("b{b}"), docs).unwrap();
     }
+    // A deleted document, so searches cache an exclusion set per Segment.
+    append(&shard, "d", vec![delete("doc-39")]).unwrap();
     let committed = shard.committed_seq();
     m.clock.advance(m.config.log.seal_age);
     eventually("the active log seals", || {
@@ -1043,11 +1047,13 @@ fn indexed_shard(m: &Multi, engine: &Engine, id: u32) -> (Shard, Searcher, Vecto
     let codebook = index.train(&shard, &pool).unwrap();
     index.install(&shard, codebook).unwrap();
     until_idle();
+    let mut w = VisibilityWorker::new(&shard, None, m.config.clone()).unwrap();
+    while w.step(&shard).unwrap() != VisibilityStep::Idle {}
     (shard, searcher, index)
 }
 
 #[test]
-fn every_shards_lexicons_and_codebooks_share_the_engines_two_budgets() {
+fn every_shards_lexicons_codebooks_and_exclusions_share_the_engines_budgets() {
     use thoth_engine::search::{FieldBoost, Query, TextQuery, VectorQuery};
     use thoth_engine::vector::CODEBOOK_LOADS;
     let mut config = common::derived::derived_config(8);
@@ -1088,6 +1094,7 @@ fn every_shards_lexicons_and_codebooks_share_the_engines_two_budgets() {
         top_k: 3,
         ..Query::default()
     };
+    let mut exclusions = 0;
     for round in 0..3 {
         for (id, (shard, searcher, index)) in (1..=2).zip(&shards) {
             telemetry.in_scope(|| {
@@ -1099,6 +1106,11 @@ fn every_shards_lexicons_and_codebooks_share_the_engines_two_budgets() {
             assert!(pool(Pool::LexiconCache) <= config.memory.lexicon_cache_bytes);
             assert!(pool(Pool::AnnCache) <= config.memory.ann_cache_bytes);
             assert!(pool(Pool::AnnCache) > 0, "the Shard's Codebook is cached");
+            if round == 0 {
+                assert!(pool(Pool::Query) > exclusions, "Shard {id}'s sets add up");
+                exclusions = pool(Pool::Query);
+            }
+            assert!(pool(Pool::Query) <= config.memory.query_bytes);
         }
     }
     // One Codebook fits: each Shard's search evicts the other's, which is read again.

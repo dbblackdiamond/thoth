@@ -33,7 +33,7 @@ mod pk;
 mod prefix_crc;
 pub(crate) mod read;
 mod sealer;
-mod view;
+pub(crate) mod view;
 mod writer;
 
 pub use compaction::{CompactionOutcome, CompactionReport};
@@ -215,8 +215,6 @@ pub(crate) struct Shared {
     pub(crate) visibility_turn: Mutex<()>,
     /// Committed Seq minus `visibility_seq`, and minus the compaction horizon (per `shard`).
     visibility_lag: [::metrics::Gauge; 2],
-    /// Each Segment's excluded put_seqs per visibility generation: `memory.query_bytes`.
-    pub(crate) visibility_cache: cache::Lru<(u64, u64, u64), view::Excluded>,
     pub manifests: Arc<ManifestStore>,
     /// Leads this Shard's keys in the Engine's block and `.dir` caches.
     cache_tag: u64,
@@ -699,10 +697,6 @@ impl Shard {
             vis_durable: crate::visibility::durable_applied(&slot.keyspaces.vis)?.into(),
             visibility_turn: Mutex::default(),
             visibility_lag: metrics.visibility_lag.clone(),
-            visibility_cache: cache::Lru::new(
-                config.memory.query_bytes,
-                ::metrics::gauge!(crate::telemetry::POOL_BYTES, "pool" => crate::config::Pool::Query.name()),
-            ),
             manifests: Arc::new(manifests),
             cache_tag: slot.cache_tag,
             clock,

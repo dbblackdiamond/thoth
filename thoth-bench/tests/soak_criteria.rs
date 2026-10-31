@@ -1,21 +1,28 @@
 //! The soak gate's pass criteria on hand-made tick samples: correctness counters, the stall,
-//! pools and engine memory under their caps, near-zero memory slope against N, and a flat
-//! `get` p99.
+//! pools and engine memory under their caps, near-zero slope against N of the reservation pools
+//! and of memory no pool accounts for, and a flat `get` p99.
 use thoth_bench::soak::{Report, Sample};
+use thoth_engine::config::Pool;
 
-const POOLS: usize = 2;
+const INGEST: usize = 0;
+const MEMTABLE: usize = 1;
+const LEXICON_CACHE: usize = 6;
 
-/// Ticks every 10 docs up to 100; the first two pools (ingest, memtable) hold 400 and 600
-/// bytes, the engine 1100 resident.
+/// Ticks every 5 docs up to 100; ingest and memtable (the first two pools) hold 400 and 600
+/// bytes, the others nothing, the engine 1100 resident.
 fn flat() -> Report {
+    assert_eq!(Pool::ALL[LEXICON_CACHE], Pool::LexiconCache);
+    let mut pools = vec![0; Pool::ALL.len()];
+    pools[INGEST] = 400;
+    pools[MEMTABLE] = 600;
     Report {
         engine_budget: 2000,
-        budgets: vec![1000; POOLS],
-        samples: (1..=10)
+        budgets: vec![1000; Pool::ALL.len()],
+        samples: (1..=20)
             .map(|i| Sample {
-                docs: i * 10,
+                docs: i * 5,
                 engine_resident: 1100,
-                pools: vec![400, 600],
+                pools: pools.clone(),
                 get_p99: Some(0.001),
             })
             .collect(),
@@ -90,13 +97,13 @@ fn wrong_reads_wrong_hits_and_a_stall_fail() {
 #[test]
 fn a_pool_or_the_engine_over_its_cap_fails() {
     let mut r = flat();
-    r.samples[3].pools[1] = 1500;
+    r.samples[3].pools[MEMTABLE] = 1500;
     fails_with(
         &r,
         "pool memtable peaked at 1500 bytes, over its 1000 budget",
     );
     let mut r = flat();
-    r.samples[2].engine_resident = 2100; // in the first half: no slope
+    r.samples[5].engine_resident = 2100; // in the first half: no slope
     fails_with(
         &r,
         "engine resident memory peaked at 2100 bytes, over its 2000 cap",
@@ -111,10 +118,9 @@ fn memory_growing_with_n_in_the_second_half_fails() {
     // its budget, far above the 5% allowed.
     let mut r = flat();
     for s in &mut r.samples {
-        s.pools[0] = 400 + 10 * s.docs.saturating_sub(50);
+        s.pools[INGEST] = 400 + 10 * s.docs.saturating_sub(50);
         s.engine_resident = 1100 + 10 * s.docs.saturating_sub(50) as i64;
     }
-    r.budgets[0] = 1000;
     let f = r.gate_failures();
     assert!(
         f.iter()
@@ -137,7 +143,26 @@ fn memory_growing_with_n_in_the_second_half_fails() {
     // Growth during warm-up, flat from mid-run on, passes.
     let mut r = flat();
     for s in &mut r.samples {
-        s.pools[0] = 40 * s.docs.min(20);
+        s.pools[INGEST] = 40 * s.docs.min(20);
+    }
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+}
+
+#[test]
+fn a_cache_filling_within_its_budget_and_a_sawtooth_reservation_pass() {
+    // The lexicon cache fills to 90% of its budget in the second half: it is capped, not judged
+    // by slope. The engine grows with it, so nothing is unaccounted.
+    let mut r = flat();
+    for s in &mut r.samples {
+        s.pools[LEXICON_CACHE] = 18 * s.docs.saturating_sub(50);
+        s.engine_resident = 1100 + s.pools[LEXICON_CACHE] as i64;
+    }
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // Memtables rotate: a sawtooth between 100 and 900 bytes, whose peaks stay level.
+    let mut r = flat();
+    for (i, s) in r.samples.iter_mut().enumerate() {
+        s.pools[MEMTABLE] = [100, 500, 900][i % 3];
+        s.engine_resident = 500 + (s.pools[INGEST] + s.pools[MEMTABLE]) as i64;
     }
     assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
 }
@@ -146,7 +171,7 @@ fn memory_growing_with_n_in_the_second_half_fails() {
 fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
     let mut r = flat();
     for (i, s) in r.samples.iter_mut().enumerate() {
-        s.get_p99 = Some(if i < 7 { 0.001 } else { 0.003 });
+        s.get_p99 = Some(if i < 15 { 0.001 } else { 0.003 });
     }
     fails_with(&r, "get p99 grew from 0.001000 s to 0.003000 s");
     let mut r = flat();
