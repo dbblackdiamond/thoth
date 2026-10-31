@@ -191,7 +191,10 @@ pub struct Report {
     pub phantom_hits: u64,
     /// Shards that never trained a Codebook: their ANN searches all ran exactly.
     pub untrained_shards: u64,
+    /// From the start to the last Batch acknowledged.
     pub ingest_seconds: f64,
+    /// From the start until every writer's Delete jobs completed.
+    pub jobs_seconds: f64,
     pub max_stall_seconds: f64,
     /// Most per-tick commit p99 seen.
     pub max_commit_p99: f64,
@@ -400,6 +403,8 @@ struct Counters {
     docs_acked: AtomicU64,
     rewrites_acked: AtomicU64,
     delete_jobs: AtomicU64,
+    /// Microseconds from the start to the last writer's last append.
+    appended_micros: AtomicU64,
 }
 
 fn add(c: &AtomicU64, n: u64) {
@@ -464,6 +469,7 @@ struct Soak<'a> {
     get_lat: Window,
     search_lat: Window,
     commit_lat: Window,
+    started: Instant,
 }
 
 fn pk(doc: u64) -> Vec<u8> {
@@ -759,6 +765,10 @@ impl Soak<'_> {
                 pending.push(target);
             }
         }
+        let appended = self.started.elapsed().as_micros() as u64;
+        self.n
+            .appended_micros
+            .fetch_max(appended, Ordering::Relaxed);
         let deadline = Instant::now() + c.settle_timeout;
         while !pending.is_empty() {
             if Instant::now() > deadline {
@@ -1167,6 +1177,7 @@ pub fn run(
         get_lat: Window::new(c.get_threads),
         search_lat: Window::new(c.search_threads.max(1)),
         commit_lat: Window::new(c.ingest_threads),
+        started,
     };
     let mut report = Report {
         engine_budget: engine.memory.engine_budget_bytes,
@@ -1258,7 +1269,8 @@ pub fn run(
                 ticked = sample(&mut report);
             }
         }
-        report.ingest_seconds = started.elapsed().as_secs_f64();
+        report.jobs_seconds = started.elapsed().as_secs_f64();
+        report.ingest_seconds = load(&s.n.appended_micros) as f64 * 1e-6;
         let wrote = writers.into_iter().try_for_each(|h| h.join().unwrap());
         done.store(true, Ordering::Relaxed);
         let others = others.into_iter().try_for_each(|h| h.join().unwrap());
