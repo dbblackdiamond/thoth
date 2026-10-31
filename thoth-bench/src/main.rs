@@ -195,15 +195,17 @@ fn run_soak(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(
         std::fs::write(out, svg).map_err(|e| Failure::Run(format!("{out}: {e}")))?;
     }
     eprintln!(
-        "soak: {} docs, {} rewrites and {} Delete jobs in {:.1} s ({:.0} docs/s) on {} Shards, \
+        "soak: {} docs and {} rewrites in {:.1} s ({:.0} docs/s), {} Delete jobs done at {:.1} s, on \
+         {} Shards, \
          commit p99 up to {:.3} s; {} gets: {} misses, {} stale, {} resurrected, {} mismatches; \
          {} searches, {} documents checked: {} search misses, {} stale hits, {} phantoms \
          ({} hits on Batches not acknowledged yet)",
         r.docs_acked,
         r.rewrites_acked,
-        r.delete_jobs,
         r.ingest_seconds,
         r.docs_acked as f64 / r.ingest_seconds.max(1e-9),
+        r.delete_jobs,
+        r.jobs_seconds,
         workload.shards,
         r.max_commit_p99,
         r.gets,
