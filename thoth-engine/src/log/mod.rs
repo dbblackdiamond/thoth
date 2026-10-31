@@ -218,7 +218,7 @@ pub(crate) struct Shared {
     pub manifests: Arc<ManifestStore>,
     /// Leads this Shard's keys in the Engine's block and `.dir` caches.
     cache_tag: u64,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     pub engine: Arc<engine::EngineInner>,
     /// One lock per vector Index definition, held across a Codebook install and the staging
     /// sweep at open, by every handle of this Shard.

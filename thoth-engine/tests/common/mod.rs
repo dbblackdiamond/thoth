@@ -33,6 +33,8 @@ pub fn small_config() -> EngineConfig {
     config.log.maintenance_interval = Duration::from_millis(2);
     config.compaction.interval = Duration::ZERO;
     config.visibility.interval = Duration::ZERO;
+    // Tests step the Deriver by hand: Delete jobs read unindexed payloads at once.
+    config.visibility.index_wait = Duration::ZERO;
     config.validate().unwrap();
     config
 }
