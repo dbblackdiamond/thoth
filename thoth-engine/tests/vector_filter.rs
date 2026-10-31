@@ -523,6 +523,8 @@ fn a_codebook_with_a_corrupt_metric_byte_is_refused() {
     let crc = crc32c::crc32c(&b[64..n - 4]);
     b[n - 4..].copy_from_slice(&crc.to_le_bytes());
     std::fs::write(&path, &b).unwrap();
+    // Not served from the Engine's cache: read from its file.
+    f.shard.release_caches();
     let r = VectorIndex::open(&f.shard, vdef(Metric::L2), &f.h.config);
     assert!(
         matches!(r, Err(VectorError::Corrupt { .. })),

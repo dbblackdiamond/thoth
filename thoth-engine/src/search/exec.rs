@@ -351,7 +351,8 @@ impl Searcher {
             &self.files.root,
             rel,
             &expected,
-            &self.cache,
+            &self.caches.lexicons,
+            self.tag,
         )
     }
 
@@ -412,7 +413,7 @@ impl Searcher {
             ref other => {
                 let key = equality_key(other).expect("text and bools have keys");
                 let file = self.index_file(seg, def, EQUALITY_FILE, FileKind::EqualityIndex)?;
-                let Some(e) = file.term(&key, &self.cache)? else {
+                let Some(e) = file.term(&key, &self.caches.lexicons)? else {
                     return Ok(RoaringBitmap::new());
                 };
                 let bytes = file.read(e.offset, e.len.into())?;
@@ -500,7 +501,7 @@ impl Searcher {
             }
             let entries = clauses
                 .iter()
-                .map(|(fi, t, _)| files[*fi].term(t.as_bytes(), &self.cache))
+                .map(|(fi, t, _)| files[*fi].term(t.as_bytes(), &self.caches.lexicons))
                 .collect::<Result<Vec<_>, _>>()?;
             for (c, e) in entries.iter().enumerate() {
                 df[c] += e.map_or(0, |e| u64::from(e.count));

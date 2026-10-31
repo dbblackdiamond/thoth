@@ -1157,6 +1157,60 @@ fn the_shards_own_worker_hides_deletes_completes_jobs_and_lets_compaction_run() 
     });
 }
 
+/// The Shard's own worker resolves a Delete job's indexed Segments through the filter indexes,
+/// reading no Pack, and the Seqs no Segment covers from the active log's payloads (ds2.44).
+#[test]
+fn the_shards_own_worker_resolves_indexed_matches_without_reading_packs() {
+    let mut c = config();
+    c.visibility.interval = std::time::Duration::from_millis(1);
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let fs = Arc::new(ReadCountingFs::default());
+    let shard = h.open(fs.clone());
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    for b in 0..4 {
+        let docs = (0..10)
+            .map(|i| {
+                doc(
+                    &format!("pk-{b}-{i}"),
+                    if i % 2 == 0 { "red" } else { "blue" },
+                )
+            })
+            .collect();
+        append(&t.shard, &format!("b{b}"), docs).unwrap();
+    }
+    t.index();
+    let committed = t.shard.committed_seq();
+    eventually("the worker consumes the log", || {
+        t.shard.pin().manifest().derived_checkpoints.visibility_seq >= committed
+    });
+    // A red document no Segment covers yet.
+    append(&t.shard, "tail", vec![doc("pk-tail", "red")]).unwrap();
+    let packs = t.h.root.join("docs").join("segments");
+    let read = fs.bytes_read_under(&packs);
+    t.submit(1, &red());
+    eventually("the Delete job completes", || {
+        let v = t.shard.pin().manifest().visibility.clone();
+        v.pending_jobs.is_empty() && v.completed_jobs.contains(&1)
+    });
+    assert_eq!(
+        fs.bytes_read_under(&packs),
+        read,
+        "the filter indexes answered for the Packs"
+    );
+    assert!(
+        t.shard.get(b"pk-tail").unwrap().is_none(),
+        "the tail's match"
+    );
+    for b in 0..4 {
+        for i in 0..10 {
+            let got = t.shard.get(format!("pk-{b}-{i}").as_bytes()).unwrap();
+            assert_eq!(got.is_none(), i % 2 == 0, "pk-{b}-{i}");
+        }
+    }
+}
+
 /// The lag gauges follow the committed log and the worker within a maintenance tick, with the
 /// Shard's own worker off: committed minus `visibility_seq` and minus the horizon (VG9).
 #[test]

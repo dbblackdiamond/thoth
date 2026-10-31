@@ -73,7 +73,8 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// most 4 times oversized, see `insert`) and its use-order B-tree share. Sized from
     /// `size_of` on std's node types for each cache's keys, which lead with a Shard's cache tag
     /// (707 B for blocks, 665 B for `.dir`s, 585 B for Pack handles, 691 B for Projection
-    /// indexes), with headroom. A unit test recomputes those, and `tests/cache_alloc.rs` checks
+    /// indexes, 713 B for Codebooks), with headroom. Lexicon entries (1035 B) charge the rest
+    /// in their [`HeapBytes`]. A unit test recomputes those, and `tests/cache_alloc.rs` checks
     /// the charge against the allocator.
     pub const ENTRY_BYTES: u64 = 768;
 
@@ -133,7 +134,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn get(&self, key: &K) -> Option<Arc<V>> {
+    pub fn get(&self, key: &K) -> Option<Arc<V>> {
         let mut inner = self.lock();
         inner.tick += 1;
         let tick = inner.tick;
@@ -143,6 +144,14 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         let k = inner.order.remove(&old).expect("order tracks every entry");
         inner.order.insert(tick, k);
         Some(value)
+    }
+
+    /// Caches `value` if it fits the budget, replacing `key`'s entry.
+    pub fn put(&self, key: K, value: Arc<V>) {
+        let bytes = Self::charge(&value);
+        if bytes <= self.budget {
+            self.insert(key, value, bytes);
+        }
     }
 
     fn insert(&self, key: K, value: Arc<V>, bytes: u64) {
@@ -291,6 +300,10 @@ mod tests {
                 "projections",
                 entry_bound::<(u64, u64, u64), Box<crate::log::read::ProjectionIndex>>(),
             ),
+            (
+                "codebooks",
+                entry_bound::<(u64, u64), thoth_format::Codebook>(),
+            ),
         ];
         for (cache, bound) in bounds {
             assert!(
@@ -300,9 +313,13 @@ mod tests {
         }
         assert_eq!(
             bounds.map(|b| b.1),
-            [707, 665, 585, 691],
+            [707, 665, 585, 691, 713],
             "update ENTRY_BYTES' doc"
         );
+        let lexicons = entry_bound::<(u64, String, u32), crate::search::Cached>();
+        assert_eq!(lexicons, 1035, "update LEXICON_ENTRY_EXTRA's doc");
+        let extra = crate::search::LEXICON_ENTRY_EXTRA;
+        assert!(lexicons <= Lru::<u8, Vec<u8>>::ENTRY_BYTES + extra);
     }
 
     /// Counts the drops that ran while its cache's mutex was free.

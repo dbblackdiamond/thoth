@@ -1,6 +1,7 @@
 //! Several Shards under one Engine share its ingest budgets and its fjall Database (ds2.16), and
-//! its block and `.dir` caches (ds2.21).
+//! its block and `.dir` caches (ds2.21), and its lexicon and Codebook caches (ds2.45).
 mod common;
+use ciborium::Value;
 use common::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +9,10 @@ use thoth_engine::clock::ManualClock;
 use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::fs::{Fs, RealFs};
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
+use thoth_engine::search::{AnalyzerConfig, IndexDefinition, Searcher};
 use thoth_engine::telemetry::Telemetry;
+use thoth_engine::vector::{VectorDefinition, VectorIndex};
+use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
 
 /// An engine directory holding the shared fjall Database and one root per Shard.
 struct Multi {
@@ -991,4 +995,114 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
             std::fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// A Shard of `m`'s Engine with 40 indexed documents: text on field 0, a 4-dim vector on
+/// `common::derived::DENSE`, sealed, built into Segments, and a Codebook trained and installed.
+fn indexed_shard(m: &Multi, engine: &Engine, id: u32) -> (Shard, Searcher, VectorIndex) {
+    use thoth_engine::derived::{Deriver, SegmentIndexBuilder, Step};
+    let shard = m.shard(engine, Arc::new(RealFs), id);
+    let text = IndexDefinition::text(0, AnalyzerConfig::default());
+    let searcher = Searcher::new(&shard, vec![text], &m.config).unwrap();
+    let def = VectorDefinition::new(common::derived::DENSE, 4, Metric::L2);
+    let index = VectorIndex::open(&shard, def, &m.config).unwrap();
+    let mut builders = searcher.builders();
+    builders.push(Arc::new(index.clone()) as Arc<dyn SegmentIndexBuilder>);
+    let pool = shard.index_build_pool();
+    let mut deriver = Deriver::new(&shard, pool.clone(), builders, m.config.clone()).unwrap();
+    for b in 0..4 {
+        let docs = (0..10)
+            .map(|i| {
+                let n = b * 10 + i;
+                RecordBody::Put(Put {
+                    pk: format!("doc-{n}").into_bytes(),
+                    vectors: vec![InlineVector {
+                        field_id: common::derived::DENSE,
+                        values: vec![(n % 2) as f32 * 10.0, n as f32 / 40.0, 1.0, 0.0],
+                    }],
+                    payload_encoding: PayloadEncoding::Cbor,
+                    payload: encode_payload(&[(
+                        0,
+                        Value::Text(format!("shard{id} word{n} common")),
+                    )]),
+                })
+            })
+            .collect();
+        append(&shard, &format!("b{b}"), docs).unwrap();
+    }
+    let committed = shard.committed_seq();
+    m.clock.advance(m.config.log.seal_age);
+    eventually("the active log seals", || {
+        shard
+            .packs()
+            .last()
+            .is_some_and(|p| p.last_seq == committed)
+    });
+    let mut until_idle = || while !matches!(deriver.step().unwrap(), Step::Idle) {};
+    until_idle();
+    let codebook = index.train(&shard, &pool).unwrap();
+    index.install(&shard, codebook).unwrap();
+    until_idle();
+    (shard, searcher, index)
+}
+
+#[test]
+fn every_shards_lexicons_and_codebooks_share_the_engines_two_budgets() {
+    use thoth_engine::search::{FieldBoost, Query, TextQuery, VectorQuery};
+    use thoth_engine::vector::CODEBOOK_LOADS;
+    let mut config = common::derived::derived_config(8);
+    config.vector.ivf_list_count = 2;
+    config.vector.nprobe = 2;
+    config.vector.training_sample_vectors = 64;
+    // Room for a few lexicon entries and for one of the two Codebooks, not both.
+    config.memory.lexicon_cache_bytes = 4 * 1024;
+    config.memory.ann_cache_bytes = 1500;
+    config.validate().unwrap();
+    let m = multi(config.clone());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let shards: Vec<_> = (1..=2)
+        .map(|id| telemetry.in_scope(|| indexed_shard(&m, &engine, id)))
+        .collect();
+    let pool = |p: Pool| telemetry.snapshot().pool_bytes(p).unwrap();
+    let loads = || {
+        let snap = telemetry.snapshot();
+        snap.counter(CODEBOOK_LOADS, &[]).unwrap_or(0)
+    };
+    let text = |id: u32| Query {
+        text: Some(TextQuery {
+            text: format!("shard{id} common"),
+            fields: vec![FieldBoost {
+                field_id: 0,
+                boost: 1.0,
+            }],
+        }),
+        top_k: 3,
+        ..Query::default()
+    };
+    let near = |index: &VectorIndex| Query {
+        vector: Some(VectorQuery {
+            index: index.clone(),
+            vector: vec![10.0, 0.5, 1.0, 0.0],
+        }),
+        top_k: 3,
+        ..Query::default()
+    };
+    for round in 0..3 {
+        for (id, (shard, searcher, index)) in (1..=2).zip(&shards) {
+            telemetry.in_scope(|| {
+                for q in [text(id), near(index)] {
+                    let hits = searcher.search(&shard.search_view(), &q).unwrap().hits;
+                    assert_eq!(hits.len(), 3, "round {round}, Shard {id}: {q:?}");
+                }
+            });
+            assert!(pool(Pool::LexiconCache) <= config.memory.lexicon_cache_bytes);
+            assert!(pool(Pool::AnnCache) <= config.memory.ann_cache_bytes);
+            assert!(pool(Pool::AnnCache) > 0, "the Shard's Codebook is cached");
+        }
+    }
+    // One Codebook fits: each Shard's search evicts the other's, which is read again.
+    assert!(loads() >= 4, "{} Codebook loads", loads());
+    // Both Shards' lexicon entries count in one pool, up to its one budget.
+    assert!(pool(Pool::LexiconCache) > config.memory.lexicon_cache_bytes / 2);
 }

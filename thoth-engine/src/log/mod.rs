@@ -273,6 +273,11 @@ impl Shared {
         )
     }
 
+    /// The Engine's caches and this Shard's tag in them.
+    pub(crate) fn caches(&self) -> (Arc<read::Caches>, u64) {
+        (Arc::clone(&self.engine.caches), self.cache_tag)
+    }
+
     /// The install lock of vector Index definition `definition_id` on this Shard.
     pub(crate) fn install_lock(&self, definition_id: u64) -> Arc<Mutex<()>> {
         let mut locks = self.install_locks.lock().unwrap_or_else(|p| p.into_inner());
@@ -876,6 +881,13 @@ impl Shard {
     /// Seq covered by the PK directory's durable runs (`pk_directory_seq`, ADR-0004).
     pub fn pk_directory_seq(&self) -> u64 {
         self.shared.pk.durable_seq()
+    }
+
+    /// Drops this Shard's entries from the Engine's read caches, so the next reads verify the
+    /// files again. For tests that damage files under an open Shard.
+    #[doc(hidden)]
+    pub fn release_caches(&self) {
+        self.shared.engine.caches.release(self.shared.cache_tag);
     }
 
     /// The committed manifest's Packs, in Seq order.

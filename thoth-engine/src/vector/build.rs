@@ -213,6 +213,7 @@ mod tests {
     use crate::config::EngineConfig;
     use crate::derived::{DerivedFiles, Staging};
     use crate::fs::{Fs, RealFs};
+    use crate::log::read::Caches;
     use crate::log::ShardIdentity;
     use crate::manifest::ManifestStore;
     use crate::vector::VectorDefinition;
@@ -277,10 +278,10 @@ mod tests {
             store: Arc::clone(&store),
             shard_header,
             config: EngineConfig::default(),
-            codebook: Mutex::new(Some(Arc::clone(&codebook))),
+            caches: Arc::new(Caches::new(&EngineConfig::default())),
+            tag: 0,
             install: Arc::default(),
             rowsets: Mutex::default(),
-            ann_bytes: metrics::gauge!("unused"),
         });
         let segment = SegmentBuild {
             segment_id: 4,
@@ -404,10 +405,10 @@ mod tests {
                 ..header
             },
             config: EngineConfig::default(),
-            codebook: Mutex::new(Some(Arc::clone(&codebook))),
+            caches: Arc::new(Caches::new(&EngineConfig::default())),
+            tag: 0,
             install: Arc::default(),
             rowsets: Mutex::default(),
-            ann_bytes: metrics::gauge!("unused"),
         });
         let segment = SegmentBuild {
             segment_id: 4,

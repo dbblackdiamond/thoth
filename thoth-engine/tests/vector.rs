@@ -779,6 +779,7 @@ fn a_corrupt_lists_file_or_codebook_fails_the_read_instead_of_answering() {
     let mut b = std::fs::read(&cb).unwrap();
     b[80] ^= 1;
     std::fs::write(&cb, &b).unwrap();
+    shard.release_caches();
     assert!(matches!(
         VectorIndex::open(&shard, vdef(DEF, VEC), &h.config),
         Err(VectorError::Corrupt { .. })
@@ -1327,6 +1328,7 @@ fn lists_of_another_segment_or_a_codebook_of_another_collection_are_corrupt() {
     header.collection_id += 1;
     bytes[..FileHeader::LEN].copy_from_slice(&header.encode(FileKind::Codebook));
     std::fs::write(&path, &bytes).unwrap();
+    shard.release_caches();
     assert!(matches!(
         VectorIndex::open(&shard, vdef(DEF, VEC), &h.config),
         Err(VectorError::Corrupt { .. })
@@ -1456,7 +1458,8 @@ fn fewer_hits_than_k_with_lists_left_unprobed_is_incomplete() {
 fn ann_cache_bytes_sum_over_definitions_and_old_codebook_reads_are_counted() {
     let h = harness_with(vector_config(64, 8, 8));
     let telemetry = Telemetry::new();
-    let (shard, model) = small_shard(&h, 200);
+    // The Engine's Codebook cache reports to the recorder its open saw.
+    let (shard, model) = telemetry.in_scope(|| small_shard(&h, 200));
     let (a, b) = telemetry.in_scope(|| {
         (
             VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap(),
@@ -1469,8 +1472,10 @@ fn ann_cache_bytes_sum_over_definitions_and_old_codebook_reads_are_counted() {
         train_and_install(&h, &shard, &a);
         train_and_install(&h, &shard, &b);
     });
-    let one = a.codebook().unwrap().unwrap().heap_bytes() as f64;
-    let two = one + b.codebook().unwrap().unwrap().heap_bytes() as f64;
+    // Each cached Codebook is charged its heap and the cache's entry overhead.
+    let entry = thoth_engine::log::cache::Lru::<u8, Vec<u8>>::ENTRY_BYTES as f64;
+    let one = a.codebook().unwrap().unwrap().heap_bytes() as f64 + entry;
+    let two = one + b.codebook().unwrap().unwrap().heap_bytes() as f64 + entry;
     let pool = |t: &Telemetry| t.snapshot().gauge(POOL_BYTES, &[("pool", "ann_cache")]);
     assert_eq!(pool(&telemetry), Some(two));
     // A view on v1 after v2 reads v1 from disk, once per search, counted.
@@ -1486,10 +1491,12 @@ fn ann_cache_bytes_sum_over_definitions_and_old_codebook_reads_are_counted() {
         telemetry.snapshot().counter(CODEBOOK_LOADS, &[]),
         Some(before + 1)
     );
-    drop(b);
-    assert!(
-        pool(&telemetry).unwrap() < two,
-        "a dropped definition releases its charge"
+    drop((a, b, d, old));
+    drop(shard);
+    assert_eq!(
+        pool(&telemetry),
+        Some(0.0),
+        "a closed Shard releases its Codebooks"
     );
 }
 
@@ -1725,6 +1732,8 @@ fn a_codebook_file_longer_than_the_ann_cache_is_refused_before_it_is_read() {
     let mut tight = h.config.clone();
     // Holds the Codebook in memory, not its file (header, fields and CRC besides).
     tight.memory.ann_cache_bytes = heap + 8;
+    // Not served from the Engine's cache: read from its file.
+    shard.release_caches();
     assert!(matches!(
         VectorIndex::open(&shard, vdef(DEF, VEC), &tight),
         Err(VectorError::CodebookOverBudget { .. })
