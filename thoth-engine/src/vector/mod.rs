@@ -19,14 +19,15 @@ pub use search::VectorHits;
 
 use crate::config::{EngineConfig, Pool};
 use crate::derived::{
-    DerivedError, DerivedFiles, IndexBuildError, IndexBuildPool, IndexOutput, RowsetReader,
-    SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder, Staging,
+    BuildInput, DerivedError, DerivedFiles, IndexBuildError, IndexBuildPool, IndexOutput,
+    RowsetReader, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder, Staging,
 };
 use crate::fs::FsError;
-use crate::log::{LogError, SearchView, Shard};
+use crate::log::{LogError, SearchView, Shard, Shared};
 use crate::manifest::{
-    CodebookInfo, Manifest, ManifestDelta, ManifestStore, SegmentIndex, INDEXES_DIR,
+    CodebookInfo, Manifest, ManifestDelta, ManifestError, ManifestStore, SegmentIndex, INDEXES_DIR,
 };
+use crate::search::IndexDefinition;
 use crate::telemetry::POOL_BYTES;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -96,6 +97,18 @@ pub struct VectorDefinition {
     pub field_id: u16,
     pub dims: u32,
     pub metric: Metric,
+}
+
+impl VectorDefinition {
+    /// Known by its definition hash, as the schema knows it ([`IndexDefinition::vector`]).
+    pub fn new(field_id: u16, dims: u32, metric: Metric) -> Self {
+        Self {
+            definition_id: IndexDefinition::vector(field_id, dims, metric).definition_id(),
+            field_id,
+            dims,
+            metric,
+        }
+    }
 }
 
 /// `field_id`'s vector of `dims` finite values in `put`, `None` if it has none: absent, there
@@ -243,16 +256,27 @@ impl VectorIndex {
         def: VectorDefinition,
         config: &EngineConfig,
     ) -> Result<Self, VectorError> {
+        Self::open_in(shard.shared(), def, config)
+    }
+
+    pub(crate) fn open_in(
+        shared: &Arc<Shared>,
+        def: VectorDefinition,
+        config: &EngineConfig,
+    ) -> Result<Self, VectorError> {
         if def.dims == 0 || def.dims as usize > MAX_VECTOR_DIMS {
             return Err(VectorError::Refused(format!(
                 "{} dimensions; a definition has 1..={MAX_VECTOR_DIMS}",
                 def.dims
             )));
         }
-        let pin = shard.pin();
+        let pin = shared
+            .manifests
+            .pin()
+            .ok_or(VectorError::Log(LogError::Manifest(ManifestError::Closed)))?;
         let m = pin.manifest();
-        let files = shard.derived_files();
-        let install = shard.shared().install_lock(def.definition_id);
+        let files = DerivedFiles::of(shared);
+        let install = shared.install_lock(def.definition_id);
         let sweep = lock(&install);
         let dir = files.root.join(INDEXES_DIR);
         files.fs.create_dir_all(&dir)?;
@@ -266,7 +290,7 @@ impl VectorIndex {
         let d = Definition {
             def,
             files,
-            store: Arc::clone(&shard.shared().manifests),
+            store: Arc::clone(&shared.manifests),
             shard_header: FileHeader {
                 tenant_id: m.tenant_id,
                 collection_id: m.collection_id,
@@ -498,6 +522,10 @@ impl SegmentIndexBuild for NoCodebook {
 impl SegmentIndexBuilder for VectorIndex {
     fn definition_id(&self) -> u64 {
         self.0.def.definition_id
+    }
+
+    fn input(&self) -> BuildInput {
+        BuildInput::Vector(self.0.def.field_id)
     }
 
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {

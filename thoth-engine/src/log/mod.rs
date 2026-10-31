@@ -122,6 +122,10 @@ pub enum AppendError {
     BatchBytesTooLarge { bytes: usize },
     #[error("BatchStart and BatchCommit are framing written by the log, not mutations")]
     NotAMutation,
+    /// An inline vector that a registered vector definition of its field refuses (ds2.9):
+    /// other dimensions, or a value that is not finite.
+    #[error("vector of field {field_id} refused: {reason}")]
+    InvalidVector { field_id: u16, reason: String },
     /// Every Batch needs an Op id, so a retry can be recognised.
     #[error("the op id is empty")]
     EmptyOpId,
@@ -403,6 +407,9 @@ struct Prepared {
     frame_lens: Vec<u32>,
     /// PK directory writes, in mutation order: (mutation index, Primary key, is a Put).
     pk_writes: Vec<(usize, Vec<u8>, bool)>,
+    /// A vector the registered definitions refuse (SC7). Decided after the Op id is admitted,
+    /// so a retry of a Batch committed before a registration still gets its Ack.
+    refused: Option<AppendError>,
 }
 
 /// Leads the Op ids of the Batches the engine appends itself (Delete jobs); client Batches
@@ -415,6 +422,7 @@ fn prepare(
     op_id: Vec<u8>,
     mutations: Vec<RecordBody>,
     validate_payloads: bool,
+    vector_rules: &[(u16, u32)],
 ) -> Result<Prepared, AppendError> {
     if op_id.is_empty() {
         return Err(AppendError::EmptyOpId);
@@ -449,6 +457,28 @@ fn prepare(
             validate_payload(&p.payload).map_err(AppendError::Refused)?;
         }
     }
+    // A vector the field's registered definitions would skip never commits.
+    let mut refused = None;
+    'puts: for m in mutations.iter().filter(|_| !vector_rules.is_empty()) {
+        if let RecordBody::Put(p) = m {
+            for v in &p.vectors {
+                for &(_, dims) in vector_rules.iter().filter(|(f, _)| *f == v.field_id) {
+                    let reason = if v.values.len() != dims as usize {
+                        format!("{} dimensions, not {dims}", v.values.len())
+                    } else if !v.values.iter().all(|x| x.is_finite()) {
+                        "a value that is not finite".into()
+                    } else {
+                        continue;
+                    };
+                    refused = Some(AppendError::InvalidVector {
+                        field_id: v.field_id,
+                        reason,
+                    });
+                    break 'puts;
+                }
+            }
+        }
+    }
     let mut frames = Vec::new();
     let mut frame_lens = Vec::with_capacity(mutations.len());
     let mut pk_writes = Vec::new();
@@ -473,6 +503,7 @@ fn prepare(
         frames,
         frame_lens,
         pk_writes,
+        refused,
     })
 }
 
@@ -766,7 +797,14 @@ impl Shard {
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
             return Err(AppendError::ReservedOpId);
         }
-        self.append_prepared(prepare(op_id, mutations, true)?).await
+        let rules = self
+            .shared
+            .manifests
+            .current()
+            .map(|m| m.schema.vector_rules())
+            .unwrap_or_default();
+        self.append_prepared(prepare(op_id, mutations, true, &rules)?)
+            .await
     }
 
     /// [`Shard::append_batch`] for the engine's own Batches: `name` follows
@@ -795,7 +833,7 @@ impl Shard {
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
     ) -> Result<Ack, AppendError> {
-        self.append_prepared(prepare(op_id, mutations, false)?)
+        self.append_prepared(prepare(op_id, mutations, false, &[])?)
             .await
     }
 
@@ -948,6 +986,11 @@ async fn append_prepared(
             engine.ingest.report();
             rx
         }
+        ops::Admission::Submit(_) if prepared.refused.is_some() => {
+            let refused = prepared.refused.expect("checked");
+            shared.ops.resolve(&prepared.op_id, &Err(refused.clone()));
+            return Err(refused);
+        }
         ops::Admission::Submit(rx) => {
             let op_id = prepared.op_id.clone();
             let request = writer::Request {
@@ -979,7 +1022,12 @@ impl ShardHandle {
         mutations: Vec<RecordBody>,
     ) -> Result<Ack, AppendError> {
         let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
-        append_prepared(&self.shared, &self.tx, prepare(op_id, mutations, true)?).await
+        append_prepared(
+            &self.shared,
+            &self.tx,
+            prepare(op_id, mutations, true, &[])?,
+        )
+        .await
     }
 }
 

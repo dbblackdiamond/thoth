@@ -12,6 +12,7 @@
 use crate::fs::{Fs, FsError};
 use crate::log::pack::parse_name;
 use crate::log::{PackInfo, ShardIdentity};
+use crate::schema::{Schema, SchemaChange};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -317,10 +318,13 @@ pub struct Manifest {
     /// The visibility generation search reads.
     #[serde(default)]
     pub visibility: VisibilityState,
+    /// Active fields and Index definitions (ds2.9).
+    #[serde(default)]
+    pub schema: Schema,
 }
 
 impl Manifest {
-    fn empty(identity: ShardIdentity) -> Self {
+    pub(crate) fn empty(identity: ShardIdentity) -> Self {
         // The path is the one-Shard Engine's (`Shard::open`); an Engine's own may differ.
         let root = |directory: &str| DirectoryRoot {
             path: "derived/directories".into(),
@@ -342,6 +346,7 @@ impl Manifest {
             segments: Vec::new(),
             codebooks: Vec::new(),
             visibility: VisibilityState::default(),
+            schema: Schema::default(),
         }
     }
 
@@ -488,6 +493,10 @@ pub struct ManifestDelta {
     /// the definition's version, so a newer install meanwhile is untouched. Applied before
     /// `add_codebooks`.
     pub lose_codebooks: Vec<(u64, u64)>,
+    /// Schema edits, applied first, in order.
+    pub schema: Vec<SchemaChange>,
+    /// Retired definitions whose entries leave every Segment.
+    pub remove_indexes: Vec<u64>,
 }
 
 impl ManifestDelta {
@@ -495,6 +504,11 @@ impl ManifestDelta {
         let conflict = |m: String| Err(ManifestError::Conflict(m));
         let mut m = base.clone();
         m.manifest_id += 1;
+        for change in &self.schema {
+            if let Err(e) = m.schema.apply(change) {
+                return conflict(e);
+            }
+        }
         for id in &self.remove_packs {
             let Some(i) = m.packs.iter().position(|p| p.pack_id == *id) else {
                 return conflict(format!("Pack {id} is not in manifest {}", base.manifest_id));
@@ -554,6 +568,7 @@ impl ManifestDelta {
         }
         c.projection_seq.sort_unstable();
         self.apply_derived(base, &mut m)?;
+        m.retire_replaced();
         Ok(m)
     }
 
@@ -614,6 +629,14 @@ impl ManifestDelta {
             {
                 Some(i) => *i = index.clone(),
                 None => s.indexes.push(index.clone()),
+            }
+        }
+        for id in &self.remove_indexes {
+            if m.schema.index(*id).is_none_or(|i| !i.retired) {
+                return conflict(format!("definition {id} is not retired"));
+            }
+            for s in &mut m.segments {
+                s.indexes.retain(|i| i.definition_id != *id);
             }
         }
         for c in &mut m.codebooks {
@@ -1069,8 +1092,9 @@ impl ManifestStore {
         // belongs to a failed build, because publishing waits for GC (one publisher lock).
         let staged_pack = |id: u64| lock(&self.pins).staged.contains_key(&id);
         let staged_file = |rel: &str| lock(&self.pins).staged_files.contains_key(rel);
-        // shortcut: `retention_pins` has no producer yet (ds2.8 Delete jobs, ds2.9 backfills);
-        // the one that adds them also makes them GC roots here.
+        // shortcut: `retention_pins` has no producer yet (Delete jobs and backfills each hold
+        // a pin for one step, which needs none); the one that adds them also makes them GC
+        // roots here.
         let mut live_manifests = BTreeSet::new();
         for m in &roots {
             live_manifests.insert(m.manifest_id);

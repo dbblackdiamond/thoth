@@ -10,11 +10,11 @@ use super::{
 };
 use crate::config::TextIndexConfig;
 use crate::derived::{
-    DerivedFiles, IndexBuildError, IndexFile, IndexOutput, SegmentBuild, SegmentIndexBuild,
-    SegmentIndexBuilder,
+    BuildInput, DerivedFiles, IndexBuildError, IndexFile, IndexOutput, SegmentBuild,
+    SegmentIndexBuild, SegmentIndexBuilder,
 };
 use crate::fs::{FsError, FsFile};
-use crate::manifest::INDEXES_DIR;
+use crate::manifest::{SegmentIndex, INDEXES_DIR};
 use ciborium::Value;
 use metrics::{Counter, Gauge};
 use roaring::RoaringBitmap;
@@ -37,7 +37,7 @@ const KEY_OVERHEAD: u64 = 96;
 /// Smallest read piece, however many runs share the build's memory.
 const MIN_PIECE: usize = 64;
 
-pub(super) fn builder(
+pub(crate) fn builder(
     id: u64,
     def: &IndexDefinition,
     analyzer: Option<Arc<Analyzer>>,
@@ -407,6 +407,15 @@ impl SegmentIndexBuilder for TextBuilder {
         self.common.id
     }
 
+    fn input(&self) -> BuildInput {
+        BuildInput::Field(self.common.field_id)
+    }
+
+    /// A Segment without an entry was built before the definition was registered: backfill.
+    fn is_stale(&self, index: Option<&SegmentIndex>) -> bool {
+        index.is_none()
+    }
+
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
         Ok(Box::new(TextBuild {
             seg: Segment::new(&self.common, segment),
@@ -563,6 +572,14 @@ struct FilterBuilder(Common);
 impl SegmentIndexBuilder for FilterBuilder {
     fn definition_id(&self) -> u64 {
         self.0.id
+    }
+
+    fn input(&self) -> BuildInput {
+        BuildInput::Field(self.0.field_id)
+    }
+
+    fn is_stale(&self, index: Option<&SegmentIndex>) -> bool {
+        index.is_none()
     }
 
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
