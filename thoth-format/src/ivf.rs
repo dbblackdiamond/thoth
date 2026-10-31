@@ -58,7 +58,8 @@ impl Metric {
     /// for a vector the metric cannot take: one with a non-finite value, or a cosine vector of
     /// zero (or overflowing) length.
     pub fn prepare(self, v: &[f32]) -> Option<std::borrow::Cow<'_, [f32]>> {
-        if !v.iter().all(|x| x.is_finite()) {
+        // A fold, not `all`: without the early exit the check vectorizes.
+        if !v.iter().fold(true, |ok, x| ok & x.is_finite()) {
             return None;
         }
         match self {
@@ -92,11 +93,33 @@ impl Metric {
 
 /// Squared Euclidean distance.
 pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+    sum_lanes(a, b, |x, y| (x - y) * (x - y))
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    sum_lanes(a, b, |x, y| x * y)
+}
+
+const LANES: usize = 16;
+
+/// The sum of `term` over `a` and `b` paired up, to the shorter one's length. The compiler never
+/// reorders f32 adds, so one running sum cannot vectorize; `LANES` independent sums can.
+fn sum_lanes(a: &[f32], b: &[f32], term: impl Fn(f32, f32) -> f32) -> f32 {
+    let n = a.len().min(b.len());
+    let (chunks_a, chunks_b) = (a[..n].chunks_exact(LANES), b[..n].chunks_exact(LANES));
+    let tail: f32 = chunks_a
+        .remainder()
+        .iter()
+        .zip(chunks_b.remainder())
+        .map(|(x, y)| term(*x, *y))
+        .sum();
+    let mut acc = [0f32; LANES];
+    for (ca, cb) in chunks_a.zip(chunks_b) {
+        for (s, (x, y)) in acc.iter_mut().zip(ca.iter().zip(cb)) {
+            *s += term(*x, *y);
+        }
+    }
+    acc.iter().sum::<f32>() + tail
 }
 
 fn malformed<T>(m: &'static str) -> Result<T, FormatError> {
@@ -294,16 +317,32 @@ impl Codebook {
 
     /// The metric's distance from a prepared query `q` to the vector `code` stands for.
     pub fn code_distance(&self, q: &[f32], code: &[u8]) -> f32 {
-        let values = q
-            .iter()
-            .zip(code)
-            .zip(self.sq_min.iter().zip(&self.sq_step))
-            .map(|((x, c), (m, s))| (*x, sq8_value(*m, *s, *c)));
         match self.metric {
-            Metric::L2 => values.map(|(x, y)| (x - y) * (x - y)).sum(),
-            Metric::InnerProduct => -values.map(|(x, y)| x * y).sum::<f32>() + 0.0,
-            Metric::Cosine => 1.0 - values.map(|(x, y)| x * y).sum::<f32>(),
+            Metric::L2 => self.code_sum(q, code, |x, y| (x - y) * (x - y)),
+            Metric::InnerProduct => -self.code_sum(q, code, |x, y| x * y) + 0.0,
+            Metric::Cosine => 1.0 - self.code_sum(q, code, |x, y| x * y),
         }
+    }
+
+    /// The sum of `term` over `q` and the values `code` stands for, in lanes like
+    /// [`sum_lanes`].
+    fn code_sum(&self, q: &[f32], code: &[u8], term: impl Fn(f32, f32) -> f32) -> f32 {
+        let n = q.len().min(code.len()).min(self.sq_min.len());
+        let (q, code) = (&q[..n], &code[..n]);
+        let (min, step) = (&self.sq_min[..n], &self.sq_step[..n]);
+        let value = |i: usize| sq8_value(min[i], step[i], code[i]);
+        let tail: f32 = (n / LANES * LANES..n).map(|i| term(q[i], value(i))).sum();
+        let mut acc = [0f32; LANES];
+        let chunks = q
+            .chunks_exact(LANES)
+            .zip(code.chunks_exact(LANES))
+            .zip(min.chunks_exact(LANES).zip(step.chunks_exact(LANES)));
+        for ((q, c), (m, s)) in chunks {
+            for (l, a) in acc.iter_mut().enumerate() {
+                *a += term(q[l], sq8_value(m[l], s[l], c[l]));
+            }
+        }
+        acc.iter().sum::<f32>() + tail
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {

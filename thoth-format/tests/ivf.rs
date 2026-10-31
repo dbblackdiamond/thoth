@@ -384,7 +384,7 @@ proptest! {
     /// dequantized vector.
     #[test]
     fn sq8_error_is_at_most_half_a_step_inside_the_range(
-        (min, step, v, q) in (1usize..16).prop_flat_map(|d| (
+        (min, step, v, q) in (1usize..70).prop_flat_map(|d| (
             floats(d),
             proptest::collection::vec(0.0f32..2.0, d),
             proptest::collection::vec(-0.2f32..1.2, d),
@@ -731,4 +731,28 @@ fn inner_product_ties_at_zero_do_not_depend_on_the_sign_of_zero() {
         c.code_distance(&[1.0], &[0]),
     );
     assert_eq!(x.total_cmp(&y), std::cmp::Ordering::Equal, "{x} vs {y}");
+}
+
+proptest! {
+    /// The kernels sum in independent lanes plus a remainder: every length up to a few lanes
+    /// agrees with an f64 reference within f32 rounding.
+    #[test]
+    fn distances_agree_with_an_f64_reference_at_every_length(
+        (q, v) in (0usize..=70).prop_flat_map(|n| (floats(n), floats(n)))
+    ) {
+        let close = |got: f32, want: f64, magnitude: f64| {
+            let tol = 2.0 * q.len() as f64 * f64::from(f32::EPSILON) * magnitude;
+            assert!((f64::from(got) - want).abs() <= tol, "{got} vs {want} at len {}", q.len());
+        };
+        let terms = |f: fn(f64, f64) -> f64| -> (f64, f64) {
+            q.iter().zip(&v).map(|(a, b)| f(f64::from(*a), f64::from(*b)))
+                .fold((0.0, 0.0), |(s, m), t| (s + t, m + t.abs()))
+        };
+        let (l2, l2_mag) = terms(|a, b| (a - b) * (a - b));
+        let (dot, dot_mag) = terms(|a, b| a * b);
+        close(l2_squared(&q, &v), l2, l2_mag);
+        close(Metric::L2.distance(&q, &v), l2, l2_mag);
+        close(Metric::InnerProduct.distance(&q, &v), -dot, dot_mag);
+        close(Metric::Cosine.distance(&q, &v), 1.0 - dot, dot_mag + 1.0);
+    }
 }
