@@ -1,10 +1,17 @@
 //! Derived state built from sealed Packs, never the active log: eager Projections of every
 //! field, and one Segment with its Rowset per sealed Pack, merged size-tiered.
 //!
-//! A [`Deriver`] does one step at a time: build the next sealed range not yet covered (its
-//! Projection chunks, Rowset and Segment, running every [`SegmentIndexBuilder`] over it), or
-//! merge `segments.merge_fan_in` adjacent Segments of one tier, or rebuild one definition a
-//! [`SegmentIndexBuilder::is_stale`] reports on one Segment, or report idle. Each step
+//! A [`Deriver`] does one step at a time: drop retired definitions' entries from every
+//! Segment, or build the next sealed range not yet covered (its Projection chunks, Rowset and
+//! Segment, running every [`SegmentIndexBuilder`] over it), or merge `segments.merge_fan_in`
+//! adjacent Segments of one tier, or rebuild one definition a
+//! [`SegmentIndexBuilder::is_stale`] reports on one Segment, or report idle. A Segment that
+//! lacks a definition is stale for it: rebuilding it there is the definition's backfill, read
+//! from the Segment's Projections where the definition reads one field.
+//!
+//! The builders are the ones it was handed, less those whose definition the schema retired,
+//! and one it makes for every other definition of the schema ([`crate::schema`]), so a
+//! definition added online is built without a restart. Each step
 //! reserves one index-build worker's share of the pool first and backs off when the pool has
 //! no room. Its files are staged, synced and renamed into place, then published in one
 //! [`ManifestDelta`] through [`Shard::publish`]. A crash at any point leaves the old or the
@@ -19,8 +26,8 @@ mod metrics;
 
 pub use files::{DerivedFiles, RowsetReader};
 pub use index::{
-    intersect, IndexBuildError, IndexFile, IndexOutput, SegmentBuild, SegmentIndexBuild,
-    SegmentIndexBuilder, SegmentMatches,
+    intersect, BuildInput, IndexBuildError, IndexFile, IndexOutput, SegmentBuild,
+    SegmentIndexBuild, SegmentIndexBuilder, SegmentMatches,
 };
 pub use metrics::names as metric_names;
 
@@ -41,8 +48,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use thoth_format::{
-    decode_payload, DocKey, FieldProjection, FileHeader, FileKind, FormatError, LogRecord, Put,
-    RecordBody, RowsetWriter, VectorLayout, VectorProjection,
+    decode_payload, DocKey, FieldProjection, FileHeader, FileKind, FormatError, InlineVector,
+    LogRecord, PayloadEncoding, Put, RecordBody, RowsetWriter, VectorLayout, VectorProjection,
+    VectorRow,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -141,8 +149,10 @@ pub enum Step {
         inputs: usize,
         dropped: u64,
     },
-    /// Rebuilt one stale definition's entry on one Segment.
+    /// Rebuilt one stale definition's entry on one Segment, or built a missing one there.
     Refreshed { segment_id: u64, definition_id: u64 },
+    /// Dropped the entries of these retired definitions from every Segment.
+    Dropped { definitions: Vec<u64> },
     /// Nothing to build, merge or rebuild.
     Idle,
     /// The index-build pool had no room for a worker's share; nothing was done.
@@ -178,6 +188,13 @@ pub struct Deriver {
     shared: Weak<Shared>,
     files: DerivedFiles,
     config: EngineConfig,
+    /// The builders it was handed.
+    given: Vec<Arc<dyn SegmentIndexBuilder>>,
+    /// The builders it made for the schema's other definitions, by definition id.
+    made: BTreeMap<u64, Arc<dyn SegmentIndexBuilder>>,
+    /// Shared by the text and filter builders it makes.
+    build_metrics: Arc<crate::search::build::BuildMetrics>,
+    /// This step's builders: given and made, for the definitions the schema has not retired.
     builders: Vec<Arc<dyn SegmentIndexBuilder>>,
     pool: IndexBuildPool,
     /// Next Rowset (and Segment) id; above every id in the manifest or on disk.
@@ -258,7 +275,10 @@ impl Deriver {
             shared: Arc::downgrade(shard.shared()),
             files,
             config,
-            builders,
+            given: builders,
+            made: BTreeMap::new(),
+            build_metrics: Arc::new(crate::search::build::BuildMetrics::new()),
+            builders: Vec::new(),
             pool,
             next_id,
             since_refresh: 0,
@@ -295,6 +315,27 @@ impl Deriver {
             return Err(DerivedError::Inconsistent(format!(
                 "Projections cover Seq {projected} but Segments {covered}"
             )));
+        }
+        self.schedule(&shared, m)?;
+        // Cheap and needs no worker's share: no file is written.
+        let retired: Vec<u64> = m
+            .schema
+            .indexes
+            .iter()
+            .filter(|i| i.retired && !m.segments.iter().all(|s| lacks(s, i.definition_id)))
+            .map(|i| i.definition_id)
+            .collect();
+        if !retired.is_empty() {
+            shared.publish(ManifestDelta {
+                remove_indexes: retired.clone(),
+                ..Default::default()
+            })?;
+            self.metrics
+                .dropped_definitions
+                .increment(retired.len() as u64);
+            return Ok(Step::Dropped {
+                definitions: retired,
+            });
         }
         let (stale, refresh) = self.plan_refresh(m);
         self.metrics.stale.set(stale as f64);
@@ -336,6 +377,79 @@ impl Deriver {
             self.metrics.report(&m);
         }
         Ok(step)
+    }
+
+    /// This step's builders, in the schema's order after the given ones.
+    fn schedule(&mut self, shared: &Arc<Shared>, m: &Manifest) -> Result<(), DerivedError> {
+        let retired = |id: u64| m.schema.index(id).is_some_and(|i| i.retired);
+        let mut builders: Vec<Arc<dyn SegmentIndexBuilder>> = self
+            .given
+            .iter()
+            .filter(|b| !retired(b.definition_id()))
+            .cloned()
+            .collect();
+        for i in m.schema.live() {
+            if builders
+                .iter()
+                .any(|b| b.definition_id() == i.definition_id)
+            {
+                continue;
+            }
+            let b = match self.made.get(&i.definition_id) {
+                Some(b) => Arc::clone(b),
+                None => {
+                    let b = self.make(shared, m, i)?;
+                    self.made.insert(i.definition_id, Arc::clone(&b));
+                    b
+                }
+            };
+            builders.push(b);
+        }
+        self.made.retain(|id, _| !retired(*id));
+        self.builders = builders;
+        Ok(())
+    }
+
+    fn make(
+        &self,
+        shared: &Arc<Shared>,
+        m: &Manifest,
+        i: &crate::schema::SchemaIndex,
+    ) -> Result<Arc<dyn SegmentIndexBuilder>, DerivedError> {
+        use crate::search::{Analyzer, IndexKind};
+        let def = &i.definition;
+        Ok(match def.kind {
+            IndexKind::Vector { dims, metric } => {
+                let v = crate::vector::VectorDefinition {
+                    definition_id: i.definition_id,
+                    field_id: def.field_id,
+                    dims,
+                    metric,
+                };
+                Arc::new(
+                    crate::vector::VectorIndex::open_in(shared, v, &self.config)
+                        .map_err(|e| DerivedError::Inconsistent(e.to_string()))?,
+                )
+            }
+            IndexKind::Text(ref a) => crate::search::build::builder(
+                i.definition_id,
+                def,
+                Some(Arc::new(Analyzer::new(a))),
+                self.header(m, 0),
+                &self.config.text_index,
+                &self.files,
+                &self.build_metrics,
+            ),
+            IndexKind::Filter => crate::search::build::builder(
+                i.definition_id,
+                def,
+                None,
+                self.header(m, 0),
+                &self.config.text_index,
+                &self.files,
+                &self.build_metrics,
+            ),
+        })
     }
 
     fn header(&self, m: &Manifest, first_seq: u64) -> FileHeader {
@@ -442,12 +556,14 @@ impl Deriver {
             .collect()
     }
 
-    /// Finishes every definition's build and returns their entries for the Segment.
+    /// Finishes every definition's build and returns their entries for the Segment. Files are
+    /// named `d{definition}-s{segment}`, then `-b{manifest}` for a backfill.
     fn finish_builds(
         &self,
         builds: Vec<Build>,
         staging: &mut Staging,
         segment: &SegmentBuild,
+        backfill_of: Option<u64>,
     ) -> Result<Vec<SegmentIndex>, DerivedError> {
         let mut out = Vec::with_capacity(builds.len());
         for Build {
@@ -457,7 +573,12 @@ impl Deriver {
         {
             let mut output = IndexOutput {
                 staging: &mut *staging,
-                prefix: format!("d{definition_id}-s{:06}", segment.segment_id),
+                prefix: match backfill_of {
+                    None => format!("d{definition_id}-s{:06}", segment.segment_id),
+                    // A definition dropped and registered again may still have its old files
+                    // on the Segment under a pin: never rename over them.
+                    Some(m) => format!("d{definition_id}-s{:06}-b{m:06}", segment.segment_id),
+                },
                 files: Vec::new(),
             };
             build
@@ -550,7 +671,7 @@ impl Deriver {
             chunks.push(chunk.write(self, &mut staging, last)?);
         }
         let doc_keys = rowset.finish(last)?;
-        let indexes = self.finish_builds(builds, &mut staging, &segment)?;
+        let indexes = self.finish_builds(builds, &mut staging, &segment, None)?;
         staging.commit()?;
         let mut coverage: BTreeMap<u32, u64> = m
             .derived_checkpoints
@@ -646,7 +767,7 @@ impl Deriver {
             Ok(())
         })?;
         let doc_keys = rowset.finish(last)?;
-        let indexes = self.finish_builds(builds, &mut staging, &segment)?;
+        let indexes = self.finish_builds(builds, &mut staging, &segment, None)?;
         staging.commit()?;
         shared.publish(ManifestDelta {
             remove_segments: inputs.iter().map(|s| s.segment_id).collect(),
@@ -693,15 +814,16 @@ impl Deriver {
             .ok_or_else(|| {
                 DerivedError::Inconsistent(format!("Segment {} without its Rowset", s.segment_id))
             })?;
+        let b = Arc::clone(&self.builders[builder]);
+        let input = b.input();
         let build = SegmentBuild {
             segment_id: s.segment_id,
             rowset_id: s.rowset_id,
             first_seq: s.first_seq,
             last_seq: s.last_seq,
             tier: s.tier,
-            memory_bytes: self.builder_memory(false),
+            memory_bytes: self.builder_memory(input != BuildInput::Puts),
         };
-        let b = &self.builders[builder];
         let definition_id = b.definition_id();
         let mut one = Build {
             definition_id,
@@ -712,31 +834,49 @@ impl Deriver {
         };
         let mut staging = self.staging(shared);
         let rowset = self.files.rowset(info)?;
-        let mut next = 0u32;
-        self.read_range(shared, m, s.first_seq, s.last_seq, |r| {
-            let RecordBody::Put(put) = &r.body else {
-                return Ok(());
+        if input == BuildInput::Puts {
+            // A Rowset entry no record matches is a dead Revision canonical compaction
+            // dropped (CC2): never visible, it is given as a Put that holds nothing.
+            let dropped = Put {
+                pk: Vec::new(),
+                vectors: Vec::new(),
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: thoth_format::encode_payload(&[]),
             };
-            if u64::from(next) < rowset.len() {
-                let key = rowset.doc_key(next)?;
-                if key.put_seq == r.seq {
-                    one.add(next, key, put)?;
+            let mut next = 0u32;
+            self.read_range(shared, m, s.first_seq, s.last_seq, |r| {
+                let RecordBody::Put(put) = &r.body else {
+                    return Ok(());
+                };
+                while u64::from(next) < rowset.len() {
+                    let key = rowset.doc_key(next)?;
+                    if key.put_seq > r.seq {
+                        break;
+                    }
                     next += 1;
+                    if key.put_seq == r.seq {
+                        one.add(next - 1, key, put)?;
+                        break;
+                    }
+                    one.add(next - 1, key, &dropped)?;
                 }
+                Ok(())
+            })?;
+            while u64::from(next) < rowset.len() {
+                one.add(next, rowset.doc_key(next)?, &dropped)?;
+                next += 1;
             }
-            Ok(())
-        })?;
-        if u64::from(next) != rowset.len() {
-            return Err(DerivedError::Inconsistent(format!(
-                "Rowset {} names DocKeys its Seq range does not hold",
-                s.rowset_id
-            )));
+        } else {
+            self.read_projected(shared, m, s, &rowset, input, |o, key, put| {
+                one.add(o, key, put)
+            })?;
         }
+        let old = s.indexes.iter().find(|i| i.definition_id == definition_id);
+        let backfill_of = old.is_none().then_some(m.manifest_id);
         let index = self
-            .finish_builds(vec![one], &mut staging, &build)?
+            .finish_builds(vec![one], &mut staging, &build, backfill_of)?
             .pop()
             .expect("one definition built");
-        let old = s.indexes.iter().find(|i| i.definition_id == definition_id);
         if old.is_some_and(|o| o.files.iter().any(|f| index.files.contains(f))) {
             return Err(DerivedError::Inconsistent(format!(
                 "definition {definition_id} rebuilt Segment {} under a published file name",
@@ -753,6 +893,85 @@ impl Deriver {
             segment_id: s.segment_id,
             definition_id,
         })
+    }
+}
+
+impl Deriver {
+    /// Feeds every Rowset entry of `s` to `add`, with a Put that holds only what `input`
+    /// reads, taken from the Segment's Projections: a backfill never reads the Packs, so
+    /// canonical compaction changes nothing for it. An invalid vector row is read from its
+    /// canonical record, and one compaction dropped is dead and holds nothing; an invalid field
+    /// row (the key twice) holds nothing, as for every definition.
+    fn read_projected(
+        &self,
+        shared: &Shared,
+        m: &Manifest,
+        s: &SegmentInfo,
+        rowset: &RowsetReader,
+        input: BuildInput,
+        mut add: impl FnMut(u32, DocKey, &Put) -> Result<(), DerivedError>,
+    ) -> Result<(), DerivedError> {
+        let chunks: Vec<&ProjectionChunk> = m
+            .projections
+            .iter()
+            .filter(|c| c.first_seq >= s.first_seq && c.last_seq <= s.last_seq)
+            .collect();
+        let empty = thoth_format::encode_payload(&[]);
+        let (mut at, mut loaded) = (0, None);
+        let (mut fields, mut vectors) = (None, None);
+        for o in 0..rowset.len() as u32 {
+            let key = rowset.doc_key(o)?;
+            while chunks.get(at).is_some_and(|c| c.last_seq < key.put_seq) {
+                at += 1;
+            }
+            let Some(chunk) = chunks.get(at).filter(|c| c.first_seq <= key.put_seq) else {
+                return Err(DerivedError::Inconsistent(format!(
+                    "no Projection chunk of Segment {} holds Seq {}",
+                    s.segment_id, key.put_seq
+                )));
+            };
+            if loaded != Some(at) {
+                match input {
+                    BuildInput::Field(f) => fields = self.files.field(chunk, f)?,
+                    BuildInput::Vector(f) => vectors = self.files.vectors(chunk, f)?,
+                    BuildInput::Puts => unreachable!("read from the Packs"),
+                }
+                loaded = Some(at);
+            }
+            let mut put = Put {
+                pk: Vec::new(),
+                vectors: Vec::new(),
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: empty.clone(),
+            };
+            match input {
+                BuildInput::Field(f) => {
+                    let row = fields.as_ref().and_then(|p| p.get(key.put_seq));
+                    if let Some(v) = row.map(|r| r.to_cbor()).transpose()?.flatten() {
+                        put.payload = thoth_format::encode_payload(&[(f, v)]);
+                    }
+                }
+                BuildInput::Vector(f) => match vectors.as_ref().and_then(|p| p.get(key.put_seq)) {
+                    Some(VectorRow::Present(bytes)) => put.vectors.push(InlineVector {
+                        field_id: f,
+                        values: bytes
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes")))
+                            .collect(),
+                    }),
+                    Some(VectorRow::Invalid) => {
+                        if let Some(r) = shared.read_put_in(m, key)? {
+                            put.vectors =
+                                r.vectors.into_iter().filter(|v| v.field_id == f).collect();
+                        }
+                    }
+                    None => {}
+                },
+                BuildInput::Puts => unreachable!("read from the Packs"),
+            }
+            add(o, key, &put)?;
+        }
+        Ok(())
     }
 }
 
@@ -784,6 +1003,10 @@ fn repair(m: &Manifest, exists: impl Fn(&str) -> bool) -> (Option<u64>, Vec<(u64
         .find(|s| !segment_ok(s))
         .map(|s| s.first_seq - 1);
     (rollback, lost)
+}
+
+fn lacks(s: &SegmentInfo, definition_id: u64) -> bool {
+    s.indexes.iter().all(|i| i.definition_id != definition_id)
 }
 
 /// The `shard` label of per-Shard gauges (`ShardIdentity::label`).
@@ -1073,7 +1296,12 @@ impl DerivedWorker {
                         }
                     };
                     match step {
-                        Ok(Step::Built { .. } | Step::Merged { .. } | Step::Refreshed { .. }) => {}
+                        Ok(
+                            Step::Built { .. }
+                            | Step::Merged { .. }
+                            | Step::Refreshed { .. }
+                            | Step::Dropped { .. },
+                        ) => {}
                         Ok(Step::Idle) => wait = Some(poll),
                         Ok(Step::BackedOff) => queue_for_share = true,
                         Err(DerivedError::Closed) => return,

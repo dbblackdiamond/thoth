@@ -34,9 +34,24 @@ pub enum IndexBuildError {
     OverBudget { needed: u64, budget: u64 },
 }
 
+/// What a definition's build reads of each Put.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildInput {
+    /// The whole canonical Put.
+    Puts,
+    /// Only this field of the payload: a rebuild over an existing Rowset reads its Projection.
+    Field(u16),
+    /// Only this field's inline vector: a rebuild reads its raw-vector Projection.
+    Vector(u16),
+}
+
 /// One Index definition: builds its files over a Segment's Rowset.
 pub trait SegmentIndexBuilder: Send + Sync {
     fn definition_id(&self) -> u64;
+    /// What its builds read; [`BuildInput::Puts`] unless it says less.
+    fn input(&self) -> BuildInput {
+        BuildInput::Puts
+    }
     /// Starts a build over `segment`, for a Segment built from a Pack or for a merge.
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError>;
     /// Whether a Segment's entry for this definition (`None`: it has none) must be rebuilt,

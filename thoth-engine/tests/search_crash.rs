@@ -38,6 +38,8 @@ fn template() -> Harness {
     c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open(unsynced_fs());
+    // Registered before any crash is armed: a run's Searcher then publishes nothing.
+    searcher(&h, &shard);
     let words = ["fox", "dog", "lazy fox", "quick dogs", "zebra"];
     for i in 0..30u64 {
         let payload = encode_payload(&[

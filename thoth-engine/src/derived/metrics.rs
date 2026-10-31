@@ -21,7 +21,10 @@ pub mod names {
     pub const DERIVED_ROLLBACKS: &str = "thoth_derived_rollbacks_total";
     /// Derived steps that panicked (a bug in an Index definition): the worker retried (counter).
     pub const STEP_PANICS: &str = "thoth_derived_step_panics_total";
-    /// (Segment, definition) entries a builder reports stale, as of the last step (gauge).
+    /// Retired Index definitions whose entries a step dropped from every Segment (counter).
+    pub const DROPPED_DEFINITIONS: &str = "thoth_index_definitions_dropped_total";
+    /// (Segment, definition) entries a builder reports stale, as of the last step: rebuilds
+    /// and backfills to come (gauge).
     pub const STALE_INDEXES: &str = "thoth_stale_segment_indexes";
     /// Intersections across different Rowsets (the DocKey-join fallback); 0 in steady state.
     pub const ROWSET_JOIN_FALLBACKS: &str = "thoth_rowset_join_fallbacks_total";
@@ -39,6 +42,7 @@ pub(super) struct DerivedMetrics {
     pub backoffs: Counter,
     pub rollbacks: Counter,
     pub panics: Counter,
+    pub dropped_definitions: Counter,
 }
 
 impl DerivedMetrics {
@@ -67,6 +71,7 @@ impl DerivedMetrics {
             backoffs: metrics::counter!(BUDGET_BACKOFFS),
             panics: metrics::counter!(STEP_PANICS),
             rollbacks: metrics::counter!(DERIVED_ROLLBACKS),
+            dropped_definitions: metrics::counter!(DROPPED_DEFINITIONS),
         };
         for c in [
             &m.invalid_payloads,
@@ -75,6 +80,7 @@ impl DerivedMetrics {
             &m.backoffs,
             &m.panics,
             &m.rollbacks,
+            &m.dropped_definitions,
         ] {
             c.increment(0);
         }
