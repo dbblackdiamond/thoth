@@ -11,6 +11,13 @@ use thoth_format::{
     TermEntry,
 };
 
+/// The Engine's lexicon cache: index files' roots and pages by `(cache tag, file, page)`.
+pub(crate) type LexiconCache = Lru<(u64, String, u32), Cached>;
+
+/// What a lexicon entry's wide key and value add to the cache's flat `ENTRY_BYTES`: 1035 B per
+/// entry by `size_of` (a unit test recomputes it) against 768.
+pub(crate) const LEXICON_ENTRY_EXTRA: u64 = 320;
+
 /// What the lexicon cache holds, with the bytes of the `String` it is keyed by.
 pub(crate) struct Cached {
     part: Part,
@@ -29,9 +36,10 @@ enum Part {
 
 impl HeapBytes for Cached {
     /// Every allocation by [`allocated`] size: the key, the directory's vectors and each
-    /// first key, or the page's fst and entries.
+    /// first key, or the page's fst and entries; and [`LEXICON_ENTRY_EXTRA`].
     fn heap_bytes(&self) -> u64 {
-        self.key_bytes
+        LEXICON_ENTRY_EXTRA
+            + self.key_bytes
             + match &self.part {
                 Part::Root {
                     lexicon, numeric, ..
@@ -82,6 +90,8 @@ pub(crate) struct IndexFile {
     file: Box<dyn FsFile>,
     path: PathBuf,
     rel: String,
+    /// The Shard's tag in the lexicon cache.
+    tag: u64,
     root: Arc<Cached>,
 }
 
@@ -91,17 +101,19 @@ impl IndexFile {
         root_dir: &Path,
         rel: &str,
         expected: &Expected,
-        cache: &Lru<(String, u32), Cached>,
+        cache: &LexiconCache,
+        tag: u64,
     ) -> Result<Self, SearchError> {
         let path = root_dir.join(rel);
         let file = fs.open(&path)?;
-        let root = cache.get_or_load(&(rel.to_owned(), ROOT), || {
+        let root = cache.get_or_load(&(tag, rel.to_owned(), ROOT), || {
             load_root(&*file, &path, expected).map(|part| cached(part, rel))
         })?;
         Ok(Self {
             file,
             path,
             rel: rel.to_owned(),
+            tag,
             root,
         })
     }
@@ -139,16 +151,12 @@ impl IndexFile {
     }
 
     /// The term's entry, through its lexicon page.
-    pub fn term(
-        &self,
-        key: &[u8],
-        cache: &Lru<(String, u32), Cached>,
-    ) -> Result<Option<TermEntry>, SearchError> {
+    pub fn term(&self, key: &[u8], cache: &LexiconCache) -> Result<Option<TermEntry>, SearchError> {
         let (_, lexicon, _) = self.root();
         let Some(i) = lexicon.page_for(key) else {
             return Ok(None);
         };
-        let page = cache.get_or_load(&(self.rel.clone(), i as u32), || {
+        let page = cache.get_or_load(&(self.tag, self.rel.clone(), i as u32), || {
             let p = &lexicon.pages[i];
             let bytes = self.read(p.offset, p.len.into())?;
             lexicon

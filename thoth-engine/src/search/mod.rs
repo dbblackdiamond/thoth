@@ -27,6 +27,10 @@ mod codec;
 mod exec;
 mod read;
 
+pub(crate) use read::LexiconCache;
+#[cfg(test)]
+pub(crate) use read::{Cached, LEXICON_ENTRY_EXTRA};
+
 pub use analyzer::{Analyzer, AnalyzerConfig, Language, ENGLISH_STOP_WORDS};
 pub use codec::{decode_filter, encode_filter};
 
@@ -39,17 +43,15 @@ pub mod metric_names {
 }
 pub use thoth_format::Number;
 
-use crate::config::{EngineConfig, Pool, TextIndexConfig};
+use crate::config::{EngineConfig, TextIndexConfig};
 use crate::derived::{DerivedError, DerivedFiles, RowsetReader, SegmentIndexBuilder};
 use crate::fs::FsError;
-use crate::log::cache::Lru;
+use crate::log::read::Caches;
 use crate::log::{LogError, SearchView, Shard, Shared};
 use crate::manifest::Manifest;
 use crate::schema::{SchemaChange, SchemaIndex};
-use crate::telemetry::POOL_BYTES;
 use crate::vector::{VectorError, VectorIndex};
 use ciborium::Value;
-use read::Cached;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -298,8 +300,10 @@ pub struct Searcher {
     own: Vec<Arc<Definition>>,
     /// Every definition met in a schema, with its Analyzer, by id.
     known: Mutex<HashMap<u64, Arc<Definition>>>,
-    /// Lexicon directories and pages: `memory.lexicon_cache_bytes`.
-    cache: Lru<(String, u32), Cached>,
+    /// The Engine's caches, whose lexicon cache holds index directories and pages
+    /// (`memory.lexicon_cache_bytes`), and the Shard's tag in them.
+    caches: Arc<Caches>,
+    tag: u64,
     /// Open, verified Rowsets of the latest manifest a search pinned.
     rowsets: Mutex<HashMap<u64, Arc<RowsetReader>>>,
     build_metrics: Arc<build::BuildMetrics>,
@@ -360,13 +364,27 @@ impl Searcher {
         if !missing.is_empty() {
             shard.change_schema(missing)?;
         }
-        let own: Vec<Arc<Definition>> = defs.into_iter().map(Arc::new).collect();
+        let own = defs.into_iter().map(Arc::new).collect();
+        Ok(Self::with(shard.shared(), own, config))
+    }
+
+    /// A Searcher of no definitions of its own: it reads whichever the pinned manifest's
+    /// schema holds. The Shard's own visibility worker resolves Delete jobs through one.
+    pub(crate) fn of_schema(shared: &Arc<Shared>, config: &EngineConfig) -> Self {
+        Self::with(shared, Vec::new(), config)
+    }
+
+    fn with(shared: &Arc<Shared>, own: Vec<Arc<Definition>>, config: &EngineConfig) -> Self {
         let known = own.iter().map(|d| (d.id, Arc::clone(d))).collect();
-        let pin = shard.pin();
+        let pin = shared
+            .manifests
+            .pin()
+            .expect("an open Shard has a committed manifest");
         let m = pin.manifest();
-        Ok(Self {
-            shared: Arc::downgrade(shard.shared()),
-            files: shard.derived_files(),
+        let (caches, tag) = shared.caches();
+        Self {
+            shared: Arc::downgrade(shared),
+            files: DerivedFiles::of(shared),
             header: FileHeader {
                 tenant_id: m.tenant_id,
                 collection_id: m.collection_id,
@@ -379,13 +397,11 @@ impl Searcher {
             rrf_k: config.search.rrf_k,
             own,
             known: Mutex::new(known),
-            cache: Lru::new(
-                config.memory.lexicon_cache_bytes,
-                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::LexiconCache.name()),
-            ),
+            caches,
+            tag,
             rowsets: Mutex::default(),
             build_metrics: Arc::new(build::BuildMetrics::new()),
-        })
+        }
     }
 
     /// The builders of the definitions it was made with, one each. A Deriver also builds every

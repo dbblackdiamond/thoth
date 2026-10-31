@@ -935,6 +935,11 @@ fn an_unbuildable_vector_definition_is_refused_or_skipped() {
     let last = bytes.len() - 1;
     bytes[last] ^= 0xff;
     std::fs::write(&path, bytes).unwrap();
+    // Reopened, so the Engine's Codebook cache no longer serves the verified copy.
+    drop((index, d, s));
+    drop(shard);
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
     let mut fresh = deriver_for(&h, &shard, &s);
     ingest(&h, &shard, 0..1);
     let built = steps(&mut fresh);

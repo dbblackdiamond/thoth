@@ -17,18 +17,19 @@ mod search;
 
 pub use search::VectorHits;
 
-use crate::config::{EngineConfig, Pool};
+use crate::config::EngineConfig;
 use crate::derived::{
     BuildInput, DerivedError, DerivedFiles, IndexBuildError, IndexBuildPool, IndexOutput,
     RowsetReader, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder, Staging,
 };
 use crate::fs::FsError;
+use crate::log::cache::HeapBytes;
+use crate::log::read::Caches;
 use crate::log::{LogError, SearchView, Shard, Shared};
 use crate::manifest::{
     CodebookInfo, Manifest, ManifestDelta, ManifestError, ManifestStore, SegmentIndex, INDEXES_DIR,
 };
 use crate::search::IndexDefinition;
-use crate::telemetry::POOL_BYTES;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -138,48 +139,54 @@ pub(crate) struct Definition {
     /// Tenant, Collection and origin Shard of this Shard's files.
     shard_header: FileHeader,
     config: EngineConfig,
-    /// The newest Codebook seen: installed here, or read from a newer manifest.
-    codebook: Mutex<Option<Arc<Codebook>>>,
+    /// The Engine's caches, whose Codebook cache holds the newest Codebook seen per
+    /// definition (`memory.ann_cache_bytes`), and the Shard's tag in them.
+    caches: Arc<Caches>,
+    tag: u64,
     /// The Shard's install lock for this definition: every handle's installs, and the staging
     /// sweep at open, run one at a time, so each checks the version it publishes over.
     install: Arc<Mutex<()>>,
     /// Verified Rowsets of recent searches, by id (ids are never reused).
     rowsets: Mutex<HashMap<u64, Arc<RowsetReader>>>,
-    ann_bytes: metrics::Gauge,
 }
 
-impl Drop for Definition {
-    fn drop(&mut self) {
-        if let Some(c) = lock(&self.codebook).as_ref() {
-            self.ann_bytes.decrement(c.heap_bytes() as f64);
-        }
+impl HeapBytes for Codebook {
+    fn heap_bytes(&self) -> u64 {
+        Codebook::heap_bytes(self) as u64
     }
 }
 
 impl Definition {
-    /// Keeps `c` if it is newer than the one held; charges the ANN cache the difference.
+    /// The cached Codebook: the newest seen, unless the cache evicted it. One of other dims or
+    /// metric, cached through another handle of the same id, is not this definition's.
+    fn held(&self) -> Option<Arc<Codebook>> {
+        let c = self
+            .caches
+            .codebooks
+            .get(&(self.tag, self.def.definition_id))?;
+        ((c.dims(), c.metric()) == (self.def.dims, self.def.metric)).then_some(c)
+    }
+
+    /// Caches `c` unless the cache holds a newer one, and returns the newer of the two.
     fn remember(&self, c: Arc<Codebook>) -> Arc<Codebook> {
-        let mut held = lock(&self.codebook);
-        match held.as_ref() {
-            Some(h) if h.version() >= c.version() => Arc::clone(h),
-            old => {
-                let freed = old.map_or(0, |h| h.heap_bytes());
-                self.ann_bytes
-                    .increment(c.heap_bytes() as f64 - freed as f64);
-                *held = Some(Arc::clone(&c));
+        match self.held() {
+            Some(h) if h.version() >= c.version() => h,
+            _ => {
+                let key = (self.tag, self.def.definition_id);
+                self.caches.codebooks.put(key, Arc::clone(&c));
                 c
             }
         }
     }
 
-    /// The Codebook of the latest committed manifest, read once when it is newer than the one
-    /// held, so an install through another handle reaches this one's builds.
+    /// The Codebook of the latest committed manifest, read when the cache lacks it or holds an
+    /// older one, so an install through another handle reaches this one's builds.
     fn latest(&self) -> Result<Option<Arc<Codebook>>, VectorError> {
-        let held = lock(&self.codebook).clone();
+        let held = self.held();
         let m = self.store.current();
         match m.as_ref().and_then(|m| m.codebook(self.def.definition_id)) {
             Some(info) if held.as_ref().is_none_or(|h| h.version() < info.version) => {
-                Ok(Some(self.remember(self.codebook_for(info)?)))
+                Ok(Some(self.codebook_for(info)?))
             }
             _ => Ok(held),
         }
@@ -198,9 +205,10 @@ impl Definition {
     }
 
     /// The Codebook `info` names: the held one if it is that version and content, else read
-    /// from disk and checked against `info`, the Collection and the definition.
+    /// from disk, checked against `info`, the Collection and the definition, and cached unless
+    /// the cache holds a newer one.
     fn codebook_for(&self, info: &CodebookInfo) -> Result<Arc<Codebook>, VectorError> {
-        let held = lock(&self.codebook).clone();
+        let held = self.held();
         if let Some(c) = held.filter(|c| (c.version(), c.crc()) == (info.version, info.crc32c)) {
             return Ok(c);
         }
@@ -217,7 +225,9 @@ impl Definition {
                 FormatError::Malformed("names another Codebook"),
             ));
         }
-        Ok(Arc::new(c))
+        let c = Arc::new(c);
+        self.remember(Arc::clone(&c));
+        Ok(c)
     }
 
     fn rowset(
@@ -277,6 +287,7 @@ impl VectorIndex {
         let m = pin.manifest();
         let files = DerivedFiles::of(shared);
         let install = shared.install_lock(def.definition_id);
+        let (caches, tag) = shared.caches();
         let sweep = lock(&install);
         let dir = files.root.join(INDEXES_DIR);
         files.fs.create_dir_all(&dir)?;
@@ -300,16 +311,14 @@ impl VectorIndex {
                 block_codec: 0,
             },
             config: config.clone(),
-            codebook: Mutex::new(None),
+            caches,
+            tag,
             install,
             rowsets: Mutex::default(),
-            ann_bytes: metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
         };
         if let Some(info) = m.codebook(def.definition_id) {
             match d.codebook_for(info) {
-                Ok(cb) => {
-                    d.remember(cb);
-                }
+                Ok(_cached) => {}
                 // Lost with its directory: the Deriver drops it from the manifest and rolls
                 // back what was built against it (R8); a retrain installs a new one.
                 Err(VectorError::Fs(crate::fs::FsError::Io(e)))
@@ -598,10 +607,10 @@ mod tests {
                 ..header
             },
             config: EngineConfig::default(),
-            codebook: Mutex::new(None),
+            caches: Arc::new(Caches::new(&EngineConfig::default())),
+            tag: 0,
             install: Arc::default(),
             rowsets: Mutex::default(),
-            ann_bytes: metrics::gauge!("unused"),
         };
         assert_eq!(d.remember(cb(2)).version(), 2);
         assert_eq!(
@@ -610,6 +619,6 @@ mod tests {
             "an older one never replaces it"
         );
         assert_eq!(d.remember(cb(3)).version(), 3);
-        assert_eq!(lock(&d.codebook).as_ref().unwrap().version(), 3);
+        assert_eq!(d.held().unwrap().version(), 3);
     }
 }

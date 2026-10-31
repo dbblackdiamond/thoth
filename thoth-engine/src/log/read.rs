@@ -98,6 +98,12 @@ pub(crate) struct Caches {
     handles: Lru<(u64, u64), Box<dyn FsFile>>,
     /// Verified Projection indexes for positioned row reads: `memory.projection_cache_bytes`.
     pub projections: Lru<ProjectionKey, Box<ProjectionIndex>>,
+    /// Index files' roots and lexicon pages, keyed by `(cache tag, file, page)`:
+    /// `memory.lexicon_cache_bytes`.
+    pub lexicons: crate::search::LexiconCache,
+    /// Each vector Index definition's newest Codebook, keyed by `(cache tag, definition id)`:
+    /// `memory.ann_cache_bytes`.
+    pub codebooks: Lru<(u64, u64), thoth_format::Codebook>,
 }
 
 impl Caches {
@@ -121,6 +127,14 @@ impl Caches {
                 config.memory.projection_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::ProjectionCache.name()),
             ),
+            lexicons: Lru::new(
+                config.memory.lexicon_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::LexiconCache.name()),
+            ),
+            codebooks: Lru::new(
+                config.memory.ann_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
+            ),
         }
     }
 
@@ -130,6 +144,8 @@ impl Caches {
         self.dirs.retain(|k| k.0 != tag);
         self.handles.retain(|k| k.0 != tag);
         self.projections.retain(|k| k.0 != tag);
+        self.lexicons.retain(|k| k.0 != tag);
+        self.codebooks.retain(|k| k.0 != tag);
     }
 
     /// Drops one Shard's entries for `pack_ids`, closing their handles, so a replaced Pack's

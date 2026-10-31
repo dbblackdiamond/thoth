@@ -699,6 +699,8 @@ fn corrupt_truncated_and_misplaced_index_files_are_refused_on_read() {
         (&defs[3], "-num", &num_q),
     ];
     let refused = |q: &Query, what: &str| {
+        // Cached parts were verified when read: drop them so the damaged file is read again.
+        shard.release_caches();
         let e = searcher(&h, &shard)
             .search_exhaustive(&shard.search_view(), q)
             .unwrap_err();
@@ -746,6 +748,7 @@ fn corrupt_truncated_and_misplaced_index_files_are_refused_on_read() {
             refused(q, &format!("{suffix} of another field"));
         }
         std::fs::write(&path, &good).unwrap();
+        shard.release_caches();
         assert_eq!(
             searcher(&h, &shard)
                 .search_exhaustive(&shard.search_view(), q)
@@ -898,8 +901,9 @@ fn the_lexicon_cache_stays_within_its_pool_and_reports_it() {
     c.memory.lexicon_cache_bytes = 8 * 1024;
     let h = harness_with(c);
     let telemetry = Telemetry::new();
-    let shard = h.open_real();
-    let s = telemetry.in_scope(|| searcher(&h, &shard));
+    // The Engine's lexicon cache reports to the recorder its open saw.
+    let shard = telemetry.in_scope(|| h.open_real());
+    let s = searcher(&h, &shard);
     let docs: Vec<RecordBody> = (0..200)
         .map(|i| put_doc(&format!("pk-{i}"), &body(&format!("t{i} t{} fox", i * 7))))
         .collect();

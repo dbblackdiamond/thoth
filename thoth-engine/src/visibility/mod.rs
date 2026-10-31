@@ -919,9 +919,8 @@ fn lock(m: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
 /// `recover` brings `vis` back to the manifest), waiting the interval doubled per consecutive
 /// failure up to 64 times it; each failure counts in `failures`, logged at most once a minute.
 /// An error only a reopened Shard clears ends it, logged once. Returns once `stop` is dropped.
-///
-/// shortcut: it has no Searcher, so Delete jobs resolve from the payloads, never the filter
-/// indexes (same keys, more reads); give it the Shard's definitions once the Shard knows them.
+/// Its Searcher reads the schema's filter definitions, so a Delete job resolves the Segments
+/// they cover through the indexes and only the rest from the payloads.
 pub(crate) fn background(
     h: &ShardHandle,
     config: EngineConfig,
@@ -939,7 +938,10 @@ pub(crate) fn background(
         let step = catch_unwind(AssertUnwindSafe(|| {
             let w = match &mut worker {
                 Some(w) => w,
-                None => worker.insert(VisibilityWorker::open(h, None, config.clone())?),
+                None => {
+                    let searcher = Arc::new(Searcher::of_schema(&h.shared, &config));
+                    worker.insert(VisibilityWorker::open(h, Some(searcher), config.clone())?)
+                }
             };
             w.step_on(h)
         }));
