@@ -15,8 +15,14 @@
 //! Visibility: a document counts only while the PK directory names its DocKey, checked for
 //! each document that would enter the top k in the [`SearchView`]'s PK snapshot, taken with
 //! its manifest pin. Visibility generations (ds2.8) replace the check.
+//!
+//! Definitions come from the schema of the manifest a search pins ([`crate::schema`]): per
+//! field and kind its Active definition, so a replacement serves only once complete. A field
+//! whose only definitions are still backfilling is `IndexNotReady`, unless the search allows
+//! partial results ([`Searcher::search_partial`]): then it reads the newest of them on the
+//! Segments it covers and skips the others.
 mod analyzer;
-mod build;
+pub(crate) mod build;
 mod codec;
 mod exec;
 mod read;
@@ -38,6 +44,8 @@ use crate::derived::{DerivedError, DerivedFiles, RowsetReader, SegmentIndexBuild
 use crate::fs::FsError;
 use crate::log::cache::Lru;
 use crate::log::{LogError, SearchView, Shard, Shared};
+use crate::manifest::Manifest;
+use crate::schema::{SchemaChange, SchemaIndex};
 use crate::telemetry::POOL_BYTES;
 use crate::vector::{VectorError, VectorIndex};
 use ciborium::Value;
@@ -64,6 +72,28 @@ pub enum IndexKind {
     Text(AnalyzerConfig),
     /// Equality on text and bool values, ranges and equality on numbers.
     Filter,
+    /// Nearest neighbours of the field's inline vectors of `dims` values by `metric`. Its
+    /// builder is a [`VectorIndex`]; a registered one also bounds what ingest accepts.
+    Vector {
+        dims: u32,
+        #[serde(with = "metric_id")]
+        metric: thoth_format::Metric,
+    },
+}
+
+/// A Metric by its format id, so the manifest names it as Codebooks do.
+mod metric_id {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use thoth_format::Metric;
+
+    pub fn serialize<S: Serializer>(m: &Metric, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u8(m.id())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Metric, D::Error> {
+        let id = u8::deserialize(d)?;
+        Metric::from_id(id).ok_or_else(|| serde::de::Error::custom(format!("metric id {id}")))
+    }
 }
 
 impl IndexDefinition {
@@ -81,7 +111,15 @@ impl IndexDefinition {
         }
     }
 
-    /// Hash of everything that changes what the definition indexes: field, kind, Analyzer.
+    pub fn vector(field_id: u16, dims: u32, metric: thoth_format::Metric) -> Self {
+        Self {
+            field_id,
+            kind: IndexKind::Vector { dims, metric },
+        }
+    }
+
+    /// Hash of everything that changes what the definition indexes: field, kind, Analyzer,
+    /// dimensions and metric.
     pub fn definition_hash(&self) -> [u8; 32] {
         let mut b = b"thoth.index-definition.v1".to_vec();
         b.extend_from_slice(&self.field_id.to_le_bytes());
@@ -91,6 +129,11 @@ impl IndexDefinition {
                 a.encode(&mut b);
             }
             IndexKind::Filter => b.push(2),
+            IndexKind::Vector { dims, metric } => {
+                b.push(3);
+                b.extend_from_slice(&dims.to_le_bytes());
+                b.push(metric.id());
+            }
         }
         *blake3::hash(&b).as_bytes()
     }
@@ -182,7 +225,9 @@ pub struct Results {
     pub freshness: Freshness,
     /// Fewer than `top_k` hits although more may exist: the vector clause's candidates ran
     /// out within `text_index.vector_candidate_expansion` with lists unprobed or candidates
-    /// excluded. Never set for BM25 and filters, which visit every candidate.
+    /// excluded; or a partial search skipped Segments a backfilling definition does not
+    /// cover yet ([`Searcher::search_partial`]). Otherwise never set for BM25 and filters,
+    /// which visit every candidate.
     pub incomplete: bool,
 }
 
@@ -218,13 +263,18 @@ pub enum SearchError {
     Corrupt { path: PathBuf, error: FormatError },
     #[error("field {field_id} has no {kind} index definition")]
     NotIndexed { field_id: u16, kind: &'static str },
-    /// The Segment was built before the definition was registered (backfill is ds2.9).
+    /// The field's definition is still backfilling: no complete answer yet.
+    #[error("index definition {definition_id} of field {field_id} is not ready")]
+    IndexNotReady { field_id: u16, definition_id: u64 },
+    /// A Segment's entry for the definition lacks a file it should have.
     #[error("index definition {definition_id} does not cover Segment {segment_id}")]
     NotCovered { definition_id: u64, segment_id: u64 },
     #[error("invalid query: {0}")]
     InvalidQuery(String),
     #[error("invalid index definitions: {0}")]
     InvalidDefinitions(String),
+    #[error(transparent)]
+    Schema(#[from] crate::schema::SchemaError),
     #[error("the Shard is closed")]
     Closed,
 }
@@ -235,8 +285,8 @@ struct Definition {
     analyzer: Option<Arc<Analyzer>>,
 }
 
-/// Runs queries over one Shard's Segments with a fixed set of Index definitions, and provides
-/// the builders that index new Segments with them. Holds the Shard weakly.
+/// Runs queries over one Shard's Segments with the text and filter definitions of the pinned
+/// manifest's schema. Holds the Shard weakly.
 pub struct Searcher {
     shared: Weak<Shared>,
     files: DerivedFiles,
@@ -244,7 +294,10 @@ pub struct Searcher {
     header: FileHeader,
     config: TextIndexConfig,
     rrf_k: u32,
-    definitions: Vec<Definition>,
+    /// The definitions it was made with, which it registered.
+    own: Vec<Arc<Definition>>,
+    /// Every definition met in a schema, with its Analyzer, by id.
+    known: Mutex<HashMap<u64, Arc<Definition>>>,
     /// Lexicon directories and pages: `memory.lexicon_cache_bytes`.
     cache: Lru<(String, u32), Cached>,
     /// Open, verified Rowsets of the latest manifest a search pinned.
@@ -252,9 +305,24 @@ pub struct Searcher {
     build_metrics: Arc<build::BuildMetrics>,
 }
 
+impl Definition {
+    fn new(def: IndexDefinition) -> Self {
+        let analyzer = match &def.kind {
+            IndexKind::Text(a) => Some(Arc::new(Analyzer::new(a))),
+            IndexKind::Filter | IndexKind::Vector { .. } => None,
+        };
+        Self {
+            id: def.definition_id(),
+            def,
+            analyzer,
+        }
+    }
+}
+
 impl Searcher {
-    /// At most one text and one filter definition per field. Metric handles bind to the
-    /// recorder in scope here.
+    /// Registers `definitions` in the Shard's schema ([`Shard::add_index`]) where it lacks them:
+    /// at most one text and one filter definition per field, and no vector one. Metric
+    /// handles bind to the recorder in scope here.
     pub fn new(
         shard: &Shard,
         definitions: Vec<IndexDefinition>,
@@ -262,6 +330,12 @@ impl Searcher {
     ) -> Result<Self, SearchError> {
         let mut defs: Vec<Definition> = Vec::new();
         for def in definitions {
+            if matches!(def.kind, IndexKind::Vector { .. }) {
+                return Err(SearchError::InvalidDefinitions(format!(
+                    "vector definition on field {}: a VectorIndex builds and searches it",
+                    def.field_id
+                )));
+            }
             let clash = defs.iter().any(|d| {
                 d.def.field_id == def.field_id
                     && std::mem::discriminant(&d.def.kind) == std::mem::discriminant(&def.kind)
@@ -272,16 +346,22 @@ impl Searcher {
                     def.field_id
                 )));
             }
-            let analyzer = match &def.kind {
-                IndexKind::Text(a) => Some(Arc::new(Analyzer::new(a))),
-                IndexKind::Filter => None,
-            };
-            defs.push(Definition {
-                id: def.definition_id(),
-                def,
-                analyzer,
-            });
+            defs.push(Definition::new(def));
         }
+        let schema = shard.schema();
+        let missing: Vec<SchemaChange> = defs
+            .iter()
+            .filter(|d| schema.index(d.id).is_none_or(|i| i.retired))
+            .map(|d| SchemaChange::AddIndex {
+                definition_id: d.id,
+                definition: d.def.clone(),
+            })
+            .collect();
+        if !missing.is_empty() {
+            shard.change_schema(missing)?;
+        }
+        let own: Vec<Arc<Definition>> = defs.into_iter().map(Arc::new).collect();
+        let known = own.iter().map(|d| (d.id, Arc::clone(d))).collect();
         let pin = shard.pin();
         let m = pin.manifest();
         Ok(Self {
@@ -297,7 +377,8 @@ impl Searcher {
             },
             config: config.text_index.clone(),
             rrf_k: config.search.rrf_k,
-            definitions: defs,
+            own,
+            known: Mutex::new(known),
             cache: Lru::new(
                 config.memory.lexicon_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::LexiconCache.name()),
@@ -307,9 +388,10 @@ impl Searcher {
         })
     }
 
-    /// The builders to hand the Shard's `Deriver`, one per definition.
+    /// The builders of the definitions it was made with, one each. A Deriver also builds every
+    /// other definition of the schema without being handed its builder.
     pub fn builders(&self) -> Vec<Arc<dyn SegmentIndexBuilder>> {
-        self.definitions
+        self.own
             .iter()
             .map(|d| {
                 build::builder(
@@ -325,9 +407,9 @@ impl Searcher {
             .collect()
     }
 
-    /// The filter definitions `f` reads, by id.
-    pub(crate) fn filter_definitions(&self, f: &Filter) -> Result<Vec<u64>, SearchError> {
-        let mut ids = Vec::new();
+    /// Whether every leaf of `f` has an Active filter definition in `m`: the indexes answer it
+    /// completely.
+    pub(crate) fn filter_ready(&self, m: &Manifest, f: &Filter) -> bool {
         let mut stack = vec![f];
         while let Some(f) = stack.pop() {
             match f {
@@ -335,30 +417,73 @@ impl Searcher {
                 Filter::Not(f) => stack.push(f),
                 Filter::Eq { field_id, .. }
                 | Filter::In { field_id, .. }
-                | Filter::Range { field_id, .. } => ids.push(self.definition(*field_id, false)?.id),
+                | Filter::Range { field_id, .. } => {
+                    if self.definition(m, *field_id, false, false).is_err() {
+                        return false;
+                    }
+                }
             }
         }
-        ids.sort_unstable();
-        ids.dedup();
-        Ok(ids)
+        true
     }
 
-    fn definition(&self, field_id: u16, text: bool) -> Result<&Definition, SearchError> {
-        self.definitions
-            .iter()
-            .find(|d| {
-                d.def.field_id == field_id && matches!(d.def.kind, IndexKind::Text(_)) == text
+    /// `m`'s definition of `field_id`'s text (or filter) index: its Active one, else with
+    /// `partial` the newest one backfilling.
+    fn definition(
+        &self,
+        m: &Manifest,
+        field_id: u16,
+        text: bool,
+        partial: bool,
+    ) -> Result<Arc<Definition>, SearchError> {
+        let candidates: Vec<&SchemaIndex> = m
+            .schema
+            .live()
+            .filter(|i| {
+                i.definition.field_id == field_id
+                    && match i.definition.kind {
+                        IndexKind::Text(_) => text,
+                        IndexKind::Filter => !text,
+                        IndexKind::Vector { .. } => false,
+                    }
             })
-            .ok_or(SearchError::NotIndexed {
+            .collect();
+        let Some(newest) = candidates.last() else {
+            return Err(SearchError::NotIndexed {
                 field_id,
                 kind: if text { "text" } else { "filter" },
-            })
+            });
+        };
+        let chosen = match candidates.iter().rev().find(|i| m.covers(i.definition_id)) {
+            Some(active) => active,
+            None if partial => newest,
+            None => {
+                return Err(SearchError::IndexNotReady {
+                    field_id,
+                    definition_id: newest.definition_id,
+                })
+            }
+        };
+        let mut known = self.known.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(Arc::clone(
+            known
+                .entry(chosen.definition_id)
+                .or_insert_with(|| Arc::new(Definition::new(chosen.definition.clone()))),
+        ))
     }
 
     /// Runs `query` over the Segments `view` pins, checking liveness in its PK snapshot. Every
-    /// clause of one query shares one view (`Shard::search_view`).
+    /// clause of one query shares one view (`Shard::search_view`). A field whose definition is
+    /// still backfilling fails it with `IndexNotReady`.
     pub fn search(&self, view: &SearchView, query: &Query) -> Result<Results, SearchError> {
-        self.run(view, query, true)
+        self.run(view, query, true, false)
+    }
+
+    /// [`Self::search`], reading a backfilling definition on the Segments it covers and
+    /// skipping the Segments that lack one the query reads; the results are then marked
+    /// incomplete.
+    pub fn search_partial(&self, view: &SearchView, query: &Query) -> Result<Results, SearchError> {
+        self.run(view, query, true, true)
     }
 
     /// The same search without WAND's pruning: every matching document is scored. For tests
@@ -369,7 +494,7 @@ impl Searcher {
         view: &SearchView,
         query: &Query,
     ) -> Result<Results, SearchError> {
-        self.run(view, query, false)
+        self.run(view, query, false, false)
     }
 }
 

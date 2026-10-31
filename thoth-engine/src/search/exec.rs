@@ -40,16 +40,42 @@ struct SegmentCtx<'m> {
     len: u64,
 }
 
+/// The definitions one query reads, resolved once in the manifest it pins.
+#[derive(Default)]
+pub(crate) struct Defs {
+    text: Vec<(u16, Arc<Definition>)>,
+    filter: Vec<(u16, Arc<Definition>)>,
+}
+
+impl Defs {
+    fn get(&self, field_id: u16, text: bool) -> &Arc<Definition> {
+        let of = if text { &self.text } else { &self.filter };
+        &of.iter()
+            .find(|(f, _)| *f == field_id)
+            .expect("resolved when the query was checked")
+            .1
+    }
+
+    /// Whether the Segment carries every definition the query reads.
+    fn covered(&self, s: &SegmentInfo) -> bool {
+        self.text
+            .iter()
+            .chain(&self.filter)
+            .all(|(_, d)| s.indexes.iter().any(|i| i.definition_id == d.id))
+    }
+}
+
 impl Searcher {
     pub(super) fn run(
         &self,
         view: &SearchView,
         query: &Query,
         prune: bool,
+        partial: bool,
     ) -> Result<Results, SearchError> {
         let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
-        self.check(query)?;
         let m = view.manifest();
+        let defs = self.check(m, query, partial)?;
         if !view.is_of(&shared.manifests) {
             return Err(SearchError::InvalidQuery(
                 "the view is of another Shard".into(),
@@ -62,33 +88,55 @@ impl Searcher {
             visibility_seq: m.derived_checkpoints.visibility_seq,
         };
         let mut top = TopK::new(query.top_k);
+        // Only a partial search reads a definition some Segment lacks: such a Segment matches
+        // no filter and no text. Segments stay in place, as the vector clause reads filters by
+        // position.
+        let mut skipped = false;
         if query.top_k > 0 {
             let segments = self.segments(m)?;
+            skipped = segments.iter().any(|s| !defs.covered(s.info));
             let filters = match &query.filter {
                 Some(f) => Some(
                     segments
                         .iter()
-                        .map(|s| self.eval(f, s))
+                        .map(|s| match defs.covered(s.info) {
+                            true => self.eval(f, s, &defs),
+                            false => Ok(RoaringBitmap::new()),
+                        })
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
                 None => None,
             };
             match (&query.text, &query.vector) {
-                (Some(t), None) => {
-                    self.text(view, &segments, t, filters.as_deref(), prune, &mut top)?
-                }
+                (Some(t), None) => self.text(
+                    view,
+                    &segments,
+                    t,
+                    filters.as_deref(),
+                    prune,
+                    &mut top,
+                    &defs,
+                )?,
                 (None, None) => filter_only(view, &segments, filters.as_deref(), &mut top)?,
                 (text, Some(v)) => {
                     // Each clause ranks its own top k through the same view; RRF fuses them.
                     let mut lists = Vec::with_capacity(2);
                     if let Some(t) = text {
                         let mut ranked = TopK::new(query.top_k);
-                        self.text(view, &segments, t, filters.as_deref(), prune, &mut ranked)?;
+                        self.text(
+                            view,
+                            &segments,
+                            t,
+                            filters.as_deref(),
+                            prune,
+                            &mut ranked,
+                            &defs,
+                        )?;
                         lists.push(ranked.into_hits().into_iter().map(|h| h.doc_key).collect());
                     }
                     let expansion = self.config.vector_candidate_expansion;
                     let found = nearest(view, v, filters.as_deref(), query.top_k, expansion)?;
-                    let incomplete = found.incomplete;
+                    let incomplete = found.incomplete || skipped;
                     lists.push(found.hits.into_iter().map(|(key, _)| key).collect());
                     let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
                     let hits = crate::hybrid::rrf(&lists, self.rrf_k, query.top_k)
@@ -103,15 +151,18 @@ impl Searcher {
                 }
             }
         }
-        // BM25 and filters visit every candidate: fewer than k hits is all there is.
+        // BM25 and filters visit every candidate: fewer than k hits is all there is, unless
+        // Segments were skipped.
         Ok(Results {
             hits: top.into_hits(),
             freshness,
-            incomplete: false,
+            incomplete: skipped,
         })
     }
 
-    fn check(&self, query: &Query) -> Result<(), SearchError> {
+    /// Checks the query and resolves the definitions it reads in `m`.
+    fn check(&self, m: &Manifest, query: &Query, partial: bool) -> Result<Defs, SearchError> {
+        let mut defs = Defs::default();
         let bad = |m: String| Err(SearchError::InvalidQuery(m));
         if query.top_k > self.config.max_top_k as usize {
             return bad(format!(
@@ -130,7 +181,8 @@ impl Searcher {
                 if t.fields[..i].iter().any(|g| g.field_id == f.field_id) {
                     return bad(format!("field {} twice", f.field_id));
                 }
-                self.definition(f.field_id, true)?;
+                let d = self.definition(m, f.field_id, true, partial)?;
+                defs.text.push((f.field_id, d));
             }
         }
         if let Some(v) = &query.vector {
@@ -144,19 +196,22 @@ impl Searcher {
         }
         if let Some(f) = &query.filter {
             let mut leaves = 0;
-            self.check_filter(f, 1, &mut leaves)?;
+            self.check_filter(m, f, 1, &mut leaves, partial, &mut defs)?;
         }
-        Ok(())
+        Ok(defs)
     }
 
     /// Every leaf names a filter definition, and the tree stays within
     /// `text_index.max_filter_depth` and `max_filter_leaves`, so evaluation's recursion and
     /// work are bounded. `depth` is `f`'s; the check stops descending past the limit.
-    pub(crate) fn check_filter(
+    fn check_filter(
         &self,
+        m: &Manifest,
         f: &Filter,
         depth: u32,
         leaves: &mut u32,
+        partial: bool,
+        defs: &mut Defs,
     ) -> Result<(), SearchError> {
         if depth > self.config.max_filter_depth {
             return Err(SearchError::InvalidQuery(format!(
@@ -167,8 +222,8 @@ impl Searcher {
         match f {
             Filter::And(fs) | Filter::Or(fs) => fs
                 .iter()
-                .try_for_each(|f| self.check_filter(f, depth + 1, leaves)),
-            Filter::Not(f) => self.check_filter(f, depth + 1, leaves),
+                .try_for_each(|f| self.check_filter(m, f, depth + 1, leaves, partial, defs)),
+            Filter::Not(f) => self.check_filter(m, f, depth + 1, leaves, partial, defs),
             Filter::Eq { field_id, .. }
             | Filter::In { field_id, .. }
             | Filter::Range { field_id, .. } => {
@@ -179,7 +234,11 @@ impl Searcher {
                         self.config.max_filter_leaves
                     )));
                 }
-                self.definition(*field_id, false).map(drop)
+                if defs.filter.iter().all(|(g, _)| g != field_id) {
+                    let d = self.definition(m, *field_id, false, partial)?;
+                    defs.filter.push((*field_id, d));
+                }
+                Ok(())
             }
         }
     }
@@ -233,14 +292,14 @@ impl Searcher {
     }
 
     /// Each pinned Segment's ordinals matching `f`, with its Seq range and Rowset: what a
-    /// Delete job resolves.
+    /// Delete job resolves. Every filter definition `f` reads must be Active in `m`.
     pub(crate) fn segment_matches(
         &self,
         m: &Manifest,
         f: &Filter,
     ) -> Result<Vec<SegmentMatch>, SearchError> {
-        let mut leaves = 0;
-        self.check_filter(f, 1, &mut leaves)?;
+        let (mut leaves, mut defs) = (0, Defs::default());
+        self.check_filter(m, f, 1, &mut leaves, false, &mut defs)?;
         self.segments(m)?
             .iter()
             .map(|s| {
@@ -248,7 +307,7 @@ impl Searcher {
                     first_seq: s.info.first_seq,
                     last_seq: s.info.last_seq,
                     rowset: Arc::clone(&s.rowset),
-                    ordinals: self.eval(f, s)?,
+                    ordinals: self.eval(f, s, &defs)?,
                 })
             })
             .collect()
@@ -300,7 +359,12 @@ impl Searcher {
     ///
     /// shortcut: materializes a bitmap per node, up to the Rowset's size for `Not` (8 MiB at
     /// the largest Rowset); streaming iterators and query-pool reservations are thoth-ng-ds2.36.
-    fn eval(&self, f: &Filter, seg: &SegmentCtx<'_>) -> Result<RoaringBitmap, SearchError> {
+    fn eval(
+        &self,
+        f: &Filter,
+        seg: &SegmentCtx<'_>,
+        defs: &Defs,
+    ) -> Result<RoaringBitmap, SearchError> {
         Ok(match f {
             Filter::And(fs) => {
                 let mut acc = all(seg.len);
@@ -308,23 +372,23 @@ impl Searcher {
                     if acc.is_empty() {
                         break;
                     }
-                    acc &= self.eval(f, seg)?;
+                    acc &= self.eval(f, seg, defs)?;
                 }
                 acc
             }
             Filter::Or(fs) => {
                 let mut acc = RoaringBitmap::new();
                 for f in fs {
-                    acc |= self.eval(f, seg)?;
+                    acc |= self.eval(f, seg, defs)?;
                 }
                 acc
             }
-            Filter::Not(f) => all(seg.len) - self.eval(f, seg)?,
-            Filter::Eq { field_id, value } => self.eq(seg, *field_id, value)?,
+            Filter::Not(f) => all(seg.len) - self.eval(f, seg, defs)?,
+            Filter::Eq { field_id, value } => self.eq(seg, defs.get(*field_id, false), value)?,
             Filter::In { field_id, values } => {
                 let mut acc = RoaringBitmap::new();
                 for v in values {
-                    acc |= self.eq(seg, *field_id, v)?;
+                    acc |= self.eq(seg, defs.get(*field_id, false), v)?;
                 }
                 acc
             }
@@ -332,14 +396,14 @@ impl Searcher {
                 field_id,
                 lower,
                 upper,
-            } => self.range(seg, *field_id, *lower, *upper)?,
+            } => self.range(seg, defs.get(*field_id, false), *lower, *upper)?,
         })
     }
 
     fn eq(
         &self,
         seg: &SegmentCtx<'_>,
-        field_id: u16,
+        def: &Definition,
         v: &FilterValue,
     ) -> Result<RoaringBitmap, SearchError> {
         let n = match *v {
@@ -347,7 +411,6 @@ impl Searcher {
             FilterValue::Float(f) => Number::Float(f),
             ref other => {
                 let key = equality_key(other).expect("text and bools have keys");
-                let def = self.definition(field_id, false)?;
                 let file = self.index_file(seg, def, EQUALITY_FILE, FileKind::EqualityIndex)?;
                 let Some(e) = file.term(&key, &self.cache)? else {
                     return Ok(RoaringBitmap::new());
@@ -356,18 +419,17 @@ impl Searcher {
                 return decode_bitmap(&bytes, &e, seg.len).map_err(|e| corrupt(file.path(), e));
             }
         };
-        self.range(seg, field_id, Bound::Included(n), Bound::Included(n))
+        self.range(seg, def, Bound::Included(n), Bound::Included(n))
     }
 
     /// Ordinals with a number in the bounds, reading only the blocks that can hold one.
     fn range(
         &self,
         seg: &SegmentCtx<'_>,
-        field_id: u16,
+        def: &Definition,
         lower: Bound<Number>,
         upper: Bound<Number>,
     ) -> Result<RoaringBitmap, SearchError> {
-        let def = self.definition(field_id, false)?;
         let file = self.index_file(seg, def, NUMERIC_FILE, FileKind::NumericIndex)?;
         let mut out = RoaringBitmap::new();
         for b in &file.numeric().blocks {
@@ -387,6 +449,7 @@ impl Searcher {
     }
 
     /// The BM25 clause: per-field BM25 with boosts, statistics over every pinned Segment.
+    #[allow(clippy::too_many_arguments)]
     fn text(
         &self,
         view: &SearchView,
@@ -395,12 +458,13 @@ impl Searcher {
         filters: Option<&[RoaringBitmap]>,
         prune: bool,
         top: &mut TopK,
+        defs: &Defs,
     ) -> Result<(), SearchError> {
         // One clause per distinct (field, term), weighted by the term's count in the query.
         let mut fields = Vec::with_capacity(q.fields.len());
         let mut clauses: Vec<(usize, String, u32)> = Vec::new();
         for (fi, fb) in q.fields.iter().enumerate() {
-            let def = self.definition(fb.field_id, true)?;
+            let def = defs.get(fb.field_id, true);
             let mut terms = Vec::new();
             def.analyzer
                 .as_ref()
@@ -422,6 +486,10 @@ impl Searcher {
         let mut df = vec![0u64; clauses.len()];
         let mut opened = Vec::with_capacity(segments.len());
         for seg in segments {
+            if !defs.covered(seg.info) {
+                opened.push(None);
+                continue;
+            }
             let files = fields
                 .iter()
                 .map(|(def, _)| self.index_file(seg, def, TEXT_FILE, FileKind::TextIndex))
@@ -437,7 +505,7 @@ impl Searcher {
             for (c, e) in entries.iter().enumerate() {
                 df[c] += e.map_or(0, |e| u64::from(e.count));
             }
-            opened.push((files, entries));
+            opened.push(Some((files, entries)));
         }
         let (k1, b) = (self.config.bm25_k1, self.config.bm25_b);
         let weights: Vec<(f64, Bm25)> = clauses
@@ -455,7 +523,10 @@ impl Searcher {
             })
             .collect();
         // Pass 2: WAND Segment by Segment, in DocKey order, into one heap.
-        for (si, (seg, (files, entries))) in segments.iter().zip(&opened).enumerate() {
+        for (si, (seg, opened)) in segments.iter().zip(&opened).enumerate() {
+            let Some((files, entries)) = opened else {
+                continue;
+            };
             let mut cursors = Vec::new();
             for (c, e) in entries.iter().enumerate() {
                 if let Some(e) = e {
