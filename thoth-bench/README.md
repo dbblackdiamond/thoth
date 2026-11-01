@@ -97,9 +97,11 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
   `memory.engine_budget_bytes + criteria.rss_slack_bytes`;
 - over the second half of the run (by documents), the growth of each reservation pool (ingest,
   memtable, index_build, delete_worker, compaction) stays within `criteria.max_slope_fraction`
-  of its budget, and that of the memory no pool accounts for (engine resident less the pools,
+  of its budget, and that of the memory no pool accounts for (engine resident beyond the pools,
   each reservation pool at its highest so far, since a share reserved and released untouched
-  frees nothing resident) within that fraction of the engine budget. Growth is the least-squares slope of the upper
+  frees nothing resident) within that fraction of the engine budget. Reservations count whole
+  before they are written, so memory growing inside them is not judged: a leak shows once it
+  outgrows the untouched reserve, and the cap above bounds it meanwhile. Growth is the least-squares slope of the upper
   envelope (the peak in each eighth of the ticks), so a sawtooth with level peaks passes. The
   LRU caches fill to their budgets by design and are judged by their cap only;
 - the median per-tick `get` p99 of the last quarter of ticks is at most

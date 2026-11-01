@@ -196,9 +196,26 @@ fn a_reservation_released_untouched_is_not_unaccounted_growth() {
         s.pools[INDEX_BUILD] = if s.docs < 80 { 800 } else { 0 };
     }
     assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
-    // Real growth still shows past the release.
+    // Real growth beyond the pools, the released share included, still shows.
     for s in &mut r.samples {
-        s.engine_resident = 1100 + 4 * s.docs as i64;
+        s.engine_resident = 1900 + 4 * s.docs as i64;
+    }
+    fails_with(&r, "unaccounted memory grew");
+}
+
+#[test]
+fn memory_growing_within_what_the_pools_reserve_passes() {
+    // An 800-byte index-build share, reserved from the start, is written into in the second
+    // half: resident climbs but stays under what the pools report, so nothing is beyond them
+    // (ds2.58). Past them, growth fails as before.
+    let mut r = flat();
+    for s in &mut r.samples {
+        s.pools[INDEX_BUILD] = 800;
+        s.engine_resident = 1100 + 8 * s.docs.saturating_sub(50) as i64;
+    }
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    for s in &mut r.samples {
+        s.engine_resident = 1900 + 8 * s.docs.saturating_sub(50) as i64;
     }
     fails_with(&r, "unaccounted memory grew");
 }

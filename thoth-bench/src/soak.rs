@@ -310,8 +310,10 @@ impl Report {
                 }
             }
         }
-        // Reservation pools at their highest so far: a reservation released untouched frees
-        // nothing resident, so its release is no growth of what the pools leave out.
+        // Only memory beyond what the pools report: reservations count whole before they are
+        // written, so resident climbs inside them as builds use their shares. Reservation
+        // pools at their highest so far: a reservation released untouched frees nothing
+        // resident, so its release is no growth of what the pools leave out.
         let mut high = vec![0u64; self.budgets.len()];
         let unaccounted: Vec<(u64, f64)> = self
             .samples
@@ -326,7 +328,7 @@ impl Report {
                         false => s.pools[i],
                     })
                     .sum();
-                (s.docs, (s.engine_resident - pools as i64) as f64)
+                (s.docs, (s.engine_resident - pools as i64).max(0) as f64)
             })
             .collect();
         if let Some(g) = growth(&unaccounted[self.samples.len() - half.len()..]) {
