@@ -10,7 +10,7 @@ use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
-use thoth_engine::log::{AppendError, LogError, Shard, RESERVED_OP_ID_PREFIX};
+use thoth_engine::log::{AppendError, CompactionOutcome, LogError, Shard, RESERVED_OP_ID_PREFIX};
 use thoth_engine::search::{Filter, FilterValue, Query, Searcher};
 use thoth_engine::visibility::{
     submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
@@ -1067,6 +1067,53 @@ fn compaction_keeps_a_put_a_pending_delete_job_resolves_from_the_payloads() {
 fn compaction_keeps_a_put_a_delete_job_not_yet_consumed_resolves_from_the_payloads() {
     let (all, x1) = job_match_across_a_compaction(true, false);
     assert!(!all.contains(&x1), "the job's match shows: {all:?}");
+}
+
+/// Every Put of the first Pack is dead by the PK directory but held for a pending Delete job, so
+/// the dead-fraction trigger leaves the Pack alone (a run would drop nothing, and its output would
+/// be picked again) until the job completes, in fewer Seqs than the Pack has Puts (ds2.59).
+#[test]
+fn the_dead_fraction_trigger_waits_for_a_pending_delete_job_holding_the_dead_puts() {
+    let mut c = config();
+    c.compaction.small_pack_count_trigger = 1000;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    let keys = 40;
+    let docs = || (0..keys).map(|k| doc(&format!("pk-{k}"), "blue")).collect();
+    append(&t.shard, "a", docs()).unwrap();
+    t.index();
+    let mut w = VisibilityWorker::new(&t.shard, None, t.h.config.clone()).unwrap();
+    run(&mut w, &t.shard);
+    t.submit(9, &red());
+    append(&t.shard, "b", docs()).unwrap();
+    seal_now(&t.h, &t.shard);
+    while t.shard.committed_seq() > t.shard.pin().manifest().derived_checkpoints.visibility_seq {
+        w.step(&t.shard).unwrap();
+    }
+    assert_eq!(t.shard.pin().manifest().visibility.pending_jobs.len(), 1);
+    t.shard.flush_pk_directory().unwrap();
+    assert_eq!(
+        t.shard.compact().unwrap(),
+        CompactionOutcome::Idle,
+        "the first Pack is dead, but the job holds it"
+    );
+    let at = t.shard.committed_seq();
+    run(&mut w, &t.shard);
+    assert!(t.shard.pin().manifest().visibility.pending_jobs.is_empty());
+    assert!(
+        t.shard.committed_seq() - at < keys as u64 / 2,
+        "the job's records alone would not re-estimate"
+    );
+    t.shard.flush_pk_directory().unwrap();
+    match t.shard.compact().unwrap() {
+        CompactionOutcome::Compacted(r) => {
+            assert!(r.dead_puts > 0 && r.dead_puts == r.puts_in, "{r:?}")
+        }
+        other => panic!("the job no longer holds the first Pack: {other:?}"),
+    }
 }
 
 /// A chain A1 -> A2 -> A3 of upserts, built across worker restarts (the chain round-trips
