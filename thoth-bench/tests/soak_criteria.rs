@@ -1,5 +1,5 @@
 //! The soak gate's pass criteria on hand-made tick samples: correctness counters, the stall,
-//! pools and engine memory under their caps, near-zero slope against N of the reservation pools
+//! pools and engine memory under their caps, near-zero slope of the reservation pools
 //! and of memory no pool accounts for, and a flat `get` p99.
 use thoth_bench::soak::{Report, Sample};
 use thoth_engine::config::Pool;
@@ -116,7 +116,7 @@ fn a_pool_or_the_engine_over_its_cap_fails() {
 
 #[test]
 fn memory_growing_with_n_in_the_second_half_fails() {
-    // Pool 0 grows 10 bytes per doc from 50 docs on: 500 bytes over the last 50 docs, half
+    // Pool 0 grows 10 bytes per doc from 50 docs on: 500 bytes over the last 11 ticks, half
     // its budget, far above the 5% allowed.
     let mut r = flat();
     for s in &mut r.samples {
@@ -126,7 +126,7 @@ fn memory_growing_with_n_in_the_second_half_fails() {
     let f = r.gate_failures();
     assert!(
         f.iter()
-            .any(|f| f.contains("pool ingest grew 500 bytes over the last 50 docs")),
+            .any(|f| f.contains("pool ingest grew 500 bytes over the last 11 ticks")),
         "{f:?}"
     );
     assert!(
@@ -140,7 +140,7 @@ fn memory_growing_with_n_in_the_second_half_fails() {
     }
     fails_with(
         &r,
-        "unaccounted memory grew 200 bytes over the last 50 docs",
+        "unaccounted memory grew 200 bytes over the last 11 ticks",
     );
     // Growth during warm-up, flat from mid-run on, passes.
     let mut r = flat();
@@ -218,4 +218,32 @@ fn memory_growing_within_what_the_pools_reserve_passes() {
         s.engine_resident = 1900 + 8 * s.docs.saturating_sub(50) as i64;
     }
     fails_with(&r, "unaccounted memory grew");
+}
+
+#[test]
+fn memory_growing_while_the_run_settles_fails() {
+    // Ingest ends at 100 docs, then 100 settle ticks at 100 docs: settle is most of the second
+    // half, and every window of it ends at the same docs (u2a). Growth there is judged by tick.
+    let mut r = flat();
+    let last = r.samples.last().unwrap().clone();
+    r.samples.extend((1..=100).map(|i| Sample {
+        engine_resident: 1100 + 4 * i,
+        ..last.clone()
+    }));
+    fails_with(&r, "unaccounted memory grew");
+    let mut r = flat();
+    r.samples.extend((1..=100).map(|i| Sample {
+        pools: {
+            let mut p = last.pools.clone();
+            p[INGEST] = 400 + 4 * i as u64;
+            p
+        },
+        engine_resident: 1100 + 4 * i,
+        ..last.clone()
+    }));
+    fails_with(&r, "pool ingest grew");
+    // A flat settle passes.
+    let mut r = flat();
+    r.samples.extend(std::iter::repeat_n(last, 100));
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
 }
