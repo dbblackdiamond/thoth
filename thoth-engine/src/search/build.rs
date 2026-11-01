@@ -194,9 +194,8 @@ impl RunReader {
         if self.buf.len() - self.at < n {
             self.buf.drain(..self.at);
             self.at = 0;
-            let want = (n - self.buf.len())
-                .max(piece)
-                .min((self.end - self.pos) as usize);
+            // Up to a piece in all, so a partial record left behind never doubles the buffer.
+            let want = (n.max(piece) - self.buf.len()).min((self.end - self.pos) as usize);
             if self.buf.len() + want < n {
                 return Err(corrupt_spill());
             }
@@ -315,6 +314,19 @@ impl Segment {
     /// Whether the entries in memory have reached half the build's memory: time to spill.
     fn full(&self) -> bool {
         self.held >= self.segment.memory_bytes / 2
+    }
+
+    /// Pushes `x` onto `list`, charging its growth: by doubling, but at most one entry past
+    /// half the share, where [`Self::full`] spills, so the spill's buffer still fits beside it.
+    fn push<T>(&mut self, list: &mut Vec<T>, x: T) {
+        if list.len() == list.capacity() {
+            let size = std::mem::size_of::<T>();
+            let room = (self.segment.memory_bytes / 2).saturating_sub(self.held) as usize / size;
+            let cap = list.capacity();
+            list.reserve_exact(cap.max(4).min(room).max(1));
+            self.held += ((list.capacity() - cap) * size) as u64;
+        }
+        list.push(x);
     }
 
     /// Bytes per read or write when `sources` runs are merged: together at most a quarter of
@@ -483,10 +495,7 @@ impl SegmentIndexBuild for TextBuild {
                     e.insert(Vec::new())
                 }
             };
-            let cap = list.capacity();
-            list.push(Posting { ordinal, tf, len });
-            let grown = (list.capacity() - cap) * std::mem::size_of::<Posting>();
-            self.seg.held += grown as u64;
+            self.seg.push(list, Posting { ordinal, tf, len });
         }
         self.seg.track(self.seg.held)?;
         if self.seg.full() {
@@ -796,10 +805,7 @@ impl SegmentIndexBuild for FilterBuild {
                     continue;
                 }
             };
-            let cap = self.numbers.capacity();
-            self.numbers.push((n.sort_key(), ordinal));
-            self.seg.held +=
-                ((self.numbers.capacity() - cap) * std::mem::size_of::<NumericEntry>()) as u64;
+            self.seg.push(&mut self.numbers, (n.sort_key(), ordinal));
             num = true;
         }
         self.equality_docs += eq as u64;
@@ -890,11 +896,12 @@ mod tests {
             origin_shard_id: 3,
             put_seq,
         };
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        // Before the adds: a spill writes there.
+        fs.create_dir_all(&root.join(INDEXES_DIR)).unwrap();
         for (i, p) in puts.enumerate() {
             build.add(i as u32, key(i as u64 + 1), &p)?;
         }
-        let fs: Arc<dyn Fs> = Arc::new(RealFs);
-        fs.create_dir_all(&root.join(INDEXES_DIR)).unwrap();
         let store = Arc::new(ManifestStore::open(Arc::clone(&fs), root, IDENTITY).unwrap());
         let mut staging = Staging::new(fs, root.to_owned(), store);
         let mut out = IndexOutput {
@@ -942,6 +949,45 @@ mod tests {
         }
         let size = std::mem::size_of::<NumericEntry>();
         assert_eq!(b.seg.held as usize, b.numbers.capacity() * size);
+    }
+
+    #[test]
+    fn a_run_reader_buffers_at_most_a_piece() {
+        // 13-byte records read through 64-byte pieces leave a partial record behind on most
+        // refills: topping it up by a whole piece used to double the buffer past the plan.
+        let dir = tempfile::tempdir().unwrap();
+        RealFs
+            .create_dir_all(&dir.path().join(INDEXES_DIR))
+            .unwrap();
+        let mut spill = Spill::new(&common(dir.path(), 128), &segment(1000));
+        spill.append(&[7u8; 13 * 100]).unwrap();
+        let mut r = RunReader::new(0, spill.len);
+        while !r.done() {
+            r.take(&spill, 13, 64).unwrap();
+            assert!(r.buf.capacity() <= 64, "{}", r.buf.capacity());
+        }
+    }
+
+    #[test]
+    fn a_growing_list_spills_at_half_the_share_instead_of_doubling_past_it() {
+        // At 880 KB, 16 Ki numbers (24 B) or 32 Ki postings (12 B) take 384 KiB, under half the
+        // share; one more push used to double them to 768 KiB, and the spill's 110 KB buffer
+        // then outgrew the share on every retry (ds2.60).
+        let memory = 880_000;
+        let numbers = || (0..40_000).map(|i: i64| put(Some(Value::Integer(i.into()))));
+        let text = || (0..70_000).map(|_| put(Some(Value::Text("t".into()))));
+        let dir = tempfile::tempdir().unwrap();
+        let build = FilterBuilder(common(dir.path(), 128)).begin(&segment(memory));
+        let r = run(dir.path(), build.unwrap(), numbers());
+        assert!(r.is_ok(), "{r:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let builder = TextBuilder {
+            common: common(dir.path(), 128),
+            analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+        };
+        let build = builder.begin(&segment(memory)).unwrap();
+        let r = run(dir.path(), build, text());
+        assert!(r.is_ok(), "{r:?}");
     }
 
     #[test]
