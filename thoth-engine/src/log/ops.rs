@@ -298,6 +298,7 @@ pub(crate) fn catch_up(
         let mut replayed = 0u64;
         shared.replay(
             from + 1,
+            u64::MAX,
             |p| p.last_seq <= pk_applied && ops.expired(p.max_committed_at_ms, now),
             |r| match &r.body {
                 RecordBody::BatchStart(s) => {

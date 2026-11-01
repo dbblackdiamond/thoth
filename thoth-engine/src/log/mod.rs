@@ -327,25 +327,31 @@ impl Shared {
         self.active_index.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Visits every committed record with `seq >= from_seq`, in Seq order: the Packs, except
-    /// those `skip_pack` names, then the committed prefix of the active log.
+    /// Visits every committed record with `from_seq <= seq <= through`, in Seq order: the
+    /// Packs, except those `skip_pack` names, then the committed prefix of the active log. Each
+    /// log is read from its sparse frame index's entry at or before `from_seq` and stops past
+    /// `through`, so a step over a few records of a large log reads about those.
     pub(crate) fn replay(
         &self,
         from_seq: u64,
+        through: u64,
         skip_pack: impl Fn(&PackInfo) -> bool,
         mut visit: impl FnMut(&LogRecord),
     ) -> Result<(), LogError> {
         // Copy the view under the lock, read without it, so a long replay never holds up a seal.
         // The pin keeps the Packs from GC; the handle keeps reading this active log after a seal
-        // renames a new one over it.
-        let (pin, sealing, active, committed) = {
+        // renames a new one over it. Rotation swaps the index under the same lock, so each
+        // offset belongs to the file it is read from.
+        let header = FileHeader::LEN as u64;
+        let (pin, sealing, active, committed, active_start) = {
             let view = self.view();
-            let sealing = view.sealing.clone();
+            let start = self.active_index().start_for(from_seq).unwrap_or(header);
             (
                 view.pin.clone(),
-                sealing,
+                view.sealing.clone(),
                 Arc::clone(&view.active),
                 self.committed(),
+                start,
             )
         };
         let mut filtered = |r: &LogRecord| {
@@ -357,7 +363,7 @@ impl Shared {
             .manifest()
             .packs
             .iter()
-            .filter(|p| p.last_seq >= from_seq && !skip_pack(p))
+            .filter(|p| p.last_seq >= from_seq && p.first_seq <= through && !skip_pack(p))
         {
             pack::read_pack(
                 &*self.fs,
@@ -369,13 +375,15 @@ impl Shared {
         // while the old log still holds its records: read each Seq from one place.
         let mut sealed = pin.manifest().canonical_checkpoint();
         if let Some(s) = sealing.filter(|s| s.last_seq > sealed) {
-            if s.last_seq >= from_seq {
-                active::scan(
+            if s.last_seq >= from_seq && sealed < through {
+                active::scan_from(
                     &*s.file,
                     &self.paths.sealing,
+                    s.index.start_for(from_seq).unwrap_or(header),
                     s.len,
                     self.read_chunk,
-                    &mut |r: &LogRecord| {
+                    through,
+                    |r: &LogRecord| {
                         if r.seq > sealed {
                             filtered(r)
                         }
@@ -384,13 +392,15 @@ impl Shared {
             }
             sealed = s.last_seq;
         }
-        if committed.seq >= from_seq.max(sealed + 1) {
-            active::scan(
+        if committed.seq >= from_seq.max(sealed + 1) && sealed < through {
+            active::scan_from(
                 &*active,
                 &self.paths.active,
+                active_start,
                 committed.len,
                 self.read_chunk,
-                &mut |r: &LogRecord| {
+                through,
+                |r: &LogRecord| {
                     if r.seq > sealed {
                         filtered(r)
                     }
@@ -966,7 +976,7 @@ impl Shard {
     /// skip. Current revisions, Delete job records and live Batches' framing remain. A consumer
     /// that needs more history must hold compaction's drop horizon back (thoth-ng-ds2.22).
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
-        self.shared.replay(from_seq, |_| false, visit)
+        self.shared.replay(from_seq, u64::MAX, |_| false, visit)
     }
 }
 

@@ -463,7 +463,8 @@ impl VisibilityWorker {
             let (mut killed, mut deferred) = (Vec::new(), Vec::new());
             shared.replay(
                 applied + 1,
-                |p| p.first_seq > through,
+                through,
+                |_| false,
                 |r| {
                     if r.seq > through || failed.is_some() {
                         return;
@@ -640,7 +641,8 @@ impl VisibilityWorker {
         let mut failed: Option<LogError> = None;
         shared.replay(
             from + 1,
-            |p| p.first_seq > through,
+            through,
+            |_| false,
             |r: &LogRecord| {
                 if r.seq > through || failed.is_some() {
                     return;
@@ -914,7 +916,8 @@ impl VisibilityWorker {
             // stopped advancing: every Put's payload, in order, never past the cut.
             shared.replay(
                 indexed_to.max(after) + 1,
-                |p| p.first_seq > cut,
+                cut,
+                |_| false,
                 |r| {
                     if r.seq > cut || keys.len() >= limit {
                         return;
