@@ -217,6 +217,10 @@ pub struct SegmentConfig {
     /// While builds or merges are pending, every this-many-th step rebuilds a stale Index
     /// definition instead, so a Codebook change is not starved by sustained ingest.
     pub refresh_every_steps: u32,
+    /// Sealed Packs a lagging derived worker builds at once, each on its own thread and its
+    /// own `memory.index_build_worker_bytes` share of the pool: fewer when fewer shares are
+    /// free.
+    pub parallel_builds: u32,
 }
 
 impl Default for SegmentConfig {
@@ -226,6 +230,7 @@ impl Default for SegmentConfig {
             max_rowset_doc_keys: limits::MAX_ROWSET_DOC_KEYS,
             max_segments_per_shard: 64,
             refresh_every_steps: 4,
+            parallel_builds: 4,
         }
     }
 }
@@ -719,6 +724,7 @@ impl EngineConfig {
             seg.refresh_every_steps.into(),
             "segments.refresh_every_steps",
         )?;
+        positive(seg.parallel_builds.into(), "segments.parallel_builds")?;
         let vis = &self.visibility;
         require(
             vis.consolidate_at_runs >= 2,

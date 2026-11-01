@@ -363,9 +363,20 @@ pub struct VisibilityWorker {
     next_run: u64,
     /// Identifies the Shard the worker was opened on.
     store: Arc<crate::manifest::ManifestStore>,
-    /// The job waiting for the indexes, the coverage it saw, and since when (Shard clock, ms)
-    /// coverage has not advanced.
-    waiting: Option<(u64, u64, u64)>,
+    /// The Delete job waiting for the Segments to cover more of it.
+    wait: Option<Wait>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Wait {
+    job_id: u64,
+    /// The job's Seqs the Segments covered when last checked, and since when (Shard clock,
+    /// ms) that has not advanced.
+    covered: u64,
+    since_ms: u64,
+    /// Every match at or below `covered` is resolved: until coverage moves, a step need not
+    /// read the indexes again.
+    drained: bool,
 }
 
 impl VisibilityWorker {
@@ -421,7 +432,7 @@ impl VisibilityWorker {
             header,
             next_run,
             store: Arc::clone(&h.shared.manifests),
-            waiting: None,
+            wait: None,
         };
         w.recover(&h.shared, m.derived_checkpoints.visibility_seq)?;
         Ok(w)
@@ -793,16 +804,22 @@ impl VisibilityWorker {
         Ok(VisibilityStep::Consolidated)
     }
 
-    /// Whether `job` should keep waiting for the Segments, which cover it through
-    /// `indexed_to`: until they stop covering more for `visibility.index_wait`.
-    fn still_waiting(&mut self, shared: &Shared, job: &PendingJob, indexed_to: u64) -> bool {
+    /// Notes that the Segments cover `job_id` through `covered`, restarting its wait when that
+    /// advanced, and returns whether it keeps waiting: until coverage has not advanced for
+    /// `visibility.index_wait`.
+    fn keeps_waiting(&mut self, shared: &Shared, job_id: u64, covered: u64) -> bool {
         let now = shared.clock.now_ms();
-        let since = match self.waiting {
-            Some((id, seen, since)) if id == job.job_id && seen >= indexed_to => since,
-            _ => now,
+        let w = match self.wait {
+            Some(w) if w.job_id == job_id && w.covered >= covered => w,
+            _ => Wait {
+                job_id,
+                covered,
+                since_ms: now,
+                drained: false,
+            },
         };
-        self.waiting = Some((job.job_id, indexed_to, since));
-        std::time::Duration::from_millis(now.saturating_sub(since))
+        self.wait = Some(w);
+        std::time::Duration::from_millis(now.saturating_sub(w.since_ms))
             < self.config.visibility.index_wait
     }
 
@@ -853,12 +870,15 @@ impl VisibilityWorker {
         let mut keys = Vec::new();
         // Up to here the filter indexes answer; past it, the payloads.
         let mut indexed_to = 0;
-        let searcher = self
-            .searcher
-            .as_ref()
-            .filter(|s| s.filter_ready(m, &filter));
-        if let Some(searcher) = searcher {
+        let searcher = self.searcher.clone().filter(|s| s.filter_ready(m, &filter));
+        if let Some(searcher) = &searcher {
             indexed_to = m.segment_coverage().min(cut);
+            let drained = self
+                .wait
+                .is_some_and(|w| w.job_id == job.job_id && w.drained && w.covered == indexed_to);
+            if drained && indexed_to < cut && self.keeps_waiting(shared, job.job_id, indexed_to) {
+                return Ok(VisibilityStep::Waiting { job_id: job.job_id });
+            }
             // shortcut: each chunk evaluates the filter on every Segment again; resuming
             // within the matches is thoth-ng-ds2.36.
             'segments: for s in searcher.segment_matches(m, &filter)? {
@@ -880,14 +900,18 @@ impl VisibilityWorker {
                 }
             }
         }
+        let uncovered = indexed_to < cut;
         let wait =
-            searcher.is_some() && indexed_to < cut && self.still_waiting(shared, job, indexed_to);
+            searcher.is_some() && uncovered && self.keeps_waiting(shared, job.job_id, indexed_to);
         if keys.is_empty() && wait {
+            if let Some(w) = &mut self.wait {
+                w.drained = true;
+            }
             return Ok(VisibilityStep::Waiting { job_id: job.job_id });
         }
-        if keys.len() < limit && indexed_to < cut && !wait {
-            // The Seqs no Segment covers (a lagging or paused Deriver, or no filter index at
-            // all): every Put's payload, in order, never past the cut.
+        if keys.len() < limit && uncovered && !wait {
+            // The Seqs no Segment covers, with no filter index to wait for or a Deriver that
+            // stopped advancing: every Put's payload, in order, never past the cut.
             shared.replay(
                 indexed_to.max(after) + 1,
                 |p| p.first_seq > cut,
@@ -947,7 +971,8 @@ fn lock(m: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
 /// failure up to 64 times it; each failure counts in `failures`, logged at most once a minute.
 /// An error only a reopened Shard clears ends it, logged once. Returns once `stop` is dropped.
 /// Its Searcher reads the schema's filter definitions, so a Delete job resolves the Segments
-/// they cover through the indexes and only the rest from the payloads.
+/// they cover through the indexes and waits for the rest, reading their payloads only once
+/// indexing stalls (`visibility.index_wait`).
 pub(crate) fn background(
     h: &ShardHandle,
     config: EngineConfig,

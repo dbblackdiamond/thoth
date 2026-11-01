@@ -1309,10 +1309,10 @@ fn a_callers_worker_and_the_shards_take_turns() {
     assert_eq!(visible(&shard, all.iter().map(|(k, _)| *k)), live);
 }
 
-/// A Shard whose filter definitions are indexed through four Batches, with a red document
-/// sealed after them that no Segment covers yet, a Delete job on red submitted, and Delete
-/// jobs waiting up to `index_wait` for the indexes.
-fn lagging_index(index_wait: std::time::Duration) -> (Setup, Arc<ReadCountingFs>) {
+/// A Shard whose filter definitions are indexed through four Batches, with `tails` red
+/// documents sealed after them in a Pack each that no Segment covers yet, a Delete job on red
+/// submitted, and Delete jobs waiting up to `index_wait` for the indexes.
+fn lagging_index(index_wait: std::time::Duration, tails: usize) -> (Setup, Arc<ReadCountingFs>) {
     let mut c = config();
     c.visibility.index_wait = index_wait;
     c.validate().unwrap();
@@ -1328,17 +1328,20 @@ fn lagging_index(index_wait: std::time::Duration) -> (Setup, Arc<ReadCountingFs>
         append(&t.shard, &format!("b{b}"), docs).unwrap();
     }
     t.index();
-    append(&t.shard, "tail", vec![doc("pk-tail", "red")]).unwrap();
-    seal_now(&t.h, &t.shard);
+    for i in 0..tails {
+        let pk = format!("pk-tail-{i}");
+        append(&t.shard, &pk, vec![doc(&pk, "red")]).unwrap();
+        seal_now(&t.h, &t.shard);
+    }
     t.submit(1, &red());
     (t, fs)
 }
 
 fn deleted_every_red(t: &Setup) {
-    assert!(
-        t.shard.get(b"pk-tail").unwrap().is_none(),
-        "the tail's match"
-    );
+    for i in 0..3 {
+        let pk = format!("pk-tail-{i}");
+        assert!(t.shard.get(pk.as_bytes()).unwrap().is_none(), "{pk}");
+    }
     for b in 0..4 {
         for i in 0..6 {
             let got = t.shard.get(format!("pk-{b}-{i}").as_bytes()).unwrap();
@@ -1352,7 +1355,7 @@ fn deleted_every_red(t: &Setup) {
 /// (ds2.49); once the Segments cover its cut it completes from the indexes alone.
 #[test]
 fn a_delete_job_waits_for_the_indexes_instead_of_reading_unindexed_payloads() {
-    let (t, fs) = lagging_index(std::time::Duration::from_secs(3600));
+    let (t, fs) = lagging_index(std::time::Duration::from_secs(3600), 1);
     let packs = t.h.root.join("docs").join("segments");
     let mut w = t.worker();
     let submitted = t.shard.committed_seq();
@@ -1394,10 +1397,45 @@ fn a_delete_job_waits_for_the_indexes_instead_of_reading_unindexed_payloads() {
 #[test]
 fn a_delete_job_reads_the_payloads_once_the_indexes_stop_advancing() {
     let wait = std::time::Duration::from_secs(30);
-    let (t, _) = lagging_index(wait);
+    let (t, _) = lagging_index(wait, 1);
     let mut w = t.worker();
     while w.step(&t.shard).unwrap() != (VisibilityStep::Waiting { job_id: 1 }) {}
     t.h.clock.advance(wait);
+    run(&mut w, &t.shard);
+    assert!(t
+        .shard
+        .pin()
+        .manifest()
+        .visibility
+        .completed_jobs
+        .contains(&1));
+    deleted_every_red(&t);
+}
+
+/// The wait restarts whenever the Segments cover more of the job: only `index_wait` without
+/// progress sends it to the payloads.
+#[test]
+fn a_delete_jobs_wait_restarts_whenever_the_indexes_advance() {
+    let secs = std::time::Duration::from_secs;
+    let (t, _) = lagging_index(secs(30), 2);
+    let mut w = t.worker();
+    let waiting = VisibilityStep::Waiting { job_id: 1 };
+    while w.step(&t.shard).unwrap() != waiting {}
+    t.h.clock.advance(secs(20));
+    // The first tail's Pack only: the tests' Deriver builds one Pack per step.
+    let mut d = deriver_for(&t.h, &t.shard, &t.searcher);
+    assert!(matches!(
+        d.step().unwrap(),
+        thoth_engine::derived::Step::Built { .. }
+    ));
+    while w.step(&t.shard).unwrap() != waiting {}
+    t.h.clock.advance(secs(20));
+    assert_eq!(
+        w.step(&t.shard).unwrap(),
+        waiting,
+        "20 s since the indexes advanced"
+    );
+    t.h.clock.advance(secs(15));
     run(&mut w, &t.shard);
     assert!(t
         .shard
