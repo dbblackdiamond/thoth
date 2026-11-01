@@ -359,10 +359,8 @@ impl Deriver {
         let Some(work) = work else {
             return Ok(Step::Idle);
         };
-        let Some(_reservation) = reservation.or_else(|| {
-            self.pool
-                .try_reserve(self.config.memory.index_build_worker_bytes)
-        }) else {
+        let worker_bytes = self.config.memory.index_build_worker_bytes;
+        let Some(_reservation) = reservation.or_else(|| self.pool.try_reserve(worker_bytes)) else {
             self.metrics.backoffs.increment(1);
             return Ok(Step::BackedOff);
         };
@@ -372,7 +370,25 @@ impl Deriver {
             _ => self.since_refresh.saturating_add(1),
         };
         let step = match work {
-            Work::Build(first, last) => self.build(&shared, m, first, last),
+            Work::Build(first, last) => {
+                // Lagging: the next sealed Packs too, one per free worker share.
+                let (mut ranges, mut shares) = (vec![(first, last)], Vec::new());
+                while ranges.len() < self.config.segments.parallel_builds as usize {
+                    let next = ranges.last().map_or(first, |r| r.1) + 1;
+                    if next > sealed {
+                        break;
+                    }
+                    let Some(pack) = m.pack_for(next) else {
+                        break;
+                    };
+                    let Some(share) = self.pool.try_reserve(worker_bytes) else {
+                        break;
+                    };
+                    shares.push(share);
+                    ranges.push((next, pack.last_seq));
+                }
+                self.build(&shared, m, &ranges)
+            }
             Work::Merge(run) => self.merge(&shared, m, run),
             Work::Refresh(segment, builder) => self.refresh(&shared, m, segment, builder),
         }?;
@@ -632,14 +648,54 @@ impl Deriver {
         id
     }
 
+    /// Builds a Segment per range, each on its own thread with its own worker share, then
+    /// publishes them in Seq order. A failed build publishes the ones before it and fails the
+    /// step; the ones after it are dropped unpublished.
     fn build(
         &mut self,
         shared: &Shared,
         m: &Manifest,
+        ranges: &[(u64, u64)],
+    ) -> Result<Step, DerivedError> {
+        let ids: Vec<u64> = ranges.iter().map(|_| self.take_id()).collect();
+        let this = &*self;
+        let built: Vec<Result<Built, DerivedError>> = std::thread::scope(|scope| {
+            let others: Vec<_> = ranges[1..]
+                .iter()
+                .zip(&ids[1..])
+                .map(|(&(first, last), &id)| {
+                    std::thread::Builder::new()
+                        .name("thoth-derived".into())
+                        .spawn_scoped(scope, move || this.build_one(shared, m, id, first, last))
+                        .expect("spawn a derived build thread")
+                })
+                .collect();
+            let (first, last) = ranges[0];
+            let mut out = vec![this.build_one(shared, m, ids[0], first, last)];
+            out.extend(others.into_iter().map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }));
+            out
+        });
+        for b in built {
+            self.publish_built(shared, b?)?;
+        }
+        Ok(Step::Built {
+            first_seq: ranges[0].0,
+            last_seq: ranges[ranges.len() - 1].1,
+        })
+    }
+
+    /// One Segment's Rowset, Projections and indexes over `[first, last]`, staged.
+    fn build_one(
+        &self,
+        shared: &Shared,
+        m: &Manifest,
+        id: u64,
         first: u64,
         last: u64,
-    ) -> Result<Step, DerivedError> {
-        let id = self.take_id();
+    ) -> Result<Built, DerivedError> {
         let segment = SegmentBuild {
             segment_id: id,
             rowset_id: id,
@@ -686,7 +742,41 @@ impl Deriver {
         }
         let doc_keys = rowset.finish(last)?;
         let indexes = self.finish_builds(builds, &mut staging, &segment, None)?;
+        Ok(Built {
+            staging,
+            chunks,
+            rowset: RowsetInfo {
+                rowset_id: id,
+                first_seq: first,
+                last_seq: last,
+                doc_keys,
+            },
+            segment: SegmentInfo {
+                segment_id: id,
+                rowset_id: id,
+                first_seq: first,
+                last_seq: last,
+                tier: 0,
+                indexes,
+            },
+        })
+    }
+
+    /// Commits a built Segment's files and publishes it. Projection coverage is read from the
+    /// latest manifest, which a Segment published earlier in the same step may have moved.
+    fn publish_built(&self, shared: &Shared, built: Built) -> Result<(), DerivedError> {
+        let Built {
+            mut staging,
+            chunks,
+            rowset,
+            segment,
+        } = built;
         staging.commit()?;
+        let last = segment.last_seq;
+        let m = shared
+            .manifests
+            .current()
+            .expect("an open Shard has a manifest");
         let mut coverage: BTreeMap<u32, u64> = m
             .derived_checkpoints
             .projection_seq
@@ -699,27 +789,12 @@ impl Deriver {
         shared.publish(ManifestDelta {
             add_projections: chunks,
             projection_seq: coverage.into_iter().collect(),
-            add_rowsets: vec![RowsetInfo {
-                rowset_id: id,
-                first_seq: first,
-                last_seq: last,
-                doc_keys,
-            }],
-            add_segments: vec![SegmentInfo {
-                segment_id: id,
-                rowset_id: id,
-                first_seq: first,
-                last_seq: last,
-                tier: 0,
-                indexes,
-            }],
+            add_rowsets: vec![rowset],
+            add_segments: vec![segment],
             ..Default::default()
         })?;
         drop(staging);
-        Ok(Step::Built {
-            first_seq: first,
-            last_seq: last,
-        })
+        Ok(())
     }
 
     /// Merges adjacent Segments into one of the next tier: a new Rowset of the live entries
@@ -1054,6 +1129,14 @@ enum Work {
     Merge(std::ops::Range<usize>),
     /// Segment and builder positions.
     Refresh(usize, usize),
+}
+
+/// A Segment built from Packs, its files staged and not yet published.
+struct Built {
+    staging: Staging,
+    chunks: Vec<ProjectionChunk>,
+    rowset: RowsetInfo,
+    segment: SegmentInfo,
 }
 
 struct Build {

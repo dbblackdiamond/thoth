@@ -1161,3 +1161,109 @@ fn a_standalone_pool_reports_apart_from_the_engines() {
         Some(2000)
     );
 }
+
+/// A lagging Shard builds several sealed Packs' Segments in one step, one per free worker
+/// share of the index-build pool up to `segments.parallel_builds`, and publishes them in Seq
+/// order; each is what building it alone gives (ds2.51).
+#[test]
+fn a_lagging_shard_builds_a_segment_per_free_worker_share_in_one_step() {
+    let mut c = derived_config(64);
+    c.memory.index_build_workers = 4;
+    c.memory.engine_budget_bytes = 2 << 30;
+    c.segments.parallel_builds = 3;
+    c.validate().unwrap();
+    let worker = c.memory.index_build_worker_bytes;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    ingest(&h, &shard, &upserting_batches(90));
+    let packs = shard.packs();
+    assert!(packs.len() >= 6, "{} Packs", packs.len());
+    let a = RecordingBuilder::new(1);
+    let mut d = deriver(&h, &shard, vec![Arc::new(Shared(a.clone()))]);
+    let built = |from: usize, to: usize| Step::Built {
+        first_seq: packs[from].first_seq,
+        last_seq: packs[to].last_seq,
+    };
+    assert_eq!(d.step().unwrap(), built(0, 2), "capped by parallel_builds");
+    let held = shard.index_build_pool().try_reserve(2 * worker).unwrap();
+    assert_eq!(
+        d.step().unwrap(),
+        built(3, 4),
+        "capped by the pool's free shares"
+    );
+    drop(held);
+    until_idle(&mut d);
+    let pin = shard.pin();
+    let m = pin.manifest();
+    for (s, p) in m.segments.iter().zip(&packs) {
+        assert_eq!(
+            (s.first_seq, s.last_seq),
+            (p.first_seq, p.last_seq),
+            "{s:?}"
+        );
+    }
+    check_projections(&shard);
+    check_projection_rows(&shard);
+    check_rowsets(&shard, true);
+    let files = shard.derived_files();
+    for s in &m.segments {
+        let rowset = m
+            .rowsets
+            .iter()
+            .find(|r| r.rowset_id == s.rowset_id)
+            .unwrap();
+        let keys = files.rowset(rowset).unwrap().doc_keys().unwrap();
+        let builds = a.builds.lock().unwrap();
+        let b = builds
+            .iter()
+            .find(|b| b.segment_id == s.segment_id)
+            .unwrap();
+        assert_eq!(b.doc_keys, keys, "segment {}", s.segment_id);
+    }
+}
+
+/// A build failing among parallel ones publishes the Segments before it and drops the rest,
+/// staging files included; the next steps build what is left.
+#[test]
+fn a_failed_parallel_build_publishes_only_the_segments_before_it() {
+    let mut c = derived_config(64);
+    c.memory.engine_budget_bytes = 2 << 30;
+    c.memory.index_build_workers = 4;
+    c.segments.parallel_builds = 4;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    ingest(&h, &shard, &upserting_batches(90));
+    let packs = shard.packs();
+    let a = RecordingBuilder::new(1);
+    let mut d = deriver(&h, &shard, vec![Arc::new(Shared(a.clone()))]);
+    a.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(d.step().is_err());
+    let published = shard.pin().manifest().segments.clone();
+    assert!(published.len() < 4, "{published:?}");
+    for (s, p) in published.iter().zip(&packs) {
+        assert_eq!(
+            (s.first_seq, s.last_seq),
+            (p.first_seq, p.last_seq),
+            "a prefix: {s:?}"
+        );
+    }
+    let staged = |dir: &str| {
+        std::fs::read_dir(h.root.join(dir))
+            .unwrap_or_else(|e| panic!("{dir}: {e}"))
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count()
+    };
+    for dir in [
+        "derived/projections",
+        "derived/vectors",
+        "derived/rowsets",
+        "indexes",
+    ] {
+        assert_eq!(staged(dir), 0, "{dir}");
+    }
+    until_idle(&mut d);
+    check_projections(&shard);
+    check_rowsets(&shard, true);
+}
