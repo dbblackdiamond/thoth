@@ -232,22 +232,6 @@ pub(crate) fn scan_active(
     })
 }
 
-/// Visits the records of `[header, end)`, which must hold only committed Batches.
-pub(crate) fn scan(
-    file: &dyn FsFile,
-    path: &Path,
-    end: u64,
-    chunk: usize,
-    mut visit: impl FnMut(&LogRecord),
-) -> Result<(), LogError> {
-    let mut reader = FrameReader::new(file, FileHeader::LEN as u64, end, chunk);
-    let (_, scanned) = scan_log(file, path, &mut reader, |_, r| visit(r))?;
-    if scanned.committed_len != end {
-        return Err(inconsistent(path, "committed range ends inside a Batch"));
-    }
-    Ok(())
-}
-
 pub(crate) fn check_identity(
     header: &FileHeader,
     identity: &ShardIdentity,
@@ -392,6 +376,36 @@ fn scan_log(
         visit(frame.offset, record);
     }
     Ok((header, committed))
+}
+
+/// Visits the records of a log's committed `[start, end)` in order, from the frame at `start`,
+/// until one past `through`. Every frame below `end` belongs to a committed Batch, checked when
+/// the log was opened or written, so a range may start mid-Batch.
+pub(crate) fn scan_from(
+    file: &dyn FsFile,
+    path: &Path,
+    start: u64,
+    end: u64,
+    chunk: usize,
+    through: u64,
+    mut visit: impl FnMut(&LogRecord),
+) -> Result<(), LogError> {
+    let mut reader = FrameReader::new(file, start, end, chunk);
+    loop {
+        match reader.next_frame() {
+            Ok(Some(f)) if f.record.seq > through => return Ok(()),
+            Ok(Some(f)) => visit(&f.record),
+            Ok(None) => return Ok(()),
+            Err(ReadError::Fs(e)) => return Err(e.into()),
+            Err(ReadError::Invalid { offset, error }) => {
+                return Err(LogError::Corrupt {
+                    path: path.to_owned(),
+                    offset,
+                    error,
+                })
+            }
+        }
+    }
 }
 
 /// The batch checksum is the CRC32C of the mutation frames' body CRCs, little-endian, in order.

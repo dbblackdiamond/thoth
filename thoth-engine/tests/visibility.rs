@@ -1446,3 +1446,38 @@ fn a_delete_jobs_wait_restarts_whenever_the_indexes_advance() {
         .contains(&1));
     deleted_every_red(&t);
 }
+
+/// Each visibility step reads about its own records from the active log, not the whole log
+/// before and after them: steps under ingest read the log about once in all (ds2.53).
+#[test]
+fn visibility_steps_read_the_active_log_from_their_own_records() {
+    let mut c = config();
+    c.log.seal_size_bytes = 1 << 20;
+    // Ten Batches a step: each step's records outweigh the read chunk it rounds up to.
+    c.visibility.step_records = 70;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let fs = Arc::new(ReadCountingFs::default());
+    let shard = h.open(fs.clone());
+    for b in 0..300 {
+        let docs = (0..5).map(|i| doc(&format!("pk-{b}-{i}"), "red")).collect();
+        append(&shard, &format!("b{b}"), docs).unwrap();
+    }
+    assert!(shard.packs().is_empty(), "every record in the active log");
+    let active = h.root.join("docs").join("active.log");
+    let len = std::fs::metadata(&active).unwrap().len();
+    let mut w = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    let before = fs.bytes_read_under(&active);
+    let steps = run(&mut w, &shard);
+    let read = fs.bytes_read_under(&active) - before;
+    assert!(steps.len() > 25, "{} steps", steps.len());
+    assert!(
+        read < 3 * len,
+        "{read} bytes read in {} steps from a {len}-byte log",
+        steps.len()
+    );
+    assert_eq!(
+        shard.pin().manifest().derived_checkpoints.visibility_seq,
+        shard.committed_seq()
+    );
+}
