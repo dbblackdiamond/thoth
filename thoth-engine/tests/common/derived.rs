@@ -73,6 +73,9 @@ pub struct RecordingBuilder {
     pub fail_next: AtomicBool,
     pub builds: Mutex<Vec<Built>>,
     pub begun: AtomicUsize,
+    /// Builds begun and not yet dropped, and the most at once.
+    pub live: AtomicUsize,
+    pub peak: AtomicUsize,
 }
 
 impl RecordingBuilder {
@@ -82,6 +85,8 @@ impl RecordingBuilder {
             fail_next: AtomicBool::new(false),
             builds: Mutex::default(),
             begun: AtomicUsize::new(0),
+            live: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
         })
     }
 }
@@ -102,12 +107,20 @@ impl SegmentIndexBuilder for Shared {
 
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
         self.0.begun.fetch_add(1, Ordering::SeqCst);
+        let live = self.0.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(live, Ordering::SeqCst);
         Ok(Box::new(RecordingBuild {
             owner: Arc::clone(&self.0),
             segment: segment.clone(),
             keys: Vec::new(),
             fail: self.0.fail_next.swap(false, Ordering::SeqCst),
         }))
+    }
+}
+
+impl Drop for RecordingBuild {
+    fn drop(&mut self) {
+        self.owner.live.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -125,7 +138,7 @@ impl SegmentIndexBuild for RecordingBuild {
         Ok(())
     }
 
-    fn finish(self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+    fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
         if self.fail {
             return Err(IndexBuildError::Failed("injected failure at finish".into()));
         }
@@ -136,7 +149,7 @@ impl SegmentIndexBuild for RecordingBuild {
             rowset_id: self.segment.rowset_id,
             tier: self.segment.tier,
             memory_bytes: self.segment.memory_bytes,
-            doc_keys: self.keys,
+            doc_keys: std::mem::take(&mut self.keys),
         });
         Ok(())
     }

@@ -969,7 +969,8 @@ fn lock(m: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
 }
 
 /// The Shard's own visibility worker: steps back to back while there is work and polls every
-/// `visibility.interval` when idle. After a failure or a panic it reopens the worker (its
+/// `visibility.interval` when idle; after an apply step that caught up with the log it waits
+/// `visibility.apply_interval`, so steps under ingest batch their flushes. After a failure or a panic it reopens the worker (its
 /// `recover` brings `vis` back to the manifest), waiting the interval doubled per consecutive
 /// failure up to 64 times it; each failure counts in `failures`, logged at most once a minute.
 /// An error only a reopened Shard clears ends it, logged once. Returns once `stop` is dropped.
@@ -985,11 +986,17 @@ pub(crate) fn background(
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
-    let interval = config.visibility.interval;
+    let (interval, apply_interval) = (config.visibility.interval, config.visibility.apply_interval);
+    let step_records = u64::from(config.visibility.step_records);
     let mut worker: Option<VisibilityWorker> = None;
     let (mut wait, mut failed_in_a_row) = (Duration::ZERO, 0u32);
     let mut logged: Option<Instant> = None;
     while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(wait) {
+        let from = h
+            .shared
+            .manifests
+            .current()
+            .map_or(0, |m| m.derived_checkpoints.visibility_seq);
         let step = catch_unwind(AssertUnwindSafe(|| {
             let w = match &mut worker {
                 Some(w) => w,
@@ -1005,6 +1012,11 @@ pub(crate) fn background(
                 failed_in_a_row = 0;
                 wait = match step {
                     VisibilityStep::Idle | VisibilityStep::Waiting { .. } => interval,
+                    // Caught up with the log: let more gather, so the next step's flushes
+                    // serve more records. A full step leaves a backlog: no wait.
+                    VisibilityStep::Applied { through } if through < from + step_records => {
+                        apply_interval
+                    }
                     _ => Duration::ZERO,
                 };
                 continue;

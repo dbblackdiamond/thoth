@@ -25,11 +25,12 @@ segments:
   max_rowset_doc_keys: 67108864       # 64 Mi DocKeys
   max_segments_per_shard: 64
   refresh_every_steps: 4              # a stale definition's rebuild every 4th step under ingest
-  parallel_builds: 4                  # Packs a lagging worker builds at once, one per free index_build_workers share
+  parallel_builds: 4                  # build threads of a lagging worker, one per free index_build_workers share
 visibility:
   consolidate_at_runs: 8
   interval: 20ms                      # background worker poll when idle; 0s disables it
   index_wait: 30s                     # a Delete job waits this long for stalled indexes, then reads payloads
+  apply_interval: 250ms               # log gathered between caught-up apply steps: fewer flushes under ingest
 vector:
   ivf_list_count: 256
   nprobe: 16

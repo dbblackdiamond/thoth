@@ -355,7 +355,7 @@ impl Shared {
             )
         };
         let mut filtered = |r: &LogRecord| {
-            if r.seq >= from_seq {
+            if (from_seq..=through).contains(&r.seq) {
                 visit(r)
             }
         };

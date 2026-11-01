@@ -169,6 +169,7 @@ bytes go, as rates over the tick:
   hits excluded (`proc_pid_rusage` v2, `/proc/self/io`).
 - `fs_read_<group>_bytes_per_s` and `fs_write_<group>_bytes_per_s`: bytes each thread group read
   and appended through the engine's `Fs`, page-cache hits included; fjall's I/O is not in them.
+  `fs_syncs_<group>_per_s` counts their file and directory syncs (each a full flush on macOS).
   `fs_read_bytes_per_get` and `fs_read_bytes_per_search` divide the readers' and searchers'
   bytes by their operations: read amplification.
 - The engine's counters per second: log syncs and seconds spent syncing, seals, compaction runs

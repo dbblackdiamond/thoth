@@ -1162,35 +1162,41 @@ fn a_standalone_pool_reports_apart_from_the_engines() {
     );
 }
 
-/// A lagging Shard builds several sealed Packs' Segments in one step, one per free worker
-/// share of the index-build pool up to `segments.parallel_builds`, and publishes them in Seq
-/// order; each is what building it alone gives (ds2.51).
+/// A lagging Shard builds several sealed Packs' Segments in one step: a thread per free worker
+/// share of the index-build pool up to `segments.parallel_builds`, each taking the next Pack as
+/// it finishes one, four per thread a step, published in Seq order; each Segment is what
+/// building it alone gives (ds2.51, ds2.54).
 #[test]
 fn a_lagging_shard_builds_a_segment_per_free_worker_share_in_one_step() {
     let mut c = derived_config(64);
-    c.memory.index_build_workers = 4;
     c.memory.engine_budget_bytes = 2 << 30;
-    c.segments.parallel_builds = 3;
+    c.memory.index_build_workers = 4;
+    c.segments.parallel_builds = 2;
     c.validate().unwrap();
     let worker = c.memory.index_build_worker_bytes;
     let h = harness_with(c);
     let shard = h.open_real();
-    ingest(&h, &shard, &upserting_batches(90));
+    ingest(&h, &shard, &upserting_batches(200));
     let packs = shard.packs();
-    assert!(packs.len() >= 6, "{} Packs", packs.len());
+    assert!(packs.len() >= 13, "{} Packs", packs.len());
     let a = RecordingBuilder::new(1);
     let mut d = deriver(&h, &shard, vec![Arc::new(Shared(a.clone()))]);
     let built = |from: usize, to: usize| Step::Built {
         first_seq: packs[from].first_seq,
         last_seq: packs[to].last_seq,
     };
-    assert_eq!(d.step().unwrap(), built(0, 2), "capped by parallel_builds");
-    let held = shard.index_build_pool().try_reserve(2 * worker).unwrap();
     assert_eq!(
         d.step().unwrap(),
-        built(3, 4),
-        "capped by the pool's free shares"
+        built(0, 7),
+        "two threads, four Packs each"
     );
+    let peak = a.peak.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(peak <= 2, "{peak} builds at once over two threads");
+    // Every share but one held elsewhere: one thread.
+    let held = shard.index_build_pool().try_reserve(3 * worker).unwrap();
+    a.peak.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(d.step().unwrap(), built(8, 8), "one free share: one Pack");
+    assert_eq!(a.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
     drop(held);
     until_idle(&mut d);
     let pin = shard.pin();
@@ -1222,8 +1228,8 @@ fn a_lagging_shard_builds_a_segment_per_free_worker_share_in_one_step() {
     }
 }
 
-/// A build failing among parallel ones publishes the Segments before it and drops the rest,
-/// staging files included; the next steps build what is left.
+/// A build failing among parallel ones stops new builds, publishes the Segments before it and
+/// drops the rest, staging files included; the next steps build what is left.
 #[test]
 fn a_failed_parallel_build_publishes_only_the_segments_before_it() {
     let mut c = derived_config(64);
@@ -1233,12 +1239,17 @@ fn a_failed_parallel_build_publishes_only_the_segments_before_it() {
     c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open_real();
-    ingest(&h, &shard, &upserting_batches(90));
+    ingest(&h, &shard, &upserting_batches(200));
     let packs = shard.packs();
     let a = RecordingBuilder::new(1);
     let mut d = deriver(&h, &shard, vec![Arc::new(Shared(a.clone()))]);
     a.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(d.step().is_err());
+    let begun = a.begun.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        begun < packs.len(),
+        "no build begins after the failure: {begun} begun"
+    );
     let published = shard.pin().manifest().segments.clone();
     assert!(published.len() < 4, "{published:?}");
     for (s, p) in published.iter().zip(&packs) {
