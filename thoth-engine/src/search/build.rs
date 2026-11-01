@@ -19,6 +19,7 @@ use ciborium::Value;
 use metrics::{Counter, Gauge};
 use roaring::RoaringBitmap;
 use std::cmp::Reverse;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -474,16 +475,18 @@ impl SegmentIndexBuild for TextBuild {
         self.doc_count += 1;
         self.sum_len += u64::from(len);
         for (term, tf) in tf {
-            let charge = if self.postings.contains_key(&term) {
-                0
-            } else {
-                term.len() as u64 + KEY_OVERHEAD
+            // One lookup per term: the dictionary's key comparisons are most of a build's time.
+            let list = match self.postings.entry(term) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    self.seg.held += e.key().len() as u64 + KEY_OVERHEAD;
+                    e.insert(Vec::new())
+                }
             };
-            let list = self.postings.entry(term).or_default();
             let cap = list.capacity();
             list.push(Posting { ordinal, tf, len });
             let grown = (list.capacity() - cap) * std::mem::size_of::<Posting>();
-            self.seg.held += charge + grown as u64;
+            self.seg.held += grown as u64;
         }
         self.seg.track(self.seg.held)?;
         if self.seg.full() {
@@ -778,12 +781,17 @@ impl SegmentIndexBuild for FilterBuild {
                 FilterValue::Float(f) => Number::Float(f),
                 ref other => {
                     let key = equality_key(other).expect("text and bools have keys");
-                    self.seg.held += if self.equality.contains_key(&key) {
-                        4
-                    } else {
-                        key.len() as u64 + KEY_OVERHEAD
+                    let bitmap = match self.equality.entry(key) {
+                        Entry::Occupied(e) => {
+                            self.seg.held += 4;
+                            e.into_mut()
+                        }
+                        Entry::Vacant(e) => {
+                            self.seg.held += e.key().len() as u64 + KEY_OVERHEAD;
+                            e.insert(Default::default())
+                        }
                     };
-                    self.equality.entry(key).or_default().insert(ordinal);
+                    bitmap.insert(ordinal);
                     eq = true;
                     continue;
                 }

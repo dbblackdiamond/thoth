@@ -207,6 +207,57 @@ pub struct Deriver {
     metrics: metrics::DerivedMetrics,
 }
 
+/// A build thread's panic, re-raised on the step's thread.
+type Panic = Box<dyn std::any::Any + Send>;
+
+/// What one range's build came to: built, failed, or panicked.
+type Outcome = Result<Result<Built, DerivedError>, Panic>;
+
+/// A step's built Segments waiting for those before them, and the lowest failed range: its
+/// error, or its build's panic.
+struct Publishing {
+    ready: BTreeMap<usize, Built>,
+    published: usize,
+    failed: Option<(usize, Result<DerivedError, Panic>)>,
+}
+
+impl Publishing {
+    fn take(&mut self, i: usize, built: Outcome, stop: &std::sync::atomic::AtomicBool) {
+        let failure = match built {
+            Ok(Ok(b)) => {
+                self.ready.insert(i, b);
+                return;
+            }
+            Ok(Err(e)) => Ok(e),
+            Err(panic) => Err(panic),
+        };
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.failed.as_ref().is_none_or(|(at, _)| i < *at) {
+            self.failed = Some((i, failure));
+        }
+    }
+
+    /// Publishes the built Segments that follow the published ones, up to a failed range.
+    fn publish_ready(&mut self, d: &Deriver, shared: &Shared) -> Result<(), DerivedError> {
+        while self
+            .failed
+            .as_ref()
+            .is_none_or(|(at, _)| self.published < *at)
+        {
+            let Some(b) = self.ready.remove(&self.published) else {
+                return Ok(());
+            };
+            d.publish_built(shared, b)?;
+            self.published += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Sealed Packs a lagging step queues per build thread, so a thread that finishes early takes
+/// another instead of idling until the step's slowest build ends.
+const BUILDS_PER_THREAD: usize = 4;
+
 const DERIVED_DIRS: [&str; 4] = [PROJECTIONS_DIR, VECTORS_DIR, ROWSETS_DIR, INDEXES_DIR];
 
 impl Deriver {
@@ -371,9 +422,22 @@ impl Deriver {
         };
         let step = match work {
             Work::Build(first, last) => {
-                // Lagging: the next sealed Packs too, one per free worker share.
-                let (mut ranges, mut shares) = (vec![(first, last)], Vec::new());
-                while ranges.len() < self.config.segments.parallel_builds as usize {
+                // Lagging: a thread per free worker share, up to `parallel_builds`, each
+                // building up to BUILDS_PER_THREAD of the next sealed Packs in this step; one
+                // thread builds one Pack, as there is no other to keep busy.
+                let mut shares = Vec::new();
+                while shares.len() + 1 < self.config.segments.parallel_builds as usize {
+                    let Some(share) = self.pool.try_reserve(worker_bytes) else {
+                        break;
+                    };
+                    shares.push(share);
+                }
+                let mut ranges = vec![(first, last)];
+                let queued = match shares.len() {
+                    0 => 1,
+                    n => (n + 1) * BUILDS_PER_THREAD,
+                };
+                while ranges.len() < queued {
                     let next = ranges.last().map_or(first, |r| r.1) + 1;
                     if next > sealed {
                         break;
@@ -381,13 +445,13 @@ impl Deriver {
                     let Some(pack) = m.pack_for(next) else {
                         break;
                     };
-                    let Some(share) = self.pool.try_reserve(worker_bytes) else {
-                        break;
-                    };
-                    shares.push(share);
                     ranges.push((next, pack.last_seq));
                 }
-                self.build(&shared, m, &ranges)
+                // Fewer Packs than shares: the spare ones go back now.
+                shares.truncate(ranges.len() - 1);
+                // Each Pack counts toward a stale definition's turn, as if built one a step.
+                self.since_refresh = self.since_refresh.saturating_add(ranges.len() as u32 - 1);
+                self.build(&shared, m, &ranges, shares.len() + 1)
             }
             Work::Merge(run) => self.merge(&shared, m, run),
             Work::Refresh(segment, builder) => self.refresh(&shared, m, segment, builder),
@@ -648,42 +712,84 @@ impl Deriver {
         id
     }
 
-    /// Builds a Segment per range, each on its own thread with its own worker share, then
-    /// publishes them in Seq order. A failed build publishes the ones before it and fails the
-    /// step; the ones after it are dropped unpublished.
+    /// Builds a Segment per range on `threads` threads, one worker share each, every thread
+    /// taking the next range as it finishes one, and publishes each in Seq order as soon as
+    /// those before it are. A failed or panicking build stops new ones and publishes the ones
+    /// before it; the step fails with its error or re-raises its panic. The step's own thread
+    /// is one of them, so a one-thread step spawns nothing and every build's metrics reach a
+    /// caller's telemetry scope; it publishes between its builds.
     fn build(
         &mut self,
         shared: &Shared,
         m: &Manifest,
         ranges: &[(u64, u64)],
+        threads: usize,
     ) -> Result<Step, DerivedError> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
         let ids: Vec<u64> = ranges.iter().map(|_| self.take_id()).collect();
         let this = &*self;
-        let built: Vec<Result<Built, DerivedError>> = std::thread::scope(|scope| {
-            let others: Vec<_> = ranges[1..]
-                .iter()
-                .zip(&ids[1..])
-                .map(|(&(first, last), &id)| {
-                    std::thread::Builder::new()
-                        .name("thoth-derived".into())
-                        .spawn_scoped(scope, move || this.build_one(shared, m, id, first, last))
-                        .expect("spawn a derived build thread")
-                })
-                .collect();
-            let (first, last) = ranges[0];
-            let mut out = vec![this.build_one(shared, m, ids[0], first, last)];
-            out.extend(others.into_iter().map(|h| {
-                h.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+        // The next range's build, or `None` once stopped or none is left. Panics are caught, so
+        // the step stops new builds and re-raises the build's own panic, not the scope's.
+        let build_next = || -> Option<(usize, Outcome)> {
+            if stop.load(Relaxed) {
+                return None;
+            }
+            let i = next.fetch_add(1, Relaxed);
+            let &(first, last) = ranges.get(i)?;
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                this.build_one(shared, m, ids[i], first, last)
             }));
-            out
-        });
-        for b in built {
-            self.publish_built(shared, b?)?;
-        }
-        Ok(Step::Built {
-            first_seq: ranges[0].0,
-            last_seq: ranges[ranges.len() - 1].1,
+            Some((i, built))
+        };
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 1..threads {
+                let tx = tx.clone();
+                std::thread::Builder::new()
+                    .name("thoth-derived".into())
+                    .spawn_scoped(scope, move || {
+                        while let Some(built) = build_next() {
+                            if tx.send(built).is_err() {
+                                return;
+                            }
+                        }
+                    })
+                    .expect("spawn a derived build thread");
+            }
+            drop(tx);
+            let mut p = Publishing {
+                ready: BTreeMap::new(),
+                published: 0,
+                failed: None,
+            };
+            let mut own = true;
+            loop {
+                let built = if own { build_next() } else { None };
+                own = built.is_some();
+                let arrived = match built {
+                    Some(b) => Some(b),
+                    // Nothing left to build here: wait for the other threads.
+                    None => rx.recv().ok(),
+                };
+                let Some((i, b)) = arrived else { break };
+                p.take(i, b, &stop);
+                while let Ok((i, b)) = rx.try_recv() {
+                    p.take(i, b, &stop);
+                }
+                if let Err(e) = p.publish_ready(this, shared) {
+                    stop.store(true, Relaxed);
+                    return Err(e);
+                }
+            }
+            match p.failed {
+                Some((_, Ok(e))) => Err(e),
+                Some((_, Err(panic))) => std::panic::resume_unwind(panic),
+                None => Ok(Step::Built {
+                    first_seq: ranges[0].0,
+                    last_seq: ranges[ranges.len() - 1].1,
+                }),
+            }
         })
     }
 

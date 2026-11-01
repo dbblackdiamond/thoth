@@ -937,6 +937,9 @@ fn csv_header() -> String {
         cols.push(format!("fs_read_{g}_bytes_per_s"));
         cols.push(format!("fs_write_{g}_bytes_per_s"));
     }
+    for g in GROUPS {
+        cols.push(format!("fs_syncs_{g}_per_s"));
+    }
     for (col, _, _) in ENGINE_RATES {
         cols.push(col.into());
     }
@@ -987,6 +990,7 @@ struct Totals {
     usage: Usage,
     fs_read: [u64; GROUPS.len()],
     fs_written: [u64; GROUPS.len()],
+    fs_syncs: [u64; GROUPS.len()],
     /// [`ENGINE_RATES`], then each [`CACHED`] pool's hits and misses.
     counters: Vec<u64>,
     gets: u64,
@@ -1009,6 +1013,7 @@ impl Totals {
             usage: usage(),
             fs_read: io.read_bytes(),
             fs_written: io.written_bytes(),
+            fs_syncs: io.syncs(),
             counters,
             gets,
             searches,
@@ -1046,6 +1051,9 @@ impl Totals {
         for i in 0..GROUPS.len() {
             after.push(rate(self.fs_read[i], prev.fs_read[i]));
             after.push(rate(self.fs_written[i], prev.fs_written[i]));
+        }
+        for i in 0..GROUPS.len() {
+            after.push(rate(self.fs_syncs[i], prev.fs_syncs[i]));
         }
         let delta: Vec<u64> = self
             .counters

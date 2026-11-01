@@ -215,11 +215,12 @@ pub struct SegmentConfig {
     /// Merge before query fan-out exceeds this many Segments per Shard.
     pub max_segments_per_shard: u32,
     /// While builds or merges are pending, every this-many-th step rebuilds a stale Index
-    /// definition instead, so a Codebook change is not starved by sustained ingest.
+    /// definition instead, so a Codebook change is not starved by sustained ingest. A step
+    /// building several Packs counts each.
     pub refresh_every_steps: u32,
-    /// Sealed Packs a lagging derived worker builds at once, each on its own thread and its
-    /// own `memory.index_build_worker_bytes` share of the pool: fewer when fewer shares are
-    /// free.
+    /// Threads a lagging derived worker builds sealed Packs on, each holding its own
+    /// `memory.index_build_worker_bytes` share of the pool: fewer when fewer shares are free.
+    /// With two or more, a step queues four Packs per thread.
     pub parallel_builds: u32,
 }
 
@@ -290,6 +291,12 @@ pub struct VisibilityConfig {
     /// the job a wait, not a read of every unindexed Put. Zero reads them at once.
     #[serde(with = "humantime_serde")]
     pub index_wait: Duration,
+    /// After an apply step that caught up with the log, the Shard's background worker lets
+    /// this much more gather before the next, so a step's flushes serve more records (on
+    /// macOS each is a full flush that holds up the log's commits). A delete or an upsert's
+    /// predecessor leaves Snapshot search up to this much later. Zero steps at once.
+    #[serde(with = "humantime_serde")]
+    pub apply_interval: Duration,
 }
 
 impl Default for VisibilityConfig {
@@ -301,6 +308,7 @@ impl Default for VisibilityConfig {
             run_block_keys: 1024,
             interval: Duration::from_millis(20),
             index_wait: Duration::from_secs(30),
+            apply_interval: Duration::from_millis(250),
         }
     }
 }

@@ -72,5 +72,6 @@ fn fs_bytes_are_charged_to_the_thread_group_that_moved_them() {
     assert_eq!(io.written_bytes()[group("writer")], 1000);
     assert_eq!(io.read_bytes()[group("reader")], 300);
     assert_eq!(io.read_bytes().iter().sum::<u64>(), 300);
+    assert_eq!(io.syncs()[group("writer")], 1);
     assert_eq!(io.written_bytes().iter().sum::<u64>(), 1000);
 }

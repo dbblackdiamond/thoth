@@ -1481,3 +1481,50 @@ fn visibility_steps_read_the_active_log_from_their_own_records() {
         shard.committed_seq()
     );
 }
+
+/// Under continuous appends, the Shard's own worker lets `visibility.apply_interval` of log
+/// gather after a step that caught up, instead of stepping after every commit, so its
+/// flushes stay few; once appends stop it catches up and excludes every deleted Revision.
+#[test]
+fn the_shards_worker_gathers_the_log_between_apply_steps() {
+    let mut c = config();
+    c.visibility.interval = std::time::Duration::from_millis(1);
+    c.visibility.apply_interval = std::time::Duration::from_millis(100);
+    c.visibility.step_records = 10_000;
+    c.visibility.consolidate_at_runs = 1000;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let generation = |s: &Shard| s.pin().manifest().visibility.generation;
+    let mut first = Vec::new();
+    for i in 0..20 {
+        let pk = format!("pk-{i}");
+        append(&shard, &pk, vec![doc(&pk, "red")]).unwrap();
+        first.push(shard.get(pk.as_bytes()).unwrap().unwrap().doc_key);
+    }
+    let (started, before) = (std::time::Instant::now(), generation(&shard));
+    for b in 0..200 {
+        let mut batch = vec![doc(&format!("pk-new-{b}"), "blue")];
+        if b < 20 {
+            batch.push(RecordBody::DeleteById {
+                pk: format!("pk-{b}").into(),
+            });
+        }
+        append(&shard, &format!("b{b}"), batch).unwrap();
+    }
+    let steps = generation(&shard) - before;
+    let gathered = started.elapsed().as_millis() as u64 / 100 + 2;
+    // A generation per apply step: one per 100 ms gathered, not one per commit.
+    assert!(
+        steps <= gathered,
+        "{steps} apply steps for 200 commits, {gathered} allowed"
+    );
+    let committed = shard.committed_seq();
+    eventually("the worker catches up", || {
+        shard.pin().manifest().derived_checkpoints.visibility_seq >= committed
+    });
+    let view = shard.search_view();
+    for k in first {
+        assert!(!view.is_current(k).unwrap(), "{k:?} deleted");
+    }
+}

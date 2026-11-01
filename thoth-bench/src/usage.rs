@@ -178,13 +178,14 @@ fn sample(u: &mut Usage) {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn sample(_: &mut Usage) {}
 
-/// Bytes read and appended through a [`CountingFs`], per thread group in [`GROUPS`] order.
-/// Logical bytes: page-cache hits count, and fjall's PK directory, which does its own I/O,
-/// does not.
+/// Bytes read and appended, and syncs (file and directory), through a [`CountingFs`], per
+/// thread group in [`GROUPS`] order. Logical bytes: page-cache hits count, and fjall's PK
+/// directory, which does its own I/O, does not.
 #[derive(Default)]
 pub struct FsIo {
     read: [AtomicU64; GROUPS.len()],
     written: [AtomicU64; GROUPS.len()],
+    syncs: [AtomicU64; GROUPS.len()],
 }
 
 impl FsIo {
@@ -194,6 +195,10 @@ impl FsIo {
 
     pub fn written_bytes(&self) -> [u64; GROUPS.len()] {
         self.written.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    pub fn syncs(&self) -> [u64; GROUPS.len()] {
+        self.syncs.each_ref().map(|c| c.load(Ordering::Relaxed))
     }
 
     fn add(counters: &[AtomicU64; GROUPS.len()], n: usize) {
@@ -254,6 +259,7 @@ impl Fs for CountingFs {
         self.inner.create_dir_all(path)
     }
     fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        FsIo::add(&self.io.syncs, 1);
         self.inner.sync_dir(dir)
     }
     fn crash_point(&self, name: &str) -> Result<(), FsError> {
@@ -284,9 +290,11 @@ impl FsFile for CountingFile {
         self.inner.set_len(len)
     }
     fn sync_data(&self) -> Result<(), FsError> {
+        FsIo::add(&self.io.syncs, 1);
         self.inner.sync_data()
     }
     fn sync_all(&self) -> Result<(), FsError> {
+        FsIo::add(&self.io.syncs, 1);
         self.inner.sync_all()
     }
 }
