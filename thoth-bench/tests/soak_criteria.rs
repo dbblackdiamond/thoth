@@ -7,11 +7,13 @@ use thoth_engine::config::Pool;
 const INGEST: usize = 0;
 const MEMTABLE: usize = 1;
 const LEXICON_CACHE: usize = 6;
+const INDEX_BUILD: usize = 8;
 
 /// Ticks every 5 docs up to 100; ingest and memtable (the first two pools) hold 400 and 600
 /// bytes, the others nothing, the engine 1100 resident.
 fn flat() -> Report {
     assert_eq!(Pool::ALL[LEXICON_CACHE], Pool::LexiconCache);
+    assert_eq!(Pool::ALL[INDEX_BUILD], Pool::IndexBuild);
     let mut pools = vec![0; Pool::ALL.len()];
     pools[INGEST] = 400;
     pools[MEMTABLE] = 600;
@@ -183,4 +185,20 @@ fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
     let mut r = flat();
     r.samples.iter_mut().for_each(|s| s.get_p99 = None);
     assert!(r.gate_failures().is_empty());
+}
+
+#[test]
+fn a_reservation_released_untouched_is_not_unaccounted_growth() {
+    // An index-build share of 800 bytes, reserved but never touched (resident stays flat), is
+    // released at 80 docs: the pools fall by 800, which is no growth of anything (ds2.57).
+    let mut r = flat();
+    for s in &mut r.samples {
+        s.pools[INDEX_BUILD] = if s.docs < 80 { 800 } else { 0 };
+    }
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // Real growth still shows past the release.
+    for s in &mut r.samples {
+        s.engine_resident = 1100 + 4 * s.docs as i64;
+    }
+    fails_with(&r, "unaccounted memory grew");
 }
