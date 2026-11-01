@@ -170,22 +170,51 @@ struct State {
 /// A Pack's sampled dead fraction.
 #[derive(Debug, Clone, Copy)]
 struct Estimate {
-    /// Dead over checked Puts; `None` when the Pack has no Put.
+    /// [`Fate::Dropped`] over checked Puts; `None` when the Pack has no Put.
     fraction: Option<f64>,
+    /// Superseded but held for a pending Delete job ([`Fate::Held`]), over checked Puts.
+    held: f64,
     /// Estimated Puts in the Pack.
     puts: f64,
     /// Committed Seq when sampled.
     at_seq: u64,
+    /// The Delete job floor ([`job_floor`]) when sampled.
+    floor: u64,
 }
 
 impl Estimate {
-    /// Whether the fraction may have reached `trigger` since: every later mutation kills at
-    /// most one of the Pack's Puts.
-    fn may_reach(&self, trigger: f64, committed_seq: u64) -> bool {
+    /// Whether the fraction may have reached `trigger` since: every later mutation drops at
+    /// most one of the Pack's current Puts, and a risen floor, or a DeleteById of a held key,
+    /// at most every held one (the floor only rises: a job's cut is past the horizon it is
+    /// submitted at).
+    fn may_reach(&self, trigger: f64, committed_seq: u64, floor: u64) -> bool {
+        let moved = floor > self.floor || committed_seq > self.at_seq;
+        let freed = if moved { self.held } else { 0.0 };
         self.fraction.is_some_and(|f| {
-            f + committed_seq.saturating_sub(self.at_seq) as f64 / self.puts.max(1.0) >= trigger
+            f + freed + committed_seq.saturating_sub(self.at_seq) as f64 / self.puts.max(1.0)
+                >= trigger
         })
     }
+}
+
+/// What a run does with a Put.
+enum Fate {
+    /// Its key's Current revision: kept.
+    Current,
+    /// Superseded past the floor: kept for a pending Delete job.
+    Held,
+    /// A Dead revision no pending job holds: dropped.
+    Dropped,
+}
+
+/// The Seq up to which compaction may drop superseded Puts: a pending job resolves its
+/// matches live at its cut from the payloads (VG5).
+fn job_floor(m: &Manifest, horizon: u64) -> u64 {
+    m.visibility
+        .pending_jobs
+        .iter()
+        .map(|j| j.snapshot_cut)
+        .fold(horizon, u64::min)
 }
 
 /// Why a run stopped early.
@@ -375,6 +404,7 @@ impl Compactor {
         let listed: std::collections::HashSet<u64> = m.packs.iter().map(|p| p.pack_id).collect();
         state.estimates.retain(|id, _| listed.contains(id));
         let committed = self.shared.committed().seq;
+        let floor = job_floor(m, horizon);
         let mut deadest: Option<(f64, &PackInfo)> = None;
         for p in eligible
             .iter()
@@ -383,10 +413,10 @@ impl Compactor {
             let due = state
                 .estimates
                 .get(&p.pack_id)
-                .is_none_or(|e| e.may_reach(c.dead_fraction_trigger, committed));
+                .is_none_or(|e| e.may_reach(c.dead_fraction_trigger, committed, floor));
             if due {
                 // A full pool skips the estimate this run; the next one retries.
-                match self.estimate(p, committed)? {
+                match self.estimate(p, committed, floor)? {
                     Some(e) => state.estimates.insert(p.pack_id, e),
                     None => continue,
                 };
@@ -416,43 +446,37 @@ impl Compactor {
         Ok(None)
     }
 
-    /// Whether the Put at `seq` of `pk` is its key's Current revision.
-    fn is_current(&self, pk: &[u8], origin_shard_id: u32, seq: u64) -> Result<bool, LogError> {
-        let doc_key = DocKey {
-            origin_shard_id,
-            put_seq: seq,
-        };
-        Ok(self.shared.pk.get(pk)? == Some(doc_key))
-    }
-
-    /// Whether the dead-or-current Put at `seq` of `pk` must be kept: it is Current, or it was
-    /// superseded by a Put past `through`, so a Delete job whose cut it was live at, consumed
-    /// or not yet, may still resolve it from the payloads (VG5). A deleted key's Put goes: the
-    /// DeleteById excludes it directly, consumed before any job resolves.
-    fn keeps(
+    /// The Put at `seq` of `pk` is kept if Current, or if superseded by a Put past `floor`, so
+    /// a Delete job whose cut it was live at, consumed or not yet, may still resolve it from the
+    /// payloads (VG5). A deleted key's Put goes: the DeleteById excludes it directly, consumed
+    /// before any job resolves.
+    fn fate(
         &self,
         pk: &[u8],
         origin_shard_id: u32,
         seq: u64,
-        through: u64,
-    ) -> Result<bool, LogError> {
+        floor: u64,
+    ) -> Result<Fate, LogError> {
+        let this = DocKey {
+            origin_shard_id,
+            put_seq: seq,
+        };
         Ok(match self.shared.pk.get(pk)? {
-            Some(current) => {
-                current.put_seq > through
-                    || current
-                        == DocKey {
-                            origin_shard_id,
-                            put_seq: seq,
-                        }
-            }
-            None => false,
+            Some(current) if current == this => Fate::Current,
+            Some(current) if current.put_seq > floor => Fate::Held,
+            _ => Fate::Dropped,
         })
     }
 
     /// Samples `compaction.dead_sample_puts` Puts from blocks spread across the Pack (all of
-    /// them in a smaller Pack) and checks each against the PK directory. `None` when the
+    /// them in a smaller Pack) and checks each's [`Fate`] at `floor`. `None` when the
     /// compaction pool cannot hold a block.
-    fn estimate(&self, p: &PackInfo, committed_seq: u64) -> Result<Option<Estimate>, LogError> {
+    fn estimate(
+        &self,
+        p: &PackInfo,
+        committed_seq: u64,
+        floor: u64,
+    ) -> Result<Option<Estimate>, LogError> {
         let fs = &*self.shared.fs;
         let segments = &self.shared.paths.segments;
         let dir_path = pack::dir_path(segments, p.pack_id);
@@ -471,7 +495,7 @@ impl Compactor {
         let origin = blocks.header.origin_shard_id;
         let n = dir.entries.len();
         let want = u64::from(self.config.compaction.dead_sample_puts);
-        let (mut checked, mut dead, mut read) = (0u64, 0u64, 0usize);
+        let (mut checked, mut dead, mut held, mut read) = (0u64, 0u64, 0u64, 0usize);
         for i in spread(n) {
             if checked >= want {
                 break;
@@ -492,7 +516,11 @@ impl Compactor {
                 let frame = peek_frame(&raw[at..]).ok_or_else(|| malformed(&path, offset))?;
                 if let (RecordKind::Put, Some(pk)) = (frame.kind, frame.pk) {
                     checked += 1;
-                    dead += u64::from(!self.is_current(pk, origin, frame.seq)?);
+                    match self.fate(pk, origin, frame.seq, floor)? {
+                        Fate::Current => {}
+                        Fate::Held => held += 1,
+                        Fate::Dropped => dead += 1,
+                    }
                 }
                 at += frame.bytes.len();
             }
@@ -500,12 +528,14 @@ impl Compactor {
         self.pool.try_hold(0);
         Ok(Some(Estimate {
             fraction: (checked > 0).then(|| dead as f64 / checked as f64),
+            held: held as f64 / checked.max(1) as f64,
             puts: if read == 0 {
                 0.0
             } else {
                 checked as f64 * n as f64 / read as f64
             },
             at_seq: committed_seq,
+            floor,
         }))
     }
 
@@ -536,13 +566,7 @@ impl Compactor {
         inputs: Vec<PackInfo>,
     ) -> Result<CompactionOutcome, LogError> {
         let m = pin.manifest();
-        // A pending job resolves its matches live at its cut from the payloads (VG5).
-        let through = m
-            .visibility
-            .pending_jobs
-            .iter()
-            .map(|j| j.snapshot_cut)
-            .fold(horizon, u64::min);
+        let floor = job_floor(m, horizon);
         let working = PackBuilder::working_bytes(&self.config.pack);
         // Check the fixed buffers fit before the writer seals for output ids.
         if !self.pool.try_hold(working) {
@@ -569,7 +593,7 @@ impl Compactor {
         );
         let staged = self.shared.manifests.stage(&ids);
         let oldest = m.packs.first().map(|p| p.pack_id) == inputs.first().map(|p| p.pack_id);
-        let result = self.write_outputs(&inputs, &ids, oldest, through, working);
+        let result = self.write_outputs(&inputs, &ids, oldest, floor, working);
         self.pool.try_hold(0);
         let (outputs, unused, mut report) = match result {
             Ok(done) => done,
@@ -663,7 +687,7 @@ impl Compactor {
         inputs: &[PackInfo],
         ids: &[u64],
         oldest: bool,
-        through: u64,
+        floor: u64,
         working: u64,
     ) -> Result<(Vec<pack::Built>, Vec<u64>, CompactionReport), Stop> {
         let shared = &*self.shared;
@@ -725,7 +749,7 @@ impl Compactor {
                         RecordKind::Put => {
                             report.puts_in += 1;
                             let pk = frame.pk.ok_or_else(|| malformed(&path, at as u64))?;
-                            if self.keeps(pk, origin, frame.seq, through)? {
+                            if !matches!(self.fate(pk, origin, frame.seq, floor)?, Fate::Dropped) {
                                 out.keep(&mut start, &frame, FrameKind::Put)?;
                                 batch_kept = true;
                             } else {
