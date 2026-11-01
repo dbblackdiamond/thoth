@@ -213,19 +213,20 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// Windows of the upper envelope [`growth`] fits.
 const ENVELOPE_WINDOWS: usize = 8;
 
-/// Least-squares growth, across the docs `samples` span, of the upper envelope of `y`: its
-/// maximum in each of [`ENVELOPE_WINDOWS`] runs of ticks, at the run's last docs, so a sawtooth
+/// Least-squares growth, across the docs `samples` span, of the upper envelope of their
+/// `(docs, value)` values: the maximum in each of [`ENVELOPE_WINDOWS`] runs of ticks, at the
+/// run's last docs, so a sawtooth
 /// whose peaks stay level (rotating memtables, reservations) does not grow. `None` below
 /// [`ENVELOPE_WINDOWS`] ticks.
-fn growth(samples: &[&Sample], y: impl Fn(&Sample) -> f64) -> Option<f64> {
+fn growth(samples: &[(u64, f64)]) -> Option<f64> {
     if samples.len() < ENVELOPE_WINDOWS {
         return None;
     }
     let points: Vec<(f64, f64)> = samples
         .chunks(samples.len().div_ceil(ENVELOPE_WINDOWS))
         .map(|w| {
-            let peak = w.iter().map(|s| y(s)).fold(f64::MIN, f64::max);
-            (w.last().unwrap().docs as f64, peak)
+            let peak = w.iter().map(|s| s.1).fold(f64::MIN, f64::max);
+            (w.last().unwrap().0 as f64, peak)
         })
         .collect();
     let n = points.len() as f64;
@@ -236,7 +237,7 @@ fn growth(samples: &[&Sample], y: impl Fn(&Sample) -> f64) -> Option<f64> {
         cov += (x - mx) * (y - my);
         var += (x - mx) * (x - mx);
     }
-    let span = samples.last()?.docs - samples.first()?.docs;
+    let span = samples.last()?.0 - samples.first()?.0;
     (var > 0.0).then(|| cov / var * span as f64)
 }
 
@@ -299,7 +300,8 @@ impl Report {
             if !judged_by_slope(Pool::ALL[i]) {
                 continue;
             }
-            if let Some(g) = growth(&half, |s| s.pools[i] as f64) {
+            let points: Vec<_> = half.iter().map(|s| (s.docs, s.pools[i] as f64)).collect();
+            if let Some(g) = growth(&points) {
                 if g > frac * budget as f64 {
                     out.push(format!(
                         "pool {} grew {g:.0} bytes over the last {span} docs",
@@ -308,9 +310,26 @@ impl Report {
                 }
             }
         }
-        let unaccounted =
-            |s: &Sample| (s.engine_resident - s.pools.iter().sum::<u64>() as i64) as f64;
-        if let Some(g) = growth(&half, unaccounted) {
+        // Reservation pools at their highest so far: a reservation released untouched frees
+        // nothing resident, so its release is no growth of what the pools leave out.
+        let mut high = vec![0u64; self.budgets.len()];
+        let unaccounted: Vec<(u64, f64)> = self
+            .samples
+            .iter()
+            .map(|s| {
+                let pools: u64 = (0..s.pools.len())
+                    .map(|i| match judged_by_slope(Pool::ALL[i]) {
+                        true => {
+                            high[i] = high[i].max(s.pools[i]);
+                            high[i]
+                        }
+                        false => s.pools[i],
+                    })
+                    .sum();
+                (s.docs, (s.engine_resident - pools as i64) as f64)
+            })
+            .collect();
+        if let Some(g) = growth(&unaccounted[self.samples.len() - half.len()..]) {
             if g > frac * self.engine_budget as f64 {
                 out.push(format!(
                     "unaccounted memory grew {g:.0} bytes over the last {span} docs"
