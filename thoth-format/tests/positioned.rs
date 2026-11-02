@@ -1,6 +1,10 @@
-//! Positioned row reads of Projection files: an index verifies the whole file once, exactly as
-//! the whole-file decoder does, then each row is read through granule-checked slices.
+//! Positioned row reads of Projection files. A field index verifies the whole file once,
+//! exactly as the whole-file decoder does, then each row is read through granule-checked
+//! slices. A vector index reads only the header and meta, and each row is checked by its own
+//! CRC.
+mod common;
 use ciborium::Value;
+use common::reseal_vectors;
 use proptest::prelude::*;
 use thoth_format::*;
 
@@ -123,29 +127,49 @@ fn vector_file(rows: &[Option<Vec<f32>>], layout: VectorLayout) -> Vec<u8> {
     v.encode(layout).unwrap()
 }
 
+fn owned(row: Option<VectorRow<'_>>) -> Option<VectorRowBuf> {
+    row.map(|r| match r {
+        VectorRow::Present(b) => VectorRowBuf::Present(b.to_vec()),
+        VectorRow::Invalid => VectorRowBuf::Invalid,
+    })
+}
+
+fn vector_index(bytes: &[u8]) -> Result<VectorIndex, RowError<&'static str>> {
+    VectorIndex::read(bytes.len() as u64, reader(bytes))
+}
+
+/// The partial reader of `bytes` (`clean`, maybe changed) agrees with the whole-file decoder
+/// on every put_seq around the file's range when that accepts the file. Where only the whole
+/// decoder refuses (a row the partial reader did not read), each row it reads is `clean`'s or
+/// refused.
 fn vector_agrees(
     bytes: &[u8],
-    granule: usize,
+    clean: &[u8],
     seqs: std::ops::Range<u64>,
 ) -> Result<(), TestCaseError> {
     let whole = VectorProjection::decode(bytes);
-    let index = VectorIndex::verify(bytes, granule);
-    match (&whole, &index) {
-        (Err(a), Err(b)) => prop_assert_eq!(a, b),
-        (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
+    let clean = VectorProjection::decode(clean).unwrap();
+    match (&whole, vector_index(bytes)) {
+        (Err(_), Err(_)) => {}
+        (Ok(_), Err(e)) => {
             return Err(TestCaseError::fail(format!(
-                "only one decoder refused: {e:?}"
+                "only the partial reader refused: {e:?}"
             )))
         }
         (Ok(v), Ok(index)) => {
             prop_assert_eq!(index.dims(), v.dims());
             for seq in seqs {
                 let row = index.row(seq, reader(bytes)).unwrap();
-                let expected = v.get(seq).map(|r| match r {
-                    VectorRow::Present(b) => VectorRowBuf::Present(b.to_vec()),
-                    VectorRow::Invalid => VectorRowBuf::Invalid,
-                });
-                prop_assert_eq!(expected, row, "put_seq {}", seq);
+                prop_assert_eq!(owned(v.get(seq)), row, "put_seq {}", seq);
+            }
+        }
+        (Err(_), Ok(index)) => {
+            for seq in seqs {
+                match index.row(seq, reader(bytes)) {
+                    Ok(row) => prop_assert_eq!(owned(clean.get(seq)), row, "put_seq {}", seq),
+                    Err(RowError::Format(_)) => {}
+                    Err(e) => prop_assert!(false, "put_seq {seq}: {e:?}"),
+                }
             }
         }
     }
@@ -177,18 +201,22 @@ proptest! {
     }
 
     #[test]
-    fn vector_rows_read_in_place_agree_with_the_whole_file_or_both_refuse(
+    fn vector_rows_read_in_place_agree_with_the_whole_file_or_are_the_files_rows(
         rows in proptest::collection::vec(vector_row(), 0..40),
         dense in any::<bool>(),
-        granule in 1usize..80,
         mutation in proptest::option::of((any::<usize>(), 1u8..=255, any::<bool>())),
     ) {
         let layout = if dense { VectorLayout::Dense } else { VectorLayout::Sparse };
-        let mut bytes = vector_file(&rows, layout);
-        if let Some((at, xor, fix_crc)) = mutation {
-            mutate(&mut bytes, at, xor, fix_crc);
+        let clean = vector_file(&rows, layout);
+        let mut bytes = clean.clone();
+        if let Some((at, xor, reseal)) = mutation {
+            let n = bytes.len();
+            bytes[at % n] ^= xor;
+            if reseal {
+                reseal_vectors(&mut bytes);
+            }
         }
-        vector_agrees(&bytes, granule, 99..103 + rows.len() as u64)?;
+        vector_agrees(&bytes, &clean, 99..103 + rows.len() as u64)?;
     }
 }
 
@@ -230,14 +258,22 @@ fn a_file_changed_after_its_index_was_verified_fails_the_row_read() {
         &[Some(vec![1.0, 2.0]), None, Some(vec![3.0, 4.0])],
         VectorLayout::Dense,
     );
-    let index = VectorIndex::verify(&vectors, 4).unwrap();
+    let index = vector_index(&vectors).unwrap();
     let mut changed = vectors.clone();
     let n = changed.len();
     changed[n - 5] ^= 1;
     assert!(matches!(
         index.row(103, reader(&changed)),
-        Err(RowError::Format(FormatError::Malformed(_)))
+        Err(RowError::Format(FormatError::BadCrc { .. }))
     ));
+    // Bytes of other rows leave this one as written.
+    changed = vectors.clone();
+    changed[n - 13] ^= 1;
+    assert!(VectorProjection::decode(&changed).is_err());
+    assert_eq!(
+        index.row(103, reader(&changed)).unwrap(),
+        index.row(103, reader(&vectors)).unwrap()
+    );
     assert_eq!(
         index.row(103, reader(&vectors)).unwrap(),
         Some(VectorRowBuf::Present(
@@ -263,7 +299,6 @@ fn a_failed_read_is_reported_as_the_readers_error() {
 fn a_zero_granule_is_refused() {
     let (_, bytes) = field_file(&[]);
     assert!(FieldIndex::verify(&bytes, 0).is_err());
-    assert!(VectorIndex::verify(&vector_file(&[], VectorLayout::Sparse), 0).is_err());
 }
 
 /// Writes `patch` at body offset `at` and fixes the CRC: a forgery only the checks can refuse.
@@ -330,22 +365,30 @@ fn forged_body_headers_bitmaps_and_row_ends_are_refused_as_the_whole_decoder_ref
         &[Some(vec![1.0]), None, Some(vec![2.0])],
         VectorLayout::Sparse,
     );
-    // Vector body: field_id u16 | layout u8 | reserved u8 | dims u32 | last_seq u64 |
-    // first_put_seq u64 | span u32 | present_len u32 | invalid_len u32 | present | invalid | rows
+    // Vector meta: field_id u16 | layout u8 | reserved u8 | dims u32 | last_seq u64 |
+    // first_put_seq u64 | span u32 | present_len u32 | invalid_len u32 | present | invalid
     for (what, at, patch) in [
         ("layout", 2, &[9u8][..]),
         ("dims", 4, &2u32.to_le_bytes()[..]),
         ("span", 24, &1u32.to_le_bytes()[..]),
         ("a bitmap byte", 36 + 2, &[0xff][..]),
     ] {
-        let forged = forge(&vectors, at, patch);
+        let mut forged = vectors.clone();
+        forged[FileHeader::LEN + at..][..patch.len()].copy_from_slice(patch);
+        reseal_vectors(&mut forged);
         let whole = VectorProjection::decode(&forged).expect_err(what);
         assert_eq!(
-            VectorIndex::verify(&forged, 16).err(),
-            Some(whole),
+            vector_index(&forged).err(),
+            Some(RowError::Format(whole)),
             "{what}"
         );
     }
+    // Without the meta CRC fixed, both see the bad checksum.
+    let mut torn = vectors.clone();
+    torn[FileHeader::LEN + 5] ^= 1;
+    let whole = VectorProjection::decode(&torn).unwrap_err();
+    assert!(matches!(whole, FormatError::BadCrc { .. }));
+    assert_eq!(vector_index(&torn).err(), Some(RowError::Format(whole)));
 }
 
 #[test]
@@ -357,7 +400,7 @@ fn put_seqs_outside_the_rows_read_nothing() {
         assert!(index.row(seq, untouched).unwrap().is_none(), "{seq}");
     }
     let vectors = vector_file(&[Some(vec![1.0])], VectorLayout::Dense);
-    let index = VectorIndex::verify(&vectors, 8).unwrap();
+    let index = vector_index(&vectors).unwrap();
     for seq in [0, 100, 102, 101 + (1 << 32), u64::MAX] {
         assert!(index.row(seq, untouched).unwrap().is_none(), "{seq}");
     }

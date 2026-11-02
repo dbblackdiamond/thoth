@@ -1,7 +1,7 @@
 //! Derived-file layouts: Rowset maps, field and raw-vector Projections, the field dictionary.
 //! Golden fixtures pin each layout byte for byte (F2); the rest are the decoders' refusals.
 mod common;
-use common::golden;
+use common::{golden, reseal_vectors};
 use thoth_format::*;
 
 fn derived_header(kind_first_seq: u64) -> FileHeader {
@@ -256,11 +256,16 @@ fn a_field_projection_rejects_every_bit_flip_and_truncation() {
 
 type Patches<'a> = &'a [(usize, &'a [u8])];
 
-/// Patches body bytes and recomputes the trailing body CRC, so decode reaches the checks behind it.
+/// Patches body bytes and recomputes the trailing body CRC (a raw-vector Projection's meta and
+/// row CRCs), so decode reaches the checks behind it.
 fn forged(fixture: &str, patches: &[(usize, &[u8])]) -> Vec<u8> {
     let mut b = golden(fixture);
     for (at, bytes) in patches {
         b[*at..*at + bytes.len()].copy_from_slice(bytes);
+    }
+    if fixture.starts_with("vector_") {
+        reseal_vectors(&mut b);
+        return b;
     }
     let n = b.len();
     let crc = crc32c::crc32c(&b[FileHeader::LEN..n - 4]);
@@ -509,7 +514,15 @@ mod forged_bodies {
             let b = with_body(FileKind::FieldProjection, h, &body);
             if body.len() >= 36 {
                 content(FieldProjection::decode(&b).map(|_| ()))?;
-                content(VectorProjection::decode(&with_body(FileKind::VectorProjection, h, &body)).map(|_| ()))?;
+                // CRCs inside the body: resealed where its lengths place them. Lengths past the
+                // file are a short file, before any CRC.
+                let mut v = h.encode(FileKind::VectorProjection).to_vec();
+                v.extend_from_slice(&body);
+                reseal_vectors(&mut v);
+                match VectorProjection::decode(&v) {
+                    Err(FormatError::Truncated { .. }) => {}
+                    r => content(r.map(|_| ()))?,
+                }
             }
             if body.len() >= 12 {
                 content(FieldDictionary::decode(&with_body(FileKind::FieldDictionary, dictionary_header(), &body)).map(|_| ()))?;
@@ -559,8 +572,23 @@ mod review_regressions {
         body.extend_from_slice(&(i.len() as u32).to_le_bytes());
         body.extend_from_slice(&p);
         body.extend_from_slice(&i);
-        body.extend_from_slice(rows);
+        body.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
+        if dims > 0 {
+            for row in rows.chunks(4 * dims as usize) {
+                body.extend_from_slice(row);
+                body.extend_from_slice(&crc32c::crc32c(row).to_le_bytes());
+            }
+        }
         body
+    }
+
+    /// A raw-vector Projection carries its CRCs in the body, none after it.
+    fn vector_file(body: &[u8]) -> Vec<u8> {
+        let mut b = derived_header(1)
+            .encode(FileKind::VectorProjection)
+            .to_vec();
+        b.extend_from_slice(body);
+        b
     }
 
     fn malformed<T: std::fmt::Debug>(r: Result<T, FormatError>, what: &str) {
@@ -574,7 +602,7 @@ mod review_regressions {
     fn a_vector_offset_of_u32_max_is_refused_by_the_builder_and_the_decoder() {
         let body = vector_body(1, 2, u64::MAX, 1, 0, &[u32::MAX], &[], &[]);
         malformed(
-            VectorProjection::decode(&file(FileKind::VectorProjection, derived_header(1), &body)),
+            VectorProjection::decode(&vector_file(&body)),
             "forged dense offset u32::MAX with a wrapped span",
         );
         let mut v = VectorProjection::new(derived_header(1), 7, 1);
@@ -613,7 +641,7 @@ mod review_regressions {
         let rows = [0u8; 8];
         let body = vector_body(2, 2, u64::MAX, u64::MAX - 1, 6, &[5], &[], &rows);
         malformed(
-            VectorProjection::decode(&file(FileKind::VectorProjection, derived_header(1), &body)),
+            VectorProjection::decode(&vector_file(&body)),
             "vector rows past u64::MAX",
         );
     }
@@ -710,7 +738,7 @@ mod review_regressions {
         let rows = vec![0u8; 4 * dims as usize];
         let body = vector_body(2, dims, 10, 1, 1, &[0], &[], &rows);
         malformed(
-            VectorProjection::decode(&file(FileKind::VectorProjection, derived_header(1), &body)),
+            VectorProjection::decode(&vector_file(&body)),
             "dims over the limit",
         );
     }
@@ -759,7 +787,7 @@ mod review_regressions {
         rows[4] = 1;
         let body = vector_body(1, 1, 10, 1, 3, &[0, 2], &[], &rows);
         malformed(
-            VectorProjection::decode(&file(FileKind::VectorProjection, derived_header(1), &body)),
+            VectorProjection::decode(&vector_file(&body)),
             "a non-zero absent dense row",
         );
     }
@@ -805,6 +833,16 @@ mod structured_forgeries {
             let crc = crc32c::crc32c(&b[body.clone()]);
             let n = b.len();
             b[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        }
+        b
+    }
+
+    /// As [`mutate`], for a raw-vector Projection: any byte past the header, CRCs resealed.
+    fn mutate_vectors(mut b: Vec<u8>, m: Option<(f64, u8)>) -> Vec<u8> {
+        if let Some((at, byte)) = m {
+            let body = FileHeader::LEN..b.len();
+            b[body.start + ((body.len() as f64 * at) as usize).min(body.len() - 1)] = byte;
+            reseal_vectors(&mut b);
         }
         b
     }
@@ -864,7 +902,7 @@ mod structured_forgeries {
             }
             v.last_seq = seq + tail;
             let layout = if dense { VectorLayout::Dense } else { VectorLayout::Sparse };
-            let bytes = mutate(v.encode(layout).unwrap(), m);
+            let bytes = mutate_vectors(v.encode(layout).unwrap(), m);
             match VectorProjection::decode(&bytes) {
                 Ok(d) => {
                     for s in first_seq..=d.last_seq.min(first_seq + 40) {
@@ -877,7 +915,8 @@ mod structured_forgeries {
                     let _ = d.get(u64::MAX);
                     prop_assert_eq!(d.encode(d.layout()).unwrap(), bytes);
                 }
-                Err(FormatError::Malformed(_)) if m.is_some() => {}
+                // A changed bitmap length can name a meta longer than the file.
+                Err(FormatError::Malformed(_) | FormatError::Truncated { .. }) if m.is_some() => {}
                 Err(e) => prop_assert!(false, "{e:?} after {m:?}"),
             }
         }

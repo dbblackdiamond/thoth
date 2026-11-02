@@ -338,8 +338,8 @@ pub(super) fn search(
 /// `vector.exact_filter_max_decode_bytes`. `None` when it does not fit.
 ///
 /// shortcut: the decode bound is a config cap, not a reservation from `memory.query_bytes`
-/// (thoth-ng-ds2.32). Row reads are positioned once a chunk's index is cached (J6), but a
-/// cache miss still reads and verifies the whole chunk (thoth-ng-ds2.40), so the cap stays.
+/// (thoth-ng-ds2.32). Row reads are positioned, and a cache miss reads only the chunk's meta
+/// (J6), so the cap is conservative until that reservation replaces it.
 fn exact_plan(
     d: &Definition,
     m: &Manifest,
