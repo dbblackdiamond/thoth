@@ -822,9 +822,10 @@ impl Deriver {
     }
 
     /// Runs `read`, which hands every Put to the [`Feed`], and returns the builds once each
-    /// has had them all, in their order. Each build a free indexing core is left for runs on
-    /// a thread of its own; the others are fed inline on this one. A build that fails stops
-    /// taking Puts, and its error is returned once `read` has run.
+    /// has had them all, in their order. Each build that wants a thread and finds a free
+    /// indexing core runs on a thread of its own; the others are fed inline on this one, so a
+    /// cheap build leaves its core to the costly ones. A build that fails stops taking Puts,
+    /// and its error is returned once `read` has run.
     fn feed(
         &self,
         shared: &Shared,
@@ -832,9 +833,10 @@ impl Deriver {
         read: impl FnOnce(&mut Feed) -> Result<(), DerivedError>,
     ) -> Result<Vec<Build>, DerivedError> {
         // A lone build would leave this thread only reading: it builds inline.
+        let threaded = builds.iter().filter(|b| b.build.wants_thread()).count();
         let cores = match builds.len() {
             0 | 1 => Vec::new(),
-            n => shared.engine.indexing.try_take_up_to(n),
+            _ => shared.engine.indexing.try_take_up_to(threaded),
         };
         std::thread::scope(|scope| {
             let mut feed = Feed {
@@ -847,7 +849,8 @@ impl Deriver {
             let mut joins = Vec::new();
             let mut cores = cores.into_iter();
             for (i, mut b) in builds.into_iter().enumerate() {
-                let Some(core) = cores.next() else {
+                let core = b.build.wants_thread().then(|| cores.next()).flatten();
+                let Some(core) = core else {
                     feed.inline.push((i, b));
                     continue;
                 };
