@@ -1,7 +1,7 @@
 //! The Analyzer: UAX #29 words, lowercased, stop words dropped, then stemmed. Its configuration
 //! is part of the text Index definition's identity, so changing it is a new definition.
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use thoth_format::limits::MAX_TERM_BYTES;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -80,21 +80,37 @@ impl Analyzer {
 
     /// Appends `text`'s terms in order. Terms longer than [`MAX_TERM_BYTES`] are dropped.
     pub fn analyze(&self, text: &str, out: &mut Vec<String>) {
+        self.each_term(text, &mut String::new(), |t| out.push(t.to_owned()));
+    }
+
+    /// Calls `f` with each of `text`'s terms in order, lowercasing into `buf`.
+    fn each_term(&self, text: &str, buf: &mut String, mut f: impl FnMut(&str)) {
         for word in text.unicode_words() {
-            let token = if self.config.lowercase {
-                word.to_lowercase()
+            let token = if !self.config.lowercase {
+                word
+            } else if word.is_ascii() {
+                buf.clear();
+                buf.push_str(word);
+                buf.make_ascii_lowercase();
+                buf.as_str()
             } else {
-                word.to_owned()
+                // `str::to_lowercase` maps a final sigma as no per-char mapping does.
+                *buf = word.to_lowercase();
+                buf.as_str()
             };
-            if self.config.stop_words.contains(&token) {
+            if self.config.stop_words.contains(token) {
                 continue;
             }
+            let stemmed;
             let term = match &self.stemmer {
-                Some(s) => s.stem(&token).into_owned(),
+                Some(s) => {
+                    stemmed = s.stem(token);
+                    &*stemmed
+                }
                 None => token,
             };
             if !term.is_empty() && term.len() <= MAX_TERM_BYTES {
-                out.push(term);
+                f(term);
             }
         }
     }
@@ -103,15 +119,21 @@ impl Analyzer {
     pub fn term_frequencies<'a>(
         &self,
         texts: impl IntoIterator<Item = &'a str>,
-    ) -> (HashMap<String, u32>, u32) {
-        let mut terms = Vec::new();
+    ) -> (foldhash::HashMap<String, u32>, u32) {
+        let mut tf = foldhash::HashMap::<String, u32>::default();
+        let mut len = 0;
+        let mut buf = String::new();
         for t in texts {
-            self.analyze(t, &mut terms);
-        }
-        let len = terms.len() as u32;
-        let mut tf = HashMap::new();
-        for t in terms {
-            *tf.entry(t).or_insert(0) += 1;
+            self.each_term(t, &mut buf, |term| {
+                len += 1;
+                // Only a term new to the document allocates.
+                match tf.get_mut(term) {
+                    Some(n) => *n += 1,
+                    None => {
+                        tf.insert(term.to_owned(), 1);
+                    }
+                }
+            });
         }
         (tf, len)
     }

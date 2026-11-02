@@ -1023,6 +1023,7 @@ dependencies = [
  "ciborium",
  "crc32c",
  "fjall",
+ "foldhash",
  "fst",
  "humantime-serde",
  "lz4_flex",

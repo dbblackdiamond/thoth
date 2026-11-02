@@ -1391,3 +1391,38 @@ fn each_definition_builds_on_a_thread_of_its_own_while_cores_are_free() {
     }
     check_rowsets(&shard, true);
 }
+
+#[test]
+fn a_build_that_wants_no_thread_is_fed_inline_and_leaves_the_free_core_to_one_that_does() {
+    let mut c = derived_config(4);
+    c.memory.index_build_workers = 1;
+    // The step's own thread, and one core for a definition.
+    c.cpu.max_indexing_cores = 2;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    ingest(&h, &shard, &upserting_batches(20));
+    let defs: Vec<_> = (1..=2).map(RecordingBuilder::new).collect();
+    defs[0]
+        .cheap
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut d = deriver(
+        &h,
+        &shard,
+        defs.iter()
+            .map(|b| Arc::new(Shared(b.clone())) as Arc<dyn SegmentIndexBuilder>)
+            .collect(),
+    );
+    until_idle(&mut d);
+    let me = std::thread::current().id();
+    assert_eq!(
+        *defs[0].threads.lock().unwrap(),
+        [me].into(),
+        "the cheap definition is fed inline"
+    );
+    let threads = defs[1].threads.lock().unwrap();
+    assert!(
+        !threads.is_empty() && !threads.contains(&me),
+        "the core the cheap one left goes to the other"
+    );
+}
