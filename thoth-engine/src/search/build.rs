@@ -9,6 +9,7 @@ use super::{
     equality_key, field_values, filter_value, Analyzer, FilterValue, IndexDefinition, IndexKind,
 };
 use crate::config::TextIndexConfig;
+use crate::cores::Cores;
 use crate::derived::{
     BuildInput, DerivedFiles, IndexBuildError, IndexFile, IndexOutput, SegmentBuild,
     SegmentIndexBuild, SegmentIndexBuilder,
@@ -20,6 +21,7 @@ use metrics::{Counter, Gauge};
 use roaring::RoaringBitmap;
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
+use std::collections::hash_map::Entry as HashEntry;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -35,6 +37,15 @@ pub(crate) const NUMERIC_FILE: &str = "num";
 
 /// Heap a new key costs beyond its bytes: its map node and entry vector or bitmap.
 const KEY_OVERHEAD: u64 = 96;
+/// Heap a new term costs beyond its bytes: its hash-table slot (49 B) at its sparsest, 2.3 per
+/// term after a growth, and its 16 B place in the order a spill or finish sorts.
+const TERM_OVERHEAD: u64 = 128;
+/// A text build analyses its Puts in batches of this fraction of its memory.
+const PENDING_SHARE: u64 = 32;
+/// Puts a thread analyses at a time.
+const CHUNK_DOCS: usize = 16;
+/// Free indexing cores a text build's batch analyses on beside its own thread.
+const ANALYSIS_WORKERS: usize = 3;
 /// Smallest read piece, however many runs share the build's memory.
 const MIN_PIECE: usize = 64;
 
@@ -54,6 +65,7 @@ pub(crate) fn builder(
         config: config.clone(),
         files: files.clone(),
         metrics: Arc::clone(metrics),
+        cores: files.shared.upgrade().map(|s| s.engine.indexing.clone()),
     };
     match (&def.kind, analyzer) {
         (IndexKind::Text(_), Some(analyzer)) => Arc::new(TextBuilder { common, analyzer }),
@@ -69,6 +81,8 @@ struct Common {
     config: TextIndexConfig,
     files: DerivedFiles,
     metrics: Arc<BuildMetrics>,
+    /// The Engine's indexing cores (`cpu.max_indexing_cores`), for a text build's analysis.
+    cores: Option<Cores>,
 }
 
 /// What every build of a Searcher's definitions reports.
@@ -248,6 +262,8 @@ struct Segment {
     segment: SegmentBuild,
     /// Heap the in-memory entries hold.
     held: u64,
+    /// Heap a text build's analysis batch holds beside them: its Puts and analyses not added.
+    batch: u64,
     /// Rowset entries seen: every ordinal is below it.
     rowset_len: u64,
     spill: Spill,
@@ -259,6 +275,7 @@ impl Segment {
             common: common.clone(),
             segment: segment.clone(),
             held: 0,
+            batch: 0,
             rowset_len: 0,
             spill: Spill::new(common, segment),
         }
@@ -293,11 +310,13 @@ impl Segment {
         Ok(())
     }
 
-    /// Records that the build holds `bytes`, refusing more than its memory.
+    /// Records that the build holds `bytes`, and its analysis batch, refusing more than its
+    /// memory.
     ///
     /// shortcut: one merge pass; a finish whose runs' read pieces, at their floor, outgrow the
     /// share fails its step rather than merging in passes (thoth-ng-ds2.36).
     fn track(&self, bytes: u64) -> Result<(), IndexBuildError> {
+        let bytes = bytes + self.batch;
         if bytes > self.segment.memory_bytes {
             return Err(IndexBuildError::Failed(format!(
                 "index build needs {bytes} bytes, more than its {}",
@@ -433,29 +452,154 @@ impl SegmentIndexBuilder for TextBuilder {
         Ok(Box::new(TextBuild {
             seg: Segment::new(&self.common, segment),
             analyzer: Arc::clone(&self.analyzer),
-            postings: BTreeMap::new(),
+            postings: Default::default(),
             runs: Vec::new(),
             doc_count: 0,
             sum_len: 0,
+            pending: Vec::new(),
+            pending_bytes: 0,
         }))
     }
+}
+
+/// One document's distinct terms with their counts, and its field length.
+type Analysed = (u32, Vec<(String, u32)>, u32);
+
+/// Heap a document's analysis holds.
+fn analysed_bytes((_, terms, _): &Analysed) -> u64 {
+    let entries = terms.capacity() * std::mem::size_of::<(String, u32)>();
+    (std::mem::size_of::<Analysed>() + entries + terms.iter().map(|(t, _)| t.len()).sum::<usize>())
+        as u64
 }
 
 /// A text build's run records: `key_len u16 | key | count u32 | (ordinal | tf | len) u32s`.
 struct TextBuild {
     seg: Segment,
     analyzer: Arc<Analyzer>,
-    postings: BTreeMap<String, Vec<Posting>>,
+    /// In hash order: one lookup per posting, where a tree took a dozen key comparisons. Sorted
+    /// when spilled or finished.
+    postings: foldhash::HashMap<String, Vec<Posting>>,
     runs: Vec<(u64, u64)>,
     doc_count: u64,
     sum_len: u64,
+    /// Puts not analysed yet (their payloads only), and the bytes they hold.
+    pending: Vec<(u32, Put)>,
+    pending_bytes: u64,
+}
+
+/// `postings` in term order.
+fn sorted(postings: &foldhash::HashMap<String, Vec<Posting>>) -> Vec<(&String, &Vec<Posting>)> {
+    let mut terms: Vec<_> = postings.iter().collect();
+    terms.sort_unstable_by_key(|&(t, _)| t);
+    terms
 }
 
 impl TextBuild {
+    /// Analyses the pending Puts, `CHUNK_DOCS` at a time on this thread and on up to
+    /// `ANALYSIS_WORKERS` free indexing cores, and adds their terms in ordinal order, so the
+    /// build is the same on any number of threads.
+    fn analyse(&mut self) -> Result<(), IndexBuildError> {
+        use std::sync::atomic::AtomicUsize;
+        let pending = std::mem::take(&mut self.pending);
+        let chunks: Vec<&[(u32, Put)]> = pending.chunks(CHUNK_DOCS).collect();
+        let (analyzer, field) = (Arc::clone(&self.analyzer), self.seg.common.field_id);
+        // Analysed chunks' bytes not yet added.
+        let held = AtomicU64::new(0);
+        let analyse = |chunk: &[(u32, Put)]| -> Vec<Analysed> {
+            let docs: Vec<Analysed> = chunk
+                .iter()
+                .map(|(ordinal, put)| {
+                    let values = field_values(put, field);
+                    let texts = values.iter().filter_map(|v| match v {
+                        Value::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    });
+                    let (tf, len) = analyzer.term_frequencies(texts);
+                    (*ordinal, tf.into_iter().collect(), len)
+                })
+                .collect();
+            // Relaxed: a byte count; the channel orders the chunk itself.
+            held.fetch_add(docs.iter().map(analysed_bytes).sum(), Ordering::Relaxed);
+            docs
+        };
+        let workers = match &self.seg.common.cores {
+            Some(c) => c.try_take_up_to(ANALYSIS_WORKERS.min(chunks.len().saturating_sub(1))),
+            None => Vec::new(),
+        };
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for core in workers {
+                let (tx, next, chunks, analyse) = (tx.clone(), &next, &chunks, &analyse);
+                std::thread::Builder::new()
+                    .name("thoth-derived".into())
+                    .spawn_scoped(scope, move || {
+                        let _core = core;
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(chunk) = chunks.get(i) else { return };
+                            if tx.send((i, analyse(chunk))).is_err() {
+                                return;
+                            }
+                        }
+                    })
+                    .expect("spawn a text analysis thread");
+            }
+            drop(tx);
+            let mut ready = BTreeMap::new();
+            for want in 0..chunks.len() {
+                let docs = loop {
+                    if let Some(docs) = ready.remove(&want) {
+                        break docs;
+                    }
+                    // Not analysed yet: analyse the next chunk here, or wait for a worker's.
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let (i, docs) = match chunks.get(i) {
+                        Some(chunk) => (i, analyse(chunk)),
+                        None => rx.recv().expect("a worker analyses every chunk it took"),
+                    };
+                    ready.insert(i, docs);
+                };
+                for doc in docs {
+                    self.seg.batch = self.pending_bytes + held.load(Ordering::Relaxed);
+                    held.fetch_sub(analysed_bytes(&doc), Ordering::Relaxed);
+                    self.add_terms(doc)?;
+                }
+            }
+            Ok::<_, IndexBuildError>(())
+        })?;
+        self.pending_bytes = 0;
+        self.seg.batch = 0;
+        Ok(())
+    }
+
+    fn add_terms(&mut self, (ordinal, tf, len): Analysed) -> Result<(), IndexBuildError> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.doc_count += 1;
+        self.sum_len += u64::from(len);
+        for (term, tf) in tf {
+            let list = match self.postings.entry(term) {
+                HashEntry::Occupied(e) => e.into_mut(),
+                HashEntry::Vacant(e) => {
+                    self.seg.held += e.key().len() as u64 + TERM_OVERHEAD;
+                    e.insert(Vec::new())
+                }
+            };
+            self.seg.push(list, Posting { ordinal, tf, len });
+        }
+        self.seg.track(self.seg.held)?;
+        if self.seg.full() {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
     fn spill(&mut self) -> Result<(), IndexBuildError> {
         let postings = std::mem::take(&mut self.postings);
         let run = self.seg.spill_run(|buf, spill, piece| {
-            for (term, list) in &postings {
+            for (term, list) in sorted(&postings) {
                 put_key(buf, term.as_bytes());
                 buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
                 for p in list {
@@ -475,36 +619,26 @@ impl TextBuild {
 impl SegmentIndexBuild for TextBuild {
     fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
         self.seg.see(ordinal)?;
-        let values = field_values(put, self.seg.common.field_id);
-        let texts = values.iter().filter_map(|v| match v {
-            Value::Text(t) => Some(t.as_str()),
-            _ => None,
-        });
-        let (tf, len) = self.analyzer.term_frequencies(texts);
-        if len == 0 {
-            return Ok(());
-        }
-        self.doc_count += 1;
-        self.sum_len += u64::from(len);
-        for (term, tf) in tf {
-            // One lookup per term: the dictionary's key comparisons are most of a build's time.
-            let list = match self.postings.entry(term) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => {
-                    self.seg.held += e.key().len() as u64 + KEY_OVERHEAD;
-                    e.insert(Vec::new())
-                }
-            };
-            self.seg.push(list, Posting { ordinal, tf, len });
-        }
-        self.seg.track(self.seg.held)?;
-        if self.seg.full() {
-            self.spill()?;
+        let put = Put {
+            pk: Vec::new(),
+            vectors: Vec::new(),
+            payload_encoding: put.payload_encoding,
+            payload: put.payload.clone(),
+        };
+        self.pending_bytes += (std::mem::size_of::<(u32, Put)>() + put.payload.len()) as u64;
+        self.pending.push((ordinal, put));
+        if self.pending_bytes >= self.seg.segment.memory_bytes / PENDING_SHARE {
+            self.analyse()?;
         }
         Ok(())
     }
 
+    fn wants_thread(&self) -> bool {
+        true
+    }
+
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+        self.analyse()?;
         let block = self.seg.common.config.postings_block_docs;
         let rowset_len = self.seg.rowset_len;
         let mut w = TermIndexWriter::new(
@@ -528,9 +662,10 @@ impl SegmentIndexBuild for TextBuild {
         for r in &mut readers {
             keys.push(r.key(&self.seg.spill, piece)?);
         }
-        // What memory still holds, released term by term: counted whole, an upper bound.
+        // What memory still holds, counted whole until the finish ends.
         let held = self.seg.held;
-        let mut memory = std::mem::take(&mut self.postings).into_iter().peekable();
+        let postings = std::mem::take(&mut self.postings);
+        let mut memory = sorted(&postings).into_iter().peekable();
         while let Some(key) = smallest(&keys, memory.peek().map(|(t, _)| t.as_bytes())) {
             let mut pw = PostingsWriter::new(block, rowset_len).map_err(failed)?;
             for (r, k) in readers.iter_mut().zip(&mut keys) {
@@ -551,7 +686,7 @@ impl SegmentIndexBuild for TextBuild {
                 *k = r.key(&self.seg.spill, piece)?;
             }
             if memory.peek().is_some_and(|(t, _)| t.as_bytes() == key) {
-                for p in memory.next().expect("peeked").1 {
+                for &p in memory.next().expect("peeked").1 {
                     pw.push(p, &mut buf).map_err(failed)?;
                     flush_out(&mut buf, &mut file, piece)?;
                 }
@@ -862,6 +997,7 @@ mod tests {
                 shared: std::sync::Weak::new(),
             },
             metrics: Arc::new(BuildMetrics::new()),
+            cores: None,
         }
     }
 
@@ -909,7 +1045,11 @@ mod tests {
             prefix: "d1-s000001".into(),
             files: Vec::new(),
         };
-        build.finish(&mut out)
+        build.finish(&mut out)?;
+        // Renamed into place, for a test to read.
+        staging
+            .commit()
+            .map_err(|e| IndexBuildError::Failed(e.to_string()))
     }
 
     #[test]
@@ -1005,6 +1145,181 @@ mod tests {
             let r = run(dir.path(), build, puts());
             assert_eq!(r.is_ok(), ok, "{memory} B: {r:?}");
         }
+    }
+
+    /// `n` documents of about 1000 bytes of Zipfian (s = 1) words over 50,000, as thoth-bench's
+    /// soak writes them.
+    fn zipf_texts(n: usize) -> Vec<String> {
+        let mix = |mut z: u64| {
+            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let vocab: Vec<String> = (0..50_000usize)
+            .map(|mut r| {
+                let mut w = String::from("w");
+                loop {
+                    w.push((b'a' + (r % 26) as u8) as char);
+                    r /= 26;
+                    if r == 0 {
+                        return w;
+                    }
+                }
+            })
+            .collect();
+        let mut sum = 0.0;
+        let cdf: Vec<f64> = (1..=vocab.len())
+            .map(|r| {
+                sum += 1.0 / r as f64;
+                sum
+            })
+            .collect();
+        let mut x = 7u64;
+        (0..n)
+            .map(|_| {
+                let mut t = String::new();
+                while t.len() < 1000 {
+                    x = mix(x);
+                    let u = (x >> 11) as f64 / (1u64 << 53) as f64 * sum;
+                    t.push_str(&vocab[cdf.partition_point(|&c| c < u).min(vocab.len() - 1)]);
+                    t.push(' ');
+                }
+                t
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_text_build_writes_the_same_file_on_any_number_of_threads() {
+        // Batches of about 120 Puts, 8 chunks each; the entries spill a few runs.
+        let puts: Vec<Put> = zipf_texts(4000)
+            .into_iter()
+            .map(|t| put(Some(Value::Text(t))))
+            .collect();
+        let built: Vec<Vec<(std::ffi::OsString, Vec<u8>)>> = [0, 1, 3]
+            .into_iter()
+            .map(|workers| {
+                let dir = tempfile::tempdir().unwrap();
+                RealFs
+                    .create_dir_all(&dir.path().join(INDEXES_DIR))
+                    .unwrap();
+                let c = Common {
+                    cores: Some(Cores::new(workers, "test")),
+                    ..common(dir.path(), 128)
+                };
+                let mut b = TextBuild {
+                    seg: Segment::new(&c, &segment(4 << 20)),
+                    analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+                    postings: Default::default(),
+                    runs: Vec::new(),
+                    doc_count: 0,
+                    sum_len: 0,
+                    pending: Vec::new(),
+                    pending_bytes: 0,
+                };
+                for (i, p) in puts.iter().enumerate() {
+                    let key = DocKey {
+                        origin_shard_id: 3,
+                        put_seq: i as u64 + 1,
+                    };
+                    b.add(i as u32, key, p).unwrap();
+                }
+                assert!(b.runs.len() >= 2, "{} runs", b.runs.len());
+                run(dir.path(), Box::new(b), std::iter::empty()).unwrap();
+                let mut files: Vec<_> = std::fs::read_dir(dir.path().join(INDEXES_DIR))
+                    .unwrap()
+                    .map(|e| {
+                        let e = e.unwrap();
+                        (e.file_name(), std::fs::read(e.path()).unwrap())
+                    })
+                    .collect();
+                files.sort();
+                files
+            })
+            .collect();
+        assert_eq!(
+            built[0].len(),
+            1,
+            "{:?}",
+            built[0].iter().map(|f| &f.0).collect::<Vec<_>>()
+        );
+        assert_eq!(built[0], built[1]);
+        assert_eq!(built[0], built[2]);
+    }
+
+    #[test]
+    fn a_text_builds_analysis_batch_counts_toward_its_memory() {
+        // 400 distinct terms, analysed into about 16 KB, held while they become entries.
+        let text = (0..400)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let dir = tempfile::tempdir().unwrap();
+        let c = common(dir.path(), 128);
+        let mut b = TextBuild {
+            seg: Segment::new(&c, &segment(1 << 20)),
+            analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+            postings: Default::default(),
+            runs: Vec::new(),
+            doc_count: 0,
+            sum_len: 0,
+            pending: Vec::new(),
+            pending_bytes: 0,
+        };
+        let key = DocKey {
+            origin_shard_id: 3,
+            put_seq: 1,
+        };
+        b.add(0, key, &put(Some(Value::Text(text)))).unwrap();
+        b.analyse().unwrap();
+        let peak = c.metrics.peak.load(Ordering::Relaxed);
+        assert!(
+            peak > b.seg.held + 15_000,
+            "{peak} B at most, {} B held",
+            b.seg.held
+        );
+    }
+
+    /// Text build docs/s at a realistic share: `cargo test --release -p thoth-engine --lib
+    /// text_build_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn text_build_throughput() {
+        let puts: Vec<Put> = zipf_texts(100_000)
+            .into_iter()
+            .map(|t| put(Some(Value::Text(t))))
+            .collect();
+        for threads in [1, 2, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let builder = TextBuilder {
+                common: Common {
+                    cores: Some(Cores::new(threads - 1, "test")),
+                    ..common(dir.path(), 128)
+                },
+                analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+            };
+            let build = builder.begin(&segment(15 << 20)).unwrap();
+            let started = std::time::Instant::now();
+            run(dir.path(), build, puts.iter().cloned()).unwrap();
+            let secs = started.elapsed().as_secs_f64();
+            println!(
+                "text build, {threads} threads: {:.0} docs/s",
+                100_000.0 / secs
+            );
+        }
+    }
+
+    #[test]
+    fn text_builds_want_a_thread_of_their_own_and_filter_builds_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = TextBuilder {
+            common: common(dir.path(), 128),
+            analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+        };
+        assert!(text.begin(&segment(1 << 20)).unwrap().wants_thread());
+        let filter = FilterBuilder(common(dir.path(), 128));
+        assert!(!filter.begin(&segment(1 << 20)).unwrap().wants_thread());
     }
 
     #[test]

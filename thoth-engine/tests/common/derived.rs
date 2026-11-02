@@ -78,6 +78,8 @@ pub struct RecordingBuilder {
     pub peak: AtomicUsize,
     /// The threads its builds were given Rowset entries on.
     pub threads: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+    /// Its builds want no thread of their own (`SegmentIndexBuild::wants_thread`).
+    pub cheap: AtomicBool,
 }
 
 impl RecordingBuilder {
@@ -90,6 +92,7 @@ impl RecordingBuilder {
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             threads: Mutex::default(),
+            cheap: AtomicBool::new(false),
         })
     }
 }
@@ -144,6 +147,10 @@ impl SegmentIndexBuild for RecordingBuild {
         }
         self.keys.push(doc_key);
         Ok(())
+    }
+
+    fn wants_thread(&self) -> bool {
+        !self.owner.cheap.load(Ordering::SeqCst)
     }
 
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {

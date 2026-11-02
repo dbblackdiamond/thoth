@@ -21,6 +21,7 @@ crc32c.workspace = true
 ciborium.workspace = true
 roaring.workspace = true
 fst.workspace = true
+foldhash.workspace = true
 rust-stemmers.workspace = true
 unicode-segmentation.workspace = true
 lz4_flex.workspace = true
