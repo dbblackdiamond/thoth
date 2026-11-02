@@ -1,18 +1,20 @@
 //! Raw-vector Projection: one vector field's f32 rows for the Puts of one seq range.
 //!
-//! Layout: `FileHeader(PDSV) | body | crc32c u32`, the CRC over the body. The body is
+//! Layout: `FileHeader(PDSV) | meta | crc32c u32 | rows`, the CRC over the meta. The meta is
 //! `field_id u16 | layout u8 | reserved u8 | dims u32 | last_seq u64 | first_put_seq u64 |
-//! span u32 | present_len u32 | invalid_len u32 | present | invalid | rows`:
+//! span u32 | present_len u32 | invalid_len u32 | present | invalid`:
 //! - `present` and `invalid`: disjoint Roaring bitmaps of `put_seq - first_put_seq`. Invalid
 //!   rows had other dimensions than `dims`, or the field twice in one Put: the reader must use
 //!   the canonical record. `span` is one past the largest offset in either.
-//! - layout 1 (dense): `span` rows of `dims` little-endian f32, the row of `put_seq` at
-//!   `put_seq - first_put_seq`; rows not present are zero.
+//! - each row is `dims` little-endian f32 and a crc32c of them, so one row is read and checked
+//!   without the rest of the file.
+//! - layout 1 (dense): `span` rows, the row of `put_seq` at `put_seq - first_put_seq`; rows not
+//!   present are zero, their CRC too.
 //! - layout 2 (sparse): one row per present offset, in order, found by rank.
-use crate::codec::Reader;
+use crate::codec::{check_crc, Reader};
 use crate::limits::MAX_VECTOR_DIMS;
-use crate::positioned::{rank, Granules, RowError};
-use crate::projection::{behind_crc, body_under_crc, read_bitmap, rows_in_range};
+use crate::positioned::{rank, RowError};
+use crate::projection::{behind_crc, read_bitmap, rows_in_range};
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
 use roaring::RoaringBitmap;
@@ -159,7 +161,7 @@ impl VectorProjection {
         };
         let (present, invalid) = (bitmap(&self.present), bitmap(&self.invalid));
         let mut out = self.header.encode(FileKind::VectorProjection).to_vec();
-        let body = out.len();
+        let meta = out.len();
         out.extend_from_slice(&self.field_id.to_le_bytes());
         out.push(layout.id());
         out.push(0);
@@ -171,32 +173,67 @@ impl VectorProjection {
         }
         out.extend_from_slice(&present);
         out.extend_from_slice(&invalid);
-        if layout == VectorLayout::Dense && self.layout == VectorLayout::Sparse {
-            let row = 4 * self.dims() as usize;
-            let mut packed = self.rows.chunks_exact(row.max(1));
-            for offset in 0..span {
-                match self.present.contains(offset) {
-                    true if row > 0 => out.extend_from_slice(packed.next().unwrap()),
-                    _ => out.resize(out.len() + row, 0),
+        let crc = crc32c::crc32c(&out[meta..]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        let push = |out: &mut Vec<u8>, row: &[u8]| {
+            out.extend_from_slice(row);
+            out.extend_from_slice(&crc32c::crc32c(row).to_le_bytes());
+        };
+        let mut rows = self.rows().map(|(_, row)| row);
+        match layout {
+            VectorLayout::Dense => {
+                for offset in 0..span {
+                    match self.present.contains(offset) {
+                        true => push(&mut out, rows.next().expect("a row per present offset")),
+                        false => out.resize(out.len() + self.stride(), 0),
+                    }
                 }
             }
-        } else {
-            out.extend_from_slice(&self.rows);
+            VectorLayout::Sparse => rows.for_each(|row| push(&mut out, row)),
         }
-        let crc = crc32c::crc32c(&out[body..]);
-        out.extend_from_slice(&crc.to_le_bytes());
         Ok(out)
+    }
+
+    /// Bytes per row on disk: the values and their CRC.
+    fn stride(&self) -> usize {
+        4 * self.dims() as usize + 4
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, FormatError> {
         let header = FileHeader::decode(buf, FileKind::VectorProjection)?;
         check_derived_header(&header)?;
-        Self::decode_body(header, body_under_crc(buf)?).map_err(behind_crc)
+        let after = &buf[FileHeader::LEN..];
+        let (mut v, meta_len) = Self::decode_meta(header, after)?;
+        v.rows = v.decode_rows(&after[meta_len..])?;
+        Ok(v)
     }
 
-    fn decode_body(header: FileHeader, body: &[u8]) -> Result<Self, FormatError> {
+    /// Bytes from the end of the header to the first row, once the fixed fields are there.
+    fn meta_len(after: &[u8]) -> Option<usize> {
+        let lens = after.get(BODY_FIXED - 8..BODY_FIXED)?;
+        let len = |at: usize| u32::from_le_bytes(lens[at..at + 4].try_into().unwrap()) as usize;
+        Some(BODY_FIXED + len(0) + len(4) + 4)
+    }
+
+    /// The meta at the start of `after` (the bytes past the header) checked against its CRC,
+    /// with no rows, and its length with the CRC.
+    fn decode_meta(header: FileHeader, after: &[u8]) -> Result<(Self, usize), FormatError> {
+        let needed = Self::meta_len(after).unwrap_or(BODY_FIXED + 4);
+        if after.len() < needed {
+            return Err(FormatError::Truncated {
+                needed,
+                available: after.len(),
+            });
+        }
+        let (meta, crc) = after[..needed].split_at(needed - 4);
+        check_crc(meta, u32::from_le_bytes(crc.try_into().unwrap()))?;
+        let v = Self::decode_fields(header, meta).map_err(behind_crc)?;
+        Ok((v, needed))
+    }
+
+    fn decode_fields(header: FileHeader, meta: &[u8]) -> Result<Self, FormatError> {
         let bad = |m| Err(FormatError::Malformed(m));
-        let mut r = Reader::new(body);
+        let mut r = Reader::new(meta);
         let field_id = r.u16()?;
         let layout = match r.u8()? {
             1 => VectorLayout::Dense,
@@ -216,17 +253,6 @@ impl VectorProjection {
         let (present_len, invalid_len) = (r.u32()? as usize, r.u32()? as usize);
         let present = read_bitmap(&mut r, present_len)?;
         let invalid = read_bitmap(&mut r, invalid_len)?;
-        let row_count = match layout {
-            VectorLayout::Dense => u64::from(span),
-            VectorLayout::Sparse => present.len(),
-        };
-        let rows_len = row_count
-            .checked_mul(4 * u64::from(dims))
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or(FormatError::Malformed(
-                "vector rows beyond addressable size",
-            ))?;
-        let rows = r.bytes(rows_len)?.to_vec();
         r.finish()?;
         let v = Self {
             header,
@@ -237,13 +263,54 @@ impl VectorProjection {
             present,
             invalid,
             layout,
-            rows,
+            rows: Vec::new(),
         };
         if v.span() != span {
             return bad("vector bitmaps disagree with the span");
         }
         v.check()?;
         Ok(v)
+    }
+
+    /// `available` bytes of rows against those the meta describes: once its CRC passed, any
+    /// other length is `Malformed` (F13).
+    fn check_rows_len(&self, available: u64) -> Result<(), FormatError> {
+        let count = match self.layout {
+            VectorLayout::Dense => u64::from(self.span()),
+            VectorLayout::Sparse => self.present.len(),
+        };
+        let needed = count
+            .checked_mul(self.stride() as u64)
+            .filter(|&n| usize::try_from(n).is_ok())
+            .ok_or(FormatError::Malformed(
+                "vector rows beyond addressable size",
+            ))?;
+        if available != needed {
+            return Err(FormatError::Malformed("vector rows disagree with the meta"));
+        }
+        Ok(())
+    }
+
+    /// Every row checked against its CRC, or as all zero where dense and not present; the
+    /// rows' values, packed.
+    fn decode_rows(&self, rows: &[u8]) -> Result<Vec<u8>, FormatError> {
+        self.check_rows_len(rows.len() as u64)?;
+        let row = 4 * self.dims() as usize;
+        let mut out = Vec::with_capacity(rows.len() / self.stride() * row);
+        for (i, r) in rows.chunks_exact(self.stride()).enumerate() {
+            let (values, crc) = r.split_at(row);
+            if self.layout == VectorLayout::Dense && !self.present.contains(i as u32) {
+                if r.iter().any(|&b| b != 0) {
+                    return Err(FormatError::Malformed(
+                        "dense vector row of an absent Put is not zero",
+                    ));
+                }
+            } else {
+                check_crc(values, u32::from_le_bytes(crc.try_into().unwrap()))?;
+            }
+            out.extend_from_slice(values);
+        }
+        Ok(out)
     }
 
     /// Structural checks shared by encode and decode, so `get` never panics on a forged file.
@@ -258,19 +325,6 @@ impl VectorProjection {
         }
         if !rows_in_range(&self.header, self.first_put_seq, self.last_seq, max) {
             return bad("vector rows outside its seq range");
-        }
-        if self.layout == VectorLayout::Dense {
-            let row = 4 * self.dims() as usize;
-            let absent_nonzero = (0..self.span())
-                .filter(|o| !self.present.contains(*o))
-                .any(|o| {
-                    self.rows[o as usize * row..(o as usize + 1) * row]
-                        .iter()
-                        .any(|&b| b != 0)
-                });
-            if absent_nonzero {
-                return bad("dense vector row of an absent Put is not zero");
-            }
         }
         Ok(())
     }
@@ -328,8 +382,9 @@ pub enum VectorRowBuf {
     Invalid,
 }
 
-/// What a positioned reader keeps of a verified vector Projection: its fixed fields, the row
-/// offsets and the body's granule CRCs. Rows are read in place ([`VectorIndex::row`]).
+/// What a positioned reader keeps of a vector Projection: its fixed fields and row offsets,
+/// read and checked as [`VectorProjection::decode`] checks them, without the rows. Each row is
+/// read in place and checked against its own CRC ([`VectorIndex::row`]).
 pub struct VectorIndex {
     pub header: FileHeader,
     pub last_seq: u64,
@@ -341,29 +396,50 @@ pub struct VectorIndex {
     /// Ascending offsets of present and invalid rows.
     present: Vec<u32>,
     invalid: Vec<u32>,
-    /// Body offset of the rows.
-    rows_at: usize,
-    granules: Granules,
+    /// File offset of the rows.
+    rows_at: u64,
 }
 
 impl VectorIndex {
-    /// Verifies the whole file exactly as [`VectorProjection::decode`] does, then keeps the
-    /// index, with a CRC per `granule` bytes of the body.
-    pub fn verify(buf: &[u8], granule: usize) -> Result<Self, FormatError> {
-        let v = VectorProjection::decode(buf)?;
-        let granules = Granules::new(&buf[FileHeader::LEN..buf.len() - 4], granule)?;
+    /// Reads the header and the meta of the `file_len` bytes through `read` (file offset,
+    /// buffer), refusing what the whole-file decoder refuses of them and a length other than
+    /// the rows need. The rows are not read.
+    pub fn read<E>(
+        file_len: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    ) -> Result<Self, RowError<E>> {
+        let short = |needed: usize| FormatError::Truncated {
+            needed,
+            available: file_len as usize,
+        };
+        let mut head = vec![0u8; FileHeader::LEN + BODY_FIXED];
+        if file_len < head.len() as u64 {
+            return Err(short(head.len()).into());
+        }
+        read(0, &mut head).map_err(RowError::Read)?;
+        let header = FileHeader::decode(&head, FileKind::VectorProjection)?;
+        check_derived_header(&header)?;
+        let meta_len = VectorProjection::meta_len(&head[FileHeader::LEN..]).expect("read above");
+        let end = (FileHeader::LEN + meta_len) as u64;
+        if file_len < end {
+            return Err(short(end as usize).into());
+        }
+        head.resize(end as usize, 0);
+        let fixed = (FileHeader::LEN + BODY_FIXED) as u64;
+        read(fixed, &mut head[fixed as usize..]).map_err(RowError::Read)?;
+        let (v, _) = VectorProjection::decode_meta(header, &head[FileHeader::LEN..])?;
+        v.check_rows_len(file_len - end)?;
         Ok(Self {
             header: v.header,
             last_seq: v.last_seq,
             field_id: v.field_id,
             first_put_seq: v.first_put_seq,
-            file_len: buf.len() as u64,
+            file_len,
             dims: v.dims(),
             layout: v.layout,
-            rows_at: BODY_FIXED + v.present.serialized_size() + v.invalid.serialized_size(),
             present: v.present.iter().collect(),
             invalid: v.invalid.iter().collect(),
-            granules,
+            rows_at: end,
         })
     }
 
@@ -371,23 +447,18 @@ impl VectorIndex {
         self.dims
     }
 
-    /// Length of the verified file: a file of another length at its path is another file.
+    /// Length of the file read: a file of another length at its path is another file.
     pub fn file_len(&self) -> u64 {
         self.file_len
     }
 
     /// Byte capacity of each heap buffer the index holds, for budget accounting.
-    pub fn heap_buffers(&self) -> [usize; 3] {
-        [
-            4 * self.present.capacity(),
-            4 * self.invalid.capacity(),
-            self.granules.heap_bytes(),
-        ]
+    pub fn heap_buffers(&self) -> [usize; 2] {
+        [4 * self.present.capacity(), 4 * self.invalid.capacity()]
     }
 
     /// The vector of the Put at `put_seq`, read in place through `read` (file offset, buffer),
-    /// `None` if it has none. Reads only the granules holding the row, and refuses any whose
-    /// bytes differ from the verified file.
+    /// `None` if it has none. Reads only the row and its CRC, and refuses a row that fails it.
     pub fn row<E>(
         &self,
         put_seq: u64,
@@ -404,11 +475,14 @@ impl VectorIndex {
         };
         let row = 4 * self.dims as usize;
         let index = match self.layout {
-            VectorLayout::Dense => offset as usize,
-            VectorLayout::Sparse => r,
+            VectorLayout::Dense => offset as u64,
+            VectorLayout::Sparse => r as u64,
         };
-        let start = self.rows_at + index * row;
-        let bytes = self.granules.read(start, start + row, &mut read)?;
-        Ok(Some(VectorRowBuf::Present(bytes)))
+        let mut buf = vec![0u8; row + 4];
+        read(self.rows_at + index * buf.len() as u64, &mut buf).map_err(RowError::Read)?;
+        let crc = u32::from_le_bytes(buf[row..].try_into().unwrap());
+        check_crc(&buf[..row], crc)?;
+        buf.truncate(row);
+        Ok(Some(VectorRowBuf::Present(buf)))
     }
 }

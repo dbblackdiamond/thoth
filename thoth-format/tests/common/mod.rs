@@ -24,6 +24,38 @@ pub fn golden(name: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Recomputes a raw-vector Projection's meta CRC and every row's CRC (an all-zero row, a dense
+/// absent one, stays zero) wherever its fields place them, so a forged file reaches the checks
+/// behind the CRCs.
+#[allow(dead_code)]
+pub fn reseal_vectors(b: &mut [u8]) {
+    const HEADER: usize = 64;
+    let u32_at = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize)
+    };
+    let (Some(dims), Some(p), Some(i)) = (
+        u32_at(b, HEADER + 4),
+        u32_at(b, HEADER + 28),
+        u32_at(b, HEADER + 32),
+    ) else {
+        return;
+    };
+    let meta_end = HEADER + 36 + p + i;
+    if meta_end + 4 > b.len() {
+        return;
+    }
+    let crc = crc32c::crc32c(&b[HEADER..meta_end]);
+    b[meta_end..meta_end + 4].copy_from_slice(&crc.to_le_bytes());
+    let row = 4 * dims;
+    for r in b[meta_end + 4..].chunks_exact_mut(row + 4) {
+        if r.iter().any(|&x| x != 0) {
+            let crc = crc32c::crc32c(&r[..row]);
+            r[row..].copy_from_slice(&crc.to_le_bytes());
+        }
+    }
+}
+
 /// Builds a frame with correct CRCs around arbitrary `tag | seq | body` bytes, so tests and
 /// fuzzing reach the content checks that sit behind the CRCs.
 #[allow(dead_code)]

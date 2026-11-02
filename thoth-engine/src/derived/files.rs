@@ -79,7 +79,11 @@ impl DerivedFiles {
             0,
             field,
             &chunk.field_path(field),
-            |buf, g| FieldIndex::verify(buf, g).map(ProjectionIndex::Field),
+            |file, granule| {
+                let mut buf = vec![0u8; file.len() as usize];
+                file.read_at(0, &mut buf).map_err(RowError::Read)?;
+                Ok(ProjectionIndex::Field(FieldIndex::verify(&buf, granule)?))
+            },
             |index, read| match index {
                 ProjectionIndex::Field(i) => i.row(put_seq, read),
                 ProjectionIndex::Vector(_) => unreachable!("keyed by kind"),
@@ -88,8 +92,9 @@ impl DerivedFiles {
     }
 
     /// Vector field `field`'s row for the Put at `put_seq` of `chunk`, `None` when it has
-    /// none. Reads in place through the Engine's Projection cache. A present row's length is
-    /// 4 times the chunk's dimensions.
+    /// none. Reads in place through the Engine's Projection cache; a miss reads only the
+    /// file's header and meta, never its rows. A present row's length is 4 times the chunk's
+    /// dimensions.
     pub fn vector_row(
         &self,
         chunk: &ProjectionChunk,
@@ -104,7 +109,10 @@ impl DerivedFiles {
             1,
             field,
             &chunk.vector_path(field),
-            |buf, g| VectorIndex::verify(buf, g).map(ProjectionIndex::Vector),
+            |file, _| {
+                let index = VectorIndex::read(file.len(), |at, buf| file.read_at(at, buf))?;
+                Ok(ProjectionIndex::Vector(index))
+            },
             |index, read| match index {
                 ProjectionIndex::Vector(i) => i.row(put_seq, read),
                 ProjectionIndex::Field(_) => unreachable!("keyed by kind"),
@@ -112,9 +120,10 @@ impl DerivedFiles {
         )
     }
 
-    /// A row of the Projection at `rel`: the cached index (verifying the whole file on a miss),
-    /// then a positioned read. A file whose length or granules differ from the verified one
-    /// drops the index and fails the read as corrupt; the next read verifies the file again.
+    /// A row of the Projection at `rel`: the cached index (`load` reads it from the open file
+    /// and the read granule on a miss), then a positioned read. A file whose length or checked
+    /// bytes differ from the loaded one drops the index and fails the read as corrupt; the
+    /// next read loads the index again.
     ///
     /// shortcut: opens the file for every row; cache the handle like Pack handles if
     /// reranking shows the open.
@@ -124,7 +133,7 @@ impl DerivedFiles {
         kind: u64,
         field: u16,
         rel: &str,
-        verify: impl Fn(&[u8], usize) -> Result<ProjectionIndex, FormatError>,
+        load: impl Fn(&dyn FsFile, usize) -> Result<ProjectionIndex, RowError<FsError>>,
         read_row: impl FnOnce(
             &ProjectionIndex,
             &mut dyn FnMut(u64, &mut [u8]) -> Result<(), FsError>,
@@ -139,9 +148,13 @@ impl DerivedFiles {
             chunk.first_seq,
             chunk.generation << 17 | kind << 16 | u64::from(field),
         );
+        let path = self.root.join(rel);
+        let file = self.fs.open(&path)?;
         let load = || {
-            let (path, buf) = self.read_all(rel)?;
-            let index = verify(&buf, granule).map_err(|e| corrupt(&path, e))?;
+            let index = load(&*file, granule).map_err(|e| match e {
+                RowError::Read(e) => DerivedError::from(e),
+                RowError::Format(e) => corrupt(&path, e),
+            })?;
             let (first_seq, last_seq, field_id, first_put_seq) = match &index {
                 ProjectionIndex::Field(i) => {
                     (i.header.first_seq, i.last_seq, i.field_id, i.first_put_seq)
@@ -167,8 +180,6 @@ impl DerivedFiles {
             cache.retain(|k| *k != key);
             index = cache.get_or_load(&key, load)?;
         }
-        let path = self.root.join(rel);
-        let file = self.fs.open(&path)?;
         let result = if file.len() != index.file_len() {
             Err(RowError::Format(FormatError::Malformed(
                 "Projection changed since it was verified",

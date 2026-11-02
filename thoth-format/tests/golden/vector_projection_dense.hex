@@ -1,4 +1,4 @@
-# Raw-vector Projection, dense layout: file header, body, crc32c over the body
+# Raw-vector Projection, dense layout: file header, meta, crc32c over the meta, rows each with a crc32c
 50 44 53 56                                        # magic "PDSV"
 01 00                                              # version u16 = 1
 40 00                                              # header_len u16 = 64
@@ -21,8 +21,8 @@ e9 03 00 00 00 00 00 00                            # first_put_seq u64 = 1001
 12 00 00 00                                        # invalid_len u32 = 18
 3a 30 00 00  01 00 00 00  00 00 01 00  10 00 00 00  00 00 03 00   # present {0, 3}
 3a 30 00 00  01 00 00 00  00 00 00 00  10 00 00 00  02 00         # invalid {2}: dims 3, not 2
-00 00 00 3f   00 00 80 bf                          # row 0 (put_seq 1001): [0.5, -1.0]
-00 00 00 00   00 00 00 00                          # row 1 (put_seq 1002): absent, zero-filled
-00 00 00 00   00 00 00 00                          # row 2 (put_seq 1003): invalid, zero-filled
-00 00 00 40   00 00 80 3e                          # row 3 (put_seq 1004): [2.0, 0.25]
-0d 34 19 14                                        # crc32c over the body = 0x1419340d
+6c 7a cb 93                                        # crc32c over the meta = 0x93cb7a6c
+00 00 00 3f   00 00 80 bf   cf d7 76 62            # row 0 (put_seq 1001): [0.5, -1.0], crc32c 0x6276d7cf
+00 00 00 00   00 00 00 00   00 00 00 00            # row 1 (put_seq 1002): absent, zero-filled, crc too
+00 00 00 00   00 00 00 00   00 00 00 00            # row 2 (put_seq 1003): invalid, zero-filled, crc too
+00 00 00 40   00 00 80 3e   4b d4 21 dc            # row 3 (put_seq 1004): [2.0, 0.25], crc32c 0xdc21d44b
