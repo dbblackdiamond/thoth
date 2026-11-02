@@ -11,6 +11,9 @@ use std::sync::Arc;
 
 /// Bytes currently held by a pool, labelled `pool`.
 pub const POOL_BYTES: &str = "thoth_pool_bytes";
+/// Cores in use, labelled `work` (`indexing` or `searching`): `cpu.max_indexing_cores` and
+/// `cpu.max_searching_cores`.
+pub const CORES_IN_USE: &str = "thoth_cores_in_use";
 /// Configured budget of a pool, labelled `pool`.
 pub const POOL_BUDGET_BYTES: &str = "thoth_pool_budget_bytes";
 /// Lookups a pool's cache answered from memory, labelled `pool` (counter).

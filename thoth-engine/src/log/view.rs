@@ -121,6 +121,11 @@ impl SearchView {
         &self.pin
     }
 
+    /// A search's turn on its Engine's cores (`cpu.max_searching_cores`), held until dropped.
+    pub(crate) fn turn(&self) -> crate::cores::Turn {
+        self.shared.engine.searching.turn()
+    }
+
     /// Whether the view is of the Shard whose manifests `store` holds: the same Shard, not
     /// just the same identity.
     pub(crate) fn is_of(&self, store: &Arc<crate::manifest::ManifestStore>) -> bool {

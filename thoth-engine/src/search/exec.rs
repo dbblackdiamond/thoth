@@ -74,6 +74,7 @@ impl Searcher {
         partial: bool,
     ) -> Result<Results, SearchError> {
         let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
+        let _turn = view.turn();
         let m = view.manifest();
         let defs = self.check(m, query, partial)?;
         if !view.is_of(&shared.manifests) {

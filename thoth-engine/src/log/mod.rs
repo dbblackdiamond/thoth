@@ -29,7 +29,7 @@ mod frames;
 pub(crate) mod metrics;
 mod ops;
 pub(crate) mod pack;
-mod pk;
+pub(crate) mod pk;
 mod prefix_crc;
 pub(crate) mod read;
 mod sealer;

@@ -76,6 +76,8 @@ pub struct RecordingBuilder {
     /// Builds begun and not yet dropped, and the most at once.
     pub live: AtomicUsize,
     pub peak: AtomicUsize,
+    /// The threads its builds were given Rowset entries on.
+    pub threads: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
 }
 
 impl RecordingBuilder {
@@ -87,6 +89,7 @@ impl RecordingBuilder {
             begun: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            threads: Mutex::default(),
         })
     }
 }
@@ -131,6 +134,11 @@ impl SegmentIndexBuild for RecordingBuild {
             self.keys.len(),
             "ordinals arrive in order"
         );
+        self.owner
+            .threads
+            .lock()
+            .unwrap()
+            .insert(std::thread::current().id());
         if self.fail && ordinal == 1 {
             return Err(IndexBuildError::Failed("injected failure mid-build".into()));
         }

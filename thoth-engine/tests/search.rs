@@ -794,10 +794,11 @@ fn index_files(h: &Harness, shard: &Shard) -> std::collections::BTreeMap<String,
 #[test]
 fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_writes() {
     let mut tiny = search_config(2);
-    // The worker keeps two chunks and three blocks; each of the four definitions gets a
-    // quarter of the 16 KiB left, so it spills every few dozen documents.
+    // The worker keeps two chunks and ten blocks (its own three, three fed batches and four a
+    // merge looks up); each of the four definitions gets a quarter of the 16 KiB left, so it
+    // spills every few dozen documents.
     tiny.projection.chunk_bytes =
-        (tiny.memory.index_build_worker_bytes - 3 * tiny.pack.block_target_max_bytes - 16384) / 2;
+        (tiny.memory.index_build_worker_bytes - 10 * tiny.pack.block_target_max_bytes - 16384) / 2;
     tiny.validate().unwrap();
     let ingest = |h: &Harness, shard: &Shard| {
         for i in 0..60u64 {
@@ -847,7 +848,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
             .unwrap();
         // The largest share a step gives: a merge's, which holds no Projection chunk.
         let share = (h.config.memory.index_build_worker_bytes
-            - 3 * h.config.pack.block_target_max_bytes)
+            - 10 * h.config.pack.block_target_max_bytes)
             / 4;
         assert!(
             peak > 0.0 && peak <= share as f64,
@@ -1295,7 +1296,7 @@ fn a_finish_whose_merge_would_outgrow_the_build_memory_fails_its_step() {
     // 512 B per definition: runs spill at 256 B, and merging more than four of them needs more
     // read pieces (at least 64 B each) than the share holds.
     c.projection.chunk_bytes =
-        (c.memory.index_build_worker_bytes - 3 * c.pack.block_target_max_bytes - 2048) / 2;
+        (c.memory.index_build_worker_bytes - 10 * c.pack.block_target_max_bytes - 2048) / 2;
     c.validate().unwrap();
     let h = harness_with(c);
     let telemetry = Telemetry::new();
