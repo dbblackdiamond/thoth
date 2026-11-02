@@ -37,8 +37,8 @@ use crate::log::metrics::Budget;
 use crate::log::pack::{pack_path, read_pack};
 use crate::log::{LogError, Shard, ShardIdentity, Shared};
 use crate::manifest::{
-    rowset_path, Manifest, ManifestDelta, ManifestError, ProjectionChunk, RowsetInfo, SegmentIndex,
-    SegmentInfo, INDEXES_DIR, PROJECTIONS_DIR, ROWSETS_DIR, VECTORS_DIR,
+    rowset_path, Manifest, ManifestDelta, ManifestError, Pin, ProjectionChunk, RowsetInfo,
+    SegmentIndex, SegmentInfo, INDEXES_DIR, PROJECTIONS_DIR, ROWSETS_DIR, VECTORS_DIR,
 };
 use crate::telemetry::POOL_BYTES;
 pub(crate) use files::Staging;
@@ -149,6 +149,9 @@ pub enum Step {
         inputs: usize,
         dropped: u64,
     },
+    /// Began merging `inputs` Segments into `segment_id` on a thread of its own, beside the
+    /// steps that follow ([`DerivedWorker`]).
+    Merging { segment_id: u64, inputs: usize },
     /// Rebuilt one stale definition's entry on one Segment, or built a missing one there.
     Refreshed { segment_id: u64, definition_id: u64 },
     /// Dropped the entries of these retired definitions from every Segment.
@@ -205,6 +208,27 @@ pub struct Deriver {
     /// Steps since the last rebuild of a stale definition (`segments.refresh_every_steps`).
     since_refresh: u32,
     metrics: metrics::DerivedMetrics,
+    /// Merges run on a thread of their own, so the next Packs build meanwhile ([`DerivedWorker`]);
+    /// else a step merges inline.
+    beside: bool,
+    merging: Option<Merging>,
+}
+
+/// A merge running beside the steps, and what they leave alone until it ends.
+struct Merging {
+    /// Its input Segments, which no refresh rebuilds: the merge removes them.
+    inputs: Vec<u64>,
+    /// The definitions it builds, which no step drops: the merge would publish them back.
+    definitions: Vec<u64>,
+    thread: Option<JoinHandle<Result<Step, DerivedError>>>,
+}
+
+impl Drop for Merging {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// A build thread's panic, re-raised on the step's thread.
@@ -338,7 +362,85 @@ impl Deriver {
             next_id,
             since_refresh: 0,
             metrics,
+            beside: false,
+            merging: None,
         })
+    }
+
+    /// A Deriver for one merge on a thread of its own: this step's builders, merging inline.
+    fn for_merge(&self) -> Self {
+        Self {
+            shared: Weak::clone(&self.shared),
+            files: self.files.clone(),
+            config: self.config.clone(),
+            given: Vec::new(),
+            made: BTreeMap::new(),
+            build_metrics: Arc::clone(&self.build_metrics),
+            unbuildable: Default::default(),
+            builders: self.builders.clone(),
+            pool: self.pool.clone(),
+            next_id: 0,
+            since_refresh: 0,
+            metrics: self.metrics.clone(),
+            beside: false,
+            merging: None,
+        }
+    }
+
+    /// Starts merging `run` on a thread of its own, which holds `reservation`, the pin and an
+    /// indexing core if one is free.
+    fn start_merge(
+        &mut self,
+        shared: &Arc<Shared>,
+        pin: Pin,
+        run: std::ops::Range<usize>,
+        reservation: Reservation,
+    ) -> Step {
+        let id = self.take_id();
+        let inputs: Vec<u64> = pin.manifest().segments[run.clone()]
+            .iter()
+            .map(|s| s.segment_id)
+            .collect();
+        let step = Step::Merging {
+            segment_id: id,
+            inputs: inputs.len(),
+        };
+        let merger = self.for_merge();
+        let shared = Arc::clone(shared);
+        let thread = std::thread::Builder::new()
+            .name("thoth-derived".into())
+            .spawn(move || {
+                let _reservation = reservation;
+                let _own = shared.engine.indexing.try_take();
+                merger.merge(&shared, pin.manifest(), run, id)
+            })
+            .expect("spawn a derived merge thread");
+        self.merging = Some(Merging {
+            inputs,
+            definitions: self.builders.iter().map(|b| b.definition_id()).collect(),
+            thread: Some(thread),
+        });
+        step
+    }
+
+    /// Joins the merge in flight once it has ended, or waits for it if `wait`, and returns its
+    /// error or re-raises its panic.
+    fn reap(&mut self, wait: bool) -> Result<(), DerivedError> {
+        let ended = self
+            .merging
+            .as_ref()
+            .is_some_and(|g| wait || g.thread.as_ref().is_some_and(JoinHandle::is_finished));
+        let Some(thread) = ended
+            .then(|| self.merging.take())
+            .flatten()
+            .and_then(|mut g| g.thread.take())
+        else {
+            return Ok(());
+        };
+        match thread.join() {
+            Ok(merged) => merged.map(drop),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     /// Builds the next sealed range, or merges one tier, or reports idle or a backoff.
@@ -356,6 +458,7 @@ impl Deriver {
     }
 
     fn step_inner(&mut self, reservation: Option<Reservation>) -> Result<Step, DerivedError> {
+        self.reap(false)?;
         let shared = self.shared.upgrade().ok_or(DerivedError::Closed)?;
         let pin = shared
             .manifests
@@ -379,6 +482,12 @@ impl Deriver {
             .iter()
             .filter(|i| i.retired && !m.segments.iter().all(|s| lacks(s, i.definition_id)))
             .map(|i| i.definition_id)
+            .filter(|id| {
+                !self
+                    .merging
+                    .as_ref()
+                    .is_some_and(|g| g.definitions.contains(id))
+            })
             .collect();
         if !retired.is_empty() {
             shared.publish(ManifestDelta {
@@ -411,7 +520,7 @@ impl Deriver {
             return Ok(Step::Idle);
         };
         let worker_bytes = self.config.memory.index_build_worker_bytes;
-        let Some(_reservation) = reservation.or_else(|| self.pool.try_reserve(worker_bytes)) else {
+        let Some(reservation) = reservation.or_else(|| self.pool.try_reserve(worker_bytes)) else {
             self.metrics.backoffs.increment(1);
             return Ok(Step::BackedOff);
         };
@@ -455,7 +564,13 @@ impl Deriver {
                 self.since_refresh = self.since_refresh.saturating_add(ranges.len() as u32 - 1);
                 self.build(&shared, m, &ranges, shares.len() + 1)
             }
-            Work::Merge(run) => self.merge(&shared, m, run),
+            Work::Merge(run) if self.beside => {
+                Ok(self.start_merge(&shared, pin.clone(), run, reservation))
+            }
+            Work::Merge(run) => {
+                let id = self.take_id();
+                self.merge(&shared, m, run, id)
+            }
             Work::Refresh(segment, builder) => self.refresh(&shared, m, segment, builder),
         }?;
         // Report what this step published.
@@ -572,6 +687,10 @@ impl Deriver {
     ///
     /// shortcut: `segments.max_segments_per_shard` is not enforced yet (thoth-ng-ds2.28).
     fn plan_merge(&self, m: &Manifest) -> Option<std::ops::Range<usize>> {
+        // One merge at a time.
+        if self.merging.is_some() {
+            return None;
+        }
         let k = self.config.segments.merge_fan_in as usize;
         let size = |s: &SegmentInfo| {
             m.rowsets
@@ -589,19 +708,27 @@ impl Deriver {
     }
 
     /// How many (Segment, definition) entries their builders report stale, and the first:
-    /// the first Segment's first stale definition.
+    /// the first Segment's first stale definition. A merge's inputs wait for its output.
     fn plan_refresh(&self, m: &Manifest) -> (usize, Option<Work>) {
-        let mut stale = m.segments.iter().enumerate().flat_map(|(s, seg)| {
-            self.builders
-                .iter()
-                .enumerate()
-                .filter_map(move |(b, builder)| {
-                    let def = builder.definition_id();
-                    builder
-                        .is_stale(seg.indexes.iter().find(|i| i.definition_id == def))
-                        .then_some((s, b))
-                })
-        });
+        let merging = |seg: &SegmentInfo| {
+            self.merging
+                .as_ref()
+                .is_some_and(|g| g.inputs.contains(&seg.segment_id))
+        };
+        let segments = m.segments.iter().enumerate();
+        let mut stale = segments
+            .filter(|(_, seg)| !merging(seg))
+            .flat_map(|(s, seg)| {
+                self.builders
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(b, builder)| {
+                        let def = builder.definition_id();
+                        builder
+                            .is_stale(seg.indexes.iter().find(|i| i.definition_id == def))
+                            .then_some((s, b))
+                    })
+            });
         let first = stale.next();
         let count = first.map_or(0, |_| 1 + stale.count());
         (count, first.map(|(s, b)| Work::Refresh(s, b)))
@@ -972,14 +1099,14 @@ impl Deriver {
     /// Merges adjacent Segments into one of the next tier: a new Rowset of the live entries
     /// only (the PK directory names them current), and every definition rebuilt over it.
     fn merge(
-        &mut self,
+        &self,
         shared: &Shared,
         m: &Manifest,
         run: std::ops::Range<usize>,
+        id: u64,
     ) -> Result<Step, DerivedError> {
         let inputs = &m.segments[run];
         let (first, last) = (inputs[0].first_seq, inputs[inputs.len() - 1].last_seq);
-        let id = self.take_id();
         let segment = SegmentBuild {
             segment_id: id,
             rowset_id: id,
@@ -999,20 +1126,17 @@ impl Deriver {
         let mut dropped = 0;
         let origin = m.shard_id;
         let covered = m.segment_coverage();
-        // The directory lookups bound a merge: half the indexing cores free look them up, the
-        // other half build the definitions.
-        // shortcut: held for the whole merge, even while it only finishes; per batch once
-        // merges run beside builds.
-        let lookups = shared
-            .engine
-            .indexing
-            .try_take_up_to(self.config.cpu.indexing_cores() as usize / 2);
+        let half = self.config.cpu.indexing_cores() as usize / 2;
         let batch_bytes = (LOOKUP_BLOCKS * self.config.pack.block_target_max_bytes) as usize;
         let builds = self.feed(shared, builds, |feed| {
             let mut puts: Vec<(u64, Put)> = Vec::new();
             let mut bytes = 0;
             let mut resolve = |puts: &mut Vec<(u64, Put)>| -> Result<(), DerivedError> {
+                // The directory lookups bound a merge: up to half the indexing cores look a
+                // batch up, held only while they do.
+                let lookups = shared.engine.indexing.try_take_up_to(half);
                 let currents = current_keys(&shared.pk, puts, lookups.len())?;
+                drop(lookups);
                 for ((seq, put), current) in puts.drain(..).zip(currents) {
                     let key = DocKey {
                         origin_shard_id: origin,
@@ -1604,14 +1728,14 @@ impl Chunk {
 struct Control {
     paused: bool,
     stop: bool,
-    /// A step is running.
+    /// A step, or a merge beside the steps, is running.
     busy: bool,
 }
 
 /// Runs a [`Deriver`] on its own thread: steps back to back while there is work, polls every
 /// `projection.poll_interval` when idle, and waits `projection.backoff_interval` after a
-/// backoff or a failure. Dropping it stops the thread after the current step. Drop it before
-/// its Shard.
+/// backoff or a failure. A merge runs on a thread of its own, beside the steps. Dropping it
+/// stops the thread after the current step and merge. Drop it before its Shard.
 pub struct DerivedWorker {
     control: Arc<(Mutex<Control>, Condvar)>,
     /// Ends a wait for a share early, so pause and drop return promptly.
@@ -1625,6 +1749,7 @@ fn lock(m: &Mutex<Control>) -> std::sync::MutexGuard<'_, Control> {
 
 impl DerivedWorker {
     pub fn start(mut deriver: Deriver, config: &EngineConfig) -> Self {
+        deriver.beside = true;
         let control: Arc<(Mutex<Control>, Condvar)> = Arc::default();
         let wake = Arc::new(tokio::sync::Notify::new());
         let w = Arc::clone(&wake);
@@ -1648,7 +1773,9 @@ impl DerivedWorker {
                     if let Some(d) = wait.take() {
                         s = cv.wait_timeout(s, d).unwrap_or_else(|p| p.into_inner()).0;
                     }
-                    while s.paused && !s.stop {
+                    // A pause waits for the merge in flight: this thread joins it, not steps.
+                    let join_merge = s.paused && deriver.merging.is_some();
+                    while s.paused && !s.stop && !join_merge {
                         s = cv.wait(s).unwrap_or_else(|p| p.into_inner());
                     }
                     if s.stop {
@@ -1656,11 +1783,11 @@ impl DerivedWorker {
                     }
                     s.busy = true;
                     drop(s);
-                    let reservation = if std::mem::take(&mut queue_for_share) {
+                    let reservation = if !join_merge && std::mem::take(&mut queue_for_share) {
                         match deriver.pool.reserve_within(share, backoff, Some(&w)) {
                             Some(r) => Some(r),
                             None => {
-                                lock(state).busy = false;
+                                lock(state).busy = deriver.merging.is_some();
                                 cv.notify_all();
                                 queue_for_share = true;
                                 continue;
@@ -1671,8 +1798,14 @@ impl DerivedWorker {
                     };
                     // A panicking definition must not leave `busy` set (pause would hang) nor stop
                     // building for good: count it, back off and retry, as with any failure.
-                    let step = catch_unwind(AssertUnwindSafe(|| deriver.step_with(reservation)));
-                    lock(state).busy = false;
+                    let step = catch_unwind(AssertUnwindSafe(|| {
+                        if join_merge {
+                            deriver.reap(true).map(|()| Step::Idle)
+                        } else {
+                            deriver.step_with(reservation)
+                        }
+                    }));
+                    lock(state).busy = deriver.merging.is_some();
                     cv.notify_all();
                     let step = match step {
                         Ok(step) => step,
@@ -1698,6 +1831,7 @@ impl DerivedWorker {
                         Ok(
                             Step::Built { .. }
                             | Step::Merged { .. }
+                            | Step::Merging { .. }
                             | Step::Refreshed { .. }
                             | Step::Dropped { .. },
                         ) => {}
@@ -1719,11 +1853,13 @@ impl DerivedWorker {
         }
     }
 
-    /// Stops building after the step in progress, which this waits for.
+    /// Stops building after the step and merge in progress, which this waits for.
     pub fn pause(&self) {
         let (state, cv) = &*self.control;
         let mut s = lock(state);
         s.paused = true;
+        // An idle worker wakes to join a merge in flight.
+        cv.notify_all();
         // A wait for a share ends at once; a step in progress is waited for.
         self.wake.notify_one();
         while s.busy {

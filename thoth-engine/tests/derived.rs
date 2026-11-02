@@ -1042,6 +1042,43 @@ mod review {
     }
 
     #[test]
+    fn a_merge_runs_beside_the_builds_and_pause_waits_for_it() {
+        let h = harness_with(derived_config(2));
+        let shard = h.open_real();
+        // Declared first so it drops last: a failing assert lets the merge go before the worker
+        // is joined, instead of hanging.
+        let worker: Arc<DerivedWorker>;
+        let (blocking, entered, release) = BlockingBuilder::from_tier(1);
+        worker = Arc::new(DerivedWorker::start(
+            deriver(&h, &shard, vec![blocking]),
+            &h.config,
+        ));
+        ingest(&h, &shard, &upserting_batches(10));
+        ingest(&h, &shard, &upserting_batches(11));
+        entered.recv().unwrap(); // a merge began, and holds
+        ingest(&h, &shard, &upserting_batches(12));
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        eventually(
+            "the Pack sealed during the merge is built beside it",
+            || shard.pin().manifest().segment_coverage() == sealed,
+        );
+        let w = worker.clone();
+        let pause = std::thread::spawn(move || w.pause());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !pause.is_finished(),
+            "pause returned while a merge was running"
+        );
+        release.send(()).unwrap();
+        join_within(pause, "pause returns once the merge ends");
+        assert!(
+            shard.pin().manifest().segments.iter().any(|s| s.tier == 1),
+            "the merge published before pause returned"
+        );
+        drop(release);
+    }
+
+    #[test]
     fn pause_waits_for_the_step_in_progress() {
         let h = harness_with(derived_config(64));
         let shard = h.open_real();

@@ -322,11 +322,24 @@ pub fn check_rowsets(shard: &Shard, live_only_above_tier_0: bool) {
 pub struct BlockingBuilder {
     pub entered: Mutex<std::sync::mpsc::Sender<()>>,
     pub release: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// Builds of a lower tier go straight on.
+    pub min_tier: u32,
 }
 
 impl BlockingBuilder {
     /// The builder, a receiver told when a build begins, and a sender that lets it go on.
     pub fn new() -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        Self::from_tier(0)
+    }
+
+    /// The same, blocking only builds of `min_tier` and up: 1 blocks merges alone.
+    pub fn from_tier(
+        min_tier: u32,
+    ) -> (
         Arc<Self>,
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::Sender<()>,
@@ -337,6 +350,7 @@ impl BlockingBuilder {
             Arc::new(Self {
                 entered: Mutex::new(entered),
                 release: Mutex::new(release),
+                min_tier,
             }),
             entered_rx,
             release_tx,
@@ -350,8 +364,10 @@ impl SegmentIndexBuilder for BlockingBuilder {
     }
 
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
-        let _ = self.entered.lock().unwrap().send(());
-        let _ = self.release.lock().unwrap().recv();
+        if segment.tier >= self.min_tier {
+            let _ = self.entered.lock().unwrap().send(());
+            let _ = self.release.lock().unwrap().recv();
+        }
         Shared(RecordingBuilder::new(8)).begin(segment)
     }
 }
