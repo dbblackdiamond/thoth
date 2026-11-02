@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Runs one soak on the default budget (one Shard) and records what is needed to compare it
+# with another machine's run and find its bottlenecks: the bench's .csv/.svg/.log, the machine
+# and disk it ran on, iostat every 5 s, and two 30 s CPU profiles (Linux perf), one mid-ingest
+# and one once ingest has ended, while indexes and Delete jobs catch up. Leaves OUT.tgz.
+#
+# Usage, from the repository root: thoth-bench/scripts/soak-profile.sh OUT [DOCS]
+# OUT must be on the disk to measure (not tmpfs). perf needs kernel.perf_event_paranoid <= 1.
+set -uo pipefail
+out=${1:?usage: soak-profile.sh OUT [DOCS]}
+docs=${2:-10000000}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+printf 'docs: %s\nsettle_timeout: 2h\n' "$docs" >"$out/soak.yaml"
+
+{
+  git rev-parse HEAD
+  uname -a
+  lsb_release -ds
+  rustc -V
+  lscpu
+  free -g
+  lsblk -o NAME,MODEL,ROTA,SIZE,MOUNTPOINT
+  findmnt -T "$out"
+  df -h "$out"
+  sysctl kernel.perf_event_paranoid
+} >"$out/machine.txt" 2>&1
+
+# Line tables and frame pointers give perf whole stacks; the code is the same.
+RUSTFLAGS="-C force-frame-pointers=yes" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  cargo build --release -p thoth-bench || exit 1
+
+rm -rf "$out/data"
+iostat -dxmt 5 >"$out/iostat.log" 2>&1 &
+iostat=$!
+./target/release/thoth-bench --config thoth-bench/config/default.yaml --workload soak \
+  --workload-config "$out/soak.yaml" --data-dir "$out/data" \
+  --csv "$out/soak.csv" --plot "$out/soak.svg" 2>"$out/soak.log" &
+bench=$!
+
+# Profiles `name` for 30 s once the CSV's docs_acked column reaches `at`, 30 s later.
+profile() {
+  local name=$1 at=$2
+  until tail -1 "$out/soak.csv" 2>/dev/null | awk -F, -v at="$at" '$3 + 0 >= at {f = 1} END {exit !f}'; do
+    kill -0 "$bench" 2>/dev/null || return
+    sleep 5
+  done
+  sleep 30
+  perf record -F 499 -g -p "$bench" -o "$out/perf-$name.data" -- sleep 30 >/dev/null 2>&1
+}
+profile ingest $((docs / 3)) &
+profile settle "$docs" &
+
+status=0
+wait "$bench" || status=$?
+echo "exit=$status" >>"$out/soak.log"
+kill "$iostat" 2>/dev/null
+wait
+for f in "$out"/perf-*.data; do
+  [ -e "$f" ] && perf script -i "$f" 2>/dev/null | gzip >"${f%.data}.txt.gz"
+done
+rm -rf "$out/data"
+tar czf "$out.tgz" --exclude='*.data' -C "$(dirname "$out")" "$(basename "$out")"
+echo "$(date '+%F %T') exit=$status: $out.tgz"
+tail -2 "$out/soak.log"
