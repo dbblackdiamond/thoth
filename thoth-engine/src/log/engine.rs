@@ -12,6 +12,7 @@ use crate::config::{EngineConfig, Pool};
 use crate::cores::Cores;
 use crate::fs::Fs;
 use crate::telemetry::POOL_BYTES;
+use fjall::config::PartitioningPolicy;
 use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -157,16 +158,25 @@ impl EngineInner {
     pub fn register(self: &Arc<Self>, identity: ShardIdentity) -> Result<Slot, LogError> {
         let ops_memtable = self.config.memory.op_cache_bytes / 2;
         let pk_memtable = self.config.memory.memtable_bytes;
+        // Point gets on present keys (rewrites, merges) would otherwise load a table's whole
+        // filter and index block past L0/L1 through the small fjall cache: ~3.5k gets/s at
+        // 10M keys, against ~130k/s with partitions (thoth-ng-mj8). Fixed at keyspace creation.
+        let point_gets = || {
+            KeyspaceCreateOptions::default()
+                .max_memtable_size(pk_memtable)
+                .filter_block_partitioning_policy(PartitioningPolicy::all(true))
+                .index_block_partitioning_policy(PartitioningPolicy::all(true))
+        };
         let keyspaces = Keyspaces {
             ops: self.db.keyspace(&identity.keyspace_name("ops"), || {
                 KeyspaceCreateOptions::default().max_memtable_size(ops_memtable)
             })?,
-            pk: self.db.keyspace(&identity.keyspace_name("pk"), || {
-                KeyspaceCreateOptions::default().max_memtable_size(pk_memtable)
-            })?,
-            vis: self.db.keyspace(&identity.keyspace_name("vis"), || {
-                KeyspaceCreateOptions::default().max_memtable_size(pk_memtable)
-            })?,
+            pk: self
+                .db
+                .keyspace(&identity.keyspace_name("pk"), point_gets)?,
+            vis: self
+                .db
+                .keyspace(&identity.keyspace_name("vis"), point_gets)?,
         };
         let mut open = self.lock_open();
         if open.contains_key(&identity) {
