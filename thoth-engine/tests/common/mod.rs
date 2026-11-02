@@ -34,9 +34,9 @@ pub fn small_config() -> EngineConfig {
     config.compaction.interval = Duration::ZERO;
     config.visibility.interval = Duration::ZERO;
     // Tests step the Deriver by hand: Delete jobs read unindexed payloads at once, and each
-    // step builds one Pack.
+    // step builds one Pack on one thread.
     config.visibility.index_wait = Duration::ZERO;
-    config.segments.parallel_builds = 1;
+    config.cpu.max_indexing_cores = 1;
     config.validate().unwrap();
     config
 }

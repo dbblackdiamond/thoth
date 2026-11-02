@@ -1,6 +1,7 @@
 //! thoth storage engine.
 pub mod clock;
 pub mod config;
+pub mod cores;
 pub mod derived;
 pub mod fields;
 pub mod fs;

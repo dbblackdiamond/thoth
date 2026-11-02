@@ -422,15 +422,17 @@ impl Deriver {
         };
         let step = match work {
             Work::Build(first, last) => {
-                // Lagging: a thread per free worker share, up to `parallel_builds`, each
-                // building up to BUILDS_PER_THREAD of the next sealed Packs in this step; one
-                // thread builds one Pack, as there is no other to keep busy.
+                // Lagging: a thread per free indexing core and worker share, each building up
+                // to BUILDS_PER_THREAD of the next sealed Packs in this step; one thread builds
+                // one Pack, as there is no other to keep busy. The step's own thread builds
+                // whether or not a core is free.
+                let _own = shared.engine.indexing.try_take();
                 let mut shares = Vec::new();
-                while shares.len() + 1 < self.config.segments.parallel_builds as usize {
+                while let Some(core) = shared.engine.indexing.try_take() {
                     let Some(share) = self.pool.try_reserve(worker_bytes) else {
                         break;
                     };
-                    shares.push(share);
+                    shares.push((core, share));
                 }
                 let mut ranges = vec![(first, last)];
                 let queued = match shares.len() {
@@ -692,12 +694,76 @@ impl Deriver {
         Ok(out)
     }
 
-    /// The worker's reservation less its own buffers: the Rowset write buffer and one block's
-    /// compressed and raw copies (oversized blocks aside), plus, building from a Pack, the
+    /// Runs `read`, which hands every Put to the [`Feed`], and returns the builds once each
+    /// has had them all, in their order. Each build a free indexing core is left for runs on
+    /// a thread of its own; the others are fed inline on this one. A build that fails stops
+    /// taking Puts, and its error is returned once `read` has run.
+    fn feed(
+        &self,
+        shared: &Shared,
+        builds: Vec<Build>,
+        read: impl FnOnce(&mut Feed) -> Result<(), DerivedError>,
+    ) -> Result<Vec<Build>, DerivedError> {
+        // A lone build would leave this thread only reading: it builds inline.
+        let cores = match builds.len() {
+            0 | 1 => Vec::new(),
+            n => shared.engine.indexing.try_take_up_to(n),
+        };
+        std::thread::scope(|scope| {
+            let mut feed = Feed {
+                inline: Vec::new(),
+                threads: Vec::new(),
+                batch: Vec::new(),
+                bytes: 0,
+                batch_bytes: self.config.pack.block_target_max_bytes as usize,
+            };
+            let mut joins = Vec::new();
+            let mut cores = cores.into_iter();
+            for (i, mut b) in builds.into_iter().enumerate() {
+                let Some(core) = cores.next() else {
+                    feed.inline.push((i, b));
+                    continue;
+                };
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(1);
+                feed.threads.push(tx);
+                let join = std::thread::Builder::new()
+                    .name("thoth-derived".into())
+                    .spawn_scoped(scope, move || {
+                        let _core = core;
+                        for batch in rx {
+                            for (ordinal, key, put) in batch.iter() {
+                                b.add(*ordinal, *key, put)?;
+                            }
+                        }
+                        Ok(b)
+                    })
+                    .expect("spawn a derived build thread");
+                joins.push((i, join));
+            }
+            let read = read(&mut feed).and_then(|()| feed.flush());
+            let inline = std::mem::take(&mut feed.inline);
+            drop(feed); // hangs up: the threads finish their last batch
+            let mut built: Vec<(usize, Result<Build, DerivedError>)> =
+                inline.into_iter().map(|(i, b)| (i, Ok(b))).collect();
+            for (i, join) in joins {
+                match join.join() {
+                    Ok(b) => built.push((i, b)),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            read?;
+            built.sort_by_key(|&(i, _)| i);
+            built.into_iter().map(|(_, b)| b).collect()
+        })
+    }
+
+    /// The worker's reservation less its own buffers: the Rowset write buffer, one block's
+    /// compressed and raw copies (oversized blocks aside), the batches fed to builds on threads
+    /// of their own (`feed`) and a merge's Puts being looked up, plus, building from a Pack, the
     /// Projection chunk and its encoding; split equally among the builders, which run together.
     fn builder_memory(&self, projecting: bool) -> u64 {
         let c = &self.config;
-        let own = 3 * c.pack.block_target_max_bytes
+        let own = (3 + FED_BATCHES + LOOKUP_BLOCKS) * c.pack.block_target_max_bytes
             + if projecting {
                 2 * c.projection.chunk_bytes
             } else {
@@ -817,31 +883,31 @@ impl Deriver {
             id,
             self.files.read_chunk,
         )?;
-        let mut builds = self.begin_builds(&segment)?;
+        let builds = self.begin_builds(&segment)?;
         let mut chunks = Vec::new();
         let mut chunk = Chunk::new(first, id);
         let origin = m.shard_id;
         let chunk_bytes = self.config.projection.chunk_bytes as usize;
-        self.read_range(shared, m, first, last, |r| {
-            let RecordBody::Put(put) = &r.body else {
-                return Ok(());
-            };
-            let key = DocKey {
-                origin_shard_id: origin,
-                put_seq: r.seq,
-            };
-            let ordinal = rowset.push(key)?;
-            for b in &mut builds {
-                b.add(ordinal, key, put)?;
-            }
-            chunk.add(self, m, r.seq, put)?;
-            // shortcut: checked after each Put, so one record's columns can overshoot the
-            // chunk (thoth-ng-ds2.29).
-            if chunk.bytes >= chunk_bytes {
-                let full = std::mem::replace(&mut chunk, Chunk::new(r.seq + 1, id));
-                chunks.push(full.write(self, &mut staging, r.seq)?);
-            }
-            Ok(())
+        let builds = self.feed(shared, builds, |feed| {
+            self.read_range(shared, m, first, last, |r| {
+                let RecordBody::Put(put) = &r.body else {
+                    return Ok(());
+                };
+                let key = DocKey {
+                    origin_shard_id: origin,
+                    put_seq: r.seq,
+                };
+                let ordinal = rowset.push(key)?;
+                feed.add(ordinal, key, put)?;
+                chunk.add(self, m, r.seq, put)?;
+                // shortcut: checked after each Put, so one record's columns can overshoot the
+                // chunk (thoth-ng-ds2.29).
+                if chunk.bytes >= chunk_bytes {
+                    let full = std::mem::replace(&mut chunk, Chunk::new(r.seq + 1, id));
+                    chunks.push(full.write(self, &mut staging, r.seq)?);
+                }
+                Ok(())
+            })
         })?;
         if chunk.first_seq <= last {
             chunks.push(chunk.write(self, &mut staging, last)?);
@@ -929,37 +995,62 @@ impl Deriver {
             id,
             self.files.read_chunk,
         )?;
-        let mut builds = self.begin_builds(&segment)?;
+        let builds = self.begin_builds(&segment)?;
         let mut dropped = 0;
         let origin = m.shard_id;
         let covered = m.segment_coverage();
-        self.read_range(shared, m, first, last, |r| {
-            let RecordBody::Put(put) = &r.body else {
-                return Ok(());
+        // The directory lookups bound a merge: half the indexing cores free look them up, the
+        // other half build the definitions.
+        // shortcut: held for the whole merge, even while it only finishes; per batch once
+        // merges run beside builds.
+        let lookups = shared
+            .engine
+            .indexing
+            .try_take_up_to(self.config.cpu.indexing_cores() as usize / 2);
+        let batch_bytes = (LOOKUP_BLOCKS * self.config.pack.block_target_max_bytes) as usize;
+        let builds = self.feed(shared, builds, |feed| {
+            let mut puts: Vec<(u64, Put)> = Vec::new();
+            let mut bytes = 0;
+            let mut resolve = |puts: &mut Vec<(u64, Put)>| -> Result<(), DerivedError> {
+                let currents = current_keys(&shared.pk, puts, lookups.len())?;
+                for ((seq, put), current) in puts.drain(..).zip(currents) {
+                    let key = DocKey {
+                        origin_shard_id: origin,
+                        put_seq: seq,
+                    };
+                    // A Revision the PK directory no longer names is dead for good: a later Put
+                    // gets a new DocKey, and the mutation that killed it was committed before the
+                    // directory applied it. Drop it only once no search can need it: when the key
+                    // is deleted, or when its current Revision is inside a Segment already. A
+                    // successor still beyond the Segments (active log, or a sealed range not
+                    // built yet) keeps it, so every live key keeps a Revision in some Segment; a
+                    // later merge drops it.
+                    let keep = match current {
+                        Some(current) => current == key || current.put_seq > covered,
+                        None => false,
+                    };
+                    if !keep {
+                        dropped += 1;
+                        continue;
+                    }
+                    let ordinal = rowset.push(key)?;
+                    feed.add(ordinal, key, &put)?;
+                }
+                Ok(())
             };
-            let key = DocKey {
-                origin_shard_id: origin,
-                put_seq: r.seq,
-            };
-            // A Revision the PK directory no longer names is dead for good: a later Put gets a
-            // new DocKey, and the mutation that killed it was committed before the directory
-            // applied it. Drop it only once no search can need it: when the key is deleted, or
-            // when its current Revision is inside a Segment already. A successor still beyond
-            // the Segments (active log, or a sealed range not built yet) keeps it, so every
-            // live key keeps a Revision in some Segment; a later merge drops it.
-            let keep = match shared.pk.get(&put.pk)? {
-                Some(current) => current == key || current.put_seq > covered,
-                None => false,
-            };
-            if !keep {
-                dropped += 1;
-                return Ok(());
-            }
-            let ordinal = rowset.push(key)?;
-            for b in &mut builds {
-                b.add(ordinal, key, put)?;
-            }
-            Ok(())
+            self.read_range(shared, m, first, last, |r| {
+                let RecordBody::Put(put) = &r.body else {
+                    return Ok(());
+                };
+                bytes += put_bytes(put);
+                puts.push((r.seq, put.clone()));
+                if bytes >= batch_bytes {
+                    bytes = 0;
+                    resolve(&mut puts)?;
+                }
+                Ok(())
+            })?;
+            resolve(&mut puts)
         })?;
         let doc_keys = rowset.finish(last)?;
         let indexes = self.finish_builds(builds, &mut staging, &segment, None)?;
@@ -1259,6 +1350,100 @@ impl Build {
                 definition_id,
                 error,
             })
+    }
+}
+
+/// Puts batched for the builds on threads of their own, about one block's worth each.
+type Batch = Arc<Vec<(u32, DocKey, Put)>>;
+
+/// Batches alive at once while builds are fed on threads: one filling, and per thread one
+/// queued and one being built from, the same batch for every thread.
+const FED_BATCHES: u64 = 3;
+
+/// Puts a merge looks up in the PK directory at once, in blocks' worth of bytes.
+const LOOKUP_BLOCKS: u64 = 4;
+
+/// A Put's bytes held in memory, as batches count them.
+fn put_bytes(put: &Put) -> usize {
+    put.pk.len()
+        + put.payload.len()
+        + put
+            .vectors
+            .iter()
+            .map(|v| 4 * v.values.len())
+            .sum::<usize>()
+}
+
+/// The PK directory's current DocKey for each Put's key, in order: the lookups split between
+/// this thread and `threads` more.
+fn current_keys(
+    pk: &crate::log::pk::PkDirectory,
+    puts: &[(u64, Put)],
+    threads: usize,
+) -> Result<Vec<Option<DocKey>>, DerivedError> {
+    let look = |part: &[(u64, Put)]| -> Result<Vec<Option<DocKey>>, DerivedError> {
+        part.iter().map(|(_, p)| Ok(pk.get(&p.pk)?)).collect()
+    };
+    if threads == 0 || puts.len() < 2 {
+        return look(puts);
+    }
+    std::thread::scope(|scope| {
+        let mut parts = puts.chunks(puts.len().div_ceil(threads + 1));
+        let own = parts.next().unwrap_or_default();
+        let joins: Vec<_> = parts
+            .map(|part| {
+                std::thread::Builder::new()
+                    .name("thoth-derived".into())
+                    .spawn_scoped(scope, move || look(part))
+                    .expect("spawn a derived lookup thread")
+            })
+            .collect();
+        let mut out = look(own)?;
+        for join in joins {
+            match join.join() {
+                Ok(part) => out.extend(part?),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Hands a Segment's Puts to its builds: inline to some, batched to the threads of others.
+struct Feed {
+    inline: Vec<(usize, Build)>,
+    threads: Vec<std::sync::mpsc::SyncSender<Batch>>,
+    batch: Vec<(u32, DocKey, Put)>,
+    bytes: usize,
+    batch_bytes: usize,
+}
+
+impl Feed {
+    fn add(&mut self, ordinal: u32, key: DocKey, put: &Put) -> Result<(), DerivedError> {
+        for (_, b) in &mut self.inline {
+            b.add(ordinal, key, put)?;
+        }
+        if self.threads.is_empty() {
+            return Ok(());
+        }
+        self.bytes += put_bytes(put);
+        self.batch.push((ordinal, key, put.clone()));
+        if self.bytes >= self.batch_bytes {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DerivedError> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let batch = Arc::new(std::mem::take(&mut self.batch));
+        self.bytes = 0;
+        // A thread whose build failed has hung up; its error comes back when it is joined.
+        self.threads
+            .retain(|tx| tx.send(Arc::clone(&batch)).is_ok());
+        Ok(())
     }
 }
 

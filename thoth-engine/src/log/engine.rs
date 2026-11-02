@@ -9,6 +9,7 @@ use super::read::Caches;
 use super::{LogError, Shard, ShardIdentity};
 use crate::clock::Clock;
 use crate::config::{EngineConfig, Pool};
+use crate::cores::Cores;
 use crate::fs::Fs;
 use crate::telemetry::POOL_BYTES;
 use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
@@ -49,6 +50,10 @@ pub(crate) struct EngineInner {
     pub compaction: Arc<CompactionPool>,
     /// The index-build pool every Shard's derived worker and backfill reserves from.
     pub index_build: Budget,
+    /// Cores every Shard's derived worker builds on together (`cpu.max_indexing_cores`).
+    pub indexing: Cores,
+    /// Cores searches run on together (`cpu.max_searching_cores`).
+    pub searching: Cores,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
     stalled: Mutex<f64>,
     /// Most frozen PK memtables seen engine-wide right after a batch.
@@ -91,6 +96,8 @@ impl Engine {
                     Pool::IndexBuild.budget_bytes(&config),
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::IndexBuild.name()),
                 ),
+                indexing: Cores::new(config.cpu.indexing_cores(), "indexing"),
+                searching: Cores::new(config.cpu.searching_cores(), "searching"),
                 config,
                 db,
                 open: Mutex::default(),

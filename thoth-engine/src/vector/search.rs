@@ -205,6 +205,7 @@ pub(super) fn search(
             "the view is of another Shard than the index".into(),
         ));
     }
+    let _turn = view.turn();
     let metric = d.def.metric;
     let q = (query.len() == d.def.dims as usize)
         .then(|| metric.prepare(query))

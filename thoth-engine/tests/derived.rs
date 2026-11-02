@@ -822,9 +822,10 @@ mod review {
         let mut d = deriver(&h, &shard, vec![Arc::new(Shared(b.clone()))]);
         until_idle(&mut d);
         let c = &h.config;
-        // The Rowset write buffer and a block's compressed and raw copies, plus the Projection
-        // chunk and its encoding while building from a Pack.
-        let own = 3 * c.pack.block_target_max_bytes;
+        // The Rowset write buffer, a block's compressed and raw copies, three batches fed to
+        // definitions on threads of their own and four blocks' worth of Puts a merge looks up,
+        // plus the Projection chunk and its encoding while building from a Pack.
+        let own = 10 * c.pack.block_target_max_bytes;
         let worker = c.memory.index_build_worker_bytes;
         let builds = b.builds.lock().unwrap();
         assert!(builds.iter().any(|x| x.tier > 0));
@@ -1163,7 +1164,7 @@ fn a_standalone_pool_reports_apart_from_the_engines() {
 }
 
 /// A lagging Shard builds several sealed Packs' Segments in one step: a thread per free worker
-/// share of the index-build pool up to `segments.parallel_builds`, each taking the next Pack as
+/// share of the index-build pool and indexing core (`cpu.max_indexing_cores`), each taking the next Pack as
 /// it finishes one, four per thread a step, published in Seq order; each Segment is what
 /// building it alone gives (ds2.51, ds2.54).
 #[test]
@@ -1171,7 +1172,7 @@ fn a_lagging_shard_builds_a_segment_per_free_worker_share_in_one_step() {
     let mut c = derived_config(64);
     c.memory.engine_budget_bytes = 2 << 30;
     c.memory.index_build_workers = 4;
-    c.segments.parallel_builds = 2;
+    c.cpu.max_indexing_cores = 2;
     c.validate().unwrap();
     let worker = c.memory.index_build_worker_bytes;
     let h = harness_with(c);
@@ -1235,7 +1236,7 @@ fn a_failed_parallel_build_publishes_only_the_segments_before_it() {
     let mut c = derived_config(64);
     c.memory.engine_budget_bytes = 2 << 30;
     c.memory.index_build_workers = 4;
-    c.segments.parallel_builds = 4;
+    c.cpu.max_indexing_cores = 4;
     c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open_real();
@@ -1276,5 +1277,80 @@ fn a_failed_parallel_build_publishes_only_the_segments_before_it() {
     }
     until_idle(&mut d);
     check_projections(&shard);
+    check_rowsets(&shard, true);
+}
+
+/// With indexing cores free, each definition of a Segment build or merge runs on a thread of
+/// its own, fed the Rowset entries the step's thread reads, and sees exactly them, a merge's
+/// PK lookups split over threads too; one failing there fails the step, and the next step
+/// builds it again.
+#[test]
+fn each_definition_builds_on_a_thread_of_its_own_while_cores_are_free() {
+    let mut c = derived_config(4);
+    c.memory.index_build_workers = 1; // one Pack a step: the cores go to the definitions
+                                      // A build's own thread or a merge's two lookup threads, and one per definition.
+    c.cpu.max_indexing_cores = 5;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    // 64 keys over 100 Puts, the last 36 rewriting keys 20..56: the merges keep live
+    // Revisions from the start of their ranges on.
+    let mut batches = upserting_batches(100);
+    for (i, b) in batches.iter_mut().enumerate() {
+        if let Mutation::Put { pk, .. } = &mut b[0] {
+            *pk = if i < 64 { i } else { i - 44 } as u8;
+        }
+    }
+    ingest(&h, &shard, &batches);
+    let defs: Vec<_> = (1..=3).map(RecordingBuilder::new).collect();
+    let mut d = deriver(
+        &h,
+        &shard,
+        defs.iter()
+            .map(|b| Arc::new(Shared(b.clone())) as Arc<dyn SegmentIndexBuilder>)
+            .collect(),
+    );
+    defs[1]
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    match d.step() {
+        Err(thoth_engine::derived::DerivedError::IndexBuild { definition_id, .. }) => {
+            assert_eq!(definition_id, 2)
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(shard.pin().manifest().segments.is_empty());
+    let steps = until_idle(&mut d);
+    assert!(
+        steps.iter().any(|s| matches!(s, Step::Merged { .. })),
+        "{steps:?}"
+    );
+    let me = std::thread::current().id();
+    let mut seen = std::collections::HashSet::new();
+    for b in &defs {
+        let threads = b.threads.lock().unwrap();
+        assert!(!threads.contains(&me), "definition {} built inline", b.id);
+        seen.extend(threads.iter().copied());
+    }
+    assert!(seen.len() >= 3, "{} threads", seen.len());
+    let pin = shard.pin();
+    let m = pin.manifest();
+    let files = shard.derived_files();
+    for s in &m.segments {
+        let rowset = m
+            .rowsets
+            .iter()
+            .find(|r| r.rowset_id == s.rowset_id)
+            .unwrap();
+        let keys = files.rowset(rowset).unwrap().doc_keys().unwrap();
+        for b in &defs {
+            let builds = b.builds.lock().unwrap();
+            let built = builds
+                .iter()
+                .find(|x| x.segment_id == s.segment_id)
+                .unwrap();
+            assert_eq!(built.doc_keys, keys, "definition {} on {s:?}", b.id);
+        }
+    }
     check_rowsets(&shard, true);
 }

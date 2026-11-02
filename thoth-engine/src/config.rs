@@ -25,6 +25,7 @@ pub struct EngineConfig {
     pub manifest: ManifestConfig,
     pub compaction: CompactionConfig,
     pub segments: SegmentConfig,
+    pub cpu: CpuConfig,
     pub projection: ProjectionConfig,
     pub visibility: VisibilityConfig,
     pub vector: VectorConfig,
@@ -218,10 +219,6 @@ pub struct SegmentConfig {
     /// definition instead, so a Codebook change is not starved by sustained ingest. A step
     /// building several Packs counts each.
     pub refresh_every_steps: u32,
-    /// Threads a lagging derived worker builds sealed Packs on, each holding its own
-    /// `memory.index_build_worker_bytes` share of the pool: fewer when fewer shares are free.
-    /// With two or more, a step queues four Packs per thread.
-    pub parallel_builds: u32,
 }
 
 impl Default for SegmentConfig {
@@ -231,8 +228,36 @@ impl Default for SegmentConfig {
             max_rowset_doc_keys: limits::MAX_ROWSET_DOC_KEYS,
             max_segments_per_shard: 64,
             refresh_every_steps: 4,
-            parallel_builds: 4,
         }
+    }
+}
+
+/// The Engine's CPU split between building indexes and serving searches.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CpuConfig {
+    /// Threads every Shard's derived worker together builds Segments on: each lagging Pack
+    /// built at once, and each definition built on its own thread beside it. Zero is half the
+    /// machine's cores. A Shard's worker always builds on its own thread.
+    pub max_indexing_cores: u32,
+    /// Searches the Engine runs at once; more wait their turn. Zero is half the machine's cores.
+    pub max_searching_cores: u32,
+}
+
+impl CpuConfig {
+    pub fn indexing_cores(&self) -> u32 {
+        or_half_the_cores(self.max_indexing_cores)
+    }
+
+    pub fn searching_cores(&self) -> u32 {
+        or_half_the_cores(self.max_searching_cores)
+    }
+}
+
+fn or_half_the_cores(cores: u32) -> u32 {
+    match cores {
+        0 => std::thread::available_parallelism().map_or(1, |n| (n.get() as u32 / 2).max(1)),
+        n => n,
     }
 }
 
@@ -294,7 +319,8 @@ pub struct VisibilityConfig {
     /// After an apply step that caught up with the log, the Shard's background worker lets
     /// this much more gather before the next, so a step's flushes serve more records (on
     /// macOS each is a full flush that holds up the log's commits). A delete or an upsert's
-    /// predecessor leaves Snapshot search up to this much later. Zero steps at once.
+    /// predecessor leaves Snapshot search up to this much later. A quiet log with a Delete job
+    /// pending does not wait: the job resolves next. Zero steps at once.
     #[serde(with = "humantime_serde")]
     pub apply_interval: Duration,
 }
@@ -732,7 +758,6 @@ impl EngineConfig {
             seg.refresh_every_steps.into(),
             "segments.refresh_every_steps",
         )?;
-        positive(seg.parallel_builds.into(), "segments.parallel_builds")?;
         let vis = &self.visibility;
         require(
             vis.consolidate_at_runs >= 2,

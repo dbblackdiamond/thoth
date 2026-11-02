@@ -34,7 +34,7 @@ fn template() -> Harness {
     let mut c = search_config(3);
     // A small build share, so builds and the merge spill runs: cuts land inside spills too.
     c.projection.chunk_bytes =
-        (c.memory.index_build_worker_bytes - 3 * c.pack.block_target_max_bytes - 8192) / 2;
+        (c.memory.index_build_worker_bytes - 10 * c.pack.block_target_max_bytes - 8192) / 2;
     c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open(unsynced_fs());

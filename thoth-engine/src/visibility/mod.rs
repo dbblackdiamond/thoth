@@ -968,6 +968,13 @@ fn lock(m: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+fn jobs_pending(h: &ShardHandle) -> bool {
+    h.shared
+        .manifests
+        .current()
+        .is_some_and(|m| !m.visibility.pending_jobs.is_empty())
+}
+
 /// The Shard's own visibility worker: steps back to back while there is work and polls every
 /// `visibility.interval` when idle; after an apply step that caught up with the log it waits
 /// `visibility.apply_interval`, so steps under ingest batch their flushes. After a failure or a panic it reopens the worker (its
@@ -1013,8 +1020,13 @@ pub(crate) fn background(
                 wait = match step {
                     VisibilityStep::Idle | VisibilityStep::Waiting { .. } => interval,
                     // Caught up with the log: let more gather, so the next step's flushes
-                    // serve more records. A full step leaves a backlog: no wait.
-                    VisibilityStep::Applied { through } if through < from + step_records => {
+                    // serve more records. A full step leaves a backlog: no wait. Nor does a
+                    // quiet log with a Delete job pending, resolved next, else each job would
+                    // cost a wait.
+                    VisibilityStep::Applied { through }
+                        if through < from + step_records
+                            && (h.shared.committed_seq() > through || !jobs_pending(h)) =>
+                    {
                         apply_interval
                     }
                     _ => Duration::ZERO,

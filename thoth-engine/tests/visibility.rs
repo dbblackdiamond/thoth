@@ -1529,6 +1529,40 @@ fn visibility_steps_read_the_active_log_from_their_own_records() {
     );
 }
 
+/// On a quiet log the Shard's own worker resolves pending Delete jobs one after another: the
+/// records a job appends do not make it wait `visibility.apply_interval` before the next.
+#[test]
+fn the_shards_worker_resolves_pending_delete_jobs_without_waiting_between_them() {
+    let mut c = config();
+    c.visibility.interval = std::time::Duration::from_millis(1);
+    c.visibility.apply_interval = std::time::Duration::from_secs(2);
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    for i in 0..8 {
+        let pk = format!("pk-{i}");
+        append(&shard, &pk, vec![doc(&pk, "red")]).unwrap();
+    }
+    let committed = shard.committed_seq();
+    eventually("the worker catches up", || {
+        shard.pin().manifest().derived_checkpoints.visibility_seq >= committed
+    });
+    let started = std::time::Instant::now();
+    for job in 1..=8 {
+        block_on(submit_delete_job(&shard, &h.config, job, &red())).unwrap();
+    }
+    eventually("every job completes", || {
+        shard.pin().manifest().visibility.pending_jobs.is_empty()
+    });
+    // A step that sees the next submission commit still waits: a few such, not one per job.
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "8 jobs took {took:?}, as if each waited the 2 s apply_interval"
+    );
+    assert!(shard.get(b"pk-0").unwrap().is_none());
+}
+
 /// Under continuous appends, the Shard's own worker lets `visibility.apply_interval` of log
 /// gather after a step that caught up, instead of stepping after every commit, so its
 /// flushes stay few; once appends stop it catches up and excludes every deleted Revision.
