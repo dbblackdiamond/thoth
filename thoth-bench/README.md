@@ -106,7 +106,8 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
   the upper envelope (the peak in each eighth of the ticks), so a sawtooth with level peaks
   passes. The LRU caches fill to their budgets by design and are judged by their cap only;
 - the median per-tick `get` p99 of the last quarter of ticks is at most
-  `criteria.max_get_p99_growth` times that of the second quarter.
+  `criteria.max_get_p99_growth` times that of the second quarter, or of `criteria.get_p99_floor_s`
+  if that is higher, so growth within sub-millisecond latencies passes.
 
 The commit p99 (per tick, of each writer's appends) is reported, not judged: compare it, and the
 stall, across `shards` (thoth-ng-ds2.16).
@@ -136,6 +137,7 @@ criteria:
   rss_slack_bytes: 0
   max_slope_fraction: 0.05
   max_get_p99_growth: 2.0
+  get_p99_floor_s: 0.001
 ```
 
 Run the gate at each budget, in release mode, on an empty data directory:
