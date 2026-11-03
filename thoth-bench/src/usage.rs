@@ -286,6 +286,9 @@ impl FsFile for CountingFile {
         FsIo::add(&self.io.read, buf.len());
         Ok(())
     }
+    fn will_need(&self, offset: u64, len: u64) {
+        self.inner.will_need(offset, len)
+    }
     fn set_len(&mut self, len: u64) -> Result<(), FsError> {
         self.inner.set_len(len)
     }

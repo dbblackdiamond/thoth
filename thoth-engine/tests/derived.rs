@@ -822,10 +822,10 @@ mod review {
         let mut d = deriver(&h, &shard, vec![Arc::new(Shared(b.clone()))]);
         until_idle(&mut d);
         let c = &h.config;
-        // The Rowset write buffer, a block's compressed and raw copies, three batches fed to
-        // definitions on threads of their own and four blocks' worth of Puts a merge looks up,
-        // plus the Projection chunk and its encoding while building from a Pack.
-        let own = 10 * c.pack.block_target_max_bytes;
+        // The Rowset write buffer, a block's compressed and raw copies, six batches of four
+        // blocks fed to definitions on threads of their own and four blocks' worth of Puts a
+        // merge looks up, plus the Projection chunk and its encoding while building from a Pack.
+        let own = 31 * c.pack.block_target_max_bytes;
         let worker = c.memory.index_build_worker_bytes;
         let builds = b.builds.lock().unwrap();
         assert!(builds.iter().any(|x| x.tier > 0));
@@ -1424,5 +1424,55 @@ fn a_build_that_wants_no_thread_is_fed_inline_and_leaves_the_free_core_to_one_th
     assert!(
         !threads.is_empty() && !threads.contains(&me),
         "the core the cheap one left goes to the other"
+    );
+}
+
+/// A build hints each Pack's blocks to the OS before it reads them, window after window, so its
+/// reading thread seldom waits on the disk: only a Pack's header and footer, read as it opens,
+/// are read unhinted (thoth-ng-0q4).
+#[test]
+fn a_build_hints_every_pack_block_to_the_os_before_reading_it() {
+    let mut c = small_config();
+    c.log.seal_size_bytes = 64 << 20;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let fs = Arc::new(ReadCountingFs::default());
+    let shard = h.open(fs.clone());
+    // 20 MiB of incompressible payloads in one Pack: past two read-ahead windows.
+    let mut x = 1u64;
+    for i in 0..20 {
+        let puts = (0..8)
+            .map(|j| {
+                let bytes = (0..128 * 1024)
+                    .map(|_| {
+                        x = x
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        (x >> 56) as u8
+                    })
+                    .collect();
+                RecordBody::Put(Put {
+                    pk: format!("k{i}-{j}").into_bytes(),
+                    vectors: vec![],
+                    payload_encoding: PayloadEncoding::Cbor,
+                    payload: encode_payload(&[(1, Value::Bytes(bytes))]),
+                })
+            })
+            .collect();
+        append(&shard, &format!("op-{i}"), puts).unwrap();
+    }
+    seal_now(&h, &shard);
+    assert_eq!(shard.packs().len(), 1);
+    let mut d = deriver(&h, &shard, Vec::new());
+    until_idle(&mut d);
+    assert!(
+        fs.bytes_read_under(&h.root.join("docs/segments")) > 20 << 20,
+        "the build read the Pack"
+    );
+    let opens = fs.opens("pack");
+    assert!(opens >= 1);
+    assert_eq!(
+        fs.unhinted_bytes("pack"),
+        opens * (thoth_format::FileHeader::LEN + thoth_format::SealFooter::LEN) as u64
     );
 }

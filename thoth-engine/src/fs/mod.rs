@@ -91,6 +91,10 @@ pub trait FsFile: Send + Sync {
     fn append(&mut self, buf: &[u8]) -> Result<(), FsError>;
     /// Fills all of `buf` from `offset`; reading past the end is `UnexpectedEof`.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError>;
+    /// Hints that `len` bytes from `offset` will be read soon, so the OS can start reading them
+    /// in the background. Only a hint: it never fails, and a filesystem may ignore it. A
+    /// wrapping filesystem passes it on.
+    fn will_need(&self, _offset: u64, _len: u64) {}
     fn set_len(&mut self, len: u64) -> Result<(), FsError>;
     /// Flushes data to stable storage (`F_FULLFSYNC` on macOS, `fdatasync` on Linux).
     /// After one failure every later sync of the file returns [`FsError::SyncPoisoned`].

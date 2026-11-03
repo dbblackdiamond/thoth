@@ -118,6 +118,26 @@ impl FsFile for RealFile {
         Ok(self.file.read_exact_at(buf, offset)?)
     }
 
+    /// `posix_fadvise(WILLNEED)`: the kernel queues the reads and returns. Elsewhere a no-op.
+    #[cfg(target_os = "linux")]
+    fn will_need(&self, offset: u64, len: u64) {
+        use std::os::fd::AsRawFd;
+        let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+        else {
+            return;
+        };
+        // SAFETY: a syscall on a descriptor this file owns; it touches none of our memory. A
+        // failure only loses the hint.
+        unsafe {
+            libc::posix_fadvise(
+                self.file.as_raw_fd(),
+                offset,
+                len,
+                libc::POSIX_FADV_WILLNEED,
+            )
+        };
+    }
+
     fn set_len(&mut self, len: u64) -> Result<(), FsError> {
         let result = self.file.set_len(len);
         self.resync_len(result)?;

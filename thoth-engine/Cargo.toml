@@ -28,6 +28,9 @@ lz4_flex.workspace = true
 zstd.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [features]
 # Test-only API that bypasses ingest validation; never enable outside tests.
 test-util = []

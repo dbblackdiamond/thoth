@@ -214,6 +214,8 @@ pub struct Deriver {
     /// else a step merges inline.
     beside: bool,
     merging: Option<Merging>,
+    /// Bytes per batch fed to a build on a thread of its own, and batches queued per thread.
+    fed: (usize, usize),
 }
 
 /// A merge running beside the steps, and what they leave alone until it ends.
@@ -351,6 +353,10 @@ impl Deriver {
             })?;
             metrics.rollbacks.increment(1);
         }
+        let fed = (
+            (FED_BATCH_BLOCKS * config.pack.block_target_max_bytes) as usize,
+            FED_QUEUE,
+        );
         Ok(Self {
             shared: Arc::downgrade(shard.shared()),
             files,
@@ -364,6 +370,7 @@ impl Deriver {
             next_id,
             since_refresh: 0,
             refresh_failed: false,
+            fed,
             metrics,
             beside: false,
             merging: None,
@@ -388,6 +395,7 @@ impl Deriver {
             metrics: self.metrics.clone(),
             beside: false,
             merging: None,
+            fed: self.fed,
         }
     }
 
@@ -445,6 +453,15 @@ impl Deriver {
             Ok(merged) => merged.map(drop),
             Err(panic) => std::panic::resume_unwind(panic),
         }
+    }
+
+    /// Feeds builds on threads of their own batches of `bytes` (one Put each at 0), `queue` of
+    /// them queued per thread, in place of the sizes `builder_memory` counts: for tests that
+    /// the hand-off never changes what a build writes.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn set_fed_batches(&mut self, bytes: usize, queue: usize) {
+        self.fed = (bytes, queue);
     }
 
     /// Builds the next sealed range, or merges one tier, or reports idle or a backoff.
@@ -859,7 +876,7 @@ impl Deriver {
                 threads: Vec::new(),
                 batch: Vec::new(),
                 bytes: 0,
-                batch_bytes: self.config.pack.block_target_max_bytes as usize,
+                batch_bytes: self.fed.0,
             };
             let mut joins = Vec::new();
             let mut cores = cores.into_iter();
@@ -869,7 +886,7 @@ impl Deriver {
                     feed.inline.push((i, b));
                     continue;
                 };
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(1);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(self.fed.1);
                 feed.threads.push(tx);
                 let join = std::thread::Builder::new()
                     .name("thoth-derived".into())
@@ -908,7 +925,8 @@ impl Deriver {
     /// Projection chunk and its encoding; split equally among the builders, which run together.
     fn builder_memory(&self, projecting: bool) -> u64 {
         let c = &self.config;
-        let own = (3 + FED_BATCHES + LOOKUP_BLOCKS) * c.pack.block_target_max_bytes
+        let own = (3 + FED_BATCHES * FED_BATCH_BLOCKS + LOOKUP_BLOCKS)
+            * c.pack.block_target_max_bytes
             + if projecting {
                 2 * c.projection.chunk_bytes
             } else {
@@ -1493,12 +1511,20 @@ impl Build {
     }
 }
 
-/// Puts batched for the builds on threads of their own, about one block's worth each.
+/// Puts batched for the builds on threads of their own, about `FED_BATCH_BLOCKS` blocks' worth
+/// each.
 type Batch = Arc<Vec<(u32, DocKey, Put)>>;
 
-/// Batches alive at once while builds are fed on threads: one filling, and per thread one
-/// queued and one being built from, the same batch for every thread.
-const FED_BATCHES: u64 = 3;
+/// A fed batch's size in blocks, and how many batches queue for each build thread: enough
+/// that the reading thread reads on through a text build's analysis pauses, and the build
+/// builds on through the reader's chunk writes and page reads (thoth-ng-0q4: a queue of one
+/// 256 KiB batch left each waiting on the other a third of the time).
+const FED_BATCH_BLOCKS: u64 = 4;
+const FED_QUEUE: usize = 4;
+
+/// Batches alive at once while builds are fed on threads: one filling, and per thread
+/// `FED_QUEUE` queued and one being built from, the same batches for every thread.
+const FED_BATCHES: u64 = FED_QUEUE as u64 + 2;
 
 /// Puts a merge looks up in the PK directory at once, in blocks' worth of bytes.
 const LOOKUP_BLOCKS: u64 = 4;

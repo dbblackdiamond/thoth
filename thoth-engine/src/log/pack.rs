@@ -289,7 +289,12 @@ impl PackBlocks {
     }
 }
 
-/// Visits every record of a Pack in order, verifying each block and the footer's counts.
+/// Bytes of a Pack [`read_pack`] asks the OS for ahead of the block it reads
+/// ([`FsFile::will_need`]), so a build feeding on it seldom waits on a page read (thoth-ng-0q4).
+const READ_AHEAD_BYTES: u64 = 8 << 20;
+
+/// Visits every record of a Pack in order, verifying each block and the footer's counts, and
+/// reads ahead of the blocks it verifies.
 pub(crate) fn read_pack(
     fs: &dyn Fs,
     path: &Path,
@@ -297,7 +302,18 @@ pub(crate) fn read_pack(
 ) -> Result<(), LogError> {
     let mut blocks = PackBlocks::open(fs, path)?;
     let mut records = 0u64;
-    while let Some(block) = blocks.next_header()? {
+    let mut advised = blocks.pos;
+    loop {
+        // Asks for the next window while half the last is still ahead, so the reads below
+        // seldom wait on the disk and each hint covers at least half a window.
+        if advised < blocks.end && advised < blocks.pos + READ_AHEAD_BYTES / 2 {
+            let from = advised.max(blocks.pos);
+            advised = (blocks.pos + READ_AHEAD_BYTES).min(blocks.end);
+            blocks.file.will_need(from, advised - from);
+        }
+        let Some(block) = blocks.next_header()? else {
+            break;
+        };
         let pos = blocks.pos;
         let raw = blocks.read(&block)?;
         let scan = scan_frames(&raw, |_, record| {
