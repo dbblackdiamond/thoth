@@ -3,8 +3,8 @@
 mod common;
 use common::*;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
+use std::sync::{mpsc, Arc, Mutex};
+use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 use thoth_engine::log::PackInfo;
 use thoth_engine::manifest::{ManifestDelta, ManifestError, ManifestStore};
 
@@ -605,4 +605,83 @@ fn a_manifest_written_before_packs_had_a_commit_time_still_decodes() {
             ..pack(1, 1, 10)
         }]
     );
+}
+
+/// RealFs that parks each publish at `manifest.synced`, under the publisher lock, until
+/// released.
+struct Parked {
+    entered: mpsc::SyncSender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Fs for Parked {
+    fn create(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.create(p)
+    }
+    fn open(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open(p)
+    }
+    fn open_append(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open_append(p)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        RealFs.rename(from, to)
+    }
+    fn remove(&self, p: &Path) -> Result<(), FsError> {
+        RealFs.remove(p)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        RealFs.list(dir)
+    }
+    fn create_dir_all(&self, p: &Path) -> Result<(), FsError> {
+        RealFs.create_dir_all(p)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        RealFs.sync_dir(dir)
+    }
+    fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        if name == "manifest.synced" {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    }
+}
+
+/// thoth-ng-e5h: every `get` pins the manifest, so pins that waited out a publish's syncs
+/// stalled reads behind each visibility step. While a publish is in flight, pins and `current`
+/// return the committed manifest; once it returns, the new one.
+#[test]
+fn pins_and_reads_never_wait_for_a_publish_in_flight() {
+    let d = dir();
+    let (entered, parked) = mpsc::sync_channel(1);
+    let (release, rx) = mpsc::sync_channel(1);
+    let fs = Arc::new(Parked {
+        entered,
+        release: Mutex::new(rx),
+    });
+    let s = Arc::new(store(fs, &d.root));
+    release.send(()).unwrap();
+    s.publish(genesis()).unwrap();
+    parked.recv().unwrap();
+    let publisher = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.publish(ManifestDelta::default()).unwrap().manifest_id)
+    };
+    parked.recv().unwrap();
+    let (done, read) = mpsc::channel();
+    let reader = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || {
+            let pinned = s.pin().unwrap().manifest().manifest_id;
+            done.send((pinned, s.current().unwrap().manifest_id))
+                .unwrap();
+        })
+    };
+    let during = read.recv_timeout(std::time::Duration::from_secs(5));
+    release.send(()).unwrap();
+    assert_eq!(during, Ok((1, 1)), "a pin waited for the publish in flight");
+    reader.join().unwrap();
+    assert_eq!(publisher.join().unwrap(), 2);
+    assert_eq!(s.pin().unwrap().manifest().manifest_id, 2);
 }
