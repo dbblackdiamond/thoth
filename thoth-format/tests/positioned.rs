@@ -4,7 +4,7 @@
 //! CRC.
 mod common;
 use ciborium::Value;
-use common::reseal_vectors;
+use common::{reseal_vectors, vector_meta_end};
 use proptest::prelude::*;
 use thoth_format::*;
 
@@ -141,13 +141,16 @@ fn vector_index(bytes: &[u8]) -> Result<VectorIndex, RowError<&'static str>> {
 /// The partial reader of `bytes` (`clean`, maybe changed) agrees with the whole-file decoder
 /// on every put_seq around the file's range when that accepts the file. Where only the whole
 /// decoder refuses (a row the partial reader did not read), each row it reads is `clean`'s or
-/// refused.
+/// refused, unless the meta was changed and resealed: a CRC cannot tell a forged meta from a
+/// real one, so the partial reader answers from it.
 fn vector_agrees(
     bytes: &[u8],
     clean: &[u8],
     seqs: std::ops::Range<u64>,
 ) -> Result<(), TestCaseError> {
     let whole = VectorProjection::decode(bytes);
+    let meta = vector_meta_end(clean).unwrap().0 + 4;
+    let forged_meta = bytes[..meta] != clean[..meta];
     let clean = VectorProjection::decode(clean).unwrap();
     match (&whole, vector_index(bytes)) {
         (Err(_), Err(_)) => {}
@@ -166,6 +169,7 @@ fn vector_agrees(
         (Err(_), Ok(index)) => {
             for seq in seqs {
                 match index.row(seq, reader(bytes)) {
+                    Ok(_) if forged_meta => {}
                     Ok(row) => prop_assert_eq!(owned(clean.get(seq)), row, "put_seq {}", seq),
                     Err(RowError::Format(_)) => {}
                     Err(e) => prop_assert!(false, "put_seq {seq}: {e:?}"),
