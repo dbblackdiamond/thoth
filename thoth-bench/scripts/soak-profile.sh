@@ -26,8 +26,9 @@ printf 'docs: %s\nsettle_timeout: 2h\n' "$docs" >"$out/soak.yaml"
   sysctl kernel.perf_event_paranoid
 } >"$out/machine.txt" 2>&1
 
-# Line tables and frame pointers give perf whole stacks; the code is the same.
-RUSTFLAGS="-C force-frame-pointers=yes" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+# Line tables and frame pointers give perf whole stacks; the code is the same. x86-64-v3
+# (AVX2, FMA) lets the vector distance loops use 8-wide lanes instead of SSE2's 4.
+RUSTFLAGS="-C force-frame-pointers=yes -C target-cpu=x86-64-v3" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
   cargo build --release -p thoth-bench || exit 1
 
 rm -rf "$out/data"
