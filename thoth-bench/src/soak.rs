@@ -973,7 +973,7 @@ fn csv_header() -> String {
 }
 
 /// Engine counters reported per second: column, counter, scale.
-const ENGINE_RATES: [(&str, &str, f64); 8] = [
+const ENGINE_RATES: [(&str, &str, f64); 9] = [
     ("log_syncs_per_s", metric_names::SYNCS, 1.0),
     ("log_sync_seconds_per_s", metric_names::SYNC_MICROS, 1e-6),
     ("log_seals_per_s", metric_names::SEALS, 1.0),
@@ -992,6 +992,11 @@ const ENGINE_RATES: [(&str, &str, f64); 8] = [
     (
         "index_spill_runs_per_s",
         search_names::INDEX_SPILL_RUNS,
+        1.0,
+    ),
+    (
+        "vector_exact_scans_per_s",
+        thoth_engine::vector::EXACT_SCANS,
         1.0,
     ),
 ];

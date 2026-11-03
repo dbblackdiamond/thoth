@@ -44,6 +44,9 @@ pub const SKIPPED: &str = "thoth_vector_skipped_total";
 /// The same vectors met by exact comparisons at query time (counter, once per query that
 /// meets one).
 pub const QUERY_SKIPPED: &str = "thoth_vector_query_skipped_total";
+/// Segments ANN searches compared exactly because they hold no lists of the current Codebook
+/// (counter, one per Segment per search).
+pub const EXACT_SCANS: &str = "thoth_vector_exact_scans_total";
 /// Codebooks read from disk because the cached one is another version (counter).
 pub const CODEBOOK_LOADS: &str = "thoth_vector_codebook_loads_total";
 

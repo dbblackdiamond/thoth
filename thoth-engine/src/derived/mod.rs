@@ -207,6 +207,8 @@ pub struct Deriver {
     next_id: u64,
     /// Steps since the last rebuild of a stale definition (`segments.refresh_every_steps`).
     since_refresh: u32,
+    /// The last rebuild chosen failed: the next waits its turn (`since_refresh`).
+    refresh_failed: bool,
     metrics: metrics::DerivedMetrics,
     /// Merges run on a thread of their own, so the next Packs build meanwhile ([`DerivedWorker`]);
     /// else a step merges inline.
@@ -361,6 +363,7 @@ impl Deriver {
             pool,
             next_id,
             since_refresh: 0,
+            refresh_failed: false,
             metrics,
             beside: false,
             merging: None,
@@ -381,6 +384,7 @@ impl Deriver {
             pool: self.pool.clone(),
             next_id: 0,
             since_refresh: 0,
+            refresh_failed: false,
             metrics: self.metrics.clone(),
             beside: false,
             merging: None,
@@ -504,8 +508,13 @@ impl Deriver {
         let (stale, refresh) = self.plan_refresh(m);
         self.metrics.stale.set(stale as f64);
         // Under sustained ingest builds never run out: every `refresh_every_steps`-th step
-        // rebuilds a stale entry first, so a Codebook change is not starved.
-        let due = self.since_refresh + 1 >= self.config.segments.refresh_every_steps;
+        // rebuilds a stale entry first, so a Codebook change is not starved. ANN searches scan
+        // a Segment without current lists exactly, so stale lists go ahead of every build
+        // unless the last rebuild failed.
+        let lists = matches!(refresh, Some(Work::Refresh(_, b))
+            if matches!(self.builders[b].input(), BuildInput::Vector(_)));
+        let due = self.since_refresh + 1 >= self.config.segments.refresh_every_steps
+            || (lists && !self.refresh_failed);
         let work = if due && refresh.is_some() {
             refresh
         } else if covered < sealed {
@@ -571,7 +580,13 @@ impl Deriver {
                 let id = self.take_id();
                 self.merge(&shared, m, run, id)
             }
-            Work::Refresh(segment, builder) => self.refresh(&shared, m, segment, builder),
+            Work::Refresh(segment, builder) => {
+                // Cleared only once it succeeds: a panic counts as a failure too.
+                self.refresh_failed = true;
+                let step = self.refresh(&shared, m, segment, builder)?;
+                self.refresh_failed = false;
+                Ok(step)
+            }
         }?;
         // Report what this step published.
         if let Some(m) = shared.manifests.current() {

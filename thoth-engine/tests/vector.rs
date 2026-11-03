@@ -1186,7 +1186,7 @@ fn stale_definitions_are_rebuilt_while_builds_are_still_pending() {
     let mut c = vector_config(64, 4, 4);
     c.log.seal_size_bytes = 64 * 1024;
     c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
-    c.segments.refresh_every_steps = 3;
+    c.segments.refresh_every_steps = 5;
     c.validate().unwrap();
     let h = harness_with(c);
     let telemetry = Telemetry::new();
@@ -1198,27 +1198,32 @@ fn stale_definitions_are_rebuilt_while_builds_are_still_pending() {
         assert!(matches!(d.step().unwrap(), Step::Built { .. }));
     }
     train_and_install(&h, &shard, &index);
-    // Packs are still waiting, as under sustained ingest: every third step is a rebuild.
+    // Packs are still waiting, as under sustained ingest, and no rebuild's turn has come. Every
+    // ANN search scans a Segment without lists exactly, so their rebuilds go first, back to
+    // back, and the pending builds resume after them.
     let steps: Vec<Step> = (0..6)
         .map(|_| telemetry.in_scope(|| d.step().unwrap()))
         .collect();
-    let refreshed = steps
+    let refreshed: Vec<bool> = steps
         .iter()
-        .filter(|s| matches!(s, Step::Refreshed { .. }))
-        .count();
-    let built = steps
-        .iter()
-        .filter(|s| matches!(s, Step::Built { .. }))
-        .count();
-    assert_eq!((refreshed, built), (2, 4), "{steps:?}");
+        .map(|s| matches!(s, Step::Refreshed { .. }))
+        .collect();
+    assert_eq!(
+        refreshed,
+        [true, true, true, false, false, false],
+        "{steps:?}"
+    );
+    assert!(steps[3..].iter().all(|s| matches!(s, Step::Built { .. })));
     let stale = telemetry
         .snapshot()
         .gauge(metric_names::STALE_INDEXES, &[("shard", "7.c011.3")]);
     assert_eq!(
         stale,
-        Some(1.0),
-        "one of the three Segments built without a Codebook is left"
+        Some(0.0),
+        "every Segment built without a Codebook has lists"
     );
+    let q = vec![0.5; DIMS];
+    assert_eq!(search(&shard, &index, &q, 3).exact_segments, 0);
     until_idle(&mut d);
     assert_lists_of(&shard, 1);
 }
@@ -1562,6 +1567,7 @@ fn training_succeeds_at_plus_and_minus_f32_max() {
 }
 
 /// Fails every rebuild: is stale everywhere, and fails to begin on a Segment it already built.
+/// It reads the vector field, so its stale entries go ahead of builds while rebuilds succeed.
 struct FailingRefresh {
     inner: Shared,
     built: std::sync::Mutex<Vec<u64>>,
@@ -1570,6 +1576,10 @@ struct FailingRefresh {
 impl SegmentIndexBuilder for FailingRefresh {
     fn definition_id(&self) -> u64 {
         self.inner.definition_id()
+    }
+
+    fn input(&self) -> thoth_engine::derived::BuildInput {
+        thoth_engine::derived::BuildInput::Vector(VEC)
     }
 
     fn begin(

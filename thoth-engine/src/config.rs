@@ -217,7 +217,8 @@ pub struct SegmentConfig {
     pub max_segments_per_shard: u32,
     /// While builds or merges are pending, every this-many-th step rebuilds a stale Index
     /// definition instead, so a Codebook change is not starved by sustained ingest. A step
-    /// building several Packs counts each.
+    /// building several Packs counts each. Stale vector lists go first at once unless the last
+    /// rebuild failed: ANN searches scan a Segment without current lists exactly.
     pub refresh_every_steps: u32,
 }
 

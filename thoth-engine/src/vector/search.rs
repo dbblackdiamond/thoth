@@ -16,7 +16,7 @@
 //!
 //! shortcut: query memory (lists read, heaps, one decoded raw-vector chunk) is not reserved
 //! from `memory.query_bytes` yet (thoth-ng-ds2.32).
-use super::{canonical_vector, corrupt, Definition, VectorError, QUERY_SKIPPED};
+use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUERY_SKIPPED};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
@@ -271,6 +271,7 @@ pub(super) fn search(
             continue;
         }
         out.exact_segments += 1;
+        metrics::counter!(EXACT_SCANS).increment(1);
         match filter {
             Some(f) => exact_over(d, m, s, &f[i], &q, &mut raw, &mut exact, &mut vis)?,
             None => scan(d, view, s, &q, &mut exact, &mut vis)?,
