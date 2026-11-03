@@ -2,7 +2,9 @@
 # Runs one soak on the default budget (one Shard) and records what is needed to compare it
 # with another machine's run and find its bottlenecks: the bench's .csv/.svg/.log, the machine
 # and disk it ran on, iostat every 5 s, and two 30 s CPU profiles (Linux perf), one mid-ingest
-# and one once ingest has ended, while indexes and Delete jobs catch up. Leaves OUT.tgz.
+# and one once ingest has ended, while indexes and Delete jobs catch up, each with every thread's
+# state sampled over the same 30 s (states-*.txt.gz), since perf sees threads only while they
+# run. Leaves OUT.tgz.
 #
 # Usage, from the repository root: thoth-bench/scripts/soak-profile.sh OUT [DOCS] [EXTRA.yaml]
 # EXTRA.yaml's lines are added to the workload config (e.g. thoth-bench/config/soak-no-reads.yaml).
@@ -50,7 +52,21 @@ profile() {
     sleep 5
   done
   sleep 30
+  states >"$out/states-$name.txt" &
   perf record -F 499 -g -p "$bench" -o "$out/perf-$name.data" -- sleep 30 >/dev/null 2>&1
+  wait $!
+}
+
+# Every 0.1 s for 30 s, each thread's `tid (name) state` (R runs, S sleeps, D waits on disk) and
+# `/proc/.../task/TID/wchan:` the kernel function it waits in, then `---`.
+states() {
+  local until=$((SECONDS + 30))
+  while [ $SECONDS -lt $until ] && kill -0 "$bench" 2>/dev/null; do
+    sed -E 's/^([0-9]+ \([^)]*\) .).*/\1/' /proc/"$bench"/task/*/stat 2>/dev/null
+    grep -H . /proc/"$bench"/task/*/wchan 2>/dev/null
+    echo ---
+    sleep 0.1
+  done
 }
 profile ingest $((docs / 3)) &
 profile settle "$docs" &
@@ -63,6 +79,7 @@ wait
 for f in "$out"/perf-*.data; do
   [ -e "$f" ] && perf script -i "$f" 2>/dev/null | gzip >"${f%.data}.txt.gz"
 done
+gzip -f "$out"/states-*.txt 2>/dev/null
 rm -rf "$out/data"
 tar czf "$out.tgz" --exclude='*.data' -C "$(dirname "$out")" "$(basename "$out")"
 echo "$(date '+%F %T') exit=$status: $out.tgz"
