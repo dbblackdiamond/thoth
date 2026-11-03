@@ -412,15 +412,28 @@ pub fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
     }
 }
 
-/// The real filesystem, counting the bytes read from each path and the read handles open.
+/// The real filesystem, counting the bytes read from each path and the read handles open, and
+/// the bytes read past what [`FsFile::will_need`] hinted so far on the handle.
 #[derive(Default)]
 pub struct ReadCountingFs {
     read: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     open: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     opens: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+    unhinted: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
 }
 
 impl ReadCountingFs {
+    /// Bytes read from files with extension `ext` beyond the end of every hint their handle
+    /// had been given.
+    pub fn unhinted_bytes(&self, ext: &str) -> u64 {
+        let unhinted = self.unhinted.lock().unwrap();
+        unhinted
+            .iter()
+            .filter(|(p, _)| p.extension().is_some_and(|e| e == ext))
+            .map(|(_, n)| n)
+            .sum()
+    }
+
     /// Read handles ever opened on files with extension `ext`.
     pub fn opens(&self, ext: &str) -> u64 {
         let opens = self.opens.lock().unwrap();
@@ -464,6 +477,9 @@ struct CountedFile {
     path: PathBuf,
     read: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     open: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+    unhinted: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+    /// The furthest end of a hint on this handle.
+    hinted_to: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for CountedFile {
@@ -486,6 +502,8 @@ impl Fs for ReadCountingFs {
             path: path.to_owned(),
             read: self.read.clone(),
             open: self.open.clone(),
+            unhinted: self.unhinted.clone(),
+            hinted_to: Default::default(),
         }))
     }
     fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
@@ -522,7 +540,22 @@ impl FsFile for CountedFile {
             .unwrap()
             .entry(self.path.clone())
             .or_default() += buf.len() as u64;
+        let hinted = self.hinted_to.load(std::sync::atomic::Ordering::Relaxed);
+        let end = offset + buf.len() as u64;
+        if end > hinted {
+            *self
+                .unhinted
+                .lock()
+                .unwrap()
+                .entry(self.path.clone())
+                .or_default() += end - offset.max(hinted);
+        }
         self.inner.read_at(offset, buf)
+    }
+    fn will_need(&self, offset: u64, len: u64) {
+        self.hinted_to
+            .fetch_max(offset + len, std::sync::atomic::Ordering::Relaxed);
+        self.inner.will_need(offset, len)
     }
     fn set_len(&mut self, len: u64) -> Result<(), FsError> {
         self.inner.set_len(len)
