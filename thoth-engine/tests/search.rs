@@ -794,11 +794,11 @@ fn index_files(h: &Harness, shard: &Shard) -> std::collections::BTreeMap<String,
 #[test]
 fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_writes() {
     let mut tiny = search_config(2);
-    // The worker keeps two chunks and ten blocks (its own three, three fed batches and four a
-    // merge looks up); each of the four definitions gets a quarter of the 16 KiB left, so it
-    // spills every few dozen documents.
+    // The worker keeps two chunks and 31 blocks (its own three, six fed batches of four and
+    // four a merge looks up); each of the four definitions gets a quarter of the 16 KiB left,
+    // so it spills every few dozen documents.
     tiny.projection.chunk_bytes =
-        (tiny.memory.index_build_worker_bytes - 10 * tiny.pack.block_target_max_bytes - 16384) / 2;
+        (tiny.memory.index_build_worker_bytes - 31 * tiny.pack.block_target_max_bytes - 16384) / 2;
     tiny.validate().unwrap();
     let ingest = |h: &Harness, shard: &Shard| {
         for i in 0..60u64 {
@@ -848,7 +848,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
             .unwrap();
         // The largest share a step gives: a merge's, which holds no Projection chunk.
         let share = (h.config.memory.index_build_worker_bytes
-            - 10 * h.config.pack.block_target_max_bytes)
+            - 31 * h.config.pack.block_target_max_bytes)
             / 4;
         assert!(
             peak > 0.0 && peak <= share as f64,
@@ -894,6 +894,69 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
         files[0], files[1],
         "spilling changes no byte of any index file"
     );
+}
+
+/// The definitions fed on threads of their own write the files inline builds write, whatever
+/// the batches the reading thread hands them: one Put each through a rendezvous, one Put each
+/// one queued, the default batches, or each Pack's Puts in one (thoth-ng-0q4).
+#[test]
+fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_builds() {
+    let mut files = Vec::new();
+    for (cores, fed) in [
+        (1, None),
+        (4, Some((0, 0))),
+        (4, Some((0, 1))),
+        (4, None),
+        (4, Some((usize::MAX, 2))),
+    ] {
+        let mut c = search_config(2);
+        // One Pack a step, so the cores go to the definitions (R5).
+        c.memory.index_build_workers = 1;
+        c.cpu.max_indexing_cores = cores;
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        // Four Packs of 150 Puts, a few default batches each, over 97 keys: merges drop some.
+        for i in 0..60u64 {
+            let batch = (0..10)
+                .map(|j| {
+                    let d = i * 10 + j;
+                    put_doc(
+                        &format!("pk-{}", d % 97),
+                        &[
+                            (TITLE, Value::Text(WORDS[d as usize % WORDS.len()].into())),
+                            (
+                                BODY,
+                                Value::Text(format!(
+                                    "{} w{d} {}",
+                                    WORDS[(d as usize * 7) % WORDS.len()],
+                                    WORDS[(d as usize * 3) % WORDS.len()]
+                                )),
+                            ),
+                            (TAG, Value::Text(format!("t{}", d % 9))),
+                            (NUM, Value::Integer((d as i64 % 17 - 8).into())),
+                        ],
+                    )
+                })
+                .collect();
+            append(&shard, &format!("op-{i}"), batch).unwrap();
+            if i % 15 == 14 {
+                seal_now(&h, &shard);
+            }
+        }
+        let mut d = deriver_for(&h, &shard, &s);
+        if let Some((bytes, queue)) = fed {
+            d.set_fed_batches(bytes, queue);
+        }
+        let steps = derive_all(&mut d, &shard);
+        assert!(steps.iter().any(|s| matches!(s, Step::Merged { .. })));
+        files.push(index_files(&h, &shard));
+    }
+    assert!(!files[0].is_empty());
+    for (i, f) in files.iter().enumerate().skip(1) {
+        assert!(f == &files[0], "run {i} wrote different index files");
+    }
 }
 
 #[test]
@@ -1296,7 +1359,7 @@ fn a_finish_whose_merge_would_outgrow_the_build_memory_fails_its_step() {
     // 512 B per definition: runs spill at 256 B, and merging more than four of them needs more
     // read pieces (at least 64 B each) than the share holds.
     c.projection.chunk_bytes =
-        (c.memory.index_build_worker_bytes - 10 * c.pack.block_target_max_bytes - 2048) / 2;
+        (c.memory.index_build_worker_bytes - 31 * c.pack.block_target_max_bytes - 2048) / 2;
     c.validate().unwrap();
     let h = harness_with(c);
     let telemetry = Telemetry::new();

@@ -1026,6 +1026,7 @@ dependencies = [
  "foldhash",
  "fst",
  "humantime-serde",
+ "libc",
  "lz4_flex",
  "metrics",
  "metrics-util",

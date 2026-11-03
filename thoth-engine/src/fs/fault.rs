@@ -636,6 +636,11 @@ impl FsFile for FaultFile {
         self.shared.state().finish(())
     }
 
+    /// A hint: no fault, no crash, nothing in the model.
+    fn will_need(&self, offset: u64, len: u64) {
+        self.inner.will_need(offset, len);
+    }
+
     fn set_len(&mut self, len: u64) -> Result<(), FsError> {
         let _io = self.shared.io();
         self.shared.before(OpKind::SetLen)?;
