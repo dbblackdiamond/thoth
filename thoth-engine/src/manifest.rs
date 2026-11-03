@@ -837,6 +837,9 @@ pub struct ManifestStore {
     identity: ShardIdentity,
     /// The publisher: held across a whole publish or GC, so they are serialized.
     latest: Mutex<Latest>,
+    /// `latest.current` for readers, replaced under `latest` once a publish committed: pins
+    /// and reads never wait out a publish's syncs or a GC (thoth-ng-e5h).
+    committed: Mutex<Option<Arc<Manifest>>>,
     pins: Arc<Mutex<Pins>>,
 }
 
@@ -881,6 +884,7 @@ impl ManifestStore {
                 in_doubt: None,
                 closed: false,
             }),
+            committed: Mutex::new(None),
             pins: Arc::default(),
         };
         if names.iter().any(|n| n == CURRENT) {
@@ -892,6 +896,7 @@ impl ManifestStore {
             let mut latest = lock(&store.latest);
             latest.current = Some(Arc::new(current));
             latest.previous = previous.map(Arc::new);
+            *lock(&store.committed) = latest.current.clone();
         }
         Ok(store)
     }
@@ -969,13 +974,14 @@ impl ManifestStore {
 
     /// The committed manifest; `None` before the first publish.
     pub fn current(&self) -> Option<Arc<Manifest>> {
-        lock(&self.latest).current.clone()
+        lock(&self.committed).clone()
     }
 
     /// Pins the committed manifest.
     pub fn pin(&self) -> Option<Pin> {
-        let latest = lock(&self.latest);
-        let manifest = latest.current.clone()?;
+        // Held while the pin registers: GC, which sees `current` as a root, then sees the pin.
+        let committed = lock(&self.committed);
+        let manifest = committed.clone()?;
         let mut pins = lock(&self.pins);
         let entry = pins
             .by_id
@@ -1045,6 +1051,7 @@ impl ManifestStore {
         }
         let next = Arc::new(next);
         latest.previous = latest.current.replace(Arc::clone(&next));
+        *lock(&self.committed) = Some(Arc::clone(&next));
         Ok(next)
     }
 
