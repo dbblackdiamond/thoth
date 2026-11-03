@@ -176,6 +176,19 @@ fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
         s.get_p99 = Some(if i < 15 { 0.001 } else { 0.003 });
     }
     fails_with(&r, "get p99 grew from 0.001000 s to 0.003000 s");
+    // Below the 1 ms floor, a base counts as the floor: 0.15 to 1.2 ms passes, 2.5 ms fails.
+    for (end, fails) in [(0.0012, false), (0.0025, true)] {
+        let mut r = flat();
+        for (i, s) in r.samples.iter_mut().enumerate() {
+            s.get_p99 = Some(if i < 15 { 0.00015 } else { end });
+        }
+        assert_eq!(
+            !r.gate_failures().is_empty(),
+            fails,
+            "{end}: {:?}",
+            r.gate_failures()
+        );
+    }
     let mut r = flat();
     for (i, s) in r.samples.iter_mut().enumerate() {
         s.get_p99 = Some(if i % 2 == 0 { 0.001 } else { 0.0015 });

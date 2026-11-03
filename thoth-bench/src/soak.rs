@@ -85,6 +85,9 @@ pub struct Criteria {
     /// The median per-tick `get` p99 of the last quarter of ticks may be this many times that
     /// of the second quarter.
     pub max_get_p99_growth: f64,
+    /// A second-quarter `get` p99 below this many seconds counts as this much, so growth
+    /// within sub-millisecond latencies does not fail the gate (thoth-ng-e5h).
+    pub get_p99_floor_s: f64,
 }
 
 impl Default for Criteria {
@@ -93,6 +96,7 @@ impl Default for Criteria {
             rss_slack_bytes: 0,
             max_slope_fraction: 0.05,
             max_get_p99_growth: 2.0,
+            get_p99_floor_s: 0.001,
         }
     }
 }
@@ -346,7 +350,7 @@ impl Report {
                 median(p99[q..2 * q].to_vec()),
                 median(p99[p99.len() - q..].to_vec()),
             );
-            if end > self.criteria.max_get_p99_growth * base {
+            if end > self.criteria.max_get_p99_growth * base.max(self.criteria.get_p99_floor_s) {
                 out.push(format!("get p99 grew from {base:.6} s to {end:.6} s"));
             }
         }
