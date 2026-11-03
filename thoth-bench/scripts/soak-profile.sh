@@ -4,14 +4,17 @@
 # and disk it ran on, iostat every 5 s, and two 30 s CPU profiles (Linux perf), one mid-ingest
 # and one once ingest has ended, while indexes and Delete jobs catch up. Leaves OUT.tgz.
 #
-# Usage, from the repository root: thoth-bench/scripts/soak-profile.sh OUT [DOCS]
+# Usage, from the repository root: thoth-bench/scripts/soak-profile.sh OUT [DOCS] [EXTRA.yaml]
+# EXTRA.yaml's lines are added to the workload config (e.g. thoth-bench/config/soak-no-reads.yaml).
 # OUT must be on the disk to measure (not tmpfs). perf needs kernel.perf_event_paranoid <= 1.
 set -uo pipefail
-out=${1:?usage: soak-profile.sh OUT [DOCS]}
+out=${1:?usage: soak-profile.sh OUT [DOCS] [EXTRA.yaml]}
 docs=${2:-10000000}
+extra=${3:-}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 printf 'docs: %s\nsettle_timeout: 2h\n' "$docs" >"$out/soak.yaml"
+if [ -n "$extra" ]; then cat "$extra" >>"$out/soak.yaml" || exit 1; fi
 
 {
   git rev-parse HEAD

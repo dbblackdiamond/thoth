@@ -1,0 +1,5 @@
+# Extra soak settings for soak-profile.sh: no gets or searches while ingesting and settling, to
+# measure how much their disk reads slow the indexes' catch-up. Not a gate run: the get p99
+# criterion has no samples, and the final read-back runs on one thread.
+get_threads: 0
+search_threads: 0
