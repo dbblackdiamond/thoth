@@ -77,8 +77,8 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// most 4 times oversized, see `insert`) and its use-order B-tree share. Sized from
     /// `size_of` on std's node types for each cache's keys, which lead with a Shard's cache tag
     /// (707 B for blocks, 665 B for `.dir`s, 585 B for Pack handles, 691 B for Projection
-    /// indexes, 713 B for Codebooks), with headroom. Lexicon (1035 B) and exclusion (818 B)
-    /// entries charge the rest in their [`HeapBytes`]. A unit test recomputes those, and `tests/cache_alloc.rs` checks
+    /// indexes, 713 B for Codebooks, 601 B for exclusion sets), with headroom. Lexicon entries
+    /// (1035 B) charge the rest in their [`HeapBytes`]. A unit test recomputes those, and `tests/cache_alloc.rs` checks
     /// the charge against the allocator.
     pub const ENTRY_BYTES: u64 = 768;
 
@@ -322,6 +322,10 @@ mod tests {
                 "codebooks",
                 entry_bound::<(u64, u64), thoth_format::Codebook>(),
             ),
+            (
+                "exclusions",
+                entry_bound::<(u64, u64), crate::log::view::Excluded>(),
+            ),
         ];
         for (cache, bound) in bounds {
             assert!(
@@ -331,17 +335,13 @@ mod tests {
         }
         assert_eq!(
             bounds.map(|b| b.1),
-            [707, 665, 585, 691, 713],
+            [707, 665, 585, 691, 713, 601],
             "update ENTRY_BYTES' doc"
         );
         let lexicons = entry_bound::<(u64, String, u32), crate::search::Cached>();
         assert_eq!(lexicons, 1035, "update LEXICON_ENTRY_EXTRA's doc");
         let extra = crate::search::LEXICON_ENTRY_EXTRA;
         assert!(lexicons <= Lru::<u8, Vec<u8>>::ENTRY_BYTES + extra);
-        let exclusions = entry_bound::<(u64, u64, u64, u64), crate::log::view::Excluded>();
-        assert_eq!(exclusions, 818, "update EXCLUSION_ENTRY_EXTRA's doc");
-        let extra = crate::log::view::EXCLUSION_ENTRY_EXTRA;
-        assert!(exclusions <= Lru::<u8, Vec<u8>>::ENTRY_BYTES + extra);
     }
 
     /// Counts the drops that ran while its cache's mutex was free.
