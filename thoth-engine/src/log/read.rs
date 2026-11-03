@@ -104,9 +104,9 @@ pub(crate) struct Caches {
     /// Each vector Index definition's newest Codebook, keyed by `(cache tag, definition id)`:
     /// `memory.ann_cache_bytes`.
     pub codebooks: Lru<(u64, u64), thoth_format::Codebook>,
-    /// Each Segment's excluded put_seqs per visibility generation, keyed by
-    /// `(cache tag, generation, segment id, deferred horizon)`: `memory.query_bytes`.
-    pub exclusions: Lru<(u64, u64, u64, u64), super::view::Excluded>,
+    /// Each visibility run file's put_seqs, keyed by `(cache tag, run id)`:
+    /// `memory.query_bytes`.
+    pub exclusions: Lru<(u64, u64), super::view::Excluded>,
 }
 
 impl Caches {

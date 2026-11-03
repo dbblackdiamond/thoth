@@ -1350,6 +1350,8 @@ impl Deriver {
         let empty = thoth_format::encode_payload(&[]);
         let (mut at, mut loaded) = (0, None);
         let (mut fields, mut vectors) = (None, None);
+        let v = &m.visibility;
+        let excluded = crate::log::view::Exclusions::new(m, &[&v.direct, &v.jobs], &v.deferred);
         for o in 0..rowset.len() as u32 {
             let key = rowset.doc_key(o)?;
             while chunks.get(at).is_some_and(|c| c.last_seq < key.put_seq) {
@@ -1375,11 +1377,7 @@ impl Deriver {
                 payload_encoding: PayloadEncoding::Cbor,
                 payload: empty.clone(),
             };
-            let v = &m.visibility;
-            let segment = Some((s.segment_id, s.first_seq, s.last_seq));
-            if shared.excludes(m, &[&v.direct, &v.jobs], &v.deferred, segment, key.put_seq)?
-                && shared.read_put_in(m, key)?.is_none()
-            {
+            if excluded.contains(shared, key.put_seq)? && shared.read_put_in(m, key)?.is_none() {
                 add(o, key, &put)?;
                 continue;
             }

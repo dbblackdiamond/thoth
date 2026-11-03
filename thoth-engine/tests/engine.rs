@@ -1032,8 +1032,9 @@ fn indexed_shard(m: &Multi, engine: &Engine, id: u32) -> (Shard, Searcher, Vecto
             .collect();
         append(&shard, &format!("b{b}"), docs).unwrap();
     }
-    // A deleted document, so searches cache an exclusion set per Segment.
-    append(&shard, "d", vec![delete("doc-39")]).unwrap();
+    // The first and last documents deleted: their run spans every candidate, so searches
+    // cache its exclusion set.
+    append(&shard, "d", vec![delete("doc-0"), delete("doc-39")]).unwrap();
     let committed = shard.committed_seq();
     m.clock.advance(m.config.log.seal_age);
     eventually("the active log seals", || {

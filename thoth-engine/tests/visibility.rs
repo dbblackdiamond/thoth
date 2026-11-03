@@ -1609,3 +1609,101 @@ fn the_shards_worker_gathers_the_log_between_apply_steps() {
         assert!(!view.is_current(k).unwrap(), "{k:?} deleted");
     }
 }
+
+/// Two Segments of three keys each, the first key of each deleted and consumed into one run
+/// spanning both, on a Shard reading through `fs`.
+fn two_segments_with_a_run(
+    fs: Arc<ReadCountingFs>,
+) -> (Harness, Shard, Searcher, VisibilityWorker) {
+    let h = harness_with(config());
+    let shard = h.open(fs);
+    let s = searcher(&h, &shard);
+    for seg in 0..2 {
+        let docs = (0..3)
+            .map(|i| doc(&format!("pk-{seg}-{i}"), "red"))
+            .collect();
+        append(&shard, &format!("put-{seg}"), docs).unwrap();
+        seal_now(&h, &shard);
+        derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    }
+    assert_eq!(shard.pin().manifest().segments.len(), 2);
+    append(&shard, "del", vec![delete("pk-0-0"), delete("pk-1-0")]).unwrap();
+    let mut w = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    run(&mut w, &shard);
+    (h, shard, s, w)
+}
+
+/// A generation that adds one run costs a later view that run alone: the runs an earlier
+/// generation's views loaded stay cached (thoth-ng-6rl: keyed by generation, every step made
+/// the next view rebuild every Segment's set from every run overlapping it).
+#[test]
+fn a_step_costs_later_views_only_the_runs_it_added() {
+    let fs = Arc::new(ReadCountingFs::default());
+    let (_h, shard, _s, mut w) = two_segments_with_a_run(fs.clone());
+    let keys: Vec<DocKey> = puts(&shard).into_iter().map(|(k, _)| k).collect();
+    visible(&shard, keys.iter().copied());
+    let warm = fs.opens("tsr");
+    visible(&shard, keys.iter().copied());
+    assert_eq!(
+        fs.opens("tsr"),
+        warm,
+        "a second view of one generation reads no run"
+    );
+    append(&shard, "del-again", vec![delete("pk-1-1")]).unwrap();
+    run(&mut w, &shard);
+    let v = shard.pin().manifest().visibility.clone();
+    assert_eq!(v.direct.runs.len(), 2, "no consolidation: {v:?}");
+    let before = fs.opens("tsr");
+    visible(&shard, keys.iter().copied());
+    assert_eq!(fs.opens("tsr") - before, 1, "only the new run is read");
+}
+
+/// Reusing cached runs across generations misses no tombstone: a key a later step deletes
+/// in an already searched Segment leaves later views at once, an upsert's predecessor once
+/// coverage reaches its successor, and views pinned before keep their answers.
+#[test]
+fn a_later_steps_tombstones_in_a_searched_segment_are_excluded() {
+    let fs = Arc::new(ReadCountingFs::default());
+    let (h, shard, s, mut w) = two_segments_with_a_run(fs);
+    let live = |shard: &Shard| -> BTreeSet<DocKey> {
+        puts(shard)
+            .into_iter()
+            .filter(|(_, c)| *c)
+            .map(|(k, _)| k)
+            .collect()
+    };
+    let keys = |shard: &Shard| puts(shard).into_iter().map(|(k, _)| k);
+    assert_eq!(visible(&shard, keys(&shard)), live(&shard));
+    let old = shard.search_view();
+    let killed = shard.get(b"pk-1-1").unwrap().unwrap().doc_key;
+    let upserted = shard.get(b"pk-1-2").unwrap().unwrap().doc_key;
+    assert!(old.is_current(killed).unwrap() && old.is_current(upserted).unwrap());
+    let mutations = vec![delete("pk-1-1"), doc("pk-1-2", "blue")];
+    append(&shard, "mutate", mutations).unwrap();
+    run(&mut w, &shard);
+    let view = shard.search_view();
+    assert!(!view.is_current(killed).unwrap(), "deleted");
+    assert!(
+        view.is_current(upserted).unwrap(),
+        "shown until its successor is indexed"
+    );
+    assert!(
+        old.is_current(killed).unwrap(),
+        "the old view keeps its generation"
+    );
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    let covered = shard.search_view();
+    assert!(
+        !covered.is_current(upserted).unwrap(),
+        "coverage reached its killer"
+    );
+    assert!(
+        view.is_current(upserted).unwrap(),
+        "the earlier view keeps its coverage"
+    );
+    run(&mut w, &shard);
+    let v = shard.pin().manifest().visibility.clone();
+    assert!(v.deferred.is_empty(), "activated: {v:?}");
+    assert_eq!(visible(&shard, keys(&shard)), live(&shard));
+}

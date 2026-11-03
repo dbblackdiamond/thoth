@@ -3,8 +3,7 @@
 use crate::derived::{DerivedError, Staging};
 use crate::fs::{Fs, FsError, FsFile};
 use crate::log::LogError;
-use crate::manifest::{DeferredRun, Manifest, TombstoneRun, TombstoneSet};
-use roaring::RoaringTreemap;
+use crate::manifest::{Manifest, TombstoneRun};
 use std::path::Path;
 use thoth_format::{
     decode_tombstone_entries, FileHeader, FileKind, FormatError, IndexFooter, TombstoneBlockRef,
@@ -133,49 +132,27 @@ impl Runs<'_> {
         RunFile::open(self.fs, self.root, &self.header, run)
     }
 
-    /// Every put_seq inside `[lo, hi]` of `sets`, and of `deferred` runs whose entry's
-    /// killer `coverage` reaches.
-    pub fn collect(
+    /// Feeds `run`'s `(put_seq, killer)` entries inside `[lo, hi]` to `f`, in put_seq order,
+    /// reading only the blocks that overlap it (killer 0 outside a deferred run).
+    pub fn entries(
         &self,
-        sets: &[&TombstoneSet],
-        deferred: &[DeferredRun],
-        coverage: u64,
+        run: &TombstoneRun,
         lo: u64,
         hi: u64,
-    ) -> Result<RoaringTreemap, LogError> {
-        let mut out = RoaringTreemap::new();
-        let runs = sets
-            .iter()
-            .flat_map(|s| s.files().map(|r| (r, false)))
-            .chain(deferred.iter().map(|d| (&d.run, true)));
-        for (run, deferred) in runs {
-            if run.count == 0 || run.last < lo || run.first > hi {
-                continue;
-            }
-            let f = self.open(run)?;
-            for b in f.dir.overlapping(lo, hi) {
-                out.extend(
-                    f.entries(b)?
-                        .into_iter()
-                        .filter(|&(s, k)| (lo..=hi).contains(&s) && (!deferred || k <= coverage))
-                        .map(|(s, _)| s),
-                );
+        mut f: impl FnMut(u64, u64),
+    ) -> Result<(), LogError> {
+        if run.count == 0 || run.last < lo || run.first > hi {
+            return Ok(());
+        }
+        let file = self.open(run)?;
+        for b in file.dir.overlapping(lo, hi) {
+            for (s, k) in file.entries(b)? {
+                if (lo..=hi).contains(&s) {
+                    f(s, k);
+                }
             }
         }
-        Ok(out)
-    }
-
-    /// Whether [`Self::collect`] holds `put_seq`: one block read per run at most.
-    pub fn contains(
-        &self,
-        sets: &[&TombstoneSet],
-        deferred: &[DeferredRun],
-        coverage: u64,
-        put_seq: u64,
-    ) -> Result<bool, LogError> {
-        Ok(self
-            .collect(sets, deferred, coverage, put_seq, put_seq)?
-            .contains(put_seq))
+        Ok(())
     }
 
     /// Every put_seq of `runs`, merged in order without duplicates: what a consolidation

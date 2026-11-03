@@ -876,10 +876,7 @@ impl Shard {
     fn deleted_by_job(&self, doc_key: thoth_format::DocKey) -> Result<bool, LogError> {
         let pin = self.pin();
         let m = pin.manifest();
-        // Cached as one set over every Seq, under a Segment id none takes.
-        let whole = (u64::MAX, 0, u64::MAX);
-        self.shared
-            .excludes(m, &[&m.visibility.jobs], &[], Some(whole), doc_key.put_seq)
+        view::Exclusions::new(m, &[&m.visibility.jobs], &[]).contains(&self.shared, doc_key.put_seq)
     }
 
     /// Seq covered by the PK directory's durable runs (`pk_directory_seq`, ADR-0004).

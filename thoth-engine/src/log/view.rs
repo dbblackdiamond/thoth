@@ -4,80 +4,122 @@
 //! commit never changes its answer.
 use super::cache::{self, allocated, HeapBytes};
 use super::{LogError, Revision, Shard, Shared};
-use crate::manifest::{Manifest, Pin};
+use crate::manifest::{DeferredRun, Manifest, Pin, TombstoneRun, TombstoneSet};
 use roaring::RoaringTreemap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thoth_format::DocKey;
 
-/// One Segment's excluded put_seqs under one visibility generation, built on first use, or
-/// the note that they exceed the cache, so each key reads the runs instead.
+/// One run file's put_seqs, loaded whole on first use, or the note that they exceed the cache,
+/// so each key reads the run instead. A run file is written once and its run_id names no other
+/// file of the open Shard, so one entry serves every generation that lists the run.
 pub(crate) enum Excluded {
     Set(RoaringTreemap),
+    /// A deferred run's `(put_seq, killer)` entries, in put_seq order.
+    Killed(Vec<(u64, u64)>),
     TooLarge,
 }
 
-/// What an exclusion entry's wide key adds to the cache's flat `ENTRY_BYTES`: 818 B per entry
-/// by `size_of` (a unit test recomputes it) against 768.
-pub(crate) const EXCLUSION_ENTRY_EXTRA: u64 = 64;
-
 impl HeapBytes for Excluded {
-    /// The set's bytes and [`EXCLUSION_ENTRY_EXTRA`].
     fn heap_bytes(&self) -> u64 {
-        EXCLUSION_ENTRY_EXTRA
-            + match self {
-                Excluded::Set(s) => allocated(s.serialized_size()),
-                Excluded::TooLarge => 0,
+        match self {
+            Excluded::Set(s) => allocated(s.serialized_size()),
+            Excluded::Killed(e) => allocated(std::mem::size_of_val(&e[..])),
+            Excluded::TooLarge => 0,
+        }
+    }
+}
+
+/// What one visibility generation excludes through some Tombstone sets and deferred runs, for
+/// one reader: each run is taken from the Engine's exclusion cache, loaded into it if missing,
+/// on the first key inside its bounds, then held. A step that adds a run costs readers that
+/// run alone (thoth-ng-6rl: keyed by generation, every step rebuilt every Segment's set).
+pub(crate) struct Exclusions {
+    header: thoth_format::FileHeader,
+    /// A deferred Revision counts once coverage reaches its killer.
+    coverage: u64,
+    /// Every non-empty run, whether it is deferred, and its cache entry once taken.
+    runs: Vec<(TombstoneRun, bool, OnceLock<Arc<Excluded>>)>,
+}
+
+impl Exclusions {
+    pub(crate) fn new(m: &Manifest, sets: &[&TombstoneSet], deferred: &[DeferredRun]) -> Self {
+        let runs = sets
+            .iter()
+            .flat_map(|s| s.files().map(|r| (r, false)))
+            .chain(deferred.iter().map(|d| (&d.run, true)))
+            .filter(|(r, _)| r.count > 0)
+            .map(|(r, d)| (r.clone(), d, OnceLock::new()))
+            .collect();
+        Self {
+            header: crate::visibility::run_header(m),
+            coverage: m.segment_coverage(),
+            runs,
+        }
+    }
+
+    /// Whether the generation excludes `put_seq`, reading `shared`'s run files.
+    pub(crate) fn contains(&self, shared: &Shared, put_seq: u64) -> Result<bool, LogError> {
+        let runs = crate::visibility::Runs {
+            fs: &*shared.fs,
+            root: &shared.paths.root,
+            header: self.header,
+        };
+        for (run, deferred, held) in &self.runs {
+            if put_seq < run.first || put_seq > run.last {
+                continue;
             }
+            let set = match held.get() {
+                Some(set) => set,
+                None => {
+                    let loaded = shared.load_run(&runs, run)?;
+                    held.get_or_init(|| loaded)
+                }
+            };
+            let counts = |killer: u64| !deferred || killer <= self.coverage;
+            let hit = match &**set {
+                Excluded::Set(s) => s.contains(put_seq),
+                Excluded::Killed(e) => e
+                    .binary_search_by_key(&put_seq, |e| e.0)
+                    .is_ok_and(|i| counts(e[i].1)),
+                Excluded::TooLarge => {
+                    let mut hit = false;
+                    runs.entries(run, put_seq, put_seq, |s, k| {
+                        hit |= s == put_seq && counts(k)
+                    })?;
+                    hit
+                }
+            };
+            if hit {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
 impl Shared {
-    /// Whether `m`'s visibility generation excludes `put_seq` through `sets` and the deferred
-    /// runs: through their put_seqs in `[lo, hi]`, cached under `segment` while they fit
-    /// `memory.query_bytes`, else by reading the runs for this key alone.
-    pub(crate) fn excludes(
+    /// `run`'s entry in the exclusion cache, loaded whole while it fits `memory.query_bytes`.
+    fn load_run(
         &self,
-        m: &Manifest,
-        sets: &[&crate::manifest::TombstoneSet],
-        deferred: &[crate::manifest::DeferredRun],
-        segment: Option<(u64, u64, u64)>,
-        put_seq: u64,
-    ) -> Result<bool, LogError> {
-        let v = &m.visibility;
-        let mut files = sets
-            .iter()
-            .flat_map(|s| s.files())
-            .chain(deferred.iter().map(|d| &d.run));
-        if files.all(|r| r.count == 0) {
-            return Ok(false);
-        }
-        let coverage = m.segment_coverage();
-        let runs = crate::visibility::Runs {
-            fs: &*self.fs,
-            root: &self.paths.root,
-            header: crate::visibility::run_header(m),
-        };
-        let Some((segment_id, lo, hi)) = segment else {
-            return runs.contains(sets, deferred, coverage, put_seq);
-        };
-        // A deferred Revision counts once coverage reaches its killer, so the subset changes
-        // with coverage up to the latest killer.
-        let key = (
-            self.cache_tag,
-            v.generation,
-            segment_id,
-            v.deferred_horizon(coverage),
-        );
+        runs: &crate::visibility::Runs,
+        run: &TombstoneRun,
+    ) -> Result<Arc<Excluded>, LogError> {
         let cache = &self.engine.caches.exclusions;
-        let set = cache.get_or_load(&key, || {
-            let set = Excluded::Set(runs.collect(sets, deferred, coverage, lo, hi)?);
-            let fits = cache::Lru::<(u64, u64, u64, u64), Excluded>::charge(&set) <= cache.budget();
+        cache.get_or_load(&(self.cache_tag, run.run_id), || {
+            let (mut seqs, mut killed) = (RoaringTreemap::new(), Vec::new());
+            runs.entries(run, run.first, run.last, |s, k| {
+                seqs.insert(s);
+                if k != 0 {
+                    killed.push((s, k));
+                }
+            })?;
+            let set = match killed.is_empty() {
+                true => Excluded::Set(seqs),
+                false => Excluded::Killed(killed),
+            };
+            let fits = cache::Lru::<(u64, u64), Excluded>::charge(&set) <= cache.budget();
             Ok::<_, LogError>(if fits { set } else { Excluded::TooLarge })
-        })?;
-        match &*set {
-            Excluded::Set(s) => Ok(s.contains(put_seq)),
-            Excluded::TooLarge => runs.contains(sets, deferred, coverage, put_seq),
-        }
+        })
     }
 }
 
@@ -89,6 +131,8 @@ pub struct SearchView {
     pk: fjall::Snapshot,
     /// Also exclude what the PK snapshot no longer names (`LatestExclusions`).
     latest: bool,
+    /// What the pinned generation excludes.
+    exclusions: Exclusions,
 }
 
 impl Shard {
@@ -107,11 +151,14 @@ impl Shard {
 
     fn view_of(&self, latest: bool) -> SearchView {
         let pin = self.pin();
+        let (m, v) = (pin.manifest(), &pin.manifest().visibility);
+        let exclusions = Exclusions::new(m, &[&v.direct, &v.jobs], &v.deferred);
         SearchView {
             pk: self.shared.engine.db.snapshot(),
             shared: Arc::clone(&self.shared),
             pin,
             latest,
+            exclusions,
         }
     }
 }
@@ -141,7 +188,7 @@ impl SearchView {
     /// in the PK snapshot (a Revision whose Put no pinned Pack holds was compacted away, so it
     /// is not).
     pub fn is_current(&self, key: DocKey) -> Result<bool, LogError> {
-        if self.excluded(key)? {
+        if self.exclusions.contains(&self.shared, key.put_seq)? {
             return Ok(false);
         }
         if !self.latest {
@@ -151,21 +198,6 @@ impl SearchView {
             return Ok(false);
         };
         Ok(self.shared.pk.get_at(&self.pk, &revision.pk)? == Some(key))
-    }
-
-    /// Whether the pinned generation excludes `key`: through the lazily built set of its
-    /// Segment, or the runs themselves for a key no Segment holds.
-    fn excluded(&self, key: DocKey) -> Result<bool, LogError> {
-        let m = self.pin.manifest();
-        let v = &m.visibility;
-        let i = m.segments.partition_point(|s| s.last_seq < key.put_seq);
-        let segment = m
-            .segments
-            .get(i)
-            .filter(|s| s.first_seq <= key.put_seq)
-            .map(|s| (s.segment_id, s.first_seq, s.last_seq));
-        self.shared
-            .excludes(m, &[&v.direct, &v.jobs], &v.deferred, segment, key.put_seq)
     }
 
     /// The Put at `key` through the pinned Packs, `None` if no pinned Pack holds it.
