@@ -486,7 +486,7 @@ fn exact_over(
 }
 
 /// Reads one Segment's lists directory, checked against the Segment and the Codebook.
-fn open_lists(
+pub(super) fn open_lists(
     d: &Definition,
     s: &SegmentInfo,
     rel: &str,

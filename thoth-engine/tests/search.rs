@@ -794,11 +794,11 @@ fn index_files(h: &Harness, shard: &Shard) -> std::collections::BTreeMap<String,
 #[test]
 fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_writes() {
     let mut tiny = search_config(2);
-    // The worker keeps two chunks and 31 blocks (its own three, six fed batches of four and
-    // four a merge looks up); each of the four definitions gets a quarter of the 16 KiB left,
-    // so it spills every few dozen documents.
+    // The worker keeps two chunks and 27 blocks (its own three and six fed batches of four);
+    // each of the four definitions gets a quarter of the 16 KiB left, so it spills every few
+    // dozen documents.
     tiny.projection.chunk_bytes =
-        (tiny.memory.index_build_worker_bytes - 31 * tiny.pack.block_target_max_bytes - 16384) / 2;
+        (tiny.memory.index_build_worker_bytes - 27 * tiny.pack.block_target_max_bytes - 16384) / 2;
     tiny.validate().unwrap();
     let ingest = |h: &Harness, shard: &Shard| {
         for i in 0..60u64 {
@@ -848,7 +848,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
             .unwrap();
         // The largest share a step gives: a merge's, which holds no Projection chunk.
         let share = (h.config.memory.index_build_worker_bytes
-            - 31 * h.config.pack.block_target_max_bytes)
+            - 27 * h.config.pack.block_target_max_bytes)
             / 4;
         assert!(
             peak > 0.0 && peak <= share as f64,
@@ -900,17 +900,21 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
 /// the batches the reading thread hands them: one Put each through a rendezvous, one Put each
 /// one queued, the default batches, or each Pack's Puts in one (thoth-ng-0q4). With 4 cores the
 /// two text definitions each get a thread beside the step's; the vector lists are fed inline.
+/// Merges of the definitions' files write the files a rebuild from the Packs writes over the
+/// same Rowset, overwritten and deleted keys dropped (thoth-ng-7nx).
 #[test]
 fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_builds() {
     use thoth_engine::derived::SegmentIndexBuilder;
     use thoth_engine::vector::VectorIndex;
     let mut files = Vec::new();
-    for (cores, fed) in [
-        (1, None),
-        (4, Some((0, 0))),
-        (4, Some((0, 1))),
-        (4, None),
-        (4, Some((usize::MAX, 2))),
+    for (cores, fed, rebuild_merges) in [
+        (1, None, false),
+        (4, Some((0, 0)), false),
+        (4, Some((0, 1)), false),
+        (4, None, false),
+        (4, Some((usize::MAX, 2)), false),
+        (1, None, true),
+        (4, None, true),
     ] {
         let mut c = search_config(2);
         // One Pack a step, so the cores go to the definitions (R5).
@@ -936,10 +940,12 @@ fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_build
         if let Some((bytes, queue)) = fed {
             d.set_fed_batches(bytes, queue);
         }
+        d.set_rebuild_merges(rebuild_merges);
         let mut steps = Vec::new();
-        // Four Packs of 150 Puts, a few default batches each, over 97 keys: merges drop some.
+        // Four Packs of 150 Puts, a few default batches each, over 97 keys, and a delete every
+        // seventh batch: merges drop what the visibility generation excludes.
         for i in 0..60u64 {
-            let batch = (0..10)
+            let mut batch: Vec<RecordBody> = (0..10)
                 .map(|j| {
                     let d = i * 10 + j;
                     let RecordBody::Put(mut p) = put_doc(
@@ -968,12 +974,16 @@ fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_build
                     RecordBody::Put(p)
                 })
                 .collect();
+            if i % 7 == 3 {
+                batch.push(delete(&format!("pk-{}", (i * 5) % 97)));
+            }
             append(&shard, &format!("op-{i}"), batch).unwrap();
             if i % 15 == 14 {
                 seal_now(&h, &shard);
             }
             // A Codebook trained on the first Segment, so the later builds and merges list.
             if i == 14 {
+                settle(&shard);
                 steps.extend(derive_all(&mut d, &shard));
                 let cb = index
                     .train(&shard, &IndexBuildPool::new(&h.config))
@@ -981,8 +991,14 @@ fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_build
                 index.install(&shard, cb).unwrap();
             }
         }
+        settle(&shard);
         steps.extend(derive_all(&mut d, &shard));
-        assert!(steps.iter().any(|s| matches!(s, Step::Merged { .. })));
+        assert!(
+            steps
+                .iter()
+                .any(|s| matches!(s, Step::Merged { dropped, .. } if *dropped > 0)),
+            "{steps:?}"
+        );
         files.push(index_files(&h, &shard));
     }
     assert!(files[0].keys().any(|f| f.ends_with(".lists")));
@@ -1082,6 +1098,9 @@ fn searches_run_concurrently_with_builds_merges_and_gc() {
         assert!(reader.join().unwrap() > 0);
     });
     drop(worker);
+    // No visibility worker ran: the merges dropped nothing, and the search excludes the dead
+    // Revisions once the generation catches up.
+    settle(&shard);
     let mut want = bm25_reference(&shard, &h.config, fox.text.as_ref().unwrap());
     let allowed = filter_reference(&shard, fox.filter.as_ref());
     want.retain(|(k, _)| allowed.contains(k));
@@ -1391,7 +1410,7 @@ fn a_finish_whose_merge_would_outgrow_the_build_memory_fails_its_step() {
     // 512 B per definition: runs spill at 256 B, and merging more than four of them needs more
     // read pieces (at least 64 B each) than the share holds.
     c.projection.chunk_bytes =
-        (c.memory.index_build_worker_bytes - 31 * c.pack.block_target_max_bytes - 2048) / 2;
+        (c.memory.index_build_worker_bytes - 27 * c.pack.block_target_max_bytes - 2048) / 2;
     c.validate().unwrap();
     let h = harness_with(c);
     let telemetry = Telemetry::new();

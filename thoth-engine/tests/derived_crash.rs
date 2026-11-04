@@ -50,6 +50,8 @@ fn template() -> Harness {
         append(&shard, &format!("op-{i}"), batch).unwrap();
     }
     seal_now(&h, &shard);
+    // Merges drop what the visibility generation excludes.
+    common::search::settle(&shard);
     assert!(shard.packs().len() >= 4, "{} Packs", shard.packs().len());
     h
 }

@@ -240,8 +240,11 @@ fn a_merge_keeps_a_revision_whose_successor_no_segment_holds() {
         vec![put("a", &encode_payload(&[(0, Value::Bool(false))]))],
     )
     .unwrap();
+    // The generation knows "a" was re-put, by a Put no Segment covers: a deferred exclusion,
+    // which does not count yet.
+    common::search::settle(&shard);
     let step = d.step().unwrap();
-    assert!(matches!(step, Step::Merged { .. }), "{step:?}");
+    assert!(matches!(step, Step::Merged { dropped: 0, .. }), "{step:?}");
     let pin = shard.pin();
     let m = pin.manifest();
     let mut held = 0;

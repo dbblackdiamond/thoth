@@ -95,6 +95,30 @@ impl Exclusions {
         }
         Ok(false)
     }
+
+    /// Every put_seq in `[first, last]` the generation excludes, reading only the run blocks
+    /// that overlap it, past the cache: what a merge drops.
+    pub(crate) fn within(
+        &self,
+        shared: &Shared,
+        first: u64,
+        last: u64,
+    ) -> Result<RoaringTreemap, LogError> {
+        let runs = crate::visibility::Runs {
+            fs: &*shared.fs,
+            root: &shared.paths.root,
+            header: self.header,
+        };
+        let mut out = RoaringTreemap::new();
+        for (run, deferred, _) in &self.runs {
+            runs.entries(run, first, last, |s, killer| {
+                if !deferred || killer <= self.coverage {
+                    out.insert(s);
+                }
+            })?;
+        }
+        Ok(out)
+    }
 }
 
 impl Shared {
