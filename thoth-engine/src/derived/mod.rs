@@ -4,10 +4,12 @@
 //! A [`Deriver`] does one step at a time: drop retired definitions' entries from every
 //! Segment, or build the next sealed range not yet covered (its Projection chunks, Rowset and
 //! Segment, running every [`SegmentIndexBuilder`] over it), or merge `segments.merge_fan_in`
-//! adjacent Segments of one tier, or rebuild one definition a
-//! [`SegmentIndexBuilder::is_stale`] reports on one Segment, or report idle. A Segment that
-//! lacks a definition is stale for it: rebuilding it there is the definition's backfill, read
-//! from the Segment's Projections where the definition reads one field.
+//! adjacent Segments of one tier (dropping what the visibility generation excludes, and
+//! merging each definition's files where it can, else rebuilding it from the Packs), or
+//! rebuild one definition a [`SegmentIndexBuilder::is_stale`] reports on one Segment, or
+//! report idle. A Segment that lacks a definition is stale for it: rebuilding it there is the
+//! definition's backfill, read from the Segment's Projections where the definition reads one
+//! field.
 //!
 //! The builders are the ones it was handed, less those whose definition the schema retired,
 //! and one it makes for every other definition of the schema ([`crate::schema`]), so a
@@ -26,8 +28,8 @@ mod metrics;
 
 pub use files::{DerivedFiles, RowsetReader};
 pub use index::{
-    intersect, BuildInput, IndexBuildError, IndexFile, IndexOutput, SegmentBuild,
-    SegmentIndexBuild, SegmentIndexBuilder, SegmentMatches,
+    intersect, BuildInput, IndexBuildError, IndexFile, IndexOutput, MergeInput, Remap,
+    SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder, SegmentMatches,
 };
 pub use metrics::names as metric_names;
 
@@ -216,6 +218,8 @@ pub struct Deriver {
     merging: Option<Merging>,
     /// Bytes per batch fed to a build on a thread of its own, and batches queued per thread.
     fed: (usize, usize),
+    /// Merges rebuild every definition from the Packs instead of merging its files.
+    rebuild_merges: bool,
 }
 
 /// A merge running beside the steps, and what they leave alone until it ends.
@@ -374,6 +378,7 @@ impl Deriver {
             metrics,
             beside: false,
             merging: None,
+            rebuild_merges: false,
         })
     }
 
@@ -396,6 +401,7 @@ impl Deriver {
             beside: false,
             merging: None,
             fed: self.fed,
+            rebuild_merges: self.rebuild_merges,
         }
     }
 
@@ -462,6 +468,14 @@ impl Deriver {
     #[doc(hidden)]
     pub fn set_fed_batches(&mut self, bytes: usize, queue: usize) {
         self.fed = (bytes, queue);
+    }
+
+    /// Merges rebuild every definition from the Packs, as a definition that cannot merge its
+    /// files is rebuilt: for tests that a merge of files writes what a rebuild writes.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn set_rebuild_merges(&mut self, rebuild: bool) {
+        self.rebuild_merges = rebuild;
     }
 
     /// Builds the next sealed range, or merges one tier, or reports idle or a backoff.
@@ -794,8 +808,12 @@ impl Deriver {
         Ok(())
     }
 
-    fn begin_builds(&self, segment: &SegmentBuild) -> Result<Vec<Build>, DerivedError> {
-        self.builders
+    fn begin_builds(
+        &self,
+        builders: &[Arc<dyn SegmentIndexBuilder>],
+        segment: &SegmentBuild,
+    ) -> Result<Vec<Build>, DerivedError> {
+        builders
             .iter()
             .map(|b| {
                 let definition_id = b.definition_id();
@@ -828,12 +846,7 @@ impl Deriver {
         {
             let mut output = IndexOutput {
                 staging: &mut *staging,
-                prefix: match backfill_of {
-                    None => format!("d{definition_id}-s{:06}", segment.segment_id),
-                    // A definition dropped and registered again may still have its old files
-                    // on the Segment under a pin: never rename over them.
-                    Some(m) => format!("d{definition_id}-s{:06}-b{m:06}", segment.segment_id),
-                },
+                prefix: prefix(definition_id, segment.segment_id, backfill_of),
                 files: Vec::new(),
             };
             build
@@ -920,13 +933,12 @@ impl Deriver {
     }
 
     /// The worker's reservation less its own buffers: the Rowset write buffer, one block's
-    /// compressed and raw copies (oversized blocks aside), the batches fed to builds on threads
-    /// of their own (`feed`) and a merge's Puts being looked up, plus, building from a Pack, the
-    /// Projection chunk and its encoding; split equally among the builders, which run together.
+    /// compressed and raw copies (oversized blocks aside) and the batches fed to builds on
+    /// threads of their own (`feed`), plus, building from a Pack, the Projection chunk and its
+    /// encoding; split equally among the builders, which run together.
     fn builder_memory(&self, projecting: bool) -> u64 {
         let c = &self.config;
-        let own = (3 + FED_BATCHES * FED_BATCH_BLOCKS + LOOKUP_BLOCKS)
-            * c.pack.block_target_max_bytes
+        let own = (3 + FED_BATCHES * FED_BATCH_BLOCKS) * c.pack.block_target_max_bytes
             + if projecting {
                 2 * c.projection.chunk_bytes
             } else {
@@ -1046,7 +1058,7 @@ impl Deriver {
             id,
             self.files.read_chunk,
         )?;
-        let builds = self.begin_builds(&segment)?;
+        let builds = self.begin_builds(&self.builders, &segment)?;
         let mut chunks = Vec::new();
         let mut chunk = Chunk::new(first, id);
         let origin = m.shard_id;
@@ -1132,8 +1144,9 @@ impl Deriver {
         Ok(())
     }
 
-    /// Merges adjacent Segments into one of the next tier: a new Rowset of the live entries
-    /// only (the PK directory names them current), and every definition rebuilt over it.
+    /// Merges adjacent Segments into one of the next tier: a new Rowset of the entries the
+    /// pinned visibility generation does not exclude, and every definition's entry merged from
+    /// its inputs' files, or rebuilt from the Packs over the new Rowset where it cannot be.
     fn merge(
         &self,
         shared: &Shared,
@@ -1141,6 +1154,7 @@ impl Deriver {
         run: std::ops::Range<usize>,
         id: u64,
     ) -> Result<Step, DerivedError> {
+        let started = std::time::Instant::now();
         let inputs = &m.segments[run];
         let (first, last) = (inputs[0].first_seq, inputs[inputs.len() - 1].last_seq);
         let segment = SegmentBuild {
@@ -1158,62 +1172,108 @@ impl Deriver {
             id,
             self.files.read_chunk,
         )?;
-        let builds = self.begin_builds(&segment)?;
-        let mut dropped = 0;
-        let origin = m.shard_id;
-        let covered = m.segment_coverage();
-        let half = self.config.cpu.indexing_cores() as usize / 2;
-        let batch_bytes = (LOOKUP_BLOCKS * self.config.pack.block_target_max_bytes) as usize;
-        let builds = self.feed(shared, builds, |feed| {
-            let mut puts: Vec<(u64, Put)> = Vec::new();
-            let mut bytes = 0;
-            let mut resolve = |puts: &mut Vec<(u64, Put)>| -> Result<(), DerivedError> {
-                // The directory lookups bound a merge: up to half the indexing cores look a
-                // batch up, held only while they do.
-                let lookups = shared.engine.indexing.try_take_up_to(half);
-                let currents = current_keys(&shared.pk, puts, lookups.len())?;
-                drop(lookups);
-                for ((seq, put), current) in puts.drain(..).zip(currents) {
-                    let key = DocKey {
-                        origin_shard_id: origin,
-                        put_seq: seq,
-                    };
-                    // A Revision the PK directory no longer names is dead for good: a later Put
-                    // gets a new DocKey, and the mutation that killed it was committed before the
-                    // directory applied it. Drop it only once no search can need it: when the key
-                    // is deleted, or when its current Revision is inside a Segment already. A
-                    // successor still beyond the Segments (active log, or a sealed range not
-                    // built yet) keeps it, so every live key keeps a Revision in some Segment; a
-                    // later merge drops it.
-                    let keep = match current {
-                        Some(current) => current == key || current.put_seq > covered,
-                        None => false,
-                    };
-                    if !keep {
-                        dropped += 1;
-                        continue;
-                    }
-                    let ordinal = rowset.push(key)?;
-                    feed.add(ordinal, key, &put)?;
-                }
-                Ok(())
-            };
-            self.read_range(shared, m, first, last, |r| {
-                let RecordBody::Put(put) = &r.body else {
-                    return Ok(());
-                };
-                bytes += put_bytes(put);
-                puts.push((r.seq, put.clone()));
-                if bytes >= batch_bytes {
-                    bytes = 0;
-                    resolve(&mut puts)?;
+        // A Revision the generation excludes is dead for good: deleted, or killed by a Put
+        // inside the Segments (a deferred exclusion counts only once they cover its killer).
+        // So every live key keeps a Revision in some Segment, and nothing excluded comes back.
+        // One the generation has not caught up with yet stays; a later merge drops it.
+        let v = &m.visibility;
+        let excluded = crate::log::view::Exclusions::new(m, &[&v.direct, &v.jobs], &v.deferred)
+            .within(shared, first, last)?;
+        let mut readers = Vec::with_capacity(inputs.len());
+        let mut remaps: Vec<Remap> = Vec::with_capacity(inputs.len());
+        for s in inputs {
+            let r = self.files.rowset(rowset_info(m, s)?)?;
+            let mut remap = Remap::new(rowset.writer.count() as u32);
+            r.for_each(self.files.read_chunk, |key| {
+                let live = !excluded.contains(key.put_seq);
+                remap.push(live);
+                if live {
+                    rowset.push(key)?;
                 }
                 Ok(())
             })?;
-            resolve(&mut puts)
-        })?;
+            readers.push(r);
+            remaps.push(remap);
+        }
+        let dropped: u64 = remaps.iter().map(|r| u64::from(r.len() - r.live())).sum();
         let doc_keys = rowset.finish(last)?;
-        let indexes = self.finish_builds(builds, &mut staging, &segment, None)?;
+        let mut indexes = Vec::with_capacity(self.builders.len());
+        let mut rebuild = Vec::new();
+        for b in &self.builders {
+            let definition_id = b.definition_id();
+            let ins: Vec<MergeInput> = inputs
+                .iter()
+                .zip(&remaps)
+                .map(|(s, remap)| MergeInput {
+                    segment: s,
+                    index: s.indexes.iter().find(|i| i.definition_id == definition_id),
+                    remap,
+                })
+                .collect();
+            let mut out = IndexOutput {
+                staging: &mut staging,
+                prefix: prefix(definition_id, id, None),
+                files: Vec::new(),
+            };
+            let merged = !self.rebuild_merges
+                && b.merge(&segment, &ins, &mut out)
+                    .map_err(|error| DerivedError::IndexBuild {
+                        definition_id,
+                        error,
+                    })?;
+            if merged {
+                indexes.push(SegmentIndex {
+                    definition_id,
+                    rowset_id: id,
+                    files: out.files,
+                });
+            } else {
+                rebuild.push(Arc::clone(b));
+            }
+        }
+        if !rebuild.is_empty() {
+            let builds = self.begin_builds(&rebuild, &segment)?;
+            let mut merged = MergedKeys {
+                inputs: readers.iter().zip(&remaps).collect(),
+                at: 0,
+                ordinal: 0,
+            };
+            // A Rowset entry no record matches is a dead Revision canonical compaction dropped,
+            // given as a Put that holds nothing, as a rebuild gives it.
+            let none = Put {
+                pk: Vec::new(),
+                vectors: Vec::new(),
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: thoth_format::encode_payload(&[]),
+            };
+            let builds = self.feed(shared, builds, |feed| {
+                let mut next = merged.next()?;
+                self.read_range(shared, m, first, last, |r| {
+                    let RecordBody::Put(put) = &r.body else {
+                        return Ok(());
+                    };
+                    while let Some((o, key)) = next.filter(|(_, k)| k.put_seq <= r.seq) {
+                        feed.add(o, key, if key.put_seq == r.seq { put } else { &none })?;
+                        next = merged.next()?;
+                    }
+                    Ok(())
+                })?;
+                while let Some((o, key)) = next {
+                    feed.add(o, key, &none)?;
+                    next = merged.next()?;
+                }
+                Ok(())
+            })?;
+            indexes.extend(self.finish_builds(builds, &mut staging, &segment, None)?);
+            // In the builders' order, as a build lists them.
+            indexes.sort_by_key(|i| {
+                self.builders
+                    .iter()
+                    .position(|b| b.definition_id() == i.definition_id)
+            });
+        } else {
+            self.files.fs.crash_point("segment.indexes_synced")?;
+        }
         staging.commit()?;
         shared.publish(ManifestDelta {
             remove_segments: inputs.iter().map(|s| s.segment_id).collect(),
@@ -1236,6 +1296,14 @@ impl Deriver {
         drop(staging);
         self.metrics.merges.increment(1);
         self.metrics.dead_dropped.increment(dropped);
+        tracing::info!(
+            segment_id = id,
+            inputs = inputs.len(),
+            doc_keys,
+            dropped,
+            seconds = started.elapsed().as_secs_f64(),
+            "merged Segments"
+        );
         Ok(Step::Merged {
             segment_id: id,
             inputs: inputs.len(),
@@ -1253,13 +1321,7 @@ impl Deriver {
         builder: usize,
     ) -> Result<Step, DerivedError> {
         let s = &m.segments[segment];
-        let info = m
-            .rowsets
-            .iter()
-            .find(|r| r.rowset_id == s.rowset_id)
-            .ok_or_else(|| {
-                DerivedError::Inconsistent(format!("Segment {} without its Rowset", s.segment_id))
-            })?;
+        let info = rowset_info(m, s)?;
         let b = Arc::clone(&self.builders[builder]);
         let input = b.input();
         let build = SegmentBuild {
@@ -1464,6 +1526,50 @@ fn lacks(s: &SegmentInfo, definition_id: u64) -> bool {
     s.indexes.iter().all(|i| i.definition_id != definition_id)
 }
 
+/// A definition's file names on a Segment: `d{definition}-s{segment}`, then `-b{manifest}` for
+/// a backfill.
+fn prefix(definition_id: u64, segment_id: u64, backfill_of: Option<u64>) -> String {
+    match backfill_of {
+        None => format!("d{definition_id}-s{segment_id:06}"),
+        // A definition dropped and registered again may still have its old files on the
+        // Segment under a pin: never rename over them.
+        Some(m) => format!("d{definition_id}-s{segment_id:06}-b{m:06}"),
+    }
+}
+
+fn rowset_info<'m>(m: &'m Manifest, s: &SegmentInfo) -> Result<&'m RowsetInfo, DerivedError> {
+    m.rowsets
+        .iter()
+        .find(|r| r.rowset_id == s.rowset_id)
+        .ok_or_else(|| {
+            DerivedError::Inconsistent(format!("Segment {} without its Rowset", s.segment_id))
+        })
+}
+
+/// A merge's new Rowset entries in ordinal order, read back from its inputs' Rowsets.
+struct MergedKeys<'a> {
+    inputs: Vec<(&'a RowsetReader, &'a Remap)>,
+    at: usize,
+    ordinal: u32,
+}
+
+impl MergedKeys<'_> {
+    fn next(&mut self) -> Result<Option<(u32, DocKey)>, DerivedError> {
+        while let Some((r, remap)) = self.inputs.get(self.at) {
+            let o = self.ordinal;
+            if o >= remap.len() {
+                (self.at, self.ordinal) = (self.at + 1, 0);
+                continue;
+            }
+            self.ordinal += 1;
+            if let Some(merged) = remap.get(o) {
+                return Ok(Some((merged, r.doc_key(o)?)));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// The `shard` label of per-Shard gauges (`ShardIdentity::label`).
 fn shard_label(m: &Manifest) -> String {
     ShardIdentity {
@@ -1526,9 +1632,6 @@ const FED_QUEUE: usize = 4;
 /// `FED_QUEUE` queued and one being built from, the same batches for every thread.
 const FED_BATCHES: u64 = FED_QUEUE as u64 + 2;
 
-/// Puts a merge looks up in the PK directory at once, in blocks' worth of bytes.
-const LOOKUP_BLOCKS: u64 = 4;
-
 /// A Put's bytes held in memory, as batches count them.
 fn put_bytes(put: &Put) -> usize {
     put.pk.len()
@@ -1538,41 +1641,6 @@ fn put_bytes(put: &Put) -> usize {
             .iter()
             .map(|v| 4 * v.values.len())
             .sum::<usize>()
-}
-
-/// The PK directory's current DocKey for each Put's key, in order: the lookups split between
-/// this thread and `threads` more.
-fn current_keys(
-    pk: &crate::log::pk::PkDirectory,
-    puts: &[(u64, Put)],
-    threads: usize,
-) -> Result<Vec<Option<DocKey>>, DerivedError> {
-    let look = |part: &[(u64, Put)]| -> Result<Vec<Option<DocKey>>, DerivedError> {
-        part.iter().map(|(_, p)| Ok(pk.get(&p.pk)?)).collect()
-    };
-    if threads == 0 || puts.len() < 2 {
-        return look(puts);
-    }
-    std::thread::scope(|scope| {
-        let mut parts = puts.chunks(puts.len().div_ceil(threads + 1));
-        let own = parts.next().unwrap_or_default();
-        let joins: Vec<_> = parts
-            .map(|part| {
-                std::thread::Builder::new()
-                    .name("thoth-derived".into())
-                    .spawn_scoped(scope, move || look(part))
-                    .expect("spawn a derived lookup thread")
-            })
-            .collect();
-        let mut out = look(own)?;
-        for join in joins {
-            match join.join() {
-                Ok(part) => out.extend(part?),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        Ok(out)
-    })
 }
 
 /// Hands a Segment's Puts to its builds: inline to some, batched to the threads of others.

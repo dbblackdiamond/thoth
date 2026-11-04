@@ -268,6 +268,11 @@ impl NumericIndexWriter {
         self.header.encode(FileKind::NumericIndex)
     }
 
+    /// Replaces the footer's `doc_count`, for a merge that learns it as it reads.
+    pub fn set_doc_count(&mut self, doc_count: u64) {
+        self.footer.doc_count = doc_count;
+    }
+
     /// Adds the next entry; a filled block is appended to `out`. A refused entry changes
     /// nothing.
     pub fn push(&mut self, n: Number, ordinal: u32, out: &mut Vec<u8>) -> Result<(), FormatError> {

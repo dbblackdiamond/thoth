@@ -1,11 +1,13 @@
 //! The hook Index definitions plug into: every Segment build and every merge runs every
 //! registered [`SegmentIndexBuilder`] over the new Segment's Rowset, in lockstep, so every
-//! definition on a Segment shares its ordinals (the shared-rowset rule).
+//! definition on a Segment shares its ordinals (the shared-rowset rule). A merge first asks
+//! each definition to merge its inputs' files ([`SegmentIndexBuilder::merge`]) and rebuilds
+//! from the Packs only those that cannot.
 use super::files::{DerivedFiles, Staging};
 use super::metrics::names;
 use super::DerivedError;
 use crate::fs::{FsError, FsFile};
-use crate::manifest::{SegmentIndex, INDEXES_DIR};
+use crate::manifest::{SegmentIndex, SegmentInfo, INDEXES_DIR};
 use roaring::RoaringBitmap;
 use std::collections::BTreeSet;
 use thoth_format::{DocKey, Put};
@@ -60,6 +62,85 @@ pub trait SegmentIndexBuilder: Send + Sync {
     fn is_stale(&self, index: Option<&SegmentIndex>) -> bool {
         let _ = index;
         false
+    }
+    /// Writes the merged Segment's entry through `out` from its inputs' entries, without a
+    /// Put, and returns true; or returns false having written nothing, and the merge rebuilds
+    /// it from the Packs as a build does. The default always rebuilds.
+    fn merge(
+        &self,
+        segment: &SegmentBuild,
+        inputs: &[MergeInput<'_>],
+        out: &mut IndexOutput<'_>,
+    ) -> Result<bool, IndexBuildError> {
+        let _ = (segment, inputs, out);
+        Ok(false)
+    }
+}
+
+/// One input Segment of a merge, as a definition's [`SegmentIndexBuilder::merge`] sees it.
+pub struct MergeInput<'a> {
+    pub segment: &'a SegmentInfo,
+    /// Its entry for the definition, `None` if it has none.
+    pub index: Option<&'a SegmentIndex>,
+    pub remap: &'a Remap,
+}
+
+/// Where a merge input's ordinals go in the merged Rowset: its live ones keep their order,
+/// after the live ones of the inputs before it; its dead ones go nowhere. One bit per ordinal
+/// and the live count before each 64 of them, so a lookup is a popcount.
+#[derive(Debug, Default)]
+pub struct Remap {
+    base: u32,
+    len: u32,
+    live: u32,
+    bits: Vec<u64>,
+    before: Vec<u32>,
+}
+
+impl Remap {
+    /// An input whose first live ordinal lands at `base` in the merged Rowset.
+    pub(crate) fn new(base: u32) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+
+    /// Appends the input's next ordinal, live or dead.
+    pub(crate) fn push(&mut self, live: bool) {
+        let bit = self.len % 64;
+        if bit == 0 {
+            self.bits.push(0);
+            self.before.push(self.live);
+        }
+        if live {
+            *self.bits.last_mut().expect("pushed above") |= 1 << bit;
+            self.live += 1;
+        }
+        self.len += 1;
+    }
+
+    /// The input's Rowset length: its ordinals are below it.
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The input's live entries.
+    pub fn live(&self) -> u32 {
+        self.live
+    }
+
+    /// The merged ordinal of the input's `ordinal`, `None` if it is dead or beyond the input.
+    #[inline]
+    pub fn get(&self, ordinal: u32) -> Option<u32> {
+        let (w, bit) = ((ordinal / 64) as usize, ordinal % 64);
+        let word = *self.bits.get(w)?;
+        (word >> bit & 1 == 1)
+            .then(|| self.base + self.before[w] + (word & ((1u64 << bit) - 1)).count_ones())
     }
 }
 
@@ -170,4 +251,28 @@ pub fn intersect(
         rowset_id: a.rowset_id,
         ordinals,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Remap;
+
+    #[test]
+    fn a_remap_sends_live_ordinals_after_the_base_in_order_and_dead_ones_nowhere() {
+        let live = |o: u32| o % 3 != 1 && o != 64 && o != 127;
+        let mut r = Remap::new(10);
+        for o in 0..200 {
+            r.push(live(o));
+        }
+        let mut next = 10;
+        for o in 0..200 {
+            let want = live(o).then(|| {
+                next += 1;
+                next - 1
+            });
+            assert_eq!(r.get(o), want, "ordinal {o}");
+        }
+        assert_eq!((r.len(), r.live()), (200, next - 10));
+        assert_eq!(r.get(200), None);
+    }
 }

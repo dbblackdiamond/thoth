@@ -108,6 +108,8 @@ fn ingest_in(h: &Harness, shard: &Shard, docs: &[(String, Vec<f32>)], batch: usi
         append(shard, &format!("op-{n}-{i}"), mutations).unwrap();
     }
     seal_now(h, shard);
+    // Merges drop what the visibility generation excludes.
+    common::search::settle(shard);
 }
 
 fn deriver(h: &Harness, shard: &Shard, index: &VectorIndex) -> Deriver {
