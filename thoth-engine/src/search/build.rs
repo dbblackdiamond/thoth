@@ -827,7 +827,7 @@ impl SegmentIndexBuild for TextBuild {
         Ok(())
     }
 
-    /// Above vector lists' (`IvfBuild`): its analysis costs the most per Put.
+    /// The costliest build per Put: its analysis.
     fn thread_rank(&self) -> u8 {
         2
     }
