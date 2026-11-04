@@ -230,6 +230,8 @@ impl Writer {
     fn fail(&mut self, error: LogError) {
         tracing::error!(%error, "canonical log writer failed; the Shard must be reopened");
         self.failure = Some(Arc::new(error));
+        // Throttled appends would otherwise wait for an update that never comes.
+        self.shared.throttle.release();
         // Parked requests would otherwise never be answered.
         let stopped = self.stopped().expect("just failed");
         for request in std::mem::take(&mut self.parked) {
@@ -344,6 +346,7 @@ impl Writer {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = committed;
         self.metrics.active_bytes.set(committed.len as f64);
+        self.shared.throttle.note_commit(acks[0].first_seq, now);
         let outcomes: Vec<_> = group
             .iter()
             .zip(&acks)

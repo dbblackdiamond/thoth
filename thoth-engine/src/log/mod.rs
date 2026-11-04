@@ -33,6 +33,7 @@ pub(crate) mod pk;
 mod prefix_crc;
 pub(crate) mod read;
 mod sealer;
+pub(crate) mod throttle;
 pub(crate) mod view;
 mod writer;
 
@@ -215,6 +216,8 @@ pub(crate) struct Shared {
     pub(crate) visibility_turn: Mutex<()>,
     /// Committed Seq minus `visibility_seq`, and minus the compaction horizon (per `shard`).
     visibility_lag: [::metrics::Gauge; 2],
+    /// Rate limits client appends while the indexing lag is over the freshness target.
+    pub(crate) throttle: throttle::Throttle,
     pub manifests: Arc<ManifestStore>,
     /// Leads this Shard's keys in the Engine's block and `.dir` caches.
     cache_tag: u64,
@@ -242,8 +245,9 @@ impl Shared {
         self.pk.durable_seq().min(vis)
     }
 
-    /// Sets the visibility lag gauges against `committed_seq`: the writer's on each commit and
-    /// maintenance tick, so they trail a worker's step by at most `log.maintenance_interval`.
+    /// Sets the visibility lag gauges against `committed_seq`, and moves the ingest throttle:
+    /// the writer's on each commit and maintenance tick, so they trail a worker's step by at
+    /// most `log.maintenance_interval`.
     pub(crate) fn report_visibility(&self, committed_seq: u64) {
         let visibility_seq = self
             .view()
@@ -254,6 +258,9 @@ impl Shared {
         let [generation, horizon] = &self.visibility_lag;
         generation.set(committed_seq.saturating_sub(visibility_seq) as f64);
         horizon.set(committed_seq.saturating_sub(self.compaction_horizon()) as f64);
+        let frontier = visibility_seq.min(self.view().pin.manifest().segment_coverage());
+        self.throttle
+            .update(self.clock.now_ms(), committed_seq, frontier);
     }
 
     /// The Engine's Projection index cache, this Shard's tag in it, and the read granule.
@@ -707,6 +714,7 @@ impl Shard {
             vis_durable: crate::visibility::durable_applied(&slot.keyspaces.vis)?.into(),
             visibility_turn: Mutex::default(),
             visibility_lag: metrics.visibility_lag.clone(),
+            throttle: throttle::Throttle::new(&config, &metrics),
             manifests: Arc::new(manifests),
             cache_tag: slot.cache_tag,
             clock,
@@ -846,9 +854,21 @@ impl Shard {
             .await
     }
 
+    /// Client Batches wait out the ingest throttle first, holding none of the Engine's budgets
+    /// meanwhile. The engine's own (Delete job records) never do: the visibility worker
+    /// appends them, and the lag waits on it.
     async fn append_prepared(&self, prepared: Prepared) -> Result<Ack, AppendError> {
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        // BatchStart, the mutations, BatchCommit.
+        let seqs = prepared.frame_lens.len() as u64 + 2;
+        self.shared.throttle.admit(seqs, &*self.shared.clock).await;
         append_prepared(&self.shared, tx, prepared).await
+    }
+
+    /// Counts a Deriver attached to this Shard while held: the throttle tracks the indexing
+    /// lag only then (ADR-0007).
+    pub(crate) fn attach_deriver(&self) -> throttle::Attached {
+        self.shared.throttle.attach()
     }
 
     /// Last committed Seq.

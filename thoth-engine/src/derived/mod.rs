@@ -220,6 +220,8 @@ pub struct Deriver {
     fed: (usize, usize),
     /// Merges rebuild every definition from the Packs instead of merging its files.
     rebuild_merges: bool,
+    /// Has the Shard track its indexing lag for the ingest throttle (ADR-0007).
+    _attached: Arc<crate::log::throttle::Attached>,
 }
 
 /// A merge running beside the steps, and what they leave alone until it ends.
@@ -379,6 +381,7 @@ impl Deriver {
             beside: false,
             merging: None,
             rebuild_merges: false,
+            _attached: Arc::new(shard.attach_deriver()),
         })
     }
 
@@ -402,6 +405,7 @@ impl Deriver {
             merging: None,
             fed: self.fed,
             rebuild_merges: self.rebuild_merges,
+            _attached: Arc::clone(&self._attached),
         }
     }
 

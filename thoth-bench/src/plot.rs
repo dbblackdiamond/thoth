@@ -13,7 +13,7 @@ const COLORS: [&str; 12] = [
 type Keep = fn(&str) -> bool;
 
 /// Panels: a title and which columns it plots.
-const PANELS: [(&str, Keep); 15] = [
+const PANELS: [(&str, Keep); 17] = [
     ("memory (bytes)", |c| {
         matches!(
             c,
@@ -31,6 +31,10 @@ const PANELS: [(&str, Keep); 15] = [
         c.ends_with("_p99_s") || c.ends_with("_p50_s")
     }),
     ("write stall (s)", |c| c == "pk_stall_seconds"),
+    ("ingest lag, worst Shard (s)", |c| c == "ingest_lag_max_s"),
+    ("ingest throttle", |c| {
+        c == "ingest_throttled_shards" || c == "ingest_throttle_factor_min"
+    }),
     ("CPU by thread group (cores)", |c| {
         c.starts_with("cpu_") && c.ends_with("_cores")
     }),

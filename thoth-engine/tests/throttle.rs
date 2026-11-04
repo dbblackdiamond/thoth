@@ -1,0 +1,269 @@
+//! Ingest flow control (ADR-0007): a Shard whose indexing lag passes `search.freshness_target`
+//! has its appends rate limited to a fraction of its derive rate, stepping down while the lag
+//! does not fall, until the lag falls below `search.freshness_resume`.
+mod common;
+use common::*;
+use std::sync::Arc;
+use std::time::Duration;
+use thoth_engine::clock::ManualClock;
+use thoth_engine::derived::{Deriver, Step};
+use thoth_engine::fs::RealFs;
+use thoth_engine::log::{metric_names, Engine, Shard, ShardIdentity};
+use thoth_engine::telemetry::Telemetry;
+use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+struct Rig {
+    shard: Arc<Shard>,
+    deriver: Deriver,
+    visibility: VisibilityWorker,
+    label: String,
+}
+
+struct Multi {
+    _dir: tempfile::TempDir,
+    clock: Arc<ManualClock>,
+    telemetry: Telemetry,
+    // Dropped after the rigs: their Shards belong to it.
+    rigs: Vec<Rig>,
+    _engine: Engine,
+}
+
+/// An Engine of `shards` Shards on a manual clock, each with a Deriver and a visibility worker
+/// the test steps by hand.
+fn multi(shards: u32) -> Multi {
+    let config = small_config();
+    assert_eq!(config.log.seal_age, 5 * SECOND);
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let telemetry = Telemetry::new();
+    let (engine, rigs) = telemetry.in_scope(|| {
+        let engine = Engine::open(&dir.path().join("directories"), config.clone()).unwrap();
+        let rigs = (1..=shards)
+            .map(|shard_id| {
+                let identity = ShardIdentity {
+                    shard_id,
+                    ..IDENTITY
+                };
+                let root = dir.path().join(format!("shard-{shard_id}"));
+                let shard = engine
+                    .open_shard(Arc::new(RealFs), &root, identity, clock.clone())
+                    .unwrap();
+                let pool = shard.index_build_pool();
+                let deriver = Deriver::new(&shard, pool, vec![], config.clone()).unwrap();
+                let visibility = VisibilityWorker::new(&shard, None, config.clone()).unwrap();
+                Rig {
+                    shard: Arc::new(shard),
+                    deriver,
+                    visibility,
+                    label: identity.label(),
+                }
+            })
+            .collect();
+        (engine, rigs)
+    });
+    Multi {
+        _dir: dir,
+        clock,
+        telemetry,
+        rigs,
+        _engine: engine,
+    }
+}
+
+fn puts(prefix: &str, n: usize) -> Vec<thoth_format::RecordBody> {
+    (0..n)
+        .map(|i| put(&format!("{prefix}-{i}"), b"x"))
+        .collect()
+}
+
+impl Multi {
+    fn gauge(&self, name: &str, rig: usize) -> f64 {
+        let label = self.rigs[rig].label.as_str();
+        let snap = self.telemetry.snapshot();
+        snap.gauge(name, &[("shard", label)]).unwrap_or(0.0)
+    }
+
+    fn throttled(&self, rig: usize) -> bool {
+        self.gauge(metric_names::INGEST_THROTTLED, rig) == 1.0
+    }
+
+    fn factor(&self, rig: usize) -> f64 {
+        self.gauge(metric_names::INGEST_THROTTLE_FACTOR, rig)
+    }
+
+    fn lag(&self, rig: usize) -> f64 {
+        self.gauge(metric_names::INGEST_LAG_SECONDS, rig)
+    }
+
+    /// Advances the clock by `by` and waits for each of `rigs` to seal what it committed.
+    fn seal(&self, by: Duration, rigs: &[usize]) {
+        let committed: Vec<u64> = rigs
+            .iter()
+            .map(|&r| self.rigs[r].shard.committed_seq())
+            .collect();
+        self.clock.advance(by);
+        for (&r, c) in rigs.iter().zip(committed) {
+            eventually("the active log seals", || {
+                let packs = self.rigs[r].shard.packs();
+                packs.last().is_some_and(|p| p.last_seq >= c)
+            });
+        }
+    }
+
+    /// Builds Segments over every sealed Pack and applies visibility through them, then waits
+    /// for the writer to see a lag of 0 (everything committed then was sealed).
+    fn catch_up(&mut self, rig: usize) {
+        let r = &mut self.rigs[rig];
+        while !matches!(r.deriver.step().unwrap(), Step::Idle) {}
+        while r.visibility.step(&r.shard).unwrap() != VisibilityStep::Idle {}
+        eventually("the writer sees the lag gone", || self.lag(rig) == 0.0);
+    }
+
+    /// Two rounds the Shards keep up with, 5 s apart: the second, of 1000 Puts, sets the
+    /// derive rate. Returns its Seqs.
+    fn warm_up(&mut self, rigs: &[usize]) -> u64 {
+        let mut seqs = 0;
+        for (round, n) in [(0, 100), (1, 1000)] {
+            for &r in rigs {
+                let ack = append(&self.rigs[r].shard, &format!("w{round}"), puts("w", n)).unwrap();
+                seqs = ack.last_seq - ack.first_seq + 1;
+            }
+            self.seal(self.clock_step(), rigs);
+            for &r in rigs {
+                self.catch_up(r);
+            }
+        }
+        seqs
+    }
+
+    fn clock_step(&self) -> Duration {
+        small_config().log.seal_age
+    }
+}
+
+#[test]
+fn a_lagging_shard_is_rate_limited_to_its_derive_rate_while_another_runs_free() {
+    let mut m = multi(2);
+    let (a, b) = (0, 1);
+    // Derived at 1002 Seqs per 5 s.
+    let derived = m.warm_up(&[a, b]);
+    assert_eq!(derived, 1002);
+    let rate_per_s = 0.9 * derived as f64 / 5.0;
+
+    // A commits at t and is left unbuilt for 31 s; B keeps up.
+    append(&m.rigs[a].shard, "lag", puts("lag", 10)).unwrap();
+    append(&m.rigs[b].shard, "lag", puts("lag", 10)).unwrap();
+    m.seal(31 * SECOND, &[a, b]);
+    m.catch_up(b);
+    eventually("A is throttled", || m.throttled(a));
+    assert_eq!(m.lag(a), 31.0);
+    assert_eq!(m.factor(a), 0.9);
+    assert!(!m.throttled(b), "B keeps up");
+
+    // A's appends wait while the clock stands still, holding none of the Engine's budgets.
+    let shard = Arc::clone(&m.rigs[a].shard);
+    let base = shard.committed_seq();
+    let writer = std::thread::spawn(move || {
+        for i in 0..200 {
+            append(&shard, &format!("t{i}"), puts(&format!("t{i}"), 10)).unwrap();
+        }
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(m.rigs[a].shard.committed_seq(), base, "no tokens yet");
+    for i in 0..20 {
+        append(&m.rigs[b].shard, &format!("free{i}"), puts("free", 100)).unwrap();
+    }
+    assert!(!m.throttled(b), "B is never throttled");
+
+    // Each second of the clock admits 90% of the derive rate, give or take one Batch (12 Seqs).
+    for t in 1..=8u32 {
+        m.clock.advance(SECOND);
+        let allowed = rate_per_s * f64::from(t);
+        eventually("A admits its share", || {
+            (m.rigs[a].shard.committed_seq() - base) as f64 >= allowed
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let admitted = (m.rigs[a].shard.committed_seq() - base) as f64;
+        assert!(
+            admitted <= allowed + 12.0,
+            "{admitted} Seqs admitted in {t} s, at most {allowed} + one Batch"
+        );
+    }
+    assert!(m.throttled(a));
+
+    // A catches up: the throttle releases and the rest run at full speed.
+    m.seal(m.clock_step(), &[a]);
+    m.catch_up(a);
+    eventually("A is released", || !m.throttled(a));
+    writer.join().unwrap();
+    assert_eq!(m.factor(a), 1.0);
+}
+
+#[test]
+fn a_stalled_derive_steps_the_factor_down_and_the_throttle_releases_with_ingest_stopped() {
+    let mut m = multi(1);
+    m.warm_up(&[0]);
+    append(&m.rigs[0].shard, "lag", puts("lag", 10)).unwrap();
+    m.seal(31 * SECOND, &[0]);
+    eventually("throttled", || m.throttled(0));
+    assert_eq!(m.factor(0), 0.9);
+
+    // Nothing derives: each 10 s window without the lag falling steps down, to the floor.
+    for (lag, factor) in [
+        (41.0, 0.8),
+        (51.0, 0.7),
+        (61.0, 0.6),
+        (71.0, 0.5),
+        (81.0, 0.5),
+    ] {
+        m.clock.advance(10 * SECOND);
+        eventually("the factor steps down", || {
+            m.lag(0) == lag && (m.factor(0) - factor).abs() < 1e-9
+        });
+    }
+
+    // The derived state catches up with no append in flight: the lag falls and the throttle
+    // releases on the writer's tick alone.
+    m.catch_up(0);
+    eventually("released", || !m.throttled(0));
+    assert_eq!(m.factor(0), 1.0);
+    let snap = m.telemetry.snapshot();
+    let label = m.rigs[0].label.as_str();
+    let millis = snap.counter(metric_names::INGEST_THROTTLED_MILLIS, &[("shard", label)]);
+    assert_eq!(
+        millis,
+        Some(50_000),
+        "throttled for the 50 s its lag went from 31 s to 81 s"
+    );
+    append(&m.rigs[0].shard, "after", puts("after", 10)).unwrap();
+
+    // The next time it lags, it starts again at 90%.
+    m.seal(m.clock_step(), &[0]);
+    m.catch_up(0);
+    append(&m.rigs[0].shard, "again", puts("again", 10)).unwrap();
+    m.seal(31 * SECOND, &[0]);
+    eventually("throttled again", || m.throttled(0));
+    assert_eq!(m.factor(0), 0.9);
+}
+
+#[test]
+fn a_shard_without_a_deriver_is_never_throttled() {
+    let h = harness();
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    append(&shard, "a", puts("a", 10)).unwrap();
+    h.clock.advance(Duration::from_secs(3600));
+    append(&shard, "b", puts("b", 10)).unwrap();
+    let label = IDENTITY.label();
+    let snap = telemetry.snapshot();
+    assert_eq!(
+        snap.gauge(metric_names::INGEST_THROTTLED, &[("shard", &label)]),
+        Some(0.0)
+    );
+    assert_eq!(
+        snap.gauge(metric_names::INGEST_LAG_SECONDS, &[("shard", &label)]),
+        Some(0.0)
+    );
+}
