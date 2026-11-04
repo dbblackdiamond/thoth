@@ -96,7 +96,9 @@ fn main() {
         // A first Segment to train the Codebook on, so the timed build assigns lists.
         ingest(&shard, &clock, &data, 0..4096);
         while !matches!(d.step().unwrap(), Step::Idle) {}
-        index.train(&shard, &shard.index_build_pool()).unwrap();
+        let codebook = index.train(&shard, &shard.index_build_pool()).unwrap();
+        index.install(&shard, codebook).unwrap();
+        while !matches!(d.step().unwrap(), Step::Idle) {}
         ingest(&shard, &clock, &data, 4096..4096 + docs);
         let started = Instant::now();
         let step = d.step().unwrap();
