@@ -898,9 +898,12 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
 
 /// The definitions fed on threads of their own write the files inline builds write, whatever
 /// the batches the reading thread hands them: one Put each through a rendezvous, one Put each
-/// one queued, the default batches, or each Pack's Puts in one (thoth-ng-0q4).
+/// one queued, the default batches, or each Pack's Puts in one (thoth-ng-0q4). With 4 cores the
+/// two text definitions and the vector lists each get a thread beside the step's (thoth-ng-vef).
 #[test]
 fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_builds() {
+    use thoth_engine::derived::SegmentIndexBuilder;
+    use thoth_engine::vector::VectorIndex;
     let mut files = Vec::new();
     for (cores, fed) in [
         (1, None),
@@ -913,16 +916,33 @@ fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_build
         // One Pack a step, so the cores go to the definitions (R5).
         c.memory.index_build_workers = 1;
         c.cpu.max_indexing_cores = cores;
+        c.vector.ivf_list_count = 4;
+        c.vector.nprobe = 4;
+        c.vector.training_sample_vectors = 64;
         c.validate().unwrap();
         let h = harness_with(c);
         let shard = h.open_real();
         let s = searcher(&h, &shard);
+        let index = VectorIndex::open(&shard, vector_def(), &h.config).unwrap();
+        let mut builders = s.builders();
+        builders.push(Arc::new(index.clone()) as Arc<dyn SegmentIndexBuilder>);
+        let mut d = thoth_engine::derived::Deriver::new(
+            &shard,
+            IndexBuildPool::new(&h.config),
+            builders,
+            h.config.clone(),
+        )
+        .unwrap();
+        if let Some((bytes, queue)) = fed {
+            d.set_fed_batches(bytes, queue);
+        }
+        let mut steps = Vec::new();
         // Four Packs of 150 Puts, a few default batches each, over 97 keys: merges drop some.
         for i in 0..60u64 {
             let batch = (0..10)
                 .map(|j| {
                     let d = i * 10 + j;
-                    put_doc(
+                    let RecordBody::Put(mut p) = put_doc(
                         &format!("pk-{}", d % 97),
                         &[
                             (TITLE, Value::Text(WORDS[d as usize % WORDS.len()].into())),
@@ -937,23 +957,35 @@ fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_build
                             (TAG, Value::Text(format!("t{}", d % 9))),
                             (NUM, Value::Integer((d as i64 % 17 - 8).into())),
                         ],
-                    )
+                    ) else {
+                        unreachable!()
+                    };
+                    let v = [(d % 13) as f32, (d % 5) as f32, 1.0, -(d as f32) / 50.0];
+                    p.vectors = vec![thoth_format::InlineVector {
+                        field_id: DENSE,
+                        values: v.to_vec(),
+                    }];
+                    RecordBody::Put(p)
                 })
                 .collect();
             append(&shard, &format!("op-{i}"), batch).unwrap();
             if i % 15 == 14 {
                 seal_now(&h, &shard);
             }
+            // A Codebook trained on the first Segment, so the later builds and merges list.
+            if i == 14 {
+                steps.extend(derive_all(&mut d, &shard));
+                let cb = index
+                    .train(&shard, &IndexBuildPool::new(&h.config))
+                    .unwrap();
+                index.install(&shard, cb).unwrap();
+            }
         }
-        let mut d = deriver_for(&h, &shard, &s);
-        if let Some((bytes, queue)) = fed {
-            d.set_fed_batches(bytes, queue);
-        }
-        let steps = derive_all(&mut d, &shard);
+        steps.extend(derive_all(&mut d, &shard));
         assert!(steps.iter().any(|s| matches!(s, Step::Merged { .. })));
         files.push(index_files(&h, &shard));
     }
-    assert!(!files[0].is_empty());
+    assert!(files[0].keys().any(|f| f.ends_with(".lists")));
     for (i, f) in files.iter().enumerate().skip(1) {
         assert!(f == &files[0], "run {i} wrote different index files");
     }

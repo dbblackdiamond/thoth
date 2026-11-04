@@ -137,6 +137,12 @@ impl SegmentIndexBuild for IvfBuild {
         Ok(())
     }
 
+    /// Assigning each vector to its nearest of `nlist` centroids costs about as much as the
+    /// reading (thoth-ng-vef).
+    fn wants_thread(&self) -> bool {
+        true
+    }
+
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
         let cb = &self.codebook;
         let header = FileHeader {
