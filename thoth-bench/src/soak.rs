@@ -5,7 +5,7 @@
 //! hybrid and filter queries. Every read and every search hit is checked against a reference
 //! model; each tick appends one CSV row and one [`Sample`] the pass criteria judge.
 use crate::dataset::{splitmix, Dataset};
-use crate::usage::{usage, CountingFs, FsIo, Usage, GROUPS};
+use crate::usage::{usage, CountingFs, FsIo, Usage, GROUPS, KINDS};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -966,6 +966,10 @@ fn csv_header() -> String {
     for g in GROUPS {
         cols.push(format!("fs_syncs_{g}_per_s"));
     }
+    for k in KINDS {
+        cols.push(format!("derived_read_{k}_bytes_per_s"));
+        cols.push(format!("derived_write_{k}_bytes_per_s"));
+    }
     for (col, _, _) in ENGINE_RATES {
         cols.push(col.into());
     }
@@ -1022,6 +1026,8 @@ struct Totals {
     fs_read: [u64; GROUPS.len()],
     fs_written: [u64; GROUPS.len()],
     fs_syncs: [u64; GROUPS.len()],
+    derived_read: [u64; KINDS.len()],
+    derived_written: [u64; KINDS.len()],
     /// [`ENGINE_RATES`], then each [`CACHED`] pool's hits and misses.
     counters: Vec<u64>,
     gets: u64,
@@ -1045,6 +1051,8 @@ impl Totals {
             fs_read: io.read_bytes(),
             fs_written: io.written_bytes(),
             fs_syncs: io.syncs(),
+            derived_read: io.derived_read_bytes(),
+            derived_written: io.derived_written_bytes(),
             counters,
             gets,
             searches,
@@ -1085,6 +1093,10 @@ impl Totals {
         }
         for i in 0..GROUPS.len() {
             after.push(rate(self.fs_syncs[i], prev.fs_syncs[i]));
+        }
+        for i in 0..KINDS.len() {
+            after.push(rate(self.derived_read[i], prev.derived_read[i]));
+            after.push(rate(self.derived_written[i], prev.derived_written[i]));
         }
         let delta: Vec<u64> = self
             .counters
