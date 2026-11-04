@@ -13,7 +13,7 @@ const COLORS: [&str; 12] = [
 type Keep = fn(&str) -> bool;
 
 /// Panels: a title and which columns it plots.
-const PANELS: [(&str, Keep); 14] = [
+const PANELS: [(&str, Keep); 15] = [
     ("memory (bytes)", |c| {
         matches!(
             c,
@@ -42,6 +42,9 @@ const PANELS: [(&str, Keep); 14] = [
     }),
     ("Fs writes by thread group (bytes/s)", |c| {
         c.starts_with("fs_write_") && c.ends_with("_bytes_per_s")
+    }),
+    ("derived Fs I/O by file kind (bytes/s)", |c| {
+        c.starts_with("derived_") && c.ends_with("_bytes_per_s")
     }),
     ("Fs syncs by thread group (per s)", |c| {
         c.starts_with("fs_syncs_") && c.ends_with("_per_s")
