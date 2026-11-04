@@ -3,7 +3,7 @@
 use super::*;
 use ciborium::Value;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use thoth_engine::derived::{
     IndexBuildError, IndexOutput, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder,
@@ -78,8 +78,8 @@ pub struct RecordingBuilder {
     pub peak: AtomicUsize,
     /// The threads its builds were given Rowset entries on.
     pub threads: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
-    /// Its builds want no thread of their own (`SegmentIndexBuild::wants_thread`).
-    pub cheap: AtomicBool,
+    /// Its builds' `SegmentIndexBuild::thread_rank`, 1 unless set.
+    pub rank: AtomicU8,
 }
 
 impl RecordingBuilder {
@@ -92,7 +92,7 @@ impl RecordingBuilder {
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             threads: Mutex::default(),
-            cheap: AtomicBool::new(false),
+            rank: AtomicU8::new(1),
         })
     }
 }
@@ -149,8 +149,8 @@ impl SegmentIndexBuild for RecordingBuild {
         Ok(())
     }
 
-    fn wants_thread(&self) -> bool {
-        !self.owner.cheap.load(Ordering::SeqCst)
+    fn thread_rank(&self) -> u8 {
+        self.owner.rank.load(Ordering::SeqCst)
     }
 
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
