@@ -1394,19 +1394,20 @@ fn each_definition_builds_on_a_thread_of_its_own_while_cores_are_free() {
 }
 
 #[test]
-fn a_build_that_wants_no_thread_is_fed_inline_and_leaves_the_free_core_to_one_that_does() {
+fn free_cores_go_to_the_highest_thread_rank_and_a_build_that_wants_none_is_fed_inline() {
     let mut c = derived_config(4);
     c.memory.index_build_workers = 1;
-    // The step's own thread, and one core for a definition.
+    // A Pack's build: the step's own thread, and one core for a definition. A merge, which
+    // takes no core of its own here, leaves two.
     c.cpu.max_indexing_cores = 2;
     c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open_real();
     ingest(&h, &shard, &upserting_batches(20));
-    let defs: Vec<_> = (1..=2).map(RecordingBuilder::new).collect();
-    defs[0]
-        .cheap
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let defs: Vec<_> = (1..=3).map(RecordingBuilder::new).collect();
+    for (b, rank) in defs.iter().zip([0, 1, 2]) {
+        b.rank.store(rank, std::sync::atomic::Ordering::SeqCst);
+    }
     let mut d = deriver(
         &h,
         &shard,
@@ -1419,12 +1420,16 @@ fn a_build_that_wants_no_thread_is_fed_inline_and_leaves_the_free_core_to_one_th
     assert_eq!(
         *defs[0].threads.lock().unwrap(),
         [me].into(),
-        "the cheap definition is fed inline"
+        "the definition that wants no thread is fed inline"
     );
-    let threads = defs[1].threads.lock().unwrap();
+    assert!(
+        defs[1].threads.lock().unwrap().contains(&me),
+        "rank 1 comes first in definition order, yet finds no core left by rank 2"
+    );
+    let threads = defs[2].threads.lock().unwrap();
     assert!(
         !threads.is_empty() && !threads.contains(&me),
-        "the core the cheap one left goes to the other"
+        "the highest rank takes the free core"
     );
 }
 
