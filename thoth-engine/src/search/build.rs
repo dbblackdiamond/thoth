@@ -4,30 +4,37 @@
 //! Deriver's cleanup know). Finishing merges the runs and what is left in memory by key and
 //! streams the index file; lexicon pages that outgrow a read piece wait in the spill file
 //! too. Ordinals arrive in order, so a key's entries in run 1, run 2, ..., then memory are
-//! already in ordinal order.
+//! already in ordinal order. A Segment merge merges its inputs' index files the same way, by
+//! key, their ordinals remapped, without a Put or a spilled run ([`MergeInput`]).
+use super::read::{root, Expected};
 use super::{
     equality_key, field_values, filter_value, Analyzer, FilterValue, IndexDefinition, IndexKind,
+    SearchError,
 };
 use crate::config::TextIndexConfig;
 use crate::cores::Cores;
 use crate::derived::{
-    BuildInput, DerivedFiles, IndexBuildError, IndexFile, IndexOutput, SegmentBuild,
-    SegmentIndexBuild, SegmentIndexBuilder,
+    BuildInput, DerivedFiles, IndexBuildError, IndexFile, IndexOutput, MergeInput, Remap,
+    SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder,
 };
 use crate::fs::{FsError, FsFile};
 use crate::manifest::{SegmentIndex, INDEXES_DIR};
 use ciborium::Value;
 use metrics::{Counter, Gauge};
 use roaring::RoaringBitmap;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::hash_map::Entry as HashEntry;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thoth_format::{
-    encode_bitmap, put_varint, DocKey, FileHeader, FileKind, FormatError, IndexFooter, Number,
-    NumericIndexWriter, Posting, PostingsWriter, Put, TermIndexWriter,
+    block_postings, decode_bitmap, decode_numeric_block, decode_postings_block, decode_skip_table,
+    encode_bitmap, put_varint, skip_table_bytes, DocKey, FileHeader, FileKind, FormatError,
+    IndexFooter, Lexicon, Number, NumericDirectory, NumericIndexWriter, Posting, PostingsWriter,
+    Put, TermEntry, TermIndexWriter,
 };
 
 /// File names under the definition's prefix.
@@ -479,6 +486,84 @@ impl SegmentIndexBuilder for TextBuilder {
         index.is_none()
     }
 
+    /// Merges the inputs' terms in key order, each term's postings input by input with their
+    /// ordinals remapped and dead ones left out: the file a build over the merged Rowset
+    /// writes. The footer's counts are the inputs' less the dead documents', whose lengths
+    /// their postings give as they go by.
+    fn merge(
+        &self,
+        segment: &SegmentBuild,
+        inputs: &[MergeInput<'_>],
+        out: &mut IndexOutput<'_>,
+    ) -> Result<bool, IndexBuildError> {
+        let Some(mut ins) = open_inputs(&self.common, FileKind::TextIndex, TEXT_FILE, inputs)?
+        else {
+            return Ok(false);
+        };
+        let mut seg = merged_segment(&self.common, segment, &ins);
+        let block = self.common.config.postings_block_docs;
+        let docs: u64 = ins.iter().map(|i| i.footer.doc_count).sum();
+        let sum_len: u64 = ins.iter().map(|i| i.footer.sum_len).sum();
+        let mut w = TermIndexWriter::new(
+            FileKind::TextIndex,
+            seg.header(),
+            seg.footer(block, docs, sum_len),
+            self.common.config.lexicon_page_bytes,
+        )
+        .map_err(failed)?;
+        let piece = seg.merge_piece(ins.len())?;
+        let (_, mut file) = out.create(TEXT_FILE)?;
+        let mut buf = w.header_bytes().to_vec();
+        let mut pages = Vec::new();
+        let pages_at = seg.spill.len;
+        let mut heads = ins
+            .iter_mut()
+            .map(Input::next_term)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut dead = vec![RoaringBitmap::new(); ins.len()];
+        let (mut dead_docs, mut dead_len) = (0, 0);
+        while let Some(key) = smallest_head(&heads) {
+            let mut pw = PostingsWriter::new(block, seg.rowset_len).map_err(failed)?;
+            let mut live = 0;
+            for ((input, head), dead) in ins.iter_mut().zip(&mut heads).zip(&mut dead) {
+                let Some((_, entry)) = head.take_if(|(k, _)| *k == key) else {
+                    continue;
+                };
+                input.postings(&entry, piece, |p| match input.remap.get(p.ordinal) {
+                    Some(ordinal) => {
+                        live += 1;
+                        pw.push(Posting { ordinal, ..p }, &mut buf)
+                            .map_err(failed)?;
+                        flush_out(&mut buf, &mut file, piece)
+                    }
+                    None => {
+                        if dead.insert(p.ordinal) {
+                            (dead_docs, dead_len) = (dead_docs + 1, dead_len + u64::from(p.len));
+                        }
+                        Ok(())
+                    }
+                })?;
+                *head = input.next_term()?;
+            }
+            // Every posting dead: the term goes with them.
+            if live == 0 {
+                continue;
+            }
+            let skips = pw.heap_bytes();
+            let info = pw.finish(&mut buf).map_err(failed)?;
+            w.add(&key, &info, &mut pages).map_err(failed)?;
+            let buffers = buf.capacity() + pages.capacity();
+            seg.track((buffers + skips + w.heap_bytes()) as u64)?;
+            flush_out(&mut buf, &mut file, piece)?;
+            flush_into(&mut pages, &mut seg.spill, piece)?;
+        }
+        w.set_doc_counts(docs - dead_docs, sum_len - dead_len)
+            .map_err(failed)?;
+        finish_term_index(w, &mut seg, &mut file, &mut buf, pages, pages_at, piece)?;
+        file.finish()?;
+        Ok(true)
+    }
+
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
         Ok(Box::new(TextBuild {
             seg: Segment::new(&self.common, segment),
@@ -831,6 +916,29 @@ impl SegmentIndexBuilder for FilterBuilder {
         index.is_none()
     }
 
+    /// Merges the inputs' equality values by key, their bitmaps' ordinals remapped, and their
+    /// numbers by `(value, ordinal)`, dead ordinals left out: the files a build over the merged
+    /// Rowset writes.
+    fn merge(
+        &self,
+        segment: &SegmentBuild,
+        inputs: &[MergeInput<'_>],
+        out: &mut IndexOutput<'_>,
+    ) -> Result<bool, IndexBuildError> {
+        let c = &self.0;
+        let Some(mut equality) = open_inputs(c, FileKind::EqualityIndex, EQUALITY_FILE, inputs)?
+        else {
+            return Ok(false);
+        };
+        let Some(numbers) = open_inputs(c, FileKind::NumericIndex, NUMERIC_FILE, inputs)? else {
+            return Ok(false);
+        };
+        let mut seg = merged_segment(c, segment, &equality);
+        merge_equality(&mut seg, &mut equality, out)?;
+        merge_numbers(&seg, numbers, out)?;
+        Ok(true)
+    }
+
     fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
         Ok(Box::new(FilterBuild {
             seg: Segment::new(&self.0, segment),
@@ -1014,6 +1122,272 @@ impl FilterBuild {
         file.append(&tail)?;
         file.finish()
     }
+}
+
+/// One merge input's index file, read once outside the lexicon cache: its footer and
+/// directory, then a lexicon page or numeric block at a time, each checked as it is read.
+struct Input<'a> {
+    file: Box<dyn FsFile>,
+    path: PathBuf,
+    footer: IndexFooter,
+    lexicon: Lexicon,
+    numeric: NumericDirectory,
+    remap: &'a Remap,
+    /// The next page or block to read.
+    next: usize,
+    /// The terms of the page read and not yet taken, last first.
+    terms: Vec<(Vec<u8>, TermEntry)>,
+}
+
+/// Each input's `name` file of `kind`, or `None` when an input lacks one (it has no entry for
+/// the definition): the merge then rebuilds it.
+fn open_inputs<'a>(
+    c: &Common,
+    kind: FileKind,
+    name: &str,
+    inputs: &[MergeInput<'a>],
+) -> Result<Option<Vec<Input<'a>>>, IndexBuildError> {
+    let suffix = format!("-{name}");
+    let mut out = Vec::with_capacity(inputs.len());
+    for i in inputs {
+        let Some(rel) = i
+            .index
+            .and_then(|x| x.files.iter().find(|f| f.ends_with(&suffix)))
+        else {
+            return Ok(None);
+        };
+        let path = c.files.root.join(rel);
+        let file = c.files.fs.open(&path)?;
+        let expected = Expected {
+            kind,
+            header: FileHeader {
+                first_seq: i.segment.first_seq,
+                ..c.header
+            },
+            field_id: c.field_id,
+            rowset_id: i.segment.rowset_id,
+            rowset_len: i.remap.len().into(),
+        };
+        let (footer, lexicon, numeric) = root(&*file, &path, &expected).map_err(|e| match e {
+            SearchError::Fs(e) => IndexBuildError::Fs(e),
+            e => IndexBuildError::Failed(e.to_string()),
+        })?;
+        out.push(Input {
+            file,
+            path,
+            footer,
+            lexicon,
+            numeric,
+            remap: i.remap,
+            next: 0,
+            terms: Vec::new(),
+        });
+    }
+    Ok(Some(out))
+}
+
+/// The merged Segment's build state: no entries, its Rowset the inputs' live entries.
+fn merged_segment(c: &Common, segment: &SegmentBuild, inputs: &[Input]) -> Segment {
+    let mut seg = Segment::new(c, segment);
+    seg.rowset_len = inputs.iter().map(|i| u64::from(i.remap.live())).sum();
+    seg
+}
+
+/// The smallest key among the inputs' next terms.
+fn smallest_head(heads: &[Option<(Vec<u8>, TermEntry)>]) -> Option<Vec<u8>> {
+    heads.iter().flatten().map(|(k, _)| k).min().cloned()
+}
+
+impl Input<'_> {
+    fn corrupt(&self, e: FormatError) -> IndexBuildError {
+        IndexBuildError::Failed(format!("{}: {e}", self.path.display()))
+    }
+
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, IndexBuildError> {
+        let mut buf = vec![0u8; len];
+        self.file.read_at(offset, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// The next term and its entry, `None` past the last.
+    fn next_term(&mut self) -> Result<Option<(Vec<u8>, TermEntry)>, IndexBuildError> {
+        if self.terms.is_empty() && self.next < self.lexicon.pages.len() {
+            let p = &self.lexicon.pages[self.next];
+            let bytes = self.read(p.offset, p.len as usize)?;
+            let page = self
+                .lexicon
+                .decode_page(self.next, &bytes)
+                .map_err(|e| self.corrupt(e))?;
+            let entries = page.entries().iter().copied();
+            self.terms = page.keys().into_iter().zip(entries).rev().collect();
+            self.next += 1;
+        }
+        Ok(self.terms.pop())
+    }
+
+    /// Feeds `f` the postings of `entry`, its skip table and every block checked: the whole
+    /// payload in one read when it fits a piece, else the table, then a block at a time.
+    fn postings(
+        &self,
+        entry: &TermEntry,
+        piece: usize,
+        mut f: impl FnMut(Posting) -> Result<(), IndexBuildError>,
+    ) -> Result<(), IndexBuildError> {
+        let (block, rowset_len) = (self.footer.block_size, self.footer.rowset_len);
+        let table_len = skip_table_bytes(entry, block).map_err(|e| self.corrupt(e))?;
+        let blocks_len = entry.len as usize - table_len;
+        let whole = (entry.len as usize <= piece)
+            .then(|| self.read(entry.offset, entry.len as usize))
+            .transpose()?;
+        let table = match &whole {
+            Some(w) => Cow::Borrowed(&w[blocks_len..]),
+            None => Cow::Owned(self.read(entry.offset + blocks_len as u64, table_len)?),
+        };
+        let skips =
+            decode_skip_table(&table, entry, block, rowset_len).map_err(|e| self.corrupt(e))?;
+        let (mut at, mut prev) = (0, None);
+        for (i, s) in skips.iter().enumerate() {
+            let n = s.len as usize;
+            let bytes = match &whole {
+                Some(w) => Cow::Borrowed(&w[at..at + n]),
+                None => Cow::Owned(self.read(entry.offset + at as u64, n)?),
+            };
+            let docs = block_postings(entry.count, block, i);
+            for p in decode_postings_block(&bytes, s, docs, prev).map_err(|e| self.corrupt(e))? {
+                f(p)?;
+            }
+            (at, prev) = (at + n, Some(s.last_ordinal));
+        }
+        Ok(())
+    }
+
+    /// The next numeric entry with a live ordinal, as `(sort key, merged ordinal)`; the dead
+    /// ordinals passed go into `dead`.
+    fn next_number(
+        &mut self,
+        block: &mut std::vec::IntoIter<(Number, u32)>,
+        dead: &mut RoaringBitmap,
+    ) -> Result<Option<NumericEntry>, IndexBuildError> {
+        loop {
+            match block.next() {
+                Some((n, o)) => match self.remap.get(o) {
+                    Some(merged) => return Ok(Some((n.sort_key(), merged))),
+                    None => {
+                        dead.insert(o);
+                    }
+                },
+                None => {
+                    let Some(b) = self.numeric.blocks.get(self.next) else {
+                        return Ok(None);
+                    };
+                    let bytes = self.read(b.offset, b.byte_len() as usize)?;
+                    let entries = decode_numeric_block(&bytes, b, self.footer.rowset_len)
+                        .map_err(|e| self.corrupt(e))?;
+                    (*block, self.next) = (entries.into_iter(), self.next + 1);
+                }
+            }
+        }
+    }
+}
+
+/// The equality file of a merge: each value's bitmap the union of the inputs', remapped.
+fn merge_equality(
+    seg: &mut Segment,
+    ins: &mut [Input],
+    out: &mut IndexOutput<'_>,
+) -> Result<(), IndexBuildError> {
+    let docs: u64 = ins.iter().map(|i| i.footer.doc_count).sum();
+    let mut w = TermIndexWriter::new(
+        FileKind::EqualityIndex,
+        seg.header(),
+        seg.footer(0, docs, 0),
+        seg.common.config.lexicon_page_bytes,
+    )
+    .map_err(failed)?;
+    let piece = seg.merge_piece(ins.len())?;
+    let (_, mut file) = out.create(EQUALITY_FILE)?;
+    let mut buf = w.header_bytes().to_vec();
+    let mut pages = Vec::new();
+    let pages_at = seg.spill.len;
+    let mut heads = ins
+        .iter_mut()
+        .map(Input::next_term)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut dead = vec![RoaringBitmap::new(); ins.len()];
+    while let Some(key) = smallest_head(&heads) {
+        let mut bitmap = RoaringBitmap::new();
+        for ((input, head), dead) in ins.iter_mut().zip(&mut heads).zip(&mut dead) {
+            let Some((_, entry)) = head.take_if(|(k, _)| *k == key) else {
+                continue;
+            };
+            let bytes = input.read(entry.offset, entry.len as usize)?;
+            let b = decode_bitmap(&bytes, &entry, input.footer.rowset_len)
+                .map_err(|e| input.corrupt(e))?;
+            for o in &b {
+                match input.remap.get(o) {
+                    Some(merged) => bitmap.insert(merged),
+                    None => dead.insert(o),
+                };
+            }
+            *head = input.next_term()?;
+        }
+        if bitmap.is_empty() {
+            continue;
+        }
+        bitmap.optimize();
+        let payload = encode_bitmap(&bitmap, seg.rowset_len).map_err(failed)?;
+        w.add(&key, &payload.info().map_err(failed)?, &mut pages)
+            .map_err(failed)?;
+        buf.extend_from_slice(&payload.bytes);
+        let buffers = buf.capacity() + pages.capacity();
+        let bitmap_bytes = 2 * bitmap.serialized_size();
+        seg.track((buffers + bitmap_bytes + w.heap_bytes()) as u64)?;
+        flush_out(&mut buf, &mut file, piece)?;
+        flush_into(&mut pages, &mut seg.spill, piece)?;
+    }
+    let dead_docs: u64 = dead.iter().map(RoaringBitmap::len).sum();
+    w.set_doc_counts(docs - dead_docs, 0).map_err(failed)?;
+    finish_term_index(w, seg, &mut file, &mut buf, pages, pages_at, piece)?;
+    file.finish()
+}
+
+/// The numeric file of a merge: the inputs' entries merged by `(value, merged ordinal)`.
+fn merge_numbers(
+    seg: &Segment,
+    mut ins: Vec<Input>,
+    out: &mut IndexOutput<'_>,
+) -> Result<(), IndexBuildError> {
+    let docs: u64 = ins.iter().map(|i| i.footer.doc_count).sum();
+    let block_entries = seg.common.config.numeric_block_entries;
+    let mut w = NumericIndexWriter::new(seg.header(), seg.footer(block_entries, docs, 0))
+        .map_err(failed)?;
+    let piece = seg.piece(ins.len());
+    let (_, mut file) = out.create(NUMERIC_FILE)?;
+    let mut buf = w.header_bytes().to_vec();
+    let mut blocks = vec![Vec::new().into_iter(); ins.len()];
+    let mut dead = vec![RoaringBitmap::new(); ins.len()];
+    // Each input's next live entry, merged smallest first.
+    let mut heap = BinaryHeap::new();
+    for (i, input) in ins.iter_mut().enumerate() {
+        if let Some(e) = input.next_number(&mut blocks[i], &mut dead[i])? {
+            heap.push(Reverse((e, i)));
+        }
+    }
+    while let Some(Reverse((((kind, key), o), i))) = heap.pop() {
+        let n = Number::from_sort_key(kind, key).map_err(failed)?;
+        w.push(n, o, &mut buf).map_err(failed)?;
+        seg.track((buf.capacity() + w.heap_bytes()) as u64)?;
+        flush_out(&mut buf, &mut file, piece)?;
+        if let Some(e) = ins[i].next_number(&mut blocks[i], &mut dead[i])? {
+            heap.push(Reverse((e, i)));
+        }
+    }
+    let dead_docs: u64 = dead.iter().map(RoaringBitmap::len).sum();
+    w.set_doc_count(docs - dead_docs);
+    let tail = w.finish(&mut buf).map_err(failed)?;
+    file.append(&buf)?;
+    file.append(&tail)?;
+    file.finish()
 }
 
 impl SegmentIndexBuild for FilterBuild {

@@ -181,6 +181,23 @@ fn short(path: &Path, e: FsError) -> SearchError {
     }
 }
 
+/// A file's footer and directory checked against `expected`, outside the lexicon cache: for a
+/// merge, which reads each input once.
+pub(crate) fn root(
+    file: &dyn FsFile,
+    path: &Path,
+    expected: &Expected,
+) -> Result<(IndexFooter, Lexicon, NumericDirectory), SearchError> {
+    match load_root(file, path, expected)? {
+        Part::Root {
+            footer,
+            lexicon,
+            numeric,
+        } => Ok((footer, lexicon, numeric)),
+        Part::Page(_) => unreachable!("a root is loaded"),
+    }
+}
+
 fn load_root(file: &dyn FsFile, path: &Path, expected: &Expected) -> Result<Part, SearchError> {
     let len = file.len();
     let min = (FileHeader::LEN + IndexFooter::LEN) as u64;

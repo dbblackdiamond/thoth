@@ -503,6 +503,8 @@ pub struct TermIndexWriter {
     page_count: u32,
     page: Option<OpenPage>,
     last_key: Option<Vec<u8>>,
+    /// The largest term count added, checked against the final `doc_count`.
+    max_count: u32,
 }
 
 impl TermIndexWriter {
@@ -528,11 +530,23 @@ impl TermIndexWriter {
             page_count: 0,
             page: None,
             last_key: None,
+            max_count: 0,
         })
     }
 
     pub fn header_bytes(&self) -> [u8; FileHeader::LEN] {
         self.header.encode(self.kind)
+    }
+
+    /// Replaces the footer's `doc_count` and `sum_len`, for a writer begun with bounds on them
+    /// (a merge learns which documents it dropped as it reads them). No term added may count
+    /// more documents.
+    pub fn set_doc_counts(&mut self, doc_count: u64, sum_len: u64) -> Result<(), FormatError> {
+        if u64::from(self.max_count) > doc_count {
+            return bad("a term in more documents than the field");
+        }
+        (self.footer.doc_count, self.footer.sum_len) = (doc_count, sum_len);
+        Ok(())
     }
 
     /// Records the next term, whose payload the caller writes after the previous one. A page
@@ -583,6 +597,7 @@ impl TermIndexWriter {
             page.entries.extend_from_slice(&v.to_le_bytes());
         }
         self.payload_end += u64::from(info.len);
+        self.max_count = self.max_count.max(info.count);
         self.last_key = Some(key.to_vec());
         self.footer.entry_count += 1;
         Ok(())
