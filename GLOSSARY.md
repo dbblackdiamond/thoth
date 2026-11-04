@@ -162,7 +162,7 @@ The act of freezing a canonical file so it is immutable and may be indexed witho
 _Avoid_: Flush, close, rotate
 
 **Indexing lag**:
-How far a Shard's search is behind its writes, in time: now minus the commit time of the oldest committed Seq that the Segments do not cover or the Visibility generation has not applied; 0 when caught up. The complement of Coverage and visibility together, measured in seconds rather than Seqs.
+How far a Shard's search is behind its writes, in time: now minus the commit time of the oldest committed Seq that the Segments do not cover or the Visibility generation has not applied, or of the oldest Delete job not completed; 0 when caught up. The complement of Coverage and visibility together, measured in seconds rather than Seqs.
 _Avoid_: Backlog (that is a count of Batches), freshness (that is the target)
 
 **Ingest throttle**:
