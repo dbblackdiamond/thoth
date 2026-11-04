@@ -2,7 +2,7 @@
 # Sizes are bytes; durations are humantime ("10s", "24h").
 log:
   seal_size_bytes: 268435456          # 256 MiB: seal the active log into a Pack...
-  seal_age: 10s                       # ...or after 10 s, leaving most of the 30 s freshness target
+  seal_age: 5s                        # ...or after 5 s: indexing lag cannot fall below it
   group_commit_max_backlog_batches: 1024
   op_id_retention: 24h                # Op id dedupe window
 pack:
@@ -44,7 +44,8 @@ vector:
   exact_filter_max_decode_bytes: 67108864 # ...if its raw-vector chunks decode within 64 MiB
 search:
   rrf_k: 60
-  freshness_target: 30s
+  freshness_target: 30s               # a Shard lagging more has its ingest throttled (ADR-0007)...
+  freshness_resume: 10s               # ...until its lag falls below this
 memory:                               # pools must sum to at most engine_budget_bytes
   engine_budget_bytes: 1073741824     # 1 GiB
   ingest_bytes: 83886080              # 80 MiB: one maximal batch and the largest block

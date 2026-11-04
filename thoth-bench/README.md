@@ -183,6 +183,10 @@ bytes go, as rates over the tick:
 - `cache_<pool>_hit_ratio` and `cache_<pool>_misses_per_s` for the block, block directory,
   Projection, lexicon, ANN and query caches (`thoth_cache_hits_total` and
   `thoth_cache_misses_total`, labelled `pool`).
+- The ingest throttle (ADR-0007) over every Shard: `ingest_lag_max_s`, the worst Shard's
+  indexing lag; `ingest_throttled_shards`, how many are throttled; `ingest_throttle_factor_min`,
+  the lowest fraction of its derive rate a throttled Shard admits (1 when none is); and
+  `ingest_throttled_seconds`, their total throttled time so far.
 
 `--plot` draws these against `docs_acked` into one SVG, a panel per kind, leaving out columns
 that stay zero (any workload's CSV plots).

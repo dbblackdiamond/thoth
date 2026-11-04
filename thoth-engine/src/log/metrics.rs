@@ -55,6 +55,17 @@ pub mod names {
     pub const PK_STALL_SECONDS: &str = "thoth_pk_directory_stall_seconds";
     /// Most frozen PK memtables seen queued for flush right after a fjall batch (gauge).
     pub const PK_FROZEN_MEMTABLES_PEAK: &str = "thoth_pk_directory_frozen_memtables_peak";
+    /// Now minus the commit time of the oldest committed Seq the Segments do not cover or
+    /// visibility has not applied, seconds; 0 when caught up or without a Deriver (gauge, per
+    /// `shard`, ADR-0007).
+    pub const INGEST_LAG_SECONDS: &str = "thoth_ingest_lag_seconds";
+    /// 1 while the Shard's appends are rate limited to its derive rate (gauge, per `shard`).
+    pub const INGEST_THROTTLED: &str = "thoth_ingest_throttled";
+    /// The fraction of the derive rate a throttled Shard admits, 1 when not throttled (gauge,
+    /// per `shard`).
+    pub const INGEST_THROTTLE_FACTOR: &str = "thoth_ingest_throttle_factor";
+    /// Time the Shard's appends were rate limited, milliseconds (counter, per `shard`).
+    pub const INGEST_THROTTLED_MILLIS: &str = "thoth_ingest_throttled_millis_total";
     /// Duration of each `get`, seconds (histogram).
     pub const GET_SECONDS: &str = "thoth_get_seconds";
     /// Canonical compactions published (counter).
@@ -91,11 +102,15 @@ pub(crate) struct LogMetrics {
     pub pk_frozen_peak: Gauge,
     pub memtable_pool: Gauge,
     pub ops_sweep_batch: Histogram,
+    /// [`names::INGEST_LAG_SECONDS`], [`names::INGEST_THROTTLED`] and
+    /// [`names::INGEST_THROTTLE_FACTOR`], set through `Shared`'s throttle.
+    pub throttle: [Gauge; 3],
+    pub throttled_millis: Counter,
 }
 
 impl LogMetrics {
     /// The gauges labeled with this Shard, which its close zeroes.
-    pub fn shard_gauges(&self) -> [Gauge; 7] {
+    pub fn shard_gauges(&self) -> [Gauge; 10] {
         [
             self.active_bytes.clone(),
             self.seal_peak.clone(),
@@ -104,6 +119,9 @@ impl LogMetrics {
             self.pk_lag.clone(),
             self.visibility_lag[0].clone(),
             self.visibility_lag[1].clone(),
+            self.throttle[0].clone(),
+            self.throttle[1].clone(),
+            self.throttle[2].clone(),
         ]
     }
 
@@ -127,12 +145,18 @@ impl LogMetrics {
             pk_lag: metrics::gauge!(PK_DIRECTORY_LAG, "shard" => shard.clone()),
             visibility_lag: [
                 metrics::gauge!(VISIBILITY_LAG, "shard" => shard.clone()),
-                metrics::gauge!(COMPACTION_HORIZON_LAG, "shard" => shard),
+                metrics::gauge!(COMPACTION_HORIZON_LAG, "shard" => shard.clone()),
             ],
             pk_stall_seconds: metrics::gauge!(PK_STALL_SECONDS),
             pk_frozen_peak: metrics::gauge!(PK_FROZEN_MEMTABLES_PEAK),
             memtable_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Memtable.name()),
             ops_sweep_batch: metrics::histogram!(OPS_SWEEP_BATCH_ENTRIES),
+            throttle: [
+                metrics::gauge!(INGEST_LAG_SECONDS, "shard" => shard.clone()),
+                metrics::gauge!(INGEST_THROTTLED, "shard" => shard.clone()),
+                metrics::gauge!(INGEST_THROTTLE_FACTOR, "shard" => shard.clone()),
+            ],
+            throttled_millis: metrics::counter!(INGEST_THROTTLED_MILLIS, "shard" => shard),
         }
     }
 }

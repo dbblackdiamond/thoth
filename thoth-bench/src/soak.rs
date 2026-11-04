@@ -977,7 +977,44 @@ fn csv_header() -> String {
         cols.push(format!("cache_{}_hit_ratio", p.name()));
         cols.push(format!("cache_{}_misses_per_s", p.name()));
     }
+    cols.extend(THROTTLE_COLUMNS.map(String::from));
     cols.join(",")
+}
+
+/// The ingest throttle over every Shard (ADR-0007): the largest lag, the Shards throttled, the
+/// lowest factor (1 unthrottled) and the total throttled time.
+const THROTTLE_COLUMNS: [&str; 4] = [
+    "ingest_lag_max_s",
+    "ingest_throttled_shards",
+    "ingest_throttle_factor_min",
+    "ingest_throttled_seconds",
+];
+
+/// [`THROTTLE_COLUMNS`] from `snap`, for Shards `1..=shards` as `run` opens them.
+fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 4] {
+    let (mut lag, mut throttled, mut factor, mut millis) = (0f64, 0f64, 1f64, 0u64);
+    for shard_id in 1..=shards {
+        let label = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 1,
+            shard_id,
+        }
+        .label();
+        let labels = [("shard", label.as_str())];
+        let gauge = |name| snap.gauge(name, &labels).unwrap_or(0.0);
+        lag = lag.max(gauge(metric_names::INGEST_LAG_SECONDS));
+        throttled += gauge(metric_names::INGEST_THROTTLED);
+        factor = factor.min(gauge(metric_names::INGEST_THROTTLE_FACTOR));
+        millis += snap
+            .counter(metric_names::INGEST_THROTTLED_MILLIS, &labels)
+            .unwrap_or(0);
+    }
+    [
+        lag.to_string(),
+        throttled.to_string(),
+        factor.to_string(),
+        (millis as f64 / 1000.0).to_string(),
+    ]
 }
 
 /// Engine counters reported per second: column, counter, scale.
@@ -1287,6 +1324,7 @@ pub fn run(
             row.push(budget.to_string());
         }
         row.extend(after);
+        row.extend(throttle_row(&snap, c.shards));
         report.samples.push(Sample {
             docs,
             engine_resident,

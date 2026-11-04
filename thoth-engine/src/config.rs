@@ -66,7 +66,7 @@ impl Default for LogConfig {
     fn default() -> Self {
         Self {
             seal_size_bytes: 256 * MIB,
-            seal_age: Duration::from_secs(10),
+            seal_age: Duration::from_secs(5),
             group_commit_max_backlog_batches: 1024,
             op_id_retention: Duration::from_secs(24 * 3600),
             op_id_sweep_interval: Duration::from_secs(60),
@@ -391,9 +391,13 @@ impl Default for VectorConfig {
 pub struct SearchConfig {
     /// Reciprocal rank fusion constant for hybrid queries.
     pub rrf_k: u32,
-    /// Normal search freshness target for active index tails.
+    /// Normal search freshness target for active index tails. A Shard whose indexing lag
+    /// passes it has its appends rate limited to its derive rate (ADR-0007)...
     #[serde(with = "humantime_serde")]
     pub freshness_target: Duration,
+    /// ...until the lag falls below this.
+    #[serde(with = "humantime_serde")]
+    pub freshness_resume: Duration,
 }
 
 impl Default for SearchConfig {
@@ -401,6 +405,7 @@ impl Default for SearchConfig {
         Self {
             rrf_k: 60,
             freshness_target: Duration::from_secs(30),
+            freshness_resume: Duration::from_secs(10),
         }
     }
 }
@@ -621,7 +626,7 @@ impl EngineConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         let (log, pack, mem) = (&self.log, &self.pack, &self.memory);
 
-        // Search first: log.seal_age is checked against the freshness target.
+        // Search first: log.seal_age is checked against the freshness resume point.
         positive(self.search.rrf_k.into(), "search.rrf_k")?;
         require(
             !self.search.freshness_target.is_zero(),
@@ -638,11 +643,18 @@ impl EngineConfig {
         require(!log.seal_age.is_zero(), "log.seal_age", || {
             "must be greater than zero".into()
         })?;
+        // seal_age < freshness_resume < freshness_target.
         require(
-            log.seal_age < self.search.freshness_target,
+            !self.search.freshness_resume.is_zero()
+                && self.search.freshness_resume < self.search.freshness_target,
+            "search.freshness_resume",
+            || "must be greater than zero and below search.freshness_target".into(),
+        )?;
+        require(
+            log.seal_age < self.search.freshness_resume,
             "log.seal_age",
             || {
-                "must leave part of search.freshness_target for projection, indexing and publication".into()
+                "must be below search.freshness_resume: Segments build only from sealed Packs, so the indexing lag cannot fall below log.seal_age and a throttled Shard would never resume".into()
             },
         )?;
         positive(
