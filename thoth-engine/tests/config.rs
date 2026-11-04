@@ -22,7 +22,6 @@ fn defaults_match_the_spec_and_beads() {
     assert_eq!(c.segments.max_rowset_doc_keys, 64 * 1024 * 1024);
     assert_eq!(c.segments.max_segments_per_shard, 64);
     assert_eq!(c.projection.chunk_bytes, 16 * MIB);
-    assert_eq!(c.projection.dense_vector_min_fill, 0.5);
     assert_eq!(c.projection.poll_interval, Duration::from_millis(100));
     assert_eq!(c.projection.backoff_interval, Duration::from_secs(1));
     assert_eq!(c.visibility.consolidate_at_runs, 8);
@@ -188,12 +187,6 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("projection.chunk_bytes", |c| {
             // The chunk's columns and their encoding share one index-build worker's budget.
             c.projection.chunk_bytes = c.memory.index_build_worker_bytes / 2 + 1
-        }),
-        ("projection.dense_vector_min_fill", |c| {
-            c.projection.dense_vector_min_fill = 1.5
-        }),
-        ("projection.dense_vector_min_fill", |c| {
-            c.projection.dense_vector_min_fill = f64::NAN
         }),
         ("projection.poll_interval", |c| {
             c.projection.poll_interval = Duration::ZERO

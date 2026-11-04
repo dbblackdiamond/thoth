@@ -269,9 +269,6 @@ pub struct ProjectionConfig {
     /// A Projection chunk is written once its columns hold this many bytes. Encoding copies
     /// them, so twice this must fit one index-build worker's budget.
     pub chunk_bytes: u64,
-    /// A vector Projection is dense (row at `put_seq - first_put_seq`) at or above this fill
-    /// ratio of present rows over its put_seq span, sparse below it.
-    pub dense_vector_min_fill: f64,
     /// How often an idle worker looks for new sealed Packs and due merges.
     #[serde(with = "humantime_serde")]
     pub poll_interval: Duration,
@@ -287,7 +284,6 @@ impl Default for ProjectionConfig {
     fn default() -> Self {
         Self {
             chunk_bytes: 16 * MIB,
-            dense_vector_min_fill: 0.5,
             poll_interval: Duration::from_millis(100),
             backoff_interval: Duration::from_secs(1),
             read_granule_bytes: 4096,
@@ -908,11 +904,6 @@ impl EngineConfig {
             proj.chunk_bytes.saturating_mul(2) <= mem.index_build_worker_bytes,
             "projection.chunk_bytes",
             || "twice it must fit memory.index_build_worker_bytes".into(),
-        )?;
-        require(
-            (0.0..=1.0).contains(&proj.dense_vector_min_fill),
-            "projection.dense_vector_min_fill",
-            || "must be in [0, 1]".into(),
         )?;
         require(
             !proj.poll_interval.is_zero(),
