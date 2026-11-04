@@ -1004,7 +1004,9 @@ fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 4] {
         let gauge = |name| snap.gauge(name, &labels).unwrap_or(0.0);
         lag = lag.max(gauge(metric_names::INGEST_LAG_SECONDS));
         throttled += gauge(metric_names::INGEST_THROTTLED);
-        factor = factor.min(gauge(metric_names::INGEST_THROTTLE_FACTOR));
+        // Before the Shard opens (tick 0) there is no gauge: unthrottled.
+        let f = snap.gauge(metric_names::INGEST_THROTTLE_FACTOR, &labels);
+        factor = factor.min(f.unwrap_or(1.0));
         millis += snap
             .counter(metric_names::INGEST_THROTTLED_MILLIS, &labels)
             .unwrap_or(0);
