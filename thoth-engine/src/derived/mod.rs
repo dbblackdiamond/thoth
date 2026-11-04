@@ -34,6 +34,7 @@ pub use index::{
 pub use metrics::names as metric_names;
 
 use crate::config::{EngineConfig, Pool};
+use crate::cores::Cores;
 use crate::fs::FsError;
 use crate::log::metrics::Budget;
 use crate::log::pack::{pack_path, read_pack};
@@ -870,72 +871,6 @@ impl Deriver {
         Ok(out)
     }
 
-    /// Runs `read`, which hands every Put to the [`Feed`], and returns the builds once each
-    /// has had them all, in their order. Each build that wants a thread and finds a free
-    /// indexing core runs on a thread of its own; the others are fed inline on this one, so a
-    /// cheap build leaves its core to the costly ones. A build that fails stops taking Puts,
-    /// and its error is returned once `read` has run.
-    fn feed(
-        &self,
-        shared: &Shared,
-        builds: Vec<Build>,
-        read: impl FnOnce(&mut Feed) -> Result<(), DerivedError>,
-    ) -> Result<Vec<Build>, DerivedError> {
-        // A lone build would leave this thread only reading: it builds inline.
-        let threaded = builds.iter().filter(|b| b.build.wants_thread()).count();
-        let cores = match builds.len() {
-            0 | 1 => Vec::new(),
-            _ => shared.engine.indexing.try_take_up_to(threaded),
-        };
-        std::thread::scope(|scope| {
-            let mut feed = Feed {
-                inline: Vec::new(),
-                threads: Vec::new(),
-                batch: Vec::new(),
-                bytes: 0,
-                batch_bytes: self.fed.0,
-            };
-            let mut joins = Vec::new();
-            let mut cores = cores.into_iter();
-            for (i, mut b) in builds.into_iter().enumerate() {
-                let core = b.build.wants_thread().then(|| cores.next()).flatten();
-                let Some(core) = core else {
-                    feed.inline.push((i, b));
-                    continue;
-                };
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(self.fed.1);
-                feed.threads.push(tx);
-                let join = std::thread::Builder::new()
-                    .name("thoth-derived".into())
-                    .spawn_scoped(scope, move || {
-                        let _core = core;
-                        for batch in rx {
-                            for (ordinal, key, put) in batch.iter() {
-                                b.add(*ordinal, *key, put)?;
-                            }
-                        }
-                        Ok(b)
-                    })
-                    .expect("spawn a derived build thread");
-                joins.push((i, join));
-            }
-            let read = read(&mut feed).and_then(|()| feed.flush());
-            let inline = std::mem::take(&mut feed.inline);
-            drop(feed); // hangs up: the threads finish their last batch
-            let mut built: Vec<(usize, Result<Build, DerivedError>)> =
-                inline.into_iter().map(|(i, b)| (i, Ok(b))).collect();
-            for (i, join) in joins {
-                match join.join() {
-                    Ok(b) => built.push((i, b)),
-                    Err(panic) => std::panic::resume_unwind(panic),
-                }
-            }
-            read?;
-            built.sort_by_key(|&(i, _)| i);
-            built.into_iter().map(|(_, b)| b).collect()
-        })
-    }
-
     /// The worker's reservation less its own buffers: the Rowset write buffer, one block's
     /// compressed and raw copies (oversized blocks aside) and the batches fed to builds on
     /// threads of their own (`feed`), plus, building from a Pack, the Projection chunk and its
@@ -1067,7 +1002,7 @@ impl Deriver {
         let mut chunk = Chunk::new(first, id);
         let origin = m.shard_id;
         let chunk_bytes = self.config.projection.chunk_bytes as usize;
-        let builds = self.feed(shared, builds, |feed| {
+        let builds = Feed::run(&shared.engine.indexing, self.fed, builds, |feed| {
             self.read_range(shared, m, first, last, |r| {
                 let RecordBody::Put(put) = &r.body else {
                     return Ok(());
@@ -1250,7 +1185,7 @@ impl Deriver {
                 payload_encoding: PayloadEncoding::Cbor,
                 payload: thoth_format::encode_payload(&[]),
             };
-            let builds = self.feed(shared, builds, |feed| {
+            let builds = Feed::run(&shared.engine.indexing, self.fed, builds, |feed| {
                 let mut next = merged.next()?;
                 self.read_range(shared, m, first, last, |r| {
                     let RecordBody::Put(put) = &r.body else {
@@ -1648,36 +1583,122 @@ fn put_bytes(put: &Put) -> usize {
 }
 
 /// Hands a Segment's Puts to its builds: inline to some, batched to the threads of others.
-struct Feed {
+struct Feed<'s, 'e> {
+    scope: &'s std::thread::Scope<'s, 'e>,
+    /// The Engine's indexing cores; `None` for a lone build, which builds inline, as a thread
+    /// would leave the reading one only reading.
+    cores: Option<Cores>,
+    /// Highest `thread_rank` first.
     inline: Vec<(usize, Build)>,
     threads: Vec<std::sync::mpsc::SyncSender<Batch>>,
+    joins: Vec<(
+        usize,
+        std::thread::ScopedJoinHandle<'s, Result<Build, DerivedError>>,
+    )>,
     batch: Vec<(u32, DocKey, Put)>,
     bytes: usize,
-    batch_bytes: usize,
+    /// A batch's bytes, and how many batches queue for each thread.
+    fed: (usize, usize),
 }
 
-impl Feed {
+impl<'s, 'e> Feed<'s, 'e> {
+    /// Runs `read`, which hands every Put to the [`Feed`], and returns the builds once each
+    /// has had them all, in their order. Free indexing cores go to the builds that want a
+    /// thread, the highest `thread_rank` first, each then running on a thread of its own; the
+    /// others are fed inline on this one, so a cheap build leaves its core to the costly ones.
+    /// One that found no core takes one between batches once a core is free, so an analysis
+    /// thread holding it a moment does not leave it inline for the whole build (thoth-ng-mmc).
+    /// A build that fails stops taking Puts, and its error is returned once `read` has run.
+    fn run(
+        cores: &Cores,
+        fed: (usize, usize),
+        builds: Vec<Build>,
+        read: impl FnOnce(&mut Feed) -> Result<(), DerivedError>,
+    ) -> Result<Vec<Build>, DerivedError> {
+        let cores = (builds.len() > 1).then(|| cores.clone());
+        let mut inline: Vec<(usize, Build)> = builds.into_iter().enumerate().collect();
+        inline.sort_by_key(|(_, b)| std::cmp::Reverse(b.build.thread_rank()));
+        std::thread::scope(|scope| {
+            let mut feed = Feed {
+                scope,
+                cores,
+                inline,
+                threads: Vec::new(),
+                joins: Vec::new(),
+                batch: Vec::new(),
+                bytes: 0,
+                fed,
+            };
+            feed.take_cores();
+            let read = read(&mut feed).and_then(|()| feed.flush());
+            let inline = std::mem::take(&mut feed.inline);
+            let joins = std::mem::take(&mut feed.joins);
+            drop(feed); // hangs up: the threads finish their last batch
+            let mut built: Vec<(usize, Result<Build, DerivedError>)> =
+                inline.into_iter().map(|(i, b)| (i, Ok(b))).collect();
+            for (i, join) in joins {
+                match join.join() {
+                    Ok(b) => built.push((i, b)),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            read?;
+            built.sort_by_key(|&(i, _)| i);
+            built.into_iter().map(|(_, b)| b).collect()
+        })
+    }
+
+    /// Moves the inline builds that want a thread onto threads of their own, the highest rank
+    /// first, while indexing cores are free. Called between batches: a moved build has had
+    /// every Put before the next batch inline.
+    fn take_cores(&mut self) {
+        let Some(cores) = &self.cores else { return };
+        while self
+            .inline
+            .first()
+            .is_some_and(|(_, b)| b.build.thread_rank() > 0)
+        {
+            let Some(core) = cores.try_take() else { return };
+            let (i, mut b) = self.inline.remove(0);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(self.fed.1);
+            self.threads.push(tx);
+            let join = std::thread::Builder::new()
+                .name("thoth-derived".into())
+                .spawn_scoped(self.scope, move || {
+                    let _core = core;
+                    for batch in rx {
+                        for (ordinal, key, put) in batch.iter() {
+                            b.add(*ordinal, *key, put)?;
+                        }
+                    }
+                    Ok(b)
+                })
+                .expect("spawn a derived build thread");
+            self.joins.push((i, join));
+        }
+    }
+
     fn add(&mut self, ordinal: u32, key: DocKey, put: &Put) -> Result<(), DerivedError> {
         for (_, b) in &mut self.inline {
             b.add(ordinal, key, put)?;
         }
-        if self.threads.is_empty() {
-            return Ok(());
-        }
         self.bytes += put_bytes(put);
-        self.batch.push((ordinal, key, put.clone()));
-        if self.bytes >= self.batch_bytes {
+        if !self.threads.is_empty() {
+            self.batch.push((ordinal, key, put.clone()));
+        }
+        if self.bytes >= self.fed.0 {
             self.flush()?;
+            self.take_cores();
         }
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), DerivedError> {
+        self.bytes = 0;
         if self.batch.is_empty() {
             return Ok(());
         }
         let batch = Arc::new(std::mem::take(&mut self.batch));
-        self.bytes = 0;
         // A thread whose build failed has hung up; its error comes back when it is joined.
         self.threads
             .retain(|tx| tx.send(Arc::clone(&batch)).is_ok());
@@ -1999,5 +2020,76 @@ impl Drop for DerivedWorker {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread::ThreadId;
+
+    /// Records the thread each Put reached it on.
+    struct Threads(u8, Arc<Mutex<Vec<ThreadId>>>);
+
+    impl SegmentIndexBuild for Threads {
+        fn add(&mut self, _: u32, _: DocKey, _: &Put) -> Result<(), IndexBuildError> {
+            self.1.lock().unwrap().push(std::thread::current().id());
+            Ok(())
+        }
+        fn thread_rank(&self) -> u8 {
+            self.0
+        }
+        fn finish(self: Box<Self>, _: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+            Ok(())
+        }
+    }
+
+    /// thoth-ng-mmc: a build that found every core taken takes one between batches once it is
+    /// free, and the higher rank goes first; every Put reaches each build once, in order.
+    #[test]
+    fn a_build_that_found_no_core_takes_one_once_freed_the_highest_rank_first() {
+        let cores = Cores::new(1, "test");
+        let mut held = cores.try_take();
+        let seen: Vec<_> = (0..3).map(|_| Arc::default()).collect();
+        let builds = [1, 2, 0]
+            .into_iter()
+            .zip(&seen)
+            .enumerate()
+            .map(|(i, (rank, seen))| Build {
+                definition_id: i as u64,
+                build: Box::new(Threads(rank, Arc::clone(seen))),
+            })
+            .collect();
+        let put = Put {
+            pk: vec![0; 10],
+            vectors: Vec::new(),
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: Vec::new(),
+        };
+        let key = DocKey {
+            origin_shard_id: 0,
+            put_seq: 1,
+        };
+        let built = Feed::run(&cores, (20, 1), builds, |feed| {
+            for o in 0..10 {
+                if o == 4 {
+                    drop(held.take()); // the core comes back mid-build
+                }
+                feed.add(o, key, &put)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ids: Vec<u64> = built.iter().map(|b| b.definition_id).collect();
+        assert_eq!(ids, [0, 1, 2], "builds come back in their order");
+        let me = std::thread::current().id();
+        let seen: Vec<Vec<ThreadId>> = seen.iter().map(|s| s.lock().unwrap().clone()).collect();
+        assert!(seen.iter().all(|s| s.len() == 10), "{seen:?}");
+        assert!(seen[0].iter().all(|t| *t == me), "rank 1 waits for rank 2");
+        assert!(seen[2].iter().all(|t| *t == me), "rank 0 stays inline");
+        // Batches of two Puts: the core freed before Put 4 is taken after it, with Put 5.
+        assert!(seen[1][..6].iter().all(|t| *t == me), "{:?}", seen[1]);
+        assert!(seen[1][6..].iter().all(|t| *t != me), "{:?}", seen[1]);
+        assert_eq!(cores.try_take_up_to(2).len(), 1, "the core comes back");
     }
 }
