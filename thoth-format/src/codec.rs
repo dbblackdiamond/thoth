@@ -2,13 +2,13 @@
 //! always [`FormatError::Truncated`] and never a panic.
 use crate::FormatError;
 
-pub(crate) struct Reader<'a> {
+pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(buf: &'a [u8]) -> Self {
+    pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
@@ -46,7 +46,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A LEB128 `u32` in its shortest form; anything longer or overflowing is `Malformed`.
-    pub(crate) fn varint(&mut self) -> Result<u32, FormatError> {
+    pub fn varint(&mut self) -> Result<u32, FormatError> {
         let mut v = 0u32;
         for i in 0..5 {
             let b = self.u8()?;
@@ -83,7 +83,7 @@ impl<'a> Reader<'a> {
         unreachable!("the tenth byte either ends the varint or is refused")
     }
 
-    pub(crate) fn remaining(&self) -> usize {
+    pub fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }
 
@@ -96,7 +96,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u32) {
+pub fn put_varint(out: &mut Vec<u8>, mut v: u32) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;

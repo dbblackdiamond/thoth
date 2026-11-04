@@ -26,8 +26,8 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thoth_format::{
-    encode_bitmap, DocKey, FileHeader, FileKind, FormatError, IndexFooter, Number,
-    NumericIndexWriter, Posting, PostingsWriter, Put, TermIndexWriter,
+    encode_bitmap, put_varint, DocKey, FileHeader, FileKind, FormatError, IndexFooter, Number,
+    NumericIndexWriter, Posting, PostingsWriter, Put, Reader, TermIndexWriter,
 };
 
 /// File names under the definition's prefix.
@@ -37,9 +37,11 @@ pub(crate) const NUMERIC_FILE: &str = "num";
 
 /// Heap a new key costs beyond its bytes: its map node and entry vector or bitmap.
 const KEY_OVERHEAD: u64 = 96;
-/// Heap a new term costs beyond its bytes: its hash-table slot (49 B) at its sparsest, 2.3 per
+/// Heap a new term costs beyond its bytes: its hash-table slot (57 B) at its sparsest, 2.3 per
 /// term after a growth, and its 16 B place in the order a spill or finish sorts.
-const TERM_OVERHEAD: u64 = 128;
+const TERM_OVERHEAD: u64 = 148;
+/// Bytes of a text posting's three varints at most.
+const POSTING_MAX: usize = 15;
 /// A text build analyses its Puts in batches of this fraction of its memory.
 const PENDING_SHARE: u64 = 32;
 /// Puts a thread analyses at a time.
@@ -235,6 +237,17 @@ impl RunReader {
         ))
     }
 
+    /// The next LEB128 `u32`.
+    fn varint(&mut self, spill: &Spill, piece: usize) -> Result<u32, IndexBuildError> {
+        let n = 5.min(self.buf.len() - self.at + (self.end - self.pos) as usize);
+        let mut r = Reader::new(self.take(spill, n, piece)?);
+        let v = r.varint().map_err(|_| corrupt_spill())?;
+        // Gives back the bytes after it.
+        let unused = r.remaining();
+        self.at -= unused;
+        Ok(v)
+    }
+
     /// The next record's key (`key_len u16 | key`), `None` at the run's end.
     fn key(&mut self, spill: &Spill, piece: usize) -> Result<Option<Vec<u8>>, IndexBuildError> {
         if self.done() {
@@ -335,16 +348,22 @@ impl Segment {
         self.held >= self.segment.memory_bytes / 2
     }
 
-    /// Pushes `x` onto `list`, charging its growth: by doubling, but at most one entry past
-    /// half the share, where [`Self::full`] spills, so the spill's buffer still fits beside it.
-    fn push<T>(&mut self, list: &mut Vec<T>, x: T) {
-        if list.len() == list.capacity() {
+    /// Makes room for `n` more on `list`, charging its growth: by doubling, but at most `n`
+    /// past half the share, where [`Self::full`] spills, so the spill's buffer still fits
+    /// beside it.
+    fn reserve<T>(&mut self, list: &mut Vec<T>, n: usize) {
+        if list.capacity() - list.len() < n {
             let size = std::mem::size_of::<T>();
             let room = (self.segment.memory_bytes / 2).saturating_sub(self.held) as usize / size;
             let cap = list.capacity();
-            list.reserve_exact(cap.max(4).min(room).max(1));
+            list.reserve_exact(cap.max(4).min(room).max(n));
             self.held += ((list.capacity() - cap) * size) as u64;
         }
+    }
+
+    /// Pushes `x` onto `list`, charging its growth as [`Self::reserve`].
+    fn push<T>(&mut self, list: &mut Vec<T>, x: T) {
+        self.reserve(list, 1);
         list.push(x);
     }
 
@@ -472,13 +491,74 @@ fn analysed_bytes((_, terms, _): &Analysed) -> u64 {
         as u64
 }
 
-/// A text build's run records: `key_len u16 | key | count u32 | (ordinal | tf | len) u32s`.
+/// One term's postings in a text build's memory, encoded as its run record holds them:
+/// `(ordinal gap | tf | len)` LEB128 `u32`s, the first gap from 0. About a quarter of three
+/// `u32`s, so a run covers more documents and repeats fewer keys.
+#[derive(Default)]
+struct Term {
+    count: u32,
+    /// The last posting's ordinal.
+    last: u32,
+    bytes: Vec<u8>,
+}
+
+impl Term {
+    fn push(&mut self, seg: &mut Segment, p: Posting) {
+        seg.reserve(&mut self.bytes, POSTING_MAX);
+        for v in [p.ordinal - self.last, p.tf, p.len] {
+            put_varint(&mut self.bytes, v);
+        }
+        (self.count, self.last) = (self.count + 1, p.ordinal);
+    }
+
+    fn for_each(
+        &self,
+        mut f: impl FnMut(Posting) -> Result<(), IndexBuildError>,
+    ) -> Result<(), IndexBuildError> {
+        let (mut r, mut last) = (Reader::new(&self.bytes), 0);
+        for _ in 0..self.count {
+            f(next_posting(&mut last, || {
+                r.varint().map_err(|_| corrupt_spill())
+            })?)?;
+        }
+        Ok(())
+    }
+}
+
+/// The posting after the one at `last`, its varints read by `varint`.
+fn next_posting(
+    last: &mut u32,
+    mut varint: impl FnMut() -> Result<u32, IndexBuildError>,
+) -> Result<Posting, IndexBuildError> {
+    *last = last.checked_add(varint()?).ok_or_else(corrupt_spill)?;
+    Ok(Posting {
+        ordinal: *last,
+        tf: varint()?,
+        len: varint()?,
+    })
+}
+
+/// Feeds `f` the postings of the text run record whose key `r` just read.
+fn read_postings(
+    r: &mut RunReader,
+    spill: &Spill,
+    piece: usize,
+    mut f: impl FnMut(Posting) -> Result<(), IndexBuildError>,
+) -> Result<(), IndexBuildError> {
+    let mut last = 0;
+    for _ in 0..r.varint(spill, piece)? {
+        f(next_posting(&mut last, || r.varint(spill, piece))?)?;
+    }
+    Ok(())
+}
+
+/// A text build's run records: `key_len u16 | key | count varint |` its [`Term`]'s bytes.
 struct TextBuild {
     seg: Segment,
     analyzer: Arc<Analyzer>,
     /// In hash order: one lookup per posting, where a tree took a dozen key comparisons. Sorted
     /// when spilled or finished.
-    postings: foldhash::HashMap<String, Vec<Posting>>,
+    postings: foldhash::HashMap<String, Term>,
     runs: Vec<(u64, u64)>,
     doc_count: u64,
     sum_len: u64,
@@ -488,7 +568,7 @@ struct TextBuild {
 }
 
 /// `postings` in term order.
-fn sorted(postings: &foldhash::HashMap<String, Vec<Posting>>) -> Vec<(&String, &Vec<Posting>)> {
+fn sorted(postings: &foldhash::HashMap<String, Term>) -> Vec<(&String, &Term)> {
     let mut terms: Vec<_> = postings.iter().collect();
     terms.sort_unstable_by_key(|&(t, _)| t);
     terms
@@ -580,14 +660,14 @@ impl TextBuild {
         self.doc_count += 1;
         self.sum_len += u64::from(len);
         for (term, tf) in tf {
-            let list = match self.postings.entry(term) {
+            let t = match self.postings.entry(term) {
                 HashEntry::Occupied(e) => e.into_mut(),
                 HashEntry::Vacant(e) => {
                     self.seg.held += e.key().len() as u64 + TERM_OVERHEAD;
-                    e.insert(Vec::new())
+                    e.insert(Term::default())
                 }
             };
-            self.seg.push(list, Posting { ordinal, tf, len });
+            t.push(&mut self.seg, Posting { ordinal, tf, len });
         }
         self.seg.track(self.seg.held)?;
         if self.seg.full() {
@@ -599,13 +679,11 @@ impl TextBuild {
     fn spill(&mut self) -> Result<(), IndexBuildError> {
         let postings = std::mem::take(&mut self.postings);
         let run = self.seg.spill_run(|buf, spill, piece| {
-            for (term, list) in sorted(&postings) {
+            for (term, t) in sorted(&postings) {
                 put_key(buf, term.as_bytes());
-                buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
-                for p in list {
-                    for v in [p.ordinal, p.tf, p.len] {
-                        buf.extend_from_slice(&v.to_le_bytes());
-                    }
+                put_varint(buf, t.count);
+                for chunk in t.bytes.chunks(piece) {
+                    buf.extend_from_slice(chunk);
                     flush_into(buf, spill, piece)?;
                 }
             }
@@ -672,24 +750,17 @@ impl SegmentIndexBuild for TextBuild {
                 if k.as_deref() != Some(&key[..]) {
                     continue;
                 }
-                for _ in 0..r.u32(&self.seg.spill, piece)? {
-                    let b = r.take(&self.seg.spill, 12, piece)?;
-                    let v = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-                    let p = Posting {
-                        ordinal: v(0),
-                        tf: v(4),
-                        len: v(8),
-                    };
+                read_postings(r, &self.seg.spill, piece, |p| {
                     pw.push(p, &mut buf).map_err(failed)?;
-                    flush_out(&mut buf, &mut file, piece)?;
-                }
+                    flush_out(&mut buf, &mut file, piece)
+                })?;
                 *k = r.key(&self.seg.spill, piece)?;
             }
             if memory.peek().is_some_and(|(t, _)| t.as_bytes() == key) {
-                for &p in memory.next().expect("peeked").1 {
+                memory.next().expect("peeked").1.for_each(|p| {
                     pw.push(p, &mut buf).map_err(failed)?;
-                    flush_out(&mut buf, &mut file, piece)?;
-                }
+                    flush_out(&mut buf, &mut file, piece)
+                })?;
             }
             // A term's skip table (20 B per block) is held whole until it is written.
             let skips = pw.heap_bytes();
@@ -1109,6 +1180,76 @@ mod tests {
     }
 
     #[test]
+    fn a_text_run_reads_back_the_postings_it_was_spilled_with() {
+        // The longest varints (a gap to u32::MAX, the largest tf and len), a term of one
+        // posting, one long enough to cross many 64-byte pieces, and an empty run.
+        let dir = tempfile::tempdir().unwrap();
+        RealFs
+            .create_dir_all(&dir.path().join(INDEXES_DIR))
+            .unwrap();
+        let c = common(dir.path(), 128);
+        let mut b = TextBuild {
+            seg: Segment::new(&c, &segment(1 << 20)),
+            analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+            postings: Default::default(),
+            runs: Vec::new(),
+            doc_count: 0,
+            sum_len: 0,
+            pending: Vec::new(),
+            pending_bytes: 0,
+        };
+        let max = u32::MAX;
+        let p = |ordinal, tf, len| Posting { ordinal, tf, len };
+        let mut want: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
+        want.insert("one".into(), vec![p(5, 1, 1)]);
+        want.insert(
+            "max".into(),
+            vec![p(0, max, max), p(1, 1, 2), p(max, max, max)],
+        );
+        want.insert(
+            "long".into(),
+            (1..500).map(|i| p(i * 1000, i, 2 * i)).collect(),
+        );
+        let mut docs: BTreeMap<u32, Analysed> = BTreeMap::new();
+        for (term, list) in &want {
+            for q in list {
+                let doc = docs.entry(q.ordinal).or_insert((q.ordinal, vec![], q.len));
+                doc.1.push((term.clone(), q.tf));
+            }
+        }
+        for doc in docs.into_values() {
+            b.add_terms(doc).unwrap();
+        }
+        for (term, list) in &want {
+            let mut got = vec![];
+            b.postings[term]
+                .for_each(|p| {
+                    got.push(p);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(&got, list, "{term} in memory");
+        }
+        b.spill().unwrap();
+        b.spill().unwrap();
+        let spill = &b.seg.spill;
+        let mut r = RunReader::new(b.runs[0].0, b.runs[0].1);
+        let mut got = BTreeMap::new();
+        while let Some(key) = r.key(spill, 64).unwrap() {
+            let mut list = vec![];
+            read_postings(&mut r, spill, 64, |p| {
+                list.push(p);
+                Ok(())
+            })
+            .unwrap();
+            got.insert(String::from_utf8(key).unwrap(), list);
+        }
+        assert_eq!(got, want);
+        assert_eq!(b.runs[1].1, 0);
+        assert_eq!(RunReader::new(b.runs[1].0, 0).key(spill, 64).unwrap(), None);
+    }
+
+    #[test]
     fn a_growing_list_spills_at_half_the_share_instead_of_doubling_past_it() {
         // At 880 KB, 16 Ki numbers (24 B) or 32 Ki postings (12 B) take 384 KiB, under half the
         // share; one more push used to double them to 768 KiB, and the spill's 110 KB buffer
@@ -1132,8 +1273,8 @@ mod tests {
 
     #[test]
     fn a_terms_skip_table_counts_toward_the_finish() {
-        // One term in 1000 documents, one posting per block: a 20 KB skip table beside 12 KB of
-        // postings. Without the table the finish would fit 40 KB; with it, it needs about 57 KB.
+        // One term in 1000 documents, one posting per block: a 20 KB skip table beside 4 KB of
+        // postings. Without the table the finish would fit 40 KB; with it, it needs about 48 KB.
         let puts = || (0..1000).map(|_| put(Some(Value::Text("t".into()))));
         for (memory, ok) in [(40_000, false), (60_000, true)] {
             let dir = tempfile::tempdir().unwrap();
@@ -1192,14 +1333,16 @@ mod tests {
 
     #[test]
     fn a_text_build_writes_the_same_file_on_any_number_of_threads() {
-        // Batches of about 120 Puts, 8 chunks each; the entries spill a few runs.
+        // Batches of about 120 Puts, 8 chunks each; the entries spill a few runs, except in the
+        // last build's 1 GiB.
         let puts: Vec<Put> = zipf_texts(4000)
             .into_iter()
             .map(|t| put(Some(Value::Text(t))))
             .collect();
-        let built: Vec<Vec<(std::ffi::OsString, Vec<u8>)>> = [0, 1, 3]
+        let builds = [(0, 4 << 20), (1, 4 << 20), (3, 4 << 20), (0, 1 << 30)];
+        let built: Vec<Vec<(std::ffi::OsString, Vec<u8>)>> = builds
             .into_iter()
-            .map(|workers| {
+            .map(|(workers, memory)| {
                 let dir = tempfile::tempdir().unwrap();
                 RealFs
                     .create_dir_all(&dir.path().join(INDEXES_DIR))
@@ -1209,7 +1352,7 @@ mod tests {
                     ..common(dir.path(), 128)
                 };
                 let mut b = TextBuild {
-                    seg: Segment::new(&c, &segment(4 << 20)),
+                    seg: Segment::new(&c, &segment(memory)),
                     analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
                     postings: Default::default(),
                     runs: Vec::new(),
@@ -1225,7 +1368,7 @@ mod tests {
                     };
                     b.add(i as u32, key, p).unwrap();
                 }
-                assert!(b.runs.len() >= 2, "{} runs", b.runs.len());
+                assert_eq!(b.runs.len() >= 2, memory < 1 << 30, "{} runs", b.runs.len());
                 run(dir.path(), Box::new(b), std::iter::empty()).unwrap();
                 let mut files: Vec<_> = std::fs::read_dir(dir.path().join(INDEXES_DIR))
                     .unwrap()
@@ -1246,6 +1389,7 @@ mod tests {
         );
         assert_eq!(built[0], built[1]);
         assert_eq!(built[0], built[2]);
+        assert_eq!(built[0], built[3], "spilled and unspilled");
     }
 
     #[test]
