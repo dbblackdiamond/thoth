@@ -20,7 +20,7 @@ pub use search::VectorHits;
 use crate::config::EngineConfig;
 use crate::derived::{
     BuildInput, DerivedError, DerivedFiles, IndexBuildError, IndexBuildPool, IndexOutput,
-    RowsetReader, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder, Staging,
+    MergeInput, RowsetReader, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder, Staging,
 };
 use crate::fs::FsError;
 use crate::log::cache::HeapBytes;
@@ -549,6 +549,38 @@ impl SegmentIndexBuilder for VectorIndex {
             Some(cb) => Box::new(build::IvfBuild::new(Arc::clone(&self.0), cb, segment)),
             None => Box::new(NoCodebook),
         })
+    }
+
+    /// Concatenates the inputs' lists when every input holds lists of the latest Codebook,
+    /// else leaves them to a rebuild (a Codebook installed since an input was built, or an
+    /// input whose stale lists a refresh has not reached). Before any Codebook a build writes
+    /// nothing, and so does the merge.
+    fn merge(
+        &self,
+        segment: &SegmentBuild,
+        inputs: &[MergeInput<'_>],
+        out: &mut IndexOutput<'_>,
+    ) -> Result<bool, IndexBuildError> {
+        let latest = self
+            .0
+            .latest()
+            .map_err(|e| IndexBuildError::Failed(e.to_string()))?;
+        let Some(cb) = latest else {
+            return Ok(true);
+        };
+        let suffix = lists_suffix(cb.version());
+        let lists: Option<Vec<_>> = inputs
+            .iter()
+            .map(|i| match i.index.map(|x| &x.files[..]) {
+                Some([f]) if f.ends_with(&suffix) => Some((i.segment, f.as_str(), i.remap)),
+                _ => None,
+            })
+            .collect();
+        let Some(lists) = lists else {
+            return Ok(false);
+        };
+        build::merge(&self.0, &cb, segment, &lists, out)?;
+        Ok(true)
     }
 
     /// Stale unless the entry's one file holds lists of the latest manifest's Codebook version.

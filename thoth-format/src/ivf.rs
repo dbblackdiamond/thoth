@@ -631,6 +631,11 @@ impl IvfDirectory {
         (offset, len)
     }
 
+    /// List `list`'s CRC, for a reader that checks the list piece by piece.
+    pub fn list_crc(&self, list: u32) -> u32 {
+        self.crcs[list as usize]
+    }
+
     /// Checks list `list`'s bytes, read from [`Self::list_span`].
     pub fn decode_list<'a>(&self, list: u32, bytes: &'a [u8]) -> Result<IvfList<'a>, FormatError> {
         if list >= self.footer.nlist {

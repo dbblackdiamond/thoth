@@ -337,6 +337,27 @@ impl RowsetReader {
         Ok(None)
     }
 
+    /// Feeds `f` every DocKey in ordinal order, reading `chunk` bytes at a time.
+    pub(crate) fn for_each(
+        &self,
+        chunk: usize,
+        mut f: impl FnMut(DocKey) -> Result<(), DerivedError>,
+    ) -> Result<(), DerivedError> {
+        let step = (chunk / DocKey::ENCODED_LEN).max(1) * DocKey::ENCODED_LEN;
+        let end = FileHeader::LEN as u64 + self.footer.count * DocKey::ENCODED_LEN as u64;
+        let (mut pos, mut buf) = (FileHeader::LEN as u64, Vec::new());
+        while pos < end {
+            let n = step.min((end - pos) as usize);
+            buf.resize(n, 0);
+            self.file.read_at(pos, &mut buf)?;
+            for c in buf.chunks_exact(DocKey::ENCODED_LEN) {
+                f(DocKey::decode(c).map_err(|e| corrupt(&self.path, e))?)?;
+            }
+            pos += n as u64;
+        }
+        Ok(())
+    }
+
     /// Every DocKey in ordinal order. Holds the whole Rowset: for tests and small Rowsets.
     pub fn doc_keys(&self) -> Result<Vec<DocKey>, DerivedError> {
         let mut buf = vec![0u8; self.footer.count as usize * DocKey::ENCODED_LEN];

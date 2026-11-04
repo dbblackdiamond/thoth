@@ -123,6 +123,9 @@ fn ingest(h: &Harness, shard: &Shard, batches: &[Vec<Mutation>]) {
         append(shard, &format!("op-{i}"), b.iter().map(record).collect()).unwrap();
     }
     seal_now(h, shard);
+    // Merges drop what the visibility generation excludes: bring it up to the log, as the
+    // background worker would.
+    common::search::settle(shard);
 }
 
 proptest! {
@@ -825,10 +828,10 @@ mod review {
         let mut d = deriver(&h, &shard, vec![Arc::new(Shared(b.clone()))]);
         until_idle(&mut d);
         let c = &h.config;
-        // The Rowset write buffer, a block's compressed and raw copies, six batches of four
-        // blocks fed to definitions on threads of their own and four blocks' worth of Puts a
-        // merge looks up, plus the Projection chunk and its encoding while building from a Pack.
-        let own = 31 * c.pack.block_target_max_bytes;
+        // The Rowset write buffer, a block's compressed and raw copies and six batches of four
+        // blocks fed to definitions on threads of their own, plus the Projection chunk and its
+        // encoding while building from a Pack.
+        let own = 27 * c.pack.block_target_max_bytes;
         let worker = c.memory.index_build_worker_bytes;
         let builds = b.builds.lock().unwrap();
         assert!(builds.iter().any(|x| x.tier > 0));

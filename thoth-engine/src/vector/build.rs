@@ -1,11 +1,12 @@
 //! One Segment's IVF lists, built within the build's memory. Entries arrive in ordinal order,
 //! so every list's entries are ascending in each spilled run and across runs: the file is each
 //! list's pieces from run 1, run 2, ..., then from memory, copied without a merge. Runs are
-//! appended to one spill file per build.
+//! appended to one spill file per build. A merge's lists are its inputs' lists concatenated,
+//! list by list, their ordinals remapped ([`merge`]).
 use super::{canonical_vector, lists_suffix, Definition, SKIPPED};
-use crate::derived::{IndexBuildError, IndexOutput, SegmentBuild, SegmentIndexBuild};
+use crate::derived::{IndexBuildError, IndexOutput, Remap, SegmentBuild, SegmentIndexBuild};
 use crate::fs::{FsError, FsFile};
-use crate::manifest::INDEXES_DIR;
+use crate::manifest::{SegmentInfo, INDEXES_DIR};
 use std::sync::Arc;
 use thoth_format::{Codebook, DocKey, FileHeader, IvfListsWriter, Put};
 
@@ -56,11 +57,8 @@ impl IvfBuild {
         4 + self.codebook.dims() as usize
     }
 
-    /// Bytes copied per read when assembling the file: with the output buffer, at most a
-    /// quarter of the build's memory, beside the half the in-memory lists may hold.
     fn piece_bytes(&self) -> usize {
-        let entries = (self.segment.memory_bytes as usize / 8) / self.entry_len();
-        entries.max(1) * self.entry_len()
+        piece_bytes(&self.segment, self.entry_len())
     }
 
     fn counts_bytes(&self) -> usize {
@@ -118,6 +116,95 @@ impl IvfBuild {
         }
         Ok(())
     }
+}
+
+/// Bytes copied per read when assembling the file: with the output buffer, at most a quarter
+/// of the build's memory, beside the half the in-memory lists may hold.
+fn piece_bytes(segment: &SegmentBuild, entry_len: usize) -> usize {
+    let entries = (segment.memory_bytes as usize / 8) / entry_len;
+    entries.max(1) * entry_len
+}
+
+/// Writes the merged Segment's lists of `codebook` from its inputs' lists of it: each list is
+/// the inputs' entries of it in input order, ordinals remapped and dead ones left out, so the
+/// file is the one a build over the merged Rowset writes, with no vector read, assigned or
+/// quantized again. Each input list is read in pieces and checked against its CRC.
+pub(super) fn merge(
+    index: &Definition,
+    codebook: &Codebook,
+    segment: &SegmentBuild,
+    inputs: &[(&SegmentInfo, &str, &Remap)],
+    out: &mut IndexOutput<'_>,
+) -> Result<(), IndexBuildError> {
+    let opened = inputs
+        .iter()
+        .map(|&(s, rel, remap)| {
+            let (file, dir, path) =
+                super::search::open_lists(index, s, rel, codebook, remap.len().into())
+                    .map_err(failed)?;
+            Ok((file, dir, path, remap))
+        })
+        .collect::<Result<Vec<_>, IndexBuildError>>()?;
+    let header = FileHeader {
+        first_seq: segment.first_seq,
+        ..index.shard_header
+    };
+    let mut writer = IvfListsWriter::new(
+        header,
+        index.def.field_id,
+        codebook.dims(),
+        codebook.version(),
+        codebook.crc(),
+        segment.rowset_id,
+        codebook.nlist(),
+    )
+    .map_err(failed)?;
+    let (_, mut file) = out.create(&lists_suffix(codebook.version())[1..])?;
+    file.append(&writer.header_bytes())?;
+    let entry_len = 4 + codebook.dims() as usize;
+    let piece = piece_bytes(segment, entry_len);
+    let (mut read, mut kept, mut written) = (Vec::new(), Vec::new(), Vec::new());
+    for list in 0..codebook.nlist() {
+        for (f, dir, path, remap) in &opened {
+            let (mut offset, mut left) = dir.list_span(list);
+            let mut crc = 0;
+            while left > 0 {
+                let n = left.min(piece);
+                read.resize(n, 0);
+                f.read_at(offset, &mut read)?;
+                crc = crc32c::crc32c_append(crc, &read);
+                for e in read.chunks_exact(entry_len) {
+                    let o = u32::from_le_bytes(e[..4].try_into().expect("4 bytes"));
+                    match remap.get(o) {
+                        Some(merged) => {
+                            kept.extend_from_slice(&merged.to_le_bytes());
+                            kept.extend_from_slice(&e[4..]);
+                        }
+                        None if o < remap.len() => {}
+                        None => {
+                            return Err(failed(format!(
+                                "{}: ordinal {o} beyond its Rowset",
+                                path.display()
+                            )))
+                        }
+                    }
+                }
+                writer.push(list, &kept, &mut written).map_err(failed)?;
+                file.append(&written)?;
+                kept.clear();
+                written.clear();
+                (offset, left) = (offset + n as u64, left - n);
+            }
+            if crc != dir.list_crc(list) {
+                return Err(failed(format!(
+                    "{}: IVF list {list} fails its CRC",
+                    path.display()
+                )));
+            }
+        }
+    }
+    file.append(&writer.finish())?;
+    file.finish()
 }
 
 impl SegmentIndexBuild for IvfBuild {

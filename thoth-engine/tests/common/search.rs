@@ -50,8 +50,10 @@ pub fn deriver_for(h: &Harness, shard: &Shard, s: &Searcher) -> Deriver {
     .unwrap()
 }
 
-/// Builds and merges until idle, then brings the visibility generation up to the log.
+/// Brings the visibility generation up to the log, so merges drop what it excludes, builds
+/// and merges until idle, then brings the generation up to the Segments' coverage.
 pub fn derive_all(d: &mut Deriver, shard: &Shard) -> Vec<Step> {
+    settle(shard);
     let mut steps = Vec::new();
     loop {
         match d.step().unwrap() {
