@@ -23,6 +23,7 @@ mod scan;
 mod tombstones;
 mod vectors;
 
+pub use codec::{put_varint, Reader};
 pub use doc_key::DocKey;
 pub use docvalues::{
     decode_numeric_block, encode_numeric_index, Number, NumericBlockRef, NumericDirectory,
