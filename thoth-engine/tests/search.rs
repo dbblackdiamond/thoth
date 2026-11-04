@@ -899,7 +899,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
 /// The definitions fed on threads of their own write the files inline builds write, whatever
 /// the batches the reading thread hands them: one Put each through a rendezvous, one Put each
 /// one queued, the default batches, or each Pack's Puts in one (thoth-ng-0q4). With 4 cores the
-/// two text definitions each get a thread beside the step's; the vector lists are fed inline.
+/// two text definitions each get a thread beside the step's, then the vector lists the last.
 /// Merges of the definitions' files write the files a rebuild from the Packs writes over the
 /// same Rowset, overwritten and deleted keys dropped (thoth-ng-7nx).
 #[test]

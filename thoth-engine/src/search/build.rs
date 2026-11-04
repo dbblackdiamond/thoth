@@ -827,8 +827,9 @@ impl SegmentIndexBuild for TextBuild {
         Ok(())
     }
 
-    fn wants_thread(&self) -> bool {
-        true
+    /// Above vector lists' (`IvfBuild`): its analysis costs the most per Put.
+    fn thread_rank(&self) -> u8 {
+        2
     }
 
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
@@ -1912,9 +1913,9 @@ mod tests {
             common: common(dir.path(), 128),
             analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
         };
-        assert!(text.begin(&segment(1 << 20)).unwrap().wants_thread());
+        assert_eq!(text.begin(&segment(1 << 20)).unwrap().thread_rank(), 2);
         let filter = FilterBuilder(common(dir.path(), 128));
-        assert!(!filter.begin(&segment(1 << 20)).unwrap().wants_thread());
+        assert_eq!(filter.begin(&segment(1 << 20)).unwrap().thread_rank(), 0);
     }
 
     #[test]

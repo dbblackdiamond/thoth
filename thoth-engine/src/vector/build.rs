@@ -224,6 +224,11 @@ impl SegmentIndexBuild for IvfBuild {
         Ok(())
     }
 
+    /// Below text's: a core goes to the assign only once every text build has one.
+    fn thread_rank(&self) -> u8 {
+        1
+    }
+
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
         let cb = &self.codebook;
         let header = FileHeader {
