@@ -1751,10 +1751,12 @@ impl Chunk {
             p.last_seq = last_seq;
             staging.write_all(&entry.field_path(f), &p.encode()?)?;
         }
-        let dense = d.config.projection.dense_vector_min_fill;
         for (f, mut v) in self.vectors {
             v.last_seq = last_seq;
-            let layout = if v.fill_ratio() >= dense {
+            // Dense writes a zero row for each put_seq of its span without one (a Delete, a
+            // Put without the field, an invalid row), so it is no larger than sparse only with
+            // none. Sparse reads cost the same but a rank (thoth-ng-m5k).
+            let layout = if v.fill_ratio() == 1.0 {
                 VectorLayout::Dense
             } else {
                 VectorLayout::Sparse

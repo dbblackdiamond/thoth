@@ -147,7 +147,7 @@ proptest! {
 }
 
 #[test]
-fn vector_projections_are_dense_where_most_puts_have_the_field_and_sparse_elsewhere() {
+fn vector_projections_are_dense_only_where_every_put_seq_has_a_row() {
     let h = harness_with(derived_config(64));
     let shard = h.open_real();
     let batches: Vec<Vec<Mutation>> = (0..40)
@@ -169,7 +169,7 @@ fn vector_projections_are_dense_where_most_puts_have_the_field_and_sparse_elsewh
     for chunk in &pin.manifest().projections {
         if let Some(v) = files.vectors(chunk, DENSE).unwrap() {
             // One Put per Batch: Seqs go BatchStart, Put, BatchCommit, so 1 in 3 is a Put.
-            assert_eq!(v.layout(), VectorLayout::Sparse, "fill 1/3 is below 0.5");
+            assert_eq!(v.layout(), VectorLayout::Sparse, "fill 1/3");
             dense += 1;
         }
         if let Some(v) = files.vectors(chunk, SPARSE).unwrap() {
@@ -180,7 +180,7 @@ fn vector_projections_are_dense_where_most_puts_have_the_field_and_sparse_elsewh
     assert!(dense > 0 && sparse > 0);
     check_projections(&shard);
 
-    // Many Puts per Batch: nearly every put_seq is a Put, so the dense field is dense.
+    // Every put_seq of one Batch is a Put with the field: dense is no larger, so dense.
     let h = harness_with(derived_config(64));
     let shard = h.open_real();
     let batch: Vec<Mutation> = (0..8)
@@ -191,7 +191,7 @@ fn vector_projections_are_dense_where_most_puts_have_the_field_and_sparse_elsewh
             sparse: None,
         })
         .collect();
-    ingest(&h, &shard, &vec![batch; 12]);
+    ingest(&h, &shard, &[batch]);
     let mut d = deriver(&h, &shard, vec![]);
     until_idle(&mut d);
     let pin = shard.pin();
@@ -202,7 +202,10 @@ fn vector_projections_are_dense_where_most_puts_have_the_field_and_sparse_elsewh
         .filter_map(|c| shard.derived_files().vectors(c, DENSE).unwrap())
         .map(|v| v.layout())
         .collect();
-    assert!(layouts.contains(&VectorLayout::Dense), "{layouts:?}");
+    assert!(
+        !layouts.is_empty() && layouts.iter().all(|l| *l == VectorLayout::Dense),
+        "{layouts:?}"
+    );
     check_projections(&shard);
 }
 
@@ -910,41 +913,36 @@ mod review {
     }
 
     #[test]
-    fn the_dense_layout_starts_exactly_at_the_fill_threshold() {
-        for (min_fill, layout) in [
-            (2.0 / 3.0, VectorLayout::Dense),
-            (2.0 / 3.0 + f64::EPSILON, VectorLayout::Sparse),
-        ] {
-            let mut c = derived_config(64);
-            c.projection.dense_vector_min_fill = min_fill;
-            let h = harness_with(c);
-            let shard = h.open_real();
-            // Three Puts, the middle one without the vector: 2 rows over a span of 3.
-            let put = |pk: u8, dense| Mutation::Put {
-                pk,
-                fields: BTreeMap::new(),
-                dense,
-                sparse: None,
-            };
-            ingest(
-                &h,
-                &shard,
-                &[vec![
-                    put(1, Some(vec![1.0; 4])),
-                    put(2, None),
-                    put(3, Some(vec![3.0; 4])),
-                ]],
-            );
-            let mut d = deriver(&h, &shard, vec![]);
-            until_idle(&mut d);
-            let m = shard.pin().manifest().clone();
-            let v = shard
-                .derived_files()
-                .vectors(&m.projections[0], DENSE)
-                .unwrap()
-                .unwrap();
-            assert_eq!(v.layout(), layout, "min fill {min_fill}");
-        }
+    fn a_chunk_with_a_fifth_of_its_seqs_deletes_writes_the_smaller_sparse_layout() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        // One Batch, 2 of its 10 Seqs Deletes: 8 rows over a span of 10 put_seqs.
+        let batch: Vec<Mutation> = (0..10)
+            .map(|i| match i {
+                3 | 7 => Mutation::Delete(100 + i),
+                _ => Mutation::Put {
+                    pk: i,
+                    fields: BTreeMap::new(),
+                    dense: Some(vec![f32::from(i); 4]),
+                    sparse: None,
+                },
+            })
+            .collect();
+        ingest(&h, &shard, &[batch]);
+        let mut d = deriver(&h, &shard, vec![]);
+        until_idle(&mut d);
+        let m = shard.pin().manifest().clone();
+        let v = shard
+            .derived_files()
+            .vectors(&m.projections[0], DENSE)
+            .unwrap()
+            .unwrap();
+        assert_eq!((v.layout(), v.rows().count()), (VectorLayout::Sparse, 8));
+        let size = |l| v.encode(l).unwrap().len();
+        assert!(size(VectorLayout::Sparse) < size(VectorLayout::Dense));
+        // Every vector reads back, whole-file and in place.
+        check_projections(&shard);
+        check_projection_rows(&shard);
     }
 
     #[test]
