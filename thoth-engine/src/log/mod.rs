@@ -249,18 +249,20 @@ impl Shared {
     /// the writer's on each commit and maintenance tick, so they trail a worker's step by at
     /// most `log.maintenance_interval`.
     pub(crate) fn report_visibility(&self, committed_seq: u64) {
-        let visibility_seq = self
-            .view()
-            .pin
-            .manifest()
-            .derived_checkpoints
-            .visibility_seq;
+        let (visibility_seq, frontier, settled) = {
+            let view = self.view();
+            let m = view.pin.manifest();
+            let visibility_seq = m.derived_checkpoints.visibility_seq;
+            let frontier = visibility_seq.min(m.segment_coverage());
+            // A submitted Delete job settles only once completed.
+            let jobs = m.visibility.pending_jobs.iter().map(|j| j.command_seq - 1);
+            (visibility_seq, frontier, jobs.fold(frontier, u64::min))
+        };
         let [generation, horizon] = &self.visibility_lag;
         generation.set(committed_seq.saturating_sub(visibility_seq) as f64);
         horizon.set(committed_seq.saturating_sub(self.compaction_horizon()) as f64);
-        let frontier = visibility_seq.min(self.view().pin.manifest().segment_coverage());
         self.throttle
-            .update(self.clock.now_ms(), committed_seq, frontier);
+            .update(self.clock.now_ms(), committed_seq, frontier, settled);
     }
 
     /// The Engine's Projection index cache, this Shard's tag in it, and the read granule.

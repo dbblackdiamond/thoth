@@ -9,8 +9,9 @@ use thoth_engine::clock::ManualClock;
 use thoth_engine::derived::{Deriver, Step};
 use thoth_engine::fs::RealFs;
 use thoth_engine::log::{metric_names, Engine, Shard, ShardIdentity};
+use thoth_engine::search::{Filter, FilterValue};
 use thoth_engine::telemetry::Telemetry;
-use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
+use thoth_engine::visibility::{submit_delete_job, VisibilityStep, VisibilityWorker};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -33,8 +34,10 @@ struct Multi {
 /// An Engine of `shards` Shards on a manual clock, each with a Deriver and a visibility worker
 /// the test steps by hand.
 fn multi(shards: u32) -> Multi {
-    let config = small_config();
+    let mut config = small_config();
     assert_eq!(config.log.seal_age, 5 * SECOND);
+    // A visibility step applies a part of a Batch: the frontier can move inside one.
+    config.visibility.step_records = 20;
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let telemetry = Telemetry::new();
@@ -121,14 +124,14 @@ impl Multi {
         eventually("the writer sees the lag gone", || self.lag(rig) == 0.0);
     }
 
-    /// Two rounds the Shards keep up with, 5 s apart: the second, of 1000 Puts, sets the
-    /// derive rate. Returns its Seqs.
+    /// Two rounds the Shards keep up with, 5 s apart, from the open: the derive rate is the
+    /// Seqs both took over the 10 s. Returns them.
     fn warm_up(&mut self, rigs: &[usize]) -> u64 {
         let mut seqs = 0;
         for (round, n) in [(0, 100), (1, 1000)] {
             for &r in rigs {
                 let ack = append(&self.rigs[r].shard, &format!("w{round}"), puts("w", n)).unwrap();
-                seqs = ack.last_seq - ack.first_seq + 1;
+                seqs = ack.last_seq;
             }
             self.seal(self.clock_step(), rigs);
             for &r in rigs {
@@ -141,16 +144,21 @@ impl Multi {
     fn clock_step(&self) -> Duration {
         small_config().log.seal_age
     }
+
+    fn visibility_seq(&self, rig: usize) -> u64 {
+        let pin = self.rigs[rig].shard.pin();
+        pin.manifest().derived_checkpoints.visibility_seq
+    }
 }
 
 #[test]
 fn a_lagging_shard_is_rate_limited_to_its_derive_rate_while_another_runs_free() {
     let mut m = multi(2);
     let (a, b) = (0, 1);
-    // Derived at 1002 Seqs per 5 s.
+    // Derived at 1104 Seqs per 10 s.
     let derived = m.warm_up(&[a, b]);
-    assert_eq!(derived, 1002);
-    let rate_per_s = 0.9 * derived as f64 / 5.0;
+    assert_eq!(derived, 1104);
+    let rate_per_s = 0.9 * derived as f64 / 10.0;
 
     // A commits at t and is left unbuilt for 31 s; B keeps up.
     append(&m.rigs[a].shard, "lag", puts("lag", 10)).unwrap();
@@ -210,7 +218,7 @@ fn a_stalled_derive_steps_the_factor_down_and_the_throttle_releases_with_ingest_
     eventually("throttled", || m.throttled(0));
     assert_eq!(m.factor(0), 0.9);
 
-    // Nothing derives: each 10 s window without the lag falling steps down, to the floor.
+    // Nothing derives: each 10 s window without the backlog shrinking steps down, to the floor.
     for (lag, factor) in [
         (41.0, 0.8),
         (51.0, 0.7),
@@ -266,4 +274,79 @@ fn a_shard_without_a_deriver_is_never_throttled() {
         snap.gauge(metric_names::INGEST_LAG_SECONDS, &[("shard", &label)]),
         Some(0.0)
     );
+}
+
+#[test]
+fn a_backlog_that_shrinks_holds_the_factor_while_the_lag_still_rises() {
+    let mut m = multi(1);
+    m.warm_up(&[0]);
+    append(&m.rigs[0].shard, "lag", puts("lag", 100)).unwrap();
+    m.seal(31 * SECOND, &[0]);
+    eventually("throttled", || m.throttled(0));
+    assert_eq!(m.factor(0), 0.9);
+
+    // Segments cover it all, visibility applies one step of it: the backlog shrinks, while
+    // the oldest Seq not applied is still in the Batch committed 31 s ago.
+    let before = m.visibility_seq(0);
+    let r = &mut m.rigs[0];
+    while !matches!(r.deriver.step().unwrap(), Step::Idle) {}
+    assert!(matches!(
+        r.visibility.step(&r.shard).unwrap(),
+        VisibilityStep::Applied { .. }
+    ));
+    assert!(m.visibility_seq(0) > before);
+    m.clock.advance(10 * SECOND);
+    eventually("the window ends", || m.lag(0) == 41.0);
+    assert_eq!(m.factor(0), 0.9, "the backlog shrank: no step down");
+
+    // Then a window without progress steps down.
+    m.clock.advance(10 * SECOND);
+    eventually("a step down", || m.lag(0) == 51.0 && m.factor(0) == 0.8);
+}
+
+#[test]
+fn a_pending_delete_job_counts_in_the_lag_and_its_records_are_never_throttled() {
+    let mut m = multi(1);
+    m.warm_up(&[0]);
+    let config = small_config();
+    let nothing = Filter::Eq {
+        field_id: 0,
+        value: FilterValue::Text("nothing".into()),
+    };
+    let job = block_on(submit_delete_job(&m.rigs[0].shard, &config, 1, &nothing)).unwrap();
+
+    // Segments cover the command and visibility applies it, stopping there: the job is
+    // pending, the rest caught up.
+    m.seal(m.clock_step(), &[0]);
+    let r = &mut m.rigs[0];
+    while !matches!(r.deriver.step().unwrap(), Step::Idle) {}
+    while m.visibility_seq(0) < job.last_seq {
+        let r = &mut m.rigs[0];
+        r.visibility.step(&r.shard).unwrap();
+    }
+    let pending = m.rigs[0]
+        .shard
+        .pin()
+        .manifest()
+        .visibility
+        .pending_jobs
+        .len();
+    assert_eq!(pending, 1);
+    m.clock.advance(26 * SECOND);
+    eventually("the job's age is the lag", || m.lag(0) == 31.0);
+    eventually("throttled", || m.throttled(0));
+
+    // The worker appends the job's records while the Shard is throttled, and completing it
+    // releases the throttle.
+    let r = &mut m.rigs[0];
+    while r.visibility.step(&r.shard).unwrap() != VisibilityStep::Idle {}
+    assert!(m.rigs[0]
+        .shard
+        .pin()
+        .manifest()
+        .visibility
+        .pending_jobs
+        .is_empty());
+    eventually("released", || !m.throttled(0));
+    assert_eq!(m.lag(0), 0.0);
 }

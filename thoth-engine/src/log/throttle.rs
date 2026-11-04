@@ -1,5 +1,6 @@
 //! Ingest flow control (ADR-0007). A Shard's indexing lag is now minus the commit time of its
-//! oldest committed Seq that the Segments do not cover or visibility has not applied. Above
+//! oldest committed Seq that the Segments do not cover, visibility has not applied, or that
+//! submitted a Delete job not completed yet. Above
 //! `search.freshness_target` the Shard's client appends are rate limited to a fraction of its
 //! recent derive rate, until the lag falls below `search.freshness_resume`.
 use super::metrics::LogMetrics;
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 /// A throttle starts admitting this percentage of the derive rate...
 const START_PERCENT: u32 = 90;
-/// ...and steps down by this much each window its lag did not fall...
+/// ...and steps down by this much each window its backlog of Seqs did not shrink...
 const STEP_PERCENT: u32 = 10;
 /// ...to at most this floor.
 const FLOOR_PERCENT: u32 = 50;
@@ -35,11 +36,11 @@ pub(crate) struct Throttle {
 #[derive(Default)]
 struct State {
     /// `(first Seq of a group, its commit time)`, at most one per `sample_ms`, from the
-    /// oldest at or below the frontier's next Seq: a Seq committed at or after its entry's time,
-    /// at most `sample_ms` later.
+    /// oldest at or below the oldest unsettled Seq: a Seq committed at or after its entry's
+    /// time, at most `sample_ms` later.
     commits: VecDeque<(u64, u64)>,
-    /// `(time seen, frontier)` at each advance of the frontier, back to the last at least
-    /// `WINDOW_MS` old.
+    /// `(time seen, frontier)` at each advance of the frontier, back to the newest at least
+    /// `WINDOW_MS` before the newest.
     advances: VecDeque<(u64, u64)>,
     /// Seqs that may be admitted; negative after a Batch larger than what was left.
     tokens: f64,
@@ -47,7 +48,7 @@ struct State {
     /// Seqs per millisecond admitted while throttled.
     rate: f64,
     percent: u32,
-    /// When the current stage started, and the lag then.
+    /// When the current stage started, and the backlog of Seqs then.
     stage: (u64, u64),
     /// Throttled time is counted up to here.
     counted_at: u64,
@@ -149,14 +150,15 @@ impl Throttle {
 
     /// The writer's, after each group and each maintenance tick, so the switch moves even when
     /// ingest has stopped. `frontier` is the Seq both covered by Segments and applied by
-    /// visibility.
-    pub fn update(&self, now: u64, committed: u64, frontier: u64) {
+    /// visibility, which sets the derive rate; `settled` is at most that and below the oldest
+    /// pending Delete job's command, which sets the lag and the backlog.
+    pub fn update(&self, now: u64, committed: u64, frontier: u64, settled: u64) {
         let mut s = self.state();
         let was_on = self.on.load(Ordering::Acquire);
         if self.derivers.load(Ordering::Relaxed) == 0 {
             s.commits.clear();
             s.advances.clear();
-            self.switch(&mut s, now, 0, 0.0);
+            self.switch(&mut s, now, 0, 0, 0.0);
             drop(s);
             if was_on {
                 self.wake.notify_waiters();
@@ -166,20 +168,23 @@ impl Throttle {
         if s.advances.back().is_none_or(|&(_, f)| frontier > f) {
             s.advances.push_back((now, frontier));
         }
-        while s.advances.len() > 2 && s.advances[1].0 + WINDOW_MS <= now {
+        // The newest advance at least a window before the newest one, or the oldest.
+        let newest = s.advances.back().map_or(0, |&(at, _)| at);
+        while s.advances.len() > 1 && s.advances[1].0 + WINDOW_MS <= newest {
             s.advances.pop_front();
         }
-        // Seqs per millisecond between the oldest kept advance and the newest: the rate at
-        // which the derived state publishes, not diluted by a build still in progress.
+        // Seqs per millisecond from the oldest kept advance to the newest: the rate at which
+        // the derived state publishes, over at least a window once there is that much history,
+        // and not diluted by a build still in progress.
         let derive_rate = match (s.advances.front(), s.advances.back()) {
             (Some(&(t0, f0)), Some(&(t1, f1))) if t1 > t0 => (f1 - f0) as f64 / (t1 - t0) as f64,
             _ => 0.0,
         };
-        let oldest = frontier + 1;
+        let oldest = settled + 1;
         while s.commits.len() > 1 && s.commits[1].0 <= oldest {
             s.commits.pop_front();
         }
-        let lag = if frontier >= committed {
+        let lag = if settled >= committed {
             0
         } else {
             // Committed before tracking began (open, or a Deriver attached): counts from now.
@@ -188,14 +193,18 @@ impl Throttle {
             }
             now.saturating_sub(s.commits[0].1)
         };
-        self.switch(&mut s, now, lag, derive_rate);
+        let backlog = committed.saturating_sub(settled);
+        self.switch(&mut s, now, lag, backlog, derive_rate);
         drop(s);
         if was_on {
             self.wake.notify_waiters();
         }
     }
 
-    fn switch(&self, s: &mut State, now: u64, lag: u64, derive_rate: f64) {
+    /// Engages and releases on `lag` (ms); steps down on `backlog` (Seqs), which shrinks as
+    /// soon as the admitted rate is below the derive rate, while the lag keeps rising until
+    /// the Seqs committed at full speed are derived.
+    fn switch(&self, s: &mut State, now: u64, lag: u64, backlog: u64, derive_rate: f64) {
         let mut on = self.on.load(Ordering::Acquire);
         if on {
             self.throttled_millis
@@ -204,17 +213,17 @@ impl Throttle {
             if lag < self.resume_ms {
                 on = false;
             } else if now >= s.stage.0 + WINDOW_MS {
-                // Lag not falling: the derive rate dropped, or was overestimated.
-                if lag >= s.stage.1 {
+                // Backlog not shrinking: the derive rate dropped, or was overestimated.
+                if backlog >= s.stage.1 {
                     s.percent = (s.percent - STEP_PERCENT).max(FLOOR_PERCENT);
                 }
-                s.stage = (now, lag);
+                s.stage = (now, backlog);
             }
         } else if lag > self.target_ms && derive_rate > 0.0 {
             // No derive rate measured yet (fewer than two advances): nothing to limit to.
             on = true;
             s.percent = START_PERCENT;
-            s.stage = (now, lag);
+            s.stage = (now, backlog);
             s.tokens = 0.0;
             s.refilled_at = now;
             s.counted_at = now;
