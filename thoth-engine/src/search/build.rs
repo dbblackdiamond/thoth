@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thoth_format::{
     encode_bitmap, put_varint, DocKey, FileHeader, FileKind, FormatError, IndexFooter, Number,
-    NumericIndexWriter, Posting, PostingsWriter, Put, Reader, TermIndexWriter,
+    NumericIndexWriter, Posting, PostingsWriter, Put, TermIndexWriter,
 };
 
 /// File names under the definition's prefix.
@@ -205,20 +205,26 @@ impl RunReader {
         self.at == self.buf.len() && self.pos == self.end
     }
 
-    /// The next `n` bytes of the run.
-    fn take(&mut self, spill: &Spill, n: usize, piece: usize) -> Result<&[u8], IndexBuildError> {
+    /// Buffers the next `n` bytes of the run, or as many as it has left.
+    fn fill(&mut self, spill: &Spill, n: usize, piece: usize) -> Result<(), IndexBuildError> {
         if self.buf.len() - self.at < n {
             self.buf.drain(..self.at);
             self.at = 0;
             // Up to a piece in all, so a partial record left behind never doubles the buffer.
             let want = (n.max(piece) - self.buf.len()).min((self.end - self.pos) as usize);
-            if self.buf.len() + want < n {
-                return Err(corrupt_spill());
-            }
             let start = self.buf.len();
             self.buf.resize(start + want, 0);
             spill.file()?.read_at(self.pos, &mut self.buf[start..])?;
             self.pos += want as u64;
+        }
+        Ok(())
+    }
+
+    /// The next `n` bytes of the run.
+    fn take(&mut self, spill: &Spill, n: usize, piece: usize) -> Result<&[u8], IndexBuildError> {
+        self.fill(spill, n, piece)?;
+        if self.buf.len() - self.at < n {
+            return Err(corrupt_spill());
         }
         let out = &self.buf[self.at..self.at + n];
         self.at += n;
@@ -239,13 +245,19 @@ impl RunReader {
 
     /// The next LEB128 `u32`.
     fn varint(&mut self, spill: &Spill, piece: usize) -> Result<u32, IndexBuildError> {
-        let n = 5.min(self.buf.len() - self.at + (self.end - self.pos) as usize);
-        let mut r = Reader::new(self.take(spill, n, piece)?);
-        let v = r.varint().map_err(|_| corrupt_spill())?;
-        // Gives back the bytes after it.
-        let unused = r.remaining();
-        self.at -= unused;
-        Ok(v)
+        self.fill(spill, 5, piece)?;
+        varint_at(&self.buf, &mut self.at)
+    }
+
+    /// The next text posting, after the one at `last`.
+    fn posting(
+        &mut self,
+        spill: &Spill,
+        piece: usize,
+        last: &mut u32,
+    ) -> Result<Posting, IndexBuildError> {
+        self.fill(spill, POSTING_MAX, piece)?;
+        posting_at(&self.buf, &mut self.at, last)
     }
 
     /// The next record's key (`key_len u16 | key`), `None` at the run's end.
@@ -515,26 +527,45 @@ impl Term {
         &self,
         mut f: impl FnMut(Posting) -> Result<(), IndexBuildError>,
     ) -> Result<(), IndexBuildError> {
-        let (mut r, mut last) = (Reader::new(&self.bytes), 0);
+        let (mut at, mut last) = (0, 0);
         for _ in 0..self.count {
-            f(next_posting(&mut last, || {
-                r.varint().map_err(|_| corrupt_spill())
-            })?)?;
+            f(posting_at(&self.bytes, &mut at, &mut last)?)?;
         }
         Ok(())
     }
 }
 
-/// The posting after the one at `last`, its varints read by `varint`.
-fn next_posting(
-    last: &mut u32,
-    mut varint: impl FnMut() -> Result<u32, IndexBuildError>,
-) -> Result<Posting, IndexBuildError> {
-    *last = last.checked_add(varint()?).ok_or_else(corrupt_spill)?;
+/// The LEB128 `u32` at `buf[*at..]`, read in place: the merge's hot loop, which taking bytes
+/// into thoth-format's per-byte checked `Reader` slowed by half (thoth-ng-0m1).
+#[inline]
+fn varint_at(buf: &[u8], at: &mut usize) -> Result<u32, IndexBuildError> {
+    let mut v = 0;
+    for (i, &b) in buf
+        .get(*at..)
+        .unwrap_or_default()
+        .iter()
+        .take(5)
+        .enumerate()
+    {
+        v |= u32::from(b & 0x7f) << (7 * i);
+        if b < 0x80 {
+            *at += i + 1;
+            return Ok(v);
+        }
+    }
+    Err(corrupt_spill())
+}
+
+/// The text posting at `buf[*at..]`, after the one at `last`.
+#[inline]
+fn posting_at(buf: &[u8], at: &mut usize, last: &mut u32) -> Result<Posting, IndexBuildError> {
+    *last = last
+        .checked_add(varint_at(buf, at)?)
+        .ok_or_else(corrupt_spill)?;
     Ok(Posting {
         ordinal: *last,
-        tf: varint()?,
-        len: varint()?,
+        tf: varint_at(buf, at)?,
+        len: varint_at(buf, at)?,
     })
 }
 
@@ -547,7 +578,7 @@ fn read_postings(
 ) -> Result<(), IndexBuildError> {
     let mut last = 0;
     for _ in 0..r.varint(spill, piece)? {
-        f(next_posting(&mut last, || r.varint(spill, piece))?)?;
+        f(r.posting(spill, piece, &mut last)?)?;
     }
     Ok(())
 }
@@ -1423,6 +1454,52 @@ mod tests {
             "{peak} B at most, {} B held",
             b.seg.held
         );
+    }
+
+    /// A text build's own thread without analysis: adding analysed documents' terms, then the
+    /// finish merging the runs, at a 13 MiB share: `cargo test --release -p thoth-engine --lib
+    /// text_terms_and_finish_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn text_terms_and_finish_throughput() {
+        let analyzer = Analyzer::new(&AnalyzerConfig::default());
+        let docs: Vec<Analysed> = zipf_texts(200_000)
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let (tf, len) = analyzer.term_frequencies([t.as_str()]);
+                (i as u32, tf.into_iter().collect(), len)
+            })
+            .collect();
+        for _ in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            RealFs
+                .create_dir_all(&dir.path().join(INDEXES_DIR))
+                .unwrap();
+            let c = common(dir.path(), 128);
+            let mut b = TextBuild {
+                seg: Segment::new(&c, &segment(13 << 20)),
+                analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+                postings: Default::default(),
+                runs: Vec::new(),
+                doc_count: 0,
+                sum_len: 0,
+                pending: Vec::new(),
+                pending_bytes: 0,
+            };
+            let docs = docs.clone();
+            let started = std::time::Instant::now();
+            for doc in docs {
+                b.seg.see(doc.0).unwrap();
+                b.add_terms(doc).unwrap();
+            }
+            let added = started.elapsed().as_secs_f64();
+            let runs = b.runs.len();
+            let started = std::time::Instant::now();
+            run(dir.path(), Box::new(b), std::iter::empty()).unwrap();
+            let finished = started.elapsed().as_secs_f64();
+            println!("add_terms {added:.3}s, finish {finished:.3}s, {runs} runs");
+        }
     }
 
     /// Text build docs/s at a realistic share: `cargo test --release -p thoth-engine --lib
