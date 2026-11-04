@@ -148,10 +148,11 @@ impl Remap {
 pub trait SegmentIndexBuild: Send {
     /// Every Rowset entry, in ordinal order, with its canonical Put.
     fn add(&mut self, ordinal: u32, doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError>;
-    /// Whether its adds are worth an indexing core of their own beside the reading thread's.
-    /// A build that says no is fed inline on the reading thread and holds no core.
-    fn wants_thread(&self) -> bool {
-        false
+    /// How much its adds are worth an indexing core of their own beside the reading thread's:
+    /// free cores go to the highest ranks first, so the costliest builds get them. A build of
+    /// rank 0, the default, is fed inline on the reading thread and holds no core.
+    fn thread_rank(&self) -> u8 {
+        0
     }
     /// Writes the definition's files through `out`. A failure leaves the old Segments serving.
     fn finish(self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError>;
