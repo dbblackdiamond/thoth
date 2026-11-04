@@ -899,7 +899,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
 /// The definitions fed on threads of their own write the files inline builds write, whatever
 /// the batches the reading thread hands them: one Put each through a rendezvous, one Put each
 /// one queued, the default batches, or each Pack's Puts in one (thoth-ng-0q4). With 4 cores the
-/// two text definitions and the vector lists each get a thread beside the step's (thoth-ng-vef).
+/// two text definitions each get a thread beside the step's; the vector lists are fed inline.
 #[test]
 fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_builds() {
     use thoth_engine::derived::SegmentIndexBuilder;

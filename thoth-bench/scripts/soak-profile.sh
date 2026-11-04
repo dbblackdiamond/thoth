@@ -8,11 +8,13 @@
 #
 # Usage, from the repository root: thoth-bench/scripts/soak-profile.sh OUT [DOCS] [EXTRA.yaml]
 # EXTRA.yaml's lines are added to the workload config (e.g. thoth-bench/config/soak-no-reads.yaml).
+# CONFIG=path overrides the engine config (default thoth-bench/config/default.yaml).
 # OUT must be on the disk to measure (not tmpfs). perf needs kernel.perf_event_paranoid <= 1.
 set -uo pipefail
 out=${1:?usage: soak-profile.sh OUT [DOCS] [EXTRA.yaml]}
 docs=${2:-10000000}
 extra=${3:-}
+config=${CONFIG:-thoth-bench/config/default.yaml}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 printf 'docs: %s\nsettle_timeout: 2h\n' "$docs" >"$out/soak.yaml"
@@ -20,6 +22,8 @@ if [ -n "$extra" ]; then cat "$extra" >>"$out/soak.yaml" || exit 1; fi
 
 {
   git rev-parse HEAD
+  echo "config: $config"
+  cat "$config"
   uname -a
   lsb_release -ds
   rustc -V
@@ -39,7 +43,7 @@ RUSTFLAGS="-C force-frame-pointers=yes -C target-cpu=x86-64-v3" CARGO_PROFILE_RE
 rm -rf "$out/data"
 iostat -dxmt 5 >"$out/iostat.log" 2>&1 &
 iostat=$!
-./target/release/thoth-bench --config thoth-bench/config/default.yaml --workload soak \
+./target/release/thoth-bench --config "$config" --workload soak \
   --workload-config "$out/soak.yaml" --data-dir "$out/data" \
   --csv "$out/soak.csv" --plot "$out/soak.svg" 2>"$out/soak.log" &
 bench=$!
