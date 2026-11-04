@@ -224,9 +224,11 @@ impl SegmentIndexBuild for IvfBuild {
         Ok(())
     }
 
-    /// Below text's: a core goes to the assign only once every text build has one.
+    /// Inline (the default rank 0). Its own thread used ~0.2 of the core it held for the whole
+    /// Segment, and that core was the text analysis helpers': Linux 10M no-reads at 6 indexing
+    /// cores, settle 317 -> 350 s, ingest 553 -> 644 s (thoth-ng-vef).
     fn thread_rank(&self) -> u8 {
-        1
+        0
     }
 
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
