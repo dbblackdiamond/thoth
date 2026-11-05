@@ -14,7 +14,8 @@
 //! current revision in the query's [`SearchView`] as it produces them, and reranks against the
 //! raw vectors, read from their Packs.
 mod build;
-mod kmeans;
+#[doc(hidden)]
+pub mod kmeans;
 mod search;
 
 pub use search::VectorHits;
@@ -331,7 +332,8 @@ impl VectorIndex {
     /// `vector.training_sample_vectors` of the field's raw vectors of the definition's dims in
     /// the pinned manifest's Segments, each Rowset entry's Put read from its Pack through the
     /// block cache; vectors of other dims and non-finite ones are left out. Holds one
-    /// index-build worker's share while it runs.
+    /// index-build worker's share while it runs, and runs k-means' assignment step on its own
+    /// thread plus every indexing core free when k-means starts.
     pub fn train(&self, shard: &Shard, pool: &IndexBuildPool) -> Result<Codebook, VectorError> {
         let d = &*self.0;
         let v = &d.config.vector;
@@ -341,11 +343,10 @@ impl VectorIndex {
             v.ivf_list_count as usize,
             v.training_sample_vectors as usize,
         );
-        // The sample, k-means' working set, and one column for the SQ8 range; Pack blocks are
-        // the block cache's.
-        let needed = (capacity * dims * 4) as u64
-            + kmeans::kmeans_bytes(capacity, dims, nlist)
-            + (capacity * 4) as u64;
+        let cores = &shard.shared().engine.indexing;
+        let max_threads = d.config.cpu.indexing_cores() as usize + 1;
+        // Pack blocks are the block cache's.
+        let needed = kmeans::training_bytes(capacity, dims, nlist, max_threads);
         if needed > budget {
             return Err(VectorError::TrainingOverBudget { needed, budget });
         }
@@ -360,9 +361,8 @@ impl VectorIndex {
         let version = m.codebook_version_floor(d.def.definition_id) + 1;
         let mut rng = kmeans::Rng::new(d.def.definition_id ^ version.rotate_left(32));
         let mut sample = kmeans::Reservoir {
-            dims,
             capacity,
-            rows: Vec::with_capacity(capacity * dims),
+            rows: kmeans::Rows::new(dims),
             seen: 0,
         };
         for seg in &m.segments {
@@ -373,15 +373,20 @@ impl VectorIndex {
                 }
             }
         }
-        let have = (sample.rows.len() / dims) as u64;
+        let have = sample.rows.len() as u64;
         if have < nlist as u64 {
             return Err(VectorError::NotEnoughVectors {
                 have,
                 need: nlist as u64,
             });
         }
-        let centroids = kmeans::kmeans(&sample.rows, dims, nlist, v.kmeans_iterations, &mut rng);
-        let (min, step) = kmeans::sq8_range(&sample.rows, dims, v.sq8_clip_fraction);
+        let held = cores.try_take_up_to(max_threads - 1);
+        let (rows, iterations) = (&sample.rows, v.kmeans_iterations);
+        let centroids = kmeans::kmeans(rows, nlist, iterations, &mut rng, held.len() + 1);
+        drop(held);
+        let (min, step) = kmeans::sq8_range(rows.len(), dims, v.sq8_clip_fraction, |i, d| {
+            rows.value(i, d)
+        });
         let header = FileHeader {
             origin_shard_id: 0,
             ..d.shard_header

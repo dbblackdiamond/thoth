@@ -3,6 +3,7 @@
 //! Everything is little-endian with fixed widths. Every layout here is pinned by a byte-exact
 //! fixture under `tests/golden/`; changing a layout means bumping [`FORMAT_VERSION`].
 
+mod coarse;
 mod codec;
 mod doc_key;
 mod docvalues;
@@ -22,6 +23,7 @@ mod rowset;
 mod scan;
 mod tombstones;
 
+pub use coarse::{Coarse, GROUPED_LISTS, GROUPS_VISITED};
 pub use codec::put_varint;
 pub use doc_key::DocKey;
 pub use docvalues::{

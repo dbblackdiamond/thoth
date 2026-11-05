@@ -77,7 +77,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// most 4 times oversized, see `insert`) and its use-order B-tree share. Sized from
     /// `size_of` on std's node types for each cache's keys, which lead with a Shard's cache tag
     /// (707 B for blocks, 665 B for `.dir`s, 585 B for Pack handles, 691 B for Projection
-    /// indexes, 819 B for Codebooks, 601 B for exclusion sets), with headroom. Lexicon entries
+    /// indexes, 803 B for Codebooks, 601 B for exclusion sets), with headroom. Lexicon entries
     /// (1035 B) charge the rest in their [`HeapBytes`]. A unit test recomputes those, and `tests/cache_alloc.rs` checks
     /// the charge against the allocator.
     pub const ENTRY_BYTES: u64 = 832;
@@ -335,7 +335,7 @@ mod tests {
         }
         assert_eq!(
             bounds.map(|b| b.1),
-            [707, 665, 585, 691, 819, 601],
+            [707, 665, 585, 691, 803, 601],
             "update ENTRY_BYTES' doc"
         );
         let lexicons = entry_bound::<(u64, String, u32), crate::search::Cached>();

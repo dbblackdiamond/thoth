@@ -137,6 +137,10 @@ _Avoid_: Tokenizer (that is one stage), pipeline
 The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and scalar or product quantizer tables. A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
 _Avoid_: Centroids (that is one part), model
 
+**Centroid group**:
+One of about `sqrt(32 × nlist)` clusters of a Codebook's centroids, derived from them when the Codebook is first used to assign vectors. From 1,024 lists a vector is assigned among the centroids of its 32 nearest groups only, so a few percent of vectors land in a near but not the nearest list (ADR 0010). Queries rank every centroid.
+_Avoid_: Super-centroid, coarse level, HNSW
+
 **Coverage**:
 The set of Seq ranges an Index definition or Projection has fully absorbed.
 _Avoid_: Progress, lag (lag is the complement)
