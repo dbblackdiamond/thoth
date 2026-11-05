@@ -57,7 +57,7 @@ fn main() {
         .map(|a| a.parse().unwrap())
         .collect();
     let (docs, cores) = (args[0], &args[1..]);
-    let data = Dataset::new(42, 50_000, 1.0, DIMS, 64, 0.5);
+    let data = Dataset::new(42, 50_000, 1.0, DIMS, 16);
     for &k in cores {
         let dir = tempfile::tempdir().unwrap();
         let mut config = EngineConfig::default();

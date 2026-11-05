@@ -1,9 +1,10 @@
-//! The `soak` gate workload (ADR-0001): Zipfian text and Gaussian-mixture vectors ingested into
-//! `shards` Shards of one Engine by concurrent writers, which also rewrite their own earlier
-//! Batches (new versions, deletes, revivals) and periodically delete one of them with a Delete
-//! job (`cohort == b`). Meanwhile readers `get` random documents, and searchers run BM25, ANN,
+//! The `soak` gate workload (ADR-0001): Zipfian text and vectors of low intrinsic dimension
+//! ingested into `shards` Shards of one Engine by concurrent writers, which also rewrite their
+//! own earlier Batches (new versions, deletes, revivals) and periodically delete one of them with
+//! a Delete job (`cohort == b`). Meanwhile readers `get` random documents, and searchers run BM25, ANN,
 //! hybrid and filter queries. Every read and every search hit is checked against a reference
-//! model; each tick appends one CSV row and one [`Sample`] the pass criteria judge.
+//! model; each tick appends one CSV row and one [`Sample`] the pass criteria judge. After the run,
+//! the ANN recall@10 is measured against exact neighbours.
 use crate::dataset::{splitmix, Dataset};
 use crate::usage::{usage, CountingFs, FsIo, Usage, GROUPS, KINDS};
 use serde::Deserialize;
@@ -36,8 +37,6 @@ const BODY: u16 = 1;
 const COHORT: u16 = 2;
 const VERSION: u16 = 3;
 const VECTOR_FIELD: u16 = 4;
-/// Noise around each mixture centroid, whose components are standard normal.
-const SPREAD: f64 = 0.5;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -47,7 +46,8 @@ pub struct SoakConfig {
     /// Bytes of each document's Zipfian text; the CBOR payload is a little larger.
     pub payload_bytes: usize,
     pub vector_dims: usize,
-    pub vector_clusters: usize,
+    /// Dimensions of the space vectors are drawn in before the map into `vector_dims`.
+    pub vector_latent_dims: usize,
     pub vocab_size: usize,
     pub zipf_s: f64,
     /// Shards of the one Engine; Batch `b` goes to Shard `b % shards`.
@@ -93,6 +93,9 @@ pub struct Criteria {
     pub max_search_p99_growth: f64,
     /// The same as `get_p99_floor_s`, of the search p99.
     pub search_p99_floor_s: f64,
+    /// Least recall@10 of the ANN index after the run, against exact neighbours among the live
+    /// documents.
+    pub min_recall_at_10: f64,
 }
 
 impl Default for Criteria {
@@ -104,6 +107,7 @@ impl Default for Criteria {
             get_p99_floor_s: 0.001,
             max_search_p99_growth: 2.0,
             search_p99_floor_s: 0.001,
+            min_recall_at_10: 0.95,
         }
     }
 }
@@ -115,7 +119,7 @@ impl Default for SoakConfig {
             batch_docs: 100,
             payload_bytes: 1000,
             vector_dims: 1024,
-            vector_clusters: 64,
+            vector_latent_dims: 16,
             vocab_size: 50_000,
             zipf_s: 1.0,
             shards: 1,
@@ -145,7 +149,7 @@ impl SoakConfig {
             || [
                 c.ingest_threads,
                 c.vector_dims,
-                c.vector_clusters,
+                c.vector_latent_dims,
                 c.vocab_size,
             ]
             .contains(&0)
@@ -153,7 +157,7 @@ impl SoakConfig {
             || c.tick_interval.is_zero()
         {
             return Err(
-                "docs, batch_docs, shards, ingest_threads, vector_dims, vector_clusters, \
+                "docs, batch_docs, shards, ingest_threads, vector_dims, vector_latent_dims, \
                         vocab_size, search_top_k and tick_interval must be > 0"
                     .into(),
             );
@@ -220,6 +224,10 @@ pub struct Report {
     pub criteria: Criteria,
     /// Physical RAM, 0 if unknown (then the data never counts as outgrowing it).
     pub ram_bytes: u64,
+    /// Of [`RECALL_QUERIES`] fresh ANN queries over every Shard after the run; `None` before.
+    pub recall_at_10: Option<f64>,
+    /// How long the exact neighbours of those queries took.
+    pub recall_truth_seconds: f64,
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -284,6 +292,14 @@ impl Report {
         ] {
             if n > 0 {
                 out.push(format!("{n} {what}"));
+            }
+        }
+        if let Some(r) = self.recall_at_10 {
+            if r < self.criteria.min_recall_at_10 {
+                out.push(format!(
+                    "recall@10 {r:.3}, under {}",
+                    self.criteria.min_recall_at_10
+                ));
             }
         }
         if self.max_stall_seconds > 0.0 {
@@ -393,6 +409,67 @@ impl Report {
         }
         out
     }
+}
+
+/// Fresh queries the recall after the run is measured on.
+pub const RECALL_QUERIES: usize = 100;
+
+/// The `k` nearest documents of `0..docs` to each query by squared L2, nearest first, in one
+/// pass over the documents on every core. `vector_of` regenerates a live document's vector,
+/// `None` for a dead one: nothing is read from disk, so the pass stays feasible at 100M.
+pub fn exact_nearest(
+    queries: &[Vec<f32>],
+    docs: u64,
+    k: usize,
+    vector_of: impl Fn(u64) -> Option<Vec<f32>> + Sync,
+) -> Vec<Vec<u64>> {
+    // Squared distances are never negative, so their bits order like them.
+    type Heaps = Vec<std::collections::BinaryHeap<(u32, u64)>>;
+    let next = AtomicU64::new(0);
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let parts: Vec<Heaps> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut heaps: Heaps = vec![Default::default(); queries.len()];
+                    loop {
+                        let from = next.fetch_add(4096, Ordering::Relaxed);
+                        if from >= docs {
+                            return heaps;
+                        }
+                        for doc in from..(from + 4096).min(docs) {
+                            let Some(v) = vector_of(doc) else { continue };
+                            for (q, h) in queries.iter().zip(&mut heaps) {
+                                h.push((thoth_format::l2_squared(q, &v).to_bits(), doc));
+                                if h.len() > k {
+                                    h.pop();
+                                }
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    (0..queries.len())
+        .map(|q| {
+            let mut all: Vec<(u32, u64)> =
+                parts.iter().flat_map(|p| p[q].iter().copied()).collect();
+            all.sort_unstable();
+            all.into_iter().take(k).map(|(_, doc)| doc).collect()
+        })
+        .collect()
+}
+
+/// The fraction of `truth`'s documents `found` holds, over every query.
+pub fn recall(found: &[Vec<u64>], truth: &[Vec<u64>]) -> f64 {
+    let hits: usize = found
+        .iter()
+        .zip(truth)
+        .map(|(f, t)| t.iter().filter(|d| f.contains(d)).count())
+        .sum();
+    hits as f64 / truth.iter().map(Vec::len).sum::<usize>().max(1) as f64
 }
 
 /// Bytes of the files under `dir`, through the OS (0 for an in-memory Fs).
@@ -597,7 +674,14 @@ impl Soak<'_> {
             ),
             (VERSION, ciborium::Value::Integer(version.into())),
         ]);
-        (payload, self.data.vector(&mut x))
+        (payload, self.vector(doc, version))
+    }
+
+    /// The vector of `version` of `doc`, drawn apart from its text so recall regenerates it
+    /// alone.
+    fn vector(&self, doc: u64, version: u64) -> Vec<f32> {
+        let x = self.c.seed ^ doc.wrapping_mul(0xA24B_AED4_963E_E407) ^ version << 48;
+        self.data.vector(&mut (x ^ 0x5EC7_5EC7))
     }
 
     fn put(&self, doc: u64, version: u64) -> RecordBody {
@@ -980,6 +1064,57 @@ impl Soak<'_> {
         Ok(())
     }
 
+    /// Recall@10 of [`RECALL_QUERIES`] fresh queries over every trained Shard, merged by
+    /// distance, against [`exact_nearest`] over the live documents, and how long the latter
+    /// took. Waits first until no Segment is searched exactly: a Codebook's install leaves the
+    /// Segments built before it to be rebuilt, and recall is the index's, not the exact scan's.
+    fn recall_at_10(&self) -> Result<(f64, f64), String> {
+        const K: usize = 10;
+        let mut x = self.c.seed ^ 0x2EC4_11A7;
+        let queries: Vec<Vec<f32>> = (0..RECALL_QUERIES)
+            .map(|_| self.data.vector(&mut x))
+            .collect();
+        let rigs: Vec<&ShardRig> = (self.rigs.iter())
+            .filter(|r| r.trained.load(Ordering::Relaxed))
+            .collect();
+        let search = |rig: &ShardRig, q: &[f32]| {
+            (rig.index.search(&rig.shard.search_view(), q, K))
+                .map_err(|e| format!("recall query: {e}"))
+        };
+        let deadline = Instant::now() + self.c.settle_timeout;
+        for rig in &rigs {
+            while search(rig, &queries[0])?.exact_segments > 0 {
+                if Instant::now() > deadline {
+                    return Err(format!(
+                        "Segments still searched exactly after {:?}",
+                        self.c.settle_timeout
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let mut found = Vec::new();
+        for q in &queries {
+            let mut hits = Vec::new();
+            for rig in &rigs {
+                for (key, d) in search(rig, q)?.hits {
+                    let doc = self
+                        .doc_of(rig, key.put_seq)
+                        .ok_or("a recall hit on no Batch")?;
+                    hits.push((d, doc));
+                }
+            }
+            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+            found.push(hits.into_iter().take(K).map(|h| h.1).collect());
+        }
+        let started = Instant::now();
+        let truth = exact_nearest(&queries, self.c.docs, K, |doc| {
+            let s = self.state(doc).load(Ordering::Relaxed);
+            (s & DELETED == 0).then(|| self.vector(doc, version(s)))
+        });
+        Ok((recall(&found, &truth), started.elapsed().as_secs_f64()))
+    }
+
     /// Bytes the harness holds besides the per-document model, which the baseline includes.
     fn harness_bytes(&self) -> u64 {
         // A BTreeMap entry of two u64s, with node overhead.
@@ -1049,6 +1184,8 @@ fn csv_header() -> String {
     for k in SEARCH_KINDS {
         cols.push(format!("search_{k}_p99_s"));
     }
+    // Empty until the last row, after the run.
+    cols.push("recall_at_10".into());
     cols.join(",")
 }
 
@@ -1272,8 +1409,7 @@ pub fn run(
         c.vocab_size,
         c.zipf_s,
         c.vector_dims,
-        c.vector_clusters,
-        SPREAD,
+        c.vector_latent_dims,
     );
     let baseline = resident_bytes().unwrap_or(0);
     let row0: Vec<String> = csv_header()
@@ -1408,6 +1544,7 @@ pub fn run(
         for w in &s.kind_lat {
             row.push(w.drain_p99().unwrap_or(0.0).to_string());
         }
+        row.push(report.recall_at_10.map_or(String::new(), |r| r.to_string()));
         report.samples.push(Sample {
             docs,
             engine_resident,
@@ -1474,6 +1611,9 @@ pub fn run(
         // Every fourth a filter check; the others check their hits.
         s.search(i, &mut x, true)?;
     }
+    let (recall, truth_seconds) = soak.recall_at_10()?;
+    report.recall_at_10 = Some(recall);
+    report.recall_truth_seconds = truth_seconds;
     sample(&mut report)?;
     let n = &soak.n;
     Ok(Report {

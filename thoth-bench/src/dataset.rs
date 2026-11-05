@@ -1,6 +1,6 @@
-//! Deterministic gate datasets: Zipfian text over a synthetic vocabulary, and vectors drawn from
-//! a Gaussian mixture. Every draw is a function of a `u64` state the caller seeds, so a document
-//! is regenerated exactly to check a read.
+//! Deterministic gate datasets: Zipfian text over a synthetic vocabulary, and vectors on a
+//! low-dimensional subspace plus a little noise. Every draw is a function of a `u64` state the
+//! caller seeds, so a document is regenerated exactly to check a read.
 
 pub fn splitmix(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -15,34 +15,36 @@ fn uniform(x: &mut u64) -> f64 {
     (*x >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// One standard normal draw (Box-Muller).
-fn normal(x: &mut u64) -> f64 {
-    let u1 = 1.0 - uniform(x);
-    let u2 = uniform(x);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+/// `n` standard normal draws, both of each Box-Muller pair: the soak's recall pass regenerates
+/// every vector, and this is most of its cost.
+fn normals(x: &mut u64, n: usize) -> Vec<f32> {
+    let mut v = Vec::with_capacity(n + 1);
+    while v.len() < n {
+        let r = (-2.0 * (1.0 - uniform(x)).ln()).sqrt();
+        let (s, c) = (std::f64::consts::TAU * uniform(x)).sin_cos();
+        v.extend([(r * c) as f32, (r * s) as f32]);
+    }
+    v.truncate(n);
+    v
 }
 
 pub struct Dataset {
     vocab: Vec<String>,
     /// Cumulative Zipf probabilities of `vocab`, rank 1 first.
     cdf: Vec<f64>,
-    dims: usize,
-    /// `clusters` centroids of `dims`, row after row.
-    centroids: Vec<f32>,
-    spread: f64,
+    latent_dims: usize,
+    /// The map from the latent space: `dims` rows of `latent_dims`.
+    basis: Vec<f32>,
 }
+
+/// Noise per output dimension, against a unit variance from the latent part.
+const NOISE: f32 = 0.1;
 
 impl Dataset {
     /// Words of rank r are drawn with probability proportional to `1 / r^zipf_s`. Vectors are a
-    /// centroid (standard normal components) plus normal noise of `spread`.
-    pub fn new(
-        seed: u64,
-        vocab_size: usize,
-        zipf_s: f64,
-        dims: usize,
-        clusters: usize,
-        spread: f64,
-    ) -> Self {
+    /// standard normal point of `latent_dims` mapped into `dims` by a fixed random linear map
+    /// (unit variance per output dimension), plus normal noise of [`NOISE`].
+    pub fn new(seed: u64, vocab_size: usize, zipf_s: f64, dims: usize, latent_dims: usize) -> Self {
         // Letters only, so the analyzer keeps each word as one token.
         let vocab = (0..vocab_size)
             .map(|mut r| {
@@ -65,15 +67,16 @@ impl Dataset {
             .collect();
         cdf.iter_mut().for_each(|c| *c /= sum);
         let mut x = seed ^ 0xC3A5_C85C_97CB_3127;
-        let centroids = (0..clusters * dims)
-            .map(|_| normal(&mut x) as f32)
+        let scale = 1.0 / (latent_dims as f64).sqrt();
+        let basis = normals(&mut x, dims * latent_dims)
+            .into_iter()
+            .map(|b| b * scale as f32)
             .collect();
         Self {
             vocab,
             cdf,
-            dims,
-            centroids,
-            spread,
+            latent_dims,
+            basis,
         }
     }
 
@@ -98,14 +101,13 @@ impl Dataset {
         t
     }
 
-    /// A point near a uniformly chosen centroid.
     pub fn vector(&self, x: &mut u64) -> Vec<f32> {
-        let clusters = self.centroids.len() / self.dims;
-        *x = splitmix(*x);
-        let c = (*x % clusters as u64) as usize;
-        self.centroids[c * self.dims..(c + 1) * self.dims]
-            .iter()
-            .map(|&m| m + (self.spread * normal(x)) as f32)
+        let g = normals(x, self.latent_dims + self.basis.len() / self.latent_dims);
+        let (z, noise) = g.split_at(self.latent_dims);
+        self.basis
+            .chunks_exact(self.latent_dims)
+            .zip(noise)
+            .map(|(row, e)| row.iter().zip(z).map(|(a, b)| a * b).sum::<f32>() + NOISE * e)
             .collect()
     }
 }
