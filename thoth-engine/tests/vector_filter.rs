@@ -42,7 +42,6 @@ fn config(nprobe: u32, exact_max: u32, widest: u32) -> EngineConfig {
     c.vector.nprobe = nprobe;
     c.vector.training_sample_vectors = 64;
     c.vector.kmeans_iterations = 20;
-    c.vector.rerank_factor = 4;
     c.vector.exact_filter_max_docs = exact_max;
     // Lists probed under a filter widen to `widest` = nprobe × the expansion.
     assert_eq!(widest % nprobe, 0);

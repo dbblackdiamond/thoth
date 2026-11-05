@@ -17,6 +17,7 @@ mod pack;
 mod payload;
 mod positioned;
 mod postings;
+mod pq;
 mod projection;
 mod record;
 mod rowset;
@@ -37,7 +38,9 @@ pub use index::{
     decode_bitmap, encode_bitmap, encode_term_index, verify_index_file, IndexFooter, Lexicon,
     LexiconPage, PageRef, PayloadInfo, TermEntry, TermIndexWriter, TermPayload,
 };
-pub use ivf::{l2_squared, Codebook, IvfDirectory, IvfFooter, IvfList, IvfListsWriter, Metric};
+pub use ivf::{
+    l2_squared, Codebook, IvfDirectory, IvfFooter, IvfList, IvfListsWriter, Metric, PreparedQuery,
+};
 pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, FRAMES_LAYOUT, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload, validate_payload};
 pub use positioned::RowError;
@@ -45,6 +48,7 @@ pub use postings::{
     block_count, block_postings, decode_postings_block, decode_skip_table, encode_postings,
     skip_table_bytes, skip_table_len, Posting, PostingsWriter, SkipEntry, SKIP_ENTRY_LEN,
 };
+pub use pq::{adc, Pq, Term, PQ_CENTROIDS};
 pub use projection::{
     FieldIndex, FieldProjection, FieldRow, Projected, ProjectedValue, TAG_F32_LE_ARRAY,
 };

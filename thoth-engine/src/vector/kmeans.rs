@@ -1,6 +1,7 @@
-//! Training a Codebook from a sample: k-means for the coarse centroids, the sample's range for
-//! SQ8. Seeded, so the same sample and version train the same Codebook, whatever the threads.
-use thoth_format::{l2_squared, Coarse};
+//! Training a Codebook from a sample: k-means for the coarse centroids, then k-means per
+//! subspace for the PQ centroids. Seeded, so the same sample and version train the same
+//! Codebook, whatever the threads.
+use thoth_format::{l2_squared, Coarse, Pq, PQ_CENTROIDS};
 
 /// SplitMix64.
 pub struct Rng(u64);
@@ -118,11 +119,22 @@ impl Reservoir {
 }
 
 /// Bytes training holds: the sample; k-means' centroids and their groups, per row its list,
-/// distance and place in the order by list, per list its start, and each thread's row; and
-/// one column for the SQ8 range.
-pub fn training_bytes(rows: usize, dims: usize, nlist: usize, threads: usize) -> u64 {
+/// distance and place in the order by list, per list its start, and each thread's row; then,
+/// beside the coarse centroids, the PQ centroids and one subspace's rows of `sub_dims`.
+pub fn training_bytes(
+    rows: usize,
+    dims: usize,
+    nlist: usize,
+    sub_dims: usize,
+    threads: usize,
+) -> u64 {
     Rows::bytes(rows, dims)
-        + (Coarse::bytes(nlist, dims) + rows * 16 + nlist * 8 + (threads + 1) * dims * 12) as u64
+        + Rows::bytes(rows, sub_dims)
+        + (Coarse::bytes(nlist, dims)
+            + 4 * PQ_CENTROIDS * dims
+            + rows * 16
+            + nlist * 8
+            + (threads + 1) * dims * 12) as u64
 }
 
 /// Lloyd's k-means over `sample` from `nlist` distinct sample rows, its assignment step on
@@ -199,6 +211,39 @@ pub fn kmeans(
     centroids
 }
 
+/// PQ centroids for `m` subspaces, laid out as [`Pq::new`] takes them (per dimension, the
+/// 256 centroids' values): per subspace, [`kmeans`] over the sample's runs of its dimensions,
+/// raw (never residuals to a list centroid: codes must not depend on a list, ADR 0012). A
+/// sample of fewer than 256 rows trains one centroid per row and repeats the first in the
+/// slots left over, which encoding never picks (the lowest centroid wins a tie).
+pub fn pq(sample: &Rows, m: usize, iterations: u32, rng: &mut Rng, threads: usize) -> Vec<f32> {
+    let (n, dims) = (sample.len(), sample.dims);
+    let k = n.min(PQ_CENTROIDS);
+    let mut out = vec![0f32; PQ_CENTROIDS * dims];
+    for j in 0..m {
+        let r = Pq::subspace(dims, m, j);
+        let w = r.len();
+        let mut rows = Rows::new(w);
+        let mut run = vec![0f32; w];
+        for i in 0..n {
+            for (x, d) in run.iter_mut().zip(r.clone()) {
+                *x = sample.value(i, d);
+            }
+            rows.push(&run);
+        }
+        let c = kmeans(&rows, k, iterations, rng, threads);
+        for (t, d) in r.enumerate() {
+            for (slot, o) in out[PQ_CENTROIDS * d..][..PQ_CENTROIDS]
+                .iter_mut()
+                .enumerate()
+            {
+                *o = c[if slot < k { slot } else { 0 } * w + t];
+            }
+        }
+    }
+    out
+}
+
 /// Assigns every row to its list and distance on `threads` threads, each over a contiguous
 /// run of rows; true if any row changed list.
 fn assign_rows(
@@ -239,6 +284,7 @@ fn assign_rows(
 /// dim)`: 256 levels span each dimension's range between the `clip` and `1 - clip`
 /// quantiles, so a few outliers do not widen every step (they quantize to the range's ends).
 /// The width is computed in f64, so a range spanning most of f32 still yields a finite step.
+/// Training no longer makes SQ8 Codebooks (ADR 0012); the recall bench compares against them.
 pub fn sq8_range(
     n: usize,
     dims: usize,
@@ -358,7 +404,7 @@ mod more_tests {
         let share = crate::config::EngineConfig::default()
             .memory
             .index_build_worker_bytes;
-        let needed = training_bytes(12 * 4096, 1024, 4096, 13);
+        let needed = training_bytes(12 * 4096, 1024, 4096, 16, 13);
         assert!(needed <= share, "{needed} > {share}");
     }
 
