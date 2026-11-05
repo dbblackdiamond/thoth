@@ -6,12 +6,14 @@ use thoth_engine::config::Pool;
 
 const INGEST: usize = 0;
 const MEMTABLE: usize = 1;
+const BLOCK_CACHE: usize = 3;
 const LEXICON_CACHE: usize = 6;
 const INDEX_BUILD: usize = 8;
 
 /// Ticks every 5 docs up to 100; ingest and memtable (the first two pools) hold 400 and 600
 /// bytes, the others nothing, the engine 1100 resident.
 fn flat() -> Report {
+    assert_eq!(Pool::ALL[BLOCK_CACHE], Pool::BlockCache);
     assert_eq!(Pool::ALL[LEXICON_CACHE], Pool::LexiconCache);
     assert_eq!(Pool::ALL[INDEX_BUILD], Pool::IndexBuild);
     let mut pools = vec![0; Pool::ALL.len()];
@@ -24,6 +26,7 @@ fn flat() -> Report {
             .map(|i| Sample {
                 docs: i * 5,
                 engine_resident: 1100,
+                engine_heap: None,
                 pools: pools.clone(),
                 get_p99: Some(0.001),
                 search_p99: Some(0.1),
@@ -346,6 +349,47 @@ fn memory_growing_while_the_run_settles_fails() {
     let mut r = flat();
     r.samples.extend(std::iter::repeat_n(last, 100));
     assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+}
+
+#[test]
+fn memory_freed_but_kept_resident_at_the_end_of_the_run_passes() {
+    // The shape of the 10M runs (2bb): through ingest and 30 settle ticks the block cache holds
+    // 500 bytes and the heap is flat. In the last settle ticks the cache drains and the heap
+    // falls with it, but resident stays; the sample after the final pass and recall adds 300
+    // resident the heap does not hold. The allocator kept freed memory: no leak.
+    let mut r = flat();
+    let last = r.samples.last().unwrap().clone();
+    r.samples.extend(std::iter::repeat_n(last, 30));
+    let n = r.samples.len();
+    for (i, s) in r.samples.iter_mut().enumerate() {
+        let drained = i >= n - 3;
+        s.pools[BLOCK_CACHE] = if drained { 0 } else { 500 };
+        s.engine_heap = Some(1000 + s.pools[BLOCK_CACHE] as i64);
+        s.engine_resident = 1600;
+    }
+    let mut after = r.samples.last().unwrap().clone();
+    after.engine_resident = 1900;
+    r.samples.push(after);
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // Judged on resident alone, as where the allocator reports no heap, the same run fails.
+    r.samples.iter_mut().for_each(|s| s.engine_heap = None);
+    fails_with(&r, "unaccounted memory grew");
+}
+
+#[test]
+fn a_leak_the_heap_holds_fails() {
+    // 4 bytes a tick through 100 settle ticks beyond flat pools, in resident and in the heap.
+    let mut r = flat();
+    r.samples
+        .iter_mut()
+        .for_each(|s| s.engine_heap = Some(1000));
+    let last = r.samples.last().unwrap().clone();
+    r.samples.extend((1..=100).map(|i| Sample {
+        engine_resident: 1100 + 4 * i,
+        engine_heap: Some(1000 + 4 * i),
+        ..last.clone()
+    }));
+    fails_with(&r, "unaccounted memory grew");
 }
 
 #[test]
