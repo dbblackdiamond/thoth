@@ -108,7 +108,10 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
 - the median per-tick `get` p99 over the last quarter of the documents ingested (settle ticks
   included) is at most `criteria.max_get_p99_growth` times that over the second quarter, or
   `criteria.get_p99_floor_s` if that is higher, so growth within sub-millisecond latencies
-  passes. Quarters of documents, not of ticks, so a throttled ingest is judged at the same N.
+  passes. Quarters of documents, not of ticks, so a throttled ingest is judged at the same N,
+  counted from the documents at which the data dir first outgrew physical RAM (the CSV's
+  `data_bytes`; from 0 if it never did): gets moving from the page cache to the disk is a step,
+  not growth with N.
 
 The commit p99 (per tick, of each writer's appends) is reported, not judged: compare it, and the
 stall, across `shards` (thoth-ng-ds2.16).
