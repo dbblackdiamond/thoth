@@ -105,9 +105,10 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
   is the least-squares slope, against ticks (settle ticks all share the final document count), of
   the upper envelope (the peak in each eighth of the ticks), so a sawtooth with level peaks
   passes. The LRU caches fill to their budgets by design and are judged by their cap only;
-- the median per-tick `get` p99 of the last quarter of ticks is at most
-  `criteria.max_get_p99_growth` times that of the second quarter, or of `criteria.get_p99_floor_s`
-  if that is higher, so growth within sub-millisecond latencies passes.
+- the median per-tick `get` p99 over the last quarter of the documents ingested (settle ticks
+  included) is at most `criteria.max_get_p99_growth` times that over the second quarter, or
+  `criteria.get_p99_floor_s` if that is higher, so growth within sub-millisecond latencies
+  passes. Quarters of documents, not of ticks, so a throttled ingest is judged at the same N.
 
 The commit p99 (per tick, of each writer's appends) is reported, not judged: compare it, and the
 stall, across `shards` (thoth-ng-ds2.16).

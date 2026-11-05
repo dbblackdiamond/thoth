@@ -194,6 +194,18 @@ fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
         s.get_p99 = Some(if i % 2 == 0 { 0.001 } else { 0.0015 });
     }
     assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // Quarters are of the docs, not the ticks: a slow first half whose p99 rises at 20 docs
+    // (the page cache filling) and stays flat after passes.
+    let mut r = flat();
+    for (i, s) in r.samples.iter_mut().enumerate() {
+        s.docs = if i < 15 {
+            2 * (i as u64 + 1)
+        } else {
+            30 + 14 * (i as u64 - 14)
+        };
+        s.get_p99 = Some(if s.docs <= 20 { 0.001 } else { 0.003 });
+    }
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
     // Ticks without gets carry no p99 and are left out.
     let mut r = flat();
     r.samples.iter_mut().for_each(|s| s.get_p99 = None);
