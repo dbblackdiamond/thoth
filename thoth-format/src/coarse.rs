@@ -1,0 +1,203 @@
+//! The coarse quantizer: a Codebook's centroids, and how a vector finds its list among them.
+//!
+//! [`Coarse::nearest`] (a query's lists) compares every centroid. [`Coarse::assign`] (a
+//! vector's list, at builds and in k-means) does too below [`GROUPED_LISTS`] lists; from there
+//! it compares only the centroids of the [`GROUPS_VISITED`] groups whose means are nearest,
+//! the groups being a short k-means of the centroids themselves, `sqrt(GROUPS_VISITED × nlist)`
+//! of them. That is about `2 sqrt(32 nlist)` distances instead of `nlist`, and approximate: a
+//! vector whose nearest centroid is in a group it does not visit takes the nearest it visits.
+//! Groups derive from the centroids alone (deterministic, never stored) and are built on the
+//! first `assign`.
+use crate::ivf::{dot, l2_squared};
+use std::sync::OnceLock;
+
+/// Lists from which [`Coarse::assign`] goes through groups (thoth-ng-7oh).
+pub const GROUPED_LISTS: usize = 1024;
+/// Groups whose centroids [`Coarse::assign`] compares. On the soak's vectors (16 latent dims)
+/// 32 leaves 2.1% (1024 lists), 3.2% (2048), 3.8% (4096) and 4.9% (16384) of vectors in
+/// another list than their nearest centroid's, and recall@10 within 0.005 of exact assignment
+/// at every nprobe (thoth-ng-7oh). 8 left 18% at 1024 lists and lost up to 0.03.
+pub const GROUPS_VISITED: usize = 32;
+/// k-means rounds that group the centroids.
+const GROUP_ROUNDS: usize = 4;
+
+/// Centroids of `dims` floats, and the groups [`Coarse::assign`] routes through.
+#[derive(Debug, Clone)]
+pub struct Coarse {
+    dims: usize,
+    centroids: Vec<f32>,
+    groups: OnceLock<Option<Box<Groups>>>,
+}
+
+/// Equal centroids are equal: the groups derive from them.
+impl PartialEq for Coarse {
+    fn eq(&self, o: &Self) -> bool {
+        self.dims == o.dims && self.centroids == o.centroids
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Groups {
+    /// Each group's mean centroid.
+    means: Coarse,
+    /// Lists by group, ascending within one.
+    members: Vec<u32>,
+    /// Where each group's members end.
+    ends: Vec<u32>,
+}
+
+impl Coarse {
+    /// `centroids` holds rows of `dims` (`dims` > 0).
+    pub fn new(centroids: Vec<f32>, dims: usize) -> Self {
+        Self {
+            dims,
+            centroids,
+            groups: OnceLock::new(),
+        }
+    }
+
+    pub fn nlist(&self) -> usize {
+        self.centroids.len() / self.dims
+    }
+
+    pub fn centroids(&self) -> &[f32] {
+        &self.centroids
+    }
+
+    pub fn into_centroids(self) -> Vec<f32> {
+        self.centroids
+    }
+
+    pub fn centroid(&self, list: u32) -> &[f32] {
+        &self.centroids[list as usize * self.dims..][..self.dims]
+    }
+
+    /// Heap bytes, the groups counted as built.
+    pub fn heap_bytes(&self) -> usize {
+        Self::bytes(self.nlist(), self.dims)
+            + 4 * (self.centroids.capacity() - self.centroids.len())
+    }
+
+    /// Heap bytes of `nlist` centroids of `dims` and their groups.
+    pub fn bytes(nlist: usize, dims: usize) -> usize {
+        let groups = if nlist >= GROUPED_LISTS {
+            let k = group_count(nlist);
+            4 * (k * dims + k + nlist)
+        } else {
+            0
+        };
+        4 * nlist * dims + groups
+    }
+
+    /// `v`'s distance to list `l`'s centroid: squared L2 if `l2`, else the negated inner
+    /// product (`+ 0.0`, so a zero product ranks the same whatever its sign).
+    fn distance(&self, v: &[f32], l: u32, l2: bool) -> f32 {
+        if l2 {
+            l2_squared(v, self.centroid(l))
+        } else {
+            -dot(v, self.centroid(l)) + 0.0
+        }
+    }
+
+    /// The `n` lists nearest `v`, every centroid compared, nearest first, ties by list.
+    pub fn nearest(&self, v: &[f32], n: usize, l2: bool) -> Vec<u32> {
+        let mut by: Vec<(f32, u32)> = (0..self.nlist() as u32)
+            .map(|l| (self.distance(v, l, l2), l))
+            .collect();
+        let cmp = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        let n = n.clamp(1, by.len());
+        if n < by.len() {
+            by.select_nth_unstable_by(n - 1, cmp);
+            by.truncate(n);
+        }
+        by.sort_unstable_by(cmp);
+        by.into_iter().map(|(_, l)| l).collect()
+    }
+
+    /// The list of the centroid nearest `v`, the lowest on a tie; from [`GROUPED_LISTS`]
+    /// lists, among the centroids of the [`GROUPS_VISITED`] groups whose means are nearest.
+    pub fn assign(&self, v: &[f32], l2: bool) -> u32 {
+        let mut best = (f32::INFINITY, u32::MAX);
+        let mut keep = |l: u32| {
+            // NaN (an inner product of infinities) ranks last, but still names a list.
+            let d = Some(self.distance(v, l, l2)).filter(|d| !d.is_nan());
+            let d = d.unwrap_or(f32::INFINITY);
+            if d.total_cmp(&best.0).then(l.cmp(&best.1)).is_lt() {
+                best = (d, l);
+            }
+        };
+        match self.groups.get_or_init(|| self.group()) {
+            None => (0..self.nlist() as u32).for_each(keep),
+            Some(g) => {
+                for i in g.means.nearest(v, GROUPS_VISITED, l2) {
+                    let start = if i == 0 { 0 } else { g.ends[i as usize - 1] };
+                    g.members[start as usize..g.ends[i as usize] as usize]
+                        .iter()
+                        .for_each(|&l| keep(l));
+                }
+            }
+        }
+        best.1
+    }
+
+    /// Groups the centroids by a short k-means seeded with evenly spaced ones (k-means leaves
+    /// centroids in no particular order); `None` below [`GROUPED_LISTS`]. A list stays in the
+    /// group the last round put it in, each group's mean that of its lists; empty groups are
+    /// dropped.
+    fn group(&self) -> Option<Box<Groups>> {
+        let (n, d) = (self.nlist(), self.dims);
+        if n < GROUPED_LISTS {
+            return None;
+        }
+        let k = group_count(n);
+        let mut means: Vec<f32> = (0..k)
+            .flat_map(|g| self.centroid((g * n / k) as u32))
+            .copied()
+            .collect();
+        let mut of = vec![0u32; n];
+        // Each round assigns lists to the means, then moves each mean to its lists' mean.
+        for _ in 0..GROUP_ROUNDS {
+            let m = Coarse::new(means, d);
+            for (l, g) in of.iter_mut().enumerate() {
+                *g = m.assign(self.centroid(l as u32), true);
+            }
+            means = m.into_centroids();
+            let mut sums = vec![0f64; k * d];
+            let mut counts = vec![0u32; k];
+            for (l, &g) in of.iter().enumerate() {
+                counts[g as usize] += 1;
+                let sum = &mut sums[g as usize * d..][..d];
+                for (s, x) in sum.iter_mut().zip(self.centroid(l as u32)) {
+                    *s += f64::from(*x);
+                }
+            }
+            for (g, &c) in counts.iter().enumerate().filter(|(_, c)| **c > 0) {
+                for (m, s) in means[g * d..][..d].iter_mut().zip(&sums[g * d..][..d]) {
+                    *m = (s / f64::from(c)) as f32;
+                }
+            }
+        }
+        let mut by: Vec<Vec<u32>> = vec![Vec::new(); k];
+        for (l, &g) in of.iter().enumerate() {
+            by[g as usize].push(l as u32);
+        }
+        let kept: Vec<usize> = (0..k).filter(|&g| !by[g].is_empty()).collect();
+        let (mut members, mut ends) = (Vec::with_capacity(n), Vec::with_capacity(kept.len()));
+        for &g in &kept {
+            members.extend_from_slice(&by[g]);
+            ends.push(members.len() as u32);
+        }
+        let means = kept.iter().flat_map(|&g| &means[g * d..][..d]).copied();
+        Some(Box::new(Groups {
+            means: Coarse::new(means.collect(), d),
+            members,
+            ends,
+        }))
+    }
+}
+
+/// Groups for `n` lists: visiting [`GROUPS_VISITED`] of `k` compares about
+/// `k + GROUPS_VISITED × n / k` centroids, least at `k = sqrt(GROUPS_VISITED × n)`.
+fn group_count(n: usize) -> usize {
+    (((GROUPS_VISITED * n) as f64).sqrt().round() as usize).clamp(1, n)
+}
