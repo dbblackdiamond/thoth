@@ -89,6 +89,10 @@ pub struct Criteria {
     /// A second-quarter `get` p99 below this many seconds counts as this much, so growth
     /// within sub-millisecond latencies does not fail the gate (thoth-ng-e5h).
     pub get_p99_floor_s: f64,
+    /// The same as `max_get_p99_growth`, of the per-tick search p99 (every query kind).
+    pub max_search_p99_growth: f64,
+    /// The same as `get_p99_floor_s`, of the search p99.
+    pub search_p99_floor_s: f64,
 }
 
 impl Default for Criteria {
@@ -98,6 +102,8 @@ impl Default for Criteria {
             max_slope_fraction: 0.05,
             max_get_p99_growth: 2.0,
             get_p99_floor_s: 0.001,
+            max_search_p99_growth: 2.0,
+            search_p99_floor_s: 0.001,
         }
     }
 }
@@ -166,6 +172,8 @@ pub struct Sample {
     pub pools: Vec<u64>,
     /// p99 of the `get`s since the previous tick; `None` without any.
     pub get_p99: Option<f64>,
+    /// p99 of the searches since the previous tick; `None` without any.
+    pub search_p99: Option<f64>,
     /// Bytes of the files under the data dir.
     pub data_bytes: u64,
 }
@@ -356,19 +364,36 @@ impl Report {
             .find(|s| self.ram_bytes > 0 && s.data_bytes > self.ram_bytes)
             .map_or(0, |s| s.docs);
         let at = |q: u64| from + (n - from) * q / 4;
-        let p99 = |lo: u64, hi: u64| -> Vec<f64> {
-            let docs = |s: &&Sample| s.docs > lo && s.docs <= hi;
-            self.samples
-                .iter()
-                .filter(docs)
-                .filter_map(|s| s.get_p99)
-                .collect()
-        };
-        let (base, end) = (p99(at(1), at(2)), p99(at(3), n));
-        if base.len() >= 2 && end.len() >= 2 {
-            let (base, end) = (median(base), median(end));
-            if end > self.criteria.max_get_p99_growth * base.max(self.criteria.get_p99_floor_s) {
-                out.push(format!("get p99 grew from {base:.6} s to {end:.6} s"));
+        let c = &self.criteria;
+        let checks: [(&str, fn(&Sample) -> Option<f64>, f64, f64); 2] = [
+            (
+                "get",
+                |s| s.get_p99,
+                c.max_get_p99_growth,
+                c.get_p99_floor_s,
+            ),
+            (
+                "search",
+                |s| s.search_p99,
+                c.max_search_p99_growth,
+                c.search_p99_floor_s,
+            ),
+        ];
+        for (name, p99_of, max_growth, floor) in checks {
+            let p99 = |lo: u64, hi: u64| -> Vec<f64> {
+                let docs = |s: &&Sample| s.docs > lo && s.docs <= hi;
+                self.samples
+                    .iter()
+                    .filter(docs)
+                    .filter_map(p99_of)
+                    .collect()
+            };
+            let (base, end) = (p99(at(1), at(2)), p99(at(3), n));
+            if base.len() >= 2 && end.len() >= 2 {
+                let (base, end) = (median(base), median(end));
+                if end > max_growth * base.max(floor) {
+                    out.push(format!("{name} p99 grew from {base:.6} s to {end:.6} s"));
+                }
             }
         }
         out
@@ -1380,6 +1405,7 @@ pub fn run(
             engine_resident,
             pools,
             get_p99,
+            search_p99,
             data_bytes,
         });
         writeln!(csv, "{}", row.join(",")).map_err(w)

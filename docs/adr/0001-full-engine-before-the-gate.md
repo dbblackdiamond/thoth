@@ -8,4 +8,4 @@ The v0.3 design doc fences Phase 1 to the canonical log, directories, manifest a
 ## Consequences
 
 - The gate workload is concurrent ingest, upserts, `get`, BM25, ANN, hybrid and periodic delete-by-filter at 512 MiB, 1 GiB and 4 GiB engine budgets, to 100M documents.
-- Pass criteria are memory and correctness, not throughput: RSS under cap, near-zero per-pool memory slope against N, flat `get` p99, zero write-stall seconds, zero reference-model mismatches.
+- Pass criteria are memory and correctness, not throughput: RSS under cap, near-zero per-pool memory slope against N, flat `get` and search p99, zero write-stall seconds, zero reference-model mismatches.
