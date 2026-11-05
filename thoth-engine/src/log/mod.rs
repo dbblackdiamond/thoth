@@ -4,7 +4,8 @@
 //!
 //! Layout under the Shard directory:
 //! - `docs/active.log`: `FileHeader | frame*`. Only whole Batches inside the synced prefix count.
-//! - `docs/segments/doc-{pack_id:06}.pack` and `.dir`: sealed Packs and their block directories.
+//! - `docs/segments/doc-{pack_id:06}.pack` and `.dir`: Packs and their block directories. A seal
+//!   renames the rotated log here with a footer appended; compaction writes blocked Packs.
 //! - `derived/directories/`: the fjall database holding the Operation and PK directories
 //!   (ADR-0004), when the Shard has an Engine of its own ([`Shard::open`]). Shards opened through
 //!   one [`Engine`] share its Database instead.
@@ -589,7 +590,8 @@ impl Shard {
             origin_shard_id: identity.shard_id,
             pack_id: 1,
             first_seq: 1,
-            block_codec: 0,
+            // Every log is sealed in place, so its header names its Pack's layout from the start.
+            block_codec: thoth_format::FRAMES_LAYOUT,
         };
         let logs = active::prepare_dir(&*fs, &paths.docs)?;
         if !logs.active {

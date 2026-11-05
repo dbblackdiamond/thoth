@@ -1,6 +1,6 @@
-//! The background seal worker (L7): turns the rotated log under its sealing name into a Pack,
-//! publishes it, moves the readers' view off the sealing log, and removes the log. The writer
-//! keeps committing to the new active log meanwhile.
+//! The background seal worker (L7): turns the rotated log under its sealing name into a Pack in
+//! place, publishes it, and moves the readers' view off the sealing log. The writer keeps
+//! committing to the new active log meanwhile.
 use super::compaction::PoolHold;
 use super::metrics::LogMetrics;
 use super::{pack, LogError, Shared};
@@ -14,9 +14,11 @@ use thoth_format::FileHeader;
 
 /// One rotated log to seal.
 pub(crate) struct SealJob {
+    /// The writer's append handle: the seal appends the footer to it.
     pub file: Box<dyn FsFile>,
     pub header: FileHeader,
-    /// Its length: every byte is a committed Batch.
+    /// Its committed length: every byte below is a committed Batch. An interrupted seal may
+    /// have left its footer, or part of it, past it.
     pub len: u64,
     /// The active log's Pack id after the rotation, published with the Pack.
     pub active_pack_id: u64,
@@ -65,7 +67,7 @@ fn seal(
     failed: &mut Vec<Staged>,
 ) -> Result<(), LogError> {
     let SealJob {
-        file,
+        mut file,
         header,
         len,
         active_pack_id,
@@ -76,7 +78,7 @@ fn seal(
         config,
         pool,
         metrics,
-        (&*file, &header, len),
+        (&mut *file, &header, len),
         active_pack_id,
     );
     match outcome {
@@ -91,17 +93,18 @@ fn seal(
     }
 }
 
-/// Writes the Pack, publishes it and moves the view off the sealing log.
+/// Seals the log into its Pack in place, publishes it and moves the view off the sealing log.
 fn publish(
     shared: &Shared,
     config: &PackConfig,
     pool: &PoolHold,
     metrics: &LogMetrics,
-    (file, header, len): (&dyn FsFile, &FileHeader, u64),
+    (file, header, len): (&mut dyn FsFile, &FileHeader, u64),
     active_pack_id: u64,
 ) -> Result<(), LogError> {
     let fs = &*shared.fs;
-    let built = pack::seal(fs, file, header, len, &shared.paths.segments, config, pool)?;
+    let (log, segments) = (&shared.paths.sealing, &shared.paths.segments);
+    let built = pack::seal(fs, (file, log), header, len, segments, config, pool)?;
     metrics.seal_peak.set(built.peak as f64);
     let last_seq = built.info.last_seq;
     // Defensive: the PK and Operation directories share one fjall batch and journal, and catch-up
@@ -129,11 +132,10 @@ fn publish(
     Ok(())
 }
 
-/// Removes the sealing log, whose records the published Pack now holds.
+/// Makes the sealing log's name durably gone: the seal renamed it into `segments/`. Until then
+/// the fs may keep both names, and open removes the sealing one once the Pack is published.
 fn finish(shared: &Shared, metrics: &LogMetrics) -> Result<(), LogError> {
     let fs = &*shared.fs;
-    // Readers that cloned the sealing log's handle keep reading it after the removal.
-    fs.remove(&shared.paths.sealing)?;
     fs.sync_dir(&shared.paths.docs)?;
     fs.crash_point("seal.log_removed")?;
     metrics.seals.increment(1);

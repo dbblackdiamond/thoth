@@ -37,7 +37,7 @@ pub use index::{
     LexiconPage, PageRef, PayloadInfo, TermEntry, TermIndexWriter, TermPayload,
 };
 pub use ivf::{l2_squared, Codebook, IvfDirectory, IvfFooter, IvfList, IvfListsWriter, Metric};
-pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, NO_PUT_SEQ};
+pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, FRAMES_LAYOUT, NO_PUT_SEQ};
 pub use payload::{decode_payload, encode_payload, validate_payload};
 pub use positioned::RowError;
 pub use postings::{
@@ -53,7 +53,7 @@ pub use record::{
     RecordBody, RecordKind,
 };
 pub use rowset::{RowsetFooter, RowsetMap, RowsetVerifier, RowsetWriter};
-pub use scan::{scan_frames, FrameScan, Tail};
+pub use scan::{scan_frames, whole_frames, FrameScan, Tail};
 pub use tombstones::{
     decode_tombstone_block, decode_tombstone_entries, encode_tombstones, TombstoneBlockRef,
     TombstoneDirectory, TombstoneWriter,
