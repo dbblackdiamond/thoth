@@ -58,8 +58,8 @@ A test runs the same workload at small N on every `cargo test` (`tests/ingest_ge
 ## soak (the full gate, ADR-0001)
 
 `shards` Shards share one Engine (Batch `b` goes to Shard `b % shards`). Each Shard has a BM25
-index on the text, a filter index on the cohort (the document's Batch number), an IVF/SQ8
-vector index (L2) and a derived worker; its Codebook is trained once the Shard holds
+index on the text, a filter index on the cohort (the document's Batch number), an IVF/PQ
+vector index (L2; 64-byte PQ codes, ADR-0012) and a derived worker; its Codebook is trained once the Shard holds
 `vector.training_sample_vectors` documents (or half its share, if fewer).
 
 Documents are generated deterministically from `seed`, the document and its version:

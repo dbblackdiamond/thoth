@@ -36,10 +36,9 @@ visibility:
 vector:
   ivf_list_count: 256
   nprobe: 24                          # recall@10 >= 0.97 from ~2M per Shard; 1M soaks: soak-1m.yaml
-  rerank_factor: 4
+  rerank_factor: 12                   # PQ candidates: 12 recalls as 16 and within 0.003 of SQ8 (ADR-0012)
   training_sample_vectors: 8192       # 8 MiB of 1024-dim samples (8-bit codes)
   kmeans_iterations: 10
-  sq8_clip_fraction: 0.001            # quantiles SQ8 spans: outliers clip to the ends
   exact_filter_max_docs: 4096         # a filter this selective is searched exactly
 search:
   rrf_k: 60

@@ -1,7 +1,8 @@
 //! Nearest-neighbour search through one [`SearchView`]: its pin and its PK-directory snapshot.
 //! Per Segment: probe the `nprobe` lists nearest the query by the Codebook its lists were built
 //! against (the installed one, or an older one the manifest keeps until they are rebuilt),
-//! keeping the `k × rerank_factor` best approximate candidates; a Segment without lists has
+//! keeping the `k × rerank_factor` best approximate candidates by code distance (PQ: a sum of
+//! table lookups, the table built once per query and Codebook); a Segment without lists has
 //! every raw vector of its Seq range compared exactly. A
 //! candidate is checked for being the current revision in the view when it would enter a heap,
 //! so dead revisions never crowd out live ones. Approximate candidates are then reranked
@@ -25,7 +26,9 @@ use std::borrow::Cow;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use thoth_format::{Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter, Metric};
+use thoth_format::{
+    Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter, Metric, PreparedQuery,
+};
 
 /// What [`VectorIndex::search`] found.
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +157,8 @@ impl Visibility<'_> {
 /// many the Segments built against it were probed for.
 struct Plan {
     cb: Arc<Codebook>,
+    /// The query, ready to score the Codebook's codes.
+    query: PreparedQuery,
     order: Vec<u32>,
     nprobe: u32,
     widest: u32,
@@ -258,6 +263,7 @@ pub(super) fn search(
                 let widest = nprobe.saturating_mul(expansion).min(cb.nlist());
                 plans.push(Plan {
                     order: cb.nearest_lists(&q, widest as usize),
+                    query: cb.prepare(&q),
                     cb,
                     nprobe,
                     widest,
@@ -296,7 +302,7 @@ pub(super) fn search(
                     let p = &plans[p];
                     let new = &p.order[p.done..p.nprobe as usize];
                     let only = filter.map(|f| (&f[i], &mut seen[i]));
-                    probe(d, m, s, rel, &p.cb, new, &q, only, &mut approx, &mut vis)?;
+                    probe(d, m, s, rel, p, new, only, &mut approx, &mut vis)?;
                 }
             }
             for p in &mut plans {
@@ -504,7 +510,8 @@ pub(super) fn open_lists(
     if *h != mine
         || (f.field_id, f.rowset_id) != (d.def.field_id, s.rowset_id)
         || (f.codebook_version, f.codebook_crc) != (cb.version(), cb.crc())
-        || (f.dims, f.nlist) != (cb.dims(), cb.nlist())
+        || (f.dims, f.nlist, u32::from(f.subquantizers))
+            != (cb.dims(), cb.nlist(), cb.subquantizers())
         || u64::from(f.entry_count) > doc_keys
     {
         return Err(corrupt(
@@ -521,14 +528,14 @@ fn probe(
     m: &Manifest,
     s: &SegmentInfo,
     rel: &str,
-    cb: &Codebook,
+    plan: &Plan,
     probes: &[u32],
-    query: &[f32],
     mut only: Option<(&RoaringBitmap, &mut RoaringBitmap)>,
     approx: &mut TopK,
     vis: &mut Visibility<'_>,
 ) -> Result<(), VectorError> {
     let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
+    let cb = &plan.cb;
     let (file, dir, path) = open_lists(d, s, rel, cb, doc_keys)?;
     let mut buf = Vec::new();
     for &l in probes {
@@ -545,7 +552,7 @@ fn probe(
                 }
                 seen.insert(ordinal);
             }
-            let dist = cb.code_distance(query, code);
+            let dist = cb.prepared_distance(&plan.query, code);
             if !approx.may_admit(dist) {
                 continue;
             }

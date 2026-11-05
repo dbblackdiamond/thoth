@@ -13,14 +13,20 @@
 //! list than the nearest centroid's. Then recall rows for both assignments (`assign` column
 //! `flat` or `grouped`), unless `NO_RECALL` is set.
 //!
+//! With `PQ=<m,..>` (thoth-ng-r46, ADR 0012) it instead compares SQ8 codes against PQ codes of
+//! each `m` (the engine's `kmeans::pq`, `Pq`, `adc`), of raw vectors and, for reference only,
+//! of residuals to the list centroid: recall@10 at each nprobe of `NPROBE` (default 16,24,32)
+//! and rerank factor 4, 8, 12, 16 (`pq,` rows), then reconstruction error, encoding cost, ns
+//! per scored code and table cost on stderr.
+//!
 //! `cargo run --release -p thoth-bench --example ivf_recall -- <latent_dims> <N> [nlist,..]
 //! [rows_per_list] [train_threads]`
 use std::collections::BinaryHeap;
 use std::time::Instant;
 use thoth_bench::dataset::{splitmix, Dataset};
 use thoth_bench::soak::exact_nearest;
-use thoth_engine::vector::kmeans::{kmeans, sq8_range, Rng, Rows};
-use thoth_format::{l2_squared, Coarse, Codebook, FileHeader};
+use thoth_engine::vector::kmeans::{self, kmeans, sq8_range, Rng, Rows};
+use thoth_format::{adc, l2_squared, Coarse, Codebook, FileHeader, Pq, Term};
 
 const DIMS: usize = 1024;
 const K: usize = 10;
@@ -143,6 +149,24 @@ fn main() {
         if std::env::var_os("NO_RECALL").is_some() {
             continue;
         }
+        if let Some(ms) = std::env::var_os("PQ") {
+            let ms: Vec<usize> = (ms.to_str().unwrap().split(','))
+                .map(|s| s.parse().unwrap())
+                .collect();
+            let run = PqRun {
+                n,
+                nlist,
+                v: &v,
+                queries: &queries,
+                truth: &truth,
+                cb: &cb,
+                assigned: &grouped,
+                sample: &sample,
+                train_threads,
+            };
+            pq_rows(&run, &ms);
+            continue;
+        }
         for (name, assigned) in [("flat", flat), ("grouped", grouped)] {
             let mut lists = vec![Vec::new(); nlist];
             for (i, l) in assigned.iter().enumerate() {
@@ -195,6 +219,200 @@ fn main() {
                     per_q / n as f64
                 );
             }
+        }
+    }
+}
+
+/// One nlist's data for the PQ comparison (thoth-ng-r46).
+struct PqRun<'a> {
+    n: usize,
+    nlist: usize,
+    v: &'a [f32],
+    queries: &'a [Vec<f32>],
+    truth: &'a [Vec<u64>],
+    cb: &'a Codebook,
+    assigned: &'a [u32],
+    sample: &'a Rows,
+    train_threads: usize,
+}
+
+const RERANKS: [usize; 4] = [4, 8, 12, 16];
+
+/// Prints recall@10 per nprobe and rerank factor: `prep(query, list)` prepares a probed
+/// list's scoring, `score(prepared, row)` is a row's code distance.
+fn recall<S>(
+    r: &PqRun<'_>,
+    lists: &[Vec<u32>],
+    nprobes: &[usize],
+    name: &str,
+    prep: impl Fn(usize, u32) -> S + Sync,
+    score: impl Fn(&S, u32) -> f32 + Sync,
+) {
+    let row = |i: usize| &r.v[i * DIMS..(i + 1) * DIMS];
+    for &nprobe in nprobes {
+        let res = par(QUERIES, |qi| {
+            let q = &r.queries[qi];
+            let probe = r.cb.nearest_lists(q, nprobe);
+            let mut scored = Vec::new();
+            for &l in &probe {
+                let s = prep(qi, l);
+                scored.extend(lists[l as usize].iter().map(|&i| (score(&s, i), i)));
+            }
+            let cand = top(K * RERANKS[3], scored.into_iter());
+            RERANKS.map(|rr| {
+                let found = top(
+                    K,
+                    cand.iter()
+                        .take(K * rr)
+                        .map(|&i| (l2_squared(q, row(i as usize)), i)),
+                );
+                found
+                    .iter()
+                    .filter(|&&i| r.truth[qi].contains(&u64::from(i)))
+                    .count()
+            })
+        });
+        let cells: Vec<String> = (0..RERANKS.len())
+            .map(|j| {
+                let hits: usize = res.iter().map(|h| h[j]).sum();
+                format!("{:.3}", hits as f64 / (K * QUERIES) as f64)
+            })
+            .collect();
+        println!("pq,{},{},{name},{nprobe},{}", r.n, r.nlist, cells.join(","));
+    }
+}
+
+/// Recall@10 at each nprobe (`NPROBE`, default 16,24,32) and rerank factor (4, 8, 16) for SQ8
+/// and for PQ of each `m`, on raw vectors and on residuals to the list centroid; then the
+/// single-thread cost of scoring one code, of a query's table, and of encoding one vector.
+fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
+    let (n, nlist, cb) = (r.n, r.nlist, r.cb);
+    let row = |i: usize| &r.v[i * DIMS..(i + 1) * DIMS];
+    let nprobes: Vec<usize> = std::env::var("NPROBE")
+        .map_or("16,24,32".into(), |s| s)
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let mut lists = vec![Vec::new(); nlist];
+    for (i, l) in r.assigned.iter().enumerate() {
+        lists[*l as usize].push(i as u32);
+    }
+    println!("pq,N,nlist,codes,nprobe,recall10_rerank4,rerank8,rerank12,rerank16");
+    let sq8: Vec<u8> = par(n, |i| {
+        let mut c = Vec::with_capacity(DIMS);
+        cb.quantize(row(i), &mut c);
+        c
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    recall(
+        r,
+        &lists,
+        &nprobes,
+        "sq8",
+        |qi, _| &r.queries[qi],
+        |q, i| cb.code_distance(q, &sq8[i as usize * DIMS..][..DIMS]),
+    );
+    // Single-thread scoring cost per code, over the first 100k vectors.
+    let scored = 100_000.min(n);
+    let t = Instant::now();
+    let mut sink = 0f32;
+    for i in 0..scored {
+        sink += cb.code_distance(&r.queries[0], &sq8[i * DIMS..][..DIMS]);
+    }
+    eprintln!(
+        "sq8: {:.1} ns per code ({sink})",
+        t.elapsed().as_nanos() as f64 / scored as f64
+    );
+    drop(sq8);
+    // Residuals of the sample to their list's centroid, for the residual rows (reference only:
+    // the engine trains and encodes raw vectors, ADR 0012).
+    let mut residuals = Rows::new(DIMS);
+    let mut x = vec![0f32; DIMS];
+    for i in 0..r.sample.len() {
+        r.sample.row(i, &mut x);
+        let c = cb.centroid(cb.assign(&x));
+        x.iter_mut().zip(c).for_each(|(x, c)| *x -= c);
+        residuals.push(&x);
+    }
+    for &m in ms {
+        for residual in [false, true] {
+            let t = Instant::now();
+            let mut rng = Rng::new(m as u64);
+            let sample = if residual { &residuals } else { r.sample };
+            let c = kmeans::pq(sample, m, 10, &mut rng, r.train_threads);
+            let pq = Pq::new(DIMS, m, c).unwrap();
+            let trained = t.elapsed();
+            let t = Instant::now();
+            let codes: Vec<u8> = par(n, |i| {
+                let mut c = Vec::with_capacity(m);
+                if residual {
+                    let x: Vec<f32> = (row(i).iter().zip(cb.centroid(r.assigned[i])))
+                        .map(|(x, c)| x - c)
+                        .collect();
+                    pq.encode(&x, &mut c);
+                } else {
+                    pq.encode(row(i), &mut c);
+                }
+                c
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+            let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+            let encode_us = t.elapsed().as_secs_f64() * 1e6 * threads as f64 / n as f64;
+            // Mean squared reconstruction error over the first 10k vectors.
+            let mse: f64 = (0..10_000.min(n))
+                .map(|i| {
+                    let mut back = pq.decode(&codes[i * m..][..m]);
+                    if residual {
+                        let c = cb.centroid(r.assigned[i]);
+                        back.iter_mut().zip(c).for_each(|(b, c)| *b += c);
+                    }
+                    f64::from(l2_squared(row(i), &back))
+                })
+                .sum::<f64>()
+                / 10_000.min(n) as f64;
+            eprintln!("m {m} residual {residual}: reconstruction mse {mse:.2}");
+            let name = format!("pq{m}{}", if residual { "-residual" } else { "" });
+            let tables: Vec<_> = r.queries.iter().map(|q| pq.table(q, Term::L2)).collect();
+            let code = |i: u32| &codes[i as usize * m..][..m];
+            if residual {
+                let prep = |qi: usize, l: u32| {
+                    let x: Vec<f32> = (r.queries[qi].iter().zip(cb.centroid(l)))
+                        .map(|(q, c)| q - c)
+                        .collect();
+                    pq.table(&x, Term::L2)
+                };
+                recall(r, &lists, &nprobes, &name, prep, |t, i| adc(t, code(i)));
+            } else {
+                let prep = |qi: usize, _| &tables[qi];
+                recall(r, &lists, &nprobes, &name, prep, |t, i| adc(t, code(i)));
+            }
+            let t = Instant::now();
+            let mut sink = 0f32;
+            for i in 0..scored * 10 {
+                let i = i % n;
+                sink += adc(&tables[0], &codes[i * m..][..m]);
+            }
+            let ns = t.elapsed().as_nanos() as f64 / (scored * 10) as f64;
+            let t = Instant::now();
+            for q in r.queries {
+                sink += pq.table(q, Term::L2)[0][0];
+            }
+            let table_us = t.elapsed().as_secs_f64() * 1e6 / r.queries.len() as f64;
+            let t = Instant::now();
+            let mut c = Vec::new();
+            for i in 0..2_000.min(n) {
+                c.clear();
+                pq.encode(row(i), &mut c);
+            }
+            let one_us = t.elapsed().as_secs_f64() * 1e6 / 2_000.min(n) as f64;
+            eprintln!(
+                "{name}: train {trained:?}; encode {encode_us:.1} us/vector/core all cores, \
+                 {one_us:.1} us on one; {ns:.1} ns per code; table {table_us:.0} us ({sink})"
+            );
         }
     }
 }
