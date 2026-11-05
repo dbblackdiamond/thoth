@@ -1,14 +1,16 @@
 //! thoth-ng-0n2 measurement: IVF/SQ8 recall@10 and codes scanned per query by (N, nlist,
-//! nprobe), in memory, on the soak's vectors (1024 dims, 64 clusters, noise 0.5) or on one
-//! cluster (an isotropic Gaussian: no structure for IVF to find). Scoring is the engine's:
+//! nprobe), in memory, on the soak's vectors (`Dataset::vector`: 1024 dims mapped from
+//! `<latent_dims>`, plus noise). Ground truth is the soak's `exact_nearest`, regenerating
+//! every vector, and is timed: without `<nlist,..>` only it runs. Scoring is the engine's:
 //! `Codebook::nearest_lists`, `assign`, `quantize`, `code_distance`, then rerank of
 //! `k × 4` candidates against the raw vectors. Training is Lloyd's k-means like the engine's
 //! (seeded from distinct sample rows), its assignment step on all cores.
 //!
-//! `cargo run --release -p thoth-bench --example ivf_recall -- <clusters> <N> <nlist,..>`
+//! `cargo run --release -p thoth-bench --example ivf_recall -- <latent_dims> <N> [nlist,..]`
 use std::collections::BinaryHeap;
 use std::time::Instant;
 use thoth_bench::dataset::{splitmix, Dataset};
+use thoth_bench::soak::exact_nearest;
 use thoth_format::{l2_squared, Codebook, FileHeader};
 
 const DIMS: usize = 1024;
@@ -133,26 +135,29 @@ fn top(cap: usize, it: impl Iterator<Item = (f32, u32)>) -> Vec<u32> {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let clusters: usize = a[1].parse().unwrap();
+    let latent: usize = a[1].parse().unwrap();
     let n: usize = a[2].parse().unwrap();
-    let nlists: Vec<usize> = a[3].split(',').map(|s| s.parse().unwrap()).collect();
-    let data = Dataset::new(42, 16, 1.0, DIMS, clusters, 0.5);
-    let t = Instant::now();
-    let rows: Vec<Vec<f32>> = par(n, |i| data.vector(&mut splitmix(i as u64 ^ 0x5EED)));
-    let v: Vec<f32> = rows.into_iter().flatten().collect();
-    let row = |i: usize| &v[i * DIMS..(i + 1) * DIMS];
+    let nlists: Vec<usize> = a.get(3).map_or(vec![], |l| {
+        l.split(',').map(|s| s.parse().unwrap()).collect()
+    });
+    let data = Dataset::new(42, 16, 1.0, DIMS, latent);
+    let vector = |i: u64| data.vector(&mut splitmix(i ^ 0x5EED));
     let queries: Vec<Vec<f32>> = (0..QUERIES)
         .map(|q| data.vector(&mut splitmix(q as u64 ^ 0xC0FFEE)))
         .collect();
-    let truth: Vec<Vec<u32>> = queries
-        .iter()
-        .map(|q| {
-            let d = par(n, |i| (l2_squared(q, row(i)), i as u32));
-            top(K, d.into_iter())
-        })
-        .collect();
-    eprintln!("data + truth: {:?}", t.elapsed());
-    println!("clusters,N,nlist,nprobe,recall10,codes_per_query,frac_scanned");
+    let t = Instant::now();
+    let truth = exact_nearest(&queries, n as u64, K, |i| Some(vector(i)));
+    eprintln!(
+        "exact neighbours of {QUERIES} queries over {n} regenerated: {:?}",
+        t.elapsed()
+    );
+    if nlists.is_empty() {
+        return;
+    }
+    let rows: Vec<Vec<f32>> = par(n, |i| vector(i as u64));
+    let v: Vec<f32> = rows.into_iter().flatten().collect();
+    let row = |i: usize| &v[i * DIMS..(i + 1) * DIMS];
+    println!("latent_dims,N,nlist,nprobe,recall10,codes_per_query,frac_scanned");
     for &nlist in &nlists {
         let t = Instant::now();
         // The engine samples `training_sample_vectors` (8192); larger nlist needs more rows.
@@ -210,14 +215,17 @@ fn main() {
                     cand.into_iter()
                         .map(|i| (l2_squared(q, row(i as usize)), i)),
                 );
-                let hits = found.iter().filter(|i| truth[qi].contains(i)).count();
+                let hits = found
+                    .iter()
+                    .filter(|&&i| truth[qi].contains(&u64::from(i)))
+                    .count();
                 (hits, scanned)
             });
             let hits: usize = r.iter().map(|x| x.0).sum();
             let scanned: usize = r.iter().map(|x| x.1).sum();
             let per_q = scanned as f64 / QUERIES as f64;
             println!(
-                "{clusters},{n},{nlist},{nprobe},{:.3},{:.0},{:.4}",
+                "{latent},{n},{nlist},{nprobe},{:.3},{:.0},{:.4}",
                 hits as f64 / (K * QUERIES) as f64,
                 per_q,
                 per_q / n as f64
