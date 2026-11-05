@@ -41,7 +41,7 @@ use crate::log::pack::{pack_path, read_pack};
 use crate::log::{LogError, Shard, ShardIdentity, Shared};
 use crate::manifest::{
     rowset_path, Manifest, ManifestDelta, ManifestError, Pin, ProjectionChunk, RowsetInfo,
-    SegmentIndex, SegmentInfo, INDEXES_DIR, PROJECTIONS_DIR, ROWSETS_DIR, VECTORS_DIR,
+    SegmentIndex, SegmentInfo, INDEXES_DIR, PROJECTIONS_DIR, ROWSETS_DIR,
 };
 use crate::telemetry::POOL_BYTES;
 pub(crate) use files::Staging;
@@ -51,9 +51,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use thoth_format::{
-    decode_payload, DocKey, FieldProjection, FileHeader, FileKind, FormatError, InlineVector,
-    LogRecord, PayloadEncoding, Put, RecordBody, RowsetWriter, VectorLayout, VectorProjection,
-    VectorRow,
+    decode_payload, DocKey, FieldProjection, FileHeader, FileKind, FormatError, LogRecord,
+    PayloadEncoding, Put, RecordBody, RowsetWriter,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -293,7 +292,7 @@ impl Publishing {
 /// another instead of idling until the step's slowest build ends.
 const BUILDS_PER_THREAD: usize = 4;
 
-const DERIVED_DIRS: [&str; 4] = [PROJECTIONS_DIR, VECTORS_DIR, ROWSETS_DIR, INDEXES_DIR];
+const DERIVED_DIRS: [&str; 3] = [PROJECTIONS_DIR, ROWSETS_DIR, INDEXES_DIR];
 
 impl Deriver {
     /// Removes staging an earlier run left behind and picks fresh ids. Metric handles bind to
@@ -1269,7 +1268,7 @@ impl Deriver {
             first_seq: s.first_seq,
             last_seq: s.last_seq,
             tier: s.tier,
-            memory_bytes: self.builder_memory(input != BuildInput::Puts),
+            memory_bytes: self.builder_memory(matches!(input, BuildInput::Field(_))),
         };
         let definition_id = b.definition_id();
         let mut one = Build {
@@ -1281,7 +1280,11 @@ impl Deriver {
         };
         let mut staging = self.staging(shared);
         let rowset = self.files.rowset(info)?;
-        if input == BuildInput::Puts {
+        if let BuildInput::Field(field) = input {
+            self.read_projected(shared, m, s, &rowset, field, |o, key, put| {
+                one.add(o, key, put)
+            })?;
+        } else {
             // A Rowset entry no record matches is a dead Revision canonical compaction
             // dropped (CC2): never visible, it is given as a Put that holds nothing.
             let dropped = Put {
@@ -1313,10 +1316,6 @@ impl Deriver {
                 one.add(next, rowset.doc_key(next)?, &dropped)?;
                 next += 1;
             }
-        } else {
-            self.read_projected(shared, m, s, &rowset, input, |o, key, put| {
-                one.add(o, key, put)
-            })?;
         }
         let old = s.indexes.iter().find(|i| i.definition_id == definition_id);
         let backfill_of = old.is_none().then_some(m.manifest_id);
@@ -1344,21 +1343,20 @@ impl Deriver {
 }
 
 impl Deriver {
-    /// Feeds every Rowset entry of `s` to `add`, with a Put that holds only what `input`
-    /// reads, taken from the Segment's Projections: a backfill never reads the Packs, so
+    /// Feeds every Rowset entry of `s` to `add`, with a Put that holds only the field `input`
+    /// reads, taken from the Segment's field Projections: a backfill never reads the Packs, so
     /// canonical compaction changes nothing for it. A Revision compaction dropped is fed as
     /// holding nothing, as the Pack path feeds it: it is looked for in the Packs only when the
     /// visibility generation excludes it, since compaction drops only what it excludes (a
     /// dropped one whose exclusion is still deferred is visible, and fed as projected). An
-    /// invalid vector row is read from its canonical record; an invalid field row (the key
-    /// twice) holds nothing, as for every definition.
+    /// invalid field row (the key twice) holds nothing, as for every definition.
     fn read_projected(
         &self,
         shared: &Shared,
         m: &Manifest,
         s: &SegmentInfo,
         rowset: &RowsetReader,
-        input: BuildInput,
+        field: u16,
         mut add: impl FnMut(u32, DocKey, &Put) -> Result<(), DerivedError>,
     ) -> Result<(), DerivedError> {
         let chunks: Vec<&ProjectionChunk> = m
@@ -1368,7 +1366,7 @@ impl Deriver {
             .collect();
         let empty = thoth_format::encode_payload(&[]);
         let (mut at, mut loaded) = (0, None);
-        let (mut fields, mut vectors) = (None, None);
+        let mut fields = None;
         let v = &m.visibility;
         let excluded = crate::log::view::Exclusions::new(m, &[&v.direct, &v.jobs], &v.deferred);
         for o in 0..rowset.len() as u32 {
@@ -1383,11 +1381,7 @@ impl Deriver {
                 )));
             };
             if loaded != Some(at) {
-                match input {
-                    BuildInput::Field(f) => fields = self.files.field(chunk, f)?,
-                    BuildInput::Vector(f) => vectors = self.files.vectors(chunk, f)?,
-                    BuildInput::Puts => unreachable!("read from the Packs"),
-                }
+                fields = self.files.field(chunk, field)?;
                 loaded = Some(at);
             }
             let mut put = Put {
@@ -1400,30 +1394,9 @@ impl Deriver {
                 add(o, key, &put)?;
                 continue;
             }
-            match input {
-                BuildInput::Field(f) => {
-                    let row = fields.as_ref().and_then(|p| p.get(key.put_seq));
-                    if let Some(v) = row.map(|r| r.to_cbor()).transpose()?.flatten() {
-                        put.payload = thoth_format::encode_payload(&[(f, v)]);
-                    }
-                }
-                BuildInput::Vector(f) => match vectors.as_ref().and_then(|p| p.get(key.put_seq)) {
-                    Some(VectorRow::Present(bytes)) => put.vectors.push(InlineVector {
-                        field_id: f,
-                        values: bytes
-                            .chunks_exact(4)
-                            .map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes")))
-                            .collect(),
-                    }),
-                    Some(VectorRow::Invalid) => {
-                        if let Some(r) = shared.read_put_in(m, key)? {
-                            put.vectors =
-                                r.vectors.into_iter().filter(|v| v.field_id == f).collect();
-                        }
-                    }
-                    None => {}
-                },
-                BuildInput::Puts => unreachable!("read from the Packs"),
+            let row = fields.as_ref().and_then(|p| p.get(key.put_seq));
+            if let Some(v) = row.map(|r| r.to_cbor()).transpose()?.flatten() {
+                put.payload = thoth_format::encode_payload(&[(field, v)]);
             }
             add(o, key, &put)?;
         }
@@ -1758,7 +1731,6 @@ struct Chunk {
     first_seq: u64,
     first_put_seq: Option<u64>,
     fields: BTreeMap<u16, FieldProjection>,
-    vectors: BTreeMap<u16, VectorProjection>,
     /// Heap bytes of every column, tracked as fields grow.
     bytes: usize,
     /// The build's Segment id, in the files' names.
@@ -1771,7 +1743,6 @@ impl Chunk {
             first_seq,
             first_put_seq: None,
             fields: BTreeMap::new(),
-            vectors: BTreeMap::new(),
             bytes: 0,
             generation,
         }
@@ -1813,15 +1784,6 @@ impl Chunk {
             }
             self.bytes = (self.bytes + p.heap_bytes()).saturating_sub(before);
         }
-        for v in &put.vectors {
-            let p = self
-                .vectors
-                .entry(v.field_id)
-                .or_insert_with(|| VectorProjection::new(header, v.field_id, base));
-            let before = p.heap_bytes();
-            p.push(put_seq, &v.values)?;
-            self.bytes = (self.bytes + p.heap_bytes()).saturating_sub(before);
-        }
         Ok(())
     }
 
@@ -1837,24 +1799,11 @@ impl Chunk {
             last_seq,
             first_put_seq: self.first_put_seq.unwrap_or(self.first_seq),
             fields: self.fields.keys().copied().collect(),
-            vector_fields: self.vectors.keys().copied().collect(),
             generation: self.generation,
         };
         for (f, mut p) in self.fields {
             p.last_seq = last_seq;
             staging.write_all(&entry.field_path(f), &p.encode()?)?;
-        }
-        for (f, mut v) in self.vectors {
-            v.last_seq = last_seq;
-            // Dense writes a zero row for each put_seq of its span without one (a Delete, a
-            // Put without the field, an invalid row), so it is no larger than sparse only with
-            // none. Sparse reads cost the same but a rank (thoth-ng-m5k).
-            let layout = if v.fill_ratio() == 1.0 {
-                VectorLayout::Dense
-            } else {
-                VectorLayout::Sparse
-            };
-            staging.write_all(&entry.vector_path(f), &v.encode(layout)?)?;
         }
         d.files.fs.crash_point("projection.chunk_synced")?;
         Ok(entry)

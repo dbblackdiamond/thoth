@@ -15,7 +15,7 @@ use thoth_engine::derived::{
 use thoth_engine::log::Shard;
 use thoth_engine::manifest::rowset_path;
 use thoth_engine::telemetry::Telemetry;
-use thoth_format::{encode_payload, InlineVector, PayloadEncoding, Put, RecordBody, VectorLayout};
+use thoth_format::{encode_payload, InlineVector, PayloadEncoding, Put, RecordBody};
 
 fn deriver(h: &Harness, shard: &Shard, builders: Vec<Arc<dyn SegmentIndexBuilder>>) -> Deriver {
     Deriver::new(shard, shard.index_build_pool(), builders, h.config.clone()).unwrap()
@@ -147,69 +147,6 @@ proptest! {
         check_projection_rows(&shard);
         check_rowsets(&shard, false);
     }
-}
-
-#[test]
-fn vector_projections_are_dense_only_where_every_put_seq_has_a_row() {
-    let h = harness_with(derived_config(64));
-    let shard = h.open_real();
-    let batches: Vec<Vec<Mutation>> = (0..40)
-        .map(|i| {
-            vec![Mutation::Put {
-                pk: i as u8,
-                fields: BTreeMap::new(),
-                dense: Some(vec![i as f32; 4]),
-                sparse: (i % 7 == 0).then(|| vec![-(i as f32); 3]),
-            }]
-        })
-        .collect();
-    ingest(&h, &shard, &batches);
-    let mut d = deriver(&h, &shard, vec![]);
-    until_idle(&mut d);
-    let pin = shard.pin();
-    let files = shard.derived_files();
-    let (mut dense, mut sparse) = (0, 0);
-    for chunk in &pin.manifest().projections {
-        if let Some(v) = files.vectors(chunk, DENSE).unwrap() {
-            // One Put per Batch: Seqs go BatchStart, Put, BatchCommit, so 1 in 3 is a Put.
-            assert_eq!(v.layout(), VectorLayout::Sparse, "fill 1/3");
-            dense += 1;
-        }
-        if let Some(v) = files.vectors(chunk, SPARSE).unwrap() {
-            assert_eq!(v.layout(), VectorLayout::Sparse);
-            sparse += 1;
-        }
-    }
-    assert!(dense > 0 && sparse > 0);
-    check_projections(&shard);
-
-    // Every put_seq of one Batch is a Put with the field: dense is no larger, so dense.
-    let h = harness_with(derived_config(64));
-    let shard = h.open_real();
-    let batch: Vec<Mutation> = (0..8)
-        .map(|i| Mutation::Put {
-            pk: i,
-            fields: BTreeMap::new(),
-            dense: Some(vec![i as f32; 4]),
-            sparse: None,
-        })
-        .collect();
-    ingest(&h, &shard, &[batch]);
-    let mut d = deriver(&h, &shard, vec![]);
-    until_idle(&mut d);
-    let pin = shard.pin();
-    let layouts: Vec<_> = pin
-        .manifest()
-        .projections
-        .iter()
-        .filter_map(|c| shard.derived_files().vectors(c, DENSE).unwrap())
-        .map(|v| v.layout())
-        .collect();
-    assert!(
-        !layouts.is_empty() && layouts.iter().all(|l| *l == VectorLayout::Dense),
-        "{layouts:?}"
-    );
-    check_projections(&shard);
 }
 
 #[test]
@@ -572,7 +509,7 @@ fn a_sealed_range_without_puts_gets_an_empty_rowset_and_a_chunk_without_files() 
     let pin = shard.pin();
     let m = pin.manifest();
     let (last_chunk, last_segment) = (m.projections.last().unwrap(), m.segments.last().unwrap());
-    assert!(last_chunk.fields.is_empty() && last_chunk.vector_fields.is_empty());
+    assert!(last_chunk.fields.is_empty());
     assert_eq!(last_chunk.last_seq, m.canonical_checkpoint());
     let rowset = m
         .rowsets
@@ -663,7 +600,6 @@ fn a_missing_derived_file_rolls_back_to_its_segment_and_the_worker_rebuilds_it()
         "the last Rowset",
         "an index file",
         "a Projection chunk of the first Segment",
-        "a vector chunk of the last Segment",
     ] {
         let h = harness_with(derived_config(2));
         let telemetry = Telemetry::new();
@@ -673,15 +609,6 @@ fn a_missing_derived_file_rolls_back_to_its_segment_and_the_worker_rebuilds_it()
         let (gone, rollback_to) = match damage {
             "the last Rowset" => (rowset_path(last.rowset_id), last.first_seq - 1),
             "an index file" => (last.indexes[0].files[0].clone(), last.first_seq - 1),
-            "a vector chunk of the last Segment" => {
-                let c = before
-                    .projections
-                    .iter()
-                    .rfind(|c| !c.vector_fields.is_empty())
-                    .unwrap();
-                assert!(c.first_seq >= last.first_seq);
-                (c.vector_path(c.vector_fields[0]), last.first_seq - 1)
-            }
             _ => {
                 let c = before
                     .projections
@@ -916,39 +843,6 @@ mod review {
     }
 
     #[test]
-    fn a_chunk_with_a_fifth_of_its_seqs_deletes_writes_the_smaller_sparse_layout() {
-        let h = harness_with(derived_config(64));
-        let shard = h.open_real();
-        // One Batch, 2 of its 10 Seqs Deletes: 8 rows over a span of 10 put_seqs.
-        let batch: Vec<Mutation> = (0..10)
-            .map(|i| match i {
-                3 | 7 => Mutation::Delete(100 + i),
-                _ => Mutation::Put {
-                    pk: i,
-                    fields: BTreeMap::new(),
-                    dense: Some(vec![f32::from(i); 4]),
-                    sparse: None,
-                },
-            })
-            .collect();
-        ingest(&h, &shard, &[batch]);
-        let mut d = deriver(&h, &shard, vec![]);
-        until_idle(&mut d);
-        let m = shard.pin().manifest().clone();
-        let v = shard
-            .derived_files()
-            .vectors(&m.projections[0], DENSE)
-            .unwrap()
-            .unwrap();
-        assert_eq!((v.layout(), v.rows().count()), (VectorLayout::Sparse, 8));
-        let size = |l| v.encode(l).unwrap().len();
-        assert!(size(VectorLayout::Sparse) < size(VectorLayout::Dense));
-        // Every vector reads back, whole-file and in place.
-        check_projections(&shard);
-        check_projection_rows(&shard);
-    }
-
-    #[test]
     fn new_ids_stay_above_rowset_files_already_on_disk() {
         let h = harness_with(derived_config(64));
         let shard = h.open_real();
@@ -974,7 +868,6 @@ mod review {
                     last_seq: last,
                     first_put_seq: 1,
                     fields: vec![],
-                    vector_fields: vec![],
                     generation: 0,
                 }],
                 ..Default::default()
@@ -1166,11 +1059,6 @@ fn a_put_committed_before_payload_validation_projects_nothing_and_is_counted() {
         "no field of the old Put"
     );
     assert!(field.get(ack.first_seq + 2).is_some());
-    let vectors = files.vectors(chunk, DENSE).unwrap().unwrap();
-    assert!(
-        vectors.get(ack.first_seq + 1).is_some(),
-        "its inline vector still projects"
-    );
     assert_eq!(
         telemetry
             .snapshot()
@@ -1305,12 +1193,7 @@ fn a_failed_parallel_build_publishes_only_the_segments_before_it() {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .count()
     };
-    for dir in [
-        "derived/projections",
-        "derived/vectors",
-        "derived/rowsets",
-        "indexes",
-    ] {
+    for dir in ["derived/projections", "derived/rowsets", "indexes"] {
         assert_eq!(staged(dir), 0, "{dir}");
     }
     until_idle(&mut d);

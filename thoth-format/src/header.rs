@@ -15,8 +15,6 @@ pub enum FileKind {
     Rowset,
     /// One field's Projection over a seq range.
     FieldProjection,
-    /// One vector field's raw f32 rows over a seq range.
-    VectorProjection,
     /// A Collection's field dictionary version.
     FieldDictionary,
     /// One text field's BM25 postings and lexicon over one Segment.
@@ -40,7 +38,6 @@ impl FileKind {
             FileKind::BlockDirectory => *b"PDSD",
             FileKind::Rowset => *b"PDSR",
             FileKind::FieldProjection => *b"PDSF",
-            FileKind::VectorProjection => *b"PDSV",
             FileKind::FieldDictionary => *b"PDSK",
             FileKind::TextIndex => *b"PDSB",
             FileKind::EqualityIndex => *b"PDSM",
