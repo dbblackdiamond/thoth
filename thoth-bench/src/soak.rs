@@ -82,8 +82,8 @@ pub struct Criteria {
     /// Over the second half of the run, a reservation pool may grow by this fraction of its
     /// budget, and memory no pool accounts for by this fraction of the engine budget.
     pub max_slope_fraction: f64,
-    /// The median per-tick `get` p99 of the last quarter of ticks may be this many times that
-    /// of the second quarter.
+    /// The median per-tick `get` p99 over the last quarter of the docs ingested may be this
+    /// many times that over the second quarter.
     pub max_get_p99_growth: f64,
     /// A second-quarter `get` p99 below this many seconds counts as this much, so growth
     /// within sub-millisecond latencies does not fail the gate (thoth-ng-e5h).
@@ -343,13 +343,20 @@ impl Report {
                 ));
             }
         }
-        let p99: Vec<f64> = self.samples.iter().filter_map(|s| s.get_p99).collect();
-        if p99.len() >= 8 {
-            let q = p99.len() / 4;
-            let (base, end) = (
-                median(p99[q..2 * q].to_vec()),
-                median(p99[p99.len() - q..].to_vec()),
-            );
+        // Quarters of the docs ingested, not of the ticks: a throttled ingest spends more of
+        // its ticks at small N, where the data still fits the page cache.
+        let n = self.samples.iter().map(|s| s.docs).max().unwrap_or(0);
+        let p99 = |lo: u64, hi: u64| -> Vec<f64> {
+            let docs = |s: &&Sample| s.docs > lo && s.docs <= hi;
+            self.samples
+                .iter()
+                .filter(docs)
+                .filter_map(|s| s.get_p99)
+                .collect()
+        };
+        let (base, end) = (p99(n / 4, n / 2), p99(3 * n / 4, n));
+        if base.len() >= 2 && end.len() >= 2 {
+            let (base, end) = (median(base), median(end));
             if end > self.criteria.max_get_p99_growth * base.max(self.criteria.get_p99_floor_s) {
                 out.push(format!("get p99 grew from {base:.6} s to {end:.6} s"));
             }
