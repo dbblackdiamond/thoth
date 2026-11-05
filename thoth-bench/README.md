@@ -181,6 +181,11 @@ for budget in gate-512m default gate-4g; do
 done
 ```
 
+At the default 1M documents per Shard, run with `--config thoth-bench/config/soak-1m.yaml`
+(`CONFIG=` for `scripts/soak-profile.sh`): it probes 32 of the 256 lists, since the default 24
+measures recall@10 only about 0.956 there, at the gate (32: 0.976). From about 2M per Shard the
+default measures at least 0.97 (0.989 at 4M; `examples/ivf_recall.rs`, thoth-ng-v9h).
+
 For the Shard sweep, run the same workload with `shards: 1`, `2`, `4` and `8` (one Engine, so
 one fjall Database and journal) and compare `commit_p99_s` and `pk_stall_seconds` across runs.
 
