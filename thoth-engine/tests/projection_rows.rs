@@ -117,14 +117,6 @@ fn a_cached_index_reads_each_row_without_reading_the_whole_file() {
         "no such field"
     );
     assert_eq!(read(), before);
-
-    let vpath = h.root.join(chunk.vector_path(DENSE));
-    files.vector_row(&chunk, DENSE, seqs[0]).unwrap().unwrap();
-    for &seq in &seqs[1..] {
-        let before = fs.bytes_read(&vpath);
-        files.vector_row(&chunk, DENSE, seq).unwrap().unwrap();
-        assert!(fs.bytes_read(&vpath) - before <= 2 * u64::from(GRANULE));
-    }
     let cached = telemetry
         .snapshot()
         .pool_bytes(Pool::ProjectionCache)
@@ -169,13 +161,13 @@ fn a_projection_changed_on_disk_after_its_index_was_cached_fails_as_corrupt() {
         files.field_row(&chunk, 1, seqs[0]),
         Err(DerivedError::Corrupt { .. })
     ));
-    // Another length is another file: verified afresh, and refused.
-    let vpath = h.root.join(chunk.vector_path(DENSE));
-    files.vector_row(&chunk, DENSE, seqs[0]).unwrap();
-    let v = std::fs::read(&vpath).unwrap();
-    std::fs::write(&vpath, &v[..v.len() - 1]).unwrap();
+    // A file of another length than its cached index is refused.
+    let path = h.root.join(chunk.field_path(0));
+    files.field_row(&chunk, 0, seqs[0]).unwrap();
+    let v = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &v[..v.len() - 1]).unwrap();
     assert!(matches!(
-        files.vector_row(&chunk, DENSE, seqs[0]),
+        files.field_row(&chunk, 0, seqs[0]),
         Err(DerivedError::Corrupt { .. })
     ));
 }
@@ -204,7 +196,6 @@ fn the_projection_cache_stays_within_its_budget_and_a_closed_shard_releases_it()
                 let whole = files.field(chunk, 0).unwrap().unwrap();
                 let row = files.field_row(chunk, 0, seq).unwrap().unwrap();
                 assert_eq!(Some(row.get()), whole.get(seq));
-                files.vector_row(chunk, DENSE, seq).unwrap().unwrap();
                 assert!(
                     cached() <= config.memory.projection_cache_bytes,
                     "{}",

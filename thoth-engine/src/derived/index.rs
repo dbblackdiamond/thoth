@@ -43,7 +43,8 @@ pub enum BuildInput {
     Puts,
     /// Only this field of the payload: a rebuild over an existing Rowset reads its Projection.
     Field(u16),
-    /// Only this field's inline vector: a rebuild reads its raw-vector Projection.
+    /// Only this field's inline vector: a rebuild reads the Puts from the Packs, as a build
+    /// does (there is no raw-vector Projection).
     Vector(u16),
 }
 

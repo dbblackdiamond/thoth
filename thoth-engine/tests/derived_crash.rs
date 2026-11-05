@@ -118,11 +118,6 @@ fn check(
             for &f in &c.fields {
                 files.field(c, f).unwrap_or_else(|e| panic!("{what}: {e}"));
             }
-            for &f in &c.vector_fields {
-                files
-                    .vectors(c, f)
-                    .unwrap_or_else(|e| panic!("{what}: {e}"));
-            }
         }
         for r in &m.rowsets {
             files.rowset(r).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -157,12 +152,7 @@ fn check(
     shard.publish(Default::default()).unwrap();
     shard.gc().unwrap();
     let live: Vec<String> = pin.manifest().derived_files().collect();
-    for dir in [
-        "derived/rowsets",
-        "derived/projections",
-        "derived/vectors",
-        "indexes",
-    ] {
+    for dir in ["derived/rowsets", "derived/projections", "indexes"] {
         for name in std::fs::read_dir(h.root.join(dir)).unwrap() {
             let name = name.unwrap().file_name().into_string().unwrap();
             assert!(

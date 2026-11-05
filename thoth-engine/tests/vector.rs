@@ -550,8 +550,9 @@ fn a_candidate_whose_put_no_pack_holds_is_dead_and_damage_is_still_an_error() {
         assert!(r.excluded > 0);
     }
 
-    // Damage is still an error: on a fresh Shard whose blocks no read has cached yet, every
-    // Pack damaged every 2 KiB, so whichever candidate is checked meets a bad block.
+    // Damage is still an error: on a Shard reopened after training (which reads every Put),
+    // so no block is cached yet, every Pack damaged every 2 KiB, so whichever candidate is
+    // checked meets a bad block.
     let h = harness_with(vector_config(8, 8, 8));
     let (shard, model) = small_shard(&h, 120);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -559,6 +560,9 @@ fn a_candidate_whose_put_no_pack_holds_is_dead_and_damage_is_still_an_error() {
     until_idle(&mut d);
     train_and_install(&h, &shard, &index);
     until_idle(&mut d);
+    drop((d, index, shard));
+    let shard = h.open_real();
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     for p in shard.packs() {
         let pack = h.segments().join(format!("doc-{:06}.pack", p.pack_id));
         let mut bytes = std::fs::read(&pack).unwrap();
@@ -1813,72 +1817,74 @@ fn training_waits_its_turn_for_the_pool_instead_of_backing_off() {
     release.join().unwrap();
 }
 
-/// Rerank reads each candidate's row and, on a Projection cache miss, its chunk's header and
-/// meta: never a whole raw-vector file. A repeated search reads only the rows again, and a row
-/// changed on disk fails the search as corrupt.
+/// Rerank reads each candidate's raw vector from its Pack, through the block cache: no
+/// raw-vector Projection is written. A repeated search reads no Pack bytes again, and a Pack
+/// block changed on disk fails the search as corrupt.
 #[test]
-fn rerank_reads_only_the_candidates_rows_and_checks_each() {
+fn rerank_reads_each_candidates_vector_from_its_pack_and_checks_it() {
     let h = harness_with(vector_config(8, 8, 2));
     let fs = Arc::new(ReadCountingFs::default());
     let shard = h.open(fs.clone());
-    let docs: Vec<(String, Vec<f32>)> = clustered(&mut Rng(7), 400, 8, 0.4)
+    let docs: BTreeMap<String, Vec<f32>> = clustered(&mut Rng(7), 400, 8, 0.4)
         .into_iter()
         .enumerate()
         .map(|(i, v)| (format!("doc-{i:04}"), v))
         .collect();
-    ingest(&h, &shard, &docs);
+    ingest(&h, &shard, &docs.clone().into_iter().collect::<Vec<_>>());
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     let mut d = deriver(&h, &shard, &index);
     until_idle(&mut d);
     train_and_install(&h, &shard, &index);
     until_idle(&mut d);
-    let files: Vec<_> = shard
-        .pin()
-        .manifest()
-        .projections
-        .iter()
-        .map(|c| h.root.join(c.vector_path(VEC)))
-        .collect();
-    let vectors = h.root.join("derived/vectors");
-    let read = || fs.bytes_read_under(&vectors);
+    drop(d);
+    assert!(!h.root.join("derived/vectors").exists());
+    let live = live(&shard, &docs);
+    drop((index, shard));
     let q = clustered(&mut Rng(8), 1, 8, 0.4).remove(0);
-    let (candidates, row) = (
-        10 * h.config.vector.rerank_factor as u64,
-        4 * DIMS as u64 + 4,
-    );
-    let before = read();
-    let hits = index.search(&shard.search_view_latest(), &q, 10).unwrap();
-    assert_eq!((hits.hits.len(), hits.exact_segments), (10, 0));
-    let first = read() - before;
-    // The candidates' rows, and a header and meta (under 512 bytes here) per chunk.
-    let bound = candidates * row + 512 * files.len() as u64;
-    assert!(first <= bound, "{first} bytes, over {bound}");
-    let before = read();
-    let again = index.search(&shard.search_view_latest(), &q, 10).unwrap();
-    assert_eq!(again, hits);
-    assert_eq!(read() - before, candidates * row, "only the rows again");
 
-    // Every row's first value byte changed: whichever row rerank reads fails its CRC.
-    for f in &files {
-        let mut b = std::fs::read(f).unwrap();
-        let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-        let rows_at =
-            FileHeader::LEN + 36 + u32_at(FileHeader::LEN + 28) + u32_at(FileHeader::LEN + 32) + 4;
-        for at in (rows_at..b.len()).step_by(row as usize) {
-            b[at] ^= 1;
-        }
-        std::fs::write(f, &b).unwrap();
+    // Reopened, so the block cache is empty.
+    let shard = h.open(fs.clone());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let packs = h.segments();
+    let before = fs.bytes_read_under(&packs);
+    let hits = index.search(&shard.search_view(), &q, 10).unwrap();
+    assert_eq!((hits.hits.len(), hits.exact_segments), (10, 0));
+    // Every distance is exact: reranked against the vector the Pack holds.
+    for (key, dist) in &hits.hits {
+        let v = &live.iter().find(|(k, _)| k == key).unwrap().1;
+        let want = l2_squared(&q, v);
+        assert!((dist - want).abs() <= 1e-4 * want.max(1.0), "{key:?}");
     }
-    match index.search(&shard.search_view_latest(), &q, 10) {
-        Err(VectorError::Derived(thoth_engine::derived::DerivedError::Corrupt { .. })) => {}
+    let first = fs.bytes_read_under(&packs) - before;
+    assert!(first > 0, "the candidates' blocks are read from the Packs");
+    let again = index.search(&shard.search_view(), &q, 10).unwrap();
+    assert_eq!(again, hits);
+    assert_eq!(fs.bytes_read_under(&packs) - before, first, "cached blocks");
+    drop((index, shard));
+
+    // Every 64th byte of every Pack past its header changed: whichever block rerank reads
+    // fails its CRC.
+    let shard = h.open(fs.clone());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    for e in std::fs::read_dir(&packs).unwrap() {
+        let path = e.unwrap().path();
+        if path.extension().is_some_and(|x| x == "pack") {
+            let mut b = std::fs::read(&path).unwrap();
+            for at in (FileHeader::LEN..b.len().saturating_sub(256)).step_by(64) {
+                b[at] ^= 1;
+            }
+            std::fs::write(&path, &b).unwrap();
+        }
+    }
+    match index.search(&shard.search_view(), &q, 10) {
+        Err(VectorError::Log(LogError::Corrupt { .. })) => {}
         other => panic!("{other:?}"),
     }
 }
 
-/// Repeated ANN searches over many raw-vector chunks, with a Projection cache that holds only
-/// some chunks' indexes (as at 10M documents): bytes read per search, by file kind, and
-/// searches per second. `cargo test --release -p thoth-engine --test vector -- --ignored
-/// --nocapture ann_search_read_bench`; `BENCH_DOCS` and `BENCH_PROJECTION_CACHE` override.
+/// Repeated ANN searches over many Packs: bytes read per search, from the Packs (rerank) and
+/// the lists, and searches per second. `cargo test --release -p thoth-engine --test vector --
+/// --ignored --nocapture ann_search_read_bench`; `BENCH_DOCS` overrides.
 #[test]
 #[ignore]
 fn ann_search_read_bench() {
@@ -1888,7 +1894,6 @@ fn ann_search_read_bench() {
     c.log.seal_size_bytes = 4 * 1024 * 1024;
     c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
     c.projection.chunk_bytes = 1024 * 1024;
-    c.memory.projection_cache_bytes = env("BENCH_PROJECTION_CACHE", 48 * 1024) as u64;
     c.validate().unwrap();
     let h = harness_with(c);
     let fs = Arc::new(ReadCountingFs::default());
@@ -1904,10 +1909,10 @@ fn ann_search_read_bench() {
     until_idle(&mut d);
     train_and_install(&h, &shard, &index);
     until_idle(&mut d);
-    let chunks = shard.pin().manifest().projections.len();
+    let packs = shard.pin().manifest().packs.len();
     let queries = clustered(&mut Rng(12), 200, 64, 0.4);
     let view = shard.search_view_latest();
-    let dirs = ["derived/vectors", "indexes"].map(|d| h.root.join(d));
+    let dirs = [h.segments(), h.root.join("indexes")];
     let read = || dirs.each_ref().map(|d| fs.bytes_read_under(d));
     for q in &queries[..20] {
         index.search(&view, q, 10).unwrap();
@@ -1921,7 +1926,7 @@ fn ann_search_read_bench() {
     let after = read();
     let per = |i: usize| (after[i] - before[i]) / queries.len() as u64;
     println!(
-        "{n} docs, {chunks} chunks: {:.0} searches/s, per search {} B of raw vectors and {} B \
+        "{n} docs, {packs} Packs: {:.0} searches/s, per search {} B of Packs and {} B \
          of lists",
         queries.len() as f64 / secs,
         per(0),
