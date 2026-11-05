@@ -80,14 +80,14 @@ The papers' build costs put B 1–2 orders of magnitude over the CPU budget belo
    - **Churn:** the soak's ~27% (rewrites, deletes, Delete jobs).
 5. **Integrate only the winner.** This ADR is then amended to accepted with the measured table.
 
-**Decision rule (thoth-ng-3no, for sign-off before any run).** The thresholds come from requirements, not from the designs' estimates:
+**Decision rule (thoth-ng-3no, signed off by the owner 2026-11-05).** The thresholds come from requirements, not from the designs' estimates:
 - **Recall:** recall@10 ≥ 0.95 (ADR-0001) at every measured size, on both datasets, after the soak's churn and under filters of 1% and 10% selectivity applied per V7.
-- **p99 (owner's limit):** vector clause p99 ≤ 100 ms at 100M under the replayed load, from extrapolated counters × measured unit costs, confirmed by the 100M run of the leading design.
-- **RAM:** resident ≤ 16 GiB per 100M docs, dead revisions included. That is half of plexsrv's 31 GB, leaving the rest for the engine's pools (a 4 GiB gate budget), the OS and the page cache.
+- **p99 (owner's limit):** vector clause p99 ≤ 300 ms at 100M under the replayed load, from extrapolated counters × measured unit costs, confirmed by the 100M run of the leading design.
+- **RAM (owner's limit):** resident ≤ 16 GiB per 100M docs, dead revisions included. That is half of plexsrv's 31 GB, leaving the rest for the engine's pools (a 4 GiB gate budget), the OS and the page cache.
 - **Total CPU:** vector build and upkeep ≤ 600 µs per doc, ~17 core-hours per 100M. Settle must stay within 1 h (i3p), so derived work has to keep pace with ingest. At a floor rate of 5k docs/s (half of today's; 100M then ingests in 5.6 h), 6 indexing cores give 1.2 ms per doc, and vectors get half of it. Work left after ingest ends ≤ 6 core-hours (1 h × 6 cores).
 - **One thread:** ≤ 200 µs of vector work per doc on any one build thread, what one thread affords at 5k docs/s.
 - **Disk:** index writes plus extra reads ≤ 2.4 KB per doc, 10% of what the device writes per doc today. Disk footprint ≤ 1 KB per doc.
-- **Throughput (owner's number):** ≥ 100 vector queries/s per Shard within the p99 limit, on 6 searching cores, i.e. ≤ 60 ms of CPU per query.
+- **Throughput:** reported, not judged (owner): vector queries/s per Shard within the p99 limit on 6 searching cores, and CPU per query.
 - **Invariants:** no core principle amended. A design that needs a Shard-global mutable index is eligible only if the owner accepts that amendment before the runs.
 
 The cheapest eligible design to integrate wins: C, then A, then B. A costlier one wins only if its p99 at 100M is at most half the cheaper one's, or if it alone passes recall on the real dataset. If none is eligible, the results go back to the owner with the requirement each one missed.
@@ -102,7 +102,7 @@ Integrating all three costs ~20–25 units against ~8–21 for prototypes plus o
 
 ## Consequences
 
-- The soak's vector criterion becomes an absolute limit at a stated RAM size (thoth-ng-xh0): p99 ≤ 100 ms at 100M with `ann_resident_bytes` at the winner's requirement, about 9 GiB per 100M for C or A1. The gate budgets need that pool on top: 1 GiB of codes covers ~12M docs at ×1.3. The get criteria keep their growth ratios.
+- The soak's vector criterion becomes an absolute limit at a stated RAM size (thoth-ng-xh0): p99 ≤ 300 ms at 100M with `ann_resident_bytes` at the winner's requirement, about 9 GiB per 100M for C or A1. The gate budgets need that pool on top: 1 GiB of codes covers ~12M docs at ×1.3. The get criteria keep their growth ratios.
 - Text search (BM25 on common terms, f4u) is linear in N too and needs its own fix. Out of scope here.
 - If A wins, V1 changes (Codebooks per Shard), `MAX_IVF_LISTS` rises, and lists files become sparse. If B wins, principles 4 and 9 are amended first.
 - Top-tier Segments that never merge keep their dead revisions in every index, whichever design wins (ds2.28).
