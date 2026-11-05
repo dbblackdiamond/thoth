@@ -1005,6 +1005,7 @@ dependencies = [
  "humantime-serde",
  "libc",
  "metrics",
+ "roaring",
  "serde",
  "serde_yaml_ng",
  "tempfile",

@@ -17,6 +17,12 @@ mod search;
 
 pub use search::VectorHits;
 
+/// shortcut: thoth-ng-gfb measurement prototype only, removed before merge. Where rerank and
+/// exact comparisons read raw vectors: 0 the f32 Projection, 1 the Pack, 2 rerank on SQ8 and
+/// read the final k from the Pack, 3 the Projection rounded to f16, 4 rounded to bf16.
+#[doc(hidden)]
+pub static RERANK_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 use crate::config::EngineConfig;
 use crate::derived::{
     BuildInput, DerivedError, DerivedFiles, IndexBuildError, IndexBuildPool, IndexOutput,
