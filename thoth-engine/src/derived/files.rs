@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use thoth_format::{
     DocKey, FieldIndex, FieldProjection, FieldRow, FileHeader, FileKind, FormatError, RowError,
-    RowsetFooter, RowsetVerifier, VectorIndex, VectorProjection, VectorRowBuf,
+    RowsetFooter, RowsetVerifier,
 };
 
 /// Reads the derived files a manifest references.
@@ -76,47 +76,14 @@ impl DerivedFiles {
         }
         self.row(
             chunk,
-            0,
             field,
             &chunk.field_path(field),
             |file, granule| {
                 let mut buf = vec![0u8; file.len() as usize];
                 file.read_at(0, &mut buf).map_err(RowError::Read)?;
-                Ok(ProjectionIndex::Field(FieldIndex::verify(&buf, granule)?))
+                Ok(FieldIndex::verify(&buf, granule)?)
             },
-            |index, read| match index {
-                ProjectionIndex::Field(i) => i.row(put_seq, read),
-                ProjectionIndex::Vector(_) => unreachable!("keyed by kind"),
-            },
-        )
-    }
-
-    /// Vector field `field`'s row for the Put at `put_seq` of `chunk`, `None` when it has
-    /// none. Reads in place through the Engine's Projection cache; a miss reads only the
-    /// file's header and meta, never its rows. A present row's length is 4 times the chunk's
-    /// dimensions.
-    pub fn vector_row(
-        &self,
-        chunk: &ProjectionChunk,
-        field: u16,
-        put_seq: u64,
-    ) -> Result<Option<VectorRowBuf>, DerivedError> {
-        if !chunk.vector_fields.contains(&field) {
-            return Ok(None);
-        }
-        self.row(
-            chunk,
-            1,
-            field,
-            &chunk.vector_path(field),
-            |file, _| {
-                let index = VectorIndex::read(file.len(), |at, buf| file.read_at(at, buf))?;
-                Ok(ProjectionIndex::Vector(index))
-            },
-            |index, read| match index {
-                ProjectionIndex::Vector(i) => i.row(put_seq, read),
-                ProjectionIndex::Field(_) => unreachable!("keyed by kind"),
-            },
+            |index, read| index.row(put_seq, read),
         )
     }
 
@@ -130,7 +97,6 @@ impl DerivedFiles {
     fn row<T>(
         &self,
         chunk: &ProjectionChunk,
-        kind: u64,
         field: u16,
         rel: &str,
         load: impl Fn(&dyn FsFile, usize) -> Result<ProjectionIndex, RowError<FsError>>,
@@ -142,11 +108,11 @@ impl DerivedFiles {
         let shared = self.shared.upgrade().ok_or(DerivedError::Closed)?;
         let (cache, tag, granule) = shared.projection_cache();
         // A rebuild of the same Seqs is another file: its generation (a Segment id, far below
-        // 2^47) shares the last word with the kind and field.
+        // 2^47) shares the last word with the field.
         let key = (
             tag,
             chunk.first_seq,
-            chunk.generation << 17 | kind << 16 | u64::from(field),
+            chunk.generation << 17 | u64::from(field),
         );
         let path = self.root.join(rel);
         let file = self.fs.open(&path)?;
@@ -155,15 +121,8 @@ impl DerivedFiles {
                 RowError::Read(e) => DerivedError::from(e),
                 RowError::Format(e) => corrupt(&path, e),
             })?;
-            let (first_seq, last_seq, field_id, first_put_seq) = match &index {
-                ProjectionIndex::Field(i) => {
-                    (i.header.first_seq, i.last_seq, i.field_id, i.first_put_seq)
-                }
-                ProjectionIndex::Vector(i) => {
-                    (i.header.first_seq, i.last_seq, i.field_id, i.first_put_seq)
-                }
-            };
-            if (first_seq, last_seq, field_id, first_put_seq)
+            let i = &index;
+            if (i.header.first_seq, i.last_seq, i.field_id, i.first_put_seq)
                 != (chunk.first_seq, chunk.last_seq, field, chunk.first_put_seq)
             {
                 return Err(corrupt(
@@ -176,7 +135,7 @@ impl DerivedFiles {
         let mut index = cache.get_or_load(&key, load)?;
         // Keyed by first_seq alone to keep keys small: another chunk from the same Seq is
         // another file.
-        if index.last_seq() != chunk.last_seq {
+        if index.last_seq != chunk.last_seq {
             cache.retain(|k| *k != key);
             index = cache.get_or_load(&key, load)?;
         }
@@ -195,27 +154,6 @@ impl DerivedFiles {
                 Err(corrupt(&path, e))
             }
         }
-    }
-
-    /// Vector field `field`'s raw rows over `chunk`, `None` when no Put of the chunk has it.
-    pub fn vectors(
-        &self,
-        chunk: &ProjectionChunk,
-        field: u16,
-    ) -> Result<Option<VectorProjection>, DerivedError> {
-        if !chunk.vector_fields.contains(&field) {
-            return Ok(None);
-        }
-        let (path, buf) = self.read_all(&chunk.vector_path(field))?;
-        let v = VectorProjection::decode(&buf).map_err(|e| corrupt(&path, e))?;
-        let range = (v.header.first_seq, v.last_seq, v.field_id, v.first_put_seq);
-        if range != (chunk.first_seq, chunk.last_seq, field, chunk.first_put_seq) {
-            return Err(corrupt(
-                &path,
-                FormatError::Malformed("names another chunk or field"),
-            ));
-        }
-        Ok(Some(v))
     }
 
     /// Opens a Rowset the manifest lists, checking it is the one listed.

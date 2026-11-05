@@ -363,11 +363,9 @@ pub struct VectorConfig {
     /// it, so a few outliers do not widen every step. In `[0, 0.5)`.
     pub sq8_clip_fraction: f64,
     /// A filtered vector search compares the raw vectors of every match exactly when the
-    /// filter matches at most this many DocKeys, instead of probing lists.
+    /// filter matches at most this many DocKeys, instead of probing lists: one Put read
+    /// through the block cache per match.
     pub exact_filter_max_docs: u32,
-    /// ...and when the raw-vector Projection chunks those matches fall in decode within this
-    /// many bytes per query; otherwise the search probes lists with the filter applied.
-    pub exact_filter_max_decode_bytes: u64,
 }
 
 impl Default for VectorConfig {
@@ -381,7 +379,6 @@ impl Default for VectorConfig {
             kmeans_iterations: 10,
             sq8_clip_fraction: 0.001,
             exact_filter_max_docs: 4096,
-            exact_filter_max_decode_bytes: 64 * MIB,
         }
     }
 }
@@ -804,10 +801,6 @@ impl EngineConfig {
             || "must be at least vector.ivf_list_count".into(),
         )?;
         positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
-        positive(
-            vec.exact_filter_max_decode_bytes,
-            "vector.exact_filter_max_decode_bytes",
-        )?;
         require(
             (0.0..0.5).contains(&vec.sq8_clip_fraction),
             "vector.sq8_clip_fraction",

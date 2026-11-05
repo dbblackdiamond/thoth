@@ -94,7 +94,7 @@ _Avoid_: Memtable, buffer, unindexed tail (that is a different, looser notion)
 ### Derived state
 
 **Projection**:
-An asynchronous, rebuildable columnar copy of a field (including raw vectors) built from the Canonical log.
+An asynchronous, rebuildable columnar copy of a payload field built from the Canonical log. Raw vectors have none: their readers read the Packs (ADR-0008).
 _Avoid_: Forward index, docvalues (as a synonym), cache
 
 **PK directory**:
@@ -122,7 +122,7 @@ One indexable interpretation of one field: `(field, index kind, definition hash)
 _Avoid_: Index (when the generation is meant), mapping
 
 **Backfill**:
-Building a new or changed Index definition over existing Rowsets from Projections, while the previous definition keeps serving.
+Building a new or changed Index definition over existing Rowsets, from Projections (a vector definition: from the Packs), while the previous definition keeps serving.
 
 **Schema**:
 A Shard's active fields and registered Index definitions, kept in its manifest.

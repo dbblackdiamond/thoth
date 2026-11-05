@@ -13,7 +13,7 @@ use crate::telemetry::POOL_BYTES;
 use std::path::Path;
 use thoth_format::{
     BlockDirectory, BlockHeader, DocKey, FieldIndex, FormatError, InlineVector, LogRecord,
-    PayloadEncoding, RecordBody, VectorIndex,
+    PayloadEncoding, RecordBody,
 };
 
 /// One committed Put as `get` returns it.
@@ -38,41 +38,18 @@ impl HeapBytes for PackDirectory {
     }
 }
 
-/// A verified Projection's index, cached for positioned row reads.
-pub(crate) enum ProjectionIndex {
-    Field(FieldIndex),
-    Vector(VectorIndex),
-}
-
-impl ProjectionIndex {
-    pub fn last_seq(&self) -> u64 {
-        match self {
-            ProjectionIndex::Field(i) => i.last_seq,
-            ProjectionIndex::Vector(i) => i.last_seq,
-        }
-    }
-
-    pub fn file_len(&self) -> u64 {
-        match self {
-            ProjectionIndex::Field(i) => i.file_len(),
-            ProjectionIndex::Vector(i) => i.file_len(),
-        }
-    }
-}
+/// A verified field Projection's index, cached for positioned row reads.
+pub(crate) type ProjectionIndex = FieldIndex;
 
 impl HeapBytes for Box<ProjectionIndex> {
     /// The box and each buffer the index holds.
     fn heap_bytes(&self) -> u64 {
-        let buffers: u64 = match &**self {
-            ProjectionIndex::Field(i) => i.heap_buffers().into_iter().map(allocated).sum(),
-            ProjectionIndex::Vector(i) => i.heap_buffers().into_iter().map(allocated).sum(),
-        };
+        let buffers: u64 = self.heap_buffers().into_iter().map(allocated).sum();
         allocated(std::mem::size_of::<ProjectionIndex>()) + buffers
     }
 }
 
-/// Keys the Projection cache: `(cache tag, chunk first_seq, generation << 17 | kind << 16 |
-/// field id)`, kind 0 for a field Projection and 1 for a vector one.
+/// Keys the Projection cache: `(cache tag, chunk first_seq, generation << 17 | field id)`.
 pub(crate) type ProjectionKey = (u64, u64, u64);
 
 impl HeapBytes for Box<dyn FsFile> {
