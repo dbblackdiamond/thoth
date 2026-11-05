@@ -9,7 +9,8 @@
 #
 # Usage, from the repository root: thoth-bench/scripts/soak-profile.sh OUT [DOCS] [EXTRA.yaml]
 # EXTRA.yaml's lines are added to the workload config (e.g. thoth-bench/config/soak-no-reads.yaml).
-# CONFIG=path overrides the engine config (default thoth-bench/config/default.yaml).
+# CONFIG=path overrides the engine config (default thoth-bench/config/default.yaml; at 1M DOCS
+# use thoth-bench/config/soak-1m.yaml).
 # OUT must be on the disk to measure (not tmpfs). perf needs kernel.perf_event_paranoid <= 1.
 set -uo pipefail
 out=${1:?usage: soak-profile.sh OUT [DOCS] [EXTRA.yaml]}

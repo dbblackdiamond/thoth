@@ -373,7 +373,7 @@ impl Default for VectorConfig {
     fn default() -> Self {
         Self {
             ivf_list_count: 256,
-            nprobe: 16,
+            nprobe: 24,
             rerank_factor: 4,
             // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
             training_sample_vectors: 8192,

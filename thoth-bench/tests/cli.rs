@@ -60,6 +60,7 @@ fn the_shipped_gate_budgets_load() {
     for (file, budget) in [
         ("gate-512m.yaml", 536870912u64),
         ("gate-4g.yaml", 4294967296),
+        ("soak-1m.yaml", 1073741824),
     ] {
         let path = format!("{}/config/{file}", env!("CARGO_MANIFEST_DIR"));
         let config =
