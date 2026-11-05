@@ -111,7 +111,9 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
   passes. Quarters of documents, not of ticks, so a throttled ingest is judged at the same N,
   counted from the documents at which the data dir first outgrew physical RAM (the CSV's
   `data_bytes`; from 0 if it never did): gets moving from the page cache to the disk is a step,
-  not growth with N.
+  not growth with N;
+- the same of the per-tick search p99 (every query kind together), with
+  `criteria.max_search_p99_growth` and `criteria.search_p99_floor_s` (thoth-ng-3a1).
 
 The commit p99 (per tick, of each writer's appends) is reported, not judged: compare it, and the
 stall, across `shards` (thoth-ng-ds2.16).
@@ -142,6 +144,8 @@ criteria:
   max_slope_fraction: 0.05
   max_get_p99_growth: 2.0
   get_p99_floor_s: 0.001
+  max_search_p99_growth: 2.0
+  search_p99_floor_s: 0.001
 ```
 
 Run the gate at each budget, in release mode, on an empty data directory:
@@ -163,7 +167,8 @@ one fjall Database and journal) and compare `commit_p99_s` and `pk_stall_seconds
 
 The CSV starts with tick 0, the resident baseline, then one row per `tick_interval` (during
 ingest and while the indexes catch up): progress,
-`pk_stall_seconds`, the per-tick p99 of gets, searches and commits, `resident_bytes`,
+`pk_stall_seconds`, the per-tick p99 of gets, searches and commits (and of each query kind,
+`search_<kind>_p99_s` for `text`, `vector`, `hybrid` and `filter`, after `data_bytes`), `resident_bytes`,
 `harness_bytes`, `engine_resident_bytes`, `unaccounted_bytes` (negative while pools hold
 reservations not yet touched), and every pool's bytes and budget. Then where the time and the
 bytes go, as rates over the tick:

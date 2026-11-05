@@ -1,6 +1,6 @@
 //! The soak gate's pass criteria on hand-made tick samples: correctness counters, the stall,
 //! pools and engine memory under their caps, near-zero slope of the reservation pools
-//! and of memory no pool accounts for, and a flat `get` p99.
+//! and of memory no pool accounts for, and a flat `get` and search p99.
 use thoth_bench::soak::{Report, Sample};
 use thoth_engine::config::Pool;
 
@@ -26,6 +26,7 @@ fn flat() -> Report {
                 engine_resident: 1100,
                 pools: pools.clone(),
                 get_p99: Some(0.001),
+                search_p99: Some(0.1),
                 data_bytes: 0,
             })
             .collect(),
@@ -234,6 +235,55 @@ fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
     // Ticks without gets carry no p99 and are left out.
     let mut r = flat();
     r.samples.iter_mut().for_each(|s| s.get_p99 = None);
+    assert!(r.gate_failures().is_empty());
+}
+
+#[test]
+fn a_search_p99_that_grows_with_n_fails_like_a_get_p99() {
+    // The get check's quarters and ratio: 0.1 to 0.3 s fails, 0.1 to 0.15 s passes.
+    for (end, fails) in [(0.3, true), (0.15, false)] {
+        let mut r = flat();
+        for (i, s) in r.samples.iter_mut().enumerate() {
+            s.search_p99 = Some(if i < 15 { 0.1 } else { end });
+        }
+        assert_eq!(
+            !r.gate_failures().is_empty(),
+            fails,
+            "{end}: {:?}",
+            r.gate_failures()
+        );
+    }
+    let mut r = flat();
+    for (i, s) in r.samples.iter_mut().enumerate() {
+        s.search_p99 = Some(if i < 15 { 0.1 } else { 0.3 });
+    }
+    fails_with(&r, "search p99 grew from 0.100000 s to 0.300000 s");
+    // Counted from where the data outgrew RAM (past 40 docs): the step there passes.
+    let mut r = Report {
+        ram_bytes: 400,
+        ..flat()
+    };
+    for s in &mut r.samples {
+        s.data_bytes = 10 * s.docs;
+        s.search_p99 = Some(if s.docs <= 40 { 0.05 } else { 0.3 });
+    }
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // Its own ratio and floor: a 5x limit passes the growth above, a 4 s floor a 2 s end.
+    let mut r = flat();
+    for (i, s) in r.samples.iter_mut().enumerate() {
+        s.search_p99 = Some(if i < 15 { 0.1 } else { 0.3 });
+    }
+    r.criteria.max_search_p99_growth = 5.0;
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    r.samples
+        .iter_mut()
+        .skip(15)
+        .for_each(|s| s.search_p99 = Some(2.0));
+    r.criteria.search_p99_floor_s = 4.0;
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // Ticks without searches are left out.
+    let mut r = flat();
+    r.samples.iter_mut().for_each(|s| s.search_p99 = None);
     assert!(r.gate_failures().is_empty());
 }
 

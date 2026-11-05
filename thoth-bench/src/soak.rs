@@ -89,6 +89,10 @@ pub struct Criteria {
     /// A second-quarter `get` p99 below this many seconds counts as this much, so growth
     /// within sub-millisecond latencies does not fail the gate (thoth-ng-e5h).
     pub get_p99_floor_s: f64,
+    /// The same as `max_get_p99_growth`, of the per-tick search p99 (every query kind).
+    pub max_search_p99_growth: f64,
+    /// The same as `get_p99_floor_s`, of the search p99.
+    pub search_p99_floor_s: f64,
 }
 
 impl Default for Criteria {
@@ -98,6 +102,8 @@ impl Default for Criteria {
             max_slope_fraction: 0.05,
             max_get_p99_growth: 2.0,
             get_p99_floor_s: 0.001,
+            max_search_p99_growth: 2.0,
+            search_p99_floor_s: 0.001,
         }
     }
 }
@@ -166,6 +172,8 @@ pub struct Sample {
     pub pools: Vec<u64>,
     /// p99 of the `get`s since the previous tick; `None` without any.
     pub get_p99: Option<f64>,
+    /// p99 of the searches since the previous tick; `None` without any.
+    pub search_p99: Option<f64>,
     /// Bytes of the files under the data dir.
     pub data_bytes: u64,
 }
@@ -356,19 +364,31 @@ impl Report {
             .find(|s| self.ram_bytes > 0 && s.data_bytes > self.ram_bytes)
             .map_or(0, |s| s.docs);
         let at = |q: u64| from + (n - from) * q / 4;
-        let p99 = |lo: u64, hi: u64| -> Vec<f64> {
-            let docs = |s: &&Sample| s.docs > lo && s.docs <= hi;
-            self.samples
-                .iter()
-                .filter(docs)
-                .filter_map(|s| s.get_p99)
-                .collect()
-        };
-        let (base, end) = (p99(at(1), at(2)), p99(at(3), n));
-        if base.len() >= 2 && end.len() >= 2 {
-            let (base, end) = (median(base), median(end));
-            if end > self.criteria.max_get_p99_growth * base.max(self.criteria.get_p99_floor_s) {
-                out.push(format!("get p99 grew from {base:.6} s to {end:.6} s"));
+        let c = &self.criteria;
+        let get: fn(&Sample) -> Option<f64> = |s| s.get_p99;
+        for (name, p99_of, max_growth, floor) in [
+            ("get", get, c.max_get_p99_growth, c.get_p99_floor_s),
+            (
+                "search",
+                |s| s.search_p99,
+                c.max_search_p99_growth,
+                c.search_p99_floor_s,
+            ),
+        ] {
+            let p99 = |lo: u64, hi: u64| -> Vec<f64> {
+                let docs = |s: &&Sample| s.docs > lo && s.docs <= hi;
+                self.samples
+                    .iter()
+                    .filter(docs)
+                    .filter_map(p99_of)
+                    .collect()
+            };
+            let (base, end) = (p99(at(1), at(2)), p99(at(3), n));
+            if base.len() >= 2 && end.len() >= 2 {
+                let (base, end) = (median(base), median(end));
+                if end > max_growth * base.max(floor) {
+                    out.push(format!("{name} p99 grew from {base:.6} s to {end:.6} s"));
+                }
             }
         }
         out
@@ -538,6 +558,8 @@ struct Soak<'a> {
     n: Counters,
     get_lat: Window,
     search_lat: Window,
+    /// The same per query kind, in [`SEARCH_KINDS`] order.
+    kind_lat: [Window; 4],
     commit_lat: Window,
     started: Instant,
 }
@@ -664,7 +686,7 @@ impl Soak<'_> {
         out
     }
 
-    /// One query of kind `kind % 4` (BM25, ANN, hybrid, filter check) from state `x`.
+    /// One query of kind `kind % 4` ([`SEARCH_KINDS`]) from state `x`.
     fn search(&self, kind: u64, x: &mut u64, settled_run: bool) -> Result<(), String> {
         *x = splitmix(*x);
         let started = self.next_batch.load(Ordering::Relaxed).min(self.batches());
@@ -887,6 +909,7 @@ impl Soak<'_> {
             let since = Instant::now();
             self.search(kind, &mut x, false)?;
             self.search_lat.push(t, since);
+            self.kind_lat[(kind % 4) as usize].push(t, since);
             kind += 1;
         }
         Ok(())
@@ -1023,8 +1046,14 @@ fn csv_header() -> String {
     }
     cols.extend(THROTTLE_COLUMNS.map(String::from));
     cols.push("data_bytes".into());
+    for k in SEARCH_KINDS {
+        cols.push(format!("search_{k}_p99_s"));
+    }
     cols.join(",")
 }
+
+/// The soak's query kinds: BM25, ANN, both fused, and a filter check.
+const SEARCH_KINDS: [&str; 4] = ["text", "vector", "hybrid", "filter"];
 
 /// The ingest throttle over every Shard (ADR-0007): the largest lag, the Shards throttled, the
 /// lowest factor (1 unthrottled) and the total throttled time.
@@ -1311,6 +1340,7 @@ pub fn run(
         n: Counters::default(),
         get_lat: Window::new(c.get_threads),
         search_lat: Window::new(c.search_threads.max(1)),
+        kind_lat: std::array::from_fn(|_| Window::new(c.search_threads.max(1))),
         commit_lat: Window::new(c.ingest_threads),
         started,
     };
@@ -1375,11 +1405,15 @@ pub fn run(
         row.extend(throttle_row(&snap, c.shards));
         let data_bytes = dir_bytes(dir);
         row.push(data_bytes.to_string());
+        for w in &s.kind_lat {
+            row.push(w.drain_p99().unwrap_or(0.0).to_string());
+        }
         report.samples.push(Sample {
             docs,
             engine_resident,
             pools,
             get_p99,
+            search_p99,
             data_bytes,
         });
         writeln!(csv, "{}", row.join(",")).map_err(w)
