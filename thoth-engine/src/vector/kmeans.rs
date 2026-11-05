@@ -1,16 +1,16 @@
 //! Training a Codebook from a sample: k-means for the coarse centroids, the sample's range for
-//! SQ8. Seeded, so the same sample and version train the same Codebook.
-use thoth_format::l2_squared;
+//! SQ8. Seeded, so the same sample and version train the same Codebook, whatever the threads.
+use thoth_format::{l2_squared, Coarse};
 
 /// SplitMix64.
-pub(crate) struct Rng(u64);
+pub struct Rng(u64);
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
         Self(seed)
     }
 
-    pub fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -19,133 +19,251 @@ impl Rng {
     }
 
     /// Uniform enough below `n` for sampling (`n` is far below 2^64).
-    pub fn below(&mut self, n: u64) -> u64 {
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
 
-/// Fixed-size uniform sample of a stream of rows (Algorithm R).
-pub(crate) struct Reservoir {
+/// Sampled rows, each kept as 8-bit codes over its own range: value `min + code × step`, in
+/// f64. A quarter of f32's bytes, so thousands of lists train within one worker share
+/// (thoth-ng-7oh); a value is off by at most half a step, 1/510 of its row's range.
+pub struct Rows {
     pub dims: usize,
+    codes: Vec<u8>,
+    /// `(min, step)` per row.
+    ranges: Vec<(f32, f32)>,
+}
+
+impl Rows {
+    pub fn new(dims: usize) -> Self {
+        Self {
+            dims,
+            codes: Vec::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    /// Bytes `rows` rows of `dims` take.
+    pub fn bytes(rows: usize, dims: usize) -> u64 {
+        (rows * (dims + 8)) as u64
+    }
+
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// Appends a row of finite values.
+    pub fn push(&mut self, row: &[f32]) {
+        self.codes.resize(self.codes.len() + self.dims, 0);
+        self.ranges.push((0.0, 0.0));
+        self.set(self.len() - 1, row);
+    }
+
+    /// Replaces row `i` with a row of finite values.
+    pub fn set(&mut self, i: usize, row: &[f32]) {
+        let min = row.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        // In f64, so a range spanning most of f32 still has a finite step.
+        let step = ((f64::from(max) - f64::from(min)) / 255.0) as f32;
+        for (c, x) in self.codes[i * self.dims..][..self.dims].iter_mut().zip(row) {
+            *c = if step > 0.0 {
+                ((f64::from(*x) - f64::from(min)) / f64::from(step)).round() as u8
+            } else {
+                0
+            };
+        }
+        self.ranges[i] = (min, step);
+    }
+
+    /// Row `i`'s value at dimension `d`.
+    pub fn value(&self, i: usize, d: usize) -> f32 {
+        let (min, step) = self.ranges[i];
+        let c = self.codes[i * self.dims + d];
+        // Clamped: a step rounded up must not take the top code past f32's range.
+        (f64::from(min) + f64::from(c) * f64::from(step))
+            .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+    }
+
+    /// Writes row `i` into `out`.
+    pub fn row(&self, i: usize, out: &mut [f32]) {
+        for (d, o) in out.iter_mut().enumerate() {
+            *o = self.value(i, d);
+        }
+    }
+}
+
+/// Fixed-size uniform sample of a stream of rows (Algorithm R).
+pub struct Reservoir {
     pub capacity: usize,
-    pub rows: Vec<f32>,
+    pub rows: Rows,
     pub seen: u64,
 }
 
 impl Reservoir {
     pub fn offer(&mut self, row: &[f32], rng: &mut Rng) {
         self.seen += 1;
-        if self.rows.len() < self.capacity * self.dims {
-            self.rows.extend_from_slice(row);
+        if self.rows.len() < self.capacity {
+            self.rows.push(row);
             return;
         }
         let j = rng.below(self.seen) as usize;
         if j < self.capacity {
-            self.rows[j * self.dims..(j + 1) * self.dims].copy_from_slice(row);
+            self.rows.set(j, row);
         }
     }
 }
 
-/// Bytes [`kmeans`] holds besides the sample: centroids, sums, assignments and distances.
-pub(crate) fn kmeans_bytes(rows: usize, dims: usize, nlist: usize) -> u64 {
-    (nlist * dims * (4 + 8) + rows * (4 + 4 + 8)) as u64
+/// Bytes training holds: the sample; k-means' centroids and their groups, per row its list,
+/// distance and place in the order by list, per list its start, and each thread's row; and
+/// one column for the SQ8 range.
+pub fn training_bytes(rows: usize, dims: usize, nlist: usize, threads: usize) -> u64 {
+    Rows::bytes(rows, dims)
+        + (Coarse::bytes(nlist, dims) + rows * 16 + nlist * 8 + (threads + 1) * dims * 12) as u64
 }
 
-/// Lloyd's k-means over `sample` (rows of `dims`) from `nlist` distinct sample rows. A list left
-/// empty takes the row farthest from its centroid. Stops after `iterations` rounds or once no
-/// row changes list. Needs at least `nlist` rows.
-pub(crate) fn kmeans(
-    sample: &[f32],
-    dims: usize,
+/// Lloyd's k-means over `sample` from `nlist` distinct sample rows, its assignment step on
+/// `threads` threads through [`Coarse::assign`] (grouped from `GROUPED_LISTS` lists, so
+/// approximate there). A list left empty takes the row farthest from its centroid. Stops after
+/// `iterations` rounds or once no row changes list. Needs at least `nlist` rows.
+pub fn kmeans(
+    sample: &Rows,
     nlist: usize,
     iterations: u32,
     rng: &mut Rng,
+    threads: usize,
 ) -> Vec<f32> {
-    let n = sample.len() / dims;
+    let (n, dims) = (sample.len(), sample.dims);
     assert!(n >= nlist && nlist > 0, "{n} rows for {nlist} lists");
-    let row = |i: usize| &sample[i * dims..(i + 1) * dims];
-    let mut order: Vec<usize> = (0..n).collect();
+    let mut order: Vec<u32> = (0..n as u32).collect();
     for i in 0..nlist {
         let j = i + rng.below((n - i) as u64) as usize;
         order.swap(i, j);
     }
-    let mut centroids: Vec<f32> = order[..nlist]
-        .iter()
-        .flat_map(|&i| row(i))
-        .copied()
-        .collect();
-    drop(order);
+    let mut centroids = vec![0f32; nlist * dims];
+    for (c, &i) in centroids.chunks_exact_mut(dims).zip(&order) {
+        sample.row(i as usize, c);
+    }
     let mut assign = vec![u32::MAX; n];
     let mut dist = vec![0f32; n];
-    let mut sums = vec![0f64; nlist * dims];
-    let mut counts = vec![0u32; nlist];
+    let mut starts = vec![0u32; nlist + 1];
+    let (mut sum, mut row) = (vec![0f64; dims], vec![0f32; dims]);
     for _ in 0..iterations {
-        let mut moved = false;
-        for i in 0..n {
-            let (l, d) = nearest(&centroids, dims, row(i));
-            moved |= assign[i] != l;
-            assign[i] = l;
-            dist[i] = d;
-        }
+        let coarse = Coarse::new(centroids, dims);
+        let moved = assign_rows(sample, &coarse, &mut assign, &mut dist, threads);
+        centroids = coarse.into_centroids();
         if !moved {
             break;
         }
-        sums.fill(0.0);
-        counts.fill(0);
-        for (i, &l) in assign.iter().enumerate() {
-            let l = l as usize;
-            counts[l] += 1;
-            for (s, x) in sums[l * dims..(l + 1) * dims].iter_mut().zip(row(i)) {
-                *s += f64::from(*x);
-            }
+        // Rows by list, ascending within one: a counting sort into `order`.
+        starts.fill(0);
+        for &l in &assign {
+            starts[l as usize + 1] += 1;
         }
         for l in 0..nlist {
+            starts[l + 1] += starts[l];
+        }
+        for (i, &l) in assign.iter().enumerate() {
+            order[starts[l as usize] as usize] = i as u32;
+            starts[l as usize] += 1;
+        }
+        // `starts[l]` now ends list `l`.
+        let mut start = 0;
+        for l in 0..nlist {
+            let rows = &order[start..starts[l] as usize];
+            start = starts[l] as usize;
             let c = &mut centroids[l * dims..(l + 1) * dims];
-            if counts[l] > 0 {
-                for (c, s) in c.iter_mut().zip(&sums[l * dims..(l + 1) * dims]) {
-                    *c = (s / f64::from(counts[l])) as f32;
-                }
-            } else {
+            if rows.is_empty() {
                 let far = (0..n).max_by(|a, b| dist[*a].total_cmp(&dist[*b])).unwrap();
-                c.copy_from_slice(row(far));
+                sample.row(far, c);
                 // Not taken again this round. Its assignment stays stale, so the next round
                 // sees it move and recomputes every centroid.
                 dist[far] = 0.0;
+                continue;
+            }
+            sum.fill(0.0);
+            for &i in rows {
+                sample.row(i as usize, &mut row);
+                for (s, x) in sum.iter_mut().zip(&row) {
+                    *s += f64::from(*x);
+                }
+            }
+            for (c, s) in c.iter_mut().zip(&sum) {
+                *c = (s / rows.len() as f64) as f32;
             }
         }
     }
     centroids
 }
 
-fn nearest(centroids: &[f32], dims: usize, v: &[f32]) -> (u32, f32) {
-    let mut best = (0, f32::INFINITY);
-    for (l, c) in centroids.chunks_exact(dims).enumerate() {
-        let d = l2_squared(v, c);
-        if d < best.1 {
-            best = (l as u32, d);
-        }
-    }
-    best
+/// Assigns every row to its list and distance on `threads` threads, each over a contiguous
+/// run of rows; true if any row changed list.
+fn assign_rows(
+    sample: &Rows,
+    coarse: &Coarse,
+    assign: &mut [u32],
+    dist: &mut [f32],
+    threads: usize,
+) -> bool {
+    let chunk = assign.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|s| {
+        let runs: Vec<_> = assign
+            .chunks_mut(chunk)
+            .zip(dist.chunks_mut(chunk))
+            .enumerate()
+            .map(|(t, (assign, dist))| {
+                s.spawn(move || {
+                    let mut row = vec![0f32; sample.dims];
+                    let mut moved = false;
+                    for (j, (a, d)) in assign.iter_mut().zip(dist).enumerate() {
+                        sample.row(t * chunk + j, &mut row);
+                        let l = coarse.assign(&row, true);
+                        moved |= *a != l;
+                        *a = l;
+                        *d = l2_squared(&row, coarse.centroid(l));
+                    }
+                    moved
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .map(|r| r.join().expect("a k-means thread panicked"))
+            .fold(false, |a, b| a | b)
+    })
 }
 
-/// Per-dimension minimum and SQ8 step over a sample of finite rows: 256 levels span each
-/// dimension's range between the `clip` and `1 - clip` quantiles, so a few outliers do not
-/// widen every step (they quantize to the range's ends). The width is computed in f64, so a
-/// range spanning most of f32 still yields a finite step.
-pub(crate) fn sq8_range(sample: &[f32], dims: usize, clip: f64) -> (Vec<f32>, Vec<f32>) {
-    let n = sample.len() / dims;
+/// Per-dimension minimum and SQ8 step over `n` sampled rows of finite values, `value(row,
+/// dim)`: 256 levels span each dimension's range between the `clip` and `1 - clip`
+/// quantiles, so a few outliers do not widen every step (they quantize to the range's ends).
+/// The width is computed in f64, so a range spanning most of f32 still yields a finite step.
+pub fn sq8_range(
+    n: usize,
+    dims: usize,
+    clip: f64,
+    value: impl Fn(usize, usize) -> f32,
+) -> (Vec<f32>, Vec<f32>) {
     let cut = ((n.saturating_sub(1)) as f64 * clip) as usize;
     let mut column = Vec::with_capacity(n);
     let (mut lo, mut step) = (Vec::with_capacity(dims), Vec::with_capacity(dims));
     for d in 0..dims {
         column.clear();
-        column.extend(sample.chunks_exact(dims).map(|row| row[d]));
+        column.extend((0..n).map(|i| value(i, d)));
         let l = *column.select_nth_unstable_by(cut, f32::total_cmp).1;
         let h = *column.select_nth_unstable_by(n - 1 - cut, f32::total_cmp).1;
         lo.push(l);
         step.push(((f64::from(h) - f64::from(l)) / 255.0) as f32);
     }
     (lo, step)
+}
+
+#[cfg(test)]
+pub(super) fn rows(flat: &[f32], dims: usize) -> Rows {
+    let mut r = Rows::new(dims);
+    flat.chunks_exact(dims).for_each(|row| r.push(row));
+    r
 }
 
 #[cfg(test)]
@@ -161,7 +279,7 @@ mod tests {
             let c = centers[i % 3];
             sample.extend([c[0] + (rng.below(100) as f32) / 100.0, c[1]]);
         }
-        let mut c = kmeans(&sample, 2, 3, 20, &mut rng);
+        let mut c = kmeans(&rows(&sample, 2), 3, 20, &mut rng, 2);
         let mut found: Vec<(i32, i32)> = c
             .chunks_exact(2)
             .map(|p| ((p[0] / 10.0).round() as i32, (p[1] / 10.0).round() as i32))
@@ -170,7 +288,7 @@ mod tests {
         assert_eq!(found, vec![(0, 0), (0, 10), (10, 0)], "{c:?}");
         // Four lists over three distinct points: a list never stays empty.
         let dup: Vec<f32> = [[1.0f32, 1.0], [2.0, 2.0], [3.0, 3.0], [3.0, 3.0]].concat();
-        c = kmeans(&dup, 2, 4, 5, &mut rng);
+        c = kmeans(&rows(&dup, 2), 4, 5, &mut rng, 3);
         assert_eq!(c.len(), 8);
         assert!(c.iter().all(|x| x.is_finite()));
     }
@@ -179,16 +297,15 @@ mod tests {
     fn a_reservoir_keeps_a_uniform_sample_of_fixed_size() {
         let mut rng = Rng::new(7);
         let mut r = Reservoir {
-            dims: 1,
             capacity: 100,
-            rows: Vec::new(),
+            rows: Rows::new(1),
             seen: 0,
         };
         for i in 0..10_000 {
             r.offer(&[i as f32], &mut rng);
         }
         assert_eq!((r.rows.len(), r.seen), (100, 10_000));
-        let late = r.rows.iter().filter(|x| **x >= 5000.0).count();
+        let late = (0..100).filter(|&i| r.rows.value(i, 0) >= 5000.0).count();
         assert!(
             (30..=70).contains(&late),
             "{late} of 100 from the second half"
@@ -206,7 +323,7 @@ mod more_tests {
         let mut sample = vec![0.0f32; 2 * 100];
         sample.extend([100.0, 0.0, 0.0, 100.0]);
         let mut rng = Rng::new(5);
-        let c = kmeans(&sample, 2, 3, 10, &mut rng);
+        let c = kmeans(&rows(&sample, 2), 3, 10, &mut rng, 1);
         let mut found: Vec<(i32, i32)> = c
             .chunks_exact(2)
             .map(|p| (p[0].round() as i32, p[1].round() as i32))
@@ -220,19 +337,60 @@ mod more_tests {
     }
 
     #[test]
+    fn sampled_rows_keep_each_value_within_half_a_step_of_their_range() {
+        let mut rng = Rng::new(3);
+        let row: Vec<f32> = (0..1000).map(|_| rng.below(1 << 20) as f32 - 3e5).collect();
+        let r = rows(&row, 1000);
+        let (lo, hi) = (-3e5f32, 1048576.0 - 3e5);
+        for (d, x) in row.iter().enumerate() {
+            assert!((r.value(0, d) - x).abs() <= (hi - lo) / 510.0 * 1.01, "{d}");
+        }
+        // A constant row is exact; a row spanning f32 stays finite at both ends.
+        let r = rows(&[2.5, 2.5, -f32::MAX, f32::MAX], 2);
+        assert_eq!((r.value(0, 0), r.value(0, 1)), (2.5, 2.5));
+        assert_eq!((r.value(1, 0), r.value(1, 1)), (-f32::MAX, f32::MAX));
+    }
+
+    #[test]
+    fn four_thousand_lists_of_1024_dims_train_within_one_default_share() {
+        // 12 rows per list: at matched codes scanned, 8 to 16 rows per list recalled as well
+        // as 32 on the soak's vectors (thoth-ng-7oh).
+        let share = crate::config::EngineConfig::default()
+            .memory
+            .index_build_worker_bytes;
+        let needed = training_bytes(12 * 4096, 1024, 4096, 13);
+        assert!(needed <= share, "{needed} > {share}");
+    }
+
+    #[test]
+    fn kmeans_trains_the_same_centroids_whatever_the_threads() {
+        // 1,024 lists: assignment goes through groups.
+        let (dims, nlist) = (8, 1024);
+        let mut rng = Rng::new(9);
+        let flat: Vec<f32> = (0..4 * nlist * dims)
+            .map(|_| rng.below(1000) as f32)
+            .collect();
+        let sample = rows(&flat, dims);
+        let train = |threads| kmeans(&sample, nlist, 3, &mut Rng::new(4), threads);
+        let one = train(1);
+        assert_eq!(one, train(5));
+        assert!(one.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
     fn sq8_spans_256_levels_between_the_clip_quantiles() {
         let col: Vec<f32> = (0..=255).map(|x| x as f32).collect();
-        let (lo, step) = sq8_range(&col, 1, 0.0);
+        let (lo, step) = sq8_range(col.len(), 1, 0.0, |i, _| col[i]);
         assert_eq!((lo[0], step[0]), (0.0, 1.0));
         // One far outlier among 1,001 values: clipping 0.1% at each end drops one value at
         // each end, the outlier with it, so the step stays near 1.
         let mut col: Vec<f32> = (0..1000).map(|x| x as f32 * 0.255).collect();
         col.push(1e30);
-        let (lo, step) = sq8_range(&col, 1, 0.001);
+        let (lo, step) = sq8_range(col.len(), 1, 0.001, |i, _| col[i]);
         assert_eq!(lo[0], 0.255);
         assert!((0.99..1.0).contains(&step[0]), "{}", step[0]);
         // Finite values spanning most of f32 give a finite step.
-        let (lo, step) = sq8_range(&[-3e38, 3e38], 1, 0.001);
+        let (lo, step) = sq8_range(2, 1, 0.001, |i, _| [-3e38, 3e38][i]);
         assert!(lo[0].is_finite() && step[0].is_finite() && step[0] > 0.0);
     }
 }
@@ -272,7 +430,7 @@ mod partition_tests {
             .map(|v| metric.prepare(v).unwrap().into_owned())
             .collect();
         let sample: Vec<f32> = prepared.iter().flatten().copied().collect();
-        let centroids = kmeans(&sample, dims, nlist, 20, &mut rng);
+        let centroids = kmeans(&rows(&sample, dims), nlist, 20, &mut rng, 2);
         let header = FileHeader {
             tenant_id: 1,
             collection_id: 1,
@@ -318,7 +476,8 @@ mod partition_tests {
     }
 
     /// 4,000 16-dim Gaussian vectors with norms in 0.2..3, unclustered, so every metric is at
-    /// its hardest. Measured (seeded): L2 0.736, cosine 0.700, inner product 0.628. For inner
+    /// its hardest. Measured (seeded): L2 0.732, cosine 0.686, inner product 0.608 (0.736,
+    /// 0.700, 0.628 when the sample was f32, before thoth-ng-7oh's 8-bit rows). For inner
     /// product, assigning lists by L2 cells instead of `-v·c` measured the same over six seeds
     /// (0.653 against 0.659 mean recall, one list of a third of the vectors against empty
     /// lists), as did MIPS-to-L2 augmentation (0.624) and radius-bound probing (0.656); plain

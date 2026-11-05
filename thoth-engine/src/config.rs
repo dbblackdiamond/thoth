@@ -356,7 +356,9 @@ pub struct VectorConfig {
     pub nprobe: u32,
     /// Candidates reranked against raw vectors, as a multiple of top-k.
     pub rerank_factor: u32,
-    /// Vectors sampled from the Projections to train a Codebook; at least `ivf_list_count`.
+    /// Vectors sampled from the Packs to train a Codebook; at least `ivf_list_count`. Each
+    /// takes `dims + 8` bytes of the training's worker share (an 8-bit code per value). 8 to
+    /// 16 per list recalled as well as 32 at matched codes scanned (thoth-ng-7oh).
     pub training_sample_vectors: u32,
     /// Lloyd iterations of k-means when training a Codebook (fewer once assignments settle).
     pub kmeans_iterations: u32,
