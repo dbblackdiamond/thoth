@@ -21,7 +21,7 @@ fn seal_config() -> EngineConfig {
 }
 
 /// The real filesystem without real syncs, which can hold one named crash point until released
-/// and fail the sync of staged Packs.
+/// and fail the sync of staged block directories.
 #[derive(Default)]
 struct HookFs {
     pause_at: Mutex<Option<&'static str>>,
@@ -92,7 +92,7 @@ impl FsFile for HookFile {
             .as_ref()
             .is_some_and(|f| f.load(Ordering::SeqCst))
         {
-            return Err(std::io::Error::other("injected sync failure of a staged Pack").into());
+            return Err(std::io::Error::other("injected sync failure of a staged .dir").into());
         }
         Ok(())
     }
@@ -103,7 +103,7 @@ impl FsFile for HookFile {
 
 impl Fs for HookFs {
     fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        let staged_pack = path.to_string_lossy().ends_with(".pack.tmp");
+        let staged_pack = path.to_string_lossy().ends_with(".dir.tmp");
         Ok(Box::new(HookFile {
             inner: unsynced_fs().create(path)?,
             fail_sync: staged_pack.then(|| self.fail_pack_sync.clone()),
@@ -358,6 +358,35 @@ fn a_rotation_cut_between_its_renames_is_rolled_back() {
     assert!(!h.active_log().exists() && sealing_log(&h).exists());
     check_recovered(&h, fs, acked, "rolled back");
     assert!(h.active_log().exists());
+}
+
+#[test]
+fn a_footer_left_on_the_sealing_log_is_cut_and_the_log_sealed_again() {
+    use thoth_format::SealFooter;
+    let h = harness_with(seal_config());
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    // The seal appended and synced the footer in place, then the power went.
+    fault.arm_crash_point("seal.pack_synced");
+    let acked = run_until_failure(&h, fault.clone(), 100);
+    assert!(fault.crashed());
+    let fs = fault.recover();
+    let log = std::fs::read(sealing_log(&h)).unwrap();
+    SealFooter::decode(&log).expect("the footer is on the sealing log");
+    check_recovered(&h, fs, acked, "footer on the sealing log");
+}
+
+#[test]
+fn a_log_renamed_into_place_but_still_under_its_sealing_name_is_adopted_once() {
+    let h = harness_with(seal_config());
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    // `segments/` is synced after the rename, `docs/` is not: the fs keeps both names.
+    fault.arm_crash_point("seal.segments_synced");
+    let acked = run_until_failure(&h, fault.clone(), 100);
+    assert!(fault.crashed());
+    let fs = fault.recover();
+    assert!(sealing_log(&h).exists());
+    assert!(h.segments().join("doc-000001.pack").exists());
+    check_recovered(&h, fs, acked, "both names");
 }
 
 /// Runs independent cases on a few threads: each mostly waits on fjall's real syncs.

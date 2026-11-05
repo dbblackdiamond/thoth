@@ -112,6 +112,11 @@ impl BlockHeader {
     }
 }
 
+/// Header codec id of an unblocked Pack, `FileHeader | frame* | SealFooter`: the active log's
+/// frames as the writer appended them, with no block headers, sealed in place. Its blocks are
+/// runs of whole frames that exist only as `.dir` entries, and every frame carries its own CRCs.
+pub const FRAMES_LAYOUT: u8 = 3;
+
 /// `put_seq` sentinel meaning "no Put": Seq 0 is never assigned. A Pack with no Put has
 /// `min_put_seq == max_put_seq == NO_PUT_SEQ`; a block with no Put has `first_put_seq ==
 /// NO_PUT_SEQ` and is not listed in the block directory.

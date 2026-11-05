@@ -268,14 +268,11 @@ fn gc_after_a_committed_seal_whose_publish_failed_keeps_the_pack() {
     assert!(pack.exists(), "the seal wrote its Pack");
     shard.gc().unwrap();
     assert!(pack.exists(), "GC never deletes a staged Pack");
-    assert!(h.docs().join("sealing.log").exists(), "the log is kept");
+    // Sealed in place: the log is the Pack now.
+    assert!(!h.docs().join("sealing.log").exists());
     drop(shard);
     let shard = h.open_real();
     assert_eq!(shard.packs().len(), 1, "open adopts the Pack");
-    assert!(
-        !h.docs().join("sealing.log").exists(),
-        "and drops the redundant log"
-    );
     for (pk, payload) in &acked {
         let got = shard.get(pk.as_bytes()).unwrap().expect("acknowledged");
         assert_eq!(got.payload, cbor_payload(payload.as_bytes()));

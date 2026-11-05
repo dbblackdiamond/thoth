@@ -25,8 +25,9 @@ struct DecodedBlock {
     records: Vec<LogRecord>,
 }
 
-/// Decodes a Pack with thoth-format and the codec crates alone, not the engine's reader.
-fn decode_pack(path: &Path) -> (FileHeader, Vec<DecodedBlock>, SealFooter) {
+/// Decodes a blocked Pack (compaction's) with thoth-format and the codec crates alone, not the
+/// engine's reader.
+fn decode_blocked_pack(path: &Path) -> (FileHeader, Vec<DecodedBlock>, SealFooter) {
     let bytes = std::fs::read(path).unwrap();
     let header = FileHeader::decode(&bytes, FileKind::Pack).unwrap();
     let footer = SealFooter::decode(&bytes).unwrap();
@@ -66,20 +67,46 @@ fn decode_pack(path: &Path) -> (FileHeader, Vec<DecodedBlock>, SealFooter) {
     (header, blocks, footer)
 }
 
+/// One frame of an unblocked Pack: its file offset, length and record.
+struct DecodedFrame {
+    offset: u64,
+    len: u64,
+    record: LogRecord,
+}
+
+/// Decodes a sealed Pack, the rotated log sealed in place (F11), with thoth-format alone.
+fn decode_pack(path: &Path) -> (FileHeader, Vec<DecodedFrame>, SealFooter) {
+    let bytes = std::fs::read(path).unwrap();
+    let header = FileHeader::decode(&bytes, FileKind::Pack).unwrap();
+    assert_eq!(header.block_codec, FRAMES_LAYOUT, "a seal writes no blocks");
+    let footer = SealFooter::decode(&bytes).unwrap();
+    let body = &bytes[FileHeader::LEN..bytes.len() - SealFooter::LEN];
+    let mut frames = Vec::new();
+    let scan = scan_frames(body, |at, record| {
+        frames.push(DecodedFrame {
+            offset: (FileHeader::LEN + at) as u64,
+            len: 0,
+            record,
+        })
+    });
+    assert_eq!(scan.tail, Tail::Clean, "frames run up to the footer");
+    let ends: Vec<u64> = (frames.iter().skip(1).map(|f| f.offset))
+        .chain([(bytes.len() - SealFooter::LEN) as u64])
+        .collect();
+    for (f, end) in frames.iter_mut().zip(ends) {
+        f.len = end - f.offset;
+    }
+    (header, frames, footer)
+}
+
 fn is_put(r: &LogRecord) -> bool {
     matches!(r.body, RecordBody::Put(_))
 }
 
-/// Checks one sealed Pack against the format rules and returns its records.
-fn check_pack(h: &Harness, pack_id: u64, codec: BlockCodec) -> Vec<LogRecord> {
-    let pack = h.segments().join(format!("doc-{pack_id:06}.pack"));
-    let (header, blocks, footer) = decode_pack(&pack);
-    assert_eq!(header.pack_id, pack_id);
-    assert_eq!(header.block_codec, codec.id());
+/// Checks the header and footer of a Pack holding `records`.
+fn check_footer(header: &FileHeader, footer: &SealFooter, records: &[LogRecord]) -> Vec<u64> {
     assert_eq!(header.origin_shard_id, IDENTITY.shard_id);
-    let records: Vec<LogRecord> = blocks.iter().flat_map(|b| b.records.clone()).collect();
     assert_eq!(footer.record_count, records.len() as u64);
-    assert_eq!(footer.block_count, blocks.len() as u32);
     assert_eq!(header.first_seq, records[0].seq);
     assert_eq!(footer.last_seq, records.last().unwrap().seq);
     let puts: Vec<u64> = records
@@ -95,6 +122,63 @@ fn check_pack(h: &Harness, pack_id: u64, codec: BlockCodec) -> Vec<LogRecord> {
         footer.max_put_seq,
         puts.last().copied().unwrap_or(NO_PUT_SEQ)
     );
+    puts
+}
+
+fn read_dir(h: &Harness, pack_id: u64) -> BlockDirectory {
+    let dir = BlockDirectory::decode(
+        &std::fs::read(h.segments().join(format!("doc-{pack_id:06}.dir"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dir.header.pack_id, pack_id);
+    dir
+}
+
+/// Checks one sealed Pack against the format rules (F11, F12, L8) and returns its records.
+/// Block targets are `seal_config`'s: 512 to 2048 bytes.
+fn check_pack(h: &Harness, pack_id: u64) -> Vec<LogRecord> {
+    let pack = h.segments().join(format!("doc-{pack_id:06}.pack"));
+    let (header, frames, footer) = decode_pack(&pack);
+    assert_eq!(header.pack_id, pack_id);
+    let records: Vec<LogRecord> = frames.iter().map(|f| f.record.clone()).collect();
+    check_footer(&header, &footer, &records);
+    let dir = read_dir(h, pack_id);
+    // Each entry starts a block at a frame, named by the block's first Put.
+    for (i, e) in dir.entries.iter().enumerate() {
+        assert!(
+            frames.iter().any(|f| f.offset == e.offset),
+            "entry {i} starts at a frame"
+        );
+        let next = dir.entries.get(i + 1).map_or(u64::MAX, |n| n.offset);
+        let first = frames
+            .iter()
+            .find(|f| (e.offset..next).contains(&f.offset) && is_put(&f.record))
+            .expect("a listed block holds a Put");
+        assert_eq!(first.record.seq, e.first_put_seq);
+    }
+    // Every Put lies within the block target of its entry, or is a lone oversized frame.
+    for f in frames.iter().filter(|f| is_put(&f.record)) {
+        let e = dir.locate(f.record.seq).expect("every Put is located");
+        let reach = f.offset + f.len - e.offset;
+        assert!(
+            reach <= 2048 || (e.offset == f.offset && f.len > 2048),
+            "Put {} ends {reach} bytes past its block's start",
+            f.record.seq
+        );
+    }
+    assert!(footer.block_count as usize >= dir.entries.len());
+    records
+}
+
+/// Checks one blocked Pack, as compaction writes it, and returns its records.
+fn check_blocked_pack(h: &Harness, pack_id: u64, codec: BlockCodec) -> Vec<LogRecord> {
+    let pack = h.segments().join(format!("doc-{pack_id:06}.pack"));
+    let (header, blocks, footer) = decode_blocked_pack(&pack);
+    assert_eq!(header.pack_id, pack_id);
+    assert_eq!(header.block_codec, codec.id());
+    let records: Vec<LogRecord> = blocks.iter().flat_map(|b| b.records.clone()).collect();
+    let puts = check_footer(&header, &footer, &records);
+    assert_eq!(footer.block_count, blocks.len() as u32);
     for b in &blocks {
         let first_put = b
             .records
@@ -115,11 +199,7 @@ fn check_pack(h: &Harness, pack_id: u64, codec: BlockCodec) -> Vec<LogRecord> {
             "compressible blocks are stored compressed"
         );
     }
-    let dir = BlockDirectory::decode(
-        &std::fs::read(h.segments().join(format!("doc-{pack_id:06}.dir"))).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(dir.header.pack_id, pack_id);
+    let dir = read_dir(h, pack_id);
     assert_eq!(
         dir.entries.len(),
         blocks
@@ -159,47 +239,90 @@ fn fill_until_sealed(shard: &Shard, packs: usize) -> usize {
 
 #[test]
 fn the_active_log_seals_by_size_into_packs_that_decode_and_locate_every_put() {
+    use std::os::unix::fs::MetadataExt;
+    let h = harness_with(seal_config(BlockCodec::Lz4));
+    let shard = h.open_real();
+    // The seal rewrites no frame: the first Pack is the first active log's inode.
+    let first_log = std::fs::metadata(h.active_log()).unwrap().ino();
+    let batches = fill_until_sealed(&shard, 2);
+    let packs = shard.packs();
+    let first_pack = h.segments().join("doc-000001.pack");
+    assert_eq!(std::fs::metadata(first_pack).unwrap().ino(), first_log);
+    let mut sealed = Vec::new();
+    for (i, p) in packs.iter().enumerate() {
+        assert_eq!(p.pack_id, i as u64 + 1);
+        let records = check_pack(&h, p.pack_id);
+        assert_eq!(
+            (p.first_seq, p.last_seq),
+            (records[0].seq, records.last().unwrap().seq)
+        );
+        sealed.extend(records);
+    }
+    assert!(
+        matches!(sealed.last().unwrap().body, RecordBody::BatchCommit(_)),
+        "Packs hold whole Batches"
+    );
+    // Packs plus the active log replay every Batch exactly once, in order.
+    let all = committed(&shard);
+    assert_eq!(all.len(), batches);
+    assert_eq!(
+        regroup(sealed).as_slice(),
+        &all[..regroup_len(&all, packs.last().unwrap().last_seq)]
+    );
+    drop(shard);
+
+    let shard = h.open_real();
+    assert_eq!(shard.packs(), packs, "Packs are listed on open");
+    assert_eq!(committed(&shard), all);
+    // Every Put reads back from its Pack through the block directory.
+    for n in 0..batches {
+        let rev = shard.get(format!("pk-{n}").as_bytes()).unwrap().unwrap();
+        assert_eq!(
+            rev.payload,
+            cbor_payload(format!("payload {n} ").repeat(20))
+        );
+    }
+    // Replay from a Seq inside the first Pack starts exactly there.
+    let from = packs[0].last_seq - 1;
+    let mut seqs = Vec::new();
+    shard.replay(from, |r| seqs.push(r.seq)).unwrap();
+    assert_eq!(
+        seqs,
+        (from..=all.last().unwrap().last_seq).collect::<Vec<_>>()
+    );
+    let ack = append(&shard, "after", vec![put("z", b"z")]).unwrap();
+    assert_eq!(ack.first_seq, all.last().unwrap().last_seq + 1);
+}
+
+#[test]
+fn compaction_writes_blocked_packs_that_decode_with_each_codec() {
     for codec in [BlockCodec::None, BlockCodec::Lz4, BlockCodec::Zstd] {
         let h = harness_with(seal_config(codec));
         let shard = h.open_real();
         let batches = fill_until_sealed(&shard, 2);
-        let packs = shard.packs();
-        let mut sealed = Vec::new();
-        for (i, p) in packs.iter().enumerate() {
-            assert_eq!(p.pack_id, i as u64 + 1);
-            let records = check_pack(&h, p.pack_id, codec);
+        flush_for_compaction(&shard, &h.config);
+        let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+        // The merge holds the oldest Pack, so it drops the DeleteByIds (ADR-0005).
+        let before: Vec<LogRecord> = (inputs.iter())
+            .flat_map(|&id| check_pack(&h, id))
+            .filter(|r| !matches!(r.body, RecordBody::DeleteById { .. }))
+            .collect();
+        let outcome = shard.compact_packs(&inputs).unwrap();
+        let thoth_engine::log::CompactionOutcome::Compacted(report) = outcome else {
+            panic!("{codec:?}: {outcome:?}")
+        };
+        let after: Vec<LogRecord> = (report.outputs.iter())
+            .flat_map(|p| check_blocked_pack(&h, p.pack_id, codec))
+            .collect();
+        // No Put is dead: the outputs keep every other record of the unblocked inputs.
+        assert_eq!(after, before, "{codec:?}");
+        for n in 0..batches {
+            let rev = shard.get(format!("pk-{n}").as_bytes()).unwrap().unwrap();
             assert_eq!(
-                (p.first_seq, p.last_seq),
-                (records[0].seq, records.last().unwrap().seq)
+                rev.payload,
+                cbor_payload(format!("payload {n} ").repeat(20))
             );
-            sealed.extend(records);
         }
-        assert!(
-            matches!(sealed.last().unwrap().body, RecordBody::BatchCommit(_)),
-            "Packs hold whole Batches"
-        );
-        // Packs plus the active log replay every Batch exactly once, in order.
-        let all = committed(&shard);
-        assert_eq!(all.len(), batches);
-        assert_eq!(
-            regroup(sealed).as_slice(),
-            &all[..regroup_len(&all, packs.last().unwrap().last_seq)]
-        );
-        drop(shard);
-
-        let shard = h.open_real();
-        assert_eq!(shard.packs(), packs, "{codec:?}: Packs are listed on open");
-        assert_eq!(committed(&shard), all);
-        // Replay from a Seq inside the first Pack starts exactly there.
-        let from = packs[0].last_seq - 1;
-        let mut seqs = Vec::new();
-        shard.replay(from, |r| seqs.push(r.seq)).unwrap();
-        assert_eq!(
-            seqs,
-            (from..=all.last().unwrap().last_seq).collect::<Vec<_>>()
-        );
-        let ack = append(&shard, "after", vec![put("z", b"z")]).unwrap();
-        assert_eq!(ack.first_seq, all.last().unwrap().last_seq + 1);
     }
 }
 
@@ -261,14 +384,14 @@ fn an_oversized_record_gets_a_block_of_its_own() {
     append(&shard, "small", vec![put("a", b"1")]).unwrap();
     append(&shard, "big", vec![put("b", &big), put("c", b"3")]).unwrap();
     eventually("a size seal", || shard.packs().len() == 1);
-    let (_, blocks, _) = decode_pack(&h.segments().join("doc-000001.pack"));
-    let lone = blocks
-        .iter()
-        .find(|b| b.records.iter().any(|r| r.seq == 5))
-        .unwrap();
-    assert_eq!(lone.records.len(), 1);
-    assert!(lone.header.uncompressed_len > 10_000);
-    check_pack(&h, 1, BlockCodec::Lz4);
+    let (_, frames, _) = decode_pack(&h.segments().join("doc-000001.pack"));
+    let big = frames.iter().find(|f| f.record.seq == 5).unwrap();
+    assert!(big.len > 10_000);
+    // Its block starts at it, and the next Put starts the next block.
+    let dir = read_dir(&h, 1);
+    assert_eq!(dir.locate(5).unwrap().offset, big.offset);
+    assert_eq!(dir.locate(6).unwrap().offset, big.offset + big.len);
+    check_pack(&h, 1);
 }
 
 #[test]
@@ -372,7 +495,7 @@ fn sealing_an_oversized_record_holds_it_once() {
         snap.pool_bytes(thoth_engine::config::Pool::Compaction),
         Some(0)
     );
-    check_pack(&h, 1, BlockCodec::Lz4);
+    check_pack(&h, 1);
 }
 
 fn pack_files(h: &Harness) -> Vec<String> {
@@ -439,7 +562,7 @@ fn a_pack_of_deletes_only_has_no_put_range_and_an_empty_directory() {
     }
     let p = &shard.packs()[0];
     assert_eq!((p.min_put_seq, p.max_put_seq), (NO_PUT_SEQ, NO_PUT_SEQ));
-    let records = check_pack(&h, 1, BlockCodec::Zstd);
+    let records = check_pack(&h, 1);
     assert!(records.iter().all(|r| !is_put(r)));
     drop(shard);
     let shard = h.open_real();

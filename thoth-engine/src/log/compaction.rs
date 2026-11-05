@@ -263,7 +263,7 @@ impl<'a> Outputs<'a> {
                 first_seq,
                 ..self.template
             };
-            let next = PackBuilder::create(self.fs, self.segments, &next, self.config, None)?;
+            let next = PackBuilder::create(self.fs, self.segments, &next, self.config)?;
             let full = std::mem::replace(&mut self.builder, next);
             self.done.push(full.finish(self.fs, first_seq - 1, POINTS)?);
             self.split_due = false;
@@ -501,7 +501,8 @@ impl Compactor {
                 break;
             }
             let offset = dir.entries[i].offset;
-            blocks.seek(offset);
+            let until = dir.entries.get(i + 1).map_or(u64::MAX, |e| e.offset);
+            blocks.seek(offset, until);
             let block = blocks.next_header()?.ok_or_else(|| {
                 super::active::inconsistent(&path, "a .dir entry points past the blocks")
             })?;
@@ -715,7 +716,7 @@ impl Compactor {
             ..template
         };
         let mut out = Outputs {
-            builder: PackBuilder::create(fs, segments, &first, config, None)?,
+            builder: PackBuilder::create(fs, segments, &first, config)?,
             fs,
             segments,
             config,

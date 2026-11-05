@@ -84,7 +84,8 @@ impl Default for LogConfig {
 pub struct PackConfig {
     pub block_target_min_bytes: u64,
     pub block_target_max_bytes: u64,
-    /// Codec for sealed blocks; a block is stored raw whenever the codec does not shrink it.
+    /// Codec for the blocks compaction writes; a block is stored raw whenever the codec does not
+    /// shrink it. A seal compresses nothing: it keeps the log's frames in place (ADR-0008).
     pub block_codec: BlockCodec,
     /// zstd level, used when `block_codec` is zstd.
     pub zstd_level: i32,

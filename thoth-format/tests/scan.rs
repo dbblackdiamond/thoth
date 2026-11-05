@@ -122,3 +122,21 @@ fn a_corrupt_length_mid_log_is_corruption_not_a_torn_tail() {
         "{result:?}"
     );
 }
+
+#[test]
+fn whole_frames_takes_the_frames_that_fit_and_refuses_a_damaged_one() {
+    let (buf, offsets) = log();
+    assert_eq!(whole_frames(&buf), Ok(buf.len()));
+    // A cut anywhere keeps exactly the frames before it: a read of an unblocked Pack's block may
+    // end mid-frame.
+    for cut in 0..buf.len() {
+        let whole = offsets.iter().copied().filter(|&o| o <= cut).max().unwrap();
+        assert_eq!(whole_frames(&buf[..cut]), Ok(whole), "cut {cut}");
+    }
+    // A bit flip inside a frame that fits is an error, never a shorter run.
+    for i in 0..buf.len() {
+        let mut bad = buf.clone();
+        bad[i] ^= 0x01;
+        assert!(whole_frames(&bad).is_err(), "flip at {i}");
+    }
+}
