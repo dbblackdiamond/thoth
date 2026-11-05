@@ -160,3 +160,11 @@ _Avoid_: Lock, lease
 **Seal**:
 The act of freezing a canonical file so it is immutable and may be indexed without a write lock.
 _Avoid_: Flush, close, rotate
+
+**Indexing lag**:
+How far a Shard's search is behind its writes, in time: now minus the commit time of the oldest committed Seq that the Segments do not cover or the Visibility generation has not applied, or of the oldest Delete job not completed; 0 when caught up. The complement of Coverage and visibility together, measured in seconds rather than Seqs.
+_Avoid_: Backlog (that is a count of Batches), freshness (that is the target)
+
+**Ingest throttle**:
+A Shard's rate limit on client appends while its Indexing lag is above `search.freshness_target`, set to a fraction of its recent derive rate, until the lag falls below `search.freshness_resume` (ADR-0007).
+_Avoid_: Write stall (the PK directory's last-resort valve, ADR-0004), backpressure (the hard ingest budgets)

@@ -1076,6 +1076,9 @@ fn compaction_keeps_a_put_a_delete_job_not_yet_consumed_resolves_from_the_payloa
 fn the_dead_fraction_trigger_waits_for_a_pending_delete_job_holding_the_dead_puts() {
     let mut c = config();
     c.compaction.small_pack_count_trigger = 1000;
+    // One step applies the job's command and "b": a job pending with log left resolves
+    // between apply steps.
+    c.visibility.step_records = 1000;
     c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open_real();
@@ -1706,4 +1709,42 @@ fn a_later_steps_tombstones_in_a_searched_segment_are_excluded() {
     let v = shard.pin().manifest().visibility.clone();
     assert!(v.deferred.is_empty(), "activated: {v:?}");
     assert_eq!(visible(&shard, keys(&shard)), live(&shard));
+}
+
+/// Under steady ingest the log is never all consumed: a pending job resolves between apply
+/// steps, once its last record is applied, instead of waiting for ingest to stop (ADR-0007).
+#[test]
+fn a_pending_job_resolves_between_apply_steps_while_the_log_grows() {
+    let h = harness_with(config());
+    let shard = h.open_real();
+    append(&shard, "a", vec![doc("pk-1", "red"), doc("pk-2", "blue")]).unwrap();
+    let mut w = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    block_on(submit_delete_job(&shard, &h.config, 1, &red())).unwrap();
+    let mut steps = Vec::new();
+    for i in 0..20 {
+        append(
+            &shard,
+            &format!("b{i}"),
+            vec![doc(&format!("x{i}"), "blue")],
+        )
+        .unwrap();
+        let visibility_seq = shard.pin().manifest().derived_checkpoints.visibility_seq;
+        assert!(
+            shard.committed_seq() > visibility_seq,
+            "every step finds log left"
+        );
+        let step = w.step(&shard).unwrap();
+        let done = matches!(step, VisibilityStep::Resolving { job_id: 1 });
+        steps.push(step);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        matches!(steps.last(), Some(VisibilityStep::Resolving { job_id: 1 })),
+        "{steps:?}"
+    );
+    run(&mut w, &shard);
+    assert!(shard.pin().manifest().visibility.pending_jobs.is_empty());
+    assert!(shard.get(b"pk-1").unwrap().is_none(), "the job deleted it");
 }

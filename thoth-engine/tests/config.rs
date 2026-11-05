@@ -11,7 +11,7 @@ const MAX_BLOCK: u64 = thoth_format::limits::MAX_BLOCK_BYTES as u64;
 fn defaults_match_the_spec_and_beads() {
     let c = EngineConfig::default();
     assert_eq!(c.log.seal_size_bytes, 256 * MIB);
-    assert_eq!(c.log.seal_age, Duration::from_secs(10));
+    assert_eq!(c.log.seal_age, Duration::from_secs(5));
     assert_eq!(c.log.op_id_retention, Duration::from_secs(24 * 3600));
     assert_eq!(c.pack.block_target_min_bytes, 64 * KIB);
     assert_eq!(c.pack.block_target_max_bytes, 256 * KIB);
@@ -27,6 +27,7 @@ fn defaults_match_the_spec_and_beads() {
     assert_eq!(c.visibility.consolidate_at_runs, 8);
     assert_eq!(c.search.rrf_k, 60);
     assert_eq!(c.search.freshness_target, Duration::from_secs(30));
+    assert_eq!(c.search.freshness_resume, Duration::from_secs(10));
     assert_eq!(c.memory.engine_budget_bytes, GIB);
     for pool in [
         c.memory.ingest_bytes,
@@ -116,6 +117,9 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("log.seal_age", |c| c.log.seal_age = Duration::ZERO),
         ("log.seal_age", |c| {
             c.log.seal_age = c.search.freshness_target
+        }),
+        ("log.seal_age", |c| {
+            c.log.seal_age = c.search.freshness_resume
         }),
         ("log.group_commit_max_backlog_batches", |c| {
             c.log.group_commit_max_backlog_batches = 0
@@ -229,6 +233,12 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("search.freshness_target", |c| {
             c.search.freshness_target = Duration::ZERO
         }),
+        ("search.freshness_resume", |c| {
+            c.search.freshness_resume = Duration::ZERO
+        }),
+        ("search.freshness_resume", |c| {
+            c.search.freshness_resume = c.search.freshness_target
+        }),
         ("memory.engine_budget_bytes", |c| {
             c.memory.engine_budget_bytes = 0
         }),
@@ -304,6 +314,20 @@ fn from_yaml_validates() {
         ),
         "{err}"
     );
+}
+
+/// The throttle releases below `search.freshness_resume`, and Segments build only from sealed
+/// Packs: a seal age at or past it would keep a throttled Shard throttled, and the error says so.
+#[test]
+fn a_seal_age_at_the_resume_point_is_refused_with_the_reason() {
+    let mut c = EngineConfig::default();
+    c.log.seal_age = c.search.freshness_resume;
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("log.seal_age"), "{err}");
+    assert!(err.contains("search.freshness_resume"), "{err}");
+    assert!(err.contains("sealed Packs"), "{err}");
+    c.log.seal_age = c.search.freshness_resume - Duration::from_millis(1);
+    c.validate().unwrap();
 }
 
 #[test]

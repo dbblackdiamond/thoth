@@ -12,11 +12,11 @@
 //! - A `DeleteByFilter` becomes a pending job; its `DeleteDocKeys` chunks become the job's runs,
 //!   invisible until its `DeleteJobDone` moves them into `V.jobs` in one generation.
 //! - Once runs of a set reach `visibility.consolidate_at_runs`, they merge into its base.
-//! - With no log left to consume, it resolves a pending job: the filter indexes answer for
-//!   the Segments up to the job's snapshot cut S, and every Put's payload above them (a
-//!   lagging Deriver, or no filter index at all), so indexing never stalls a job. It keeps each
-//!   match at or below S that is not dead now (ADR-0006) and appends the next
-//!   `DeleteDocKeys` chunk, or `DeleteJobDone`.
+//! - Between apply steps, once its last job record is applied, it resolves a pending job: the
+//!   filter indexes answer for the Segments up to the job's snapshot cut S, and every Put's
+//!   payload above them (a lagging Deriver, or no filter index at all), so indexing never
+//!   stalls a job. It keeps each match at or below S that is not dead now (ADR-0006) and
+//!   appends the next `DeleteDocKeys` chunk, or `DeleteJobDone`.
 //!
 //! Each step stages and syncs its run files, publishes the generation, then applies the `vis`
 //! keyspace with the Seq it reached. On open a keyspace behind the manifest replays forward
@@ -365,6 +365,12 @@ pub struct VisibilityWorker {
     store: Arc<crate::manifest::ManifestStore>,
     /// The Delete job waiting for the Segments to cover more of it.
     wait: Option<Wait>,
+    /// Seq of the last job record this worker appended (at open, the committed Seq): a job
+    /// resolves ahead of the log only once that is applied, so each chunk resumes after the
+    /// last one.
+    appended: u64,
+    /// This step's pending job waited for the Segments.
+    job_waited: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -433,6 +439,8 @@ impl VisibilityWorker {
             next_run,
             store: Arc::clone(&h.shared.manifests),
             wait: None,
+            appended: h.shared.committed_seq(),
+            job_waited: false,
         };
         w.recover(&h.shared, m.derived_checkpoints.visibility_seq)?;
         Ok(w)
@@ -543,7 +551,18 @@ impl VisibilityWorker {
         }
         let coverage = m.segment_coverage();
         let committed = shared.committed_seq();
+        self.job_waited = false;
         if committed > from {
+            // Under steady ingest the log is never all consumed: a pending job resolves
+            // between apply steps, else every job waits for ingest to stop (ADR-0007).
+            if let Some(job) = m.visibility.pending_jobs.first() {
+                if self.appended <= from {
+                    match self.resolve(h, m, job)? {
+                        VisibilityStep::Waiting { .. } => self.job_waited = true,
+                        step => return Ok(step),
+                    }
+                }
+            }
             let through = committed.min(from + u64::from(self.config.visibility.step_records));
             return self.apply(shared, &m.visibility, from, through, coverage);
         }
@@ -563,7 +582,11 @@ impl VisibilityWorker {
             }
         }
         match m.visibility.pending_jobs.first() {
-            Some(job) => self.resolve(h, m, job),
+            Some(job) => {
+                let step = self.resolve(h, m, job)?;
+                self.job_waited = matches!(step, VisibilityStep::Waiting { .. });
+                Ok(step)
+            }
             None => Ok(VisibilityStep::Idle),
         }
     }
@@ -856,7 +879,7 @@ impl VisibilityWorker {
                     outcome_digest: [0; 32],
                 });
                 let op = format!("delete-job-{}-done", job.job_id);
-                block_on(h.append_engine_batch(&op, vec![done]))?;
+                self.appended = block_on(h.append_engine_batch(&op, vec![done]))?.last_seq;
                 return Ok(VisibilityStep::Aborted {
                     job_id: job.job_id,
                     reason,
@@ -959,7 +982,7 @@ impl VisibilityWorker {
                 },
             )
         };
-        block_on(h.append_engine_batch(&op, vec![body]))?;
+        self.appended = block_on(h.append_engine_batch(&op, vec![body]))?.last_seq;
         Ok(step)
     }
 }
@@ -1021,11 +1044,12 @@ pub(crate) fn background(
                     VisibilityStep::Idle | VisibilityStep::Waiting { .. } => interval,
                     // Caught up with the log: let more gather, so the next step's flushes
                     // serve more records. A full step leaves a backlog: no wait. Nor does a
-                    // quiet log with a Delete job pending, resolved next, else each job would
-                    // cost a wait.
+                    // Delete job pending, resolved next, else each of its records would cost
+                    // a wait; unless it waits for the Segments.
                     VisibilityStep::Applied { through }
                         if through < from + step_records
-                            && (h.shared.committed_seq() > through || !jobs_pending(h)) =>
+                            && (!jobs_pending(h)
+                                || worker.as_ref().is_some_and(|w| w.job_waited)) =>
                     {
                         apply_interval
                     }
