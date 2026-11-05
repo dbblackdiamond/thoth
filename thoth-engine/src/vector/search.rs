@@ -142,6 +142,10 @@ struct RawVectors<'a> {
 impl RawVectors<'_> {
     /// The raw vector of `key`, `None` if its Put has none of the definition's dims.
     fn get(&self, key: DocKey) -> Result<Option<Vec<f32>>, VectorError> {
+        let mode = super::RERANK_MODE.load(std::sync::atomic::Ordering::Relaxed);
+        if mode == 1 || mode == 2 {
+            return canonical(self.d, self.view, key, QUERY_SKIPPED);
+        }
         let (seq, m) = (key.put_seq, self.view.manifest());
         let i = m.projections.partition_point(|c| c.last_seq < seq);
         let Some(c) = m.projections.get(i).filter(|c| c.first_seq <= seq) else {
@@ -152,7 +156,16 @@ impl RawVectors<'_> {
         match self.d.files.vector_row(c, self.d.def.field_id, seq)? {
             None => Ok(None),
             Some(VectorRowBuf::Present(row)) if row.len() == row_len => {
-                let v: Vec<f32> = floats(&row).collect();
+                let round = |x: f32, keep: u32| {
+                    let (b, drop) = (x.to_bits(), 23 - keep);
+                    let half = (1u32 << (drop - 1)) - 1 + ((b >> drop) & 1);
+                    f32::from_bits((b + half) & !((1u32 << drop) - 1))
+                };
+                let v: Vec<f32> = match mode {
+                    3 => floats(&row).map(|x| round(x, 10)).collect(),
+                    4 => floats(&row).map(|x| round(x, 7)).collect(),
+                    _ => floats(&row).collect(),
+                };
                 let prepared = self.d.def.metric.prepare(&v).map(Cow::into_owned);
                 if prepared.is_none() {
                     metrics::counter!(QUERY_SKIPPED).increment(1);
@@ -435,6 +448,10 @@ fn rerank(
     exact: &mut TopK,
 ) -> Result<(), VectorError> {
     let mut candidates = approx.heap.into_vec();
+    if super::RERANK_MODE.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+        candidates.sort_unstable();
+        candidates.truncate(exact.cap);
+    }
     candidates.sort_unstable_by_key(|h| h.1.put_seq);
     for Hit(_, key) in candidates {
         let Some(row) = raw.get(key)? else {
