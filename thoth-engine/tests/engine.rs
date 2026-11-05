@@ -1063,7 +1063,8 @@ fn every_shards_lexicons_codebooks_and_exclusions_share_the_engines_budgets() {
     config.vector.training_sample_vectors = 64;
     // Room for a few lexicon entries and for one of the two Codebooks, not both.
     config.memory.lexicon_cache_bytes = 4 * 1024;
-    config.memory.ann_cache_bytes = 1500;
+    // A 4-dim Codebook is about 4.2 KB, its PQ centroids (4 × 256 f32) most of it.
+    config.memory.ann_cache_bytes = 6 * 1024;
     config.validate().unwrap();
     let m = multi(config.clone());
     let telemetry = Telemetry::new();
