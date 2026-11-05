@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs one soak on the default budget (one Shard) and records what is needed to compare it
 # with another machine's run and find its bottlenecks: the bench's .csv/.svg/.log, the machine
-# and disk it ran on, iostat every 5 s, and two 30 s CPU profiles (Linux perf), one mid-ingest
+# and disk it ran on, iostat every 5 s, the data dir's bytes by file kind every 30 s
+# (footprint.csv), and two 30 s CPU profiles (Linux perf), one mid-ingest
 # and one once ingest has ended, while indexes and Delete jobs catch up, each with every thread's
 # state sampled over the same 30 s (states-*.txt.gz), since perf sees threads only while they
 # run. Leaves OUT.tgz.
@@ -72,6 +73,35 @@ states() {
     sleep 0.1
   done
 }
+
+# Every 30 s, the data dir's files and bytes (apparent and allocated) by kind, named as in
+# thoth-bench/src/usage.rs plus the manifest, visibility and fjall (PK and Operation
+# directories) files, and the files deleted but still open (kind deleted_open, apparent bytes).
+# Timed by this script's clock: soak.csv is written through a buffer and lags in settle.
+footprint() {
+  local t0=$SECONDS at
+  echo "elapsed_s,docs_acked,kind,files,bytes,alloc_bytes"
+  while kill -0 "$bench" 2>/dev/null; do
+    at=$((SECONDS - t0)),$(tail -1 "$out/soak.csv" 2>/dev/null | cut -d, -f3)
+    find "$out/data" -type f -printf '%s %b %P\n' 2>/dev/null | awk -v at="${at:-,}" '
+      { p = $3; n = p; sub(/.*\//, "", n); s = n; sub(/\.tmp$/, "", s); e = s; sub(/.*[.-]/, "", e)
+        if (n ~ /-ivf-spill\.tmp$/) k = "ivf_spill"; else if (n ~ /-spill\.tmp$/) k = "text_spill"
+        else if (p ~ /^directories\//) k = n ~ /\.jnl$/ ? "fjall_journal" : p ~ /\/tables\// ? "fjall_tables" : "fjall_other"
+        else if (s ~ /^(MANIFEST|CURRENT)/) k = "manifest"
+        else k = e == "pack" ? "pack" : e == "dir" ? "pack_dir" : e == "log" ? "log" \
+          : e == "col" ? "projection" : e == "vec" ? "vector_projection" : e == "map" ? "rowset" \
+          : e == "bm25" ? "text_index" : e == "eq" || e == "num" ? "filter_index" \
+          : e == "lists" ? "ivf_lists" : e == "cbk" ? "codebook" : e == "tsr" ? "visibility" : "other"
+        f[k]++; b[k] += $1; a[k] += $2 * 512 }
+      END { for (k in f) print at "," k "," f[k] "," b[k] "," a[k] }'
+    for fd in /proc/"$bench"/fd/*; do
+      case $(readlink "$fd" 2>/dev/null) in *" (deleted)") stat -L -c %s "$fd" 2>/dev/null ;; esac
+    done | awk -v at="${at:-,}" '{f++; b += $1} END {print at ",deleted_open," f + 0 "," b + 0 ","}'
+    sleep 30
+  done
+}
+footprint >"$out/footprint.csv" &
+
 profile ingest $((docs / 3)) &
 profile settle "$docs" &
 
