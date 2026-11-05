@@ -77,11 +77,12 @@ states() {
 # Every 30 s, the data dir's files and bytes (apparent and allocated) by kind, named as in
 # thoth-bench/src/usage.rs plus the manifest, visibility and fjall (PK and Operation
 # directories) files, and the files deleted but still open (kind deleted_open, apparent bytes).
+# Timed by this script's clock: soak.csv is written through a buffer and lags in settle.
 footprint() {
+  local t0=$SECONDS at
   echo "elapsed_s,docs_acked,kind,files,bytes,alloc_bytes"
   while kill -0 "$bench" 2>/dev/null; do
-    local at
-    at=$(tail -1 "$out/soak.csv" 2>/dev/null | awk -F, '{print $2 "," $3}')
+    at=$((SECONDS - t0)),$(tail -1 "$out/soak.csv" 2>/dev/null | cut -d, -f3)
     find "$out/data" -type f -printf '%s %b %P\n' 2>/dev/null | awk -v at="${at:-,}" '
       { p = $3; n = p; sub(/.*\//, "", n); s = n; sub(/\.tmp$/, "", s); e = s; sub(/.*[.-]/, "", e)
         if (n ~ /-ivf-spill\.tmp$/) k = "ivf_spill"; else if (n ~ /-spill\.tmp$/) k = "text_spill"
