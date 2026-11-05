@@ -134,8 +134,16 @@ The per-field pipeline that turns text into terms: tokenizer, lowercase, stop wo
 _Avoid_: Tokenizer (that is one stage), pipeline
 
 **Codebook**:
-The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and scalar or product quantizer tables. A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
+The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and the PQ centroids its codes use (older Codebooks hold SQ8 parameters instead, read until a retrain replaces them). A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
 _Avoid_: Centroids (that is one part), model
+
+**PQ code**:
+A vector's product-quantization code in an IVF list: the vector cut into `m` runs of dimensions (64 by default), each coded as the nearest of its 256 centroids, one byte each. Always of the raw vector, never of its residual to a list centroid, so codes do not depend on a list (ADR 0012).
+_Avoid_: Residual code, SQ8 (the one-byte-per-dimension code it replaced)
+
+**ADC table**:
+A query's asymmetric-distance table for one Codebook: per subspace, the query's term (squared L2, or inner product for inner product and cosine) against each of the 256 centroids. Built once per query; a PQ code's distance is the sum of the `m` entries it picks.
+_Avoid_: Lookup table, distance cache
 
 **Centroid group**:
 One of about `sqrt(32 × nlist)` clusters of a Codebook's centroids, derived from them when the Codebook is first used to assign vectors. From 1,024 lists a vector is assigned among the centroids of its 32 nearest groups only, so a few percent of vectors land in a near but not the nearest list (ADR 0010). Queries rank every centroid.
