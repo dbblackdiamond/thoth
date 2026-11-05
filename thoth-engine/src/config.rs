@@ -346,7 +346,7 @@ impl VisibilityConfig {
     }
 }
 
-/// IVF/SQ8 vector index.
+/// IVF/PQ vector index (ADR 0012).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct VectorConfig {
@@ -354,7 +354,9 @@ pub struct VectorConfig {
     pub ivf_list_count: u32,
     /// Lists probed per query.
     pub nprobe: u32,
-    /// Candidates reranked against raw vectors, as a multiple of top-k.
+    /// Candidates reranked against raw vectors, as a multiple of top-k. PQ distances are
+    /// coarser than SQ8's: on the soak's vectors 12 recalled as well as 16, within 0.003 of
+    /// SQ8 codes at 4, and 8 lost about 0.008 (ADR 0012).
     pub rerank_factor: u32,
     /// Vectors sampled from the Packs to train a Codebook; at least `ivf_list_count`. Each
     /// takes `dims + 8` bytes of the training's worker share (an 8-bit code per value). 8 to
@@ -362,9 +364,6 @@ pub struct VectorConfig {
     pub training_sample_vectors: u32,
     /// Lloyd iterations of k-means when training a Codebook (fewer once assignments settle).
     pub kmeans_iterations: u32,
-    /// SQ8 spans each dimension between the sample's quantiles at this fraction and one minus
-    /// it, so a few outliers do not widen every step. In `[0, 0.5)`.
-    pub sq8_clip_fraction: f64,
     /// A filtered vector search compares the raw vectors of every match exactly when the
     /// filter matches at most this many DocKeys, instead of probing lists: one Put read
     /// through the block cache per match.
@@ -376,11 +375,10 @@ impl Default for VectorConfig {
         Self {
             ivf_list_count: 256,
             nprobe: 24,
-            rerank_factor: 4,
+            rerank_factor: 12,
             // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
             training_sample_vectors: 8192,
             kmeans_iterations: 10,
-            sq8_clip_fraction: 0.001,
             exact_filter_max_docs: 4096,
         }
     }
@@ -804,11 +802,6 @@ impl EngineConfig {
             || "must be at least vector.ivf_list_count".into(),
         )?;
         positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
-        require(
-            (0.0..0.5).contains(&vec.sq8_clip_fraction),
-            "vector.sq8_clip_fraction",
-            || "must be in [0, 0.5)".into(),
-        )?;
 
         let text = &self.text_index;
         require(

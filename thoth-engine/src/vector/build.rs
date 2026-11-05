@@ -54,7 +54,7 @@ impl IvfBuild {
     }
 
     fn entry_len(&self) -> usize {
-        4 + self.codebook.dims() as usize
+        4 + self.codebook.code_len()
     }
 
     fn piece_bytes(&self) -> usize {
@@ -153,6 +153,7 @@ pub(super) fn merge(
         header,
         index.def.field_id,
         codebook.dims(),
+        codebook.subquantizers() as u16,
         codebook.version(),
         codebook.crc(),
         segment.rowset_id,
@@ -161,7 +162,7 @@ pub(super) fn merge(
     .map_err(failed)?;
     let (_, mut file) = out.create(&lists_suffix(codebook.version())[1..])?;
     file.append(&writer.header_bytes())?;
-    let entry_len = 4 + codebook.dims() as usize;
+    let entry_len = 4 + codebook.code_len();
     let piece = piece_bytes(segment, entry_len);
     let (mut read, mut kept, mut written) = (Vec::new(), Vec::new(), Vec::new());
     for list in 0..codebook.nlist() {
@@ -241,6 +242,7 @@ impl SegmentIndexBuild for IvfBuild {
             header,
             self.index.def.field_id,
             cb.dims(),
+            cb.subquantizers() as u16,
             cb.version(),
             cb.crc(),
             self.segment.rowset_id,

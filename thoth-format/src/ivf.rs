@@ -1,18 +1,22 @@
-//! IVF/SQ8 vector index files: a vector Index definition's Codebook, and one Segment's lists.
+//! IVF vector index files: a vector Index definition's Codebook, and one Segment's lists.
 //!
 //! Codebook: `FileHeader(PDSC) | body | crc32c u32`, the CRC over the body. The header's
 //! `origin_shard_id` is 0 and `first_seq` 0: a Codebook belongs to the Collection. The body is
-//! `field_id u16 | metric u8 | reserved u8 | dims u32 | version u64 | nlist u32 | reserved u32 |
-//! centroids (nlist × dims f32) | sq_min (dims f32) | sq_step (dims f32)`, little-endian.
+//! `field_id u16 | metric u8 | reserved u8 | dims u32 | version u64 | nlist u32 |
+//! subquantizers u32 | centroids (nlist × dims f32) | codes`, little-endian, where `codes` is
+//! the PQ centroids (`dims × 256` f32, [`Pq`]) when `subquantizers` (`m`) is 1 or more, and
+//! the SQ8 parameters `sq_min (dims f32) | sq_step (dims f32)` when it is 0: the layout before
+//! PQ (thoth-ng-r46, ADR 0012), still read and still used while such a Codebook is installed.
 //! Metric 1 is squared L2, 2 inner product, 3 cosine ([`Metric`]). SQ8 maps `x` of dimension `d` to
 //! `clamp(round((x - sq_min[d]) / sq_step[d]), 0, 255)` (0 where the step is 0) and a code `c`
-//! back to `sq_min[d] + c × sq_step[d]`.
+//! back to `sq_min[d] + c × sq_step[d]`. A PQ code is `m` bytes ([`crate::pq`]).
 //!
 //! IVF lists: `FileHeader(PDSI) | list* | directory | footer`, the header naming the Segment's
-//! origin Shard and first Seq. List `i` is its entries `(ordinal u32 | code dims × u8)`, ordinals
-//! strictly increasing. The directory is `(end u32 | crc32c u32)` per list: `end` counts the
+//! origin Shard and first Seq. List `i` is its entries `(ordinal u32 | code)`, ordinals
+//! strictly increasing, a code `subquantizers` bytes (PQ) or, when that is 0, `dims` (SQ8).
+//! The directory is `(end u32 | crc32c u32)` per list: `end` counts the
 //! entries through list `i`, the CRC covers list `i`'s bytes. The 44-byte footer is
-//! `field_id u16 | reserved u16 | dims u32 | codebook_version u64 | codebook_crc32c u32 |
+//! `field_id u16 | subquantizers u16 | dims u32 | codebook_version u64 | codebook_crc32c u32 |
 //! nlist u32 | rowset_id u64 | entry_count u32 | crc32c u32 | "PDVE"`, the CRC over the
 //! directory and footer bytes `0..36`. `codebook_crc32c` is the body CRC of the Codebook the
 //! lists were built with, so lists are never read with another Codebook of the same version.
@@ -20,6 +24,7 @@
 use crate::coarse::Coarse;
 use crate::codec::{check_crc, check_magic, Reader};
 use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS};
+use crate::pq::{adc, Pq, TableRow, Term, PQ_CENTROIDS};
 use crate::projection::behind_crc;
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
@@ -127,8 +132,8 @@ fn malformed<T>(m: &'static str) -> Result<T, FormatError> {
     Err(FormatError::Malformed(m))
 }
 
-/// Coarse centroids and SQ8 parameters of one vector Index definition, one version. Immutable
-/// once built, so its cached CRC always names its content.
+/// Coarse centroids and the codes' parameters of one vector Index definition, one version.
+/// Immutable once built, so its cached CRC always names its content.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Codebook {
     header: FileHeader,
@@ -138,10 +143,31 @@ pub struct Codebook {
     dims: u32,
     /// Boxed: keeps a cached Codebook's entry within the cache's per-entry charge.
     coarse: Box<Coarse>,
-    sq_min: Vec<f32>,
-    sq_step: Vec<f32>,
+    codes: Codes,
     /// CRC of the encoded body: names this Codebook's content.
     crc: u32,
+}
+
+/// How a Codebook's lists code vectors.
+#[derive(Debug, Clone, PartialEq)]
+enum Codes {
+    /// One byte per dimension: the layout before PQ, read and used until a retrain.
+    Sq8 {
+        min: Vec<f32>,
+        step: Vec<f32>,
+    },
+    Pq(Pq),
+}
+
+/// A query prepared for one Codebook's codes ([`Codebook::prepare`]): the query itself for
+/// SQ8, its ADC table for PQ.
+#[derive(Debug, Clone)]
+pub struct PreparedQuery(Prepared);
+
+#[derive(Debug, Clone)]
+enum Prepared {
+    Sq8(Vec<f32>),
+    Pq(Vec<TableRow>),
 }
 
 const CODEBOOK_FIXED: usize = 2 + 1 + 1 + 4 + 8 + 4 + 4;
@@ -157,6 +183,33 @@ impl Codebook {
         sq_min: Vec<f32>,
         sq_step: Vec<f32>,
     ) -> Result<Self, FormatError> {
+        let codes = Codes::Sq8 {
+            min: sq_min,
+            step: sq_step,
+        };
+        Self::of(header, field_id, version, dims, centroids, codes)
+    }
+
+    /// A Codebook whose lists hold the PQ codes of `pq`, of the same `dims`.
+    pub fn new_pq(
+        header: FileHeader,
+        field_id: u16,
+        version: u64,
+        dims: u32,
+        centroids: Vec<f32>,
+        pq: Pq,
+    ) -> Result<Self, FormatError> {
+        Self::of(header, field_id, version, dims, centroids, Codes::Pq(pq))
+    }
+
+    fn of(
+        header: FileHeader,
+        field_id: u16,
+        version: u64,
+        dims: u32,
+        centroids: Vec<f32>,
+        codes: Codes,
+    ) -> Result<Self, FormatError> {
         let mut c = Self {
             header,
             field_id,
@@ -164,8 +217,7 @@ impl Codebook {
             metric: Metric::L2,
             dims,
             coarse: Box::new(Coarse::new(centroids, dims.max(1) as usize)),
-            sq_min,
-            sq_step,
+            codes,
             crc: 0,
         };
         c.check()?;
@@ -173,7 +225,7 @@ impl Codebook {
         Ok(c)
     }
 
-    /// The same Codebook for `metric`, its CRC recomputed. Centroids and SQ8 parameters must
+    /// The same Codebook for `metric`, its CRC recomputed. Centroids and code parameters must
     /// have been trained on vectors the metric prepared.
     pub fn with_metric(mut self, metric: Metric) -> Self {
         self.metric = metric;
@@ -221,19 +273,31 @@ impl Codebook {
         {
             return malformed("Codebook list count outside 1..=MAX_IVF_LISTS");
         }
-        if self.sq_min.len() != dims || self.sq_step.len() != dims {
-            return malformed("SQ8 parameters of other dims");
-        }
-        if !centroids.iter().chain(&self.sq_min).all(|f| f.is_finite()) {
+        if !centroids.iter().all(|f| f.is_finite()) {
             return malformed("Codebook values not finite");
         }
-        let range_ok = self
-            .sq_min
-            .iter()
-            .zip(&self.sq_step)
-            .all(|(m, s)| *s >= 0.0 && sq8_value(*m, *s, 255).is_finite());
-        if !range_ok {
-            return malformed("SQ8 step negative or its range not finite");
+        match &self.codes {
+            Codes::Sq8 { min, step } => {
+                if min.len() != dims || step.len() != dims {
+                    return malformed("SQ8 parameters of other dims");
+                }
+                if !min.iter().all(|f| f.is_finite()) {
+                    return malformed("Codebook values not finite");
+                }
+                let range_ok = (min.iter().zip(step))
+                    .all(|(m, s)| *s >= 0.0 && sq8_value(*m, *s, 255).is_finite());
+                if !range_ok {
+                    return malformed("SQ8 step negative or its range not finite");
+                }
+            }
+            Codes::Pq(pq) => {
+                if pq.dims() != dims {
+                    return malformed("PQ centroids of other dims");
+                }
+                if !pq.centroids().iter().all(|f| f.is_finite()) {
+                    return malformed("Codebook values not finite");
+                }
+            }
         }
         Ok(())
     }
@@ -249,7 +313,34 @@ impl Codebook {
     pub fn heap_bytes(&self) -> usize {
         size_of::<Coarse>()
             + self.coarse.heap_bytes()
-            + 4 * (self.sq_min.capacity() + self.sq_step.capacity())
+            + match &self.codes {
+                Codes::Sq8 { min, step } => 4 * (min.capacity() + step.capacity()),
+                Codes::Pq(pq) => pq.heap_bytes(),
+            }
+    }
+
+    /// PQ subspaces, so bytes per code; 0 for SQ8, whose codes are `dims` bytes.
+    pub fn subquantizers(&self) -> u32 {
+        match &self.codes {
+            Codes::Sq8 { .. } => 0,
+            Codes::Pq(pq) => pq.m() as u32,
+        }
+    }
+
+    /// Bytes of one code.
+    pub fn code_len(&self) -> usize {
+        match &self.codes {
+            Codes::Sq8 { .. } => self.dims as usize,
+            Codes::Pq(pq) => pq.m(),
+        }
+    }
+
+    /// The PQ codes' centroids, `None` for SQ8.
+    pub fn pq(&self) -> Option<&Pq> {
+        match &self.codes {
+            Codes::Sq8 { .. } => None,
+            Codes::Pq(pq) => Some(pq),
+        }
     }
 
     pub fn centroid(&self, list: u32) -> &[f32] {
@@ -276,47 +367,77 @@ impl Codebook {
         self.coarse.nearest(q, n, self.l2_lists())
     }
 
-    /// Appends `v`'s `dims` SQ8 codes to `out`. `v` must have `dims` values.
+    /// Appends `v`'s code ([`Self::code_len`] bytes) to `out`. `v` must have `dims` values.
     pub fn quantize(&self, v: &[f32], out: &mut Vec<u8>) {
         debug_assert_eq!(v.len(), self.dims as usize);
-        out.extend(
-            v.iter()
-                .zip(&self.sq_min)
-                .zip(&self.sq_step)
-                .map(|((x, m), s)| {
-                    if *s > 0.0 {
-                        // `as` saturates, and NaN goes to 0.
-                        ((x - m) / s).round().clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    }
-                }),
-        );
+        let (min, step) = match &self.codes {
+            Codes::Pq(pq) => return pq.encode(v, out),
+            Codes::Sq8 { min, step } => (min, step),
+        };
+        out.extend(v.iter().zip(min).zip(step).map(|((x, m), s)| {
+            if *s > 0.0 {
+                // `as` saturates, and NaN goes to 0.
+                ((x - m) / s).round().clamp(0.0, 255.0) as u8
+            } else {
+                0
+            }
+        }));
     }
 
+    /// The vector `code` stands for.
     pub fn dequantize(&self, code: &[u8]) -> Vec<f32> {
-        code.iter()
-            .zip(&self.sq_min)
-            .zip(&self.sq_step)
-            .map(|((c, m), s)| sq8_value(*m, *s, *c))
-            .collect()
-    }
-
-    /// The metric's distance from a prepared query `q` to the vector `code` stands for.
-    pub fn code_distance(&self, q: &[f32], code: &[u8]) -> f32 {
-        match self.metric {
-            Metric::L2 => self.code_sum(q, code, |x, y| (x - y) * (x - y)),
-            Metric::InnerProduct => -self.code_sum(q, code, |x, y| x * y) + 0.0,
-            Metric::Cosine => 1.0 - self.code_sum(q, code, |x, y| x * y),
+        match &self.codes {
+            Codes::Pq(pq) => pq.decode(code),
+            Codes::Sq8 { min, step } => (code.iter().zip(min).zip(step))
+                .map(|((c, m), s)| sq8_value(*m, *s, *c))
+                .collect(),
         }
     }
 
-    /// The sum of `term` over `q` and the values `code` stands for, in lanes like
-    /// [`sum_lanes`].
+    /// A prepared query `q` (the definition's dims) made ready to score this Codebook's codes:
+    /// for PQ, its ADC table, built once per query (inner products for inner product and
+    /// cosine, squared L2 distances for L2).
+    pub fn prepare(&self, q: &[f32]) -> PreparedQuery {
+        PreparedQuery(match &self.codes {
+            Codes::Sq8 { .. } => Prepared::Sq8(q.to_vec()),
+            Codes::Pq(pq) => Prepared::Pq(pq.table(
+                q,
+                match self.metric {
+                    Metric::L2 => Term::L2,
+                    Metric::InnerProduct | Metric::Cosine => Term::Dot,
+                },
+            )),
+        })
+    }
+
+    /// The metric's distance from the query `p` was prepared from (by this Codebook) to the
+    /// vector `code` stands for.
+    pub fn prepared_distance(&self, p: &PreparedQuery, code: &[u8]) -> f32 {
+        match (&p.0, self.metric) {
+            (Prepared::Pq(t), Metric::L2) => adc(t, code),
+            (Prepared::Pq(t), Metric::InnerProduct) => -adc(t, code) + 0.0,
+            (Prepared::Pq(t), Metric::Cosine) => 1.0 - adc(t, code),
+            (Prepared::Sq8(q), Metric::L2) => self.code_sum(q, code, |x, y| (x - y) * (x - y)),
+            (Prepared::Sq8(q), Metric::InnerProduct) => -self.code_sum(q, code, |x, y| x * y) + 0.0,
+            (Prepared::Sq8(q), Metric::Cosine) => 1.0 - self.code_sum(q, code, |x, y| x * y),
+        }
+    }
+
+    /// The metric's distance from a prepared query `q` to the vector `code` stands for. Builds
+    /// the query's table each call: a scan prepares once ([`Self::prepare`]).
+    pub fn code_distance(&self, q: &[f32], code: &[u8]) -> f32 {
+        self.prepared_distance(&self.prepare(q), code)
+    }
+
+    /// The sum of `term` over `q` and the values SQ8 `code` stands for, in lanes like
+    /// [`sum_lanes`]; 0 for a PQ Codebook.
     fn code_sum(&self, q: &[f32], code: &[u8], term: impl Fn(f32, f32) -> f32) -> f32 {
-        let n = q.len().min(code.len()).min(self.sq_min.len());
+        let Codes::Sq8 { min, step } = &self.codes else {
+            return 0.0;
+        };
+        let n = q.len().min(code.len()).min(min.len());
         let (q, code) = (&q[..n], &code[..n]);
-        let (min, step) = (&self.sq_min[..n], &self.sq_step[..n]);
+        let (min, step) = (&min[..n], &step[..n]);
         let value = |i: usize| sq8_value(min[i], step[i], code[i]);
         let tail: f32 = (n / LANES * LANES..n).map(|i| term(q[i], value(i))).sum();
         let mut acc = [0f32; LANES];
@@ -341,22 +462,24 @@ impl Codebook {
     }
 
     fn body(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            CODEBOOK_FIXED + 4 * (self.coarse.centroids().len() + 2 * self.dims as usize),
-        );
+        let codes: Vec<&[f32]> = match &self.codes {
+            Codes::Sq8 { min, step } => vec![min, step],
+            Codes::Pq(pq) => vec![pq.centroids()],
+        };
+        let floats = self.coarse.centroids().len() + codes.iter().map(|c| c.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(CODEBOOK_FIXED + 4 * floats);
         out.extend_from_slice(&self.field_id.to_le_bytes());
         out.push(self.metric.id());
         out.push(0);
         out.extend_from_slice(&self.dims.to_le_bytes());
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.nlist().to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&self.subquantizers().to_le_bytes());
         for f in self
             .coarse
             .centroids()
             .iter()
-            .chain(&self.sq_min)
-            .chain(&self.sq_step)
+            .chain(codes.into_iter().flatten())
         {
             out.extend_from_slice(&f.to_le_bytes());
         }
@@ -390,11 +513,9 @@ impl Codebook {
         let dims = r.u32()?;
         let version = r.u64()?;
         let nlist = r.u32()?;
-        if r.u32()? != 0 {
-            return malformed("reserved Codebook bits set");
-        }
-        if dims as usize > MAX_VECTOR_DIMS || nlist as usize > MAX_IVF_LISTS {
-            return malformed("Codebook dims or list count over the limit");
+        let m = r.u32()?;
+        if dims as usize > MAX_VECTOR_DIMS || nlist as usize > MAX_IVF_LISTS || m > dims {
+            return malformed("Codebook dims, list count or subquantizers over the limit");
         }
         // Bounded by the limits above, so no overflow; allocation waits for the bytes.
         let floats = |r: &mut Reader<'_>, n: usize| -> Result<Vec<f32>, FormatError> {
@@ -404,8 +525,14 @@ impl Codebook {
                 .collect())
         };
         let centroids = floats(&mut r, nlist as usize * dims as usize)?;
-        let sq_min = floats(&mut r, dims as usize)?;
-        let sq_step = floats(&mut r, dims as usize)?;
+        let codes = if m == 0 {
+            let min = floats(&mut r, dims as usize)?;
+            let step = floats(&mut r, dims as usize)?;
+            Codes::Sq8 { min, step }
+        } else {
+            let c = floats(&mut r, PQ_CENTROIDS * dims as usize)?;
+            Codes::Pq(Pq::new(dims as usize, m as usize, c).expect("1 <= m <= dims, 256 × dims"))
+        };
         r.finish()?;
         let c = Self {
             header,
@@ -414,8 +541,7 @@ impl Codebook {
             metric,
             dims,
             coarse: Box::new(Coarse::new(centroids, dims.max(1) as usize)),
-            sq_min,
-            sq_step,
+            codes,
             crc,
         };
         c.check()?;
@@ -433,6 +559,8 @@ fn sq8_value(min: f32, step: f32, c: u8) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IvfFooter {
     pub field_id: u16,
+    /// PQ subspaces of the codes; 0 for SQ8 codes of `dims` bytes.
+    pub subquantizers: u16,
     pub dims: u32,
     pub codebook_version: u64,
     pub codebook_crc: u32,
@@ -450,7 +578,10 @@ impl IvfFooter {
 
     /// Bytes of one entry: ordinal and code.
     pub fn entry_len(&self) -> usize {
-        4 + self.dims as usize
+        4 + match self.subquantizers {
+            0 => self.dims as usize,
+            m => m as usize,
+        }
     }
 
     /// Bytes of the directory in front of the footer.
@@ -461,6 +592,9 @@ impl IvfFooter {
     fn check(&self) -> Result<(), FormatError> {
         if self.dims == 0 || self.dims as usize > MAX_VECTOR_DIMS {
             return malformed("IVF dims outside 1..=MAX_VECTOR_DIMS");
+        }
+        if u32::from(self.subquantizers) > self.dims {
+            return malformed("more IVF subquantizers than dims");
         }
         if self.nlist == 0 || self.nlist as usize > MAX_IVF_LISTS {
             return malformed("IVF list count outside 1..=MAX_IVF_LISTS");
@@ -478,7 +612,7 @@ impl IvfFooter {
     fn head(&self) -> [u8; HEAD] {
         let mut out = Vec::with_capacity(HEAD);
         out.extend_from_slice(&self.field_id.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.subquantizers.to_le_bytes());
         out.extend_from_slice(&self.dims.to_le_bytes());
         out.extend_from_slice(&self.codebook_version.to_le_bytes());
         out.extend_from_slice(&self.codebook_crc.to_le_bytes());
@@ -493,7 +627,7 @@ impl IvfFooter {
     pub fn decode(tail: &[u8]) -> Result<Self, FormatError> {
         let mut r = Reader::new(tail);
         let field_id = r.u16()?;
-        let reserved = r.u16()?;
+        let subquantizers = r.u16()?;
         let dims = r.u32()?;
         let codebook_version = r.u64()?;
         let codebook_crc = r.u32()?;
@@ -503,11 +637,9 @@ impl IvfFooter {
         let _crc = r.u32()?;
         check_magic(r.array()?, FOOTER_MAGIC)?;
         r.finish()?;
-        if reserved != 0 {
-            return malformed("reserved IVF footer bits set");
-        }
         let f = Self {
             field_id,
+            subquantizers,
             dims,
             codebook_version,
             codebook_crc,
@@ -701,10 +833,13 @@ pub struct IvfListsWriter {
 }
 
 impl IvfListsWriter {
+    /// `subquantizers` is the Codebook's ([`Codebook::subquantizers`]): 0 for SQ8 codes.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         header: FileHeader,
         field_id: u16,
         dims: u32,
+        subquantizers: u16,
         codebook_version: u64,
         codebook_crc: u32,
         rowset_id: u64,
@@ -713,6 +848,7 @@ impl IvfListsWriter {
         check_derived_header(&header)?;
         let footer = IvfFooter {
             field_id,
+            subquantizers,
             dims,
             codebook_version,
             codebook_crc,

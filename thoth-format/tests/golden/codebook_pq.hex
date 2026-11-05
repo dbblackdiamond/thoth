@@ -1,0 +1,215 @@
+# PQ Codebook: file header (origin_shard_id 0: it belongs to the Collection), body, crc32c over the body
+50 44 53 43                                        # magic "PDSC"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+00 00 00 00                                        # origin_shard_id u32 = 0
+00 00 00 00 00 00 00 00                            # pack_id u64 = 0: a derived file is not a Pack
+00 00 00 00 00 00 00 00                            # first_seq u64 = 0
+00 00 00 00                                        # flags u32 = 0
+00 00 00 00                                        # reserved u32
+ed 11 91 0c                                        # header crc32c = 0x0c9111ed
+07 00                                              # field_id u16 = 7
+01                                                 # metric u8 = 1 squared L2
+00                                                 # reserved u8
+03 00 00 00                                        # dims u32 = 3
+04 00 00 00 00 00 00 00                            # version u64 = 4
+02 00 00 00                                        # nlist u32 = 2
+02 00 00 00                                        # subquantizers u32 = 2: PQ codes of 2 bytes (dimension 0 | dimensions 1, 2)
+00 00 00 00 00 00 00 00 00 00 00 00                # centroid 0 = [0.0, 0.0, 0.0]
+00 00 20 41 00 00 20 41 00 00 20 41                # centroid 1 = [10.0, 10.0, 10.0]
+# PQ centroids, dims x 256 f32: per dimension d, centroid c's value there, c x [1.0, -1.0, 0.5][d]
+00 00 00 00 00 00 80 3f 00 00 00 40 00 00 40 40    # dimension 0, centroids 0..3
+00 00 80 40 00 00 a0 40 00 00 c0 40 00 00 e0 40    # dimension 0, centroids 4..7
+00 00 00 41 00 00 10 41 00 00 20 41 00 00 30 41    # dimension 0, centroids 8..11
+00 00 40 41 00 00 50 41 00 00 60 41 00 00 70 41    # dimension 0, centroids 12..15
+00 00 80 41 00 00 88 41 00 00 90 41 00 00 98 41    # dimension 0, centroids 16..19
+00 00 a0 41 00 00 a8 41 00 00 b0 41 00 00 b8 41    # dimension 0, centroids 20..23
+00 00 c0 41 00 00 c8 41 00 00 d0 41 00 00 d8 41    # dimension 0, centroids 24..27
+00 00 e0 41 00 00 e8 41 00 00 f0 41 00 00 f8 41    # dimension 0, centroids 28..31
+00 00 00 42 00 00 04 42 00 00 08 42 00 00 0c 42    # dimension 0, centroids 32..35
+00 00 10 42 00 00 14 42 00 00 18 42 00 00 1c 42    # dimension 0, centroids 36..39
+00 00 20 42 00 00 24 42 00 00 28 42 00 00 2c 42    # dimension 0, centroids 40..43
+00 00 30 42 00 00 34 42 00 00 38 42 00 00 3c 42    # dimension 0, centroids 44..47
+00 00 40 42 00 00 44 42 00 00 48 42 00 00 4c 42    # dimension 0, centroids 48..51
+00 00 50 42 00 00 54 42 00 00 58 42 00 00 5c 42    # dimension 0, centroids 52..55
+00 00 60 42 00 00 64 42 00 00 68 42 00 00 6c 42    # dimension 0, centroids 56..59
+00 00 70 42 00 00 74 42 00 00 78 42 00 00 7c 42    # dimension 0, centroids 60..63
+00 00 80 42 00 00 82 42 00 00 84 42 00 00 86 42    # dimension 0, centroids 64..67
+00 00 88 42 00 00 8a 42 00 00 8c 42 00 00 8e 42    # dimension 0, centroids 68..71
+00 00 90 42 00 00 92 42 00 00 94 42 00 00 96 42    # dimension 0, centroids 72..75
+00 00 98 42 00 00 9a 42 00 00 9c 42 00 00 9e 42    # dimension 0, centroids 76..79
+00 00 a0 42 00 00 a2 42 00 00 a4 42 00 00 a6 42    # dimension 0, centroids 80..83
+00 00 a8 42 00 00 aa 42 00 00 ac 42 00 00 ae 42    # dimension 0, centroids 84..87
+00 00 b0 42 00 00 b2 42 00 00 b4 42 00 00 b6 42    # dimension 0, centroids 88..91
+00 00 b8 42 00 00 ba 42 00 00 bc 42 00 00 be 42    # dimension 0, centroids 92..95
+00 00 c0 42 00 00 c2 42 00 00 c4 42 00 00 c6 42    # dimension 0, centroids 96..99
+00 00 c8 42 00 00 ca 42 00 00 cc 42 00 00 ce 42    # dimension 0, centroids 100..103
+00 00 d0 42 00 00 d2 42 00 00 d4 42 00 00 d6 42    # dimension 0, centroids 104..107
+00 00 d8 42 00 00 da 42 00 00 dc 42 00 00 de 42    # dimension 0, centroids 108..111
+00 00 e0 42 00 00 e2 42 00 00 e4 42 00 00 e6 42    # dimension 0, centroids 112..115
+00 00 e8 42 00 00 ea 42 00 00 ec 42 00 00 ee 42    # dimension 0, centroids 116..119
+00 00 f0 42 00 00 f2 42 00 00 f4 42 00 00 f6 42    # dimension 0, centroids 120..123
+00 00 f8 42 00 00 fa 42 00 00 fc 42 00 00 fe 42    # dimension 0, centroids 124..127
+00 00 00 43 00 00 01 43 00 00 02 43 00 00 03 43    # dimension 0, centroids 128..131
+00 00 04 43 00 00 05 43 00 00 06 43 00 00 07 43    # dimension 0, centroids 132..135
+00 00 08 43 00 00 09 43 00 00 0a 43 00 00 0b 43    # dimension 0, centroids 136..139
+00 00 0c 43 00 00 0d 43 00 00 0e 43 00 00 0f 43    # dimension 0, centroids 140..143
+00 00 10 43 00 00 11 43 00 00 12 43 00 00 13 43    # dimension 0, centroids 144..147
+00 00 14 43 00 00 15 43 00 00 16 43 00 00 17 43    # dimension 0, centroids 148..151
+00 00 18 43 00 00 19 43 00 00 1a 43 00 00 1b 43    # dimension 0, centroids 152..155
+00 00 1c 43 00 00 1d 43 00 00 1e 43 00 00 1f 43    # dimension 0, centroids 156..159
+00 00 20 43 00 00 21 43 00 00 22 43 00 00 23 43    # dimension 0, centroids 160..163
+00 00 24 43 00 00 25 43 00 00 26 43 00 00 27 43    # dimension 0, centroids 164..167
+00 00 28 43 00 00 29 43 00 00 2a 43 00 00 2b 43    # dimension 0, centroids 168..171
+00 00 2c 43 00 00 2d 43 00 00 2e 43 00 00 2f 43    # dimension 0, centroids 172..175
+00 00 30 43 00 00 31 43 00 00 32 43 00 00 33 43    # dimension 0, centroids 176..179
+00 00 34 43 00 00 35 43 00 00 36 43 00 00 37 43    # dimension 0, centroids 180..183
+00 00 38 43 00 00 39 43 00 00 3a 43 00 00 3b 43    # dimension 0, centroids 184..187
+00 00 3c 43 00 00 3d 43 00 00 3e 43 00 00 3f 43    # dimension 0, centroids 188..191
+00 00 40 43 00 00 41 43 00 00 42 43 00 00 43 43    # dimension 0, centroids 192..195
+00 00 44 43 00 00 45 43 00 00 46 43 00 00 47 43    # dimension 0, centroids 196..199
+00 00 48 43 00 00 49 43 00 00 4a 43 00 00 4b 43    # dimension 0, centroids 200..203
+00 00 4c 43 00 00 4d 43 00 00 4e 43 00 00 4f 43    # dimension 0, centroids 204..207
+00 00 50 43 00 00 51 43 00 00 52 43 00 00 53 43    # dimension 0, centroids 208..211
+00 00 54 43 00 00 55 43 00 00 56 43 00 00 57 43    # dimension 0, centroids 212..215
+00 00 58 43 00 00 59 43 00 00 5a 43 00 00 5b 43    # dimension 0, centroids 216..219
+00 00 5c 43 00 00 5d 43 00 00 5e 43 00 00 5f 43    # dimension 0, centroids 220..223
+00 00 60 43 00 00 61 43 00 00 62 43 00 00 63 43    # dimension 0, centroids 224..227
+00 00 64 43 00 00 65 43 00 00 66 43 00 00 67 43    # dimension 0, centroids 228..231
+00 00 68 43 00 00 69 43 00 00 6a 43 00 00 6b 43    # dimension 0, centroids 232..235
+00 00 6c 43 00 00 6d 43 00 00 6e 43 00 00 6f 43    # dimension 0, centroids 236..239
+00 00 70 43 00 00 71 43 00 00 72 43 00 00 73 43    # dimension 0, centroids 240..243
+00 00 74 43 00 00 75 43 00 00 76 43 00 00 77 43    # dimension 0, centroids 244..247
+00 00 78 43 00 00 79 43 00 00 7a 43 00 00 7b 43    # dimension 0, centroids 248..251
+00 00 7c 43 00 00 7d 43 00 00 7e 43 00 00 7f 43    # dimension 0, centroids 252..255
+00 00 00 80 00 00 80 bf 00 00 00 c0 00 00 40 c0    # dimension 1, centroids 0..3
+00 00 80 c0 00 00 a0 c0 00 00 c0 c0 00 00 e0 c0    # dimension 1, centroids 4..7
+00 00 00 c1 00 00 10 c1 00 00 20 c1 00 00 30 c1    # dimension 1, centroids 8..11
+00 00 40 c1 00 00 50 c1 00 00 60 c1 00 00 70 c1    # dimension 1, centroids 12..15
+00 00 80 c1 00 00 88 c1 00 00 90 c1 00 00 98 c1    # dimension 1, centroids 16..19
+00 00 a0 c1 00 00 a8 c1 00 00 b0 c1 00 00 b8 c1    # dimension 1, centroids 20..23
+00 00 c0 c1 00 00 c8 c1 00 00 d0 c1 00 00 d8 c1    # dimension 1, centroids 24..27
+00 00 e0 c1 00 00 e8 c1 00 00 f0 c1 00 00 f8 c1    # dimension 1, centroids 28..31
+00 00 00 c2 00 00 04 c2 00 00 08 c2 00 00 0c c2    # dimension 1, centroids 32..35
+00 00 10 c2 00 00 14 c2 00 00 18 c2 00 00 1c c2    # dimension 1, centroids 36..39
+00 00 20 c2 00 00 24 c2 00 00 28 c2 00 00 2c c2    # dimension 1, centroids 40..43
+00 00 30 c2 00 00 34 c2 00 00 38 c2 00 00 3c c2    # dimension 1, centroids 44..47
+00 00 40 c2 00 00 44 c2 00 00 48 c2 00 00 4c c2    # dimension 1, centroids 48..51
+00 00 50 c2 00 00 54 c2 00 00 58 c2 00 00 5c c2    # dimension 1, centroids 52..55
+00 00 60 c2 00 00 64 c2 00 00 68 c2 00 00 6c c2    # dimension 1, centroids 56..59
+00 00 70 c2 00 00 74 c2 00 00 78 c2 00 00 7c c2    # dimension 1, centroids 60..63
+00 00 80 c2 00 00 82 c2 00 00 84 c2 00 00 86 c2    # dimension 1, centroids 64..67
+00 00 88 c2 00 00 8a c2 00 00 8c c2 00 00 8e c2    # dimension 1, centroids 68..71
+00 00 90 c2 00 00 92 c2 00 00 94 c2 00 00 96 c2    # dimension 1, centroids 72..75
+00 00 98 c2 00 00 9a c2 00 00 9c c2 00 00 9e c2    # dimension 1, centroids 76..79
+00 00 a0 c2 00 00 a2 c2 00 00 a4 c2 00 00 a6 c2    # dimension 1, centroids 80..83
+00 00 a8 c2 00 00 aa c2 00 00 ac c2 00 00 ae c2    # dimension 1, centroids 84..87
+00 00 b0 c2 00 00 b2 c2 00 00 b4 c2 00 00 b6 c2    # dimension 1, centroids 88..91
+00 00 b8 c2 00 00 ba c2 00 00 bc c2 00 00 be c2    # dimension 1, centroids 92..95
+00 00 c0 c2 00 00 c2 c2 00 00 c4 c2 00 00 c6 c2    # dimension 1, centroids 96..99
+00 00 c8 c2 00 00 ca c2 00 00 cc c2 00 00 ce c2    # dimension 1, centroids 100..103
+00 00 d0 c2 00 00 d2 c2 00 00 d4 c2 00 00 d6 c2    # dimension 1, centroids 104..107
+00 00 d8 c2 00 00 da c2 00 00 dc c2 00 00 de c2    # dimension 1, centroids 108..111
+00 00 e0 c2 00 00 e2 c2 00 00 e4 c2 00 00 e6 c2    # dimension 1, centroids 112..115
+00 00 e8 c2 00 00 ea c2 00 00 ec c2 00 00 ee c2    # dimension 1, centroids 116..119
+00 00 f0 c2 00 00 f2 c2 00 00 f4 c2 00 00 f6 c2    # dimension 1, centroids 120..123
+00 00 f8 c2 00 00 fa c2 00 00 fc c2 00 00 fe c2    # dimension 1, centroids 124..127
+00 00 00 c3 00 00 01 c3 00 00 02 c3 00 00 03 c3    # dimension 1, centroids 128..131
+00 00 04 c3 00 00 05 c3 00 00 06 c3 00 00 07 c3    # dimension 1, centroids 132..135
+00 00 08 c3 00 00 09 c3 00 00 0a c3 00 00 0b c3    # dimension 1, centroids 136..139
+00 00 0c c3 00 00 0d c3 00 00 0e c3 00 00 0f c3    # dimension 1, centroids 140..143
+00 00 10 c3 00 00 11 c3 00 00 12 c3 00 00 13 c3    # dimension 1, centroids 144..147
+00 00 14 c3 00 00 15 c3 00 00 16 c3 00 00 17 c3    # dimension 1, centroids 148..151
+00 00 18 c3 00 00 19 c3 00 00 1a c3 00 00 1b c3    # dimension 1, centroids 152..155
+00 00 1c c3 00 00 1d c3 00 00 1e c3 00 00 1f c3    # dimension 1, centroids 156..159
+00 00 20 c3 00 00 21 c3 00 00 22 c3 00 00 23 c3    # dimension 1, centroids 160..163
+00 00 24 c3 00 00 25 c3 00 00 26 c3 00 00 27 c3    # dimension 1, centroids 164..167
+00 00 28 c3 00 00 29 c3 00 00 2a c3 00 00 2b c3    # dimension 1, centroids 168..171
+00 00 2c c3 00 00 2d c3 00 00 2e c3 00 00 2f c3    # dimension 1, centroids 172..175
+00 00 30 c3 00 00 31 c3 00 00 32 c3 00 00 33 c3    # dimension 1, centroids 176..179
+00 00 34 c3 00 00 35 c3 00 00 36 c3 00 00 37 c3    # dimension 1, centroids 180..183
+00 00 38 c3 00 00 39 c3 00 00 3a c3 00 00 3b c3    # dimension 1, centroids 184..187
+00 00 3c c3 00 00 3d c3 00 00 3e c3 00 00 3f c3    # dimension 1, centroids 188..191
+00 00 40 c3 00 00 41 c3 00 00 42 c3 00 00 43 c3    # dimension 1, centroids 192..195
+00 00 44 c3 00 00 45 c3 00 00 46 c3 00 00 47 c3    # dimension 1, centroids 196..199
+00 00 48 c3 00 00 49 c3 00 00 4a c3 00 00 4b c3    # dimension 1, centroids 200..203
+00 00 4c c3 00 00 4d c3 00 00 4e c3 00 00 4f c3    # dimension 1, centroids 204..207
+00 00 50 c3 00 00 51 c3 00 00 52 c3 00 00 53 c3    # dimension 1, centroids 208..211
+00 00 54 c3 00 00 55 c3 00 00 56 c3 00 00 57 c3    # dimension 1, centroids 212..215
+00 00 58 c3 00 00 59 c3 00 00 5a c3 00 00 5b c3    # dimension 1, centroids 216..219
+00 00 5c c3 00 00 5d c3 00 00 5e c3 00 00 5f c3    # dimension 1, centroids 220..223
+00 00 60 c3 00 00 61 c3 00 00 62 c3 00 00 63 c3    # dimension 1, centroids 224..227
+00 00 64 c3 00 00 65 c3 00 00 66 c3 00 00 67 c3    # dimension 1, centroids 228..231
+00 00 68 c3 00 00 69 c3 00 00 6a c3 00 00 6b c3    # dimension 1, centroids 232..235
+00 00 6c c3 00 00 6d c3 00 00 6e c3 00 00 6f c3    # dimension 1, centroids 236..239
+00 00 70 c3 00 00 71 c3 00 00 72 c3 00 00 73 c3    # dimension 1, centroids 240..243
+00 00 74 c3 00 00 75 c3 00 00 76 c3 00 00 77 c3    # dimension 1, centroids 244..247
+00 00 78 c3 00 00 79 c3 00 00 7a c3 00 00 7b c3    # dimension 1, centroids 248..251
+00 00 7c c3 00 00 7d c3 00 00 7e c3 00 00 7f c3    # dimension 1, centroids 252..255
+00 00 00 00 00 00 00 3f 00 00 80 3f 00 00 c0 3f    # dimension 2, centroids 0..3
+00 00 00 40 00 00 20 40 00 00 40 40 00 00 60 40    # dimension 2, centroids 4..7
+00 00 80 40 00 00 90 40 00 00 a0 40 00 00 b0 40    # dimension 2, centroids 8..11
+00 00 c0 40 00 00 d0 40 00 00 e0 40 00 00 f0 40    # dimension 2, centroids 12..15
+00 00 00 41 00 00 08 41 00 00 10 41 00 00 18 41    # dimension 2, centroids 16..19
+00 00 20 41 00 00 28 41 00 00 30 41 00 00 38 41    # dimension 2, centroids 20..23
+00 00 40 41 00 00 48 41 00 00 50 41 00 00 58 41    # dimension 2, centroids 24..27
+00 00 60 41 00 00 68 41 00 00 70 41 00 00 78 41    # dimension 2, centroids 28..31
+00 00 80 41 00 00 84 41 00 00 88 41 00 00 8c 41    # dimension 2, centroids 32..35
+00 00 90 41 00 00 94 41 00 00 98 41 00 00 9c 41    # dimension 2, centroids 36..39
+00 00 a0 41 00 00 a4 41 00 00 a8 41 00 00 ac 41    # dimension 2, centroids 40..43
+00 00 b0 41 00 00 b4 41 00 00 b8 41 00 00 bc 41    # dimension 2, centroids 44..47
+00 00 c0 41 00 00 c4 41 00 00 c8 41 00 00 cc 41    # dimension 2, centroids 48..51
+00 00 d0 41 00 00 d4 41 00 00 d8 41 00 00 dc 41    # dimension 2, centroids 52..55
+00 00 e0 41 00 00 e4 41 00 00 e8 41 00 00 ec 41    # dimension 2, centroids 56..59
+00 00 f0 41 00 00 f4 41 00 00 f8 41 00 00 fc 41    # dimension 2, centroids 60..63
+00 00 00 42 00 00 02 42 00 00 04 42 00 00 06 42    # dimension 2, centroids 64..67
+00 00 08 42 00 00 0a 42 00 00 0c 42 00 00 0e 42    # dimension 2, centroids 68..71
+00 00 10 42 00 00 12 42 00 00 14 42 00 00 16 42    # dimension 2, centroids 72..75
+00 00 18 42 00 00 1a 42 00 00 1c 42 00 00 1e 42    # dimension 2, centroids 76..79
+00 00 20 42 00 00 22 42 00 00 24 42 00 00 26 42    # dimension 2, centroids 80..83
+00 00 28 42 00 00 2a 42 00 00 2c 42 00 00 2e 42    # dimension 2, centroids 84..87
+00 00 30 42 00 00 32 42 00 00 34 42 00 00 36 42    # dimension 2, centroids 88..91
+00 00 38 42 00 00 3a 42 00 00 3c 42 00 00 3e 42    # dimension 2, centroids 92..95
+00 00 40 42 00 00 42 42 00 00 44 42 00 00 46 42    # dimension 2, centroids 96..99
+00 00 48 42 00 00 4a 42 00 00 4c 42 00 00 4e 42    # dimension 2, centroids 100..103
+00 00 50 42 00 00 52 42 00 00 54 42 00 00 56 42    # dimension 2, centroids 104..107
+00 00 58 42 00 00 5a 42 00 00 5c 42 00 00 5e 42    # dimension 2, centroids 108..111
+00 00 60 42 00 00 62 42 00 00 64 42 00 00 66 42    # dimension 2, centroids 112..115
+00 00 68 42 00 00 6a 42 00 00 6c 42 00 00 6e 42    # dimension 2, centroids 116..119
+00 00 70 42 00 00 72 42 00 00 74 42 00 00 76 42    # dimension 2, centroids 120..123
+00 00 78 42 00 00 7a 42 00 00 7c 42 00 00 7e 42    # dimension 2, centroids 124..127
+00 00 80 42 00 00 81 42 00 00 82 42 00 00 83 42    # dimension 2, centroids 128..131
+00 00 84 42 00 00 85 42 00 00 86 42 00 00 87 42    # dimension 2, centroids 132..135
+00 00 88 42 00 00 89 42 00 00 8a 42 00 00 8b 42    # dimension 2, centroids 136..139
+00 00 8c 42 00 00 8d 42 00 00 8e 42 00 00 8f 42    # dimension 2, centroids 140..143
+00 00 90 42 00 00 91 42 00 00 92 42 00 00 93 42    # dimension 2, centroids 144..147
+00 00 94 42 00 00 95 42 00 00 96 42 00 00 97 42    # dimension 2, centroids 148..151
+00 00 98 42 00 00 99 42 00 00 9a 42 00 00 9b 42    # dimension 2, centroids 152..155
+00 00 9c 42 00 00 9d 42 00 00 9e 42 00 00 9f 42    # dimension 2, centroids 156..159
+00 00 a0 42 00 00 a1 42 00 00 a2 42 00 00 a3 42    # dimension 2, centroids 160..163
+00 00 a4 42 00 00 a5 42 00 00 a6 42 00 00 a7 42    # dimension 2, centroids 164..167
+00 00 a8 42 00 00 a9 42 00 00 aa 42 00 00 ab 42    # dimension 2, centroids 168..171
+00 00 ac 42 00 00 ad 42 00 00 ae 42 00 00 af 42    # dimension 2, centroids 172..175
+00 00 b0 42 00 00 b1 42 00 00 b2 42 00 00 b3 42    # dimension 2, centroids 176..179
+00 00 b4 42 00 00 b5 42 00 00 b6 42 00 00 b7 42    # dimension 2, centroids 180..183
+00 00 b8 42 00 00 b9 42 00 00 ba 42 00 00 bb 42    # dimension 2, centroids 184..187
+00 00 bc 42 00 00 bd 42 00 00 be 42 00 00 bf 42    # dimension 2, centroids 188..191
+00 00 c0 42 00 00 c1 42 00 00 c2 42 00 00 c3 42    # dimension 2, centroids 192..195
+00 00 c4 42 00 00 c5 42 00 00 c6 42 00 00 c7 42    # dimension 2, centroids 196..199
+00 00 c8 42 00 00 c9 42 00 00 ca 42 00 00 cb 42    # dimension 2, centroids 200..203
+00 00 cc 42 00 00 cd 42 00 00 ce 42 00 00 cf 42    # dimension 2, centroids 204..207
+00 00 d0 42 00 00 d1 42 00 00 d2 42 00 00 d3 42    # dimension 2, centroids 208..211
+00 00 d4 42 00 00 d5 42 00 00 d6 42 00 00 d7 42    # dimension 2, centroids 212..215
+00 00 d8 42 00 00 d9 42 00 00 da 42 00 00 db 42    # dimension 2, centroids 216..219
+00 00 dc 42 00 00 dd 42 00 00 de 42 00 00 df 42    # dimension 2, centroids 220..223
+00 00 e0 42 00 00 e1 42 00 00 e2 42 00 00 e3 42    # dimension 2, centroids 224..227
+00 00 e4 42 00 00 e5 42 00 00 e6 42 00 00 e7 42    # dimension 2, centroids 228..231
+00 00 e8 42 00 00 e9 42 00 00 ea 42 00 00 eb 42    # dimension 2, centroids 232..235
+00 00 ec 42 00 00 ed 42 00 00 ee 42 00 00 ef 42    # dimension 2, centroids 236..239
+00 00 f0 42 00 00 f1 42 00 00 f2 42 00 00 f3 42    # dimension 2, centroids 240..243
+00 00 f4 42 00 00 f5 42 00 00 f6 42 00 00 f7 42    # dimension 2, centroids 244..247
+00 00 f8 42 00 00 f9 42 00 00 fa 42 00 00 fb 42    # dimension 2, centroids 248..251
+00 00 fc 42 00 00 fd 42 00 00 fe 42 00 00 ff 42    # dimension 2, centroids 252..255
+6c f7 3c 7d                                        # crc32c over the body = 0x7d3cf76c

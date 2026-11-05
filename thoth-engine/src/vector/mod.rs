@@ -1,11 +1,11 @@
-//! IVF/SQ8 vector index: one [`VectorIndex`] per vector Index definition and Shard.
+//! IVF/PQ vector index: one [`VectorIndex`] per vector Index definition and Shard.
 //!
 //! A [`VectorDefinition`] names the vector field, its dimensions and its metric. A Codebook
-//! (coarse centroids and SQ8 parameters) is trained from a sample of the field's raw vectors
+//! (coarse centroids and PQ centroids, ADR 0012) is trained from a sample of the field's raw vectors
 //! in the Segments' Puts ([`VectorIndex::train`]) and installed into each Shard of the Collection
 //! ([`VectorIndex::install`]): written under `indexes/`, then published in the manifest's
 //! `codebooks` with its CRC. Versions only advance. As a [`SegmentIndexBuilder`], the index
-//! writes each Segment's IVF lists of `(ordinal, SQ8 code)` against the manifest's Codebook; a
+//! writes each Segment's IVF lists of `(ordinal, PQ code)` against the manifest's Codebook; a
 //! Segment whose lists name an older version (or none) is stale, and the derived worker
 //! rebuilds it; the manifest keeps an older Codebook listed until no Segment's lists need it.
 //! [`VectorIndex::search`] probes the `nprobe` nearest lists of each Segment by the Codebook
@@ -86,6 +86,12 @@ pub enum VectorError {
 fn corrupt(path: PathBuf, error: FormatError) -> VectorError {
     VectorError::Corrupt { path, error }
 }
+
+/// PQ subspaces of a trained Codebook (capped at its dims): 64-byte codes for 1024 dims, 16
+/// dimensions per subspace. On the soak's vectors 64 holds recall@10 within 0.003 of SQ8 at
+/// rerank factor 12 and scores a code ~30x faster from ~15x fewer bytes; 32 lost 0.02, 128
+/// matched SQ8 at rerank 4 but costs twice the bytes and encoding CPU (ADR 0012).
+pub const PQ_SUBQUANTIZERS: usize = 64;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -346,7 +352,9 @@ impl VectorIndex {
         let cores = &shard.shared().engine.indexing;
         let max_threads = d.config.cpu.indexing_cores() as usize + 1;
         // Pack blocks are the block cache's.
-        let needed = kmeans::training_bytes(capacity, dims, nlist, max_threads);
+        let subq = PQ_SUBQUANTIZERS.min(dims);
+        let needed =
+            kmeans::training_bytes(capacity, dims, nlist, dims.div_ceil(subq), max_threads);
         if needed > budget {
             return Err(VectorError::TrainingOverBudget { needed, budget });
         }
@@ -382,18 +390,18 @@ impl VectorIndex {
         }
         let held = cores.try_take_up_to(max_threads - 1);
         let (rows, iterations) = (&sample.rows, v.kmeans_iterations);
-        let centroids = kmeans::kmeans(rows, nlist, iterations, &mut rng, held.len() + 1);
+        let threads = held.len() + 1;
+        let centroids = kmeans::kmeans(rows, nlist, iterations, &mut rng, threads);
+        let pq = kmeans::pq(rows, subq, iterations, &mut rng, threads);
         drop(held);
-        let (min, step) = kmeans::sq8_range(rows.len(), dims, v.sq8_clip_fraction, |i, d| {
-            rows.value(i, d)
-        });
+        let pq = thoth_format::Pq::new(dims, subq, pq).expect("1 <= m <= dims, 256 × dims");
         let header = FileHeader {
             origin_shard_id: 0,
             ..d.shard_header
         };
         let field = d.def.field_id;
         Ok(
-            Codebook::new(header, field, version, d.def.dims, centroids, min, step)?
+            Codebook::new_pq(header, field, version, d.def.dims, centroids, pq)?
                 .with_metric(d.def.metric),
         )
     }
