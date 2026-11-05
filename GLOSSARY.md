@@ -134,7 +134,7 @@ The per-field pipeline that turns text into terms: tokenizer, lowercase, stop wo
 _Avoid_: Tokenizer (that is one stage), pipeline
 
 **Codebook**:
-The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and scalar or product quantizer tables.
+The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and scalar or product quantizer tables. A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
 _Avoid_: Centroids (that is one part), model
 
 **Coverage**:

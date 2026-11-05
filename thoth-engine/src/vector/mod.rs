@@ -7,8 +7,10 @@
 //! `codebooks` with its CRC. Versions only advance. As a [`SegmentIndexBuilder`], the index
 //! writes each Segment's IVF lists of `(ordinal, SQ8 code)` against the manifest's Codebook; a
 //! Segment whose lists name an older version (or none) is stale, and the derived worker
-//! rebuilds it. [`VectorIndex::search`] probes the `nprobe` nearest lists of current Segments,
-//! searches the others exactly over their raw vectors, drops candidates that are not the
+//! rebuilds it; the manifest keeps an older Codebook listed until no Segment's lists need it.
+//! [`VectorIndex::search`] probes the `nprobe` nearest lists of each Segment by the Codebook
+//! its lists were built against, searches Segments without lists exactly over their raw
+//! vectors, drops candidates that are not the
 //! current revision in the query's [`SearchView`] as it produces them, and reranks against the
 //! raw vectors, read from their Packs.
 mod build;
@@ -44,10 +46,10 @@ pub const SKIPPED: &str = "thoth_vector_skipped_total";
 /// The same vectors met by exact comparisons at query time (counter, once per query that
 /// meets one).
 pub const QUERY_SKIPPED: &str = "thoth_vector_query_skipped_total";
-/// Segments ANN searches compared exactly because they hold no lists of the current Codebook
+/// Segments ANN searches compared exactly because they hold no lists of a listed Codebook
 /// (counter, one per Segment per search).
 pub const EXACT_SCANS: &str = "thoth_vector_exact_scans_total";
-/// Codebooks read from disk because the cached one is another version (counter).
+/// Codebooks read from disk because that version is not cached (counter).
 pub const CODEBOOK_LOADS: &str = "thoth_vector_codebook_loads_total";
 
 #[derive(Debug, thiserror::Error)]
@@ -88,10 +90,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The lists file name's suffix for Codebook `version`; the version decides staleness.
-fn lists_suffix(version: u64) -> String {
-    format!("-ivf-v{version:06}.lists")
-}
+use crate::manifest::ivf_lists_suffix as lists_suffix;
 
 /// What a vector Index definition indexes: one vector field, of fixed dimensions, by one
 /// metric. Vectors of other dimensions are never indexed or returned.
@@ -160,38 +159,28 @@ impl HeapBytes for Codebook {
 }
 
 impl Definition {
-    /// The cached Codebook: the newest seen, unless the cache evicted it. One of other dims or
+    fn key(&self, version: u64) -> (u64, u64, u64) {
+        (self.tag, self.def.definition_id, version)
+    }
+
+    /// The cached Codebook of `version`, unless the cache evicted it. One of other dims or
     /// metric, cached through another handle of the same id, is not this definition's.
-    fn held(&self) -> Option<Arc<Codebook>> {
-        let c = self
-            .caches
-            .codebooks
-            .get(&(self.tag, self.def.definition_id))?;
+    fn held(&self, version: u64) -> Option<Arc<Codebook>> {
+        let c = self.caches.codebooks.get(&self.key(version))?;
         ((c.dims(), c.metric()) == (self.def.dims, self.def.metric)).then_some(c)
     }
 
-    /// Caches `c` unless the cache holds a newer one, and returns the newer of the two.
-    fn remember(&self, c: Arc<Codebook>) -> Arc<Codebook> {
-        match self.held() {
-            Some(h) if h.version() >= c.version() => h,
-            _ => {
-                let key = (self.tag, self.def.definition_id);
-                self.caches.codebooks.put(key, Arc::clone(&c));
-                c
-            }
-        }
+    fn remember(&self, c: Arc<Codebook>) {
+        self.caches.codebooks.put(self.key(c.version()), c);
     }
 
-    /// The Codebook of the latest committed manifest, read when the cache lacks it or holds an
-    /// older one, so an install through another handle reaches this one's builds.
+    /// The installed Codebook of the latest committed manifest, so an install through another
+    /// handle reaches this one's builds.
     fn latest(&self) -> Result<Option<Arc<Codebook>>, VectorError> {
-        let held = self.held();
         let m = self.store.current();
         match m.as_ref().and_then(|m| m.codebook(self.def.definition_id)) {
-            Some(info) if held.as_ref().is_none_or(|h| h.version() < info.version) => {
-                Ok(Some(self.codebook_for(info)?))
-            }
-            _ => Ok(held),
+            Some(info) => Ok(Some(self.codebook_for(info)?)),
+            None => Ok(None),
         }
     }
 
@@ -207,12 +196,10 @@ impl Definition {
         Ok((path, buf))
     }
 
-    /// The Codebook `info` names: the held one if it is that version and content, else read
-    /// from disk, checked against `info`, the Collection and the definition, and cached unless
-    /// the cache holds a newer one.
+    /// The Codebook `info` names: the held one if it is that content, else read from disk,
+    /// checked against `info`, the Collection and the definition, and cached.
     fn codebook_for(&self, info: &CodebookInfo) -> Result<Arc<Codebook>, VectorError> {
-        let held = self.held();
-        if let Some(c) = held.filter(|c| (c.version(), c.crc()) == (info.version, info.crc32c)) {
+        if let Some(c) = self.held(info.version).filter(|c| c.crc() == info.crc32c) {
             return Ok(c);
         }
         metrics::counter!(CODEBOOK_LOADS).increment(1);
@@ -408,7 +395,8 @@ impl VectorIndex {
 
     /// Writes `codebook` into the Shard and publishes it as this definition's Codebook. Its
     /// version must exceed the installed one. Segments built against an older version turn
-    /// stale, and the derived worker rebuilds their lists.
+    /// stale, and the derived worker rebuilds their lists; searches probe them with the older
+    /// Codebook meanwhile.
     pub fn install(&self, shard: &Shard, codebook: Codebook) -> Result<(), VectorError> {
         let d = &*self.0;
         let owner = |h: &FileHeader| (h.tenant_id, h.collection_id);
@@ -586,7 +574,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_definition_keeps_the_newer_codebook_whatever_order_they_arrive_in() {
+    fn a_definition_caches_each_codebook_version_on_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let fs: Arc<dyn crate::fs::Fs> = Arc::new(crate::fs::RealFs);
         let header = FileHeader {
@@ -629,13 +617,14 @@ mod tests {
             install: Arc::default(),
             rowsets: Mutex::default(),
         };
-        assert_eq!(d.remember(cb(2)).version(), 2);
+        d.remember(cb(2));
+        d.remember(cb(1));
+        assert_eq!(d.held(1).unwrap().version(), 1);
         assert_eq!(
-            d.remember(cb(1)).version(),
+            d.held(2).unwrap().version(),
             2,
-            "an older one never replaces it"
+            "versions are cached side by side"
         );
-        assert_eq!(d.remember(cb(3)).version(), 3);
-        assert_eq!(d.held().unwrap().version(), 3);
+        assert!(d.held(3).is_none());
     }
 }
