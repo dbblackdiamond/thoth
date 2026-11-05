@@ -35,7 +35,7 @@ visibility:
   apply_interval: 250ms               # log gathered between caught-up apply steps: fewer flushes under ingest
 vector:
   ivf_list_count: 256
-  nprobe: 16
+  nprobe: 24                          # recall@10 >= 0.97 from ~2M per Shard; 1M soaks: soak-1m.yaml
   rerank_factor: 4
   training_sample_vectors: 8192       # 32 MiB of 1024-dim samples
   kmeans_iterations: 10
