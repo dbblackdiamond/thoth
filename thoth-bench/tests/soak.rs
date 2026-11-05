@@ -129,6 +129,10 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         "log_syncs_per_s",
         "cache_block_cache_hit_ratio",
         "heap_in_use_bytes",
+        "search_text_p99_s",
+        "search_vector_p99_s",
+        "search_hybrid_p99_s",
+        "search_filter_p99_s",
     ] {
         assert!(busy(col), "{col} never above zero");
     }
