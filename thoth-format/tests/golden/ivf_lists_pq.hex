@@ -1,0 +1,29 @@
+# PQ IVF lists of one Segment: file header, lists, directory, footer (lists of codebook_pq.hex)
+50 44 53 49                                        # magic "PDSI"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+03 00 00 00                                        # origin_shard_id u32 = 3
+00 00 00 00 00 00 00 00                            # pack_id u64 = 0: a derived file is not a Pack
+e8 03 00 00 00 00 00 00                            # first_seq u64 = 1000
+00 00 00 00                                        # flags u32 = 0
+00 00 00 00                                        # reserved u32
+fb ee fd 3e                                        # header crc32c = 0x3efdeefb
+00 00 00 00 01 02                                  # list 0: ordinal 0, code [1, 2]
+04 00 00 00 03 05                                  # list 0: ordinal 4, code [3, 5]
+# list 1: empty
+02 00 00 00 ff 00                                  # list 2: ordinal 2, code [255, 0]
+02 00 00 00 18 1a b9 01                            # directory list 0: end 2, crc32c 0x01b91a18
+02 00 00 00 00 00 00 00                            # directory list 1: end 2, crc32c 0x00000000
+03 00 00 00 ca f8 45 2f                            # directory list 2: end 3, crc32c 0x2f45f8ca
+07 00                                              # field_id u16 = 7
+02 00                                              # subquantizers u16 = 2: entries are 4 + 2 bytes
+03 00 00 00                                        # dims u32 = 3
+04 00 00 00 00 00 00 00                            # codebook_version u64 = 4
+6c f7 3c 7d                                        # codebook_crc32c u32 = 0x7d3cf76c: the body CRC of codebook_pq.hex
+03 00 00 00                                        # nlist u32 = 3
+09 00 00 00 00 00 00 00                            # rowset_id u64 = 9
+03 00 00 00                                        # entry_count u32 = 3
+41 65 45 b3                                        # crc32c over the directory and footer bytes 0..36 = 0xb3456541
+50 44 56 45                                        # footer magic "PDVE"

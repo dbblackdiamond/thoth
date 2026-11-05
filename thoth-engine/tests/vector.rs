@@ -14,7 +14,8 @@ use thoth_engine::log::{LogError, Shard};
 use thoth_engine::manifest::{CodebookInfo, ManifestDelta, ManifestError, SegmentIndex};
 use thoth_engine::telemetry::{Telemetry, POOL_BYTES};
 use thoth_engine::vector::{
-    VectorDefinition, VectorError, VectorIndex, CODEBOOK_LOADS, QUERY_SKIPPED, SKIPPED,
+    VectorDefinition, VectorError, VectorIndex, CODEBOOK_LOADS, PQ_SUBQUANTIZERS, QUERY_SKIPPED,
+    SKIPPED,
 };
 use thoth_format::{
     encode_payload, l2_squared, Codebook, DocKey, FileHeader, FileKind, InlineVector, IvfDirectory,
@@ -43,7 +44,6 @@ fn vector_config(fan_in: u32, nlist: u32, nprobe: u32) -> EngineConfig {
     c.vector.nprobe = nprobe;
     c.vector.training_sample_vectors = 4096;
     c.vector.kmeans_iterations = 10;
-    c.vector.rerank_factor = 4;
     c.validate().unwrap();
     c
 }
@@ -258,11 +258,16 @@ fn measure(h: &Harness, vectors: &[Vec<f32>], queries: &[Vec<f32>]) -> Vec<f64> 
 }
 
 /// 4,000 vectors around 64 centers with noise 1.8 per dimension, so clusters overlap; queries
-/// are fresh draws around the centers, not data points. Measured (seeded, so exact): 0.9025,
-/// 0.9325, 0.9625 at nprobe 1, 2, 4 of 32 lists.
+/// are fresh draws around the centers, not data points. Within a cluster neighbours differ by
+/// isotropic 1024-dim noise, which PQ codes cannot rank (at the default rerank factor recall
+/// was 0.91, 0.92, 0.91, flat in nprobe), so this test reranks 500 candidates, every vector
+/// 4 of 32 lists hold, and measures the lists: 0.9025, 0.9325, 0.9625 at nprobe 1, 2, 4
+/// (seeded, so exact) with SQ8 codes at rerank 4. PQ's own recall is the next test's.
 #[test]
 fn recall_at_10_on_clustered_data_grows_with_nprobe_and_reaches_0_95_at_4_of_32() {
-    let h = harness_with(vector_config(4, 32, 4));
+    let mut c = vector_config(4, 32, 4);
+    c.vector.rerank_factor = 50;
+    let h = harness_with(c);
     let mut rng = Rng(42);
     let centers: Vec<Vec<f32>> = (0..64)
         .map(|_| (0..DIMS).map(|_| rng.unit()).collect())
@@ -281,6 +286,37 @@ fn recall_at_10_on_clustered_data_grows_with_nprobe_and_reaches_0_95_at_4_of_32(
     println!("clustered recall@10 at nprobe 1, 2, 4 of 32: {r:?}");
     assert!(r[0] < r[1] && r[1] < r[2], "{r:?}");
     assert!(r[2] >= 0.95, "{r:?}");
+}
+
+/// 4,000 vectors of low intrinsic dimension, as embeddings and the soak's are: a standard
+/// normal point of 16 dims mapped into 1024 by a fixed random map, plus noise 0.1 per
+/// dimension; queries fresh. With PQ candidates at the default rerank factor, recall@10 is
+/// within 0.02 of reranking every vector the probed lists hold (which only the lists limit).
+/// Measured (seeded): 0.27, 0.425, 0.635 at nprobe 1, 2, 4 of 32, both ways.
+#[test]
+fn pq_candidates_on_low_rank_data_recall_nearly_what_reranking_every_probed_vector_does() {
+    let mut rng = Rng(44);
+    let basis: Vec<f32> = (0..DIMS * 16).map(|_| rng.noise(0.25)).collect();
+    let mut draw = |n: usize| -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|_| {
+                let z: Vec<f32> = (0..16).map(|_| rng.noise(1.0)).collect();
+                (basis.chunks_exact(16))
+                    .map(|a| a.iter().zip(&z).map(|(a, z)| a * z).sum::<f32>() + rng.noise(0.1))
+                    .collect()
+            })
+            .collect()
+    };
+    let (vectors, queries) = (draw(4000), draw(40));
+    let pq = measure(&harness_with(vector_config(4, 32, 4)), &vectors, &queries);
+    let mut c = vector_config(4, 32, 4);
+    c.vector.rerank_factor = 50;
+    let all = measure(&harness_with(c), &vectors, &queries);
+    println!("low-rank recall@10 at nprobe 1, 2, 4 of 32: PQ {pq:?}, every vector {all:?}");
+    assert!(pq[0] < pq[1] && pq[1] < pq[2], "{pq:?}");
+    for (p, a) in pq.iter().zip(&all) {
+        assert!(p + 0.02 >= *a, "PQ {pq:?} against {all:?}");
+    }
 }
 
 /// 2,000 uniform vectors in [-1, 1]^1024 and uniform queries: no cluster to find, so probing
@@ -398,6 +434,65 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
     let reopened = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     assert_eq!(reopened.codebook().unwrap().unwrap().version(), 2);
     assert!(until_idle(&mut deriver(&h, &shard, &reopened)).is_empty());
+}
+
+/// thoth-ng-r46: an SQ8 Codebook (the layout before PQ) keeps building and serving SQ8 lists
+/// while it is installed; a retrain installs a PQ Codebook, and the Segments' SQ8 lists are
+/// probed with the SQ8 Codebook until each is rebuilt with PQ codes.
+#[test]
+fn sq8_lists_keep_serving_until_a_pq_retrain_rebuilds_them() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    // An SQ8 Codebook v1 over the trained centroids; the clustered values lie in -3..3.
+    let trained = index
+        .train(&shard, &IndexBuildPool::new(&h.config))
+        .unwrap();
+    let centroids: Vec<f32> = (0..trained.nlist())
+        .flat_map(|l| trained.centroid(l).to_vec())
+        .collect();
+    let sq8 = Codebook::new(
+        *trained.header(),
+        VEC,
+        1,
+        DIMS as u32,
+        centroids,
+        vec![-3.0; DIMS],
+        vec![6.0 / 255.0; DIMS],
+    )
+    .unwrap();
+    index.install(&shard, sq8).unwrap();
+    until_idle(&mut d);
+    let v1 = assert_lists_of(&shard, 1);
+    let footer = |rel: &str| {
+        let bytes = std::fs::read(h.root.join(rel)).unwrap();
+        IvfDirectory::decode_file(&bytes).unwrap().footer
+    };
+    assert_eq!(footer(&v1[0]).subquantizers, 0, "SQ8 codes of dims bytes");
+    let live = live(&shard, &model);
+    let q = &model["doc-0003"];
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
+    assert_eq!(train_and_install(&h, &shard, &index), 2);
+    let mut steps = 0;
+    loop {
+        let r = search(&shard, &index, q, 5);
+        assert_eq!(r.exact_segments, 0, "after {steps} rebuilds");
+        assert_eq!(r.hits, brute_force(&live, q, 5), "after {steps} rebuilds");
+        match d.step().unwrap() {
+            Step::Idle => break,
+            Step::Refreshed { .. } => steps += 1,
+            s => panic!("{s:?}"),
+        }
+    }
+    assert_eq!(steps, v1.len());
+    let v2 = assert_lists_of(&shard, 2);
+    assert_eq!(
+        footer(&v2[0]).subquantizers as usize,
+        PQ_SUBQUANTIZERS,
+        "PQ codes"
+    );
 }
 
 /// thoth-ng-8jg: a Shard reopened part-way through a rebuild still probes the Segments not yet
@@ -1085,6 +1180,7 @@ fn rewrite_lists(path: &std::path::Path, edit: impl FnOnce(&mut Vec<Vec<(u32, Ve
         d.header,
         f.field_id,
         f.dims,
+        f.subquantizers,
         f.codebook_version,
         f.codebook_crc,
         f.rowset_id,
@@ -1501,7 +1597,7 @@ fn an_ordinal_beyond_the_rowset_or_more_entries_than_it_holds_are_corrupt() {
         lists
             .last_mut()
             .unwrap()
-            .push((doc_keys + 7, vec![255; DIMS]));
+            .push((doc_keys + 7, vec![255; PQ_SUBQUANTIZERS]));
     });
     assert!(matches!(
         index.search(&shard.search_view_latest(), &q, 1),

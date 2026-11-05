@@ -1,5 +1,6 @@
-//! IVF/SQ8 files: the Codebook and a Segment's lists. Golden fixtures pin both layouts (F2);
-//! the rest are the decoders' refusals of corrupt and forged files, and SQ8's error bound.
+//! IVF files: the Codebook and a Segment's lists, with PQ codes and with the older SQ8 codes.
+//! Golden fixtures pin every layout (F2); the rest are the decoders' refusals of corrupt and
+//! forged files, SQ8's error bound, and PQ's encoding and ADC against brute force.
 mod common;
 use common::golden;
 use proptest::prelude::*;
@@ -41,7 +42,7 @@ fn sample_codebook() -> Codebook {
 /// The lists of `ivf_lists.hex`: list 0 holds ordinals 0 and 4, list 1 none, list 2 ordinal 2.
 fn sample_lists() -> Vec<u8> {
     let mut w =
-        IvfListsWriter::new(segment_header(), 7, 2, 3, sample_codebook().crc(), 9, 3).unwrap();
+        IvfListsWriter::new(segment_header(), 7, 2, 0, 3, sample_codebook().crc(), 9, 3).unwrap();
     let mut out = w.header_bytes().to_vec();
     w.push(0, &[0, 0, 0, 0, 1, 2], &mut out).unwrap();
     w.push(0, &[4, 0, 0, 0, 3, 4], &mut out).unwrap();
@@ -98,6 +99,7 @@ fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
         footer,
         IvfFooter {
             field_id: 7,
+            subquantizers: 0,
             dims: 2,
             codebook_version: 3,
             codebook_crc: 0xfec4_89e5,
@@ -122,8 +124,15 @@ fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
 
 #[test]
 fn every_bit_flip_and_truncation_of_either_file_is_refused() {
-    let codebook = golden("codebook.hex");
-    let lists = golden("ivf_lists.hex");
+    for (codebook, lists) in [
+        ("codebook.hex", "ivf_lists.hex"),
+        ("codebook_pq.hex", "ivf_lists_pq.hex"),
+    ] {
+        refuses_every_flip_and_truncation(golden(codebook), golden(lists));
+    }
+}
+
+fn refuses_every_flip_and_truncation(codebook: Vec<u8>, lists: Vec<u8>) {
     for i in 0..codebook.len() {
         let mut b = codebook.clone();
         b[i] ^= 0x01;
@@ -171,14 +180,18 @@ fn malformed<T: std::fmt::Debug>(r: Result<T, FormatError>, what: &str) {
 
 #[test]
 fn a_checksummed_codebook_with_impossible_content_is_malformed() {
-    // Body offsets: metric 66, reserved 67, dims 68, version 72, nlist 80, reserved 84,
+    // Body offsets: metric 66, reserved 67, dims 68, version 72, nlist 80, subquantizers 84,
     // centroids 88, sq_min 104, sq_step 112.
     let nan = f32::NAN.to_le_bytes();
     let cases: &[(&str, Patches)] = &[
         ("an unknown metric", &[(66, &[4])]),
         ("metric 0", &[(66, &[0])]),
         ("a reserved byte set", &[(67, &[1])]),
-        ("a reserved word set", &[(84, &[1])]),
+        (
+            "one subquantizer: PQ codes of another length",
+            &[(84, &[1])],
+        ),
+        ("more subquantizers than dims", &[(84, &[3])]),
         ("version 0", &[(72, &[0])]),
         ("dims 0", &[(68, &[0])]),
         ("no lists", &[(80, &[0])]),
@@ -280,8 +293,12 @@ fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
             forged_lists(|b| b[footer + 32..footer + 36].copy_from_slice(&2u32.to_le_bytes())),
         ),
         (
-            "a reserved footer word set",
+            "one subquantizer: entries of another length",
             forged_lists(|b| b[footer + 2] = 1),
+        ),
+        (
+            "more subquantizers than dims",
+            forged_lists(|b| b[footer + 2] = 3),
         ),
         (
             "codebook version 0",
@@ -335,7 +352,7 @@ fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
 #[test]
 fn the_ivf_writer_refuses_what_the_decoder_refuses_and_leaves_its_output_alone() {
     let mut w =
-        IvfListsWriter::new(segment_header(), 7, 2, 3, sample_codebook().crc(), 9, 3).unwrap();
+        IvfListsWriter::new(segment_header(), 7, 2, 0, 3, sample_codebook().crc(), 9, 3).unwrap();
     let mut out = Vec::new();
     w.push(1, &[5, 0, 0, 0, 1, 1], &mut out).unwrap();
     let before = out.clone();
@@ -362,15 +379,19 @@ fn the_ivf_writer_refuses_what_the_decoder_refuses_and_leaves_its_output_alone()
         (2, MAX_IVF_LISTS as u32 + 1, 1),
     ] {
         malformed(
-            IvfListsWriter::new(segment_header(), 7, dims, version, 0, 9, nlist),
+            IvfListsWriter::new(segment_header(), 7, dims, 0, version, 0, 9, nlist),
             "bad writer parameters",
         );
     }
     let mut pack = segment_header();
     pack.pack_id = 1;
     malformed(
-        IvfListsWriter::new(pack, 7, 2, 1, 0, 9, 1),
+        IvfListsWriter::new(pack, 7, 2, 0, 1, 0, 9, 1),
         "a Pack-like header",
+    );
+    malformed(
+        IvfListsWriter::new(segment_header(), 7, 2, 3, 1, 0, 9, 1),
+        "more subquantizers than dims",
     );
 }
 
@@ -424,7 +445,7 @@ proptest! {
         for (o, (l, b)) in &entries {
             lists[(*l % nlist) as usize].push((*o, vec![*b; dims as usize]));
         }
-        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 1, 0, 1, nlist).unwrap();
+        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 0, 1, 0, 1, nlist).unwrap();
         let mut out = w.header_bytes().to_vec();
         for (l, list) in lists.iter().enumerate() {
             // In pieces of up to two entries.
@@ -561,7 +582,7 @@ proptest! {
         for (o, (l, b)) in &entries {
             lists[(*l % nlist) as usize].push((*o, vec![*b; dims as usize]));
         }
-        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 1, 0, 1, nlist).unwrap();
+        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 0, 1, 0, 1, nlist).unwrap();
         let mut out = w.header_bytes().to_vec();
         for (l, list) in lists.iter().enumerate() {
             let bytes: Vec<u8> = list.iter()
@@ -589,10 +610,11 @@ proptest! {
     /// quantizes and re-encodes to itself.
     #[test]
     fn forged_codebooks_with_a_fixed_crc_never_panic_and_round_trip(
+        fixture in prop_oneof![Just("codebook.hex"), Just("codebook_pq.hex")],
         patches in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
         q in proptest::collection::vec(-1e30f32..1e30, 2),
     ) {
-        let mut cb = golden("codebook.hex");
+        let mut cb = golden(fixture);
         for (i, b) in &patches {
             let at = FileHeader::LEN + i.index(cb.len() - 4 - FileHeader::LEN);
             cb[at] = *b;
@@ -804,4 +826,159 @@ fn grouped_assignment_agrees_with_comparing_every_centroid_on_nearly_every_vecto
     // Every inner product NaN (infinities of both signs): still a list, the lowest.
     let nan = Coarse::new(vec![f32::MAX, -f32::MAX, f32::MAX, -f32::MAX], 2);
     assert_eq!(nan.assign(&[f32::MAX, f32::MAX], false), 0);
+}
+
+/// The Codebook of `codebook_pq.hex`: 3 dims, 2 lists, PQ of 2 subspaces (dimension 0 and
+/// dimensions 1, 2), centroid `c`'s value at dimension `d` being `c × [1, -1, 0.5][d]`.
+fn sample_pq_codebook() -> Codebook {
+    let scale = [1.0f32, -1.0, 0.5];
+    let pq: Vec<f32> = (0..3)
+        .flat_map(|d| (0..256).map(move |c| c as f32 * scale[d]))
+        .collect();
+    let pq = Pq::new(3, 2, pq).unwrap();
+    Codebook::new_pq(
+        collection_header(),
+        7,
+        4,
+        3,
+        vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0],
+        pq,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_pq_codebook_and_its_lists_round_trip_golden_bytes() {
+    let bytes = golden("codebook_pq.hex");
+    let c = sample_pq_codebook();
+    assert_eq!(c.encode().unwrap(), bytes);
+    assert_eq!(Codebook::decode(&bytes).unwrap(), c);
+    assert_eq!(
+        (c.subquantizers(), c.code_len(), c.crc()),
+        (2, 2, 0x7d3c_f76c)
+    );
+    // Dimension 0 is centroid 3's; dimensions 1, 2 are (-5, 2.5), centroid 5's.
+    let mut code = Vec::new();
+    c.quantize(&[3.2, -5.1, 2.4], &mut code);
+    assert_eq!(code, vec![3, 5]);
+    assert_eq!(c.dequantize(&code), vec![3.0, -5.0, 2.5]);
+    let mut w = IvfListsWriter::new(segment_header(), 7, 3, 2, 4, c.crc(), 9, 3).unwrap();
+    let mut out = w.header_bytes().to_vec();
+    w.push(0, &[0, 0, 0, 0, 1, 2, 4, 0, 0, 0, 3, 5], &mut out)
+        .unwrap();
+    w.push(2, &[2, 0, 0, 0, 255, 0], &mut out).unwrap();
+    out.extend_from_slice(&w.finish());
+    let lists = golden("ivf_lists_pq.hex");
+    assert_eq!(out, lists);
+    assert_eq!(
+        decode_lists(&lists).unwrap(),
+        vec![
+            vec![(0, vec![1, 2]), (4, vec![3, 5])],
+            vec![],
+            vec![(2, vec![255, 0])],
+        ]
+    );
+    let f = IvfFooter::decode(&lists[lists.len() - IvfFooter::LEN..]).unwrap();
+    assert_eq!(
+        (f.subquantizers, f.entry_len(), f.codebook_crc),
+        (2, 6, c.crc())
+    );
+    // The SQ8 layout keeps decoding beside it: subquantizers 0.
+    assert_eq!(
+        Codebook::decode(&golden("codebook.hex"))
+            .unwrap()
+            .subquantizers(),
+        0
+    );
+}
+
+#[test]
+fn a_pq_codebook_refuses_what_the_decoder_refuses() {
+    let pq = |dims, m, v: f32| Pq::new(dims, m, vec![v; 256 * dims]);
+    assert!(pq(3, 0, 0.0).is_none(), "no subspace");
+    assert!(pq(3, 4, 0.0).is_none(), "more subspaces than dims");
+    assert!(
+        Pq::new(3, 2, vec![0.0; 255 * 3]).is_none(),
+        "short centroids"
+    );
+    let h = collection_header();
+    malformed(
+        Codebook::new_pq(h, 1, 1, 3, vec![0.0; 3], pq(3, 2, f32::NAN).unwrap()),
+        "a NaN PQ centroid",
+    );
+    malformed(
+        Codebook::new_pq(h, 1, 1, 2, vec![0.0; 2], pq(3, 2, 0.0).unwrap()),
+        "PQ of other dims",
+    );
+    // A NaN PQ centroid under a fixed CRC: byte 112 is the first PQ float.
+    let mut b = golden("codebook_pq.hex");
+    b[112..116].copy_from_slice(&f32::NAN.to_le_bytes());
+    let crc_at = b.len() - 4;
+    let crc = crc32c::crc32c(&b[FileHeader::LEN..crc_at]);
+    b[crc_at..].copy_from_slice(&crc.to_le_bytes());
+    malformed(Codebook::decode(&b), "a NaN PQ centroid on disk");
+}
+
+/// `dims` values, `m` subspaces and centroids in -1..1.
+fn pq_case() -> impl Strategy<Value = (Pq, Vec<f32>, Vec<f32>)> {
+    (1usize..20)
+        .prop_flat_map(|dims| (Just(dims), 1..=dims))
+        .prop_flat_map(|(dims, m)| {
+            (
+                proptest::collection::vec(-1.0f32..1.0, 256 * dims)
+                    .prop_map(move |c| Pq::new(dims, m, c).unwrap()),
+                proptest::collection::vec(-1.0f32..1.0, dims),
+                proptest::collection::vec(-1.0f32..1.0, dims),
+            )
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    /// A code is the nearest centroid per subspace: no other code decodes nearer, a decoded
+    /// code encodes back to itself, and under every metric the ADC distance is the metric's
+    /// distance to the decoded vector.
+    #[test]
+    fn pq_codes_are_nearest_round_trip_and_adc_equals_brute_force_for_every_metric(
+        (pq, v, q) in pq_case(),
+        other in proptest::collection::vec(any::<u8>(), 20),
+        metric in prop_oneof![Just(Metric::L2), Just(Metric::InnerProduct), Just(Metric::Cosine)],
+    ) {
+        let (dims, m) = (pq.dims(), pq.m());
+        let mut code = Vec::new();
+        pq.encode(&v, &mut code);
+        prop_assert_eq!(code.len(), m);
+        let back = pq.decode(&code);
+        prop_assert_eq!(back.len(), dims);
+        let alt = pq.decode(&other[..m]);
+        prop_assert!(l2_squared(&v, &back) <= l2_squared(&v, &alt) + 1e-5);
+        let mut again = Vec::new();
+        pq.encode(&back, &mut again);
+        prop_assert_eq!(pq.decode(&again), back.clone());
+        let c = Codebook::new_pq(collection_header(), 1, 1, dims as u32, vec![0.0; dims], pq)
+            .unwrap()
+            .with_metric(metric);
+        prop_assume!(metric.prepare(&q).is_some());
+        let q = metric.prepare(&q).unwrap();
+        let exact = metric.distance(&q, &back);
+        let prepared = c.prepare(&q);
+        for code in [&code[..], &other[..m]] {
+            let exact = metric.distance(&q, &c.dequantize(code));
+            let got = c.prepared_distance(&prepared, code);
+            prop_assert!((got - exact).abs() <= 1e-4 * (1.0 + exact.abs()), "{} vs {}", got, exact);
+        }
+        prop_assert!((c.code_distance(&q, &code) - exact).abs() <= 1e-4 * (1.0 + exact.abs()));
+    }
+}
+
+#[test]
+fn adc_sums_one_entry_per_subspace_at_every_length() {
+    for m in 0..10 {
+        let table: Vec<[f32; 256]> = (0..m)
+            .map(|j| std::array::from_fn(|c| (j * 1000 + c) as f32))
+            .collect();
+        let code: Vec<u8> = (0..m).map(|j| (j * 37 % 256) as u8).collect();
+        let want: f32 = (0..m).map(|j| (j * 1000 + j * 37 % 256) as f32).sum();
+        assert_eq!(adc(&table, &code), want, "m {m}");
+    }
 }
