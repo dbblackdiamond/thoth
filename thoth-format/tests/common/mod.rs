@@ -24,37 +24,6 @@ pub fn golden(name: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Where a raw-vector Projection's fields place its meta CRC, and its row length: `None` if
-/// they place either outside `b`.
-#[allow(dead_code)]
-pub fn vector_meta_end(b: &[u8]) -> Option<(usize, usize)> {
-    const HEADER: usize = 64;
-    let u32_at = |at: usize| {
-        b.get(at..at + 4)
-            .map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize)
-    };
-    let meta_end = HEADER + 36 + u32_at(HEADER + 28)? + u32_at(HEADER + 32)?;
-    (meta_end + 4 <= b.len()).then_some((meta_end, 4 * u32_at(HEADER + 4)?))
-}
-
-/// Recomputes a raw-vector Projection's meta CRC and every row's CRC (an all-zero row, a dense
-/// absent one, stays zero) wherever its fields place them, so a forged file reaches the checks
-/// behind the CRCs.
-#[allow(dead_code)]
-pub fn reseal_vectors(b: &mut [u8]) {
-    let Some((meta_end, row)) = vector_meta_end(b) else {
-        return;
-    };
-    let crc = crc32c::crc32c(&b[64..meta_end]);
-    b[meta_end..meta_end + 4].copy_from_slice(&crc.to_le_bytes());
-    for r in b[meta_end + 4..].chunks_exact_mut(row + 4) {
-        if r.iter().any(|&x| x != 0) {
-            let crc = crc32c::crc32c(&r[..row]);
-            r[row..].copy_from_slice(&crc.to_le_bytes());
-        }
-    }
-}
-
 /// Builds a frame with correct CRCs around arbitrary `tag | seq | body` bytes, so tests and
 /// fuzzing reach the content checks that sit behind the CRCs.
 #[allow(dead_code)]

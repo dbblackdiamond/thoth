@@ -680,10 +680,11 @@ fn widening_counts_each_excluded_candidate_once() {
     assert!(hits.probed_lists > 1);
 }
 
-/// The exact path decodes the raw-vector chunks its matches fall in: over the decode budget
-/// it probes with the filter instead, with the same completeness rule.
+/// The exact path reads each match's Put from its Pack, however many Projection chunks they
+/// fall in; over `vector.exact_filter_max_docs` it probes with the filter instead, with the
+/// same completeness rule.
 #[test]
-fn an_exact_path_over_its_decode_budget_falls_back_to_filtered_probing() {
+fn matches_across_many_chunks_are_searched_exactly_and_over_the_cap_probe_with_the_filter() {
     let mut c = config(1, 64, 8);
     c.projection.chunk_bytes = 1024;
     c.validate().unwrap();
@@ -692,25 +693,20 @@ fn an_exact_path_over_its_decode_budget_falls_back_to_filtered_probing() {
     let f = Fixture::new(c.clone(), Metric::L2, &rare);
     let chunks = f.shard.pin().manifest().projections.len();
     assert!(chunks >= 6, "{chunks} chunks");
-    let sizes: Vec<u64> = std::fs::read_dir(f.h.root.join("derived/vectors"))
-        .unwrap()
-        .map(|e| e.unwrap().metadata().unwrap().len())
-        .collect();
-    let largest = *sizes.iter().max().unwrap();
     assert!(
         f.filtered(&f.index, &tag("rare"), 10, 8).filter_exact,
-        "within the default budget"
+        "within the default cap"
     );
-    // Room for two chunks only.
+    // No match is compared exactly.
     let mut tight = c;
-    tight.vector.exact_filter_max_decode_bytes = 2 * largest;
+    tight.vector.exact_filter_max_docs = 0;
     let index = VectorIndex::open(&f.shard, vdef(Metric::L2), &tight).unwrap();
     let hits = f.filtered(&index, &tag("rare"), 10, 8);
     assert!(!hits.filter_exact);
     let want = f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 10);
     assert_eq!(hits.hits.iter().map(|h| h.0).collect::<Vec<_>>(), want);
     assert!(!hits.incomplete, "every list probed");
-    // No room to widen, and the unseen matches do not fit the decode budget either.
+    // No room to widen, and the unseen matches do not fit the cap either.
     let short = f.filtered(&index, &tag("rare"), 10, 1);
     assert!(
         short.hits.len() < rare.len() && short.incomplete,

@@ -21,7 +21,6 @@ mod record;
 mod rowset;
 mod scan;
 mod tombstones;
-mod vectors;
 
 pub use codec::put_varint;
 pub use doc_key::DocKey;
@@ -58,4 +57,3 @@ pub use tombstones::{
     decode_tombstone_block, decode_tombstone_entries, encode_tombstones, TombstoneBlockRef,
     TombstoneDirectory, TombstoneWriter,
 };
-pub use vectors::{VectorIndex, VectorLayout, VectorProjection, VectorRow, VectorRowBuf};

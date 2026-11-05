@@ -182,6 +182,11 @@ fn a_definition_added_online_is_backfilled_from_projections_and_serves_once_acti
     };
     let partial = s.search_partial(&shard.search_view(), &by_tag).unwrap();
     assert!(partial.hits.is_empty() && partial.incomplete);
+    assert_eq!(
+        fs.bytes_read_under(&h.segments()),
+        packs,
+        "a backfill reads Projections, never Packs"
+    );
     // A hybrid partial search too, though the vector clause itself is complete.
     let vectors = thoth_engine::vector::VectorIndex::open(
         &shard,
@@ -202,6 +207,9 @@ fn a_definition_added_online_is_backfilled_from_projections_and_serves_once_acti
             .incomplete
     );
 
+    // The hybrid's vector clause read Packs (raw vectors live there, ADR-0008); the
+    // backfill that follows must not.
+    let packs = fs.bytes_read_under(&h.segments());
     let backfills = steps(&mut d);
     assert_eq!(backfills.len(), 2 * segments - 1, "{backfills:?}");
     assert!(backfills
@@ -504,8 +512,8 @@ fn ingest_refuses_vectors_a_registered_vector_definition_would_skip() {
 fn a_registered_vector_definition_is_built_by_the_deriver_and_backfilled() {
     let h = harness_with(derived_config(64));
     let shard = h.open_real();
-    // Each chunk's first vector has 3 dims (ingested before the registration), so the 4-dim
-    // rows after it are invalid Projection rows, read from their canonical records.
+    // Each Pack's first vector has 3 dims (ingested before the registration): the backfill
+    // reads the Packs and skips them.
     for r in 0..2u32 {
         let batch = (0..6u32)
             .map(|i| {
@@ -560,10 +568,7 @@ fn a_registered_vector_definition_is_built_by_the_deriver_and_backfilled() {
         .unwrap();
     assert_eq!(hits.exact_segments, 0, "every Segment has lists");
     assert_eq!(hits.hits.len(), 3, "{hits:?}");
-    assert_eq!(
-        hits.hits[0].1, 0.0,
-        "v-0-3 itself, from its canonical record"
-    );
+    assert_eq!(hits.hits[0].1, 0.0, "v-0-3 itself, from its Pack");
 }
 
 /// A Puts-reading definition registered by no schema, stale wherever it has no entry: records

@@ -1,8 +1,8 @@
 //! IVF/SQ8 vector index: one [`VectorIndex`] per vector Index definition and Shard.
 //!
 //! A [`VectorDefinition`] names the vector field, its dimensions and its metric. A Codebook
-//! (coarse centroids and SQ8 parameters) is trained from a sample of the field's raw-vector
-//! Projections ([`VectorIndex::train`]) and installed into each Shard of the Collection
+//! (coarse centroids and SQ8 parameters) is trained from a sample of the field's raw vectors
+//! in the Segments' Puts ([`VectorIndex::train`]) and installed into each Shard of the Collection
 //! ([`VectorIndex::install`]): written under `indexes/`, then published in the manifest's
 //! `codebooks` with its CRC. Versions only advance. As a [`SegmentIndexBuilder`], the index
 //! writes each Segment's IVF lists of `(ordinal, SQ8 code)` against the manifest's Codebook; a
@@ -10,18 +10,12 @@
 //! rebuilds it. [`VectorIndex::search`] probes the `nprobe` nearest lists of current Segments,
 //! searches the others exactly over their raw vectors, drops candidates that are not the
 //! current revision in the query's [`SearchView`] as it produces them, and reranks against the
-//! raw vectors.
+//! raw vectors, read from their Packs.
 mod build;
 mod kmeans;
 mod search;
 
 pub use search::VectorHits;
-
-/// shortcut: thoth-ng-gfb measurement prototype only, removed before merge. Where rerank and
-/// exact comparisons read raw vectors: 0 the f32 Projection, 1 the Pack, 2 rerank on SQ8 and
-/// read the final k from the Pack, 3 the Projection rounded to f16, 4 rounded to bf16.
-#[doc(hidden)]
-pub static RERANK_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 use crate::config::EngineConfig;
 use crate::derived::{
@@ -348,9 +342,9 @@ impl VectorIndex {
 
     /// Trains the next Codebook version from a uniform sample of up to
     /// `vector.training_sample_vectors` of the field's raw vectors of the definition's dims in
-    /// the pinned manifest's Projections. Invalid rows (of other dims than their chunk's first
-    /// vector) are read from the canonical record; vectors of other dims and non-finite ones
-    /// are left out. Holds one index-build worker's share while it runs.
+    /// the pinned manifest's Segments, each Rowset entry's Put read from its Pack through the
+    /// block cache; vectors of other dims and non-finite ones are left out. Holds one
+    /// index-build worker's share while it runs.
     pub fn train(&self, shard: &Shard, pool: &IndexBuildPool) -> Result<Codebook, VectorError> {
         let d = &*self.0;
         let v = &d.config.vector;
@@ -360,12 +354,11 @@ impl VectorIndex {
             v.ivf_list_count as usize,
             v.training_sample_vectors as usize,
         );
-        // The sample, k-means' working set, one column for the SQ8 range, and one decoded
-        // chunk and its copy.
+        // The sample, k-means' working set, and one column for the SQ8 range; Pack blocks are
+        // the block cache's.
         let needed = (capacity * dims * 4) as u64
             + kmeans::kmeans_bytes(capacity, dims, nlist)
-            + (capacity * 4) as u64
-            + 2 * d.config.projection.chunk_bytes;
+            + (capacity * 4) as u64;
         if needed > budget {
             return Err(VectorError::TrainingOverBudget { needed, budget });
         }
@@ -385,28 +378,10 @@ impl VectorIndex {
             rows: Vec::with_capacity(capacity * dims),
             seen: 0,
         };
-        let mut values = Vec::with_capacity(dims);
-        let field = d.def.field_id;
-        for chunk in m
-            .projections
-            .iter()
-            .filter(|c| c.vector_fields.contains(&field))
-        {
-            let Some(p) = d.files.vectors(chunk, field)? else {
-                continue;
-            };
-            // A chunk's present rows all have its first vector's dims.
-            if p.dims() as usize == dims {
-                for (_, row) in p.rows() {
-                    values.clear();
-                    values.extend(search::floats(row));
-                    if let Some(v) = d.def.metric.prepare(&values) {
-                        sample.offer(&v, &mut rng);
-                    }
-                }
-            }
-            for put_seq in p.invalid_rows() {
-                if let Some(v) = search::canonical(d, &view, search::key(m, put_seq), SKIPPED)? {
+        for seg in &m.segments {
+            let (rowset, doc_keys) = d.rowset(m, seg.rowset_id)?;
+            for o in 0..doc_keys as u32 {
+                if let Some(v) = search::canonical(d, &view, rowset.doc_key(o)?, SKIPPED)? {
                     sample.offer(&v, &mut rng);
                 }
             }
@@ -424,6 +399,7 @@ impl VectorIndex {
             origin_shard_id: 0,
             ..d.shard_header
         };
+        let field = d.def.field_id;
         Ok(
             Codebook::new(header, field, version, d.def.dims, centroids, min, step)?
                 .with_metric(d.def.metric),

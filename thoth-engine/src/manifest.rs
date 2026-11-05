@@ -52,8 +52,8 @@ pub struct DirectoryRoot {
     pub keyspace: String,
 }
 
-/// One seq range of Projections, built from sealed Packs: every field and vector field that
-/// occurs in its Puts has one file. A field without a file holds no value in the range.
+/// One seq range of Projections, built from sealed Packs: every payload field that occurs in
+/// its Puts has one file. Raw vectors have none: they are read from the Packs. A field without a file holds no value in the range.
 /// Validity depends only on the Seq range, never on Pack ids, so canonical compaction leaves
 /// it valid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +63,6 @@ pub struct ProjectionChunk {
     /// Row offsets in the chunk's files are relative to it.
     pub first_put_seq: u64,
     pub fields: Vec<u16>,
-    pub vector_fields: Vec<u16>,
     /// The build that wrote the files (its Segment id), part of their names: a rebuild of the
     /// same Seqs writes new files and never renames over ones an older manifest still
     /// references (principle 9). 0, in manifests written before it existed, names none.
@@ -73,17 +72,10 @@ pub struct ProjectionChunk {
 
 /// Directories of derived files, relative to the Shard directory. GC sweeps exactly these.
 pub const PROJECTIONS_DIR: &str = "derived/projections";
-pub const VECTORS_DIR: &str = "derived/vectors";
 pub const ROWSETS_DIR: &str = "derived/rowsets";
 pub const INDEXES_DIR: &str = "indexes";
 pub const VISIBILITY_DIR: &str = "visibility";
-const DERIVED_DIRS: [&str; 5] = [
-    PROJECTIONS_DIR,
-    VECTORS_DIR,
-    ROWSETS_DIR,
-    INDEXES_DIR,
-    VISIBILITY_DIR,
-];
+const DERIVED_DIRS: [&str; 4] = [PROJECTIONS_DIR, ROWSETS_DIR, INDEXES_DIR, VISIBILITY_DIR];
 
 /// One run of excluded put_seqs (a `PDST` file).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,10 +174,6 @@ impl ProjectionChunk {
         format!("{PROJECTIONS_DIR}/f{field:05}-{}.col", self.name_suffix())
     }
 
-    pub fn vector_path(&self, field: u16) -> String {
-        format!("{VECTORS_DIR}/v{field:05}-{}.vec", self.name_suffix())
-    }
-
     fn name_suffix(&self) -> String {
         match self.generation {
             0 => format!("{:020}-{:020}", self.first_seq, self.last_seq),
@@ -194,8 +182,7 @@ impl ProjectionChunk {
     }
 
     pub(crate) fn files(&self) -> impl Iterator<Item = String> + '_ {
-        let fields = self.fields.iter().map(|&f| self.field_path(f));
-        fields.chain(self.vector_fields.iter().map(|&f| self.vector_path(f)))
+        self.fields.iter().map(|&f| self.field_path(f))
     }
 }
 

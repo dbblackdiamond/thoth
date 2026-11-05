@@ -116,7 +116,6 @@ proptest! {
         let _ = decode_payload(&garbage);
         let _ = RowsetMap::decode(&garbage);
         let _ = FieldProjection::decode(&garbage);
-        let _ = VectorProjection::decode(&garbage);
         let _ = FieldDictionary::decode(&garbage);
     }
 

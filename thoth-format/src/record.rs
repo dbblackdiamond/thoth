@@ -47,8 +47,8 @@ pub struct Put {
     pub payload: Vec<u8>,
 }
 
-/// An inline vector: `field_id u16 | dims u32 | dims × f32`. Kept outside the payload so the
-/// raw-vector Projection is built without decoding CBOR.
+/// An inline vector: `field_id u16 | dims u32 | dims × f32`. Kept outside the payload so a
+/// reader takes it from the record without decoding CBOR.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InlineVector {
     pub field_id: u16,

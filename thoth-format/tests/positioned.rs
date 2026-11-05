@@ -1,10 +1,8 @@
-//! Positioned row reads of Projection files. A field index verifies the whole file once,
+//! Positioned row reads of field Projection files. A field index verifies the whole file once,
 //! exactly as the whole-file decoder does, then each row is read through granule-checked
-//! slices. A vector index reads only the header and meta, and each row is checked by its own
-//! CRC.
+//! slices.
 mod common;
 use ciborium::Value;
-use common::{reseal_vectors, vector_meta_end};
 use proptest::prelude::*;
 use thoth_format::*;
 
@@ -116,78 +114,6 @@ fn field_agrees(
     Ok(())
 }
 
-fn vector_file(rows: &[Option<Vec<f32>>], layout: VectorLayout) -> Vec<u8> {
-    let mut v = VectorProjection::new(header(100), 7, 101);
-    for (i, row) in rows.iter().enumerate() {
-        if let Some(values) = row {
-            v.push(101 + i as u64, values).unwrap();
-        }
-    }
-    v.last_seq = 101 + rows.len() as u64;
-    v.encode(layout).unwrap()
-}
-
-fn owned(row: Option<VectorRow<'_>>) -> Option<VectorRowBuf> {
-    row.map(|r| match r {
-        VectorRow::Present(b) => VectorRowBuf::Present(b.to_vec()),
-        VectorRow::Invalid => VectorRowBuf::Invalid,
-    })
-}
-
-fn vector_index(bytes: &[u8]) -> Result<VectorIndex, RowError<&'static str>> {
-    VectorIndex::read(bytes.len() as u64, reader(bytes))
-}
-
-/// The partial reader of `bytes` (`clean`, maybe changed) agrees with the whole-file decoder
-/// on every put_seq around the file's range when that accepts the file. Where only the whole
-/// decoder refuses (a row the partial reader did not read), each row it reads is `clean`'s or
-/// refused, unless the meta was changed and resealed: a CRC cannot tell a forged meta from a
-/// real one, so the partial reader answers from it.
-fn vector_agrees(
-    bytes: &[u8],
-    clean: &[u8],
-    seqs: std::ops::Range<u64>,
-) -> Result<(), TestCaseError> {
-    let whole = VectorProjection::decode(bytes);
-    let meta = vector_meta_end(clean).unwrap().0 + 4;
-    let forged_meta = bytes[..meta] != clean[..meta];
-    let clean = VectorProjection::decode(clean).unwrap();
-    match (&whole, vector_index(bytes)) {
-        (Err(_), Err(_)) => {}
-        (Ok(_), Err(e)) => {
-            return Err(TestCaseError::fail(format!(
-                "only the partial reader refused: {e:?}"
-            )))
-        }
-        (Ok(v), Ok(index)) => {
-            prop_assert_eq!(index.dims(), v.dims());
-            for seq in seqs {
-                let row = index.row(seq, reader(bytes)).unwrap();
-                prop_assert_eq!(owned(v.get(seq)), row, "put_seq {}", seq);
-            }
-        }
-        (Err(_), Ok(index)) => {
-            for seq in seqs {
-                match index.row(seq, reader(bytes)) {
-                    Ok(_) if forged_meta => {}
-                    Ok(row) => prop_assert_eq!(owned(clean.get(seq)), row, "put_seq {}", seq),
-                    Err(RowError::Format(_)) => {}
-                    Err(e) => prop_assert!(false, "put_seq {seq}: {e:?}"),
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn vector_row() -> impl Strategy<Value = Option<Vec<f32>>> {
-    prop_oneof![
-        2 => Just(None),
-        6 => proptest::collection::vec(-10f32..10.0, 3..=3).prop_map(Some),
-        1 => proptest::collection::vec(-10f32..10.0, 0..5).prop_map(Some),
-    ]
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -204,24 +130,6 @@ proptest! {
         field_agrees(&bytes, granule, 99..103 + rows.len() as u64)?;
     }
 
-    #[test]
-    fn vector_rows_read_in_place_agree_with_the_whole_file_or_are_the_files_rows(
-        rows in proptest::collection::vec(vector_row(), 0..40),
-        dense in any::<bool>(),
-        mutation in proptest::option::of((any::<usize>(), 1u8..=255, any::<bool>())),
-    ) {
-        let layout = if dense { VectorLayout::Dense } else { VectorLayout::Sparse };
-        let clean = vector_file(&rows, layout);
-        let mut bytes = clean.clone();
-        if let Some((at, xor, reseal)) = mutation {
-            let n = bytes.len();
-            bytes[at % n] ^= xor;
-            if reseal {
-                reseal_vectors(&mut bytes);
-            }
-        }
-        vector_agrees(&bytes, &clean, 99..103 + rows.len() as u64)?;
-    }
 }
 
 #[test]
@@ -258,32 +166,6 @@ fn a_file_changed_after_its_index_was_verified_fails_the_row_read() {
             "data byte {at} changed unnoticed"
         );
     }
-    let vectors = vector_file(
-        &[Some(vec![1.0, 2.0]), None, Some(vec![3.0, 4.0])],
-        VectorLayout::Dense,
-    );
-    let index = vector_index(&vectors).unwrap();
-    let mut changed = vectors.clone();
-    let n = changed.len();
-    changed[n - 5] ^= 1;
-    assert!(matches!(
-        index.row(103, reader(&changed)),
-        Err(RowError::Format(FormatError::BadCrc { .. }))
-    ));
-    // Bytes of other rows leave this one as written.
-    changed = vectors.clone();
-    changed[n - 13] ^= 1;
-    assert!(VectorProjection::decode(&changed).is_err());
-    assert_eq!(
-        index.row(103, reader(&changed)).unwrap(),
-        index.row(103, reader(&vectors)).unwrap()
-    );
-    assert_eq!(
-        index.row(103, reader(&vectors)).unwrap(),
-        Some(VectorRowBuf::Present(
-            [3.0f32, 4.0].iter().flat_map(|f| f.to_le_bytes()).collect()
-        ))
-    );
 }
 
 #[test]
@@ -364,35 +246,6 @@ fn forged_body_headers_bitmaps_and_row_ends_are_refused_as_the_whole_decoder_ref
     let whole = FieldProjection::decode(&torn).unwrap_err();
     assert!(matches!(whole, FormatError::BadCrc { .. }));
     assert_eq!(FieldIndex::verify(&torn, 16).err(), Some(whole));
-
-    let vectors = vector_file(
-        &[Some(vec![1.0]), None, Some(vec![2.0])],
-        VectorLayout::Sparse,
-    );
-    // Vector meta: field_id u16 | layout u8 | reserved u8 | dims u32 | last_seq u64 |
-    // first_put_seq u64 | span u32 | present_len u32 | invalid_len u32 | present | invalid
-    for (what, at, patch) in [
-        ("layout", 2, &[9u8][..]),
-        ("dims", 4, &2u32.to_le_bytes()[..]),
-        ("span", 24, &1u32.to_le_bytes()[..]),
-        ("a bitmap byte", 36 + 2, &[0xff][..]),
-    ] {
-        let mut forged = vectors.clone();
-        forged[FileHeader::LEN + at..][..patch.len()].copy_from_slice(patch);
-        reseal_vectors(&mut forged);
-        let whole = VectorProjection::decode(&forged).expect_err(what);
-        assert_eq!(
-            vector_index(&forged).err(),
-            Some(RowError::Format(whole)),
-            "{what}"
-        );
-    }
-    // Without the meta CRC fixed, both see the bad checksum.
-    let mut torn = vectors.clone();
-    torn[FileHeader::LEN + 5] ^= 1;
-    let whole = VectorProjection::decode(&torn).unwrap_err();
-    assert!(matches!(whole, FormatError::BadCrc { .. }));
-    assert_eq!(vector_index(&torn).err(), Some(RowError::Format(whole)));
 }
 
 #[test]
@@ -400,11 +253,6 @@ fn put_seqs_outside_the_rows_read_nothing() {
     let (_, bytes) = field_file(&[Some(Some(Value::Bool(true)))]);
     let index = FieldIndex::verify(&bytes, 8).unwrap();
     let untouched = |_: u64, _: &mut [u8]| -> Result<(), &str> { panic!("read") };
-    for seq in [0, 100, 102, 101 + (1 << 32), u64::MAX] {
-        assert!(index.row(seq, untouched).unwrap().is_none(), "{seq}");
-    }
-    let vectors = vector_file(&[Some(vec![1.0])], VectorLayout::Dense);
-    let index = vector_index(&vectors).unwrap();
     for seq in [0, 100, 102, 101 + (1 << 32), u64::MAX] {
         assert!(index.row(seq, untouched).unwrap().is_none(), "{seq}");
     }
