@@ -756,3 +756,52 @@ proptest! {
         close(Metric::Cosine.distance(&q, &v), 1.0 - dot, dot_mag + 1.0);
     }
 }
+
+/// From `GROUPED_LISTS` lists, `assign` compares only the centroids of the nearest groups
+/// (thoth-ng-7oh). On vectors lying near the centroids it agrees with comparing every
+/// centroid on nearly all of them, by either distance, and a miss still takes a centroid
+/// nearly as near. Below that, it compares every centroid (the proptest above).
+#[test]
+fn grouped_assignment_agrees_with_comparing_every_centroid_on_nearly_every_vector() {
+    let (dims, nlist) = (16, GROUPED_LISTS);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    };
+    let centroids: Vec<f32> = (0..nlist * dims).map(|_| rnd()).collect();
+    let c = Coarse::new(centroids, dims);
+    let vectors: Vec<Vec<f32>> = (0..4000)
+        .map(|i| {
+            let near = c.centroid((i * 7919 % nlist) as u32).to_vec();
+            near.iter().map(|v| v + 0.3 * rnd()).collect()
+        })
+        .collect();
+    for l2 in [true, false] {
+        let mut agree = 0;
+        for v in &vectors {
+            let (got, best) = (c.assign(v, l2), c.nearest(v, 1, l2)[0]);
+            if got == best {
+                agree += 1;
+            } else if l2 {
+                let (g, b) = (
+                    l2_squared(v, c.centroid(got)),
+                    l2_squared(v, c.centroid(best)),
+                );
+                assert!(g <= 1.5 * b, "a miss at {g} against {b}");
+            }
+        }
+        println!("l2 {l2}: {agree} of {} as every centroid", vectors.len());
+        assert!(agree >= vectors.len() * 95 / 100, "l2 {l2}: {agree}");
+    }
+    // Equal centroids: the lowest list.
+    assert_eq!(
+        Coarse::new(vec![1.0; 2 * nlist], 2).assign(&[0.0, 0.0], true),
+        0
+    );
+    // Every inner product NaN (infinities of both signs): still a list, the lowest.
+    let nan = Coarse::new(vec![f32::MAX, -f32::MAX, f32::MAX, -f32::MAX], 2);
+    assert_eq!(nan.assign(&[f32::MAX, f32::MAX], false), 0);
+}

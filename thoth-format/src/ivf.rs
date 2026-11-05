@@ -17,6 +17,7 @@
 //! directory and footer bytes `0..36`. `codebook_crc32c` is the body CRC of the Codebook the
 //! lists were built with, so lists are never read with another Codebook of the same version.
 //! A reader reads the footer and directory, then only the lists it probes.
+use crate::coarse::Coarse;
 use crate::codec::{check_crc, check_magic, Reader};
 use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS};
 use crate::projection::behind_crc;
@@ -96,7 +97,7 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
     sum_lanes(a, b, |x, y| (x - y) * (x - y))
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum_lanes(a, b, |x, y| x * y)
 }
 
@@ -135,7 +136,8 @@ pub struct Codebook {
     version: u64,
     metric: Metric,
     dims: u32,
-    centroids: Vec<f32>,
+    /// Boxed: keeps a cached Codebook's entry within the cache's per-entry charge.
+    coarse: Box<Coarse>,
     sq_min: Vec<f32>,
     sq_step: Vec<f32>,
     /// CRC of the encoded body: names this Codebook's content.
@@ -161,7 +163,7 @@ impl Codebook {
             version,
             metric: Metric::L2,
             dims,
-            centroids,
+            coarse: Box::new(Coarse::new(centroids, dims.max(1) as usize)),
             sq_min,
             sq_step,
             crc: 0,
@@ -212,21 +214,17 @@ impl Codebook {
         if dims == 0 || dims > MAX_VECTOR_DIMS {
             return malformed("Codebook dims outside 1..=MAX_VECTOR_DIMS");
         }
-        if self.centroids.is_empty()
-            || !self.centroids.len().is_multiple_of(dims)
-            || self.centroids.len() / dims > MAX_IVF_LISTS
+        let centroids = self.coarse.centroids();
+        if centroids.is_empty()
+            || !centroids.len().is_multiple_of(dims)
+            || centroids.len() / dims > MAX_IVF_LISTS
         {
             return malformed("Codebook list count outside 1..=MAX_IVF_LISTS");
         }
         if self.sq_min.len() != dims || self.sq_step.len() != dims {
             return malformed("SQ8 parameters of other dims");
         }
-        if !self
-            .centroids
-            .iter()
-            .chain(&self.sq_min)
-            .all(|f| f.is_finite())
-        {
+        if !centroids.iter().chain(&self.sq_min).all(|f| f.is_finite()) {
             return malformed("Codebook values not finite");
         }
         let range_ok = self
@@ -245,48 +243,37 @@ impl Codebook {
     }
 
     pub fn nlist(&self) -> u32 {
-        (self.centroids.len() / self.dims as usize) as u32
+        self.coarse.nlist() as u32
     }
 
     pub fn heap_bytes(&self) -> usize {
-        4 * (self.centroids.capacity() + self.sq_min.capacity() + self.sq_step.capacity())
+        size_of::<Coarse>()
+            + self.coarse.heap_bytes()
+            + 4 * (self.sq_min.capacity() + self.sq_step.capacity())
     }
 
     pub fn centroid(&self, list: u32) -> &[f32] {
-        let d = self.dims as usize;
-        &self.centroids[list as usize * d..(list as usize + 1) * d]
+        self.coarse.centroid(list)
     }
 
-    /// Distance from a prepared vector to list `l`'s centroid: L2 for L2 and for cosine, whose
-    /// vectors are unit, so the nearest centroid is the most similar; the negated inner
-    /// product for inner product.
-    fn centroid_distance(&self, q: &[f32], l: u32) -> f32 {
-        match self.metric {
-            Metric::L2 | Metric::Cosine => l2_squared(q, self.centroid(l)),
-            Metric::InnerProduct => -dot(q, self.centroid(l)) + 0.0,
-        }
+    /// Lists are ranked by L2 to their centroids for L2 and for cosine, whose vectors are
+    /// unit, so the nearest centroid is the most similar; by the negated inner product for
+    /// inner product.
+    fn l2_lists(&self) -> bool {
+        self.metric != Metric::InnerProduct
     }
 
-    /// The list of the centroid nearest `v` by the metric, the lowest id on a tie.
+    /// The list of the centroid nearest a prepared `v` by the metric, the lowest id on a tie;
+    /// from [`crate::GROUPED_LISTS`] lists, among those of the nearest groups
+    /// ([`Coarse::assign`]).
     pub fn assign(&self, v: &[f32]) -> u32 {
-        let mut best = (0, f32::INFINITY);
-        for l in 0..self.nlist() {
-            let d = self.centroid_distance(v, l);
-            if d.total_cmp(&best.1).is_lt() {
-                best = (l, d);
-            }
-        }
-        best.0
+        self.coarse.assign(v, self.l2_lists())
     }
 
     /// The `n` lists whose centroids are nearest a prepared query `q` by the metric, nearest
-    /// first, ties by list id.
+    /// first, ties by list id. Every centroid is compared.
     pub fn nearest_lists(&self, q: &[f32], n: usize) -> Vec<u32> {
-        let mut by: Vec<(f32, u32)> = (0..self.nlist())
-            .map(|l| (self.centroid_distance(q, l), l))
-            .collect();
-        by.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        by.into_iter().take(n.max(1)).map(|(_, l)| l).collect()
+        self.coarse.nearest(q, n, self.l2_lists())
     }
 
     /// Appends `v`'s `dims` SQ8 codes to `out`. `v` must have `dims` values.
@@ -355,7 +342,7 @@ impl Codebook {
 
     fn body(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            CODEBOOK_FIXED + 4 * (self.centroids.len() + 2 * self.dims as usize),
+            CODEBOOK_FIXED + 4 * (self.coarse.centroids().len() + 2 * self.dims as usize),
         );
         out.extend_from_slice(&self.field_id.to_le_bytes());
         out.push(self.metric.id());
@@ -365,7 +352,8 @@ impl Codebook {
         out.extend_from_slice(&self.nlist().to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         for f in self
-            .centroids
+            .coarse
+            .centroids()
             .iter()
             .chain(&self.sq_min)
             .chain(&self.sq_step)
@@ -425,7 +413,7 @@ impl Codebook {
             version,
             metric,
             dims,
-            centroids,
+            coarse: Box::new(Coarse::new(centroids, dims.max(1) as usize)),
             sq_min,
             sq_step,
             crc,
