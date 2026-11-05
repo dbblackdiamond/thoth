@@ -83,7 +83,8 @@ pub struct Criteria {
     /// budget, and memory no pool accounts for by this fraction of the engine budget.
     pub max_slope_fraction: f64,
     /// The median per-tick `get` p99 over the last quarter of the docs ingested may be this
-    /// many times that over the second quarter.
+    /// many times that over the second quarter, both counted from the docs at which the data
+    /// dir first outgrew physical RAM (from 0 if it never did).
     pub max_get_p99_growth: f64,
     /// A second-quarter `get` p99 below this many seconds counts as this much, so growth
     /// within sub-millisecond latencies does not fail the gate (thoth-ng-e5h).
@@ -165,6 +166,8 @@ pub struct Sample {
     pub pools: Vec<u64>,
     /// p99 of the `get`s since the previous tick; `None` without any.
     pub get_p99: Option<f64>,
+    /// Bytes of the files under the data dir.
+    pub data_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -207,6 +210,8 @@ pub struct Report {
     pub budgets: Vec<u64>,
     pub samples: Vec<Sample>,
     pub criteria: Criteria,
+    /// Physical RAM, 0 if unknown (then the data never counts as outgrowing it).
+    pub ram_bytes: u64,
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -344,8 +349,13 @@ impl Report {
             }
         }
         // Quarters of the docs ingested, not of the ticks: a throttled ingest spends more of
-        // its ticks at small N, where the data still fits the page cache.
+        // its ticks at small N. Counted from where the data outgrew RAM: gets leaving the page
+        // cache for the disk is a step, not growth with N.
         let n = self.samples.iter().map(|s| s.docs).max().unwrap_or(0);
+        let from = (self.samples.iter())
+            .find(|s| self.ram_bytes > 0 && s.data_bytes > self.ram_bytes)
+            .map_or(0, |s| s.docs);
+        let at = |q: u64| from + (n - from) * q / 4;
         let p99 = |lo: u64, hi: u64| -> Vec<f64> {
             let docs = |s: &&Sample| s.docs > lo && s.docs <= hi;
             self.samples
@@ -354,7 +364,7 @@ impl Report {
                 .filter_map(|s| s.get_p99)
                 .collect()
         };
-        let (base, end) = (p99(n / 4, n / 2), p99(3 * n / 4, n));
+        let (base, end) = (p99(at(1), at(2)), p99(at(3), n));
         if base.len() >= 2 && end.len() >= 2 {
             let (base, end) = (median(base), median(end));
             if end > self.criteria.max_get_p99_growth * base.max(self.criteria.get_p99_floor_s) {
@@ -363,6 +373,33 @@ impl Report {
         }
         out
     }
+}
+
+/// Bytes of the files under `dir`, through the OS (0 for an in-memory Fs).
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_bytes(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Physical RAM, 0 if the OS does not say.
+fn ram_bytes() -> u64 {
+    // SAFETY: sysconf only reads system constants.
+    let (pages, size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    (pages.max(0) as u64).saturating_mul(size.max(0) as u64)
 }
 
 /// Resident bytes of this process: the physical footprint on macOS (whose RSS counts freed
@@ -985,6 +1022,7 @@ fn csv_header() -> String {
         cols.push(format!("cache_{}_misses_per_s", p.name()));
     }
     cols.extend(THROTTLE_COLUMNS.map(String::from));
+    cols.push("data_bytes".into());
     cols.join(",")
 }
 
@@ -1280,6 +1318,7 @@ pub fn run(
         engine_budget: engine.memory.engine_budget_bytes,
         budgets: budgets.clone(),
         criteria: c.criteria,
+        ram_bytes: ram_bytes(),
         ..Report::default()
     };
     let done = AtomicBool::new(false);
@@ -1334,11 +1373,14 @@ pub fn run(
         }
         row.extend(after);
         row.extend(throttle_row(&snap, c.shards));
+        let data_bytes = dir_bytes(dir);
+        row.push(data_bytes.to_string());
         report.samples.push(Sample {
             docs,
             engine_resident,
             pools,
             get_p99,
+            data_bytes,
         });
         writeln!(csv, "{}", row.join(",")).map_err(w)
     };

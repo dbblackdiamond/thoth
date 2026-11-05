@@ -26,6 +26,7 @@ fn flat() -> Report {
                 engine_resident: 1100,
                 pools: pools.clone(),
                 get_p99: Some(0.001),
+                data_bytes: 0,
             })
             .collect(),
         ..Report::default()
@@ -206,6 +207,30 @@ fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
         s.get_p99 = Some(if s.docs <= 20 { 0.001 } else { 0.003 });
     }
     assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // A step where the data outgrows RAM (past 40 docs) is judged from there: flat after it
+    // passes, growth after it still fails.
+    for (after, fails) in [(0.003, false), (0.007, true)] {
+        let mut r = Report {
+            ram_bytes: 400,
+            ..flat()
+        };
+        for s in &mut r.samples {
+            s.data_bytes = 10 * s.docs;
+            s.get_p99 = Some(if s.docs <= 40 {
+                0.0005
+            } else if s.docs <= 70 {
+                0.003
+            } else {
+                after
+            });
+        }
+        assert_eq!(
+            !r.gate_failures().is_empty(),
+            fails,
+            "{:?}",
+            r.gate_failures()
+        );
+    }
     // Ticks without gets carry no p99 and are left out.
     let mut r = flat();
     r.samples.iter_mut().for_each(|s| s.get_p99 = None);
