@@ -4,9 +4,12 @@
 //! every vector, and is timed: without `<nlist,..>` only it runs. Scoring is the engine's:
 //! `Codebook::nearest_lists`, `assign`, `quantize`, `code_distance`, then rerank of
 //! `k × 4` candidates against the raw vectors. Training is Lloyd's k-means like the engine's
-//! (seeded from distinct sample rows), its assignment step on all cores.
+//! (seeded from distinct sample rows), its assignment step on all cores, over
+//! `<rows_per_list>` (default 32) sample rows per list. Training time and the build's
+//! `Codebook::assign` cost per vector on one core are printed per nlist.
 //!
-//! `cargo run --release -p thoth-bench --example ivf_recall -- <latent_dims> <N> [nlist,..]`
+//! `cargo run --release -p thoth-bench --example ivf_recall -- <latent_dims> <N> [nlist,..]
+//! [rows_per_list]`
 use std::collections::BinaryHeap;
 use std::time::Instant;
 use thoth_bench::dataset::{splitmix, Dataset};
@@ -140,6 +143,9 @@ fn main() {
     let nlists: Vec<usize> = a.get(3).map_or(vec![], |l| {
         l.split(',').map(|s| s.parse().unwrap()).collect()
     });
+    // Training rows per list; the engine's `training_sample_vectors` divided by nlist.
+    let per_list: usize = a.get(4).map_or(32, |s| s.parse().unwrap());
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     let data = Dataset::new(42, 16, 1.0, DIMS, latent);
     let vector = |i: u64| data.vector(&mut splitmix(i ^ 0x5EED));
     let queries: Vec<Vec<f32>> = (0..QUERIES)
@@ -160,13 +166,13 @@ fn main() {
     println!("latent_dims,N,nlist,nprobe,recall10,codes_per_query,frac_scanned");
     for &nlist in &nlists {
         let t = Instant::now();
-        // The engine samples `training_sample_vectors` (8192); larger nlist needs more rows.
-        let s = 8192.max(32 * nlist).min(n);
+        let s = (per_list * nlist).min(n);
         let sample: Vec<f32> = (0..s)
             .flat_map(|j| row((splitmix(j as u64 ^ 0x5A) % n as u64) as usize))
             .copied()
             .collect();
         let centroids = kmeans(&sample, nlist, 10, nlist as u64);
+        let trained = t.elapsed();
         let (min, step) = sq8_range(&sample);
         let header = FileHeader {
             tenant_id: 1,
@@ -177,7 +183,9 @@ fn main() {
             block_codec: 0,
         };
         let cb = Codebook::new(header, 1, 1, DIMS as u32, centroids, min, step).unwrap();
+        let ta = Instant::now();
         let assigned = par(n, |i| cb.assign(row(i)));
+        let assign_us = ta.elapsed().as_secs_f64() * 1e6 * threads as f64 / n as f64;
         let mut lists = vec![Vec::new(); nlist];
         for (i, l) in assigned.iter().enumerate() {
             lists[*l as usize].push(i as u32);
@@ -193,11 +201,12 @@ fn main() {
         let sizes: Vec<usize> = lists.iter().map(Vec::len).collect();
         let (lo, hi) = (sizes.iter().min().unwrap(), sizes.iter().max().unwrap());
         eprintln!(
-            "nlist {nlist}: sample {s}, train+build {:?}, list sizes {lo}..{hi}",
-            t.elapsed()
+            "nlist {nlist}: sample {s}, train {trained:?} ({threads} threads), assign \
+             {assign_us:.1} us/vector/core, list sizes {lo}..{hi}"
         );
-        let mut nprobe = 1;
-        while nprobe <= nlist && nprobe <= 1024 {
+        // Powers of two and the halfway steps between them.
+        let steps = (0..).flat_map(|e| [1usize << e, 3 << e >> 1]).skip(1);
+        for nprobe in steps.take_while(|&p| p <= nlist && p <= 1024) {
             let r = par(QUERIES, |qi| {
                 let q = &queries[qi];
                 let probe = cb.nearest_lists(q, nprobe);
@@ -230,7 +239,6 @@ fn main() {
                 per_q,
                 per_q / n as f64
             );
-            nprobe *= 2;
         }
     }
 }

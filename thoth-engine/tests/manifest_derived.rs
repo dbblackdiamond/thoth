@@ -442,6 +442,67 @@ fn losing_a_codebook_never_drops_a_newer_install() {
     assert_eq!(m.codebook(77), Some(&cb(2)));
 }
 
+/// thoth-ng-8jg: an older Codebook stays listed while some Segment's lists were built against
+/// it, and leaves with the last of them, whatever removes them.
+#[test]
+fn an_older_codebook_stays_listed_while_lists_name_it() {
+    let d = dir();
+    let s = sealed(&d, Arc::new(RealFs));
+    let lists = |id: u64, v: u64| SegmentIndex {
+        definition_id: 77,
+        rowset_id: id,
+        files: vec![format!("indexes/d77-s{id:06}-ivf-v{v:06}.lists")],
+    };
+    let segs: Vec<_> = [(1, 1, 10), (2, 11, 20), (3, 21, 30)]
+        .map(|(id, first, last)| {
+            let (r, mut seg) = segment(id, first, last, 0);
+            seg.indexes = vec![lists(id, 1)];
+            (r, seg)
+        })
+        .to_vec();
+    s.publish(ManifestDelta {
+        add_codebooks: vec![cb(1)],
+        ..add(&segs)
+    })
+    .unwrap();
+    let versions = |m: &thoth_engine::manifest::Manifest| -> Vec<u64> {
+        m.codebooks.iter().map(|c| c.version).collect()
+    };
+    let m = s
+        .publish(ManifestDelta {
+            add_codebooks: vec![cb(2)],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(versions(&m), [1, 2]);
+    assert_eq!(m.codebook(77), Some(&cb(2)), "v2 is the installed one");
+    assert_eq!(m.codebook_of(&segs[0].1.indexes[0]), Some(&cb(1)));
+    conflict(
+        s.publish(ManifestDelta {
+            add_codebooks: vec![cb(2)],
+            ..Default::default()
+        }),
+        "a version that does not advance the newest",
+    );
+    let m = s
+        .publish(ManifestDelta {
+            replace_indexes: vec![(1, lists(1, 2)), (2, lists(2, 2))],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(versions(&m), [1, 2], "Segment 3 still needs v1");
+    assert_eq!(m.codebook_of(&lists(1, 2)), Some(&cb(2)));
+    // A rollback past Segment 3 drops its lists, and v1 with them.
+    let m = s
+        .publish(ManifestDelta {
+            derived_rollback: Some(20),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(versions(&m), [2]);
+    assert!(m.derived_files().all(|f| f != cb(1).path()));
+}
+
 #[test]
 fn a_lost_codebook_keeps_its_version_as_the_floor() {
     let d = dir();

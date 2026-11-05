@@ -98,9 +98,9 @@ pub(crate) struct Caches {
     /// Index files' roots and lexicon pages, keyed by `(cache tag, file, page)`:
     /// `memory.lexicon_cache_bytes`.
     pub lexicons: crate::search::LexiconCache,
-    /// Each vector Index definition's newest Codebook, keyed by `(cache tag, definition id)`:
+    /// Vector Index definitions' Codebooks, keyed by `(cache tag, definition id, version)`:
     /// `memory.ann_cache_bytes`.
-    pub codebooks: Lru<(u64, u64), thoth_format::Codebook>,
+    pub codebooks: Lru<(u64, u64, u64), thoth_format::Codebook>,
     /// Each visibility run file's put_seqs, keyed by `(cache tag, run id)`:
     /// `memory.query_bytes`.
     pub exclusions: Lru<(u64, u64), super::view::Excluded>,

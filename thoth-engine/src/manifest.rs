@@ -251,6 +251,19 @@ impl CodebookInfo {
             self.definition_id, self.version
         )
     }
+
+    /// Whether `index` holds lists built against this Codebook.
+    pub fn built(&self, index: &SegmentIndex) -> bool {
+        let suffix = ivf_lists_suffix(self.version);
+        index.definition_id == self.definition_id
+            && index.files.iter().any(|f| f.ends_with(&suffix))
+    }
+}
+
+/// The name suffix of IVF lists built against Codebook `version`: it names the Codebook they
+/// need.
+pub fn ivf_lists_suffix(version: u64) -> String {
+    format!("-ivf-v{version:06}.lists")
 }
 
 /// Progress of derived state, each a Seq of the Canonical log.
@@ -299,7 +312,8 @@ pub struct Manifest {
     /// Segments in Seq order, gapless from Seq 1 over sealed Seqs.
     #[serde(default)]
     pub segments: Vec<SegmentInfo>,
-    /// The installed Codebook of each vector Index definition: one version each.
+    /// Each vector Index definition's installed (newest) Codebook, and every older one some
+    /// Segment's lists were built against: those stay searchable until rebuilt (V4).
     #[serde(default)]
     pub codebooks: Vec<CodebookInfo>,
     /// The visibility generation search reads.
@@ -373,20 +387,28 @@ impl Manifest {
             .chain(visibility)
     }
 
-    /// The installed Codebook of `definition_id`.
-    /// The definition's Codebook, `None` if it has none or it was lost.
+    /// The definition's installed (newest) Codebook, `None` if it has none or it was lost.
     pub fn codebook(&self, definition_id: u64) -> Option<&CodebookInfo> {
         self.codebooks
             .iter()
-            .find(|c| c.definition_id == definition_id && !c.lost)
+            .filter(|c| c.definition_id == definition_id)
+            .max_by_key(|c| c.version)
+            .filter(|c| !c.lost)
+    }
+
+    /// The Codebook `index`'s lists were built against, `None` without lists or if it was lost.
+    pub fn codebook_of(&self, index: &SegmentIndex) -> Option<&CodebookInfo> {
+        self.codebooks.iter().find(|c| !c.lost && c.built(index))
     }
 
     /// The version any next Codebook of the definition must exceed, a lost one's included.
     pub fn codebook_version_floor(&self, definition_id: u64) -> u64 {
         self.codebooks
             .iter()
-            .find(|c| c.definition_id == definition_id)
-            .map_or(0, |c| c.version)
+            .filter(|c| c.definition_id == definition_id)
+            .map(|c| c.version)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Last Seq held by the Packs, 0 without any.
@@ -470,7 +492,8 @@ pub struct ManifestDelta {
     pub derived_rollback: Option<u64>,
     /// A rebuilt definition on a listed Segment: replaces that definition's entry there.
     pub replace_indexes: Vec<(u64, SegmentIndex)>,
-    /// Codebooks to install; each replaces its definition's, whose version it must exceed.
+    /// Codebooks to install; each must exceed every version of its definition and keep its
+    /// field. An older one stays listed while some Segment's lists name it, then leaves.
     pub add_codebooks: Vec<CodebookInfo>,
     /// The next visibility generation, whole: its `generation` must be the latest's + 1.
     pub visibility: Option<VisibilityState>,
@@ -632,21 +655,31 @@ impl ManifestDelta {
             }
         }
         for c in &self.add_codebooks {
-            match m
+            let newest = m
                 .codebooks
-                .iter_mut()
-                .find(|o| o.definition_id == c.definition_id)
-            {
-                Some(o) if o.version >= c.version || o.field_id != c.field_id => {
-                    return conflict(format!(
-                        "Codebook {} v{} does not advance v{} of field {}",
-                        c.definition_id, c.version, o.version, o.field_id
-                    ));
-                }
-                Some(o) => *o = c.clone(),
-                None => m.codebooks.push(c.clone()),
+                .iter()
+                .filter(|o| o.definition_id == c.definition_id)
+                .max_by_key(|o| o.version);
+            if let Some(o) = newest.filter(|o| o.version >= c.version || o.field_id != c.field_id) {
+                return conflict(format!(
+                    "Codebook {} v{} does not advance v{} of field {}",
+                    c.definition_id, c.version, o.version, o.field_id
+                ));
             }
+            m.codebooks.push(c.clone());
         }
+        // An older Codebook leaves once no Segment's lists were built against it.
+        let keep: Vec<bool> = (m.codebooks.iter())
+            .map(|c| {
+                c.version == m.codebook_version_floor(c.definition_id)
+                    || m.segments
+                        .iter()
+                        .flat_map(|s| &s.indexes)
+                        .any(|i| c.built(i))
+            })
+            .collect();
+        let mut keep = keep.into_iter();
+        m.codebooks.retain(|_| keep.next().unwrap_or(true));
         m.segments.sort_by_key(|s| s.first_seq);
         m.rowsets.sort_by_key(|r| r.first_seq);
         if let Err(e) = gapless(m.segments.iter().map(|s| (s.first_seq, s.last_seq)), sealed) {
