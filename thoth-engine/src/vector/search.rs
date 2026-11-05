@@ -1,7 +1,8 @@
 //! Nearest-neighbour search through one [`SearchView`]: its pin and its PK-directory snapshot.
-//! Per Segment: probe the `nprobe` nearest
-//! lists when its lists are of the manifest's Codebook, keeping the `k × rerank_factor` best
-//! approximate candidates; otherwise compare every raw vector of its Seq range exactly. A
+//! Per Segment: probe the `nprobe` lists nearest the query by the Codebook its lists were built
+//! against (the installed one, or an older one the manifest keeps until they are rebuilt),
+//! keeping the `k × rerank_factor` best approximate candidates; a Segment without lists has
+//! every raw vector of its Seq range compared exactly. A
 //! candidate is checked for being the current revision in the view when it would enter a heap,
 //! so dead revisions never crowd out live ones. Approximate candidates are then reranked
 //! against their raw vectors, read from the canonical record in its Pack through the block
@@ -34,7 +35,7 @@ pub struct VectorHits {
     pub hits: Vec<(DocKey, f32)>,
     /// The last Seq the searched Segments cover: later Puts are not searchable yet.
     pub indexed_through: u64,
-    /// Segments without lists of the manifest's Codebook, searched exactly.
+    /// Segments without lists of a Codebook the manifest lists, searched exactly.
     pub exact_segments: u32,
     /// Candidates dropped because they are not the current revision.
     pub excluded: u64,
@@ -42,7 +43,8 @@ pub struct VectorHits {
     pub incomplete: bool,
     /// The filter matched few enough DocKeys that all of them were compared exactly.
     pub filter_exact: bool,
-    /// Lists probed per Segment with current lists, after any widening (0 without lists).
+    /// Lists probed per Segment with lists, after any widening (0 without lists); the most of
+    /// any Codebook's when Segments' lists are of several.
     pub probed_lists: u32,
 }
 
@@ -148,6 +150,16 @@ impl Visibility<'_> {
     }
 }
 
+/// One Codebook's probing in a search: its lists nearest the query, how many are due and how
+/// many the Segments built against it were probed for.
+struct Plan {
+    cb: Arc<Codebook>,
+    order: Vec<u32>,
+    nprobe: u32,
+    widest: u32,
+    done: usize,
+}
+
 /// `key`'s vector of the definition's dims from its canonical record, read through the pinned
 /// Packs and the block cache; `None` without one, or when no pinned Pack holds the Put any
 /// more (compacted away, so dead).
@@ -200,10 +212,6 @@ pub(super) fn search(
             "a filter is one bitmap per Segment of the view".into(),
         ));
     }
-    let codebook = m
-        .codebook(d.def.definition_id)
-        .map(|info| d.codebook_for(info))
-        .transpose()?;
     let mut out = VectorHits {
         hits: Vec::new(),
         indexed_through: m.segment_coverage(),
@@ -228,22 +236,46 @@ pub(super) fn search(
             return Ok(finish(out, exact, vis));
         }
     }
-    fn lists_of<'s>(
-        d: &Definition,
-        codebook: Option<&Arc<Codebook>>,
-        s: &'s SegmentInfo,
-    ) -> Option<&'s String> {
-        let cb = codebook?;
-        let suffix = super::lists_suffix(cb.version());
-        let i = s
+    // Each Segment's lists and the Codebook they were built against, which may be older than
+    // the installed one until the derived worker rebuilds them: each Codebook in use is probed
+    // with its own nearest lists.
+    let mut plans: Vec<Plan> = Vec::new();
+    let mut lists: Vec<Option<(usize, &String)>> = Vec::with_capacity(m.segments.len());
+    for s in &m.segments {
+        let entry = s
             .indexes
             .iter()
-            .find(|i| i.definition_id == d.def.definition_id)?;
-        i.files.iter().find(|f| f.ends_with(&suffix))
+            .find(|i| i.definition_id == d.def.definition_id);
+        let Some((info, i)) = entry.and_then(|i| Some((m.codebook_of(i)?, i))) else {
+            lists.push(None);
+            continue;
+        };
+        let p = match plans.iter().position(|p| p.cb.version() == info.version) {
+            Some(p) => p,
+            None => {
+                let cb = d.codebook_for(info)?;
+                let nprobe = v.nprobe.min(cb.nlist());
+                let widest = nprobe.saturating_mul(expansion).min(cb.nlist());
+                plans.push(Plan {
+                    order: cb.nearest_lists(&q, widest as usize),
+                    cb,
+                    nprobe,
+                    widest,
+                    done: 0,
+                });
+                plans.len() - 1
+            }
+        };
+        let suffix = super::lists_suffix(info.version);
+        lists.push(
+            i.files
+                .iter()
+                .find(|f| f.ends_with(&suffix))
+                .map(|f| (p, f)),
+        );
     }
-    let lists_of = |s| lists_of(d, codebook.as_ref(), s);
     for (i, s) in m.segments.iter().enumerate() {
-        if lists_of(s).is_some() {
+        if lists[i].is_some() {
             continue;
         }
         out.exact_segments += 1;
@@ -253,34 +285,34 @@ pub(super) fn search(
             None => exact_over(d, view, s, None, &q, &mut exact, &mut vis)?,
         }
     }
-    if let Some(cb) = &codebook {
-        let nlist = cb.nlist();
-        let mut nprobe = v.nprobe.min(nlist);
-        let widest = nprobe.saturating_mul(expansion).min(nlist);
-        let order = cb.nearest_lists(&q, widest as usize);
+    if !plans.is_empty() {
         let mut approx = TopK::new(k.saturating_mul(v.rerank_factor as usize));
         // The filter's matches the probed lists held, per Segment.
         let mut seen = vec![RoaringBitmap::new(); m.segments.len()];
-        let mut done = 0;
         loop {
             // Each round probes only the lists it adds.
-            let new = &order[done..nprobe as usize];
             for (i, s) in m.segments.iter().enumerate() {
-                if let Some(rel) = lists_of(s) {
+                if let Some((p, rel)) = lists[i] {
+                    let p = &plans[p];
+                    let new = &p.order[p.done..p.nprobe as usize];
                     let only = filter.map(|f| (&f[i], &mut seen[i]));
-                    probe(d, m, s, rel, cb, new, &q, only, &mut approx, &mut vis)?;
+                    probe(d, m, s, rel, &p.cb, new, &q, only, &mut approx, &mut vis)?;
                 }
             }
-            done = nprobe as usize;
+            for p in &mut plans {
+                p.done = p.nprobe as usize;
+            }
             let have = exact.heap.len() + approx.heap.len();
-            if filter.is_none() || have >= k || nprobe >= widest {
+            if filter.is_none() || have >= k || plans.iter().all(|p| p.nprobe >= p.widest) {
                 break;
             }
-            nprobe = nprobe.saturating_mul(2).min(widest);
+            for p in &mut plans {
+                p.nprobe = p.nprobe.saturating_mul(2).min(p.widest);
+            }
         }
-        out.probed_lists = done as u32;
+        out.probed_lists = plans.iter().map(|p| p.done as u32).max().unwrap_or(0);
         rerank(d, view, approx, &q, metric, &mut exact)?;
-        if exact.heap.len() < k && (done as u32) < nlist {
+        if exact.heap.len() < k && plans.iter().any(|p| (p.done as u32) < p.cb.nlist()) {
             out.incomplete = match filter {
                 None => true,
                 Some(f) => {
@@ -290,7 +322,7 @@ pub(super) fn search(
                         .segments
                         .iter()
                         .enumerate()
-                        .filter(|(_, s)| lists_of(s).is_some())
+                        .filter(|(i, _)| lists[*i].is_some())
                         .map(|(i, s)| (s, &f[i] - &seen[i]))
                         .filter(|(_, b)| !b.is_empty())
                         .collect();

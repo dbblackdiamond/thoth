@@ -332,8 +332,28 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
     // A reader pinned on v1 keeps its lists and Codebook through the change.
     let old = shard.search_view_latest();
     assert_eq!(train_and_install(&h, &shard, &index), 2);
-    let steps = until_idle(&mut d);
-    assert_eq!(steps.len(), v1.len());
+    // Until each Segment's lists are rebuilt, they are probed with v1, never compared exactly,
+    // and the manifest keeps v1 listed (and its file) for them.
+    let versions = |shard: &Shard| -> Vec<u64> {
+        let pin = shard.pin();
+        pin.manifest().codebooks.iter().map(|c| c.version).collect()
+    };
+    let mut steps = 0;
+    loop {
+        let r = search(&shard, &index, q, 5);
+        assert_eq!(r.exact_segments, 0, "after {steps} rebuilds");
+        assert_eq!(r.hits, brute_force(&live, q, 5), "after {steps} rebuilds");
+        match d.step().unwrap() {
+            Step::Idle => break,
+            Step::Refreshed { .. } => steps += 1,
+            s => panic!("{s:?}"),
+        }
+        if steps < v1.len() {
+            assert_eq!(versions(&shard), [1, 2], "after {steps} rebuilds");
+        }
+    }
+    assert_eq!(steps, v1.len());
+    assert_eq!(versions(&shard), [2], "v1 leaves once no lists need it");
     let v2 = assert_lists_of(&shard, 2);
     assert!(
         v1.iter().all(|f| !v2.contains(f)),
@@ -378,6 +398,75 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
     let reopened = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     assert_eq!(reopened.codebook().unwrap().unwrap().version(), 2);
     assert!(until_idle(&mut deriver(&h, &shard, &reopened)).is_empty());
+}
+
+/// thoth-ng-8jg: a Shard reopened part-way through a rebuild still probes the Segments not yet
+/// rebuilt with the older Codebook, GC keeps its file meanwhile, and once the last of them is
+/// rebuilt it leaves the manifest, its file goes, and a reopen does not bring it back.
+#[test]
+fn an_older_codebook_serves_its_lists_across_a_reopen_until_rebuilt_then_leaves() {
+    let h = harness_with(vector_config(8, 8, 2));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let v1 = assert_lists_of(&shard, 1);
+    assert!(v1.len() >= 3, "{} Segments", v1.len());
+    train_and_install(&h, &shard, &index);
+    assert!(matches!(d.step().unwrap(), Step::Refreshed { .. }));
+    drop((d, index));
+    drop(shard);
+
+    let shard = h.open_real();
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    let versions = |shard: &Shard| -> Vec<u64> {
+        let pin = shard.pin();
+        pin.manifest().codebooks.iter().map(|c| c.version).collect()
+    };
+    assert_eq!(versions(&shard), [1, 2], "nothing to repair");
+    for _ in 0..2 {
+        shard.publish(ManifestDelta::default()).unwrap();
+    }
+    shard.gc().unwrap();
+    let v1_path = h.root.join(shard.pin().manifest().codebooks[0].path());
+    assert!(
+        v1_path.exists(),
+        "GC keeps a Codebook that lists still need"
+    );
+    // nprobe 2 of 8: answers come from lists of both versions, and match the exact ones of
+    // a search probing every list.
+    let live = live(&shard, &model);
+    let mut all = h.config.clone();
+    all.vector.nprobe = 8;
+    let every = VectorIndex::open(&shard, vdef(DEF, VEC), &all).unwrap();
+    for q in ["doc-0003", "doc-0150", "doc-0377"].map(|k| &model[k]) {
+        let r = search(&shard, &index, q, 5);
+        assert_eq!(r.exact_segments, 0);
+        assert_eq!(r.probed_lists, 2);
+        let e = search(&shard, &every, q, 5);
+        assert_eq!(e.exact_segments, 0);
+        assert_eq!(e.hits, brute_force(&live, q, 5));
+    }
+    until_idle(&mut d);
+    assert_eq!(versions(&shard), [2]);
+    drop((d, index, every));
+    for _ in 0..2 {
+        shard.publish(ManifestDelta::default()).unwrap();
+    }
+    shard.gc().unwrap();
+    assert!(!v1_path.exists(), "an unused Codebook is collected");
+    drop(shard);
+
+    let shard = h.open_real();
+    assert_eq!(versions(&shard), [2]);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    assert!(until_idle(&mut deriver(&h, &shard, &index)).is_empty());
+    let q = &model["doc-0003"];
+    let r = search(&shard, &index, q, 5);
+    assert_eq!(r.exact_segments, 0);
 }
 
 #[test]
@@ -1230,8 +1319,18 @@ fn stale_definitions_are_rebuilt_while_builds_are_still_pending() {
     );
     let q = vec![0.5; DIMS];
     assert_eq!(search(&shard, &index, &q, 3).exact_segments, 0);
+    // A retrain leaves lists of v1, still probed (thoth-ng-8jg): their rebuilds wait their
+    // turn behind the pending builds.
+    let m = shard.pin().manifest().clone();
+    assert!(
+        m.segment_coverage() < m.canonical_checkpoint(),
+        "builds pending"
+    );
+    train_and_install(&h, &shard, &index);
+    assert!(matches!(d.step().unwrap(), Step::Built { .. }));
+    assert_eq!(search(&shard, &index, &q, 3).exact_segments, 0);
     until_idle(&mut d);
-    assert_lists_of(&shard, 1);
+    assert_lists_of(&shard, 2);
 }
 
 #[test]
@@ -1466,7 +1565,7 @@ fn fewer_hits_than_k_with_lists_left_unprobed_is_incomplete() {
 }
 
 #[test]
-fn ann_cache_bytes_sum_over_definitions_and_old_codebook_reads_are_counted() {
+fn ann_cache_bytes_sum_over_definitions_and_versions() {
     let h = harness_with(vector_config(64, 8, 8));
     let telemetry = Telemetry::new();
     // The Engine's Codebook cache reports to the recorder its open saw.
@@ -1489,19 +1588,17 @@ fn ann_cache_bytes_sum_over_definitions_and_old_codebook_reads_are_counted() {
     let two = one + b.codebook().unwrap().unwrap().heap_bytes() as f64 + entry;
     let pool = |t: &Telemetry| t.snapshot().gauge(POOL_BYTES, &[("pool", "ann_cache")]);
     assert_eq!(pool(&telemetry), Some(two));
-    // A view on v1 after v2 reads v1 from disk, once per search, counted.
+    // v1 stays cached beside v2, charged, so a view on v1 reads nothing from disk. Evicted
+    // Codebooks' reads are counted in every_shards_lexicons_codebooks_and_exclusions_share_...
     until_idle(&mut d);
     let old = shard.search_view_latest();
     telemetry.in_scope(|| train_and_install(&h, &shard, &a));
-    let before = telemetry
-        .snapshot()
-        .counter(CODEBOOK_LOADS, &[])
-        .unwrap_or(0);
+    let three = two + a.codebook().unwrap().unwrap().heap_bytes() as f64 + entry;
+    assert_eq!(pool(&telemetry), Some(three));
+    let loads = |t: &Telemetry| t.snapshot().counter(CODEBOOK_LOADS, &[]).unwrap_or(0);
+    let before = loads(&telemetry);
     telemetry.in_scope(|| a.search(&old, &model["doc-0001"], 3).unwrap());
-    assert_eq!(
-        telemetry.snapshot().counter(CODEBOOK_LOADS, &[]),
-        Some(before + 1)
-    );
+    assert_eq!(loads(&telemetry), before, "v1 is still cached");
     drop((a, b, d, old));
     drop(shard);
     assert_eq!(

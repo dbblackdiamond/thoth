@@ -40,8 +40,8 @@ use crate::log::metrics::Budget;
 use crate::log::pack::{pack_path, read_pack};
 use crate::log::{LogError, Shard, ShardIdentity, Shared};
 use crate::manifest::{
-    rowset_path, Manifest, ManifestDelta, ManifestError, Pin, ProjectionChunk, RowsetInfo,
-    SegmentIndex, SegmentInfo, INDEXES_DIR, PROJECTIONS_DIR, ROWSETS_DIR,
+    rowset_path, CodebookInfo, Manifest, ManifestDelta, ManifestError, Pin, ProjectionChunk,
+    RowsetInfo, SegmentIndex, SegmentInfo, INDEXES_DIR, PROJECTIONS_DIR, ROWSETS_DIR,
 };
 use crate::telemetry::POOL_BYTES;
 pub(crate) use files::Staging;
@@ -544,10 +544,14 @@ impl Deriver {
         self.metrics.stale.set(stale as f64);
         // Under sustained ingest builds never run out: every `refresh_every_steps`-th step
         // rebuilds a stale entry first, so a Codebook change is not starved. ANN searches scan
-        // a Segment without current lists exactly, so stale lists go ahead of every build
-        // unless the last rebuild failed.
-        let lists = matches!(refresh, Some(Work::Refresh(_, b))
-            if matches!(self.builders[b].input(), BuildInput::Vector(_)));
+        // a Segment without lists exactly, so missing lists go ahead of every build unless the
+        // last rebuild failed. Lists of an older Codebook are still probed (V4): they wait.
+        let lists = matches!(refresh, Some(Work::Refresh(s, b))
+        if matches!(self.builders[b].input(), BuildInput::Vector(_))
+            && !m.segments[s].indexes.iter().any(|i| {
+                i.definition_id == self.builders[b].definition_id()
+                    && m.codebook_of(i).is_some()
+            }));
         let due = self.since_refresh + 1 >= self.config.segments.refresh_every_steps
             || (lists && !self.refresh_failed);
         let work = if due && refresh.is_some() {
@@ -1409,18 +1413,14 @@ impl Deriver {
 /// before the first Segment whose Rowset or index files are missing, that holds a Projection
 /// chunk with a missing file, or whose index files were built against a missing Codebook.
 fn repair(m: &Manifest, exists: impl Fn(&str) -> bool) -> (Option<u64>, Vec<(u64, u64)>) {
-    let lost: Vec<(u64, u64)> = m
-        .codebooks
-        .iter()
+    let lost: Vec<&CodebookInfo> = (m.codebooks.iter())
         .filter(|c| !c.lost && !exists(&c.path()))
-        .map(|c| (c.definition_id, c.version))
         .collect();
     let segment_ok = |s: &SegmentInfo| {
         exists(&rowset_path(s.rowset_id))
-            && s.indexes.iter().all(|i| {
-                i.files.iter().all(|f| exists(f))
-                    && (i.files.is_empty() || !lost.iter().any(|&(d, _)| d == i.definition_id))
-            })
+            && s.indexes
+                .iter()
+                .all(|i| i.files.iter().all(|f| exists(f)) && !lost.iter().any(|c| c.built(i)))
             && m.projections
                 .iter()
                 .filter(|c| c.first_seq >= s.first_seq && c.last_seq <= s.last_seq)
@@ -1431,6 +1431,7 @@ fn repair(m: &Manifest, exists: impl Fn(&str) -> bool) -> (Option<u64>, Vec<(u64
         .iter()
         .find(|s| !segment_ok(s))
         .map(|s| s.first_seq - 1);
+    let lost = lost.iter().map(|c| (c.definition_id, c.version)).collect();
     (rollback, lost)
 }
 
