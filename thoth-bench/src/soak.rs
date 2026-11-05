@@ -172,6 +172,8 @@ pub struct Sample {
     pub docs: u64,
     /// Resident bytes less the tick-0 baseline and the harness's own growth.
     pub engine_resident: i64,
+    /// Heap in use less the harness's growth; `None` where the allocator reports none.
+    pub engine_heap: Option<i64>,
     /// Bytes per pool, in [`Pool::ALL`] order.
     pub pools: Vec<u64>,
     /// p99 of the `get`s since the previous tick; `None` without any.
@@ -349,11 +351,9 @@ impl Report {
         // pools at their highest so far: a reservation released untouched frees nothing
         // resident, so its release is no growth of what the pools leave out.
         let mut high = vec![0u64; self.budgets.len()];
-        let unaccounted: Vec<f64> = self
-            .samples
-            .iter()
+        let pools: Vec<i64> = (self.samples.iter())
             .map(|s| {
-                let pools: u64 = (0..s.pools.len())
+                (0..s.pools.len())
                     .map(|i| match judged_by_slope(Pool::ALL[i]) {
                         true => {
                             high[i] = high[i].max(s.pools[i]);
@@ -361,11 +361,22 @@ impl Report {
                         }
                         false => s.pools[i],
                     })
-                    .sum();
-                (s.engine_resident - pools as i64).max(0) as f64
+                    .sum::<u64>() as i64
             })
             .collect();
-        if let Some(g) = growth(&unaccounted[self.samples.len() - half.len()..]) {
+        let judged = self.samples.len() - half.len();
+        let unaccounted: Vec<f64> = (self.samples.iter().zip(&pools).skip(judged))
+            .map(|(s, p)| (s.engine_resident - p).max(0) as f64)
+            .collect();
+        // Resident growth counts only as far as the heap in use grew beyond the pools too: memory
+        // freed but kept resident by the allocator (after a cache drains, or the threads of the
+        // final pass and recall exit) is no leak, and the cap above bounds it (2bb). Unclamped:
+        // the heap sits below the pools, whose untouched reservations it does not hold.
+        let heap: Option<Vec<f64>> = (self.samples.iter().zip(&pools).skip(judged))
+            .map(|(s, p)| s.engine_heap.map(|h| (h - p) as f64))
+            .collect();
+        let held = heap.as_deref().and_then(growth);
+        if let Some(g) = growth(&unaccounted).map(|g| held.map_or(g, |h| g.min(h))) {
             if g > frac * self.engine_budget as f64 {
                 out.push(format!(
                     "unaccounted memory grew {g:.0} bytes over the last {ticks} ticks"
@@ -1494,6 +1505,7 @@ pub fn run(
         let snap = telemetry.snapshot();
         let now = Totals::now(&snap, &io, load(&s.n.gets), load(&s.n.searches));
         let (before, after) = now.rates(&totals);
+        let heap = now.usage.heap_in_use_bytes;
         totals = now;
         let stall = snap
             .gauge(metric_names::PK_STALL_SECONDS, &[])
@@ -1548,6 +1560,7 @@ pub fn run(
         report.samples.push(Sample {
             docs,
             engine_resident,
+            engine_heap: (heap > 0).then(|| heap as i64 - harness as i64),
             pools,
             get_p99,
             search_p99,

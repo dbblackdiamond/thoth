@@ -112,7 +112,11 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
   reservation pool (ingest, memtable, index_build, delete_worker, compaction) stays within
   `criteria.max_slope_fraction` of its budget, and that of the memory no pool accounts for (engine
   resident beyond the pools, each reservation pool at its highest so far, since a share reserved
-  and released untouched frees nothing resident) within that fraction of the engine budget.
+  and released untouched frees nothing resident) within that fraction of the engine budget. That
+  growth counts only as far as the heap in use (`heap_in_use_bytes` less the harness's Batch
+  maps) grew beyond the pools too, where the allocator reports it: memory freed but kept
+  resident by the allocator, as when a cache drains at the end of settle or the threads of the
+  final read-back and recall exit, is no leak, and the cap above bounds it (thoth-ng-2bb).
   Reservations count whole before they are written, so memory growing inside them is not judged: a
   leak shows once it outgrows the untouched reserve, and the cap above bounds it meanwhile. Growth
   is the least-squares slope, against ticks (settle ticks all share the final document count), of
