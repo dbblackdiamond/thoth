@@ -1,4 +1,5 @@
 //! Positional classification of a log's end, for recovery.
+use crate::limits::{FRAME_HEADER_BYTES, MAX_FRAME_BYTES};
 use crate::{FormatError, LogRecord};
 
 /// How a scanned byte range ends.
@@ -25,6 +26,41 @@ pub struct FrameScan {
     /// Bytes covered by the leading run of valid frames.
     pub valid_len: usize,
     pub tail: Tail,
+}
+
+/// Bytes of the leading whole frames of `buf`, each checked against both its CRCs but not
+/// decoded: a block read of an unblocked Pack, which may end mid-frame. Stops before a frame
+/// that does not fit `buf`; a frame that fits and fails a CRC, or claims more than any frame,
+/// is an error, never a shorter run.
+pub fn whole_frames(buf: &[u8]) -> Result<usize, FormatError> {
+    let mut pos = 0;
+    while let Some(head) = buf.get(pos..pos + FRAME_HEADER_BYTES) {
+        let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap());
+        let (len, len_crc, crc) = (word(0), word(4), word(8));
+        let computed = crc32c::crc32c(&head[..4]);
+        if computed != len_crc {
+            return Err(FormatError::BadCrc {
+                stored: len_crc,
+                computed,
+            });
+        }
+        if len as usize > MAX_FRAME_BYTES {
+            return Err(FormatError::RecordTooLarge { len: len as usize });
+        }
+        let start = pos + FRAME_HEADER_BYTES;
+        let Some(body) = buf.get(start..start + len as usize) else {
+            break;
+        };
+        let computed = crc32c::crc32c(body);
+        if computed != crc {
+            return Err(FormatError::BadCrc {
+                stored: crc,
+                computed,
+            });
+        }
+        pos = start + len as usize;
+    }
+    Ok(pos)
 }
 
 /// Decodes the leading valid frames of `buf`, passing each with its offset to `visit`, and

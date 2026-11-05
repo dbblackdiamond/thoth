@@ -84,7 +84,7 @@ The leading portion of the Canonical log whose Batches are complete and durable 
 _Avoid_: Flushed, synced
 
 **Pack**:
-A sealed, immutable canonical file covering a disjoint range of Seqs, written in Seq order. The active log becomes a Pack when sealed.
+A sealed, immutable canonical file covering a disjoint range of Seqs, written in Seq order. The active log becomes a Pack when sealed, in place; compaction writes new ones.
 _Avoid_: Segment, canonical segment, doc file
 
 **Committed tail**:
@@ -158,7 +158,7 @@ A reader's, job's or replica's hold on a Manifest and the files it references; n
 _Avoid_: Lock, lease
 
 **Seal**:
-The act of freezing a canonical file so it is immutable and may be indexed without a write lock.
+The act of freezing a canonical file so it is immutable and may be indexed without a write lock. It rewrites no record: it appends a footer, writes a block directory and renames the log into place (ADR-0008).
 _Avoid_: Flush, close, rotate
 
 **Indexing lag**:

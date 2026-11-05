@@ -29,8 +29,6 @@ pub(crate) struct FrameReader<'a> {
     /// File offset of the next frame.
     pos: u64,
     chunk: usize,
-    /// Offset and length of the frame returned last.
-    last: (u64, u64),
     /// Most bytes the buffer has allocated at once.
     peak: usize,
     /// Range CRCs over the bytes `next_valid_frame` searches, from its first candidate whose
@@ -51,7 +49,6 @@ impl<'a> FrameReader<'a> {
             buf: Vec::new(),
             pos: start,
             chunk,
-            last: (start, 0),
             peak: 0,
             prefix: None,
             #[cfg(test)]
@@ -69,12 +66,6 @@ impl<'a> FrameReader<'a> {
         self.peak
     }
 
-    /// Raw bytes of the frame `next_frame` returned last; valid until the next call.
-    pub fn last_frame_bytes(&self) -> &[u8] {
-        let start = (self.last.0 - self.buf_at) as usize;
-        &self.buf[start..start + self.last.1 as usize]
-    }
-
     pub fn next_frame(&mut self) -> Result<Option<Frame>, ReadError> {
         loop {
             if self.pos >= self.end {
@@ -90,7 +81,6 @@ impl<'a> FrameReader<'a> {
                         record,
                         body_crc,
                     };
-                    self.last = (self.pos, len as u64);
                     self.pos += len as u64;
                     return Ok(Some(frame));
                 }

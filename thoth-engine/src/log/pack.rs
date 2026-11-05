@@ -1,4 +1,8 @@
 //! Sealing the active log into a Pack, reading Packs back, and listing them on open.
+//!
+//! A seal turns the rotated log into a Pack in place: the log's frames stay where the writer
+//! appended them (the unblocked layout, F11), and the seal adds only the footer and the `.dir`.
+//! Compaction writes blocked Packs (block headers, compressed with `pack.block_codec`).
 use super::active::{check_identity, inconsistent, read_header};
 use super::compaction::PoolHold;
 use super::frames::{FrameReader, ReadError};
@@ -6,10 +10,93 @@ use super::{LogError, ShardIdentity};
 use crate::config::{BlockCodec, PackConfig};
 use crate::fs::{Fs, FsFile};
 use std::path::{Path, PathBuf};
+use thoth_format::limits::{BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES};
 use thoth_format::{
-    scan_frames, BlockDirectory, BlockHeader, DirEntry, FileHeader, FileKind, FormatError,
-    LogRecord, RecordBody, SealFooter, Tail, NO_PUT_SEQ,
+    scan_frames, whole_frames, BlockDirectory, BlockHeader, DirEntry, FileHeader, FileKind,
+    FormatError, LogRecord, RecordBody, SealFooter, Tail, FRAMES_LAYOUT, NO_PUT_SEQ,
 };
+
+/// How a Pack's body is laid out, from its header's codec id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// `(BlockHeader | stored bytes)*`, each block compressed with the codec or raw.
+    Blocks(BlockCodec),
+    /// The log's frames as written: a sealed log.
+    Frames,
+}
+
+impl Layout {
+    pub fn of(header: &FileHeader, path: &Path) -> Result<Self, LogError> {
+        if header.block_codec == FRAMES_LAYOUT {
+            return Ok(Layout::Frames);
+        }
+        BlockCodec::from_id(header.block_codec)
+            .map(Layout::Blocks)
+            .ok_or_else(|| {
+                inconsistent(path, format!("unknown block codec {}", header.block_codec))
+            })
+    }
+}
+
+/// Bytes a block read of an unblocked Pack takes at `at`, a frame boundary: up to
+/// [`BLOCK_TARGET_MAX_BYTES`] before `limit` (whole frames of them are kept), or the frame at
+/// `at` if it is larger. Every block the seal cut fits: a block reaches past the target max
+/// only as one oversized frame, and config never raises the target past the format's.
+pub(crate) fn frames_read_len(
+    file: &dyn FsFile,
+    path: &Path,
+    at: u64,
+    limit: u64,
+) -> Result<u64, LogError> {
+    let head = FRAME_HEADER_BYTES as u64;
+    if at + head > limit {
+        let available = limit.saturating_sub(at) as usize;
+        let error = FormatError::Truncated {
+            needed: FRAME_HEADER_BYTES,
+            available,
+        };
+        return Err(corrupt(path, at, error));
+    }
+    let mut buf = [0u8; FRAME_HEADER_BYTES];
+    file.read_at(at, &mut buf)?;
+    let len_bytes: [u8; 4] = buf[..4].try_into().unwrap();
+    let (stored, computed) = (
+        u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+        crc32c::crc32c(&len_bytes),
+    );
+    if stored != computed {
+        return Err(corrupt(path, at, FormatError::BadCrc { stored, computed }));
+    }
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(corrupt(path, at, FormatError::RecordTooLarge { len }));
+    }
+    let frame = head + len as u64;
+    if at + frame > limit {
+        let error = FormatError::Malformed("a frame runs past its block");
+        return Err(corrupt(path, at, error));
+    }
+    Ok(frame.max((limit - at).min(BLOCK_TARGET_MAX_BYTES as u64)))
+}
+
+/// The whole frames of the `n` bytes at `at` of an unblocked Pack, each checked against its
+/// CRCs: at least the frame at `at`, which [`frames_read_len`] sized `n` to hold.
+pub(crate) fn read_frames(
+    file: &dyn FsFile,
+    path: &Path,
+    at: u64,
+    n: u64,
+) -> Result<Vec<u8>, LogError> {
+    let mut buf = vec![0u8; n as usize];
+    file.read_at(at, &mut buf)?;
+    let len = whole_frames(&buf).map_err(|e| corrupt(path, at, e))?;
+    if len == 0 {
+        let error = FormatError::Malformed("no whole frame where a block starts");
+        return Err(corrupt(path, at, error));
+    }
+    buf.truncate(len);
+    Ok(buf)
+}
 
 /// A sealed Pack: its Seq range and its put_seq range in the manifest.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -198,15 +285,19 @@ fn read_footer(file: &dyn FsFile, path: &Path) -> Result<SealFooter, LogError> {
 }
 
 /// Reads a Pack block by block: each block's header first, so a caller can budget the block
-/// before reading it, then the block itself, verified and decompressed.
+/// before reading it, then the block itself, verified and decompressed. An unblocked Pack has
+/// no block headers: its "header" is a synthetic one naming the bytes the next read takes at
+/// most ([`frames_read_len`]), and a read returns the whole frames among them.
 pub(crate) struct PackBlocks {
     file: Box<dyn FsFile>,
     path: PathBuf,
     pub header: FileHeader,
     pub footer: SealFooter,
-    codec: BlockCodec,
+    layout: Layout,
     pos: u64,
     end: u64,
+    /// An unblocked Pack's reads stop here: the next `.dir` entry after a [`Self::seek`].
+    until: u64,
     blocks: u32,
 }
 
@@ -215,33 +306,43 @@ impl PackBlocks {
         let file = fs.open(path)?;
         let header = read_header(&*file, path)?;
         let footer = read_footer(&*file, path)?;
-        let codec = BlockCodec::from_id(header.block_codec).ok_or_else(|| {
-            inconsistent(path, format!("unknown block codec {}", header.block_codec))
-        })?;
+        let layout = Layout::of(&header, path)?;
         let end = file.len() - SealFooter::LEN as u64;
         Ok(Self {
             file,
             path: path.to_owned(),
             header,
             footer,
-            codec,
+            layout,
             pos: FileHeader::LEN as u64,
             end,
+            until: end,
             blocks: 0,
         })
     }
 
-    /// The next block's header, or `None` after the last block, once the block count matches
-    /// the footer's.
+    /// The next block's header, or `None` after the last block, once a blocked Pack's block
+    /// count matches the footer's (an unblocked Pack's reads are not its blocks).
     pub fn next_header(&mut self) -> Result<Option<BlockHeader>, LogError> {
         if self.pos >= self.end {
-            if self.blocks != self.footer.block_count {
+            if self.layout != Layout::Frames && self.blocks != self.footer.block_count {
                 return Err(inconsistent(
                     &self.path,
                     "block count disagrees with the footer",
                 ));
             }
             return Ok(None);
+        }
+        if self.layout == Layout::Frames {
+            let limit = self.until.min(self.end);
+            let n = frames_read_len(&*self.file, &self.path, self.pos, limit)? as u32;
+            return Ok(Some(BlockHeader {
+                compressed_len: n,
+                uncompressed_len: n,
+                first_put_seq: NO_PUT_SEQ,
+                dict_id: 0,
+                crc32c: 0,
+            }));
         }
         let mut head = [0u8; BlockHeader::LEN];
         self.file.read_at(self.pos, &mut head)?;
@@ -261,22 +362,33 @@ impl PackBlocks {
         }
     }
 
-    /// Moves to the block at `offset`, as a `.dir` entry names it.
-    pub fn seek(&mut self, offset: u64) {
+    /// Moves to the block at `offset`, as a `.dir` entry names it; `until` is the next entry's
+    /// offset (or `u64::MAX`), where an unblocked Pack's block read stops.
+    pub fn seek(&mut self, offset: u64, until: u64) {
         self.pos = offset;
+        self.until = until;
     }
 
     /// Reads, verifies and decompresses the block whose header [`PackBlocks::next_header`] just
     /// returned.
     pub fn read(&mut self, block: &BlockHeader) -> Result<Vec<u8>, LogError> {
         let pos = self.pos;
+        let codec = match self.layout {
+            Layout::Frames => {
+                let raw = read_frames(&*self.file, &self.path, pos, block.compressed_len.into())?;
+                self.pos += raw.len() as u64;
+                self.blocks += 1;
+                return Ok(raw);
+            }
+            Layout::Blocks(codec) => codec,
+        };
         let mut stored = vec![0u8; block.compressed_len as usize];
         self.file
             .read_at(pos + BlockHeader::LEN as u64, &mut stored)?;
         block
             .verify(&stored)
             .map_err(|e| corrupt(&self.path, pos, e))?;
-        let raw = decompress(self.codec, block, stored).ok_or_else(|| {
+        let raw = decompress(codec, block, stored).ok_or_else(|| {
             corrupt(
                 &self.path,
                 pos,
@@ -394,14 +506,70 @@ impl FrameKind {
     }
 }
 
-/// A Pack written to its staged names and synced, not yet renamed into place.
+/// A Pack written and synced, its `.dir` staged and synced.
 pub(crate) struct Built {
     pub info: PackInfo,
-    /// Most bytes the builder and its reader held at once.
+    /// Most bytes the writer and its reader held at once.
     pub peak: usize,
 }
 
-/// Writes one Pack, the seal's and compaction's alike. Blocks: one closes once it reaches
+/// A footer before its first frame: the Pack covers nothing yet.
+fn empty_footer(first_seq: u64) -> SealFooter {
+    SealFooter {
+        record_count: 0,
+        last_seq: first_seq - 1,
+        min_put_seq: NO_PUT_SEQ,
+        max_put_seq: NO_PUT_SEQ,
+        max_committed_at_ms: 0,
+        block_count: 0,
+    }
+}
+
+/// Counts a frame of `kind` at `seq` into `footer`; returns its put_seq, or [`NO_PUT_SEQ`].
+fn count(footer: &mut SealFooter, seq: u64, kind: FrameKind) -> u64 {
+    footer.record_count += 1;
+    footer.last_seq = seq;
+    let put_seq = match kind {
+        FrameKind::Put => seq,
+        FrameKind::Commit { committed_at_ms } => {
+            footer.max_committed_at_ms = footer.max_committed_at_ms.max(committed_at_ms);
+            NO_PUT_SEQ
+        }
+        FrameKind::Other => NO_PUT_SEQ,
+    };
+    if put_seq != NO_PUT_SEQ {
+        if footer.min_put_seq == NO_PUT_SEQ {
+            footer.min_put_seq = put_seq;
+        }
+        footer.max_put_seq = put_seq;
+    }
+    put_seq
+}
+
+/// Writes and syncs the staged `.dir` of the Pack `header` names (crash point `point`).
+fn write_dir(
+    fs: &dyn Fs,
+    segments: &Path,
+    header: &FileHeader,
+    entries: Vec<DirEntry>,
+    point: &str,
+) -> Result<(), LogError> {
+    let directory = BlockDirectory {
+        header: FileHeader {
+            block_codec: 0,
+            ..*header
+        },
+        entries,
+    };
+    let mut out = fs.create(&staged(&dir_path(segments, header.pack_id)))?;
+    out.append(&directory.encode())?;
+    out.sync_data()?;
+    drop(out);
+    fs.crash_point(point)?;
+    Ok(())
+}
+
+/// Writes one blocked Pack: compaction's. Blocks: one closes once it reaches
 /// `block_target_min_bytes`, and a frame that would push it past `block_target_max_bytes`
 /// starts a new one, so an oversized record sits alone.
 pub(crate) struct PackBuilder<'a> {
@@ -413,12 +581,8 @@ pub(crate) struct PackBuilder<'a> {
     block_first_put: u64,
     entries: Vec<DirEntry>,
     footer: SealFooter,
-    /// The seal reports its buffers here; compaction reserves its own bytes before each block.
-    pool: Option<&'a PoolHold>,
-    /// Bytes the caller's frame reader holds right now.
-    pub reader_bytes: usize,
-    /// Most bytes held at once by the builder's and the reader's buffers.
-    pub peak: usize,
+    /// Most bytes held at once by the builder's buffers.
+    peak: usize,
 }
 
 impl<'a> PackBuilder<'a> {
@@ -429,7 +593,6 @@ impl<'a> PackBuilder<'a> {
         segments: &Path,
         header: &FileHeader,
         config: &'a PackConfig,
-        pool: Option<&'a PoolHold>,
     ) -> Result<Self, LogError> {
         let header = FileHeader {
             block_codec: config.block_codec.id(),
@@ -448,16 +611,7 @@ impl<'a> PackBuilder<'a> {
             block: Vec::with_capacity(config.block_target_max_bytes as usize),
             block_first_put: NO_PUT_SEQ,
             entries: Vec::new(),
-            footer: SealFooter {
-                record_count: 0,
-                last_seq: header.first_seq - 1,
-                min_put_seq: NO_PUT_SEQ,
-                max_put_seq: NO_PUT_SEQ,
-                max_committed_at_ms: 0,
-                block_count: 0,
-            },
-            pool,
-            reader_bytes: 0,
+            footer: empty_footer(header.first_seq),
             peak: 0,
         })
     }
@@ -473,18 +627,9 @@ impl<'a> PackBuilder<'a> {
         self.out.len() + self.block.len() as u64
     }
 
-    /// Last Seq of the frames added so far.
-    pub fn last_seq(&self) -> u64 {
-        self.footer.last_seq
-    }
-
-    /// Reports every buffer held now: the reader's, the block's and `transient`.
+    /// Notes the buffers held now: the block's and `transient`.
     fn report(&mut self, transient: usize) {
-        let held = self.reader_bytes + self.block.capacity() + transient;
-        if let Some(pool) = self.pool {
-            pool.set_seal(held as u64);
-        }
-        self.peak = self.peak.max(held);
+        self.peak = self.peak.max(self.block.capacity() + transient);
     }
 
     pub fn add(&mut self, frame: &[u8], seq: u64, kind: FrameKind) -> Result<(), LogError> {
@@ -492,23 +637,7 @@ impl<'a> PackBuilder<'a> {
         if !self.block.is_empty() && (self.block.len() + frame.len()) as u64 > max {
             self.flush()?;
         }
-        let f = &mut self.footer;
-        f.record_count += 1;
-        f.last_seq = seq;
-        let put_seq = match kind {
-            FrameKind::Put => seq,
-            FrameKind::Commit { committed_at_ms } => {
-                f.max_committed_at_ms = f.max_committed_at_ms.max(committed_at_ms);
-                NO_PUT_SEQ
-            }
-            FrameKind::Other => NO_PUT_SEQ,
-        };
-        if put_seq != NO_PUT_SEQ {
-            if f.min_put_seq == NO_PUT_SEQ {
-                f.min_put_seq = put_seq;
-            }
-            f.max_put_seq = put_seq;
-        }
+        let put_seq = count(&mut self.footer, seq, kind);
         if frame.len() as u64 > max {
             // An oversized record is its own block, written straight from the reader's buffer so
             // it is held once. shortcut: stored raw; compress it once ds2.13 streams blocks.
@@ -570,10 +699,6 @@ impl<'a> PackBuilder<'a> {
         points: [&str; 2],
     ) -> Result<Built, LogError> {
         self.flush()?;
-        self.reader_bytes = 0;
-        if let Some(pool) = self.pool {
-            pool.set_seal(0);
-        }
         let mut footer = self.footer;
         footer.last_seq = last_seq;
         let mut out = self.out;
@@ -582,39 +707,150 @@ impl<'a> PackBuilder<'a> {
         let bytes = out.len();
         drop(out);
         fs.crash_point(points[0])?;
-
-        let header = self.header;
-        let directory = BlockDirectory {
-            header: FileHeader {
-                block_codec: 0,
-                ..header
-            },
-            entries: self.entries,
-        };
-        let dir = dir_path(
-            self.path.parent().expect("a Pack is in segments"),
-            header.pack_id,
-        );
-        let mut out = fs.create(&staged(&dir))?;
-        out.append(&directory.encode())?;
-        out.sync_data()?;
-        drop(out);
-        fs.crash_point(points[1])?;
+        let segments = self.path.parent().expect("a Pack is in segments");
+        write_dir(fs, segments, &self.header, self.entries, points[1])?;
         Ok(Built {
-            info: PackInfo {
-                pack_id: header.pack_id,
-                first_seq: header.first_seq,
-                last_seq,
-                min_put_seq: footer.min_put_seq,
-                max_put_seq: footer.max_put_seq,
-                record_count: footer.record_count,
-                block_count: footer.block_count,
-                bytes,
-                max_committed_at_ms: footer.max_committed_at_ms,
-            },
+            info: info(&self.header, &footer, bytes),
             peak: self.peak,
         })
     }
+}
+
+fn info(header: &FileHeader, footer: &SealFooter, bytes: u64) -> PackInfo {
+    PackInfo {
+        pack_id: header.pack_id,
+        first_seq: header.first_seq,
+        last_seq: footer.last_seq,
+        min_put_seq: footer.min_put_seq,
+        max_put_seq: footer.max_put_seq,
+        record_count: footer.record_count,
+        block_count: footer.block_count,
+        bytes,
+        max_committed_at_ms: footer.max_committed_at_ms,
+    }
+}
+
+/// The blocks of an unblocked Pack, cut over the frames where they lie by the builder's rules
+/// (L8), and its footer: what the seal adds to the log.
+struct FrameBlocks {
+    min: u64,
+    max: u64,
+    footer: SealFooter,
+    entries: Vec<DirEntry>,
+    /// The open block's offset, bytes and first Put.
+    start: u64,
+    len: u64,
+    first_put: u64,
+}
+
+impl FrameBlocks {
+    fn add(&mut self, offset: u64, len: u64, seq: u64, kind: FrameKind) {
+        let put_seq = count(&mut self.footer, seq, kind);
+        if self.len > 0 && self.len + len > self.max {
+            self.close();
+        }
+        if self.len == 0 {
+            self.start = offset;
+        }
+        if self.first_put == NO_PUT_SEQ {
+            self.first_put = put_seq;
+        }
+        self.len += len;
+        // An oversized frame closes the block it starts, so it sits alone.
+        if self.len >= self.min {
+            self.close();
+        }
+    }
+
+    fn close(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        if self.first_put != NO_PUT_SEQ {
+            self.entries.push(DirEntry {
+                first_put_seq: self.first_put,
+                offset: self.start,
+            });
+        }
+        self.footer.block_count += 1;
+        (self.len, self.first_put) = (0, NO_PUT_SEQ);
+    }
+}
+
+/// Seals the rotated log at `log_path` (its committed `[header, committed_len)`) in place into
+/// Pack `header.pack_id`, durably, rewriting none of its frames: append the footer and sync the
+/// log, stage and sync the `.dir`, rename the `.dir`, sync `segments/`, rename the log into
+/// `segments/` as the `.pack`, sync `segments/`. The Pack is durable once
+/// `seal.segments_synced` passes. Until then the next open finds the log under its sealing name,
+/// perhaps with the footer or part of it, which this seal cuts before it appends its own.
+pub(crate) fn seal(
+    fs: &dyn Fs,
+    (log, log_path): (&mut dyn FsFile, &Path),
+    header: &FileHeader,
+    committed_len: u64,
+    segments: &Path,
+    config: &PackConfig,
+    pool: &PoolHold,
+) -> Result<Built, LogError> {
+    if header.block_codec != FRAMES_LAYOUT {
+        return Err(inconsistent(
+            log_path,
+            format!(
+                "a log with block codec {} cannot be sealed in place",
+                header.block_codec
+            ),
+        ));
+    }
+    let mut blocks = FrameBlocks {
+        min: config.block_target_min_bytes,
+        max: config.block_target_max_bytes,
+        footer: empty_footer(header.first_seq),
+        entries: Vec::new(),
+        start: 0,
+        len: 0,
+        first_put: NO_PUT_SEQ,
+    };
+    let chunk = config.block_target_max_bytes as usize;
+    let mut reader = FrameReader::new(&*log, FileHeader::LEN as u64, committed_len, chunk);
+    loop {
+        let frame = match reader.next_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(ReadError::Fs(e)) => return Err(e.into()),
+            Err(ReadError::Invalid { offset, error }) => {
+                return Err(corrupt(log_path, offset, error))
+            }
+        };
+        pool.set_seal(reader.buffered_bytes() as u64);
+        let kind = FrameKind::of(&frame.record.body);
+        blocks.add(frame.offset, frame.len, frame.record.seq, kind);
+    }
+    let peak = reader.peak_bytes();
+    pool.set_seal(0);
+    blocks.close();
+    let footer = blocks.footer;
+    if log.len() > committed_len {
+        log.set_len(committed_len)?;
+    }
+    log.append(&footer.encode())?;
+    log.sync_data()?;
+    fs.crash_point("seal.pack_synced")?;
+    write_dir(fs, segments, header, blocks.entries, "seal.dir_synced")?;
+    install(fs, segments, header.pack_id, "dir")?;
+    fs.crash_point("seal.dir_renamed")?;
+    // The Pack's id is below the active log's, where open lists Packs and refuses one without
+    // its .dir, and a power cut may keep any subset of unsynced renames (S5).
+    fs.sync_dir(segments)?;
+    fs.crash_point("seal.dirs_synced")?;
+    // Readers holding the log's handle keep reading it under its new name.
+    fs.rename(log_path, &pack_path(segments, header.pack_id))?;
+    fs.crash_point("seal.pack_renamed")?;
+    fs.sync_dir(segments)?;
+    fs.crash_point("seal.segments_synced")?;
+    Ok(Built {
+        info: info(header, &footer, log.len()),
+        peak,
+    })
 }
 
 /// Renames a staged `.pack` or `.dir` of `pack_id` into place.
@@ -629,49 +865,4 @@ pub(crate) fn install(
         _ => dir_path(segments, pack_id),
     };
     Ok(fs.rename(&staged(&path), &path)?)
-}
-
-/// Seals `[header, committed_len)` of the active log into Pack `header.pack_id`, durably:
-/// stage and sync the Pack and its `.dir`, rename the `.dir` then the Pack, sync the directory.
-/// The Pack is durable once `seal.segments_synced` passes; until the active log is swapped, the
-/// next open discards it and seals again.
-pub(crate) fn seal(
-    fs: &dyn Fs,
-    active: &dyn FsFile,
-    header: &FileHeader,
-    committed_len: u64,
-    segments: &Path,
-    config: &PackConfig,
-    pool: &PoolHold,
-) -> Result<Built, LogError> {
-    let pack = pack_path(segments, header.pack_id);
-    let mut builder = PackBuilder::create(fs, segments, header, config, Some(pool))?;
-    let chunk = config.block_target_max_bytes as usize;
-    let mut reader = FrameReader::new(active, FileHeader::LEN as u64, committed_len, chunk);
-    loop {
-        let frame = match reader.next_frame() {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(ReadError::Fs(e)) => return Err(e.into()),
-            Err(ReadError::Invalid { offset, error }) => {
-                return Err(corrupt(&staged(&pack), offset, error))
-            }
-        };
-        builder.reader_bytes = reader.buffered_bytes();
-        let kind = FrameKind::of(&frame.record.body);
-        builder.add(reader.last_frame_bytes(), frame.record.seq, kind)?;
-    }
-    let last_seq = builder.last_seq();
-    let built = builder.finish(fs, last_seq, ["seal.pack_synced", "seal.dir_synced"])?;
-    install(fs, segments, header.pack_id, "dir")?;
-    fs.crash_point("seal.dir_renamed")?;
-    // The Pack's id is below the active log's, where open lists Packs and refuses one without
-    // its .dir, and a power cut may keep any subset of unsynced renames (S5).
-    fs.sync_dir(segments)?;
-    fs.crash_point("seal.dirs_synced")?;
-    install(fs, segments, header.pack_id, "pack")?;
-    fs.crash_point("seal.pack_renamed")?;
-    fs.sync_dir(segments)?;
-    fs.crash_point("seal.segments_synced")?;
-    Ok(built)
 }

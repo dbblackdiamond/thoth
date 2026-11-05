@@ -156,9 +156,11 @@ impl Scanned {
     }
 
     /// The scanned log as it is, for a sealing log, which holds only whole committed Batches:
-    /// it was synced before its rotation. Anything after them is damage, not a torn write.
+    /// it was synced before its rotation. After them may follow at most a footer's bytes, which
+    /// an interrupted in-place seal appended and the next seal cuts. Anything more is damage, not
+    /// a torn write; damage to the Batches themselves breaks the gapless check (M4).
     pub fn whole(self) -> Result<Recovered, LogError> {
-        if self.recovered.committed_len != self.len {
+        if self.len - self.recovered.committed_len > thoth_format::SealFooter::LEN as u64 {
             return Err(inconsistent(
                 &self.path,
                 "the sealing log has bytes past its last committed Batch",

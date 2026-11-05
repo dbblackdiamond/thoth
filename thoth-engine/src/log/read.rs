@@ -4,9 +4,9 @@
 use super::active::{inconsistent, read_header};
 use super::cache::{allocated, HeapBytes, Lru};
 use super::frames::{FrameReader, ReadError};
-use super::pack::{decompress, dir_path, pack_path};
+use super::pack::{decompress, dir_path, frames_read_len, pack_path, read_frames, Layout};
 use super::{LogError, Shared};
-use crate::config::{BlockCodec, EngineConfig, Pool};
+use crate::config::{EngineConfig, Pool};
 use crate::fs::{Fs, FsFile};
 use crate::manifest::Manifest;
 use crate::telemetry::POOL_BYTES;
@@ -26,10 +26,30 @@ pub struct Revision {
     pub vectors: Vec<InlineVector>,
 }
 
-/// A Pack's decoded `.dir` and codec.
+/// A Pack's decoded `.dir`, its layout and where its body ends (the footer's offset).
 pub(crate) struct PackDirectory {
-    codec: BlockCodec,
+    layout: Layout,
+    end: u64,
     dir: BlockDirectory,
+}
+
+impl PackDirectory {
+    fn load(file: &dyn FsFile, pack: &Path, dir: BlockDirectory) -> Result<Self, LogError> {
+        let layout = Layout::of(&read_header(file, pack)?, pack)?;
+        let end = file
+            .len()
+            .saturating_sub(thoth_format::SealFooter::LEN as u64);
+        Ok(Self { layout, end, dir })
+    }
+
+    /// The block holding `seq`'s offset, and where a read of it stops: the next block listed,
+    /// or the footer. Unlisted blocks between them hold no Put.
+    fn locate(&self, seq: u64) -> Option<(u64, u64)> {
+        let entry = self.dir.locate(seq)?;
+        let entries = &self.dir.entries;
+        let next = entries[entries.partition_point(|e| e.offset <= entry.offset)..].first();
+        Some((entry.offset, next.map_or(self.end, |e| e.offset)))
+    }
 }
 
 impl HeapBytes for PackDirectory {
@@ -278,15 +298,12 @@ impl Shared {
         let dir =
             BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
         let file = fs.open(&pack)?;
-        let header = read_header(&*file, &pack)?;
-        let codec = BlockCodec::from_id(header.block_codec).ok_or_else(|| {
-            inconsistent(&pack, format!("unknown block codec {}", header.block_codec))
-        })?;
-        let Some(entry) = dir.locate(seq) else {
+        let dir = PackDirectory::load(&*file, &pack, dir)?;
+        let Some((offset, until)) = dir.locate(seq) else {
             return Ok(None);
         };
-        let raw = read_block(&*file, &pack, codec, entry.offset)?;
-        find_frame(&raw, seq).map_err(|e| corrupt(&pack, entry.offset, e))
+        let raw = read_block(&*file, &pack, dir.layout, offset, until)?;
+        find_frame(&raw, seq).map_err(|e| corrupt(&pack, offset, e))
     }
 
     fn read_active(&self, view: &super::View, seq: u64) -> Result<LogRecord, LogError> {
@@ -314,21 +331,17 @@ impl Shared {
             let path = dir_path(&self.paths.segments, pack_id);
             let dir =
                 BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
-            let header = read_header(&**handle()?, &pack)?;
-            let codec = BlockCodec::from_id(header.block_codec).ok_or_else(|| {
-                inconsistent(&pack, format!("unknown block codec {}", header.block_codec))
-            })?;
-            Ok::<_, LogError>(PackDirectory { codec, dir })
+            PackDirectory::load(&**handle()?, &pack, dir)
         })?;
-        let Some(entry) = dir.dir.locate(seq) else {
+        let Some((offset, until)) = dir.locate(seq) else {
             return Ok(None);
         };
         let block = caches
             .blocks
-            .get_or_load(&(self.cache_tag, pack_id, entry.offset), || {
-                read_block(&**handle()?, &pack, dir.codec, entry.offset)
+            .get_or_load(&(self.cache_tag, pack_id, offset), || {
+                read_block(&**handle()?, &pack, dir.layout, offset, until)
             })?;
-        find_frame(&block, seq).map_err(|e| corrupt(&pack, entry.offset, e))
+        find_frame(&block, seq).map_err(|e| corrupt(&pack, offset, e))
     }
 }
 
@@ -379,13 +392,22 @@ fn put_of(doc_key: DocKey, record: LogRecord, docs: &Path) -> Result<Revision, L
     }
 }
 
-/// The block at `offset` of `file`, read, verified and decompressed.
+/// The block at `offset` of `file`, read, verified and decompressed. An unblocked Pack's block
+/// is the whole frames from `offset` within the format's block target before `until`.
 fn read_block(
     file: &dyn FsFile,
     pack: &Path,
-    codec: BlockCodec,
+    layout: Layout,
     offset: u64,
+    until: u64,
 ) -> Result<Vec<u8>, LogError> {
+    let codec = match layout {
+        Layout::Frames => {
+            let n = frames_read_len(file, pack, offset, until)?;
+            return read_frames(file, pack, offset, n);
+        }
+        Layout::Blocks(codec) => codec,
+    };
     let mut head = [0u8; BlockHeader::LEN];
     file.read_at(offset, &mut head)?;
     let block = BlockHeader::decode(&head).map_err(|e| corrupt(pack, offset, e))?;
