@@ -28,11 +28,12 @@ fn small_engine() -> EngineConfig {
 
 fn soak(shards: u32) -> (Report, String) {
     let dir = tempfile::tempdir().unwrap();
+    // 2 of 8 lists probed over ~1000 documents measured recall@10 0.92 to 0.94.
     let workload = SoakConfig::from_yaml(&format!(
-        "docs: 1200\nbatch_docs: 10\npayload_bytes: 200\nvector_dims: 16\nvector_clusters: 8\n\
+        "docs: 1200\nbatch_docs: 10\npayload_bytes: 200\nvector_dims: 16\nvector_latent_dims: 4\n\
          vocab_size: 500\nshards: {shards}\ningest_threads: 4\nget_threads: 2\nsearch_threads: 2\n\
          rewrite_every: 2\ndelete_every: 5\nfinal_search_checks: 200\ntick_interval: 20ms\n\
-         settle_timeout: 30s\n"
+         settle_timeout: 30s\ncriteria:\n  min_recall_at_10: 0.8\n"
     ))
     .unwrap();
     let telemetry = Telemetry::new();
@@ -59,6 +60,7 @@ fn check(report: &Report) {
         report.search_checked > 500,
         "filter checks judged documents: {report:?}"
     );
+    assert!(report.recall_at_10.is_some(), "measured after the run");
     // Memory criteria are judged at gate scale; at this size only correctness and the stall are.
     let failures: Vec<String> = report
         .gate_failures()
@@ -111,6 +113,11 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
     let last = rows.last().unwrap();
     assert_eq!(at(last, "docs_acked"), "1200");
     assert_eq!(at(last, "delete_jobs"), report.delete_jobs.to_string());
+    assert_eq!(
+        at(last, "recall_at_10"),
+        report.recall_at_10.unwrap().to_string()
+    );
+    assert_eq!(at(&rows[1], "recall_at_10"), "", "only after the run");
     assert_eq!(report.samples.len(), rows.len() - 1, "one Sample per tick");
     // Who spent CPU and moved bytes: some tick saw each of these busy.
     let busy = |name: &str| {

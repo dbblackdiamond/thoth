@@ -199,7 +199,8 @@ fn run_soak(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(
          {} Shards, \
          commit p99 up to {:.3} s; {} gets: {} misses, {} stale, {} resurrected, {} mismatches; \
          {} searches, {} documents checked: {} search misses, {} stale hits, {} phantoms \
-         ({} hits on Batches not acknowledged yet)",
+         ({} hits on Batches not acknowledged yet); ANN recall@10 {:.3} over {} queries \
+         (exact neighbours in {:.1} s)",
         r.docs_acked,
         r.rewrites_acked,
         r.ingest_seconds,
@@ -219,6 +220,9 @@ fn run_soak(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(
         r.search_stale,
         r.phantom_hits,
         r.unmapped_hits,
+        r.recall_at_10.unwrap_or(0.0),
+        soak::RECALL_QUERIES,
+        r.recall_truth_seconds,
     );
     let failures = r.gate_failures();
     if !failures.is_empty() {

@@ -1,7 +1,7 @@
 //! The soak gate's pass criteria on hand-made tick samples: correctness counters, the stall,
 //! pools and engine memory under their caps, near-zero slope of the reservation pools
-//! and of memory no pool accounts for, and a flat `get` and search p99.
-use thoth_bench::soak::{Report, Sample};
+//! and of memory no pool accounts for, a flat `get` and search p99, and the ANN recall@10.
+use thoth_bench::soak::{exact_nearest, recall, Report, Sample};
 use thoth_engine::config::Pool;
 
 const INGEST: usize = 0;
@@ -346,4 +346,27 @@ fn memory_growing_while_the_run_settles_fails() {
     let mut r = flat();
     r.samples.extend(std::iter::repeat_n(last, 100));
     assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+}
+
+#[test]
+fn a_recall_under_the_minimum_fails() {
+    let at = |r| Report {
+        recall_at_10: Some(r),
+        ..flat()
+    };
+    fails_with(&at(0.94), "recall@10 0.940, under 0.95");
+    assert!(at(0.95).gate_failures().is_empty());
+    let mut r = at(0.9);
+    r.criteria.min_recall_at_10 = 0.9;
+    assert!(r.gate_failures().is_empty(), "its own minimum");
+}
+
+#[test]
+fn exact_nearest_skips_dead_documents_across_chunks_and_recall_counts_found_truth() {
+    // One-dimensional vectors equal to the document number; 4999, the nearest, is dead.
+    let truth = exact_nearest(&[vec![4999.2], vec![2.2]], 10_000, 3, |d| {
+        (d != 4999).then(|| vec![d as f32])
+    });
+    assert_eq!(truth, [vec![5000, 4998, 5001], vec![2, 3, 1]]);
+    assert_eq!(recall(&[vec![5001, 7, 5000], vec![]], &truth), 2.0 / 6.0);
 }

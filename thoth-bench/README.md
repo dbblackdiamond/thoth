@@ -65,15 +65,21 @@ vector index (L2) and a derived worker; its Codebook is trained once the Shard h
 Documents are generated deterministically from `seed`, the document and its version:
 `payload_bytes` of text drawn from a vocabulary of `vocab_size` synthetic words with Zipf
 exponent `zipf_s`, the cohort and the version in the CBOR payload, and one f32 vector of
-`vector_dims` drawn around one of `vector_clusters` standard-normal centroids (noise 0.5).
+`vector_dims`: a standard normal point of `vector_latent_dims` mapped into `vector_dims` by a
+fixed random linear map from `seed` (unit variance per dimension), plus normal noise of 0.1 per
+dimension. Real text embeddings have a low intrinsic dimension (published estimates are
+typically 10 to 40), so ANN can be sublinear on them; on 1024-dim isotropic clusters it could
+not (thoth-ng-88a). 16 is the low end of those estimates, and a Gaussian with no cluster
+structure is the hard case for its dimension: at 1M, IVF with 1024 lists reaches recall@10 0.95
+scanning about 4.4 % of the vectors (`examples/ivf_recall.rs`).
 
 `ingest_threads` writers ingest `docs` documents in Batches of `batch_docs`. After every
 `rewrite_every` new Batches a writer rewrites one of its earlier Batches (new version, delete
 or revival per document), and after every `delete_every` it deletes one with a Delete job
 (`cohort == b`), which it then never touches again. Meanwhile `get_threads` readers `get` random
 documents and `search_threads` searchers cycle through BM25 (1 to 3 Zipfian words), ANN (a fresh
-mixture point), hybrid (both) and a filter check (`cohort == b`, every document of the Batch),
-all at `search_top_k` except the filter check.
+point of the same distribution), hybrid (both) and a filter check (`cohort == b`, every document
+of the Batch), all at `search_top_k` except the filter check.
 
 What is checked, against a model of each document's latest acknowledged mutation and its Seq:
 
@@ -84,7 +90,14 @@ What is checked, against a model of each document's latest acknowledged mutation
 - a filter check returns every such document that is live;
 - after ingest, every Delete job completes and the indexes and the visibility generation catch
   up with the log (within `settle_timeout`), every document is read once more, and
-  `final_search_checks` searches run, where a hit no acknowledged Batch holds is a phantom.
+  `final_search_checks` searches run, where a hit no acknowledged Batch holds is a phantom;
+- then the ANN recall@10 of 100 fresh queries, each searched on every trained Shard (merged by
+  distance), against their exact 10 nearest live documents. It first waits (within
+  `settle_timeout`) until no Segment is searched exactly, so it is the index's recall. The exact
+  neighbours come from one pass over every live document, regenerating its latest version's
+  vector from the model on every core, with nothing read from disk: 16 s at 10M on a 16-core
+  M3 Max, so about 3 min at 100M (scaling with documents over cores). The run report prints it,
+  and the CSV's last row has it in `recall_at_10`.
 
 Pass criteria (`gate_failures`, exit 1 if any fails):
 
@@ -113,7 +126,8 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
   `data_bytes`; from 0 if it never did): gets moving from the page cache to the disk is a step,
   not growth with N;
 - the same of the per-tick search p99 (every query kind together), with
-  `criteria.max_search_p99_growth` and `criteria.search_p99_floor_s` (thoth-ng-3a1).
+  `criteria.max_search_p99_growth` and `criteria.search_p99_floor_s` (thoth-ng-3a1);
+- the ANN recall@10 after the run at least `criteria.min_recall_at_10` (thoth-ng-88a).
 
 The commit p99 (per tick, of each writer's appends) is reported, not judged: compare it, and the
 stall, across `shards` (thoth-ng-ds2.16).
@@ -125,7 +139,7 @@ docs: 1000000
 batch_docs: 100
 payload_bytes: 1000
 vector_dims: 1024
-vector_clusters: 64
+vector_latent_dims: 16
 vocab_size: 50000
 zipf_s: 1.0
 shards: 1
@@ -146,6 +160,7 @@ criteria:
   get_p99_floor_s: 0.001
   max_search_p99_growth: 2.0
   search_p99_floor_s: 0.001
+  min_recall_at_10: 0.95
 ```
 
 Run the gate at each budget, in release mode, on an empty data directory:
