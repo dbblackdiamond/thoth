@@ -563,6 +563,8 @@ struct Soak<'a> {
     n: Counters,
     get_lat: Window,
     search_lat: Window,
+    /// The same per query kind, in [`SEARCH_KINDS`] order.
+    kind_lat: [Window; 4],
     commit_lat: Window,
     started: Instant,
 }
@@ -689,7 +691,7 @@ impl Soak<'_> {
         out
     }
 
-    /// One query of kind `kind % 4` (BM25, ANN, hybrid, filter check) from state `x`.
+    /// One query of kind `kind % 4` ([`SEARCH_KINDS`]) from state `x`.
     fn search(&self, kind: u64, x: &mut u64, settled_run: bool) -> Result<(), String> {
         *x = splitmix(*x);
         let started = self.next_batch.load(Ordering::Relaxed).min(self.batches());
@@ -912,6 +914,7 @@ impl Soak<'_> {
             let since = Instant::now();
             self.search(kind, &mut x, false)?;
             self.search_lat.push(t, since);
+            self.kind_lat[(kind % 4) as usize].push(t, since);
             kind += 1;
         }
         Ok(())
@@ -1048,8 +1051,14 @@ fn csv_header() -> String {
     }
     cols.extend(THROTTLE_COLUMNS.map(String::from));
     cols.push("data_bytes".into());
+    for k in SEARCH_KINDS {
+        cols.push(format!("search_{k}_p99_s"));
+    }
     cols.join(",")
 }
+
+/// The soak's query kinds: BM25, ANN, both fused, and a filter check.
+const SEARCH_KINDS: [&str; 4] = ["text", "vector", "hybrid", "filter"];
 
 /// The ingest throttle over every Shard (ADR-0007): the largest lag, the Shards throttled, the
 /// lowest factor (1 unthrottled) and the total throttled time.
@@ -1336,6 +1345,7 @@ pub fn run(
         n: Counters::default(),
         get_lat: Window::new(c.get_threads),
         search_lat: Window::new(c.search_threads.max(1)),
+        kind_lat: std::array::from_fn(|_| Window::new(c.search_threads.max(1))),
         commit_lat: Window::new(c.ingest_threads),
         started,
     };
@@ -1400,6 +1410,9 @@ pub fn run(
         row.extend(throttle_row(&snap, c.shards));
         let data_bytes = dir_bytes(dir);
         row.push(data_bytes.to_string());
+        for w in &s.kind_lat {
+            row.push(w.drain_p99().unwrap_or(0.0).to_string());
+        }
         report.samples.push(Sample {
             docs,
             engine_resident,
