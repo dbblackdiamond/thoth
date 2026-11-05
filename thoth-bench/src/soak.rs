@@ -365,21 +365,16 @@ impl Report {
             .map_or(0, |s| s.docs);
         let at = |q: u64| from + (n - from) * q / 4;
         let c = &self.criteria;
-        let checks: [(&str, fn(&Sample) -> Option<f64>, f64, f64); 2] = [
-            (
-                "get",
-                |s| s.get_p99,
-                c.max_get_p99_growth,
-                c.get_p99_floor_s,
-            ),
+        let get: fn(&Sample) -> Option<f64> = |s| s.get_p99;
+        for (name, p99_of, max_growth, floor) in [
+            ("get", get, c.max_get_p99_growth, c.get_p99_floor_s),
             (
                 "search",
                 |s| s.search_p99,
                 c.max_search_p99_growth,
                 c.search_p99_floor_s,
             ),
-        ];
-        for (name, p99_of, max_growth, floor) in checks {
+        ] {
             let p99 = |lo: u64, hi: u64| -> Vec<f64> {
                 let docs = |s: &&Sample| s.docs > lo && s.docs <= hi;
                 self.samples
