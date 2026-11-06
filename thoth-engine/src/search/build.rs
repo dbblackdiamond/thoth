@@ -6,6 +6,7 @@
 //! too. Ordinals arrive in order, so a key's entries in run 1, run 2, ..., then memory are
 //! already in ordinal order. A Segment merge merges its inputs' index files the same way, by
 //! key, their ordinals remapped, without a Put or a spilled run ([`MergeInput`]).
+use super::exec::Bm25;
 use super::read::{root, Expected};
 use super::{
     equality_key, field_values, filter_value, Analyzer, FilterValue, IndexDefinition, IndexKind,
@@ -31,10 +32,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thoth_format::{
-    block_postings, decode_bitmap, decode_numeric_block, decode_postings_block, decode_skip_table,
-    encode_bitmap, put_varint, skip_table_bytes, DocKey, FileHeader, FileKind, FormatError,
-    IndexFooter, Lexicon, Number, NumericDirectory, NumericIndexWriter, Posting, PostingsWriter,
-    Put, TermEntry, TermIndexWriter,
+    block_postings, decode_bitmap, decode_numeric_block, decode_postings_block, decode_tiers,
+    encode_bitmap, put_varint, tail_len, tail_read_len, DocKey, FileHeader, FileKind,
+    FormatError, IndexFooter, Lexicon, Number, NumericDirectory, NumericIndexWriter, PayloadInfo,
+    Posting, PostingsWriter, Put, TermEntry, TermIndexWriter,
 };
 
 /// File names under the definition's prefix.
@@ -57,6 +58,12 @@ const CHUNK_DOCS: usize = 16;
 const ANALYSIS_WORKERS: usize = 3;
 /// Smallest read piece, however many runs share the build's memory.
 const MIN_PIECE: usize = 64;
+/// A term's impact tiers (ADR-0014) as top fractions of its sample: tier 0 holds the postings
+/// at least as impactful as the sample's top 1/32, tier 1 those down to its top 1/4, tier 2
+/// the rest.
+const TIER_TOPS: [f64; 2] = [1.0 / 32.0, 1.0 / 4.0];
+/// Postings blocks' worth of a term its tiers are cut from; a term no longer is one tier.
+const TIER_SAMPLE_BLOCKS: usize = 8;
 
 pub(crate) fn builder(
     id: u64,
@@ -117,6 +124,95 @@ impl BuildMetrics {
 
 fn failed(e: FormatError) -> IndexBuildError {
     IndexBuildError::Failed(format!("encoding an index file: {e}"))
+}
+
+/// A [`PostingsWriter`] that splits its term into impact tiers (ADR-0014) as the postings
+/// stream in. The first [`TIER_SAMPLE_BLOCKS`] blocks' worth wait, and a term no longer than
+/// that is one tier. Past it, the cuts are the BM25 tf parts (the configured `k1` and `b`, the
+/// sample's mean field length) at the sample's [`TIER_TOPS`], and each posting goes to the
+/// first tier whose cut it reaches. Only the term's own postings decide, so a merge and a
+/// rebuild over the same Rowset cut alike.
+struct TermWriter {
+    w: PostingsWriter,
+    k1: f64,
+    b: f64,
+    sample: Vec<Posting>,
+    cap: usize,
+    /// Set once the sample is cut.
+    cut: Option<(Bm25, Vec<f64>)>,
+}
+
+impl TermWriter {
+    fn new(config: &TextIndexConfig, rowset_len: u64) -> Result<Self, IndexBuildError> {
+        let block = config.postings_block_docs;
+        Ok(Self {
+            w: PostingsWriter::new(block, rowset_len).map_err(failed)?,
+            k1: config.bm25_k1,
+            b: config.bm25_b,
+            sample: Vec::new(),
+            cap: block as usize * TIER_SAMPLE_BLOCKS,
+            cut: None,
+        })
+    }
+
+    /// Adds the term's next posting; filled blocks are appended to `out`.
+    fn push(&mut self, p: Posting, out: &mut Vec<u8>) -> Result<(), IndexBuildError> {
+        if self.cut.is_none() {
+            if self.sample.len() < self.cap {
+                self.sample.push(p);
+                return Ok(());
+            }
+            self.cut = Some(self.cuts());
+            for q in std::mem::take(&mut self.sample) {
+                self.route(q, out)?;
+            }
+        }
+        self.route(p, out)
+    }
+
+    fn cuts(&self) -> (Bm25, Vec<f64>) {
+        let n = self.sample.len();
+        let lens: f64 = self.sample.iter().map(|p| f64::from(p.len)).sum();
+        let bm25 = Bm25 {
+            k1: self.k1,
+            b: self.b,
+            avgdl: lens / n as f64,
+        };
+        let mut parts: Vec<f64> = self.sample.iter().map(|p| bm25.tf_part(p.tf, p.len)).collect();
+        parts.sort_unstable_by(|a, b| b.total_cmp(a));
+        let at = |f: f64| parts[((n as f64 * f).ceil() as usize).clamp(1, n) - 1];
+        (bm25, tier_tops().iter().map(|&f| at(f)).collect())
+    }
+
+    fn route(&mut self, p: Posting, out: &mut Vec<u8>) -> Result<(), IndexBuildError> {
+        let (bm25, cuts) = self.cut.as_ref().expect("cut before routing");
+        let part = bm25.tf_part(p.tf, p.len);
+        let tier = cuts.iter().take_while(|&&c| part < c).count();
+        self.w.push(p, tier, out).map_err(failed)
+    }
+
+    /// Bytes held: the sample and the writer's.
+    fn heap_bytes(&self) -> usize {
+        self.w.heap_bytes() + self.sample.capacity() * std::mem::size_of::<Posting>()
+    }
+
+    /// Appends the rest of the term and its tail to `out`; what the lexicon records.
+    fn finish(mut self, out: &mut Vec<u8>) -> Result<PayloadInfo, IndexBuildError> {
+        for p in std::mem::take(&mut self.sample) {
+            self.w.push(p, 0, out).map_err(failed)?;
+        }
+        self.w.finish(out).map_err(failed)
+    }
+}
+
+// TEMP experiment knob, removed before commit.
+fn tier_tops() -> &'static [f64] {
+    static T: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    T.get_or_init(|| match std::env::var("THOTH_TIER_TOPS") {
+        Ok(v) if v.is_empty() => Vec::new(),
+        Ok(v) => v.split(',').map(|x| x.parse().unwrap()).collect(),
+        Err(_) => TIER_TOPS.to_vec(),
+    })
 }
 
 fn corrupt_spill() -> IndexBuildError {
@@ -523,7 +619,7 @@ impl SegmentIndexBuilder for TextBuilder {
         let mut dead = vec![RoaringBitmap::new(); ins.len()];
         let (mut dead_docs, mut dead_len) = (0, 0);
         while let Some(key) = smallest_head(&heads) {
-            let mut pw = PostingsWriter::new(block, seg.rowset_len).map_err(failed)?;
+            let mut pw = TermWriter::new(&self.common.config, seg.rowset_len)?;
             let mut live = 0;
             for ((input, head), dead) in ins.iter_mut().zip(&mut heads).zip(&mut dead) {
                 let Some((_, entry)) = head.take_if(|(k, _)| *k == key) else {
@@ -532,8 +628,7 @@ impl SegmentIndexBuilder for TextBuilder {
                 input.postings(&entry, piece, |p| match input.remap.get(p.ordinal) {
                     Some(ordinal) => {
                         live += 1;
-                        pw.push(Posting { ordinal, ..p }, &mut buf)
-                            .map_err(failed)?;
+                        pw.push(Posting { ordinal, ..p }, &mut buf)?;
                         flush_out(&mut buf, &mut file, piece)
                     }
                     None => {
@@ -550,7 +645,7 @@ impl SegmentIndexBuilder for TextBuilder {
                 continue;
             }
             let skips = pw.heap_bytes();
-            let info = pw.finish(&mut buf).map_err(failed)?;
+            let info = pw.finish(&mut buf)?;
             w.add(&key, &info, &mut pages).map_err(failed)?;
             let buffers = buf.capacity() + pages.capacity();
             seg.track((buffers + skips + w.heap_bytes()) as u64)?;
@@ -862,26 +957,26 @@ impl SegmentIndexBuild for TextBuild {
         let postings = std::mem::take(&mut self.postings);
         let mut memory = sorted(&postings).into_iter().peekable();
         while let Some(key) = smallest(&keys, memory.peek().map(|(t, _)| t.as_bytes())) {
-            let mut pw = PostingsWriter::new(block, rowset_len).map_err(failed)?;
+            let mut pw = TermWriter::new(&self.seg.common.config, rowset_len)?;
             for (r, k) in readers.iter_mut().zip(&mut keys) {
                 if k.as_deref() != Some(&key[..]) {
                     continue;
                 }
                 read_postings(r, &self.seg.spill, piece, |p| {
-                    pw.push(p, &mut buf).map_err(failed)?;
+                    pw.push(p, &mut buf)?;
                     flush_out(&mut buf, &mut file, piece)
                 })?;
                 *k = r.key(&self.seg.spill, piece)?;
             }
             if memory.peek().is_some_and(|(t, _)| t.as_bytes() == key) {
                 memory.next().expect("peeked").1.for_each(|p| {
-                    pw.push(p, &mut buf).map_err(failed)?;
+                    pw.push(p, &mut buf)?;
                     flush_out(&mut buf, &mut file, piece)
                 })?;
             }
-            // A term's skip table (20 B per block) is held whole until it is written.
+            // A term's skip entries (21 B per block) are held whole until they are written.
             let skips = pw.heap_bytes();
-            let info = pw.finish(&mut buf).map_err(failed)?;
+            let info = pw.finish(&mut buf)?;
             w.add(&key, &info, &mut pages).map_err(failed)?;
             let buffers = buffered(&readers) + buf.capacity() + pages.capacity();
             self.seg
@@ -1226,8 +1321,9 @@ impl Input<'_> {
         Ok(self.terms.pop())
     }
 
-    /// Feeds `f` the postings of `entry`, its skip table and every block checked: the whole
-    /// payload in one read when it fits a piece, else the table, then a block at a time.
+    /// Feeds `f` the postings of `entry` in ordinal order, its tail and every block checked:
+    /// the whole payload in one read when it fits a piece, else the tail, then a block at a
+    /// time, one open block per tier.
     fn postings(
         &self,
         entry: &TermEntry,
@@ -1235,31 +1331,58 @@ impl Input<'_> {
         mut f: impl FnMut(Posting) -> Result<(), IndexBuildError>,
     ) -> Result<(), IndexBuildError> {
         let (block, rowset_len) = (self.footer.block_size, self.footer.rowset_len);
-        let table_len = skip_table_bytes(entry, block).map_err(|e| self.corrupt(e))?;
-        let blocks_len = entry.len as usize - table_len;
         let whole = (entry.len as usize <= piece)
             .then(|| self.read(entry.offset, entry.len as usize))
             .transpose()?;
-        let table = match &whole {
-            Some(w) => Cow::Borrowed(&w[blocks_len..]),
-            None => Cow::Owned(self.read(entry.offset + blocks_len as u64, table_len)?),
-        };
-        let skips =
-            decode_skip_table(&table, entry, block, rowset_len).map_err(|e| self.corrupt(e))?;
-        let (mut at, mut prev) = (0, None);
-        for (i, s) in skips.iter().enumerate() {
-            let n = s.len as usize;
-            let bytes = match &whole {
-                Some(w) => Cow::Borrowed(&w[at..at + n]),
-                None => Cow::Owned(self.read(entry.offset + at as u64, n)?),
-            };
-            let docs = block_postings(entry.count, block, i);
-            for p in decode_postings_block(&bytes, s, docs, prev).map_err(|e| self.corrupt(e))? {
-                f(p)?;
+        let tail = match &whole {
+            Some(w) => {
+                let n = tail_len(w, entry).map_err(|e| self.corrupt(e))?;
+                Cow::Borrowed(&w[w.len() - n..])
             }
-            (at, prev) = (at + n, Some(s.last_ordinal));
+            None => {
+                let end = entry.offset + u64::from(entry.len);
+                let guess = tail_read_len(entry, block);
+                let mut t = self.read(end - guess as u64, guess)?;
+                let n = tail_len(&t, entry).map_err(|e| self.corrupt(e))?;
+                if n > t.len() {
+                    t = self.read(end - n as u64, n)?;
+                }
+                t.drain(..t.len() - n);
+                Cow::Owned(t)
+            }
+        };
+        let tiers = decode_tiers(&tail, entry, block, rowset_len).map_err(|e| self.corrupt(e))?;
+        let load = |t: usize, i: usize| -> Result<Vec<Posting>, IndexBuildError> {
+            let (s, at) = (&tiers[t].skips[i], tiers[t].starts[i] as usize);
+            let bytes = match &whole {
+                Some(w) => Cow::Borrowed(&w[at..at + s.len as usize]),
+                None => Cow::Owned(self.read(entry.offset + at as u64, s.len as usize)?),
+            };
+            let docs = block_postings(tiers[t].count, block, i);
+            let prev = i.checked_sub(1).map(|p| tiers[t].skips[p].last_ordinal);
+            let mut b = decode_postings_block(&bytes, s, docs, prev).map_err(|e| self.corrupt(e))?;
+            b.reverse();
+            Ok(b)
+        };
+        // Per tier: its next block, and the open one's postings left, reversed.
+        let mut open = Vec::with_capacity(tiers.len());
+        for t in 0..tiers.len() {
+            open.push((1, load(t, 0)?));
         }
-        Ok(())
+        loop {
+            let next = (0..open.len())
+                .filter_map(|t| open[t].1.last().map(|p| (p.ordinal, t)))
+                .min();
+            let Some((_, t)) = next else {
+                return Ok(());
+            };
+            let (i, b) = &mut open[t];
+            f(b.pop().expect("a posting is left"))?;
+            if b.is_empty() && *i < tiers[t].skips.len() {
+                *b = load(t, *i)?;
+                *i += 1;
+            }
+        }
     }
 
     /// The next numeric entry with a live ordinal, as `(sort key, merged ordinal)`; the dead
