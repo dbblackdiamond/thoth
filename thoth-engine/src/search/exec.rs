@@ -959,8 +959,18 @@ fn maxscore(
             }
             // The clause's stronger tiers missed d, so this one's bound stands for it.
             let (m, next) = (cursors[i].max_score, weaker[k].unwrap_or(0.0));
-            let here = cursors[i].block_max(d).max(next);
-            if prune && (bound <= theta || bound - m + here <= theta) {
+            if prune && bound <= theta {
+                beaten = true;
+                break;
+            }
+            // Every block ends before d: a miss, read nothing. Deciding it by a bound of 0 would
+            // compare a re-summed score to the threshold with no slack left.
+            let block = cursors[i].block_max(d);
+            if block == 0.0 {
+                bound += next - m;
+                continue;
+            }
+            if prune && bound - m + block.max(next) <= theta {
                 beaten = true;
                 break;
             }
