@@ -3,7 +3,11 @@
 //! reopens it (cold block cache) and runs fresh queries twice (cold, then the same again), with
 //! `DELAY_US` of sleep added to every Pack read to stand in for a device miss:
 //! `cargo run --release -p thoth-bench --example rerank_io -- search /tmp/r 200 100`
-//! (`RERANK_THREADS` overrides `vector.rerank_threads`).
+//! (`SEARCHING_CORES` overrides `cpu.max_searching_cores`, the Engine's rerank readers;
+//! `SEARCHERS` runs that many searching
+//! threads at once, each over every query, as the soak's searchers do). Each pass also prints
+//! resident memory and the allocator's heap in use, and on glibc its free bytes and arenas
+//! (thoth-ng-dxd).
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -65,9 +69,12 @@ impl FsFile for PackFile {
         self.0.append(b)
     }
     fn read_at(&self, o: u64, b: &mut [u8]) -> Result<(), FsError> {
-        // Only the searching thread's (and its rerank threads, named after it), not the
-        // Shard's background workers'.
-        if std::thread::current().name() != Some("main") {
+        // Only the searching threads' and the rerank readers', not the Shard's background
+        // workers'.
+        if !std::thread::current()
+            .name()
+            .is_some_and(|n| n.starts_with("searcher") || n.starts_with("thoth-rerank"))
+        {
             return self.0.read_at(o, b);
         }
         if !self.1.is_zero() {
@@ -90,8 +97,8 @@ impl FsFile for PackFile {
 
 fn open(dir: &Path, delay: Duration) -> (Engine, Shard, VectorIndex, Arc<ManualClock>) {
     let mut config = EngineConfig::default();
-    if let Ok(t) = std::env::var("RERANK_THREADS") {
-        config.vector.rerank_threads = t.parse().unwrap();
+    if let Ok(t) = std::env::var("SEARCHING_CORES") {
+        config.cpu.max_searching_cores = t.parse().unwrap();
     }
     let clock = Arc::new(ManualClock::new(0));
     let engine = Engine::open(&dir.join("db"), config.clone()).unwrap();
@@ -159,21 +166,41 @@ fn search(dir: &Path, queries: usize, delay: Duration) {
     let (_engine, shard, index, _) = open(dir, delay);
     let data = Dataset::new(42, 50_000, 1.0, DIMS, 16);
     let mut x = 7;
-    let qs: Vec<Vec<f32>> = (0..queries).map(|_| data.vector(&mut x)).collect();
-    for pass in ["cold", "warm"] {
-        let (b0, r0) = (BYTES.load(Relaxed), READS.load(Relaxed));
-        let mut lat: Vec<f64> = qs
-            .iter()
+    let searchers: usize = std::env::var("SEARCHERS").map_or(1, |s| s.parse().unwrap());
+    let qs: Vec<Vec<f32>> = (0..queries * searchers)
+        .map(|_| data.vector(&mut x))
+        .collect();
+    let run = |qs: &[Vec<f32>]| -> Vec<f64> {
+        qs.iter()
             .map(|q| {
                 let t = Instant::now();
                 let hits = index.search(&shard.search_view(), q, 10).unwrap();
                 assert_eq!(hits.hits.len(), 10);
                 t.elapsed().as_secs_f64() * 1e3
             })
-            .collect();
+            .collect()
+    };
+    let run = &run;
+    memory("opened");
+    for pass in ["cold", "warm"] {
+        let (b0, r0) = (BYTES.load(Relaxed), READS.load(Relaxed));
+        // Each searcher its own queries.
+        let mut lat: Vec<f64> = std::thread::scope(|s| {
+            let ts: Vec<_> = qs
+                .chunks(queries)
+                .enumerate()
+                .map(|(i, qs)| {
+                    std::thread::Builder::new()
+                        .name(format!("searcher-{i}"))
+                        .spawn_scoped(s, move || run(qs))
+                        .unwrap()
+                })
+                .collect();
+            ts.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
         lat.sort_by(f64::total_cmp);
         let at = |p: f64| lat[((lat.len() - 1) as f64 * p) as usize];
-        let n = queries as f64;
+        let n = lat.len() as f64;
         println!(
             "{pass}: p50 {:.2} ms, p99 {:.2} ms, {:.0} KiB and {:.0} reads of Packs per search",
             at(0.5),
@@ -181,7 +208,44 @@ fn search(dir: &Path, queries: usize, delay: Duration) {
             (BYTES.load(Relaxed) - b0) as f64 / n / 1024.0,
             (READS.load(Relaxed) - r0) as f64 / n,
         );
+        memory(pass);
     }
+}
+
+/// Resident memory and the allocator's heap in use; on glibc also its free bytes (held by its
+/// arenas, resident where touched) and how many arenas it has.
+fn memory(at: &str) {
+    let mib = |b: u64| b as f64 / (1 << 20) as f64;
+    let resident = thoth_bench::soak::resident_bytes().unwrap_or(0);
+    let heap = thoth_bench::usage::usage().heap_in_use_bytes;
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let glibc = "";
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let glibc = {
+        // SAFETY: mallinfo2 only reads glibc's arena statistics.
+        let m = unsafe { libc::mallinfo2() };
+        let (mut buf, mut len) = (std::ptr::null_mut(), 0);
+        // SAFETY: malloc_info writes its XML to the stream, whose buffer is freed after reading.
+        let xml = unsafe {
+            let f = libc::open_memstream(&mut buf, &mut len);
+            libc::malloc_info(0, f);
+            libc::fclose(f);
+            let xml = String::from_utf8_lossy(std::slice::from_raw_parts(buf.cast(), len));
+            let xml = xml.into_owned();
+            libc::free(buf.cast());
+            xml
+        };
+        format!(
+            ", free {:.0} MiB in {} arenas",
+            mib(m.fordblks as u64),
+            xml.matches("<heap nr=").count()
+        )
+    };
+    println!(
+        "  {at}: resident {:.0} MiB, heap in use {:.0} MiB{glibc}",
+        mib(resident),
+        mib(heap)
+    );
 }
 
 fn main() {
