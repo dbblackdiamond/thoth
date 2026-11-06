@@ -813,14 +813,16 @@ impl<'f> Cursor<'f> {
         Ok(())
     }
 
-    /// The first block at or after the open one that can hold `d`.
+    /// The first block at or after the open one that can hold `d`. A binary search: a
+    /// non-essential cursor is asked about documents far beyond its open block.
     fn block_for(&self, d: u32) -> Option<usize> {
         let from = if self.block == usize::MAX {
             0
         } else {
             self.block
         };
-        (from..self.skips.len()).find(|&b| self.skips[b].last_ordinal >= d)
+        let b = from + self.skips[from..].partition_point(|s| s.last_ordinal < d);
+        (b < self.skips.len()).then_some(b)
     }
 
     /// Moves to the first posting at or after `target`.
