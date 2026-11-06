@@ -143,11 +143,17 @@ impl IndexFile {
 
     /// The bytes `[offset, offset + len)`, which the file's verified structure locates.
     pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, SearchError> {
-        let mut buf = vec![0u8; len as usize];
-        self.file
-            .read_at(offset, &mut buf)
-            .map_err(|e| short(&self.path, e))?;
+        let mut buf = Vec::new();
+        self.read_into(offset, len, &mut buf)?;
         Ok(buf)
+    }
+
+    /// [`Self::read`] into `buf`, resized to `len`.
+    pub fn read_into(&self, offset: u64, len: u64, buf: &mut Vec<u8>) -> Result<(), SearchError> {
+        buf.resize(len as usize, 0);
+        self.file
+            .read_at(offset, buf)
+            .map_err(|e| short(&self.path, e))
     }
 
     /// The term's entry, through its lexicon page.

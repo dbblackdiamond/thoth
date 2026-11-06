@@ -16,7 +16,7 @@ use std::collections::BinaryHeap;
 use std::ops::Bound;
 use std::sync::Arc;
 use thoth_format::{
-    block_postings, decode_bitmap, decode_numeric_block, decode_postings_block, decode_tiers,
+    block_postings, decode_bitmap, decode_numeric_block, decode_postings_block_into, decode_tiers,
     tail_len, tail_read_len, DocKey, FileHeader, FileKind, Number, Posting, SkipEntry, TermEntry,
     Tier,
 };
@@ -748,6 +748,8 @@ struct Cursor<'f> {
     starts: Vec<u64>,
     /// The open block, `usize::MAX` before the first.
     block: usize,
+    /// The open block, read and decoded.
+    bytes: Vec<u8>,
     postings: Vec<Posting>,
     pos: usize,
     /// 0 before the first advance.
@@ -788,6 +790,7 @@ impl<'f> Cursor<'f> {
             skips: tier.skips,
             starts: tier.starts,
             block: usize::MAX,
+            bytes: Vec::new(),
             postings: Vec::new(),
             pos: 0,
             doc: 0,
@@ -810,10 +813,11 @@ impl<'f> Cursor<'f> {
 
     fn load(&mut self, b: usize) -> Result<(), SearchError> {
         let s = self.skips[b];
-        let bytes = self.file.read(self.offset + self.starts[b], s.len.into())?;
+        let at = self.offset + self.starts[b];
+        self.file.read_into(at, s.len.into(), &mut self.bytes)?;
         let prev = b.checked_sub(1).map(|p| self.skips[p].last_ordinal);
         let docs = block_postings(self.count, self.block_size, b);
-        self.postings = decode_postings_block(&bytes, &s, docs, prev)
+        decode_postings_block_into(&self.bytes, &s, docs, prev, &mut self.postings)
             .map_err(|e| corrupt(self.file.path(), e))?;
         self.block = b;
         self.pos = 0;
@@ -821,15 +825,20 @@ impl<'f> Cursor<'f> {
         Ok(())
     }
 
-    /// The first block at or after the open one that can hold `d`. A binary search: a
-    /// non-essential cursor is asked about documents far beyond its open block.
+    /// The first block at or after the open one that can hold `d`: the open block or the next
+    /// as an essential cursor steps, else a binary search, as a non-essential cursor is asked
+    /// about documents far beyond its open block.
     fn block_for(&self, d: u32) -> Option<usize> {
         let from = if self.block == usize::MAX {
             0
         } else {
             self.block
         };
-        let b = from + self.skips[from..].partition_point(|s| s.last_ordinal < d);
+        let rest = &self.skips[from..];
+        let b = match rest.iter().take(2).position(|s| s.last_ordinal >= d) {
+            Some(i) => from + i,
+            None => from + rest.partition_point(|s| s.last_ordinal < d),
+        };
         (b < self.skips.len()).then_some(b)
     }
 
@@ -915,7 +924,7 @@ fn maxscore(
     // The essential cursors by document, so a candidate costs the lists at it, not all of them.
     let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
     let mut at: Vec<usize> = Vec::with_capacity(n);
-    let mut split = usize::MAX;
+    let (mut split, mut ne, mut last_theta) = (usize::MAX, 0, None);
     let mut scored = 0;
     loop {
         let theta = if prune {
@@ -924,7 +933,10 @@ fn maxscore(
             f64::NEG_INFINITY
         };
         // Non-essential: `order[..ne]`. Bounds are positive, so the costs only grow.
-        let ne = cost.partition_point(|&s| s <= theta);
+        if last_theta != Some(theta) {
+            last_theta = Some(theta);
+            ne = cost.partition_point(|&s| s <= theta);
+        }
         if ne != split {
             split = ne;
             top_of.fill(0.0);

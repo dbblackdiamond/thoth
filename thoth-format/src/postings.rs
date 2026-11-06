@@ -403,11 +403,25 @@ pub fn decode_postings_block(
     docs: usize,
     prev_last: Option<u32>,
 ) -> Result<Vec<Posting>, FormatError> {
+    let mut out = Vec::new();
+    decode_postings_block_into(bytes, skip, docs, prev_last, &mut out)?;
+    Ok(out)
+}
+
+/// [`decode_postings_block`] into `out`, its previous contents dropped: a reader stepping
+/// through blocks keeps one buffer. On an error `out` holds some of the block.
+pub fn decode_postings_block_into(
+    bytes: &[u8],
+    skip: &SkipEntry,
+    docs: usize,
+    prev_last: Option<u32>,
+    out: &mut Vec<Posting>,
+) -> Result<(), FormatError> {
     if bytes.len() != skip.len as usize {
         return bad("postings block length disagrees with its skip entry");
     }
     check_crc(bytes, skip.crc)?;
-    decode_block_checked(bytes, skip, docs, prev_last).map_err(behind_crc)
+    decode_block_checked(bytes, skip, docs, prev_last, out).map_err(behind_crc)
 }
 
 fn decode_block_checked(
@@ -415,9 +429,11 @@ fn decode_block_checked(
     skip: &SkipEntry,
     docs: usize,
     prev_last: Option<u32>,
-) -> Result<Vec<Posting>, FormatError> {
+    out: &mut Vec<Posting>,
+) -> Result<(), FormatError> {
     let mut r = Reader::new(bytes);
-    let mut out = Vec::with_capacity(docs.min(bytes.len() / POSTING_MIN));
+    out.clear();
+    out.reserve(docs.min(bytes.len() / POSTING_MIN));
     let mut prev = prev_last;
     for i in 0..docs {
         let v = r.varint()?;
@@ -450,7 +466,7 @@ fn decode_block_checked(
     {
         return bad("postings block disagrees with its skip entry");
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Decodes a whole term's postings, tier by tier: what encoders and file verification run. Each
