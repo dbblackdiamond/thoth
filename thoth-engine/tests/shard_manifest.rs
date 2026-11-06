@@ -15,7 +15,9 @@ fn sealing_config() -> EngineConfig {
     c
 }
 
-fn fill(h: &Harness, packs: usize) {
+/// Fills until at least `packs` Packs are published and returns how many are: a seal that is
+/// slow under load lets the appends roll over into more.
+fn fill(h: &Harness, packs: usize) -> usize {
     let shard = h.open_real();
     let mut i = 0;
     while shard.packs().len() < packs {
@@ -30,6 +32,7 @@ fn fill(h: &Harness, packs: usize) {
     }
     // A later rotation may still be sealing: let it publish, so the Packs are stable.
     shard.settle_seals().unwrap();
+    shard.packs().len()
 }
 
 fn manifests(h: &Harness) -> Vec<String> {
@@ -106,10 +109,10 @@ fn a_shard_without_a_manifest_adopts_its_packs() {
 
 #[test]
 fn a_manifest_ahead_of_the_log_is_refused() {
-    let long = harness_with(sealing_config());
-    fill(&long, 2);
     let short = harness_with(sealing_config());
-    fill(&short, 1);
+    let short_packs = fill(&short, 1);
+    let long = harness_with(sealing_config());
+    fill(&long, short_packs + 1);
     std::fs::copy(long.root.join("CURRENT"), short.root.join("CURRENT")).unwrap();
     for name in manifests(&long) {
         std::fs::copy(long.root.join(&name), short.root.join(&name)).unwrap();
