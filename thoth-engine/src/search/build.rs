@@ -33,9 +33,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thoth_format::{
     block_postings, decode_bitmap, decode_numeric_block, decode_postings_block, decode_tiers,
-    encode_bitmap, put_varint, tail_len, tail_read_len, DocKey, FileHeader, FileKind,
-    FormatError, IndexFooter, Lexicon, Number, NumericDirectory, NumericIndexWriter, PayloadInfo,
-    Posting, PostingsWriter, Put, TermEntry, TermIndexWriter,
+    encode_bitmap, put_varint, tail_len, tail_read_len, DocKey, FileHeader, FileKind, FormatError,
+    IndexFooter, Lexicon, Number, NumericDirectory, NumericIndexWriter, PayloadInfo, Posting,
+    PostingsWriter, Put, TermEntry, TermIndexWriter,
 };
 
 /// File names under the definition's prefix.
@@ -178,7 +178,11 @@ impl TermWriter {
             b: self.b,
             avgdl: lens / n as f64,
         };
-        let mut parts: Vec<f64> = self.sample.iter().map(|p| bm25.tf_part(p.tf, p.len)).collect();
+        let mut parts: Vec<f64> = self
+            .sample
+            .iter()
+            .map(|p| bm25.tf_part(p.tf, p.len))
+            .collect();
         parts.sort_unstable_by(|a, b| b.total_cmp(a));
         let at = |f: f64| parts[((n as f64 * f).ceil() as usize).clamp(1, n) - 1];
         (bm25, tier_tops().iter().map(|&f| at(f)).collect())
@@ -1360,7 +1364,8 @@ impl Input<'_> {
             };
             let docs = block_postings(tiers[t].count, block, i);
             let prev = i.checked_sub(1).map(|p| tiers[t].skips[p].last_ordinal);
-            let mut b = decode_postings_block(&bytes, s, docs, prev).map_err(|e| self.corrupt(e))?;
+            let mut b =
+                decode_postings_block(&bytes, s, docs, prev).map_err(|e| self.corrupt(e))?;
             b.reverse();
             Ok(b)
         };
@@ -1802,8 +1807,8 @@ mod tests {
 
     #[test]
     fn a_terms_skip_table_counts_toward_the_finish() {
-        // One term in 1000 documents, one posting per block: a 20 KB skip table beside 4 KB of
-        // postings. Without the table the finish would fit 40 KB; with it, it needs about 48 KB.
+        // One term in 1000 documents, one posting per block: 24 KB of skip entries beside 4 KB
+        // of postings. Without them the finish would fit 40 KB; with them, it needs about 52 KB.
         let puts = || (0..1000).map(|_| put(Some(Value::Text("t".into()))));
         for (memory, ok) in [(40_000, false), (60_000, true)] {
             let dir = tempfile::tempdir().unwrap();

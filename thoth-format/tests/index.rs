@@ -112,13 +112,11 @@ fn page(bytes: &[u8], lex: &Lexicon, i: usize, rowset_len: u64) -> LexiconPage {
         .unwrap()
 }
 
+/// A tier's frontier and postings.
+type TierPostings = (Vec<(u32, u32)>, Vec<Posting>);
+
 /// Every tier of `entry`, its postings read block by block the way a cursor reads them.
-fn tiers(
-    bytes: &[u8],
-    entry: &TermEntry,
-    block_size: u32,
-    rowset_len: u64,
-) -> Vec<(Vec<(u32, u32)>, Vec<Posting>)> {
+fn tiers(bytes: &[u8], entry: &TermEntry, block_size: u32, rowset_len: u64) -> Vec<TierPostings> {
     let payload = &bytes[entry.offset as usize..][..entry.len as usize];
     let n = tail_len(payload, entry).unwrap();
     let tiers = decode_tiers(&payload[payload.len() - n..], entry, block_size, rowset_len).unwrap();
@@ -434,7 +432,13 @@ fn forge_tail(tiers: &[(u32, &[(u32, u32)])], blocks: &[(u8, u32, u32, u32, &[u8
     }
     for (tier, last, max_tf, min_len, block) in blocks {
         t.push(*tier);
-        for v in [*last, *max_tf, *min_len, block.len() as u32, crc32c::crc32c(block)] {
+        for v in [
+            *last,
+            *max_tf,
+            *min_len,
+            block.len() as u32,
+            crc32c::crc32c(block),
+        ] {
             t.extend_from_slice(&v.to_le_bytes());
         }
     }
@@ -462,7 +466,12 @@ fn forged_postings_are_malformed() {
         let tail = forge_tail(&[(docs, WIDE)], &[(0, last, max_tf, min_len, block)]);
         let (payload, e) = forged_payload(&[block], &tail, docs);
         let tiers = decode_tiers(&payload[block.len()..], &e, 4, 100)?;
-        decode_postings_block(&payload[..block.len()], &tiers[0].skips[0], docs as usize, None)
+        decode_postings_block(
+            &payload[..block.len()],
+            &tiers[0].skips[0],
+            docs as usize,
+            None,
+        )
     };
     // A forged count or tail length never sizes a read beyond the payload.
     let huge = TermEntry {
@@ -516,14 +525,21 @@ fn forged_postings_are_malformed() {
     let good = forge_tail(&[(1, fb), (1, fa)], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]);
     let verify_with = |blocks: &[&[u8]], tail: &[u8], count: u32| {
         let (bytes, e) = forged_payload(blocks, tail, count);
-        let t = TermPayload { bytes, count, crc: e.crc };
+        let t = TermPayload {
+            bytes,
+            count,
+            crc: e.crc,
+        };
         let f = footer(1, 4, 8, 8, 16);
         encode_term_index(FileKind::TextIndex, header(1000), f, 4096, &[(b"cat", &t)]).map(drop)
     };
     let verify = |tail: &[u8], count: u32| verify_with(&[a, b], tail, count);
     verify(&good, 2).unwrap();
     let shared: &[u8] = &[2, 1, 2];
-    let both = forge_tail(&[(1, fb), (1, fa)], &[(1, 2, 1, 2, shared), (0, 2, 2, 3, b)]);
+    let both = forge_tail(
+        &[(1, fb), (1, fa)],
+        &[(1, 2, 1, 2, shared), (0, 2, 2, 3, b)],
+    );
     let e = verify_with(&[shared, b], &both, 2).unwrap_err();
     assert_eq!(e, FormatError::Malformed("postings tiers share a document"));
     let mut trailing = good.clone();
@@ -532,17 +548,76 @@ fn forged_postings_are_malformed() {
     let len = trailing.len() as u32;
     trailing[n..].copy_from_slice(&len.to_le_bytes());
     for (what, tail, count) in [
-        ("no tier", forge_tail(&[], &[(0, 1, 1, 2, a), (0, 2, 2, 3, b)]), 2),
-        ("five tiers", forge_tail(&[(1, fa); 5], &[(0, 1, 1, 2, a)]), 5),
-        ("empty tier", forge_tail(&[(2, fa), (0, fb)], &[(0, 1, 1, 2, a), (0, 2, 2, 3, b)]), 2),
-        ("no frontier", forge_tail(&[(1, &[]), (1, fa)], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]), 2),
-        ("frontier tf 0", forge_tail(&[(1, &[(0, 3)]), (1, fa)], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]), 2),
-        ("frontier len below tf", forge_tail(&[(1, &[(4, 3)]), (1, fa)], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]), 2),
-        ("frontier out of order", forge_tail(&[(1, &[(2, 3), (1, 4)]), (1, fa)], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]), 2),
-        ("frontier inexact", forge_tail(&[(1, &[(2, 3), (3, 4)]), (1, fa)], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]), 2),
-        ("block beyond its frontier", forge_tail(&[(1, fb), (1, &[(1, 3)])], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]), 2),
-        ("tier of none", forge_tail(&[(1, fb), (1, fa)], &[(2, 1, 1, 2, a), (0, 2, 2, 3, b)]), 2),
-        ("blocks of one tier", forge_tail(&[(1, fb), (1, fa)], &[(1, 1, 1, 2, a), (1, 2, 2, 3, b)]), 2),
+        (
+            "no tier",
+            forge_tail(&[], &[(0, 1, 1, 2, a), (0, 2, 2, 3, b)]),
+            2,
+        ),
+        (
+            "five tiers",
+            forge_tail(&[(1, fa); 5], &[(0, 1, 1, 2, a)]),
+            5,
+        ),
+        (
+            "empty tier",
+            forge_tail(&[(2, fa), (0, fb)], &[(0, 1, 1, 2, a), (0, 2, 2, 3, b)]),
+            2,
+        ),
+        (
+            "no frontier",
+            forge_tail(&[(1, &[]), (1, fa)], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]),
+            2,
+        ),
+        (
+            "frontier tf 0",
+            forge_tail(
+                &[(1, &[(0, 3)]), (1, fa)],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "frontier len below tf",
+            forge_tail(
+                &[(1, &[(4, 3)]), (1, fa)],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "frontier out of order",
+            forge_tail(
+                &[(1, &[(2, 3), (1, 4)]), (1, fa)],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "frontier inexact",
+            forge_tail(
+                &[(1, &[(2, 3), (3, 4)]), (1, fa)],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "block beyond its frontier",
+            forge_tail(
+                &[(1, fb), (1, &[(1, 3)])],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "tier of none",
+            forge_tail(&[(1, fb), (1, fa)], &[(2, 1, 1, 2, a), (0, 2, 2, 3, b)]),
+            2,
+        ),
+        (
+            "blocks of one tier",
+            forge_tail(&[(1, fb), (1, fa)], &[(1, 1, 1, 2, a), (1, 2, 2, 3, b)]),
+            2,
+        ),
         ("count off", good.clone(), 3),
         ("trailing", trailing, 2),
     ] {
@@ -563,7 +638,10 @@ fn encoders_refuse_what_decoders_would_and_writers_stay_unchanged() {
     ] {
         assert!(encode_postings(&postings, |_| 0, 2, 4).is_err(), "{what}");
     }
-    assert!(encode_postings(&[p(1, 1, 1)], |_| MAX_TIERS, 2, 4).is_err(), "tier out of range");
+    assert!(
+        encode_postings(&[p(1, 1, 1)], |_| MAX_TIERS, 2, 4).is_err(),
+        "tier out of range"
+    );
     assert!(encode_bitmap(&RoaringBitmap::new(), 4).is_err());
     assert!(encode_bitmap(&bitmap(&[4]), 4).is_err());
     for bad in [Number::Float(f64::NAN), Number::Float(-0.0)] {
