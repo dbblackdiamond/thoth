@@ -878,14 +878,13 @@ impl<'f> Cursor<'f> {
 /// MaxScore (Turtle and Flood) over one Segment's tier cursors, with block bounds on the probes
 /// (ADR-0014). A clause holds a document in at most one tier, so a document only lists in a
 /// set hold can score at most the sum, over clauses, of the clause's strongest tier in the
-/// set. Cursors sort by bound; the longest prefix whose such sum is at most the threshold is
-/// non-essential: no document only it holds can beat the threshold. Candidates are the
-/// essential cursors' documents in ordinal order, taken from a heap. A candidate whose score so
-/// far plus what its other clauses' tiers can add does not beat the threshold is dropped. Else
-/// each other clause is bound by the blocks its non-essential tiers could hold the candidate
-/// in (block-max MaxScore: nothing read), and only if that sum still beats the threshold are
-/// the non-essential cursors moved to it, highest bound first, while it does. A hit replaces
-/// its clause's bound by its score, a miss by the clause's weaker tiers' blocks.
+/// set. Cursors sort by bound per posting; the longest prefix whose such sum is at most the
+/// threshold is non-essential: no document only it holds can beat the threshold. Candidates
+/// are the essential cursors' documents in ordinal order, taken from a heap. A non-essential
+/// cursor moves to a candidate, last in the order first, only while the candidate's score so
+/// far plus what its other clauses can still add beats the threshold, and only when its
+/// block's bound allows it too. A hit replaces its clause's bound by its score, a miss by the
+/// strongest of the clause's lists not yet probed.
 ///
 /// `offer` is called for each fully scored document above the heap's threshold with its score
 /// summed in clause order (`clauses` of them), so pruned and exhaustive runs agree to the bit.
@@ -917,12 +916,11 @@ fn maxscore(
         .collect();
     let mut scores: Vec<Option<f64>> = vec![None; clauses];
     // For the split `split`: each clause's strongest non-essential bound, how many clauses have
-    // one, and each non-essential position's previous position of its clause.
+    // one, and for each non-essential position its clause's strongest bound before it.
     let (mut top_of, mut with_tiers) = (vec![0.0; clauses], 0);
-    let mut last_of: Vec<Option<usize>> = vec![None; clauses];
-    let mut earlier: Vec<Option<usize>> = Vec::with_capacity(n);
-    // Per candidate: each non-essential position's block bound, each clause's bound.
-    let (mut blocks, mut clause_bound) = (vec![0.0; n], vec![0.0; clauses]);
+    let mut rest: Vec<f64> = Vec::with_capacity(n);
+    // Per candidate: what each clause can still add.
+    let mut can = vec![0.0; clauses];
     // The essential cursors by document, so a candidate costs the lists at it, not all of them.
     let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
     let mut at: Vec<usize> = Vec::with_capacity(n);
@@ -942,12 +940,10 @@ fn maxscore(
         if ne != split {
             split = ne;
             top_of.fill(0.0);
-            last_of.fill(None);
-            earlier.clear();
-            for (k, &i) in order[..ne].iter().enumerate() {
+            rest.clear();
+            for &i in &order[..ne] {
                 let c = &cursors[i];
-                earlier.push(last_of[c.clause]);
-                last_of[c.clause] = Some(k);
+                rest.push(top_of[c.clause]);
                 top_of[c.clause] = c.max_score.max(top_of[c.clause]);
             }
             with_tiers = top_of.iter().filter(|&&b| b > 0.0).count();
@@ -988,61 +984,54 @@ fn maxscore(
         }
         scores.fill(None);
         // The essential lists' scores at d plus what the other clauses' tiers can add.
-        let (mut partial, mut bound) = (0.0, ne.checked_sub(1).map_or(0.0, |j| cost[j]));
+        let mut bound = ne.checked_sub(1).map_or(0.0, |j| cost[j]);
         let mut left = with_tiers;
         for &i in &at {
             let c = &cursors[i];
             let s = c.score();
             scores[c.clause] = Some(s);
-            partial += s;
             bound += s - top_of[c.clause];
             left -= usize::from(top_of[c.clause] > 0.0);
         }
         // While a bound is left in `bound`, its slack covers the sum's rounding.
         let mut beaten = prune && left > 0 && bound <= theta;
-        if prune && !beaten && left > 0 {
-            // Each clause still without a score at d, bound by its tiers' blocks there.
-            clause_bound.fill(0.0);
-            for (k, &i) in order[..ne].iter().enumerate() {
-                let clause = cursors[i].clause;
-                if scores[clause].is_none() {
-                    blocks[k] = cursors[i].block_max(d);
-                    clause_bound[clause] = f64::max(clause_bound[clause], blocks[k]);
-                }
+        let probes = if beaten { 0 } else { ne };
+        if probes > 0 {
+            can.copy_from_slice(&top_of);
+        }
+        for k in (0..probes).rev() {
+            let i = order[k];
+            let clause = cursors[i].clause;
+            // Its clause has d already: none of its bounds is in `bound`.
+            if scores[clause].is_some() {
+                continue;
             }
-            bound = partial + clause_bound.iter().sum::<f64>();
-            left = clause_bound.iter().filter(|&&b| b > 0.0).count();
-            beaten = left > 0 && bound <= theta;
-            let probes = if beaten { 0 } else { ne };
-            for k in (0..probes).rev() {
-                let i = order[k];
-                let clause = cursors[i].clause;
-                // Its clause has d already, or this tier's blocks cannot hold it.
-                if scores[clause].is_some() || blocks[k] == 0.0 {
-                    continue;
-                }
-                if left > 0 && bound <= theta {
-                    beaten = true;
-                    break;
-                }
+            if prune && left > 0 && bound <= theta {
+                beaten = true;
+                break;
+            }
+            // The clause's lists after this one in the order missed d. A tier whose blocks all
+            // end before d misses it too, read nothing: deciding it by a bound of 0 would compare
+            // a re-summed score to the threshold with no slack left.
+            let block = cursors[i].block_max(d);
+            let now = if block == 0.0 {
+                rest[k]
+            } else if prune && bound - can[clause] + block.max(rest[k]) <= theta {
+                beaten = true;
+                break;
+            } else {
                 cursors[i].advance(d)?;
-                // The clause's lists probed before missed d: what it can add now.
-                let now = if cursors[i].doc == d {
+                if cursors[i].doc == d {
                     let s = cursors[i].score();
                     scores[clause] = Some(s);
                     s
                 } else {
-                    let (mut m, mut w) = (0.0, earlier[k]);
-                    while let Some(j) = w {
-                        m = f64::max(m, blocks[j]);
-                        w = earlier[j];
-                    }
-                    m
-                };
-                left -= usize::from(scores[clause].is_some() || now == 0.0);
-                bound += now - clause_bound[clause];
-                clause_bound[clause] = now;
-            }
+                    rest[k]
+                }
+            };
+            left -= usize::from(scores[clause].is_some() || now == 0.0);
+            bound += now - can[clause];
+            can[clause] = now;
         }
         if !beaten {
             let score: f64 = scores.iter().flatten().sum();
