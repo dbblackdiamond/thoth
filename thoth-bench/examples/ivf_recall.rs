@@ -19,12 +19,17 @@
 //! and rerank factor 4, 8, 12, 16 (`pq,` rows), then reconstruction error, encoding cost, ns
 //! per scored code and table cost on stderr.
 //!
+//! With `FBIN=<dir>` (thoth-ng-mk3) the vectors are instead the first N rows of
+//! `<dir>/base.fbin` and the queries all of `<dir>/queries.fbin` (`thoth_bench::vectors`), with
+//! `<dir>/gt-ip-k10-<N/1M>M.ibin` as ground truth when it exists; `<latent_dims>` is ignored.
+//!
 //! `cargo run --release -p thoth-bench --example ivf_recall -- <latent_dims> <N> [nlist,..]
 //! [rows_per_list] [train_threads]`
 use std::collections::BinaryHeap;
 use std::time::Instant;
 use thoth_bench::dataset::{splitmix, Dataset};
 use thoth_bench::soak::exact_nearest;
+use thoth_bench::vectors::{read_ibin, Fbin};
 use thoth_engine::vector::kmeans::{self, kmeans, sq8_range, Rng, Rows};
 use thoth_format::{adc, l2_squared, Coarse, Codebook, FileHeader, Pq, Term};
 
@@ -91,20 +96,45 @@ fn main() {
     let train_threads: usize = a.get(5).map_or(threads, |s| s.parse().unwrap());
     let data = Dataset::new(42, 16, 1.0, DIMS, latent);
     let vector = |i: u64| data.vector(&mut splitmix(i ^ 0x5EED));
-    let queries: Vec<Vec<f32>> = (0..QUERIES)
-        .map(|q| data.vector(&mut splitmix(q as u64 ^ 0xC0FFEE)))
-        .collect();
+    // A real set instead (thoth-ng-mk3): the first N rows of FBIN/base.fbin, its queries, and
+    // its ground truth file if there is one. Unit-norm, so L2 here ranks like its inner product.
+    let fbin = std::env::var_os("FBIN").map(std::path::PathBuf::from);
+    let base = fbin
+        .as_ref()
+        .map(|d| Fbin::open(&d.join("base.fbin")).unwrap());
+    let queries: Vec<Vec<f32>> = match &fbin {
+        Some(d) => {
+            let q = Fbin::open(&d.join("queries.fbin")).unwrap();
+            (0..q.rows()).map(|i| q.row(i).to_vec()).collect()
+        }
+        None => (0..QUERIES)
+            .map(|q| data.vector(&mut splitmix(q as u64 ^ 0xC0FFEE)))
+            .collect(),
+    };
+    let truth_file = (fbin.as_ref().filter(|_| n.is_multiple_of(1_000_000)))
+        .map(|d| d.join(format!("gt-ip-k10-{}M.ibin", n / 1_000_000)));
     let t = Instant::now();
-    let truth = exact_nearest(&queries, n as u64, K, |i| Some(vector(i)));
+    let truth: Vec<Vec<u64>> = match (&base, truth_file.filter(|f| f.exists())) {
+        (_, Some(f)) => (read_ibin(&f).unwrap().into_iter())
+            .map(|t| t.into_iter().map(u64::from).collect())
+            .collect(),
+        (Some(b), None) => {
+            exact_nearest(&queries, n as u64, K, |i| Some(b.row(i as usize).to_vec()))
+        }
+        (None, None) => exact_nearest(&queries, n as u64, K, |i| Some(vector(i))),
+    };
     eprintln!(
-        "exact neighbours of {QUERIES} queries over {n} regenerated: {:?}",
+        "exact neighbours of {} queries over {n}: {:?}",
+        queries.len(),
         t.elapsed()
     );
     if nlists.is_empty() {
         return;
     }
-    let rows: Vec<Vec<f32>> = par(n, |i| vector(i as u64));
-    let v: Vec<f32> = rows.into_iter().flatten().collect();
+    let v: Vec<f32> = match &base {
+        Some(b) => b.all()[..n * DIMS].to_vec(),
+        None => par(n, |i| vector(i as u64)).into_iter().flatten().collect(),
+    };
     let row = |i: usize| &v[i * DIMS..(i + 1) * DIMS];
     println!("latent_dims,N,nlist,assign,nprobe,recall10,codes_per_query,frac_scanned");
     for &nlist in &nlists {
@@ -186,7 +216,7 @@ fn main() {
             // Powers of two and the halfway steps between them.
             let steps = (0..).flat_map(|e| [1usize << e, 3 << e >> 1]).skip(1);
             for nprobe in steps.take_while(|&p| p <= nlist && p <= 1024) {
-                let r = par(QUERIES, |qi| {
+                let r = par(queries.len(), |qi| {
                     let q = &queries[qi];
                     let probe = cb.nearest_lists(q, nprobe);
                     let scanned: usize = probe.iter().map(|&l| lists[l as usize].len()).sum();
@@ -211,10 +241,10 @@ fn main() {
                 });
                 let hits: usize = r.iter().map(|x| x.0).sum();
                 let scanned: usize = r.iter().map(|x| x.1).sum();
-                let per_q = scanned as f64 / QUERIES as f64;
+                let per_q = scanned as f64 / queries.len() as f64;
                 println!(
                     "{latent},{n},{nlist},{name},{nprobe},{:.3},{:.0},{:.4}",
-                    hits as f64 / (K * QUERIES) as f64,
+                    hits as f64 / (K * queries.len()) as f64,
                     per_q,
                     per_q / n as f64
                 );
@@ -250,7 +280,7 @@ fn recall<S>(
 ) {
     let row = |i: usize| &r.v[i * DIMS..(i + 1) * DIMS];
     for &nprobe in nprobes {
-        let res = par(QUERIES, |qi| {
+        let res = par(r.queries.len(), |qi| {
             let q = &r.queries[qi];
             let probe = r.cb.nearest_lists(q, nprobe);
             let mut scored = Vec::new();
@@ -275,7 +305,7 @@ fn recall<S>(
         let cells: Vec<String> = (0..RERANKS.len())
             .map(|j| {
                 let hits: usize = res.iter().map(|h| h[j]).sum();
-                format!("{:.3}", hits as f64 / (K * QUERIES) as f64)
+                format!("{:.3}", hits as f64 / (K * r.queries.len()) as f64)
             })
             .collect();
         println!("pq,{},{},{name},{nprobe},{}", r.n, r.nlist, cells.join(","));

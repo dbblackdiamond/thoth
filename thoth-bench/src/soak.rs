@@ -434,7 +434,26 @@ pub fn exact_nearest(
     k: usize,
     vector_of: impl Fn(u64) -> Option<Vec<f32>> + Sync,
 ) -> Vec<Vec<u64>> {
-    // Squared distances are never negative, so their bits order like them.
+    exact_nearest_by(Metric::L2, queries, docs, k, vector_of)
+}
+
+/// [`exact_nearest`] by `metric`'s distance; queries and vectors are taken as they are.
+pub fn exact_nearest_by(
+    metric: Metric,
+    queries: &[Vec<f32>],
+    docs: u64,
+    k: usize,
+    vector_of: impl Fn(u64) -> Option<Vec<f32>> + Sync,
+) -> Vec<Vec<u64>> {
+    // Bits that order like the distance, negative ones (inner product) included.
+    let key = |d: f32| {
+        let b = d.to_bits();
+        if b >> 31 == 1 {
+            !b
+        } else {
+            b | 1 << 31
+        }
+    };
     type Heaps = Vec<std::collections::BinaryHeap<(u32, u64)>>;
     let next = AtomicU64::new(0);
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
@@ -451,7 +470,7 @@ pub fn exact_nearest(
                         for doc in from..(from + 4096).min(docs) {
                             let Some(v) = vector_of(doc) else { continue };
                             for (q, h) in queries.iter().zip(&mut heaps) {
-                                h.push((thoth_format::l2_squared(q, &v).to_bits(), doc));
+                                h.push((key(metric.distance(q, &v)), doc));
                                 if h.len() > k {
                                     h.pop();
                                 }
