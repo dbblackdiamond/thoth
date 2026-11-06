@@ -11,7 +11,7 @@ use crate::derived::{DerivedError, RowsetReader};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -924,12 +924,16 @@ fn maxscore(
     // one, and each non-essential position's next weaker list of its clause.
     let (mut top_of, mut with_tiers) = (vec![0.0; clauses], 0);
     let mut weaker: Vec<Option<f64>> = Vec::with_capacity(n);
+    // The essential cursors by document, so a candidate costs the lists at it, not all of them.
+    let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
+    let mut at: Vec<usize> = Vec::with_capacity(n);
     let (mut scored, mut lo, mut ne) = (0, 0u32, 0);
     loop {
         // The window ends with the first block of the previous window's essential lists (the
         // strongest list when there were none), at least `WINDOW_DOCS_PER_LIST` ordinals per
         // such list on: Lucene's MaxScoreBulkScorer rule against windows too short to pay.
-        let hi = if prune {
+        let win = prune && option_env!("WFA_NOWIN").is_none();
+        let hi = if win {
             let lead = &order[ne.min(n - 1)..];
             let end = lead.iter().map(|&i| cursors[i].block_end(lo)).min();
             let floor = lo.saturating_add(WINDOW_DOCS_PER_LIST * lead.len() as u32);
@@ -938,7 +942,7 @@ fn maxscore(
             DONE
         };
         for (b, c) in bounds.iter_mut().zip(cursors.iter()) {
-            *b = if prune { c.window_max(lo, hi) } else { c.max_score };
+            *b = if win { c.window_max(lo, hi) } else { c.max_score };
         }
         order.sort_by(|&a, &b| bounds[a].total_cmp(&bounds[b]));
         // In ascending order a clause's later list is its strongest so far.
@@ -972,36 +976,54 @@ fn maxscore(
                     top_of[clause] = bounds[i];
                 }
                 with_tiers = top_of.iter().filter(|&&b| b > 0.0).count();
+                heap.clear();
+                for &i in &order[ne..] {
+                    cursors[i].advance(lo)?;
+                    if cursors[i].doc != DONE {
+                        heap.push(Reverse((cursors[i].doc, i)));
+                    }
+                }
             }
-            let mut d = DONE;
-            for &i in &order[ne..] {
-                cursors[i].advance(lo)?;
-                d = d.min(cursors[i].doc);
-            }
-            if d == DONE || d > hi {
+            let Some(&Reverse((d, _))) = heap.peek() else {
+                break;
+            };
+            if d > hi {
                 break;
             }
             if let Some(f) = filter {
                 if !f.contains(d) {
                     let next = f.range(d + 1..).next().unwrap_or(DONE);
-                    for &i in &order[ne..] {
+                    while let Some(&Reverse((doc, i))) = heap.peek() {
+                        if doc >= next {
+                            break;
+                        }
+                        heap.pop();
                         cursors[i].advance(next)?;
+                        if cursors[i].doc != DONE {
+                            heap.push(Reverse((cursors[i].doc, i)));
+                        }
                     }
                     continue;
                 }
+            }
+            at.clear();
+            while let Some(&Reverse((doc, i))) = heap.peek() {
+                if doc != d {
+                    break;
+                }
+                heap.pop();
+                at.push(i);
             }
             scores.fill(None);
             // The essential lists' scores at d plus what the other clauses' lists can add.
             let mut bound = ne.checked_sub(1).map_or(0.0, |j| cost[j]);
             let mut left = with_tiers;
-            for &i in &order[ne..] {
+            for &i in &at {
                 let c = &cursors[i];
-                if c.doc == d {
-                    let s = c.score();
-                    scores[c.clause] = Some(s);
-                    bound += s - top_of[c.clause];
-                    left -= usize::from(top_of[c.clause] > 0.0);
-                }
+                let s = c.score();
+                scores[c.clause] = Some(s);
+                bound += s - top_of[c.clause];
+                left -= usize::from(top_of[c.clause] > 0.0);
             }
             // While a bound is left in `bound`, its slack covers the sum's rounding.
             let mut beaten = prune && left > 0 && bound <= theta;
@@ -1048,9 +1070,10 @@ fn maxscore(
                     offer(d, score, top)?;
                 }
             }
-            for &i in &order[ne..] {
-                if cursors[i].doc == d {
-                    cursors[i].advance(d + 1)?;
+            for &i in &at {
+                cursors[i].advance(d + 1)?;
+                if cursors[i].doc != DONE {
+                    heap.push(Reverse((cursors[i].doc, i)));
                 }
             }
         }
