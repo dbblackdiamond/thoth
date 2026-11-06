@@ -900,25 +900,27 @@ fn maxscore(
 ) -> Result<u64, SearchError> {
     let n = cursors.len();
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| cursors[a].max_score.total_cmp(&cursors[b].max_score));
-    // `cost[j]`: what a document only `order[..=j]` hold can score at most. In ascending order
-    // a clause's later tier is its strongest so far.
+    // Lowest bound per posting first, so the non-essential lists hold the most postings their
+    // bounds allow (Lucene's MaxScoreBulkScorer orders by max score per cost the same way).
+    let per_posting = |c: &Cursor<'_>| c.max_score / f64::from(c.count);
+    order.sort_by(|&a, &b| per_posting(&cursors[a]).total_cmp(&per_posting(&cursors[b])));
+    // `cost[j]`: what a document only `order[..=j]` hold can score at most.
     let mut strongest = vec![0.0; clauses];
     let cost: Vec<f64> = order
         .iter()
         .scan(0.0, |sum, &i| {
             let c = &cursors[i];
-            *sum += c.max_score - strongest[c.clause];
-            strongest[c.clause] = c.max_score;
+            *sum += (c.max_score - strongest[c.clause]).max(0.0);
+            strongest[c.clause] = c.max_score.max(strongest[c.clause]);
             Some(*sum)
         })
         .collect();
     let mut scores: Vec<Option<f64>> = vec![None; clauses];
     // For the split `split`: each clause's strongest non-essential bound, how many clauses have
-    // one, and each non-essential position's next weaker position of its clause.
+    // one, and each non-essential position's previous position of its clause.
     let (mut top_of, mut with_tiers) = (vec![0.0; clauses], 0);
     let mut last_of: Vec<Option<usize>> = vec![None; clauses];
-    let mut weaker: Vec<Option<usize>> = Vec::with_capacity(n);
+    let mut earlier: Vec<Option<usize>> = Vec::with_capacity(n);
     // Per candidate: each non-essential position's block bound, each clause's bound.
     let (mut blocks, mut clause_bound) = (vec![0.0; n], vec![0.0; clauses]);
     // The essential cursors by document, so a candidate costs the lists at it, not all of them.
@@ -941,12 +943,12 @@ fn maxscore(
             split = ne;
             top_of.fill(0.0);
             last_of.fill(None);
-            weaker.clear();
+            earlier.clear();
             for (k, &i) in order[..ne].iter().enumerate() {
                 let c = &cursors[i];
-                weaker.push(last_of[c.clause]);
+                earlier.push(last_of[c.clause]);
                 last_of[c.clause] = Some(k);
-                top_of[c.clause] = c.max_score;
+                top_of[c.clause] = c.max_score.max(top_of[c.clause]);
             }
             with_tiers = top_of.iter().filter(|&&b| b > 0.0).count();
             heap.clear();
@@ -1024,16 +1026,16 @@ fn maxscore(
                     break;
                 }
                 cursors[i].advance(d)?;
-                // The clause's stronger tiers missed d: what it can add now.
+                // The clause's lists probed before missed d: what it can add now.
                 let now = if cursors[i].doc == d {
                     let s = cursors[i].score();
                     scores[clause] = Some(s);
                     s
                 } else {
-                    let (mut m, mut w) = (0.0, weaker[k]);
+                    let (mut m, mut w) = (0.0, earlier[k]);
                     while let Some(j) = w {
                         m = f64::max(m, blocks[j]);
-                        w = weaker[j];
+                        w = earlier[j];
                     }
                     m
                 };
