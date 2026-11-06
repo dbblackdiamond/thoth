@@ -7,7 +7,8 @@
 //! candidate is checked for being the current revision in the view when it would enter a heap,
 //! so dead revisions never crowd out live ones. Approximate candidates are then reranked
 //! against their raw vectors, read from the canonical record in its Pack through the block
-//! cache: there is no raw-vector Projection.
+//! cache, only its frame where the block is not cached, on `vector.rerank_threads` threads:
+//! there is no raw-vector Projection.
 //!
 //! Under a filter (one bitmap of matching ordinals per Segment, from the filter indexes on the
 //! same Rowsets), the search never finds the nearest `k` and filters them after: when the
@@ -405,8 +406,13 @@ fn finish(mut out: VectorHits, exact: TopK, vis: Visibility<'_>) -> VectorHits {
     out
 }
 
-/// Reranks approximate candidates against their raw vectors into `exact`. A candidate whose
-/// Put no pinned Pack holds any more was compacted away, so it is dead: it is dropped.
+/// Reranks approximate candidates against their raw vectors into `exact`, each read as its
+/// frame alone where its block is not cached (`SearchView::read_frame`). The candidates are
+/// split into `vector.rerank_threads` runs of put_seq order, each read on a scoped thread of
+/// its own (the last on this one), so their reads wait on the disk together. A candidate
+/// whose Put no pinned Pack holds any more was compacted away, so it is dead: it is dropped.
+/// The heap keeps the smallest by (distance, DocKey) whatever the order, so the answer is the
+/// same as a serial rerank's; any read's error fails the search.
 fn rerank(
     d: &Definition,
     view: &SearchView,
@@ -417,11 +423,46 @@ fn rerank(
 ) -> Result<(), VectorError> {
     let mut candidates = approx.heap.into_vec();
     candidates.sort_unstable_by_key(|h| h.1.put_seq);
-    for Hit(_, key) in candidates {
-        let Some(row) = canonical(d, view, key, QUERY_SKIPPED)? else {
-            continue;
-        };
-        let hit = Hit(metric.distance(q, &row), key);
+    let read = |run: &[Hit]| -> Result<Vec<Hit>, VectorError> {
+        let mut hits = Vec::with_capacity(run.len());
+        for &Hit(_, key) in run {
+            let Some(put) = view.read_frame(key)? else {
+                continue;
+            };
+            if let Some(v) = canonical_vector(&put.vectors, &d.def, QUERY_SKIPPED) {
+                hits.push(Hit(metric.distance(q, &v), key));
+            }
+        }
+        Ok(hits)
+    };
+    let threads = d.config.vector.rerank_threads.max(1) as usize;
+    let mut runs = candidates.chunks(candidates.len().div_ceil(threads).max(1));
+    let mine = runs.next_back().unwrap_or_default();
+    // Named as the caller, so per-thread accounting charges the reads to the search.
+    let name = std::thread::current().name().map(str::to_owned);
+    let hits = std::thread::scope(|s| {
+        let spawned: Vec<_> = runs
+            .map(|run| {
+                let b = std::thread::Builder::new();
+                let b = match &name {
+                    Some(n) => b.name(n.clone()),
+                    None => b,
+                };
+                b.spawn_scoped(s, move || read(run))
+                    .expect("spawn a rerank thread")
+            })
+            .collect();
+        let mut hits = read(mine);
+        for t in spawned {
+            let theirs = t.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            hits = hits.and_then(|mut h| {
+                h.extend(theirs?);
+                Ok(h)
+            });
+        }
+        hits
+    })?;
+    for hit in hits {
         if exact.admits(hit) {
             exact.push(hit);
         }
