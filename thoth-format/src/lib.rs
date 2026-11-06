@@ -46,7 +46,7 @@ pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, FRAMES_LAYOUT,
 pub use payload::{decode_payload, encode_payload, validate_payload};
 pub use positioned::RowError;
 pub use postings::{
-    block_count, block_postings, decode_postings_block, decode_tiers, encode_postings, tail_len,
+    block_count, block_postings, decode_postings_block, decode_postings_block_into, decode_tiers, encode_postings, tail_len,
     tail_read_len, Posting, PostingsWriter, SkipEntry, Tier, MAX_TIERS, SKIP_ENTRY_LEN,
 };
 pub use pq::{adc, Pq, Term, PQ_CENTROIDS};
