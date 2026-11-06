@@ -16,11 +16,19 @@ output plus one ~210 MB file. 10M rows take 41 GB.
 
 Ground truth is computed by thoth-bench afterwards (examples/vector_truth.rs).
 
-Usage, with pyarrow and numpy in a venv outside the repository:
-  python3 -I -m venv OUT/venv && OUT/venv/bin/pip install pyarrow numpy
+`text` mode, after the vectors: the text columns (_id, url, title, text) of the same rows, read
+over HTTP without the emb column (huggingface_hub), BEIR-style, one JSON object per line:
+- corpus.jsonl: one line per row of base.fbin, in its order (line i is row i).
+- queries.jsonl: one line per row of queries.fbin, in its order.
+- text-progress.txt: "<path> <rows> <corpus.jsonl bytes>" per file, so a rerun resumes.
+
+Usage, with pyarrow and numpy (and huggingface_hub for text) in a venv outside the repository:
+  python3 -I -m venv OUT/venv && OUT/venv/bin/pip install pyarrow numpy huggingface_hub
   OUT/venv/bin/python -I thoth-bench/scripts/fetch-cohere-wiki.py OUT [ROWS] [LANGS] [MAX_FILES]
+  OUT/venv/bin/python -I thoth-bench/scripts/fetch-cohere-wiki.py OUT text [WORKERS]
 ROWS defaults to 10000000, LANGS to "en" (comma-separated, e.g. "en,de,fr,es,it" for 100M), and
-MAX_FILES bounds one run (default: no bound); rerun to continue.
+MAX_FILES bounds one run (default: no bound); rerun to continue. WORKERS (default 4) files are
+read at once.
 """
 import json
 import os
@@ -66,8 +74,61 @@ def header(f, rows):
     f.write(struct.pack("<II", rows, DIMS))
 
 
+def query_pick(rows):
+    """Which rows of the held-out file are the queries (seed 0)."""
+    return np.sort(np.random.default_rng(0).choice(rows, QUERIES, replace=False))
+
+
+def jsonl(rows):
+    return b"".join(json.dumps(r, ensure_ascii=False).encode() + b"\n" for r in rows)
+
+
+def text(out, workers):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from huggingface_hub import HfFileSystem
+
+    hf = HfFileSystem()
+
+    def read(path, n):
+        cols = ["_id", "url", "title", "text"]
+        t = pq.read_table(f"datasets/{REPO}/{path}", columns=cols, filesystem=hf)
+        return t.slice(0, n).to_pylist()
+
+    base = [(p, int(n)) for p, n in (line.split() for line in open(os.path.join(out, "progress.txt")))]
+    tprog = os.path.join(out, "text-progress.txt")
+    done = [line.split() for line in open(tprog)] if os.path.exists(tprog) else []
+    assert [d[0] for d in done] == [p for p, _ in base[: len(done)]], "text-progress.txt is not a prefix of progress.txt"
+    corpus = os.path.join(out, "corpus.jsonl")
+    with open(corpus, "r+b" if os.path.exists(corpus) else "w+b") as f, open(tprog, "a") as tp:
+        # Drop lines of a file whose write did not finish.
+        f.truncate(int(done[-1][2]) if done else 0)
+        f.seek(0, os.SEEK_END)
+        todo = base[len(done) :]
+        with ThreadPoolExecutor(workers) as ex:
+            for (path, n), rows in zip(todo, ex.map(lambda b: read(*b), todo)):
+                assert len(rows) == n, f"{path}: {len(rows)} text rows, {n} vectors"
+                f.write(jsonl(rows))
+                f.flush()
+                os.fsync(f.fileno())
+                tp.write(f"{path} {n} {f.tell()}\n")
+                tp.flush()
+                print(f"{path}: {n} rows, {f.tell()} bytes")
+    qfile = os.path.join(out, "queries.jsonl")
+    if not os.path.exists(qfile):
+        # The held-out file is file QUERY_FILE of the slice's first language, as for queries.fbin.
+        held = files(base[0][0].split("/")[0])[QUERY_FILE]
+        rows = read(held, None)
+        with open(qfile + ".part", "wb") as q:
+            q.write(jsonl(rows[i] for i in query_pick(len(rows))))
+        os.replace(qfile + ".part", qfile)
+        print(f"queries: {QUERIES} rows of {held}")
+
+
 def main():
     out = sys.argv[1]
+    if len(sys.argv) > 2 and sys.argv[2] == "text":
+        return text(out, int(sys.argv[3]) if len(sys.argv) > 3 else 4)
     want = int(sys.argv[2]) if len(sys.argv) > 2 else 10_000_000
     langs = (sys.argv[3] if len(sys.argv) > 3 else "en").split(",")
     budget = int(sys.argv[4]) if len(sys.argv) > 4 else None
@@ -114,7 +175,7 @@ def main():
         # languages, sample them across the languages instead.
         local = fetch(held, out)
         e = embeddings(local)
-        pick = np.sort(np.random.default_rng(0).choice(len(e), QUERIES, replace=False))
+        pick = query_pick(len(e))
         with open(qfile + ".part", "wb") as q:
             header(q, QUERIES)
             q.write(e[pick].tobytes())
