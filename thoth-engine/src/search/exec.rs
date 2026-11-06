@@ -863,7 +863,11 @@ impl<'f> Cursor<'f> {
     /// The bound of the block that could hold `d`, nothing read; 0 when none can. `d` never
     /// decreases between calls.
     fn block_max(&mut self, d: u32) -> f64 {
-        while self.skips.get(self.shallow).is_some_and(|s| s.last_ordinal < d) {
+        while self
+            .skips
+            .get(self.shallow)
+            .is_some_and(|s| s.last_ordinal < d)
+        {
             self.shallow += 1;
         }
         self.maxes.get(self.shallow).copied().unwrap_or(0.0)
@@ -922,7 +926,9 @@ fn maxscore(
     // Per candidate: what each clause can still add.
     let mut can = vec![0.0; clauses];
     // The essential cursors by document, so a candidate costs the lists at it, not all of them.
-    let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
+    // Entries are `doc << 32 | cursor`: one integer to compare.
+    let mut heap: BinaryHeap<Reverse<u64>> = BinaryHeap::with_capacity(n);
+    let entry = |doc: u32, i: usize| Reverse(u64::from(doc) << 32 | i as u64);
     let mut at: Vec<usize> = Vec::with_capacity(n);
     let (mut split, mut ne, mut last_theta) = (usize::MAX, 0, None);
     let mut scored = 0;
@@ -951,31 +957,34 @@ fn maxscore(
             for &i in &order[ne..] {
                 cursors[i].advance(0)?;
                 if cursors[i].doc != DONE {
-                    heap.push(Reverse((cursors[i].doc, i)));
+                    heap.push(entry(cursors[i].doc, i));
                 }
             }
         }
-        let Some(&Reverse((d, _))) = heap.peek() else {
+        let Some(&Reverse(e)) = heap.peek() else {
             return Ok(scored);
         };
+        let d = (e >> 32) as u32;
         if let Some(f) = filter {
             if !f.contains(d) {
                 let next = f.range(d + 1..).next().unwrap_or(DONE);
-                while let Some(&Reverse((doc, i))) = heap.peek() {
+                while let Some(&Reverse(e)) = heap.peek() {
+                    let (doc, i) = ((e >> 32) as u32, e as u32 as usize);
                     if doc >= next {
                         break;
                     }
                     heap.pop();
                     cursors[i].advance(next)?;
                     if cursors[i].doc != DONE {
-                        heap.push(Reverse((cursors[i].doc, i)));
+                        heap.push(entry(cursors[i].doc, i));
                     }
                 }
                 continue;
             }
         }
         at.clear();
-        while let Some(&Reverse((doc, i))) = heap.peek() {
+        while let Some(&Reverse(e)) = heap.peek() {
+            let (doc, i) = ((e >> 32) as u32, e as u32 as usize);
             if doc != d {
                 break;
             }
@@ -1043,7 +1052,7 @@ fn maxscore(
         for &i in &at {
             cursors[i].advance(d + 1)?;
             if cursors[i].doc != DONE {
-                heap.push(Reverse((cursors[i].doc, i)));
+                heap.push(entry(cursors[i].doc, i));
             }
         }
     }

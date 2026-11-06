@@ -1757,10 +1757,9 @@ fn text_counters_report_blocks_decoded_of_blocks_held_and_documents_scored() {
 
 /// A term in every document, split into impact tiers (ADR-0014): pruned searches equal
 /// exhaustive ones bit for bit and brute-force BM25, alone, with a rarer term and in a long
-/// question of tiered terms, top k cut
-/// inside a tier and across them, with deletes and upserts of its strongest documents before
-/// and after they are indexed, a filter, several Segments and merges; and a top k from the
-/// strongest tier decodes a fraction of the term's blocks.
+/// question of tiered terms, top k cut inside a tier and across them, with deletes and upserts
+/// of its strongest documents before and after they are indexed, a filter, several Segments
+/// and merges; and a top k from the strongest tier decodes a fraction of the term's blocks.
 #[test]
 fn tiered_postings_keep_pruned_searches_exact() {
     use thoth_engine::search::metric_names::{TEXT_BLOCKS, TEXT_BLOCKS_DECODED};
