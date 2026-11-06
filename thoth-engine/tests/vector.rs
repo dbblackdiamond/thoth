@@ -2010,9 +2010,143 @@ fn training_waits_its_turn_for_the_pool_instead_of_backing_off() {
     release.join().unwrap();
 }
 
+/// Rerank reads each candidate's frame alone where its block is not cached, on
+/// `vector.rerank_threads` threads, and answers exactly as block reads do: from a cold cache,
+/// from the frames it cached, from blocks `get` cached, and with the first Pack compacted into a
+/// blocked one (read whole, as before), at 1, 3 and 16 threads. A cold search reads about a
+/// frame per candidate: the 120 candidates' blocks would be every Pack's bytes.
+#[test]
+fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_reads_do() {
+    let mut h = harness_with(vector_config(8, 8, 2));
+    let docs: BTreeMap<String, Vec<f32>> = clustered(&mut Rng(7), 400, 8, 0.4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{i:04}"), v))
+        .collect();
+    let shard = h.open_real();
+    ingest(&h, &shard, &docs.clone().into_iter().collect::<Vec<_>>());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    drop(d);
+    let live = live(&shard, &docs);
+    let first = shard.packs()[0].pack_id;
+    drop((index, shard));
+    let queries = clustered(&mut Rng(8), 4, 8, 0.4);
+    let fs = Arc::new(ReadCountingFs::default());
+    let packs = h.segments();
+    let mut want = None;
+    for compacted in [false, true] {
+        if compacted {
+            let shard = h.open_real();
+            flush_for_compaction(&shard, &h.config);
+            shard.compact_packs(&[first]).unwrap();
+            assert_ne!(shard.packs()[0].pack_id, first);
+        }
+        for threads in [1, 3, 16] {
+            h.config.vector.rerank_threads = threads;
+            let at = format!("{threads} threads, compacted {compacted}");
+            let run = |shard: &Shard, queries: &[Vec<f32>]| {
+                let index = VectorIndex::open(shard, vdef(DEF, VEC), &h.config).unwrap();
+                let view = shard.search_view();
+                let hits: Vec<_> = queries
+                    .iter()
+                    .map(|q| index.search(&view, q, 10).unwrap())
+                    .collect();
+                hits
+            };
+            let shard = h.open(fs.clone());
+            let before = fs.bytes_read_under(&packs);
+            let mut cold = run(&shard, &queries[..1]);
+            let one = fs.bytes_read_under(&packs) - before;
+            if !compacted {
+                // About 4.2 KiB per frame, where the blocks are 64 KiB.
+                assert!(one < 120 * 6 * 1024, "{one} bytes, {at}");
+            }
+            cold.extend(run(&shard, &queries[1..]));
+            let read = fs.bytes_read_under(&packs) - before;
+            assert_eq!(run(&shard, &queries), cold, "{at}: from the frames cached");
+            assert_eq!(fs.bytes_read_under(&packs) - before, read, "{at}: cached");
+            drop(shard);
+            let shard = h.open(fs.clone());
+            for pk in docs.keys() {
+                shard.get(pk.as_bytes()).unwrap().unwrap();
+            }
+            let before = fs.bytes_read_under(&packs);
+            assert_eq!(run(&shard, &queries), cold, "{at}: from the blocks cached");
+            assert_eq!(fs.bytes_read_under(&packs), before, "{at}: blocks cached");
+            assert_eq!(want.get_or_insert_with(|| cold.clone()), &cold, "{at}");
+        }
+    }
+    for (q, hits) in queries.iter().zip(want.unwrap()) {
+        assert_eq!(hits.hits.len(), 10);
+        for (key, dist) in &hits.hits {
+            let v = &live.iter().find(|(k, _)| k == key).unwrap().1;
+            assert!((dist - l2_squared(q, v)).abs() <= 1e-4 * dist.max(1.0));
+        }
+    }
+}
+
+/// A view pinned before a compaction reranks candidates in its inputs from disk, never through
+/// the read caches (CC8): the same answer, the caches' bytes unchanged, and GC leaves no handle
+/// on the deleted input.
+#[test]
+fn an_old_view_reranks_compacted_inputs_without_caching_them() {
+    use thoth_engine::config::Pool;
+    let telemetry = Telemetry::new();
+    let h = harness_with(vector_config(8, 8, 2));
+    let fs = Arc::new(ReadCountingFs::default());
+    let shard = telemetry.in_scope(|| h.open(fs.clone()));
+    let docs: Vec<(String, Vec<f32>)> = clustered(&mut Rng(7), 400, 8, 0.4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{i:04}"), v))
+        .collect();
+    ingest(&h, &shard, &docs);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    flush_for_compaction(&shard, &h.config);
+    let input = shard.packs()[0].clone();
+    let live = live(&shard, &docs.into_iter().collect());
+    let (key, q) = live
+        .iter()
+        .find(|(k, _)| k.put_seq <= input.last_seq)
+        .unwrap();
+    let view = shard.search_view();
+    let before = index.search(&view, q, 10).unwrap();
+    assert_eq!(before.hits[0].0, *key, "a candidate in the input");
+    shard.compact_packs(&[input.pack_id]).unwrap();
+    let pools = || {
+        let snap = telemetry.snapshot();
+        [Pool::BlockCache, Pool::BlockDirCache].map(|p| snap.pool_bytes(p).unwrap())
+    };
+    let cached = pools();
+    assert_eq!(index.search(&view, q, 10).unwrap(), before);
+    assert_eq!(pools(), cached, "the input was not cached again");
+    let now = index.search(&shard.search_view(), q, 10).unwrap();
+    assert_eq!(now.hits, before.hits, "the output holds the same Puts");
+    drop(view);
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.gc().unwrap();
+    let path = h.segments().join(format!("doc-{:06}.pack", input.pack_id));
+    assert!(!path.exists(), "GC kept the input");
+    assert_eq!(
+        fs.open_handles_at(&path),
+        0,
+        "a handle keeps the input open"
+    );
+}
+
 /// Rerank reads each candidate's raw vector from its Pack, through the block cache: no
-/// raw-vector Projection is written. A repeated search reads no Pack bytes again, and a Pack
-/// block changed on disk fails the search as corrupt.
+/// raw-vector Projection is written. A repeated search reads no Pack bytes again (the frames
+/// are cached), and a Pack changed on disk fails the search as corrupt: whichever frame rerank
+/// reads, or header it walks, fails its CRC.
 #[test]
 fn rerank_reads_each_candidates_vector_from_its_pack_and_checks_it() {
     let h = harness_with(vector_config(8, 8, 2));
