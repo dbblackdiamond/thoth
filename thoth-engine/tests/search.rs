@@ -1708,3 +1708,49 @@ fn hybrid_over_several_segments_with_dead_revisions_is_rrf_of_live_lists() {
     );
     assert!(!bm25.is_empty() && nearest.len() == k);
 }
+
+#[test]
+fn text_counters_report_blocks_decoded_of_blocks_held_and_documents_scored() {
+    use thoth_engine::search::metric_names::{TEXT_BLOCKS, TEXT_BLOCKS_DECODED, TEXT_DOCS_SCORED};
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    // 300 documents hold "fox"; every 50th also holds "zebra", thrice.
+    let docs = (0..300)
+        .map(|i| {
+            let t = if i % 50 == 0 {
+                "fox zebra zebra zebra"
+            } else {
+                "fox"
+            };
+            put_doc(&format!("pk-{i}"), &body(t))
+        })
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    let q = Query {
+        text: Some(text_query("fox zebra", &[(BODY, 1.0)])),
+        top_k: 1,
+        ..Default::default()
+    };
+    let run = |exhaustive: bool| {
+        let t = Telemetry::new();
+        t.in_scope(|| match exhaustive {
+            true => s.search_exhaustive(&shard.search_view(), &q),
+            false => s.search(&shard.search_view(), &q),
+        })
+        .unwrap();
+        let snap = t.snapshot();
+        let c = |name| snap.counter(name, &[]).unwrap();
+        (c(TEXT_BLOCKS), c(TEXT_BLOCKS_DECODED), c(TEXT_DOCS_SCORED))
+    };
+    // Blocks of 3: at least 100 of "fox" and 2 of "zebra", however the Segments split them.
+    let (blocks, decoded, scored) = run(true);
+    assert!(blocks >= 102, "{blocks}");
+    assert_eq!((decoded, scored), (blocks, 300));
+    // Pruned, only the blocks around the "zebra" documents can beat the first one's score.
+    let (pruned_blocks, decoded, scored) = run(false);
+    assert_eq!(pruned_blocks, blocks);
+    assert!(decoded * 4 < blocks && scored < 30, "{decoded} {scored}");
+}
