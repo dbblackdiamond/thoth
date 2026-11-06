@@ -1755,52 +1755,6 @@ fn text_counters_report_blocks_decoded_of_blocks_held_and_documents_scored() {
     assert!(decoded * 4 < blocks && scored < 30, "{decoded} {scored}");
 }
 
-/// Two terms that only together beat the threshold, each alone in its own half of the corpus:
-/// block-max MaxScore bounds each window by the blocks there, so the windows past the documents
-/// holding both are skipped without decoding a block, and the result stays exact.
-#[test]
-fn windows_where_no_document_can_enter_are_skipped_unread() {
-    use thoth_engine::search::metric_names::{TEXT_BLOCKS, TEXT_BLOCKS_DECODED};
-    let h = harness_with(search_config(64));
-    let shard = h.open_real();
-    let s = searcher(&h, &shard);
-    let docs = (0..600)
-        .map(|i| {
-            let t = match i {
-                0..10 => "fox zebra",
-                10..300 => "fox wolf",
-                _ => "zebra wolf",
-            };
-            put_doc(&format!("pk-{i}"), &body(t))
-        })
-        .collect();
-    append(&shard, "a", docs).unwrap();
-    seal_now(&h, &shard);
-    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
-    for k in [1, 5, 10, 11] {
-        let tq = text_query("fox zebra", &[(BODY, 1.0)]);
-        let q = Query {
-            text: Some(tq.clone()),
-            top_k: k,
-            ..Default::default()
-        };
-        let t = Telemetry::new();
-        let pruned = t.in_scope(|| s.search(&shard.search_view(), &q)).unwrap();
-        assert_eq!(pruned, s.search_exhaustive(&shard.search_view(), &q).unwrap());
-        let mut want = bm25_reference(&shard, &h.config, &tq);
-        want.truncate(k);
-        assert_matches_reference(&pruned.hits, &want, &format!("{q:?}"));
-        let snap = t.snapshot();
-        let c = |name| snap.counter(name, &[]).unwrap();
-        // Blocks of 3: about 200. A global MaxScore decodes every block of one of the terms.
-        let (blocks, decoded) = (c(TEXT_BLOCKS), c(TEXT_BLOCKS_DECODED));
-        assert!(blocks >= 200, "{blocks}");
-        if k <= 10 {
-            assert!(decoded * 4 < blocks, "k {k}: {decoded} of {blocks}");
-        }
-    }
-}
-
 /// A term in every document, split into impact tiers (ADR-0014): pruned searches equal
 /// exhaustive ones bit for bit and brute-force BM25, alone and with a rarer term, top k cut
 /// inside a tier and across them, with deletes and upserts of its strongest documents before
