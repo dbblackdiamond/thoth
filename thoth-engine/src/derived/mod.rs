@@ -1547,13 +1547,7 @@ const FED_BATCHES: u64 = FED_QUEUE as u64 + 2;
 
 /// A Put's bytes held in memory, as batches count them.
 fn put_bytes(put: &Put) -> usize {
-    put.pk.len()
-        + put.payload.len()
-        + put
-            .vectors
-            .iter()
-            .map(|v| 4 * v.values.len())
-            .sum::<usize>()
+    put.pk.len() + put.record_bytes()
 }
 
 /// Hands a Segment's Puts to its builds: inline to some, batched to the threads of others.

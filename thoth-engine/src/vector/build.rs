@@ -396,10 +396,7 @@ mod tests {
             };
             let put = Put {
                 pk: vec![],
-                vectors: vec![InlineVector {
-                    field_id: 9,
-                    values,
-                }],
+                vectors: vec![InlineVector::f32(9, values)],
                 payload_encoding: PayloadEncoding::Cbor,
                 payload: vec![0xa0],
             };
@@ -518,10 +515,7 @@ mod tests {
         let failure = (0..100_000u32).find_map(|i| {
             let put = Put {
                 pk: vec![],
-                vectors: vec![InlineVector {
-                    field_id: 9,
-                    values: vec![(i % nlist) as f32],
-                }],
+                vectors: vec![InlineVector::f32(9, vec![(i % nlist) as f32])],
                 payload_encoding: PayloadEncoding::Cbor,
                 payload: vec![0xa0],
             };

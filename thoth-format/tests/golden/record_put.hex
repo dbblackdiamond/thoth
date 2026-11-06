@@ -1,12 +1,14 @@
 # Log frame: Put. Body is the canonical record: pk | inline vectors | payload_encoding | payload
-2b 00 00 00                # frame len u32 = 43
-93 b5 24 0b                # len_crc32c over the 4 len bytes = 0x0b24b593
-77 5b 20 54                # body crc32c over tag..body = 0x54205b77
+30 00 00 00                # frame len u32 = 48
+71 ee 26 76                # len_crc32c over the 4 len bytes = 0x7626ee71
+0b bf 29 48                # body crc32c over tag..body = 0x4829bf0b
 02                         # tag = Put
 e9 03 00 00 00 00 00 00    # seq u64 = 1001 (the DocKey's put_seq)
 05 00  64 6f 63 2d 31      # pk: len u16 = 5, "doc-1"
 01                         # vector_count u8 = 1
 02 00                      # vector field_id u16 = 2
+01                         # element u8 = 1 (f32)
+01 00 00 00                # rows u32 = 1 (a single vector)
 02 00 00 00                # dims u32 = 2
 00 00 80 3f  00 00 00 bf   # f32 values 1.0, -0.5
 01                         # payload_encoding u8 = 1 (CBOR)

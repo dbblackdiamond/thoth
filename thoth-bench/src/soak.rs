@@ -718,10 +718,7 @@ impl Soak<'_> {
         let (payload, values) = self.content(doc, version);
         RecordBody::Put(Put {
             pk: pk(doc),
-            vectors: vec![InlineVector {
-                field_id: VECTOR_FIELD,
-                values,
-            }],
+            vectors: vec![InlineVector::f32(VECTOR_FIELD, values)],
             payload_encoding: PayloadEncoding::Cbor,
             payload,
         })
@@ -731,7 +728,7 @@ impl Soak<'_> {
         let (payload, values) = self.content(doc, version);
         r.pk == pk(doc)
             && r.payload == payload
-            && matches!(&r.vectors[..], [v] if v.field_id == VECTOR_FIELD && v.values == values)
+            && r.vectors == [InlineVector::f32(VECTOR_FIELD, values)]
     }
 
     fn get(&self, doc: u64) -> Result<Option<Revision>, String> {

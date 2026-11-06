@@ -438,7 +438,7 @@ fn a_shard_has_at_most_4096_active_fields_and_an_orphaned_one_frees_its_slot() {
 fn ingest_refuses_vectors_a_registered_vector_definition_would_skip() {
     let h = harness();
     let shard = h.open_real();
-    let v = |field_id, values: Vec<f32>| InlineVector { field_id, values };
+    let v = InlineVector::f32;
     let one = |pk: &str, vectors| put_doc(pk, &[], vectors);
     // Unregistered: anything goes, as before.
     append(&shard, "free", vec![one("a", vec![v(DENSE, vec![1.0; 3])])]).unwrap();
@@ -448,6 +448,10 @@ fn ingest_refuses_vectors_a_registered_vector_definition_would_skip() {
     let committed = shard.committed_seq();
     for (what, vectors) in [
         ("other dims", vec![v(DENSE, vec![1.0; 3])]),
+        (
+            "two rows of the right dims",
+            vec![InlineVector::f32_rows(DENSE, 2, 4, vec![1.0; 8])],
+        ),
         ("NaN", vec![v(DENSE, vec![1.0, f32::NAN, 0.0, 0.0])]),
         (
             "infinite",
@@ -525,10 +529,7 @@ fn a_registered_vector_definition_is_built_by_the_deriver_and_backfilled() {
                 put_doc(
                     &format!("v-{r}-{i}"),
                     &[],
-                    vec![InlineVector {
-                        field_id: DENSE,
-                        values,
-                    }],
+                    vec![InlineVector::f32(DENSE, values)],
                 )
             })
             .collect();
@@ -858,10 +859,7 @@ fn a_retry_of_a_batch_committed_before_a_vector_registration_gets_its_ack() {
         vec![put_doc(
             pk,
             &[],
-            vec![InlineVector {
-                field_id: DENSE,
-                values: vec![1.0; 3],
-            }],
+            vec![InlineVector::f32(DENSE, vec![1.0; 3])],
         )]
     };
     let first = append(&shard, "op-retry", batch("k")).unwrap();
@@ -877,10 +875,7 @@ fn a_retry_of_a_batch_committed_before_a_vector_registration_gets_its_ack() {
     let fixed = vec![put_doc(
         "j",
         &[],
-        vec![InlineVector {
-            field_id: DENSE,
-            values: vec![1.0; 4],
-        }],
+        vec![InlineVector::f32(DENSE, vec![1.0; 4])],
     )];
     append(&shard, "op-new", fixed).unwrap();
 }
@@ -914,10 +909,7 @@ fn an_unbuildable_vector_definition_is_refused_or_skipped() {
                 put_doc(
                     &format!("v{i}"),
                     &[],
-                    vec![InlineVector {
-                        field_id: DENSE,
-                        values: vec![i as f32; 4],
-                    }],
+                    vec![InlineVector::f32(DENSE, vec![i as f32; 4])],
                 )
             })
             .collect(),

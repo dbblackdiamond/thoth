@@ -16,8 +16,10 @@ fn doc_key() -> impl Strategy<Value = DocKey> {
 }
 
 fn body() -> impl Strategy<Value = RecordBody> {
-    let vector = (any::<u16>(), prop::collection::vec(-1e6f32..1e6, 0..64))
-        .prop_map(|(field_id, values)| InlineVector { field_id, values });
+    let vector = (any::<u16>(), 1..=4u32, 0..32u32).prop_flat_map(|(field_id, rows, dims)| {
+        prop::collection::vec(-1e6f32..1e6, (rows * dims) as usize)
+            .prop_map(move |values| InlineVector::f32_rows(field_id, rows, dims, values))
+    });
     prop_oneof![
         (bytes(128), 0..=10_000u32, any::<[u8; 32]>()).prop_map(
             |(op_id, expected_count, payload_hash)| {

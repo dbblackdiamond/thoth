@@ -20,6 +20,10 @@ pub const MAX_ACTIVE_FIELDS: usize = 4_096;
 pub const MAX_VECTOR_FIELDS_PER_RECORD: usize = 16;
 /// Dimensions per vector.
 pub const MAX_VECTOR_DIMS: usize = 16_384;
+/// Rows per inline vector: 1 for a single vector, one per token for a multi-vector field.
+/// BERT-style encoders stop at 512 tokens; 512 rows of 128 f32 fill one 256 KiB block
+/// (ADR-0013).
+pub const MAX_VECTOR_ROWS: usize = 512;
 /// Compression block target, lower bound (uncompressed bytes).
 pub const BLOCK_TARGET_MIN_BYTES: usize = 64 * KIB;
 /// Compression block target, upper bound (uncompressed bytes).
