@@ -8,7 +8,8 @@ slice is ordered by language.
 
 Writes to OUT:
 - base.fbin: the first ROWS rows. Header u32 rows, u32 dims (little-endian), then rows x dims f32.
-- queries.fbin: QUERIES rows sampled (seed 0) from the first file after the base, held out.
+- queries.fbin: QUERIES rows sampled (seed 0) from file QUERY_FILE of the first language, which
+  the base skips: the 10M English slice and a 100M multi-language one share base prefix and queries.
 - progress.txt: one line per converted parquet file, "<path> <rows>", so a rerun resumes.
 Each parquet file is downloaded to OUT/parquet/, converted, then deleted: peak disk use is the
 output plus one ~210 MB file. 10M rows take 41 GB.
@@ -18,7 +19,7 @@ Ground truth is computed by thoth-bench afterwards (examples/vector_truth.rs).
 Usage, with pyarrow and numpy in a venv outside the repository:
   python3 -I -m venv OUT/venv && OUT/venv/bin/pip install pyarrow numpy
   OUT/venv/bin/python -I thoth-bench/scripts/fetch-cohere-wiki.py OUT [ROWS] [LANGS] [MAX_FILES]
-ROWS defaults to 10000000, LANGS to "en" (comma-separated, e.g. "en,de,fr" for 100M), and
+ROWS defaults to 10000000, LANGS to "en" (comma-separated, e.g. "en,de,fr,es,it" for 100M), and
 MAX_FILES bounds one run (default: no bound); rerun to continue.
 """
 import json
@@ -33,6 +34,8 @@ import pyarrow.parquet as pq
 REPO = "CohereLabs/wikipedia-2023-11-embed-multilingual-v3"
 DIMS = 1024
 QUERIES = 1000
+# The first language's file held out for queries: file 0100, the one after the 10M English slice.
+QUERY_FILE = 100
 
 
 def files(lang):
@@ -82,7 +85,8 @@ def main():
         f.truncate(8 + rows * DIMS * 4)
         header(f, rows)
         listing = [p for lang in langs for p in files(lang)]
-        rest = [p for p in listing if p not in done]
+        held = files(langs[0])[QUERY_FILE]
+        rest = [p for p in listing if p not in done and p != held]
         for path in rest:
             if rows >= want:
                 break
@@ -106,11 +110,9 @@ def main():
             print(f"{path}: {len(e)} rows, {rows} in all, norm {norms.min():.4f}..{norms.max():.4f}")
     qfile = os.path.join(out, "queries.fbin")
     if rows >= want and not os.path.exists(qfile):
-        # shortcut: queries come from one file (one language), when a slice spans several
+        # shortcut: queries come from one file of the first language, when a slice spans several
         # languages, sample them across the languages instead.
-        used = {line.split()[0] for line in open(progress)}
-        after = [p for p in listing if p not in used]
-        local = fetch(after[0], out)
+        local = fetch(held, out)
         e = embeddings(local)
         pick = np.sort(np.random.default_rng(0).choice(len(e), QUERIES, replace=False))
         with open(qfile + ".part", "wb") as q:
@@ -118,7 +120,7 @@ def main():
             q.write(e[pick].tobytes())
         os.replace(qfile + ".part", qfile)
         os.remove(local)
-        print(f"queries: {QUERIES} rows of {after[0]}")
+        print(f"queries: {QUERIES} rows of {held}")
 
 
 if __name__ == "__main__":
