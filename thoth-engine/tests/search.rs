@@ -1756,7 +1756,8 @@ fn text_counters_report_blocks_decoded_of_blocks_held_and_documents_scored() {
 }
 
 /// A term in every document, split into impact tiers (ADR-0014): pruned searches equal
-/// exhaustive ones bit for bit and brute-force BM25, alone and with a rarer term, top k cut
+/// exhaustive ones bit for bit and brute-force BM25, alone, with a rarer term and in a long
+/// question of tiered terms, top k cut
 /// inside a tier and across them, with deletes and upserts of its strongest documents before
 /// and after they are indexed, a filter, several Segments and merges; and a top k from the
 /// strongest tier decodes a fraction of the term's blocks.
@@ -1801,6 +1802,9 @@ fn tiered_postings_keep_pruned_searches_exact() {
                 ("fox", 40, true),
                 ("fox zebra", 5, false),
                 ("fox zebra", 3, true),
+                // Long questions: many tiered clauses, most of them non-essential.
+                ("fox w1 w4 w9 w12 w15 zebra", 5, false),
+                ("fox w1 w4 w9 w12 w15 zebra", 40, true),
             ] {
                 let tq = text_query(text, &[(BODY, 1.0)]);
                 let f = filter.then(|| Filter::Eq {
