@@ -2010,11 +2010,12 @@ fn training_waits_its_turn_for_the_pool_instead_of_backing_off() {
     release.join().unwrap();
 }
 
-/// Rerank reads each candidate's frame alone where its block is not cached, on
-/// `vector.rerank_threads` threads, and answers exactly as block reads do: from a cold cache,
-/// from the frames it cached, from blocks `get` cached, and with the first Pack compacted into a
-/// blocked one (read whole, as before), at 1, 3 and 16 threads. A cold search reads about a
-/// frame per candidate: the 120 candidates' blocks would be every Pack's bytes.
+/// Rerank reads each candidate's frame alone where its block is not cached, on the caller and
+/// the Engine's rerank readers (one per searching core), and answers exactly as block reads do:
+/// from a cold cache, from the frames it cached, from blocks `get` cached, and with the first
+/// Pack compacted into a blocked one (read whole, as before), at 1, 3 and 16 readers. A cold
+/// search reads about a frame per candidate: the 120 candidates' blocks would be every Pack's
+/// bytes.
 #[test]
 fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_reads_do() {
     let mut h = harness_with(vector_config(8, 8, 2));
@@ -2045,9 +2046,9 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
             shard.compact_packs(&[first]).unwrap();
             assert_ne!(shard.packs()[0].pack_id, first);
         }
-        for threads in [1, 3, 16] {
-            h.config.vector.rerank_threads = threads;
-            let at = format!("{threads} threads, compacted {compacted}");
+        for readers in [1, 3, 16] {
+            h.config.cpu.max_searching_cores = readers;
+            let at = format!("{readers} readers, compacted {compacted}");
             let run = |shard: &Shard, queries: &[Vec<f32>]| {
                 let index = VectorIndex::open(shard, vdef(DEF, VEC), &h.config).unwrap();
                 let view = shard.search_view();

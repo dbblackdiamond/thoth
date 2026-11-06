@@ -15,6 +15,7 @@ fn threads_are_grouped_by_name_even_when_linux_truncates_it() {
     assert_eq!(group_of("thoth-visibilit"), group("visibility"));
     assert_eq!(group_of("thoth-log-12"), group("log"));
     assert_eq!(group_of("soak-searcher-1"), group("searcher"));
+    assert_eq!(group_of("thoth-rerank-11"), group("searcher"));
     assert_eq!(group_of("fjall:worker"), group("fjall"));
     assert_eq!(group_of(""), group("other"));
     assert_eq!(group_of("tokio-runtime-worker"), group("other"));
