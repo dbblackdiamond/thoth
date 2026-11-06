@@ -104,7 +104,7 @@ fn record(m: &Mutation) -> RecordBody {
             let vectors = [(DENSE, dense), (SPARSE, sparse)]
                 .into_iter()
                 .filter_map(|(field_id, v)| {
-                    v.clone().map(|values| InlineVector { field_id, values })
+                    v.clone().map(|values| InlineVector::f32(field_id, values))
                 })
                 .collect();
             RecordBody::Put(Put {
@@ -1031,10 +1031,7 @@ fn a_put_committed_before_payload_validation_projects_nothing_and_is_counted() {
     // Stands in for a Put committed before ds2.25, when ingest did not validate payloads.
     let old = RecordBody::Put(Put {
         pk: b"old".to_vec(),
-        vectors: vec![InlineVector {
-            field_id: DENSE,
-            values: vec![1.0; 4],
-        }],
+        vectors: vec![InlineVector::f32(DENSE, vec![1.0; 4])],
         payload_encoding: PayloadEncoding::Cbor,
         payload: vec![0xff, 0x00],
     });

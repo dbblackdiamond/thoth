@@ -23,6 +23,10 @@ pub enum FormatError {
     TooManyVectors { count: usize },
     #[error("vector of {dims} dimensions exceeds the limit")]
     VectorTooLarge { dims: usize },
+    #[error("vector of {rows} rows: rows must be 1 to the limit")]
+    VectorRowsOutOfRange { rows: usize },
+    #[error("unknown vector element type {0:#04x}")]
+    UnknownVectorElement(u8),
     #[error("op id of {len} bytes exceeds the limit")]
     OpIdTooLarge { len: usize },
     #[error("block of {len} bytes exceeds the limit")]

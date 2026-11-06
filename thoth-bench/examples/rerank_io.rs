@@ -138,10 +138,7 @@ fn build(dir: &Path, docs: u64) {
                 let body = data.text(&mut x, 1000);
                 RecordBody::Put(Put {
                     pk: format!("doc-{d:010}").into_bytes(),
-                    vectors: vec![InlineVector {
-                        field_id: 4,
-                        values: data.vector(&mut x),
-                    }],
+                    vectors: vec![InlineVector::f32(4, data.vector(&mut x))],
                     payload_encoding: thoth_format::PayloadEncoding::Cbor,
                     payload: encode_payload(&[(1, ciborium::Value::Text(body))]),
                 })

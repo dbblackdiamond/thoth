@@ -486,9 +486,11 @@ fn prepare(
         if let RecordBody::Put(p) = m {
             for v in &p.vectors {
                 for &(_, dims) in vector_rules.iter().filter(|(f, _)| *f == v.field_id) {
-                    let reason = if v.values.len() != dims as usize {
-                        format!("{} dimensions, not {dims}", v.values.len())
-                    } else if !v.values.iter().all(|x| x.is_finite()) {
+                    let reason = if v.rows() != 1 {
+                        format!("{} rows, not 1", v.rows())
+                    } else if v.dims() != dims as usize {
+                        format!("{} dimensions, not {dims}", v.dims())
+                    } else if !v.row(0).iter().all(|x| x.is_finite()) {
                         "a value that is not finite".into()
                     } else {
                         continue;

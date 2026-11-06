@@ -63,10 +63,7 @@ fn vdef(metric: Metric) -> VectorDefinition {
 fn doc(i: u32, v: &[f32], tag: &str) -> RecordBody {
     RecordBody::Put(Put {
         pk: format!("pk-{i}").into_bytes(),
-        vectors: vec![InlineVector {
-            field_id: DENSE,
-            values: v.to_vec(),
-        }],
+        vectors: vec![InlineVector::f32(DENSE, v.to_vec())],
         payload_encoding: PayloadEncoding::Cbor,
         payload: encode_payload(&[
             (BODY, Value::Text(format!("fox {}", i % 5))),

@@ -1018,10 +1018,10 @@ fn indexed_shard(m: &Multi, engine: &Engine, id: u32) -> (Shard, Searcher, Vecto
                 let n = b * 10 + i;
                 RecordBody::Put(Put {
                     pk: format!("doc-{n}").into_bytes(),
-                    vectors: vec![InlineVector {
-                        field_id: common::derived::DENSE,
-                        values: vec![(n % 2) as f32 * 10.0, n as f32 / 40.0, 1.0, 0.0],
-                    }],
+                    vectors: vec![InlineVector::f32(
+                        common::derived::DENSE,
+                        vec![(n % 2) as f32 * 10.0, n as f32 / 40.0, 1.0, 0.0],
+                    )],
                     payload_encoding: PayloadEncoding::Cbor,
                     payload: encode_payload(&[(
                         0,
