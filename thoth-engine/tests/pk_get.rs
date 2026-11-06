@@ -23,10 +23,7 @@ fn sealing_config() -> EngineConfig {
 fn put_vec(pk: &str, payload: &[u8], v: f32) -> RecordBody {
     RecordBody::Put(Put {
         pk: pk.as_bytes().to_vec(),
-        vectors: vec![InlineVector {
-            field_id: 9,
-            values: vec![v, -v, 0.5],
-        }],
+        vectors: vec![InlineVector::f32(9, vec![v, -v, 0.5])],
         payload_encoding: PayloadEncoding::Cbor,
         payload: cbor_payload(payload),
     })
@@ -61,10 +58,7 @@ fn an_acknowledged_put_is_immediately_readable() {
     assert_eq!(rev.payload, cbor_payload(b"payload-a"));
     assert_eq!(
         rev.vectors,
-        vec![InlineVector {
-            field_id: 9,
-            values: vec![2.0, -2.0, 0.5]
-        }]
+        vec![InlineVector::f32(9, vec![2.0, -2.0, 0.5])]
     );
     assert_eq!(get(&shard, "z").unwrap().payload, cbor_payload(b"zz"));
 }

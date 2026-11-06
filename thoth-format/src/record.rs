@@ -7,7 +7,7 @@
 use crate::codec::Reader;
 use crate::limits::{
     FRAME_HEADER_BYTES, MAX_BATCH_RECORDS, MAX_FRAME_BYTES, MAX_OP_ID_BYTES, MAX_PK_BYTES,
-    MAX_RECORD_BYTES, MAX_VECTOR_DIMS, MAX_VECTOR_FIELDS_PER_RECORD,
+    MAX_RECORD_BYTES, MAX_VECTOR_DIMS, MAX_VECTOR_FIELDS_PER_RECORD, MAX_VECTOR_ROWS,
 };
 use crate::{DocKey, FormatError};
 
@@ -47,12 +47,70 @@ pub struct Put {
     pub payload: Vec<u8>,
 }
 
-/// An inline vector: `field_id u16 | dims u32 | dims × f32`. Kept outside the payload so a
-/// reader takes it from the record without decoding CBOR.
+/// An inline vector: `field_id u16 | element u8 | rows u32 | dims u32 | rows × dims values`,
+/// row-major (ADR-0013). A single vector is one row; element 1 (f32) is the only one accepted.
+/// Kept outside the payload so a reader takes it from the record without decoding CBOR.
+/// Readers go through [`Self::rows`], [`Self::dims`] and [`Self::row`], so another element
+/// type changes only the decode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InlineVector {
     pub field_id: u16,
-    pub values: Vec<f32>,
+    rows: u32,
+    dims: u32,
+    values: Vec<f32>,
+}
+
+/// The `element` byte of f32 values. 0 is never valid; 2 (f16) and 3 (int8) are reserved.
+const ELEMENT_F32: u8 = 1;
+const F32_BYTES: usize = 4;
+
+impl InlineVector {
+    /// A single f32 vector: one row of `values.len()` dims.
+    pub fn f32(field_id: u16, values: Vec<f32>) -> Self {
+        // Over u32::MAX values is far past MAX_VECTOR_DIMS, so encoding refuses it.
+        let dims = u32::try_from(values.len()).unwrap_or(u32::MAX);
+        Self {
+            field_id,
+            rows: 1,
+            dims,
+            values,
+        }
+    }
+
+    /// `rows` f32 rows of `dims` values each, row-major. Panics unless `values` holds exactly
+    /// `rows × dims` values.
+    pub fn f32_rows(field_id: u16, rows: u32, dims: u32, values: Vec<f32>) -> Self {
+        assert_eq!(
+            values.len() as u64,
+            u64::from(rows) * u64::from(dims),
+            "values must be rows × dims"
+        );
+        Self {
+            field_id,
+            rows,
+            dims,
+            values,
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows as usize
+    }
+
+    pub fn dims(&self) -> usize {
+        self.dims as usize
+    }
+
+    /// Row `i`'s `dims()` values. Panics if `i >= rows()`.
+    pub fn row(&self, i: usize) -> &[f32] {
+        assert!(i < self.rows(), "row {i} of {}", self.rows);
+        &self.values[i * self.dims()..(i + 1) * self.dims()]
+    }
+
+    /// Bytes of its values: element width × rows × dims.
+    fn value_bytes(&self) -> usize {
+        F32_BYTES * self.rows() * self.dims()
+    }
 }
 
 /// The `payload_encoding` byte. A new encoding is an additive variant, not a format break.
@@ -193,7 +251,7 @@ impl Put {
             + self
                 .vectors
                 .iter()
-                .map(|v| v.values.len() * 4)
+                .map(InlineVector::value_bytes)
                 .sum::<usize>()
     }
 
@@ -204,14 +262,8 @@ impl Put {
                 count: self.vectors.len(),
             });
         }
-        if let Some(v) = self
-            .vectors
-            .iter()
-            .find(|v| v.values.len() > MAX_VECTOR_DIMS)
-        {
-            return Err(FormatError::VectorTooLarge {
-                dims: v.values.len(),
-            });
+        for v in &self.vectors {
+            check_vector_shape(v.rows(), v.dims())?;
         }
         if self.record_bytes() > MAX_RECORD_BYTES {
             return Err(FormatError::RecordTooLarge {
@@ -220,6 +272,16 @@ impl Put {
         }
         Ok(())
     }
+}
+
+fn check_vector_shape(rows: usize, dims: usize) -> Result<(), FormatError> {
+    if rows == 0 || rows > MAX_VECTOR_ROWS {
+        return Err(FormatError::VectorRowsOutOfRange { rows });
+    }
+    if dims > MAX_VECTOR_DIMS {
+        return Err(FormatError::VectorTooLarge { dims });
+    }
+    Ok(())
 }
 
 fn check_pk(len: usize) -> Result<(), FormatError> {
@@ -298,7 +360,9 @@ impl LogRecord {
                 out.push(p.vectors.len() as u8);
                 for v in &p.vectors {
                     out.extend_from_slice(&v.field_id.to_le_bytes());
-                    out.extend_from_slice(&(v.values.len() as u32).to_le_bytes());
+                    out.push(ELEMENT_F32);
+                    out.extend_from_slice(&v.rows.to_le_bytes());
+                    out.extend_from_slice(&v.dims.to_le_bytes());
                     v.values
                         .iter()
                         .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
@@ -482,16 +546,24 @@ fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {
     let mut vectors = Vec::with_capacity(count);
     for _ in 0..count {
         let field_id = r.u16()?;
-        let dims = r.u32()? as usize;
-        if dims > MAX_VECTOR_DIMS {
-            return Err(FormatError::VectorTooLarge { dims });
+        let element = r.u8()?;
+        if element != ELEMENT_F32 {
+            return Err(FormatError::UnknownVectorElement(element));
         }
-        let raw = r.bytes(dims * 4)?;
+        let (rows, dims) = (r.u32()?, r.u32()?);
+        // Both bounded before sizing the read: at most 512 × 16,384 values.
+        check_vector_shape(rows as usize, dims as usize)?;
+        let raw = r.bytes(rows as usize * dims as usize * F32_BYTES)?;
         let values = raw
-            .chunks_exact(4)
+            .chunks_exact(F32_BYTES)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        vectors.push(InlineVector { field_id, values });
+        vectors.push(InlineVector {
+            field_id,
+            rows,
+            dims,
+            values,
+        });
     }
     let payload_encoding = match r.u8()? {
         1 => PayloadEncoding::Cbor,

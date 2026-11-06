@@ -967,10 +967,7 @@ fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_build
                         unreachable!()
                     };
                     let v = [(d % 13) as f32, (d % 5) as f32, 1.0, -(d as f32) / 50.0];
-                    p.vectors = vec![thoth_format::InlineVector {
-                        field_id: DENSE,
-                        values: v.to_vec(),
-                    }];
+                    p.vectors = vec![thoth_format::InlineVector::f32(DENSE, v.to_vec())];
                     RecordBody::Put(p)
                 })
                 .collect();
@@ -1458,10 +1455,10 @@ fn hybrid_results_are_rrf_over_the_clauses_lists_from_one_view() {
         .map(|i| {
             RecordBody::Put(Put {
                 pk: format!("pk-{i}").into_bytes(),
-                vectors: vec![InlineVector {
-                    field_id: DENSE,
-                    values: vec![i as f32, (i % 7) as f32, 1.0, -(i as f32) / 3.0],
-                }],
+                vectors: vec![InlineVector::f32(
+                    DENSE,
+                    vec![i as f32, (i % 7) as f32, 1.0, -(i as f32) / 3.0],
+                )],
                 payload_encoding: PayloadEncoding::Cbor,
                 payload: encode_payload(&[
                     (
@@ -1535,10 +1532,7 @@ fn hybrid_results_are_rrf_over_the_clauses_lists_from_one_view() {
 fn vector_doc(i: u32, v: [f32; 4], text: &str, tag: &str) -> RecordBody {
     RecordBody::Put(Put {
         pk: format!("pk-{i}").into_bytes(),
-        vectors: vec![thoth_format::InlineVector {
-            field_id: DENSE,
-            values: v.to_vec(),
-        }],
+        vectors: vec![thoth_format::InlineVector::f32(DENSE, v.to_vec())],
         payload_encoding: PayloadEncoding::Cbor,
         payload: encode_payload(&[
             (BODY, Value::Text(text.into())),

@@ -1,7 +1,8 @@
 //! On-disk format of the thoth canonical store.
 //!
 //! Everything is little-endian with fixed widths. Every layout here is pinned by a byte-exact
-//! fixture under `tests/golden/`; changing a layout means bumping [`FORMAT_VERSION`].
+//! fixture under `tests/golden/`; once the format is declared stable, changing a layout means
+//! bumping [`FORMAT_VERSION`] (before that, layouts change within version 1: INVARIANTS F2).
 
 mod coarse;
 mod codec;

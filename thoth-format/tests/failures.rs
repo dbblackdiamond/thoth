@@ -260,10 +260,7 @@ fn an_oversize_record_is_refused_on_encode_and_decode() {
     assert!(encode(&at_limit).is_ok(), "the limit itself is legal");
     let over = put_with(
         b"k".to_vec(),
-        vec![InlineVector {
-            field_id: 1,
-            values: vec![0.0],
-        }],
+        vec![InlineVector::f32(1, vec![0.0])],
         vec![0; MAX_RECORD_BYTES],
     );
     assert_eq!(
@@ -273,8 +270,11 @@ fn an_oversize_record_is_refused_on_encode_and_decode() {
         }
     );
 
-    // The same record forged past the encoder: pk "k", one 1-dim vector, CBOR, max payload.
-    let mut body = vec![1, 0, b'k', 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+    // The same record forged past the encoder: pk "k", one f32 vector of 1 row and 1 dim, CBOR,
+    // max payload.
+    let mut body = vec![
+        1, 0, b'k', 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1,
+    ];
     body.extend_from_slice(&(MAX_RECORD_BYTES as u32).to_le_bytes());
     body.resize(body.len() + MAX_RECORD_BYTES, 0);
     let frame = forge_frame(0x02, 1, &body);
@@ -297,10 +297,7 @@ fn a_failed_encode_leaves_the_output_buffer_untouched() {
 
 #[test]
 fn too_many_vector_fields_are_refused() {
-    let v = InlineVector {
-        field_id: 1,
-        values: vec![0.5],
-    };
+    let v = InlineVector::f32(1, vec![0.5]);
     let over = put_with(
         b"k".to_vec(),
         vec![v; MAX_VECTOR_FIELDS_PER_RECORD + 1],
@@ -321,31 +318,62 @@ fn too_many_vector_fields_are_refused() {
 fn a_vector_with_too_many_dimensions_is_refused() {
     let at_limit = put_with(
         b"k".to_vec(),
-        vec![InlineVector {
-            field_id: 1,
-            values: vec![0.0; MAX_VECTOR_DIMS],
-        }],
+        vec![InlineVector::f32(1, vec![0.0; MAX_VECTOR_DIMS])],
         vec![],
     );
     assert!(encode(&at_limit).is_ok());
     let over = put_with(
         b"k".to_vec(),
-        vec![InlineVector {
-            field_id: 1,
-            values: vec![0.0; MAX_VECTOR_DIMS + 1],
-        }],
+        vec![InlineVector::f32(1, vec![0.0; MAX_VECTOR_DIMS + 1])],
         vec![],
     );
     assert_eq!(
         encode(&over).unwrap_err(),
         FormatError::VectorTooLarge { dims: 16_385 }
     );
-    let mut body = vec![1, 0, b'k', 1, 1, 0];
+    // pk "k", one vector: field 1, f32, 1 row, then the dims.
+    let mut body = vec![1, 0, b'k', 1, 1, 0, 1, 1, 0, 0, 0];
     body.extend_from_slice(&(MAX_VECTOR_DIMS as u32 + 1).to_le_bytes());
     assert_eq!(
         LogRecord::decode(&forge_frame(0x02, 1, &body)).unwrap_err(),
         FormatError::VectorTooLarge { dims: 16_385 }
     );
+}
+
+#[test]
+fn a_vector_of_no_rows_or_too_many_is_refused() {
+    let rows = |rows: u32| {
+        put_with(
+            b"k".to_vec(),
+            vec![InlineVector::f32_rows(1, rows, 1, vec![0.0; rows as usize])],
+            vec![],
+        )
+    };
+    assert!(encode(&rows(MAX_VECTOR_ROWS as u32)).is_ok());
+    for n in [0, MAX_VECTOR_ROWS as u32 + 1] {
+        let error = FormatError::VectorRowsOutOfRange { rows: n as usize };
+        assert_eq!(encode(&rows(n)).unwrap_err(), error);
+        // pk "k", one vector: field 1, f32, `n` rows, then 1 dim; refused before its values.
+        let mut body = vec![1, 0, b'k', 1, 1, 0, 1];
+        body.extend_from_slice(&n.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            LogRecord::decode(&forge_frame(0x02, 1, &body)).unwrap_err(),
+            error
+        );
+    }
+}
+
+#[test]
+fn an_unknown_vector_element_is_refused() {
+    // 0 is never valid, 2 (f16) is reserved; a pre-ADR-0013 Put of 1024 dims reads as element 0.
+    for element in [0, 2, 0xff] {
+        let body = [1, 0, b'k', 1, 1, 0, element, 1, 0, 0, 0, 1, 0, 0, 0];
+        assert_eq!(
+            LogRecord::decode(&forge_frame(0x02, 1, &body)).unwrap_err(),
+            FormatError::UnknownVectorElement(element)
+        );
+    }
 }
 
 #[test]
