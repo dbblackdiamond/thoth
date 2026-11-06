@@ -1,6 +1,6 @@
 //! Query execution over the Segments of one pinned manifest: filters to per-Segment ordinal
-//! bitmaps, then the BM25 clause by block-max WAND, Segment by Segment in DocKey order into
-//! one top-k heap.
+//! bitmaps, then the BM25 clause by MaxScore over the terms' impact tiers (ADR-0014), Segment
+//! by Segment in DocKey order into one top-k heap.
 use super::build::{EQUALITY_FILE, NUMERIC_FILE, TEXT_FILE};
 use super::read::{corrupt, Expected, IndexFile};
 use super::{
@@ -16,13 +16,14 @@ use std::collections::BinaryHeap;
 use std::ops::Bound;
 use std::sync::Arc;
 use thoth_format::{
-    block_postings, decode_bitmap, decode_numeric_block, decode_postings_block, decode_skip_table,
-    skip_table_bytes, DocKey, FileHeader, FileKind, Number, Posting, SkipEntry, TermEntry,
+    block_postings, decode_bitmap, decode_numeric_block, decode_postings_block, decode_tiers,
+    tail_len, tail_read_len, DocKey, FileHeader, FileKind, Number, Posting, SkipEntry, TermEntry,
+    Tier,
 };
 
 /// An exhausted cursor's document: above every ordinal (Rowsets hold at most 64 Mi).
 const DONE: u32 = u32::MAX;
-/// Block-max bounds are inflated by this factor so float rounding never prunes a document
+/// Tier and block bounds are inflated by this factor so float rounding never prunes a document
 /// whose exact score reaches the threshold.
 const BOUND_SLACK: f64 = 1.0 + 1e-9;
 
@@ -524,7 +525,7 @@ impl Searcher {
                 (fields[*fi].1 * f64::from(*qtf) * idf, Bm25 { k1, b, avgdl })
             })
             .collect();
-        // Pass 2: WAND Segment by Segment, in DocKey order, into one heap.
+        // Pass 2: MaxScore Segment by Segment, in DocKey order, into one heap.
         let (mut blocks, mut decoded, mut scored) = (0u64, 0u64, 0u64);
         for (si, (seg, opened)) in segments.iter().zip(&opened).enumerate() {
             let Some((files, entries)) = opened else {
@@ -533,18 +534,16 @@ impl Searcher {
             let mut cursors = Vec::new();
             for (c, e) in entries.iter().enumerate() {
                 if let Some(e) = e {
-                    let (weight, bm25) = weights[c];
-                    cursors.push(Cursor::new(
-                        &files[clauses[c].0],
-                        *e,
-                        seg.len,
-                        weight,
-                        bm25,
-                    )?);
+                    let file = &files[clauses[c].0];
+                    for tier in tiers(file, e, seg.len)? {
+                        let (weight, bm25) = weights[c];
+                        cursors.push(Cursor::new(file, c, e.offset, tier, weight, bm25));
+                    }
                 }
             }
             let filter = filters.map(|f| &f[si]);
-            scored += wand(&mut cursors, filter, prune, top, |o, score, top| {
+            let n = clauses.len();
+            scored += maxscore(&mut cursors, n, filter, prune, top, |o, score, top| {
                 let key = seg.rowset.doc_key(o)?;
                 if view.is_current(key)? {
                     top.push(Hit {
@@ -706,34 +705,57 @@ impl TopK {
 }
 
 #[derive(Clone, Copy)]
-struct Bm25 {
-    k1: f64,
-    b: f64,
-    avgdl: f64,
+pub(super) struct Bm25 {
+    pub(super) k1: f64,
+    pub(super) b: f64,
+    pub(super) avgdl: f64,
 }
 
 impl Bm25 {
-    fn tf_part(&self, tf: u32, len: u32) -> f64 {
+    pub(super) fn tf_part(&self, tf: u32, len: u32) -> f64 {
         let tf = f64::from(tf);
         tf * (self.k1 + 1.0)
             / (tf + self.k1 * (1.0 - self.b + self.b * f64::from(len) / self.avgdl))
     }
 }
 
-/// One term's postings on one Segment, read block by block.
+/// A term's tiers on one Segment, from the tail of its postings.
+fn tiers(file: &IndexFile, entry: &TermEntry, rowset_len: u64) -> Result<Vec<Tier>, SearchError> {
+    let block_size = file.footer().block_size;
+    let end = entry.offset + u64::from(entry.len);
+    let guess = tail_read_len(entry, block_size) as u64;
+    let mut tail = file.read(end - guess, guess)?;
+    let n = tail_len(&tail, entry).map_err(|e| corrupt(file.path(), e))?;
+    if n > tail.len() {
+        tail = file.read(end - n as u64, n as u64)?;
+    }
+    decode_tiers(&tail[tail.len() - n..], entry, block_size, rowset_len)
+        .map_err(|e| corrupt(file.path(), e))
+}
+
+/// One tier of one term on one Segment, read block by block; no block is read before the
+/// first [`Self::advance`].
 struct Cursor<'f> {
     file: &'f IndexFile,
-    entry: TermEntry,
+    /// The query clause whose term this is a tier of.
+    clause: usize,
+    /// The term's payload's file offset.
+    offset: u64,
+    count: u32,
     block_size: u32,
     skips: Vec<SkipEntry>,
-    /// File offset of each block.
+    /// Each block's offset in the payload.
     starts: Vec<u64>,
+    /// The open block, `usize::MAX` before the first.
     block: usize,
     postings: Vec<Posting>,
     pos: usize,
+    /// 0 before the first advance.
     doc: u32,
     weight: f64,
     bm25: Bm25,
+    /// The tier's largest tf part, at a point of its frontier.
+    top: f64,
     max_score: f64,
     /// Blocks [`Self::load`] decoded.
     decoded: u64,
@@ -742,54 +764,47 @@ struct Cursor<'f> {
 impl<'f> Cursor<'f> {
     fn new(
         file: &'f IndexFile,
-        entry: TermEntry,
-        rowset_len: u64,
+        clause: usize,
+        offset: u64,
+        tier: Tier,
         weight: f64,
         bm25: Bm25,
-    ) -> Result<Self, SearchError> {
-        let block_size = file.footer().block_size;
-        let table_len =
-            skip_table_bytes(&entry, block_size).map_err(|e| corrupt(file.path(), e))?;
-        let table_at = entry.offset + u64::from(entry.len) - table_len as u64;
-        let table = file.read(table_at, table_len as u64)?;
-        let skips = decode_skip_table(&table, &entry, block_size, rowset_len)
-            .map_err(|e| corrupt(file.path(), e))?;
-        let mut starts = Vec::with_capacity(skips.len());
-        let mut at = entry.offset;
-        for s in &skips {
-            starts.push(at);
-            at += u64::from(s.len);
-        }
-        let mut c = Self {
+    ) -> Self {
+        let top = tier
+            .frontier
+            .iter()
+            .map(|&(tf, len)| bm25.tf_part(tf, len))
+            .fold(0.0, f64::max);
+        Self {
             file,
-            entry,
-            block_size,
-            skips,
-            starts,
+            clause,
+            offset,
+            count: tier.count,
+            block_size: file.footer().block_size,
+            skips: tier.skips,
+            starts: tier.starts,
             block: usize::MAX,
             postings: Vec::new(),
             pos: 0,
             doc: 0,
             weight,
             bm25,
-            max_score: 0.0,
+            top,
+            max_score: weight * top * BOUND_SLACK,
             decoded: 0,
-        };
-        c.max_score = c.skips.iter().map(|s| c.bound(s)).fold(0.0, f64::max);
-        c.load(0)?;
-        c.doc = c.postings[0].ordinal;
-        Ok(c)
+        }
     }
 
+    /// A block's bound: its `bm25(max_tf, min_len)`, at most the tier's.
     fn bound(&self, s: &SkipEntry) -> f64 {
-        self.weight * self.bm25.tf_part(s.max_tf, s.min_len) * BOUND_SLACK
+        self.weight * self.bm25.tf_part(s.max_tf, s.min_len).min(self.top) * BOUND_SLACK
     }
 
     fn load(&mut self, b: usize) -> Result<(), SearchError> {
         let s = self.skips[b];
-        let bytes = self.file.read(self.starts[b], s.len.into())?;
+        let bytes = self.file.read(self.offset + self.starts[b], s.len.into())?;
         let prev = b.checked_sub(1).map(|p| self.skips[p].last_ordinal);
-        let docs = block_postings(self.entry.count, self.block_size, b);
+        let docs = block_postings(self.count, self.block_size, b);
         self.postings = decode_postings_block(&bytes, &s, docs, prev)
             .map_err(|e| corrupt(self.file.path(), e))?;
         self.block = b;
@@ -798,14 +813,15 @@ impl<'f> Cursor<'f> {
         Ok(())
     }
 
-    /// The first block at or after the current one that can hold `d`.
+    /// The first block at or after the open one that can hold `d`.
     fn block_for(&self, d: u32) -> Option<usize> {
-        (self.block..self.skips.len()).find(|&b| self.skips[b].last_ordinal >= d)
+        let from = if self.block == usize::MAX { 0 } else { self.block };
+        (from..self.skips.len()).find(|&b| self.skips[b].last_ordinal >= d)
     }
 
     /// Moves to the first posting at or after `target`.
     fn advance(&mut self, target: u32) -> Result<(), SearchError> {
-        if self.doc >= target {
+        if self.doc == DONE || (self.block != usize::MAX && self.doc >= target) {
             return Ok(());
         }
         let Some(b) = self.block_for(target) else {
@@ -821,12 +837,9 @@ impl<'f> Cursor<'f> {
         Ok(())
     }
 
-    /// The bound of the block holding `d` and that block's last ordinal, without reading it.
-    fn block_max(&self, d: u32) -> (f64, u32) {
-        match self.block_for(d) {
-            Some(b) => (self.bound(&self.skips[b]), self.skips[b].last_ordinal),
-            None => (0.0, DONE),
-        }
+    /// The bound of the block that could hold `d`, without reading it.
+    fn block_max(&self, d: u32) -> f64 {
+        self.block_for(d).map_or(0.0, |b| self.bound(&self.skips[b]))
     }
 
     fn score(&self) -> f64 {
@@ -835,91 +848,114 @@ impl<'f> Cursor<'f> {
     }
 }
 
-/// Block-max WAND (Ding and Suel) over one Segment's cursors. `offer` is called for each
-/// document scoring above the heap's threshold with its full score, summed in clause order so
-/// pruned and exhaustive runs agree to the bit. With `prune` off every matching document is
-/// scored. Returns the documents scored.
-fn wand(
+/// MaxScore (Turtle and Flood) over one Segment's tier cursors, with block bounds on the probes
+/// (ADR-0014). Cursors sort by bound; the longest prefix whose bounds sum to at most the
+/// threshold is non-essential, as no document only they hold can beat it. Candidates are the
+/// essential cursors' documents in ordinal order. A non-essential cursor moves to a candidate,
+/// highest bound first, only while the candidate's score so far plus the bounds left can still
+/// beat the threshold, and only when its block's bound allows it too. A clause holds a document
+/// in at most one tier, so once one tier has it its others count for nothing.
+///
+/// `offer` is called for each fully scored document above the heap's threshold with its score
+/// summed in clause order (`clauses` of them), so pruned and exhaustive runs agree to the bit.
+/// With `prune` off every matching document is scored. Returns the documents scored.
+fn maxscore(
     cursors: &mut [Cursor<'_>],
+    clauses: usize,
     filter: Option<&RoaringBitmap>,
     prune: bool,
     top: &mut TopK,
     mut offer: impl FnMut(u32, f64, &mut TopK) -> Result<(), SearchError>,
 ) -> Result<u64, SearchError> {
-    let n = cursors.len();
+    let mut order: Vec<usize> = (0..cursors.len()).collect();
+    order.sort_by(|&a, &b| cursors[a].max_score.total_cmp(&cursors[b].max_score));
+    // The bounds of `order[..j]`, summed, at `j - 1`.
+    let upto: Vec<f64> = order
+        .iter()
+        .scan(0.0, |sum, &i| {
+            *sum += cursors[i].max_score;
+            Some(*sum)
+        })
+        .collect();
+    let mut scores: Vec<Option<f64>> = vec![None; clauses];
     let mut scored = 0;
-    let mut order: Vec<usize> = (0..n).collect();
     loop {
-        order.sort_by_key(|&i| cursors[i].doc);
         let theta = if prune {
             top.threshold()
         } else {
             f64::NEG_INFINITY
         };
-        // The pivot: the first cursor at which the bounds so far could beat the threshold.
-        let mut acc = 0.0;
-        let mut pivot = None;
-        for (j, &i) in order.iter().enumerate() {
-            if cursors[i].doc == DONE {
-                break;
-            }
-            acc += cursors[i].max_score;
-            if acc > theta {
-                pivot = Some(j);
-                break;
-            }
+        // Non-essential: `order[..ne]`. Bounds are positive, so the sums only grow.
+        let ne = upto.partition_point(|&s| s <= theta);
+        let mut d = DONE;
+        for &i in &order[ne..] {
+            cursors[i].advance(0)?;
+            d = d.min(cursors[i].doc);
         }
-        let Some(mut p) = pivot else {
+        if d == DONE {
             return Ok(scored);
-        };
-        let d = cursors[order[p]].doc;
-        while p + 1 < n && cursors[order[p + 1]].doc == d {
-            p += 1;
         }
-        let after = order.get(p + 1).map_or(DONE, |&i| cursors[i].doc);
         if let Some(f) = filter {
             if !f.contains(d) {
                 let next = f.range(d + 1..).next().unwrap_or(DONE);
-                for &i in &order[..=p] {
+                for &i in &order[ne..] {
                     cursors[i].advance(next)?;
                 }
                 continue;
             }
         }
-        if prune {
-            // Every document before `next` lies in the same blocks as `d`, whose bounds sum
-            // no higher than the threshold: skip them all.
-            let mut bound = 0.0;
-            let mut next = after;
-            for &i in &order[..=p] {
-                let (b, last) = cursors[i].block_max(d);
-                bound += b;
-                next = next.min(last.saturating_add(1));
-            }
-            if bound <= theta {
-                for &i in &order[..=p] {
-                    cursors[i].advance(next)?;
-                }
-                continue;
+        scores.fill(None);
+        let mut bound = 0.0;
+        for &i in &order[ne..] {
+            let c = &cursors[i];
+            if c.doc == d {
+                let s = c.score();
+                scores[c.clause] = Some(s);
+                bound += s;
             }
         }
-        if cursors[order[0]].doc == d {
-            let score: f64 = cursors
-                .iter()
-                .filter(|c| c.doc == d)
-                .map(Cursor::score)
-                .sum();
+        for &i in &order[..ne] {
+            if scores[cursors[i].clause].is_none() {
+                bound += cursors[i].max_score;
+            }
+        }
+        let mut beaten = false;
+        for k in (0..ne).rev() {
+            let i = order[k];
+            let clause = cursors[i].clause;
+            // Its clause has d already: its bound is not in `bound`.
+            if scores[clause].is_some() {
+                continue;
+            }
+            let m = cursors[i].max_score;
+            // A bound is left in `bound`, so its slack covers the sum's rounding.
+            if prune && (bound <= theta || bound - m + cursors[i].block_max(d) <= theta) {
+                beaten = true;
+                break;
+            }
+            cursors[i].advance(d)?;
+            bound -= m;
+            if cursors[i].doc == d {
+                let s = cursors[i].score();
+                scores[clause] = Some(s);
+                bound += s;
+                for &j in &order[..k] {
+                    if cursors[j].clause == clause {
+                        bound -= cursors[j].max_score;
+                    }
+                }
+            }
+        }
+        if !beaten {
+            let score: f64 = scores.iter().flatten().sum();
             scored += 1;
             if top.wants(score) {
                 offer(d, score, top)?;
             }
-            for &i in &order[..=p] {
+        }
+        for &i in &order[ne..] {
+            if cursors[i].doc == d {
                 cursors[i].advance(d + 1)?;
-            }
-        } else {
-            // Documents before `d` cannot beat the threshold.
-            for &i in &order[..p] {
-                cursors[i].advance(d)?;
             }
         }
     }

@@ -1,5 +1,6 @@
-# Text index (BM25): header, postings per term, fst lexicon pages, directory, footer.
+# Text index (BM25): header, postings per term in impact tiers, fst lexicon pages, directory, footer.
 # Docs 0 (len 2), 2 "cat cat eel" (len 3), 3 "cat" (len 1); block_size 2, one term per page.
+# "cat" is two tiers: docs 2 and 3 in tier 0 (its block fills first), doc 0 in tier 1.
 50 44 53 42                                        # magic "PDSB"
 01 00                                              # version u16 = 1
 40 00                                              # header_len u16 = 64
@@ -11,47 +12,64 @@ e8 03 00 00 00 00 00 00                            # first_seq u64: the Segment'
 00 00 00 00                                        # flags u32 = 0
 00 00 00 00                                        # reserved u32 = 0
 79 19 f9 72                                        # header crc32c = 0x72f91979
-                                                   # postings of one term: 3 docs, 2 block(s), then the skip table (crc32c = 0xabb8004e)
-00 01 02 02 02 03                                  # block 0: (ordinal or gap | tf | len) LEB128 per posting
-03 01 01                                           # block 1: (ordinal or gap | tf | len) LEB128 per posting
-02 00 00 00                                        # skip 0: last_ordinal u32 = 2
+                                                   # postings of "cat": 2 tier(s), 2 block(s), then the tail
+02 02 03 01 01 01                                  # tier 0 block 0: (ordinal or gap | tf | len) LEB128 per posting
+00 01 02                                           # tier 1 block 0: (ordinal or gap | tf | len) LEB128 per posting
+02                                                 # tail: tiers u8 = 2
+02 00 00 00                                        # tier 0: count u32 = 2
+02 00 00 00                                        # tier 0: frontier points u32 = 2
+01 00 00 00 01 00 00 00                            # tier 0: point (tf u32 = 1 | len u32 = 1)
+02 00 00 00 03 00 00 00                            # tier 0: point (tf u32 = 2 | len u32 = 3)
+01 00 00 00                                        # tier 1: count u32 = 1
+01 00 00 00                                        # tier 1: frontier points u32 = 1
+01 00 00 00 02 00 00 00                            # tier 1: point (tf u32 = 1 | len u32 = 2)
+00                                                 # skip 0: tier u8 = 0
+03 00 00 00                                        # skip 0: last_ordinal u32 = 3
 02 00 00 00                                        # skip 0: max_tf u32 = 2
-02 00 00 00                                        # skip 0: min_len u32 = 2
+01 00 00 00                                        # skip 0: min_len u32 = 1
 06 00 00 00                                        # skip 0: block len u32 = 6
-b0 a1 26 ab                                        # skip 0: block crc32c = 0xab26a1b0
-03 00 00 00                                        # skip 1: last_ordinal u32 = 3
+22 03 2e da                                        # skip 0: block crc32c = 0xda2e0322
+01                                                 # skip 1: tier u8 = 1
+00 00 00 00                                        # skip 1: last_ordinal u32 = 0
 01 00 00 00                                        # skip 1: max_tf u32 = 1
-01 00 00 00                                        # skip 1: min_len u32 = 1
+02 00 00 00                                        # skip 1: min_len u32 = 2
 03 00 00 00                                        # skip 1: block len u32 = 3
-7d 78 83 6b                                        # skip 1: block crc32c = 0x6b83787d
-                                                   # postings of one term: 1 docs, 1 block(s), then the skip table (crc32c = 0x2cc4ec54)
-02 01 03                                           # block 0: (ordinal or gap | tf | len) LEB128 per posting
+fa 4b fd 92                                        # skip 1: block crc32c = 0x92fd4bfa
+57 00 00 00                                        # tail_len u32 = 87 (tail crc32c = 0x3e89c52a)
+                                                   # postings of "eel": 1 tier(s), 1 block(s), then the tail
+02 01 03                                           # tier 0 block 0: (ordinal or gap | tf | len) LEB128 per posting
+01                                                 # tail: tiers u8 = 1
+01 00 00 00                                        # tier 0: count u32 = 1
+01 00 00 00                                        # tier 0: frontier points u32 = 1
+01 00 00 00 03 00 00 00                            # tier 0: point (tf u32 = 1 | len u32 = 3)
+00                                                 # skip 0: tier u8 = 0
 02 00 00 00                                        # skip 0: last_ordinal u32 = 2
 01 00 00 00                                        # skip 0: max_tf u32 = 1
 03 00 00 00                                        # skip 0: min_len u32 = 3
 03 00 00 00                                        # skip 0: block len u32 = 3
 f4 9a f9 2f                                        # skip 0: block crc32c = 0x2ff99af4
+2a 00 00 00                                        # tail_len u32 = 42 (tail crc32c = 0xd9227b21)
 00 03 63 61 74                                     # page "cat" term 0: shared u8 = 0 | suffix_len u8 = 3 | suffix -> "cat"
-31 00 00 00                                        #   term entry: payload len u32 = 49
+60 00 00 00                                        #   term entry: payload len u32 = 96
 03 00 00 00                                        #   term entry: count u32 (documents) = 3
-4e 00 b8 ab                                        #   term entry: payload crc32c (postings: of its skip table) = 0xabb8004e
+2a c5 89 3e                                        #   term entry: payload crc32c (postings: of its tail) = 0x3e89c52a
 00 03 65 65 6c                                     # page "eel" term 0: shared u8 = 0 | suffix_len u8 = 3 | suffix -> "eel"
-17 00 00 00                                        #   term entry: payload len u32 = 23
+2d 00 00 00                                        #   term entry: payload len u32 = 45
 01 00 00 00                                        #   term entry: count u32 (documents) = 1
-54 ec c4 2c                                        #   term entry: payload crc32c (postings: of its skip table) = 0x2cc4ec54
+21 7b 22 d9                                        #   term entry: payload crc32c (postings: of its tail) = 0xd9227b21
 02 00 00 00                                        # directory: page_count u32 = 2
 03 00                                              #   key_len u16 = 3
 63 61 74                                           #   first_key "cat"
 01 00 00 00                                        #   term_count u32 = 1
 11 00 00 00                                        #   page_len u32 = 17
-08 41 fb 0d                                        #   page crc32c = 0xdfb4108
+f9 f4 cd c5                                        #   page crc32c = 0xc5cdf4f9
 40 00 00 00 00 00 00 00                            #   first_payload u64 = 64
 03 00                                              #   key_len u16 = 3
 65 65 6c                                           #   first_key "eel"
 01 00 00 00                                        #   term_count u32 = 1
 11 00 00 00                                        #   page_len u32 = 17
-3f 4e 90 1a                                        #   page crc32c = 0x1a904e3f
-71 00 00 00 00 00 00 00                            #   first_payload u64 = 113
+05 a3 91 b5                                        #   page crc32c = 0xb591a305
+a0 00 00 00 00 00 00 00                            #   first_payload u64 = 160
 01 00                                              # field_id u16 = 1
 00 00                                              # flags u16 (bit 0 reserved: term positions) = 0
 02 00 00 00                                        # block_size u32 = 2
@@ -60,9 +78,9 @@ f4 9a f9 2f                                        # skip 0: block crc32c = 0x2f
 03 00 00 00 00 00 00 00                            # doc_count u64 = 3
 06 00 00 00 00 00 00 00                            # sum_len u64 = 6
 02 00 00 00 00 00 00 00                            # entry_count u64 = 2
-88 00 00 00 00 00 00 00                            # pages_offset u64 = 136
-aa 00 00 00 00 00 00 00                            # dir_offset u64 = 170
+cd 00 00 00 00 00 00 00                            # pages_offset u64 = 205
+ef 00 00 00 00 00 00 00                            # dir_offset u64 = 239
 36 00 00 00                                        # dir_len u32 = 54
-ad 48 d6 57                                        # dir_crc u32 = 1473661101
-22 9c c5 e6                                        # footer crc32c over bytes 0..72 = 0xe6c59c22
+83 a8 46 21                                        # dir_crc u32 = 558278787
+9d 97 94 14                                        # footer crc32c over bytes 0..72 = 0x1494979d
 50 44 49 45                                        # footer magic "PDIE"
