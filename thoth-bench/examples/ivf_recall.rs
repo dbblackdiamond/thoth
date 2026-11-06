@@ -29,7 +29,7 @@
 //! `cargo run --release -p thoth-bench --example ivf_recall -- <latent_dims> <N> [nlist,..]
 //! [rows_per_list] [train_threads]`
 use std::time::Instant;
-use thoth_bench::ann::{par, top};
+use thoth_bench::ann::{par, top, TopK};
 use thoth_bench::dataset::{splitmix, Dataset};
 use thoth_bench::soak::exact_nearest;
 use thoth_bench::vectors::{read_ibin, Fbin};
@@ -227,7 +227,8 @@ struct PqRun<'a> {
 const RERANKS: [usize; 4] = [4, 8, 12, 16];
 
 /// Prints recall@10 per nprobe and rerank factor: `prep(query, list)` prepares a probed
-/// list's scoring, `score(prepared, row)` is a row's code distance.
+/// list's scoring, `score(prepared, position)` is the distance of the code at that position of
+/// the codes laid out list after list, as the engine's lists hold them (contiguous per list).
 fn recall<S>(
     r: &PqRun<'_>,
     lists: &[Vec<u32>],
@@ -237,19 +238,33 @@ fn recall<S>(
     score: impl Fn(&S, u32) -> f32 + Sync,
 ) {
     let row = |i: usize| &r.v[i * DIMS..(i + 1) * DIMS];
+    let starts: Vec<usize> = (lists.iter())
+        .scan(0, |s, l| {
+            *s += l.len();
+            Some(*s - l.len())
+        })
+        .collect();
     for &nprobe in nprobes {
         // Per query: (hits, scan + rerank time) per rerank factor, codes scored, scan time.
         let one = |qi: usize| {
             let t = Instant::now();
             let q = &r.queries[qi];
             let probe = r.cb.nearest_lists(q, nprobe);
-            let mut scored = Vec::new();
+            // A running top-k, as the engine keeps, not every scored code.
+            let mut heap = TopK::new(K * RERANKS[3]);
+            let mut codes = 0;
             for &l in &probe {
                 let s = prep(qi, l);
-                scored.extend(lists[l as usize].iter().map(|&i| (score(&s, i), i)));
+                let list = &lists[l as usize];
+                codes += list.len();
+                for (p, &i) in (starts[l as usize]..).zip(list) {
+                    let d = score(&s, p as u32);
+                    if heap.admits(d) {
+                        heap.push(d, i);
+                    }
+                }
             }
-            let codes = scored.len();
-            let cand = top(K * RERANKS[3], scored.into_iter());
+            let cand = heap.into_sorted();
             let scan = t.elapsed();
             let per = RERANKS.map(|rr| {
                 let t = Instant::now();
@@ -312,6 +327,8 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
     for (i, l) in r.assigned.iter().enumerate() {
         lists[*l as usize].push(i as u32);
     }
+    // Code arrays are laid out list after list: position p holds row `order[p]`'s code.
+    let order: Vec<u32> = lists.iter().flatten().copied().collect();
     println!(
         "pq,N,nlist,codes,nprobe,recall10_rerank4,rerank8,rerank12,rerank16,codes_per_query,\
          scan_p50_ms,scan_p99_ms,rerank12_p50_ms,rerank12_p99_ms,rerank16_p50_ms,rerank16_p99_ms"
@@ -319,9 +336,9 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
     let scored = 100_000.min(n);
     // SQ8 is the recall ceiling, not a 100M candidate: skipped when timing serially (~0.4 s a query).
     if !serial() {
-        let sq8: Vec<u8> = par(n, |i| {
+        let sq8: Vec<u8> = par(n, |p| {
             let mut c = Vec::with_capacity(DIMS);
-            cb.quantize(row(i), &mut c);
+            cb.quantize(row(order[p] as usize), &mut c);
             c
         })
         .into_iter()
@@ -365,7 +382,8 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
             let pq = Pq::new(DIMS, m, c).unwrap();
             let trained = t.elapsed();
             let t = Instant::now();
-            let codes: Vec<u8> = par(n, |i| {
+            let codes: Vec<u8> = par(n, |p| {
+                let i = order[p] as usize;
                 let mut c = Vec::with_capacity(m);
                 if residual {
                     let x: Vec<f32> = (row(i).iter().zip(cb.centroid(r.assigned[i])))
@@ -382,10 +400,11 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
             .collect();
             let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
             let encode_us = t.elapsed().as_secs_f64() * 1e6 * threads as f64 / n as f64;
-            // Mean squared reconstruction error over the first 10k vectors.
+            // Mean squared reconstruction error over the first 10k codes.
             let mse: f64 = (0..10_000.min(n))
-                .map(|i| {
-                    let mut back = pq.decode(&codes[i * m..][..m]);
+                .map(|p| {
+                    let i = order[p] as usize;
+                    let mut back = pq.decode(&codes[p * m..][..m]);
                     if residual {
                         let c = cb.centroid(r.assigned[i]);
                         back.iter_mut().zip(c).for_each(|(b, c)| *b += c);
@@ -397,7 +416,7 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
             eprintln!("m {m} residual {residual}: reconstruction mse {mse:.2}");
             let name = format!("pq{m}{}", if residual { "-residual" } else { "" });
             let tables: Vec<_> = r.queries.iter().map(|q| pq.table(q, Term::L2)).collect();
-            let code = |i: u32| &codes[i as usize * m..][..m];
+            let code = |p: u32| &codes[p as usize * m..][..m];
             if residual {
                 let prep = |qi: usize, l: u32| {
                     let x: Vec<f32> = (r.queries[qi].iter().zip(cb.centroid(l)))
