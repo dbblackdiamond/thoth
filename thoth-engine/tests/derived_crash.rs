@@ -37,10 +37,7 @@ fn template() -> Harness {
         ]);
         let mut batch = vec![RecordBody::Put(Put {
             pk: format!("pk-{}", i % 12).into_bytes(),
-            vectors: vec![InlineVector {
-                field_id: DENSE,
-                values: vec![i as f32; 4],
-            }],
+            vectors: vec![InlineVector::f32(DENSE, vec![i as f32; 4])],
             payload_encoding: PayloadEncoding::Cbor,
             payload,
         })];

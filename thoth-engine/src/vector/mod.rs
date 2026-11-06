@@ -122,7 +122,8 @@ impl VectorDefinition {
 }
 
 /// `field_id`'s vector of `dims` finite values in `put`, `None` if it has none: absent, there
-/// twice (an invalid Projection row), of other dims, or not finite. The last two are counted.
+/// twice (an invalid Projection row), not exactly one row, of other dims, or not finite. The
+/// last three are counted.
 fn canonical_vector<'v>(
     vectors: &'v [InlineVector],
     def: &VectorDefinition,
@@ -132,8 +133,8 @@ fn canonical_vector<'v>(
     let (Some(v), None) = (of_field.next(), of_field.next()) else {
         return None;
     };
-    let prepared = (v.values.len() == def.dims as usize)
-        .then(|| def.metric.prepare(&v.values))
+    let prepared = (v.rows() == 1 && v.dims() == def.dims as usize)
+        .then(|| def.metric.prepare(v.row(0)))
         .flatten();
     if prepared.is_none() {
         metrics::counter!(skipped).increment(1);
@@ -585,6 +586,18 @@ impl SegmentIndexBuilder for VectorIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vector_definition_reads_exactly_one_row() {
+        let def = VectorDefinition::new(1, 2, Metric::L2);
+        let single = [InlineVector::f32(1, vec![1.0, 2.0])];
+        assert_eq!(
+            canonical_vector(&single, &def, "t").as_deref(),
+            Some(&[1.0, 2.0][..])
+        );
+        let two_rows = [InlineVector::f32_rows(1, 2, 2, vec![1.0, 2.0, 3.0, 4.0])];
+        assert_eq!(canonical_vector(&two_rows, &def, "t"), None);
+    }
 
     #[test]
     fn a_definition_caches_each_codebook_version_on_its_own() {

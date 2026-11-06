@@ -598,10 +598,7 @@ fn vector_and_hybrid_search_exclude_through_the_same_generation() {
         .map(|i| {
             RecordBody::Put(Put {
                 pk: format!("pk-{i}").into_bytes(),
-                vectors: vec![InlineVector {
-                    field_id: DENSE,
-                    values: vec![i as f32, 0.0, 0.0, 0.0],
-                }],
+                vectors: vec![InlineVector::f32(DENSE, vec![i as f32, 0.0, 0.0, 0.0])],
                 payload_encoding: PayloadEncoding::Cbor,
                 payload: encode_payload(&[
                     (BODY, Value::Text("fox".into())),
@@ -671,10 +668,10 @@ fn when_deleted_candidates_dominate_search_probes_on_or_says_it_is_incomplete() 
             };
             RecordBody::Put(Put {
                 pk: format!("pk-{i}").into_bytes(),
-                vectors: vec![InlineVector {
-                    field_id: DENSE,
-                    values: vec![base + j as f32 * 0.01, base, 0.0, 0.0],
-                }],
+                vectors: vec![InlineVector::f32(
+                    DENSE,
+                    vec![base + j as f32 * 0.01, base, 0.0, 0.0],
+                )],
                 payload_encoding: PayloadEncoding::Cbor,
                 payload: encode_payload(&[
                     (BODY, Value::Text("fox".into())),

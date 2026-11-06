@@ -157,10 +157,19 @@ fn sample_records() -> Vec<(&'static str, LogRecord)> {
                 seq: 1001,
                 body: RecordBody::Put(Put {
                     pk: b"doc-1".to_vec(),
-                    vectors: vec![InlineVector {
-                        field_id: 2,
-                        values: vec![1.0, -0.5],
-                    }],
+                    vectors: vec![InlineVector::f32(2, vec![1.0, -0.5])],
+                    payload_encoding: PayloadEncoding::Cbor,
+                    payload: vec![0xa2, 0x01, 0x62, 0x68, 0x69, 0x02, 0x07],
+                }),
+            },
+        ),
+        (
+            "record_put_rows.hex",
+            LogRecord {
+                seq: 1001,
+                body: RecordBody::Put(Put {
+                    pk: b"doc-1".to_vec(),
+                    vectors: vec![InlineVector::f32_rows(2, 2, 2, vec![1.0, -0.5, 0.25, 2.0])],
                     payload_encoding: PayloadEncoding::Cbor,
                     payload: vec![0xa2, 0x01, 0x62, 0x68, 0x69, 0x02, 0x07],
                 }),
@@ -245,6 +254,23 @@ fn every_record_type_round_trips_golden_bytes() {
         record.encode(&mut encoded).unwrap();
         assert_eq!(encoded, bytes, "{fixture}");
     }
+}
+
+#[test]
+fn an_inline_vector_is_read_by_row_and_counts_every_rows_bytes() {
+    let single = InlineVector::f32(2, vec![1.0, -0.5]);
+    assert_eq!((single.rows(), single.dims()), (1, 2));
+    assert_eq!(single.row(0), [1.0, -0.5]);
+    let multi = InlineVector::f32_rows(2, 2, 2, vec![1.0, -0.5, 0.25, 2.0]);
+    assert_eq!((multi.rows(), multi.dims()), (2, 2));
+    assert_eq!(multi.row(1), [0.25, 2.0]);
+    let put = Put {
+        pk: b"doc-1".to_vec(),
+        vectors: vec![single, multi],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: vec![0; 7],
+    };
+    assert_eq!(put.record_bytes(), 7 + 4 * 2 + 4 * 4);
 }
 
 #[test]

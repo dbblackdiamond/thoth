@@ -87,10 +87,7 @@ fn clustered(rng: &mut Rng, n: usize, clusters: usize, sigma: f32) -> Vec<Vec<f3
 fn doc(pk: &str, vector: &[f32]) -> RecordBody {
     RecordBody::Put(Put {
         pk: pk.as_bytes().to_vec(),
-        vectors: vec![InlineVector {
-            field_id: VEC,
-            values: vector.to_vec(),
-        }],
+        vectors: vec![InlineVector::f32(VEC, vector.to_vec())],
         payload_encoding: PayloadEncoding::Cbor,
         payload: encode_payload(&[(0, Value::Text(pk.into()))]),
     })
