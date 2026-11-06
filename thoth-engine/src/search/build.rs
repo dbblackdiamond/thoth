@@ -132,6 +132,9 @@ fn failed(e: FormatError) -> IndexBuildError {
 /// sample's mean field length) at the sample's [`TIER_TOPS`], and each posting goes to the
 /// first tier whose cut it reaches. Only the term's own postings decide, so a merge and a
 /// rebuild over the same Rowset cut alike.
+///
+/// shortcut: the cuts come from the term's first postings in ordinal (ingest) order; cut from
+/// a pass over the whole term if tier sizes drift where early documents differ from later ones.
 struct TermWriter {
     w: PostingsWriter,
     k1: f64,
@@ -185,7 +188,7 @@ impl TermWriter {
             .collect();
         parts.sort_unstable_by(|a, b| b.total_cmp(a));
         let at = |f: f64| parts[((n as f64 * f).ceil() as usize).clamp(1, n) - 1];
-        (bm25, tier_tops().iter().map(|&f| at(f)).collect())
+        (bm25, TIER_TOPS.iter().map(|&f| at(f)).collect())
     }
 
     fn route(&mut self, p: Posting, out: &mut Vec<u8>) -> Result<(), IndexBuildError> {
@@ -207,16 +210,6 @@ impl TermWriter {
         }
         self.w.finish(out).map_err(failed)
     }
-}
-
-// TEMP experiment knob, removed before commit.
-fn tier_tops() -> &'static [f64] {
-    static T: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
-    T.get_or_init(|| match std::env::var("THOTH_TIER_TOPS") {
-        Ok(v) if v.is_empty() => Vec::new(),
-        Ok(v) => v.split(',').map(|x| x.parse().unwrap()).collect(),
-        Err(_) => TIER_TOPS.to_vec(),
-    })
 }
 
 fn corrupt_spill() -> IndexBuildError {
