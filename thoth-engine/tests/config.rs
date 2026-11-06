@@ -207,6 +207,7 @@ fn validation_rejects_each_kind_of_nonsense() {
             c.vector.nprobe = c.vector.ivf_list_count + 1
         }),
         ("vector.rerank_factor", |c| c.vector.rerank_factor = 0),
+        ("vector.rerank_threads", |c| c.vector.rerank_threads = 0),
         ("vector.ivf_list_count", |c| {
             c.vector.ivf_list_count = 1 << 17;
             c.vector.training_sample_vectors = 1 << 17
