@@ -21,3 +21,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Its unit tests run with the crate's.
+[[example]]
+name = "text_queries"
+test = true

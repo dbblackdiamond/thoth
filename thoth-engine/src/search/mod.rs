@@ -40,6 +40,14 @@ pub mod metric_names {
     pub const INDEX_SPILL_RUNS: &str = "thoth_index_spill_runs_total";
     /// The largest heap one index build held, buffers included (gauge, bytes).
     pub const INDEX_BUILD_PEAK_BYTES: &str = "thoth_index_build_peak_bytes";
+    /// Postings blocks in the BM25 clauses' terms on the Segments searched (counter). With
+    /// [`TEXT_BLOCKS_DECODED`], what block-max WAND skipped; counted once per clause run, on
+    /// the searching thread's recorder.
+    pub const TEXT_BLOCKS: &str = "thoth_text_postings_blocks_total";
+    /// Postings blocks the BM25 clauses decoded (counter).
+    pub const TEXT_BLOCKS_DECODED: &str = "thoth_text_postings_blocks_decoded_total";
+    /// Documents the BM25 clauses scored in full (counter).
+    pub const TEXT_DOCS_SCORED: &str = "thoth_text_docs_scored_total";
 }
 pub use thoth_format::Number;
 

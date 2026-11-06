@@ -525,6 +525,7 @@ impl Searcher {
             })
             .collect();
         // Pass 2: WAND Segment by Segment, in DocKey order, into one heap.
+        let (mut blocks, mut decoded, mut scored) = (0u64, 0u64, 0u64);
         for (si, (seg, opened)) in segments.iter().zip(&opened).enumerate() {
             let Some((files, entries)) = opened else {
                 continue;
@@ -543,7 +544,7 @@ impl Searcher {
                 }
             }
             let filter = filters.map(|f| &f[si]);
-            wand(&mut cursors, filter, prune, top, |o, score, top| {
+            scored += wand(&mut cursors, filter, prune, top, |o, score, top| {
                 let key = seg.rowset.doc_key(o)?;
                 if view.is_current(key)? {
                     top.push(Hit {
@@ -553,7 +554,15 @@ impl Searcher {
                 }
                 Ok(())
             })?;
+            for c in &cursors {
+                blocks += c.skips.len() as u64;
+                decoded += c.decoded;
+            }
         }
+        use super::metric_names::{TEXT_BLOCKS, TEXT_BLOCKS_DECODED, TEXT_DOCS_SCORED};
+        metrics::counter!(TEXT_BLOCKS).increment(blocks);
+        metrics::counter!(TEXT_BLOCKS_DECODED).increment(decoded);
+        metrics::counter!(TEXT_DOCS_SCORED).increment(scored);
         Ok(())
     }
 }
@@ -726,6 +735,8 @@ struct Cursor<'f> {
     weight: f64,
     bm25: Bm25,
     max_score: f64,
+    /// Blocks [`Self::load`] decoded.
+    decoded: u64,
 }
 
 impl<'f> Cursor<'f> {
@@ -762,6 +773,7 @@ impl<'f> Cursor<'f> {
             weight,
             bm25,
             max_score: 0.0,
+            decoded: 0,
         };
         c.max_score = c.skips.iter().map(|s| c.bound(s)).fold(0.0, f64::max);
         c.load(0)?;
@@ -782,6 +794,7 @@ impl<'f> Cursor<'f> {
             .map_err(|e| corrupt(self.file.path(), e))?;
         self.block = b;
         self.pos = 0;
+        self.decoded += 1;
         Ok(())
     }
 
@@ -825,15 +838,16 @@ impl<'f> Cursor<'f> {
 /// Block-max WAND (Ding and Suel) over one Segment's cursors. `offer` is called for each
 /// document scoring above the heap's threshold with its full score, summed in clause order so
 /// pruned and exhaustive runs agree to the bit. With `prune` off every matching document is
-/// scored.
+/// scored. Returns the documents scored.
 fn wand(
     cursors: &mut [Cursor<'_>],
     filter: Option<&RoaringBitmap>,
     prune: bool,
     top: &mut TopK,
     mut offer: impl FnMut(u32, f64, &mut TopK) -> Result<(), SearchError>,
-) -> Result<(), SearchError> {
+) -> Result<u64, SearchError> {
     let n = cursors.len();
+    let mut scored = 0;
     let mut order: Vec<usize> = (0..n).collect();
     loop {
         order.sort_by_key(|&i| cursors[i].doc);
@@ -855,7 +869,9 @@ fn wand(
                 break;
             }
         }
-        let Some(mut p) = pivot else { return Ok(()) };
+        let Some(mut p) = pivot else {
+            return Ok(scored);
+        };
         let d = cursors[order[p]].doc;
         while p + 1 < n && cursors[order[p + 1]].doc == d {
             p += 1;
@@ -893,6 +909,7 @@ fn wand(
                 .filter(|c| c.doc == d)
                 .map(Cursor::score)
                 .sum();
+            scored += 1;
             if top.wants(score) {
                 offer(d, score, top)?;
             }
