@@ -17,7 +17,10 @@
 //! each `m` (the engine's `kmeans::pq`, `Pq`, `adc`), of raw vectors and, for reference only,
 //! of residuals to the list centroid: recall@10 at each nprobe of `NPROBE` (default 16,24,32)
 //! and rerank factor 4, 8, 12, 16 (`pq,` rows), then reconstruction error, encoding cost, ns
-//! per scored code and table cost on stderr.
+//! per scored code and table cost on stderr. Each `pq,` row also has the codes scored per query
+//! and per-search latency p50/p99 in ms (in memory, no I/O: choosing lists and scanning them,
+//! then that plus reranking 12 and 16 x k raw vectors), with a search on every core at once,
+//! or one at a time with `SERIAL` set (which skips the SQ8 rows).
 //!
 //! With `FBIN=<dir>` (thoth-ng-mk3) the vectors are instead the first N rows of
 //! `<dir>/base.fbin` and the queries all of `<dir>/queries.fbin` (`thoth_bench::vectors`), with
@@ -235,7 +238,9 @@ fn recall<S>(
 ) {
     let row = |i: usize| &r.v[i * DIMS..(i + 1) * DIMS];
     for &nprobe in nprobes {
-        let res = par(r.queries.len(), |qi| {
+        // Per query: (hits, scan + rerank time) per rerank factor, codes scored, scan time.
+        let one = |qi: usize| {
+            let t = Instant::now();
             let q = &r.queries[qi];
             let probe = r.cb.nearest_lists(q, nprobe);
             let mut scored = Vec::new();
@@ -243,28 +248,53 @@ fn recall<S>(
                 let s = prep(qi, l);
                 scored.extend(lists[l as usize].iter().map(|&i| (score(&s, i), i)));
             }
+            let codes = scored.len();
             let cand = top(K * RERANKS[3], scored.into_iter());
-            RERANKS.map(|rr| {
+            let scan = t.elapsed();
+            let per = RERANKS.map(|rr| {
+                let t = Instant::now();
                 let found = top(
                     K,
                     cand.iter()
                         .take(K * rr)
                         .map(|&i| (l2_squared(q, row(i as usize)), i)),
                 );
-                found
-                    .iter()
+                let hits = (found.iter())
                     .filter(|&&i| r.truth[qi].contains(&u64::from(i)))
-                    .count()
-            })
-        });
-        let cells: Vec<String> = (0..RERANKS.len())
+                    .count();
+                (hits, scan + t.elapsed())
+            });
+            (per, codes, scan)
+        };
+        let res: Vec<_> = if serial() {
+            (0..r.queries.len()).map(one).collect()
+        } else {
+            par(r.queries.len(), one)
+        };
+        let mut cells: Vec<String> = (0..RERANKS.len())
             .map(|j| {
-                let hits: usize = res.iter().map(|h| h[j]).sum();
+                let hits: usize = res.iter().map(|h| h.0[j].0).sum();
                 format!("{:.3}", hits as f64 / (K * r.queries.len()) as f64)
             })
             .collect();
+        let codes = res.iter().map(|h| h.1).sum::<usize>() / res.len();
+        cells.push(codes.to_string());
+        let ms = |mut d: Vec<std::time::Duration>| {
+            d.sort_unstable();
+            let at = |p: f64| d[((d.len() as f64 * p).ceil() as usize).max(1) - 1];
+            [0.5, 0.99].map(|p| format!("{:.2}", at(p).as_secs_f64() * 1e3))
+        };
+        cells.extend(ms(res.iter().map(|h| h.2).collect()));
+        for j in [2, 3] {
+            cells.extend(ms(res.iter().map(|h| h.0[j].1).collect()));
+        }
         println!("pq,{},{},{name},{nprobe},{}", r.n, r.nlist, cells.join(","));
     }
+}
+
+/// `SERIAL` set: time queries one at a time (an idle machine) instead of on every core at once.
+fn serial() -> bool {
+    std::env::var_os("SERIAL").is_some()
 }
 
 /// Recall@10 at each nprobe (`NPROBE`, default 16,24,32) and rerank factor (4, 8, 16) for SQ8
@@ -282,35 +312,40 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
     for (i, l) in r.assigned.iter().enumerate() {
         lists[*l as usize].push(i as u32);
     }
-    println!("pq,N,nlist,codes,nprobe,recall10_rerank4,rerank8,rerank12,rerank16");
-    let sq8: Vec<u8> = par(n, |i| {
-        let mut c = Vec::with_capacity(DIMS);
-        cb.quantize(row(i), &mut c);
-        c
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    recall(
-        r,
-        &lists,
-        &nprobes,
-        "sq8",
-        |qi, _| &r.queries[qi],
-        |q, i| cb.code_distance(q, &sq8[i as usize * DIMS..][..DIMS]),
+    println!(
+        "pq,N,nlist,codes,nprobe,recall10_rerank4,rerank8,rerank12,rerank16,codes_per_query,\
+         scan_p50_ms,scan_p99_ms,rerank12_p50_ms,rerank12_p99_ms,rerank16_p50_ms,rerank16_p99_ms"
     );
-    // Single-thread scoring cost per code, over the first 100k vectors.
     let scored = 100_000.min(n);
-    let t = Instant::now();
-    let mut sink = 0f32;
-    for i in 0..scored {
-        sink += cb.code_distance(&r.queries[0], &sq8[i * DIMS..][..DIMS]);
+    // SQ8 is the recall ceiling, not a 100M candidate: skipped when timing serially (~0.4 s a query).
+    if !serial() {
+        let sq8: Vec<u8> = par(n, |i| {
+            let mut c = Vec::with_capacity(DIMS);
+            cb.quantize(row(i), &mut c);
+            c
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        recall(
+            r,
+            &lists,
+            &nprobes,
+            "sq8",
+            |qi, _| &r.queries[qi],
+            |q, i| cb.code_distance(q, &sq8[i as usize * DIMS..][..DIMS]),
+        );
+        // Single-thread scoring cost per code, over the first 100k vectors.
+        let t = Instant::now();
+        let mut sink = 0f32;
+        for i in 0..scored {
+            sink += cb.code_distance(&r.queries[0], &sq8[i * DIMS..][..DIMS]);
+        }
+        eprintln!(
+            "sq8: {:.1} ns per code ({sink})",
+            t.elapsed().as_nanos() as f64 / scored as f64
+        );
     }
-    eprintln!(
-        "sq8: {:.1} ns per code ({sink})",
-        t.elapsed().as_nanos() as f64 / scored as f64
-    );
-    drop(sq8);
     // Residuals of the sample to their list's centroid, for the residual rows (reference only:
     // the engine trains and encodes raw vectors, ADR 0012).
     let mut residuals = Rows::new(DIMS);
