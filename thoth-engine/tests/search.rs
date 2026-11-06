@@ -1772,14 +1772,22 @@ fn tiered_postings_keep_pruned_searches_exact() {
             let mut words = vec!["fox"; tf];
             let filler: Vec<String> = (0..(i * 13) % 17).map(|j| format!("w{j}")).collect();
             words.extend(filler.iter().map(String::as_str));
-            if i % 37 == 0 {
+            if i.is_multiple_of(37) {
                 words.push("zebra");
             }
             let tag = Value::Text(["red", "blue"][i % 2].into());
-            put_doc(&format!("pk-{i}"), &[(BODY, Value::Text(words.join(" "))), (TAG, tag)])
+            put_doc(
+                &format!("pk-{i}"),
+                &[(BODY, Value::Text(words.join(" "))), (TAG, tag)],
+            )
         };
         for b in 0..6 {
-            append(&shard, &format!("op-{b}"), (b * 100..b * 100 + 100).map(doc).collect()).unwrap();
+            append(
+                &shard,
+                &format!("op-{b}"),
+                (b * 100..b * 100 + 100).map(doc).collect(),
+            )
+            .unwrap();
             seal_now(&h, &shard);
         }
         let mut d = deriver_for(&h, &shard, &s);
@@ -1807,7 +1815,11 @@ fn tiered_postings_keep_pruned_searches_exact() {
                 };
                 let view = shard.search_view();
                 let pruned = s.search(&view, &q).unwrap();
-                assert_eq!(pruned, s.search_exhaustive(&view, &q).unwrap(), "{what} {q:?}");
+                assert_eq!(
+                    pruned,
+                    s.search_exhaustive(&view, &q).unwrap(),
+                    "{what} {q:?}"
+                );
                 if !reference {
                     continue;
                 }
@@ -1846,6 +1858,9 @@ fn tiered_postings_keep_pruned_searches_exact() {
             snap.counter(TEXT_BLOCKS, &[]).unwrap(),
             snap.counter(TEXT_BLOCKS_DECODED, &[]).unwrap(),
         );
-        assert!(blocks >= 200 && decoded * 2 < blocks, "fan-in {fan_in}: {decoded} of {blocks}");
+        assert!(
+            blocks >= 200 && decoded * 2 < blocks,
+            "fan-in {fan_in}: {decoded} of {blocks}"
+        );
     }
 }

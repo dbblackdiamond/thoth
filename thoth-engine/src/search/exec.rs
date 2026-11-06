@@ -815,7 +815,11 @@ impl<'f> Cursor<'f> {
 
     /// The first block at or after the open one that can hold `d`.
     fn block_for(&self, d: u32) -> Option<usize> {
-        let from = if self.block == usize::MAX { 0 } else { self.block };
+        let from = if self.block == usize::MAX {
+            0
+        } else {
+            self.block
+        };
         (from..self.skips.len()).find(|&b| self.skips[b].last_ordinal >= d)
     }
 
@@ -839,7 +843,8 @@ impl<'f> Cursor<'f> {
 
     /// The bound of the block that could hold `d`, without reading it.
     fn block_max(&self, d: u32) -> f64 {
-        self.block_for(d).map_or(0.0, |b| self.bound(&self.skips[b]))
+        self.block_for(d)
+            .map_or(0.0, |b| self.bound(&self.skips[b]))
     }
 
     fn score(&self) -> f64 {
@@ -878,6 +883,9 @@ fn maxscore(
         })
         .collect();
     let mut scores: Vec<Option<f64>> = vec![None; clauses];
+    // Per clause: its non-essential tiers' bounds summed and counted, for the split `split`.
+    let (mut rest_of, mut lists_of) = (vec![0.0; clauses], vec![0usize; clauses]);
+    let mut split = usize::MAX;
     let mut scored = 0;
     loop {
         let theta = if prune {
@@ -887,6 +895,15 @@ fn maxscore(
         };
         // Non-essential: `order[..ne]`. Bounds are positive, so the sums only grow.
         let ne = upto.partition_point(|&s| s <= theta);
+        if ne != split {
+            split = ne;
+            rest_of.fill(0.0);
+            lists_of.fill(0);
+            for &i in &order[..ne] {
+                rest_of[cursors[i].clause] += cursors[i].max_score;
+                lists_of[cursors[i].clause] += 1;
+            }
+        }
         let mut d = DONE;
         for &i in &order[ne..] {
             cursors[i].advance(0)?;
@@ -905,22 +922,22 @@ fn maxscore(
             }
         }
         scores.fill(None);
-        let mut bound = 0.0;
+        // The essential lists' scores at d plus the bounds of the other clauses' tiers.
+        let mut bound = ne.checked_sub(1).map_or(0.0, |j| upto[j]);
+        let mut left = ne;
         for &i in &order[ne..] {
             let c = &cursors[i];
             if c.doc == d {
                 let s = c.score();
                 scores[c.clause] = Some(s);
-                bound += s;
+                bound += s - rest_of[c.clause];
+                left -= lists_of[c.clause];
             }
         }
-        for &i in &order[..ne] {
-            if scores[cursors[i].clause].is_none() {
-                bound += cursors[i].max_score;
-            }
-        }
-        let mut beaten = false;
-        for k in (0..ne).rev() {
+        // While a bound is left in `bound`, its slack covers the sum's rounding.
+        let mut beaten = prune && left > 0 && bound <= theta;
+        let probes = if beaten { 0 } else { ne };
+        for k in (0..probes).rev() {
             let i = order[k];
             let clause = cursors[i].clause;
             // Its clause has d already: its bound is not in `bound`.
@@ -928,7 +945,6 @@ fn maxscore(
                 continue;
             }
             let m = cursors[i].max_score;
-            // A bound is left in `bound`, so its slack covers the sum's rounding.
             if prune && (bound <= theta || bound - m + cursors[i].block_max(d) <= theta) {
                 beaten = true;
                 break;

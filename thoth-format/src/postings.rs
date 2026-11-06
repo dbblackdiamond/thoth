@@ -140,7 +140,7 @@ pub struct PostingsWriter {
     /// The term's last ordinal.
     prev: Option<u32>,
     /// Each closed block's tier and skip entry, in payload order.
-    skips: Vec<(usize, SkipEntry)>,
+    skips: Vec<(u8, SkipEntry)>,
     len: u64,
     count: u32,
 }
@@ -215,7 +215,7 @@ impl PostingsWriter {
         t.block.clear();
         (t.docs, t.max_tf) = (0, 0);
         t.prev_block = t.prev;
-        self.skips.push((tier, skip));
+        self.skips.push((tier as u8, skip));
         Ok(())
     }
 
@@ -226,7 +226,7 @@ impl PostingsWriter {
             .iter()
             .map(|t| t.block.capacity() + t.frontier.capacity() * 8)
             .sum();
-        tiers + self.skips.capacity() * std::mem::size_of::<(usize, SkipEntry)>()
+        tiers + self.skips.capacity() * std::mem::size_of::<(u8, SkipEntry)>()
     }
 
     /// Closes the open blocks and appends the tail to `out`; what the lexicon records. Tiers
@@ -253,7 +253,7 @@ impl PostingsWriter {
             }
         }
         for &(tier, s) in &self.skips {
-            tail.push(index[tier]);
+            tail.push(index[tier as usize]);
             for v in [s.last_ordinal, s.max_tf, s.min_len, s.len, s.crc] {
                 tail.extend_from_slice(&v.to_le_bytes());
             }
@@ -371,7 +371,10 @@ fn decode_tiers_checked(
         };
         let i = t.skips.len();
         let docs = block_postings(t.count, block_size, i);
-        let ordered = t.skips.last().is_none_or(|p| p.last_ordinal < s.last_ordinal);
+        let ordered = t
+            .skips
+            .last()
+            .is_none_or(|p| p.last_ordinal < s.last_ordinal);
         let (top, short) = (t.frontier[t.frontier.len() - 1].0, t.frontier[0].1);
         if i == block_count(t.count, block_size)
             || !ordered
@@ -392,7 +395,6 @@ fn decode_tiers_checked(
     }
     Ok(tiers)
 }
-
 
 /// Decodes block `i` of a tier (`docs` postings) after its predecessor's `prev_last` ordinal.
 pub fn decode_postings_block(
@@ -451,7 +453,6 @@ fn decode_block_checked(
     Ok(out)
 }
 
-
 /// Decodes a whole term's postings, tier by tier: what encoders and file verification run. Each
 /// tier's frontier must be exactly its postings', and no two tiers may share a document.
 pub(crate) fn verify_postings(
@@ -494,12 +495,25 @@ mod tests {
 
     #[test]
     fn a_frontier_keeps_exactly_the_points_no_other_beats() {
-        let points = [(1, 9), (2, 9), (1, 4), (3, 20), (2, 6), (5, 30), (3, 7), (1, 4)];
+        let points = [
+            (1, 9),
+            (2, 9),
+            (1, 4),
+            (3, 20),
+            (2, 6),
+            (5, 30),
+            (3, 7),
+            (1, 4),
+        ];
         let mut f = Vec::new();
         for &(tf, len) in &points {
             add_point(&mut f, tf, len);
         }
-        let beaten = |&(t, l): &(u32, u32)| points.iter().any(|&(u, m)| u >= t && m <= l && (u, m) != (t, l));
+        let beaten = |&(t, l): &(u32, u32)| {
+            points
+                .iter()
+                .any(|&(u, m)| u >= t && m <= l && (u, m) != (t, l))
+        };
         let mut want: Vec<(u32, u32)> = points.iter().copied().filter(|p| !beaten(p)).collect();
         want.sort_unstable();
         want.dedup();
