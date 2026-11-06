@@ -854,12 +854,15 @@ impl<'f> Cursor<'f> {
 }
 
 /// MaxScore (Turtle and Flood) over one Segment's tier cursors, with block bounds on the probes
-/// (ADR-0014). Cursors sort by bound; the longest prefix whose bounds sum to at most the
-/// threshold is non-essential, as no document only they hold can beat it. Candidates are the
+/// (ADR-0014). A clause holds a document in at most one tier, so a document only lists in a
+/// set hold can score at most the sum, over clauses, of the clause's strongest tier in the
+/// set. Cursors sort by bound; the longest prefix whose such sum is at most the threshold is
+/// non-essential: no document only it holds can beat the threshold. Candidates are the
 /// essential cursors' documents in ordinal order. A non-essential cursor moves to a candidate,
-/// highest bound first, only while the candidate's score so far plus the bounds left can still
-/// beat the threshold, and only when its block's bound allows it too. A clause holds a document
-/// in at most one tier, so once one tier has it its others count for nothing.
+/// highest bound first, only while the candidate's score so far plus what its other clauses
+/// can still add beats the threshold, and only when its block's bound allows it too. A
+/// clause's tiers are probed strongest first; each miss lowers the clause's bound to its next
+/// tier's.
 ///
 /// `offer` is called for each fully scored document above the heap's threshold with its score
 /// summed in clause order (`clauses` of them), so pruned and exhaustive runs agree to the bit.
@@ -874,17 +877,23 @@ fn maxscore(
 ) -> Result<u64, SearchError> {
     let mut order: Vec<usize> = (0..cursors.len()).collect();
     order.sort_by(|&a, &b| cursors[a].max_score.total_cmp(&cursors[b].max_score));
-    // The bounds of `order[..j]`, summed, at `j - 1`.
-    let upto: Vec<f64> = order
+    // `cost[j]`: what a document only `order[..=j]` hold can score at most. In ascending order
+    // a clause's later tier is its strongest so far.
+    let mut strongest = vec![0.0; clauses];
+    let cost: Vec<f64> = order
         .iter()
         .scan(0.0, |sum, &i| {
-            *sum += cursors[i].max_score;
+            let c = &cursors[i];
+            *sum += c.max_score - strongest[c.clause];
+            strongest[c.clause] = c.max_score;
             Some(*sum)
         })
         .collect();
     let mut scores: Vec<Option<f64>> = vec![None; clauses];
-    // Per clause: its non-essential tiers' bounds summed and counted, for the split `split`.
-    let (mut rest_of, mut lists_of) = (vec![0.0; clauses], vec![0usize; clauses]);
+    // For the split `split`: each clause's strongest non-essential bound, how many clauses have
+    // one, and each non-essential position's next weaker tier of its clause.
+    let (mut top_of, mut with_tiers) = (vec![0.0; clauses], 0);
+    let mut weaker: Vec<Option<f64>> = Vec::with_capacity(order.len());
     let mut split = usize::MAX;
     let mut scored = 0;
     loop {
@@ -893,16 +902,18 @@ fn maxscore(
         } else {
             f64::NEG_INFINITY
         };
-        // Non-essential: `order[..ne]`. Bounds are positive, so the sums only grow.
-        let ne = upto.partition_point(|&s| s <= theta);
+        // Non-essential: `order[..ne]`. Bounds are positive, so the costs only grow.
+        let ne = cost.partition_point(|&s| s <= theta);
         if ne != split {
             split = ne;
-            rest_of.fill(0.0);
-            lists_of.fill(0);
+            top_of.fill(0.0);
+            weaker.clear();
             for &i in &order[..ne] {
-                rest_of[cursors[i].clause] += cursors[i].max_score;
-                lists_of[cursors[i].clause] += 1;
+                let c = &cursors[i];
+                weaker.push((top_of[c.clause] > 0.0).then_some(top_of[c.clause]));
+                top_of[c.clause] = c.max_score;
             }
+            with_tiers = top_of.iter().filter(|&&b| b > 0.0).count();
         }
         let mut d = DONE;
         for &i in &order[ne..] {
@@ -922,16 +933,16 @@ fn maxscore(
             }
         }
         scores.fill(None);
-        // The essential lists' scores at d plus the bounds of the other clauses' tiers.
-        let mut bound = ne.checked_sub(1).map_or(0.0, |j| upto[j]);
-        let mut left = ne;
+        // The essential lists' scores at d plus what the other clauses' tiers can add.
+        let mut bound = ne.checked_sub(1).map_or(0.0, |j| cost[j]);
+        let mut left = with_tiers;
         for &i in &order[ne..] {
             let c = &cursors[i];
             if c.doc == d {
                 let s = c.score();
                 scores[c.clause] = Some(s);
-                bound += s - rest_of[c.clause];
-                left -= lists_of[c.clause];
+                bound += s - top_of[c.clause];
+                left -= usize::from(top_of[c.clause] > 0.0);
             }
         }
         // While a bound is left in `bound`, its slack covers the sum's rounding.
@@ -940,26 +951,24 @@ fn maxscore(
         for k in (0..probes).rev() {
             let i = order[k];
             let clause = cursors[i].clause;
-            // Its clause has d already: its bound is not in `bound`.
+            // Its clause has d already: none of its bounds is in `bound`.
             if scores[clause].is_some() {
                 continue;
             }
-            let m = cursors[i].max_score;
-            if prune && (bound <= theta || bound - m + cursors[i].block_max(d) <= theta) {
+            // The clause's stronger tiers missed d, so this one's bound stands for it.
+            let (m, next) = (cursors[i].max_score, weaker[k].unwrap_or(0.0));
+            let here = cursors[i].block_max(d).max(next);
+            if prune && (bound <= theta || bound - m + here <= theta) {
                 beaten = true;
                 break;
             }
             cursors[i].advance(d)?;
-            bound -= m;
             if cursors[i].doc == d {
                 let s = cursors[i].score();
                 scores[clause] = Some(s);
-                bound += s;
-                for &j in &order[..k] {
-                    if cursors[j].clause == clause {
-                        bound -= cursors[j].max_score;
-                    }
-                }
+                bound += s - m;
+            } else {
+                bound += next - m;
             }
         }
         if !beaten {
