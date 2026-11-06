@@ -1,4 +1,5 @@
 //! Gate workloads for the thoth storage engine.
+pub mod ann;
 pub mod dataset;
 pub mod ingest_get;
 pub mod plot;
