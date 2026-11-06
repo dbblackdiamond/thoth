@@ -243,6 +243,8 @@ pub struct CpuConfig {
     /// machine's cores. A Shard's worker always builds on its own thread.
     pub max_indexing_cores: u32,
     /// Searches the Engine runs at once; more wait their turn. Zero is half the machine's cores.
+    /// The Engine also starts this many rerank readers, threads every vector search shares its
+    /// candidates' reads with: they wait on reads, so they take no searching core.
     pub max_searching_cores: u32,
 }
 
@@ -368,9 +370,6 @@ pub struct VectorConfig {
     /// filter matches at most this many DocKeys, instead of probing lists: one Put read
     /// through the block cache per match.
     pub exact_filter_max_docs: u32,
-    /// Threads one search reads its rerank candidates' Puts on, the caller's included. They
-    /// wait on reads, so they take no searching core (C6).
-    pub rerank_threads: u32,
 }
 
 impl Default for VectorConfig {
@@ -383,7 +382,6 @@ impl Default for VectorConfig {
             training_sample_vectors: 8192,
             kmeans_iterations: 10,
             exact_filter_max_docs: 4096,
-            rerank_threads: 16,
         }
     }
 }
@@ -790,7 +788,6 @@ impl EngineConfig {
             "must not exceed vector.ivf_list_count".into()
         })?;
         positive(vec.rerank_factor.into(), "vector.rerank_factor")?;
-        positive(vec.rerank_threads.into(), "vector.rerank_threads")?;
         require(
             vec.ivf_list_count as usize <= limits::MAX_IVF_LISTS,
             "vector.ivf_list_count",

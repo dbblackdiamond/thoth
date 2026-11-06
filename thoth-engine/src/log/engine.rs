@@ -11,6 +11,7 @@ use crate::clock::Clock;
 use crate::config::{EngineConfig, Pool};
 use crate::cores::Cores;
 use crate::fs::Fs;
+use crate::readers::Readers;
 use crate::telemetry::POOL_BYTES;
 use fjall::config::PartitioningPolicy;
 use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
@@ -55,6 +56,8 @@ pub(crate) struct EngineInner {
     pub indexing: Cores,
     /// Cores searches run on together (`cpu.max_searching_cores`).
     pub searching: Cores,
+    /// The threads every search shares its rerank reads with, one per searching core.
+    pub readers: Readers,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
     stalled: Mutex<f64>,
     /// Most frozen PK memtables seen engine-wide right after a batch.
@@ -99,6 +102,7 @@ impl Engine {
                 ),
                 indexing: Cores::new(config.cpu.indexing_cores(), "indexing"),
                 searching: Cores::new(config.cpu.searching_cores(), "searching"),
+                readers: Readers::new(config.cpu.searching_cores()),
                 config,
                 db,
                 open: Mutex::default(),

@@ -229,8 +229,18 @@ impl SearchView {
         self.shared.read_put_in(self.pin.manifest(), key)
     }
 
-    /// As [`Self::read_put`], reading only the Put's frame where it can (rerank).
-    pub(crate) fn read_frame(&self, key: DocKey) -> Result<Option<Revision>, LogError> {
-        self.shared.read_frame_in(self.pin.manifest(), key)
+    /// As [`Self::read_put`] of each of `keys`, reading only each Put's frame where it can
+    /// (rerank), mapped by `f`; in any order. Read on this thread and the Engine's rerank
+    /// readers together, each taking the next key; all are read before this returns, so this
+    /// view's pin covers every read.
+    pub(crate) fn read_frames<R: Send + 'static>(
+        &self,
+        keys: Vec<DocKey>,
+        f: impl Fn(DocKey, Option<Revision>) -> R + Send + Sync + 'static,
+    ) -> Vec<Result<R, LogError>> {
+        let (shared, manifest) = (Arc::clone(&self.shared), Arc::clone(self.pin.manifest()));
+        self.shared.engine.readers.map(keys, move |&key| {
+            Ok(f(key, shared.read_frame_in(&manifest, key)?))
+        })
     }
 }
