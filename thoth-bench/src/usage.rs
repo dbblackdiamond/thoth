@@ -74,8 +74,14 @@ pub fn kind_of(path: &Path) -> usize {
     KINDS.iter().position(|k| *k == kind).expect("a kind")
 }
 
-/// Index in [`GROUPS`] of a thread named `name`.
+/// Index in [`GROUPS`] of a thread named `name`. The engine's rerank readers count as
+/// searchers: they read only for searches.
 pub fn group_of(name: &str) -> usize {
+    let name = if name.starts_with("thoth-rerank") {
+        "soak-searcher"
+    } else {
+        name
+    };
     PREFIXES
         .iter()
         .position(|(_, p)| name.starts_with(p))

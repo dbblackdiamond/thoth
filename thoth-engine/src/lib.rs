@@ -8,6 +8,7 @@ pub mod fs;
 pub mod hybrid;
 pub mod log;
 pub mod manifest;
+mod readers;
 pub mod schema;
 pub mod search;
 pub mod telemetry;

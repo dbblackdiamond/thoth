@@ -1,0 +1,266 @@
+//! The Engine's rerank readers: threads, made once per Engine, that a vector search shares its
+//! candidates' reads with, so the reads wait on the disk together (INVARIANTS V4, C6).
+//!
+//! A pool and not threads per search (thoth-ng-dxd): glibc gives each new thread a malloc arena
+//! of its own while others are busy, up to 8 per core, and an arena keeps the memory freed into
+//! it. Threads spawned per search spread the frames they read, and cache, over dozens of arenas,
+//! which held hundreds of MiB more than the heap in use on the 10M soak.
+use std::any::Any;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+
+type Job = Box<dyn FnOnce() + Send>;
+
+pub(crate) struct Readers {
+    jobs: Sender<Job>,
+    threads: usize,
+    /// Held by each reader, to see in tests that they exit.
+    #[cfg(test)]
+    queue: Arc<Mutex<Receiver<Job>>>,
+}
+
+impl Readers {
+    /// Starts `threads` readers, named `thoth-rerank-N`. They exit once this is dropped and
+    /// the jobs queued before are done.
+    pub fn new(threads: u32) -> Self {
+        let (jobs, queue) = channel::<Job>();
+        let queue = Arc::new(Mutex::new(queue));
+        for i in 0..threads {
+            let queue = Arc::clone(&queue);
+            std::thread::Builder::new()
+                .name(format!("thoth-rerank-{i}"))
+                .spawn(move || {
+                    while let Some(job) = next(&queue) {
+                        job()
+                    }
+                })
+                .expect("spawn a rerank reader");
+        }
+        Self {
+            jobs,
+            threads: threads as usize,
+            #[cfg(test)]
+            queue,
+        }
+    }
+
+    /// `f` of every item, called on this thread and on as many readers as are free, each
+    /// taking the next item none has taken; in any order. Returns once every item is done,
+    /// and `f` is dropped here: no reader holds it after. A panic in `f` is re-raised here.
+    pub fn map<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
+    where
+        T: Send + Sync + 'static,
+        R: Send + 'static,
+        F: Fn(&T) -> R + Send + Sync + 'static,
+    {
+        let fan = Arc::new(Fan {
+            n: items.len(),
+            work: RwLock::new(Some((items, f))),
+            next: AtomicUsize::new(0),
+            done: Mutex::new(Done {
+                count: 0,
+                results: Vec::new(),
+                panic: None,
+            }),
+            all_done: Condvar::new(),
+        });
+        for _ in 0..self.threads.min(fan.n.saturating_sub(1)) {
+            let fan = Arc::clone(&fan);
+            // The readers outlive every search of their Engine, so the send cannot fail.
+            let _ = self.jobs.send(Box::new(move || fan.work()));
+        }
+        fan.work();
+        let mut done = fan.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while done.count < fan.n {
+            done = fan
+                .all_done
+                .wait(done)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        let (results, panic) = (std::mem::take(&mut done.results), done.panic.take());
+        drop(done);
+        // Readers that start late find nothing, and none keeps `f` alive past this call.
+        drop(
+            fan.work
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        if let Some(p) = panic {
+            resume_unwind(p);
+        }
+        results
+    }
+}
+
+/// The next job, `None` once the pool is dropped and its queue drained.
+fn next(queue: &Mutex<Receiver<Job>>) -> Option<Job> {
+    queue
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .recv()
+        .ok()
+}
+
+/// One `map` call's items, shared by the caller and the readers helping it.
+struct Fan<T, R, F> {
+    n: usize,
+    /// Taken by the caller once every item is done.
+    work: RwLock<Option<(Vec<T>, F)>>,
+    next: AtomicUsize,
+    done: Mutex<Done<R>>,
+    all_done: Condvar,
+}
+
+struct Done<R> {
+    count: usize,
+    results: Vec<R>,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+impl<T, R, F: Fn(&T) -> R> Fan<T, R, F> {
+    fn work(&self) {
+        let work = self.work.read().unwrap_or_else(PoisonError::into_inner);
+        let Some((items, f)) = &*work else {
+            return;
+        };
+        let (mut results, mut panic) = (Vec::new(), None);
+        let mut count = 0;
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(i) else {
+                break;
+            };
+            match catch_unwind(AssertUnwindSafe(|| f(item))) {
+                Ok(r) => results.push(r),
+                Err(p) => panic = Some(p),
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return;
+        }
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        done.count += count;
+        done.results.append(&mut results);
+        if let Some(p) = panic {
+            done.panic.get_or_insert(p);
+        }
+        if done.count == self.n {
+            self.all_done.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Weak;
+    use std::time::{Duration, Instant};
+
+    fn names_seen(readers: &Readers, items: usize) -> Vec<String> {
+        let mut seen = readers.map((0..items).collect(), |_: &usize| {
+            std::thread::sleep(Duration::from_millis(2));
+            std::thread::current().name().unwrap_or("").to_owned()
+        });
+        seen.sort();
+        seen.dedup();
+        seen
+    }
+
+    #[test]
+    fn every_item_is_mapped_once_on_the_caller_and_the_readers() {
+        let readers = Readers::new(3);
+        let mut got = readers.map((0..1000u32).collect(), |&i: &u32| i * 2);
+        got.sort();
+        assert_eq!(got, (0..1000).map(|i| i * 2).collect::<Vec<_>>());
+        let seen = names_seen(&readers, 64);
+        assert!(
+            seen.iter().any(|n| n.starts_with("thoth-rerank-")),
+            "{seen:?}"
+        );
+        assert!(
+            seen.len() > 1,
+            "the caller and readers share the items: {seen:?}"
+        );
+        assert!(readers.map(Vec::<u32>::new(), |&i: &u32| i).is_empty());
+        // No readers: the caller maps everything.
+        let none = Readers::new(0);
+        assert_eq!(names_seen(&none, 8).len(), 1);
+    }
+
+    #[test]
+    fn concurrent_maps_share_the_readers_and_each_gets_its_own_results() {
+        let readers = Arc::new(Readers::new(2));
+        let all: Vec<Vec<u64>> = std::thread::scope(|s| {
+            let ts: Vec<_> = (0..8u64)
+                .map(|t| {
+                    let readers = &readers;
+                    s.spawn(move || {
+                        let mut got =
+                            readers.map((0..200u64).collect(), move |&i: &u64| t * 1000 + i);
+                        got.sort();
+                        got
+                    })
+                })
+                .collect();
+            ts.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for (t, got) in all.into_iter().enumerate() {
+            assert_eq!(
+                got,
+                (0..200).map(|i| t as u64 * 1000 + i).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn a_panic_is_re_raised_on_the_caller_and_the_readers_live_on() {
+        let readers = Readers::new(2);
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            readers.map((0..100u32).collect(), |&i: &u32| {
+                assert_ne!(i, 57, "item 57");
+                i
+            })
+        }));
+        let p = caught.expect_err("the panic reached the caller");
+        let msg = p.downcast_ref::<String>().map(String::as_str).unwrap_or("");
+        assert!(msg.contains("item 57"), "{msg}");
+        assert_eq!(readers.map((0..100u32).collect(), |&i: &u32| i).len(), 100);
+        assert!(
+            names_seen(&readers, 64).len() > 1,
+            "readers survived the panic"
+        );
+    }
+
+    #[test]
+    fn map_drops_its_closure_before_returning_and_the_readers_exit_with_the_pool() {
+        let readers = Readers::new(4);
+        let held = Arc::new(());
+        for _ in 0..20 {
+            let probe = Arc::clone(&held);
+            readers.map((0..8u32).collect(), move |&i: &u32| {
+                let _ = &probe;
+                std::thread::sleep(Duration::from_micros(200));
+                i
+            });
+            assert_eq!(
+                Arc::strong_count(&held),
+                1,
+                "a reader still holds the closure"
+            );
+        }
+        let queue: Weak<_> = Arc::downgrade(&readers.queue);
+        drop(readers);
+        let t = Instant::now();
+        while queue.strong_count() > 0 {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the readers did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
