@@ -25,8 +25,8 @@
 //!
 //! `cargo run --release -p thoth-bench --example ivf_recall -- <latent_dims> <N> [nlist,..]
 //! [rows_per_list] [train_threads]`
-use std::collections::BinaryHeap;
 use std::time::Instant;
+use thoth_bench::ann::{par, top};
 use thoth_bench::dataset::{splitmix, Dataset};
 use thoth_bench::soak::exact_nearest;
 use thoth_bench::vectors::{read_ibin, Fbin};
@@ -37,51 +37,6 @@ const DIMS: usize = 1024;
 const K: usize = 10;
 const RERANK: usize = 4;
 const QUERIES: usize = 100;
-
-fn par<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let chunk = n.div_ceil(threads);
-    std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads)
-            .map(|t| {
-                let f = &f;
-                s.spawn(move || {
-                    (t * chunk..((t + 1) * chunk).min(n))
-                        .map(f)
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
-    })
-}
-
-#[derive(PartialEq)]
-struct Hit(f32, u32);
-impl Eq for Hit {}
-impl Ord for Hit {
-    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&o.0).then(self.1.cmp(&o.1))
-    }
-}
-impl PartialOrd for Hit {
-    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(o))
-    }
-}
-
-fn top(cap: usize, it: impl Iterator<Item = (f32, u32)>) -> Vec<u32> {
-    let mut h = BinaryHeap::new();
-    for (d, i) in it {
-        if h.len() < cap {
-            h.push(Hit(d, i));
-        } else if d < h.peek().unwrap().0 {
-            h.pop();
-            h.push(Hit(d, i));
-        }
-    }
-    h.into_sorted_vec().into_iter().map(|h| h.1).collect()
-}
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
