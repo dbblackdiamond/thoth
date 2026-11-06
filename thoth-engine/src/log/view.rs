@@ -228,4 +228,9 @@ impl SearchView {
     pub(crate) fn read_put(&self, key: DocKey) -> Result<Option<Revision>, LogError> {
         self.shared.read_put_in(self.pin.manifest(), key)
     }
+
+    /// As [`Self::read_put`], reading only the Put's frame where it can (rerank).
+    pub(crate) fn read_frame(&self, key: DocKey) -> Result<Option<Revision>, LogError> {
+        self.shared.read_frame_in(self.pin.manifest(), key)
+    }
 }
