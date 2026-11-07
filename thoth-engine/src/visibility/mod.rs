@@ -170,7 +170,9 @@ impl Current {
         Some(Self {
             key: DocKey::decode(key).ok()?,
             deferred: rest
-                .chunks_exact(16)
+                .as_chunks::<16>()
+                .0
+                .iter()
                 .map(|c| (word(&c[..8]), word(&c[8..])))
                 .collect(),
         })
@@ -721,12 +723,11 @@ impl VisibilityWorker {
                             .or_default()
                             .extend(c.doc_keys.iter().map(|k| k.put_seq));
                     }
-                    RecordBody::DeleteJobDone(d) => {
+                    RecordBody::DeleteJobDone(d)
                         if v.pending_jobs.iter().any(|j| j.job_id == d.job_id)
-                            && !done.iter().any(|e| e.0 == d.job_id)
-                        {
-                            done.push((d.job_id, d.resolved_count == ABORTED));
-                        }
+                            && !done.iter().any(|e| e.0 == d.job_id) =>
+                    {
+                        done.push((d.job_id, d.resolved_count == ABORTED));
                     }
                     _ => {}
                 }

@@ -211,7 +211,7 @@ pub fn decode_numeric_block(
     let kind = block.first.kind();
     let mut out = Vec::with_capacity(block.count as usize);
     let mut prev: Option<(u64, u32)> = None;
-    for e in bytes.chunks_exact(ENTRY_LEN) {
+    for e in bytes.as_chunks::<ENTRY_LEN>().0 {
         let key = u64::from_le_bytes(e[..8].try_into().unwrap());
         let ordinal = u32::from_le_bytes(e[8..].try_into().unwrap());
         if prev.is_some_and(|p| p >= (key, ordinal)) || u64::from(ordinal) >= rowset_len {
