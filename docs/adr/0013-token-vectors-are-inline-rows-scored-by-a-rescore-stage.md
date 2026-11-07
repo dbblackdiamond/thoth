@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 # Token vectors are rows of an inline vector, in a schema kind of their own, scored by a rescore stage after fusion
 
