@@ -1754,3 +1754,116 @@ fn text_counters_report_blocks_decoded_of_blocks_held_and_documents_scored() {
     assert_eq!(pruned_blocks, blocks);
     assert!(decoded * 4 < blocks && scored < 30, "{decoded} {scored}");
 }
+
+/// A term in every document, split into impact tiers (ADR-0014): pruned searches equal
+/// exhaustive ones bit for bit and brute-force BM25, alone, with a rarer term and in a long
+/// question of tiered terms, top k cut inside a tier and across them, with deletes and upserts
+/// of its strongest documents before and after they are indexed, a filter, several Segments
+/// and merges; and a top k from the strongest tier decodes a fraction of the term's blocks.
+#[test]
+fn tiered_postings_keep_pruned_searches_exact() {
+    use thoth_engine::search::metric_names::{TEXT_BLOCKS, TEXT_BLOCKS_DECODED};
+    for fan_in in [2, 64] {
+        let h = harness_with(search_config(fan_in));
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        let doc = |i: usize| {
+            let tf = [1, 1, 1, 2, 1, 1, 3, 1, 1, 1, 5][i % 11];
+            let mut words = vec!["fox"; tf];
+            let filler: Vec<String> = (0..(i * 13) % 17).map(|j| format!("w{j}")).collect();
+            words.extend(filler.iter().map(String::as_str));
+            if i.is_multiple_of(37) {
+                words.push("zebra");
+            }
+            let tag = Value::Text(["red", "blue"][i % 2].into());
+            put_doc(
+                &format!("pk-{i}"),
+                &[(BODY, Value::Text(words.join(" "))), (TAG, tag)],
+            )
+        };
+        for b in 0..6 {
+            append(
+                &shard,
+                &format!("op-{b}"),
+                (b * 100..b * 100 + 100).map(doc).collect(),
+            )
+            .unwrap();
+            seal_now(&h, &shard);
+        }
+        let mut d = deriver_for(&h, &shard, &s);
+        derive_all(&mut d, &shard);
+        // Brute force counts what the Segments index; before they catch up only exhaustive search.
+        let check = |what: &str, reference: bool| {
+            for (text, k, filter) in [
+                ("fox", 1, false),
+                ("fox", 5, false),
+                ("fox", 40, false),
+                ("fox", 40, true),
+                ("fox zebra", 5, false),
+                ("fox zebra", 3, true),
+                // Long questions: many tiered clauses, most of them non-essential.
+                ("fox w1 w4 w9 w12 w15 zebra", 5, false),
+                ("fox w1 w4 w9 w12 w15 zebra", 40, true),
+            ] {
+                let tq = text_query(text, &[(BODY, 1.0)]);
+                let f = filter.then(|| Filter::Eq {
+                    field_id: TAG,
+                    value: FilterValue::Text("red".into()),
+                });
+                let q = Query {
+                    text: Some(tq.clone()),
+                    filter: f.clone(),
+                    top_k: k,
+                    ..Default::default()
+                };
+                let view = shard.search_view();
+                let pruned = s.search(&view, &q).unwrap();
+                assert_eq!(
+                    pruned,
+                    s.search_exhaustive(&view, &q).unwrap(),
+                    "{what} {q:?}"
+                );
+                if !reference {
+                    continue;
+                }
+                let mut want = bm25_reference(&shard, &h.config, &tq);
+                if let Some(f) = &f {
+                    let allowed = filter_reference(&shard, Some(f));
+                    want.retain(|(k, _)| allowed.contains(k));
+                }
+                want.truncate(k);
+                assert_matches_reference(&pruned.hits, &want, &format!("{what} {q:?}"));
+            }
+        };
+        check("indexed", true);
+        // The strongest documents (tf 5) go: some deleted, some made weak, unindexed yet.
+        let changed: Vec<RecordBody> = (0..600)
+            .filter(|i| i % 11 == 10)
+            .map(|i| match i % 2 {
+                0 => delete(&format!("pk-{i}")),
+                _ => put_doc(&format!("pk-{i}"), &body("fox w1 w2 w3 w4 w5 w6 w7 w8")),
+            })
+            .collect();
+        append(&shard, "op-changed", changed).unwrap();
+        check("changed, unindexed", false);
+        seal_now(&h, &shard);
+        derive_all(&mut d, &shard);
+        check("changed, indexed", true);
+        let q = Query {
+            text: Some(text_query("fox", &[(BODY, 1.0)])),
+            top_k: 3,
+            ..Default::default()
+        };
+        let t = Telemetry::new();
+        t.in_scope(|| s.search(&shard.search_view(), &q)).unwrap();
+        let snap = t.snapshot();
+        let (blocks, decoded) = (
+            snap.counter(TEXT_BLOCKS, &[]).unwrap(),
+            snap.counter(TEXT_BLOCKS_DECODED, &[]).unwrap(),
+        );
+        assert!(
+            blocks >= 200 && decoded * 2 < blocks,
+            "fan-in {fan_in}: {decoded} of {blocks}"
+        );
+    }
+}

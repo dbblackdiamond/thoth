@@ -133,6 +133,10 @@ _Avoid_: Reindex, rebuild (reserved for merges)
 The per-field pipeline that turns text into terms: tokenizer, lowercase, stop words, stemmer. Part of an Index definition's identity.
 _Avoid_: Tokenizer (that is one stage), pipeline
 
+**Impact tier**:
+A subset of one term's postings in a Segment's text index, cut by BM25 tf part, with its own blocks and a bound (ADR-0014). A query reads a term's weak tier only for candidates that can still enter the top k.
+_Avoid_: Tier alone (a Segment's merge tier is another thing), layer
+
 **Codebook**:
 The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and the PQ centroids its codes use (older Codebooks hold SQ8 parameters instead, read until a retrain replaces them). A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
 _Avoid_: Centroids (that is one part), model
