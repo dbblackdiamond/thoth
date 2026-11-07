@@ -1,6 +1,7 @@
 //! The soak gate's pass criteria on hand-made tick samples: correctness counters, the stall,
 //! pools and engine memory under their caps, near-zero slope of the reservation pools
-//! and of memory no pool accounts for, a flat `get` and search p99, and the ANN recall@10.
+//! and of memory no pool accounts for, a flat `get` p99, search p99s under their limits, and the
+//! ANN recall@10.
 use thoth_bench::soak::{exact_nearest, recall, Report, Sample};
 use thoth_engine::config::Pool;
 
@@ -11,7 +12,7 @@ const LEXICON_CACHE: usize = 6;
 const INDEX_BUILD: usize = 8;
 
 /// Ticks every 5 docs up to 100; ingest and memtable (the first two pools) hold 400 and 600
-/// bytes, the others nothing, the engine 1100 resident.
+/// bytes, the others nothing, the engine 1100 resident; 10 searches of each kind a tick, 0.1 s each.
 fn flat() -> Report {
     assert_eq!(Pool::ALL[BLOCK_CACHE], Pool::BlockCache);
     assert_eq!(Pool::ALL[LEXICON_CACHE], Pool::LexiconCache);
@@ -29,7 +30,7 @@ fn flat() -> Report {
                 engine_heap: None,
                 pools: pools.clone(),
                 get_p99: Some(0.001),
-                search_p99: Some(0.1),
+                search_seconds: std::array::from_fn(|_| vec![0.1; 10]),
                 data_bytes: 0,
             })
             .collect(),
@@ -242,52 +243,52 @@ fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
 }
 
 #[test]
-fn a_search_p99_that_grows_with_n_fails_like_a_get_p99() {
-    // The get check's quarters and ratio: 0.1 to 0.3 s fails, 0.1 to 0.15 s passes.
-    for (end, fails) in [(0.3, true), (0.15, false)] {
+fn a_search_p99_over_its_limit_in_the_last_quarter_fails() {
+    const VECTOR: usize = 1;
+    let with = |slow: f64| {
         let mut r = flat();
-        for (i, s) in r.samples.iter_mut().enumerate() {
-            s.search_p99 = Some(if i < 15 { 0.1 } else { end });
+        for s in r.samples.iter_mut().filter(|s| s.docs > 75) {
+            s.search_seconds[VECTOR] = vec![slow; 10];
         }
-        assert_eq!(
-            !r.gate_failures().is_empty(),
-            fails,
-            "{end}: {:?}",
-            r.gate_failures()
-        );
-    }
-    let mut r = flat();
-    for (i, s) in r.samples.iter_mut().enumerate() {
-        s.search_p99 = Some(if i < 15 { 0.1 } else { 0.3 });
-    }
-    fails_with(&r, "search p99 grew from 0.100000 s to 0.300000 s");
-    // Counted from where the data outgrew RAM (past 40 docs): the step there passes.
-    let mut r = Report {
-        ram_bytes: 400,
-        ..flat()
+        r
     };
-    for s in &mut r.samples {
-        s.data_bytes = 10 * s.docs;
-        s.search_p99 = Some(if s.docs <= 40 { 0.05 } else { 0.3 });
-    }
-    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
-    // Its own ratio and floor: a 5x limit passes the growth above, a 4 s floor a 2 s end.
+    fails_with(
+        &with(0.35),
+        "search vector p99 0.350000 s over docs 75-100, over its 0.3 s limit",
+    );
+    assert!(with(0.25).gate_failures().is_empty(), "under the limit");
+    let mut r = with(0.35);
+    r.criteria.max_search_vector_p99_s = 0.4;
+    assert!(r.gate_failures().is_empty(), "its own limit");
+    // Slow searches before the last quarter, or none at all, are not judged.
     let mut r = flat();
-    for (i, s) in r.samples.iter_mut().enumerate() {
-        s.search_p99 = Some(if i < 15 { 0.1 } else { 0.3 });
+    for s in r.samples.iter_mut().filter(|s| s.docs <= 75) {
+        s.search_seconds = std::array::from_fn(|_| vec![2.0; 10]);
     }
-    r.criteria.max_search_p99_growth = 5.0;
     assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    let mut r = flat();
     r.samples
         .iter_mut()
-        .skip(15)
-        .for_each(|s| s.search_p99 = Some(2.0));
-    r.criteria.search_p99_floor_s = 4.0;
-    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
-    // Ticks without searches are left out.
-    let mut r = flat();
-    r.samples.iter_mut().for_each(|s| s.search_p99 = None);
+        .for_each(|s| s.search_seconds = Default::default());
     assert!(r.gate_failures().is_empty());
+}
+
+#[test]
+fn search_p99_is_of_every_search_in_the_quarter_not_of_per_tick_p99s() {
+    // Four last-quarter ticks of 100 fast text searches and one of 10 slow ones: the median
+    // per-tick p99 is 0.01 s, but 10 of the 410 searches (2.4%) took 0.5 s.
+    let mut r = flat();
+    for (i, s) in r.samples.iter_mut().filter(|s| s.docs > 75).enumerate() {
+        s.search_seconds[0] = if i == 2 {
+            vec![0.5; 10]
+        } else {
+            vec![0.01; 100]
+        };
+    }
+    fails_with(
+        &r,
+        "search text p99 0.500000 s over docs 75-100, over its 0.3 s limit",
+    );
 }
 
 #[test]
