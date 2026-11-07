@@ -107,6 +107,7 @@ Integrating all three costs ~20–25 units against ~8–21 for prototypes plus o
 ## Consequences
 
 - The soak's vector criterion becomes an absolute limit at a stated RAM size (thoth-ng-xh0): p99 ≤ 300 ms at 100M with `ann_resident_bytes` at the winner's requirement, about 9 GiB per 100M for C or A1. The gate budgets need that pool on top: 1 GiB of codes covers ~12M docs at ×1.3. The get criteria keep their growth ratios.
+  *Amended 2026-11-07 (owner):* the limit is 300 ms for text, vector and hybrid, on every search of the last quarter of the docs, with no RAM precondition and no scaling for smaller runs; the search growth ratio is gone (thoth-ng-xh0).
 - Text search (BM25 on common terms, f4u) is linear in N too and needs its own fix. Out of scope here.
 - If A wins, V1 changes (Codebooks per Shard), `MAX_IVF_LISTS` rises, and lists files become sparse. If B wins, principles 4 and 9 are amended first.
 - Top-tier Segments that never merge keep their dead revisions in every index, whichever design wins (ds2.28).
