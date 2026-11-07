@@ -446,7 +446,7 @@ fn prepare(
     op_id: Vec<u8>,
     mutations: Vec<RecordBody>,
     validate_payloads: bool,
-    vector_rules: &[(u16, u32)],
+    vector_rules: &[(u16, u32, std::ops::RangeInclusive<u32>)],
 ) -> Result<Prepared, AppendError> {
     if op_id.is_empty() {
         return Err(AppendError::EmptyOpId);
@@ -486,12 +486,12 @@ fn prepare(
     'puts: for m in mutations.iter().filter(|_| !vector_rules.is_empty()) {
         if let RecordBody::Put(p) = m {
             for v in &p.vectors {
-                for &(_, dims) in vector_rules.iter().filter(|(f, _)| *f == v.field_id) {
-                    let reason = if v.rows() != 1 {
-                        format!("{} rows, not 1", v.rows())
-                    } else if v.dims() != dims as usize {
+                for (_, dims, rows) in vector_rules.iter().filter(|(f, ..)| *f == v.field_id) {
+                    let reason = if !rows.contains(&(v.rows() as u32)) {
+                        format!("{} rows, not {}..={}", v.rows(), rows.start(), rows.end())
+                    } else if v.dims() != *dims as usize {
                         format!("{} dimensions, not {dims}", v.dims())
-                    } else if !v.row(0).iter().all(|x| x.is_finite()) {
+                    } else if !(0..v.rows()).all(|r| v.row(r).iter().all(|x| x.is_finite())) {
                         "a value that is not finite".into()
                     } else {
                         continue;

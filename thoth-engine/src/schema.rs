@@ -5,7 +5,8 @@
 //! ([`IndexDefinition::definition_id`]). Its state follows from the manifest
 //! ([`Manifest::index_state`]): `Registered` while no Segment carries it, `Backfilling` while
 //! some do, `Active` once every Segment does, and `Retired` once dropped, replaced or its field
-//! orphaned. The Deriver builds every definition that is not retired on new and merged
+//! orphaned; a multi-vector definition, which has no Segment files yet (ADR-0013), is Active
+//! once registered. The Deriver builds every definition that is not retired on new and merged
 //! Segments, and backfills the Segments that lack one from their Projections. Segments trail
 //! the committed log by the seal window, so an Active definition covers as far as any
 //! definition does: through `committed_seq` minus that window. A retired definition's entries
@@ -27,7 +28,8 @@ use crate::log::{LogError, Shard};
 use crate::manifest::{Manifest, ManifestError};
 use crate::search::{IndexDefinition, IndexKind};
 use serde::{Deserialize, Serialize};
-use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_VECTOR_DIMS};
+use std::ops::RangeInclusive;
+use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_VECTOR_DIMS, MAX_VECTOR_ROWS};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schema {
@@ -115,22 +117,51 @@ impl Schema {
                 if known.is_some_and(|i| !i.retired) {
                     return Ok(());
                 }
-                if let IndexKind::Vector { dims, .. } = definition.kind {
+                if let IndexKind::MultiVector {
+                    max_vectors,
+                    encoding,
+                    ..
+                } = definition.kind
+                {
+                    if max_vectors == 0 || max_vectors as usize > MAX_VECTOR_ROWS {
+                        return Err(format!(
+                            "{max_vectors} rows; a multi-vector definition has 1..={MAX_VECTOR_ROWS}"
+                        ));
+                    }
+                    if encoding != thoth_format::ELEMENT_F16 {
+                        return Err(format!(
+                            "encoding {encoding}; a multi-vector definition stores f16 (element 2) only"
+                        ));
+                    }
+                }
+                if let Some((dims, _)) = definition.kind.vector_shape() {
                     if dims == 0 || dims as usize > MAX_VECTOR_DIMS {
                         return Err(format!(
                             "{dims} dimensions; a vector definition has 1..={MAX_VECTOR_DIMS}"
                         ));
                     }
                     // Ingest refuses a vector any registered definition of its field refuses.
-                    let other = self.live().find(|i| {
-                        i.definition.field_id == definition.field_id
-                            && matches!(i.definition.kind, IndexKind::Vector { dims: d, .. } if d != dims)
-                    });
-                    if let Some(o) = other {
-                        return Err(format!(
-                            "field {} has vector definition {} of other dims: a new dims needs a new field",
-                            definition.field_id, o.definition_id
-                        ));
+                    let field = self
+                        .live()
+                        .filter(|i| i.definition.field_id == definition.field_id);
+                    for o in field {
+                        let Some((d, _)) = o.definition.kind.vector_shape() else {
+                            continue;
+                        };
+                        if std::mem::discriminant(&o.definition.kind)
+                            != std::mem::discriminant(&definition.kind)
+                        {
+                            return Err(format!(
+                                "field {} has definition {} of the other vector kind: a field is single-vector or multi-vector, never both",
+                                definition.field_id, o.definition_id
+                            ));
+                        }
+                        if d != dims {
+                            return Err(format!(
+                                "field {} has vector definition {} of other dims: a new dims needs a new field",
+                                definition.field_id, o.definition_id
+                            ));
+                        }
                     }
                 }
                 self.activate(definition.field_id)?;
@@ -167,27 +198,35 @@ impl Schema {
         self.indexes.iter().filter(|i| !i.retired)
     }
 
-    /// Each registered vector definition's field and dims: what ingest accepts.
-    pub(crate) fn vector_rules(&self) -> Vec<(u16, u32)> {
-        let mut rules: Vec<(u16, u32)> = self
+    /// Each registered vector or multi-vector definition's shape rule (field, dims, rows):
+    /// what ingest accepts.
+    pub(crate) fn vector_rules(&self) -> Vec<(u16, u32, RangeInclusive<u32>)> {
+        let mut rules: Vec<_> = self
             .live()
-            .filter_map(|i| match i.definition.kind {
-                IndexKind::Vector { dims, .. } => Some((i.definition.field_id, dims)),
-                _ => None,
+            .filter_map(|i| {
+                let (dims, rows) = i.definition.kind.vector_shape()?;
+                Some((i.definition.field_id, dims, rows))
             })
             .collect();
-        rules.sort_unstable();
+        rules.sort_unstable_by_key(|(f, d, r)| (*f, *d, *r.start(), *r.end()));
         rules.dedup();
         rules
     }
 }
 
 impl Manifest {
-    /// Whether every Segment carries an entry for the definition.
+    /// Whether every Segment carries an entry for the definition. A multi-vector one has no
+    /// per-Segment files (ADR-0013), so it covers them all once registered.
     pub fn covers(&self, definition_id: u64) -> bool {
-        self.segments
-            .iter()
-            .all(|s| s.indexes.iter().any(|i| i.definition_id == definition_id))
+        let no_files = self
+            .schema
+            .index(definition_id)
+            .is_some_and(|i| matches!(i.definition.kind, IndexKind::MultiVector { .. }));
+        no_files
+            || self
+                .segments
+                .iter()
+                .all(|s| s.indexes.iter().any(|i| i.definition_id == definition_id))
     }
 
     /// The registered definition's state, `None` if the schema does not list it.
@@ -198,7 +237,7 @@ impl Manifest {
         };
         Some(if i.retired {
             IndexState::Retired
-        } else if self.segments.iter().all(carried) {
+        } else if self.covers(definition_id) {
             IndexState::Active
         } else if self.segments.iter().any(carried) {
             IndexState::Backfilling
@@ -283,6 +322,7 @@ mod tests {
     use crate::log::ShardIdentity;
     use crate::manifest::{SegmentIndex, SegmentInfo};
     use crate::search::AnalyzerConfig;
+    use thoth_format::Metric;
 
     fn manifest(segments: &[&[u64]]) -> Manifest {
         let mut m = Manifest::empty(ShardIdentity {
@@ -383,6 +423,79 @@ mod tests {
         empty.retire_replaced();
         assert_eq!(empty.index_state(a), Some(IndexState::Active));
         assert_eq!(empty.index_state(b), Some(IndexState::Active));
+    }
+
+    #[test]
+    fn existing_definition_ids_never_move() {
+        // Pinned before tag 4 (MultiVector) existed: Segments and manifests name these ids.
+        let ids = [
+            IndexDefinition::text(1, AnalyzerConfig::default()),
+            IndexDefinition::filter(4),
+            IndexDefinition::vector(100, 4, Metric::L2),
+        ]
+        .map(|d| d.definition_id());
+        assert_eq!(
+            ids,
+            [
+                6211449241953352902,
+                2776342747148524689,
+                15730500055256463014
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multi_vector_definition_is_active_without_segments_and_never_shares_a_field_with_a_vector_one(
+    ) {
+        let mut m = manifest(&[&[], &[]]);
+        let tokens = add(&mut m, IndexDefinition::multi_vector(5, 4, Metric::L2, 8));
+        assert_eq!(m.index_state(tokens), Some(IndexState::Active));
+        // Another row limit is another definition, complete at once: it replaces the first.
+        let wider = add(&mut m, IndexDefinition::multi_vector(5, 4, Metric::L2, 16));
+        assert_ne!(tokens, wider);
+        m.retire_replaced();
+        assert_eq!(m.index_state(tokens), Some(IndexState::Retired));
+        assert_eq!(m.index_state(wider), Some(IndexState::Active));
+        let refused = |m: &mut Manifest, definition: IndexDefinition| {
+            let definition_id = definition.definition_id();
+            m.schema
+                .apply(&SchemaChange::AddIndex {
+                    definition_id,
+                    definition,
+                })
+                .is_err()
+        };
+        assert!(refused(&mut m, IndexDefinition::vector(5, 4, Metric::L2)));
+        assert!(refused(
+            &mut m,
+            IndexDefinition::multi_vector(5, 8, Metric::L2, 16)
+        ));
+        let f16 = thoth_format::ELEMENT_F16;
+        for (dims, max_vectors, encoding) in [
+            (0, 8, f16),
+            (4, 0, f16),
+            (4, 513, f16),
+            (4, 8, 1),
+            (4, 8, 3),
+        ] {
+            let kind = IndexKind::MultiVector {
+                dims,
+                metric: Metric::L2,
+                max_vectors,
+                encoding,
+            };
+            assert!(
+                refused(&mut m, IndexDefinition { field_id: 6, kind }),
+                "{dims} {max_vectors} {encoding}"
+            );
+        }
+        let single = add(&mut m, IndexDefinition::vector(6, 4, Metric::L2));
+        assert!(refused(
+            &mut m,
+            IndexDefinition::multi_vector(6, 4, Metric::L2, 8)
+        ));
+        assert_eq!(m.index_state(single), Some(IndexState::Registered));
+        assert_eq!(m.schema.vector_rules(), [(5, 4, 1..=16), (6, 4, 1..=1)]);
     }
 
     #[test]
