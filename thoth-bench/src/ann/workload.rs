@@ -196,6 +196,8 @@ pub struct Params {
     /// Queries one at a time (an idle host's latency) instead of on every core at once.
     pub serial: bool,
     pub threads: usize,
+    /// Replayed load, on while the queries run (not the build or the exact neighbours).
+    pub load: Option<std::sync::Arc<super::load::Generator>>,
 }
 
 /// One filter selectivity's queries.
@@ -315,6 +317,7 @@ pub fn run(idx: &mut dyn AnnIndex, src: &dyn Source, p: &Params) -> Run {
                 let hits = found.iter().filter(|&&i| truth[qi].contains(&u64::from(i)));
                 (hits.count(), truth[qi].len(), c, wall)
             };
+            p.load.iter().for_each(|g| g.resume());
             let t = Instant::now();
             let res: Vec<_> = if p.serial {
                 (0..queries.len()).map(one).collect()
@@ -322,6 +325,9 @@ pub fn run(idx: &mut dyn AnnIndex, src: &dyn Source, p: &Params) -> Run {
                 super::par(queries.len(), one)
             };
             let qps = queries.len() as f64 / t.elapsed().as_secs_f64();
+            if let Some(g) = &p.load {
+                eprintln!("{percent}% filter, breadth {breadth}: {:?}", g.pause());
+            }
             let hits: usize = res.iter().map(|r| r.0).sum();
             let want: usize = res.iter().map(|r| r.1).sum();
             let mut ms: Vec<f64> = res.iter().map(|r| r.3).collect();
@@ -434,6 +440,7 @@ mod tests {
             breadths: vec![],
             serial: false,
             threads: 4,
+            load: None,
         };
         let r = run(&mut idx, &Soak::new(32, 8), &p);
         assert!(r.entries > r.live && r.live < p.docs);
