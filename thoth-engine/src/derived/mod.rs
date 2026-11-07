@@ -557,7 +557,11 @@ impl Deriver {
         // A merge beside the builds starts whenever one is due: waiting for the builds to run
         // out left every merge for after ingest, and the Segments a search fans out to grew
         // with N (thoth-ng-f4u: ~400 at 10M). Inline, a merge would stall the builds: it waits.
-        let beside_merge = self.beside.then(|| self.plan_merge(m)).flatten();
+        // Not while an entry is stale: a merge of Segments still without vector lists makes a
+        // big one ANN searches scan exactly until its refresh (f4u: vector p99 1.8 -> 10.8 s).
+        let beside_merge = (self.beside && stale == 0)
+            .then(|| self.plan_merge(m))
+            .flatten();
         let work = if due && refresh.is_some() {
             refresh
         } else if let Some(run) = beside_merge {
