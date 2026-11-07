@@ -89,10 +89,13 @@ pub struct Criteria {
     /// A second-quarter `get` p99 below this many seconds counts as this much, so growth
     /// within sub-millisecond latencies does not fail the gate (thoth-ng-e5h).
     pub get_p99_floor_s: f64,
-    /// The same as `max_get_p99_growth`, of the per-tick search p99 (every query kind).
-    pub max_search_p99_growth: f64,
-    /// The same as `get_p99_floor_s`, of the search p99.
-    pub search_p99_floor_s: f64,
+    /// Most p99, in seconds, of every text search over the last quarter of the docs ingested
+    /// (settle ticks included), whatever the hardware (thoth-ng-xh0).
+    pub max_search_text_p99_s: f64,
+    /// The same of every vector search.
+    pub max_search_vector_p99_s: f64,
+    /// The same of every hybrid search.
+    pub max_search_hybrid_p99_s: f64,
     /// Least recall@10 of the ANN index after the run, against exact neighbours among the live
     /// documents.
     pub min_recall_at_10: f64,
@@ -105,8 +108,9 @@ impl Default for Criteria {
             max_slope_fraction: 0.05,
             max_get_p99_growth: 2.0,
             get_p99_floor_s: 0.001,
-            max_search_p99_growth: 2.0,
-            search_p99_floor_s: 0.001,
+            max_search_text_p99_s: 0.3,
+            max_search_vector_p99_s: 0.3,
+            max_search_hybrid_p99_s: 0.3,
             min_recall_at_10: 0.95,
         }
     }
@@ -178,8 +182,9 @@ pub struct Sample {
     pub pools: Vec<u64>,
     /// p99 of the `get`s since the previous tick; `None` without any.
     pub get_p99: Option<f64>,
-    /// p99 of the searches since the previous tick; `None` without any.
-    pub search_p99: Option<f64>,
+    /// Seconds each text, vector and hybrid search since the previous tick took, in
+    /// [`SEARCH_KINDS`] order (filter checks are not judged).
+    pub search_seconds: [Vec<f64>; 3],
     /// Bytes of the files under the data dir.
     pub data_bytes: u64,
 }
@@ -392,30 +397,38 @@ impl Report {
             .map_or(0, |s| s.docs);
         let at = |q: u64| from + (n - from) * q / 4;
         let c = &self.criteria;
-        let get: fn(&Sample) -> Option<f64> = |s| s.get_p99;
-        for (name, p99_of, max_growth, floor) in [
-            ("get", get, c.max_get_p99_growth, c.get_p99_floor_s),
-            (
-                "search",
-                |s| s.search_p99,
-                c.max_search_p99_growth,
-                c.search_p99_floor_s,
-            ),
-        ] {
-            let p99 = |lo: u64, hi: u64| -> Vec<f64> {
-                let docs = |s: &&Sample| s.docs > lo && s.docs <= hi;
-                self.samples
-                    .iter()
-                    .filter(docs)
-                    .filter_map(p99_of)
-                    .collect()
-            };
-            let (base, end) = (p99(at(1), at(2)), p99(at(3), n));
-            if base.len() >= 2 && end.len() >= 2 {
-                let (base, end) = (median(base), median(end));
-                if end > max_growth * base.max(floor) {
-                    out.push(format!("{name} p99 grew from {base:.6} s to {end:.6} s"));
-                }
+        let p99s = |lo: u64, hi: u64| -> Vec<f64> {
+            let docs = |s: &&Sample| s.docs > lo && s.docs <= hi;
+            self.samples
+                .iter()
+                .filter(docs)
+                .filter_map(|s| s.get_p99)
+                .collect()
+        };
+        let (base, end) = (p99s(at(1), at(2)), p99s(at(3), n));
+        if base.len() >= 2 && end.len() >= 2 {
+            let (base, end) = (median(base), median(end));
+            if end > c.max_get_p99_growth * base.max(c.get_p99_floor_s) {
+                out.push(format!("get p99 grew from {base:.6} s to {end:.6} s"));
+            }
+        }
+        // Searches: an absolute limit per kind on the p99 of all of them over the last quarter
+        // of the docs, not counted from the RAM crossing: no base to compare with.
+        let lo = n * 3 / 4;
+        let limits = [
+            c.max_search_text_p99_s,
+            c.max_search_vector_p99_s,
+            c.max_search_hybrid_p99_s,
+        ];
+        for (k, limit) in limits.into_iter().enumerate() {
+            let mut all: Vec<f64> = (self.samples.iter().filter(|s| s.docs > lo))
+                .flat_map(|s| s.search_seconds[k].iter().copied())
+                .collect();
+            if let Some(p) = p99(&mut all).filter(|&p| p > limit) {
+                out.push(format!(
+                    "search {} p99 {p:.6} s over docs {lo}-{n}, over its {limit} s limit",
+                    SEARCH_KINDS[k]
+                ));
             }
         }
         out
@@ -627,18 +640,21 @@ impl Window {
             .push(since.elapsed().as_secs_f64());
     }
 
-    fn drain_p99(&self) -> Option<f64> {
-        let mut all: Vec<f64> = self
-            .0
-            .iter()
+    fn drain(&self) -> Vec<f64> {
+        (self.0.iter())
             .flat_map(|b| std::mem::take(&mut *b.lock().unwrap()))
-            .collect();
-        if all.is_empty() {
-            return None;
-        }
-        all.sort_by(f64::total_cmp);
-        Some(all[(all.len() * 99).div_ceil(100) - 1])
+            .collect()
     }
+
+    fn drain_p99(&self) -> Option<f64> {
+        p99(&mut self.drain())
+    }
+}
+
+/// Nearest-rank p99 of `v`, which it sorts; `None` if empty.
+fn p99(v: &mut [f64]) -> Option<f64> {
+    v.sort_by(f64::total_cmp);
+    v.get((v.len() * 99).div_ceil(100).checked_sub(1)?).copied()
 }
 
 /// One Shard with its indexes and derived worker.
@@ -1517,6 +1533,7 @@ pub fn run(
     let done = AtomicBool::new(false);
     let s = &soak;
     let mut totals = Totals::now(&telemetry.snapshot(), &io, 0, 0);
+    let mut kept = 0u64;
     let mut sample = |report: &mut Report| -> Result<(), String> {
         let snap = telemetry.snapshot();
         let now = Totals::now(&snap, &io, load(&s.n.gets), load(&s.n.searches));
@@ -1534,7 +1551,7 @@ pub fn run(
         );
         report.max_commit_p99 = report.max_commit_p99.max(commit_p99.unwrap_or(0.0));
         let resident = resident_bytes().unwrap_or(0);
-        let harness = s.harness_bytes();
+        let harness = s.harness_bytes() + kept;
         let engine_resident = resident as i64 - baseline as i64 - harness as i64;
         let pools: Vec<u64> = Pool::ALL
             .iter()
@@ -1569,9 +1586,13 @@ pub fn run(
         row.extend(throttle_row(&snap, c.shards));
         let data_bytes = dir_bytes(dir);
         row.push(data_bytes.to_string());
-        for w in &s.kind_lat {
-            row.push(w.drain_p99().unwrap_or(0.0).to_string());
+        let mut kinds = s.kind_lat.each_ref().map(Window::drain);
+        for k in &mut kinds {
+            row.push(p99(k).unwrap_or(0.0).to_string());
         }
+        let [text, vector, hybrid, _filter] = kinds;
+        // The latencies stay in the report until judged: the harness's own memory.
+        kept += 8 * (text.capacity() + vector.capacity() + hybrid.capacity()) as u64;
         row.push(report.recall_at_10.map_or(String::new(), |r| r.to_string()));
         report.samples.push(Sample {
             docs,
@@ -1579,7 +1600,7 @@ pub fn run(
             engine_heap: (heap > 0).then(|| heap as i64 - harness as i64),
             pools,
             get_p99,
-            search_p99,
+            search_seconds: [text, vector, hybrid],
             data_bytes,
         });
         writeln!(csv, "{}", row.join(",")).map_err(w)

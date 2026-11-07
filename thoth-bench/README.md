@@ -129,8 +129,9 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
   counted from the documents at which the data dir first outgrew physical RAM (the CSV's
   `data_bytes`; from 0 if it never did): gets moving from the page cache to the disk is a step,
   not growth with N;
-- the same of the per-tick search p99 (every query kind together), with
-  `criteria.max_search_p99_growth` and `criteria.search_p99_floor_s` (thoth-ng-3a1);
+- the p99 of every text, vector and hybrid search over the last quarter of the documents
+  ingested (settle ticks included, not counted from the RAM crossing) at most
+  `criteria.max_search_{text,vector,hybrid}_p99_s`, whatever the hardware (thoth-ng-xh0);
 - the ANN recall@10 after the run at least `criteria.min_recall_at_10` (thoth-ng-88a).
 
 The commit p99 (per tick, of each writer's appends) is reported, not judged: compare it, and the
@@ -162,8 +163,9 @@ criteria:
   max_slope_fraction: 0.05
   max_get_p99_growth: 2.0
   get_p99_floor_s: 0.001
-  max_search_p99_growth: 2.0
-  search_p99_floor_s: 0.001
+  max_search_text_p99_s: 0.3
+  max_search_vector_p99_s: 0.3
+  max_search_hybrid_p99_s: 0.3
   min_recall_at_10: 0.95
 ```
 
