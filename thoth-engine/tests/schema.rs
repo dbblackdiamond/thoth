@@ -513,6 +513,98 @@ fn ingest_refuses_vectors_a_registered_vector_definition_would_skip() {
 }
 
 #[test]
+fn a_multi_vector_field_takes_puts_by_shape_is_active_without_segment_files_and_is_not_searched() {
+    const TOKENS: u16 = 102;
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    ingest(&h, &shard, 0..1);
+    let mut d = deriver_for(&h, &shard, &s);
+    steps(&mut d);
+    assert!(!shard.pin().manifest().segments.is_empty());
+    let def = IndexDefinition::multi_vector(TOKENS, 4, Metric::L2, 3);
+    let id = shard.add_index(def.clone()).unwrap();
+    assert_eq!(
+        state(&shard, id),
+        IndexState::Active,
+        "no Segment needs to carry it"
+    );
+    assert!(matches!(
+        shard.add_index(IndexDefinition::vector(TOKENS, 4, Metric::L2)),
+        Err(SchemaError::Refused(_))
+    ));
+    let rows = |n: u32| {
+        let values = (0..n * 4).map(|x| x as f32 / 4.0).collect();
+        InlineVector::f32_rows(TOKENS, n, 4, values)
+    };
+    let committed = shard.committed_seq();
+    let nan = [[1.0; 4], [0.0, 0.0, f32::NAN, 0.0]].concat();
+    for (what, v) in [
+        ("4 rows of at most 3", rows(4)),
+        (
+            "other dims",
+            InlineVector::f32_rows(TOKENS, 2, 5, vec![1.0; 10]),
+        ),
+        (
+            "NaN in the last row",
+            InlineVector::f32_rows(TOKENS, 2, 4, nan),
+        ),
+    ] {
+        let r = append(&shard, what, vec![put_doc("bad", &[], vec![v])]);
+        assert!(
+            matches!(
+                r,
+                Err(AppendError::InvalidVector {
+                    field_id: TOKENS,
+                    ..
+                })
+            ),
+            "{what}: {r:?}"
+        );
+    }
+    assert_eq!(shard.committed_seq(), committed, "nothing was appended");
+    let batch = vec![
+        put_doc("one", &[], vec![rows(1)]),
+        put_doc("three", &[], vec![rows(3)]),
+    ];
+    append(&shard, "tokens", batch).unwrap();
+    seal_now(&h, &shard);
+    steps(&mut d);
+    let check = |shard: &Shard| {
+        assert_eq!(state(shard, id), IndexState::Active);
+        for (pk, n) in [("one", 1), ("three", 3)] {
+            let r = shard.get(pk.as_bytes()).unwrap().unwrap();
+            assert_eq!(r.vectors, [rows(n)], "{pk}, read back from its Pack");
+        }
+    };
+    check(&shard);
+    assert!(index_files_of(&h, id).is_empty());
+    let m = shard.pin().manifest().clone();
+    assert!(m.segments.len() >= 2);
+    assert!(m
+        .segments
+        .iter()
+        .all(|s| s.indexes.iter().all(|i| i.definition_id != id)));
+    // No search serves it before the rescore stage.
+    assert!(matches!(
+        Searcher::new(&shard, vec![def], &h.config),
+        Err(SearchError::InvalidDefinitions(_))
+    ));
+    let as_single = thoth_engine::vector::VectorDefinition {
+        definition_id: id,
+        field_id: TOKENS,
+        dims: 4,
+        metric: Metric::L2,
+    };
+    assert!(matches!(
+        thoth_engine::vector::VectorIndex::open(&shard, as_single, &h.config),
+        Err(thoth_engine::vector::VectorError::Refused(_))
+    ));
+    drop((d, s, shard));
+    check(&h.open_real());
+}
+
+#[test]
 fn a_registered_vector_definition_is_built_by_the_deriver_and_backfilled() {
     let h = harness_with(derived_config(64));
     let shard = h.open_real();

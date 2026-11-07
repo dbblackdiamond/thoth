@@ -283,6 +283,18 @@ impl VectorIndex {
             .pin()
             .ok_or(VectorError::Log(LogError::Manifest(ManifestError::Closed)))?;
         let m = pin.manifest();
+        let multi = m.schema.index(def.definition_id).is_some_and(|i| {
+            matches!(
+                i.definition.kind,
+                crate::search::IndexKind::MultiVector { .. }
+            )
+        });
+        if multi {
+            return Err(VectorError::Refused(format!(
+                "definition {} is multi-vector: no index serves it before the rescore stage",
+                def.definition_id
+            )));
+        }
         let files = DerivedFiles::of(shared);
         let install = shared.install_lock(def.definition_id);
         let (caches, tag) = shared.caches();

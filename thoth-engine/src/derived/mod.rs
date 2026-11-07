@@ -654,6 +654,13 @@ impl Deriver {
             .cloned()
             .collect();
         for i in m.schema.live() {
+            // No first-stage index yet: nothing to build (ADR-0013).
+            if matches!(
+                i.definition.kind,
+                crate::search::IndexKind::MultiVector { .. }
+            ) {
+                continue;
+            }
             if builders
                 .iter()
                 .any(|b| b.definition_id() == i.definition_id)
@@ -705,6 +712,12 @@ impl Deriver {
                     crate::vector::VectorIndex::open_in(shared, v, &self.config)
                         .map_err(|e| DerivedError::Inconsistent(e.to_string()))?,
                 )
+            }
+            IndexKind::MultiVector { .. } => {
+                return Err(DerivedError::Inconsistent(format!(
+                    "multi-vector definition {} has no builder",
+                    i.definition_id
+                )))
             }
             IndexKind::Text(ref a) => crate::search::build::builder(
                 i.definition_id,
