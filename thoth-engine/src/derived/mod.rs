@@ -554,8 +554,14 @@ impl Deriver {
             }));
         let due = self.since_refresh + 1 >= self.config.segments.refresh_every_steps
             || (lists && !self.refresh_failed);
+        // A merge beside the builds starts whenever one is due: waiting for the builds to run
+        // out left every merge for after ingest, and the Segments a search fans out to grew
+        // with N (thoth-ng-f4u: ~400 at 10M). Inline, a merge would stall the builds: it waits.
+        let beside_merge = self.beside.then(|| self.plan_merge(m)).flatten();
         let work = if due && refresh.is_some() {
             refresh
+        } else if let Some(run) = beside_merge {
+            Some(Work::Merge(run))
         } else if covered < sealed {
             let pack = m.pack_for(covered + 1).ok_or_else(|| {
                 DerivedError::Inconsistent(format!("no Pack holds Seq {}", covered + 1))
