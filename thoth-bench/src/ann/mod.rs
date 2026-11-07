@@ -1,6 +1,6 @@
 //! The ANN comparison seam (ADR-0011 stage a, thoth-ng-940): the [`AnnIndex`] trait every
-//! prototype implements, the pieces they share ([`Vectors`], [`rerank`], [`Counters`]), the
-//! baseline ([`ivf::FlatIvf`]), the workloads ([`workload`]) and the decision rule ([`rule`]).
+//! prototype implements, the pieces they share ([`Vectors`], [`rerank`], [`Counters`]), today's
+//! flat IVF and the baseline C ([`ivf::FlatIvf`]), the workloads ([`workload`]) and the decision rule ([`rule`]).
 //!
 //! An index holds entries by [`Id`], one per Put revision, like a DocKey: a rewrite inserts a
 //! new Id and kills the old one. Liveness is the harness's (`is_live`, standing in for
@@ -92,6 +92,8 @@ pub trait AnnIndex: Sync {
     fn insert(&mut self, v: &dyn Vectors, id: Id, c: &mut Counters);
     /// `id` is no longer live (deleted or superseded).
     fn delete(&mut self, id: Id, c: &mut Counters);
+    /// Sets how wide a search looks (nprobe for IVF, the beam for a graph), for sweeps.
+    fn set_breadth(&mut self, _breadth: usize) {}
     /// Candidates for the `k` nearest of `q`, best first, as many as the index reranks (its
     /// rerank factor): only Ids `filter` accepts (checked before scoring) and `is_live` keeps.
     fn search(
@@ -171,6 +173,14 @@ impl TopK {
         self.heap.push(Hit(d, id));
         if self.heap.len() > self.cap {
             self.heap.pop();
+        }
+    }
+    /// Adds what `o` kept.
+    pub fn merge(&mut self, o: TopK) {
+        for h in o.heap {
+            if self.admits(h.0) {
+                self.push(h.0, h.1);
+            }
         }
     }
     pub fn len(&self) -> usize {
