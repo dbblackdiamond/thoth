@@ -57,7 +57,7 @@ pub use projection::{
 pub use record::{
     frame_body_crc, peek_frame, restamp_frame_seq, BatchCommit, BatchStart, DeleteByFilter,
     DeleteDocKeys, DeleteJobDone, InlineVector, LogRecord, PayloadEncoding, PeekedFrame, Put,
-    RecordBody, RecordKind,
+    RecordBody, RecordKind, ELEMENT_F16,
 };
 pub use rowset::{RowsetFooter, RowsetMap, RowsetVerifier, RowsetWriter};
 pub use scan::{scan_frames, whole_frames, FrameScan, Tail};

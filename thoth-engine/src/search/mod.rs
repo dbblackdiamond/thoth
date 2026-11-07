@@ -89,6 +89,29 @@ pub enum IndexKind {
         #[serde(with = "metric_id")]
         metric: thoth_format::Metric,
     },
+    /// Token vectors: each Put holds 1..=`max_vectors` rows of `dims` values in the field
+    /// (ADR-0013), stored as `encoding` (the inline vector's element byte, f16 only). No
+    /// first-stage index: no builder, no Segment files, Active once registered.
+    MultiVector {
+        dims: u32,
+        #[serde(with = "metric_id")]
+        metric: thoth_format::Metric,
+        max_vectors: u32,
+        encoding: u8,
+    },
+}
+
+impl IndexKind {
+    /// What ingest accepts for a vector kind: dims and the rows range.
+    pub(crate) fn vector_shape(&self) -> Option<(u32, std::ops::RangeInclusive<u32>)> {
+        match *self {
+            IndexKind::Vector { dims, .. } => Some((dims, 1..=1)),
+            IndexKind::MultiVector {
+                dims, max_vectors, ..
+            } => Some((dims, 1..=max_vectors)),
+            IndexKind::Text(_) | IndexKind::Filter => None,
+        }
+    }
 }
 
 /// A Metric by its format id, so the manifest names it as Codebooks do.
@@ -128,8 +151,26 @@ impl IndexDefinition {
         }
     }
 
+    /// Token vectors of `dims` values, at most `max_vectors` rows a Put, stored as f16.
+    pub fn multi_vector(
+        field_id: u16,
+        dims: u32,
+        metric: thoth_format::Metric,
+        max_vectors: u32,
+    ) -> Self {
+        Self {
+            field_id,
+            kind: IndexKind::MultiVector {
+                dims,
+                metric,
+                max_vectors,
+                encoding: thoth_format::ELEMENT_F16,
+            },
+        }
+    }
+
     /// Hash of everything that changes what the definition indexes: field, kind, Analyzer,
-    /// dimensions and metric.
+    /// dimensions, metric, and a multi-vector one's row limit and encoding.
     pub fn definition_hash(&self) -> [u8; 32] {
         let mut b = b"thoth.index-definition.v1".to_vec();
         b.extend_from_slice(&self.field_id.to_le_bytes());
@@ -143,6 +184,18 @@ impl IndexDefinition {
                 b.push(3);
                 b.extend_from_slice(&dims.to_le_bytes());
                 b.push(metric.id());
+            }
+            IndexKind::MultiVector {
+                dims,
+                metric,
+                max_vectors,
+                encoding,
+            } => {
+                b.push(4);
+                b.extend_from_slice(&dims.to_le_bytes());
+                b.push(metric.id());
+                b.extend_from_slice(&max_vectors.to_le_bytes());
+                b.push(*encoding);
             }
         }
         *blake3::hash(&b).as_bytes()
@@ -321,7 +374,7 @@ impl Definition {
     fn new(def: IndexDefinition) -> Self {
         let analyzer = match &def.kind {
             IndexKind::Text(a) => Some(Arc::new(Analyzer::new(a))),
-            IndexKind::Filter | IndexKind::Vector { .. } => None,
+            IndexKind::Filter | IndexKind::Vector { .. } | IndexKind::MultiVector { .. } => None,
         };
         Self {
             id: def.definition_id(),
@@ -333,8 +386,8 @@ impl Definition {
 
 impl Searcher {
     /// Registers `definitions` in the Shard's schema ([`Shard::add_index`]) where it lacks them:
-    /// at most one text and one filter definition per field, and no vector one. Metric
-    /// handles bind to the recorder in scope here.
+    /// at most one text and one filter definition per field, and no vector or multi-vector
+    /// one. Metric handles bind to the recorder in scope here.
     pub fn new(
         shard: &Shard,
         definitions: Vec<IndexDefinition>,
@@ -345,6 +398,12 @@ impl Searcher {
             if matches!(def.kind, IndexKind::Vector { .. }) {
                 return Err(SearchError::InvalidDefinitions(format!(
                     "vector definition on field {}: a VectorIndex builds and searches it",
+                    def.field_id
+                )));
+            }
+            if matches!(def.kind, IndexKind::MultiVector { .. }) {
+                return Err(SearchError::InvalidDefinitions(format!(
+                    "multi-vector definition on field {}: no search serves it before the rescore stage",
                     def.field_id
                 )));
             }
@@ -468,7 +527,7 @@ impl Searcher {
                     && match i.definition.kind {
                         IndexKind::Text(_) => text,
                         IndexKind::Filter => !text,
-                        IndexKind::Vector { .. } => false,
+                        IndexKind::Vector { .. } | IndexKind::MultiVector { .. } => false,
                     }
             })
             .collect();

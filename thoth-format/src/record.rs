@@ -63,7 +63,7 @@ pub struct InlineVector {
 }
 
 /// The `element` byte of f16 values. 0 is never valid; 1 (f32) and 3 (int8) are reserved.
-const ELEMENT_F16: u8 = 2;
+pub const ELEMENT_F16: u8 = 2;
 const F16_BYTES: usize = 2;
 
 /// `x` rounded to the nearest f16. A finite value past f16's range is kept as it is, so

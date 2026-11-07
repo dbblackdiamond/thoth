@@ -118,7 +118,7 @@ A Revision's `u32` position within one Rowset. Meaningful only together with its
 _Avoid_: Doc id, row number, physical position
 
 **Index definition**:
-One indexable interpretation of one field: `(field, index kind, definition hash)`. Has its own lifecycle and coverage: Registered, Backfilling, Active (every Segment carries it), Retired.
+One indexable interpretation of one field: `(field, index kind, definition hash)`. Has its own lifecycle and coverage: Registered, Backfilling, Active (every Segment carries it), Retired. Kinds: text, filter, vector (one row per Put) and multi-vector (token vectors, 1..=`max_vectors` rows per Put; no Segment files yet, so Active once registered, ADR-0013).
 _Avoid_: Index (when the generation is meant), mapping
 
 **Backfill**:
