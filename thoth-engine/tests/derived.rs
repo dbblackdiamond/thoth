@@ -973,6 +973,47 @@ mod review {
     }
 
     #[test]
+    fn a_merge_starts_beside_while_builds_lag() {
+        // Under sustained ingest the builds never run out: a due merge must not wait for them,
+        // or the Segment count grows with N (thoth-ng-f4u).
+        let h = harness_with(derived_config(2));
+        let shard = h.open_real();
+        let worker: Arc<DerivedWorker>;
+        let (blocking, entered, release) = BlockingBuilder::new();
+        // Two tier-0 Segments built by hand, a merge due, then a sealed Pack no Segment covers.
+        ingest(&h, &shard, &upserting_batches(10));
+        ingest(&h, &shard, &upserting_batches(11));
+        let mut d = deriver(&h, &shard, vec![blocking.clone()]);
+        for _ in 0..2 {
+            release.send(()).unwrap();
+        }
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        while shard.pin().manifest().segment_coverage() < sealed {
+            d.step().unwrap();
+        }
+        drop(d);
+        assert_eq!(shard.pin().manifest().segments.len(), 2);
+        for _ in 0..2 {
+            entered.recv().unwrap();
+        }
+        ingest(&h, &shard, &upserting_batches(12));
+        worker = Arc::new(DerivedWorker::start(
+            deriver(&h, &shard, vec![blocking]),
+            &h.config,
+        ));
+        // Every build holds in `begin`: the build of the new Pack and the merge both begin only
+        // if the merge started beside it rather than after it.
+        let wait = std::time::Duration::from_secs(10);
+        entered.recv_timeout(wait).unwrap();
+        assert!(
+            entered.recv_timeout(wait).is_ok(),
+            "the merge waited for the lagging build"
+        );
+        drop(release);
+        drop(worker);
+    }
+
+    #[test]
     fn pause_waits_for_the_step_in_progress() {
         let h = harness_with(derived_config(64));
         let shard = h.open_real();
