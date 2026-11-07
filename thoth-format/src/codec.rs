@@ -46,7 +46,20 @@ impl<'a> Reader<'a> {
     }
 
     /// A LEB128 `u32` in its shortest form; anything longer or overflowing is `Malformed`.
+    #[inline(always)]
     pub(crate) fn varint(&mut self) -> Result<u32, FormatError> {
+        // Most postings' gaps, tfs and lengths are one byte: that case inlines into the loop.
+        match self.buf.get(self.pos) {
+            Some(&b) if b < 0x80 => {
+                self.pos += 1;
+                Ok(b.into())
+            }
+            _ => self.varint_long(),
+        }
+    }
+
+    #[inline(never)]
+    fn varint_long(&mut self) -> Result<u32, FormatError> {
         let mut v = 0u32;
         for i in 0..5 {
             let b = self.u8()?;
