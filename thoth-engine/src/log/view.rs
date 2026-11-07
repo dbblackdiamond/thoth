@@ -232,8 +232,8 @@ impl SearchView {
     /// As [`Self::read_put`] of each of `keys`, reading only each Put's frame where it can
     /// (rerank), mapped by `f`; in any order. Read on this thread and the Engine's rerank
     /// readers together, each taking the next key; all are read before this returns, so this
-    /// view's pin covers every read.
-    pub(crate) fn read_frames<R: Send + 'static>(
+    /// view's pin covers every read. Public for the ANN harness's Pack-backed vectors (lvp).
+    pub fn read_frames<R: Send + 'static>(
         &self,
         keys: Vec<DocKey>,
         f: impl Fn(DocKey, Option<Revision>) -> R + Send + Sync + 'static,
