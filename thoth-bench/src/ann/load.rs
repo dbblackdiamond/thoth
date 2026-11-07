@@ -2,7 +2,7 @@
 //! CPU (v9h) while the harness measures unit costs and searches.
 //!
 //! - Device reads: random `READ_BYTES` reads of a file written and read with the page cache off
-//!   (F_NOCACHE on macOS), so each one reaches the device. Raw file reads, not the engine: v9h's
+//!   ([`open_cold`]: O_DIRECT on Linux, F_NOCACHE on macOS), so each one reaches the device. Raw file reads, not the engine: v9h's
 //!   device reads came from gets, searches and merges together, and only their rate and size
 //!   load the device.
 //! - Gets: the engine's own `Shard::get` on a Shard of v9h's documents (1,000-byte payload, one
@@ -15,6 +15,7 @@
 //!
 //! The generator idles until [`Generator::resume`] and returns to idle at
 //! [`Generator::pause`], so builds and exact neighbours run unloaded; drop stops and joins it.
+use super::packs::{no_cache, open_cold, read_cold};
 use crate::dataset::splitmix;
 use crate::ingest_get::{pk, put, IngestGetConfig};
 use std::fs::{File, OpenOptions};
@@ -162,19 +163,6 @@ pub struct Generator {
     window: Mutex<(Instant, [u64; 5])>,
 }
 
-/// Page cache off for `f`'s reads and writes. shortcut: macOS only (F_NOCACHE); on Linux the
-/// reads hit the page cache, use O_DIRECT (as lvp) before measuring there.
-fn no_cache(f: &File) {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: fcntl on an fd we own.
-        unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) };
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = f;
-}
-
 fn pattern(seed: u64) -> Vec<u8> {
     let mut x = seed;
     (0..WRITE_CHUNK / 8)
@@ -212,7 +200,7 @@ impl Generator {
             f.write_all_at(&buf, off)?;
         }
         f.sync_all()?;
-        let cold = Arc::new(f);
+        let cold = Arc::new(open_cold(&path)?);
         let shared = Arc::new(Shared::default());
         let mut threads = Vec::new();
         let mut spawn = |f: Box<dyn FnOnce(&Shared) + Send>| {
@@ -226,7 +214,7 @@ impl Generator {
                     let (mut buf, mut x) = (vec![0u8; READ_BYTES], t as u64);
                     s.paced(rate, &s.reads, || {
                         let off = offset(&mut x, file_bytes, READ_BYTES);
-                        cold.read_exact_at(&mut buf, off).expect("cold read");
+                        read_cold(&cold, off, &mut buf).expect("cold read");
                         1
                     })
                 }));
@@ -379,7 +367,7 @@ impl Generator {
                             return;
                         }
                         let off = offset(&mut x, self.file_bytes, len);
-                        cold.read_exact_at(&mut buf, off).expect("cold read");
+                        read_cold(cold, off, &mut buf).expect("cold read");
                         gate.wait();
                     }
                 });
