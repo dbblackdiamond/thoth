@@ -202,22 +202,74 @@ impl SealFooter {
     }
 }
 
-/// One block of a Pack: the first `put_seq` it holds and the file offset of its header.
+/// One block of a Pack: the first `put_seq` it holds, the file offset of its header, and where
+/// its frame table ends among the `.dir`'s tables, with that table's CRC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirEntry {
     pub first_put_seq: u64,
     pub offset: u64,
+    /// Slots in this block's table and every earlier one's: the table is slots
+    /// `[previous entry's frames_end, frames_end)`. A block with no table (a blocked Pack's)
+    /// adds none.
+    pub frames_end: u32,
+    /// CRC32C of the table's bytes: 0 for an empty table.
+    pub frames_crc: u32,
 }
 
 impl DirEntry {
-    pub const LEN: usize = 16;
+    pub const LEN: usize = 24;
 }
 
-/// Sparse block directory of one Pack, keyed by `first_put_seq`.
+/// One Put frame of an unblocked block: its `put_seq` less the block's `first_put_seq`, and its
+/// offset and length (header included) within the block (F12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSlot {
+    pub seq_delta: u32,
+    pub offset: u32,
+    pub len: u32,
+}
+
+impl FrameSlot {
+    pub const LEN: usize = 12;
+
+    /// One block's table, `(seq_delta u32 | offset u32 | len u32)*`.
+    pub fn encode_table(slots: &[FrameSlot]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(slots.len() * Self::LEN);
+        for s in slots {
+            out.extend_from_slice(&s.seq_delta.to_le_bytes());
+            out.extend_from_slice(&s.offset.to_le_bytes());
+            out.extend_from_slice(&s.len.to_le_bytes());
+        }
+        out
+    }
+
+    /// One block's table, checked against `crc` (its entry's `frames_crc`).
+    pub fn decode_table(bytes: &[u8], crc: u32) -> Result<Vec<FrameSlot>, FormatError> {
+        if !bytes.len().is_multiple_of(Self::LEN) {
+            return Err(FormatError::Malformed("a frame table of partial slots"));
+        }
+        check_crc(bytes, crc)?;
+        let mut r = Reader::new(bytes);
+        (0..bytes.len() / Self::LEN)
+            .map(|_| {
+                Ok(FrameSlot {
+                    seq_delta: r.u32()?,
+                    offset: r.u32()?,
+                    len: r.u32()?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Sparse block directory of one Pack, keyed by `first_put_seq`, and each unblocked block's
+/// frame table.
 ///
-/// Layout: `FileHeader (kind BlockDirectory) | entry_count u32 | (first_put_seq u64 | offset u64)* |
-/// crc32c u32`, CRC over the entry count and entries. Entries are strictly increasing in
-/// `first_put_seq`, none of them [`NO_PUT_SEQ`].
+/// Layout: `FileHeader (kind BlockDirectory) | frame_slot* | (first_put_seq u64 | offset u64 |
+/// frames_end u32 | frames_crc u32)* | entry_count u32 | crc32c u32`, CRC over the entries and
+/// the count. The tables come first so a seal appends each as its block closes, and the index
+/// last, found from the file's end. Entries are strictly increasing in `first_put_seq`, none of
+/// them [`NO_PUT_SEQ`], and `frames_end` never decreases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockDirectory {
     pub header: FileHeader,
@@ -225,41 +277,79 @@ pub struct BlockDirectory {
 }
 
 impl BlockDirectory {
-    pub fn encode(&self) -> Vec<u8> {
-        debug_assert!(
-            entries_are_ordered(&self.entries),
-            "block directory entries out of order"
+    /// `entry_count u32 | crc32c u32`, the file's last bytes.
+    pub const TRAILER_LEN: usize = 8;
+
+    /// The whole file: the header, `frames` (every block's table in entry order, as the
+    /// entries' `frames_end` and `frames_crc` describe them), then the index.
+    pub fn encode(&self, frames: &[FrameSlot]) -> Vec<u8> {
+        debug_assert_eq!(
+            self.entries.last().map_or(0, |e| e.frames_end) as usize,
+            frames.len()
         );
         let mut out = self.header.encode(FileKind::BlockDirectory).to_vec();
-        let body_start = out.len();
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        for e in &self.entries {
+        out.extend_from_slice(&FrameSlot::encode_table(frames));
+        out.extend_from_slice(&Self::encode_index(&self.entries));
+        out
+    }
+
+    /// What follows the frame tables: the entries, their count and the CRC over both.
+    pub fn encode_index(entries: &[DirEntry]) -> Vec<u8> {
+        debug_assert!(
+            entries_are_ordered(entries),
+            "block directory entries out of order"
+        );
+        let mut out = Vec::with_capacity(entries.len() * DirEntry::LEN + Self::TRAILER_LEN);
+        for e in entries {
             out.extend_from_slice(&e.first_put_seq.to_le_bytes());
             out.extend_from_slice(&e.offset.to_le_bytes());
+            out.extend_from_slice(&e.frames_end.to_le_bytes());
+            out.extend_from_slice(&e.frames_crc.to_le_bytes());
         }
-        let crc = crc32c::crc32c(&out[body_start..]);
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        let crc = crc32c::crc32c(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
     }
 
-    pub fn decode(buf: &[u8]) -> Result<Self, FormatError> {
-        let header = FileHeader::decode(buf, FileKind::BlockDirectory)?;
-        let mut r = Reader::new(&buf[FileHeader::LEN..]);
+    /// Bytes of the index of a `.dir` of `file_len` bytes whose last [`Self::TRAILER_LEN`]
+    /// bytes are `trailer`, bounded by the file, so a corrupt count never drives a large read.
+    pub fn index_len(trailer: &[u8], file_len: u64) -> Result<usize, FormatError> {
+        let count = u64::from(Reader::new(trailer).u32()?);
+        let needed = count * DirEntry::LEN as u64 + Self::TRAILER_LEN as u64;
+        let available = file_len.saturating_sub(FileHeader::LEN as u64);
+        if needed > available {
+            return Err(FormatError::Truncated {
+                needed: needed as usize,
+                available: available as usize,
+            });
+        }
+        Ok(needed as usize)
+    }
+
+    /// Decodes a `.dir` of `file_len` bytes from its first bytes (`header`) and its index (its
+    /// last [`Self::index_len`] bytes), checking that its tables fill the bytes between. The
+    /// tables are checked one at a time, as read ([`FrameSlot::decode_table`]).
+    pub fn decode_index(header: &[u8], index: &[u8], file_len: u64) -> Result<Self, FormatError> {
+        let header = FileHeader::decode(header, FileKind::BlockDirectory)?;
+        let n = index.len().saturating_sub(Self::TRAILER_LEN);
+        let mut r = Reader::new(&index[n..]);
         let count = r.u32()? as usize;
-        // Bound the allocation by the bytes actually present before trusting `count`.
-        let body = r.bytes(count.saturating_mul(DirEntry::LEN))?;
         let stored = r.u32()?;
-        r.finish()?;
-        check_crc(
-            &buf[FileHeader::LEN..FileHeader::LEN + 4 + body.len()],
-            stored,
-        )?;
-        let mut r = Reader::new(body);
+        if count.checked_mul(DirEntry::LEN) != Some(n) {
+            return Err(FormatError::Malformed(
+                "block directory count disagrees with its index",
+            ));
+        }
+        check_crc(&index[..n + 4], stored)?;
+        let mut r = Reader::new(&index[..n]);
         let entries = (0..count)
             .map(|_| {
                 Ok(DirEntry {
                     first_put_seq: r.u64()?,
                     offset: r.u64()?,
+                    frames_end: r.u32()?,
+                    frames_crc: r.u32()?,
                 })
             })
             .collect::<Result<Vec<_>, FormatError>>()?;
@@ -268,14 +358,47 @@ impl BlockDirectory {
                 "block directory not strictly increasing from seq 1",
             ));
         }
+        let frames = u64::from(entries.last().map_or(0, |e| e.frames_end));
+        let expected = (FileHeader::LEN + index.len()) as u64 + frames * FrameSlot::LEN as u64;
+        if expected != file_len {
+            return Err(FormatError::Malformed(
+                "block directory's frame tables disagree with its length",
+            ));
+        }
         Ok(Self { header, entries })
+    }
+
+    /// Decodes a whole `.dir`, checking every frame table too.
+    pub fn decode(buf: &[u8]) -> Result<Self, FormatError> {
+        let len = buf.len() as u64;
+        let trailer = &buf[buf.len().saturating_sub(Self::TRAILER_LEN)..];
+        let n = Self::index_len(trailer, len)?;
+        let dir = Self::decode_index(buf, &buf[buf.len() - n..], len)?;
+        for (i, e) in dir.entries.iter().enumerate() {
+            let (at, n) = dir.frames_at(i);
+            FrameSlot::decode_table(&buf[at as usize..at as usize + n], e.frames_crc)?;
+        }
+        Ok(dir)
+    }
+
+    /// Where entry `i`'s frame table lies in the file: its offset and length.
+    pub fn frames_at(&self, i: usize) -> (u64, usize) {
+        let start = i.checked_sub(1).map_or(0, |p| self.entries[p].frames_end);
+        let len = (self.entries[i].frames_end - start) as usize * FrameSlot::LEN;
+        let at = FileHeader::LEN as u64 + u64::from(start) * FrameSlot::LEN as u64;
+        (at, len)
     }
 
     /// The block that would hold `put_seq`: the last one starting at or before it. Whether the
     /// seq is inside the Pack at all is the manifest's range check, not the directory's.
     pub fn locate(&self, put_seq: u64) -> Option<&DirEntry> {
+        self.position(put_seq).map(|i| &self.entries[i])
+    }
+
+    /// The index of the entry [`Self::locate`] returns.
+    pub fn position(&self, put_seq: u64) -> Option<usize> {
         let idx = self.entries.partition_point(|e| e.first_put_seq <= put_seq);
-        idx.checked_sub(1).map(|i| &self.entries[i])
+        idx.checked_sub(1)
     }
 }
 
@@ -285,5 +408,5 @@ fn entries_are_ordered(entries: &[DirEntry]) -> bool {
         .is_none_or(|e| e.first_put_seq != NO_PUT_SEQ)
         && entries
             .windows(2)
-            .all(|w| w[0].first_put_seq < w[1].first_put_seq)
+            .all(|w| w[0].first_put_seq < w[1].first_put_seq && w[0].frames_end <= w[1].frames_end)
 }

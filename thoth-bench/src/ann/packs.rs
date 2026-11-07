@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 use thoth_engine::clock::ManualClock;
-use thoth_engine::config::EngineConfig;
+use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
+use thoth_engine::telemetry::Telemetry;
 use thoth_format::{encode_payload, DocKey, InlineVector, PayloadEncoding, Put, RecordBody};
 
 /// O_DIRECT's alignment of offset, length and buffer: the largest logical block size in use.
@@ -216,8 +217,20 @@ impl<'a> Packs<'a> {
         let scratch = Scratch(dir.to_owned());
         let mut config = EngineConfig::default();
         config.compaction.interval = Duration::ZERO;
+        // FRAME_TABLES_MB: the frame table pool (P6), on top of the engine budget; 0 caches none.
+        let tables = std::env::var("FRAME_TABLES_MB")
+            .ok()
+            .map(|v| v.parse::<u64>().expect("FRAME_TABLES_MB"));
+        if let Some(mb) = tables {
+            let bytes = (mb << 20).max(1);
+            config.memory.engine_budget_bytes += bytes;
+            config.memory.frame_table_cache_bytes = bytes;
+        }
         let clock = Arc::new(ManualClock::new(0));
-        let engine = Engine::open(&dir.join("db"), config).expect("engine");
+        let telemetry = Telemetry::new();
+        let engine = telemetry
+            .in_scope(|| Engine::open(&dir.join("db"), config))
+            .expect("engine");
         let io = Arc::new(Io::default());
         let identity = ShardIdentity {
             tenant_id: 1,
@@ -269,6 +282,21 @@ impl<'a> Packs<'a> {
             shard.packs().len(),
             t.elapsed()
         );
+        if tables.is_some_and(|mb| mb > 0) {
+            // Loads every block's table through one Put in 8: a 64 KiB block holds 20 or more.
+            let t = Instant::now();
+            let view = shard.search_view();
+            for r in view.read_frames(keys.iter().step_by(8).copied().collect(), |_, _| ()) {
+                r.expect("warm-up read");
+            }
+            let pool = telemetry.snapshot().pool_bytes(Pool::FrameTableCache);
+            let pool = pool.expect("the pool's gauge");
+            eprintln!(
+                "frame tables: {pool} B resident for {n} Puts ({:.1} B/Put), warmed in {:?}",
+                pool as f64 / n as f64,
+                t.elapsed()
+            );
+        }
         Self {
             shard,
             _engine: engine,

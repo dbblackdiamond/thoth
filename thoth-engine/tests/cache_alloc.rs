@@ -192,6 +192,8 @@ fn the_block_dir_cache_charges_what_the_allocator_holds_under_random_reads() {
         entries.extend((0..n as u64).map(|i| DirEntry {
             first_put_seq: i,
             offset: i,
+            frames_end: i as u32,
+            frames_crc: 0,
         }));
         (
             (rng.below(2), rng.below(256)),

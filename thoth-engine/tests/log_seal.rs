@@ -156,7 +156,10 @@ fn check_pack(h: &Harness, pack_id: u64) -> Vec<LogRecord> {
             .expect("a listed block holds a Put");
         assert_eq!(first.record.seq, e.first_put_seq);
     }
-    // Every Put lies within the block target of its entry, or is a lone oversized frame.
+    // Every Put lies within the block target of its entry, or is a lone oversized frame, and
+    // its block's frame table names exactly its frame, in Seq order (F12).
+    let bytes = std::fs::read(h.segments().join(format!("doc-{pack_id:06}.dir"))).unwrap();
+    let mut slots = 0;
     for f in frames.iter().filter(|f| is_put(&f.record)) {
         let e = dir.locate(f.record.seq).expect("every Put is located");
         let reach = f.offset + f.len - e.offset;
@@ -165,7 +168,20 @@ fn check_pack(h: &Harness, pack_id: u64) -> Vec<LogRecord> {
             "Put {} ends {reach} bytes past its block's start",
             f.record.seq
         );
+        let i = dir.position(f.record.seq).unwrap();
+        let (at, n) = dir.frames_at(i);
+        let table = FrameSlot::decode_table(&bytes[at as usize..][..n], e.frames_crc).unwrap();
+        let slot = FrameSlot {
+            seq_delta: (f.record.seq - e.first_put_seq) as u32,
+            offset: (f.offset - e.offset) as u32,
+            len: f.len as u32,
+        };
+        assert!(table.contains(&slot), "Put {}: {table:?}", f.record.seq);
+        assert!(table.windows(2).all(|w| w[0].seq_delta < w[1].seq_delta));
+        slots += 1;
     }
+    let tables = dir.entries.last().map_or(0, |e| e.frames_end);
+    assert_eq!(tables, slots, "one slot per Put");
     assert!(footer.block_count as usize >= dir.entries.len());
     records
 }
@@ -206,6 +222,12 @@ fn check_blocked_pack(h: &Harness, pack_id: u64, codec: BlockCodec) -> Vec<LogRe
             .iter()
             .filter(|b| b.header.first_put_seq != NO_PUT_SEQ)
             .count()
+    );
+    assert!(
+        dir.entries
+            .iter()
+            .all(|e| (e.frames_end, e.frames_crc) == (0, 0)),
+        "a blocked block is read whole: no frame table"
     );
     for seq in puts {
         let entry = dir.locate(seq).expect("every Put is located");

@@ -1,21 +1,24 @@
 //! Point reads of one Revision by DocKey: the manifest's Seq ranges pick a Pack, its block
 //! directory picks a block, and one block is read, verified and decompressed through the block
-//! cache (rerank reads only the Put's frame of an unblocked Pack: [`hop_to_frame`]). A DocKey in
+//! cache (rerank reads only the Put's frame of an unblocked Pack: [`table_frame`]). A DocKey in
 //! the active log is found through the active log's sparse frame index.
 use super::active::{inconsistent, read_header};
 use super::cache::{allocated, HeapBytes, Lru};
 use super::frames::{FrameReader, ReadError};
-use super::pack::{decompress, dir_path, frames_read_len, pack_path, read_frames, Layout};
+use super::pack::{
+    decompress, dir_path, frames_read_len, pack_path, read_dir, read_frames, Layout,
+};
 use super::{LogError, Shared};
 use crate::config::{EngineConfig, Pool};
-use crate::fs::{Fs, FsFile};
+use crate::fs::FsFile;
 use crate::manifest::Manifest;
 use crate::telemetry::POOL_BYTES;
 use std::path::Path;
 use std::sync::Arc;
+use thoth_format::limits::{BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES};
 use thoth_format::{
-    BlockDirectory, BlockHeader, DocKey, FieldIndex, FormatError, InlineVector, LogRecord,
-    PayloadEncoding, RecordBody,
+    whole_frames, BlockDirectory, BlockHeader, DocKey, FieldIndex, FormatError, FrameSlot,
+    InlineVector, LogRecord, PayloadEncoding, RecordBody,
 };
 
 /// One committed Put as `get` returns it.
@@ -44,13 +47,20 @@ impl PackDirectory {
         Ok(Self { layout, end, dir })
     }
 
-    /// The block holding `seq`'s offset, and where a read of it stops: the next block listed,
-    /// or the footer. Unlisted blocks between them hold no Put.
-    fn locate(&self, seq: u64) -> Option<(u64, u64)> {
-        let entry = self.dir.locate(seq)?;
+    /// The entry of the block holding `seq`, its offset, and where a read of it stops: the next
+    /// block listed, or the footer. Unlisted blocks between them hold no Put.
+    fn locate(&self, seq: u64) -> Option<(usize, u64, u64)> {
+        let i = self.dir.position(seq)?;
         let entries = &self.dir.entries;
-        let next = entries[entries.partition_point(|e| e.offset <= entry.offset)..].first();
-        Some((entry.offset, next.map_or(self.end, |e| e.offset)))
+        let offset = entries[i].offset;
+        let next = entries[entries.partition_point(|e| e.offset <= offset)..].first();
+        Some((i, offset, next.map_or(self.end, |e| e.offset)))
+    }
+
+    /// Whether block `i` has a frame table: an unblocked Pack's, unless a Put of it overflowed
+    /// a slot.
+    fn has_frames(&self, i: usize) -> bool {
+        self.layout == Layout::Frames && self.dir.frames_at(i).1 > 0
     }
 }
 
@@ -90,9 +100,13 @@ pub(crate) struct Caches {
     /// Decoded `.dir` files and the Pack's codec, keyed by `(cache tag, pack_id)`:
     /// `memory.block_dir_cache_bytes`.
     dirs: Lru<(u64, u64), PackDirectory>,
-    /// Open Pack read handles, keyed by `(cache tag, pack_id)`: at most `pack.max_open_packs`,
-    /// the read path's file descriptors. Only block and `.dir` misses need one, so the cap never
-    /// limits how many Packs' blocks stay cached. Bounded by count, outside the pools: each
+    /// Unblocked blocks' verified frame tables, keyed like blocks:
+    /// `memory.frame_table_cache_bytes`.
+    frame_tables: Lru<(u64, u64, u64), Vec<FrameSlot>>,
+    /// Open Pack read handles, keyed by `(cache tag, pack_id)`, and `.dir` handles for frame
+    /// table reads, keyed by `(cache tag, pack_id | DIR_HANDLE)`: at most `pack.max_open_packs`
+    /// together, the read path's file descriptors. Only block, frame and `.dir` misses need one,
+    /// so the cap never limits how many Packs' blocks stay cached. Bounded by count, outside the pools: each
     /// costs [`Lru::ENTRY_BYTES`] and its box.
     handles: Lru<(u64, u64), Box<dyn FsFile>>,
     /// Verified Projection indexes for positioned row reads: `memory.projection_cache_bytes`.
@@ -122,6 +136,11 @@ impl Caches {
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::BlockDirCache.name()),
             )
             .counted(Pool::BlockDirCache),
+            frame_tables: Lru::new(
+                config.memory.frame_table_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::FrameTableCache.name()),
+            )
+            .counted(Pool::FrameTableCache),
             handles: Lru::with_max_entries(
                 u64::MAX,
                 config.pack.max_open_packs as usize,
@@ -154,6 +173,7 @@ impl Caches {
     pub fn release(&self, tag: u64) {
         self.blocks.retain(|k| k.0 != tag);
         self.dirs.retain(|k| k.0 != tag);
+        self.frame_tables.retain(|k| k.0 != tag);
         self.handles.retain(|k| k.0 != tag);
         self.projections.retain(|k| k.0 != tag);
         self.lexicons.retain(|k| k.0 != tag);
@@ -167,7 +187,8 @@ impl Caches {
         let gone = |t: u64, pack_id: u64| t == tag && pack_ids.contains(&pack_id);
         self.blocks.retain(|k| !gone(k.0, k.1));
         self.dirs.retain(|k| !gone(k.0, k.1));
-        self.handles.retain(|k| !gone(k.0, k.1));
+        self.frame_tables.retain(|k| !gone(k.0, k.1));
+        self.handles.retain(|k| !gone(k.0, k.1 & !DIR_HANDLE));
     }
 }
 
@@ -179,12 +200,9 @@ fn corrupt(path: &Path, offset: u64, error: FormatError) -> LogError {
     }
 }
 
-fn read_file(fs: &dyn Fs, path: &Path) -> Result<Vec<u8>, LogError> {
-    let file = fs.open(path)?;
-    let mut buf = vec![0u8; file.len() as usize];
-    file.read_at(0, &mut buf)?;
-    Ok(buf)
-}
+/// Set on a `handles` key's pack_id to name the Pack's `.dir` handle, which rerank reads frame
+/// tables through: pack_ids stay below 2^63.
+const DIR_HANDLE: u64 = 1 << 63;
 
 impl Shared {
     /// The Put at `doc_key`, which the PK directory named, so it is committed.
@@ -247,7 +265,7 @@ impl Shared {
     }
 
     /// [`Self::read_put_in`] for one of many scattered Puts (rerank): from an unblocked Pack
-    /// whose block the cache does not hold, only the Put's frame is read ([`hop_to_frame`]) and
+    /// whose block the cache does not hold, only the Put's frame is read ([`table_frame`]) and
     /// cached on its own, keyed by its Seq with the top bit set, so it never names a block.
     pub(crate) fn read_frame_in(
         &self,
@@ -296,16 +314,18 @@ impl Shared {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
         let path = dir_path(&self.paths.segments, pack_id);
-        let dir =
-            BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
+        let dir_file = fs.open(&path)?;
+        let dir = read_dir(&*dir_file, &path)?;
         let file = fs.open(&pack)?;
         let dir = PackDirectory::load(&*file, &pack, dir)?;
-        let Some((offset, until)) = dir.locate(seq) else {
+        let Some((i, offset, until)) = dir.locate(seq) else {
             return Ok(None);
         };
-        if frame && dir.layout == Layout::Frames {
-            if let Some(f) = hop_to_frame(&*file, &pack, offset, until, seq)? {
-                return find_frame(&f, seq).map_err(|e| corrupt(&pack, offset, e));
+        if frame && dir.has_frames(i) {
+            if let Some(slots) = read_table(&*dir_file, &dir, i)? {
+                if let Some(f) = table_frame(&*file, &dir, i, until, seq, &slots)? {
+                    return find_frame(&f, seq).map_err(|e| corrupt(&pack, offset, e));
+                }
             }
         }
         let raw = read_block(&*file, &pack, dir.layout, offset, until)?;
@@ -338,16 +358,15 @@ impl Shared {
                 .handles
                 .get_or_load(&key, || Ok::<_, LogError>(fs.open(&pack)?))
         };
+        let dir_path = dir_path(&self.paths.segments, pack_id);
         let dir = caches.dirs.get_or_load(&key, || {
-            let path = dir_path(&self.paths.segments, pack_id);
-            let dir =
-                BlockDirectory::decode(&read_file(fs, &path)?).map_err(|e| corrupt(&path, 0, e))?;
+            let dir = read_dir(&*fs.open(&dir_path)?, &dir_path)?;
             PackDirectory::load(&**handle()?, &pack, dir)
         })?;
-        let Some((offset, until)) = dir.locate(seq) else {
+        let Some((i, offset, until)) = dir.locate(seq) else {
             return Ok(None);
         };
-        if frame && dir.layout == Layout::Frames {
+        if frame && dir.has_frames(i) {
             let frame_key = (self.cache_tag, pack_id, seq | 1 << 63);
             let cached = caches
                 .blocks
@@ -355,11 +374,34 @@ impl Shared {
                 .or_else(|| caches.blocks.get(&(self.cache_tag, pack_id, offset)));
             let found = match cached {
                 Some(b) => Some(b),
-                None => hop_to_frame(&**handle()?, &pack, offset, until, seq)?.map(|f| {
-                    let f = Arc::new(f);
-                    caches.blocks.put(frame_key, Arc::clone(&f));
-                    f
-                }),
+                None => {
+                    // A damaged table is not cached: each read of it falls back to the block.
+                    let table_key = (self.cache_tag, pack_id, offset);
+                    let slots = match caches.frame_tables.get(&table_key) {
+                        Some(s) => Some(s),
+                        None => {
+                            let dir_file = caches
+                                .handles
+                                .get_or_load(&(self.cache_tag, pack_id | DIR_HANDLE), || {
+                                    Ok::<_, LogError>(fs.open(&dir_path)?)
+                                })?;
+                            read_table(&**dir_file, &dir, i)?.map(|s| {
+                                let s = Arc::new(s);
+                                caches.frame_tables.put(table_key, Arc::clone(&s));
+                                s
+                            })
+                        }
+                    };
+                    let f = match slots {
+                        Some(s) => table_frame(&**handle()?, &dir, i, until, seq, &s)?,
+                        None => None,
+                    };
+                    f.map(|f| {
+                        let f = Arc::new(f);
+                        caches.blocks.put(frame_key, Arc::clone(&f));
+                        f
+                    })
+                }
             };
             if let Some(b) = found {
                 return find_frame(&b, seq).map_err(|e| corrupt(&pack, offset, e));
@@ -454,49 +496,53 @@ fn read_block(
     })
 }
 
-/// The frame at `seq` in the unblocked block at `offset`, read alone (F11): from the block's
-/// first frame, which the `.dir` names, each frame's header is read and skipped by its length,
-/// checked against its CRC, and the frame holding `seq` is read whole and checked against both
-/// its CRCs. Damage in that frame fails the read. `None` when the walk meets anything else (a
-/// bad length, a larger Seq, the block's end), for the caller to read the whole block, which
-/// answers as a block read always has: the frame, `None` if the block skips it, or the damage.
-fn hop_to_frame(
-    file: &dyn FsFile,
-    pack: &Path,
-    offset: u64,
+/// Block `i`'s frame table (F12), read from the `.dir` and checked against its entry's CRC;
+/// `None` if it fails, for the caller to read the whole block.
+fn read_table(
+    dir_file: &dyn FsFile,
+    dir: &PackDirectory,
+    i: usize,
+) -> Result<Option<Vec<FrameSlot>>, LogError> {
+    let (at, n) = dir.dir.frames_at(i);
+    let mut table = vec![0u8; n];
+    dir_file.read_at(at, &mut table)?;
+    Ok(FrameSlot::decode_table(&table, dir.dir.entries[i].frames_crc).ok())
+}
+
+/// The frame at `seq` in block `i` of an unblocked Pack, read alone (F12): the block's verified
+/// frame table `slots` names the frame's offset and length, and the frame is read whole and
+/// checked against both its CRCs and its Seq. `None` on anything else (a table lacking the Seq,
+/// a slot outside what the block read keeps, a frame failing a check), for the caller to read
+/// the whole block, which answers as a block read always has: the frame, `None` if the block
+/// skips it, or the damage.
+fn table_frame(
+    pack: &dyn FsFile,
+    dir: &PackDirectory,
+    i: usize,
     until: u64,
     seq: u64,
+    slots: &[FrameSlot],
 ) -> Result<Option<Vec<u8>>, LogError> {
-    // `len u32 | len_crc u32 | crc u32 | tag u8 | seq u64` (F6).
-    let mut head = [0u8; 21];
-    let (mut at, mut end) = (offset, until);
-    while at + head.len() as u64 <= end {
-        file.read_at(at, &mut head)?;
-        let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap());
-        if crc32c::crc32c(&head[..4]) != word(4)
-            || word(0) as usize > thoth_format::limits::MAX_FRAME_BYTES
-        {
-            return Ok(None);
-        }
-        let len = thoth_format::limits::FRAME_HEADER_BYTES as u64 + u64::from(word(0));
-        if at == offset {
-            // What read_block keeps: whole frames to the target max, or this one if larger.
-            let max = thoth_format::limits::BLOCK_TARGET_MAX_BYTES as u64;
-            end = until.min(offset + len.max((until - offset).min(max)));
-        }
-        let at_seq = u64::from_le_bytes(head[13..].try_into().unwrap());
-        if at_seq == seq && at + len <= end {
-            let mut frame = vec![0u8; len as usize];
-            file.read_at(at, &mut frame)?;
-            thoth_format::whole_frames(&frame).map_err(|e| corrupt(pack, at, e))?;
-            return Ok(Some(frame));
-        }
-        if at_seq >= seq {
-            return Ok(None);
-        }
-        at += len;
+    let entry = &dir.dir.entries[i];
+    let delta = seq - entry.first_put_seq;
+    let Some(slot) = slots.iter().find(|s| u64::from(s.seq_delta) == delta) else {
+        return Ok(None);
+    };
+    let (off, len) = (u64::from(slot.offset), u64::from(slot.len));
+    // What read_block keeps: whole frames within the target max before `until`, or the
+    // oversized frame the block starts with.
+    let span = until.saturating_sub(entry.offset);
+    let kept = off + len <= span.min(BLOCK_TARGET_MAX_BYTES as u64)
+        || off == 0 && len <= span.min((FRAME_HEADER_BYTES + MAX_FRAME_BYTES) as u64);
+    if !kept {
+        return Ok(None);
     }
-    Ok(None)
+    let mut frame = vec![0u8; len as usize];
+    pack.read_at(entry.offset + off, &mut frame)?;
+    // `len u32 | len_crc u32 | crc u32 | tag u8 | seq u64` (F6).
+    let ok = whole_frames(&frame) == Ok(frame.len())
+        && frame.get(13..21) == Some(&seq.to_le_bytes()[..]);
+    Ok(ok.then_some(frame))
 }
 
 /// The frame with `seq` in a verified block, `None` if the block skips it. Frames are `len u32 | len_crc u32 | crc u32 | tag
