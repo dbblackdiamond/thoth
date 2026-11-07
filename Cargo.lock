@@ -1052,6 +1052,7 @@ dependencies = [
  "ciborium",
  "crc32c",
  "fst",
+ "half",
  "proptest",
  "roaring",
  "serde",

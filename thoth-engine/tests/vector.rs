@@ -1310,15 +1310,15 @@ fn non_finite_vectors_are_skipped_by_exact_scans_builds_and_training_and_counted
 }
 
 #[test]
-fn training_succeeds_on_finite_vectors_spanning_most_of_f32() {
+fn training_succeeds_on_finite_vectors_spanning_all_of_f16() {
     let h = harness_with(vector_config(64, 8, 8));
     let (shard, model) = small_shard(&h, 100);
     ingest(
         &h,
         &shard,
         &[
-            ("hi".to_string(), vec![3e38; DIMS]),
-            ("lo".to_string(), vec![-3e38; DIMS]),
+            ("hi".to_string(), vec![65_504.0; DIMS]),
+            ("lo".to_string(), vec![-65_504.0; DIMS]),
         ],
     );
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -1744,15 +1744,15 @@ fn concurrent_installs_through_two_handles_publish_exactly_one_codebook() {
 }
 
 #[test]
-fn training_succeeds_at_plus_and_minus_f32_max() {
+fn training_succeeds_at_plus_and_minus_f16_max() {
     let h = harness_with(vector_config(64, 8, 8));
     let (shard, _) = small_shard(&h, 100);
     ingest(
         &h,
         &shard,
         &[
-            ("hi".to_string(), vec![f32::MAX; DIMS]),
-            ("lo".to_string(), vec![-f32::MAX; DIMS]),
+            ("hi".to_string(), vec![65_519.0; DIMS]),
+            ("lo".to_string(), vec![-65_519.0; DIMS]),
         ],
     );
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();

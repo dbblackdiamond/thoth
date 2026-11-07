@@ -19,6 +19,7 @@ foldhash = "=0.2.0"
 rust-stemmers = "=1.2.0"
 unicode-segmentation = "=1.13.3"
 crc32c = "=0.6.8"
+half = "=2.7.1"
 thiserror = "=2.0.21"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_yaml_ng = "=0.10.0"

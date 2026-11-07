@@ -25,6 +25,8 @@
 //! With `FBIN=<dir>` (thoth-ng-mk3) the vectors are instead the first N rows of
 //! `<dir>/base.fbin` and the queries all of `<dir>/queries.fbin` (`thoth_bench::vectors`), with
 //! `<dir>/gt-ip-k10-<N/1M>M.ibin` as ground truth when it exists; `<latent_dims>` is ignored.
+//! With `F16` set (thoth-ng-7ze) the vectors are rounded to f16 as a Put stores them before
+//! training, encoding and rerank; the ground truth stays the f32 one.
 //!
 //! `cargo run --release -p thoth-bench --example ivf_recall -- <latent_dims> <N> [nlist,..]
 //! [rows_per_list] [train_threads]`
@@ -34,7 +36,7 @@ use thoth_bench::dataset::{splitmix, Dataset};
 use thoth_bench::soak::exact_nearest;
 use thoth_bench::vectors::{read_ibin, Fbin};
 use thoth_engine::vector::kmeans::{self, kmeans, sq8_range, Rng, Rows};
-use thoth_format::{adc, l2_squared, Coarse, Codebook, FileHeader, Pq, Term};
+use thoth_format::{adc, l2_squared, Coarse, Codebook, FileHeader, InlineVector, Pq, Term};
 
 const DIMS: usize = 1024;
 const K: usize = 10;
@@ -89,10 +91,16 @@ fn main() {
     if nlists.is_empty() {
         return;
     }
-    let v: Vec<f32> = match &base {
+    let mut v: Vec<f32> = match &base {
         Some(b) => b.all()[..n * DIMS].to_vec(),
         None => par(n, |i| vector(i as u64)).into_iter().flatten().collect(),
     };
+    if std::env::var_os("F16").is_some() {
+        // Through the Put's own rounding, so this is what the engine stores and reads back.
+        for r in v.chunks_mut(DIMS) {
+            r.copy_from_slice(InlineVector::f32(0, r.to_vec()).row(0));
+        }
+    }
     let row = |i: usize| &v[i * DIMS..(i + 1) * DIMS];
     println!("latent_dims,N,nlist,assign,nprobe,recall10,codes_per_query,frac_scanned");
     for &nlist in &nlists {
