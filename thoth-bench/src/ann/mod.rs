@@ -1,5 +1,5 @@
 //! The ANN comparison seam (ADR-0011 stage a, thoth-ng-940): the [`AnnIndex`] trait every
-//! prototype implements, the pieces they share ([`Vectors`], [`rerank`], [`Counters`]), today's
+//! prototype implements, the pieces they share ([`Vectors`], [`rerank`], [`Counters`], [`packs`]), today's
 //! flat IVF and the baseline C ([`ivf::FlatIvf`]), the workloads ([`workload`]) and the decision rule ([`rule`]).
 //!
 //! An index holds entries by [`Id`], one per Put revision, like a DocKey: a rewrite inserts a
@@ -12,6 +12,7 @@ use std::collections::BinaryHeap;
 
 pub mod ivf;
 pub mod load;
+pub mod packs;
 pub mod rule;
 pub mod workload;
 
@@ -52,8 +53,8 @@ impl Counters {
     }
 }
 
-/// The raw vectors by Id. In memory here; es5's frame reads from the Packs plug in by
-/// implementing [`Vectors::read`] (thoth-ng-940 follow-up).
+/// The raw vectors by Id: in memory ([`Memory`]) or in real Packs read through es5's frame
+/// reads ([`packs::Packs`]).
 pub trait Vectors: Sync {
     fn dims(&self) -> usize;
     /// `id`'s vector as ingest hands it to an index: no I/O counted.

@@ -1,5 +1,6 @@
 //! Workloads for the comparison: a dataset ([`Source`]), an insert order, the soak's churn as an
 //! op log, exact ground truth over the live entries, and one run of an [`AnnIndex`] at one size.
+use super::packs::Packs;
 use super::{
     process_cpu_ns, rerank, thread_cpu_ns, AnnIndex, Counters, Filter, Id, Memory, Vectors,
 };
@@ -195,6 +196,10 @@ pub struct Params {
     pub breadths: Vec<usize>,
     /// Queries one at a time (an idle host's latency) instead of on every core at once.
     pub serial: bool,
+    /// Raw vectors in Packs in a new directory here ([`Packs`]), read cold for rerank and
+    /// regenerated from the source for the index and the ground truth; `None` keeps them all
+    /// in RAM ([`Memory`]).
+    pub packs: Option<std::path::PathBuf>,
     pub threads: usize,
     /// Replayed load, on while the queries run (not the build or the exact neighbours).
     pub load: Option<std::sync::Arc<super::load::Generator>>,
@@ -242,21 +247,38 @@ pub fn run(idx: &mut dyn AnnIndex, src: &dyn Source, p: &Params) -> Run {
     let log = churn(&rows, 100, rewrite_every, delete_every);
     drop(rows);
     let dims = src.dims();
-    let mut store = Memory {
-        dims,
-        rows: vec![0f32; log.row_of.len() * dims],
-    };
-    let per = log.row_of.len().div_ceil(p.threads).max(1);
-    std::thread::scope(|s| {
-        for (t, chunk) in store.rows.chunks_mut(per * dims).enumerate() {
-            let log = &log;
-            s.spawn(move || {
-                for (i, out) in chunk.chunks_exact_mut(dims).enumerate() {
-                    out.copy_from_slice(&src.vector(log.row_of[t * per + i]));
+    let row_of = &log.row_of;
+    let packs = (p.packs.as_ref()).map(|dir| {
+        Packs::build(dir, row_of.len(), dims, move |id| {
+            src.vector(row_of[id as usize])
+        })
+    });
+    let memory = match packs {
+        Some(_) => None,
+        None => {
+            let mut m = Memory {
+                dims,
+                rows: vec![0f32; log.row_of.len() * dims],
+            };
+            let per = log.row_of.len().div_ceil(p.threads).max(1);
+            std::thread::scope(|s| {
+                for (t, chunk) in m.rows.chunks_mut(per * dims).enumerate() {
+                    let log = &log;
+                    s.spawn(move || {
+                        for (i, out) in chunk.chunks_exact_mut(dims).enumerate() {
+                            out.copy_from_slice(&src.vector(log.row_of[t * per + i]));
+                        }
+                    });
                 }
             });
+            Some(m)
         }
-    });
+    };
+    let store: &dyn Vectors = match (&packs, &memory) {
+        (Some(v), _) => v,
+        (None, m) => m.as_ref().expect("in memory"),
+    };
+    let packs = packs.as_ref();
     eprintln!("{} entries generated: {:?}", log.row_of.len(), t.elapsed());
 
     let cut = (log.ops.len() as f64 * p.build_fraction) as usize;
@@ -268,13 +290,13 @@ pub fn run(idx: &mut dyn AnnIndex, src: &dyn Source, p: &Params) -> Run {
         .collect();
     let mut build = Counters::default();
     let (t, cpu) = (Instant::now(), process_cpu_ns());
-    idx.build(&store, &built, p.threads, &mut build);
+    idx.build(store, &built, p.threads, &mut build);
     build.cpu_ns = process_cpu_ns() - cpu;
     let mut thread_max_ns = build.cpu_ns / p.threads as u64;
     let cpu = thread_cpu_ns();
     for (i, op) in log.ops.iter().enumerate() {
         match *op {
-            Op::Insert(id) if i >= cut => idx.insert(&store, id, &mut build),
+            Op::Insert(id) if i >= cut => idx.insert(store, id, &mut build),
             Op::Insert(_) => {}
             Op::Delete(id) => idx.delete(id, &mut build),
         }
@@ -310,7 +332,7 @@ pub fn run(idx: &mut dyn AnnIndex, src: &dyn Source, p: &Params) -> Run {
                 let (q, cpu, wall) = (&queries[qi], thread_cpu_ns(), Instant::now());
                 let mut c = Counters::default();
                 let cand = idx.search(q, p.k, filter, &is_live, &mut c);
-                let found = rerank(&store, q, &cand, p.k, &mut c);
+                let found = rerank(store, q, &cand, p.k, &mut c);
                 // Plus what the index's own threads spent, if it counted them.
                 c.cpu_ns += thread_cpu_ns() - cpu;
                 let wall = wall.elapsed().as_secs_f64() * 1e3;
@@ -327,6 +349,20 @@ pub fn run(idx: &mut dyn AnnIndex, src: &dyn Source, p: &Params) -> Run {
             let qps = queries.len() as f64 / t.elapsed().as_secs_f64();
             if let Some(g) = &p.load {
                 eprintln!("{percent}% filter, breadth {breadth}: {:?}", g.pause());
+            }
+            if let Some(mut ns) = packs.map(Packs::take_read_ns) {
+                ns.sort_unstable();
+                let at = |q: f64| {
+                    ns.get((ns.len() as f64 * q) as usize)
+                        .map_or(0, |&n| n / 1000)
+                };
+                eprintln!(
+                    "{percent}% filter, breadth {breadth}: {} Pack reads, each p50/p99/max {}/{}/{} us",
+                    ns.len(),
+                    at(0.5),
+                    at(0.99),
+                    ns.last().map_or(0, |&n| n / 1000),
+                );
             }
             let hits: usize = res.iter().map(|r| r.0).sum();
             let want: usize = res.iter().map(|r| r.1).sum();
@@ -439,6 +475,7 @@ mod tests {
             filters: vec![0, 10],
             breadths: vec![],
             serial: false,
+            packs: None,
             threads: 4,
             load: None,
         };

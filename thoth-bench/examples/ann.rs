@@ -19,6 +19,11 @@
 //! and `LOAD_DOCS` (the gets' Shard) override its rates; `LOAD_DIR` holds its files (default
 //! the temp dir). The rerank round trip is measured on a cold file (`READ_WIDTH=16` reads of
 //! 4 KiB issued together; p99 of 5,000 rounds), loaded or not, unless `READ_MS` gives it.
+//!
+//! Packs (thoth-ng-lvp): with `PACKS=<dir>` rerank reads the raw vectors from real Packs written
+//! under it, cold, through the engine's frame reads. None are kept in RAM, so build CPU
+//! includes regenerating each vector from the source (~17% more at 4M on the soak); the Shard
+//! is removed after each size.
 use std::env::var;
 use std::sync::Arc;
 use thoth_bench::ann::ivf::FlatIvf;
@@ -112,6 +117,9 @@ fn main() {
             filters: filters.clone(),
             breadths: nprobes.clone(),
             serial: env("SERIAL", 0u8) == 1,
+            packs: var("PACKS").ok().map(|d| {
+                std::path::Path::new(&d).join(format!("ann-{docs}-{}", std::process::id()))
+            }),
             threads: std::thread::available_parallelism().map_or(8, |n| n.get()),
             load: loaded.then(|| g.clone()),
         };
