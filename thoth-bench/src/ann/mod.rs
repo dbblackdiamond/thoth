@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::collections::BinaryHeap;
 
 pub mod ivf;
+pub mod load;
 pub mod rule;
 pub mod workload;
 

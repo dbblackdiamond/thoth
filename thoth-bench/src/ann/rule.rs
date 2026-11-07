@@ -13,31 +13,45 @@ pub const TUNED_RECALL: f64 = 0.97;
 pub struct Units {
     pub ns_per_code: f64,
     pub ns_per_distance: f64,
-    /// shortcut: v9h's iostat p99 read latency under ingest (ADR-0011), not measured here;
-    /// the load generator (follow-up of thoth-ng-940) replaces it with a measurement.
+    /// p99 wall time of one round of reads issued together, measured on a cold file
+    /// ([`super::load::Generator::round_trips_ms`]) under whatever load is on, or given
+    /// (v9h's iostat p99 per read under ingest was 0.97 ms, ADR-0011).
     pub ms_per_round_trip: f64,
 }
 
 impl Units {
-    /// Times PQ64 ADC and a full `dims` distance on one thread, unloaded.
+    /// Times PQ64 ADC and a full `dims` distance on one thread, under whatever load is on:
+    /// the median of 15 repetitions, so one scheduling hiccup does not set the unit.
     pub fn measure(dims: usize, ms_per_round_trip: f64) -> Self {
         use std::hint::black_box;
         use std::time::Instant;
         let n = 200_000;
         let table = vec![[0.5f32; 256]; 64];
         let codes: Vec<u8> = (0..n * 64).map(|i| (i * 31 % 251) as u8).collect();
-        let t = Instant::now();
-        let s: f32 = (codes.chunks_exact(64))
-            .map(|c| thoth_format::adc(&table, black_box(c)))
-            .sum();
-        let ns_per_code = t.elapsed().as_nanos() as f64 / n as f64;
         let (a, b) = (vec![0.25f32; dims], vec![0.5f32; dims]);
-        let t = Instant::now();
-        let s2: f32 = (0..n / 10)
-            .map(|_| thoth_format::l2_squared(black_box(&a), &b))
-            .sum();
-        let ns_per_distance = t.elapsed().as_nanos() as f64 / (n / 10) as f64;
-        black_box((s, s2));
+        let median = |f: &dyn Fn() -> f64| {
+            let mut v: Vec<f64> = (0..15).map(|_| f()).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let ns_per_code = median(&|| {
+            let t = Instant::now();
+            black_box::<f32>(
+                (codes.chunks_exact(64))
+                    .map(|c| thoth_format::adc(&table, black_box(c)))
+                    .sum(),
+            );
+            t.elapsed().as_nanos() as f64 / n as f64
+        });
+        let ns_per_distance = median(&|| {
+            let t = Instant::now();
+            black_box::<f32>(
+                (0..n / 10)
+                    .map(|_| thoth_format::l2_squared(black_box(&a), &b))
+                    .sum(),
+            );
+            t.elapsed().as_nanos() as f64 / (n / 10) as f64
+        });
         Self {
             ns_per_code,
             ns_per_distance,
