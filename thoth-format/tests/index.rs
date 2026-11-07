@@ -41,10 +41,12 @@ fn p(ordinal: u32, tf: u32, len: u32) -> Posting {
 }
 
 /// Documents 0 "cat dog" (dog unindexed here), 2 "cat cat eel", 3 "cat": two terms, one page
-/// each, "cat" in two blocks of at most 2.
+/// each. "cat" is two tiers in blocks of at most 2: documents 2 and 3 in tier 0, whose block
+/// fills first, and document 0 in tier 1.
 fn sample_text() -> Vec<u8> {
-    let cat = encode_postings(&[p(0, 1, 2), p(2, 2, 3), p(3, 1, 1)], 2, 4).unwrap();
-    let eel = encode_postings(&[p(2, 1, 3)], 2, 4).unwrap();
+    let postings = [p(0, 1, 2), p(2, 2, 3), p(3, 1, 1)];
+    let cat = encode_postings(&postings, |p| usize::from(p.ordinal == 0), 2, 4).unwrap();
+    let eel = encode_postings(&[p(2, 1, 3)], |_| 0, 2, 4).unwrap();
     let terms: [(&[u8], &TermPayload); 2] = [(b"cat", &cat), (b"eel", &eel)];
     encode_term_index(
         FileKind::TextIndex,
@@ -110,25 +112,36 @@ fn page(bytes: &[u8], lex: &Lexicon, i: usize, rowset_len: u64) -> LexiconPage {
         .unwrap()
 }
 
-/// Every posting of `entry`, block by block, the way a cursor reads them.
-fn postings(bytes: &[u8], entry: &TermEntry, block_size: u32, rowset_len: u64) -> Vec<Posting> {
+/// A tier's frontier and postings.
+type TierPostings = (Vec<(u32, u32)>, Vec<Posting>);
+
+/// Every tier of `entry`, its postings read block by block the way a cursor reads them.
+fn tiers(bytes: &[u8], entry: &TermEntry, block_size: u32, rowset_len: u64) -> Vec<TierPostings> {
     let payload = &bytes[entry.offset as usize..][..entry.len as usize];
-    let table_len = skip_table_bytes(entry, block_size).unwrap();
-    let table = &payload[payload.len() - table_len..];
-    let skips = decode_skip_table(table, entry, block_size, rowset_len).unwrap();
-    let mut at = 0;
+    let n = tail_len(payload, entry).unwrap();
+    let tiers = decode_tiers(&payload[payload.len() - n..], entry, block_size, rowset_len).unwrap();
     let mut out = Vec::new();
-    let mut prev = None;
-    for (i, s) in skips.iter().enumerate() {
-        let block = &payload[at..at + s.len as usize];
-        out.extend(
-            decode_postings_block(block, s, block_postings(entry.count, block_size, i), prev)
-                .unwrap(),
-        );
-        prev = Some(s.last_ordinal);
-        at += s.len as usize;
+    for t in tiers {
+        let (mut got, mut prev) = (Vec::new(), None);
+        for (i, (s, &at)) in t.skips.iter().zip(&t.starts).enumerate() {
+            let block = &payload[at as usize..][..s.len as usize];
+            let docs = block_postings(t.count, block_size, i);
+            got.extend(decode_postings_block(block, s, docs, prev).unwrap());
+            prev = Some(s.last_ordinal);
+        }
+        out.push((t.frontier, got));
     }
     out
+}
+
+/// Every posting of `entry` in ordinal order, whatever its tier.
+fn postings(bytes: &[u8], entry: &TermEntry, block_size: u32, rowset_len: u64) -> Vec<Posting> {
+    let mut all: Vec<Posting> = tiers(bytes, entry, block_size, rowset_len)
+        .into_iter()
+        .flat_map(|(_, t)| t)
+        .collect();
+    all.sort_by_key(|p| p.ordinal);
+    all
 }
 
 #[test]
@@ -146,8 +159,11 @@ fn a_text_index_round_trips_golden_bytes() {
     let cat = page(&bytes, &lex, 0, 4).get(b"cat").unwrap();
     assert_eq!(page(&bytes, &lex, 0, 4).get(b"dog"), None);
     assert_eq!(
-        postings(&bytes, &cat, 2, 4),
-        [p(0, 1, 2), p(2, 2, 3), p(3, 1, 1)]
+        tiers(&bytes, &cat, 2, 4),
+        [
+            (vec![(1, 1), (2, 3)], vec![p(2, 2, 3), p(3, 1, 1)]),
+            (vec![(1, 2)], vec![p(0, 1, 2)])
+        ]
     );
     let eel = page(&bytes, &lex, 1, 4).get(b"eel").unwrap();
     assert_eq!(postings(&bytes, &eel, 2, 4), [p(2, 1, 3)]);
@@ -402,43 +418,71 @@ fn forged_lexicon_structures_are_malformed() {
     );
 }
 
-#[test]
-fn forged_postings_are_malformed() {
-    let entry = |bytes: &[u8], count: u32, table_len: usize| TermEntry {
-        offset: 0,
-        len: bytes.len() as u32,
-        count,
-        crc: crc32c::crc32c(&bytes[bytes.len() - table_len..]),
-    };
-    let skip = |last: u32, max_tf: u32, min_len: u32, block: &[u8]| {
-        let mut t = Vec::new();
+/// A term's tail as [`PostingsWriter::finish`] lays it out: `(count, frontier)` per tier, then
+/// `(tier, last_ordinal, max_tf, min_len, block)` per block in payload order.
+fn forge_tail(tiers: &[(u32, &[(u32, u32)])], blocks: &[(u8, u32, u32, u32, &[u8])]) -> Vec<u8> {
+    let mut t = vec![tiers.len() as u8];
+    for (count, frontier) in tiers {
+        t.extend_from_slice(&count.to_le_bytes());
+        t.extend_from_slice(&(frontier.len() as u32).to_le_bytes());
+        for (tf, len) in *frontier {
+            t.extend_from_slice(&tf.to_le_bytes());
+            t.extend_from_slice(&len.to_le_bytes());
+        }
+    }
+    for (tier, last, max_tf, min_len, block) in blocks {
+        t.push(*tier);
         for v in [
-            last,
-            max_tf,
-            min_len,
+            *last,
+            *max_tf,
+            *min_len,
             block.len() as u32,
             crc32c::crc32c(block),
         ] {
             t.extend_from_slice(&v.to_le_bytes());
         }
-        t
+    }
+    t.extend_from_slice(&(t.len() as u32 + 4).to_le_bytes());
+    t
+}
+
+/// `blocks | tail` with the entry a lexicon would hold for it.
+fn forged_payload(blocks: &[&[u8]], tail: &[u8], count: u32) -> (Vec<u8>, TermEntry) {
+    let payload = [blocks.concat(), tail.to_vec()].concat();
+    let entry = TermEntry {
+        offset: 0,
+        len: payload.len() as u32,
+        count,
+        crc: crc32c::crc32c(tail),
     };
+    (payload, entry)
+}
+
+#[test]
+fn forged_postings_are_malformed() {
+    // A frontier wide enough for every block below, so the blocks' own checks are reached.
+    const WIDE: &[(u32, u32)] = &[(1, 1), (40, 40)];
     let one = |block: &[u8], last: u32, max_tf: u32, min_len: u32, docs: u32| {
-        let t = skip(last, max_tf, min_len, block);
-        let payload = [block, &t[..]].concat();
-        let e = entry(&payload, docs, t.len());
-        let skips = decode_skip_table(&payload[block.len()..], &e, 4, 100)?;
-        decode_postings_block(&payload[..block.len()], &skips[0], docs as usize, None)
+        let tail = forge_tail(&[(docs, WIDE)], &[(0, last, max_tf, min_len, block)]);
+        let (payload, e) = forged_payload(&[block], &tail, docs);
+        let tiers = decode_tiers(&payload[block.len()..], &e, 4, 100)?;
+        decode_postings_block(
+            &payload[..block.len()],
+            &tiers[0].skips[0],
+            docs as usize,
+            None,
+        )
     };
-    // A forged count never sizes a read beyond the payload.
+    // A forged count or tail length never sizes a read beyond the payload.
     let huge = TermEntry {
         offset: 0,
-        len: 40,
+        len: 60,
         count: 64 << 20,
         crc: 0,
     };
-    assert!(skip_table_bytes(&huge, 1).is_err());
-    assert_eq!(skip_table_bytes(&TermEntry { count: 2, ..huge }, 1), Ok(40));
+    assert_eq!(tail_read_len(&huge, 1), 60);
+    assert!(tail_len(&[0xff; 60], &huge).is_err());
+    assert!(tail_len(&[1, 2, 3], &huge).is_err());
     // Valid: ordinal 5 tf 1 len 2, then gap 3, tf 2 len 2.
     assert_eq!(
         one(&[5, 1, 2, 3, 2, 2], 8, 2, 2, 2).unwrap(),
@@ -474,6 +518,112 @@ fn forged_postings_are_malformed() {
         let e = one(&block, last, max_tf, min_len, docs).unwrap_err();
         assert!(matches!(e, FormatError::Malformed(_)), "{what}: {e:?}");
     }
+    // Tails: two tiers of one block each, documents 1 and 2.
+    let (a, b): (&[u8], &[u8]) = (&[1, 1, 2], &[2, 2, 3]);
+    let fa: &[(u32, u32)] = &[(1, 2)];
+    let fb: &[(u32, u32)] = &[(2, 3)];
+    let good = forge_tail(&[(1, fb), (1, fa)], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]);
+    let verify_with = |blocks: &[&[u8]], tail: &[u8], count: u32| {
+        let (bytes, e) = forged_payload(blocks, tail, count);
+        let t = TermPayload {
+            bytes,
+            count,
+            crc: e.crc,
+        };
+        let f = footer(1, 4, 8, 8, 16);
+        encode_term_index(FileKind::TextIndex, header(1000), f, 4096, &[(b"cat", &t)]).map(drop)
+    };
+    let verify = |tail: &[u8], count: u32| verify_with(&[a, b], tail, count);
+    verify(&good, 2).unwrap();
+    let shared: &[u8] = &[2, 1, 2];
+    let both = forge_tail(
+        &[(1, fb), (1, fa)],
+        &[(1, 2, 1, 2, shared), (0, 2, 2, 3, b)],
+    );
+    let e = verify_with(&[shared, b], &both, 2).unwrap_err();
+    assert_eq!(e, FormatError::Malformed("postings tiers share a document"));
+    let mut trailing = good.clone();
+    trailing.insert(good.len() - 4, 0);
+    let n = trailing.len() - 4;
+    let len = trailing.len() as u32;
+    trailing[n..].copy_from_slice(&len.to_le_bytes());
+    for (what, tail, count) in [
+        (
+            "no tier",
+            forge_tail(&[], &[(0, 1, 1, 2, a), (0, 2, 2, 3, b)]),
+            2,
+        ),
+        (
+            "five tiers",
+            forge_tail(&[(1, fa); 5], &[(0, 1, 1, 2, a)]),
+            5,
+        ),
+        (
+            "empty tier",
+            forge_tail(&[(2, fa), (0, fb)], &[(0, 1, 1, 2, a), (0, 2, 2, 3, b)]),
+            2,
+        ),
+        (
+            "no frontier",
+            forge_tail(&[(1, &[]), (1, fa)], &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)]),
+            2,
+        ),
+        (
+            "frontier tf 0",
+            forge_tail(
+                &[(1, &[(0, 3)]), (1, fa)],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "frontier len below tf",
+            forge_tail(
+                &[(1, &[(4, 3)]), (1, fa)],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "frontier out of order",
+            forge_tail(
+                &[(1, &[(2, 3), (1, 4)]), (1, fa)],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "frontier inexact",
+            forge_tail(
+                &[(1, &[(2, 3), (3, 4)]), (1, fa)],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "block beyond its frontier",
+            forge_tail(
+                &[(1, fb), (1, &[(1, 3)])],
+                &[(1, 1, 1, 2, a), (0, 2, 2, 3, b)],
+            ),
+            2,
+        ),
+        (
+            "tier of none",
+            forge_tail(&[(1, fb), (1, fa)], &[(2, 1, 1, 2, a), (0, 2, 2, 3, b)]),
+            2,
+        ),
+        (
+            "blocks of one tier",
+            forge_tail(&[(1, fb), (1, fa)], &[(1, 1, 1, 2, a), (1, 2, 2, 3, b)]),
+            2,
+        ),
+        ("count off", good.clone(), 3),
+        ("trailing", trailing, 2),
+    ] {
+        let e = verify(&tail, count).unwrap_err();
+        assert!(matches!(e, FormatError::Malformed(_)), "{what}: {e:?}");
+    }
 }
 
 #[test]
@@ -486,8 +636,12 @@ fn encoders_refuse_what_decoders_would_and_writers_stay_unchanged() {
         ("beyond rowset", vec![p(4, 1, 1)]),
         ("empty", vec![]),
     ] {
-        assert!(encode_postings(&postings, 2, 4).is_err(), "{what}");
+        assert!(encode_postings(&postings, |_| 0, 2, 4).is_err(), "{what}");
     }
+    assert!(
+        encode_postings(&[p(1, 1, 1)], |_| MAX_TIERS, 2, 4).is_err(),
+        "tier out of range"
+    );
     assert!(encode_bitmap(&RoaringBitmap::new(), 4).is_err());
     assert!(encode_bitmap(&bitmap(&[4]), 4).is_err());
     for bad in [Number::Float(f64::NAN), Number::Float(-0.0)] {
@@ -603,14 +757,29 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
-    fn postings_round_trip_through_their_blocks(
-        docs in proptest::collection::btree_map(0u32..5_000, (1u32..40, 0u32..60), 1..400),
+    fn postings_round_trip_through_their_tiers_and_blocks(
+        docs in proptest::collection::btree_map(0u32..5_000, (1u32..40, 0u32..60, 0..MAX_TIERS), 1..400),
         block_size in 1u32..200,
     ) {
-        let want: Vec<Posting> = docs.iter().map(|(&o, &(tf, extra))| p(o, tf, tf + extra)).collect();
-        let payload = encode_postings(&want, block_size, 5_000).unwrap();
+        let want: Vec<Posting> = docs.iter().map(|(&o, &(tf, extra, _))| p(o, tf, tf + extra)).collect();
+        let payload = encode_postings(&want, |p| docs[&p.ordinal].2, block_size, 5_000).unwrap();
         let entry = TermEntry { offset: 0, len: payload.bytes.len() as u32, count: payload.count, crc: payload.crc };
-        prop_assert_eq!(postings(&payload.bytes, &entry, block_size, 5_000), want);
+        prop_assert_eq!(postings(&payload.bytes, &entry, block_size, 5_000), want.clone());
+        // Each tier holds its postings, in order, and the frontier no other of them beats.
+        let mut used: Vec<usize> = docs.values().map(|v| v.2).collect();
+        used.sort_unstable();
+        used.dedup();
+        let got = tiers(&payload.bytes, &entry, block_size, 5_000);
+        prop_assert_eq!(got.len(), used.len());
+        for ((frontier, got), tier) in got.into_iter().zip(used) {
+            let of: Vec<Posting> = want.iter().copied().filter(|p| docs[&p.ordinal].2 == tier).collect();
+            prop_assert_eq!(&got, &of);
+            let beaten = |q: &Posting| of.iter().any(|r| r.tf >= q.tf && r.len <= q.len && (r.tf, r.len) != (q.tf, q.len));
+            let mut points: Vec<(u32, u32)> = of.iter().filter(|q| !beaten(q)).map(|q| (q.tf, q.len)).collect();
+            points.sort_unstable();
+            points.dedup();
+            prop_assert_eq!(frontier, points);
+        }
     }
 
     #[test]
@@ -709,16 +878,16 @@ proptest! {
                             let _ = decode_bitmap(&data, &e2, f.rowset_len);
                             continue;
                         }
-                        let tl = skip_table_len(e.count, f.block_size).min(data.len());
-                        let table = &data[data.len() - tl..];
-                        let e2 = TermEntry { len: data.len() as u32, crc: crc32c::crc32c(table), ..*e };
-                        if let Ok(skips) = decode_skip_table(table, &e2, f.block_size, f.rowset_len) {
-                            let mut at = 0;
-                            for (j, s) in skips.iter().enumerate() {
+                        let e2 = TermEntry { len: data.len() as u32, ..*e };
+                        let Ok(n) = tail_len(&data, &e2) else { continue };
+                        let t = &data[data.len() - n..];
+                        let e3 = TermEntry { crc: crc32c::crc32c(t), ..e2 };
+                        for tier in decode_tiers(t, &e3, f.block_size, f.rowset_len).unwrap_or_default() {
+                            for (j, (s, &at)) in tier.skips.iter().zip(&tier.starts).enumerate() {
+                                let at = at as usize;
                                 let end = (at + s.len as usize).min(data.len());
                                 let s2 = SkipEntry { crc: crc32c::crc32c(&data[at..end]), len: (end - at) as u32, ..*s };
-                                let _ = decode_postings_block(&data[at..end], &s2, block_postings(e.count, f.block_size, j), None);
-                                at = end;
+                                let _ = decode_postings_block(&data[at..end], &s2, block_postings(tier.count, f.block_size, j), None);
                             }
                         }
                     }

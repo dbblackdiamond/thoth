@@ -282,6 +282,7 @@ fn mean(v: &[f64]) -> f64 {
 fn report(
     data: &Path,
     docs: usize,
+    segments: usize,
     set: &str,
     label: &str,
     queries: &[(String, String)],
@@ -296,7 +297,7 @@ fn report(
         .collect();
     let hits: Vec<f64> = ms.iter().map(|m| m.ranked.len() as f64).collect();
     println!(
-        "RESULT docs={docs} set={set} run={label} queries={} p50_ms={:.2} p95_ms={:.2} \
+        "RESULT docs={docs} segments={segments} set={set} run={label} queries={} p50_ms={:.2} p95_ms={:.2} \
          p99_ms={:.2} max_ms={:.2} mean_ms={:.2} blocks_mean={:.0} blocks_p99={:.0} \
          decoded_mean={:.0} decoded_p99={:.0} decoded_frac_all={:.3} decoded_frac_mean={:.3} \
          decoded_frac_p99={:.3} scored_mean={:.0} scored_p99={:.0} hits_mean={:.1}",
@@ -387,8 +388,9 @@ fn ingest(shard: &Shard, corpus: &[(String, String)]) -> Vec<u64> {
 }
 
 /// Waits until the indexes cover every committed Seq and the Segment list has not changed for
-/// a while: merges done, as the soak's settle plus quiescence.
-fn settle(shard: &Shard) {
+/// a while: merges done, as the soak's settle plus quiescence. Returns the Segment count, which
+/// ingest timing decides (thoth-ng-4pf): compare runs on one data dir, or of equal counts.
+fn settle(shard: &Shard) -> usize {
     let committed = shard.committed_seq();
     let started = Instant::now();
     let (mut last, mut since) = (Vec::new(), Instant::now());
@@ -407,7 +409,7 @@ fn settle(shard: &Shard) {
                 started.elapsed(),
                 last.len()
             );
-            return;
+            return last.len();
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -445,7 +447,7 @@ fn main() {
         std::fs::write(&marker, body.join("\n")).unwrap();
         firsts
     };
-    settle(&shard);
+    let segments = settle(&shard);
     let rig = Rig {
         shard,
         searcher,
@@ -479,9 +481,9 @@ fn main() {
         // Warm the page cache and the lexicon cache with the set, as a soak's steady state is.
         run(&rig, queries, LATENCY_K, CONCURRENCY);
         let serial = run(&rig, queries, LATENCY_K, 1);
-        report(&data, docs, set, "serial-k10", queries, &serial);
+        report(&data, docs, segments, set, "serial-k10", queries, &serial);
         let conc = run(&rig, queries, LATENCY_K, CONCURRENCY);
-        report(&data, docs, set, "c8-k10", queries, &conc);
+        report(&data, docs, segments, set, "c8-k10", queries, &conc);
         let Some(qrels) = qrels else { continue };
         let judged: Vec<(String, String)> = queries
             .iter()
@@ -489,7 +491,7 @@ fn main() {
             .cloned()
             .collect();
         let deep = run(&rig, &judged, QUALITY_K, 1);
-        report(&data, docs, set, "serial-k1000", &judged, &deep);
+        report(&data, docs, segments, set, "serial-k1000", &judged, &deep);
         let per: Vec<[f64; 4]> = judged
             .iter()
             .zip(&deep)
@@ -500,7 +502,7 @@ fn main() {
             .collect();
         let avg = |i: usize| mean(&per.iter().map(|p| p[i]).collect::<Vec<_>>());
         println!(
-            "RESULT docs={docs} set={set} run=quality queries={} min_rel={min_rel} \
+            "RESULT docs={docs} segments={segments} set={set} run=quality queries={} min_rel={min_rel} \
              mrr10={:.4} ndcg10={:.4} recall100={:.4} recall1000={:.4}",
             per.len(),
             avg(0),
