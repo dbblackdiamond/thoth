@@ -576,8 +576,10 @@ fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {
         check_vector_shape(rows as usize, dims as usize)?;
         let raw = r.bytes(rows as usize * dims as usize * F16_BYTES)?;
         let values = raw
-            .chunks_exact(F16_BYTES)
-            .map(|c| f16::from_le_bytes(c.try_into().unwrap()).to_f32())
+            .as_chunks::<F16_BYTES>()
+            .0
+            .iter()
+            .map(|c| f16::from_le_bytes(*c).to_f32())
             .collect();
         vectors.push(InlineVector {
             field_id,

@@ -121,7 +121,7 @@ impl PrefixCrcs {
             let blocks = (LAY_READ_BYTES as u64).min(end - from) / CHECKPOINT_BYTES;
             self.lay_buf.resize((blocks * CHECKPOINT_BYTES) as usize, 0);
             file.read_at(from, &mut self.lay_buf)?;
-            for block in self.lay_buf.chunks_exact(CHECKPOINT_BYTES as usize) {
+            for block in self.lay_buf.as_chunks::<{ CHECKPOINT_BYTES as usize }>().0 {
                 let crc = crc32c::crc32c_append(*self.checkpoints.back().unwrap(), block);
                 self.checkpoints.push_back(crc);
             }

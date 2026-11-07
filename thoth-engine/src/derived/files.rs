@@ -288,7 +288,7 @@ impl RowsetReader {
             let n = step.min((end - pos) as usize);
             buf.resize(n, 0);
             self.file.read_at(pos, &mut buf)?;
-            for c in buf.chunks_exact(DocKey::ENCODED_LEN) {
+            for c in buf.as_chunks::<{ DocKey::ENCODED_LEN }>().0 {
                 f(DocKey::decode(c).map_err(|e| corrupt(&self.path, e))?)?;
             }
             pos += n as u64;
@@ -300,7 +300,9 @@ impl RowsetReader {
     pub fn doc_keys(&self) -> Result<Vec<DocKey>, DerivedError> {
         let mut buf = vec![0u8; self.footer.count as usize * DocKey::ENCODED_LEN];
         self.file.read_at(FileHeader::LEN as u64, &mut buf)?;
-        buf.chunks_exact(DocKey::ENCODED_LEN)
+        buf.as_chunks::<{ DocKey::ENCODED_LEN }>()
+            .0
+            .iter()
             .map(|c| DocKey::decode(c).map_err(|e| corrupt(&self.path, e)))
             .collect()
     }

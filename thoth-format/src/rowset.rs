@@ -149,7 +149,7 @@ impl RowsetVerifier {
                 "rowset entries are not whole DocKeys",
             ));
         }
-        for chunk in bytes.chunks_exact(DocKey::ENCODED_LEN) {
+        for chunk in bytes.as_chunks::<{ DocKey::ENCODED_LEN }>().0 {
             self.scratch.clear();
             self.writer
                 .push(DocKey::decode(chunk)?, &mut self.scratch)?;
@@ -242,8 +242,10 @@ impl RowsetMap {
         v.feed(entries)?;
         let footer = v.finish(buf)?;
         let doc_keys = entries
-            .chunks_exact(DocKey::ENCODED_LEN)
-            .map(DocKey::decode)
+            .as_chunks::<{ DocKey::ENCODED_LEN }>()
+            .0
+            .iter()
+            .map(|c| DocKey::decode(c))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             header,

@@ -85,8 +85,10 @@ impl Granules {
         read: &mut impl ReadAt<E>,
     ) -> Result<Vec<u32>, RowError<E>> {
         let b = self.read(at, at + 4 * n, read)?;
-        Ok(b.chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        Ok(b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect())
     }
 }

@@ -327,7 +327,9 @@ mod tests {
         }
         let mut c = kmeans(&rows(&sample, 2), 3, 20, &mut rng, 2);
         let mut found: Vec<(i32, i32)> = c
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| ((p[0] / 10.0).round() as i32, (p[1] / 10.0).round() as i32))
             .collect();
         found.sort();
@@ -371,7 +373,9 @@ mod more_tests {
         let mut rng = Rng::new(5);
         let c = kmeans(&rows(&sample, 2), 3, 10, &mut rng, 1);
         let mut found: Vec<(i32, i32)> = c
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| (p[0].round() as i32, p[1].round() as i32))
             .collect();
         found.sort();

@@ -91,7 +91,7 @@ impl Pq {
         const BLOCK: usize = 32;
         let r = Self::subspace(self.dims, self.m, j);
         let mut t = [0f32; PQ_CENTROIDS];
-        for (k, out) in t.chunks_exact_mut(BLOCK).enumerate() {
+        for (k, out) in t.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
             let mut acc = [0f32; BLOCK];
             for d in r.clone() {
                 let x = q[d];
@@ -134,11 +134,11 @@ impl Pq {
 /// add chain; the lookups are scalar loads, since neither NEON nor baseline x86-64 gathers.
 pub fn adc(table: &[TableRow], code: &[u8]) -> f32 {
     let mut acc = [0f32; 4];
-    let (tc, cc) = (table.chunks_exact(4), code.chunks_exact(4));
-    let tail: f32 = (tc.remainder().iter().zip(cc.remainder()))
+    let ((tc, t_rest), (cc, c_rest)) = (table.as_chunks::<4>(), code.as_chunks::<4>());
+    let tail: f32 = (t_rest.iter().zip(c_rest))
         .map(|(t, &c)| t[c as usize])
         .sum();
-    for (t, c) in tc.zip(cc) {
+    for (t, c) in tc.iter().zip(cc) {
         for l in 0..4 {
             acc[l] += t[l][c[l] as usize];
         }

@@ -112,15 +112,11 @@ const LANES: usize = 16;
 /// reorders f32 adds, so one running sum cannot vectorize; `LANES` independent sums can.
 fn sum_lanes(a: &[f32], b: &[f32], term: impl Fn(f32, f32) -> f32) -> f32 {
     let n = a.len().min(b.len());
-    let (chunks_a, chunks_b) = (a[..n].chunks_exact(LANES), b[..n].chunks_exact(LANES));
-    let tail: f32 = chunks_a
-        .remainder()
-        .iter()
-        .zip(chunks_b.remainder())
-        .map(|(x, y)| term(*x, *y))
-        .sum();
+    let ((chunks_a, rest_a), (chunks_b, rest_b)) =
+        (a[..n].as_chunks::<LANES>(), b[..n].as_chunks::<LANES>());
+    let tail: f32 = rest_a.iter().zip(rest_b).map(|(x, y)| term(*x, *y)).sum();
     let mut acc = [0f32; LANES];
-    for (ca, cb) in chunks_a.zip(chunks_b) {
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
         for (s, (x, y)) in acc.iter_mut().zip(ca.iter().zip(cb)) {
             *s += term(*x, *y);
         }
@@ -441,10 +437,14 @@ impl Codebook {
         let value = |i: usize| sq8_value(min[i], step[i], code[i]);
         let tail: f32 = (n / LANES * LANES..n).map(|i| term(q[i], value(i))).sum();
         let mut acc = [0f32; LANES];
-        let chunks = q
-            .chunks_exact(LANES)
-            .zip(code.chunks_exact(LANES))
-            .zip(min.chunks_exact(LANES).zip(step.chunks_exact(LANES)));
+        let chunks = (q.as_chunks::<LANES>().0.iter())
+            .zip(code.as_chunks::<LANES>().0)
+            .zip(
+                min.as_chunks::<LANES>()
+                    .0
+                    .iter()
+                    .zip(step.as_chunks::<LANES>().0),
+            );
         for ((q, c), (m, s)) in chunks {
             for (l, a) in acc.iter_mut().enumerate() {
                 *a += term(q[l], sq8_value(m[l], s[l], c[l]));
@@ -520,8 +520,10 @@ impl Codebook {
         // Bounded by the limits above, so no overflow; allocation waits for the bytes.
         let floats = |r: &mut Reader<'_>, n: usize| -> Result<Vec<f32>, FormatError> {
             Ok(r.bytes(4 * n)?
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect())
         };
         let centroids = floats(&mut r, nlist as usize * dims as usize)?;

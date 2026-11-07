@@ -27,7 +27,7 @@ impl Units {
         let table = vec![[0.5f32; 256]; 64];
         let codes: Vec<u8> = (0..n * 64).map(|i| (i * 31 % 251) as u8).collect();
         let t = Instant::now();
-        let s: f32 = (codes.chunks_exact(64))
+        let s: f32 = (codes.as_chunks::<64>().0.iter())
             .map(|c| thoth_format::adc(&table, black_box(c)))
             .sum();
         let ns_per_code = t.elapsed().as_nanos() as f64 / n as f64;

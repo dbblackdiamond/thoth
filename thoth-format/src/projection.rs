@@ -666,8 +666,10 @@ pub(crate) fn read_bitmap(r: &mut Reader<'_>, len: usize) -> Result<RoaringBitma
 fn read_u32s(r: &mut Reader<'_>, n: usize) -> Result<Vec<u32>, FormatError> {
     // Bound by bytes present before allocating for an untrusted count.
     let b = r.bytes(n.saturating_mul(4))?;
-    Ok(b.chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+    Ok(b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect())
 }
 
