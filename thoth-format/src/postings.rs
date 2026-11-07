@@ -435,6 +435,7 @@ fn decode_block_checked(
     out.clear();
     out.reserve(docs.min(bytes.len() / POSTING_MIN));
     let mut prev = prev_last;
+    let (mut max_tf, mut min_len) = (0, u32::MAX);
     for i in 0..docs {
         let v = r.varint()?;
         let ordinal = if i == 0 {
@@ -456,13 +457,13 @@ fn decode_block_checked(
         }
         out.push(Posting { ordinal, tf, len });
         prev = Some(ordinal);
+        (max_tf, min_len) = (max_tf.max(tf), min_len.min(len));
     }
     r.finish()?;
-    let max_tf = out.iter().map(|p| p.tf).max();
-    let min_len = out.iter().map(|p| p.len).min();
-    if prev != Some(skip.last_ordinal)
-        || max_tf != Some(skip.max_tf)
-        || min_len != Some(skip.min_len)
+    if out.is_empty()
+        || prev != Some(skip.last_ordinal)
+        || max_tf != skip.max_tf
+        || min_len != skip.min_len
     {
         return bad("postings block disagrees with its skip entry");
     }

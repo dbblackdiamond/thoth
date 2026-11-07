@@ -1867,3 +1867,112 @@ fn tiered_postings_keep_pruned_searches_exact() {
         );
     }
 }
+
+/// Segments of thousands of ordinals, so MaxScore's term-at-a-time windows (ADR-0014) grow past
+/// a thousand and straddle block ends: long questions of tiered terms (one of more than 64
+/// clauses), alone and with a filter, top k from 1 to 100, equal exhaustive search bit for bit
+/// and brute-force BM25,
+/// before and after deletes and upserts, in several Segments and merged.
+#[test]
+fn windows_keep_long_questions_exact() {
+    let mix = |i: usize, j: usize| (i * 2_654_435_761 + j * 40_503) % 1009;
+    let doc = |i: usize, salt: usize| {
+        let mut words = Vec::new();
+        for j in 0..20 {
+            // Term j in about 1 in j + 1 documents, up to 3 times.
+            if mix(i + salt, j) * (j + 1) < 1009 {
+                words.extend(std::iter::repeat_n(format!("t{j}"), 1 + mix(i, j + 7) % 3));
+            }
+        }
+        words.extend((0..mix(i, 99) % 9).map(|f| format!("f{f}")));
+        let tag = Value::Text(["red", "blue"][mix(i, 50) % 2].into());
+        put_doc(
+            &format!("pk-{i}"),
+            &[(BODY, Value::Text(words.join(" "))), (TAG, tag)],
+        )
+    };
+    for fan_in in [2, 64] {
+        let h = harness_with(search_config(fan_in));
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        for (b, range) in [0..2600, 2600..4000, 4000..5000].into_iter().enumerate() {
+            append(
+                &shard,
+                &format!("op-{b}"),
+                range.map(|i| doc(i, 0)).collect(),
+            )
+            .unwrap();
+            seal_now(&h, &shard);
+        }
+        let mut d = deriver_for(&h, &shard, &s);
+        derive_all(&mut d, &shard);
+        // More than 64 clauses: t0 and t1 share a bit of the window's per-document mask.
+        let wide = format!(
+            "t0 {} t1 t2 t3 t4 t5",
+            (1..64)
+                .map(|x| format!("x{x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let check = |what: &str, reference: bool| {
+            for text in [
+                "t0 t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t16",
+                "t19 t17 t15 t13 t11 t9 t7 t5 t3 t1 t0",
+                "t0 t1 t2 t3",
+                &wide,
+            ] {
+                for (k, filter) in [
+                    (1, false),
+                    (10, false),
+                    (10, true),
+                    (100, false),
+                    (100, true),
+                ] {
+                    let tq = text_query(text, &[(BODY, 1.0)]);
+                    let f = filter.then(|| Filter::Eq {
+                        field_id: TAG,
+                        value: FilterValue::Text("red".into()),
+                    });
+                    let q = Query {
+                        text: Some(tq.clone()),
+                        filter: f.clone(),
+                        top_k: k,
+                        ..Default::default()
+                    };
+                    let view = shard.search_view();
+                    let pruned = s.search(&view, &q).unwrap();
+                    let exhaustive = s.search_exhaustive(&view, &q).unwrap();
+                    assert_eq!(pruned, exhaustive, "{what} fan-in {fan_in} {q:?}");
+                    if !reference {
+                        continue;
+                    }
+                    let mut want = bm25_reference(&shard, &h.config, &tq);
+                    if let Some(f) = &f {
+                        let allowed = filter_reference(&shard, Some(f));
+                        want.retain(|(k, _)| allowed.contains(k));
+                    }
+                    want.truncate(k);
+                    assert_matches_reference(&pruned.hits, &want, &format!("{what} {q:?}"));
+                }
+            }
+        };
+        check("indexed", true);
+        let pin = shard.pin();
+        let largest = pin.manifest().rowsets.iter().map(|r| r.doc_keys).max();
+        assert!(largest >= Some(2600), "{largest:?}");
+        drop(pin);
+        // Every 7th document goes, every 5th takes other terms: unindexed, then indexed.
+        let changed: Vec<RecordBody> = (0..5000)
+            .filter_map(|i| match (i % 7, i % 5) {
+                (0, _) => Some(delete(&format!("pk-{i}"))),
+                (_, 0) => Some(doc(i, 1)),
+                _ => None,
+            })
+            .collect();
+        append(&shard, "op-changed", changed).unwrap();
+        check("changed, unindexed", false);
+        seal_now(&h, &shard);
+        derive_all(&mut d, &shard);
+        check("changed, indexed", true);
+    }
+}
