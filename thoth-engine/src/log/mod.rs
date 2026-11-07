@@ -117,7 +117,8 @@ pub enum LogError {
 /// Why a Batch was not acknowledged.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum AppendError {
-    /// A record, primary key, op id or record count over its limit (`thoth_format::limits`).
+    /// A record, primary key, op id or record count over its limit (`thoth_format::limits`), or
+    /// a vector value outside f16's finite range.
     #[error("batch refused: {0}")]
     Refused(FormatError),
     #[error("batch of {bytes} record bytes exceeds the limit of {MAX_BATCH_BYTES}")]

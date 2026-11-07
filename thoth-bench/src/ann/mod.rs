@@ -58,10 +58,10 @@ pub trait Vectors: Sync {
     /// `id`'s vector as ingest hands it to an index: no I/O counted.
     fn get(&self, id: Id) -> Cow<'_, [f32]>;
     /// Rerank's read of `ids` from where the integrated design keeps them. Default: one round
-    /// trip of parallel reads (es5's target), `dims × 4` bytes each.
+    /// trip of parallel reads (es5's target), `dims × 2` bytes each (f16, ADR-0013).
     fn read(&self, ids: &[Id], c: &mut Counters) -> Vec<Cow<'_, [f32]>> {
         c.ssd_reads += ids.len() as u64;
-        c.ssd_bytes += (ids.len() * self.dims() * 4) as u64;
+        c.ssd_bytes += (ids.len() * self.dims() * 2) as u64;
         c.round_trips += u64::from(!ids.is_empty());
         ids.iter().map(|&i| self.get(i)).collect()
     }

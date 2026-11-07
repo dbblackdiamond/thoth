@@ -270,7 +270,7 @@ fn an_inline_vector_is_read_by_row_and_counts_every_rows_bytes() {
         payload_encoding: PayloadEncoding::Cbor,
         payload: vec![0; 7],
     };
-    assert_eq!(put.record_bytes(), 7 + 4 * 2 + 4 * 4);
+    assert_eq!(put.record_bytes(), 7 + 2 * 2 + 2 * 4);
 }
 
 #[test]
