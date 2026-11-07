@@ -299,7 +299,7 @@ fn pq_candidates_on_low_rank_data_recall_nearly_what_reranking_every_probed_vect
         (0..n)
             .map(|_| {
                 let z: Vec<f32> = (0..16).map(|_| rng.noise(1.0)).collect();
-                (basis.chunks_exact(16))
+                (basis.as_chunks::<16>().0.iter())
                     .map(|a| a.iter().zip(&z).map(|(a, z)| a * z).sum::<f32>() + rng.noise(0.1))
                     .collect()
             })

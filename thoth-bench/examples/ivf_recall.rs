@@ -327,7 +327,7 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
     let (n, nlist, cb) = (r.n, r.nlist, r.cb);
     let row = |i: usize| &r.v[i * DIMS..(i + 1) * DIMS];
     let nprobes: Vec<usize> = std::env::var("NPROBE")
-        .map_or("16,24,32".into(), |s| s)
+        .unwrap_or("16,24,32".into())
         .split(',')
         .map(|s| s.parse().unwrap())
         .collect();
