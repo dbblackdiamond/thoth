@@ -27,6 +27,8 @@ pub enum FormatError {
     VectorRowsOutOfRange { rows: usize },
     #[error("unknown vector element type {0:#04x}")]
     UnknownVectorElement(u8),
+    #[error("vector of field {field_id} has a value outside f16's finite range")]
+    VectorValueOutOfRange { field_id: u16 },
     #[error("op id of {len} bytes exceeds the limit")]
     OpIdTooLarge { len: usize },
     #[error("block of {len} bytes exceeds the limit")]

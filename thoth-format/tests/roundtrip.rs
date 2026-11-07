@@ -17,7 +17,7 @@ fn doc_key() -> impl Strategy<Value = DocKey> {
 
 fn body() -> impl Strategy<Value = RecordBody> {
     let vector = (any::<u16>(), 1..=4u32, 0..32u32).prop_flat_map(|(field_id, rows, dims)| {
-        prop::collection::vec(-1e6f32..1e6, (rows * dims) as usize)
+        prop::collection::vec(-65_504f32..65_504.0, (rows * dims) as usize)
             .prop_map(move |values| InlineVector::f32_rows(field_id, rows, dims, values))
     });
     prop_oneof![
@@ -106,6 +106,25 @@ proptest! {
             rest = &rest[consumed..];
         }
         prop_assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn a_vector_is_stored_as_f16_within_2_pow_minus_11_relative(
+        values in prop::collection::vec(prop_oneof![-65_504f32..-6.2e-5, 6.2e-5f32..65_504.0], 1..64),
+    ) {
+        let v = InlineVector::f32(1, values.clone());
+        for (got, given) in v.row(0).iter().zip(&values) {
+            prop_assert!((got - given).abs() <= given.abs() / 2048.0, "{} -> {}", given, got);
+        }
+        let record = LogRecord { seq: 1, body: RecordBody::Put(Put {
+            pk: vec![],
+            vectors: vec![v],
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: vec![],
+        }) };
+        let mut frame = Vec::new();
+        record.encode(&mut frame).unwrap();
+        prop_assert_eq!(LogRecord::decode(&frame).unwrap().0, record);
     }
 
     #[test]

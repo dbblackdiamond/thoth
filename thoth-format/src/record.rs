@@ -10,6 +10,7 @@ use crate::limits::{
     MAX_RECORD_BYTES, MAX_VECTOR_DIMS, MAX_VECTOR_FIELDS_PER_RECORD, MAX_VECTOR_ROWS,
 };
 use crate::{DocKey, FormatError};
+use half::f16;
 
 /// One framed mutation with its Seq. Every record type has a Seq; only a Put's becomes a DocKey.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,10 +49,11 @@ pub struct Put {
 }
 
 /// An inline vector: `field_id u16 | element u8 | rows u32 | dims u32 | rows × dims values`,
-/// row-major (ADR-0013). A single vector is one row; element 1 (f32) is the only one accepted.
+/// row-major (ADR-0013). A single vector is one row; element 2 (f16) is the only one accepted.
 /// Kept outside the payload so a reader takes it from the record without decoding CBOR.
 /// Readers go through [`Self::rows`], [`Self::dims`] and [`Self::row`], so another element
-/// type changes only the decode.
+/// type changes only the decode. Values are given and read as f32, rounded to f16 on
+/// construction, so a Put in memory equals the Put decoded from its frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InlineVector {
     pub field_id: u16,
@@ -60,13 +62,25 @@ pub struct InlineVector {
     values: Vec<f32>,
 }
 
-/// The `element` byte of f32 values. 0 is never valid; 2 (f16) and 3 (int8) are reserved.
-const ELEMENT_F32: u8 = 1;
-const F32_BYTES: usize = 4;
+/// The `element` byte of f16 values. 0 is never valid; 1 (f32) and 3 (int8) are reserved.
+const ELEMENT_F16: u8 = 2;
+const F16_BYTES: usize = 2;
+
+/// `x` rounded to the nearest f16. A finite value past f16's range is kept as it is, so
+/// encoding refuses it instead of storing an infinity.
+fn round_to_f16(x: f32) -> f32 {
+    let h = f16::from_f32(x).to_f32();
+    if h.is_infinite() && x.is_finite() {
+        x
+    } else {
+        h
+    }
+}
 
 impl InlineVector {
-    /// A single f32 vector: one row of `values.len()` dims.
-    pub fn f32(field_id: u16, values: Vec<f32>) -> Self {
+    /// A single vector of f32 values, rounded to f16: one row of `values.len()` dims.
+    pub fn f32(field_id: u16, mut values: Vec<f32>) -> Self {
+        values.iter_mut().for_each(|x| *x = round_to_f16(*x));
         // Over u32::MAX values is far past MAX_VECTOR_DIMS, so encoding refuses it.
         let dims = u32::try_from(values.len()).unwrap_or(u32::MAX);
         Self {
@@ -77,14 +91,15 @@ impl InlineVector {
         }
     }
 
-    /// `rows` f32 rows of `dims` values each, row-major. Panics unless `values` holds exactly
-    /// `rows × dims` values.
-    pub fn f32_rows(field_id: u16, rows: u32, dims: u32, values: Vec<f32>) -> Self {
+    /// `rows` rows of `dims` f32 values each, row-major, rounded to f16. Panics unless `values`
+    /// holds exactly `rows × dims` values.
+    pub fn f32_rows(field_id: u16, rows: u32, dims: u32, mut values: Vec<f32>) -> Self {
         assert_eq!(
             values.len() as u64,
             u64::from(rows) * u64::from(dims),
             "values must be rows × dims"
         );
+        values.iter_mut().for_each(|x| *x = round_to_f16(*x));
         Self {
             field_id,
             rows,
@@ -101,7 +116,7 @@ impl InlineVector {
         self.dims as usize
     }
 
-    /// Row `i`'s `dims()` values. Panics if `i >= rows()`.
+    /// Row `i`'s `dims()` values, widened from f16. Panics if `i >= rows()`.
     pub fn row(&self, i: usize) -> &[f32] {
         assert!(i < self.rows(), "row {i} of {}", self.rows);
         &self.values[i * self.dims()..(i + 1) * self.dims()]
@@ -109,7 +124,7 @@ impl InlineVector {
 
     /// Bytes of its values: element width × rows × dims.
     fn value_bytes(&self) -> usize {
-        F32_BYTES * self.rows() * self.dims()
+        F16_BYTES * self.rows() * self.dims()
     }
 }
 
@@ -360,12 +375,18 @@ impl LogRecord {
                 out.push(p.vectors.len() as u8);
                 for v in &p.vectors {
                     out.extend_from_slice(&v.field_id.to_le_bytes());
-                    out.push(ELEMENT_F32);
+                    out.push(ELEMENT_F16);
                     out.extend_from_slice(&v.rows.to_le_bytes());
                     out.extend_from_slice(&v.dims.to_le_bytes());
-                    v.values
-                        .iter()
-                        .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+                    for &x in &v.values {
+                        let h = f16::from_f32(x);
+                        if h.is_infinite() && x.is_finite() {
+                            return Err(FormatError::VectorValueOutOfRange {
+                                field_id: v.field_id,
+                            });
+                        }
+                        out.extend_from_slice(&h.to_le_bytes());
+                    }
                 }
                 out.push(p.payload_encoding as u8);
                 put_long_bytes(out, &p.payload);
@@ -547,16 +568,16 @@ fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {
     for _ in 0..count {
         let field_id = r.u16()?;
         let element = r.u8()?;
-        if element != ELEMENT_F32 {
+        if element != ELEMENT_F16 {
             return Err(FormatError::UnknownVectorElement(element));
         }
         let (rows, dims) = (r.u32()?, r.u32()?);
         // Both bounded before sizing the read: at most 512 × 16,384 values.
         check_vector_shape(rows as usize, dims as usize)?;
-        let raw = r.bytes(rows as usize * dims as usize * F32_BYTES)?;
+        let raw = r.bytes(rows as usize * dims as usize * F16_BYTES)?;
         let values = raw
-            .chunks_exact(F32_BYTES)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .chunks_exact(F16_BYTES)
+            .map(|c| f16::from_le_bytes(c.try_into().unwrap()).to_f32())
             .collect();
         vectors.push(InlineVector {
             field_id,
