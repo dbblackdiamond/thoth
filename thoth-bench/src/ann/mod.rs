@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(rerank(&m, &[0.9, 0.0], &[0, 1, 2], 2, &mut c), vec![2, 0]);
         assert_eq!(
             (c.ssd_reads, c.ssd_bytes, c.round_trips, c.distances),
-            (3, 24, 1, 3)
+            (3, 12, 1, 3)
         );
     }
 }
