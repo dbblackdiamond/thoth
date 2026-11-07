@@ -201,7 +201,14 @@ fn sample(u: &mut Usage) {
             .take(2)
             .filter_map(|v| v.parse::<u64>().ok())
             .sum();
-        u.group_cpu_seconds[group_of(&stat[open + 1..close])] += ticks as f64 / hz;
+        // Those come in clock ticks (10 ms), too coarse for a thread's share of a short tick;
+        // schedstat's first field is its run time in ns, 0 where the kernel keeps no sched info.
+        let ns = std::fs::read_to_string(task.path().join("schedstat"))
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+            .filter(|&ns| ns > 0);
+        u.group_cpu_seconds[group_of(&stat[open + 1..close])] +=
+            ns.map_or(ticks as f64 / hz, |ns| ns as f64 * 1e-9);
     }
     for line in std::fs::read_to_string("/proc/self/io")
         .unwrap_or_default()

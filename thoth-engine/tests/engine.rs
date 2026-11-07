@@ -336,7 +336,10 @@ fn each_shards_pk_directory_seq_follows_only_its_own_flushes() {
             .collect()
     };
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // A writes on throughout, with its own flushes advancing its own watermark.
+    // A writes on throughout, with its own flushes advancing its own watermark. Paced: flat
+    // out, A fills a memtable every few ms, faster than fjall's one worker flushes them while
+    // other tests fsync the same disk, and the write stall asserted 0 below fires by design.
+    let pace = m.config.log.maintenance_interval;
     let writer_a = {
         let (a, stop) = (a.clone(), stop.clone());
         std::thread::spawn(move || {
@@ -345,6 +348,7 @@ fn each_shards_pk_directory_seq_follows_only_its_own_flushes() {
                 append(&a, &format!("a-{i}"), batch("a", i, 20, 64)).unwrap();
                 assert!(a.pk_directory_seq() <= a.committed_seq());
                 i += 1;
+                std::thread::sleep(pace);
             }
             i
         })
