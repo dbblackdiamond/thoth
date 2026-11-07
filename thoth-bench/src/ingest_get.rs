@@ -125,7 +125,7 @@ impl Report {
     }
 }
 
-fn pk(doc: u64) -> Vec<u8> {
+pub(crate) fn pk(doc: u64) -> Vec<u8> {
     format!("doc-{doc:010}").into_bytes()
 }
 
@@ -155,7 +155,7 @@ fn content(c: &IngestGetConfig, doc: u64, version: u64) -> (Vec<u8>, Vec<f32>) {
     (payload, vector)
 }
 
-fn put(c: &IngestGetConfig, doc: u64, version: u64) -> RecordBody {
+pub(crate) fn put(c: &IngestGetConfig, doc: u64, version: u64) -> RecordBody {
     let (payload, values) = content(c, doc, version);
     RecordBody::Put(Put {
         pk: pk(doc),
