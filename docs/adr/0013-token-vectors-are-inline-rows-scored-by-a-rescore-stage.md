@@ -83,7 +83,7 @@ This ADR fixes the shapes. Plumbing beads nre.2–nre.5 implement them and leave
 ## Consequences
 
 - Every inline vector is about half its f32 size on disk, in the Packs' writes and in each frame read: 4,102 → 2,059 B at 1024 dims (11 bytes of header, 2 per value).
-- Results change slightly: every stored vector is rounded to f16, so distances, rerank order and recall move a little. The f16 rounding error (relative ≤ 2^-11 per value) is expected to be small against embedding noise; recall@10 is measured against the f32 results before the change is accepted (est., not yet measured).
+- Results change slightly: every stored vector is rounded to f16, so distances, rerank order and recall move a little. The f16 rounding error (relative ≤ 2^-11 per value) is expected to be small against embedding noise; recall@10 is measured against the f32 results before the change is accepted. Measured (thoth-ng-7ze, `ivf_recall` with `F16`, 10M Cohere, PQ64, 2,048 lists, serial, f32 ground truth): recall@10 at rerank 12/16 is unchanged to three decimals at nprobe 64, 96 and 128 (0.948/0.957, 0.956/0.966, 0.963/0.972), and so at 1M.
 - Pre-nre.2 data directories (soak runs) must be deleted and re-ingested, and so must every one written with f32 (`element` 1) before the f16 change: its Puts are refused.
 - In a Collection that also has a multi-vector field, single-vector rerank reads the whole frame (item 3). Reading only part of a frame needs per-section CRCs, a later format question.
 - 26c (ADR-0011's integration) waits on nre.5.
