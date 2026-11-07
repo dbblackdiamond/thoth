@@ -42,7 +42,9 @@ pub use index::{
 pub use ivf::{
     l2_squared, Codebook, IvfDirectory, IvfFooter, IvfList, IvfListsWriter, Metric, PreparedQuery,
 };
-pub use pack::{BlockDirectory, BlockHeader, DirEntry, SealFooter, FRAMES_LAYOUT, NO_PUT_SEQ};
+pub use pack::{
+    BlockDirectory, BlockHeader, DirEntry, FrameSlot, SealFooter, FRAMES_LAYOUT, NO_PUT_SEQ,
+};
 pub use payload::{decode_payload, encode_payload, validate_payload};
 pub use positioned::RowError;
 pub use postings::{

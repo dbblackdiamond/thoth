@@ -23,7 +23,10 @@
 //! Packs (thoth-ng-lvp): with `PACKS=<dir>` rerank reads the raw vectors from real Packs written
 //! under it, cold, through the engine's frame reads. None are kept in RAM, so build CPU
 //! includes regenerating each vector from the source (~17% more at 4M on the soak); the Shard
-//! is removed after each size.
+//! is removed after each size. `FRAME_TABLES_MB` sizes the engine's frame table pool
+//! (thoth-ng-i4l; default the engine's 16 MiB): 0 caches none, so each candidate reads its
+//! block's table then its frame; n > 0 loads every table before the queries (one Put in 8 read,
+//! whose frames stay in the block cache), so each candidate reads its frame alone.
 use std::env::var;
 use std::sync::Arc;
 use thoth_bench::ann::ivf::FlatIvf;
