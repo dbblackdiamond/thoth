@@ -11,7 +11,7 @@ use crate::derived::{DerivedError, RowsetReader};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -26,6 +26,14 @@ const DONE: u32 = u32::MAX;
 /// Tier and block bounds are inflated by this factor so float rounding never prunes a document
 /// whose exact score reaches the threshold.
 const BOUND_SLACK: f64 = 1.0 + 1e-9;
+/// Ordinals [`maxscore`] scores the essential lists over at a time, at most (a multiple of 64)
+/// and at first after each change of the essential lists, doubling from there.
+const WINDOW: u32 = 4096;
+const MIN_WINDOW: u32 = 16;
+/// Payload bytes a cursor stepping block to block reads at once, at most.
+const READ_AHEAD: u64 = 16 << 10;
+/// Field lengths whose [`Bm25::norm`] a query computes up front.
+const NORMS: u32 = 256;
 
 /// One Segment's matches of a filter.
 pub(crate) struct SegmentMatch {
@@ -511,18 +519,24 @@ impl Searcher {
             opened.push(Some((files, entries)));
         }
         let (k1, b) = (self.config.bm25_k1, self.config.bm25_b);
-        let weights: Vec<(f64, Bm25)> = clauses
+        let bm25: Vec<Bm25> = (0..fields.len())
+            .map(|fi| {
+                let avgdl = if docs[fi] == 0 {
+                    1.0
+                } else {
+                    lens[fi] as f64 / docs[fi] as f64
+                };
+                Bm25 { k1, b, avgdl }
+            })
+            .collect();
+        let norms: Vec<Vec<f64>> = bm25.iter().map(Bm25::norms).collect();
+        let weights: Vec<f64> = clauses
             .iter()
             .enumerate()
             .map(|(c, (fi, _, qtf))| {
                 let n = docs[*fi] as f64;
                 let idf = (1.0 + (n - df[c] as f64 + 0.5) / (df[c] as f64 + 0.5)).ln();
-                let avgdl = if docs[*fi] == 0 {
-                    1.0
-                } else {
-                    lens[*fi] as f64 / n
-                };
-                (fields[*fi].1 * f64::from(*qtf) * idf, Bm25 { k1, b, avgdl })
+                fields[*fi].1 * f64::from(*qtf) * idf
             })
             .collect();
         // Pass 2: MaxScore Segment by Segment, in DocKey order, into one heap.
@@ -534,10 +548,11 @@ impl Searcher {
             let mut cursors = Vec::new();
             for (c, e) in entries.iter().enumerate() {
                 if let Some(e) = e {
-                    let file = &files[clauses[c].0];
-                    for tier in tiers(file, e, seg.len)? {
-                        let (weight, bm25) = weights[c];
-                        cursors.push(Cursor::new(file, c, e.offset, tier, weight, bm25));
+                    let fi = clauses[c].0;
+                    for tier in tiers(&files[fi], e, seg.len)? {
+                        let (w, b) = (weights[c], bm25[fi]);
+                        let file = &files[fi];
+                        cursors.push(Cursor::new(file, c, e.offset, tier, w, b, &norms[fi]));
                     }
                 }
             }
@@ -713,9 +728,23 @@ pub(super) struct Bm25 {
 
 impl Bm25 {
     pub(super) fn tf_part(&self, tf: u32, len: u32) -> f64 {
+        self.tf_part_at(tf, self.norm(len))
+    }
+
+    /// The length's part of the denominator; [`Self::tf_part_at`] with it is [`Self::tf_part`]
+    /// to the bit, so a query computes it once per length.
+    fn norm(&self, len: u32) -> f64 {
+        self.k1 * (1.0 - self.b + self.b * f64::from(len) / self.avgdl)
+    }
+
+    fn tf_part_at(&self, tf: u32, norm: f64) -> f64 {
         let tf = f64::from(tf);
-        tf * (self.k1 + 1.0)
-            / (tf + self.k1 * (1.0 - self.b + self.b * f64::from(len) / self.avgdl))
+        tf * (self.k1 + 1.0) / (tf + norm)
+    }
+
+    /// [`Self::norm`] of the lengths below [`NORMS`].
+    fn norms(&self) -> Vec<f64> {
+        (0..NORMS).map(|len| self.norm(len)).collect()
     }
 }
 
@@ -748,14 +777,17 @@ struct Cursor<'f> {
     starts: Vec<u64>,
     /// The open block, `usize::MAX` before the first.
     block: usize,
-    /// The open block, read and decoded.
+    /// Payload bytes from offset `span` read, holding the open block, and the block decoded.
     bytes: Vec<u8>,
+    span: u64,
     postings: Vec<Posting>,
     pos: usize,
     /// 0 before the first advance.
     doc: u32,
     weight: f64,
     bm25: Bm25,
+    /// Its field's [`Bm25::norms`].
+    norms: &'f [f64],
     /// The tier's largest tf part, at a point of its frontier.
     top: f64,
     max_score: f64,
@@ -775,6 +807,7 @@ impl<'f> Cursor<'f> {
         tier: Tier,
         weight: f64,
         bm25: Bm25,
+        norms: &'f [f64],
     ) -> Self {
         let top = tier
             .frontier
@@ -791,11 +824,13 @@ impl<'f> Cursor<'f> {
             starts: tier.starts,
             block: usize::MAX,
             bytes: Vec::new(),
+            span: 0,
             postings: Vec::new(),
             pos: 0,
             doc: 0,
             weight,
             bm25,
+            norms,
             top,
             max_score: weight * top * BOUND_SLACK,
             maxes: Vec::new(),
@@ -813,11 +848,28 @@ impl<'f> Cursor<'f> {
 
     fn load(&mut self, b: usize) -> Result<(), SearchError> {
         let s = self.skips[b];
-        let at = self.offset + self.starts[b];
-        self.file.read_into(at, s.len.into(), &mut self.bytes)?;
+        let (from, to) = (self.starts[b], self.starts[b] + u64::from(s.len));
+        if from < self.span || to > self.span + self.bytes.len() as u64 {
+            // Stepping to the next block: read the tier's blocks within READ_AHEAD with it, one
+            // read instead of one per block (each is still checked as it is decoded).
+            let mut end = to;
+            if b == self.block.wrapping_add(1) {
+                for j in b + 1..self.skips.len() {
+                    let e = self.starts[j] + u64::from(self.skips[j].len);
+                    if e - from > READ_AHEAD {
+                        break;
+                    }
+                    end = e;
+                }
+            }
+            self.file
+                .read_into(self.offset + from, end - from, &mut self.bytes)?;
+            self.span = from;
+        }
+        let bytes = &self.bytes[(from - self.span) as usize..(to - self.span) as usize];
         let prev = b.checked_sub(1).map(|p| self.skips[p].last_ordinal);
         let docs = block_postings(self.count, self.block_size, b);
-        decode_postings_block_into(&self.bytes, &s, docs, prev, &mut self.postings)
+        decode_postings_block_into(bytes, &s, docs, prev, &mut self.postings)
             .map_err(|e| corrupt(self.file.path(), e))?;
         self.block = b;
         self.pos = 0;
@@ -860,6 +912,20 @@ impl<'f> Cursor<'f> {
         Ok(())
     }
 
+    /// Moves to the next posting: [`Self::advance`] to `doc + 1` without searching.
+    fn next(&mut self) -> Result<(), SearchError> {
+        self.pos += 1;
+        if self.pos == self.postings.len() {
+            if self.block + 1 == self.skips.len() {
+                self.doc = DONE;
+                return Ok(());
+            }
+            self.load(self.block + 1)?;
+        }
+        self.doc = self.postings[self.pos].ordinal;
+        Ok(())
+    }
+
     /// The bound of the block that could hold `d`, nothing read; 0 when none can. `d` never
     /// decreases between calls.
     fn block_max(&mut self, d: u32) -> f64 {
@@ -875,7 +941,11 @@ impl<'f> Cursor<'f> {
 
     fn score(&self) -> f64 {
         let p = self.postings[self.pos];
-        self.weight * self.bm25.tf_part(p.tf, p.len)
+        let norm = match self.norms.get(p.len as usize) {
+            Some(&n) => n,
+            None => self.bm25.norm(p.len),
+        };
+        self.weight * self.bm25.tf_part_at(p.tf, norm)
     }
 }
 
@@ -884,7 +954,9 @@ impl<'f> Cursor<'f> {
 /// set hold can score at most the sum, over clauses, of the clause's strongest tier in the
 /// set. Cursors sort by bound per posting; the longest prefix whose such sum is at most the
 /// threshold is non-essential: no document only it holds can beat the threshold. Candidates
-/// are the essential cursors' documents in ordinal order, taken from a heap. A non-essential
+/// are the essential cursors' documents in ordinal order, a window of [`WINDOW`] ordinals at a
+/// time: each essential list's postings there are scored term at a time into a per-clause
+/// accumulator (Lucene's `MaxScoreBulkScorer`), then each candidate in turn. A non-essential
 /// cursor moves to a candidate, last in the order first, only while the candidate's score so
 /// far plus what its other clauses can still add beats the threshold, and only when its
 /// block's bound allows it too. A hit replaces its clause's bound by its score, a miss by the
@@ -925,26 +997,32 @@ fn maxscore(
     let mut rest: Vec<f64> = Vec::with_capacity(n);
     // Per candidate: what each clause can still add.
     let mut can = vec![0.0; clauses];
-    // The essential cursors by document, so a candidate costs the lists at it, not all of them.
-    // Entries are `doc << 32 | cursor`: one integer to compare.
-    let mut heap: BinaryHeap<Reverse<u64>> = BinaryHeap::with_capacity(n);
-    let entry = |doc: u32, i: usize| Reverse(u64::from(doc) << 32 | i as u64);
-    let mut at: Vec<usize> = Vec::with_capacity(n);
+    // One window's essential scores, `acc[clause * WINDOW + d - start]`, 0 where none (a score is
+    // positive); per document a bit per clause modulo 64; the documents with any.
+    // shortcut: `acc` is 32 KiB per clause, allocated per Segment; size the window by clauses
+    // or reuse it across Segments if huge questions or the allocation show up in profiles.
+    let w = WINDOW as usize;
+    let mut acc = vec![0.0; clauses * w];
+    let mut mask = vec![0u64; w];
+    let mut touched = [0u64; WINDOW as usize / 64];
     let (mut split, mut ne, mut last_theta) = (usize::MAX, 0, None);
-    let mut scored = 0;
+    let (mut scored, mut size) = (0, WINDOW);
     loop {
         let theta = if prune {
             top.threshold()
         } else {
             f64::NEG_INFINITY
         };
-        // Non-essential: `order[..ne]`. Bounds are positive, so the costs only grow.
+        // Non-essential: `order[..ne]`. Bounds are positive, so the costs only grow. A window
+        // keeps the split it starts with: a higher threshold later in it only prunes more.
         if last_theta != Some(theta) {
             last_theta = Some(theta);
             ne = cost.partition_point(|&s| s <= theta);
         }
         if ne != split {
             split = ne;
+            // The threshold moves: small windows let the split follow it.
+            size = MIN_WINDOW;
             top_of.fill(0.0);
             rest.clear();
             for &i in &order[..ne] {
@@ -953,106 +1031,116 @@ fn maxscore(
                 top_of[c.clause] = c.max_score.max(top_of[c.clause]);
             }
             with_tiers = top_of.iter().filter(|&&b| b > 0.0).count();
-            heap.clear();
-            for &i in &order[ne..] {
-                cursors[i].advance(0)?;
-                if cursors[i].doc != DONE {
-                    heap.push(entry(cursors[i].doc, i));
-                }
+        }
+        // The window starts at the essential lists' first document, at a filter match.
+        // shortcut: a filter only moves the start, so a sparse filter over dense essential lists
+        // still scans every posting in the window; skip to filter matches inside it if filtered
+        // BM25 shows up slow.
+        let mut start = DONE;
+        for &i in &order[ne..] {
+            cursors[i].advance(0)?;
+            start = start.min(cursors[i].doc);
+        }
+        if let (Some(f), true) = (filter, start != DONE) {
+            start = f.range(start..).next().unwrap_or(DONE);
+        }
+        if start == DONE {
+            return Ok(scored);
+        }
+        let end = start.saturating_add(size);
+        size = (size * 2).min(WINDOW);
+        // Term at a time: the essential lists' postings in the window into `acc`.
+        for &i in &order[ne..] {
+            let c = &mut cursors[i];
+            c.advance(start)?;
+            let row = c.clause * w;
+            while c.doc < end {
+                let off = (c.doc - start) as usize;
+                acc[row + off] = c.score();
+                mask[off] |= 1 << (c.clause % 64);
+                touched[off / 64] |= 1 << (off % 64);
+                c.next()?;
             }
         }
-        let Some(&Reverse(e)) = heap.peek() else {
-            return Ok(scored);
-        };
-        let d = (e >> 32) as u32;
-        if let Some(f) = filter {
-            if !f.contains(d) {
-                let next = f.range(d + 1..).next().unwrap_or(DONE);
-                while let Some(&Reverse(e)) = heap.peek() {
-                    let (doc, i) = ((e >> 32) as u32, e as u32 as usize);
-                    if doc >= next {
+        // Then the window's candidates in ordinal order, against the non-essential lists.
+        for (word, docs) in touched.iter_mut().enumerate() {
+            while *docs != 0 {
+                let off = word * 64 + docs.trailing_zeros() as usize;
+                *docs &= *docs - 1;
+                let d = start + off as u32;
+                let theta = if prune {
+                    top.threshold()
+                } else {
+                    f64::NEG_INFINITY
+                };
+                // The essential lists' scores at d plus what the other clauses' tiers can add.
+                scores.fill(None);
+                let mut bound = ne.checked_sub(1).map_or(0.0, |j| cost[j]);
+                let mut left = with_tiers;
+                let mut bits = std::mem::take(&mut mask[off]);
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    for c in (b..clauses).step_by(64) {
+                        let s = std::mem::take(&mut acc[c * w + off]);
+                        if s != 0.0 {
+                            scores[c] = Some(s);
+                            bound += s - top_of[c];
+                            left -= usize::from(top_of[c] > 0.0);
+                        }
+                    }
+                }
+                if filter.is_some_and(|f| !f.contains(d)) {
+                    continue;
+                }
+                // While a bound is left in `bound`, its slack covers the sum's rounding.
+                let mut beaten = prune && left > 0 && bound <= theta;
+                let probes = if beaten { 0 } else { ne };
+                if probes > 0 {
+                    can.copy_from_slice(&top_of);
+                }
+                for k in (0..probes).rev() {
+                    let i = order[k];
+                    let clause = cursors[i].clause;
+                    // Its clause has d already: none of its bounds is in `bound`.
+                    if scores[clause].is_some() {
+                        continue;
+                    }
+                    if prune && left > 0 && bound <= theta {
+                        beaten = true;
                         break;
                     }
-                    heap.pop();
-                    cursors[i].advance(next)?;
-                    if cursors[i].doc != DONE {
-                        heap.push(entry(cursors[i].doc, i));
+                    // The clause's lists after this one in the order missed d. A tier whose
+                    // blocks all end before d misses it too, read nothing: deciding it by a
+                    // bound of 0 would compare a re-summed score to the threshold with no
+                    // slack left.
+                    let block = cursors[i].block_max(d);
+                    let now = if block == 0.0 {
+                        rest[k]
+                    } else if prune && bound - can[clause] + block.max(rest[k]) <= theta {
+                        beaten = true;
+                        break;
+                    } else {
+                        cursors[i].advance(d)?;
+                        if cursors[i].doc == d {
+                            let s = cursors[i].score();
+                            scores[clause] = Some(s);
+                            s
+                        } else {
+                            rest[k]
+                        }
+                    };
+                    left -= usize::from(scores[clause].is_some() || now == 0.0);
+                    bound += now - can[clause];
+                    can[clause] = now;
+                }
+                if !beaten {
+                    let score: f64 = scores.iter().flatten().sum();
+                    scored += 1;
+                    if top.wants(score) {
+                        offer(d, score, top)?;
                     }
                 }
-                continue;
-            }
-        }
-        at.clear();
-        while let Some(&Reverse(e)) = heap.peek() {
-            let (doc, i) = ((e >> 32) as u32, e as u32 as usize);
-            if doc != d {
-                break;
-            }
-            heap.pop();
-            at.push(i);
-        }
-        scores.fill(None);
-        // The essential lists' scores at d plus what the other clauses' tiers can add.
-        let mut bound = ne.checked_sub(1).map_or(0.0, |j| cost[j]);
-        let mut left = with_tiers;
-        for &i in &at {
-            let c = &cursors[i];
-            let s = c.score();
-            scores[c.clause] = Some(s);
-            bound += s - top_of[c.clause];
-            left -= usize::from(top_of[c.clause] > 0.0);
-        }
-        // While a bound is left in `bound`, its slack covers the sum's rounding.
-        let mut beaten = prune && left > 0 && bound <= theta;
-        let probes = if beaten { 0 } else { ne };
-        if probes > 0 {
-            can.copy_from_slice(&top_of);
-        }
-        for k in (0..probes).rev() {
-            let i = order[k];
-            let clause = cursors[i].clause;
-            // Its clause has d already: none of its bounds is in `bound`.
-            if scores[clause].is_some() {
-                continue;
-            }
-            if prune && left > 0 && bound <= theta {
-                beaten = true;
-                break;
-            }
-            // The clause's lists after this one in the order missed d. A tier whose blocks all
-            // end before d misses it too, read nothing: deciding it by a bound of 0 would compare
-            // a re-summed score to the threshold with no slack left.
-            let block = cursors[i].block_max(d);
-            let now = if block == 0.0 {
-                rest[k]
-            } else if prune && bound - can[clause] + block.max(rest[k]) <= theta {
-                beaten = true;
-                break;
-            } else {
-                cursors[i].advance(d)?;
-                if cursors[i].doc == d {
-                    let s = cursors[i].score();
-                    scores[clause] = Some(s);
-                    s
-                } else {
-                    rest[k]
-                }
-            };
-            left -= usize::from(scores[clause].is_some() || now == 0.0);
-            bound += now - can[clause];
-            can[clause] = now;
-        }
-        if !beaten {
-            let score: f64 = scores.iter().flatten().sum();
-            scored += 1;
-            if top.wants(score) {
-                offer(d, score, top)?;
-            }
-        }
-        for &i in &at {
-            cursors[i].advance(d + 1)?;
-            if cursors[i].doc != DONE {
-                heap.push(entry(cursors[i].doc, i));
             }
         }
     }
