@@ -5,6 +5,8 @@ use super::workload::Run;
 use super::Counters;
 
 pub const TARGET_DOCS: f64 = 1e8;
+/// Parameters are tuned at each size to this recall@10 (ADR-0011).
+pub const TUNED_RECALL: f64 = 0.97;
 
 /// Costs of one unit of each counter.
 #[derive(Debug, Clone, Copy)]
@@ -117,8 +119,16 @@ impl Measured {
                     .collect::<Vec<_>>(),
             )
         };
+        // A size's searches at its tuned breadth: the narrowest swept whose unfiltered recall
+        // reaches the target, else the widest.
+        fn tuned(r: &Run) -> impl Iterator<Item = &super::workload::FilterRun> {
+            let un = || r.filters.iter().filter(|f| f.percent == 0);
+            let b =
+                (un().find(|f| f.recall >= TUNED_RECALL).or(un().next_back())).map(|f| f.breadth);
+            r.filters.iter().filter(move |f| Some(f.breadth) == b)
+        }
         fn unfiltered(r: &Run) -> Option<&super::workload::FilterRun> {
-            r.filters.iter().find(|f| f.percent == 0)
+            tuned(r).find(|f| f.percent == 0)
         }
         // Each counter's p99 projected on its own, then costed: their sum bounds the p99.
         let p99 =
@@ -143,7 +153,7 @@ impl Measured {
         })();
         let last = runs.iter().max_by_key(|r| r.docs).and_then(unfiltered);
         Self {
-            min_recall: (runs.iter().flat_map(|r| &r.filters))
+            min_recall: (runs.iter().flat_map(tuned))
                 .map(|f| f.recall)
                 .reduce(f64::min),
             p99_ms,

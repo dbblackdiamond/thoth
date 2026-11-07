@@ -5,6 +5,7 @@ use super::{
 };
 use crate::dataset::{splitmix, Dataset};
 use crate::soak::exact_nearest;
+use crate::vectors::Fbin;
 use std::time::Instant;
 
 /// A vector dataset. The soak's is [`Soak`]; a real one (thoth-ng-mk3) implements this too.
@@ -36,6 +37,38 @@ impl Source for Soak {
     }
     fn query(&self, i: usize) -> Vec<f32> {
         self.0.vector(&mut splitmix(i as u64 ^ 0xC0FFEE))
+    }
+}
+
+/// A real set (thoth-ng-mk3): `base.fbin`'s rows in file order, `queries.fbin`'s queries.
+pub struct Real {
+    pub base: Fbin,
+    pub queries: Fbin,
+}
+
+impl Real {
+    pub fn open(dir: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self {
+            base: Fbin::open(&dir.join("base.fbin"))?,
+            queries: Fbin::open(&dir.join("queries.fbin"))?,
+        })
+    }
+}
+
+impl Source for Real {
+    fn dims(&self) -> usize {
+        self.base.dims()
+    }
+    fn vector(&self, row: u64) -> Vec<f32> {
+        let rows = self.base.rows();
+        assert!(
+            (row as usize) < rows,
+            "row {row}: the real set has {rows} rows (churn needs ~1.2x the documents)"
+        );
+        self.base.row(row as usize).to_vec()
+    }
+    fn query(&self, i: usize) -> Vec<f32> {
+        self.queries.row(i).to_vec()
     }
 }
 
@@ -157,13 +190,23 @@ pub struct Params {
     pub build_fraction: f64,
     /// Filter selectivities in percent of documents; 0 is unfiltered.
     pub filters: Vec<u32>,
+    /// Search breadths swept on one build ([`AnnIndex::set_breadth`]), increasing; empty
+    /// keeps the index's own.
+    pub breadths: Vec<usize>,
+    /// Queries one at a time (an idle host's latency) instead of on every core at once.
+    pub serial: bool,
     pub threads: usize,
 }
 
 /// One filter selectivity's queries.
 pub struct FilterRun {
     pub percent: u32,
+    /// The breadth set, 0 for the index's own.
+    pub breadth: usize,
     pub recall: f64,
+    /// Wall time of search and rerank per query, p50 and p99, in ms.
+    pub p50_ms: f64,
+    pub p99_ms: f64,
     pub mean: Counters,
     pub p99: Counters,
     pub qps: f64,
@@ -246,39 +289,57 @@ pub fn run(idx: &mut dyn AnnIndex, src: &dyn Source, p: &Params) -> Run {
 
     let queries: Vec<Vec<f32>> = (0..p.queries).map(|i| src.query(i)).collect();
     let is_live = |id: Id| log.live[id as usize];
-    let filters = (p.filters.iter())
-        .map(|&percent| {
-            let pass = |id: Id| passes(log.doc_of[id as usize], percent);
-            let t = Instant::now();
-            let truth = exact_nearest(&queries, log.row_of.len() as u64, p.k, |id| {
-                let id = id as Id;
-                (is_live(id) && pass(id)).then(|| store.get(id).into_owned())
-            });
-            eprintln!("{percent}% filter: exact neighbours {:?}", t.elapsed());
-            let filter: Option<Filter<'_>> = (percent > 0).then_some(&pass as Filter<'_>);
-            let t = Instant::now();
-            let res = super::par(queries.len(), |qi| {
-                let (q, cpu) = (&queries[qi], thread_cpu_ns());
+    let mut filters = Vec::new();
+    for &percent in &p.filters {
+        let pass = |id: Id| passes(log.doc_of[id as usize], percent);
+        let t = Instant::now();
+        let truth = exact_nearest(&queries, log.row_of.len() as u64, p.k, |id| {
+            let id = id as Id;
+            (is_live(id) && pass(id)).then(|| store.get(id).into_owned())
+        });
+        eprintln!("{percent}% filter: exact neighbours {:?}", t.elapsed());
+        let filter: Option<Filter<'_>> = (percent > 0).then_some(&pass as Filter<'_>);
+        for &breadth in p.breadths.iter().chain(p.breadths.is_empty().then_some(&0)) {
+            if breadth > 0 {
+                idx.set_breadth(breadth);
+            }
+            let idx = &*idx;
+            let one = |qi: usize| {
+                let (q, cpu, wall) = (&queries[qi], thread_cpu_ns(), Instant::now());
                 let mut c = Counters::default();
                 let cand = idx.search(q, p.k, filter, &is_live, &mut c);
                 let found = rerank(&store, q, &cand, p.k, &mut c);
-                c.cpu_ns = thread_cpu_ns() - cpu;
+                // Plus what the index's own threads spent, if it counted them.
+                c.cpu_ns += thread_cpu_ns() - cpu;
+                let wall = wall.elapsed().as_secs_f64() * 1e3;
                 let hits = found.iter().filter(|&&i| truth[qi].contains(&u64::from(i)));
-                (hits.count(), truth[qi].len(), c)
-            });
+                (hits.count(), truth[qi].len(), c, wall)
+            };
+            let t = Instant::now();
+            let res: Vec<_> = if p.serial {
+                (0..queries.len()).map(one).collect()
+            } else {
+                super::par(queries.len(), one)
+            };
             let qps = queries.len() as f64 / t.elapsed().as_secs_f64();
             let hits: usize = res.iter().map(|r| r.0).sum();
             let want: usize = res.iter().map(|r| r.1).sum();
+            let mut ms: Vec<f64> = res.iter().map(|r| r.3).collect();
+            ms.sort_by(f64::total_cmp);
+            let at = |q: f64| ms[((ms.len() as f64 * q).ceil() as usize).clamp(1, ms.len()) - 1];
             let cs: Vec<Counters> = res.into_iter().map(|r| r.2).collect();
-            FilterRun {
+            filters.push(FilterRun {
                 percent,
+                breadth,
                 recall: hits as f64 / want.max(1) as f64,
+                p50_ms: at(0.5),
+                p99_ms: at(0.99),
                 mean: quantile(&cs, None),
                 p99: quantile(&cs, Some(0.99)),
                 qps,
-            }
-        })
-        .collect();
+            });
+        }
+    }
     Run {
         docs: p.docs,
         entries: log.row_of.len() as u64,
@@ -370,6 +431,8 @@ mod tests {
             churn: true,
             build_fraction: 0.5,
             filters: vec![0, 10],
+            breadths: vec![],
+            serial: false,
             threads: 4,
         };
         let r = run(&mut idx, &Soak::new(32, 8), &p);
