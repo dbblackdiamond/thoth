@@ -19,9 +19,10 @@ This ADR fixes the shapes. Plumbing beads nre.2–nre.5 implement them and leave
 2. **Storage and wire shape.** Token vectors stay inline in the Put, outside CBOR (ADR-0002). They are read from the Packs like single vectors, with no Projection (ADR-0009). Each field still has one inline vector:
    `field_id u16 | element u8 | rows u32 | dims u32 | rows × dims values`, row-major.
    - A single vector is 1 row.
-   - `element` 1 is f32, the only one accepted now. 2 (f16) and 3 (int8) are reserved for nre.8, and decoders refuse them until then. 0 is never valid.
-   - Each inline vector grows by 5 bytes.
-   - `InlineVector` exposes `rows()`, `dims()` and `row(i)`, and every reader goes through them, so a new element type changes one decode.
+   - `element` 2 is f16 (IEEE 754 binary16), the only one accepted now, for single and token vectors alike. 1 (f32) stays reserved so its code never takes another meaning, and decoders refuse it. 3 (int8) is reserved for nre.8. 0 is never valid.
+   - Ingest takes f32 vectors and stores them rounded to the nearest f16; a value outside f16's finite range is refused, not saturated. Readers widen rows to f32, so scoring, rerank, exact scans and training compute in f32 as today. Query vectors are never stored and stay f32.
+   - Each inline vector grows by 5 bytes, and its values halve: 4,102 → 2,059 B at 1024 dims.
+   - `InlineVector` exposes `rows()`, `dims()` and `row(i)` (widened to f32), and every reader goes through them, so a new element type changes one decode.
 
    Residual codes are **not** an element type yet. Decoding them needs a trained Codebook, which is derived state that leaves once its Segments are rebuilt (ADR-0012, GLOSSARY). A Put that decodes only against a Codebook would make canonical data depend on derived data. nre.8 chooses one of two options, and the owner signs off:
    - derived per-Segment code files, with the raw rows staying in the Put;
@@ -36,10 +37,10 @@ This ADR fixes the shapes. Plumbing beads nre.2–nre.5 implement them and leave
 
 3. **Limits.** `MAX_VECTOR_ROWS = 512` per inline vector, a new constant in `limits.rs`.
    - BERT-style encoders stop at 512 tokens, and ColBERTv2's usual configurations truncate documents at 180–300. Longer documents are chunked by the client, as passages are today.
-   - At 128 dims, 512 rows of f32 fill 256 KiB, exactly `BLOCK_TARGET_MAX_BYTES` (`limits.rs:26`). A 300-token Put (150 KB) shares a block with others. A frame over 256 KiB becomes a raw block of its own (F11, `log/pack.rs:79`), which is compressed only once ds2.38 chunks large records.
-   - The worst case for one field, 512 × 16,384 × 4 B = 32 MiB, is under `MAX_RECORD_BYTES` (64 MiB, `limits.rs:10`), which still bounds the whole Put. Decoders check rows and dims before sizing anything.
-   - Frame reads (es5, `log/read.rs:252`) read and CRC-check a candidate's whole frame. Rescoring a window of 100 candidates at 100 tokens × 128 dims in f32 therefore reads about 5 MB per query (est.).
-   - In a Collection that also has a multi-vector field, single-vector rerank reads grow from about 5 KiB to about 56 KiB per candidate, roughly 6.7 MB per query at 120 candidates (est.). Collections without one pay nothing.
+   - At 128 dims, 512 rows of f16 fill 128 KiB, half of `BLOCK_TARGET_MAX_BYTES` (`limits.rs:26`). A 300-token Put (77 KB) shares a block with others. A frame over 256 KiB becomes a raw block of its own (F11, `log/pack.rs:79`), which is compressed only once ds2.38 chunks large records.
+   - The worst case for one field, 512 × 16,384 × 2 B = 16 MiB, is under `MAX_RECORD_BYTES` (64 MiB, `limits.rs:10`), which still bounds the whole Put. Decoders check rows and dims before sizing anything.
+   - Frame reads (es5, `log/read.rs:252`) read and CRC-check a candidate's whole frame. Rescoring a window of 100 candidates at 100 tokens × 128 dims in f16 therefore reads about 2.6 MB per query (est.).
+   - In a Collection that also has a multi-vector field, single-vector rerank reads grow from about 3 KiB to about 29 KiB per candidate, roughly 3.5 MB per query at 120 candidates (est.). Collections without one pay nothing.
 
 4. **Query: clauses → fused candidates → optional rescore → top_k.**
    - Fusion yields a window, by default `top_k`, so results without a rescore are unchanged.
@@ -61,8 +62,8 @@ This ADR fixes the shapes. Plumbing beads nre.2–nre.5 implement them and leave
 
    | Encoding (100 tokens × 128 dims) | Per doc | Per 100M |
    |---|---|---|
-   | f32 | 51 KB | ~5.1 TB |
-   | f16 | 25.6 KB | ~2.6 TB |
+   | f32 (not stored; for comparison) | 51 KB | ~5.1 TB |
+   | f16 (stored, item 2) | 25.6 KB | ~2.6 TB |
    | residual codes (32–36 B/token, if stored per item 2) | ~3–5 KB | ~0.35 TB |
 
    - A rescore-only design holds no resident RAM: rows pass through the bounded block cache, for the window only.
@@ -70,6 +71,8 @@ This ADR fixes the shapes. Plumbing beads nre.2–nre.5 implement them and leave
    - A token first stage holds about 10B entries at 100M, est. 40+ GB resident at ~4 B per entry. That is 2.5x ADR-0011's 16 GiB per 100M, so the owner decides it separately, before nre.9.
 
 ## Considered options
+
+- **f32 storage** (the first draft of this ADR). Twice the bytes on disk, in Pack writes and in every rerank or rescore frame read, for precision embeddings do not need. **Amended 2026-11-07 (owner):** f16 for all stored vectors, single and token.
 
 - **Token vectors as N single-vector fields, or N Puts per document.** Rows would lose their document, and ordinals would multiply.
 - **Token vectors in the CBOR payload.** Every rescore read would decode CBOR, against ADR-0002's inline-vector rule.
@@ -79,7 +82,8 @@ This ADR fixes the shapes. Plumbing beads nre.2–nre.5 implement them and leave
 
 ## Consequences
 
-- Every inline vector costs 5 more bytes on disk and in each frame read: 4,102 → 4,107 B at 1024 dims. Single-vector results are otherwise unchanged.
-- Pre-nre.2 data directories (soak runs) must be deleted and re-ingested.
+- Every inline vector is about half its f32 size on disk, in the Packs' writes and in each frame read: 4,102 → 2,059 B at 1024 dims (11 bytes of header, 2 per value).
+- Results change slightly: every stored vector is rounded to f16, so distances, rerank order and recall move a little. The f16 rounding error (relative ≤ 2^-11 per value) is expected to be small against embedding noise; recall@10 is measured against the f32 results before the change is accepted (est., not yet measured).
+- Pre-nre.2 data directories (soak runs) must be deleted and re-ingested, and so must every one written with f32 (`element` 1) before the f16 change: its Puts are refused.
 - In a Collection that also has a multi-vector field, single-vector rerank reads the whole frame (item 3). Reading only part of a frame needs per-section CRCs, a later format question.
 - 26c (ADR-0011's integration) waits on nre.5.
