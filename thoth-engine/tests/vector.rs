@@ -38,7 +38,8 @@ fn vdef(definition_id: u64, field_id: u16) -> VectorDefinition {
 /// Seals every 512 KiB (about 120 documents of one 1024-dim vector), merges at `fan_in`.
 fn vector_config(fan_in: u32, nlist: u32, nprobe: u32) -> EngineConfig {
     let mut c = derived_config(fan_in);
-    c.log.seal_size_bytes = 512 * 1024;
+    // About 2 KiB per doc (f16 vectors).
+    c.log.seal_size_bytes = 256 * 1024;
     c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
     c.vector.ivf_list_count = nlist;
     c.vector.nprobe = nprobe;
@@ -139,13 +140,13 @@ fn train_and_install(h: &Harness, shard: &Shard, index: &VectorIndex) -> u64 {
     version
 }
 
-/// Current revisions and their vectors, by DocKey.
+/// Current revisions and their vectors as stored (rounded to f16), by DocKey.
 fn live(shard: &Shard, docs: &BTreeMap<String, Vec<f32>>) -> Vec<(DocKey, Vec<f32>)> {
     docs.iter()
         .map(|(pk, v)| {
             (
                 shard.get(pk.as_bytes()).unwrap().unwrap().doc_key,
-                v.clone(),
+                InlineVector::f32(VEC, v.clone()).row(0).to_vec(),
             )
         })
         .collect()
@@ -1372,7 +1373,7 @@ fn a_search_view_is_unaffected_by_later_deletes_and_upserts() {
 #[test]
 fn stale_definitions_are_rebuilt_while_builds_are_still_pending() {
     let mut c = vector_config(64, 4, 4);
-    c.log.seal_size_bytes = 64 * 1024;
+    c.log.seal_size_bytes = 32 * 1024;
     c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
     c.segments.refresh_every_steps = 5;
     c.validate().unwrap();
@@ -1614,7 +1615,7 @@ fn an_ordinal_listed_twice_is_one_hit() {
         .keys()
         .find(|pk| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key == x)
         .unwrap();
-    let q = model[pk].clone();
+    let q = InlineVector::f32(VEC, model[pk].clone()).row(0).to_vec();
     // Ordinal 3 also in a second list; one other entry leaves, so the count still fits.
     rewrite_lists(
         &h.root.join(&pin.manifest().segments[0].indexes[0].files[0]),
@@ -1803,7 +1804,7 @@ impl SegmentIndexBuilder for FailingRefresh {
 #[test]
 fn a_refresh_that_keeps_failing_still_leaves_builds_their_turns() {
     let mut c = vector_config(64, 4, 4);
-    c.log.seal_size_bytes = 64 * 1024;
+    c.log.seal_size_bytes = 32 * 1024;
     c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
     c.segments.refresh_every_steps = 2;
     c.validate().unwrap();
