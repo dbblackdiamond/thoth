@@ -14,6 +14,7 @@
 //! - `searchers`: a query's probed lists scored on that many threads, merged into one top-k.
 //! - `resident_budget`: lists past the budget keep only their Ids in RAM; their codes are read
 //!   from a file per probe (the over-budget path).
+use super::packs::{no_cache, open_cold, read_cold};
 use super::{par, process_cpu_ns, thread_cpu_ns, AnnIndex, Counters, Filter, Id, TopK, Vectors};
 use std::borrow::Cow;
 use std::fs::File;
@@ -188,14 +189,15 @@ impl FlatIvf {
         };
         let path =
             std::env::temp_dir().join(format!("thoth-ann-spill-{}-{:p}", std::process::id(), self));
-        let f = File::options()
-            .read(true)
+        let w = File::options()
             .write(true)
             .create_new(true)
             .open(&path)
             .expect("spill file");
+        // Probes read through a cold handle; on macOS the writes keep no pages either.
+        no_cache(&w);
+        let f = open_cold(&path).expect("open spill file cold");
         std::fs::remove_file(&path).expect("unlink spill file");
-        no_cache(&f);
         let (mut kept, mut at, per) = (self.codebook_bytes(), 0u64, self.entry_bytes());
         for l in &mut self.lists {
             let bytes = l.ids.len() as u64 * per;
@@ -203,11 +205,13 @@ impl FlatIvf {
                 kept += bytes;
                 continue;
             }
-            f.write_all_at(&l.codes, at).expect("spill write");
+            w.write_all_at(&l.codes, at).expect("spill write");
             (l.spilled, l.at) = (l.ids.len(), at);
             at += l.codes.len() as u64;
             l.codes = Vec::new();
         }
+        // On the device before O_DIRECT reads it.
+        w.sync_data().expect("spill sync");
         self.spill = Some(f);
     }
 
@@ -218,9 +222,8 @@ impl FlatIvf {
         }
         let mut buf = vec![0u8; l.spilled * self.m];
         let f = self.spill.as_ref().expect("spilled");
-        f.read_exact_at(&mut buf, l.at).expect("spill read");
+        c.ssd_bytes += read_cold(f, l.at, &mut buf).expect("spill read");
         c.ssd_reads += 1;
-        c.ssd_bytes += buf.len() as u64;
         buf.extend_from_slice(&l.codes);
         Cow::Owned(buf)
     }
@@ -316,20 +319,6 @@ impl FlatIvf {
             }
         }
     }
-}
-
-/// Reads and writes bypass the page cache, so a spilled list is read from the device.
-/// shortcut: macOS only (F_NOCACHE); Linux reads go through the page cache until lvp's
-/// O_DIRECT path lands.
-fn no_cache(f: &File) {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: fcntl on an fd we own.
-        unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) };
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = f;
 }
 
 impl AnnIndex for FlatIvf {

@@ -12,7 +12,10 @@
 //! op log built at once, the rest inserted one by one), `NPROBE=24` or a sweep `NPROBE=32,64`,
 //! `RERANK=12`, `SERIAL=1` (queries one at a time), `RELIST=1` (C's retrains assign decoded
 //! codes), `BUDGET_MB` (resident lists; the rest read from a file), `LATENT=16`,
-//! `READ_MS=0.97` (rerank round trip, until the load generator measures it).
+//! `READ_MS=0.97` (rerank round trip, until the load generator measures it), `PACKS=<dir>`
+//! (rerank reads the raw vectors from real Packs written under it, cold, through the engine's
+//! frame reads; none are kept in RAM, so build CPU includes regenerating each vector from the
+//! source, ~17% more at 4M on the soak; the Shard is removed after each size).
 use std::env::var;
 use thoth_bench::ann::ivf::FlatIvf;
 use thoth_bench::ann::rule::{self, Measured, Units};
@@ -75,6 +78,9 @@ fn main() {
             filters: filters.clone(),
             breadths: nprobes.clone(),
             serial: env("SERIAL", 0u8) == 1,
+            packs: var("PACKS").ok().map(|d| {
+                std::path::Path::new(&d).join(format!("ann-{docs}-{}", std::process::id()))
+            }),
             threads: std::thread::available_parallelism().map_or(8, |n| n.get()),
         };
         let r = run(&mut idx, &*src, &p);
