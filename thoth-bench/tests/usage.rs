@@ -1,6 +1,5 @@
 //! Process usage the soak samples: CPU per thread group, and Fs bytes per thread group.
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use thoth_bench::usage::{group_of, usage, CountingFs, GROUPS};
 use thoth_engine::fs::{Fs, RealFs};
 
@@ -25,19 +24,26 @@ fn threads_are_grouped_by_name_even_when_linux_truncates_it() {
 #[test]
 fn a_busy_thread_s_cpu_is_charged_to_its_group_and_to_the_process() {
     let before = usage();
+    let (spun, spun_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
     let spin = std::thread::Builder::new()
         .name("soak-trainer".into())
-        .spawn(|| {
-            let start = Instant::now();
+        .spawn(move || {
+            // Spin until the group's own CPU reaches the target: wall time buys less CPU on a
+            // loaded machine (thoth-ng-9mp).
             let mut x = 1u64;
-            while start.elapsed() < Duration::from_millis(400) {
-                x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+            while usage().group_cpu_seconds[group("trainer")] < 0.4 {
+                for _ in 0..100_000 {
+                    x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+                }
             }
-            std::thread::sleep(Duration::from_millis(300));
+            spun.send(()).unwrap();
+            let _ = release_rx.recv();
         })
         .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    spun_rx.recv().unwrap();
     let during = usage();
+    release.send(()).unwrap();
     spin.join().unwrap();
     let trainer = during.group_cpu_seconds[group("trainer")];
     assert!((0.3..1.0).contains(&trainer), "{trainer}");
