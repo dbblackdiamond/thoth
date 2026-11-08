@@ -2224,8 +2224,9 @@ fn rerank_reads_each_candidates_vector_from_its_pack_and_checks_it() {
     let shard = h.open(fs.clone());
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     let packs = h.segments();
-    let before = fs.bytes_read_under(&packs);
+    let (before, pack_reads) = (fs.bytes_read_under(&packs), fs.reads("pack"));
     let hits = index.search(&shard.search_view(), &q, 10).unwrap();
+    let frame_reads = fs.reads("pack") - pack_reads;
     assert_eq!((hits.hits.len(), hits.exact_segments), (10, 0));
     // Every distance is exact: reranked against the vector the Pack holds.
     for (key, dist) in &hits.hits {
@@ -2256,10 +2257,14 @@ fn rerank_reads_each_candidates_vector_from_its_pack_and_checks_it() {
     }
     let shard = h.open(fs.clone());
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
-    let before = fs.bytes_read_under(&packs);
+    let pack_reads = fs.reads("pack");
     assert_eq!(index.search(&shard.search_view(), &q, 10).unwrap(), hits);
-    let blocks = fs.bytes_read_under(&packs) - before;
-    assert!(blocks > first, "{blocks} bytes: whole blocks, not frames");
+    // A block read takes two (its first frame's header, then the block), a frame read one.
+    let block_reads = fs.reads("pack") - pack_reads;
+    assert!(
+        block_reads > frame_reads * 3 / 2,
+        "{block_reads} Pack reads, {frame_reads} reading frames: whole blocks, not frames"
+    );
     drop((index, shard));
 
     // Every 64th byte of every Pack past its header changed: whichever block rerank reads
