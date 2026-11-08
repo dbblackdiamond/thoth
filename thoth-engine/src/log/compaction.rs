@@ -29,8 +29,7 @@ use metrics::{Counter, Gauge};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use thoth_format::{
-    peek_frame, BlockDirectory, DocKey, FileHeader, FormatError, LogRecord, PeekedFrame,
-    RecordBody, RecordKind,
+    peek_frame, DocKey, FileHeader, FormatError, LogRecord, PeekedFrame, RecordBody, RecordKind,
 };
 
 /// What one call to [`super::Shard::compact`] did.
@@ -480,16 +479,7 @@ impl Compactor {
         let fs = &*self.shared.fs;
         let segments = &self.shared.paths.segments;
         let dir_path = pack::dir_path(segments, p.pack_id);
-        let dir = {
-            let file = fs.open(&dir_path)?;
-            let mut buf = vec![0u8; file.len() as usize];
-            file.read_at(0, &mut buf)?;
-            BlockDirectory::decode(&buf).map_err(|error| LogError::Corrupt {
-                path: dir_path.clone(),
-                offset: 0,
-                error,
-            })?
-        };
+        let dir = pack::read_dir(&*fs.open(&dir_path)?, &dir_path)?;
         let path = pack::pack_path(segments, p.pack_id);
         let mut blocks = PackBlocks::open(fs, &path)?;
         let origin = blocks.header.origin_shard_id;

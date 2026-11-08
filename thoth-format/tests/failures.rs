@@ -576,28 +576,38 @@ fn a_block_rejects_corrupt_bytes_short_bodies_and_oversize_lengths() {
 #[test]
 fn a_block_directory_rejects_corrupt_entries_and_impossible_counts() {
     let good = golden("block_directory.hex");
-    let mut flipped = good.clone();
-    flipped[70] ^= 1;
-    assert!(matches!(
-        BlockDirectory::decode(&flipped),
-        Err(FormatError::BadCrc { .. })
-    ));
+    // Every byte is under a check: the header's CRC, a frame table's, the index's, or the
+    // lengths the trailer's count implies.
+    for i in 0..good.len() {
+        for bit in 0..8 {
+            let mut flipped = good.clone();
+            flipped[i] ^= 1 << bit;
+            assert!(
+                BlockDirectory::decode(&flipped).is_err(),
+                "byte {i} bit {bit} decoded"
+            );
+        }
+    }
+    for cut in 0..good.len() {
+        assert!(
+            BlockDirectory::decode(&good[..cut]).is_err(),
+            "cut at {cut}"
+        );
+    }
+    let mut extra = good.clone();
+    extra.push(0);
+    assert!(BlockDirectory::decode(&extra).is_err());
     let mut huge = good.clone();
-    huge[64..68].copy_from_slice(&u32::MAX.to_le_bytes());
+    let count_at = good.len() - BlockDirectory::TRAILER_LEN;
+    huge[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         BlockDirectory::decode(&huge),
         Err(FormatError::Truncated { .. })
     ));
     assert!(matches!(
-        BlockDirectory::decode(&good[..good.len() - 1]),
+        BlockDirectory::index_len(&huge[count_at..], huge.len() as u64),
         Err(FormatError::Truncated { .. })
     ));
-    let mut extra = good.clone();
-    extra.push(0);
-    assert_eq!(
-        BlockDirectory::decode(&extra).unwrap_err(),
-        FormatError::TrailingBytes(1)
-    );
     assert!(matches!(
         BlockDirectory::decode(&patched_header(
             "block_directory.hex",
@@ -605,6 +615,25 @@ fn a_block_directory_rejects_corrupt_entries_and_impossible_counts() {
             &9u16.to_le_bytes()
         )),
         Err(FormatError::UnsupportedVersion(9))
+    ));
+    // A reader checks one table at a time: damage in one fails that table alone.
+    let dir = BlockDirectory::decode(&good).unwrap();
+    let (at, n) = dir.frames_at(0);
+    let mut torn = good.clone();
+    torn[at as usize + 5] ^= 1;
+    let table = |bytes: &[u8], i: usize| {
+        let (at, n) = dir.frames_at(i);
+        FrameSlot::decode_table(
+            &bytes[at as usize..at as usize + n],
+            dir.entries[i].frames_crc,
+        )
+    };
+    assert!(matches!(table(&torn, 0), Err(FormatError::BadCrc { .. })));
+    assert!(table(&torn, 1).is_ok());
+    let partial = &good[at as usize..at as usize + n - 1];
+    assert!(matches!(
+        FrameSlot::decode_table(partial, dir.entries[0].frames_crc),
+        Err(FormatError::Malformed(_))
     ));
 }
 
@@ -743,27 +772,33 @@ fn a_block_header_refuses_lengths_over_the_limit_and_expansion() {
     ));
 }
 
-/// The golden directory with its entries replaced and both CRCs fixed up.
-fn forged_directory(entries: &[(u64, u64)]) -> Vec<u8> {
+/// The golden directory's header with `(first_put_seq, offset, frames_end)` entries, no
+/// frame tables, and the index CRC fixed up.
+fn forged_directory(entries: &[(u64, u64, u32)]) -> Vec<u8> {
     let mut d = golden("block_directory.hex")[..64].to_vec();
-    let body_start = d.len();
-    d.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (seq, off) in entries {
+    let index_start = d.len();
+    for (seq, off, frames_end) in entries {
         d.extend_from_slice(&seq.to_le_bytes());
         d.extend_from_slice(&off.to_le_bytes());
+        d.extend_from_slice(&frames_end.to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
     }
-    let crc = crc32c::crc32c(&d[body_start..]);
+    d.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    let crc = crc32c::crc32c(&d[index_start..]);
     d.extend_from_slice(&crc.to_le_bytes());
     d
 }
 
 #[test]
 fn a_block_directory_must_be_strictly_increasing_and_never_name_seq_zero() {
-    assert!(BlockDirectory::decode(&forged_directory(&[(1, 64), (5, 128)])).is_ok());
+    assert!(BlockDirectory::decode(&forged_directory(&[(1, 64, 0), (5, 128, 0)])).is_ok());
     for entries in [
-        &[(5u64, 64u64), (5, 128)][..],
-        &[(5, 64), (4, 128)],
-        &[(0, 64)],
+        &[(5u64, 64u64, 0u32), (5, 128, 0)][..],
+        &[(5, 64, 0), (4, 128, 0)],
+        &[(0, 64, 0)],
+        &[(1, 64, 2), (5, 128, 1)],
+        // A frame table the file has no bytes for.
+        &[(1, 64, 1)],
     ] {
         assert!(
             matches!(

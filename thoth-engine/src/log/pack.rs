@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use thoth_format::limits::{BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES};
 use thoth_format::{
     scan_frames, whole_frames, BlockDirectory, BlockHeader, DirEntry, FileHeader, FileKind,
-    FormatError, LogRecord, RecordBody, SealFooter, Tail, FRAMES_LAYOUT, NO_PUT_SEQ,
+    FormatError, FrameSlot, LogRecord, RecordBody, SealFooter, Tail, FRAMES_LAYOUT, NO_PUT_SEQ,
 };
 
 /// How a Pack's body is laid out, from its header's codec id.
@@ -546,27 +546,57 @@ fn count(footer: &mut SealFooter, seq: u64, kind: FrameKind) -> u64 {
     put_seq
 }
 
-/// Writes and syncs the staged `.dir` of the Pack `header` names (crash point `point`).
-fn write_dir(
+/// Creates the staged `.dir` of the Pack `header` names, holding its file header: its frame
+/// tables, then [`finish_dir`]'s index, follow.
+fn create_dir(
     fs: &dyn Fs,
     segments: &Path,
     header: &FileHeader,
-    entries: Vec<DirEntry>,
-    point: &str,
-) -> Result<(), LogError> {
-    let directory = BlockDirectory {
-        header: FileHeader {
-            block_codec: 0,
-            ..*header
-        },
-        entries,
+) -> Result<Box<dyn FsFile>, LogError> {
+    let header = FileHeader {
+        block_codec: 0,
+        ..*header
     };
     let mut out = fs.create(&staged(&dir_path(segments, header.pack_id)))?;
-    out.append(&directory.encode())?;
+    out.append(&header.encode(FileKind::BlockDirectory))?;
+    Ok(out)
+}
+
+/// Appends the index of `entries` to a staged `.dir` and syncs it (crash point `point`).
+fn finish_dir(
+    fs: &dyn Fs,
+    mut out: Box<dyn FsFile>,
+    entries: &[DirEntry],
+    point: &str,
+) -> Result<(), LogError> {
+    out.append(&BlockDirectory::encode_index(entries))?;
     out.sync_data()?;
     drop(out);
     fs.crash_point(point)?;
     Ok(())
+}
+
+/// The `.dir` at `path`, its header and index read (three small reads); its frame tables stay
+/// on disk, read one block's at a time.
+pub(crate) fn read_dir(file: &dyn FsFile, path: &Path) -> Result<BlockDirectory, LogError> {
+    let len = file.len();
+    let min = (FileHeader::LEN + BlockDirectory::TRAILER_LEN) as u64;
+    if len < min {
+        let error = FormatError::Truncated {
+            needed: min as usize,
+            available: len as usize,
+        };
+        return Err(corrupt(path, 0, error));
+    }
+    let mut header = [0u8; FileHeader::LEN];
+    file.read_at(0, &mut header)?;
+    let mut trailer = [0u8; BlockDirectory::TRAILER_LEN];
+    let at = len - trailer.len() as u64;
+    file.read_at(at, &mut trailer)?;
+    let n = BlockDirectory::index_len(&trailer, len).map_err(|e| corrupt(path, at, e))?;
+    let mut index = vec![0u8; n];
+    file.read_at(len - n as u64, &mut index)?;
+    BlockDirectory::decode_index(&header, &index, len).map_err(|e| corrupt(path, 0, e))
 }
 
 /// Writes one blocked Pack: compaction's. Blocks: one closes once it reaches
@@ -679,9 +709,12 @@ impl<'a> PackBuilder<'a> {
         let header = BlockHeader::new(first_put_seq, 0, raw.len() as u32, stored)
             .map_err(|e| corrupt(&self.path, self.out.len(), e))?;
         if first_put_seq != NO_PUT_SEQ {
+            // A blocked block is read whole: no frame table.
             self.entries.push(DirEntry {
                 first_put_seq,
                 offset: self.out.len(),
+                frames_end: 0,
+                frames_crc: 0,
             });
         }
         self.out.append(&header.encode())?;
@@ -708,7 +741,8 @@ impl<'a> PackBuilder<'a> {
         drop(out);
         fs.crash_point(points[0])?;
         let segments = self.path.parent().expect("a Pack is in segments");
-        write_dir(fs, segments, &self.header, self.entries, points[1])?;
+        let dir = create_dir(fs, segments, &self.header)?;
+        finish_dir(fs, dir, &self.entries, points[1])?;
         Ok(Built {
             info: info(&self.header, &footer, bytes),
             peak: self.peak,
@@ -731,23 +765,28 @@ fn info(header: &FileHeader, footer: &SealFooter, bytes: u64) -> PackInfo {
 }
 
 /// The blocks of an unblocked Pack, cut over the frames where they lie by the builder's rules
-/// (L8), and its footer: what the seal adds to the log.
+/// (L8), and its footer: what the seal adds to the log. Each block's frame table goes to the
+/// staged `.dir` as the block closes, so the seal holds one block's.
 struct FrameBlocks {
     min: u64,
     max: u64,
     footer: SealFooter,
+    dir: Box<dyn FsFile>,
     entries: Vec<DirEntry>,
-    /// The open block's offset, bytes and first Put.
+    /// The open block's offset, bytes, first Put and Put frames; `fits` until one of its Puts
+    /// overflows a slot's fields, which leaves the block without a table (read whole).
     start: u64,
     len: u64,
     first_put: u64,
+    slots: Vec<FrameSlot>,
+    fits: bool,
 }
 
 impl FrameBlocks {
-    fn add(&mut self, offset: u64, len: u64, seq: u64, kind: FrameKind) {
+    fn add(&mut self, offset: u64, len: u64, seq: u64, kind: FrameKind) -> Result<(), LogError> {
         let put_seq = count(&mut self.footer, seq, kind);
         if self.len > 0 && self.len + len > self.max {
-            self.close();
+            self.close()?;
         }
         if self.len == 0 {
             self.start = offset;
@@ -755,25 +794,50 @@ impl FrameBlocks {
         if self.first_put == NO_PUT_SEQ {
             self.first_put = put_seq;
         }
+        if put_seq != NO_PUT_SEQ {
+            let slot = (|| {
+                Some(FrameSlot {
+                    seq_delta: u32::try_from(put_seq - self.first_put).ok()?,
+                    offset: u32::try_from(offset - self.start).ok()?,
+                    len: u32::try_from(len).ok()?,
+                })
+            })();
+            match slot {
+                Some(s) => self.slots.push(s),
+                None => self.fits = false,
+            }
+        }
         self.len += len;
         // An oversized frame closes the block it starts, so it sits alone.
         if self.len >= self.min {
-            self.close();
+            self.close()?;
         }
+        Ok(())
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> Result<(), LogError> {
         if self.len == 0 {
-            return;
+            return Ok(());
         }
         if self.first_put != NO_PUT_SEQ {
+            let start = self.entries.last().map_or(0, |e| e.frames_end);
+            let end = u32::try_from(self.slots.len())
+                .ok()
+                .and_then(|n| start.checked_add(n))
+                .filter(|_| self.fits);
+            let table = end.map_or_else(Vec::new, |_| FrameSlot::encode_table(&self.slots));
+            self.dir.append(&table)?;
             self.entries.push(DirEntry {
                 first_put_seq: self.first_put,
                 offset: self.start,
+                frames_end: end.unwrap_or(start),
+                frames_crc: crc32c::crc32c(&table),
             });
         }
         self.footer.block_count += 1;
-        (self.len, self.first_put) = (0, NO_PUT_SEQ);
+        (self.len, self.first_put, self.fits) = (0, NO_PUT_SEQ, true);
+        self.slots.clear();
+        Ok(())
     }
 }
 
@@ -805,10 +869,13 @@ pub(crate) fn seal(
         min: config.block_target_min_bytes,
         max: config.block_target_max_bytes,
         footer: empty_footer(header.first_seq),
+        dir: create_dir(fs, segments, header)?,
         entries: Vec::new(),
         start: 0,
         len: 0,
         first_put: NO_PUT_SEQ,
+        slots: Vec::new(),
+        fits: true,
     };
     let chunk = config.block_target_max_bytes as usize;
     let mut reader = FrameReader::new(&*log, FileHeader::LEN as u64, committed_len, chunk);
@@ -823,11 +890,11 @@ pub(crate) fn seal(
         };
         pool.set_seal(reader.buffered_bytes() as u64);
         let kind = FrameKind::of(&frame.record.body);
-        blocks.add(frame.offset, frame.len, frame.record.seq, kind);
+        blocks.add(frame.offset, frame.len, frame.record.seq, kind)?;
     }
     let peak = reader.peak_bytes();
     pool.set_seal(0);
-    blocks.close();
+    blocks.close()?;
     let footer = blocks.footer;
     if log.len() > committed_len {
         log.set_len(committed_len)?;
@@ -835,7 +902,7 @@ pub(crate) fn seal(
     log.append(&footer.encode())?;
     log.sync_data()?;
     fs.crash_point("seal.pack_synced")?;
-    write_dir(fs, segments, header, blocks.entries, "seal.dir_synced")?;
+    finish_dir(fs, blocks.dir, &blocks.entries, "seal.dir_synced")?;
     install(fs, segments, header.pack_id, "dir")?;
     fs.crash_point("seal.dir_renamed")?;
     // The Pack's id is below the active log's, where open lists Packs and refuses one without

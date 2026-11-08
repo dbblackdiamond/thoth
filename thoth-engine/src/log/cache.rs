@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
-use thoth_format::{BlockDirectory, DirEntry};
+use thoth_format::{BlockDirectory, DirEntry, FrameSlot};
 
 /// At least the bytes the system allocator holds for an `n`-byte request: `n` plus 32 bytes
 /// (glibc sizes a mapped chunk `roundup(roundup(n + 8, 16) + 8, page)`, so up to `n + 31` before
@@ -37,6 +37,12 @@ pub trait HeapBytes {
 impl HeapBytes for Vec<u8> {
     fn heap_bytes(&self) -> u64 {
         allocated(self.capacity())
+    }
+}
+
+impl HeapBytes for Vec<FrameSlot> {
+    fn heap_bytes(&self) -> u64 {
+        allocated(self.capacity() * size_of::<FrameSlot>())
     }
 }
 
@@ -315,6 +321,10 @@ mod tests {
             (".dirs", entry_bound::<(u64, u64), PackDirectory>()),
             ("handles", entry_bound::<(u64, u64), Box<dyn FsFile>>()),
             (
+                "frame tables",
+                entry_bound::<(u64, u64, u64), Vec<FrameSlot>>(),
+            ),
+            (
                 "projections",
                 entry_bound::<(u64, u64, u64), Box<crate::log::read::ProjectionIndex>>(),
             ),
@@ -335,7 +345,7 @@ mod tests {
         }
         assert_eq!(
             bounds.map(|b| b.1),
-            [707, 665, 585, 691, 803, 601],
+            [707, 665, 585, 707, 691, 803, 601],
             "update ENTRY_BYTES' doc"
         );
         let lexicons = entry_bound::<(u64, String, u32), crate::search::Cached>();

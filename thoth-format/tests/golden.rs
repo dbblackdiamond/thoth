@@ -101,17 +101,33 @@ fn a_pack_without_puts_uses_the_zero_seq_sentinel() {
     assert!(sample_footer().has_puts());
 }
 
+/// Two blocks' frame tables: Puts 1001 and 1003 in the first, 1005 in the second.
+fn sample_frames() -> Vec<FrameSlot> {
+    let slot = |seq_delta, offset, len| FrameSlot {
+        seq_delta,
+        offset,
+        len,
+    };
+    vec![slot(0, 0, 300), slot(2, 340, 200), slot(0, 0, 4096)]
+}
+
 fn sample_directory() -> BlockDirectory {
+    let frames = sample_frames();
+    let crc = |slots: &[FrameSlot]| crc32c::crc32c(&FrameSlot::encode_table(slots));
     BlockDirectory {
         header: sample_header(),
         entries: vec![
             DirEntry {
                 first_put_seq: 1001,
                 offset: 64,
+                frames_end: 2,
+                frames_crc: crc(&frames[..2]),
             },
             DirEntry {
                 first_put_seq: 1005,
                 offset: 65536,
+                frames_end: 3,
+                frames_crc: crc(&frames[2..]),
             },
         ],
     }
@@ -120,8 +136,20 @@ fn sample_directory() -> BlockDirectory {
 #[test]
 fn block_directory_round_trips_golden_bytes() {
     let bytes = golden("block_directory.hex");
-    assert_eq!(BlockDirectory::decode(&bytes).unwrap(), sample_directory());
-    assert_eq!(sample_directory().encode(), bytes);
+    let dir = sample_directory();
+    assert_eq!(BlockDirectory::decode(&bytes).unwrap(), dir);
+    assert_eq!(dir.encode(&sample_frames()), bytes);
+    // A reader takes the header and the index alone, then one block's table.
+    let n = BlockDirectory::index_len(&bytes[bytes.len() - 8..], bytes.len() as u64).unwrap();
+    let index = &bytes[bytes.len() - n..];
+    let read = BlockDirectory::decode_index(&bytes[..FileHeader::LEN], index, bytes.len() as u64);
+    assert_eq!(read.unwrap(), dir);
+    for (i, want) in [(0, &sample_frames()[..2]), (1, &sample_frames()[2..])] {
+        let (at, len) = dir.frames_at(i);
+        let table = &bytes[at as usize..at as usize + len];
+        let crc = dir.entries[i].frames_crc;
+        assert_eq!(FrameSlot::decode_table(table, crc).unwrap(), want);
+    }
 }
 
 #[test]

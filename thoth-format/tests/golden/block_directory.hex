@@ -1,4 +1,4 @@
-# Sparse block directory (.dir): file header, entry count, entries, crc
+# Block directory (.dir): file header, every block's frame table, entries, entry count, crc
 50 44 53 44                                        # magic "PDSD"
 01 00                                              # version u16 = 1
 40 00                                              # header_len u16 = 64
@@ -10,7 +10,12 @@ e8 03 00 00 00 00 00 00                            # first_seq u64 = 1000
 00 00 00 00                                        # flags u32: block codec 0, reserved bits 0
 00 00 00 00                                        # reserved u32
 75 54 08 de                                        # header crc32c = 0xde085475
-02 00 00 00                                        # entry_count u32 = 2
+00 00 00 00   00 00 00 00   2c 01 00 00             # block 0 slot: seq_delta 0 (Put 1001), offset 0, len 300
+02 00 00 00   54 01 00 00   c8 00 00 00             # block 0 slot: seq_delta 2 (Put 1003), offset 340, len 200
+00 00 00 00   00 00 00 00   00 10 00 00             # block 1 slot: seq_delta 0 (Put 1005), offset 0, len 4096
 e9 03 00 00 00 00 00 00   40 00 00 00 00 00 00 00  # first_put_seq 1001 -> offset 64
+02 00 00 00   20 f2 11 3a                           # frames_end 2, frames_crc 0x3a11f220 over block 0's slots
 ed 03 00 00 00 00 00 00   00 00 01 00 00 00 00 00  # first_put_seq 1005 -> offset 65536
-15 6f 5d af                                        # crc32c over entry_count and entries = 0xaf5d6f15
+03 00 00 00   d7 c8 c2 5b                           # frames_end 3, frames_crc 0x5bc2c8d7 over block 1's slot
+02 00 00 00                                        # entry_count u32 = 2
+33 d3 ea 65                                        # crc32c over the entries and entry_count = 0x65ead333

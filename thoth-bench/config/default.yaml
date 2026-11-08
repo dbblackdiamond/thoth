@@ -51,6 +51,7 @@ memory:                               # pools must sum to at most engine_budget_
   op_cache_bytes: 8388608
   block_cache_bytes: 268435456        # holds at least the largest block
   block_dir_cache_bytes: 16777216
+  frame_table_cache_bytes: 16777216   # rerank's frame tables: ~12 B/Put + ~0.8 KiB/block
   projection_cache_bytes: 16777216
   lexicon_cache_bytes: 67108864
   ann_cache_bytes: 134217728

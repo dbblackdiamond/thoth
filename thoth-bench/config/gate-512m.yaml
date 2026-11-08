@@ -7,6 +7,7 @@ memory:
   op_cache_bytes: 8388608
   block_cache_bytes: 83886080
   block_dir_cache_bytes: 8388608
+  frame_table_cache_bytes: 8388608   # fills the budget to 512 MiB
   projection_cache_bytes: 8388608
   lexicon_cache_bytes: 33554432
   ann_cache_bytes: 33554432

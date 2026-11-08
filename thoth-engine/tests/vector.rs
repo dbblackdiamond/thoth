@@ -2142,11 +2142,18 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
             };
             let shard = h.open(fs.clone());
             let before = fs.bytes_read_under(&packs);
+            let reads = [fs.reads("pack"), fs.reads("dir")];
             let mut cold = run(&shard, &queries[..1]);
             let one = fs.bytes_read_under(&packs) - before;
             if !compacted {
                 // About 4.2 KiB per frame, where the blocks are 64 KiB.
                 assert!(one < 120 * 6 * 1024, "{one} bytes, {at}");
+                // Two reads per candidate, its block's frame table then the frame (F12), where
+                // a header walk took one per frame before it. On top: each Pack's header and its
+                // `.dir`'s header, trailer and index, by every thread missing them at once.
+                let n = fs.reads("pack") + fs.reads("dir") - reads[0] - reads[1];
+                let loads = 4 * (readers as u64 + 1) * shard.packs().len() as u64;
+                assert!(n <= 2 * 120 + loads, "{n} reads, {at}");
             }
             cold.extend(run(&shard, &queries[1..]));
             let read = fs.bytes_read_under(&packs) - before;
@@ -2170,6 +2177,51 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
             assert!((dist - l2_squared(q, v)).abs() <= 1e-4 * dist.max(1.0));
         }
     }
+}
+
+/// The frame table cache (`memory.frame_table_cache_bytes`): once a search has read a block's
+/// table, a later search's frame read in that block skips it, one read per candidate; with a
+/// pool too small to hold a table, each frame read reads its table again. Answers agree.
+#[test]
+fn cached_frame_tables_leave_one_read_per_candidate() {
+    let docs: Vec<(String, Vec<f32>)> = clustered(&mut Rng(7), 400, 8, 0.4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{i:04}"), v))
+        .collect();
+    let queries = clustered(&mut Rng(8), 2, 8, 0.4);
+    let mut answers = Vec::new();
+    for table_cache in [16 << 20, 1] {
+        let mut c = vector_config(8, 8, 2);
+        // About 30 Puts per block, so two searches share blocks.
+        (c.pack.block_target_min_bytes, c.pack.block_target_max_bytes) = (64 << 10, 256 << 10);
+        c.memory.frame_table_cache_bytes = table_cache;
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        ingest(&h, &shard, &docs);
+        let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+        let mut d = deriver(&h, &shard, &index);
+        until_idle(&mut d);
+        train_and_install(&h, &shard, &index);
+        until_idle(&mut d);
+        drop((d, index, shard));
+        let fs = Arc::new(ReadCountingFs::default());
+        let shard = h.open(fs.clone());
+        let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+        let a = index.search(&shard.search_view(), &queries[0], 10).unwrap();
+        let reads = [fs.reads("pack"), fs.reads("dir")];
+        let b = index.search(&shard.search_view(), &queries[1], 10).unwrap();
+        let (frames, tables) = (fs.reads("pack") - reads[0], fs.reads("dir") - reads[1]);
+        assert!(frames > 0, "the second search reads new candidates");
+        if table_cache == 1 {
+            assert_eq!(tables, frames, "each frame read reads its table");
+        } else {
+            assert!(tables < frames / 2, "{tables} table reads, {frames} frames");
+        }
+        answers.push((a, b));
+    }
+    assert_eq!(answers[0], answers[1]);
 }
 
 /// A view pinned before a compaction reranks candidates in its inputs from disk, never through
@@ -2229,7 +2281,7 @@ fn an_old_view_reranks_compacted_inputs_without_caching_them() {
 /// Rerank reads each candidate's raw vector from its Pack, through the block cache: no
 /// raw-vector Projection is written. A repeated search reads no Pack bytes again (the frames
 /// are cached), and a Pack changed on disk fails the search as corrupt: whichever frame rerank
-/// reads, or header it walks, fails its CRC.
+/// reads fails its CRC, and the block read it falls back to fails too.
 #[test]
 fn rerank_reads_each_candidates_vector_from_its_pack_and_checks_it() {
     let h = harness_with(vector_config(8, 8, 2));
@@ -2256,8 +2308,9 @@ fn rerank_reads_each_candidates_vector_from_its_pack_and_checks_it() {
     let shard = h.open(fs.clone());
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     let packs = h.segments();
-    let before = fs.bytes_read_under(&packs);
+    let (before, pack_reads) = (fs.bytes_read_under(&packs), fs.reads("pack"));
     let hits = index.search(&shard.search_view(), &q, 10).unwrap();
+    let frame_reads = fs.reads("pack") - pack_reads;
     assert_eq!((hits.hits.len(), hits.exact_segments), (10, 0));
     // Every distance is exact: reranked against the vector the Pack holds.
     for (key, dist) in &hits.hits {
@@ -2270,6 +2323,32 @@ fn rerank_reads_each_candidates_vector_from_its_pack_and_checks_it() {
     let again = index.search(&shard.search_view(), &q, 10).unwrap();
     assert_eq!(again, hits);
     assert_eq!(fs.bytes_read_under(&packs) - before, first, "cached blocks");
+    drop((index, shard));
+
+    // Every frame table damaged: each frame read falls back to its whole block, which answers
+    // alike.
+    for e in std::fs::read_dir(&packs).unwrap() {
+        let path = e.unwrap().path();
+        if path.extension().is_some_and(|x| x == "dir") {
+            let mut b = std::fs::read(&path).unwrap();
+            let dir = thoth_format::BlockDirectory::decode(&b).unwrap();
+            for i in 0..dir.entries.len() {
+                let (at, n) = dir.frames_at(i);
+                b[at as usize + n / 2] ^= 1;
+            }
+            std::fs::write(&path, &b).unwrap();
+        }
+    }
+    let shard = h.open(fs.clone());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let pack_reads = fs.reads("pack");
+    assert_eq!(index.search(&shard.search_view(), &q, 10).unwrap(), hits);
+    // A block read takes two (its first frame's header, then the block), a frame read one.
+    let block_reads = fs.reads("pack") - pack_reads;
+    assert!(
+        block_reads > frame_reads * 3 / 2,
+        "{block_reads} Pack reads, {frame_reads} reading frames: whole blocks, not frames"
+    );
     drop((index, shard));
 
     // Every 64th byte of every Pack past its header changed: whichever block rerank reads
