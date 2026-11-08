@@ -36,7 +36,7 @@ enum Part {
 
 impl HeapBytes for Cached {
     /// Every allocation by [`allocated`] size: the key, the directory's vectors and each
-    /// first key, or the page's fst and entries; and [`LEXICON_ENTRY_EXTRA`].
+    /// first key, or the page's keys, key ends and entries; and [`LEXICON_ENTRY_EXTRA`].
     fn heap_bytes(&self) -> u64 {
         LEXICON_ENTRY_EXTRA
             + self.key_bytes
@@ -53,8 +53,7 @@ impl HeapBytes for Cached {
                         lexicon.pages.capacity() * std::mem::size_of::<thoth_format::PageRef>();
                     keys + allocated(pages) + allocated(numeric.heap_bytes())
                 }
-                // The fst and the entries: two allocations.
-                Part::Page(p) => allocated(p.heap_bytes()) + allocated(1),
+                Part::Page(p) => p.allocations().into_iter().map(allocated).sum(),
             }
     }
 }

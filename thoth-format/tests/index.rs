@@ -794,6 +794,8 @@ proptest! {
         let f = verify_index_file(&bytes, FileKind::EqualityIndex).unwrap();
         let lex = lexicon(&bytes, &f);
         let pages: Vec<LexiconPage> = (0..lex.pages.len()).map(|i| page(&bytes, &lex, i, 1000)).collect();
+        let keys: Vec<Vec<u8>> = pages.iter().flat_map(|p| p.keys()).collect();
+        prop_assert_eq!(keys, terms.iter().map(|t| t.as_bytes().to_vec()).collect::<Vec<_>>());
         let find = |t: &str| {
             let i = lex.page_for(t.as_bytes())?;
             let e = pages[i].get(t.as_bytes())?;

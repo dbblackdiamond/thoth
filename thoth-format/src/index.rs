@@ -8,8 +8,8 @@
 //!   suffix)` per term with `shared` the longest prefix shared with the term before, then
 //!   `(len u32 | count u32 | crc32c u32)` per term: the payload's length, its document count
 //!   and its payload CRC (for postings, the skip table's). A payload's offset is the page's
-//!   `first_payload` plus the lengths before it. Decoding a page builds an in-memory `fst`
-//!   from its terms, so no fst bytes from a file are ever trusted.
+//!   `first_payload` plus the lengths before it. Decoding a page expands its terms once into
+//!   a sorted array that lookups binary-search.
 //! - directory: `page_count u32 | (key_len u16 | first_key | term_count u32 | page_len u32 |
 //!   page_crc u32 | first_payload u64)*`, resident while the file is open. Pages follow each
 //!   other from `pages_offset`.
@@ -286,9 +286,11 @@ pub struct TermEntry {
 
 const TERM_ENTRY_LEN: usize = 12;
 
-/// One decoded lexicon page: an fst of its terms and their entries.
+/// One decoded lexicon page: its terms back to back, sorted, and their entries.
 pub struct LexiconPage {
-    map: fst::Map<Vec<u8>>,
+    keys: Vec<u8>,
+    /// Where each term ends in `keys`.
+    ends: Vec<u32>,
     entries: Vec<TermEntry>,
 }
 
@@ -331,28 +333,36 @@ impl LexiconPage {
             return bad("lexicon page shorter than its terms");
         }
         let mut r = Reader::new(bytes);
-        let mut b = fst::MapBuilder::memory();
-        let mut key: Vec<u8> = Vec::new();
+        // Expanded keys are usually well under the page (each entry alone is 12 bytes): shrunk below.
+        let mut keys: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut ends: Vec<u32> = Vec::with_capacity(n);
+        let mut start = 0;
         for i in 0..n {
             let shared = r.u8()? as usize;
             let suffix = r.u8()? as usize;
-            if (i == 0 && shared != 0) || shared > key.len() || suffix == 0 {
+            let prev_start = start;
+            start = keys.len();
+            if (i == 0 && shared != 0) || shared > start - prev_start || suffix == 0 {
                 return bad("lexicon page key encoding out of range");
             }
-            let prev = std::mem::take(&mut key);
-            key.extend_from_slice(&prev[..shared]);
-            key.extend_from_slice(r.bytes(suffix)?);
-            let lcp = prev.iter().zip(&key).take_while(|(a, b)| a == b).count();
+            keys.extend_from_within(prev_start..prev_start + shared);
+            keys.extend_from_slice(r.bytes(suffix)?);
+            let (prev, key) = keys[prev_start..].split_at(start - prev_start);
+            let lcp = prev.iter().zip(key).take_while(|(a, b)| a == b).count();
             if key.len() > MAX_TERM_BYTES || (i > 0 && (key <= prev || lcp != shared)) {
                 return bad("lexicon page keys not strictly increasing in shortest form");
             }
             if i == 0 && key != page.first_key {
                 return bad("lexicon page keys disagree with the directory");
             }
-            b.insert(&key, i as u64)
-                .expect("keys checked strictly increasing");
+            ends.push(
+                u32::try_from(keys.len())
+                    .map_err(|_| FormatError::Malformed("lexicon page keys beyond 4 GiB"))?,
+            );
         }
-        if next_key.is_some_and(|nk| key.as_slice() >= nk) {
+        keys.shrink_to_fit();
+        let key = &keys[start..];
+        if next_key.is_some_and(|nk| key >= nk) {
             return bad("lexicon page keys disagree with the directory");
         }
         let mut entries = Vec::with_capacity(n);
@@ -376,13 +386,29 @@ impl LexiconPage {
         if offset != payload_end {
             return bad("lexicon page payloads do not tile their range");
         }
-        let map = fst::Map::new(b.into_inner().expect("writing to a Vec cannot fail"))
-            .expect("the builder writes a valid fst");
-        Ok(Self { map, entries })
+        Ok(Self {
+            keys,
+            ends,
+            entries,
+        })
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.keys[start..self.ends[i] as usize]
     }
 
     pub fn get(&self, key: &[u8]) -> Option<TermEntry> {
-        self.map.get(key).map(|i| self.entries[i as usize])
+        let (mut lo, mut hi) = (0, self.ends.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.key(mid).cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(self.entries[mid]),
+            }
+        }
+        None
     }
 
     pub fn entries(&self) -> &[TermEntry] {
@@ -391,18 +417,16 @@ impl LexiconPage {
 
     /// Every term of the page, in order.
     pub fn keys(&self) -> Vec<Vec<u8>> {
-        use fst::Streamer;
-        let mut out = Vec::with_capacity(self.entries.len());
-        let mut s = self.map.stream();
-        while let Some((k, _)) = s.next() {
-            out.push(k.to_vec());
-        }
-        out
+        (0..self.ends.len()).map(|i| self.key(i).to_vec()).collect()
     }
 
-    pub fn heap_bytes(&self) -> usize {
-        self.map.as_fst().as_bytes().len()
-            + self.entries.capacity() * std::mem::size_of::<TermEntry>()
+    /// The bytes of each heap allocation the page holds, by capacity.
+    pub fn allocations(&self) -> [usize; 3] {
+        [
+            self.keys.capacity(),
+            self.ends.capacity() * std::mem::size_of::<u32>(),
+            self.entries.capacity() * std::mem::size_of::<TermEntry>(),
+        ]
     }
 }
 
