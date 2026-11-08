@@ -217,6 +217,9 @@ pub struct FilterRun {
     pub mean: Counters,
     pub p99: Counters,
     pub qps: f64,
+    /// p99 of one Pack read's wall time in ms (the Packs store; 0 without it), under whatever
+    /// load was on: the round-trip unit for the rule when rerank reads Packs (thoth-ng-oxa).
+    pub read_p99_ms: f64,
 }
 
 /// One size's measurements.
@@ -350,8 +353,12 @@ pub fn run(idx: &mut dyn AnnIndex, src: &dyn Source, p: &Params) -> Run {
             if let Some(g) = &p.load {
                 eprintln!("{percent}% filter, breadth {breadth}: {:?}", g.pause());
             }
+            let mut read_p99_ms = 0.0;
             if let Some(mut ns) = packs.map(Packs::take_read_ns) {
                 ns.sort_unstable();
+                read_p99_ms = ns
+                    .get((ns.len() as f64 * 0.99) as usize)
+                    .map_or(0.0, |&n| n as f64 / 1e6);
                 let at = |q: f64| {
                     ns.get((ns.len() as f64 * q) as usize)
                         .map_or(0, |&n| n / 1000)
@@ -379,6 +386,7 @@ pub fn run(idx: &mut dyn AnnIndex, src: &dyn Source, p: &Params) -> Run {
                 mean: quantile(&cs, None),
                 p99: quantile(&cs, Some(0.99)),
                 qps,
+                read_p99_ms,
             });
         }
     }
