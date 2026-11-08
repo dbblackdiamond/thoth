@@ -97,7 +97,7 @@ fn main() {
     println!(
         "docs,entries,live,filter_pct,breadth,recall10,p50_ms,p99_ms,qps,mean_codes,p99_codes,p99_distances,\
          p99_ssd_reads,p99_ssd_bytes,p99_round_trips,mean_cpu_ms,p99_cpu_ms,build_cpu_s,\
-         thread_max_s,bytes_written,resident_bytes,disk_bytes"
+         thread_max_s,bytes_written,resident_bytes,disk_bytes,read_p99_ms"
     );
     let mut runs = Vec::new();
     for &docs in &sizes {
@@ -132,7 +132,7 @@ fn main() {
         eprintln!("{docs}: {} lists", idx.nlist);
         for f in &r.filters {
             println!(
-                "{},{},{},{},{},{:.4},{:.2},{:.2},{:.0},{},{},{},{},{},{},{:.3},{:.3},{:.2},{:.2},{},{},{}",
+                "{},{},{},{},{},{:.4},{:.2},{:.2},{:.0},{},{},{},{},{},{},{:.3},{:.3},{:.2},{:.2},{},{},{},{:.3}",
                 r.docs,
                 r.entries,
                 r.live,
@@ -155,9 +155,22 @@ fn main() {
                 r.build.bytes_written,
                 r.resident_bytes,
                 r.disk_bytes,
+                f.read_p99_ms,
             );
         }
         runs.push(r);
+    }
+    // With Packs a round trip is one Pack read (the counter is the most one thread issued), so
+    // its cost is the p99 of a read measured through that path, under the load (thoth-ng-oxa).
+    if let Some(r) = (runs.iter().max_by_key(|r| r.docs)).filter(|_| var("PACKS").is_ok()) {
+        let p99 = (r.filters.iter())
+            .filter(|f| f.percent == 0)
+            .map(|f| f.read_p99_ms);
+        units.ms_per_round_trip = p99.fold(0.0, f64::max);
+        eprintln!(
+            "round trip unit: {} ms (Pack read p99)",
+            units.ms_per_round_trip
+        );
     }
     rule::print(&rule::table(&Measured::of(&runs, &units)));
 }
