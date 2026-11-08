@@ -1,0 +1,20 @@
+# Gate engine budget of 16 GiB, the owner's RAM limit per 100M docs; omitted fields take
+# default.yaml's values. Sized for 100M: every resident IVF list, every frame table and every
+# block directory fit (ADR-0011, P6).
+memory:
+  engine_budget_bytes: 17179869184    # 16 GiB
+  ingest_bytes: 83886080
+  memtable_bytes: 67108864            # x (1 + memtable_queue_depth)
+  op_cache_bytes: 33554432
+  block_cache_bytes: 2147483648       # 2 GiB
+  block_dir_cache_bytes: 335544320    # 320 MiB: ~2.9 B per Put at 100M Puts (c2h's upper end)
+  frame_table_cache_bytes: 1342177280 # 1.25 GiB: ~12 B per Put at 100M Puts
+  projection_cache_bytes: 268435456
+  lexicon_cache_bytes: 1073741824     # 1 GiB
+  ann_cache_bytes: 536870912
+  ann_resident_bytes: 8589934592      # 8 GiB: ADR-0011's 7.2 GiB of codes per 100M, dead included
+  index_build_worker_bytes: 83886080
+  index_build_workers: 4
+  delete_worker_bytes: 33554432
+  query_bytes: 1073741824             # 1 GiB
+  compaction_bytes: 83886080
