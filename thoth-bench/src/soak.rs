@@ -1042,19 +1042,23 @@ impl Soak<'_> {
         Ok(())
     }
 
-    /// Trains and installs each Shard's Codebook once it holds enough vectors.
+    /// Trains and installs each Shard's Codebook once it holds enough vectors, then again
+    /// whenever the Shard has grown enough for the schedule to want more lists (ADR-0011's C:
+    /// `VectorIndex::retrain_due`); the older Codebook serves until every Segment is rebuilt.
     fn trainer(&self, done: &AtomicBool) -> Result<(), String> {
         let per_shard = self.c.docs / self.rigs.len() as u64;
         let after = u64::from(self.engine.vector.training_sample_vectors).min(per_shard / 2);
-        while !done.load(Ordering::Relaxed)
-            && self.rigs.iter().any(|n| !n.trained.load(Ordering::Relaxed))
-        {
-            for rig in self
-                .rigs
-                .iter()
-                .filter(|n| !n.trained.load(Ordering::Relaxed))
-            {
-                if load(&rig.acked_docs) < after {
+        while !done.load(Ordering::Relaxed) {
+            for rig in &self.rigs {
+                let trained = rig.trained.load(Ordering::Relaxed);
+                let due = if trained {
+                    rig.index
+                        .retrain_due()
+                        .map_err(|e| format!("retrain check: {e}"))?
+                } else {
+                    load(&rig.acked_docs) >= after
+                };
+                if !due {
                     continue;
                 }
                 match rig.index.train(&rig.shard, &rig.shard.index_build_pool()) {

@@ -640,6 +640,7 @@ fn a_registered_vector_definition_is_built_by_the_deriver_and_backfilled() {
     assert!(steps(&mut d).is_empty());
     let mut c = h.config.clone();
     c.vector.ivf_list_count = 2;
+    c.vector.max_ivf_lists = 2;
     c.vector.training_sample_vectors = 10;
     let cb = thoth_engine::vector::VectorIndex::open(&shard, def, &c)
         .unwrap()
@@ -992,6 +993,7 @@ fn an_unbuildable_vector_definition_is_refused_or_skipped() {
     // Its Codebook's file is damaged: the Deriver cannot open the definition.
     let mut c = h.config.clone();
     c.vector.ivf_list_count = 1;
+    c.vector.max_ivf_lists = 1;
     c.vector.training_sample_vectors = 4;
     append(
         &shard,

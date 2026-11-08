@@ -923,6 +923,7 @@ fn index_files_are_the_same_whatever_the_threads_and_batches_that_feed_the_build
         c.memory.index_build_workers = 1;
         c.cpu.max_indexing_cores = cores;
         c.vector.ivf_list_count = 4;
+        c.vector.max_ivf_lists = 4;
         c.vector.nprobe = 4;
         c.vector.training_sample_vectors = 64;
         c.validate().unwrap();
