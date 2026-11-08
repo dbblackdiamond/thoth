@@ -6,7 +6,7 @@ memory:
   op_cache_bytes: 16777216
   block_cache_bytes: 1073741824
   block_dir_cache_bytes: 67108864
-  frame_table_cache_bytes: 268435456   # ~3M Puts' tables at 64 KiB blocks of ~5 KB docs
+  frame_table_cache_bytes: 268435456   # ~22M Puts' tables at ~12 B/Put
   projection_cache_bytes: 67108864
   lexicon_cache_bytes: 268435456
   ann_cache_bytes: 1073741824

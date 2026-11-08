@@ -57,6 +57,13 @@ impl PackDirectory {
         Some((i, offset, next.map_or(self.end, |e| e.offset)))
     }
 
+    /// Block `i`'s slots among the Pack's frame tables, in file order.
+    fn slots(&self, i: usize) -> std::ops::Range<usize> {
+        let entries = &self.dir.entries;
+        let start = i.checked_sub(1).map_or(0, |p| entries[p].frames_end);
+        start as usize..entries[i].frames_end as usize
+    }
+
     /// Whether block `i` has a frame table: an unblocked Pack's, unless a Put of it overflowed
     /// a slot.
     fn has_frames(&self, i: usize) -> bool {
@@ -100,9 +107,10 @@ pub(crate) struct Caches {
     /// Decoded `.dir` files and the Pack's codec, keyed by `(cache tag, pack_id)`:
     /// `memory.block_dir_cache_bytes`.
     dirs: Lru<(u64, u64), PackDirectory>,
-    /// Unblocked blocks' verified frame tables, keyed like blocks:
+    /// Each Pack's verified frame tables, all its blocks' in one entry (so the flat entry
+    /// charge spreads over the Pack), keyed by `(cache tag, pack_id)`:
     /// `memory.frame_table_cache_bytes`.
-    frame_tables: Lru<(u64, u64, u64), Vec<FrameSlot>>,
+    frame_tables: Lru<(u64, u64), Vec<FrameSlot>>,
     /// Open Pack read handles, keyed by `(cache tag, pack_id)`, and `.dir` handles for frame
     /// table reads, keyed by `(cache tag, pack_id | DIR_HANDLE)`: at most `pack.max_open_packs`
     /// together, the read path's file descriptors. Only block, frame and `.dir` misses need one,
@@ -375,25 +383,31 @@ impl Shared {
             let found = match cached {
                 Some(b) => Some(b),
                 None => {
-                    // A damaged table is not cached: each read of it falls back to the block.
-                    let table_key = (self.cache_tag, pack_id, offset);
-                    let slots = match caches.frame_tables.get(&table_key) {
-                        Some(s) => Some(s),
+                    // A miss reads the Pack's every table; a damaged one is not cached, and
+                    // the block's own table is read alone.
+                    let slots = match caches.frame_tables.get(&key) {
+                        Some(t) => Some((t, dir.slots(i))),
                         None => {
                             let dir_file = caches
                                 .handles
                                 .get_or_load(&(self.cache_tag, pack_id | DIR_HANDLE), || {
                                     Ok::<_, LogError>(fs.open(&dir_path)?)
                                 })?;
-                            read_table(&**dir_file, &dir, i)?.map(|s| {
-                                let s = Arc::new(s);
-                                caches.frame_tables.put(table_key, Arc::clone(&s));
-                                s
-                            })
+                            match read_tables(&**dir_file, &dir)? {
+                                Some(t) => {
+                                    let t = Arc::new(t);
+                                    caches.frame_tables.put(key, Arc::clone(&t));
+                                    Some((t, dir.slots(i)))
+                                }
+                                None => read_table(&**dir_file, &dir, i)?.map(|s| {
+                                    let n = s.len();
+                                    (Arc::new(s), 0..n)
+                                }),
+                            }
                         }
                     };
-                    let f = match slots {
-                        Some(s) => table_frame(&**handle()?, &dir, i, until, seq, &s)?,
+                    let f = match slots.as_ref().and_then(|(t, r)| t.get(r.clone())) {
+                        Some(s) => table_frame(&**handle()?, &dir, i, until, seq, s)?,
                         None => None,
                     };
                     f.map(|f| {
@@ -494,6 +508,28 @@ fn read_block(
             FormatError::Malformed("block does not decompress"),
         )
     })
+}
+
+/// Every frame table of a Pack's `.dir` (F12) in one read, in file order, each block's checked
+/// against its entry's CRC; `None` if one fails.
+fn read_tables(
+    dir_file: &dyn FsFile,
+    dir: &PackDirectory,
+) -> Result<Option<Vec<FrameSlot>>, LogError> {
+    let entries = &dir.dir.entries;
+    let total = entries.last().map_or(0, |e| e.frames_end) as usize;
+    let mut bytes = vec![0u8; total * FrameSlot::LEN];
+    dir_file.read_at(thoth_format::FileHeader::LEN as u64, &mut bytes)?;
+    let mut slots = Vec::with_capacity(total);
+    for (i, e) in entries.iter().enumerate() {
+        let r = dir.slots(i);
+        let table = &bytes[r.start * FrameSlot::LEN..r.end * FrameSlot::LEN];
+        match FrameSlot::decode_table(table, e.frames_crc) {
+            Ok(s) => slots.extend(s),
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(slots))
 }
 
 /// Block `i`'s frame table (F12), read from the `.dir` and checked against its entry's CRC;

@@ -320,10 +320,7 @@ mod tests {
             ("blocks", entry_bound::<(u64, u64, u64), Vec<u8>>()),
             (".dirs", entry_bound::<(u64, u64), PackDirectory>()),
             ("handles", entry_bound::<(u64, u64), Box<dyn FsFile>>()),
-            (
-                "frame tables",
-                entry_bound::<(u64, u64, u64), Vec<FrameSlot>>(),
-            ),
+            ("frame tables", entry_bound::<(u64, u64), Vec<FrameSlot>>()),
             (
                 "projections",
                 entry_bound::<(u64, u64, u64), Box<crate::log::read::ProjectionIndex>>(),
@@ -345,7 +342,7 @@ mod tests {
         }
         assert_eq!(
             bounds.map(|b| b.1),
-            [707, 665, 585, 707, 691, 803, 601],
+            [707, 665, 585, 601, 691, 803, 601],
             "update ENTRY_BYTES' doc"
         );
         let lexicons = entry_bound::<(u64, String, u32), crate::search::Cached>();
