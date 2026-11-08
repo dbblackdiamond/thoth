@@ -8,7 +8,9 @@
 //! them (GC keeps the predecessor manifest, so they go one publish later).
 //!
 //! What an output keeps, in Seq order, with every DocKey unchanged:
-//! - a Put the PK directory names as current; a superseded or deleted Put is dropped;
+//! - a Put the PK directory names as current, or one superseded past the drop floor
+//!   ([`job_floor`]: a pending Delete job's cut, the Segments' coverage); any other superseded
+//!   or deleted Put is dropped;
 //! - a DeleteById, unless the merge includes the Shard's oldest Pack: an older Put of the same
 //!   key may live outside the merge, and a PK directory rebuilt from the Packs would resurrect
 //!   it;
@@ -177,15 +179,15 @@ struct Estimate {
     puts: f64,
     /// Committed Seq when sampled.
     at_seq: u64,
-    /// The Delete job floor ([`job_floor`]) when sampled.
+    /// The drop floor ([`job_floor`]) when sampled.
     floor: u64,
 }
 
 impl Estimate {
     /// Whether the fraction may have reached `trigger` since: every later mutation drops at
     /// most one of the Pack's current Puts, and a risen floor, or a DeleteById of a held key,
-    /// at most every held one (the floor only rises: a job's cut is past the horizon it is
-    /// submitted at).
+    /// at most every held one. A fallen floor (a Deriver attached, a derived rollback) needs
+    /// nothing: it only lowers the fraction, and an estimate at the trigger is sampled again.
     fn may_reach(&self, trigger: f64, committed_seq: u64, floor: u64) -> bool {
         let moved = floor > self.floor || committed_seq > self.at_seq;
         let freed = if moved { self.held } else { 0.0 };
@@ -200,20 +202,29 @@ impl Estimate {
 enum Fate {
     /// Its key's Current revision: kept.
     Current,
-    /// Superseded past the floor: kept for a pending Delete job.
+    /// Superseded past the floor: kept for a pending Delete job or the Deriver.
     Held,
     /// A Dead revision no pending job holds: dropped.
     Dropped,
 }
 
 /// The Seq up to which compaction may drop superseded Puts: a pending job resolves its
-/// matches live at its cut from the payloads (VG5).
-fn job_floor(m: &Manifest, horizon: u64) -> u64 {
+/// matches live at its cut from the payloads (VG5), and a Revision whose successor the
+/// Segments do not cover yet is still the one search shows (VG2), so the Deriver must still
+/// find it in the Packs. `derived`: a Deriver is attached or Segments exist; without derived
+/// state nothing reads the Packs for it.
+fn job_floor(m: &Manifest, horizon: u64, derived: bool) -> u64 {
+    // Projections cover what the Segments do (`publish_built`); `index_seq` is never set.
+    let coverage = if derived {
+        m.segment_coverage()
+    } else {
+        horizon
+    };
     m.visibility
         .pending_jobs
         .iter()
         .map(|j| j.snapshot_cut)
-        .fold(horizon, u64::min)
+        .fold(horizon.min(coverage), u64::min)
 }
 
 /// Why a run stopped early.
@@ -405,7 +416,7 @@ impl Compactor {
         let listed: std::collections::HashSet<u64> = m.packs.iter().map(|p| p.pack_id).collect();
         state.estimates.retain(|id, _| listed.contains(id));
         let committed = self.shared.committed().seq;
-        let floor = job_floor(m, horizon);
+        let floor = job_floor(m, horizon, self.shared.derived(m));
         let mut deadest: Option<(f64, &PackInfo)> = None;
         for p in eligible
             .iter()
@@ -449,8 +460,9 @@ impl Compactor {
 
     /// The Put at `seq` of `pk` is kept if Current, or if superseded by a Put past `floor`, so
     /// a Delete job whose cut it was live at, consumed or not yet, may still resolve it from the
-    /// payloads (VG5). A deleted key's Put goes: the DeleteById excludes it directly, consumed
-    /// before any job resolves.
+    /// payloads (VG5), and a Deriver still finds a Revision search shows until the Segments
+    /// cover its successor (VG2). A deleted key's Put goes: the DeleteById excludes it
+    /// directly, consumed before any job resolves.
     fn fate(
         &self,
         pk: &[u8],
@@ -559,7 +571,7 @@ impl Compactor {
         inputs: Vec<PackInfo>,
     ) -> Result<CompactionOutcome, LogError> {
         let m = pin.manifest();
-        let floor = job_floor(m, horizon);
+        let floor = job_floor(m, horizon, self.shared.derived(m));
         let working = PackBuilder::working_bytes(&self.config.pack);
         // Check the fixed buffers fit before the writer seals for output ids.
         if !self.pool.try_hold(working) {

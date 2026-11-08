@@ -435,6 +435,60 @@ fn upserts_and_deletes_are_honored_before_and_after_the_indexes_catch_up() {
     assert_eq!(r.freshness.manifest_id, shard.pin().manifest().manifest_id);
 }
 
+/// ds2.22: A0 (indexed), A1 (sealed, not indexed) and A2 (active log) are upserts of pk-a,
+/// and the PK directory and the visibility worker have both consumed A2. A1's exclusion waits
+/// for the Segments to cover A2, so once they cover A1 it is the Revision search shows.
+/// Compaction must keep it for the Deriver until then, or the key drops out of search.
+#[test]
+fn compaction_keeps_a_superseded_put_the_segments_still_show_until_they_cover_its_successor() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let mut d = deriver_for(&h, &shard, &s);
+    append(&shard, "a0", vec![put_doc("pk-a", &body("red fox"))]).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut d, &shard);
+    let a1 = append(&shard, "a1", vec![put_doc("pk-a", &body("old fox"))]).unwrap();
+    seal_now(&h, &shard);
+    let pack = shard.packs().last().unwrap().clone();
+    assert!(pack.first_seq <= a1.first_seq && a1.last_seq <= pack.last_seq);
+    append(&shard, "a2", vec![put_doc("pk-a", &body("blue whale"))]).unwrap();
+    seal_now(&h, &shard);
+    shard.flush_pk_directory().unwrap();
+    settle(&shard);
+    shard.compact_packs(&[pack.pack_id]).unwrap();
+    // One step builds the next Pack: the Segments cover A1, not A2.
+    d.step().unwrap();
+    settle(&shard);
+    assert_eq!(shard.pin().manifest().segment_coverage(), pack.last_seq);
+    let a1 = DocKey {
+        origin_shard_id: IDENTITY.shard_id,
+        put_seq: a1.first_seq + 1,
+    };
+    assert_eq!(
+        search_body(&s, &shard, "fox"),
+        [a1],
+        "A2 is unindexed, so A1 shows rather than the key dropping out"
+    );
+    seal_now(&h, &shard);
+    derive_all(&mut d, &shard);
+    assert!(search_body(&s, &shard, "fox").is_empty());
+    assert_eq!(search_body(&s, &shard, "whale").len(), 1);
+    // Covered now: a compaction drops A1, and search is unchanged.
+    shard.flush_pk_directory().unwrap();
+    let pack = shard
+        .packs()
+        .into_iter()
+        .find(|p| p.first_seq <= a1.put_seq && a1.put_seq <= p.last_seq)
+        .unwrap();
+    match shard.compact_packs(&[pack.pack_id]).unwrap() {
+        thoth_engine::log::CompactionOutcome::Compacted(r) => assert_eq!(r.dead_puts, 1, "{r:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(search_body(&s, &shard, "fox").is_empty());
+    assert_eq!(search_body(&s, &shard, "whale").len(), 1);
+}
+
 #[test]
 fn multi_field_scores_sum_per_field_bm25_with_boosts() {
     let h = harness_with(search_config(64));

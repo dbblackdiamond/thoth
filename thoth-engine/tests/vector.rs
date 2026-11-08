@@ -975,6 +975,11 @@ fn candidates_compaction_dropped_are_dead_and_search_still_matches_brute_force()
         .collect();
     ingest(&h, &shard, &far);
     model.extend(far);
+    // Compaction keeps a dead Put until the Segments cover its successor (CC2): cover them.
+    while shard.pin().manifest().segment_coverage() < shard.committed_seq() {
+        d.step().unwrap();
+    }
+    common::search::settle(&shard);
     flush_for_compaction(&shard, &h.config);
     shard.compact_packs(&[first.pack_id]).unwrap();
     assert_ne!(
@@ -993,7 +998,7 @@ fn candidates_compaction_dropped_are_dead_and_search_still_matches_brute_force()
         "compaction dropped every dead Put of the first Pack"
     );
 
-    // The upserts are not indexed yet: the answer is brute force over what is.
+    // The answer is brute force over what is indexed.
     let live_now = live(&shard, &model);
     let exact = VectorIndex::open(&shard, vdef(DEF + 1, VEC), &h.config).unwrap();
     for ix in [&index, &exact] {

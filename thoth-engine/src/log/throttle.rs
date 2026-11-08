@@ -94,6 +94,12 @@ impl Throttle {
         Attached(Arc::clone(&self.derivers))
     }
 
+    /// Whether a Deriver is attached. Relaxed: a hint that orders no data, like every read of
+    /// the count; a Deriver attaching meanwhile is seen on the next read.
+    pub fn derived(&self) -> bool {
+        self.derivers.load(Ordering::Relaxed) > 0
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
