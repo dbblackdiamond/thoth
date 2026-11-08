@@ -8,7 +8,9 @@
 //! so dead revisions never crowd out live ones. Approximate candidates are then reranked
 //! against their raw vectors, read from the canonical record in its Pack through the block
 //! cache, only its frame where the block is not cached, shared with the Engine's rerank
-//! readers: there is no raw-vector Projection.
+//! readers: there is no raw-vector Projection. Candidates are documents: a multi-entry lists
+//! file (one entry per row of a document's vectors) gives each document once, at its best
+//! row's distance, before visibility and rerank.
 //!
 //! Under a filter (one bitmap of matching ordinals per Segment, from the filter indexes on the
 //! same Rowsets), the search never finds the nearest `k` and filters them after: when the
@@ -27,8 +29,10 @@ use std::borrow::Cow;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
-    Codebook, DocKey, FileHeader, FormatError, IvfDirectory, IvfFooter, Metric, PreparedQuery,
+    Codebook, DocKey, EntryShape, FileHeader, FormatError, IvfDirectory, IvfFooter, Metric,
+    PreparedQuery,
 };
 
 /// What [`VectorIndex::search`] found.
@@ -97,11 +101,14 @@ impl TopK {
         self.heap.len() < self.cap || self.heap.peek().is_some_and(|w| hit < *w)
     }
 
-    /// Keeps the `cap` smallest; a DocKey already held is not taken twice (only a forged file
-    /// lists an ordinal in two lists).
+    /// Keeps the `cap` smallest, each DocKey once at its smallest distance: a multi-entry file
+    /// lists a document once per row, in several lists (a single-entry one only if forged).
     fn push(&mut self, hit: Hit) {
-        if self.heap.iter().any(|h| h.1 == hit.1) {
-            return;
+        if let Some(held) = self.heap.iter().find(|h| h.1 == hit.1) {
+            if *held <= hit {
+                return;
+            }
+            self.heap.retain(|h| h.1 != hit.1);
         }
         self.heap.push(hit);
         if self.heap.len() > self.cap {
@@ -521,7 +528,11 @@ pub(super) fn open_lists(
         || (f.codebook_version, f.codebook_crc) != (cb.version(), cb.crc())
         || (f.dims, f.nlist, u32::from(f.subquantizers))
             != (cb.dims(), cb.nlist(), cb.subquantizers())
-        || u64::from(f.entry_count) > doc_keys
+        || u64::from(f.entry_count)
+            > match f.entry_shape {
+                EntryShape::Single => doc_keys,
+                EntryShape::Multi => doc_keys.saturating_mul(MAX_VECTOR_ROWS as u64),
+            }
     {
         return Err(corrupt(
             path,
@@ -546,6 +557,9 @@ fn probe(
     let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
     let cb = &plan.cb;
     let (file, dir, path) = open_lists(d, s, rel, cb, doc_keys)?;
+    let multi = dir.footer.entry_shape == EntryShape::Multi;
+    // A multi-entry file's admissible rows, `(ordinal, distance)`, offered once per document.
+    let mut rows = Vec::new();
     let mut buf = Vec::new();
     for &l in probes {
         let (offset, len) = dir.list_span(l);
@@ -554,7 +568,7 @@ fn probe(
         let list = dir
             .decode_list(l, &buf)
             .map_err(|e| corrupt(path.clone(), e))?;
-        for (ordinal, code) in list.entries() {
+        for (ordinal, _row, code) in list.entries() {
             if let Some((f, seen)) = only.as_mut() {
                 if !f.contains(ordinal) {
                     continue;
@@ -571,10 +585,24 @@ fn probe(
                     FormatError::Malformed("IVF ordinal beyond its Rowset"),
                 ));
             }
+            if multi {
+                rows.push((ordinal, dist));
+                continue;
+            }
             vis.offer(approx, Hit(dist, rowset.doc_key(ordinal)?))?;
         }
     }
+    for (ordinal, dist) in best_rows(rows) {
+        vis.offer(approx, Hit(dist, rowset.doc_key(ordinal)?))?;
+    }
     Ok(())
+}
+
+/// One `(ordinal, distance)` per document, its smallest, in ordinal order.
+fn best_rows(mut rows: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    rows.dedup_by_key(|r| r.0);
+    rows
 }
 
 #[cfg(test)]
@@ -602,5 +630,22 @@ mod tests {
         two.push(Hit(1.0, key(3)));
         two.push(Hit(1.0, key(3)));
         assert_eq!(two.heap.len(), 1);
+    }
+
+    #[test]
+    fn a_document_listed_once_per_row_is_one_candidate_at_its_best_row() {
+        // Rows of ordinals 4 and 1 as a multi-entry probe meets them, across lists.
+        let rows = vec![(4, 0.5), (1, 2.0), (4, 0.25), (1, 3.0), (4, 0.75)];
+        assert_eq!(best_rows(rows), vec![(1, 2.0), (4, 0.25)]);
+        // A widened probe meets a held document again: the heap keeps its smaller distance.
+        let mut top = TopK::new(2);
+        top.push(Hit(2.0, key(1)));
+        top.push(Hit(0.5, key(4)));
+        top.push(Hit(1.0, key(1)));
+        top.push(Hit(3.0, key(4)));
+        assert_eq!(
+            top.heap.into_sorted_vec(),
+            vec![Hit(0.5, key(4)), Hit(1.0, key(1))]
+        );
     }
 }

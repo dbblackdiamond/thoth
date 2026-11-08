@@ -18,8 +18,8 @@ use thoth_engine::vector::{
     SKIPPED,
 };
 use thoth_format::{
-    encode_payload, l2_squared, Codebook, DocKey, FileHeader, FileKind, InlineVector, IvfDirectory,
-    IvfListsWriter, Metric, PayloadEncoding, Put, RecordBody,
+    encode_payload, l2_squared, Codebook, DocKey, EntryShape, FileHeader, FileKind, InlineVector,
+    IvfDirectory, IvfListsWriter, Metric, PayloadEncoding, Put, RecordBody,
 };
 
 const VEC: u16 = DENSE;
@@ -1168,7 +1168,7 @@ fn rewrite_lists(path: &std::path::Path, edit: impl FnOnce(&mut Vec<Vec<(u32, Ve
             d.decode_list(l, &bytes[offset as usize..offset as usize + len])
                 .unwrap()
                 .entries()
-                .map(|(o, c)| (o, c.to_vec()))
+                .map(|(o, _, c)| (o, c.to_vec()))
                 .collect()
         })
         .collect();
@@ -1179,6 +1179,7 @@ fn rewrite_lists(path: &std::path::Path, edit: impl FnOnce(&mut Vec<Vec<(u32, Ve
         f.field_id,
         f.dims,
         f.subquantizers,
+        EntryShape::Single,
         f.codebook_version,
         f.codebook_crc,
         f.rowset_id,
@@ -1642,6 +1643,89 @@ fn an_ordinal_listed_twice_is_one_hit() {
     let mut keys: Vec<DocKey> = hits.iter().map(|h| h.0).collect();
     keys.dedup();
     assert_eq!(keys.len(), 5, "{hits:?}");
+}
+
+/// Rewrites a single-entry lists file as multi entries: each document as row 0 in its list
+/// and row 1, of the same code, in the next list. Returns the entry count before.
+fn as_multi_entries(path: &std::path::Path) -> u32 {
+    let bytes = std::fs::read(path).unwrap();
+    let d = IvfDirectory::decode_file(&bytes).unwrap();
+    let f = d.footer;
+    let mut lists: Vec<Vec<(u32, u16, Vec<u8>)>> = vec![Vec::new(); f.nlist as usize];
+    for l in 0..f.nlist {
+        let (offset, len) = d.list_span(l);
+        let list = d
+            .decode_list(l, &bytes[offset as usize..offset as usize + len])
+            .unwrap();
+        for (o, _, c) in list.entries() {
+            lists[l as usize].push((o, 0, c.to_vec()));
+            lists[((l + 1) % f.nlist) as usize].push((o, 1, c.to_vec()));
+        }
+    }
+    let mut w = IvfListsWriter::new(
+        d.header,
+        f.field_id,
+        f.dims,
+        f.subquantizers,
+        EntryShape::Multi,
+        f.codebook_version,
+        f.codebook_crc,
+        f.rowset_id,
+        f.nlist,
+    )
+    .unwrap();
+    let mut out = w.header_bytes().to_vec();
+    for (l, list) in lists.iter_mut().enumerate() {
+        list.sort();
+        let mut entries = Vec::new();
+        for (o, r, c) in list.iter() {
+            EntryShape::Multi.push_key(&mut entries, *o, *r);
+            entries.extend_from_slice(c);
+        }
+        w.push(l as u32, &entries, &mut out).unwrap();
+    }
+    out.extend_from_slice(&w.finish());
+    std::fs::write(path, out).unwrap();
+    f.entry_count
+}
+
+/// The seam a token-level index uses (thoth-ng-nre.5): a multi-entry file lists a document
+/// once per row, and search takes each document once, at its best row, before visibility and
+/// rerank. With every list probed the answer is the single-entry file's.
+#[test]
+fn a_multi_entry_lists_file_gives_each_document_once() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, model, index, _d) = indexed(&h, 300);
+    // Some revisions dead, so visibility still drops candidates.
+    let batch = model.keys().step_by(7).map(|pk| delete(pk)).collect();
+    append(&shard, "kill", batch).unwrap();
+    let queries: Vec<&Vec<f32>> = model.values().step_by(37).collect();
+    let before: Vec<_> = queries
+        .iter()
+        .map(|q| search(&shard, &index, q, 10))
+        .collect();
+    assert!(before.iter().any(|r| r.excluded > 0));
+    let pin = shard.pin();
+    for s in &pin.manifest().segments {
+        let path = h.root.join(&s.indexes[0].files[0]);
+        let single = std::fs::metadata(&path).unwrap().len();
+        let entries = as_multi_entries(&path);
+        let d = IvfDirectory::decode_file(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(d.footer.entry_shape, EntryShape::Multi);
+        assert_eq!(d.footer.entry_count, 2 * entries);
+        // Twice the entries, each 2 bytes of row longer.
+        let code = u64::from(d.footer.subquantizers);
+        let grown = u64::from(entries) * (2 * (6 + code) - (4 + code));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), single + grown);
+    }
+    for (q, before) in queries.iter().zip(&before) {
+        let after = search(&shard, &index, q, 10).hits;
+        assert_eq!(after, before.hits);
+        let mut keys: Vec<DocKey> = after.iter().map(|h| h.0).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), after.len(), "a document twice: {after:?}");
+    }
 }
 
 #[test]
