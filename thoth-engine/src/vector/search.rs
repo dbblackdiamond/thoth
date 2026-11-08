@@ -399,10 +399,11 @@ fn finish(mut out: VectorHits, exact: TopK, vis: Visibility<'_>) -> VectorHits {
 
 /// Reranks approximate candidates against their raw vectors into `exact`, each read as its
 /// frame alone where its block is not cached, in put_seq order on this thread and the
-/// Engine's rerank readers together (`SearchView::read_frames`), so their reads wait on the
-/// disk together. A candidate whose Put no pinned Pack holds any more was compacted away, so
-/// it is dead: it is dropped. The heap keeps the smallest by (distance, DocKey) whatever the
-/// order, so the answer is the same as a serial rerank's; any read's error fails the search.
+/// Engine's rerank readers together (`SearchView::read_rows`, as a rescore reads), so their
+/// reads wait on the disk together. A candidate whose Put no pinned Pack holds any more was
+/// compacted away, so it is dead: it is dropped. The heap keeps the smallest by (distance,
+/// DocKey) whatever the order, so the answer is the same as a serial rerank's; any read's
+/// error fails the search.
 fn rerank(
     d: &Definition,
     view: &SearchView,
@@ -414,9 +415,9 @@ fn rerank(
     let mut candidates: Vec<DocKey> = approx.heap.into_iter().map(|h| h.1).collect();
     candidates.sort_unstable_by_key(|k| k.put_seq);
     let (def, q) = (d.def, q.to_vec());
-    let hits = view.read_frames(candidates, move |key, put| {
-        let put = put?;
-        let v = canonical_vector(&put.vectors, &def, QUERY_SKIPPED)?;
+    let hits = view.read_rows(candidates, def.field_id, move |key, rows| {
+        let rows = rows?;
+        let v = canonical_vector(std::slice::from_ref(&rows), &def, QUERY_SKIPPED)?;
         Some(Hit(metric.distance(&q, &v), key))
     });
     for hit in hits {

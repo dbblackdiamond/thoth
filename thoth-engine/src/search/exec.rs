@@ -4,8 +4,8 @@
 use super::build::{EQUALITY_FILE, NUMERIC_FILE, TEXT_FILE};
 use super::read::{corrupt, Expected, IndexFile};
 use super::{
-    equality_key, Definition, Filter, FilterValue, Freshness, Hit, Query, Results, SearchError,
-    Searcher, TextQuery,
+    equality_key, Definition, Filter, FilterValue, Freshness, Hit, IndexKind, Query, Rescore,
+    Results, ScoreKind, SearchError, Searcher, TextQuery,
 };
 use crate::derived::{DerivedError, RowsetReader};
 use crate::log::SearchView;
@@ -15,6 +15,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ops::Bound;
 use std::sync::Arc;
+use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
     block_postings, decode_bitmap, decode_numeric_block, decode_postings_block_into, decode_tiers,
     tail_len, tail_read_len, DocKey, FileHeader, FileKind, Number, Posting, SkipEntry, TermEntry,
@@ -97,14 +98,20 @@ impl Searcher {
             committed_seq: shared.committed_seq(),
             visibility_seq: m.derived_checkpoints.visibility_seq,
         };
-        let mut top = TopK::new(query.top_k);
+        // Clauses -> fused candidates (the window) -> optional rescore -> top_k (ADR-0013).
+        let window = match &query.rescore {
+            Some(Rescore::MaxSim { window, .. }) => *window,
+            None => query.top_k,
+        };
+        let mut hits = Vec::new();
         // Only a partial search reads a definition some Segment lacks: such a Segment matches
         // no filter and no text. Segments stay in place, as the vector clause reads filters by
-        // position.
-        let mut skipped = false;
+        // position. BM25 and filters visit every candidate: fewer than the window is all
+        // there is, unless Segments were skipped.
+        let mut incomplete = false;
         if query.top_k > 0 {
             let segments = self.segments(m)?;
-            skipped = segments.iter().any(|s| !defs.covered(s.info));
+            incomplete = segments.iter().any(|s| !defs.covered(s.info));
             let filters = match &query.filter {
                 Some(f) => Some(
                     segments
@@ -117,56 +124,63 @@ impl Searcher {
                 ),
                 None => None,
             };
-            match (&query.text, &query.vector) {
-                (Some(t), None) => self.text(
-                    view,
-                    &segments,
-                    t,
-                    filters.as_deref(),
-                    prune,
-                    &mut top,
-                    &defs,
-                )?,
-                (None, None) => filter_only(view, &segments, filters.as_deref(), &mut top)?,
+            let mut top = TopK::new(window);
+            hits = match (&query.text, &query.vector) {
+                (Some(t), None) => {
+                    self.text(
+                        view,
+                        &segments,
+                        t,
+                        filters.as_deref(),
+                        prune,
+                        &mut top,
+                        &defs,
+                    )?;
+                    top.into_hits()
+                }
+                (None, None) => {
+                    filter_only(view, &segments, filters.as_deref(), &mut top)?;
+                    top.into_hits()
+                }
                 (text, Some(v)) => {
-                    // Each clause ranks its own top k through the same view; RRF fuses them.
+                    // Each clause ranks its own window through the same view; RRF fuses them.
                     let mut lists = Vec::with_capacity(2);
                     if let Some(t) = text {
-                        let mut ranked = TopK::new(query.top_k);
                         self.text(
                             view,
                             &segments,
                             t,
                             filters.as_deref(),
                             prune,
-                            &mut ranked,
+                            &mut top,
                             &defs,
                         )?;
-                        lists.push(ranked.into_hits().into_iter().map(|h| h.doc_key).collect());
+                        lists.push(top.into_hits().into_iter().map(|h| h.doc_key).collect());
                     }
                     let expansion = self.config.vector_candidate_expansion;
-                    let found = nearest(view, v, filters.as_deref(), query.top_k, expansion)?;
-                    let incomplete = found.incomplete || skipped;
+                    let found = nearest(view, v, filters.as_deref(), window, expansion)?;
+                    incomplete |= found.incomplete;
                     lists.push(found.hits.into_iter().map(|(key, _)| key).collect());
                     let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
-                    let hits = crate::hybrid::rrf(&lists, self.rrf_k, query.top_k)
+                    crate::hybrid::rrf(&lists, self.rrf_k, window)
                         .into_iter()
-                        .map(|(doc_key, score)| Hit { doc_key, score })
-                        .collect();
-                    return Ok(Results {
-                        hits,
-                        freshness,
-                        incomplete,
-                    });
+                        .map(|(doc_key, score)| Hit {
+                            doc_key,
+                            score,
+                            kind: ScoreKind::Rrf,
+                        })
+                        .collect()
                 }
-            }
+            };
         }
-        // BM25 and filters visit every candidate: fewer than k hits is all there is, unless
-        // Segments were skipped.
+        if let Some(r) = &query.rescore {
+            hits = rescore(view, r, hits)?;
+        }
+        hits.truncate(query.top_k);
         Ok(Results {
-            hits: top.into_hits(),
+            hits,
             freshness,
-            incomplete: skipped,
+            incomplete,
         })
     }
 
@@ -207,6 +221,40 @@ impl Searcher {
         if let Some(f) = &query.filter {
             let mut leaves = 0;
             self.check_filter(m, f, 1, &mut leaves, partial, &mut defs)?;
+        }
+        if let Some(Rescore::MaxSim {
+            definition,
+            query_vectors,
+            window,
+        }) = &query.rescore
+        {
+            let IndexKind::MultiVector { dims, .. } = definition.kind else {
+                return bad("MaxSim rescores a multi-vector definition".into());
+            };
+            let id = definition.definition_id();
+            if m.schema.index(id).is_none_or(|i| i.retired) {
+                return Err(SearchError::NotIndexed {
+                    field_id: definition.field_id,
+                    kind: "multi-vector",
+                });
+            }
+            // Registered, so dims is within 1..=MAX_VECTOR_DIMS.
+            let (dims, n) = (dims as usize, query_vectors.len());
+            let rows = n / dims;
+            if n % dims != 0
+                || !(1..=MAX_VECTOR_ROWS).contains(&rows)
+                || !query_vectors.iter().all(|x| x.is_finite())
+            {
+                return bad(format!(
+                    "MaxSim's query vectors are 1..={MAX_VECTOR_ROWS} rows of {dims} finite values, not {n} values"
+                ));
+            }
+            if !(query.top_k..=self.config.max_top_k as usize).contains(window) {
+                return bad(format!(
+                    "a rescore window of {window} is below top_k {} or beyond text_index.max_top_k {}",
+                    query.top_k, self.config.max_top_k
+                ));
+            }
         }
         Ok(defs)
     }
@@ -564,6 +612,7 @@ impl Searcher {
                     top.push(Hit {
                         doc_key: key,
                         score,
+                        kind: ScoreKind::Bm25,
                     });
                 }
                 Ok(())
@@ -620,6 +669,20 @@ fn nearest(
     })
 }
 
+/// The rescore stage: the fused candidates rescored, best first. MaxSim reads each
+/// candidate's rows through `view.read_rows` (thoth-ng-nre.7).
+fn rescore(
+    _view: &SearchView,
+    r: &Rescore,
+    _candidates: Vec<Hit>,
+) -> Result<Vec<Hit>, SearchError> {
+    match r {
+        Rescore::MaxSim { .. } => Err(SearchError::Unsupported(
+            "MaxSim rescore (thoth-ng-nre.7)".into(),
+        )),
+    }
+}
+
 /// Filter matches without a text clause: the first `k` live ones in DocKey order, score 0.
 fn filter_only(
     view: &SearchView,
@@ -641,6 +704,7 @@ fn filter_only(
                 top.push(Hit {
                     doc_key: key,
                     score: 0.0,
+                    kind: ScoreKind::Unscored,
                 });
             }
         }
