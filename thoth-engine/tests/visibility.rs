@@ -1259,7 +1259,8 @@ fn the_shards_own_worker_resolves_indexed_matches_without_reading_packs() {
 }
 
 /// The lag gauges follow the committed log and the worker within a maintenance tick, with the
-/// Shard's own worker off: committed minus `visibility_seq` and minus the horizon (VG9).
+/// Shard's own worker off: committed minus `visibility_seq` and minus the horizon (VG9), which
+/// counts the worker's applies only once a compaction run has synced them (VG3).
 #[test]
 fn the_lag_gauges_follow_commits_and_steps() {
     use thoth_engine::log::metric_names;
@@ -1293,8 +1294,30 @@ fn the_lag_gauges_follow_commits_and_steps() {
     // The PK directory is not flushed yet: the horizon still lags.
     assert_eq!(lag(metric_names::COMPACTION_HORIZON_LAG), committed);
     shard.flush_pk_directory().unwrap();
+    eventually("the writer's report of the flush", || {
+        lag(metric_names::PK_DIRECTORY_LAG) == 0.0
+    });
+    // The worker's applies are journaled, not synced (5bq): they do not count yet.
+    assert_eq!(lag(metric_names::COMPACTION_HORIZON_LAG), committed);
+    // A compaction run syncs the journal before it reads the horizon (VG3).
+    shard.compact().unwrap();
     eventually("the horizon caught up", || {
         lag(metric_names::COMPACTION_HORIZON_LAG) == 0.0
+    });
+    // On reopen, what `vis` reads back is not counted as synced until a compaction run.
+    drop(shard);
+    let shard = telemetry.in_scope(|| h.open_real());
+    // One more commit, so the gauges come from the reopened writer: the worker and the PK
+    // directory both trail it by that one Seq.
+    append(&shard, "b", vec![doc("pk-new", "red")]).unwrap();
+    let now = shard.committed_seq() as f64;
+    eventually("the reopened writer's report", || {
+        lag(metric_names::VISIBILITY_LAG) == now - committed
+    });
+    assert_eq!(lag(metric_names::COMPACTION_HORIZON_LAG), now);
+    shard.compact().unwrap();
+    eventually("the horizon caught up after the reopen", || {
+        lag(metric_names::COMPACTION_HORIZON_LAG) == now - committed
     });
 }
 
@@ -1552,7 +1575,8 @@ fn the_shards_worker_resolves_pending_delete_jobs_without_waiting_between_them()
         block_on(submit_delete_job(&shard, &h.config, job, &red())).unwrap();
     }
     eventually("every job completes", || {
-        shard.pin().manifest().visibility.pending_jobs.is_empty()
+        let v = shard.pin().manifest().visibility.clone();
+        v.pending_jobs.is_empty() && (1..=8).all(|j| v.completed_jobs.contains(&j))
     });
     // A step that sees the next submission commit still waits: a few such, not one per job.
     let took = started.elapsed();

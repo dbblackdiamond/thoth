@@ -239,9 +239,9 @@ fn applied_in(vis: &fjall::Keyspace) -> Result<u64, Option<LogError>> {
     }
 }
 
-/// The applied Seq `vis` holds at open, durable since it was read back: a malformed one
-/// counts as 0 here, and the worker refuses it.
-pub(crate) fn durable_applied(vis: &fjall::Keyspace) -> Result<u64, LogError> {
+/// The applied Seq `vis` holds at open, not necessarily synced: a malformed one counts as 0
+/// here, and the worker refuses it.
+pub(crate) fn applied_at_open(vis: &fjall::Keyspace) -> Result<u64, LogError> {
     match applied_in(vis) {
         Ok(seq) => Ok(seq),
         Err(None) => Ok(0),
@@ -249,7 +249,7 @@ pub(crate) fn durable_applied(vis: &fjall::Keyspace) -> Result<u64, LogError> {
     }
 }
 
-/// Writes `overlay` and the applied Seq to the `vis` keyspace in one batch.
+/// Writes `overlay` and the applied Seq to the `vis` keyspace in one batch, journaled unsynced.
 fn vis_apply(
     shared: &Shared,
     overlay: &HashMap<Vec<u8>, Option<Current>>,
@@ -265,10 +265,11 @@ fn vis_apply(
     batch.insert(&shared.vis, APPLIED, applied.to_le_bytes().to_vec());
     batch.commit()?;
     shared.engine.note_batch();
-    shared.engine.db.persist(fjall::PersistMode::SyncData)?;
-    // Release: pairs with compaction's Acquire; it orders nothing else.
+    // Not synced here: a sync holds the journal every Shard's commits need (5bq). A crash may
+    // lose this apply, and recovery replays it (VG3); compaction syncs before it counts (CC2).
+    // Release: pairs with `sync_visibility`'s Acquire, after the commit.
     shared
-        .vis_durable
+        .vis_applied
         .fetch_max(applied, std::sync::atomic::Ordering::Release);
     Ok(())
 }

@@ -214,6 +214,8 @@ pub(crate) struct Shared {
     /// The Seq `vis` is durably applied through: compaction keeps every Put past it, which
     /// the worker's recovery replays (VG3).
     pub(crate) vis_durable: std::sync::atomic::AtomicU64,
+    /// The Seq `vis` is applied through, journaled but not yet synced (`sync_visibility`).
+    pub(crate) vis_applied: std::sync::atomic::AtomicU64,
     /// Held across each visibility worker step, so a Shard's workers take turns.
     pub(crate) visibility_turn: Mutex<()>,
     /// Committed Seq minus `visibility_seq`, and minus the compaction horizon (per `shard`).
@@ -245,6 +247,21 @@ impl Shared {
     pub(crate) fn compaction_horizon(&self) -> u64 {
         let vis = self.vis_durable.load(std::sync::atomic::Ordering::Acquire);
         self.pk.durable_seq().min(vis)
+    }
+
+    /// Syncs the Engine's journal if `vis` was applied past its durable Seq, and moves that Seq
+    /// up to what the sync covers. Compaction calls it before reading the horizon, so the
+    /// visibility worker's steps never sync the journal every Shard's commits wait on (5bq).
+    pub(crate) fn sync_visibility(&self) -> Result<(), LogError> {
+        use std::sync::atomic::Ordering;
+        // Acquire: pairs with the worker's Release after its batch commit.
+        let applied = self.vis_applied.load(Ordering::Acquire);
+        if applied > self.vis_durable.load(Ordering::Acquire) {
+            self.engine.db.persist(fjall::PersistMode::SyncData)?;
+            // Release: pairs with compaction's Acquire; it orders nothing else.
+            self.vis_durable.fetch_max(applied, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Sets the visibility lag gauges against `committed_seq`, and moves the ingest throttle:
@@ -703,6 +720,7 @@ impl Shard {
             }
             None => (None, None),
         };
+        let vis_applied = crate::visibility::applied_at_open(&slot.keyspaces.vis)?;
         let shared = Arc::new(Shared {
             fs,
             paths,
@@ -718,7 +736,10 @@ impl Shard {
             ops,
             pk,
             vis: slot.keyspaces.vis.clone(),
-            vis_durable: crate::visibility::durable_applied(&slot.keyspaces.vis)?.into(),
+            // What `vis` reads back may sit unsynced in the journal (a killed process, or a
+            // reopen in this one): it counts only once `sync_visibility` has synced it.
+            vis_durable: 0.into(),
+            vis_applied: vis_applied.into(),
             visibility_turn: Mutex::default(),
             visibility_lag: metrics.visibility_lag.clone(),
             throttle: throttle::Throttle::new(&config, &metrics),
