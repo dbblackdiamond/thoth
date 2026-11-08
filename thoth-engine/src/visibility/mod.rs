@@ -239,9 +239,9 @@ fn applied_in(vis: &fjall::Keyspace) -> Result<u64, Option<LogError>> {
     }
 }
 
-/// The applied Seq `vis` holds at open, durable since it was read back: a malformed one
-/// counts as 0 here, and the worker refuses it.
-pub(crate) fn durable_applied(vis: &fjall::Keyspace) -> Result<u64, LogError> {
+/// The applied Seq `vis` holds at open, not necessarily synced: a malformed one counts as 0
+/// here, and the worker refuses it.
+pub(crate) fn applied_at_open(vis: &fjall::Keyspace) -> Result<u64, LogError> {
     match applied_in(vis) {
         Ok(seq) => Ok(seq),
         Err(None) => Ok(0),
