@@ -121,7 +121,9 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
   leak shows once it outgrows the untouched reserve, and the cap above bounds it meanwhile. Growth
   is the least-squares slope, against ticks (settle ticks all share the final document count), of
   the upper envelope (the peak in each eighth of the ticks), so a sawtooth with level peaks
-  passes. The LRU caches fill to their budgets by design and are judged by their cap only;
+  passes. The memtable pool must also have grown at its lower envelope (the trough in each eighth),
+  so a transient spike under its budget, a flush held behind a PK-directory compaction (1da), is
+  not growth; a leak lifts the troughs too. The LRU caches fill to their budgets by design and are judged by their cap only;
 - the median per-tick `get` p99 over the last quarter of the documents ingested (settle ticks
   included) is at most `criteria.max_get_p99_growth` times that over the second quarter, or
   `criteria.get_p99_floor_s` if that is higher, so growth within sub-millisecond latencies
@@ -206,8 +208,10 @@ bytes go, as rates over the tick:
   it can exceed resident memory.
 - `cpu_total_cores` (`getrusage`) and `cpu_<group>_cores` per thread group, by thread name:
   `log`, `seal`, `compaction`, `visibility`, `derived`, `fjall`, the harness's `writer`,
-  `reader`, `searcher` and `trainer`, and `other`. A thread's time leaves its group when it
-  exits.
+  `reader`, `searcher` and `trainer`, and `other`. A thread's time stays with its group when it
+  exits: what it used since the last tick is the process total not covered by the other threads,
+  split among the threads that exited (a thread born and gone between two ticks is unseen, so the
+  groups can sum to a little under `cpu_total_cores`).
 - `disk_read_bytes_per_s` and `disk_write_bytes_per_s`: the process's device I/O, page-cache
   hits excluded (`proc_pid_rusage` v2, `/proc/self/io`).
 - `fs_read_<group>_bytes_per_s` and `fs_write_<group>_bytes_per_s`: bytes each thread group read

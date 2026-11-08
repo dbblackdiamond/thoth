@@ -51,6 +51,28 @@ fn a_busy_thread_s_cpu_is_charged_to_its_group_and_to_the_process() {
     assert!(during.heap_in_use_bytes > 0, "{during:?}");
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_short_lived_thread_s_cpu_stays_with_its_group_after_it_exits() {
+    let before = usage().group_cpu_seconds[group("reader")];
+    std::thread::Builder::new()
+        .name("soak-reader-0".into())
+        .spawn(|| {
+            usage(); // seen alive, with little CPU
+            let t = std::time::Instant::now();
+            let mut x = 1u64;
+            while t.elapsed().as_secs_f64() < 0.4 {
+                x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    // The thread is gone; its unsampled CPU is credited from the process total.
+    let after = usage().group_cpu_seconds[group("reader")];
+    assert!(after - before >= 0.05, "{before} -> {after}");
+}
+
 #[test]
 fn fs_bytes_are_charged_to_the_thread_group_that_moved_them() {
     let dir = tempfile::tempdir().unwrap();

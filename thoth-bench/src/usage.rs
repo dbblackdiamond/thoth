@@ -92,8 +92,8 @@ pub fn group_of(name: &str) -> usize {
 pub struct Usage {
     /// User and system CPU seconds of the process since it started.
     pub cpu_seconds: f64,
-    /// User and system CPU seconds of each group's live threads, in [`GROUPS`] order. A thread's
-    /// time leaves its group when the thread exits.
+    /// User and system CPU seconds of each group's threads, in [`GROUPS`] order, those that
+    /// exited included (see [`reconcile`]).
     pub group_cpu_seconds: [f64; GROUPS.len()],
     /// Bytes the process read from and wrote to storage devices, page-cache hits excluded.
     pub disk_read_bytes: u64,
@@ -114,12 +114,53 @@ pub fn usage() -> Usage {
             u.cpu_seconds = secs(r.ru_utime) + secs(r.ru_stime);
         }
     }
-    sample(&mut u);
+    let mut threads = Vec::new();
+    sample(&mut u, &mut threads);
+    reconcile(&mut u, &threads);
     u
 }
 
+/// Threads seen alive, as `(id, group, CPU seconds)`, and CPU credited to the groups of threads
+/// that have since exited.
+#[derive(Default)]
+struct Exited {
+    seen: std::collections::HashMap<u64, (usize, f64)>,
+    carry: [f64; GROUPS.len()],
+}
+
+static EXITED: std::sync::Mutex<Option<Exited>> = std::sync::Mutex::new(None);
+
+/// Keeps the CPU of exited threads in their groups (5gu): a thread that is gone takes its time
+/// out of the live sums, and derived build threads live only one build. What a thread used up
+/// to its last sighting stays with its group; the process total not covered by the live threads
+/// and what is already credited went to the threads that exited since the last call, split
+/// evenly among them. shortcut: a thread born and gone between two calls is never seen, its time
+/// stays unattributed (the groups sum to under `cpu_seconds`); sample faster if it matters.
+fn reconcile(u: &mut Usage, threads: &[(u64, usize, f64)]) {
+    let mut guard = EXITED.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.get_or_insert_with(Exited::default);
+    let gone: Vec<(usize, f64)> = (st.seen.iter())
+        .filter(|(id, _)| !threads.iter().any(|t| t.0 == **id))
+        .map(|(_, v)| *v)
+        .collect();
+    st.seen = threads.iter().map(|&(id, g, c)| (id, (g, c))).collect();
+    for &(g, c) in &gone {
+        st.carry[g] += c;
+    }
+    let live_and_credited = u.group_cpu_seconds.iter().sum::<f64>() + st.carry.iter().sum::<f64>();
+    if !gone.is_empty() {
+        let share = (u.cpu_seconds - live_and_credited).max(0.0) / gone.len() as f64;
+        for &(g, _) in &gone {
+            st.carry[g] += share;
+        }
+    }
+    for (g, c) in st.carry.iter().enumerate() {
+        u.group_cpu_seconds[g] += c;
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn sample(u: &mut Usage) {
+fn sample(u: &mut Usage, threads: &mut Vec<(u64, usize, f64)>) {
     use libc::{c_int, proc_pidinfo, proc_threadinfo, PROC_PIDTHREADINFO};
     const PROC_PIDLISTTHREADS: c_int = 6;
     let pid = std::process::id() as c_int;
@@ -156,7 +197,9 @@ fn sample(u: &mut Usage) {
                 .collect();
             let group = group_of(std::str::from_utf8(&name).unwrap_or(""));
             // Nanoseconds, unlike rusage_info's Mach ticks.
-            u.group_cpu_seconds[group] += (t.pth_user_time + t.pth_system_time) as f64 * 1e-9;
+            let secs = (t.pth_user_time + t.pth_system_time) as f64 * 1e-9;
+            u.group_cpu_seconds[group] += secs;
+            threads.push((id, group, secs));
         }
     }
     // SAFETY: flavor RUSAGE_INFO_V2 writes one rusage_info_v2.
@@ -179,7 +222,7 @@ fn sample(u: &mut Usage) {
 }
 
 #[cfg(target_os = "linux")]
-fn sample(u: &mut Usage) {
+fn sample(u: &mut Usage, threads: &mut Vec<(u64, usize, f64)>) {
     // SAFETY: sysconf only reads a constant.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     for task in std::fs::read_dir("/proc/self/task")
@@ -207,8 +250,11 @@ fn sample(u: &mut Usage) {
             .ok()
             .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
             .filter(|&ns| ns > 0);
-        u.group_cpu_seconds[group_of(&stat[open + 1..close])] +=
-            ns.map_or(ticks as f64 / hz, |ns| ns as f64 * 1e-9);
+        let group = group_of(&stat[open + 1..close]);
+        let secs = ns.map_or(ticks as f64 / hz, |ns| ns as f64 * 1e-9);
+        u.group_cpu_seconds[group] += secs;
+        let tid = task.file_name().to_str().and_then(|t| t.parse().ok());
+        threads.extend(tid.map(|tid| (tid, group, secs)));
     }
     for line in std::fs::read_to_string("/proc/self/io")
         .unwrap_or_default()
@@ -230,7 +276,7 @@ fn sample(u: &mut Usage) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn sample(_: &mut Usage) {}
+fn sample(_: &mut Usage, _: &mut Vec<(u64, usize, f64)>) {}
 
 /// Bytes read and appended, and syncs (file and directory), through a [`CountingFs`], per
 /// thread group in [`GROUPS`] order, and the derived group's bytes per file kind in [`KINDS`]
