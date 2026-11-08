@@ -467,9 +467,9 @@ pub struct MemoryConfig {
     pub block_cache_bytes: u64,
     /// Pack block directory cache, one per Engine.
     pub block_dir_cache_bytes: u64,
-    /// Unblocked blocks' decoded frame tables (F12), one cache per Engine: a hit saves rerank
-    /// the table read, leaving one read per candidate. About 12 B per Put plus ~0.8 KiB per
-    /// block (P6).
+    /// Each Pack's decoded frame tables (F12), one entry per Pack, one cache per Engine,
+    /// admitted only into free room (nothing is evicted for them): a hit saves rerank the table
+    /// read, leaving one read per candidate. About 12 B per Put (P6).
     pub frame_table_cache_bytes: u64,
     /// Verified Projection indexes for positioned row reads, one cache per Engine.
     pub projection_cache_bytes: u64,
