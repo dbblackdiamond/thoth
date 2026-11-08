@@ -486,6 +486,11 @@ pub struct MemoryConfig {
     pub lexicon_cache_bytes: u64,
     /// ANN routing, codebooks and candidate buffers.
     pub ann_cache_bytes: u64,
+    /// Resident IVF lists (PQ codes and ordinals of whole Segments' lists files), one cache per
+    /// Engine, admitted only into free room (nothing is evicted for them): a probe of a resident
+    /// Segment reads no list from disk. About 68 B per entry, dead revisions included, so
+    /// about 7.2 GiB per 100M documents holds every list (ADR-0011).
+    pub ann_resident_bytes: u64,
     /// Working memory of one index builder or backfill worker.
     pub index_build_worker_bytes: u64,
     pub index_build_workers: u32,
@@ -509,7 +514,8 @@ impl Default for MemoryConfig {
             frame_table_cache_bytes: 16 * MIB,
             projection_cache_bytes: 16 * MIB,
             lexicon_cache_bytes: 64 * MIB,
-            ann_cache_bytes: 128 * MIB,
+            ann_cache_bytes: 96 * MIB,
+            ann_resident_bytes: 32 * MIB, // ~490k entries' lists at 68 B each
             index_build_worker_bytes: 80 * MIB,
             index_build_workers: 2,
             delete_worker_bytes: 32 * MIB,
@@ -531,6 +537,7 @@ pub enum Pool {
     ProjectionCache,
     LexiconCache,
     AnnCache,
+    AnnResident,
     IndexBuild,
     DeleteWorker,
     Query,
@@ -538,7 +545,7 @@ pub enum Pool {
 }
 
 impl Pool {
-    pub const ALL: [Pool; 13] = [
+    pub const ALL: [Pool; 14] = [
         Pool::Ingest,
         Pool::Memtable,
         Pool::OpCache,
@@ -548,6 +555,7 @@ impl Pool {
         Pool::ProjectionCache,
         Pool::LexiconCache,
         Pool::AnnCache,
+        Pool::AnnResident,
         Pool::IndexBuild,
         Pool::DeleteWorker,
         Pool::Query,
@@ -566,6 +574,7 @@ impl Pool {
             Pool::ProjectionCache => "projection_cache",
             Pool::LexiconCache => "lexicon_cache",
             Pool::AnnCache => "ann_cache",
+            Pool::AnnResident => "ann_resident",
             Pool::IndexBuild => "index_build",
             Pool::DeleteWorker => "delete_worker",
             Pool::Query => "query",
@@ -588,6 +597,7 @@ impl Pool {
             Pool::ProjectionCache => m.projection_cache_bytes,
             Pool::LexiconCache => m.lexicon_cache_bytes,
             Pool::AnnCache => m.ann_cache_bytes,
+            Pool::AnnResident => m.ann_resident_bytes,
             Pool::IndexBuild => m
                 .index_build_worker_bytes
                 .saturating_mul(m.index_build_workers as u64),
@@ -817,16 +827,6 @@ impl EngineConfig {
             },
         )?;
         require(
-            vec.training_sample_vectors >= vec.ivf_list_count,
-            "vector.training_sample_vectors",
-            || "must be at least vector.ivf_list_count".into(),
-        )?;
-        positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
-
-        let text = &self.text_index;
-        require(
-            text.bm25_k1.is_finite() && text.bm25_k1 >= 0.0,
-        require(
             (vec.ivf_list_count as usize..=limits::MAX_IVF_LISTS)
                 .contains(&(vec.max_ivf_lists as usize)),
             "vector.max_ivf_lists",
@@ -837,6 +837,16 @@ impl EngineConfig {
                 )
             },
         )?;
+        require(
+            vec.training_sample_vectors >= vec.ivf_list_count,
+            "vector.training_sample_vectors",
+            || "must be at least vector.ivf_list_count".into(),
+        )?;
+        positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
+
+        let text = &self.text_index;
+        require(
+            text.bm25_k1.is_finite() && text.bm25_k1 >= 0.0,
             "text_index.bm25_k1",
             || "must be finite and at least 0".into(),
         )?;
@@ -887,6 +897,7 @@ impl EngineConfig {
             (mem.projection_cache_bytes, "memory.projection_cache_bytes"),
             (mem.lexicon_cache_bytes, "memory.lexicon_cache_bytes"),
             (mem.ann_cache_bytes, "memory.ann_cache_bytes"),
+            (mem.ann_resident_bytes, "memory.ann_resident_bytes"),
             (
                 mem.index_build_worker_bytes,
                 "memory.index_build_worker_bytes",

@@ -22,6 +22,7 @@
 //! shortcut: query memory (lists read, heaps) is not reserved from `memory.query_bytes` yet
 //! (thoth-ng-ds2.32).
 use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUERY_SKIPPED};
+use crate::log::cache::{allocated, HeapBytes, Lru};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
@@ -30,8 +31,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
-    Codebook, DocKey, EntryShape, FileHeader, FormatError, IvfDirectory, IvfFooter, Metric,
-    PreparedQuery,
+    Codebook, DocKey, EntryShape, FileHeader, FormatError, IvfDirectory, IvfFooter, IvfList,
+    Metric, PreparedQuery,
 };
 
 /// What [`VectorIndex::search`] found.
@@ -467,7 +468,113 @@ fn exact_over(
     Ok(())
 }
 
-/// Reads one Segment's lists directory, checked against the Segment and the Codebook.
+/// One Segment's whole lists file, verified at load ([`IvfDirectory::decode_file`]) and kept
+/// in `memory.ann_resident_bytes` (P6: admitted into free room, never evicted for), so a probe
+/// of it reads nothing from disk and checks no CRC again (ADR-0011).
+pub struct ResidentLists {
+    bytes: Vec<u8>,
+    dir: IvfDirectory,
+    /// The heap of its key's path, charged here (the flat entry charge covers the `String`
+    /// itself).
+    key_bytes: u64,
+}
+
+/// What a resident lists entry costs beyond [`Lru::ENTRY_BYTES`]: its `String`-keyed slot
+/// and directory are 962 B by `size_of` (the cache unit test recomputes it), charged here.
+pub const RESIDENT_ENTRY_EXTRA: u64 = 160;
+
+impl HeapBytes for ResidentLists {
+    fn heap_bytes(&self) -> u64 {
+        allocated(self.bytes.capacity())
+            + allocated(self.dir.heap_bytes())
+            + self.key_bytes
+            + RESIDENT_ENTRY_EXTRA
+    }
+}
+
+/// Where a probe reads a Segment's lists from: the resident copy, or the file list by list.
+enum Source {
+    Resident(Arc<ResidentLists>),
+    File(Box<dyn crate::fs::FsFile>, IvfDirectory),
+}
+
+struct Lists {
+    source: Source,
+    path: PathBuf,
+}
+
+impl Lists {
+    /// The resident copy if cached; else, if the whole file fits the pool's free room, read
+    /// and verified whole and cached if it still fits; else opened for per-list reads (the SSD
+    /// path a Shard past the budget takes for the files it does not hold).
+    fn open(
+        d: &Definition,
+        s: &SegmentInfo,
+        rel: &str,
+        cb: &Codebook,
+        doc_keys: u64,
+    ) -> Result<Self, VectorError> {
+        let cache = &d.caches.resident_lists;
+        let key = (d.tag, rel.to_owned());
+        let path = d.files.root.join(rel);
+        if let Some(r) = cache.get(&key) {
+            return Ok(Self {
+                source: Source::Resident(r),
+                path,
+            });
+        }
+        let file = d.files.fs.open(&path)?;
+        let len = file.len();
+        let key_bytes = allocated(rel.len());
+        let about = len + 8 * u64::from(cb.nlist()) + key_bytes + Lru::<u8, Vec<u8>>::ENTRY_BYTES;
+        if cache.has_room(about) {
+            let mut bytes = vec![0u8; len as usize];
+            file.read_at(0, &mut bytes)?;
+            let dir = IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
+            check_lists(d, s, cb, doc_keys, &dir, &path)?;
+            let r = Arc::new(ResidentLists {
+                bytes,
+                dir,
+                key_bytes,
+            });
+            cache.put_if_room(key, Arc::clone(&r));
+            return Ok(Self {
+                source: Source::Resident(r),
+                path,
+            });
+        }
+        let dir = read_directory(&*file, &path)?;
+        check_lists(d, s, cb, doc_keys, &dir, &path)?;
+        Ok(Self {
+            source: Source::File(file, dir),
+            path,
+        })
+    }
+
+    fn dir(&self) -> &IvfDirectory {
+        match &self.source {
+            Source::Resident(r) => &r.dir,
+            Source::File(_, dir) => dir,
+        }
+    }
+
+    /// List `l`'s entries: from the resident copy, or read into `buf` and checked.
+    fn list<'a>(&'a self, l: u32, buf: &'a mut Vec<u8>) -> Result<IvfList<'a>, VectorError> {
+        match &self.source {
+            Source::Resident(r) => Ok(r.dir.verified_list(l, &r.bytes)),
+            Source::File(file, dir) => {
+                let (offset, len) = dir.list_span(l);
+                buf.resize(len, 0);
+                file.read_at(offset, buf)?;
+                dir.decode_list(l, buf)
+                    .map_err(|e| corrupt(self.path.clone(), e))
+            }
+        }
+    }
+}
+
+/// Reads one Segment's lists directory, checked against the Segment and the Codebook, for a
+/// merge's per-list reads.
 pub(super) fn open_lists(
     d: &Definition,
     s: &SegmentInfo,
@@ -477,6 +584,17 @@ pub(super) fn open_lists(
 ) -> Result<(Box<dyn crate::fs::FsFile>, IvfDirectory, PathBuf), VectorError> {
     let path = d.files.root.join(rel);
     let file = d.files.fs.open(&path)?;
+    let dir = read_directory(&*file, &path)?;
+    check_lists(d, s, cb, doc_keys, &dir, &path)?;
+    Ok((file, dir, path))
+}
+
+/// A lists file's directory from its header and tail.
+fn read_directory(
+    file: &dyn crate::fs::FsFile,
+    path: &std::path::Path,
+) -> Result<IvfDirectory, VectorError> {
+    let path = path.to_owned();
     let len = file.len();
     let short = |needed: u64| {
         corrupt(
@@ -502,7 +620,18 @@ pub(super) fn open_lists(
     file.read_at(len - tail_len, &mut tail)?;
     let mut head = [0u8; FileHeader::LEN];
     file.read_at(0, &mut head)?;
-    let dir = IvfDirectory::decode(&head, &tail, len).map_err(|e| corrupt(path.clone(), e))?;
+    IvfDirectory::decode(&head, &tail, len).map_err(|e| corrupt(path, e))
+}
+
+/// The directory names this Segment's lists of `cb` (V5).
+fn check_lists(
+    d: &Definition,
+    s: &SegmentInfo,
+    cb: &Codebook,
+    doc_keys: u64,
+    dir: &IvfDirectory,
+    path: &std::path::Path,
+) -> Result<(), VectorError> {
     let (h, f) = (&dir.header, &dir.footer);
     let mine = FileHeader {
         first_seq: s.first_seq,
@@ -520,11 +649,11 @@ pub(super) fn open_lists(
             }
     {
         return Err(corrupt(
-            path,
+            path.to_owned(),
             FormatError::Malformed("IVF lists of another Segment or Codebook"),
         ));
     }
-    Ok((file, dir, path))
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -541,18 +670,14 @@ fn probe(
 ) -> Result<(), VectorError> {
     let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
     let cb = &plan.cb;
-    let (file, dir, path) = open_lists(d, s, rel, cb, doc_keys)?;
-    let multi = dir.footer.entry_shape == EntryShape::Multi;
+    let lists = Lists::open(d, s, rel, cb, doc_keys)?;
+    let path = &lists.path;
+    let multi = lists.dir().footer.entry_shape == EntryShape::Multi;
     // A multi-entry file's admissible rows, `(ordinal, distance)`, offered once per document.
     let mut rows = Vec::new();
     let mut buf = Vec::new();
     for &l in probes {
-        let (offset, len) = dir.list_span(l);
-        buf.resize(len, 0);
-        file.read_at(offset, &mut buf)?;
-        let list = dir
-            .decode_list(l, &buf)
-            .map_err(|e| corrupt(path.clone(), e))?;
+        let list = lists.list(l, &mut buf)?;
         for (ordinal, _row, code) in list.entries() {
             if let Some((f, seen)) = only.as_mut() {
                 if !f.contains(ordinal) {
@@ -566,7 +691,7 @@ fn probe(
             }
             if u64::from(ordinal) >= doc_keys {
                 return Err(corrupt(
-                    path,
+                    path.clone(),
                     FormatError::Malformed("IVF ordinal beyond its Rowset"),
                 ));
             }

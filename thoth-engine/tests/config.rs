@@ -274,6 +274,9 @@ fn validation_rejects_each_kind_of_nonsense() {
             c.memory.lexicon_cache_bytes = 0
         }),
         ("memory.ann_cache_bytes", |c| c.memory.ann_cache_bytes = 0),
+        ("memory.ann_resident_bytes", |c| {
+            c.memory.ann_resident_bytes = 0
+        }),
         ("memory.index_build_worker_bytes", |c| {
             c.memory.index_build_worker_bytes = 0
         }),

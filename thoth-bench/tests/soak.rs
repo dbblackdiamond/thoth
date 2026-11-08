@@ -20,6 +20,7 @@ fn small_engine() -> EngineConfig {
     c.projection.poll_interval = Duration::from_millis(5);
     c.memory.memtable_bytes = 256 * 1024;
     c.vector.ivf_list_count = 8;
+    c.vector.max_ivf_lists = 8;
     c.vector.nprobe = 2;
     c.vector.training_sample_vectors = 200;
     c.validate().unwrap();

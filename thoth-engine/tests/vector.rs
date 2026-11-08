@@ -8,11 +8,12 @@ use common::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
+use thoth_engine::config::Pool;
 use thoth_engine::derived::{metric_names, Deriver, IndexBuildPool, SegmentIndexBuilder, Step};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{LogError, Shard};
 use thoth_engine::manifest::{CodebookInfo, ManifestDelta, ManifestError, SegmentIndex};
-use thoth_engine::telemetry::{Telemetry, POOL_BYTES};
+use thoth_engine::telemetry::{Telemetry, CACHE_HITS, CACHE_MISSES, POOL_BYTES};
 use thoth_engine::vector::{
     VectorDefinition, VectorError, VectorIndex, CODEBOOK_LOADS, PQ_SUBQUANTIZERS, QUERY_SKIPPED,
     SKIPPED,
@@ -433,6 +434,82 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
     let reopened = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     assert_eq!(reopened.codebook().unwrap().unwrap().version(), 2);
     assert!(until_idle(&mut deriver(&h, &shard, &reopened)).is_empty());
+}
+
+/// ADR-0011's C: a Segment's whole lists file is kept in `memory.ann_resident_bytes` once a
+/// search loads it, admitted into free room only; later probes of it read no list from disk
+/// and answer as the per-list reads do; files the manifest no longer names leave with the GC
+/// that removes them, and a pool too small for any file is never used.
+#[test]
+fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by_gc() {
+    let pool = |t: &Telemetry| t.snapshot().pool_bytes(Pool::AnnResident).unwrap_or(0);
+    let count = |t: &Telemetry, name: &str| {
+        t.snapshot()
+            .counter(name, &[("pool", "ann_resident")])
+            .unwrap_or(0)
+    };
+    let h = harness_with(vector_config(8, 8, 8));
+    let telemetry = Telemetry::new();
+    let (shard, model) = telemetry.in_scope(|| small_shard(&h, 400));
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let v1 = assert_lists_of(&shard, 1);
+    let live1 = live(&shard, &model);
+    let q = &model["doc-0003"];
+    assert_eq!(pool(&telemetry), 0, "nothing is loaded before a search");
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+    let resident = pool(&telemetry);
+    assert!(resident > 0 && resident <= h.config.memory.ann_resident_bytes);
+    assert_eq!(count(&telemetry, CACHE_MISSES), v1.len() as u64);
+    assert_eq!(count(&telemetry, CACHE_HITS), 0);
+    // Every Segment's file is charged at least its bytes.
+    let bytes: u64 = v1
+        .iter()
+        .map(|f| std::fs::metadata(h.root.join(f)).unwrap().len())
+        .sum();
+    assert!(
+        resident >= bytes,
+        "{resident} charged for {bytes} bytes of lists"
+    );
+    // Served from memory now: the same answer, no further load.
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+    assert_eq!(count(&telemetry, CACHE_MISSES), v1.len() as u64);
+    assert_eq!(count(&telemetry, CACHE_HITS), v1.len() as u64);
+    assert_eq!(pool(&telemetry), resident);
+    // A retrain rebuilds every Segment's lists under new names; GC removes the old files and
+    // frees their room, and the new files are loaded by the next search.
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.gc().unwrap();
+    assert_eq!(pool(&telemetry), 0, "v1's lists leave with their files");
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+    assert!(pool(&telemetry) > 0);
+    drop((index, d));
+    drop(shard);
+    assert_eq!(pool(&telemetry), 0, "a closed Shard releases its lists");
+
+    // A pool no file fits is never used, and searches answer alike from the files.
+    let mut tight = h.config.clone();
+    tight.memory.ann_resident_bytes = 1024;
+    let h = harness_with(tight);
+    let telemetry = Telemetry::new();
+    let (shard, model) = telemetry.in_scope(|| small_shard(&h, 400));
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let live = live(&shard, &model);
+    for _ in 0..2 {
+        assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
+    }
+    assert_eq!(pool(&telemetry), 0);
+    assert_eq!(count(&telemetry, CACHE_HITS), 0);
 }
 
 /// ADR-0011's C: a Codebook is trained with the list count the Shard's size schedules, a
