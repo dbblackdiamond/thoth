@@ -15,5 +15,6 @@ Not done: zstd. On soak-shaped documents (Zipfian text payload + 1024 f32), zstd
 
 - A sealing log may end in a footer, or part of one, after a crash between the footer and the rename; open accepts at most a footer's bytes past the last Batch and the next seal cuts them. Damage to the Batches cannot pass as such a tail, because the sealing log's Seqs must meet the active log's (M4).
 - The rename crosses directories. A filesystem may keep both names until both are synced; open then finds the Pack covering the sealing log's Seqs and removes the sealing name.
+- With no block headers, a single frame is found through the `.dir`: it also holds each unblocked block's frame table (F12, thoth-ng-i4l), so rerank reads a block's table, then the frame, instead of walking the block's frame headers one dependent read at a time.
 - A sealed Pack is ~3.5% larger than its LZ4 copy was (~0.2 KB/doc, ~1.5% of the 9ko footprint), until compaction rewrites it.
 - An active log whose header names another codec cannot be sealed in place: the seal refuses it, failing the writer. The format is not declared stable, so there is no migration.

@@ -133,11 +133,58 @@ proptest! {
         let _ = FileHeader::decode(&garbage, FileKind::Pack);
         let _ = SealFooter::decode(&garbage);
         let _ = BlockDirectory::decode(&garbage);
+        let _ = BlockDirectory::index_len(&garbage, garbage.len() as u64);
+        let _ = BlockDirectory::decode_index(&garbage, &garbage, garbage.len() as u64);
+        let _ = FrameSlot::decode_table(&garbage, crc32c::crc32c(&garbage));
         let _ = BlockHeader::decode(&garbage);
         let _ = decode_payload(&garbage);
         let _ = RowsetMap::decode(&garbage);
         let _ = FieldProjection::decode(&garbage);
         let _ = FieldDictionary::decode(&garbage);
+    }
+
+    #[test]
+    fn block_directories_round_trip_and_forged_indexes_never_panic(
+        blocks in prop::collection::vec(prop::collection::vec(any::<(u32, u32, u32)>(), 0..8), 0..8),
+        forged in bytes(256),
+        file_len in any::<u64>(),
+    ) {
+        let (mut frames, mut entries, mut tables) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, slots) in blocks.iter().enumerate() {
+            let slots: Vec<_> = slots
+                .iter()
+                .map(|&(seq_delta, offset, len)| FrameSlot { seq_delta, offset, len })
+                .collect();
+            frames.extend_from_slice(&slots);
+            entries.push(DirEntry {
+                first_put_seq: 1 + 10 * i as u64,
+                offset: 64 * i as u64,
+                frames_end: frames.len() as u32,
+                frames_crc: crc32c::crc32c(&FrameSlot::encode_table(&slots)),
+            });
+            tables.push(slots);
+        }
+        let header = FileHeader {
+            tenant_id: 1,
+            collection_id: 2,
+            origin_shard_id: 3,
+            pack_id: 4,
+            first_seq: 1,
+            block_codec: 0,
+        };
+        let dir = BlockDirectory { header, entries };
+        let bytes = dir.encode(&frames);
+        prop_assert_eq!(&BlockDirectory::decode(&bytes).unwrap(), &dir);
+        for (i, slots) in tables.iter().enumerate() {
+            let (at, n) = dir.frames_at(i);
+            let table = &bytes[at as usize..at as usize + n];
+            prop_assert_eq!(&FrameSlot::decode_table(table, dir.entries[i].frames_crc).unwrap(), slots);
+        }
+        // An index with a valid CRC reaches the content checks, whatever it holds.
+        let mut index = forged.clone();
+        index.extend_from_slice(&(forged.len() as u32 / 24).to_le_bytes());
+        index.extend_from_slice(&crc32c::crc32c(&index).to_le_bytes());
+        let _ = BlockDirectory::decode_index(&bytes, &index, file_len);
     }
 
     #[test]
