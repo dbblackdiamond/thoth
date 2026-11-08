@@ -1,6 +1,7 @@
 //! Training a Codebook from a sample: k-means for the coarse centroids, then k-means per
 //! subspace for the PQ centroids. Seeded, so the same sample and version train the same
 //! Codebook, whatever the threads.
+use std::collections::HashMap;
 use thoth_format::{l2_squared, Coarse, Pq, PQ_CENTROIDS};
 
 /// SplitMix64.
@@ -97,24 +98,43 @@ impl Rows {
     }
 }
 
-/// Fixed-size uniform sample of a stream of rows (Algorithm R).
-pub struct Reservoir {
-    pub capacity: usize,
-    pub rows: Rows,
-    pub seen: u64,
+/// A seeded uniform random order of `0..n`, drawn lazily (sparse Fisher-Yates): it holds one
+/// entry per draw at most, never `n`.
+pub struct Shuffle {
+    n: u64,
+    drawn: u64,
+    /// Positions at or past `drawn` whose value was swapped away from themselves.
+    moved: HashMap<u64, u64>,
 }
 
-impl Reservoir {
-    pub fn offer(&mut self, row: &[f32], rng: &mut Rng) {
-        self.seen += 1;
-        if self.rows.len() < self.capacity {
-            self.rows.push(row);
-            return;
+impl Shuffle {
+    pub fn new(n: u64) -> Self {
+        Self {
+            n,
+            drawn: 0,
+            moved: HashMap::new(),
         }
-        let j = rng.below(self.seen) as usize;
-        if j < self.capacity {
-            self.rows.set(j, row);
+    }
+
+    /// The next value of the order, `None` once all `n` are drawn.
+    pub fn draw(&mut self, rng: &mut Rng) -> Option<u64> {
+        let i = self.drawn;
+        if i == self.n {
+            return None;
         }
+        let j = i + rng.below(self.n - i);
+        let here = self.moved.remove(&i).unwrap_or(i);
+        let pick = if j == i {
+            here
+        } else {
+            self.moved.insert(j, here).unwrap_or(j)
+        };
+        self.drawn += 1;
+        Some(pick)
+    }
+
+    pub fn remaining(&self) -> u64 {
+        self.n - self.drawn
     }
 }
 
@@ -342,22 +362,21 @@ mod tests {
     }
 
     #[test]
-    fn a_reservoir_keeps_a_uniform_sample_of_fixed_size() {
+    fn a_shuffle_draws_each_value_once_in_a_uniform_order() {
         let mut rng = Rng::new(7);
-        let mut r = Reservoir {
-            capacity: 100,
-            rows: Rows::new(1),
-            seen: 0,
-        };
-        for i in 0..10_000 {
-            r.offer(&[i as f32], &mut rng);
-        }
-        assert_eq!((r.rows.len(), r.seen), (100, 10_000));
-        let late = (0..100).filter(|&i| r.rows.value(i, 0) >= 5000.0).count();
+        let mut s = Shuffle::new(10_000);
+        let first: Vec<u64> = (0..100).map(|_| s.draw(&mut rng).unwrap()).collect();
+        let late = first.iter().filter(|&&v| v >= 5000).count();
         assert!(
             (30..=70).contains(&late),
             "{late} of 100 from the second half"
         );
+        assert_eq!(s.remaining(), 9_900);
+        let mut all: Vec<u64> = first;
+        all.extend(std::iter::from_fn(|| s.draw(&mut rng)));
+        all.sort_unstable();
+        assert_eq!(all, (0..10_000).collect::<Vec<_>>());
+        assert!(s.moved.is_empty());
     }
 }
 

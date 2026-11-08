@@ -360,8 +360,9 @@ impl VectorIndex {
 
     /// Trains the next Codebook version from a uniform sample of up to
     /// `vector.training_sample_vectors` of the field's raw vectors of the definition's dims in
-    /// the pinned manifest's Segments, each Rowset entry's Put read from its Pack through the
-    /// block cache; vectors of other dims and non-finite ones are left out. Holds one
+    /// the pinned manifest's Segments' Rowset entries: entries are drawn first, then only
+    /// their Puts are read, each frame alone where its block is not cached; vectors of other
+    /// dims and non-finite ones are left out and drawn past. Holds one
     /// index-build worker's share while it runs, and runs k-means' assignment step on its own
     /// thread plus every indexing core free when k-means starts.
     pub fn train(&self, shard: &Shard, pool: &IndexBuildPool) -> Result<Codebook, VectorError> {
@@ -392,20 +393,48 @@ impl VectorIndex {
         // Above a lost Codebook's version too: versions only advance (V1).
         let version = m.codebook_version_floor(d.def.definition_id) + 1;
         let mut rng = kmeans::Rng::new(d.def.definition_id ^ version.rotate_left(32));
-        let mut sample = kmeans::Reservoir {
-            capacity,
-            rows: kmeans::Rows::new(dims),
-            seen: 0,
-        };
+        // Every Segment's Rowset entries, numbered in manifest order: `(end, Rowset)`.
+        let mut rowsets = Vec::with_capacity(m.segments.len());
+        let mut total = 0;
         for seg in &m.segments {
             let (rowset, doc_keys) = d.rowset(m, seg.rowset_id)?;
-            for o in 0..doc_keys as u32 {
-                if let Some(v) = search::canonical(d, &view, rowset.doc_key(o)?, SKIPPED)? {
-                    sample.offer(&v, &mut rng);
-                }
-            }
+            total += doc_keys;
+            rowsets.push((total, rowset));
         }
-        let have = sample.rows.len() as u64;
+        // The first `capacity` usable vectors in a seeded uniform order of the entries, read in
+        // batches of what is still missing, each sorted by entry and read frame by frame, so
+        // training reads about `capacity` Puts, not every one. An entry whose Put is gone or
+        // whose vector is unusable is skipped and the next batch draws past it (resampling).
+        let mut order = kmeans::Shuffle::new(total);
+        let mut sample = kmeans::Rows::new(dims);
+        while sample.len() < capacity && order.remaining() > 0 {
+            let want = (capacity - sample.len()) as u64;
+            let mut batch: Vec<u64> = (0..want.min(order.remaining()))
+                .filter_map(|_| order.draw(&mut rng))
+                .collect();
+            batch.sort_unstable();
+            let keys = batch
+                .into_iter()
+                .map(|p| {
+                    let s = rowsets.partition_point(|(end, _)| *end <= p);
+                    let start = s.checked_sub(1).map_or(0, |s| rowsets[s].0);
+                    rowsets[s].1.doc_key((p - start) as u32)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let def = d.def;
+            let read = view.read_frames(keys, move |key, put| {
+                let v = put
+                    .and_then(|p| canonical_vector(&p.vectors, &def, SKIPPED).map(Cow::into_owned));
+                (key, v)
+            });
+            let mut read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
+            // The readers return in any order: the rows' order is k-means' (V1).
+            read.sort_unstable_by_key(|(key, _)| *key);
+            read.iter()
+                .filter_map(|(_, v)| v.as_deref())
+                .for_each(|v| sample.push(v));
+        }
+        let have = sample.len() as u64;
         if have < nlist as u64 {
             return Err(VectorError::NotEnoughVectors {
                 have,
@@ -413,7 +442,7 @@ impl VectorIndex {
             });
         }
         let held = cores.try_take_up_to(max_threads - 1);
-        let (rows, iterations) = (&sample.rows, v.kmeans_iterations);
+        let (rows, iterations) = (&sample, v.kmeans_iterations);
         let threads = held.len() + 1;
         let centroids = kmeans::kmeans(rows, nlist, iterations, &mut rng, threads);
         let pq = kmeans::pq(rows, subq, iterations, &mut rng, threads);

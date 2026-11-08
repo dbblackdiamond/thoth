@@ -25,7 +25,6 @@ use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUE
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
-use std::borrow::Cow;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -171,21 +170,6 @@ struct Plan {
     nprobe: u32,
     widest: u32,
     done: usize,
-}
-
-/// `key`'s vector of the definition's dims from its canonical record, read through the pinned
-/// Packs and the block cache; `None` without one, or when no pinned Pack holds the Put any
-/// more (compacted away, so dead).
-pub(super) fn canonical(
-    d: &Definition,
-    view: &SearchView,
-    key: DocKey,
-    skipped: &'static str,
-) -> Result<Option<Vec<f32>>, VectorError> {
-    let Some(put) = view.read_put(key)? else {
-        return Ok(None);
-    };
-    Ok(canonical_vector(&put.vectors, &d.def, skipped).map(Cow::into_owned))
 }
 
 /// The `k` nearest live Revisions to `query` in the Segments of `view`, among the matches of

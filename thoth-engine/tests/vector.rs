@@ -1243,6 +1243,49 @@ fn vectors_of_other_dims_first_in_a_chunk_leave_the_rest_searchable() {
     assert!(snap.counter(SKIPPED, &[]).unwrap_or(0) >= 1);
 }
 
+/// Training draws its sample's entries first and reads only their Puts, each frame alone from
+/// a cold cache: its reads follow the sample size, not the Shard's Puts (thoth-ng-1wf). Reading
+/// every Put, as a reservoir did, took 9,168 reads here; this takes about 480.
+#[test]
+fn training_reads_about_its_sample_not_every_put() {
+    const SAMPLE: u64 = 64;
+    let mut c = vector_config(64, 8, 8);
+    c.vector.training_sample_vectors = SAMPLE as u32;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let (shard, model) = small_shard(&h, 3000);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    drop((index, shard));
+    // Reopened through a counter, so no block, frame or `.dir` is cached.
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let shard = h.open(fault.clone());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let m = shard.pin().manifest().clone();
+    let files = (m.packs.len() + m.segments.len()) as u64;
+    let before = fault.op_count(OpKind::ReadAt);
+    let cb = index
+        .train(&shard, &IndexBuildPool::new(&h.config))
+        .unwrap();
+    let reads = fault.op_count(OpKind::ReadAt) - before;
+    // Per sampled Put its frame table and frame; per Pack its `.dir`, per Segment its Rowset.
+    assert!(
+        reads <= 8 * SAMPLE + 4 * files,
+        "{reads} reads, {files} files"
+    );
+    index.install(&shard, cb).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    assert_lists_of(&shard, 1);
+    for pk in ["doc-0003", "doc-1500", "doc-2999"] {
+        let r = search(&shard, &index, &model[pk], 5);
+        assert_eq!(r.exact_segments, 0);
+        assert_eq!(
+            r.hits[0].0,
+            shard.get(pk.as_bytes()).unwrap().unwrap().doc_key
+        );
+    }
+}
+
 #[test]
 fn training_samples_only_vectors_of_the_definitions_dims() {
     let h = harness_with(vector_config(64, 8, 8));
