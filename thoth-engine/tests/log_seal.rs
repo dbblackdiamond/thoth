@@ -379,11 +379,14 @@ fn the_active_log_seals_by_age_and_an_empty_log_never_seals() {
         (p.first_seq, p.last_seq, p.min_put_seq, p.max_put_seq),
         (1, 3, 2, 2)
     );
+    // The seal is counted once the sealing log's removal is durable, after the Pack is listed.
+    eventually("the seal counted", || {
+        telemetry
+            .snapshot()
+            .counter(thoth_engine::log::metric_names::SEALS, &[])
+            == Some(1)
+    });
     let snap = telemetry.snapshot();
-    assert_eq!(
-        snap.counter(thoth_engine::log::metric_names::SEALS, &[]),
-        Some(1)
-    );
     assert_eq!(
         snap.gauge(
             thoth_engine::log::metric_names::ACTIVE_BYTES,
