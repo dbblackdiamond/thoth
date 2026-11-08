@@ -343,7 +343,16 @@ impl Report {
                 continue;
             }
             let points: Vec<_> = half.iter().map(|s| s.pools[i] as f64).collect();
-            if let Some(g) = growth(&points) {
+            // The memtables' peaks spike while a PK-directory compaction holds a flush (1da, 2jp);
+            // a transient under the budget is no leak. A leak lifts the floor too, so judge the
+            // lower envelope as well: the pool grew only if both did. shortcut: a leak in the
+            // peaks alone is left to the budget cap above.
+            let low = || growth(&points.iter().map(|p| -p).collect::<Vec<_>>()).map(|g| -g);
+            let g = match Pool::ALL[i] {
+                Pool::Memtable => growth(&points).zip(low()).map(|(u, l)| u.min(l)),
+                _ => growth(&points),
+            };
+            if let Some(g) = g {
                 if g > frac * budget as f64 {
                     out.push(format!(
                         "pool {} grew {g:.0} bytes over the last {ticks} ticks",
