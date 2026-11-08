@@ -173,7 +173,7 @@ Run the gate at each budget, in release mode, on an empty data directory:
 
 ```bash
 cargo build --release -p thoth-bench
-for budget in gate-512m default gate-4g; do
+for budget in gate-512m default gate-4g gate-16g; do
   ./target/release/thoth-bench \
     --config thoth-bench/config/$budget.yaml \
     --workload soak \

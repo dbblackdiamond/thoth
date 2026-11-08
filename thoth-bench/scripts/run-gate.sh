@@ -25,7 +25,7 @@ run() {
   echo "$(date '+%F %T') $name: $verdict"
 }
 
-for budget in gate-512m default gate-4g; do
+for budget in gate-512m default gate-4g gate-16g; do
   run "budget-$budget" "$budget" 1 "$docs"
 done
 for shards in 1 2 4 8; do
