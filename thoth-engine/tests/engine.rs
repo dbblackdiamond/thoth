@@ -620,7 +620,8 @@ type Model = Vec<(String, Vec<u8>)>;
 
 /// Puts a new pk per Batch, with a payload naming `tag`, until the Shard has `packs` Packs, so
 /// reads touch every Pack. Tags of one length lay two Shards' Packs out byte for byte alike, so
-/// their blocks share offsets too.
+/// their blocks share offsets too. Each Batch waits for its seal, so a slow seal never lets the
+/// loop overshoot into one more Pack than asked.
 fn fill_packs(shard: &Shard, tag: &str, packs: usize) -> Model {
     let mut model = Vec::new();
     let mut i = 0;
@@ -628,6 +629,7 @@ fn fill_packs(shard: &Shard, tag: &str, packs: usize) -> Model {
         let pk = format!("pk-{i}");
         let payload = format!("{tag} {i} ").repeat(1 + i % 7).into_bytes();
         append(shard, &format!("op-{i}"), vec![put(&pk, &payload)]).unwrap();
+        shard.settle_seals().unwrap();
         model.push((pk, payload));
         i += 1;
     }
