@@ -339,6 +339,7 @@ impl Compactor {
             *runs > 0
         });
         // Before the pin: the pin then lists every job the visibility directory has consumed.
+        self.shared.sync_visibility()?;
         let horizon = self.shared.compaction_horizon();
         let pin = self.pin();
         let Some(inputs) = self.select(&mut state, pin.manifest(), horizon)? else {
@@ -360,6 +361,7 @@ impl Compactor {
     /// `pk_directory_seq`, or the run is refused.
     pub fn compact_packs(&self, pack_ids: &[u64]) -> Result<CompactionOutcome, LogError> {
         let mut state = self.lock_run();
+        self.shared.sync_visibility()?;
         let horizon = self.shared.compaction_horizon();
         let pin = self.pin();
         let m = pin.manifest();
