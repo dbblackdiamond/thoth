@@ -961,9 +961,10 @@ impl Shard {
         self.shared.publish(delta)
     }
 
-    /// Waits until every background seal started before the call has published its Pack. For
-    /// tests and tools; a failed seal fails the writer and is returned. A rotation the writer
-    /// starts in the same pass, after a Batch committed alongside, may be sealing afterwards.
+    /// Waits until every background seal started before the call has published its Pack, and
+    /// first starts the rotation that is due (a recovered log already past its seal size, or an
+    /// aged one), so no seal is left to start behind the reply. For tests and tools; a failed
+    /// seal fails the writer and is returned. Batches committed after the call may rotate again.
     #[doc(hidden)]
     pub fn settle_seals(&self) -> Result<(), LogError> {
         let (reply, rx) = mpsc::sync_channel(1);

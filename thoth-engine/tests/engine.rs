@@ -112,6 +112,32 @@ fn shards_of_one_engine_never_exceed_the_ingest_byte_budget_combined() {
     assert_eq!(telemetry.snapshot().pool_bytes(Pool::Ingest), Some(0));
 }
 
+/// The writer releases a group's ingest bytes and backlog units before it acknowledges, so a
+/// client woken by its ack never reads the pool as still held (thoth-ng-gud: it used to drop
+/// them after the acks, and a joined appender could read 40 MiB held).
+#[test]
+fn an_acknowledged_batch_has_already_released_its_ingest_bytes() {
+    let m = multi(small_config());
+    let telemetry = Telemetry::new();
+    let engine = telemetry.in_scope(|| m.engine());
+    let shard = Arc::new(telemetry.in_scope(|| m.shard(&engine, Arc::new(RealFs), 0)));
+    // The race window is nanoseconds wide, so this is a guard that fails rarely on the old
+    // order, not a proof; the 40 MiB test above is the one that caught it.
+    for i in 0..100 {
+        let threads: Vec<_> = (0..4)
+            .map(|j| spawn_append(&shard, format!("op-{i}-{j}"), vec![put("k", &[1u8; 4096])]))
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        assert_eq!(
+            telemetry.snapshot().pool_bytes(Pool::Ingest),
+            Some(0),
+            "round {i}"
+        );
+    }
+}
+
 #[test]
 fn the_shared_backlog_serves_shards_first_come_first_served() {
     let mut config = small_config();
