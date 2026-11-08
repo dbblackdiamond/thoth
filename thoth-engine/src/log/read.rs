@@ -1,7 +1,8 @@
 //! Point reads of one Revision by DocKey: the manifest's Seq ranges pick a Pack, its block
 //! directory picks a block, and one block is read, verified and decompressed through the block
-//! cache (`get` and rerank read only the Put's frame of an unblocked Pack: [`table_frame`]). A
-//! DocKey in the active log is found through the active log's sparse frame index.
+//! cache (`get` and rerank read only the Put's frame of a block with a frame table:
+//! [`table_frame`]). A DocKey in the active log is found through the active log's sparse frame
+//! index.
 use super::active::{inconsistent, read_header};
 use super::cache::{allocated, HeapBytes, Lru};
 use super::frames::{FrameReader, ReadError};
@@ -16,7 +17,9 @@ use crate::telemetry::POOL_BYTES;
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::Arc;
-use thoth_format::limits::{BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES};
+use thoth_format::limits::{
+    BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, MAX_BLOCK_BYTES, MAX_FRAME_BYTES,
+};
 use thoth_format::{
     whole_frames, BlockDirectory, BlockHeader, DocKey, FieldIndex, FormatError, FrameSlot,
     InlineVector, LogRecord, PayloadEncoding, RecordBody,
@@ -65,10 +68,10 @@ impl PackDirectory {
         start as usize..entries[i].frames_end as usize
     }
 
-    /// Whether block `i` has a frame table: an unblocked Pack's, unless a Put of it overflowed
-    /// a slot.
+    /// Whether block `i` has a frame table: an unblocked Pack's or a blocked Pack's raw block,
+    /// unless a Put of it overflowed a slot.
     fn has_frames(&self, i: usize) -> bool {
-        self.layout == Layout::Frames && self.dir.frames_at(i).1 > 0
+        self.dir.frames_at(i).1 > 0
     }
 }
 
@@ -276,8 +279,8 @@ impl Shared {
         self.read_pinned(manifest, doc_key, false)
     }
 
-    /// [`Self::read_put_in`] for one of many scattered Puts (rerank): from an unblocked Pack
-    /// whose block the cache does not hold, only the Put's frame is read ([`table_frame`]) and
+    /// [`Self::read_put_in`] for one of many scattered Puts (rerank): from a block with a frame
+    /// table that the cache does not hold, only the Put's frame is read ([`table_frame`]) and
     /// cached on its own, keyed by its Seq with the top bit set, so it never names a block.
     pub(crate) fn read_frame_in(
         &self,
@@ -316,7 +319,8 @@ impl Shared {
     }
 
     /// A Pack's frame at `seq` read straight from disk, `None` if the Pack does not hold it.
-    /// `frame`: only the frame from an unblocked Pack, as [`Self::read_frame_in`] but uncached.
+    /// `frame`: only the frame where its block has a table, as [`Self::read_frame_in`] but
+    /// uncached.
     fn read_from_pack_uncached(
         &self,
         pack_id: u64,
@@ -557,8 +561,8 @@ fn read_table(
     Ok(FrameSlot::decode_table(&table, dir.dir.entries[i].frames_crc).ok())
 }
 
-/// The frame at `seq` in block `i` of an unblocked Pack, read alone (F12): the block's verified
-/// frame table `slots` names the frame's offset and length, and the frame is read whole and
+/// The frame at `seq` in block `i`, read alone (F12): the block's verified frame table `slots`
+/// names the frame's offset and length, and the frame is read whole and
 /// checked against both its CRCs and its Seq. `None` on anything else (a table lacking the Seq,
 /// a slot outside what the block read keeps, a frame failing a check), for the caller to read
 /// the whole block, which answers as a block read always has: the frame, `None` if the block
@@ -577,11 +581,21 @@ fn table_frame(
         return Ok(None);
     };
     let (off, len) = (u64::from(slot.offset), u64::from(slot.len));
-    // What read_block keeps: whole frames within the target max before `until`, or the
-    // oversized frame the block starts with.
     let span = until.saturating_sub(entry.offset);
-    let kept = off + len <= span.min(BLOCK_TARGET_MAX_BYTES as u64)
-        || off == 0 && len <= span.min((FRAME_HEADER_BYTES + MAX_FRAME_BYTES) as u64);
+    let kept = match dir.layout {
+        // What read_block keeps: whole frames within the target max before `until`, or the
+        // oversized frame the block starts with.
+        Layout::Frames => {
+            off + len <= span.min(BLOCK_TARGET_MAX_BYTES as u64)
+                || off == 0 && len <= span.min((FRAME_HEADER_BYTES + MAX_FRAME_BYTES) as u64)
+        }
+        // A raw block (only those have tables): its stored bytes after its header, before
+        // `until`.
+        Layout::Blocks(_) => {
+            let head = BlockHeader::LEN as u64;
+            off >= head && off + len <= span.min(head + MAX_BLOCK_BYTES as u64)
+        }
+    };
     if !kept {
         return Ok(None);
     }

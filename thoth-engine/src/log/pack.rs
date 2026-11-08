@@ -465,7 +465,13 @@ pub(crate) fn decompress(
     (raw.len() == raw_len).then_some(raw)
 }
 
-/// Compressed bytes if the codec shrinks `raw`, else `None` (store raw).
+/// A block is stored compressed only if that saves at least 1/`MIN_SAVING` of it: raw, its
+/// frames can be read alone (F12). lz4 saves 7% of the soak's blocks and 4% of Cohere wiki's,
+/// almost all of it in the text; text alone saves 26-33% (thoth-ng-dcg).
+const MIN_SAVING: usize = 8;
+
+/// Compressed bytes if the codec shrinks `raw` by at least 1/[`MIN_SAVING`], else `None`
+/// (store raw).
 fn compress(config: &PackConfig, raw: &[u8]) -> Result<Option<Vec<u8>>, LogError> {
     let out = match config.block_codec {
         BlockCodec::None => return Ok(None),
@@ -474,7 +480,7 @@ fn compress(config: &PackConfig, raw: &[u8]) -> Result<Option<Vec<u8>>, LogError
             zstd::bulk::compress(raw, config.zstd_level).map_err(crate::fs::FsError::Io)?
         }
     };
-    Ok((out.len() < raw.len()).then_some(out))
+    Ok((out.len() + raw.len() / MIN_SAVING < raw.len()).then_some(out))
 }
 
 /// Bytes a compressed copy of `n` raw bytes may take, whatever the codec.
@@ -601,7 +607,8 @@ pub(crate) fn read_dir(file: &dyn FsFile, path: &Path) -> Result<BlockDirectory,
 
 /// Writes one blocked Pack: compaction's. Blocks: one closes once it reaches
 /// `block_target_min_bytes`, and a frame that would push it past `block_target_max_bytes`
-/// starts a new one, so an oversized record sits alone.
+/// starts a new one, so an oversized record sits alone. A block stored raw gets a frame table,
+/// so gets and rerank read its frames alone (F12).
 pub(crate) struct PackBuilder<'a> {
     config: &'a PackConfig,
     header: FileHeader,
@@ -609,6 +616,7 @@ pub(crate) struct PackBuilder<'a> {
     path: PathBuf,
     block: Vec<u8>,
     block_first_put: u64,
+    table: Table,
     entries: Vec<DirEntry>,
     footer: SealFooter,
     /// Most bytes held at once by the builder's buffers.
@@ -640,6 +648,7 @@ impl<'a> PackBuilder<'a> {
             // `working_bytes` bounds it.
             block: Vec::with_capacity(config.block_target_max_bytes as usize),
             block_first_put: NO_PUT_SEQ,
+            table: Table::new(create_dir(fs, segments, &header)?),
             entries: Vec::new(),
             footer: empty_footer(header.first_seq),
             peak: 0,
@@ -668,14 +677,24 @@ impl<'a> PackBuilder<'a> {
             self.flush()?;
         }
         let put_seq = count(&mut self.footer, seq, kind);
+        // A raw block's frames follow its header: slots count from the header (F12).
+        let head = BlockHeader::LEN as u64;
         if frame.len() as u64 > max {
             // An oversized record is its own block, written straight from the reader's buffer so
             // it is held once. shortcut: stored raw; compress it once ds2.13 streams blocks.
             self.report(0);
+            if put_seq != NO_PUT_SEQ {
+                self.table.add(0, head, frame.len() as u64);
+            }
             return self.emit(frame, put_seq, None);
         }
         if self.block_first_put == NO_PUT_SEQ {
             self.block_first_put = put_seq;
+        }
+        if put_seq != NO_PUT_SEQ {
+            let at = head + self.block.len() as u64;
+            self.table
+                .add(put_seq - self.block_first_put, at, frame.len() as u64);
         }
         self.block.extend_from_slice(frame);
         if self.block.len() as u64 >= self.config.block_target_min_bytes {
@@ -709,13 +728,11 @@ impl<'a> PackBuilder<'a> {
         let header = BlockHeader::new(first_put_seq, 0, raw.len() as u32, stored)
             .map_err(|e| corrupt(&self.path, self.out.len(), e))?;
         if first_put_seq != NO_PUT_SEQ {
-            // A blocked block is read whole: no frame table.
-            self.entries.push(DirEntry {
-                first_put_seq,
-                offset: self.out.len(),
-                frames_end: 0,
-                frames_crc: 0,
-            });
+            // A compressed block is read whole: no frame table.
+            let raw = compressed.is_none();
+            let at = self.out.len();
+            self.table
+                .close(&mut self.entries, first_put_seq, at, raw)?;
         }
         self.out.append(&header.encode())?;
         self.out.append(stored)?;
@@ -740,9 +757,7 @@ impl<'a> PackBuilder<'a> {
         let bytes = out.len();
         drop(out);
         fs.crash_point(points[0])?;
-        let segments = self.path.parent().expect("a Pack is in segments");
-        let dir = create_dir(fs, segments, &self.header)?;
-        finish_dir(fs, dir, &self.entries, points[1])?;
+        finish_dir(fs, self.table.dir, &self.entries, points[1])?;
         Ok(Built {
             info: info(&self.header, &footer, bytes),
             peak: self.peak,
@@ -771,15 +786,12 @@ struct FrameBlocks {
     min: u64,
     max: u64,
     footer: SealFooter,
-    dir: Box<dyn FsFile>,
+    table: Table,
     entries: Vec<DirEntry>,
-    /// The open block's offset, bytes, first Put and Put frames; `fits` until one of its Puts
-    /// overflows a slot's fields, which leaves the block without a table (read whole).
+    /// The open block's offset, bytes and first Put.
     start: u64,
     len: u64,
     first_put: u64,
-    slots: Vec<FrameSlot>,
-    fits: bool,
 }
 
 impl FrameBlocks {
@@ -795,17 +807,8 @@ impl FrameBlocks {
             self.first_put = put_seq;
         }
         if put_seq != NO_PUT_SEQ {
-            let slot = (|| {
-                Some(FrameSlot {
-                    seq_delta: u32::try_from(put_seq - self.first_put).ok()?,
-                    offset: u32::try_from(offset - self.start).ok()?,
-                    len: u32::try_from(len).ok()?,
-                })
-            })();
-            match slot {
-                Some(s) => self.slots.push(s),
-                None => self.fits = false,
-            }
+            let at = offset - self.start;
+            self.table.add(put_seq - self.first_put, at, len);
         }
         self.len += len;
         // An oversized frame closes the block it starts, so it sits alone.
@@ -820,23 +823,74 @@ impl FrameBlocks {
             return Ok(());
         }
         if self.first_put != NO_PUT_SEQ {
-            let start = self.entries.last().map_or(0, |e| e.frames_end);
-            let end = u32::try_from(self.slots.len())
-                .ok()
-                .and_then(|n| start.checked_add(n))
-                .filter(|_| self.fits);
-            let table = end.map_or_else(Vec::new, |_| FrameSlot::encode_table(&self.slots));
-            self.dir.append(&table)?;
-            self.entries.push(DirEntry {
-                first_put_seq: self.first_put,
-                offset: self.start,
-                frames_end: end.unwrap_or(start),
-                frames_crc: crc32c::crc32c(&table),
-            });
+            let (first_put, start) = (self.first_put, self.start);
+            self.table
+                .close(&mut self.entries, first_put, start, true)?;
         }
         self.footer.block_count += 1;
-        (self.len, self.first_put, self.fits) = (0, NO_PUT_SEQ, true);
+        (self.len, self.first_put) = (0, NO_PUT_SEQ);
+        Ok(())
+    }
+}
+
+/// The open block's frame table (F12), appended to the staged `.dir` as its block closes, so a
+/// writer holds one block's slots.
+struct Table {
+    dir: Box<dyn FsFile>,
+    slots: Vec<FrameSlot>,
+    /// Until one of the block's Puts overflows a slot's fields, which leaves the block without
+    /// a table (read whole).
+    fits: bool,
+}
+
+impl Table {
+    fn new(dir: Box<dyn FsFile>) -> Self {
+        Self {
+            dir,
+            slots: Vec::new(),
+            fits: true,
+        }
+    }
+
+    /// A Put frame of the open block: its put_seq less the block's first, offset and length.
+    fn add(&mut self, seq_delta: u64, offset: u64, len: u64) {
+        let slot = (|| {
+            Some(FrameSlot {
+                seq_delta: u32::try_from(seq_delta).ok()?,
+                offset: u32::try_from(offset).ok()?,
+                len: u32::try_from(len).ok()?,
+            })
+        })();
+        match slot {
+            Some(s) => self.slots.push(s),
+            None => self.fits = false,
+        }
+    }
+
+    /// Lists the block at `offset` led by `first_put` in `entries`, with its table if `keep`
+    /// and every slot fits, and starts the next block's.
+    fn close(
+        &mut self,
+        entries: &mut Vec<DirEntry>,
+        first_put: u64,
+        offset: u64,
+        keep: bool,
+    ) -> Result<(), LogError> {
+        let start = entries.last().map_or(0, |e| e.frames_end);
+        let end = u32::try_from(self.slots.len())
+            .ok()
+            .and_then(|n| start.checked_add(n))
+            .filter(|_| self.fits && keep);
+        let table = end.map_or_else(Vec::new, |_| FrameSlot::encode_table(&self.slots));
+        self.dir.append(&table)?;
+        entries.push(DirEntry {
+            first_put_seq: first_put,
+            offset,
+            frames_end: end.unwrap_or(start),
+            frames_crc: crc32c::crc32c(&table),
+        });
         self.slots.clear();
+        self.fits = true;
         Ok(())
     }
 }
@@ -869,13 +923,11 @@ pub(crate) fn seal(
         min: config.block_target_min_bytes,
         max: config.block_target_max_bytes,
         footer: empty_footer(header.first_seq),
-        dir: create_dir(fs, segments, header)?,
+        table: Table::new(create_dir(fs, segments, header)?),
         entries: Vec::new(),
         start: 0,
         len: 0,
         first_put: NO_PUT_SEQ,
-        slots: Vec::new(),
-        fits: true,
     };
     let chunk = config.block_target_max_bytes as usize;
     let mut reader = FrameReader::new(&*log, FileHeader::LEN as u64, committed_len, chunk);
@@ -902,7 +954,7 @@ pub(crate) fn seal(
     log.append(&footer.encode())?;
     log.sync_data()?;
     fs.crash_point("seal.pack_synced")?;
-    finish_dir(fs, blocks.dir, &blocks.entries, "seal.dir_synced")?;
+    finish_dir(fs, blocks.table.dir, &blocks.entries, "seal.dir_synced")?;
     install(fs, segments, header.pack_id, "dir")?;
     fs.crash_point("seal.dir_renamed")?;
     // The Pack's id is below the active log's, where open lists Packs and refuses one without

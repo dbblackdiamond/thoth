@@ -548,3 +548,105 @@ fn a_cold_get_reads_only_its_frame_and_answers_as_block_reads_do() {
         "whole blocks were read"
     );
 }
+
+/// Compaction stores a block raw unless lz4 saves 1/8 of it, and a raw block has a frame table
+/// (F12, thoth-ng-dcg): a cold get of its Put reads the frame alone, as from an unblocked Pack,
+/// while a compressed block is read whole. Gets answer as before the compaction, and as block
+/// reads do with every table damaged.
+#[test]
+fn a_cold_get_of_a_compacted_raw_block_reads_only_its_frame() {
+    let mut config = sealing_config();
+    (
+        config.pack.block_target_min_bytes,
+        config.pack.block_target_max_bytes,
+    ) = (8 << 10, 32 << 10);
+    config.log.seal_size_bytes = 64 << 10;
+    config.compaction.small_pack_max_bytes = 64 << 10;
+    config.validate().unwrap();
+    let h = harness_with(config);
+    let shard = h.open_real();
+    let mut model = Vec::new();
+    let mut x = 7u64;
+    // Incompressible payloads, then ones lz4 shrinks to almost nothing.
+    while shard.packs().len() < 4 {
+        let n = model.len();
+        let pk = format!("doc-{n}");
+        let random = shard.packs().len() < 2;
+        let payload: Vec<u8> = match random {
+            true => (0..400)
+                .map(|_| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (x >> 56) as u8
+                })
+                .collect(),
+            false => vec![b'a'; 400],
+        };
+        append(
+            &shard,
+            &format!("op-{pk}"),
+            vec![put_vec(&pk, &payload, 1.0)],
+        )
+        .unwrap();
+        model.push((pk, random));
+    }
+    shard.settle_seals().unwrap();
+    let before: Vec<Revision> = model
+        .iter()
+        .map(|(pk, _)| get(&shard, pk).unwrap())
+        .collect();
+    flush_for_compaction(&shard, &h.config);
+    let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    shard.compact_packs(&inputs).unwrap();
+    assert!(shard.packs().iter().all(|p| !inputs.contains(&p.pack_id)));
+    let last_sealed = shard.packs().last().unwrap().last_seq;
+    drop(shard);
+
+    let fs = Arc::new(ReadCountingFs::default());
+    let shard = h.open(fs.clone());
+    let segments = h.segments();
+    let (mut frames, mut blocks) = (0, 0);
+    for ((pk, random), want) in model.iter().zip(&before) {
+        let bytes = fs.bytes_read_under(&segments);
+        assert_eq!(&get(&shard, pk).unwrap(), want, "{pk}");
+        let bytes = fs.bytes_read_under(&segments) - bytes;
+        if want.doc_key.put_seq > last_sealed || bytes == 0 {
+            continue;
+        }
+        // A frame of ~0.5 KiB, a table, or a Pack's first `.dir`; else a whole 8-32 KiB block.
+        if *random && bytes < 4 << 10 {
+            frames += 1;
+        } else if !*random && bytes >= 1 << 10 {
+            blocks += 1;
+        }
+    }
+    assert!(
+        frames > 10,
+        "{frames} raw-block gets read their frame alone"
+    );
+    assert!(blocks > 0, "{blocks} compressed blocks were read whole");
+    drop(shard);
+
+    // Every table fails its CRC: each get reads its block, and answers the same.
+    for entry in std::fs::read_dir(h.segments()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|x| x != "dir") {
+            continue;
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let dir = thoth_format::BlockDirectory::decode(&bytes).unwrap();
+        let mut start = 0;
+        for e in &dir.entries {
+            if e.frames_end > start {
+                bytes[thoth_format::FileHeader::LEN + 12 * start as usize] ^= 1;
+            }
+            start = e.frames_end;
+        }
+        std::fs::write(&path, bytes).unwrap();
+    }
+    let shard = h.open_real();
+    for ((pk, _), want) in model.iter().zip(&before) {
+        assert_eq!(&get(&shard, pk).unwrap(), want, "{pk}: block reads");
+    }
+}

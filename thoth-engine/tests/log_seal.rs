@@ -223,12 +223,33 @@ fn check_blocked_pack(h: &Harness, pack_id: u64, codec: BlockCodec) -> Vec<LogRe
             .filter(|b| b.header.first_put_seq != NO_PUT_SEQ)
             .count()
     );
-    assert!(
-        dir.entries
-            .iter()
-            .all(|e| (e.frames_end, e.frames_crc) == (0, 0)),
-        "a blocked block is read whole: no frame table"
-    );
+    // A compressed block is read whole: no frame table. A raw one's table names exactly its
+    // Puts' frames, counted from the block header (F12).
+    let bytes = std::fs::read(h.segments().join(format!("doc-{pack_id:06}.dir"))).unwrap();
+    for (i, e) in dir.entries.iter().enumerate() {
+        let block = blocks.iter().find(|b| b.offset == e.offset).unwrap();
+        let (at, n) = dir.frames_at(i);
+        let table = FrameSlot::decode_table(&bytes[at as usize..][..n], e.frames_crc).unwrap();
+        if block.header.compressed_len < block.header.uncompressed_len {
+            assert!(table.is_empty(), "block {i} is compressed: {table:?}");
+            continue;
+        }
+        let mut want = Vec::new();
+        let mut offset = BlockHeader::LEN as u32;
+        for r in &block.records {
+            let mut frame = Vec::new();
+            r.encode(&mut frame).unwrap();
+            if is_put(r) {
+                want.push(FrameSlot {
+                    seq_delta: (r.seq - e.first_put_seq) as u32,
+                    offset,
+                    len: frame.len() as u32,
+                });
+            }
+            offset += frame.len() as u32;
+        }
+        assert_eq!(table, want, "block {i} is raw");
+    }
     for seq in puts {
         let entry = dir.locate(seq).expect("every Put is located");
         let block = blocks.iter().find(|b| b.offset == entry.offset).unwrap();

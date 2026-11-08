@@ -7,7 +7,8 @@
 //! `SEARCHERS` runs that many searching
 //! threads at once, each over every query, as the soak's searchers do). Each pass also prints
 //! resident memory and the allocator's heap in use, and on glibc its free bytes and arenas
-//! (thoth-ng-dxd).
+//! (thoth-ng-dxd), then, given `DOCS` (the docs built), the bytes and reads of `GETS` (default 1000) random gets. `COMPACT=1` on
+//! `build` compacts every Pack once indexed, so searches read compacted Packs (thoth-ng-dcg).
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use thoth_engine::derived::{Deriver, SegmentIndexBuilder, Step};
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
 use thoth_engine::vector::{VectorDefinition, VectorIndex};
+use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
 use thoth_format::{encode_payload, InlineVector, Metric, Put, RecordBody};
 
 const DIMS: usize = 1024;
@@ -156,6 +158,13 @@ fn build(dir: &Path, docs: u64) {
     let codebook = index.train(&shard, &shard.index_build_pool()).unwrap();
     index.install(&shard, codebook).unwrap();
     while !matches!(d.step().unwrap(), Step::Idle) {}
+    if std::env::var("COMPACT").is_ok_and(|c| c == "1") {
+        shard.flush_pk_directory().unwrap();
+        let mut w = VisibilityWorker::new(&shard, None, EngineConfig::default()).unwrap();
+        while w.step(&shard).unwrap() != VisibilityStep::Idle {}
+        let ids: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+        println!("{:?}", shard.compact_packs(&ids).unwrap());
+    }
     println!("built {docs} docs in {} Packs", shard.packs().len());
 }
 
@@ -207,6 +216,29 @@ fn search(dir: &Path, queries: usize, delay: Duration) {
         );
         memory(pass);
     }
+    let Ok(docs) = std::env::var("DOCS").map(|d| d.parse::<u64>().unwrap()) else {
+        return;
+    };
+    let gets: u64 = std::env::var("GETS").map_or(1000, |s| s.parse().unwrap());
+    let (b0, r0) = (BYTES.load(Relaxed), READS.load(Relaxed));
+    std::thread::scope(|s| {
+        let get = || {
+            for i in 0..gets {
+                let d = thoth_bench::dataset::splitmix(i) % docs;
+                assert!(shard
+                    .get(format!("doc-{d:010}").as_bytes())
+                    .unwrap()
+                    .is_some());
+            }
+        };
+        let t = std::thread::Builder::new().name("searcher-get".into());
+        t.spawn_scoped(s, get).unwrap().join().unwrap();
+    });
+    println!(
+        "gets: {:.0} B and {:.2} reads of Packs per get",
+        (BYTES.load(Relaxed) - b0) as f64 / gets as f64,
+        (READS.load(Relaxed) - r0) as f64 / gets as f64,
+    );
 }
 
 /// Resident memory and the allocator's heap in use; on glibc also its free bytes (held by its
