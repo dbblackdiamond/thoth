@@ -2095,26 +2095,27 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
     }
 }
 
-/// The frame table cache (`memory.frame_table_cache_bytes`): once a search has read a Pack's
-/// tables, a later search's frame reads in that Pack skip them, one read per candidate; with a
-/// pool too small to hold a Pack's tables, they are served but never cached, so each frame read
-/// reads them again. Answers agree.
+/// The frame table cache (`memory.frame_table_cache_bytes`) admits a Pack's tables only into
+/// free room, evicting nothing. A pool that holds every Pack's tables converges to one read per
+/// candidate; one that holds about one Pack's keeps what it admitted, and its other misses read
+/// their block's table then the frame, two reads; one too small for any is never used. Answers
+/// agree.
 #[test]
 fn cached_frame_tables_leave_one_read_per_candidate() {
+    use thoth_engine::config::Pool;
     let docs: Vec<(String, Vec<f32>)> = clustered(&mut Rng(7), 400, 8, 0.4)
         .into_iter()
         .enumerate()
         .map(|(i, v)| (format!("doc-{i:04}"), v))
         .collect();
-    let queries = clustered(&mut Rng(8), 2, 8, 0.4);
+    let queries = clustered(&mut Rng(8), 3, 8, 0.4);
     let mut answers = Vec::new();
-    for table_cache in [16 << 20, 1] {
+    for pool in ["all", "one", "none"] {
         let mut c = vector_config(8, 8, 2);
         // About 30 Puts per block, so two searches share blocks.
         (c.pack.block_target_min_bytes, c.pack.block_target_max_bytes) = (64 << 10, 256 << 10);
-        c.memory.frame_table_cache_bytes = table_cache;
         c.validate().unwrap();
-        let h = harness_with(c);
+        let mut h = harness_with(c);
         let shard = h.open_real();
         ingest(&h, &shard, &docs);
         let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -2123,22 +2124,61 @@ fn cached_frame_tables_leave_one_read_per_candidate() {
         train_and_install(&h, &shard, &index);
         until_idle(&mut d);
         drop((d, index, shard));
+        // Each Pack's tables: 12 B per Put and the entry's flat charge, rounded up.
+        let charges: Vec<u64> = std::fs::read_dir(h.segments())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "dir"))
+            .map(|p| {
+                let dir = thoth_format::BlockDirectory::decode(&std::fs::read(p).unwrap());
+                let puts = dir.unwrap().entries.last().map_or(0, |e| e.frames_end);
+                12 * u64::from(puts) + 1024
+            })
+            .collect();
+        let max = *charges.iter().max().unwrap();
+        assert!(2 * max < charges.iter().sum(), "{charges:?}");
+        h.config.memory.frame_table_cache_bytes = match pool {
+            "all" => 16 << 20,
+            "one" => max + 64,
+            _ => 1,
+        };
+        let telemetry = Telemetry::new();
         let fs = Arc::new(ReadCountingFs::default());
-        let shard = h.open(fs.clone());
+        let shard = telemetry.in_scope(|| h.open(fs.clone()));
         let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
-        let a = index.search(&shard.search_view(), &queries[0], 10).unwrap();
-        let reads = [fs.reads("pack"), fs.reads("dir")];
-        let b = index.search(&shard.search_view(), &queries[1], 10).unwrap();
-        let (frames, tables) = (fs.reads("pack") - reads[0], fs.reads("dir") - reads[1]);
-        assert!(frames > 0, "the second search reads new candidates");
-        if table_cache == 1 {
-            assert_eq!(tables, frames, "each frame read reads its table");
-        } else {
-            assert!(tables < frames / 2, "{tables} table reads, {frames} frames");
+        let cached = || {
+            telemetry
+                .snapshot()
+                .pool_bytes(Pool::FrameTableCache)
+                .unwrap()
+        };
+        let mut hits = vec![index.search(&shard.search_view(), &queries[0], 10).unwrap()];
+        let mut held = cached();
+        for q in &queries[1..] {
+            let reads = [fs.reads("pack"), fs.reads("dir")];
+            hits.push(index.search(&shard.search_view(), q, 10).unwrap());
+            let (frames, tables) = (fs.reads("pack") - reads[0], fs.reads("dir") - reads[1]);
+            // At most one table read (the block's, or the Pack's when admitted) per frame read.
+            assert!(
+                tables <= frames,
+                "{pool}: {tables} table reads, {frames} frames"
+            );
+            match pool {
+                "all" => assert!(tables <= charges.len() as u64, "{pool}: {tables}"),
+                "none" => assert_eq!(tables, frames, "{pool}"),
+                _ => {}
+            }
+            let now = cached();
+            assert!(now >= held, "{pool}: a cached Pack's tables were evicted");
+            assert!(now <= h.config.memory.frame_table_cache_bytes);
+            held = now;
         }
-        answers.push((a, b));
+        if pool == "one" {
+            assert!(held > 0, "a Pack's tables were admitted");
+        }
+        answers.push(hits);
     }
-    assert_eq!(answers[0], answers[1]);
+    assert!(answers.windows(2).all(|w| w[0] == w[1]));
 }
 
 /// A view pinned before a compaction reranks candidates in its inputs from disk, never through

@@ -13,6 +13,7 @@ use crate::config::{EngineConfig, Pool};
 use crate::fs::FsFile;
 use crate::manifest::Manifest;
 use crate::telemetry::POOL_BYTES;
+use std::mem::size_of;
 use std::path::Path;
 use std::sync::Arc;
 use thoth_format::limits::{BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES};
@@ -383,8 +384,9 @@ impl Shared {
             let found = match cached {
                 Some(b) => Some(b),
                 None => {
-                    // A miss reads the Pack's every table; a damaged one is not cached, and
-                    // the block's own table is read alone.
+                    // A miss reads the Pack's every table only if they fit the pool's free
+                    // room, and caches them without evicting anything; else, or if one is
+                    // damaged, the block's own table is read alone and nothing is cached.
                     let slots = match caches.frame_tables.get(&key) {
                         Some(t) => Some((t, dir.slots(i))),
                         None => {
@@ -393,10 +395,17 @@ impl Shared {
                                 .get_or_load(&(self.cache_tag, pack_id | DIR_HANDLE), || {
                                     Ok::<_, LogError>(fs.open(&dir_path)?)
                                 })?;
-                            match read_tables(&**dir_file, &dir)? {
+                            let total = dir.dir.entries.last().map_or(0, |e| e.frames_end);
+                            let charge = allocated(total as usize * size_of::<FrameSlot>())
+                                + Lru::<(u64, u64), Vec<FrameSlot>>::ENTRY_BYTES;
+                            let whole = match caches.frame_tables.has_room(charge) {
+                                true => read_tables(&**dir_file, &dir)?,
+                                false => None,
+                            };
+                            match whole {
                                 Some(t) => {
                                     let t = Arc::new(t);
-                                    caches.frame_tables.put(key, Arc::clone(&t));
+                                    caches.frame_tables.put_if_room(key, Arc::clone(&t));
                                     Some((t, dir.slots(i)))
                                 }
                                 None => read_table(&**dir_file, &dir, i)?.map(|s| {
