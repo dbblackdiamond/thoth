@@ -8,11 +8,12 @@ use common::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
+use thoth_engine::config::Pool;
 use thoth_engine::derived::{metric_names, Deriver, IndexBuildPool, SegmentIndexBuilder, Step};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{LogError, Shard};
 use thoth_engine::manifest::{CodebookInfo, ManifestDelta, ManifestError, SegmentIndex};
-use thoth_engine::telemetry::{Telemetry, POOL_BYTES};
+use thoth_engine::telemetry::{Telemetry, CACHE_HITS, CACHE_MISSES, POOL_BYTES};
 use thoth_engine::vector::{
     VectorDefinition, VectorError, VectorIndex, CODEBOOK_LOADS, PQ_SUBQUANTIZERS, QUERY_SKIPPED,
     SKIPPED,
@@ -42,6 +43,7 @@ fn vector_config(fan_in: u32, nlist: u32, nprobe: u32) -> EngineConfig {
     c.log.seal_size_bytes = 256 * 1024;
     c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
     c.vector.ivf_list_count = nlist;
+    c.vector.max_ivf_lists = nlist;
     c.vector.nprobe = nprobe;
     c.vector.training_sample_vectors = 4096;
     c.vector.kmeans_iterations = 10;
@@ -432,6 +434,195 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
     let reopened = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     assert_eq!(reopened.codebook().unwrap().unwrap().version(), 2);
     assert!(until_idle(&mut deriver(&h, &shard, &reopened)).is_empty());
+}
+
+/// ADR-0011's C: a Segment's whole lists file is kept in `memory.ann_resident_bytes` once a
+/// search loads it, admitted into free room only; later probes of it read no list from disk
+/// and answer as the per-list reads do; files the manifest no longer names leave with the GC
+/// that removes them, and a pool too small for any file is never used.
+#[test]
+fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by_gc() {
+    let pool = |t: &Telemetry| t.snapshot().pool_bytes(Pool::AnnResident).unwrap_or(0);
+    let count = |t: &Telemetry, name: &str| {
+        t.snapshot()
+            .counter(name, &[("pool", "ann_resident")])
+            .unwrap_or(0)
+    };
+    let h = harness_with(vector_config(8, 8, 8));
+    let telemetry = Telemetry::new();
+    let (shard, model) = telemetry.in_scope(|| small_shard(&h, 400));
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let v1 = assert_lists_of(&shard, 1);
+    let live1 = live(&shard, &model);
+    let q = &model["doc-0003"];
+    assert_eq!(pool(&telemetry), 0, "nothing is loaded before a search");
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+    let resident = pool(&telemetry);
+    assert!(resident > 0 && resident <= h.config.memory.ann_resident_bytes);
+    assert_eq!(count(&telemetry, CACHE_MISSES), v1.len() as u64);
+    assert_eq!(count(&telemetry, CACHE_HITS), 0);
+    // Every Segment's file is charged at least its bytes.
+    let bytes: u64 = v1
+        .iter()
+        .map(|f| std::fs::metadata(h.root.join(f)).unwrap().len())
+        .sum();
+    assert!(
+        resident >= bytes,
+        "{resident} charged for {bytes} bytes of lists"
+    );
+    // Served from memory now: the same answer, no further load.
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+    assert_eq!(count(&telemetry, CACHE_MISSES), v1.len() as u64);
+    assert_eq!(count(&telemetry, CACHE_HITS), v1.len() as u64);
+    assert_eq!(pool(&telemetry), resident);
+    // A retrain rebuilds every Segment's lists under new names; GC removes the old files and
+    // frees their room, and the new files are loaded by the next search.
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.publish(ManifestDelta::default()).unwrap();
+    shard.gc().unwrap();
+    assert_eq!(pool(&telemetry), 0, "v1's lists leave with their files");
+    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+    assert!(pool(&telemetry) > 0);
+    drop((index, d));
+    drop(shard);
+    assert_eq!(pool(&telemetry), 0, "a closed Shard releases its lists");
+
+    // A pool no file fits is never used, and searches answer alike from the files.
+    let mut tight = h.config.clone();
+    tight.memory.ann_resident_bytes = 1024;
+    let h = harness_with(tight);
+    let telemetry = Telemetry::new();
+    let (shard, model) = telemetry.in_scope(|| small_shard(&h, 400));
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let live = live(&shard, &model);
+    for _ in 0..2 {
+        assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
+    }
+    assert_eq!(pool(&telemetry), 0);
+    assert_eq!(count(&telemetry, CACHE_HITS), 0);
+}
+
+/// ADR-0011's C: a query's probed lists are dealt to the caller and the Engine's rerank
+/// readers; whatever their number, the answer is the one thread's (the heaps keep the smallest
+/// by distance, then DocKey), and equals brute force where every list is probed.
+#[test]
+fn probes_over_the_readers_answer_as_one_thread_does() {
+    let mut c = vector_config(8, 8, 2);
+    c.cpu.max_searching_cores = 1;
+    let mut h = harness_with(c);
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let queries: Vec<&Vec<f32>> = model.values().step_by(17).collect();
+    let few = |shard: &Shard, index: &VectorIndex| -> Vec<Vec<(DocKey, f32)>> {
+        queries
+            .iter()
+            .map(|q| search(shard, index, q, 7).hits)
+            .collect()
+    };
+    let live = live(&shard, &model);
+    let two_shares = few(&shard, &index);
+    drop((index, d));
+    drop(shard);
+    // Reopened with eight readers: nine shares deal the same lists differently.
+    h.config.cpu.max_searching_cores = 8;
+    let shard = h.open_real();
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    assert_eq!(few(&shard, &index), two_shares);
+    // Every list probed, a deep rerank: brute force on any number of shares.
+    let mut all = h.config.clone();
+    all.vector.nprobe = 8;
+    all.vector.rerank_factor = 50;
+    let wide = VectorIndex::open(&shard, vdef(DEF, VEC), &all).unwrap();
+    for q in &queries {
+        assert_eq!(search(&shard, &wide, q, 7).hits, brute_force(&live, q, 7));
+    }
+}
+
+/// ADR-0011's C: a Codebook is trained with the list count the Shard's size schedules, a
+/// retrain is due once the Shard has quadrupled past it, and the next training doubles the
+/// lists, up to the cap; search matches brute force through the change.
+#[test]
+fn training_follows_the_list_count_schedule_and_a_retrain_is_due_once_the_shard_quadruples() {
+    let mut c = vector_config(8, 2, 2);
+    c.vector.max_ivf_lists = 8;
+    c.vector.training_sample_vectors = 64;
+    let h = harness_with(c);
+    // 10 entries: sqrt is 3, so the floor of 2 lists.
+    let (shard, mut model) = small_shard(&h, 10);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    assert!(
+        !index.retrain_due().unwrap(),
+        "nothing installed: the first training is the caller's"
+    );
+    let cb = index
+        .train(&shard, &IndexBuildPool::new(&h.config))
+        .unwrap();
+    assert_eq!(cb.nlist(), 2);
+    index.install(&shard, cb).unwrap();
+    until_idle(&mut d);
+    assert!(!index.retrain_due().unwrap());
+    // 50 entries: sqrt is 7, so 4 lists; 70: 8, the cap.
+    let mut rng = Rng(11);
+    for (n, want) in [(50, 4), (70, 8), (200, 8)] {
+        let more: Vec<(String, Vec<f32>)> = clustered(&mut rng, n - model.len(), 8, 0.4)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (format!("more-{n}-{i:04}"), v))
+            .collect();
+        ingest(&h, &shard, &more);
+        model.extend(more);
+        until_idle(&mut d);
+        let entries: u64 = shard
+            .pin()
+            .manifest()
+            .rowsets
+            .iter()
+            .map(|r| r.doc_keys)
+            .sum();
+        assert_eq!(entries, n as u64);
+        let installed = index.codebook().unwrap().unwrap().nlist();
+        assert_eq!(
+            index.retrain_due().unwrap(),
+            installed < want,
+            "{n} entries"
+        );
+        if installed < want {
+            let cb = index
+                .train(&shard, &IndexBuildPool::new(&h.config))
+                .unwrap();
+            assert_eq!(cb.nlist(), want, "{n} entries");
+            index.install(&shard, cb).unwrap();
+            assert!(!index.retrain_due().unwrap());
+            let live = live(&shard, &model);
+            let q = &model["doc-0003"];
+            // Probed with the older Codebook until rebuilt, then the new one: exact either way
+            // at nprobe = nlist and this rerank depth.
+            let mut all = h.config.clone();
+            all.vector.nprobe = want;
+            all.vector.rerank_factor = 50;
+            let wide = VectorIndex::open(&shard, vdef(DEF, VEC), &all).unwrap();
+            assert_eq!(search(&shard, &wide, q, 5).hits, brute_force(&live, q, 5));
+            until_idle(&mut d);
+            assert_eq!(search(&shard, &wide, q, 5).hits, brute_force(&live, q, 5));
+        }
+    }
+    assert_eq!(index.codebook().unwrap().unwrap().nlist(), 8);
 }
 
 /// thoth-ng-r46: an SQ8 Codebook (the layout before PQ) keeps building and serving SQ8 lists
@@ -876,6 +1067,7 @@ fn training_respects_the_budgets_and_installs_refuse_what_does_not_advance_or_fi
     // More lists than vectors.
     let mut many = h.config.clone();
     many.vector.ivf_list_count = 100;
+    many.vector.max_ivf_lists = 100;
     let sparse = VectorIndex::open(&shard, vdef(DEF, VEC), &many).unwrap();
     assert!(matches!(
         sparse.train(&shard, &pool),
@@ -2038,6 +2230,7 @@ fn training_reads_invalid_rows_from_the_canonical_record_when_no_chunk_has_our_d
     assert_eq!(shard.pin().manifest().projections.len(), 1);
     let mut need = h.config.clone();
     need.vector.ivf_list_count = 40;
+    need.vector.max_ivf_lists = 40;
     need.vector.nprobe = 40;
     need.vector.training_sample_vectors = 40;
     let exact = VectorIndex::open(&shard, vdef(DEF, VEC), &need).unwrap();
@@ -2050,6 +2243,7 @@ fn training_reads_invalid_rows_from_the_canonical_record_when_no_chunk_has_our_d
         40
     );
     need.vector.ivf_list_count = 41;
+    need.vector.max_ivf_lists = 41;
     need.vector.training_sample_vectors = 41;
     let more = VectorIndex::open(&shard, vdef(DEF, VEC), &need).unwrap();
     assert!(matches!(

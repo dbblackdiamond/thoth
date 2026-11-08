@@ -129,6 +129,10 @@ pub(crate) struct Caches {
     /// Vector Index definitions' Codebooks, keyed by `(cache tag, definition id, version)`:
     /// `memory.ann_cache_bytes`.
     pub codebooks: Lru<(u64, u64, u64), thoth_format::Codebook>,
+    /// Whole IVF lists files verified at load, keyed by `(cache tag, lists path)`, admitted
+    /// into free room only and released when GC drops the file or the Shard closes:
+    /// `memory.ann_resident_bytes` (ADR-0011).
+    pub resident_lists: Lru<(u64, String), crate::vector::ResidentLists>,
     /// Each visibility run file's put_seqs, keyed by `(cache tag, run id)`:
     /// `memory.query_bytes`.
     pub exclusions: Lru<(u64, u64), super::view::Excluded>,
@@ -173,6 +177,11 @@ impl Caches {
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
             )
             .counted(Pool::AnnCache),
+            resident_lists: Lru::new(
+                config.memory.ann_resident_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnResident.name()),
+            )
+            .counted(Pool::AnnResident),
             exclusions: Lru::new(
                 config.memory.query_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Query.name()),
@@ -190,7 +199,14 @@ impl Caches {
         self.projections.retain(|k| k.0 != tag);
         self.lexicons.retain(|k| k.0 != tag);
         self.codebooks.retain(|k| k.0 != tag);
+        self.resident_lists.retain(|k| k.0 != tag);
         self.exclusions.retain(|k| k.0 != tag);
+    }
+
+    /// Drops one Shard's resident lists whose file `live` no longer names, after GC removed
+    /// the files no root reaches, so a merged-away or rebuilt Segment's lists free their room.
+    pub fn release_lists(&self, tag: u64, live: impl Fn(&str) -> bool) {
+        self.resident_lists.retain(|k| k.0 != tag || live(&k.1));
     }
 
     /// Drops one Shard's entries for `pack_ids`, closing their handles, so a replaced Pack's

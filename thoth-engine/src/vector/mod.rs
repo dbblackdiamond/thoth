@@ -18,7 +18,7 @@ mod build;
 pub mod kmeans;
 mod search;
 
-pub use search::VectorHits;
+pub use search::{ResidentLists, VectorHits, RESIDENT_ENTRY_EXTRA};
 
 use crate::config::EngineConfig;
 use crate::derived::{
@@ -95,6 +95,17 @@ pub const PQ_SUBQUANTIZERS: usize = 64;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// ADR-0011's C: the list count a Shard of `entries` Rowset entries (dead included) trains,
+/// the largest power of two at most the square root of the entries, within
+/// `vector.ivf_list_count..=vector.max_ivf_lists`. So it doubles each time the Shard
+/// quadruples (by default 256 below 256Ki entries, 512 from there, 1,024 at 1Mi, 2,048 at
+/// 4Mi) and stops at the cap.
+pub fn scheduled_lists(entries: u64, v: &crate::config::VectorConfig) -> u32 {
+    let root = entries.isqrt();
+    let pow2 = root.checked_ilog2().map_or(1, |l| 1u64 << l);
+    pow2.clamp(v.ivf_list_count.into(), v.max_ivf_lists.into()) as u32
 }
 
 use crate::manifest::ivf_lists_suffix as lists_suffix;
@@ -358,7 +369,24 @@ impl VectorIndex {
         self.0.latest()
     }
 
-    /// Trains the next Codebook version from a uniform sample of up to
+    /// Whether the installed Codebook has fewer lists than [`scheduled_lists`] wants for the
+    /// latest manifest's Rowset entries, so a retrain is due (ADR-0011: a doubling per
+    /// quadrupling). `false` with no Codebook installed: the first training is the caller's
+    /// call, as is calling [`Self::train`] and [`Self::install`] when this says so.
+    pub fn retrain_due(&self) -> Result<bool, VectorError> {
+        let d = &*self.0;
+        let Some(m) = d.store.current() else {
+            return Ok(false);
+        };
+        let Some(info) = m.codebook(d.def.definition_id) else {
+            return Ok(false);
+        };
+        let entries = m.rowsets.iter().map(|r| r.doc_keys).sum();
+        Ok(d.codebook_for(info)?.nlist() < scheduled_lists(entries, &d.config.vector))
+    }
+
+    /// Trains the next Codebook version, of the list count [`scheduled_lists`] gives the
+    /// pinned manifest's Rowset entries, from a uniform sample of up to
     /// `vector.training_sample_vectors` of the field's raw vectors of the definition's dims in
     /// the pinned manifest's Segments' Rowset entries: entries are drawn first, then only
     /// their Puts are read, each frame alone where its block is not cached; vectors of other
@@ -370,8 +398,12 @@ impl VectorIndex {
         let v = &d.config.vector;
         let budget = d.config.memory.index_build_worker_bytes;
         let dims = d.def.dims as usize;
+        let entries = d
+            .store
+            .current()
+            .map_or(0, |m| m.rowsets.iter().map(|r| r.doc_keys).sum());
         let (nlist, capacity) = (
-            v.ivf_list_count as usize,
+            scheduled_lists(entries, v) as usize,
             v.training_sample_vectors as usize,
         );
         let cores = &shard.shared().engine.indexing;
@@ -638,6 +670,33 @@ impl SegmentIndexBuilder for VectorIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_schedule_doubles_the_lists_each_quadrupling_within_the_bounds() {
+        let v = crate::config::VectorConfig::default();
+        let at = |n: u64| scheduled_lists(n, &v);
+        assert_eq!(
+            [
+                at(0),
+                at(1),
+                at(65_535),
+                at(262_143),
+                at(262_144),
+                at(1 << 20),
+                at(1 << 22)
+            ],
+            [256, 256, 256, 256, 512, 1024, 2048]
+        );
+        assert_eq!([at(16 << 20), at(100_000_000), at(u64::MAX)], [2048; 3]);
+        let wide = crate::config::VectorConfig {
+            max_ivf_lists: 4096,
+            ..v.clone()
+        };
+        assert_eq!(scheduled_lists(16 << 20, &wide), 4096);
+        for n in (0..50).map(|e| 1u64 << e) {
+            assert!(at(n) <= 2048 && at(n) <= at(n * 2) && at(n).is_power_of_two());
+        }
+    }
 
     #[test]
     fn a_vector_definition_reads_exactly_one_row() {

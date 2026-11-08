@@ -214,6 +214,10 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("vector.training_sample_vectors", |c| {
             c.vector.training_sample_vectors = c.vector.ivf_list_count - 1
         }),
+        ("vector.max_ivf_lists", |c| {
+            c.vector.max_ivf_lists = c.vector.ivf_list_count - 1
+        }),
+        ("vector.max_ivf_lists", |c| c.vector.max_ivf_lists = 1 << 17),
         ("vector.kmeans_iterations", |c| {
             c.vector.kmeans_iterations = 0
         }),
@@ -270,6 +274,9 @@ fn validation_rejects_each_kind_of_nonsense() {
             c.memory.lexicon_cache_bytes = 0
         }),
         ("memory.ann_cache_bytes", |c| c.memory.ann_cache_bytes = 0),
+        ("memory.ann_resident_bytes", |c| {
+            c.memory.ann_resident_bytes = 0
+        }),
         ("memory.index_build_worker_bytes", |c| {
             c.memory.index_build_worker_bytes = 0
         }),

@@ -171,6 +171,19 @@ At 0.97 (the ADR's tuning target) the soak needs nprobe 48 to 64. The real set a
 
 Not measured: the work left after ingest, a spill past the resident budget at 20M, and A and B. The pinned 6-core build ran at 1M and 4M only.
 
+## Integrated: C in the engine (thoth-ng-26c, 2026-11-08)
+
+What landed, and where it departs from the prototype:
+
+- **List-count schedule.** A Codebook is trained with `scheduled_lists(entries)`: the largest power of two at most the square root of the Shard's Rowset entries (dead revisions included), within `vector.ivf_list_count` (256) and the new `vector.max_ivf_lists` (2,048). That is the prototype's doubling per quadrupling with one more step: 512 lists from 256Ki entries, 1,024 at 1Mi, 2,048 at 4Mi, then the cap. `VectorIndex::retrain_due` says when the installed Codebook has fewer lists than the schedule wants; the soak's trainer thread polls it and runs `train` and `install`, and the older Codebook serves each Segment until its rebuild (8jg). An engine-side trigger shared by a Collection's Shards stays thoth-ng-ds2.33. A retrain trains the PQ centroids again on the new sample and the rebuilds re-encode from the Packs: the prototype's re-list from codes under the first PQ codebook cost 0.004 of recall (x8s) and is not integrated.
+- **Defaults.** `nprobe` 64, `rerank_factor` 16 (reservation 2: 0.97 on the real set at nprobe 96 to 128, where 12 plateaus), `training_sample_vectors` 32,768 (16 per list at the cap).
+- **Resident codes.** `memory.ann_resident_bytes` (default 32 MiB, carved from `ann_cache_bytes`; 512 MiB in gate-4g.yaml) holds whole Segments' lists files, verified once at load and admitted only into the pool's free room, as rerank's frame tables are (P6): nothing is evicted for them, they leave when GC removes their file or the Shard closes, and a probe of a resident Segment reads no list and checks no CRC. A Shard past the budget keeps the files it holds and reads the rest list by list from disk, the SSD fallback the prototype measured (`BUDGET_MB`). The first search after a Segment is published or the Shard reopens pays the file's read.
+- **Probes over the searching cores.** A query's probed `(Segment, list)` pairs, nearest first, are dealt round-robin to the caller and the Engine's rerank readers (one thread per searching core, V4), each scoring its share into its own `k × rerank_factor` heap with the view's liveness check at admission, merged on the caller: the same answer as one thread's. The readers borrow the query's view and filter for the probe (`Readers::map` joins every item before it returns).
+- **Filtered probe width (thoth-ng-5qk).** A filtered probe starts at `nprobe × (1 + log10(0.1 / selectivity) / 2)`, selectivity being the filter's matches over the Rowset entries of the Segments with lists, within `nprobe` and the expansion budget: 64 at 10%, 96 at 1%, 128 at 0.1% with the defaults, the widths that reached 0.95 at 20M. V7's widening while fewer than `k` hits come back stays.
+- **Unchanged.** PQ64 codes of raw vectors (ADR-0012), grouped assignment (ADR-0010), the lists format and `FORMAT_VERSION` (no format change was needed), Segment builds, merges and rebuilds, crash recovery and visibility.
+
+Not measured yet on the engine: the 20M campaign's recall and p99 through the engine's search path (the harness measured the same algorithm behind the seam), and the spill past the resident budget under load.
+
 ## Consequences
 
 - The soak's vector criterion becomes an absolute limit at a stated RAM size (thoth-ng-xh0): p99 ≤ 300 ms at 100M with `ann_resident_bytes` at the winner's requirement, about 9 GiB per 100M for C or A1. The gate budgets need that pool on top: 1 GiB of codes covers ~12M docs at ×1.3. The get criteria keep their growth ratios.

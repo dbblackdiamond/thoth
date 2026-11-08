@@ -1089,6 +1089,7 @@ fn every_shards_lexicons_codebooks_and_exclusions_share_the_engines_budgets() {
     use thoth_engine::vector::CODEBOOK_LOADS;
     let mut config = common::derived::derived_config(8);
     config.vector.ivf_list_count = 2;
+    config.vector.max_ivf_lists = 2;
     config.vector.nprobe = 2;
     config.vector.training_sample_vectors = 64;
     // Room for a few lexicon entries and for one of the two Codebooks, not both.

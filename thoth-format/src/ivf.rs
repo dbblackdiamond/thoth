@@ -840,6 +840,22 @@ impl IvfDirectory {
         self.crcs[list as usize]
     }
 
+    /// Heap the directory owns: each list's end and CRC.
+    pub fn heap_bytes(&self) -> usize {
+        4 * (self.ends.capacity() + self.crcs.capacity())
+    }
+
+    /// List `list`'s entries from `file`, a whole file [`Self::decode_file`] verified: no CRC
+    /// or key check again, for lists kept resident after that verification.
+    pub fn verified_list<'a>(&self, list: u32, file: &'a [u8]) -> IvfList<'a> {
+        let (offset, len) = self.list_span(list);
+        IvfList {
+            bytes: &file[offset as usize..offset as usize + len],
+            entry_len: self.footer.entry_len(),
+            shape: self.footer.entry_shape,
+        }
+    }
+
     /// Checks list `list`'s bytes, read from [`Self::list_span`].
     pub fn decode_list<'a>(&self, list: u32, bytes: &'a [u8]) -> Result<IvfList<'a>, FormatError> {
         if list >= self.footer.nlist {

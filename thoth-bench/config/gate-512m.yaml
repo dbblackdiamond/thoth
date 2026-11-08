@@ -10,7 +10,8 @@ memory:
   frame_table_cache_bytes: 8388608   # fills the budget to 512 MiB
   projection_cache_bytes: 8388608
   lexicon_cache_bytes: 33554432
-  ann_cache_bytes: 33554432
+  ann_cache_bytes: 16777216
+  ann_resident_bytes: 16777216        # ~250k entries' lists at 68 B; the rest read per probe
   index_build_worker_bytes: 83886080
   index_build_workers: 1
   delete_worker_bytes: 16777216
