@@ -18,8 +18,10 @@ fb ee fd 3e                                        # header crc32c = 0x3efdeefb
 02 00 00 00 00 00 00 00                            # directory list 1: end 2, crc32c 0x00000000
 03 00 00 00 ca f8 45 2f                            # directory list 2: end 3, crc32c 0x2f45f8ca
 07 00                                              # field_id u16 = 7
-00 00                                              # reserved u16
-02 00 00 00                                        # dims u32 = 2
+00 00                                              # subquantizers u16 = 0: SQ8 codes of dims bytes
+02 00                                              # dims u16 = 2
+00                                                 # entry_shape u8 = 0: single, ordinal u32
+00                                                 # reserved u8
 03 00 00 00 00 00 00 00                            # codebook_version u64 = 3
 e5 89 c4 fe                                        # codebook_crc32c u32 = 0xfec489e5: the body CRC of codebook.hex
 03 00 00 00                                        # nlist u32 = 3

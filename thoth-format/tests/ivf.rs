@@ -4,7 +4,7 @@
 mod common;
 use common::golden;
 use proptest::prelude::*;
-use thoth_format::limits::{MAX_IVF_LISTS, MAX_VECTOR_DIMS};
+use thoth_format::limits::{MAX_IVF_LISTS, MAX_VECTOR_DIMS, MAX_VECTOR_ROWS};
 use thoth_format::*;
 
 fn collection_header() -> FileHeader {
@@ -41,8 +41,18 @@ fn sample_codebook() -> Codebook {
 
 /// The lists of `ivf_lists.hex`: list 0 holds ordinals 0 and 4, list 1 none, list 2 ordinal 2.
 fn sample_lists() -> Vec<u8> {
-    let mut w =
-        IvfListsWriter::new(segment_header(), 7, 2, 0, 3, sample_codebook().crc(), 9, 3).unwrap();
+    let mut w = IvfListsWriter::new(
+        segment_header(),
+        7,
+        2,
+        0,
+        EntryShape::Single,
+        3,
+        sample_codebook().crc(),
+        9,
+        3,
+    )
+    .unwrap();
     let mut out = w.header_bytes().to_vec();
     w.push(0, &[0, 0, 0, 0, 1, 2], &mut out).unwrap();
     w.push(0, &[4, 0, 0, 0, 3, 4], &mut out).unwrap();
@@ -62,7 +72,7 @@ fn decode_lists(buf: &[u8]) -> Result<Lists, FormatError> {
             let list = d
                 .decode_list(l, &buf[offset as usize..offset as usize + len])
                 .unwrap();
-            list.entries().map(|(o, c)| (o, c.to_vec())).collect()
+            list.entries().map(|(o, _, c)| (o, c.to_vec())).collect()
         })
         .collect())
 }
@@ -101,6 +111,7 @@ fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
             field_id: 7,
             subquantizers: 0,
             dims: 2,
+            entry_shape: EntryShape::Single,
             codebook_version: 3,
             codebook_crc: 0xfec4_89e5,
             rowset_id: 9,
@@ -118,7 +129,89 @@ fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
         .unwrap();
     assert_eq!(
         list.entries().collect::<Vec<_>>(),
-        vec![(2, &[255u8, 0][..])]
+        vec![(2, 0, &[255u8, 0][..])]
+    );
+}
+
+/// Multi entries key `(ordinal, row)`: a document's rows may share a list or not, and a list's
+/// keys strictly increase. Single-entry files keep their bytes (`ivf_lists.hex`).
+#[test]
+fn multi_entry_lists_round_trip_golden_bytes_and_keep_rows_apart() {
+    let mut w = IvfListsWriter::new(
+        segment_header(),
+        7,
+        2,
+        0,
+        EntryShape::Multi,
+        3,
+        sample_codebook().crc(),
+        9,
+        3,
+    )
+    .unwrap();
+    let entry = |o: u32, r: u16, c: [u8; 2]| {
+        let mut e = Vec::new();
+        EntryShape::Multi.push_key(&mut e, o, r);
+        e.extend_from_slice(&c);
+        e
+    };
+    let mut out = w.header_bytes().to_vec();
+    let list0 = [entry(0, 0, [1, 2]), entry(0, 2, [3, 4])].concat();
+    malformed(
+        w.push(
+            0,
+            &[entry(0, 2, [3, 4]), entry(0, 0, [1, 2])].concat(),
+            &mut Vec::new(),
+        ),
+        "rows of one ordinal out of order",
+    );
+    malformed(
+        w.push(
+            0,
+            &entry(0, MAX_VECTOR_ROWS as u16, [0, 0]),
+            &mut Vec::new(),
+        ),
+        "a row beyond MAX_VECTOR_ROWS",
+    );
+    w.push(0, &list0, &mut out).unwrap();
+    malformed(
+        w.push(0, &entry(0, 2, [3, 4]), &mut Vec::new()),
+        "a repeated (ordinal, row)",
+    );
+    w.push(
+        2,
+        &[entry(0, 1, [255, 0]), entry(2, 0, [5, 6])].concat(),
+        &mut out,
+    )
+    .unwrap();
+    out.extend_from_slice(&w.finish());
+    let bytes = golden("ivf_lists_multi.hex");
+    assert_eq!(out, bytes);
+    let d = IvfDirectory::decode_file(&bytes).unwrap();
+    assert_eq!(
+        (
+            d.footer.entry_shape,
+            d.footer.entry_len(),
+            d.footer.entry_count
+        ),
+        (EntryShape::Multi, 8, 4)
+    );
+    let entries: Vec<Vec<(u32, u16, Vec<u8>)>> = (0..3)
+        .map(|l| {
+            let (offset, len) = d.list_span(l);
+            let list = d
+                .decode_list(l, &bytes[offset as usize..offset as usize + len])
+                .unwrap();
+            list.entries().map(|(o, r, c)| (o, r, c.to_vec())).collect()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            vec![(0, 0, vec![1, 2]), (0, 2, vec![3, 4])],
+            vec![],
+            vec![(0, 1, vec![255, 0]), (2, 0, vec![5, 6])],
+        ]
     );
 }
 
@@ -127,6 +220,7 @@ fn every_bit_flip_and_truncation_of_either_file_is_refused() {
     for (codebook, lists) in [
         ("codebook.hex", "ivf_lists.hex"),
         ("codebook_pq.hex", "ivf_lists_pq.hex"),
+        ("codebook.hex", "ivf_lists_multi.hex"),
     ] {
         refuses_every_flip_and_truncation(golden(codebook), golden(lists));
     }
@@ -316,6 +410,18 @@ fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
             forged_lists(|b| b[footer + 32..footer + 36].copy_from_slice(&u32::MAX.to_le_bytes())),
         ),
         (
+            "multi entries: entries of another length",
+            forged_lists(|b| b[footer + 6] = 1),
+        ),
+        (
+            "an unknown entry shape",
+            forged_lists(|b| b[footer + 6] = 2),
+        ),
+        (
+            "reserved footer bits set",
+            forged_lists(|b| b[footer + 7] = 1),
+        ),
+        (
             "a length the directory does not describe",
             forged_lists(|b| b[footer + 4..footer + 8].copy_from_slice(&3u32.to_le_bytes())),
         ),
@@ -351,8 +457,18 @@ fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
 
 #[test]
 fn the_ivf_writer_refuses_what_the_decoder_refuses_and_leaves_its_output_alone() {
-    let mut w =
-        IvfListsWriter::new(segment_header(), 7, 2, 0, 3, sample_codebook().crc(), 9, 3).unwrap();
+    let mut w = IvfListsWriter::new(
+        segment_header(),
+        7,
+        2,
+        0,
+        EntryShape::Single,
+        3,
+        sample_codebook().crc(),
+        9,
+        3,
+    )
+    .unwrap();
     let mut out = Vec::new();
     w.push(1, &[5, 0, 0, 0, 1, 1], &mut out).unwrap();
     let before = out.clone();
@@ -379,18 +495,28 @@ fn the_ivf_writer_refuses_what_the_decoder_refuses_and_leaves_its_output_alone()
         (2, MAX_IVF_LISTS as u32 + 1, 1),
     ] {
         malformed(
-            IvfListsWriter::new(segment_header(), 7, dims, 0, version, 0, 9, nlist),
+            IvfListsWriter::new(
+                segment_header(),
+                7,
+                dims,
+                0,
+                EntryShape::Single,
+                version,
+                0,
+                9,
+                nlist,
+            ),
             "bad writer parameters",
         );
     }
     let mut pack = segment_header();
     pack.pack_id = 1;
     malformed(
-        IvfListsWriter::new(pack, 7, 2, 0, 1, 0, 9, 1),
+        IvfListsWriter::new(pack, 7, 2, 0, EntryShape::Single, 1, 0, 9, 1),
         "a Pack-like header",
     );
     malformed(
-        IvfListsWriter::new(segment_header(), 7, 2, 3, 1, 0, 9, 1),
+        IvfListsWriter::new(segment_header(), 7, 2, 3, EntryShape::Single, 1, 0, 9, 1),
         "more subquantizers than dims",
     );
 }
@@ -445,7 +571,7 @@ proptest! {
         for (o, (l, b)) in &entries {
             lists[(*l % nlist) as usize].push((*o, vec![*b; dims as usize]));
         }
-        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 0, 1, 0, 1, nlist).unwrap();
+        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 0, EntryShape::Single, 1, 0, 1, nlist).unwrap();
         let mut out = w.header_bytes().to_vec();
         for (l, list) in lists.iter().enumerate() {
             // In pieces of up to two entries.
@@ -582,7 +708,7 @@ proptest! {
         for (o, (l, b)) in &entries {
             lists[(*l % nlist) as usize].push((*o, vec![*b; dims as usize]));
         }
-        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 0, 1, 0, 1, nlist).unwrap();
+        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 0, EntryShape::Single, 1, 0, 1, nlist).unwrap();
         let mut out = w.header_bytes().to_vec();
         for (l, list) in lists.iter().enumerate() {
             let bytes: Vec<u8> = list.iter()
@@ -600,7 +726,7 @@ proptest! {
             for l in 0..d.footer.nlist {
                 let (offset, len) = d.list_span(l);
                 let list = d.decode_list(l, &out[offset as usize..offset as usize + len]).unwrap();
-                let o: Vec<u32> = list.entries().map(|(o, _)| o).collect();
+                let o: Vec<(u32, u16)> = list.entries().map(|(o, r, _)| (o, r)).collect();
                 prop_assert!(o.windows(2).all(|w| w[0] < w[1]));
             }
         }
@@ -862,7 +988,18 @@ fn a_pq_codebook_and_its_lists_round_trip_golden_bytes() {
     c.quantize(&[3.2, -5.1, 2.4], &mut code);
     assert_eq!(code, vec![3, 5]);
     assert_eq!(c.dequantize(&code), vec![3.0, -5.0, 2.5]);
-    let mut w = IvfListsWriter::new(segment_header(), 7, 3, 2, 4, c.crc(), 9, 3).unwrap();
+    let mut w = IvfListsWriter::new(
+        segment_header(),
+        7,
+        3,
+        2,
+        EntryShape::Single,
+        4,
+        c.crc(),
+        9,
+        3,
+    )
+    .unwrap();
     let mut out = w.header_bytes().to_vec();
     w.push(0, &[0, 0, 0, 0, 1, 2, 4, 0, 0, 0, 3, 5], &mut out)
         .unwrap();

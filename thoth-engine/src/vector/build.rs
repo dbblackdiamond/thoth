@@ -3,12 +3,15 @@
 //! list's pieces from run 1, run 2, ..., then from memory, copied without a merge. Runs are
 //! appended to one spill file per build. A merge's lists are its inputs' lists concatenated,
 //! list by list, their ordinals remapped ([`merge`]).
-use super::{canonical_vector, lists_suffix, Definition, SKIPPED};
+use super::{canonical_rows, lists_suffix, Definition, SKIPPED};
 use crate::derived::{IndexBuildError, IndexOutput, Remap, SegmentBuild, SegmentIndexBuild};
 use crate::fs::{FsError, FsFile};
 use crate::manifest::{SegmentInfo, INDEXES_DIR};
 use std::sync::Arc;
-use thoth_format::{Codebook, DocKey, FileHeader, IvfListsWriter, Put};
+use thoth_format::{Codebook, DocKey, EntryShape, FileHeader, IvfListsWriter, Put};
+
+/// A Vector definition's lists: one entry per document, its one row.
+const SHAPE: EntryShape = EntryShape::Single;
 
 /// A run of entries in the spill file, grouped by list.
 struct Run {
@@ -29,7 +32,7 @@ pub(super) struct IvfBuild {
     index: Arc<Definition>,
     codebook: Arc<Codebook>,
     segment: SegmentBuild,
-    /// Entries `(ordinal | code)` per list held in memory.
+    /// Entries (key | code) per list held in memory.
     lists: Vec<Vec<u8>>,
     /// Capacity of `lists` plus the runs' counts: spilled once it reaches half the build's
     /// memory.
@@ -54,7 +57,7 @@ impl IvfBuild {
     }
 
     fn entry_len(&self) -> usize {
-        4 + self.codebook.code_len()
+        SHAPE.key_len() + self.codebook.code_len()
     }
 
     fn piece_bytes(&self) -> usize {
@@ -128,7 +131,8 @@ fn piece_bytes(segment: &SegmentBuild, entry_len: usize) -> usize {
 /// Writes the merged Segment's lists of `codebook` from its inputs' lists of it: each list is
 /// the inputs' entries of it in input order, ordinals remapped and dead ones left out, so the
 /// file is the one a build over the merged Rowset writes, with no vector read, assigned or
-/// quantized again. Each input list is read in pieces and checked against its CRC.
+/// quantized again. Each input list is read in pieces and checked against its CRC. Entries
+/// keep their key's row and their entry shape, which every input must share.
 pub(super) fn merge(
     index: &Definition,
     codebook: &Codebook,
@@ -145,6 +149,10 @@ pub(super) fn merge(
             Ok((file, dir, path, remap))
         })
         .collect::<Result<Vec<_>, IndexBuildError>>()?;
+    let shape = opened.first().map_or(SHAPE, |o| o.1.footer.entry_shape);
+    if opened.iter().any(|o| o.1.footer.entry_shape != shape) {
+        return Err(failed("merging IVF lists of different entry shapes"));
+    }
     let header = FileHeader {
         first_seq: segment.first_seq,
         ..index.shard_header
@@ -154,6 +162,7 @@ pub(super) fn merge(
         index.def.field_id,
         codebook.dims(),
         codebook.subquantizers() as u16,
+        shape,
         codebook.version(),
         codebook.crc(),
         segment.rowset_id,
@@ -162,7 +171,7 @@ pub(super) fn merge(
     .map_err(failed)?;
     let (_, mut file) = out.create(&lists_suffix(codebook.version())[1..])?;
     file.append(&writer.header_bytes())?;
-    let entry_len = 4 + codebook.code_len();
+    let entry_len = shape.key_len() + codebook.code_len();
     let piece = piece_bytes(segment, entry_len);
     let (mut read, mut kept, mut written) = (Vec::new(), Vec::new(), Vec::new());
     for list in 0..codebook.nlist() {
@@ -211,16 +220,15 @@ pub(super) fn merge(
 impl SegmentIndexBuild for IvfBuild {
     fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
         let def = &self.index.def;
-        let Some(v) = canonical_vector(&put.vectors, def, SKIPPED) else {
-            return Ok(());
-        };
-        let list = &mut self.lists[self.codebook.assign(&v) as usize];
-        let before = list.capacity();
-        list.extend_from_slice(&ordinal.to_le_bytes());
-        self.codebook.quantize(&v, list);
-        self.held += list.capacity() - before;
-        if self.held as u64 >= self.segment.memory_bytes / 2 {
-            self.spill()?;
+        for (row, v) in canonical_rows(&put.vectors, def, SKIPPED).enumerate() {
+            let list = &mut self.lists[self.codebook.assign(&v) as usize];
+            let before = list.capacity();
+            SHAPE.push_key(list, ordinal, row as u16);
+            self.codebook.quantize(&v, list);
+            self.held += list.capacity() - before;
+            if self.held as u64 >= self.segment.memory_bytes / 2 {
+                self.spill()?;
+            }
         }
         Ok(())
     }
@@ -243,6 +251,7 @@ impl SegmentIndexBuild for IvfBuild {
             self.index.def.field_id,
             cb.dims(),
             cb.subquantizers() as u16,
+            SHAPE,
             cb.version(),
             cb.crc(),
             self.segment.rowset_id,
