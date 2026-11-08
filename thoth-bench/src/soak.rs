@@ -27,6 +27,7 @@ use thoth_engine::search::{
 };
 use thoth_engine::telemetry::{
     record_pool_budgets, MetricsSnapshot, Telemetry, CACHE_HITS, CACHE_MISSES,
+    SEARCH_TURN_WAIT_SECONDS,
 };
 use thoth_engine::vector::{VectorDefinition, VectorError, VectorIndex};
 use thoth_engine::visibility::submit_delete_job;
@@ -1253,6 +1254,7 @@ fn csv_header() -> String {
     for k in SEARCH_KINDS {
         cols.push(format!("search_{k}_p99_s"));
     }
+    cols.push("search_turn_wait_p99_s".into());
     // Empty until the last row, after the run.
     cols.push("recall_at_10".into());
     cols.join(",")
@@ -1559,7 +1561,8 @@ pub fn run(
     };
     let done = AtomicBool::new(false);
     let s = &soak;
-    let mut totals = Totals::now(&telemetry.snapshot(), &io, 0, 0);
+    let mut last_snap = telemetry.snapshot();
+    let mut totals = Totals::now(&last_snap, &io, 0, 0);
     let mut kept = 0u64;
     let mut sample = |report: &mut Report| -> Result<(), String> {
         let snap = telemetry.snapshot();
@@ -1618,6 +1621,9 @@ pub fn run(
             row.push(p99(k).unwrap_or(0.0).to_string());
         }
         let [text, vector, hybrid, _filter] = kinds;
+        let turn_wait = snap.histogram_since(&last_snap, SEARCH_TURN_WAIT_SECONDS, &[]);
+        row.push(turn_wait.map_or(0.0, |h| h.p99).to_string());
+        last_snap = snap;
         // The latencies stay in the report until judged: the harness's own memory.
         kept += 8 * (text.capacity() + vector.capacity() + hybrid.capacity()) as u64;
         row.push(report.recall_at_10.map_or(String::new(), |r| r.to_string()));
