@@ -104,6 +104,73 @@ The cheapest eligible design to integrate wins: C, then A, then B. A costlier on
 
 Integrating all three costs ~20–25 units against ~8–21 for prototypes plus one integration. What integration alone would reveal, contention with the engine's own I/O and merges, is what the replayed load and the top-tier model approximate.
 
+## Measured: C to 20M on plexsrv (thoth-ng-4x8, 2026-11-08)
+
+**Pending owner acceptance and pending the 100M confirmation on GCP (thoth-ng-6ui). The status stays `proposed`.** C was run alone. A was not run: C passes every clause read as the design runs it (codes over 6 searchers, rerank 16), and A runs only if C fails. Read as the harness's literal one-core sum, C fails the p99 clause on the real set (reservation 1), and then the results go back to the owner before A is built.
+
+**What ran.** The `thoth-bench` `ann` example with `INDEX=c` (grouped IVF, PQ64, lists by the schedule: 1,024 at 1M and 2M, 2,048 from 4M) on plexsrv (i7-8086K, 6 cores / 12 threads, 31 GB, NVMe). Sizes 1M, 2M, 4M, 10M and 20M documents. The soak's vectors and the real Cohere wiki v3 vectors (1024 dims, rows 0..24M of the 100M slice, copied to local disk), each in random and in drifting order. The soak's churn (rewrites and deletes: 1.17 entries per document, 23.4M entries at 20M, 27% of entries dead). 1,000 held-out queries, exact truth over the live entries, recall@10 also under filters of 1% and 10% (V7). LOAD=1 (v9h's replayed reads, gets, fsynced writes and indexing CPU). Raw vectors in real f16 Packs read cold (O_DIRECT) through es5's frame reads, with the default 16 MiB frame table pool. Queries one at a time, 6 searching threads, rerank 12 (120 candidates), nprobe swept from 32 to 768. Units measured under the load: 40 ns per code, 174 ns per distance, 0.61 ms for one Pack read (p99); the Mac measured 15 and 66. Raw output: plexsrv `~/source/thoth-ng-4x8/results`. A 5-size run takes 1.5 to 2.3 h; the whole campaign took about 15 h.
+
+**Recall and p99 at the narrowest nprobe reaching recall@10 0.95 (unfiltered, rerank 12).** Cells are nprobe / recall / p99 wall ms of a whole query (search plus cold rerank), 6 searchers, under load.
+
+| set, order | 1M | 2M | 4M | 10M | 20M |
+|---|---|---|---|---|---|
+| real, random | 48 / 0.955 / 5.7 | 48 / 0.952 / 10.1 | 96 / 0.957 / 11.8 | 96 / 0.961 / 17.8 | 64 / 0.953 / 33.2 |
+| real, drift | 48 / 0.951 / 6.7 | 48 / 0.954 / 10.4 | 64 / 0.953 / 11.0 | 64 / 0.952 / 18.6 | 96 / 0.957 / 49.1 |
+| soak, random | 48 / 0.968 / 8.2 | 48 / 0.972 / 7.8 | 48 / 0.958 / 9.7 | 48 / 0.975 / 14.5 | 32 / 0.963 / 29.9 |
+| soak, drift | 48 / 0.966 / 5.0 | 48 / 0.973 / 7.8 | 48 / 0.959 / 9.4 | 48 / 0.975 / 16.6 | 32 / 0.960 / 34.2 |
+
+At 0.97 (the ADR's tuning target) the soak needs nprobe 48 to 64. The real set at rerank 12 needs 96 / 128 / 256 / 384 / 384 (random) and 192 / 128 / 256 / 192 / 768 (drift) at 1M to 20M, with p99 6.1 / 10.5 / 15.7 / 34.7 / 67.1 ms (random) and 7.9 / 11.8 / 16.1 / 24.9 / 119.8 ms (drift). It plateaus near 0.972 at rerank 12 (PQ64's candidate ceiling), at 4.7M codes per query at 20M. Rerank 16 reaches 0.97 cheaply:
+
+| real, rerank 16, nprobe / recall / p99 ms at 0.97 | 1M | 2M | 4M | 10M | 20M |
+|---|---|---|---|---|---|
+| random | 96 / 0.978 / 7.5 | 96 / 0.976 / 12.2 | 128 / 0.972 / 15.1 | 96 / 0.970 / 21.8 | 128 / 0.973 / 47.0 |
+| drift | 96 / 0.973 / 7.9 | 96 / 0.977 / 13.5 | 128 / 0.973 / 15.7 | 128 / 0.975 / 24.3 | 128 / 0.970 / 57.6 |
+
+**Fits over the five sizes, projected to 100M (unfiltered).** Each counter is fitted as `a N^b` in log-log; the worst residual is 0.05 to 0.27 in log10 (up to 1.8x). "One core" is the rule's formula, `p99 codes x ns + distances x ns + round trips x read p99`, with the pooled units. "6 searchers" divides only the codes by 6. "Wall fit" fits the measured wall p99 directly (it includes the searchers, the cold reads and the load).
+
+| series | tuned to | mean codes (exponent) | p99, one core | p99, codes over 6 searchers | p99, wall fit | mean CPU per query | queries/s on 6 cores |
+|---|---|---|---|---|---|---|---|
+| real random, rerank 12 | 0.95 | 4.1M (N^0.89) | 310 ms | 136 ms | 71 ms | 164 ms | 37 |
+| real drift, rerank 12 | 0.95 | 4.4M (N^0.94) | 334 ms | 149 ms | 97 ms | 191 ms | 31 |
+| soak random, rerank 12 | 0.95 | 1.1M (N^0.63) | 150 ms | 108 ms | 46 ms | 54 ms | 112 |
+| soak drift, rerank 12 | 0.95 | 1.1M (N^0.63) | 169 ms | 127 ms | 78 ms | 53 ms | 113 |
+| real random, rerank 12 | 0.97 | 36M (N^1.23) | 1,660 ms | 361 ms | 223 ms | 1,459 ms | 4 |
+| real drift, rerank 12 | 0.97 | 31M (N^1.14) | 1,441 ms | 330 ms | 272 ms | 1,355 ms | 4 |
+| real random, rerank 16 | 0.95 | 1.9M (N^0.73) | 248 ms | 154 ms | 70 ms | 86 ms | 70 |
+| real random, rerank 16 | 0.97 | 4.9M (N^0.80) | 378 ms | 175 ms | 97 ms | 215 ms | 28 |
+| real drift, rerank 16 | 0.95 | 2.5M (N^0.80) | 268 ms | 163 ms | 134 ms | 110 ms | 55 |
+| real drift, rerank 16 | 0.97 | 5.8M (N^0.84) | 392 ms | 184 ms | 122 ms | 247 ms | 24 |
+
+**Filters.** Filtered queries score only the codes that pass, so they cost few codes, but they need a wider probe than the unfiltered tuning: the nearest matches of a selective filter are spread over all the lists. At 20M recall reaches 0.95 at nprobe 96 (1%) and 64 (10%) on both sets (rerank 16: 96, and 48 to 64) and 0.97 at 128 to 192. At the nprobe that gives 0.95 unfiltered, the 1% filter gives 0.943 (real, random), 0.958 (real, drift), 0.776 and 0.782 (soak), and the 10% filter 0.956, 0.961, 0.90 and 0.90. V7's widening (until `k` candidates are found) does not do this (thoth-ng-5qk). Measured wall p99 under the filters at 20M is 32 to 43 ms, 79 to 139 ms fitted to 100M at 0.95.
+
+**Costs.** Resident codes and ids: 68.4 B per entry at 20M (73.1 at 1M), dead entries included, so **7.2 GiB per 100M documents** at 1.17 entries per document (fit N^0.98). The disk copy is the same 80 B per document, and the index writes 66 B per document. Build CPU is 246 to 285 us per entry on the real set (280 to 328 on the soak, which includes regenerating each vector), as process CPU on 12 hardware threads. Pinned to six distinct cores it is 163 to 167 us per entry (1M and 4M): hyperthreading inflates CPU seconds 1.7x, and the core cost is about 167 us per entry, 5.4 core-hours per 100M documents. Through the engine's insert path (4M documents, 15% built at once, the rest inserted one by one, retrains at 1M and 4M entries) it is 375 us per entry of process CPU on hardware threads and 90 us per entry on the busiest thread; recall is 0.9555 against 0.9570 for a one-shot build at nprobe 96. Retrains stop at the cap, so they read the raw vectors of 5M entries once (about 15 GB of Pack frames, 0.15 KB per document at 100M).
+
+**Rerank I/O.** With the default pools the reads per candidate grow with the Shard: 1.0, 1.9, 2.5 and 5.0 at 1M, 4M, 10M and 20M (p99 120, 228, 306 and 596 reads per query; 270 Packs at 20M), and p99 follows. With every frame table warm it is still 480 at 20M. Enlarging only `max_open_packs` (64 to 4,096) leaves 488. Enlarging only `memory.block_dir_cache_bytes` (16 to 64 MiB) gives 120 (1.0 per candidate), p50 14.0 ms against 25.5 and p99 23 ms against 33 ms at nprobe 96 and 64 (thoth-ng-v3u). The tables above use the defaults and so include this growth; with the directory pool sized, the formula's p99 at 100M falls by about 90 ms.
+
+### Verdict, clause by clause (3no's rule)
+
+| clause | limit | measured, projected to 100M | verdict |
+|---|---|---|---|
+| recall@10, every size, both sets and orders, after churn | >= 0.95 | 0.951 to 0.975 in all 20 cells at nprobe 32 to 96 (rerank 12); the real set needs 64 to 96 at 20M, fitted 112 to 123 of 2,048 lists at 100M | pass |
+| recall under filters of 1% and 10% (V7) | >= 0.95 | 0.951 to 0.973 at nprobe 64 to 96 at 20M; 0.78 to 0.96 at the unfiltered nprobe | pass only with a wider filtered probe (thoth-ng-5qk) |
+| vector p99 at 100M under load | <= 300 ms | tuned to the 0.95 floor: wall fit 46 to 134 ms, codes over 6 searchers 108 to 163 ms, one-core sum 150 to 334 ms. Tuned to 0.97: with rerank 16 wall fit 97 to 122 ms, over 6 searchers 175 to 184 ms, one-core sum 378 to 392 ms; with rerank 12 wall fit 223 to 272 ms, over 6 searchers 330 to 361 ms, one-core sum 1.4 to 1.7 s | pass over 6 searchers (the design's mode) at the 0.95 floor or with rerank 16; fails the one-core sum on the real set; fails 0.97 at rerank 12 |
+| resident RAM per 100M, dead included | <= 16 GiB | 7.2 GiB (codes and ids); the rerank pools add ~1.4 GB of frame tables (12.1 B per Put) and ~0.15 to 0.35 GB of block directory | pass |
+| build + upkeep CPU | <= 600 us per doc | ~167 us per entry on cores (246 to 328 us counting hardware threads), ~195 us per document | pass |
+| one build thread | <= 200 us per doc | 90 us per insert on the busiest thread (4M, incremental) | pass |
+| work left after ingest | <= 6 core-h | not measured: the harness has no ingest timeline. A one-shot build of 117M entries is ~5.4 core-h; inserts run on the indexing threads and retrains end at 4M entries | open |
+| index writes + extra reads | <= 2.4 KB per doc | 66 B written + ~0.15 KB of retrain reads | pass |
+| disk footprint | <= 1 KB per doc | 80 B per document | pass |
+| throughput (reported, not judged) | - | real set: 31 to 37 queries/s on 6 cores at 0.95 with rerank 12 (164 to 191 ms CPU per query at 100M), 55 to 70 with rerank 16; soak: 112 | reported |
+| no core principle amended | owner | none needed | owner |
+
+**Reservations for the owner.**
+1. *Which p99.* The harness's formula sums a query's codes on one core. C scores them on up to 6 searchers, and the design says so. Counting the codes over 6 searchers, or taking the measured wall fit, C passes with margin (at most 184 ms) at the 0.95 floor or at 0.97 with rerank 16. The literal one-core sum fails the real set (310 to 334 ms at the floor, 378 to 392 ms at 0.97 with rerank 16). The units are pessimistic too: 40 ns per code under load on hyperthreaded cores, against 15 ns on the Mac (thoth-ng-cyd). The GCP run (6ui) settles both.
+2. *Rerank 16.* At the engine's rerank 12 the real set cannot reach the ADR's 0.97 tuning at a bounded cost (thoth-ng-2o5). Rerank 16 costs 160 frame reads per query instead of 120.
+3. *Filters and pools.* Filtered queries need a filtered nprobe rule (thoth-ng-5qk), and the block directory pool default is outgrown past ~12M Puts (thoth-ng-v3u).
+4. *Extrapolation.* Five sizes give exponents with residuals up to 1.8x (drift at 0.97: 0.27 in log10), and 20M is a fifth of 100M. The 100M run on GCP is the confirmation.
+
+Not measured: the work left after ingest, a spill past the resident budget at 20M, and A and B. The pinned 6-core build ran at 1M and 4M only.
+
 ## Consequences
 
 - The soak's vector criterion becomes an absolute limit at a stated RAM size (thoth-ng-xh0): p99 ≤ 300 ms at 100M with `ann_resident_bytes` at the winner's requirement, about 9 GiB per 100M for C or A1. The gate budgets need that pool on top: 1 GiB of codes covers ~12M docs at ×1.3. The get criteria keep their growth ratios.
