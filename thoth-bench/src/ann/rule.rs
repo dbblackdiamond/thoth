@@ -133,13 +133,17 @@ impl Measured {
                     .collect::<Vec<_>>(),
             )
         };
-        // A size's searches at its tuned breadth: the narrowest swept whose unfiltered recall
-        // reaches the target, else the widest.
+        // Each filter's searches at its own tuned breadth (thoth-ng-4x8): the narrowest swept
+        // whose recall reaches the target, else the widest. A filtered probe finds the nearest
+        // matches only by probing wider (they are spread over all the lists), so one breadth
+        // for every filter would judge the filters at the unfiltered tuning.
         fn tuned(r: &Run) -> impl Iterator<Item = &super::workload::FilterRun> {
-            let un = || r.filters.iter().filter(|f| f.percent == 0);
-            let b =
-                (un().find(|f| f.recall >= TUNED_RECALL).or(un().next_back())).map(|f| f.breadth);
-            r.filters.iter().filter(move |f| Some(f.breadth) == b)
+            let mut percents: Vec<u32> = r.filters.iter().map(|f| f.percent).collect();
+            percents.dedup();
+            percents.into_iter().filter_map(move |p| {
+                let of = move || r.filters.iter().filter(move |f| f.percent == p);
+                of().find(|f| f.recall >= TUNED_RECALL).or(of().next_back())
+            })
         }
         fn unfiltered(r: &Run) -> Option<&super::workload::FilterRun> {
             tuned(r).find(|f| f.percent == 0)
@@ -310,6 +314,42 @@ mod tests {
         let (a, b, r) = fit(&pts).unwrap();
         assert!((a - 3.0).abs() < 1e-6 && (b - 1.5).abs() < 1e-9 && r < 1e-9);
         assert!(fit(&pts[..1]).is_none());
+    }
+
+    #[test]
+    fn each_filter_is_judged_at_its_own_tuned_breadth() {
+        use super::super::workload::FilterRun;
+        let f = |percent, breadth, recall| FilterRun {
+            percent,
+            breadth,
+            recall,
+            p50_ms: 0.0,
+            p99_ms: 0.0,
+            mean: Counters::default(),
+            p99: Counters::default(),
+            qps: 0.0,
+            read_p99_ms: 0.0,
+        };
+        let run = Run {
+            docs: 1,
+            entries: 1,
+            live: 1,
+            build: Counters::default(),
+            thread_max_ns: 0,
+            resident_bytes: 0,
+            disk_bytes: 0,
+            // Unfiltered reaches 0.97 at 64; the 1% filter only at 256; the 10% never (widest).
+            filters: vec![
+                f(0, 64, 0.97),
+                f(0, 256, 0.99),
+                f(1, 64, 0.80),
+                f(1, 256, 0.971),
+                f(10, 64, 0.90),
+                f(10, 256, 0.96),
+            ],
+        };
+        let m = Measured::of(&[run], &Units::measure(8, 0.0));
+        assert_eq!(m.min_recall, Some(0.96));
     }
 
     #[test]

@@ -226,6 +226,18 @@ impl<'a> Packs<'a> {
             config.memory.engine_budget_bytes += bytes;
             config.memory.frame_table_cache_bytes = bytes;
         }
+        // MAX_OPEN_PACKS / BLOCK_DIR_MB: the Pack handle budget (default 64) and the block
+        // directory pool (default 16 MiB, on top of the engine budget), to find which of the
+        // engine's defaults a rerank over many Packs outgrows (thoth-ng-4x8).
+        if let Ok(n) = std::env::var("MAX_OPEN_PACKS") {
+            config.pack.max_open_packs = n.parse().expect("MAX_OPEN_PACKS");
+        }
+        if let Ok(mb) = std::env::var("BLOCK_DIR_MB") {
+            let bytes = mb.parse::<u64>().expect("BLOCK_DIR_MB") << 20;
+            config.memory.engine_budget_bytes +=
+                bytes.saturating_sub(config.memory.block_dir_cache_bytes);
+            config.memory.block_dir_cache_bytes = bytes;
+        }
         let clock = Arc::new(ManualClock::new(0));
         let telemetry = Telemetry::new();
         let engine = telemetry
