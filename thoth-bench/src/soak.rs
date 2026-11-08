@@ -1048,8 +1048,9 @@ impl Soak<'_> {
     fn trainer(&self, done: &AtomicBool) -> Result<(), String> {
         let per_shard = self.c.docs / self.rigs.len() as u64;
         let after = u64::from(self.engine.vector.training_sample_vectors).min(per_shard / 2);
+        let mut backoffs = vec![0u64; self.rigs.len()];
         while !done.load(Ordering::Relaxed) {
-            for rig in &self.rigs {
+            for (i, rig) in self.rigs.iter().enumerate() {
                 let trained = rig.trained.load(Ordering::Relaxed);
                 let due = if trained {
                     rig.index
@@ -1061,15 +1062,26 @@ impl Soak<'_> {
                 if !due {
                     continue;
                 }
+                let since = Instant::now();
                 match rig.index.train(&rig.shard, &rig.shard.index_build_pool()) {
                     Ok(cb) => {
+                        let (version, lists) = (cb.version(), cb.nlist());
                         rig.index
                             .install(&rig.shard, cb)
                             .map_err(|e| format!("install Codebook: {e}"))?;
                         rig.trained.store(true, Ordering::Relaxed);
+                        eprintln!(
+                            "trainer: Shard {i} Codebook v{version} ({lists} lists) at {} docs, \
+                             {:.1} s (trained in {:.1} s), after {} backoffs",
+                            load(&rig.acked_docs),
+                            self.started.elapsed().as_secs_f64(),
+                            since.elapsed().as_secs_f64(),
+                            std::mem::take(&mut backoffs[i]),
+                        );
                     }
-                    // Not projected yet, or the build pool is busy: retry.
-                    Err(VectorError::NotEnoughVectors { .. } | VectorError::BackedOff) => {}
+                    Err(VectorError::BackedOff) => backoffs[i] += 1,
+                    // Not projected yet: retry.
+                    Err(VectorError::NotEnoughVectors { .. }) => {}
                     Err(e) => return Err(format!("train Codebook: {e}")),
                 }
             }
