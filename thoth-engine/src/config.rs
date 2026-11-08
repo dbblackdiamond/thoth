@@ -352,17 +352,25 @@ impl VisibilityConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct VectorConfig {
-    /// Coarse centroids in the Codebook.
+    /// The fewest coarse centroids a Codebook is trained with: the list count below
+    /// `ivf_list_count`² Rowset entries. From there it doubles each time the Shard quadruples
+    /// (the largest power of two at most the square root of the entries), up to
+    /// `max_ivf_lists` (ADR-0011's C, [`crate::vector::scheduled_lists`]).
     pub ivf_list_count: u32,
-    /// Lists probed per query.
+    /// The most lists a Codebook is trained with, whatever the Shard's size: 2,048 lists at
+    /// 10M recalled as 4,096 per code scanned, with the lower p99 (ADR-0011).
+    pub max_ivf_lists: u32,
+    /// Lists probed per query: 64 of 2,048 reaches recall@10 0.95 on the real set at 20M
+    /// (ADR-0011).
     pub nprobe: u32,
     /// Candidates reranked against raw vectors, as a multiple of top-k. PQ distances are
-    /// coarser than SQ8's: on the soak's vectors 12 recalled as well as 16, within 0.003 of
-    /// SQ8 codes at 4, and 8 lost about 0.008 (ADR 0012).
+    /// coarser than SQ8's: the real set plateaus near 0.972 at 12 and reaches 0.97 at nprobe
+    /// 96 to 128 with 16, for a third more rerank reads (ADR-0011, thoth-ng-2o5).
     pub rerank_factor: u32,
     /// Vectors sampled from the Packs to train a Codebook; at least `ivf_list_count`. Each
     /// takes `dims + 8` bytes of the training's worker share (an 8-bit code per value). 8 to
-    /// 16 per list recalled as well as 32 at matched codes scanned (thoth-ng-7oh).
+    /// 16 per list recalled as well as 32 at matched codes scanned (thoth-ng-7oh); the
+    /// default is 16 per list at the default cap.
     pub training_sample_vectors: u32,
     /// Lloyd iterations of k-means when training a Codebook (fewer once assignments settle).
     pub kmeans_iterations: u32,
@@ -376,10 +384,11 @@ impl Default for VectorConfig {
     fn default() -> Self {
         Self {
             ivf_list_count: 256,
-            nprobe: 24,
-            rerank_factor: 12,
+            max_ivf_lists: 2048,
+            nprobe: 64,
+            rerank_factor: 16,
             // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
-            training_sample_vectors: 8192,
+            training_sample_vectors: 32768,
             kmeans_iterations: 10,
             exact_filter_max_docs: 4096,
         }
@@ -817,6 +826,17 @@ impl EngineConfig {
         let text = &self.text_index;
         require(
             text.bm25_k1.is_finite() && text.bm25_k1 >= 0.0,
+        require(
+            (vec.ivf_list_count as usize..=limits::MAX_IVF_LISTS)
+                .contains(&(vec.max_ivf_lists as usize)),
+            "vector.max_ivf_lists",
+            || {
+                format!(
+                    "must be in vector.ivf_list_count..={}",
+                    limits::MAX_IVF_LISTS
+                )
+            },
+        )?;
             "text_index.bm25_k1",
             || "must be finite and at least 0".into(),
         )?;

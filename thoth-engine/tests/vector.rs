@@ -42,6 +42,7 @@ fn vector_config(fan_in: u32, nlist: u32, nprobe: u32) -> EngineConfig {
     c.log.seal_size_bytes = 256 * 1024;
     c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
     c.vector.ivf_list_count = nlist;
+    c.vector.max_ivf_lists = nlist;
     c.vector.nprobe = nprobe;
     c.vector.training_sample_vectors = 4096;
     c.vector.kmeans_iterations = 10;
@@ -432,6 +433,79 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
     let reopened = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     assert_eq!(reopened.codebook().unwrap().unwrap().version(), 2);
     assert!(until_idle(&mut deriver(&h, &shard, &reopened)).is_empty());
+}
+
+/// ADR-0011's C: a Codebook is trained with the list count the Shard's size schedules, a
+/// retrain is due once the Shard has quadrupled past it, and the next training doubles the
+/// lists, up to the cap; search matches brute force through the change.
+#[test]
+fn training_follows_the_list_count_schedule_and_a_retrain_is_due_once_the_shard_quadruples() {
+    let mut c = vector_config(8, 2, 2);
+    c.vector.max_ivf_lists = 8;
+    c.vector.training_sample_vectors = 64;
+    let h = harness_with(c);
+    // 10 entries: sqrt is 3, so the floor of 2 lists.
+    let (shard, mut model) = small_shard(&h, 10);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    assert!(
+        !index.retrain_due().unwrap(),
+        "nothing installed: the first training is the caller's"
+    );
+    let cb = index
+        .train(&shard, &IndexBuildPool::new(&h.config))
+        .unwrap();
+    assert_eq!(cb.nlist(), 2);
+    index.install(&shard, cb).unwrap();
+    until_idle(&mut d);
+    assert!(!index.retrain_due().unwrap());
+    // 50 entries: sqrt is 7, so 4 lists; 70: 8, the cap.
+    let mut rng = Rng(11);
+    for (n, want) in [(50, 4), (70, 8), (200, 8)] {
+        let more: Vec<(String, Vec<f32>)> = clustered(&mut rng, n - model.len(), 8, 0.4)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (format!("more-{n}-{i:04}"), v))
+            .collect();
+        ingest(&h, &shard, &more);
+        model.extend(more);
+        until_idle(&mut d);
+        let entries: u64 = shard
+            .pin()
+            .manifest()
+            .rowsets
+            .iter()
+            .map(|r| r.doc_keys)
+            .sum();
+        assert_eq!(entries, n as u64);
+        let installed = index.codebook().unwrap().unwrap().nlist();
+        assert_eq!(
+            index.retrain_due().unwrap(),
+            installed < want,
+            "{n} entries"
+        );
+        if installed < want {
+            let cb = index
+                .train(&shard, &IndexBuildPool::new(&h.config))
+                .unwrap();
+            assert_eq!(cb.nlist(), want, "{n} entries");
+            index.install(&shard, cb).unwrap();
+            assert!(!index.retrain_due().unwrap());
+            let live = live(&shard, &model);
+            let q = &model["doc-0003"];
+            // Probed with the older Codebook until rebuilt, then the new one: exact either way
+            // at nprobe = nlist and this rerank depth.
+            let mut all = h.config.clone();
+            all.vector.nprobe = want;
+            all.vector.rerank_factor = 50;
+            let wide = VectorIndex::open(&shard, vdef(DEF, VEC), &all).unwrap();
+            assert_eq!(search(&shard, &wide, q, 5).hits, brute_force(&live, q, 5));
+            until_idle(&mut d);
+            assert_eq!(search(&shard, &wide, q, 5).hits, brute_force(&live, q, 5));
+        }
+    }
+    assert_eq!(index.codebook().unwrap().unwrap().nlist(), 8);
 }
 
 /// thoth-ng-r46: an SQ8 Codebook (the layout before PQ) keeps building and serving SQ8 lists
@@ -876,6 +950,7 @@ fn training_respects_the_budgets_and_installs_refuse_what_does_not_advance_or_fi
     // More lists than vectors.
     let mut many = h.config.clone();
     many.vector.ivf_list_count = 100;
+    many.vector.max_ivf_lists = 100;
     let sparse = VectorIndex::open(&shard, vdef(DEF, VEC), &many).unwrap();
     assert!(matches!(
         sparse.train(&shard, &pool),
@@ -2038,6 +2113,7 @@ fn training_reads_invalid_rows_from_the_canonical_record_when_no_chunk_has_our_d
     assert_eq!(shard.pin().manifest().projections.len(), 1);
     let mut need = h.config.clone();
     need.vector.ivf_list_count = 40;
+    need.vector.max_ivf_lists = 40;
     need.vector.nprobe = 40;
     need.vector.training_sample_vectors = 40;
     let exact = VectorIndex::open(&shard, vdef(DEF, VEC), &need).unwrap();
@@ -2050,6 +2126,7 @@ fn training_reads_invalid_rows_from_the_canonical_record_when_no_chunk_has_our_d
         40
     );
     need.vector.ivf_list_count = 41;
+    need.vector.max_ivf_lists = 41;
     need.vector.training_sample_vectors = 41;
     let more = VectorIndex::open(&shard, vdef(DEF, VEC), &need).unwrap();
     assert!(matches!(

@@ -39,6 +39,7 @@ const CENTERS: [[f32; DIMS]; 8] = [
 fn config(nprobe: u32, exact_max: u32, widest: u32) -> EngineConfig {
     let mut c = search_config(64);
     c.vector.ivf_list_count = 8;
+    c.vector.max_ivf_lists = 8;
     c.vector.nprobe = nprobe;
     c.vector.training_sample_vectors = 64;
     c.vector.kmeans_iterations = 20;

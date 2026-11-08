@@ -649,6 +649,7 @@ fn when_deleted_candidates_dominate_search_probes_on_or_says_it_is_incomplete() 
     use thoth_format::{InlineVector, Metric};
     let mut c = config();
     c.vector.ivf_list_count = 4;
+    c.vector.max_ivf_lists = 4;
     c.vector.nprobe = 1;
     c.vector.training_sample_vectors = 4096;
     c.validate().unwrap();
