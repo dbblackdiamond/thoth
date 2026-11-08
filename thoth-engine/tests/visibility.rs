@@ -1558,7 +1558,8 @@ fn visibility_steps_read_the_active_log_from_their_own_records() {
 fn the_shards_worker_resolves_pending_delete_jobs_without_waiting_between_them() {
     let mut c = config();
     c.visibility.interval = std::time::Duration::from_millis(1);
-    c.visibility.apply_interval = std::time::Duration::from_secs(2);
+    let c_apply_interval = std::time::Duration::from_secs(4);
+    c.visibility.apply_interval = c_apply_interval;
     c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open_real();
@@ -1570,19 +1571,52 @@ fn the_shards_worker_resolves_pending_delete_jobs_without_waiting_between_them()
     eventually("the worker catches up", || {
         shard.pin().manifest().derived_checkpoints.visibility_seq >= committed
     });
-    let started = std::time::Instant::now();
+    // The step that caught up was an apply step with no job pending, so the worker is now in
+    // its `apply_interval` wait: all eight jobs are submitted before it steps again, and no
+    // step can land between two submissions and cost a wait of its own.
     for job in 1..=8 {
         block_on(submit_delete_job(&shard, &h.config, job, &red())).unwrap();
     }
-    eventually("every job completes", || {
+    // Judge the jobs by the longest stretch without progress, not by their total time: steps
+    // take as long as the machine makes them, but a wait between jobs is `apply_interval`.
+    let progress = || {
+        let pin = shard.pin();
+        let m = pin.manifest();
+        let v = &m.visibility;
+        (
+            shard.committed_seq(),
+            m.derived_checkpoints.visibility_seq,
+            v.generation,
+            v.pending_jobs.len(),
+            v.completed_jobs.len(),
+        )
+    };
+    let done = || {
         let v = shard.pin().manifest().visibility.clone();
         v.pending_jobs.is_empty() && (1..=8).all(|j| v.completed_jobs.contains(&j))
-    });
-    // A step that sees the next submission commit still waits: a few such, not one per job.
-    let took = started.elapsed();
+    };
+    let (mut last, mut changed) = (progress(), std::time::Instant::now());
+    let mut woke = false;
+    let mut longest = std::time::Duration::ZERO;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the jobs never completed"
+        );
+        let now = progress();
+        if now != last {
+            // The first change ends the rest of the one wait; gaps count from there.
+            if woke {
+                longest = longest.max(changed.elapsed());
+            }
+            (last, changed, woke) = (now, std::time::Instant::now(), true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     assert!(
-        took < std::time::Duration::from_secs(10),
-        "8 jobs took {took:?}, as if each waited the 2 s apply_interval"
+        longest < c_apply_interval,
+        "the worker idled {longest:?} between two steps of the jobs: it waited the {c_apply_interval:?} apply_interval"
     );
     assert!(shard.get(b"pk-0").unwrap().is_none());
 }

@@ -59,9 +59,11 @@ fn setup(h: &Harness, fs: Arc<dyn Fs>, empty_active: bool) -> (Shard, Vec<PackIn
     }
     if empty_active {
         append(&shard, "filler", vec![delete("never-written")]).unwrap();
-        let n = shard.packs().len();
         h.clock.advance(h.config.log.seal_age);
-        eventually("an age seal", || shard.packs().len() > n);
+        // Not "a Pack appeared": a size seal still in flight would satisfy that before the age
+        // rotation ran, which then lands after the faults are armed. A settle covers the
+        // rotation that is due as well as the seal in flight.
+        shard.settle_seals().unwrap();
     }
     flush_for_compaction(&shard, &h.config);
     // Seals run in the background: none may still be in flight once the faults are armed.
@@ -212,7 +214,12 @@ fn a_crash_at_every_named_crash_point_of_a_compaction_recovers_the_old_or_the_ne
         let (shard, inputs, before) = setup(&h, fault.clone(), *empty_active);
         fault.arm_crash_point_at(point, fault.crash_point_hits(point) + k);
         compact(&shard, &inputs);
-        assert!(fault.crashed(), "{what} was reached");
+        assert!(
+            fault.crashed(),
+            "{what} was reached: {} hits of {point}, all points {:?}",
+            fault.crash_point_hits(point),
+            fault.crash_points_seen()
+        );
         drop(shard);
         check(&h, fault.recover(), &inputs, &before, &what);
     });
