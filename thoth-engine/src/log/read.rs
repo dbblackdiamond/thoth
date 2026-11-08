@@ -1,7 +1,7 @@
 //! Point reads of one Revision by DocKey: the manifest's Seq ranges pick a Pack, its block
 //! directory picks a block, and one block is read, verified and decompressed through the block
-//! cache (rerank reads only the Put's frame of an unblocked Pack: [`table_frame`]). A DocKey in
-//! the active log is found through the active log's sparse frame index.
+//! cache (`get` and rerank read only the Put's frame of an unblocked Pack: [`table_frame`]). A
+//! DocKey in the active log is found through the active log's sparse frame index.
 use super::active::{inconsistent, read_header};
 use super::cache::{allocated, HeapBytes, Lru};
 use super::frames::{FrameReader, ReadError};
@@ -224,7 +224,8 @@ impl Shared {
     /// The Put at a sealed or committed `doc_key`, `None` when no Pack holds it any more: no
     /// Pack's Seq range covers it, its `.dir` names no block for it, or the verified block it
     /// names skips it. Compaction drops only dead revisions, so such a DocKey is dead. Damage
-    /// and I/O errors are still errors.
+    /// and I/O errors are still errors. A Pack's Put is read as [`Self::read_frame_in`] reads
+    /// it: only its frame where it can, cached on its own.
     pub(crate) fn read_put(&self, doc_key: DocKey) -> Result<Option<Revision>, LogError> {
         let seq = doc_key.put_seq;
         // Held through read_from_pack: P6 and CC8's final eviction of replaced Packs rely on it.
@@ -251,7 +252,9 @@ impl Shared {
             })
         } else {
             match manifest.pack_for(seq) {
-                Some(pack) => self.read_from_pack(pack.pack_id, seq, false)?,
+                // A get reads the frame alone as rerank does (thoth-ng-122): one wanted Put
+                // per 64-256 KiB block, so the block read was ~14x the bytes.
+                Some(pack) => self.read_from_pack(pack.pack_id, seq, true)?,
                 None => None,
             }
         };
