@@ -22,6 +22,7 @@
 //! shortcut: query memory (lists read, heaps) is not reserved from `memory.query_bytes` yet
 //! (thoth-ng-ds2.32).
 use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUERY_SKIPPED};
+use crate::derived::RowsetReader;
 use crate::log::cache::{allocated, HeapBytes, Lru};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
@@ -285,17 +286,39 @@ pub(super) fn search(
         }
     }
     if !plans.is_empty() {
-        let mut approx = TopK::new(k.saturating_mul(v.rerank_factor as usize));
+        let cap = k.saturating_mul(v.rerank_factor as usize);
+        let mut approx = TopK::new(cap);
         // The filter's matches the probed lists held, per Segment.
         let mut seen = vec![RoaringBitmap::new(); m.segments.len()];
         loop {
-            // Each round probes only the lists it adds.
-            for (i, s) in m.segments.iter().enumerate() {
-                if let Some((p, rel)) = lists[i] {
-                    let p = &plans[p];
-                    let new = &p.order[p.done..p.nprobe as usize];
-                    let only = filter.map(|f| (&f[i], &mut seen[i]));
-                    probe(d, m, s, rel, p, new, only, &mut approx, &mut vis)?;
+            // Each round probes only the lists it adds: the `(Segment, list)` pairs, nearest
+            // first, dealt round-robin to this thread and the readers, each scoring its share
+            // into a heap of its own with the liveness check at admission, merged here.
+            let rounds = plans.iter().map(|p| p.nprobe as usize - p.done).max();
+            let mut items: Vec<Vec<(usize, u32)>> = vec![Vec::new(); shares];
+            let mut dealt = 0;
+            for r in 0..rounds.unwrap_or(0) {
+                for (i, pr) in probed.iter().enumerate() {
+                    let Some(pr) = pr else { continue };
+                    let p = &plans[pr.plan];
+                    if p.done + r < p.nprobe as usize {
+                        items[dealt % shares].push((i, p.order[p.done + r]));
+                        dealt += 1;
+                    }
+                }
+            }
+            items.retain(|share| !share.is_empty());
+            let outs = view.readers().map(items, |share| {
+                scan_share(view, &probed, &plans, share, filter, cap)
+            });
+            for out in outs {
+                let out = out?;
+                for hit in out.heap.heap {
+                    approx.push(hit);
+                }
+                vis.excluded += out.excluded;
+                for (i, bits) in out.seen {
+                    seen[i] |= bits;
                 }
             }
             for p in &mut plans {
@@ -656,54 +679,82 @@ fn check_lists(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn probe(
-    d: &Definition,
-    m: &Manifest,
-    s: &SegmentInfo,
-    rel: &str,
-    plan: &Plan,
-    probes: &[u32],
-    mut only: Option<(&RoaringBitmap, &mut RoaringBitmap)>,
-    approx: &mut TopK,
-    vis: &mut Visibility<'_>,
-) -> Result<(), VectorError> {
-    let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
-    let cb = &plan.cb;
-    let lists = Lists::open(d, s, rel, cb, doc_keys)?;
-    let path = &lists.path;
-    let multi = lists.dir().footer.entry_shape == EntryShape::Multi;
-    // A multi-entry file's admissible rows, `(ordinal, distance)`, offered once per document.
-    let mut rows = Vec::new();
+/// One Segment in a probe: its lists, Rowset and the Codebook plan its lists were built with.
+struct Probed {
+    plan: usize,
+    lists: Lists,
+    rowset: Arc<RowsetReader>,
+    doc_keys: u64,
+}
+
+/// What one thread's share of a round's probed lists found.
+struct Share {
+    heap: TopK,
+    excluded: u64,
+    /// Under a filter, the matches its lists held, per Segment index.
+    seen: Vec<(usize, RoaringBitmap)>,
+}
+
+/// Scores `share`'s `(Segment index, list)` pairs into a heap of `cap`, offering each admissible
+/// candidate through the view's liveness check (a multi-entry file's document once, at its best
+/// row of the share's lists). The caller merges the shares, so a candidate a share admits that
+/// the merged heap drops cost one check more than a serial probe would have spent.
+fn scan_share(
+    view: &SearchView,
+    probed: &[Option<Probed>],
+    plans: &[Plan],
+    share: &[(usize, u32)],
+    filter: Option<&[RoaringBitmap]>,
+    cap: usize,
+) -> Result<Share, VectorError> {
+    let mut out = Share {
+        heap: TopK::new(cap),
+        excluded: 0,
+        seen: Vec::new(),
+    };
+    let mut vis = Visibility { view, excluded: 0 };
+    let mut rows: Vec<Vec<(u32, f32)>> = vec![Vec::new(); probed.len()];
     let mut buf = Vec::new();
-    for &l in probes {
-        let list = lists.list(l, &mut buf)?;
+    for &(i, l) in share {
+        let pr = probed[i].as_ref().expect("dealt from a Segment with lists");
+        let plan = &plans[pr.plan];
+        let only = filter.map(|f| &f[i]);
+        let multi = pr.lists.dir().footer.entry_shape == EntryShape::Multi;
+        let list = pr.lists.list(l, &mut buf)?;
         for (ordinal, _row, code) in list.entries() {
-            if let Some((f, seen)) = only.as_mut() {
+            if let Some(f) = only {
                 if !f.contains(ordinal) {
                     continue;
                 }
-                seen.insert(ordinal);
+                match out.seen.iter_mut().find(|(s, _)| *s == i) {
+                    Some((_, bits)) => {
+                        bits.insert(ordinal);
+                    }
+                    None => out.seen.push((i, RoaringBitmap::from_iter([ordinal]))),
+                }
             }
-            let dist = cb.prepared_distance(&plan.query, code);
-            if !approx.may_admit(dist) {
+            let dist = plan.cb.prepared_distance(&plan.query, code);
+            if !out.heap.may_admit(dist) {
                 continue;
             }
-            if u64::from(ordinal) >= doc_keys {
+            if u64::from(ordinal) >= pr.doc_keys {
                 return Err(corrupt(
-                    path.clone(),
+                    pr.lists.path.clone(),
                     FormatError::Malformed("IVF ordinal beyond its Rowset"),
                 ));
             }
             if multi {
-                rows.push((ordinal, dist));
+                rows[i].push((ordinal, dist));
                 continue;
             }
-            vis.offer(approx, Hit(dist, rowset.doc_key(ordinal)?))?;
+            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?))?;
         }
     }
-    for (ordinal, dist) in best_rows(rows) {
-        vis.offer(approx, Hit(dist, rowset.doc_key(ordinal)?))?;
+    for (i, rows) in rows.into_iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+        let pr = probed[i].as_ref().expect("rows come from probed Segments");
+        for (ordinal, dist) in best_rows(rows) {
+            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?))?;
+        }
     }
     Ok(())
 }
