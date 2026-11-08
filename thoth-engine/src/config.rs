@@ -420,7 +420,7 @@ pub struct TextIndexConfig {
     pub bm25_b: f64,
     /// Postings per block: the unit of block-max WAND skipping and of a postings read.
     pub postings_block_docs: u32,
-    /// A lexicon page closes once its fst and entries reach this size; pages are what the
+    /// A lexicon page closes once its encoded keys and entries reach this size; pages are what the
     /// lexicon cache holds.
     pub lexicon_page_bytes: u32,
     /// Entries per numeric docvalue block: the unit of a range read.

@@ -14,7 +14,6 @@ thoth-format = { path = "thoth-format" }
 thoth-engine = { path = "thoth-engine" }
 ciborium = "=0.2.2"
 roaring = "=0.11.5"
-fst = "=0.4.7"
 foldhash = "=0.2.0"
 rust-stemmers = "=1.2.0"
 unicode-segmentation = "=1.13.3"

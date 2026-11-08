@@ -20,7 +20,6 @@ blake3.workspace = true
 crc32c.workspace = true
 ciborium.workspace = true
 roaring.workspace = true
-fst.workspace = true
 foldhash.workspace = true
 rust-stemmers.workspace = true
 unicode-segmentation.workspace = true

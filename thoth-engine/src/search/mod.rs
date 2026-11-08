@@ -1,7 +1,7 @@
 //! BM25 and filter indexes (ADR-0003), and `search(Query)` over a pinned manifest.
 //!
 //! Two Index definition kinds build on every Segment through the [`SegmentIndexBuilder`] hook:
-//! a text definition (BM25 postings in blocks with block-max scores, and a paged fst lexicon)
+//! a text definition (BM25 postings in blocks with block-max scores, and a paged lexicon)
 //! and a filter definition (Roaring equality bitmaps of text and bool values, and sorted
 //! numeric docvalues). A [`Searcher`] runs a [`Query`] over the Segments of the manifest it
 //! pins: each clause yields a ranked list of DocKeys with scores (today the BM25 clause, or the
