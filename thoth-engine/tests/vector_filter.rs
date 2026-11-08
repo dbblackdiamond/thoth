@@ -39,6 +39,7 @@ const CENTERS: [[f32; DIMS]; 8] = [
 fn config(nprobe: u32, exact_max: u32, widest: u32) -> EngineConfig {
     let mut c = search_config(64);
     c.vector.ivf_list_count = 8;
+    c.vector.max_ivf_lists = 8;
     c.vector.nprobe = nprobe;
     c.vector.training_sample_vectors = 64;
     c.vector.kmeans_iterations = 20;
@@ -575,6 +576,30 @@ impl Fixture {
 }
 
 /// Every match is in the probed lists, but fewer than k exist: complete, not incomplete.
+/// thoth-ng-5qk: a filter matching 1 of 160 documents (0.6%) starts its probe at 3 lists
+/// where nprobe is 2 (`2 × (1 + log10(0.1 / 0.00625) / 2)`, rounded down), although the match
+/// sits in the probe's own list and `k` is 1; the exact path is off (threshold 0).
+#[test]
+fn a_selective_filter_probes_at_least_the_rules_width() {
+    let f = Fixture::new(config(2, 0, 8), Metric::L2, &[48]);
+    let view = f.shard.search_view_latest();
+    let bits = f.bitmaps(&view, &tag("rare"));
+    let hits = f.index.search_filtered(&view, &PROBE, 1, &bits, 4).unwrap();
+    assert_eq!(
+        keys_of(&hits),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 1)
+    );
+    assert_eq!(hits.probed_lists, 3);
+    // Every document matching: as wide as an unfiltered probe.
+    let all = f.bitmaps(&view, &tag("common"));
+    let hits = f.index.search_filtered(&view, &PROBE, 1, &all, 4).unwrap();
+    assert_eq!(hits.probed_lists, 2);
+}
+
+fn keys_of(hits: &thoth_engine::vector::VectorHits) -> Vec<DocKey> {
+    hits.hits.iter().map(|(k, _)| *k).collect()
+}
+
 #[test]
 fn fewer_matches_than_k_all_in_the_probed_lists_is_complete() {
     // Five matches in cluster 0, beside the probe; four is the exact threshold; 2 of 8 lists.

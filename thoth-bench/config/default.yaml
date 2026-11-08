@@ -34,10 +34,11 @@ visibility:
   index_wait: 30s                     # a Delete job waits this long for stalled indexes, then reads payloads
   apply_interval: 250ms               # log gathered between caught-up apply steps: fewer flushes under ingest
 vector:
-  ivf_list_count: 256
-  nprobe: 24                          # recall@10 >= 0.97 from ~2M per Shard; 1M soaks: soak-1m.yaml
-  rerank_factor: 12                   # PQ candidates: 12 recalls as 16 and within 0.003 of SQ8 (ADR-0012)
-  training_sample_vectors: 8192       # 8 MiB of 1024-dim samples (8-bit codes)
+  ivf_list_count: 256                 # below 256Ki entries; then a doubling per quadrupling (ADR-0011's C)
+  max_ivf_lists: 2048                 # the schedule's cap: 2,048 from 4Mi entries
+  nprobe: 64                          # recall@10 >= 0.95 on the real set at 20M, 2,048 lists (ADR-0011)
+  rerank_factor: 16                   # PQ candidates: 0.97 at nprobe 96-128 on the real set; 12 plateaus at 0.972
+  training_sample_vectors: 32768      # 32 MiB of 1024-dim samples (8-bit codes): 16 per list at the cap
   kmeans_iterations: 10
   exact_filter_max_docs: 4096         # a filter this selective is searched exactly
 search:
@@ -54,7 +55,8 @@ memory:                               # pools must sum to at most engine_budget_
   frame_table_cache_bytes: 16777216   # rerank's frame tables, per Pack: ~12 B/Put (~1.4M Puts)
   projection_cache_bytes: 16777216
   lexicon_cache_bytes: 67108864
-  ann_cache_bytes: 134217728
+  ann_cache_bytes: 100663296           # 96 MiB: Codebooks (~9 MiB each at 2,048 lists x 1024 dims)
+  ann_resident_bytes: 33554432         # 32 MiB of resident IVF lists: ~490k entries at 68 B (ADR-0011)
   index_build_worker_bytes: 83886080  # 80 MiB x index_build_workers; holds the largest block
   index_build_workers: 2
   delete_worker_bytes: 33554432

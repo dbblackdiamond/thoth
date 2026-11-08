@@ -1,7 +1,10 @@
 # Vector search primer: lists, nprobe, SQ8, PQ64, rerank, recall@10
 
 A plain explanation of the terms used in the vector-index work (ADR-0010, ADR-0011, ADR-0012),
-with the 10M Cohere measurement of 2026-11-06 as the worked example.
+with the 10M Cohere measurement of 2026-11-06 as the worked example. The numbers below are
+that measurement's settings (256 lists, `nprobe 24`, rerank 12). Since ADR-0011's C was
+integrated (thoth-ng-26c, 2026-11-08) the engine's list count follows the Shard up to 2,048
+lists, probes 64 of them and reranks 16 × k candidates; the mechanisms are the same.
 
 ## The problem
 

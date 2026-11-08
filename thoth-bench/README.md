@@ -183,10 +183,11 @@ for budget in gate-512m default gate-4g; do
 done
 ```
 
-At the default 1M documents per Shard, run with `--config thoth-bench/config/soak-1m.yaml`
-(`CONFIG=` for `scripts/soak-profile.sh`): it probes 32 of the 256 lists, since the default 24
-measures recall@10 only about 0.956 there, at the gate (32: 0.976). From about 2M per Shard the
-default measures at least 0.97 (0.989 at 4M; `examples/ivf_recall.rs`, thoth-ng-v9h).
+At the default 1M documents per Shard, `--config thoth-bench/config/soak-1m.yaml` (`CONFIG=`
+for `scripts/soak-profile.sh`) still works but overrides nothing any more: since ADR-0011's C
+(thoth-ng-26c) the list count follows the Shard (256 lists below 256Ki entries, 1,024 from 1Mi,
+2,048 from 4Mi; the soak's trainer retrains at each step) and the default `nprobe` 64 with
+rerank 16 measured recall@10 0.968 to 0.982 on the soak's vectors at 1M (thoth-ng-4x8).
 
 For the Shard sweep, run the same workload with `shards: 1`, `2`, `4` and `8` (one Engine, so
 one fjall Database and journal) and compare `commit_p99_s` and `pk_stall_seconds` across runs.

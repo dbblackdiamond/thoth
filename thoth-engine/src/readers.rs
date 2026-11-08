@@ -46,14 +46,22 @@ impl Readers {
         }
     }
 
+    /// The reader threads: one per searching core (C6).
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
     /// `f` of every item, called on this thread and on as many readers as are free, each
     /// taking the next item none has taken; in any order. Returns once every item is done,
     /// and `f` is dropped here: no reader holds it after. A panic in `f` is re-raised here.
-    pub fn map<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
+    /// `f` and the items may borrow from the caller's frame (a vector probe borrows its view
+    /// and filter): every call of `f` has returned, and `f` and the items are dropped, before
+    /// this returns.
+    pub fn map<'a, T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
     where
-        T: Send + Sync + 'static,
-        R: Send + 'static,
-        F: Fn(&T) -> R + Send + Sync + 'static,
+        T: Send + Sync + 'a,
+        R: Send + 'a,
+        F: Fn(&T) -> R + Send + Sync + 'a,
     {
         let fan = Arc::new(Fan {
             n: items.len(),
@@ -68,8 +76,18 @@ impl Readers {
         });
         for _ in 0..self.threads.min(fan.n.saturating_sub(1)) {
             let fan = Arc::clone(&fan);
+            let job: Box<dyn FnOnce() + Send + 'a> = Box::new(move || fan.work());
+            // SAFETY: the job reaches `'a` data only through `fan.work`, under its read lock.
+            // Before returning, this call takes the write lock (so every running `work` has
+            // finished calling `f`) and takes `items` and `f` out, so a reader starting later
+            // finds `None` and touches nothing of `'a`. A reader adds to `done` only in the
+            // same locked step that counts its items, and this call returns only once all
+            // `n` are counted, so no `R` is written after it returns either. What a late
+            // reader still holds is the `Fan` with `None` and an empty `Vec<R>`, whose drop
+            // dereferences no `'a` data.
+            let job: Job = unsafe { std::mem::transmute(job) };
             // The readers outlive every search of their Engine, so the send cannot fail.
-            let _ = self.jobs.send(Box::new(move || fan.work()));
+            let _ = self.jobs.send(job);
         }
         fan.work();
         let mut done = fan.done.lock().unwrap_or_else(PoisonError::into_inner);
@@ -168,6 +186,22 @@ mod tests {
         seen.sort();
         seen.dedup();
         seen
+    }
+
+    #[test]
+    fn items_and_the_closure_may_borrow_the_callers_frame() {
+        let readers = Readers::new(3);
+        let table: Vec<u64> = (0..100).map(|i| i * 3).collect();
+        let slices: Vec<&[u64]> = table.chunks(7).collect();
+        let weight = 2u64;
+        let mut sums = readers.map(slices, |s: &&[u64]| {
+            std::thread::sleep(Duration::from_micros(200));
+            s.iter().sum::<u64>() * weight
+        });
+        sums.sort();
+        let mut want: Vec<u64> = table.chunks(7).map(|s| s.iter().sum::<u64>() * 2).collect();
+        want.sort();
+        assert_eq!(sums, want);
     }
 
     #[test]

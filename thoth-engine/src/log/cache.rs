@@ -387,6 +387,9 @@ mod tests {
             [707, 665, 585, 601, 691, 803, 601],
             "update ENTRY_BYTES' doc"
         );
+        let resident = entry_bound::<(u64, String), crate::vector::ResidentLists>();
+        assert_eq!(resident, 962, "update RESIDENT_ENTRY_EXTRA's doc");
+        assert!(resident <= Lru::<u8, Vec<u8>>::ENTRY_BYTES + crate::vector::RESIDENT_ENTRY_EXTRA);
         let lexicons = entry_bound::<(u64, String, u32), crate::search::Cached>();
         assert_eq!(lexicons, 1035, "update LEXICON_ENTRY_EXTRA's doc");
         let extra = crate::search::LEXICON_ENTRY_EXTRA;

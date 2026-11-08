@@ -304,6 +304,25 @@ impl Shared {
         (Arc::clone(&self.engine.caches), self.cache_tag)
     }
 
+    /// Deletes the files no live root reaches (`ManifestStore::gc`), then frees the resident
+    /// IVF lists of files the committed manifest no longer names (P6): a merged-away or
+    /// rebuilt Segment's lists leave the pool with the GC that removes them.
+    pub(crate) fn gc(&self) -> Result<GcReport, ManifestError> {
+        let report = self.manifests.gc()?;
+        if let Some(m) = self.manifests.current() {
+            let live: std::collections::HashSet<&str> = m
+                .segments
+                .iter()
+                .flat_map(|s| s.indexes.iter().flat_map(|i| i.files.iter()))
+                .map(String::as_str)
+                .collect();
+            self.engine
+                .caches
+                .release_lists(self.cache_tag, |f| live.contains(f));
+        }
+        Ok(report)
+    }
+
     /// The install lock of vector Index definition `definition_id` on this Shard.
     pub(crate) fn install_lock(&self, definition_id: u64) -> Arc<Mutex<()>> {
         let mut locks = self.install_locks.lock().unwrap_or_else(|p| p.into_inner());
@@ -755,7 +774,7 @@ impl Shard {
             config.log.op_directory_catch_up_batches as usize,
         )?;
         // Not fatal: garbage left behind costs disk until the next run, which recomputes.
-        if let Err(error) = shared.manifests.gc() {
+        if let Err(error) = shared.gc() {
             tracing::warn!(%error, "manifest GC on open failed");
         }
 
@@ -1010,7 +1029,7 @@ impl Shard {
 
     /// Deletes files no live root reaches; also runs on open and every `manifest.gc_interval`.
     pub fn gc(&self) -> Result<GcReport, LogError> {
-        Ok(self.shared.manifests.gc()?)
+        Ok(self.shared.gc()?)
     }
 
     /// Visits every committed record with `seq >= from_seq` in Seq order, for rebuilding derived

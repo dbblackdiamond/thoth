@@ -22,6 +22,8 @@
 //! shortcut: query memory (lists read, heaps) is not reserved from `memory.query_bytes` yet
 //! (thoth-ng-ds2.32).
 use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUERY_SKIPPED};
+use crate::derived::RowsetReader;
+use crate::log::cache::{allocated, HeapBytes, Lru};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
@@ -30,8 +32,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
-    Codebook, DocKey, EntryShape, FileHeader, FormatError, IvfDirectory, IvfFooter, Metric,
-    PreparedQuery,
+    Codebook, DocKey, EntryShape, FileHeader, FormatError, IvfDirectory, IvfFooter, IvfList,
+    Metric, PreparedQuery,
 };
 
 /// What [`VectorIndex::search`] found.
@@ -284,17 +286,75 @@ pub(super) fn search(
         }
     }
     if !plans.is_empty() {
-        let mut approx = TopK::new(k.saturating_mul(v.rerank_factor as usize));
+        let cap = k.saturating_mul(v.rerank_factor as usize);
+        let mut approx = TopK::new(cap);
         // The filter's matches the probed lists held, per Segment.
         let mut seen = vec![RoaringBitmap::new(); m.segments.len()];
+        // Each Segment's lists are opened once for the query.
+        let probed = m
+            .segments
+            .iter()
+            .zip(&lists)
+            .map(|(s, l)| {
+                l.map(|(plan, rel)| {
+                    let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
+                    Ok(Probed {
+                        plan,
+                        lists: Lists::open(d, s, rel, &plans[plan].cb, doc_keys)?,
+                        rowset,
+                        doc_keys,
+                    })
+                })
+                .transpose()
+            })
+            .collect::<Result<Vec<_>, VectorError>>()?;
+        if let Some(f) = filter {
+            // The nearest matches of a selective filter are spread over all the lists, so the
+            // probe starts wider the fewer of the Segments' entries match (thoth-ng-5qk).
+            let (matches, entries) = probed
+                .iter()
+                .zip(f)
+                .filter_map(|(p, bits)| Some((bits.len(), p.as_ref()?.doc_keys)))
+                .fold((0, 0), |(m, e), (a, b)| (m + a, e + b));
+            let start = filtered_nprobe(v.nprobe, matches, entries);
+            for p in &mut plans {
+                p.nprobe = start.min(p.cb.nlist());
+                if p.nprobe > p.widest {
+                    p.widest = p.nprobe;
+                    p.order = p.cb.nearest_lists(&q, p.widest as usize);
+                }
+            }
+        }
+        let shares = view.readers().threads() + 1;
         loop {
-            // Each round probes only the lists it adds.
-            for (i, s) in m.segments.iter().enumerate() {
-                if let Some((p, rel)) = lists[i] {
-                    let p = &plans[p];
-                    let new = &p.order[p.done..p.nprobe as usize];
-                    let only = filter.map(|f| (&f[i], &mut seen[i]));
-                    probe(d, m, s, rel, p, new, only, &mut approx, &mut vis)?;
+            // Each round probes only the lists it adds: the `(Segment, list)` pairs, nearest
+            // first, dealt round-robin to this thread and the readers, each scoring its share
+            // into a heap of its own with the liveness check at admission, merged here.
+            let rounds = plans.iter().map(|p| p.nprobe as usize - p.done).max();
+            let mut items: Vec<Vec<(usize, u32)>> = vec![Vec::new(); shares];
+            let mut dealt = 0;
+            for r in 0..rounds.unwrap_or(0) {
+                for (i, pr) in probed.iter().enumerate() {
+                    let Some(pr) = pr else { continue };
+                    let p = &plans[pr.plan];
+                    if p.done + r < p.nprobe as usize {
+                        items[dealt % shares].push((i, p.order[p.done + r]));
+                        dealt += 1;
+                    }
+                }
+            }
+            items.retain(|share| !share.is_empty());
+            let outs = view.readers().map(items, |share| {
+                scan_share(view, &probed, &plans, share, filter, cap)
+            });
+            for out in outs {
+                let out = out?;
+                for hit in out.heap.heap {
+                    approx.push(hit);
+                }
+                vis.excluded += out.excluded;
+                for (i, bits) in out.seen {
+                    seen[i] |= bits;
                 }
             }
             for p in &mut plans {
@@ -467,7 +527,113 @@ fn exact_over(
     Ok(())
 }
 
-/// Reads one Segment's lists directory, checked against the Segment and the Codebook.
+/// One Segment's whole lists file, verified at load ([`IvfDirectory::decode_file`]) and kept
+/// in `memory.ann_resident_bytes` (P6: admitted into free room, never evicted for), so a probe
+/// of it reads nothing from disk and checks no CRC again (ADR-0011).
+pub struct ResidentLists {
+    bytes: Vec<u8>,
+    dir: IvfDirectory,
+    /// The heap of its key's path, charged here (the flat entry charge covers the `String`
+    /// itself).
+    key_bytes: u64,
+}
+
+/// What a resident lists entry costs beyond [`Lru::ENTRY_BYTES`]: its `String`-keyed slot
+/// and directory are 962 B by `size_of` (the cache unit test recomputes it), charged here.
+pub const RESIDENT_ENTRY_EXTRA: u64 = 160;
+
+impl HeapBytes for ResidentLists {
+    fn heap_bytes(&self) -> u64 {
+        allocated(self.bytes.capacity())
+            + allocated(self.dir.heap_bytes())
+            + self.key_bytes
+            + RESIDENT_ENTRY_EXTRA
+    }
+}
+
+/// Where a probe reads a Segment's lists from: the resident copy, or the file list by list.
+enum Source {
+    Resident(Arc<ResidentLists>),
+    File(Box<dyn crate::fs::FsFile>, IvfDirectory),
+}
+
+struct Lists {
+    source: Source,
+    path: PathBuf,
+}
+
+impl Lists {
+    /// The resident copy if cached; else, if the whole file fits the pool's free room, read
+    /// and verified whole and cached if it still fits; else opened for per-list reads (the SSD
+    /// path a Shard past the budget takes for the files it does not hold).
+    fn open(
+        d: &Definition,
+        s: &SegmentInfo,
+        rel: &str,
+        cb: &Codebook,
+        doc_keys: u64,
+    ) -> Result<Self, VectorError> {
+        let cache = &d.caches.resident_lists;
+        let key = (d.tag, rel.to_owned());
+        let path = d.files.root.join(rel);
+        if let Some(r) = cache.get(&key) {
+            return Ok(Self {
+                source: Source::Resident(r),
+                path,
+            });
+        }
+        let file = d.files.fs.open(&path)?;
+        let len = file.len();
+        let key_bytes = allocated(rel.len());
+        let about = len + 8 * u64::from(cb.nlist()) + key_bytes + Lru::<u8, Vec<u8>>::ENTRY_BYTES;
+        if cache.has_room(about) {
+            let mut bytes = vec![0u8; len as usize];
+            file.read_at(0, &mut bytes)?;
+            let dir = IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
+            check_lists(d, s, cb, doc_keys, &dir, &path)?;
+            let r = Arc::new(ResidentLists {
+                bytes,
+                dir,
+                key_bytes,
+            });
+            cache.put_if_room(key, Arc::clone(&r));
+            return Ok(Self {
+                source: Source::Resident(r),
+                path,
+            });
+        }
+        let dir = read_directory(&*file, &path)?;
+        check_lists(d, s, cb, doc_keys, &dir, &path)?;
+        Ok(Self {
+            source: Source::File(file, dir),
+            path,
+        })
+    }
+
+    fn dir(&self) -> &IvfDirectory {
+        match &self.source {
+            Source::Resident(r) => &r.dir,
+            Source::File(_, dir) => dir,
+        }
+    }
+
+    /// List `l`'s entries: from the resident copy, or read into `buf` and checked.
+    fn list<'a>(&'a self, l: u32, buf: &'a mut Vec<u8>) -> Result<IvfList<'a>, VectorError> {
+        match &self.source {
+            Source::Resident(r) => Ok(r.dir.verified_list(l, &r.bytes)),
+            Source::File(file, dir) => {
+                let (offset, len) = dir.list_span(l);
+                buf.resize(len, 0);
+                file.read_at(offset, buf)?;
+                dir.decode_list(l, buf)
+                    .map_err(|e| corrupt(self.path.clone(), e))
+            }
+        }
+    }
+}
+
+/// Reads one Segment's lists directory, checked against the Segment and the Codebook, for a
+/// merge's per-list reads.
 pub(super) fn open_lists(
     d: &Definition,
     s: &SegmentInfo,
@@ -477,6 +643,17 @@ pub(super) fn open_lists(
 ) -> Result<(Box<dyn crate::fs::FsFile>, IvfDirectory, PathBuf), VectorError> {
     let path = d.files.root.join(rel);
     let file = d.files.fs.open(&path)?;
+    let dir = read_directory(&*file, &path)?;
+    check_lists(d, s, cb, doc_keys, &dir, &path)?;
+    Ok((file, dir, path))
+}
+
+/// A lists file's directory from its header and tail.
+fn read_directory(
+    file: &dyn crate::fs::FsFile,
+    path: &std::path::Path,
+) -> Result<IvfDirectory, VectorError> {
+    let path = path.to_owned();
     let len = file.len();
     let short = |needed: u64| {
         corrupt(
@@ -502,7 +679,18 @@ pub(super) fn open_lists(
     file.read_at(len - tail_len, &mut tail)?;
     let mut head = [0u8; FileHeader::LEN];
     file.read_at(0, &mut head)?;
-    let dir = IvfDirectory::decode(&head, &tail, len).map_err(|e| corrupt(path.clone(), e))?;
+    IvfDirectory::decode(&head, &tail, len).map_err(|e| corrupt(path, e))
+}
+
+/// The directory names this Segment's lists of `cb` (V5).
+fn check_lists(
+    d: &Definition,
+    s: &SegmentInfo,
+    cb: &Codebook,
+    doc_keys: u64,
+    dir: &IvfDirectory,
+    path: &std::path::Path,
+) -> Result<(), VectorError> {
     let (h, f) = (&dir.header, &dir.footer);
     let mine = FileHeader {
         first_seq: s.first_seq,
@@ -520,67 +708,109 @@ pub(super) fn open_lists(
             }
     {
         return Err(corrupt(
-            path,
+            path.to_owned(),
             FormatError::Malformed("IVF lists of another Segment or Codebook"),
         ));
     }
-    Ok((file, dir, path))
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn probe(
-    d: &Definition,
-    m: &Manifest,
-    s: &SegmentInfo,
-    rel: &str,
-    plan: &Plan,
-    probes: &[u32],
-    mut only: Option<(&RoaringBitmap, &mut RoaringBitmap)>,
-    approx: &mut TopK,
-    vis: &mut Visibility<'_>,
-) -> Result<(), VectorError> {
-    let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
-    let cb = &plan.cb;
-    let (file, dir, path) = open_lists(d, s, rel, cb, doc_keys)?;
-    let multi = dir.footer.entry_shape == EntryShape::Multi;
-    // A multi-entry file's admissible rows, `(ordinal, distance)`, offered once per document.
-    let mut rows = Vec::new();
+/// One Segment in a probe: its lists, Rowset and the Codebook plan its lists were built with.
+struct Probed {
+    plan: usize,
+    lists: Lists,
+    rowset: Arc<RowsetReader>,
+    doc_keys: u64,
+}
+
+/// What one thread's share of a round's probed lists found.
+struct Share {
+    heap: TopK,
+    excluded: u64,
+    /// Under a filter, the matches its lists held, per Segment index.
+    seen: Vec<(usize, RoaringBitmap)>,
+}
+
+/// Scores `share`'s `(Segment index, list)` pairs into a heap of `cap`, offering each admissible
+/// candidate through the view's liveness check (a multi-entry file's document once, at its best
+/// row of the share's lists). The caller merges the shares, so a candidate a share admits that
+/// the merged heap drops cost one check more than a serial probe would have spent.
+fn scan_share(
+    view: &SearchView,
+    probed: &[Option<Probed>],
+    plans: &[Plan],
+    share: &[(usize, u32)],
+    filter: Option<&[RoaringBitmap]>,
+    cap: usize,
+) -> Result<Share, VectorError> {
+    let mut out = Share {
+        heap: TopK::new(cap),
+        excluded: 0,
+        seen: Vec::new(),
+    };
+    let mut vis = Visibility { view, excluded: 0 };
+    let mut rows: Vec<Vec<(u32, f32)>> = vec![Vec::new(); probed.len()];
     let mut buf = Vec::new();
-    for &l in probes {
-        let (offset, len) = dir.list_span(l);
-        buf.resize(len, 0);
-        file.read_at(offset, &mut buf)?;
-        let list = dir
-            .decode_list(l, &buf)
-            .map_err(|e| corrupt(path.clone(), e))?;
+    for &(i, l) in share {
+        let pr = probed[i].as_ref().expect("dealt from a Segment with lists");
+        let plan = &plans[pr.plan];
+        let only = filter.map(|f| &f[i]);
+        let multi = pr.lists.dir().footer.entry_shape == EntryShape::Multi;
+        let list = pr.lists.list(l, &mut buf)?;
         for (ordinal, _row, code) in list.entries() {
-            if let Some((f, seen)) = only.as_mut() {
+            if let Some(f) = only {
                 if !f.contains(ordinal) {
                     continue;
                 }
-                seen.insert(ordinal);
+                match out.seen.iter_mut().find(|(s, _)| *s == i) {
+                    Some((_, bits)) => {
+                        bits.insert(ordinal);
+                    }
+                    None => out.seen.push((i, RoaringBitmap::from_iter([ordinal]))),
+                }
             }
-            let dist = cb.prepared_distance(&plan.query, code);
-            if !approx.may_admit(dist) {
+            let dist = plan.cb.prepared_distance(&plan.query, code);
+            if !out.heap.may_admit(dist) {
                 continue;
             }
-            if u64::from(ordinal) >= doc_keys {
+            if u64::from(ordinal) >= pr.doc_keys {
                 return Err(corrupt(
-                    path,
+                    pr.lists.path.clone(),
                     FormatError::Malformed("IVF ordinal beyond its Rowset"),
                 ));
             }
             if multi {
-                rows.push((ordinal, dist));
+                rows[i].push((ordinal, dist));
                 continue;
             }
-            vis.offer(approx, Hit(dist, rowset.doc_key(ordinal)?))?;
+            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?))?;
         }
     }
-    for (ordinal, dist) in best_rows(rows) {
-        vis.offer(approx, Hit(dist, rowset.doc_key(ordinal)?))?;
+    for (i, rows) in rows.into_iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+        let pr = probed[i].as_ref().expect("rows come from probed Segments");
+        for (ordinal, dist) in best_rows(rows) {
+            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?))?;
+        }
     }
-    Ok(())
+    out.excluded = vis.excluded;
+    Ok(out)
+}
+
+/// The selectivity at which a filtered probe is as wide as an unfiltered one: at 20M, recall@10
+/// 0.95 took nprobe 64 of 2,048 lists unfiltered and under a 10% filter, 96 under 1% (ADR-0011,
+/// thoth-ng-5qk).
+const UNWIDENED_SELECTIVITY: f64 = 0.1;
+
+/// Where a filtered probe starts: `nprobe` widened by half for each decade of selectivity
+/// (`matches` of `entries`) below [`UNWIDENED_SELECTIVITY`], so 64 at 10%, 96 at 1% and 128 at
+/// 0.1%; never narrower than `nprobe`.
+fn filtered_nprobe(nprobe: u32, matches: u64, entries: u64) -> u32 {
+    if matches == 0 || entries == 0 {
+        return nprobe;
+    }
+    let selectivity = matches as f64 / entries as f64;
+    let factor = 1.0 + (UNWIDENED_SELECTIVITY / selectivity).log10() / 2.0;
+    (f64::from(nprobe) * factor.max(1.0)) as u32
 }
 
 /// One `(ordinal, distance)` per document, its smallest, in ordinal order.
@@ -599,6 +829,24 @@ mod tests {
             origin_shard_id: 1,
             put_seq,
         }
+    }
+
+    #[test]
+    fn a_filtered_probe_starts_wider_the_more_selective_the_filter() {
+        // 4x8's widths at 20M: 64 unfiltered and under 10%, 96 under 1%.
+        assert_eq!(filtered_nprobe(64, 2_000_000, 20_000_000), 64);
+        assert_eq!(filtered_nprobe(64, 200_000, 20_000_000), 96);
+        assert_eq!(filtered_nprobe(64, 20_000, 20_000_000), 128);
+        assert_eq!(
+            filtered_nprobe(64, 10_000_000, 20_000_000),
+            64,
+            "never narrower"
+        );
+        assert_eq!(filtered_nprobe(64, 0, 20_000_000), 64);
+        assert_eq!(filtered_nprobe(64, 5, 0), 64);
+        assert_eq!(filtered_nprobe(2, 5, 160), 2, "2.5 rounds down");
+        assert_eq!(filtered_nprobe(2, 1, 160), 3);
+        assert_eq!(filtered_nprobe(1, 1, u64::MAX), 10, "18 decades below: x10");
     }
 
     #[test]
