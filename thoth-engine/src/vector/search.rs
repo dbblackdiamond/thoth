@@ -290,6 +290,42 @@ pub(super) fn search(
         let mut approx = TopK::new(cap);
         // The filter's matches the probed lists held, per Segment.
         let mut seen = vec![RoaringBitmap::new(); m.segments.len()];
+        // Each Segment's lists are opened once for the query.
+        let probed = m
+            .segments
+            .iter()
+            .zip(&lists)
+            .map(|(s, l)| {
+                l.map(|(plan, rel)| {
+                    let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
+                    Ok(Probed {
+                        plan,
+                        lists: Lists::open(d, s, rel, &plans[plan].cb, doc_keys)?,
+                        rowset,
+                        doc_keys,
+                    })
+                })
+                .transpose()
+            })
+            .collect::<Result<Vec<_>, VectorError>>()?;
+        if let Some(f) = filter {
+            // The nearest matches of a selective filter are spread over all the lists, so the
+            // probe starts wider the fewer of the Segments' entries match (thoth-ng-5qk).
+            let (matches, entries) = probed
+                .iter()
+                .zip(f)
+                .filter_map(|(p, bits)| Some((bits.len(), p.as_ref()?.doc_keys)))
+                .fold((0, 0), |(m, e), (a, b)| (m + a, e + b));
+            let start = filtered_nprobe(v.nprobe, matches, entries);
+            for p in &mut plans {
+                p.nprobe = start.min(p.cb.nlist());
+                if p.nprobe > p.widest {
+                    p.widest = p.nprobe;
+                    p.order = p.cb.nearest_lists(&q, p.widest as usize);
+                }
+            }
+        }
+        let shares = view.readers().threads() + 1;
         loop {
             // Each round probes only the lists it adds: the `(Segment, list)` pairs, nearest
             // first, dealt round-robin to this thread and the readers, each scoring its share
@@ -756,7 +792,25 @@ fn scan_share(
             vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?))?;
         }
     }
-    Ok(())
+    out.excluded = vis.excluded;
+    Ok(out)
+}
+
+/// The selectivity at which a filtered probe is as wide as an unfiltered one: at 20M, recall@10
+/// 0.95 took nprobe 64 of 2,048 lists unfiltered and under a 10% filter, 96 under 1% (ADR-0011,
+/// thoth-ng-5qk).
+const UNWIDENED_SELECTIVITY: f64 = 0.1;
+
+/// Where a filtered probe starts: `nprobe` widened by half for each decade of selectivity
+/// (`matches` of `entries`) below [`UNWIDENED_SELECTIVITY`], so 64 at 10%, 96 at 1% and 128 at
+/// 0.1%; never narrower than `nprobe`.
+fn filtered_nprobe(nprobe: u32, matches: u64, entries: u64) -> u32 {
+    if matches == 0 || entries == 0 {
+        return nprobe;
+    }
+    let selectivity = matches as f64 / entries as f64;
+    let factor = 1.0 + (UNWIDENED_SELECTIVITY / selectivity).log10() / 2.0;
+    (f64::from(nprobe) * factor.max(1.0)) as u32
 }
 
 /// One `(ordinal, distance)` per document, its smallest, in ordinal order.
@@ -775,6 +829,24 @@ mod tests {
             origin_shard_id: 1,
             put_seq,
         }
+    }
+
+    #[test]
+    fn a_filtered_probe_starts_wider_the_more_selective_the_filter() {
+        // 4x8's widths at 20M: 64 unfiltered and under 10%, 96 under 1%.
+        assert_eq!(filtered_nprobe(64, 2_000_000, 20_000_000), 64);
+        assert_eq!(filtered_nprobe(64, 200_000, 20_000_000), 96);
+        assert_eq!(filtered_nprobe(64, 20_000, 20_000_000), 128);
+        assert_eq!(
+            filtered_nprobe(64, 10_000_000, 20_000_000),
+            64,
+            "never narrower"
+        );
+        assert_eq!(filtered_nprobe(64, 0, 20_000_000), 64);
+        assert_eq!(filtered_nprobe(64, 5, 0), 64);
+        assert_eq!(filtered_nprobe(2, 5, 160), 2, "2.5 rounds down");
+        assert_eq!(filtered_nprobe(2, 1, 160), 3);
+        assert_eq!(filtered_nprobe(1, 1, u64::MAX), 10, "18 decades below: x10");
     }
 
     #[test]
