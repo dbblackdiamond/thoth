@@ -218,7 +218,8 @@ impl SearchView {
         if !self.latest {
             return Ok(true);
         }
-        let Some(revision) = self.shared.read_put_in(self.pin.manifest(), key)? else {
+        // One frame per offered candidate, as gets and rerank read (0yp), not a whole block.
+        let Some(revision) = self.shared.read_frame_in(self.pin.manifest(), key)? else {
             return Ok(false);
         };
         Ok(self.shared.pk.get_at(&self.pk, &revision.pk)? == Some(key))
