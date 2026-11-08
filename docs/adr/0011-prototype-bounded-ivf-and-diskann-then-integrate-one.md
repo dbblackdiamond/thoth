@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 # Prototype three vector indexes behind one seam, decide by a written rule, integrate only the winner
 
@@ -106,7 +106,7 @@ Integrating all three costs ~20–25 units against ~8–21 for prototypes plus o
 
 ## Measured: C to 20M on plexsrv (thoth-ng-4x8, 2026-11-08)
 
-**Pending owner acceptance and pending the 100M confirmation on GCP (thoth-ng-6ui). The status stays `proposed`.** C was run alone. A was not run: C passes every clause read as the design runs it (codes over 6 searchers, rerank 16), and A runs only if C fails. Read as the harness's literal one-core sum, C fails the p99 clause on the real set (reservation 1), and then the results go back to the owner before A is built.
+**Accepted by the owner on 2026-11-08: C is the winner and is integrated; A and B are not built.** The p99 clause is read as the design runs it: a query's codes scored over up to 6 searchers, the time the caller waits (reservation 1). The 100M run on GCP (thoth-ng-6ui) remains a confirmation, not a precondition. C was run alone. A was not run: C passes every clause read as the design runs it (codes over 6 searchers, rerank 16), and A runs only if C fails. Read as the harness's literal one-core sum, C fails the p99 clause on the real set (reservation 1), and then the results go back to the owner before A is built.
 
 **What ran.** The `thoth-bench` `ann` example with `INDEX=c` (grouped IVF, PQ64, lists by the schedule: 1,024 at 1M and 2M, 2,048 from 4M) on plexsrv (i7-8086K, 6 cores / 12 threads, 31 GB, NVMe). Sizes 1M, 2M, 4M, 10M and 20M documents. The soak's vectors and the real Cohere wiki v3 vectors (1024 dims, rows 0..24M of the 100M slice, copied to local disk), each in random and in drifting order. The soak's churn (rewrites and deletes: 1.17 entries per document, 23.4M entries at 20M, 27% of entries dead). 1,000 held-out queries, exact truth over the live entries, recall@10 also under filters of 1% and 10% (V7). LOAD=1 (v9h's replayed reads, gets, fsynced writes and indexing CPU). Raw vectors in real f16 Packs read cold (O_DIRECT) through es5's frame reads, with the default 16 MiB frame table pool. Queries one at a time, 6 searching threads, rerank 12 (120 candidates), nprobe swept from 32 to 768. Units measured under the load: 40 ns per code, 174 ns per distance, 0.61 ms for one Pack read (p99); the Mac measured 15 and 66. Raw output: plexsrv `~/source/thoth-ng-4x8/results`. A 5-size run takes 1.5 to 2.3 h; the whole campaign took about 15 h.
 
