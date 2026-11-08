@@ -720,7 +720,7 @@ impl Shard {
             }
             None => (None, None),
         };
-        let vis_durable = crate::visibility::durable_applied(&slot.keyspaces.vis)?;
+        let vis_applied = crate::visibility::applied_at_open(&slot.keyspaces.vis)?;
         let shared = Arc::new(Shared {
             fs,
             paths,
@@ -736,8 +736,10 @@ impl Shard {
             ops,
             pk,
             vis: slot.keyspaces.vis.clone(),
-            vis_durable: vis_durable.into(),
-            vis_applied: vis_durable.into(),
+            // What `vis` reads back may sit unsynced in the journal (a killed process, or a
+            // reopen in this one): it counts only once `sync_visibility` has synced it.
+            vis_durable: 0.into(),
+            vis_applied: vis_applied.into(),
             visibility_turn: Mutex::default(),
             visibility_lag: metrics.visibility_lag.clone(),
             throttle: throttle::Throttle::new(&config, &metrics),

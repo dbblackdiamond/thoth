@@ -1304,6 +1304,21 @@ fn the_lag_gauges_follow_commits_and_steps() {
     eventually("the horizon caught up", || {
         lag(metric_names::COMPACTION_HORIZON_LAG) == 0.0
     });
+    // On reopen, what `vis` reads back is not counted as synced until a compaction run.
+    drop(shard);
+    let shard = telemetry.in_scope(|| h.open_real());
+    // One more commit, so the gauges come from the reopened writer: the worker and the PK
+    // directory both trail it by that one Seq.
+    append(&shard, "b", vec![doc("pk-new", "red")]).unwrap();
+    let now = shard.committed_seq() as f64;
+    eventually("the reopened writer's report", || {
+        lag(metric_names::VISIBILITY_LAG) == now - committed
+    });
+    assert_eq!(lag(metric_names::COMPACTION_HORIZON_LAG), now);
+    shard.compact().unwrap();
+    eventually("the horizon caught up after the reopen", || {
+        lag(metric_names::COMPACTION_HORIZON_LAG) == now - committed
+    });
 }
 
 /// A caller's worker steps from its own thread while the Shard's runs, under ingest: they take
