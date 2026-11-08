@@ -19,7 +19,9 @@ fb ee fd 3e                                        # header crc32c = 0x3efdeefb
 03 00 00 00 ca f8 45 2f                            # directory list 2: end 3, crc32c 0x2f45f8ca
 07 00                                              # field_id u16 = 7
 02 00                                              # subquantizers u16 = 2: entries are 4 + 2 bytes
-03 00 00 00                                        # dims u32 = 3
+03 00                                              # dims u16 = 3
+00                                                 # entry_shape u8 = 0: single, ordinal u32
+00                                                 # reserved u8
 04 00 00 00 00 00 00 00                            # codebook_version u64 = 4
 6c f7 3c 7d                                        # codebook_crc32c u32 = 0x7d3cf76c: the body CRC of codebook_pq.hex
 03 00 00 00                                        # nlist u32 = 3

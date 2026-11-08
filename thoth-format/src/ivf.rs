@@ -12,18 +12,22 @@
 //! back to `sq_min[d] + c × sq_step[d]`. A PQ code is `m` bytes ([`crate::pq`]).
 //!
 //! IVF lists: `FileHeader(PDSI) | list* | directory | footer`, the header naming the Segment's
-//! origin Shard and first Seq. List `i` is its entries `(ordinal u32 | code)`, ordinals
-//! strictly increasing, a code `subquantizers` bytes (PQ) or, when that is 0, `dims` (SQ8).
+//! origin Shard and first Seq. List `i` is its entries, each a key then a code of
+//! `subquantizers` bytes (PQ) or, when that is 0, `dims` (SQ8). The key is the footer's
+//! [`EntryShape`]: `ordinal u32` for single (one entry per document), `ordinal u32 | row u16`
+//! for multi (one per row of a document's vectors), keys strictly increasing in a list.
 //! The directory is `(end u32 | crc32c u32)` per list: `end` counts the
 //! entries through list `i`, the CRC covers list `i`'s bytes. The 44-byte footer is
-//! `field_id u16 | subquantizers u16 | dims u32 | codebook_version u64 | codebook_crc32c u32 |
-//! nlist u32 | rowset_id u64 | entry_count u32 | crc32c u32 | "PDVE"`, the CRC over the
-//! directory and footer bytes `0..36`. `codebook_crc32c` is the body CRC of the Codebook the
+//! `field_id u16 | subquantizers u16 | dims u16 | entry_shape u8 | reserved u8 |
+//! codebook_version u64 | codebook_crc32c u32 | nlist u32 | rowset_id u64 | entry_count u32 |
+//! crc32c u32 | "PDVE"`, the CRC over the directory and footer bytes `0..36`. `dims u16 |
+//! entry_shape u8 | reserved u8` was `dims u32`: dims fit 16 bits, so a single-entry file
+//! (shape 0) reads as it did. `codebook_crc32c` is the body CRC of the Codebook the
 //! lists were built with, so lists are never read with another Codebook of the same version.
 //! A reader reads the footer and directory, then only the lists it probes.
 use crate::coarse::Coarse;
 use crate::codec::{check_crc, check_magic, Reader};
-use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS};
+use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS, MAX_VECTOR_ROWS};
 use crate::pq::{adc, Pq, TableRow, Term, PQ_CENTROIDS};
 use crate::projection::behind_crc;
 use crate::rowset::check_derived_header;
@@ -564,12 +568,77 @@ pub struct IvfFooter {
     /// PQ subspaces of the codes; 0 for SQ8 codes of `dims` bytes.
     pub subquantizers: u16,
     pub dims: u32,
+    pub entry_shape: EntryShape,
     pub codebook_version: u64,
     pub codebook_crc: u32,
     pub nlist: u32,
     pub rowset_id: u64,
     pub entry_count: u32,
 }
+
+/// What a lists file's entries key: a document, or one row of a document's vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryShape {
+    /// `ordinal u32`: one entry per document, as a Vector definition indexes.
+    Single,
+    /// `ordinal u32 | row u16`: one entry per row, rows below `MAX_VECTOR_ROWS`, for a
+    /// token-level index (thoth-ng-nre.9). A search takes a document's best row.
+    Multi,
+}
+
+impl EntryShape {
+    pub const fn id(self) -> u8 {
+        match self {
+            EntryShape::Single => 0,
+            EntryShape::Multi => 1,
+        }
+    }
+
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(EntryShape::Single),
+            1 => Some(EntryShape::Multi),
+            _ => None,
+        }
+    }
+
+    /// Bytes of an entry's key, in front of its code.
+    pub const fn key_len(self) -> usize {
+        match self {
+            EntryShape::Single => 4,
+            EntryShape::Multi => 6,
+        }
+    }
+
+    /// Appends an entry's key. `row` must be 0 for a single entry.
+    pub fn push_key(self, out: &mut Vec<u8>, ordinal: u32, row: u16) {
+        out.extend_from_slice(&ordinal.to_le_bytes());
+        match self {
+            EntryShape::Single => debug_assert_eq!(row, 0),
+            EntryShape::Multi => out.extend_from_slice(&row.to_le_bytes()),
+        }
+    }
+
+    /// `(ordinal, row)` of an entry's bytes, row 0 for a single entry.
+    fn key(self, e: &[u8]) -> (u32, u16) {
+        let ordinal = u32::from_le_bytes(e[..4].try_into().unwrap());
+        match self {
+            EntryShape::Single => (ordinal, 0),
+            EntryShape::Multi => (ordinal, u16::from_le_bytes(e[4..6].try_into().unwrap())),
+        }
+    }
+
+    /// Entries a file may hold: a Rowset's DocKeys, or as many rows as `entry_count` counts.
+    fn max_entries(self) -> u64 {
+        match self {
+            EntryShape::Single => MAX_ROWSET_DOC_KEYS,
+            EntryShape::Multi => u64::from(u32::MAX),
+        }
+    }
+}
+
+// The footer stores dims in 16 bits.
+const _: () = assert!(MAX_VECTOR_DIMS <= u16::MAX as usize);
 
 const FOOTER_MAGIC: [u8; 4] = *b"PDVE";
 /// Footer bytes under its CRC.
@@ -578,12 +647,13 @@ const HEAD: usize = 36;
 impl IvfFooter {
     pub const LEN: usize = 44;
 
-    /// Bytes of one entry: ordinal and code.
+    /// Bytes of one entry: key and code.
     pub fn entry_len(&self) -> usize {
-        4 + match self.subquantizers {
-            0 => self.dims as usize,
-            m => m as usize,
-        }
+        self.entry_shape.key_len()
+            + match self.subquantizers {
+                0 => self.dims as usize,
+                m => m as usize,
+            }
     }
 
     /// Bytes of the directory in front of the footer.
@@ -601,7 +671,7 @@ impl IvfFooter {
         if self.nlist == 0 || self.nlist as usize > MAX_IVF_LISTS {
             return malformed("IVF list count outside 1..=MAX_IVF_LISTS");
         }
-        if u64::from(self.entry_count) > MAX_ROWSET_DOC_KEYS {
+        if u64::from(self.entry_count) > self.entry_shape.max_entries() {
             return malformed("more IVF entries than a Rowset holds");
         }
         if self.codebook_version == 0 {
@@ -615,7 +685,9 @@ impl IvfFooter {
         let mut out = Vec::with_capacity(HEAD);
         out.extend_from_slice(&self.field_id.to_le_bytes());
         out.extend_from_slice(&self.subquantizers.to_le_bytes());
-        out.extend_from_slice(&self.dims.to_le_bytes());
+        out.extend_from_slice(&(self.dims as u16).to_le_bytes());
+        out.push(self.entry_shape.id());
+        out.push(0);
         out.extend_from_slice(&self.codebook_version.to_le_bytes());
         out.extend_from_slice(&self.codebook_crc.to_le_bytes());
         out.extend_from_slice(&self.nlist.to_le_bytes());
@@ -630,7 +702,13 @@ impl IvfFooter {
         let mut r = Reader::new(tail);
         let field_id = r.u16()?;
         let subquantizers = r.u16()?;
-        let dims = r.u32()?;
+        let dims = u32::from(r.u16()?);
+        let Some(entry_shape) = EntryShape::from_id(r.u8()?) else {
+            return malformed("unknown IVF entry shape");
+        };
+        if r.u8()? != 0 {
+            return malformed("reserved IVF footer bits set");
+        }
         let codebook_version = r.u64()?;
         let codebook_crc = r.u32()?;
         let nlist = r.u32()?;
@@ -643,6 +721,7 @@ impl IvfFooter {
             field_id,
             subquantizers,
             dims,
+            entry_shape,
             codebook_version,
             codebook_crc,
             nlist,
@@ -663,11 +742,12 @@ pub struct IvfDirectory {
     crcs: Vec<u32>,
 }
 
-/// One list's entries, checked: CRC, length and strictly increasing ordinals.
+/// One list's entries, checked: CRC, length and strictly increasing keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IvfList<'a> {
     bytes: &'a [u8],
     entry_len: usize,
+    shape: EntryShape,
 }
 
 impl<'a> IvfList<'a> {
@@ -679,11 +759,13 @@ impl<'a> IvfList<'a> {
         self.bytes.is_empty()
     }
 
-    /// `(ordinal, code)` in ordinal order.
-    pub fn entries(&self) -> impl Iterator<Item = (u32, &'a [u8])> + 'a {
-        self.bytes
-            .chunks_exact(self.entry_len)
-            .map(|e| (u32::from_le_bytes(e[..4].try_into().unwrap()), &e[4..]))
+    /// `(ordinal, row, code)` in `(ordinal, row)` order; row 0 in a single-entry list.
+    pub fn entries(&self) -> impl Iterator<Item = (u32, u16, &'a [u8])> + 'a {
+        let (shape, at) = (self.shape, self.shape.key_len());
+        self.bytes.chunks_exact(self.entry_len).map(move |e| {
+            let (ordinal, row) = shape.key(e);
+            (ordinal, row, &e[at..])
+        })
     }
 }
 
@@ -774,8 +856,9 @@ impl IvfDirectory {
         let l = IvfList {
             bytes,
             entry_len: self.footer.entry_len(),
+            shape: self.footer.entry_shape,
         };
-        check_increasing(l.entries().map(|(o, _)| o))?;
+        check_increasing(l.entries().map(|(o, r, _)| (o, r)))?;
         Ok(l)
     }
 
@@ -809,13 +892,17 @@ impl IvfDirectory {
     }
 }
 
-fn check_increasing(ordinals: impl Iterator<Item = u32>) -> Result<(), FormatError> {
-    let mut prev: Option<u32> = None;
-    for o in ordinals {
-        if prev.is_some_and(|p| p >= o) {
-            return malformed("IVF list ordinals not strictly increasing");
+/// Keys `(ordinal, row)` strictly increasing, rows below `MAX_VECTOR_ROWS`.
+fn check_increasing(keys: impl Iterator<Item = (u32, u16)>) -> Result<(), FormatError> {
+    let mut prev: Option<(u32, u16)> = None;
+    for k in keys {
+        if prev.is_some_and(|p| p >= k) {
+            return malformed("IVF list keys not strictly increasing");
         }
-        prev = Some(o);
+        if usize::from(k.1) >= MAX_VECTOR_ROWS {
+            return malformed("IVF entry row beyond MAX_VECTOR_ROWS");
+        }
+        prev = Some(k);
     }
     Ok(())
 }
@@ -828,10 +915,10 @@ pub struct IvfListsWriter {
     footer: IvfFooter,
     ends: Vec<u32>,
     crcs: Vec<u32>,
-    /// The list being written, its CRC so far and its last ordinal.
+    /// The list being written, its CRC so far and its last key.
     list: u32,
     crc: u32,
-    last: Option<u32>,
+    last: Option<(u32, u16)>,
 }
 
 impl IvfListsWriter {
@@ -842,6 +929,7 @@ impl IvfListsWriter {
         field_id: u16,
         dims: u32,
         subquantizers: u16,
+        entry_shape: EntryShape,
         codebook_version: u64,
         codebook_crc: u32,
         rowset_id: u64,
@@ -852,6 +940,7 @@ impl IvfListsWriter {
             field_id,
             subquantizers,
             dims,
+            entry_shape,
             codebook_version,
             codebook_crc,
             nlist,
@@ -901,22 +990,19 @@ impl IvfListsWriter {
         }
         let n = entries.len() / entry_len;
         let count = u64::from(self.footer.entry_count) + n as u64;
-        if count > MAX_ROWSET_DOC_KEYS {
+        let shape = self.footer.entry_shape;
+        if count > shape.max_entries() {
             return malformed("more IVF entries than a Rowset holds");
         }
         let last = if list == self.list { self.last } else { None };
         check_increasing(
-            last.into_iter().chain(
-                entries
-                    .chunks_exact(entry_len)
-                    .map(|e| u32::from_le_bytes(e[..4].try_into().unwrap())),
-            ),
+            last.into_iter()
+                .chain(entries.chunks_exact(entry_len).map(|e| shape.key(e))),
         )?;
         self.close_lists_before(list);
         self.crc = crc32c::crc32c_append(self.crc, entries);
         if n > 0 {
-            let e = &entries[entries.len() - entry_len..];
-            self.last = Some(u32::from_le_bytes(e[..4].try_into().unwrap()));
+            self.last = Some(shape.key(&entries[entries.len() - entry_len..]));
         }
         self.footer.entry_count = count as u32;
         out.extend_from_slice(entries);

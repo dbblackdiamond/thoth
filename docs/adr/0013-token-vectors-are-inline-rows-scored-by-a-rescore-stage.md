@@ -54,7 +54,7 @@ This ADR fixes the shapes. Plumbing beads nre.2–nre.5 implement them and leave
    - **Later (nre.9):** a token-level index is IVF-family, PLAID-style, with lists over token centroids and entries `(ordinal, row)`. It is never a graph: at ~10B entries per 100M, ADR-0011's graph costs rule one out.
    - **What 26c must leave room for (nre.5):**
      - builders receive a document's vectors as rows, 1 for Vector;
-     - the lists footer names an entry shape (single: ordinal; multi: ordinal + row u16), and single-vector files keep their size;
+     - the lists footer names an entry shape (single: ordinal; multi: ordinal + row u16), and single-vector files keep their size. Done in nre.5: the footer's `dims u32` became `dims u16 | entry_shape u8 | reserved u8` (shape 0 single, 1 multi), so single-entry files keep their bytes, and multi keys `(ordinal, row)` strictly increase in a list (INVARIANTS F13);
      - search returns per-document candidates, so a multi-entry index deduplicates before visibility and rerank.
    - 26c shapes its own seam this way rather than retrofitting today's IVF, if it replaces IVF. A Route B sparse first stage would need one entry per document and no row.
 

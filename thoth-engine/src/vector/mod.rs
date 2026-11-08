@@ -142,6 +142,17 @@ fn canonical_vector<'v>(
     prepared
 }
 
+/// `field_id`'s rows in `put` as a build indexes them, each prepared by the metric: a Vector
+/// definition's document is its one row ([`canonical_vector`]). A token-level index
+/// (thoth-ng-nre.9) gives a document's rows here, each its own `(ordinal, row)` entry.
+fn canonical_rows<'v>(
+    vectors: &'v [InlineVector],
+    def: &VectorDefinition,
+    skipped: &'static str,
+) -> impl Iterator<Item = Cow<'v, [f32]>> {
+    canonical_vector(vectors, def, skipped).into_iter()
+}
+
 pub(crate) struct Definition {
     def: VectorDefinition,
     files: DerivedFiles,
