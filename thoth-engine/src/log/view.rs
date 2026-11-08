@@ -197,6 +197,11 @@ impl SearchView {
         self.shared.engine.searching.turn()
     }
 
+    /// The Engine's rerank readers, which also score a search's probed lists (V4).
+    pub(crate) fn readers(&self) -> &crate::readers::Readers {
+        &self.shared.engine.readers
+    }
+
     /// Whether the view is of the Shard whose manifests `store` holds: the same Shard, not
     /// just the same identity.
     pub(crate) fn is_of(&self, store: &Arc<crate::manifest::ManifestStore>) -> bool {

@@ -512,6 +512,46 @@ fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by
     assert_eq!(count(&telemetry, CACHE_HITS), 0);
 }
 
+/// ADR-0011's C: a query's probed lists are dealt to the caller and the Engine's rerank
+/// readers; whatever their number, the answer is the one thread's (the heaps keep the smallest
+/// by distance, then DocKey), and equals brute force where every list is probed.
+#[test]
+fn probes_over_the_readers_answer_as_one_thread_does() {
+    let mut c = vector_config(8, 8, 2);
+    c.cpu.max_searching_cores = 1;
+    let mut h = harness_with(c);
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let queries: Vec<&Vec<f32>> = model.values().step_by(17).collect();
+    let few = |shard: &Shard, index: &VectorIndex| -> Vec<Vec<(DocKey, f32)>> {
+        queries
+            .iter()
+            .map(|q| search(shard, index, q, 7).hits)
+            .collect()
+    };
+    let live = live(&shard, &model);
+    let two_shares = few(&shard, &index);
+    drop((index, d));
+    drop(shard);
+    // Reopened with eight readers: nine shares deal the same lists differently.
+    h.config.cpu.max_searching_cores = 8;
+    let shard = h.open_real();
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    assert_eq!(few(&shard, &index), two_shares);
+    // Every list probed, a deep rerank: brute force on any number of shares.
+    let mut all = h.config.clone();
+    all.vector.nprobe = 8;
+    all.vector.rerank_factor = 50;
+    let wide = VectorIndex::open(&shard, vdef(DEF, VEC), &all).unwrap();
+    for q in &queries {
+        assert_eq!(search(&shard, &wide, q, 7).hits, brute_force(&live, q, 7));
+    }
+}
+
 /// ADR-0011's C: a Codebook is trained with the list count the Shard's size schedules, a
 /// retrain is due once the Shard has quadrupled past it, and the next training doubles the
 /// lists, up to the cap; search matches brute force through the change.
