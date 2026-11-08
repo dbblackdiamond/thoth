@@ -1,8 +1,9 @@
 //! The Engine's CPU split (`cpu`): counted cores for index builds and for searches.
-use crate::telemetry::CORES_IN_USE;
-use metrics::Gauge;
+use crate::telemetry::{CORES_IN_USE, SEARCH_TURN_WAIT_SECONDS};
+use metrics::{Gauge, Histogram};
 use std::cell::Cell;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
 
 /// A count of cores one kind of work may use at once, shared by every Shard of an Engine.
 #[derive(Clone)]
@@ -13,6 +14,8 @@ struct Inner {
     freed: Condvar,
     total: u32,
     gauge: Gauge,
+    /// How long each `turn` waited for its core.
+    waits: Histogram,
 }
 
 /// One core held until dropped.
@@ -65,6 +68,7 @@ impl Cores {
             freed: Condvar::new(),
             total,
             gauge,
+            waits: metrics::histogram!(SEARCH_TURN_WAIT_SECONDS),
         }))
     }
 
@@ -84,11 +88,13 @@ impl Cores {
         std::iter::from_fn(|| self.try_take()).take(n).collect()
     }
 
-    /// Waits for a core, unless this thread is already inside a search's turn.
+    /// Waits for a core, unless this thread is already inside a search's turn, and records the
+    /// wait in `thoth_search_turn_wait_seconds`.
     pub fn turn(&self) -> Turn {
         if SEARCHING.with(|s| s.get()) {
             return Turn(None, std::marker::PhantomData);
         }
+        let asked = Instant::now();
         let mut free = self.0.free();
         while *free == 0 {
             free = self.0.freed.wait(free).unwrap_or_else(|p| p.into_inner());
@@ -96,6 +102,7 @@ impl Cores {
         *free -= 1;
         self.0.report(*free);
         drop(free);
+        self.0.waits.record(asked.elapsed().as_secs_f64());
         SEARCHING.with(|s| s.set(true));
         Turn(Some(Core(Arc::clone(&self.0))), std::marker::PhantomData)
     }
@@ -135,5 +142,28 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(held);
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn a_turn_waiting_behind_every_turn_records_its_wait() {
+        let telemetry = crate::telemetry::Telemetry::new();
+        let cores = telemetry.in_scope(|| Cores::new(1, "searching"));
+        let held = cores.turn();
+        let waiter = std::thread::spawn({
+            let cores = cores.clone();
+            move || drop(cores.turn())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!waiter.is_finished());
+        drop(cores.turn()); // nested: no wait recorded
+        drop(held);
+        waiter.join().unwrap();
+        let waits = telemetry
+            .snapshot()
+            .histogram(SEARCH_TURN_WAIT_SECONDS, &[])
+            .unwrap();
+        assert_eq!(waits.count, 2, "the held turn and the waiter's");
+        // The waiter asked well within the 50 ms its turn was held.
+        assert!(waits.max >= 0.01, "the waiter waited: {waits:?}");
     }
 }

@@ -238,30 +238,41 @@ impl Default for SegmentConfig {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CpuConfig {
+    /// Cores the two caps below default from. Zero is the machine's
+    /// (`std::thread::available_parallelism`).
+    pub cores: u32,
     /// Threads every Shard's derived worker together builds Segments on: each lagging Pack
-    /// built at once, and each definition built on its own thread beside it. Zero is half the
-    /// machine's cores. A Shard's worker always builds on its own thread.
+    /// built at once, and each definition built on its own thread beside it. Zero is 40% of
+    /// `cores`, at least one. A Shard's worker always builds on its own thread.
     pub max_indexing_cores: u32,
-    /// Searches the Engine runs at once; more wait their turn. Zero is half the machine's cores.
-    /// The Engine also starts this many rerank readers, threads every vector search shares its
-    /// candidates' reads with: they wait on reads, so they take no searching core.
+    /// Searches the Engine runs at once; more wait their turn. Zero is 40% of `cores`, at least
+    /// one. The Engine also starts this many rerank readers, threads every vector search shares
+    /// its candidates' reads and its probed lists' scoring with. They take no turn, so the 20%
+    /// left is their room, beside the Shards' own threads, not a bound.
     pub max_searching_cores: u32,
 }
 
 impl CpuConfig {
+    pub fn cores(&self) -> u32 {
+        match self.cores {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+            n => n,
+        }
+    }
+
     pub fn indexing_cores(&self) -> u32 {
-        or_half_the_cores(self.max_indexing_cores)
+        self.or_two_fifths(self.max_indexing_cores)
     }
 
     pub fn searching_cores(&self) -> u32 {
-        or_half_the_cores(self.max_searching_cores)
+        self.or_two_fifths(self.max_searching_cores)
     }
-}
 
-fn or_half_the_cores(cores: u32) -> u32 {
-    match cores {
-        0 => std::thread::available_parallelism().map_or(1, |n| (n.get() as u32 / 2).max(1)),
-        n => n,
+    fn or_two_fifths(&self, cap: u32) -> u32 {
+        match cap {
+            0 => (self.cores() * 2 / 5).max(1),
+            n => n,
+        }
     }
 }
 
@@ -970,5 +981,31 @@ impl EngineConfig {
             || format!("pools need {total} bytes, more than the budget"),
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CpuConfig;
+
+    #[test]
+    fn the_core_caps_default_to_two_fifths_of_the_cores_each_unless_set() {
+        let caps = |cores, indexing, searching| {
+            let c = CpuConfig {
+                cores,
+                max_indexing_cores: indexing,
+                max_searching_cores: searching,
+            };
+            (c.indexing_cores(), c.searching_cores())
+        };
+        assert_eq!(caps(12, 0, 0), (4, 4));
+        assert_eq!(caps(32, 0, 0), (12, 12));
+        assert_eq!(caps(1, 0, 0), (1, 1));
+        assert_eq!(caps(12, 3, 9), (3, 9));
+        let machine = CpuConfig::default();
+        assert_eq!(
+            machine.cores(),
+            std::thread::available_parallelism().unwrap().get() as u32
+        );
     }
 }
