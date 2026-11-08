@@ -4,8 +4,8 @@ memory:
   ingest_bytes: 83886080
   memtable_bytes: 67108864            # x (1 + memtable_queue_depth)
   op_cache_bytes: 16777216
-  block_cache_bytes: 1073741824
-  block_dir_cache_bytes: 67108864
+  block_cache_bytes: 973078528
+  block_dir_cache_bytes: 167772160     # ~1.5 B per Put: ~110M Puts' Packs
   frame_table_cache_bytes: 268435456   # ~22M Puts' tables at ~12 B/Put
   projection_cache_bytes: 67108864
   lexicon_cache_bytes: 268435456

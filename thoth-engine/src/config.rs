@@ -495,8 +495,8 @@ impl Default for MemoryConfig {
             ingest_bytes: 80 * MIB,
             memtable_bytes: 32 * MIB,
             op_cache_bytes: 8 * MIB,
-            block_cache_bytes: 256 * MIB,
-            block_dir_cache_bytes: 16 * MIB,
+            block_cache_bytes: 192 * MIB,
+            block_dir_cache_bytes: 80 * MIB, // ~1.5 B per Put: ~55M Puts' Packs (c2h)
             frame_table_cache_bytes: 16 * MIB,
             projection_cache_bytes: 16 * MIB,
             lexicon_cache_bytes: 64 * MIB,
