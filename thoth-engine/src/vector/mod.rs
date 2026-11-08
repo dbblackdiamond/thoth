@@ -27,6 +27,7 @@ use crate::derived::{
 };
 use crate::fs::FsError;
 use crate::log::cache::HeapBytes;
+use crate::log::pack::{pack_path, read_pack};
 use crate::log::read::Caches;
 use crate::log::{LogError, SearchView, Shard, Shared};
 use crate::manifest::{
@@ -38,7 +39,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use thoth_format::limits::MAX_VECTOR_DIMS;
-use thoth_format::{Codebook, DocKey, FileHeader, FormatError, InlineVector, Metric, Put};
+use thoth_format::{
+    Codebook, DocKey, FileHeader, FormatError, InlineVector, Metric, Put, RecordBody,
+};
 
 /// Vectors builds and training left out: of other dimensions than the definition's, not
 /// finite, or zero under cosine (counter, once per document per build). They are never ANN
@@ -390,7 +393,8 @@ impl VectorIndex {
     /// `vector.training_sample_vectors` of the field's raw vectors of the definition's dims in
     /// the pinned manifest's Segments' Rowset entries: entries are drawn first, then only
     /// their Puts are read, each frame alone where its block is not cached; vectors of other
-    /// dims and non-finite ones are left out and drawn past. Holds one
+    /// dims and non-finite ones are left out and drawn past. With no Segment yet, the first
+    /// usable Puts of the sealed Packs in Seq order instead. Holds one
     /// index-build worker's share while it runs, and runs k-means' assignment step on its own
     /// thread plus every indexing core free when k-means starts.
     pub fn train(&self, shard: &Shard, pool: &IndexBuildPool) -> Result<Codebook, VectorError> {
@@ -439,6 +443,27 @@ impl VectorIndex {
         // whose vector is unusable is skipped and the next batch draws past it (resampling).
         let mut order = kmeans::Shuffle::new(total);
         let mut sample = kmeans::Rows::new(dims);
+        // No Segment yet: the first `capacity` usable Puts of the sealed Packs in Seq order, so
+        // the first Codebook does not wait for the Deriver's first build, whose next step takes
+        // every share free and builds Segments without lists meanwhile (thoth-ng-bfc).
+        if total == 0 {
+            let shared = shard.shared();
+            for p in &m.packs {
+                if sample.len() >= capacity {
+                    break;
+                }
+                let path = pack_path(&shared.paths.segments, p.pack_id);
+                read_pack(&*shared.fs, &path, |r| {
+                    if let RecordBody::Put(put) = &r.body {
+                        if sample.len() < capacity {
+                            if let Some(v) = canonical_vector(&put.vectors, &d.def, SKIPPED) {
+                                sample.push(&v);
+                            }
+                        }
+                    }
+                })?;
+            }
+        }
         while sample.len() < capacity && order.remaining() > 0 {
             let want = (capacity - sample.len()) as u64;
             let mut batch: Vec<u64> = (0..want.min(order.remaining()))

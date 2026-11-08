@@ -546,12 +546,7 @@ impl Deriver {
         // rebuilds a stale entry first, so a Codebook change is not starved. ANN searches scan
         // a Segment without lists exactly, so missing lists go ahead of every build unless the
         // last rebuild failed. Lists of an older Codebook are still probed (V4): they wait.
-        let lists = matches!(refresh, Some(Work::Refresh(s, b))
-        if matches!(self.builders[b].input(), BuildInput::Vector(_))
-            && !m.segments[s].indexes.iter().any(|i| {
-                i.definition_id == self.builders[b].definition_id()
-                    && m.codebook_of(i).is_some()
-            }));
+        let lists = matches!(refresh, Some(Work::Refresh(s, b)) if self.lacks_lists(m, (s, b)));
         let due = self.since_refresh + 1 >= self.config.segments.refresh_every_steps
             || (lists && !self.refresh_failed);
         // A merge beside the builds starts whenever one is due: waiting for the builds to run
@@ -793,7 +788,7 @@ impl Deriver {
                 .is_some_and(|g| g.inputs.contains(&seg.segment_id))
         };
         let segments = m.segments.iter().enumerate();
-        let mut stale = segments
+        let stale: Vec<(usize, usize)> = segments
             .filter(|(_, seg)| !merging(seg))
             .flat_map(|(s, seg)| {
                 self.builders
@@ -805,10 +800,25 @@ impl Deriver {
                             .is_stale(seg.indexes.iter().find(|i| i.definition_id == def))
                             .then_some((s, b))
                     })
-            });
-        let first = stale.next();
-        let count = first.map_or(0, |_| 1 + stale.count());
-        (count, first.map(|(s, b)| Work::Refresh(s, b)))
+            })
+            .collect();
+        // Missing lists first: ANN searches scan such a Segment exactly, but probe older lists
+        // (thoth-ng-bfc: a retrain left them behind every entry of the older Codebook).
+        let pick = (stale.iter())
+            .find(|&&w| self.lacks_lists(m, w))
+            .or(stale.first());
+        (stale.len(), pick.map(|&(s, b)| Work::Refresh(s, b)))
+    }
+
+    /// Whether builder `b`'s entry on Segment `s` is a vector definition's without lists of a
+    /// listed Codebook.
+    fn lacks_lists(&self, m: &Manifest, (s, b): (usize, usize)) -> bool {
+        let id = self.builders[b].definition_id();
+        matches!(self.builders[b].input(), BuildInput::Vector(_))
+            && !m.segments[s]
+                .indexes
+                .iter()
+                .any(|i| i.definition_id == id && m.codebook_of(i).is_some())
     }
 
     /// Visits every record of the sealed Seqs `[first, last]` in Seq order.

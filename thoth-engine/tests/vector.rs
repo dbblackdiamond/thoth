@@ -1036,14 +1036,18 @@ fn bad_queries_are_refused() {
 #[test]
 fn training_respects_the_budgets_and_installs_refuse_what_does_not_advance_or_fit() {
     let h = harness_with(vector_config(8, 8, 2));
-    let (shard, _) = small_shard(&h, 60);
-    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
-    // Nothing projected yet: nothing to sample.
+    // Nothing sealed yet: nothing to sample.
     let pool = IndexBuildPool::new(&h.config);
+    let empty = harness_with(h.config.clone());
+    let none = empty.open_real();
     assert!(matches!(
-        index.train(&shard, &pool),
+        VectorIndex::open(&none, vdef(DEF, VEC), &h.config)
+            .unwrap()
+            .train(&none, &pool),
         Err(VectorError::NotEnoughVectors { have: 0, need: 8 })
     ));
+    let (shard, _) = small_shard(&h, 60);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     until_idle(&mut deriver(&h, &shard, &index));
     // Every worker's share held: training backs off, and runs once a share is free.
     let budget = h.config.memory.index_build_worker_bytes;
@@ -2327,6 +2331,53 @@ fn training_waits_its_turn_for_the_pool_instead_of_backing_off() {
         .expect("trains once the holder releases");
     assert_eq!(cb.version(), 1);
     release.join().unwrap();
+}
+
+/// Before the Deriver's first build, training samples the sealed Packs' Puts, so the first
+/// Codebook need not wait for a Segment and every build after its install has lists
+/// (thoth-ng-bfc).
+#[test]
+fn the_first_codebook_trains_from_the_sealed_packs_before_any_segment_is_built() {
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    assert!(shard.pin().manifest().segments.is_empty());
+    assert_eq!(train_and_install(&h, &shard, &index), 1);
+    until_idle(&mut deriver(&h, &shard, &index));
+    assert_lists_of(&shard, 1);
+    let live = live(&shard, &model);
+    let q = &model["doc-0003"];
+    let found = search(&shard, &index, q, 5);
+    assert_eq!(found.exact_segments, 0);
+    assert_eq!(found.hits, brute_force(&live, q, 5));
+}
+
+/// A Segment without lists is refreshed before one holding lists of an older Codebook: ANN
+/// searches scan the first exactly but probe the second (thoth-ng-bfc).
+#[test]
+fn missing_lists_are_rebuilt_before_lists_of_an_older_codebook() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, _) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    assert!(shard.pin().manifest().segments.len() > 2);
+    train_and_install(&h, &shard, &index);
+    let Step::Refreshed {
+        segment_id: first, ..
+    } = d.step().unwrap()
+    else {
+        panic!("a refresh");
+    };
+    train_and_install(&h, &shard, &index);
+    for _ in 1..shard.pin().manifest().segments.len() {
+        let Step::Refreshed { segment_id, .. } = d.step().unwrap() else {
+            panic!("a refresh");
+        };
+        assert_ne!(segment_id, first, "missing lists go first");
+    }
+    until_idle(&mut d);
+    assert_lists_of(&shard, 2);
 }
 
 /// Rerank reads each candidate's frame alone where its block is not cached, on the caller and
