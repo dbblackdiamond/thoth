@@ -60,6 +60,9 @@ pub(crate) struct EngineInner {
     pub readers: Readers,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
     stalled: Mutex<f64>,
+    /// Held across a budget rotation: two writers over budget at once would both pick the
+    /// largest, and the second, finding it emptied, would flush a small memtable instead.
+    rotating: Mutex<()>,
     /// Most frozen PK memtables seen engine-wide right after a batch.
     frozen_peak: AtomicUsize,
 }
@@ -109,6 +112,7 @@ impl Engine {
                 db,
                 open: Mutex::default(),
                 stalled: Mutex::new(0.0),
+                rotating: Mutex::default(),
                 frozen_peak: AtomicUsize::new(0),
             }),
         })
@@ -274,6 +278,7 @@ impl EngineInner {
         let ops: Vec<_> = open.iter().map(|k| &k.ops).collect();
         // The visibility copies are PK directories too: one budget for both.
         let directories: Vec<_> = open.iter().flat_map(|k| [&k.pk, &k.vis]).collect();
+        let _rotating = self.rotating.lock().unwrap_or_else(|p| p.into_inner());
         rotate_over_budget(&directories, self.config.memory.memtable_bytes);
         rotate_over_budget(&ops, self.config.memory.op_cache_bytes / 2);
         let frozen = pk.iter().map(|k| k.sealed_memtable_count()).sum();
@@ -305,9 +310,22 @@ impl EngineInner {
 
 /// Rotates the largest active memtable until their sum fits `budget`.
 fn rotate_over_budget(keyspaces: &[&Keyspace], budget: u64) {
-    let size = |k: &Keyspace| k.tree.active_memtable().size();
-    while keyspaces.iter().map(|k| size(k)).sum::<u64>() > budget {
-        let largest = keyspaces.iter().max_by_key(|k| size(k)).expect("non-empty");
+    // One reading per pass decides both "over budget" and "which": fjall also rotates a
+    // keyspace at its own limit, so a second reading could find the largest already emptied
+    // and rotate a small memtable instead.
+    loop {
+        let sizes: Vec<u64> = keyspaces
+            .iter()
+            .map(|k| k.tree.active_memtable().size())
+            .collect();
+        if sizes.iter().sum::<u64>() <= budget {
+            break;
+        }
+        let (largest, _) = keyspaces
+            .iter()
+            .zip(&sizes)
+            .max_by_key(|(_, &size)| size)
+            .expect("non-empty");
         match largest.rotate_memtable() {
             Ok(true) => {}
             // Nothing to rotate (raced a flush) or fjall failed: the next batch retries, and
@@ -344,6 +362,40 @@ mod tests {
             collection_id: 2,
             shard_id,
         }
+    }
+
+    /// Two writers over budget at once must not both rotate: the second would find the first's
+    /// Shard emptied and flush the other Shard's small tail instead (thoth-ng-4k9).
+    #[test]
+    fn concurrent_over_budget_batches_rotate_only_the_largest_memtable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig::default();
+        config.memory.memtable_bytes = 16 * 1024;
+        config.validate().unwrap();
+        let engine = Engine::open(dir.path(), config).unwrap();
+        let (big, small) = (
+            engine.inner.register(identity(1)).unwrap(),
+            engine.inner.register(identity(2)).unwrap(),
+        );
+        small.keyspaces.pk.insert("tail", [0u8; 256]).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let hammer = s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    engine.inner.note_batch();
+                }
+            });
+            for _ in 0..400 {
+                big.keyspaces.pk.insert("k", vec![0u8; 20 * 1024]).unwrap();
+                engine.inner.note_batch();
+                if small.keyspaces.pk.sealed_memtable_count() > 0 {
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            hammer.join().unwrap();
+        });
+        assert_eq!(small.keyspaces.pk.sealed_memtable_count(), 0);
     }
 
     #[test]
