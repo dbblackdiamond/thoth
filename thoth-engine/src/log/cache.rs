@@ -82,7 +82,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// Heap the cache spends per entry beyond the value's buffers: its `Arc`, its hash slot (at
     /// most 4 times oversized, see `insert`) and its use-order B-tree share. Sized from
     /// `size_of` on std's node types for each cache's keys, which lead with a Shard's cache tag
-    /// (707 B for blocks, 665 B for `.dir`s, 585 B for Pack handles, 691 B for Projection
+    /// (707 B for blocks, 665 B for `.dir`s, 585 B for Pack handles, 601 B for frame tables, 691 B for Projection
     /// indexes, 803 B for Codebooks, 601 B for exclusion sets), with headroom. Lexicon entries
     /// (1035 B) charge the rest in their [`HeapBytes`]. A unit test recomputes those, and `tests/cache_alloc.rs` checks
     /// the charge against the allocator.
@@ -201,6 +201,30 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         self.settle(&mut inner);
     }
 
+    /// Whether `bytes` more fit beside the cached entries, evicting nothing.
+    pub fn has_room(&self, bytes: u64) -> bool {
+        let inner = self.lock();
+        inner.bytes + bytes <= self.budget && inner.map.len() < self.max_entries
+    }
+
+    /// Caches `value` only if it fits beside the cached entries and `key` is not cached,
+    /// evicting nothing; whether it did.
+    pub fn put_if_room(&self, key: K, value: Arc<V>) -> bool {
+        let bytes = Self::charge(&value);
+        let mut inner = self.lock();
+        let fits = inner.bytes + bytes <= self.budget && inner.map.len() < self.max_entries;
+        if !fits || inner.map.contains_key(&key) {
+            return false;
+        }
+        inner.tick += 1;
+        let tick = inner.tick;
+        inner.map.insert(key.clone(), Entry { value, bytes, tick });
+        inner.order.insert(tick, key);
+        inner.bytes += bytes;
+        self.settle(&mut inner);
+        true
+    }
+
     /// Drops every entry whose key `keep` refuses, after unlocking. Readers holding a value
     /// keep it alive.
     pub fn retain(&self, mut keep: impl FnMut(&K) -> bool) {
@@ -286,6 +310,24 @@ mod tests {
         lru.get_or_load::<()>(&3, || Ok(vec![3])).unwrap();
         let cached: Vec<u8> = (0..4).filter(|k| lru.lock().map.contains_key(k)).collect();
         assert_eq!(cached, vec![0, 2, 3], "1 was least recently used");
+    }
+
+    #[test]
+    fn put_if_room_never_evicts() {
+        let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
+        let lru = Lru::<u8, Vec<u8>>::new(2 * one, metrics::gauge!("lru"));
+        assert!(lru.put_if_room(0, Arc::new(vec![0])));
+        assert!(!lru.put_if_room(0, Arc::new(vec![9])), "already cached");
+        assert!(lru.has_room(one) && !lru.has_room(2 * one));
+        assert!(
+            !lru.put_if_room(1, Arc::new(vec![0; 1 << 10])),
+            "too large for the room"
+        );
+        assert!(lru.put_if_room(1, Arc::new(vec![1])));
+        assert!(!lru.put_if_room(2, Arc::new(vec![2])), "full");
+        let cached: Vec<u8> = (0..3).filter(|k| lru.lock().map.contains_key(k)).collect();
+        assert_eq!(cached, vec![0, 1]);
+        assert_eq!(*lru.get(&0).unwrap(), vec![0]);
     }
 
     #[test]
