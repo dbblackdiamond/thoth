@@ -127,12 +127,14 @@ fn queries() -> Vec<Query> {
             top_k: 100,
             filter: None,
             vector: None,
+            rescore: None,
         },
         Query {
             text: Some(text("quick dog zebra")),
             top_k: 100,
             filter: None,
             vector: None,
+            rescore: None,
         },
         Query {
             text: Some(text("dogs")),
@@ -142,6 +144,7 @@ fn queries() -> Vec<Query> {
                 value: FilterValue::Text("red".into()),
             }),
             vector: None,
+            rescore: None,
         },
         Query {
             text: None,
@@ -152,6 +155,7 @@ fn queries() -> Vec<Query> {
                 upper: Bound::Included(Number::Int(5)),
             }),
             vector: None,
+            rescore: None,
         },
     ]
 }

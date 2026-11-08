@@ -7,7 +7,7 @@ use super::{LogError, Revision, Shard, Shared};
 use crate::manifest::{DeferredRun, Manifest, Pin, TombstoneRun, TombstoneSet};
 use roaring::RoaringTreemap;
 use std::sync::{Arc, OnceLock};
-use thoth_format::DocKey;
+use thoth_format::{DocKey, InlineVector};
 
 /// One run file's put_seqs, loaded whole on first use, or the note that they exceed the cache,
 /// so each key reads the run instead. A run file is written once and its run_id names no other
@@ -241,6 +241,28 @@ impl SearchView {
         let (shared, manifest) = (Arc::clone(&self.shared), Arc::clone(self.pin.manifest()));
         self.shared.engine.readers.map(keys, move |&key| {
             Ok(f(key, shared.read_frame_in(&manifest, key)?))
+        })
+    }
+
+    /// As [`Self::read_frames`], each key's inline vector of `field_id` mapped by `f`: all
+    /// its rows (1 for a single vector, 1..=`max_vectors` for token vectors, ADR-0013).
+    /// `None` where no pinned Pack holds the Put, or it holds no vector of the field or two
+    /// (an invalid row). Rerank reads its candidates here, and so will a rescore's window.
+    pub fn read_rows<R: Send + 'static>(
+        &self,
+        keys: Vec<DocKey>,
+        field_id: u16,
+        f: impl Fn(DocKey, Option<InlineVector>) -> R + Send + Sync + 'static,
+    ) -> Vec<Result<R, LogError>> {
+        self.read_frames(keys, move |key, put| {
+            let mut of_field = put
+                .into_iter()
+                .flat_map(|p| p.vectors)
+                .filter(|v| v.field_id == field_id);
+            match (of_field.next(), of_field.next()) {
+                (Some(v), None) => f(key, Some(v)),
+                _ => f(key, None),
+            }
         })
     }
 }
