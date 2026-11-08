@@ -9,7 +9,8 @@ memory:
   frame_table_cache_bytes: 268435456   # ~22M Puts' tables at ~12 B/Put
   projection_cache_bytes: 67108864
   lexicon_cache_bytes: 268435456
-  ann_cache_bytes: 1073741824
+  ann_cache_bytes: 536870912
+  ann_resident_bytes: 536870912        # ~7.9M entries' lists at 68 B (ADR-0011: 7.2 GiB per 100M)
   index_build_worker_bytes: 83886080
   index_build_workers: 4
   delete_worker_bytes: 33554432

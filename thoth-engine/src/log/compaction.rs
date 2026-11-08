@@ -637,7 +637,7 @@ impl Compactor {
                 .set(report.dead_puts as f64 / report.puts_in as f64);
         }
         // Not fatal, like every GC: the inputs go on a later run once unpinned.
-        if let Err(error) = self.shared.manifests.gc() {
+        if let Err(error) = self.shared.gc() {
             tracing::warn!(%error, "manifest GC after compaction failed");
         }
         tracing::info!(

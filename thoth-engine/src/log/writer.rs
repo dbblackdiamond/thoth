@@ -420,7 +420,7 @@ impl Writer {
         let gc_every = self.config.manifest.gc_interval.as_millis() as u64;
         if now.saturating_sub(self.last_gc) >= gc_every {
             // Not fatal: a failed GC leaves garbage, and the next run recomputes reachability.
-            if let Err(error) = self.shared.manifests.gc() {
+            if let Err(error) = self.shared.gc() {
                 tracing::warn!(%error, "manifest GC failed");
             }
             self.last_gc = now;

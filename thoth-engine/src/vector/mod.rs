@@ -18,7 +18,7 @@ mod build;
 pub mod kmeans;
 mod search;
 
-pub use search::VectorHits;
+pub use search::{ResidentLists, VectorHits, RESIDENT_ENTRY_EXTRA};
 
 use crate::config::EngineConfig;
 use crate::derived::{
