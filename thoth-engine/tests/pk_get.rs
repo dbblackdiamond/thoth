@@ -444,3 +444,107 @@ fn a_pk_rebuild_reads_packs_whose_op_ids_are_past_retention() {
     let shard = h.open_real();
     check(&shard, &model, "rebuilt past retention");
 }
+
+/// A get of an unblocked Pack's Put whose block is not cached reads its frame alone (P5,
+/// thoth-ng-122): at most two reads (its block's frame table, then the frame; one once the
+/// Pack's tables are cached) and about one frame's bytes, where its block is 8-32 KiB; a repeat
+/// reads nothing (the frame is cached). Gets answer as block reads do: before and after a
+/// reopen, and with every frame table damaged, so each get falls back to its block read. A
+/// damaged frame fails as corrupt (`a_corrupt_block_fails_the_read_instead_of_returning_wrong_data`).
+#[test]
+fn a_cold_get_reads_only_its_frame_and_answers_as_block_reads_do() {
+    let mut config = sealing_config();
+    (
+        config.pack.block_target_min_bytes,
+        config.pack.block_target_max_bytes,
+    ) = (8 << 10, 32 << 10);
+    config.log.seal_size_bytes = 64 << 10;
+    config.compaction.small_pack_max_bytes = 64 << 10;
+    config.validate().unwrap();
+    let mut h = harness_with(config);
+    let shard = h.open_real();
+    let mut model = Vec::new();
+    while shard.packs().len() < 3 || model.len() % 10 != 3 {
+        let pk = format!("doc-{}", model.len());
+        let payload = [b'a' + (model.len() % 26) as u8; 400];
+        append(
+            &shard,
+            &format!("op-{pk}"),
+            vec![put_vec(&pk, &payload, 1.0)],
+        )
+        .unwrap();
+        model.push((pk, cbor_payload(payload)));
+    }
+    let all = |shard: &Shard| -> Vec<Revision> {
+        model
+            .iter()
+            .map(|(pk, _)| get(shard, pk).unwrap())
+            .collect()
+    };
+    let before: Vec<Revision> = all(&shard);
+    for ((_, payload), rev) in model.iter().zip(&before) {
+        assert_eq!(&rev.payload, payload);
+    }
+    let last_sealed = shard.packs().last().unwrap().last_seq;
+    let packs = shard.packs().len();
+    drop(shard);
+
+    // A pool holding every Pack's tables, then one holding none.
+    for pool in [16 << 20, 1] {
+        h.config.memory.frame_table_cache_bytes = pool;
+        let fs = Arc::new(ReadCountingFs::default());
+        let shard = h.open(fs.clone());
+        let segments = h.segments();
+        let reads = || fs.reads("pack") + fs.reads("dir");
+        let (mut loads, mut frames) = (0, 0);
+        for ((pk, _), want) in model.iter().zip(&before) {
+            let (n, bytes) = (reads(), fs.bytes_read_under(&segments));
+            assert_eq!(&get(&shard, pk).unwrap(), want, "{pk}, pool {pool}");
+            let (n, bytes) = (reads() - n, fs.bytes_read_under(&segments) - bytes);
+            if want.doc_key.put_seq > last_sealed {
+                continue;
+            }
+            // A Pack's first get also loads its `.dir` (and its tables, if they fit).
+            if n > 2 {
+                loads += 1;
+                continue;
+            }
+            assert!(bytes <= 400 + 1024, "{pk}: {bytes} bytes, pool {pool}");
+            assert_eq!(n, if pool > 1 { 1 } else { 2 }, "{pk}, pool {pool}");
+            let again = reads();
+            get(&shard, pk).unwrap();
+            assert_eq!(reads(), again, "{pk}: cached");
+            frames += 1;
+        }
+        assert!(loads <= packs, "{loads} loads, pool {pool}");
+        assert!(
+            frames > model.len() / 2,
+            "{frames} frame reads, pool {pool}"
+        );
+    }
+
+    // Every block's table fails its CRC: each get reads its block, and answers the same.
+    for entry in std::fs::read_dir(h.segments()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|x| x != "dir") {
+            continue;
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let dir = thoth_format::BlockDirectory::decode(&bytes).unwrap();
+        let mut start = 0;
+        for e in &dir.entries {
+            if e.frames_end > start {
+                bytes[thoth_format::FileHeader::LEN + 12 * start as usize] ^= 1;
+            }
+            start = e.frames_end;
+        }
+        std::fs::write(&path, bytes).unwrap();
+    }
+    let fs = Arc::new(ReadCountingFs::default());
+    let shard = h.open(fs.clone());
+    assert_eq!(all(&shard), before, "block reads");
+    assert!(
+        fs.bytes_read_under(&h.segments()) > 8 << 10,
+        "whole blocks were read"
+    );
+}
