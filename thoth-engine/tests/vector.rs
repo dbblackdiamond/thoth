@@ -2137,7 +2137,7 @@ fn training_waits_its_turn_for_the_pool_instead_of_backing_off() {
 
 /// Rerank reads each candidate's frame alone where its block is not cached, on the caller and
 /// the Engine's rerank readers (one per searching core), and answers exactly as block reads do:
-/// from a cold cache, from the frames it cached, from blocks `get` cached, and with the first
+/// from a cold cache, from the frames it cached, from blocks a block read cached, and with the first
 /// Pack compacted into a blocked one (read whole, as before), at 1, 3 and 16 readers. A cold
 /// search reads about a frame per candidate: the 120 candidates' blocks would be every Pack's
 /// bytes.
@@ -2204,9 +2204,12 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
             assert_eq!(fs.bytes_read_under(&packs) - before, read, "{at}: cached");
             drop(shard);
             let shard = h.open(fs.clone());
-            for pk in docs.keys() {
-                shard.get(pk.as_bytes()).unwrap().unwrap();
+            // A latest view's currency check reads each Put's whole block (gets read frames).
+            let view = shard.search_view_latest();
+            for (key, _) in &live {
+                assert!(view.is_current(*key).unwrap());
             }
+            drop(view);
             let before = fs.bytes_read_under(&packs);
             assert_eq!(run(&shard, &queries), cold, "{at}: from the blocks cached");
             assert_eq!(fs.bytes_read_under(&packs), before, "{at}: blocks cached");
