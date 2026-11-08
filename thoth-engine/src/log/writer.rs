@@ -191,6 +191,16 @@ impl Writer {
         if let Some(e) = self.stopped() {
             return reply_err(request, e);
         }
+        // A settle covers the rotation that is due too, not only the seal in flight: a recovered
+        // log already past its seal size is rotated by the next tick, after the settle would have
+        // been answered (thoth-ng-5vb). A rotation due while a seal runs waits for it, so it
+        // is left to the tick.
+        if matches!(request, Message::Settle { .. }) && !self.sealing && self.rotation_due() {
+            if let Err(e) = self.rotate(0) {
+                self.fail(e);
+                return reply_err(request, self.stopped().expect("just failed"));
+            }
+        }
         let waits = match &request {
             Message::Batch(_) => unreachable!("Batches are grouped"),
             Message::Reserve { .. } => self.sealing && !self.active_empty(),
@@ -223,6 +233,18 @@ impl Writer {
         }
     }
 
+    /// The active log is full, or aged with no seal in flight. A log full again while the last
+    /// seal runs is due too: its rotation waits for that seal (backpressure); one only aged
+    /// waits for the next tick instead.
+    fn rotation_due(&self) -> bool {
+        let log = &self.config.log;
+        self.first_batch_at.is_some_and(|first| {
+            let aged =
+                self.shared.clock.now_ms().saturating_sub(first) >= log.seal_age.as_millis() as u64;
+            self.file.len() >= log.seal_size_bytes || (aged && !self.sealing)
+        })
+    }
+
     fn active_empty(&self) -> bool {
         self.shared.committed().len == FileHeader::LEN as u64
     }
@@ -247,23 +269,24 @@ impl Writer {
                 Arc::clone(self.failure.as_ref().unwrap())
             }),
         };
+        // Release the budgets (and report them) before any ack: a client woken by its ack must
+        // find its bytes and backlog unit free, and the gauges at zero (thoth-ng-gud).
+        let op_ids: Vec<_> = group.into_iter().map(|r| r.prepared.op_id).collect();
+        self.budgets.iter().for_each(Budget::report);
         match outcome {
             Ok(acks) => {
-                for (request, ack) in group.iter().zip(acks) {
-                    self.shared.ops.resolve(&request.prepared.op_id, &Ok(ack));
+                for (op_id, ack) in op_ids.iter().zip(acks) {
+                    self.shared.ops.resolve(op_id, &Ok(ack));
                 }
             }
             Err(e) => {
-                for request in &group {
-                    self.shared.ops.resolve(
-                        &request.prepared.op_id,
-                        &Err(AppendError::Failed(e.clone())),
-                    );
+                for op_id in &op_ids {
+                    self.shared
+                        .ops
+                        .resolve(op_id, &Err(AppendError::Failed(e.clone())));
                 }
             }
         }
-        drop(group);
-        self.budgets.iter().for_each(Budget::report);
     }
 
     fn write_group(&mut self, group: &mut [Request]) -> Result<Vec<Ack>, LogError> {
@@ -409,13 +432,8 @@ impl Writer {
             self.wait_for_seal()?;
             self.serve_parked();
         }
-        if let Some(first) = self.first_batch_at {
-            let aged = now.saturating_sub(first) >= log.seal_age.as_millis() as u64;
-            // A log full again while the last seal runs waits for it (backpressure); one only
-            // aged waits for the next tick instead.
-            if self.file.len() >= log.seal_size_bytes || (aged && !self.sealing) {
-                self.rotate(0)?;
-            }
+        if self.rotation_due() {
+            self.rotate(0)?;
         }
         let gc_every = self.config.manifest.gc_interval.as_millis() as u64;
         if now.saturating_sub(self.last_gc) >= gc_every {

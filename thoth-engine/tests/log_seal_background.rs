@@ -346,6 +346,31 @@ fn two_logs_at_recovery_read_back_and_the_sealing_log_is_sealed_again() {
     check_recovered(&h, fs, acked, "two logs");
 }
 
+/// A recovered active log already past its seal size is rotated at once, and `settle_seals`
+/// covers that rotation: it used to answer before the writer's first tick rotated, so a caller
+/// saw a sealing log appear after it (thoth-ng-5vb: recovered logs of 4-5 KiB under load).
+#[test]
+fn settle_seals_covers_the_rotation_a_recovered_full_log_is_due() {
+    let mut h = harness_with({
+        let mut c = seal_config();
+        c.log.seal_size_bytes = 1 << 20;
+        c
+    });
+    let shard = h.open(unsynced_fs());
+    append_n(&shard, 0..40);
+    assert!(shard.packs().is_empty(), "everything is in the active log");
+    drop(shard);
+    h.config = seal_config();
+    let shard = h.open(unsynced_fs());
+    shard.settle_seals().unwrap();
+    assert!(
+        !shard.packs().is_empty(),
+        "the full log was rotated and sealed"
+    );
+    assert!(!sealing_log(&h).exists());
+    assert_readable(&shard, 0..40, "after the seal");
+}
+
 #[test]
 fn a_rotation_cut_between_its_renames_is_rolled_back() {
     let h = harness_with(seal_config());
@@ -458,7 +483,12 @@ fn a_crash_at_every_point_of_rotation_background_seal_and_publish_recovers() {
         let fault = fault_fs(*seed);
         fault.arm_crash_point_at(point, *k);
         let acked = run_until_failure(&h, fault.clone(), BATCHES);
-        assert!(fault.crashed(), "{what} was reached");
+        assert!(
+            fault.crashed(),
+            "{what} was reached: {} hits of {point}, {acked} acked, all points {:?}",
+            fault.crash_point_hits(point),
+            fault.crash_points_seen()
+        );
         check_recovered(&h, fault.recover(), acked, &what);
     });
 }
