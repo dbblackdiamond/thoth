@@ -149,6 +149,14 @@ _Avoid_: Residual code, SQ8 (the one-byte-per-dimension code it replaced)
 A query's asymmetric-distance table for one Codebook: per subspace, the query's term (squared L2, or inner product for inner product and cosine) against each of the 256 centroids. Built once per query; a PQ code's distance is the sum of the `m` entries it picks.
 _Avoid_: Lookup table, distance cache
 
+**List-count schedule**:
+How many lists a Codebook is trained with: the largest power of two at most the square root of the Shard's Rowset entries (dead revisions included), within `vector.ivf_list_count` and `vector.max_ivf_lists`, so lists double each time the Shard quadruples and stop at the cap (ADR 0011's C). `VectorIndex::retrain_due` says when the installed Codebook falls behind it.
+_Avoid_: Growth rule, nlist policy
+
+**Resident lists**:
+A Segment's whole IVF lists file kept in `memory.ann_resident_bytes`, verified once when loaded and admitted only into the pool's free room; a probe of it reads nothing from disk. A file the pool does not hold is probed list by list from disk (ADR 0011).
+_Avoid_: List cache (it never evicts), hot lists
+
 **Centroid group**:
 One of about `sqrt(32 × nlist)` clusters of a Codebook's centroids, derived from them when the Codebook is first used to assign vectors. From 1,024 lists a vector is assigned among the centroids of its 32 nearest groups only, so a few percent of vectors land in a near but not the nearest list (ADR 0010). Queries rank every centroid.
 _Avoid_: Super-centroid, coarse level, HNSW

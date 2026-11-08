@@ -30,6 +30,8 @@ Cost on one core: scoring a code 13–15 ns at m 64 (29–31 at 128, 7–9 at 32
 
 So m 64 and rerank factor 12: within 0.003 of SQ8 at every measured nprobe and N (equal at 1M), at 1/15 of the list bytes. Rerank 16 measured the same as 12; 8 lost 0.007–0.009.
 
+*Amended 2026-11-08 (thoth-ng-26c):* the default rerank factor is 16. On the real Cohere set recall@10 plateaus near 0.972 at 12 whatever the nprobe, while 16 reaches 0.97 at nprobe 96 to 128 for a third more frame reads (ADR-0011, thoth-ng-2o5).
+
 ## Considered options
 
 - m 128 at rerank 4: matches SQ8, but twice the bytes and scoring CPU of m 64, and encoding was twice as slow before the table kernel was blocked. Rerank 12 costs 80 more Put reads per query than 4, small next to 1 GB fewer list bytes.
