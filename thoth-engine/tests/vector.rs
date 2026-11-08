@@ -2095,9 +2095,10 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
     }
 }
 
-/// The frame table cache (`memory.frame_table_cache_bytes`): once a search has read a block's
-/// table, a later search's frame read in that block skips it, one read per candidate; with a
-/// pool too small to hold a table, each frame read reads its table again. Answers agree.
+/// The frame table cache (`memory.frame_table_cache_bytes`): once a search has read a Pack's
+/// tables, a later search's frame reads in that Pack skip them, one read per candidate; with a
+/// pool too small to hold a Pack's tables, they are served but never cached, so each frame read
+/// reads them again. Answers agree.
 #[test]
 fn cached_frame_tables_leave_one_read_per_candidate() {
     let docs: Vec<(String, Vec<f32>)> = clustered(&mut Rng(7), 400, 8, 0.4)

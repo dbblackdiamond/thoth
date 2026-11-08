@@ -282,11 +282,13 @@ impl<'a> Packs<'a> {
             shard.packs().len(),
             t.elapsed()
         );
-        if tables.is_some_and(|mb| mb > 0) {
-            // Loads every block's table through one Put in 8: a 64 KiB block holds 20 or more.
+        if std::env::var("FRAME_TABLES_WARM").is_ok_and(|v| v == "1") {
+            // A miss loads a Pack's every table: one frame read per Pack loads them all.
             let t = Instant::now();
+            let firsts: Vec<u64> = shard.packs().iter().map(|p| p.min_put_seq).collect();
+            let warm = keys.iter().filter(|k| firsts.contains(&k.put_seq));
             let view = shard.search_view();
-            for r in view.read_frames(keys.iter().step_by(8).copied().collect(), |_, _| ()) {
+            for r in view.read_frames(warm.copied().collect(), |_, _| ()) {
                 r.expect("warm-up read");
             }
             let pool = telemetry.snapshot().pool_bytes(Pool::FrameTableCache);

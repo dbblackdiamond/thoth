@@ -24,9 +24,11 @@
 //! under it, cold, through the engine's frame reads. None are kept in RAM, so build CPU
 //! includes regenerating each vector from the source (~17% more at 4M on the soak); the Shard
 //! is removed after each size. `FRAME_TABLES_MB` sizes the engine's frame table pool
-//! (thoth-ng-i4l; default the engine's 16 MiB): 0 caches none, so each candidate reads its
-//! block's table then its frame; n > 0 loads every table before the queries (one Put in 8 read,
-//! whose frames stay in the block cache), so each candidate reads its frame alone.
+//! (thoth-ng-i4l, 1uv; default the engine's 16 MiB), added to the engine budget: a miss reads
+//! the Pack's whole table section (~12 B per Put) and caches it if it fits, then each candidate
+//! reads its frame alone; 0 caches none, so each candidate reads its Pack's tables then its
+//! frame. `FRAME_TABLES_WARM=1` loads every Pack's tables before the queries (one frame read per
+//! Pack) and prints the pool's resident bytes per Put.
 use std::env::var;
 use std::sync::Arc;
 use thoth_bench::ann::ivf::FlatIvf;
