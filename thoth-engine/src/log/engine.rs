@@ -71,6 +71,8 @@ impl Engine {
     /// The budgets' gauges are created here, so wrap this call in a
     /// [`crate::telemetry::Telemetry`] scope too.
     pub fn open(directories: &Path, config: EngineConfig) -> Result<Self, LogError> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        start_malloc_trimmer();
         // The op cache budget is split between fjall's block cache, one per Database, and the
         // Operation directories' memtables, engine-wide (see `note_batch`).
         let db = Database::builder(directories)
@@ -129,6 +131,29 @@ impl Engine {
     pub fn write_buffer_bytes(&self) -> u64 {
         self.inner.db.write_buffer_size()
     }
+}
+
+/// How often the process's free glibc heap is handed back to the kernel (INVARIANTS P6).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MALLOC_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Starts, once per process, a thread `thoth-trim` that calls `malloc_trim(0)` every
+/// [`MALLOC_TRIM_EVERY`]. glibc returns an arena's free memory to the kernel only from its top,
+/// so memory freed below a live chunk stays resident: on the 3M soak ~0.6 GB of the arenas was
+/// free, mostly in 64 KiB-5 MiB chunks, against ~0.4 GB in use (thoth-ng-by8).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn start_malloc_trimmer() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::Builder::new()
+            .name("thoth-trim".into())
+            .spawn(|| loop {
+                std::thread::sleep(MALLOC_TRIM_EVERY);
+                // SAFETY: malloc_trim only releases free pages of glibc's arenas.
+                unsafe { libc::malloc_trim(0) };
+            })
+            .expect("spawn the malloc trimmer");
+    });
 }
 
 /// Registers an open Shard's keyspaces with its Engine; dropping it unregisters them.
