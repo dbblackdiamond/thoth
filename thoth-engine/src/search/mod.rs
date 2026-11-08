@@ -213,12 +213,31 @@ pub struct Query {
     /// The BM25 clause; without it or a vector clause, the filter's matches come back in
     /// DocKey order, score 0.
     pub text: Option<TextQuery>,
-    /// The nearest-neighbour clause. With it, every ranked clause's top `top_k` is fused by
-    /// reciprocal rank (`search.rrf_k`), and hits carry RRF scores.
+    /// The nearest-neighbour clause. With it, every ranked clause's top window is fused by
+    /// reciprocal rank (`search.rrf_k`) into the window, and hits carry RRF scores.
     pub vector: Option<VectorQuery>,
     /// Restricts every clause; `None` matches everything.
     pub filter: Option<Filter>,
+    /// Rescores the fused candidates (ADR-0013). The clauses yield a window of candidates:
+    /// `top_k` without a rescore, its `window` with one. The best `top_k` are returned.
+    pub rescore: Option<Rescore>,
     pub top_k: usize,
+}
+
+/// A rescore stage over the fused candidates (ADR-0013 item 4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rescore {
+    /// Exact late interaction (ColBERT's MaxSim) of the query's token rows against each
+    /// candidate's rows of a multi-vector field, read through rerank's frame reads
+    /// ([`SearchView::read_rows`]). `Unsupported` until thoth-ng-nre.7.
+    MaxSim {
+        /// A live `IndexKind::MultiVector` definition of the pinned schema.
+        definition: IndexDefinition,
+        /// Rows of the definition's dims, row-major: 1..=`MAX_VECTOR_ROWS` rows, finite.
+        query_vectors: Vec<f32>,
+        /// Fused candidates it scores: at least `top_k`, at most `text_index.max_top_k`.
+        window: usize,
+    },
 }
 
 /// Nearest neighbours of `vector` in one vector Index definition.
@@ -298,6 +317,20 @@ pub struct Results {
 pub struct Hit {
     pub doc_key: DocKey,
     pub score: f64,
+    /// What `score` is: one kind for every hit of one search.
+    pub kind: ScoreKind,
+}
+
+/// What a [`Hit`]'s score is. Higher is better for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScoreKind {
+    /// No ranked clause: the filter's matches in DocKey order, score 0.
+    Unscored,
+    /// The text clause alone: BM25 summed over its fields (INVARIANTS B3).
+    Bm25,
+    /// A vector clause, alone or with text: reciprocal rank fusion (H1).
+    Rrf,
 }
 
 /// What a result covers: the Segments of `manifest_id` index Seqs through `indexed_seq`, while
@@ -334,6 +367,9 @@ pub enum SearchError {
     NotCovered { definition_id: u64, segment_id: u64 },
     #[error("invalid query: {0}")]
     InvalidQuery(String),
+    /// A valid query asks for what is not implemented yet.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
     #[error("invalid index definitions: {0}")]
     InvalidDefinitions(String),
     #[error(transparent)]
@@ -403,7 +439,7 @@ impl Searcher {
             }
             if matches!(def.kind, IndexKind::MultiVector { .. }) {
                 return Err(SearchError::InvalidDefinitions(format!(
-                    "multi-vector definition on field {}: no search serves it before the rescore stage",
+                    "multi-vector definition on field {}: nothing to build, a query's rescore reads it",
                     def.field_id
                 )));
             }

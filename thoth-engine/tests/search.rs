@@ -505,6 +505,7 @@ fn queries_are_validated_and_unready_definitions_are_reported() {
         filter,
         top_k,
         vector: None,
+        rescore: None,
     };
     for (what, query) in [
         ("top_k", q(None, None, 10_001)),
@@ -879,6 +880,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
                     filter: Some(f.clone()),
                     top_k: 1000,
                     vector: None,
+                    rescore: None,
                 },
             )
             .unwrap();
@@ -1053,6 +1055,7 @@ fn searches_run_concurrently_with_builds_merges_and_gc() {
         }))),
         top_k: 5,
         vector: None,
+        rescore: None,
     };
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
@@ -1975,4 +1978,247 @@ fn windows_keep_long_questions_exact() {
         derive_all(&mut d, &shard);
         check("changed, indexed", true);
     }
+}
+
+/// One Shard of 40 documents with text, a tag and a 4-dim vector, every Segment searched
+/// exactly (no Codebook), and its four query shapes: BM25, filter alone, vector alone, and
+/// hybrid under a filter.
+fn query_shapes() -> (Harness, Shard, Searcher, Vec<Query>) {
+    use thoth_engine::vector::VectorIndex;
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let docs = (0..40u32)
+        .map(|i| {
+            let v = [i as f32, (i % 7) as f32, 1.0, -(i as f32) / 3.0];
+            let text = format!("fox {}", WORDS[i as usize % WORDS.len()]);
+            vector_doc(i, v, &text, ["red", "blue"][i as usize % 2])
+        })
+        .collect();
+    append(&shard, "a", docs).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    let index = VectorIndex::open(&shard, vector_def(), &h.config).unwrap();
+    let text = Query {
+        text: Some(text_query("fox dogs quick", &[(BODY, 1.0)])),
+        top_k: 6,
+        ..Default::default()
+    };
+    let red = Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text("red".into()),
+    };
+    let filtered = Query {
+        filter: Some(red.clone()),
+        top_k: 6,
+        ..Default::default()
+    };
+    let vector = vector_query(&index, vec![12.0, 5.0, 1.0, -4.0], 6);
+    let hybrid = Query {
+        filter: Some(red),
+        ..Query {
+            text: text.text.clone(),
+            ..vector.clone()
+        }
+    };
+    (h, shard, s, vec![text, filtered, vector, hybrid])
+}
+
+#[test]
+fn a_query_without_rescore_returns_the_hits_and_scores_it_did_before_the_rescore_stage() {
+    use thoth_engine::search::ScoreKind::{Bm25, Rrf, Unscored};
+    let (_h, shard, s, queries) = query_shapes();
+    // Captured from the search before the rescore stage existed (thoth-ng-nre.4), bit for bit.
+    let bm25 = [2.43428015643026, 1.8249527775574288];
+    let rrf = |rank: u32| 1.0 / (60.0 + f64::from(rank));
+    let before: [(_, Vec<(u64, f64)>); 4] = [
+        (
+            Bm25,
+            vec![
+                (3, bm25[0]),
+                (17, bm25[0]),
+                (31, bm25[0]),
+                (11, bm25[1]),
+                (12, bm25[1]),
+                (25, bm25[1]),
+            ],
+        ),
+        (Unscored, [2, 4, 6, 8, 10, 12].map(|s| (s, 0.0)).to_vec()),
+        (
+            Rrf,
+            vec![
+                (14, 0.01639344262295082),
+                (15, 0.016129032258064516),
+                (13, 0.015873015873015872),
+                (12, 0.015625),
+                (11, 0.015384615384615385),
+                (17, 0.015151515151515152),
+            ],
+        ),
+        (
+            Rrf,
+            vec![
+                (12, 0.03252247488101534),
+                (14, 0.01639344262295082),
+                (26, 0.016129032258064516),
+                (18, 0.015873015873015872),
+                (40, 0.015873015873015872),
+                (6, 0.015625),
+            ],
+        ),
+    ];
+    assert_eq!(rrf(1), 0.01639344262295082, "search.rrf_k is 60");
+    let view = shard.search_view();
+    for (q, (kind, want)) in queries.iter().zip(before) {
+        let r = s.search(&view, q).unwrap();
+        let got: Vec<(u64, f64)> = r
+            .hits
+            .iter()
+            .map(|h| (h.doc_key.put_seq, h.score))
+            .collect();
+        assert_eq!(got, want, "{q:?}");
+        assert!(r.hits.iter().all(|h| h.kind == kind), "{q:?}");
+        assert!(!r.incomplete);
+    }
+}
+
+#[test]
+fn a_maxsim_rescore_is_checked_against_its_multi_vector_definition_then_unsupported() {
+    use thoth_engine::search::Rescore;
+    use thoth_format::Metric;
+    const TOKENS: u16 = 102;
+    let (h, shard, s, queries) = query_shapes();
+    let tokens = IndexDefinition::multi_vector(TOKENS, 4, Metric::InnerProduct, 8);
+    shard.add_index(tokens.clone()).unwrap();
+    let max = h.config.text_index.max_top_k as usize;
+    let maxsim = |definition: &IndexDefinition, rows: usize, window: usize| Rescore::MaxSim {
+        definition: definition.clone(),
+        query_vectors: vec![0.5; rows * 4],
+        window,
+    };
+    let with = |q: &Query, r: Rescore| Query {
+        rescore: Some(r),
+        ..q.clone()
+    };
+    let view = shard.search_view();
+    let unregistered = IndexDefinition::multi_vector(TOKENS, 4, Metric::L2, 8);
+    let of = |query_vectors: Vec<f32>| Rescore::MaxSim {
+        definition: tokens.clone(),
+        query_vectors,
+        window: 6,
+    };
+    let (ragged, nan) = (
+        of(vec![0.5; 6]),
+        of([[0.5; 4], [0.0, f32::NAN, 0.0, 0.0]].concat()),
+    );
+    for q in &queries {
+        for (what, r) in [
+            (
+                "a single-vector definition",
+                maxsim(&IndexDefinition::vector(DENSE, 4, Metric::L2), 1, 6),
+            ),
+            ("no rows", maxsim(&tokens, 0, 6)),
+            ("past MAX_VECTOR_ROWS", maxsim(&tokens, 513, 6)),
+            ("rows of other dims", ragged.clone()),
+            ("a NaN", nan.clone()),
+            ("a window below top_k", maxsim(&tokens, 2, 5)),
+            ("a window past max_top_k", maxsim(&tokens, 2, max + 1)),
+        ] {
+            let got = s.search(&view, &with(q, r));
+            assert!(
+                matches!(got, Err(SearchError::InvalidQuery(_))),
+                "{what}: {got:?}"
+            );
+        }
+        let got = s.search(&view, &with(q, maxsim(&unregistered, 2, 6)));
+        assert!(
+            matches!(
+                got,
+                Err(SearchError::NotIndexed {
+                    field_id: TOKENS,
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
+        for r in [maxsim(&tokens, 1, 6), maxsim(&tokens, 512, max)] {
+            let got = s.search(&view, &with(q, r));
+            assert!(matches!(got, Err(SearchError::Unsupported(_))), "{got:?}");
+        }
+    }
+    // Asked for nothing, it is still checked, then refused.
+    let none = Query {
+        top_k: 0,
+        ..queries[0].clone()
+    };
+    let got = s.search(&view, &with(&none, maxsim(&tokens, 1, 0)));
+    assert!(matches!(got, Err(SearchError::Unsupported(_))), "{got:?}");
+}
+
+#[test]
+fn read_rows_returns_each_candidates_rows_of_a_field_exactly() {
+    use thoth_format::{InlineVector, Metric};
+    const TOKENS: u16 = 102;
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    shard
+        .add_index(IndexDefinition::multi_vector(
+            TOKENS,
+            3,
+            Metric::InnerProduct,
+            4,
+        ))
+        .unwrap();
+    // Values f16 rounds (0.1 is not one), so the rows read back are the rounded ones.
+    let rows = |i: u32, n: u32| {
+        let values = (0..n * 3)
+            .map(|x| (i * 100 + x) as f32 * 0.1 - 7.0)
+            .collect();
+        InlineVector::f32_rows(TOKENS, n, 3, values)
+    };
+    let dense = |i: u32| InlineVector::f32(DENSE, vec![i as f32, 0.3, -1.0, 2.0]);
+    let put = |pk: &str, vectors| {
+        RecordBody::Put(Put {
+            pk: pk.into(),
+            vectors,
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: encode_payload(&[]),
+        })
+    };
+    let docs: Vec<(&str, Vec<InlineVector>)> = vec![
+        ("one", vec![dense(1), rows(1, 1)]),
+        ("four", vec![rows(2, 4), dense(2)]),
+        ("dense only", vec![dense(3)]),
+        ("three", vec![rows(4, 3)]),
+    ];
+    let batch = docs.iter().map(|(pk, v)| put(pk, v.clone())).collect();
+    append(&shard, "a", batch).unwrap();
+    seal_now(&h, &shard);
+    let key = |pk: &str| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key;
+    let mut keys: Vec<DocKey> = docs.iter().map(|(pk, _)| key(pk)).collect();
+    let gone = DocKey {
+        put_seq: 1 << 40,
+        ..keys[0]
+    };
+    keys.push(gone);
+    let view = shard.search_view();
+    for field in [TOKENS, DENSE] {
+        let mut got: Vec<(DocKey, Option<InlineVector>)> = view
+            .read_rows(keys.clone(), field, |key, rows| (key, rows))
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        got.sort_by_key(|(k, _)| *k);
+        let mut want: Vec<(DocKey, Option<InlineVector>)> = docs
+            .iter()
+            .map(|(pk, v)| (key(pk), v.iter().find(|v| v.field_id == field).cloned()))
+            .chain([(gone, None)])
+            .collect();
+        want.sort_by_key(|(k, _)| *k);
+        assert_eq!(got, want, "field {field}");
+    }
+    let four = view.read_rows(vec![key("four")], TOKENS, |_, rows| rows);
+    let four = four.into_iter().next().unwrap().unwrap().unwrap();
+    assert_eq!((four.rows(), four.dims()), (4, 3));
+    assert_eq!(four.row(3), rows(2, 4).row(3));
 }
