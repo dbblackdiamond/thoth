@@ -14,6 +14,9 @@ pub const POOL_BYTES: &str = "thoth_pool_bytes";
 /// Cores in use, labelled `work` (`indexing` or `searching`): `cpu.max_indexing_cores` and
 /// `cpu.max_searching_cores`.
 pub const CORES_IN_USE: &str = "thoth_cores_in_use";
+/// How long a search waited for its turn on `cpu.max_searching_cores`, seconds (histogram):
+/// queueing, apart from the search's own time.
+pub const SEARCH_TURN_WAIT_SECONDS: &str = "thoth_search_turn_wait_seconds";
 /// Configured budget of a pool, labelled `pool`.
 pub const POOL_BUDGET_BYTES: &str = "thoth_pool_budget_bytes";
 /// Lookups a pool's cache answered from memory, labelled `pool` (counter).
@@ -99,24 +102,43 @@ impl BoundedHistogram {
         }
     }
 
+    fn buckets(&self) -> Buckets {
+        // Relaxed: a snapshot is not atomic across buckets, same as the rest of the snapshot.
+        Buckets {
+            counts: self
+                .buckets
+                .iter()
+                .map(|b| b.load(Ordering::Relaxed))
+                .collect(),
+            max: f64::from_bits(self.max_bits.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// A histogram's bucket counts and largest sample, as a snapshot read them.
+#[derive(Debug, Clone, PartialEq)]
+struct Buckets {
+    counts: Vec<u64>,
+    max: f64,
+}
+
+/// Upper edge of bucket `i`.
+fn edge(i: usize) -> f64 {
+    f64::from_bits(((MIN_EXP << SUB_BITS) + i as u64 + 1) << SHIFT)
+}
+
+impl Buckets {
     fn summary(&self) -> HistogramSummary {
-        // Relaxed: a summary is not atomic across buckets, same as the rest of the snapshot.
-        let counts: Vec<u64> = self
-            .buckets
-            .iter()
-            .map(|b| b.load(Ordering::Relaxed))
-            .collect();
-        let count: u64 = counts.iter().sum();
-        let max = f64::from_bits(self.max_bits.load(Ordering::Relaxed));
+        let count: u64 = self.counts.iter().sum();
+        let max = self.max;
         let quantile = |q: f64| {
             let rank = ((count as f64 * q).ceil() as u64).max(1);
             let mut seen = 0;
-            for (i, c) in counts.iter().enumerate() {
+            for (i, c) in self.counts.iter().enumerate() {
                 seen += c;
                 if seen >= rank {
                     // Upper edge of the bucket, never above the true max.
-                    let edge = f64::from_bits(((MIN_EXP << SUB_BITS) + i as u64 + 1) << SHIFT);
-                    return edge.min(max);
+                    return edge(i).min(max);
                 }
             }
             max
@@ -127,6 +149,21 @@ impl BoundedHistogram {
             p99: quantile(0.99),
             max,
         }
+    }
+
+    /// The samples recorded since `earlier`; their max is the highest such bucket's edge.
+    fn since(&self, earlier: &Buckets) -> Buckets {
+        let counts: Vec<u64> = self
+            .counts
+            .iter()
+            .zip(&earlier.counts)
+            .map(|(now, then)| now.saturating_sub(*then))
+            .collect();
+        let max = counts
+            .iter()
+            .rposition(|&c| c > 0)
+            .map_or(0.0, |i| edge(i).min(self.max));
+        Buckets { counts, max }
     }
 }
 
@@ -204,7 +241,7 @@ impl Telemetry {
         self.recorder.registry.visit_histograms(|key, h| {
             snap.histograms.insert(
                 series(key.name(), key.labels().map(|l| (l.key(), l.value()))),
-                h.summary(),
+                h.buckets(),
             );
         });
         snap
@@ -237,7 +274,7 @@ pub struct HistogramSummary {
 pub struct MetricsSnapshot {
     counters: BTreeMap<String, u64>,
     gauges: BTreeMap<String, f64>,
-    histograms: BTreeMap<String, HistogramSummary>,
+    histograms: BTreeMap<String, Buckets>,
 }
 
 impl MetricsSnapshot {
@@ -256,7 +293,23 @@ impl MetricsSnapshot {
     pub fn histogram(&self, name: &str, labels: &[(&str, &str)]) -> Option<HistogramSummary> {
         self.histograms
             .get(&series(name, labels.iter().copied()))
-            .copied()
+            .map(Buckets::summary)
+    }
+
+    /// The histogram's samples recorded since `earlier` was taken, from the same recorder: a
+    /// tick's quantiles. Its `max` is an upper edge too.
+    pub fn histogram_since(
+        &self,
+        earlier: &MetricsSnapshot,
+        name: &str,
+        labels: &[(&str, &str)],
+    ) -> Option<HistogramSummary> {
+        let key = series(name, labels.iter().copied());
+        let now = self.histograms.get(&key)?;
+        Some(match earlier.histograms.get(&key) {
+            Some(then) => now.since(then).summary(),
+            None => now.summary(),
+        })
     }
 
     pub fn pool_bytes(&self, pool: Pool) -> Option<u64> {
@@ -285,6 +338,7 @@ impl fmt::Display for MetricsSnapshot {
             writeln!(f, "gauge {k} {v}")?;
         }
         for (k, h) in &self.histograms {
+            let h = h.summary();
             writeln!(
                 f,
                 "histogram {k} count={} p50={} p99={} max={}",
@@ -308,5 +362,24 @@ mod tests {
             .snapshot()
             .histogram("thoth_test_latency_seconds", &[]);
         assert_eq!(summary.unwrap().count, 1_000_000);
+    }
+
+    #[test]
+    fn a_histogram_since_an_earlier_snapshot_holds_only_the_later_samples() {
+        let telemetry = Telemetry::new();
+        let h = telemetry.in_scope(|| metrics::histogram!("thoth_test_latency_seconds"));
+        let empty = telemetry.snapshot();
+        h.record(1.0);
+        let before = telemetry.snapshot();
+        let since =
+            |s: &MetricsSnapshot, e| s.histogram_since(e, "thoth_test_latency_seconds", &[]);
+        let quiet = since(&before, &before).unwrap();
+        assert_eq!((quiet.count, quiet.p99, quiet.max), (0, 0.0, 0.0));
+        h.record(0.001);
+        let after = telemetry.snapshot();
+        let tick = since(&after, &before).unwrap();
+        assert_eq!(tick.count, 1);
+        assert!(tick.p99 < 0.0011 && tick.max < 0.0011, "{tick:?}");
+        assert_eq!(since(&after, &empty).unwrap().count, 2);
     }
 }

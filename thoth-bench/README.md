@@ -195,7 +195,8 @@ one fjall Database and journal) and compare `commit_p99_s` and `pk_stall_seconds
 The CSV starts with tick 0, the resident baseline, then one row per `tick_interval` (during
 ingest and while the indexes catch up): progress,
 `pk_stall_seconds`, the per-tick p99 of gets, searches and commits (and of each query kind,
-`search_<kind>_p99_s` for `text`, `vector`, `hybrid` and `filter`, after `data_bytes`), `resident_bytes`,
+`search_<kind>_p99_s` for `text`, `vector`, `hybrid` and `filter`, after `data_bytes`, then
+`search_turn_wait_p99_s`, how long searches queued for a turn on the searching cores), `resident_bytes`,
 `harness_bytes`, `engine_resident_bytes`, `unaccounted_bytes` (negative while pools hold
 reservations not yet touched), and every pool's bytes and budget. Then where the time and the
 bytes go, as rates over the tick:
