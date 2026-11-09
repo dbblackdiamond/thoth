@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the soak gate (README.md): each engine budget at DOCS documents on one Shard, then the
-# Shard sweep (1, 2, 4, 8 Shards of one Engine) at SWEEP_DOCS on the 1 GiB budget. One run at a
+# Shard sweep (1, 2, 4, 8 Shards of one Engine) at SWEEP_DOCS on the 1.5 GiB default budget. One run at a
 # time on one data directory, emptied between runs. Each run leaves <name>.yaml, .csv, .svg,
 # .log (stderr, the verdict last) and .disk (bytes on disk at the end) in OUT.
 #

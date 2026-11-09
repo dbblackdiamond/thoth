@@ -517,7 +517,7 @@ pub struct MemoryConfig {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
-            engine_budget_bytes: GIB,
+            engine_budget_bytes: GIB + 512 * MIB, // 1.5 GiB (owner, 2026-11-09); the pools sum to ~1 GiB
             ingest_bytes: 80 * MIB,
             memtable_bytes: 32 * MIB,
             op_cache_bytes: 8 * MIB,
