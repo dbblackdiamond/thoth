@@ -465,7 +465,7 @@ impl Deriver {
     ) -> Step {
         let segment_id = pin.manifest().segments[segment].segment_id;
         let definition_id = self.builders[builder].definition_id();
-        let mut refresher = self.for_merge();
+        let refresher = self.for_merge();
         let shared = Arc::clone(shared);
         let thread = std::thread::Builder::new()
             .name("thoth-derived".into())
@@ -587,10 +587,12 @@ impl Deriver {
                 definitions: retired,
             });
         }
-        let (stale, refresh) = self.plan_refresh(m);
+        let (stale, picked) = self.plan_refresh(m);
         self.metrics.stale.set(stale as f64);
         // Beside the steps, one merge or refresh at a time.
-        let refresh = refresh.filter(|_| !(self.beside && self.merging.is_some()));
+        let refresh = (picked.first())
+            .map(|&(s, b)| Work::Refresh(s, b))
+            .filter(|_| !(self.beside && self.merging.is_some()));
         // Under sustained ingest builds never run out: every `refresh_every_steps`-th step
         // rebuilds a stale entry first, so a Codebook change is not starved. ANN searches scan
         // a Segment without lists exactly, so missing lists go ahead of every build unless the
@@ -681,9 +683,41 @@ impl Deriver {
                 Ok(self.start_refresh(&shared, pin.clone(), segment, builder, reservation))
             }
             Work::Refresh(segment, builder) => {
+                // Missing lists on a thread per free indexing core and worker share, as lagging
+                // builds: one at a time, each read its Packs on about one core (thoth-ng-ymv).
+                let _own = shared.engine.indexing.try_take();
+                let mut shares = Vec::new();
+                while lists && shares.len() + 1 < picked.len() {
+                    let Some(core) = shared.engine.indexing.try_take() else {
+                        break;
+                    };
+                    let Some(share) = self.pool.try_reserve(worker_bytes) else {
+                        break;
+                    };
+                    shares.push((core, share));
+                }
                 // Cleared only once it succeeds: a panic counts as a failure too.
                 self.refresh_failed = true;
-                let step = self.refresh(&shared, m, segment, builder)?;
+                let (this, shared) = (&*self, &*shared);
+                // Reports the first Segment's; returning early, the scope joins the others.
+                let step = std::thread::scope(|scope| {
+                    let others: Vec<_> = (picked[1..].iter().zip(shares))
+                        .map(|(&(s, b), held)| {
+                            std::thread::Builder::new()
+                                .name("thoth-derived".into())
+                                .spawn_scoped(scope, move || {
+                                    let _held = held;
+                                    this.refresh(shared, m, s, b)
+                                })
+                                .expect("spawn a derived refresh thread")
+                        })
+                        .collect();
+                    let step = this.refresh(shared, m, segment, builder)?;
+                    for t in others {
+                        t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+                    }
+                    Ok::<_, DerivedError>(step)
+                })?;
                 self.refresh_failed = false;
                 Ok(step)
             }
@@ -835,9 +869,10 @@ impl Deriver {
             })
     }
 
-    /// How many (Segment, definition) entries their builders report stale, and the first:
-    /// the first Segment's first stale definition. A merge's inputs wait for its output.
-    fn plan_refresh(&self, m: &Manifest) -> (usize, Option<Work>) {
+    /// How many (Segment, definition) entries their builders report stale, and those to
+    /// rebuild: every one lacking lists, else the first Segment's first stale definition. A
+    /// merge's inputs wait for its output.
+    fn plan_refresh(&self, m: &Manifest) -> (usize, Vec<(usize, usize)>) {
         let merging = |seg: &SegmentInfo| {
             self.merging
                 .as_ref()
@@ -860,10 +895,14 @@ impl Deriver {
             .collect();
         // Missing lists first: ANN searches scan such a Segment exactly, but probe older lists
         // (thoth-ng-bfc: a retrain left them behind every entry of the older Codebook).
-        let pick = (stale.iter())
-            .find(|&&w| self.lacks_lists(m, w))
-            .or(stale.first());
-        (stale.len(), pick.map(|&(s, b)| Work::Refresh(s, b)))
+        let missing: Vec<(usize, usize)> = (stale.iter().copied())
+            .filter(|&w| self.lacks_lists(m, w))
+            .collect();
+        let picked = match missing.is_empty() {
+            true => stale.first().copied().into_iter().collect(),
+            false => missing,
+        };
+        (stale.len(), picked)
     }
 
     /// Whether builder `b`'s entry on Segment `s` is a vector definition's without lists of a
@@ -1345,7 +1384,7 @@ impl Deriver {
     /// Rebuilds one definition over one Segment's Rowset, as it stands, and publishes it in
     /// place of the definition's old entry there. The other definitions are untouched.
     fn refresh(
-        &mut self,
+        &self,
         shared: &Shared,
         m: &Manifest,
         segment: usize,
