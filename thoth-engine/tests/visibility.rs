@@ -1090,7 +1090,8 @@ fn the_dead_fraction_trigger_waits_for_a_pending_delete_job_holding_the_dead_put
     run(&mut w, &t.shard);
     t.submit(9, &red());
     append(&t.shard, "b", docs()).unwrap();
-    seal_now(&t.h, &t.shard);
+    // Indexed, so only the job holds the dead Puts (the Segments would too, CC2).
+    t.index();
     while t.shard.committed_seq() > t.shard.pin().manifest().derived_checkpoints.visibility_seq {
         w.step(&t.shard).unwrap();
     }

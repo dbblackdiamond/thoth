@@ -249,6 +249,12 @@ impl Shared {
         self.pk.durable_seq().min(vis)
     }
 
+    /// Whether Segments are derived from this Shard's Packs: a Deriver is attached, or one
+    /// built Segments before. Compaction then keeps what the Deriver has yet to read (CC2).
+    pub(crate) fn derived(&self, m: &Manifest) -> bool {
+        self.throttle.derived() || !m.segments.is_empty()
+    }
+
     /// Syncs the Engine's journal if `vis` was applied past its durable Seq, and moves that Seq
     /// up to what the sync covers. Compaction calls it before reading the horizon, so the
     /// visibility worker's steps never sync the journal every Shard's commits wait on (5bq).
@@ -1038,8 +1044,11 @@ impl Shard {
     /// Compacted Packs (INVARIANTS CC4) no longer hold every record: Dead revisions are gone, a
     /// DeleteById is gone once a merge included the oldest Pack, and a Batch may be missing
     /// mutations (its framing still describes the original) or be gone whole. Seqs therefore
-    /// skip. Current revisions, Delete job records and live Batches' framing remain. A consumer
-    /// that needs more history must hold compaction's drop horizon back (thoth-ng-ds2.22).
+    /// skip. Current revisions, Delete job records and live Batches' framing remain. Compaction
+    /// drops nothing the engine's own consumers have yet to read (CC2): the PK directory's and
+    /// the visibility worker's durable Seqs bound every drop, pending Delete jobs' cuts and,
+    /// while Segments are derived, `segment_coverage` bound the drop of superseded Puts. A
+    /// caller of this method holds nothing back: it sees what those consumers left.
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
         self.shared.replay(from_seq, u64::MAX, |_| false, visit)
     }
