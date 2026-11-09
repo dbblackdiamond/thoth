@@ -529,7 +529,7 @@ impl Default for MemoryConfig {
             ann_cache_bytes: 96 * MIB,
             ann_resident_bytes: 32 * MIB, // ~490k entries' lists at 68 B each
             index_build_worker_bytes: 80 * MIB,
-            index_build_workers: 2,
+            index_build_workers: 3, // owner, 2026-11-09 (j6d): a rebuild or trainer can hold one without halving the builds
             delete_worker_bytes: 32 * MIB,
             query_bytes: 64 * MIB,
             compaction_bytes: 80 * MIB,

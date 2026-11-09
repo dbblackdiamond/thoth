@@ -59,7 +59,7 @@ memory:                               # pools must sum to at most engine_budget_
   ann_cache_bytes: 100663296           # 96 MiB: Codebooks (~9 MiB each at 2,048 lists x 1024 dims)
   ann_resident_bytes: 33554432         # 32 MiB of resident IVF lists: ~490k entries at 68 B (ADR-0011)
   index_build_worker_bytes: 83886080  # 80 MiB x index_build_workers; holds the largest block
-  index_build_workers: 2
+  index_build_workers: 3                 # owner, 2026-11-09 (j6d): a rebuild or trainer holds one, two stay for builds
   delete_worker_bytes: 33554432
   query_bytes: 67108864
   compaction_bytes: 83886080          # 80 MiB; holds the largest block
