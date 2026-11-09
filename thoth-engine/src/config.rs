@@ -372,12 +372,12 @@ pub struct VectorConfig {
     /// The most lists a Codebook is trained with, whatever the Shard's size: 2,048 lists at
     /// 10M recalled as 4,096 per code scanned, with the lower p99 (ADR-0011).
     pub max_ivf_lists: u32,
-    /// Lists probed per query: 64 of 2,048 reaches recall@10 0.95 on the real set at 20M
-    /// (ADR-0011).
+    /// Lists probed per query: 128 of 2,048 with rerank 32 recalled 0.983 at p99 17 ms on
+    /// the real set at 10M, against 0.959 at 64 and 16 (thoth-ng-1yy).
     pub nprobe: u32,
     /// Candidates reranked against raw vectors, as a multiple of top-k. PQ distances are
-    /// coarser than SQ8's: the real set plateaus near 0.972 at 12 and reaches 0.97 at nprobe
-    /// 96 to 128 with 16, for a third more rerank reads (ADR-0011, thoth-ng-2o5).
+    /// coarser than SQ8's: at nprobe 128 the real set at 10M recalled 0.970 at 16 and 0.983
+    /// at 32 (thoth-ng-1yy; 12 plateaus near 0.972, ADR-0011).
     pub rerank_factor: u32,
     /// Vectors sampled from the Packs to train a Codebook; at least `ivf_list_count`. Each
     /// takes `dims + 8` bytes of the training's worker share (an 8-bit code per value). 8 to
@@ -397,8 +397,8 @@ impl Default for VectorConfig {
         Self {
             ivf_list_count: 256,
             max_ivf_lists: 2048,
-            nprobe: 64,
-            rerank_factor: 16,
+            nprobe: 128,
+            rerank_factor: 32,
             // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
             training_sample_vectors: 32768,
             kmeans_iterations: 10,

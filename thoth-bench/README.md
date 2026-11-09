@@ -192,8 +192,8 @@ done
 At the default 1M documents per Shard, `--config thoth-bench/config/soak-1m.yaml` (`CONFIG=`
 for `scripts/soak-profile.sh`) still works but overrides nothing any more: since ADR-0011's C
 (thoth-ng-26c) the list count follows the Shard (256 lists below 256Ki entries, 1,024 from 1Mi,
-2,048 from 4Mi; the soak's trainer retrains at each step) and the default `nprobe` 64 with
-rerank 16 measured recall@10 0.968 to 0.982 on the soak's vectors at 1M (thoth-ng-4x8).
+2,048 from 4Mi; the soak's trainer retrains at each step) and `nprobe` 64 with
+rerank 16 (the defaults then; 128 and 32 since thoth-ng-1yy) measured recall@10 0.968 to 0.982 on the soak's vectors at 1M (thoth-ng-4x8).
 
 ### Real data (thoth-ng-f93)
 
