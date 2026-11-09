@@ -5,7 +5,7 @@
 //! (LE); `e | committed_at_ms u64 BE | op_id` -> empty, the expiry index the sweep walks; `m` ->
 //! the last Seq applied (LE), written in the same fjall batch as the entries it covers.
 use super::engine::EngineInner;
-use super::pk::PkWrites;
+use super::pk::{JobWrite, PkWrites};
 use super::{Ack, AppendError, LogError, Shared};
 use fjall::{Database, Keyspace, OwnedWriteBatch as WriteBatch, PersistMode};
 use std::collections::HashMap;
@@ -266,6 +266,7 @@ pub(crate) fn catch_up(
             outcomes: Vec<(Vec<u8>, [u8; 32], Ack, u64)>,
             ops_seq: Option<u64>,
             writes: PkWrites,
+            jobs: Vec<JobWrite>,
             pk_seq: Option<u64>,
             batches: usize,
         }
@@ -284,7 +285,7 @@ pub(crate) fn catch_up(
                 ops.stage(&mut batch, &outcomes, seq);
             }
             if let Some(seq) = c.pk_seq {
-                pk.stage(&mut batch, &c.writes, seq);
+                pk.stage(&mut batch, &mut c.writes, &c.jobs, seq)?;
             }
             *c = Chunk::default();
             ops.commit(batch)?;
@@ -294,6 +295,8 @@ pub(crate) fn catch_up(
         let mut c = Chunk::default();
         let mut start = None;
         let mut batch_writes = PkWrites::new();
+        // The open Batch's Delete job records, if it is the engine's (ds2.39).
+        let (mut batch_jobs, mut engine) = (Vec::new(), false);
         let mut result: Result<(), LogError> = Ok(());
         let mut replayed = 0u64;
         shared.replay(
@@ -304,6 +307,8 @@ pub(crate) fn catch_up(
                 RecordBody::BatchStart(s) => {
                     start = Some((s.op_id.clone(), s.payload_hash, r.seq));
                     batch_writes.clear();
+                    batch_jobs.clear();
+                    engine = s.op_id.starts_with(super::RESERVED_OP_ID_PREFIX);
                 }
                 RecordBody::Put(p) => {
                     let key = DocKey {
@@ -328,6 +333,7 @@ pub(crate) fn catch_up(
                         if r.seq > pk_applied {
                             // Later Batches overwrite earlier ones: the map keeps the last write.
                             c.writes.extend(batch_writes.drain());
+                            c.jobs.append(&mut batch_jobs);
                             c.pk_seq = Some(r.seq);
                         }
                         c.batches += 1;
@@ -339,7 +345,7 @@ pub(crate) fn catch_up(
                         }
                     }
                 }
-                _ => {}
+                body => batch_jobs.extend(JobWrite::of(body).filter(|_| engine)),
             },
         )?;
         result?;

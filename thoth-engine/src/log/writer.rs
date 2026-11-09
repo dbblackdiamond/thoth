@@ -390,7 +390,8 @@ impl Writer {
         engine.wait_for_room()?;
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, committed.seq);
-        pk.stage(&mut batch, &writes, committed.seq);
+        let jobs = group.iter().flat_map(|r| &r.prepared.job_writes);
+        pk.stage(&mut batch, &mut writes, jobs, committed.seq)?;
         ops.commit(batch)?;
         engine.note_batch();
         pk.note_committed(committed.seq);

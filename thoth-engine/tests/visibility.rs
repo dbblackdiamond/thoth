@@ -1207,7 +1207,8 @@ fn the_shards_own_worker_hides_deletes_completes_jobs_and_lets_compaction_run() 
 }
 
 /// The Shard's own worker resolves a Delete job's indexed Segments through the filter indexes,
-/// reading no Pack, and the Seqs no Segment covers from the active log's payloads (ds2.44).
+/// and the Seqs no Segment covers from the active log's payloads (ds2.44). Of the Packs it
+/// reads only each match's Put, once, for its pk (ds2.39), never the payload scan's every Put.
 #[test]
 fn the_shards_own_worker_resolves_indexed_matches_without_reading_packs() {
     let mut c = config();
@@ -1236,17 +1237,18 @@ fn the_shards_own_worker_resolves_indexed_matches_without_reading_packs() {
     });
     // A red document no Segment covers yet.
     append(&t.shard, "tail", vec![doc("pk-tail", "red")]).unwrap();
-    let packs = t.h.root.join("docs").join("segments");
-    let read = fs.bytes_read_under(&packs);
+    let pack_bytes: u64 = t.shard.packs().iter().map(|p| p.bytes).sum();
+    let reads = fs.reads("pack");
     t.submit(1, &red());
     eventually("the Delete job completes", || {
         let v = t.shard.pin().manifest().visibility.clone();
         v.pending_jobs.is_empty() && v.completed_jobs.contains(&1)
     });
-    assert_eq!(
-        fs.bytes_read_under(&packs),
-        read,
-        "the filter indexes answered for the Packs"
+    // 20 red matches in the Packs: at most one block read each, through the block cache.
+    assert!(
+        fs.reads("pack") - reads <= 20,
+        "the filter indexes answered for the Packs: {} reads of {pack_bytes} bytes",
+        fs.reads("pack") - reads
     );
     assert!(
         t.shard.get(b"pk-tail").unwrap().is_none(),
@@ -1435,15 +1437,22 @@ fn a_delete_job_waits_for_the_indexes_instead_of_reading_unindexed_payloads() {
     while consumed(&t) < submitted {
         w.step(&t.shard).unwrap();
     }
-    // From here only a payload read of the sealed tail would read a Pack.
-    let read = fs.bytes_read_under(&packs);
+    // The indexed matches' Puts are read for their pks (ds2.39); a payload read of the sealed
+    // tail, which no Segment covers, would read the tail's Packs.
+    let tail: Vec<std::path::PathBuf> = (t.shard.packs().iter())
+        .filter(|p| p.first_seq > t.shard.pin().manifest().segment_coverage())
+        .map(|p| packs.join(format!("doc-{:06}.pack", p.pack_id)))
+        .collect();
+    assert!(!tail.is_empty());
+    let tail_read = |fs: &ReadCountingFs| tail.iter().map(|p| fs.bytes_read(p)).sum::<u64>();
+    let read = tail_read(&fs);
     let mut steps = Vec::new();
     while !matches!(steps.last(), Some(VisibilityStep::Waiting { .. })) {
         steps.push(w.step(&t.shard).unwrap());
         assert!(steps.len() < 100, "{steps:?}");
     }
     assert_eq!(
-        fs.bytes_read_under(&packs),
+        tail_read(&fs),
         read,
         "no payload read while waiting: {steps:?}"
     );
@@ -1804,4 +1813,192 @@ fn a_pending_job_resolves_between_apply_steps_while_the_log_grows() {
     run(&mut w, &shard);
     assert!(shard.pin().manifest().visibility.pending_jobs.is_empty());
     assert!(shard.get(b"pk-1").unwrap().is_none(), "the job deleted it");
+}
+
+/// ds2.39: closes the Shard, loses its fjall directories (Operation, PK, `vis`) and reopens
+/// it, so the PK directory is rebuilt from the log.
+fn rebuilt(t: Setup) -> Setup {
+    let Setup { h, shard, .. } = t;
+    drop(shard);
+    std::fs::remove_dir_all(h.root.join("derived").join("directories")).unwrap();
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    Setup { h, shard, searcher }
+}
+
+/// The Puts of `pk` the log still holds.
+fn puts_of(shard: &Shard, pk: &str) -> usize {
+    puts_through(shard, u64::MAX)
+        .iter()
+        .filter(|(_, p)| p.pk == pk.as_bytes())
+        .count()
+}
+
+/// Compacts `packs` once the worker has consumed the log.
+fn compact(
+    t: &Setup,
+    w: &mut VisibilityWorker,
+    packs: &[u64],
+) -> thoth_engine::log::CompactionReport {
+    run(w, &t.shard);
+    t.shard.flush_pk_directory().unwrap();
+    match t.shard.compact_packs(packs).unwrap() {
+        CompactionOutcome::Compacted(r) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn pack_ids(shard: &Shard) -> Vec<u64> {
+    shard.packs().iter().map(|p| p.pack_id).collect()
+}
+
+/// ds2.39: a completed job retires its keys from the PK directory, so compaction reclaims
+/// their Puts, and a PK directory rebuilt from the log names none of them.
+#[test]
+fn compaction_reclaims_the_puts_a_completed_delete_job_deleted() {
+    let t = setup();
+    let docs = vec![doc("pk-a", "red"), doc("pk-b", "blue"), doc("pk-c", "red")];
+    append(&t.shard, "a", docs).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    t.submit(1, &red());
+    t.finish(&mut w);
+    let r = compact(&t, &mut w, &pack_ids(&t.shard));
+    assert_eq!(r.dead_puts, 2, "the job's Puts are reclaimed: {r:?}");
+    assert_eq!(puts_of(&t.shard, "pk-a") + puts_of(&t.shard, "pk-c"), 0);
+    assert!(t.shard.get(b"pk-a").unwrap().is_none());
+    let t = rebuilt(t);
+    assert!(t.shard.get(b"pk-a").unwrap().is_none());
+    assert!(t.shard.get(b"pk-c").unwrap().is_none());
+    assert!(t.shard.get(b"pk-b").unwrap().is_some());
+}
+
+/// ds2.39: the job deleted A2; compaction drops A2 but not the older A1, sealed apart. A PK
+/// directory rebuilt from the log reads A1 back, then the job's chunk, which names A2's pk:
+/// it retires the key, since A1 is older than what the job deleted.
+#[test]
+fn a_pk_rebuild_after_compaction_dropped_a_job_deleted_put_never_resurrects_an_older_revision() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "blue")]).unwrap();
+    t.index();
+    append(&t.shard, "b", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    t.submit(1, &red());
+    t.finish(&mut w);
+    let packs = pack_ids(&t.shard);
+    let r = compact(&t, &mut w, &packs[1..]);
+    assert!(r.dead_puts >= 1, "{r:?}");
+    assert_eq!(
+        puts_of(&t.shard, "pk-a"),
+        1,
+        "A1 survives in the first Pack"
+    );
+    let t = rebuilt(t);
+    assert!(
+        t.shard.get(b"pk-a").unwrap().is_none(),
+        "the rebuilt directory resurrected A1"
+    );
+    assert!(t.shard.get(b"pk-b").unwrap().is_some());
+}
+
+/// ds2.39: a Put of the key after the cut, before the job completes, is not the job's: the
+/// retirement leaves it, through compaction and a rebuild.
+#[test]
+fn a_later_put_of_a_job_deleted_key_survives_completion_compaction_and_a_rebuild() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    t.submit(1, &red());
+    let later = append(&t.shard, "b", vec![doc("pk-a", "blue")]).unwrap();
+    t.finish(&mut w);
+    let a2 = DocKey {
+        origin_shard_id: IDENTITY.shard_id,
+        put_seq: later.first_seq + 1,
+    };
+    assert_eq!(t.key("pk-a"), a2);
+    compact(&t, &mut w, &pack_ids(&t.shard));
+    assert_eq!(t.key("pk-a"), a2);
+    let t = rebuilt(t);
+    assert_eq!(t.key("pk-a"), a2);
+}
+
+/// ds2.39: the Shard closes between a job's chunk and its `DeleteJobDone`, and its PK
+/// directory is lost: the rebuild holds the chunk's keys until the reopened worker appends
+/// the `DeleteJobDone`, which retires them.
+#[test]
+fn a_job_chunk_held_across_a_reopen_and_a_pk_rebuild_is_retired_by_its_done() {
+    let t = setup();
+    let docs = (0..5).map(|i| doc(&format!("pk-{i}"), "red")).collect();
+    append(&t.shard, "a", docs).unwrap();
+    append(&t.shard, "b", vec![doc("pk-blue", "blue")]).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    t.submit(1, &red());
+    while !matches!(
+        w.step(&t.shard).unwrap(),
+        VisibilityStep::Resolved { job_id: 1, .. }
+    ) {}
+    drop(w);
+    let t = rebuilt(t);
+    let mut w = t.worker();
+    t.finish(&mut w);
+    assert_eq!(t.shard.pin().manifest().visibility.completed_jobs, [1]);
+    let gone =
+        |t: &Setup| (0..5).all(|i| t.shard.get(format!("pk-{i}").as_bytes()).unwrap().is_none());
+    assert!(gone(&t));
+    let r = compact(&t, &mut w, &pack_ids(&t.shard));
+    assert_eq!(r.dead_puts, 5, "{r:?}");
+    drop(w);
+    let t = rebuilt(t);
+    assert!(gone(&t));
+    assert!(t.shard.get(b"pk-blue").unwrap().is_some());
+}
+
+/// ds2.39: a job that appended a chunk and then aborts deletes nothing: its keys stay named,
+/// through compaction and a rebuild.
+#[test]
+fn a_job_aborted_after_a_chunk_retires_none_of_its_keys() {
+    let t = setup();
+    let pks: Vec<String> = (0..6).map(|i| format!("pk-{i}")).collect();
+    let docs = pks
+        .iter()
+        .enumerate()
+        .map(|(i, pk)| doc(pk, if i % 2 == 0 { "red" } else { "blue" }))
+        .collect();
+    append(&t.shard, "a", docs).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    t.submit(1, &Filter::Or(vec![red(), tagged("blue")]));
+    while !matches!(
+        w.step(&t.shard).unwrap(),
+        VisibilityStep::Resolved { job_id: 1, .. }
+    ) {}
+    let mut tight = t.h.config.clone();
+    tight.text_index.max_filter_leaves = 1;
+    tight.validate().unwrap();
+    let mut w = VisibilityWorker::new(&t.shard, Some(Arc::clone(&t.searcher)), tight).unwrap();
+    let steps = t.finish(&mut w);
+    assert!(
+        steps
+            .iter()
+            .any(|s| matches!(s, VisibilityStep::Aborted { job_id: 1, .. })),
+        "{steps:?}"
+    );
+    let named = |t: &Setup| {
+        pks.iter()
+            .all(|pk| t.shard.get(pk.as_bytes()).unwrap().is_some())
+    };
+    assert!(named(&t));
+    let r = compact(&t, &mut w, &pack_ids(&t.shard));
+    assert_eq!(r.dead_puts, 0, "{r:?}");
+    assert!(named(&t));
+    let t = rebuilt(t);
+    assert!(named(&t));
 }
