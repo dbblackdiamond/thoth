@@ -92,40 +92,28 @@ impl Coarse {
     /// `v`'s distance to list `l`'s centroid: squared L2 if `l2`, else the negated inner
     /// product (`+ 0.0`, so a zero product ranks the same whatever its sign).
     fn distance(&self, v: &[f32], l: u32, l2: bool) -> f32 {
+        self.distance_to(v, self.centroid(l), l2)
+    }
+
+    fn distance_to(&self, v: &[f32], c: &[f32], l2: bool) -> f32 {
         if l2 {
-            l2_squared(v, self.centroid(l))
+            l2_squared(v, c)
         } else {
-            -dot(v, self.centroid(l)) + 0.0
+            -dot(v, c) + 0.0
         }
     }
 
     /// The `n` lists nearest `v`, every centroid compared, nearest first, ties by list.
     pub fn nearest(&self, v: &[f32], n: usize, l2: bool) -> Vec<u32> {
-        let mut by: Vec<(f32, u32)> = (0..self.nlist() as u32)
-            .map(|l| (self.distance(v, l, l2), l))
-            .collect();
-        let cmp = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-        let n = n.clamp(1, by.len());
-        if n < by.len() {
-            by.select_nth_unstable_by(n - 1, cmp);
-            by.truncate(n);
-        }
-        by.sort_unstable_by(cmp);
-        by.into_iter().map(|(_, l)| l).collect()
+        let by = (0..self.nlist() as u32).map(|l| (self.distance(v, l, l2), l));
+        nearest_of(by.collect(), n)
     }
 
     /// The list of the centroid nearest `v`, the lowest on a tie; from [`GROUPED_LISTS`]
     /// lists, among the centroids of the [`GROUPS_VISITED`] groups whose means are nearest.
     pub fn assign(&self, v: &[f32], l2: bool) -> u32 {
-        let mut best = (f32::INFINITY, u32::MAX);
-        let mut keep = |l: u32| {
-            // NaN (an inner product of infinities) ranks last, but still names a list.
-            let d = Some(self.distance(v, l, l2)).filter(|d| !d.is_nan());
-            let d = d.unwrap_or(f32::INFINITY);
-            if d.total_cmp(&best.0).then(l.cmp(&best.1)).is_lt() {
-                best = (d, l);
-            }
-        };
+        let mut best = NONE;
+        let mut keep = |l: u32| keep_nearer(&mut best, self.distance(v, l, l2), l);
         match self.groups.get_or_init(|| self.group()) {
             None => (0..self.nlist() as u32).for_each(keep),
             Some(g) => {
@@ -138,6 +126,78 @@ impl Coarse {
             }
         }
         best.1
+    }
+
+    /// Appends to `out` what [`Self::assign`] gives each of the vectors `vs` (rows of `dims`),
+    /// bit for bit, but [`TILE_VECTORS`] vectors at a time against blocks of
+    /// [`TILE_LISTS`] centroids (all of them, or the members of each group some of them
+    /// visit), so a centroid is read from memory once per tile rather than once per vector
+    /// (thoth-ng-a9z). The nearest is the least (distance, list) of the centroids compared,
+    /// whatever order they are compared in.
+    pub fn assign_batch(&self, vs: &[f32], l2: bool, out: &mut Vec<u32>) {
+        let groups = self.groups.get_or_init(|| self.group());
+        let all: Vec<u32> = match groups {
+            None => (0..self.nlist() as u32).collect(),
+            Some(_) => Vec::new(),
+        };
+        for tile in vs.chunks(TILE_VECTORS * self.dims) {
+            let tile: Vec<&[f32]> = tile.chunks_exact(self.dims).collect();
+            let mut best = vec![NONE; tile.len()];
+            match groups {
+                None => self.keep_nearest(
+                    &tile,
+                    &(0..tile.len()).collect::<Vec<_>>(),
+                    &all,
+                    l2,
+                    &mut best,
+                ),
+                Some(g) => {
+                    // Each group's visitors in the tile, from the vectors' distances to every
+                    // group mean, taken a block of means at a time.
+                    let k = g.means.nlist();
+                    let mut d = vec![0f32; tile.len() * k];
+                    for (b, means) in g.means.centroids.chunks(TILE_LISTS * self.dims).enumerate() {
+                        for (row, v) in d.chunks_exact_mut(k).zip(&tile) {
+                            for (j, m) in means.chunks_exact(self.dims).enumerate() {
+                                row[b * TILE_LISTS + j] = g.means.distance_to(v, m, l2);
+                            }
+                        }
+                    }
+                    let mut visitors = vec![Vec::new(); k];
+                    for (i, row) in d.chunks_exact(k).enumerate() {
+                        let by = row.iter().enumerate().map(|(j, &d)| (d, j as u32));
+                        for j in nearest_of(by.collect(), GROUPS_VISITED) {
+                            visitors[j as usize].push(i);
+                        }
+                    }
+                    for (i, who) in visitors.iter().enumerate().filter(|(_, w)| !w.is_empty()) {
+                        let start = if i == 0 { 0 } else { g.ends[i - 1] };
+                        let members = &g.members[start as usize..g.ends[i] as usize];
+                        self.keep_nearest(&tile, who, members, l2, &mut best);
+                    }
+                }
+            }
+            out.extend(best.iter().map(|b| b.1));
+        }
+    }
+
+    /// Keeps in `best[i]` the nearer of it and each of `lists` for each vector `tile[i]` of
+    /// `who`, [`TILE_LISTS`] lists at a time across them all.
+    fn keep_nearest(
+        &self,
+        tile: &[&[f32]],
+        who: &[usize],
+        lists: &[u32],
+        l2: bool,
+        best: &mut [(f32, u32)],
+    ) {
+        for block in lists.chunks(TILE_LISTS) {
+            for &i in who {
+                for &l in block {
+                    keep_nearer(&mut best[i], self.distance(tile[i], l, l2), l);
+                }
+            }
+        }
     }
 
     /// Groups the centroids by a short k-means seeded with evenly spaced ones (k-means leaves
@@ -194,6 +254,36 @@ impl Coarse {
             ends,
         }))
     }
+}
+
+/// Vectors [`Coarse::assign_batch`] compares with each block of centroids.
+const TILE_VECTORS: usize = 64;
+/// Centroids in a block: 64 KiB of 1024-dim ones.
+const TILE_LISTS: usize = 16;
+
+/// No list yet: any distance beats it.
+const NONE: (f32, u32) = (f32::INFINITY, u32::MAX);
+
+/// Makes `best` list `l` at distance `d` if that is nearer, or as near and a lower list.
+#[inline(always)]
+fn keep_nearer(best: &mut (f32, u32), d: f32, l: u32) {
+    // NaN (an inner product of infinities) ranks last, but still names a list.
+    let d = if d.is_nan() { f32::INFINITY } else { d };
+    if d.total_cmp(&best.0).then(l.cmp(&best.1)).is_lt() {
+        *best = (d, l);
+    }
+}
+
+/// The `n` least of `by` (distance, list), nearest first, ties by list.
+fn nearest_of(mut by: Vec<(f32, u32)>, n: usize) -> Vec<u32> {
+    let cmp = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    let n = n.clamp(1, by.len());
+    if n < by.len() {
+        by.select_nth_unstable_by(n - 1, cmp);
+        by.truncate(n);
+    }
+    by.sort_unstable_by(cmp);
+    by.into_iter().map(|(_, l)| l).collect()
 }
 
 /// Groups for `n` lists: visiting [`GROUPS_VISITED`] of `k` compares about

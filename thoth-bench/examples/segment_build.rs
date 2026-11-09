@@ -1,6 +1,7 @@
 //! One Segment build's docs/s with the soak's definitions (text, filter, IVF over 1024 dims)
 //! and payloads, at each `cpu.max_indexing_cores` given:
-//! `cargo run --release -p thoth-bench --example segment_build -- 40000 1 2 4 6`.
+//! `cargo run --release -p thoth-bench --example segment_build -- 40000 1 2 4 6`, with
+//! `NLIST=<n>` for a Codebook of `n` lists.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_bench::dataset::Dataset;
@@ -63,6 +64,12 @@ fn main() {
         config.log.seal_size_bytes = 1 << 30;
         let clock = Arc::new(ManualClock::new(0));
         config.vector.training_sample_vectors = 2048;
+        // `NLIST=<n>` trains that many lists (at most the 4,096 training docs) instead of 256.
+        if let Some(n) = std::env::var("NLIST").ok().map(|n| n.parse().unwrap()) {
+            config.vector.ivf_list_count = n;
+            config.vector.max_ivf_lists = n;
+            config.vector.training_sample_vectors = n.max(2048);
+        }
         let engine = Engine::open(&dir.path().join("db"), config.clone()).unwrap();
         let shard = engine
             .open_shard(

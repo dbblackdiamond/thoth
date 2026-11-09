@@ -180,10 +180,9 @@ fn place_on(cb: &Codebook, pending: &[f32], threads: usize) -> Vec<(Vec<u32>, Ve
     let rows = (pending.len() / dims).div_ceil(threads.max(1)).max(1) * dims;
     let place = |v: &[f32]| {
         let mut out = (Vec::with_capacity(v.len() / dims), Vec::new());
-        for v in v.chunks_exact(dims) {
-            out.0.push(cb.assign(v));
-            cb.quantize(v, &mut out.1);
-        }
+        cb.assign_batch(v, &mut out.0);
+        v.chunks_exact(dims)
+            .for_each(|v| cb.quantize(v, &mut out.1));
         out
     };
     std::thread::scope(|scope| {
