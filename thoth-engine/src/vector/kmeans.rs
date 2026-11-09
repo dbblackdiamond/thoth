@@ -2,7 +2,7 @@
 //! subspace for the PQ centroids. Seeded, so the same sample and version train the same
 //! Codebook, whatever the threads.
 use std::collections::HashMap;
-use thoth_format::{l2_squared, Coarse, Pq, PQ_CENTROIDS};
+use thoth_format::{l2_squared, Coarse, Pq, GROUPED_LISTS, PQ_CENTROIDS};
 
 /// SplitMix64.
 pub struct Rng(u64);
@@ -138,9 +138,13 @@ impl Shuffle {
     }
 }
 
-/// Bytes training holds: the sample; k-means' centroids and their groups, per row its list,
-/// distance and place in the order by list, per list its start, and each thread's row; then,
-/// beside the coarse centroids, the PQ centroids and one subspace's rows of `sub_dims`.
+/// Sampled vectors read from the Segments at a time, as f32 before they join the sample.
+pub const READ_ROWS: usize = 1024;
+
+/// Bytes training holds: the sample and a read of [`READ_ROWS`] f32 rows; k-means' centroids
+/// and their groups, per row its list, distance and place in the order by list, per list its
+/// start, and each thread's row; then, beside the coarse centroids, the PQ centroids and one
+/// subspace's rows of `sub_dims`.
 pub fn training_bytes(
     rows: usize,
     dims: usize,
@@ -149,6 +153,7 @@ pub fn training_bytes(
     threads: usize,
 ) -> u64 {
     Rows::bytes(rows, dims)
+        + (4 * READ_ROWS.min(rows) * dims) as u64
         + Rows::bytes(rows, sub_dims)
         + (Coarse::bytes(nlist, dims)
             + 4 * PQ_CENTROIDS * dims
@@ -274,6 +279,20 @@ fn assign_rows(
     threads: usize,
 ) -> bool {
     let chunk = assign.len().div_ceil(threads.max(1)).max(1);
+    let nlist = coarse.nlist();
+    // PQ's subspaces (16 dims at 1024): every centroid at once, dimension by dimension, so the
+    // sums vectorize across centroids instead of each ending in a 16-lane reduction. PQ
+    // training took 4x the coarse k-means, ~80% of a first Codebook's 50-110 s (thoth-ng-j7v).
+    let by_dim = (sample.dims <= BY_DIM_MAX && nlist < GROUPED_LISTS).then(|| {
+        let mut t = vec![0f32; nlist * sample.dims];
+        for l in 0..nlist {
+            for (d, x) in coarse.centroid(l as u32).iter().enumerate() {
+                t[d * nlist + l] = *x;
+            }
+        }
+        t
+    });
+    let by_dim = by_dim.as_deref();
     std::thread::scope(|s| {
         let runs: Vec<_> = assign
             .chunks_mut(chunk)
@@ -282,13 +301,20 @@ fn assign_rows(
             .map(|(t, (assign, dist))| {
                 s.spawn(move || {
                     let mut row = vec![0f32; sample.dims];
+                    let mut sums = vec![0f32; nlist];
                     let mut moved = false;
                     for (j, (a, d)) in assign.iter_mut().zip(dist).enumerate() {
                         sample.row(t * chunk + j, &mut row);
-                        let l = coarse.assign(&row, true);
+                        let (l, at) = match by_dim {
+                            Some(by_dim) => nearest_by_dim(by_dim, &row, &mut sums),
+                            None => {
+                                let l = coarse.assign(&row, true);
+                                (l, l2_squared(&row, coarse.centroid(l)))
+                            }
+                        };
                         moved |= *a != l;
                         *a = l;
-                        *d = l2_squared(&row, coarse.centroid(l));
+                        *d = at;
                     }
                     moved
                 })
@@ -298,6 +324,47 @@ fn assign_rows(
             .map(|r| r.join().expect("a k-means thread panicked"))
             .fold(false, |a, b| a | b)
     })
+}
+
+/// Rows of at most this many dims take [`nearest_by_dim`]: up to 16, its sums are
+/// [`l2_squared`]'s, in the same order (one lane per dimension, then added up in order).
+const BY_DIM_MAX: usize = 16;
+
+/// The centroid nearest `row` by squared L2, the lowest on a tie, and its distance, with
+/// `by_dim` holding every centroid's value at dimension 0, then at 1, ... (`sums` is
+/// scratch, one per centroid). Never NaN-picked: a centroid at NaN or infinity loses to any
+/// finite one, as with [`Coarse::assign`].
+fn nearest_by_dim(by_dim: &[f32], row: &[f32], sums: &mut [f32]) -> (u32, f32) {
+    // Blocks of 32 centroids stay in registers across the dimensions, as in `Pq::encode`.
+    const BLOCK: usize = 32;
+    let nlist = sums.len();
+    let (blocks, rest) = sums.as_chunks_mut::<BLOCK>();
+    for (b, out) in blocks.iter_mut().enumerate() {
+        let mut acc = [0f32; BLOCK];
+        for (d, x) in row.iter().enumerate() {
+            let c: &[f32; BLOCK] = by_dim[d * nlist + b * BLOCK..][..BLOCK]
+                .try_into()
+                .expect("a block");
+            acc.iter_mut()
+                .zip(c)
+                .for_each(|(a, c)| *a += (x - c) * (x - c));
+        }
+        *out = acc;
+    }
+    let done = nlist - rest.len();
+    rest.fill(0.0);
+    for (x, c) in row.iter().zip(by_dim.chunks_exact(nlist)) {
+        rest.iter_mut()
+            .zip(&c[done..])
+            .for_each(|(s, c)| *s += (x - c) * (x - c));
+    }
+    let mut best = (0, f32::INFINITY);
+    for (l, &s) in sums.iter().enumerate() {
+        if s < best.1 {
+            best = (l as u32, s);
+        }
+    }
+    (best.0, if best.1.is_finite() { best.1 } else { sums[0] })
 }
 
 /// Per-dimension minimum and SQ8 step over `n` sampled rows of finite values, `value(row,
@@ -566,6 +633,38 @@ mod partition_tests {
                 r < partition_recall(metric, 16),
                 "{metric:?}: more lists find more"
             );
+        }
+    }
+
+    #[test]
+    fn up_to_16_dims_the_by_dimension_scan_is_assigns_exact_choice_and_distance() {
+        let mut rng = Rng::new(11);
+        for dims in 1..=BY_DIM_MAX {
+            let nlist = 256;
+            let centroids: Vec<f32> = (0..nlist * dims).map(|_| gauss(&mut rng)).collect();
+            let coarse = Coarse::new(centroids, dims);
+            let mut by_dim = vec![0f32; nlist * dims];
+            for l in 0..nlist {
+                for (d, x) in coarse.centroid(l as u32).iter().enumerate() {
+                    by_dim[d * nlist + l] = *x;
+                }
+            }
+            let mut sums = vec![0f32; nlist];
+            for i in 0..500 {
+                // Some rows on a centroid, so ties at 0 are met too.
+                let row: Vec<f32> = match i % 5 {
+                    0 => coarse.centroid((i % nlist) as u32).to_vec(),
+                    _ => (0..dims).map(|_| gauss(&mut rng) * 3.0).collect(),
+                };
+                let l = coarse.assign(&row, true);
+                let want = (l, l2_squared(&row, coarse.centroid(l)));
+                let got = nearest_by_dim(&by_dim, &row, &mut sums);
+                assert_eq!(
+                    (got.0, got.1.to_bits()),
+                    (want.0, want.1.to_bits()),
+                    "{dims}"
+                );
+            }
         }
     }
 }

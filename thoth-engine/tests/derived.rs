@@ -972,6 +972,90 @@ mod review {
         drop(release);
     }
 
+    /// Stale on the Segments marked so; a rebuild of one waits in `begin` until released.
+    struct StaleBlocking {
+        stale: std::sync::Mutex<std::collections::HashSet<u64>>,
+        entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl SegmentIndexBuilder for StaleBlocking {
+        fn definition_id(&self) -> u64 {
+            8
+        }
+
+        fn begin(
+            &self,
+            segment: &thoth_engine::derived::SegmentBuild,
+        ) -> Result<
+            Box<dyn thoth_engine::derived::SegmentIndexBuild>,
+            thoth_engine::derived::IndexBuildError,
+        > {
+            if self.stale.lock().unwrap().remove(&segment.segment_id) {
+                let _ = self.entered.lock().unwrap().send(());
+                let _ = self.release.lock().unwrap().recv();
+            }
+            Shared(RecordingBuilder::new(8)).begin(segment)
+        }
+
+        fn is_stale(&self, index: Option<&thoth_engine::manifest::SegmentIndex>) -> bool {
+            index.is_some_and(|i| self.stale.lock().unwrap().contains(&i.rowset_id))
+        }
+    }
+
+    #[test]
+    fn a_refresh_runs_beside_the_builds_and_pause_waits_for_it() {
+        // A retrain's rebuilds must not stop the builds for their whole length (thoth-ng-oc5).
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        let worker: Arc<DerivedWorker>;
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let b = Arc::new(StaleBlocking {
+            stale: Default::default(),
+            entered: entered.into(),
+            release: release_rx.into(),
+        });
+        worker = Arc::new(DerivedWorker::start(
+            deriver(&h, &shard, vec![b.clone()]),
+            &h.config,
+        ));
+        ingest(&h, &shard, &upserting_batches(10));
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        eventually("the Packs are built", || {
+            shard.pin().manifest().segment_coverage() == sealed
+        });
+        let ids: Vec<u64> = (shard.pin().manifest().segments.iter())
+            .map(|s| s.segment_id)
+            .collect();
+        b.stale.lock().unwrap().extend(&ids);
+        let wait = std::time::Duration::from_secs(10);
+        entered_rx.recv_timeout(wait).unwrap(); // a refresh began, and holds
+        ingest(&h, &shard, &upserting_batches(11));
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        eventually(
+            "the Pack sealed during the refresh is built beside it",
+            || shard.pin().manifest().segment_coverage() == sealed,
+        );
+        let w = worker.clone();
+        let pause = std::thread::spawn(move || w.pause());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !pause.is_finished(),
+            "pause returned while a refresh was running"
+        );
+        drop(release); // every rebuild goes on
+        join_within(pause, "pause returns once the refresh ends");
+        worker.resume();
+        eventually("every stale entry is rebuilt", || {
+            b.stale.lock().unwrap().is_empty()
+        });
+        let m = shard.pin().manifest().clone();
+        assert!(ids
+            .iter()
+            .all(|id| m.segments.iter().any(|s| s.segment_id == *id)));
+    }
+
     #[test]
     fn a_merge_starts_beside_while_builds_lag() {
         // Under sustained ingest the builds never run out: a due merge must not wait for them,

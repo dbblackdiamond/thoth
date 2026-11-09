@@ -470,7 +470,7 @@ impl VectorIndex {
                 .filter_map(|_| order.draw(&mut rng))
                 .collect();
             batch.sort_unstable();
-            let keys = batch
+            let mut keys = batch
                 .into_iter()
                 .map(|p| {
                     let s = rowsets.partition_point(|(end, _)| *end <= p);
@@ -478,19 +478,30 @@ impl VectorIndex {
                     rowsets[s].1.doc_key((p - start) as u32)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let def = d.def;
-            let read = view.read_frames(keys, move |key, put| {
-                let v = put
-                    .and_then(|p| canonical_vector(&p.vectors, &def, SKIPPED).map(Cow::into_owned));
-                (key, v)
-            });
-            let mut read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
-            // The readers return in any order: the rows' order is k-means' (V1).
-            read.sort_unstable_by_key(|(key, _)| *key);
-            read.iter()
-                .filter_map(|(_, v)| v.as_deref())
-                .for_each(|v| sample.push(v));
+            // The readers return in any order: the rows' order is k-means' (V1), by key.
+            keys.sort_unstable();
+            // A few at a time: all 32,768 vectors at once held 134 MiB of f32 beside the
+            // share, and the readers' freed buffers took the Engine past its 1 GiB cap
+            // for seconds at each retrain (thoth-ng-j7v).
+            for keys in keys.chunks(kmeans::READ_ROWS) {
+                let def = d.def;
+                let read = view.read_frames(keys.to_vec(), move |key, put| {
+                    let v = put.and_then(|p| {
+                        canonical_vector(&p.vectors, &def, SKIPPED).map(Cow::into_owned)
+                    });
+                    (key, v)
+                });
+                let mut read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
+                read.sort_unstable_by_key(|(key, _)| *key);
+                read.iter()
+                    .filter_map(|(_, v)| v.as_deref())
+                    .for_each(|v| sample.push(v));
+            }
         }
+        // Its PK snapshot keeps every PK memtable flushed since in memory (fjall keeps each
+        // version newer than the oldest snapshot): through k-means that was ~500 MB beyond
+        // the 1 GiB cap at 20K docs/s (thoth-ng-j7v).
+        drop(view);
         let have = sample.len() as u64;
         if have < nlist as u64 {
             return Err(VectorError::NotEnoughVectors {
