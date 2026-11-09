@@ -21,16 +21,16 @@ extern "C" {
     fn mallopt(param: i32, value: i32) -> i32;
 }
 
-/// glibc maps a chunk only above its mmap threshold, which rises to each freed mapping's size, so
-/// most requests would land on its heap. Pinning the threshold at 64 KiB gives every block-sized
-/// request a mapped chunk, glibc's coarsest rounding, whatever order the tests run in.
+/// glibc maps a chunk only above its mmap threshold, which rises from 128 KiB to each freed
+/// mapping's size, so most requests would land on its heap. Pinning it at 128 KiB gives every
+/// request from there a mapped chunk, glibc's coarsest rounding, whatever order the tests run in.
 fn pin_glibc_mmap_threshold() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         const M_MMAP_THRESHOLD: i32 = -3;
         static PIN: std::sync::Once = std::sync::Once::new();
         // SAFETY: mallopt only changes glibc's allocation policy; it is thread-safe.
-        PIN.call_once(|| assert_eq!(unsafe { mallopt(M_MMAP_THRESHOLD, 64 * 1024) }, 1));
+        PIN.call_once(|| assert_eq!(unsafe { mallopt(M_MMAP_THRESHOLD, 128 * 1024) }, 1));
     }
 }
 
@@ -120,10 +120,10 @@ impl Rng {
     }
 }
 
-/// Overcharge bounds hold on macOS and glibc. glibc runs higher (blocks 1.12x, `.dir`s 1.48x
-/// measured on glibc 2.41, against 1.01x and 1.05x on macOS) because `allocated` rounds to
-/// macOS's 32 KiB medium quantum, and tiny values pay the flat `ENTRY_BYTES` (about 3x; 2.67x
-/// on macOS with the Shard-tagged keys of ds2.21, not yet measured on glibc).
+/// Overcharge bounds hold on macOS and glibc. Blocks measured 1.01x on macOS; on glibc 2.41
+/// they ran 1.12x (`.dir`s 1.48x) while `allocated` rounded to macOS's 32 KiB medium quantum
+/// there too (thoth-ng-d9f). Tiny values pay the flat `ENTRY_BYTES` (about 3x; 2.67x on macOS
+/// with the Shard-tagged keys of ds2.21, not yet measured on glibc).
 ///
 /// Runs `reads` random loads through `lru` and checks, after each, that the charge covers the
 /// heap the thread holds beyond `base`. Returns the largest charge per real byte seen once the
@@ -170,7 +170,7 @@ fn the_block_cache_charges_what_the_allocator_holds_under_random_reads() {
         value.resize(len, 7);
         (key, value)
     });
-    assert!(ratio < 1.2, "charges {ratio:.2}x what the allocator holds");
+    assert!(ratio < 1.05, "charges {ratio:.2}x what the allocator holds");
 }
 
 #[test]
