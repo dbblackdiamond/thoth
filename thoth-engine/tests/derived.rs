@@ -1111,6 +1111,47 @@ mod review {
     }
 
     #[test]
+    fn missing_lists_are_rebuilt_on_every_free_indexing_core_at_once() {
+        // One at a time, the Segments built before the first Codebook were scanned exactly
+        // for 40-80 s under ingest (thoth-ng-ymv).
+        let mut c = derived_config(64);
+        c.memory.engine_budget_bytes = 2 << 30;
+        c.memory.index_build_workers = 4;
+        c.cpu.max_indexing_cores = 2;
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let b = Arc::new(StaleBlocking {
+            stale: Default::default(),
+            entered: entered.into(),
+            release: release_rx.into(),
+            vector: true,
+        });
+        let mut d = deriver(&h, &shard, vec![b.clone()]);
+        ingest(&h, &shard, &upserting_batches(40));
+        until_idle(&mut d);
+        let ids: Vec<u64> = (shard.pin().manifest().segments.iter())
+            .map(|s| s.segment_id)
+            .collect();
+        assert!(ids.len() >= 3, "{} Segments", ids.len());
+        b.stale.lock().unwrap().extend(&ids);
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| d.step());
+            let wait = std::time::Duration::from_secs(10);
+            let begun = (0..2)
+                .take_while(|_| entered_rx.recv_timeout(wait).is_ok())
+                .count();
+            drop(release);
+            // Fails publishing: this builder writes the same file names again.
+            let _ = step.join().unwrap();
+            assert_eq!(begun, 2, "one rebuild per indexing core, in one step");
+        });
+        assert_eq!(b.stale.lock().unwrap().len(), ids.len() - 2);
+    }
+
+    #[test]
     fn a_merge_starts_beside_while_builds_lag() {
         // Under sustained ingest the builds never run out: a due merge must not wait for them,
         // or the Segment count grows with N (thoth-ng-f4u).
