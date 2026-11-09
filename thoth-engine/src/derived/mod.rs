@@ -611,11 +611,12 @@ impl Deriver {
         let beside_merge = (self.beside && !lists)
             .then(|| self.plan_merge(m))
             .flatten();
-        // A merge rebuilds its stale inputs' entries (vector lists against the latest Codebook),
-        // so one over a stale entry goes ahead of a due rebuild: under lag a rebuild was due at
-        // nearly every step and a retrain's rebuilds outlasted the next, so a 10M soak merged
-        // nothing until ingest ended (thoth-ng-5r2). Each such merge leaves fewer stale
-        // entries, so none is starved.
+        // A merge over stale entries leaves fewer of them (vector lists of one older Codebook
+        // concatenated into one stale entry, thoth-ng-ea8; of mixed ones rebuilt against the
+        // latest), so it goes ahead of a due rebuild: under lag a rebuild was due at nearly
+        // every step and a retrain's rebuilds outlasted the next, so a 10M soak merged nothing
+        // until ingest ended (thoth-ng-5r2). Each such merge leaves fewer stale entries, so
+        // none is starved.
         let merge_first =
             (beside_merge.as_ref()).is_some_and(|run| stale.iter().any(|(s, _)| run.contains(s)));
         let work = if due && refresh.is_some() && !merge_first {
