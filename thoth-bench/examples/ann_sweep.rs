@@ -12,8 +12,16 @@
 //! time, after one warm-up pass at `WARM`: recall@10 over all queries and the soak's first 100,
 //! recall counting a hit within `TIE` (relative) of the 10th true distance, and latency.
 //!
+//! thoth-ng-t06: each setting also runs per `FILTERS` (percent of documents, `0` = the plain
+//! search above) the same queries through a `Searcher` with a filter on the soak's `cohort`
+//! (`doc / 100`): 100 evenly spaced ranges of cohorts, so the matches spread over the corpus.
+//! Its truth is the exact top 10 over the live documents the filter matches; the row reports
+//! their share of the live documents and the filtered probe's start width the engine derives
+//! from `nprobe` and that share.
+//!
 //! `cargo run --release -p thoth-bench --example ann_sweep -- <data dir> <engine.yaml> <fbin dir>`
 use std::collections::HashMap;
+use std::ops::Bound::Included;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -25,6 +33,7 @@ use thoth_engine::clock::SystemClock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::RealFs;
 use thoth_engine::log::{Engine, ShardIdentity};
+use thoth_engine::search::{Filter, IndexDefinition, Number, Query, Searcher, VectorQuery};
 use thoth_engine::vector::{VectorDefinition, VectorIndex};
 use thoth_format::{l2_squared, Metric};
 
@@ -32,6 +41,11 @@ const K: usize = 10;
 /// The soak's vector field and its recall queries.
 const VECTOR_FIELD: u16 = 4;
 const SOAK_QUERIES: usize = 100;
+/// The soak's filter field, `doc / BATCH_DOCS` (its default `batch_docs`).
+const COHORT: u16 = 2;
+const BATCH_DOCS: usize = 100;
+/// Cohort ranges per filter.
+const RANGES: usize = 100;
 
 /// A sweep run: docs found per query, latencies in ms, mean lists probed, hits on no live doc.
 type Run = (Vec<Vec<u64>>, Vec<f64>, f64, u64);
@@ -59,6 +73,18 @@ fn main() -> Result<(), String> {
     let docs: usize = env("DOCS", 10_000_000);
     let nq: usize = env("QUERIES", 1000);
     let tie: f32 = env("TIE", 1e-3);
+    let filters: Vec<f64> = (env::<String>("FILTERS", "0".into()).split(','))
+        .map(|p| p.parse().expect("FILTERS"))
+        .collect();
+    // A filter takes the first `w` cohorts of each `stride`; 0 = none.
+    let stride = docs / BATCH_DOCS / RANGES;
+    let widths: Vec<usize> = (filters.iter())
+        .map(|&p| (stride as f64 * p / 100.0).round() as usize)
+        .collect();
+    for (p, w) in filters.iter().zip(&widths) {
+        assert!(*p == 0.0 || *w >= 1, "{p}% is under one cohort per range");
+    }
+    let matches = |w: usize, doc: usize| w == 0 || doc / BATCH_DOCS % stride < w;
     let base = Fbin::open(&fbin.join("base.fbin")).map_err(|e| e.to_string())?;
     let qf = Fbin::open(&fbin.join("queries.fbin")).map_err(|e| e.to_string())?;
     let dims = base.dims();
@@ -84,6 +110,8 @@ fn main() -> Result<(), String> {
         (c.vector.nprobe, c.vector.rerank_factor) = (nprobe, rerank);
         VectorIndex::open(&shard, def, &c).map_err(|e| e.to_string())
     };
+    let searcher = Searcher::new(&shard, vec![IndexDefinition::filter(COHORT)], &cfg)
+        .map_err(|e| e.to_string())?;
     let cb = open(cfg.vector.nprobe, cfg.vector.rerank_factor)?
         .codebook()
         .map_err(|e| e.to_string())?
@@ -98,12 +126,16 @@ fn main() -> Result<(), String> {
     let seq_doc = Mutex::new(HashMap::<u64, u32>::with_capacity(docs));
     let stats = Mutex::new((0usize, f32::MAX, 0f32, 0f32)); // live, min/max norm, max |f16 - f32|
     const CHUNK: usize = 32;
-    let parts: Vec<(Vec<TopK>, Vec<TopK>)> = std::thread::scope(|s| {
+    type Heaps = (Vec<TopK>, Vec<TopK>, Vec<Vec<TopK>>);
+    let parts: Vec<Heaps> = std::thread::scope(|s| {
         let w: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {
                     let mut live: Vec<TopK> = (0..nq).map(|_| TopK::new(K)).collect();
                     let mut all: Vec<TopK> = (0..nq).map(|_| TopK::new(K)).collect();
+                    let mut filt: Vec<Vec<TopK>> = (widths.iter())
+                        .map(|_| (0..nq).map(|_| TopK::new(K)).collect())
+                        .collect();
                     let mut seqs = Vec::new();
                     let mut st = (0usize, f32::MAX, 0f32, 0f32);
                     loop {
@@ -138,19 +170,32 @@ fn main() -> Result<(), String> {
                                 if is_live && live[qi].admits(d) {
                                     live[qi].push(d, doc as u32);
                                 }
+                                for (f, &w) in widths.iter().enumerate() {
+                                    if is_live && matches(w, doc) && filt[f][qi].admits(d) {
+                                        filt[f][qi].push(d, doc as u32);
+                                    }
+                                }
                             }
                         }
                     }
                     seq_doc.lock().unwrap().extend(seqs);
                     let mut g = stats.lock().unwrap();
                     *g = (g.0 + st.0, g.1.min(st.1), g.2.max(st.2), g.3.max(st.3));
-                    (live, all)
+                    (live, all, filt)
                 })
             })
             .collect();
         w.into_iter().map(|w| w.join().unwrap()).collect()
     });
-    let (parts_live, parts_all): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    let mut parts_filt: Vec<Vec<Vec<TopK>>> = widths.iter().map(|_| Vec::new()).collect();
+    let (mut parts_live, mut parts_all) = (Vec::new(), Vec::new());
+    for (live, all, filt) in parts {
+        parts_live.push(live);
+        parts_all.push(all);
+        for (f, h) in filt.into_iter().enumerate() {
+            parts_filt[f].push(h);
+        }
+    }
     let merge = |parts: Vec<Vec<TopK>>| -> Vec<Vec<u64>> {
         let mut per: Vec<TopK> = (0..nq).map(|_| TopK::new(K)).collect();
         for p in parts {
@@ -169,6 +214,7 @@ fn main() -> Result<(), String> {
     };
     let truth = merge(parts_live);
     let truth_all = merge(parts_all);
+    let truth_filt: Vec<Vec<Vec<u64>>> = parts_filt.into_iter().map(merge).collect();
     let seq_doc = seq_doc.into_inner().unwrap();
     let (live, nmin, nmax, f16) = stats.into_inner().unwrap();
     let qn: Vec<f32> = (queries.iter())
@@ -180,9 +226,16 @@ fn main() -> Result<(), String> {
         qn.iter().copied().fold(f32::MAX, f32::min),
         qn.iter().copied().fold(0f32, f32::max)
     );
-    // The 10th true distance per query, for near-tie hits.
-    let d10: Vec<f32> = (truth.iter().zip(&queries))
-        .map(|(t, q)| l2_squared(q, base.row(*t.last().unwrap() as usize)))
+    // The 10th true distance per filter and query, for near-tie hits.
+    let d10: Vec<Vec<f32>> = (truth_filt.iter())
+        .map(|truth| {
+            (truth.iter().zip(&queries))
+                .map(|(t, q)| {
+                    t.last()
+                        .map_or(0.0, |&d| l2_squared(q, base.row(d as usize)))
+                })
+                .collect()
+        })
         .collect();
     let gt = fbin.join(format!("gt-ip-k10-{}M.ibin", docs / 1_000_000));
     if docs.is_multiple_of(1_000_000) && gt.exists() {
@@ -241,23 +294,60 @@ fn main() -> Result<(), String> {
         );
     }
 
+    // Each filter's share of the live documents.
+    let selectivity: Vec<f64> = (widths.iter())
+        .map(|&w| {
+            let n = (list_of.iter().enumerate())
+                .filter(|(doc, l)| l.load(Relaxed) != u64::MAX && matches(w, *doc))
+                .count();
+            n as f64 / live as f64
+        })
+        .collect();
+    let filter_of = |w: usize| {
+        Filter::Or(
+            (0..RANGES)
+                .map(|i| Filter::Range {
+                    field_id: COHORT,
+                    lower: Included(Number::Int((i * stride) as i64)),
+                    upper: Included(Number::Int((i * stride + w - 1) as i64)),
+                })
+                .collect(),
+        )
+    };
+
     // The sweep: every query, one at a time.
-    let run = |nprobe: u32, rerank: u32| -> Result<Run, String> {
+    let run = |nprobe: u32, rerank: u32, w: usize| -> Result<Run, String> {
         let idx = open(nprobe, rerank)?;
         let (mut found, mut ms, mut probed, mut phantom) = (Vec::new(), Vec::new(), 0f64, 0u64);
         for q in &queries {
             let view = shard.search_view();
             let t = Instant::now();
-            let h = idx.search(&view, q, K).map_err(|e| e.to_string())?;
-            ms.push(t.elapsed().as_secs_f64() * 1e3);
-            if h.exact_segments > 0 {
-                return Err(format!("{} Segments searched exactly", h.exact_segments));
-            }
-            probed += f64::from(h.probed_lists);
+            let keys: Vec<u64> = if w == 0 {
+                let h = idx.search(&view, q, K).map_err(|e| e.to_string())?;
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                if h.exact_segments > 0 {
+                    return Err(format!("{} Segments searched exactly", h.exact_segments));
+                }
+                probed += f64::from(h.probed_lists);
+                h.hits.iter().map(|(k, _)| k.put_seq).collect()
+            } else {
+                let query = Query {
+                    vector: Some(VectorQuery {
+                        index: idx.clone(),
+                        vector: q.to_vec(),
+                    }),
+                    filter: Some(filter_of(w)),
+                    top_k: K,
+                    ..Query::default()
+                };
+                let r = searcher.search(&view, &query).map_err(|e| e.to_string())?;
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                r.hits.iter().map(|h| h.doc_key.put_seq).collect()
+            };
             found.push(
-                (h.hits.iter())
-                    .filter_map(|(k, _)| {
-                        let d = seq_doc.get(&k.put_seq).map(|&d| u64::from(d));
+                (keys.iter())
+                    .filter_map(|k| {
+                        let d = seq_doc.get(k).map(|&d| u64::from(d));
                         phantom += u64::from(d.is_none());
                         d
                     })
@@ -267,40 +357,58 @@ fn main() -> Result<(), String> {
         Ok((found, ms, probed / nq as f64, phantom))
     };
     for (nprobe, rerank) in settings(&std::env::var("WARM").unwrap_or("256:64".into())) {
-        let t = Instant::now();
-        run(nprobe, rerank)?;
-        eprintln!("warm-up {nprobe}:{rerank} in {:?}", t.elapsed());
+        for &w in &widths {
+            let t = Instant::now();
+            run(nprobe, rerank, w)?;
+            eprintln!("warm-up {nprobe}:{rerank} width {w} in {:?}", t.elapsed());
+        }
     }
     println!(
-        "sweep,nprobe,rerank,recall_all,recall_soak100,recall_near_tie_all,p50_ms,p95_ms,p99_ms,\
-         max_ms,mean_ms,probed_lists,phantoms"
+        "sweep,nprobe,rerank,filter_pct,selectivity,recall_all,recall_soak100,recall_near_tie_all,\
+         p50_ms,p95_ms,p99_ms,max_ms,mean_ms,probed_lists,phantoms"
     );
     let default = "32:16,64:16,96:16,128:16,192:16,256:16,64:32,96:32,128:32,192:32,256:32,\
                    64:64,128:64,256:64";
     for (nprobe, rerank) in settings(&std::env::var("SETTINGS").unwrap_or(default.into())) {
-        let (found, mut ms, probed, phantom) = run(nprobe, rerank)?;
-        let near: usize = (found.iter().enumerate())
-            .map(|(qi, f)| {
-                let hits = f.iter().take(K).filter(|&&d| {
-                    truth[qi].contains(&d)
-                        || l2_squared(queries[qi], base.row(d as usize)) <= d10[qi] * (1.0 + tie)
-                });
-                hits.count()
-            })
-            .sum();
-        let mean = ms.iter().sum::<f64>() / ms.len() as f64;
-        ms.sort_unstable_by(f64::total_cmp);
-        let at = |p: f64| ms[((ms.len() as f64 * p).ceil() as usize).max(1) - 1];
-        println!(
-            "sweep,{nprobe},{rerank},{:.4},{:.4},{:.4},{:.1},{:.1},{:.1},{:.1},{mean:.1},{probed:.0},{phantom}",
-            recall(&found, &truth),
-            recall(&found[..nq.min(SOAK_QUERIES)], &truth[..nq.min(SOAK_QUERIES)]),
-            near as f64 / (K * nq) as f64,
-            at(0.5),
-            at(0.95),
-            at(0.99),
-            ms[ms.len() - 1]
-        );
+        for (fi, &w) in widths.iter().enumerate() {
+            let (found, mut ms, mut probed, phantom) = run(nprobe, rerank, w)?;
+            let (truth, sel) = (&truth_filt[fi], selectivity[fi]);
+            if w > 0 {
+                // The engine's `filtered_nprobe` (vector/search.rs), its start width; the probe
+                // doubles from there only while fewer than 10 hits come back.
+                let factor = 1.0 + (0.1 / sel).log10() / 2.0;
+                probed = (f64::from(nprobe) * factor.max(1.0)).floor();
+                probed = probed.min(cb.nlist().into());
+            }
+            let near: usize = (found.iter().enumerate())
+                .map(|(qi, f)| {
+                    let hits = f.iter().take(K).filter(|&&d| {
+                        truth[qi].contains(&d)
+                            || l2_squared(queries[qi], base.row(d as usize))
+                                <= d10[fi][qi] * (1.0 + tie)
+                    });
+                    hits.count()
+                })
+                .sum();
+            let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+            ms.sort_unstable_by(f64::total_cmp);
+            let at = |p: f64| ms[((ms.len() as f64 * p).ceil() as usize).max(1) - 1];
+            println!(
+                "sweep,{nprobe},{rerank},{},{sel:.5},{:.4},{:.4},{:.4},{:.1},{:.1},{:.1},{:.1},\
+                 {mean:.1},{probed:.0},{phantom}",
+                filters[fi],
+                recall(&found, truth),
+                recall(
+                    &found[..nq.min(SOAK_QUERIES)],
+                    &truth[..nq.min(SOAK_QUERIES)]
+                ),
+                near as f64 / (K * nq) as f64,
+                at(0.5),
+                at(0.95),
+                at(0.99),
+                ms[ms.len() - 1]
+            );
+        }
     }
     Ok(())
 }
