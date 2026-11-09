@@ -442,7 +442,9 @@ impl VectorIndex {
         // training reads about `capacity` Puts, not every one. An entry whose Put is gone or
         // whose vector is unusable is skipped and the next batch draws past it (resampling).
         let cge_bytes = || shard.shared().engine.caches.block_bytes();
-        crate::cgediag::snap(&format!("v{version}-before"), cge_bytes());
+        if total > 0 {
+            crate::cgediag::snap(&format!("v{version}-before"), cge_bytes());
+        }
         let mut order = kmeans::Shuffle::new(total);
         let mut sample = kmeans::Rows::new(dims);
         // No Segment yet: the first `capacity` usable Puts of the sealed Packs in Seq order, so
@@ -498,13 +500,18 @@ impl VectorIndex {
                 read.iter()
                     .filter_map(|(_, v)| v.as_deref())
                     .for_each(|v| sample.push(v));
+                if std::env::var("THOTH_CGE_TRIM").as_deref() == Ok("chunk") {
+                    crate::cgediag::trim();
+                }
             }
         }
         // Its PK snapshot keeps every PK memtable flushed since in memory (fjall keeps each
         // version newer than the oldest snapshot): through k-means that was ~500 MB beyond
         // the 1 GiB cap at 20K docs/s (thoth-ng-j7v).
-        crate::cgediag::snap(&format!("v{version}-after"), cge_bytes());
-        if std::env::var("THOTH_CGE_TRIM").as_deref() == Ok("after") {
+        if total > 0 {
+            crate::cgediag::snap(&format!("v{version}-after"), cge_bytes());
+        }
+        if total > 0 && std::env::var("THOTH_CGE_TRIM").is_ok() {
             let t = std::time::Instant::now();
             crate::cgediag::trim();
             let took = t.elapsed();
