@@ -208,10 +208,12 @@ mod tests {
         std::fs::write(&p, &b[..b.len() - 4]).unwrap();
         assert!(Fbin::open(&p).is_err());
         // 2^31 × 2^31 × 4 wraps to 0 in 64 bits: a header claiming it is refused, not mapped.
-        std::fs::write(&p, [0, 0, 0, 128, 0, 0, 0, 128]).unwrap();
-        assert!(Fbin::open(&p).is_err());
-        std::fs::write(&p, [1, 0, 0]).unwrap();
-        assert!(Fbin::open(&p).is_err(), "shorter than the header");
+        // Another file: `f` still maps `p`, and reading past a shrunk file's end is SIGBUS on Linux.
+        let bad = dir.path().join("bad.fbin");
+        std::fs::write(&bad, [0, 0, 0, 128, 0, 0, 0, 128]).unwrap();
+        assert!(Fbin::open(&bad).is_err());
+        std::fs::write(&bad, [1, 0, 0]).unwrap();
+        assert!(Fbin::open(&bad).is_err(), "shorter than the header");
 
         let ids = vec![vec![3, 1, 2], vec![7, 8, 9]];
         let q = dir.path().join("t.ibin");
