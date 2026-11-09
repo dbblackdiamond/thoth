@@ -37,8 +37,8 @@ visibility:
 vector:
   ivf_list_count: 256                 # below 256Ki entries; then a doubling per quadrupling (ADR-0011's C)
   max_ivf_lists: 2048                 # the schedule's cap: 2,048 from 4Mi entries
-  nprobe: 64                          # recall@10 >= 0.95 on the real set at 20M, 2,048 lists (ADR-0011)
-  rerank_factor: 16                   # PQ candidates: 0.97 at nprobe 96-128 on the real set; 12 plateaus at 0.972
+  nprobe: 128                         # with rerank 32: recall@10 0.983, p99 17 ms on the real set at 10M (thoth-ng-1yy)
+  rerank_factor: 32                   # PQ candidates: 16 gave 0.970 at nprobe 128 on the real set at 10M
   training_sample_vectors: 32768      # 32 MiB of 1024-dim samples (8-bit codes): 16 per list at the cap
   kmeans_iterations: 10
   exact_filter_max_docs: 4096         # a filter this selective is searched exactly

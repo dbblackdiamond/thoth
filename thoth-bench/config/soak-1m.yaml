@@ -1,6 +1,6 @@
 # Engine config for soaks at about 1M documents per Shard (the soak's default `docs`); omitted
 # fields take default.yaml's values. Since ADR-0011's C the list count follows the Shard (1,024
-# lists from 1Mi entries) and the default nprobe 64 measured recall@10 0.968 (soak) and 0.955
+# lists from 1Mi entries) and nprobe 64 (the default then) measured recall@10 0.968 (soak) and 0.955
 # (real) at 1M (thoth-ng-4x8), so this profile no longer overrides anything.
 vector:
-  nprobe: 64
+  nprobe: 128
