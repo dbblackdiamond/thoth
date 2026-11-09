@@ -27,8 +27,8 @@ segments:
   refresh_every_steps: 4              # a stale definition's rebuild every 4th step under ingest
 cpu:
   cores: 0                            # what the caps default from; 0 = the machine's
-  max_indexing_cores: 0               # threads all Shards build indexes on together; 0 = 40% of cores
-  max_searching_cores: 0              # searches run at once, and rerank reader threads; 0 = 40% of cores
+  max_indexing_cores: 0               # threads all Shards build indexes on together; 0 = 50% of cores
+  max_searching_cores: 0              # searches run at once, and rerank reader threads; 0 = 30% of cores
 visibility:
   consolidate_at_runs: 8
   interval: 20ms                      # background worker poll when idle; 0s disables it
