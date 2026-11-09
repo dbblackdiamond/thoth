@@ -20,7 +20,7 @@ use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::derived::metric_names as derived_names;
 use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
 use thoth_engine::fs::Fs;
-use thoth_engine::log::{metric_names, Ack, Engine, Revision, Shard, ShardIdentity};
+use thoth_engine::log::{metric_names, Ack, AppendError, Engine, Revision, Shard, ShardIdentity};
 use thoth_engine::search::metric_names as search_names;
 use thoth_engine::search::{
     AnalyzerConfig, FieldBoost, Filter, FilterValue, Freshness, Hit, IndexDefinition, Query,
@@ -39,6 +39,7 @@ const BODY: u16 = 1;
 const COHORT: u16 = 2;
 const VERSION: u16 = 3;
 const VECTOR_FIELD: u16 = 4;
+const TOKENS_FIELD: u16 = 5;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -75,6 +76,19 @@ pub struct SoakConfig {
     pub criteria: Criteria,
     /// Real data instead of generated vectors (and text); `None` generates them.
     pub real: Option<RealConfig>,
+    /// Token vectors on every document besides its vector (thoth-ng-nre.6); `None` has none.
+    pub multi_vector: Option<MultiVectorConfig>,
+}
+
+/// A MultiVector field (ADR-0013) on every document: generated rows, read back, never searched.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiVectorConfig {
+    /// Each version's row count is drawn from `min_rows..=max_rows`; `max_rows` is the
+    /// definition's `max_vectors`.
+    pub min_rows: u32,
+    pub max_rows: u32,
+    pub dims: u32,
 }
 
 /// Where the real data is (thoth-ng-f93): `scripts/fetch-cohere-wiki.py`'s output directory.
@@ -154,6 +168,7 @@ impl Default for SoakConfig {
             settle_timeout: Duration::from_secs(120),
             criteria: Criteria::default(),
             real: None,
+            multi_vector: None,
         }
     }
 }
@@ -181,6 +196,11 @@ impl SoakConfig {
                         vocab_size, search_top_k and tick_interval must be > 0"
                     .into(),
             );
+        }
+        if c.multi_vector
+            .is_some_and(|m| m.dims == 0 || m.min_rows == 0 || m.min_rows > m.max_rows)
+        {
+            return Err("multi_vector needs dims > 0 and 0 < min_rows <= max_rows".into());
         }
         Ok(c)
     }
@@ -233,6 +253,8 @@ pub struct Report {
     pub phantom_hits: u64,
     /// Shards that never trained a Codebook: their ANN searches all ran exactly.
     pub untrained_shards: u64,
+    /// Puts of the wrong token-vector shape ingest refused, one per Shard with `multi_vector`.
+    pub refused_shapes: u64,
     /// From the start to the last Batch acknowledged.
     pub ingest_seconds: f64,
     /// From the start until every writer's Delete jobs completed.
@@ -980,6 +1002,8 @@ struct Soak<'a> {
     c: &'a SoakConfig,
     engine: &'a EngineConfig,
     data: Dataset,
+    /// Draws token rows at `multi_vector`'s dims.
+    tokens: Option<Dataset>,
     real: Option<RealSet>,
     rigs: Vec<ShardRig>,
     state: Vec<AtomicU64>,
@@ -1041,26 +1065,39 @@ impl Soak<'_> {
         self.data.vector(&mut (x ^ 0x5EC7_5EC7))
     }
 
+    /// The inline vectors of `version` of `doc`: its vector, then its token rows if any.
+    fn vectors(&self, doc: u64, version: u64) -> Vec<InlineVector> {
+        let mut v = vec![InlineVector::f32(VECTOR_FIELD, self.vector(doc, version))];
+        if let Some((m, tokens)) = self.c.multi_vector.zip(self.tokens.as_ref()) {
+            let mut x = splitmix(
+                self.c.seed ^ doc.wrapping_mul(0xA24B_AED4_963E_E407) ^ version << 48 ^ 0x70C3,
+            );
+            let rows = m.min_rows + (x % u64::from(m.max_rows - m.min_rows + 1)) as u32;
+            let values = (0..rows).flat_map(|_| tokens.vector(&mut x)).collect();
+            v.push(InlineVector::f32_rows(TOKENS_FIELD, rows, m.dims, values));
+        }
+        v
+    }
+
     fn put(&self, doc: u64, version: u64) -> Result<RecordBody, String> {
-        let values = self.vector(doc, version);
+        let vectors = self.vectors(doc, version);
         // The real files are untrusted: a NaN would poison every distance to it.
-        if values.iter().any(|x| !x.is_finite()) {
+        if vectors[0].row(0).iter().any(|x| !x.is_finite()) {
             return Err(format!("base.fbin row {doc} is not finite"));
         }
         Ok(RecordBody::Put(Put {
             pk: pk(doc),
-            vectors: vec![InlineVector::f32(VECTOR_FIELD, values)],
+            vectors,
             payload_encoding: PayloadEncoding::Cbor,
             payload: self.payload(doc, version)?,
         }))
     }
 
-    /// Whether `r` is `version` of `doc`, its vector included if `vector`.
+    /// Whether `r` is `version` of `doc`, its vectors included if `vector`.
     fn matches(&self, doc: u64, version: u64, r: &Revision, vector: bool) -> bool {
         r.pk == pk(doc)
             && self.payload(doc, version).is_ok_and(|p| r.payload == p)
-            && (!vector
-                || r.vectors == [InlineVector::f32(VECTOR_FIELD, self.vector(doc, version))])
+            && (!vector || r.vectors == self.vectors(doc, version))
     }
 
     fn get(&self, doc: u64) -> Result<Option<Revision>, String> {
@@ -1872,6 +1909,12 @@ pub fn run(
                 let deriver =
                     Deriver::new(&shard, shard.index_build_pool(), builders, engine.clone())
                         .map_err(|e| e.to_string())?;
+                if let Some(m) = c.multi_vector {
+                    let def =
+                        IndexDefinition::multi_vector(TOKENS_FIELD, m.dims, Metric::L2, m.max_rows);
+                    shard.add_index(def).map_err(|e| e.to_string())?;
+                    refuses_a_wrong_shape(&shard, m)?;
+                }
                 Ok(ShardRig {
                     _worker: DerivedWorker::start(deriver, &engine),
                     shard,
@@ -1888,6 +1931,15 @@ pub fn run(
         c,
         engine: &engine,
         data,
+        tokens: (c.multi_vector).map(|m| {
+            Dataset::new(
+                c.seed ^ 0x70C3,
+                1,
+                1.0,
+                m.dims as usize,
+                c.vector_latent_dims,
+            )
+        }),
         real,
         rigs,
         state,
@@ -2066,6 +2118,38 @@ pub fn run(
             .iter()
             .filter(|r| !r.trained.load(Ordering::Relaxed))
             .count() as u64,
+        refused_shapes: c.multi_vector.map_or(0, |_| c.shards.into()),
         ..report
     })
+}
+
+/// Appends one Put whose token rows have one dimension too many: ingest must refuse it with
+/// the shape error and commit nothing.
+fn refuses_a_wrong_shape(shard: &Shard, m: MultiVectorConfig) -> Result<(), String> {
+    let bad = Put {
+        pk: b"wrong-shape".to_vec(),
+        vectors: vec![InlineVector::f32_rows(
+            TOKENS_FIELD,
+            m.min_rows,
+            m.dims + 1,
+            vec![0.0; (m.min_rows * (m.dims + 1)) as usize],
+        )],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[]),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let committed = shard.committed_seq();
+    match rt.block_on(shard.append_batch(b"wrong-shape".to_vec(), vec![RecordBody::Put(bad)])) {
+        Err(AppendError::InvalidVector { field_id, .. })
+            if field_id == TOKENS_FIELD && shard.committed_seq() == committed =>
+        {
+            Ok(())
+        }
+        r => Err(format!(
+            "a Put of {} dims on the token field: {r:?}",
+            m.dims + 1
+        )),
+    }
 }

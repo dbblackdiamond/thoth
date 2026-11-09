@@ -160,6 +160,17 @@ fn a_soak_on_two_shards_of_one_engine_reads_and_searches_exactly_what_was_writte
 }
 
 #[test]
+fn a_soak_with_token_vectors_refuses_a_wrong_shape_and_reads_every_row_back() {
+    let mv = |rows: &str| format!("multi_vector:\n  {rows}\n  dims: 8\n");
+    assert!(SoakConfig::from_yaml(&mv("min_rows: 7\n  max_rows: 6")).is_err());
+    // Every get and the final pass compare the token rows too, so a lost or altered row is a
+    // mismatch.
+    let (report, _) = soak_with(1, &mv("min_rows: 2\n  max_rows: 6"));
+    check(&report);
+    assert_eq!(report.refused_shapes, 1);
+}
+
+#[test]
 fn a_soak_config_rejects_unknown_fields_and_zero_sizes() {
     assert!(SoakConfig::from_yaml("dokcs: 5\n").is_err());
     assert!(SoakConfig::from_yaml("shards: 0\n").is_err());
