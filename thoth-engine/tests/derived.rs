@@ -1066,6 +1066,74 @@ mod review {
             .all(|id| m.segments.iter().any(|s| s.segment_id == *id)));
     }
 
+    /// Stale on the Segments marked so until rebuilt; records the tier of each build begun.
+    #[derive(Default)]
+    struct StaleTiers {
+        stale: std::sync::Mutex<std::collections::HashSet<u64>>,
+        begun: std::sync::Mutex<Vec<u32>>,
+    }
+
+    impl SegmentIndexBuilder for StaleTiers {
+        fn definition_id(&self) -> u64 {
+            8
+        }
+
+        fn begin(
+            &self,
+            segment: &thoth_engine::derived::SegmentBuild,
+        ) -> Result<
+            Box<dyn thoth_engine::derived::SegmentIndexBuild>,
+            thoth_engine::derived::IndexBuildError,
+        > {
+            self.stale.lock().unwrap().remove(&segment.segment_id);
+            self.begun.lock().unwrap().push(segment.tier);
+            Shared(RecordingBuilder::new(8)).begin(segment)
+        }
+
+        fn is_stale(&self, index: Option<&thoth_engine::manifest::SegmentIndex>) -> bool {
+            index.is_some_and(|i| self.stale.lock().unwrap().contains(&i.rowset_id))
+        }
+    }
+
+    #[test]
+    fn a_merge_over_stale_entries_goes_ahead_of_lagging_builds() {
+        // Under lag no merge ran while any entry was stale, so none ran through a retrain's
+        // rebuilds (thoth-ng-5r2).
+        let mut c = derived_config(2);
+        // One share: the merge holds it, so no build begins beside it.
+        c.memory.index_build_workers = 1;
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        let b = Arc::new(StaleTiers::default());
+        let mut no_merges = h.config.clone();
+        no_merges.segments.merge_fan_in = 64;
+        let pool = shard.index_build_pool();
+        let mut d = Deriver::new(&shard, pool, vec![b.clone()], no_merges).unwrap();
+        ingest(&h, &shard, &upserting_batches(10));
+        ingest(&h, &shard, &upserting_batches(11));
+        until_idle(&mut d);
+        drop(d);
+        let segments = shard.pin().manifest().segments.clone();
+        assert!(segments.len() >= 2);
+        b.stale
+            .lock()
+            .unwrap()
+            .extend(segments.iter().map(|s| s.segment_id));
+        ingest(&h, &shard, &upserting_batches(12)); // sealed, not built: the worker lags
+        b.begun.lock().unwrap().clear();
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        let _worker = DerivedWorker::start(deriver(&h, &shard, vec![b.clone()]), &h.config);
+        eventually("the Packs are built", || {
+            shard.pin().manifest().segment_coverage() == sealed
+        });
+        assert_eq!(
+            b.begun.lock().unwrap().first(),
+            Some(&1),
+            "a merge of stale Segments began before the lagging builds"
+        );
+    }
+
     #[test]
     fn missing_lists_are_rebuilt_ahead_of_the_builds_under_the_worker() {
         // Searches scan a Segment without lists exactly: its rebuild must not wait out a
