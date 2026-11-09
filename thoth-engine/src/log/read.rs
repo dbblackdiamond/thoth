@@ -295,6 +295,90 @@ impl Shared {
         self.read_pinned(manifest, doc_key, false, true)
     }
 
+    /// [`Self::read_put_in`] of each of `keys`, ascending, handed to `visit` in turn: the Puts
+    /// of one block share one directory and block lookup. Per Put, the lookups, locks and
+    /// paths cost an exact scan most of its ~5 µs a Put (thoth-ng-swv).
+    pub(crate) fn read_puts_in<E: From<LogError>>(
+        &self,
+        manifest: &Manifest,
+        keys: impl IntoIterator<Item = DocKey>,
+        mut visit: impl FnMut(DocKey, Option<Revision>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // The last key's Pack (path, directory) if the readers' view listed it, and block.
+        let mut pack: Option<(u64, std::path::PathBuf, Arc<PackDirectory>)> = None;
+        let mut block: Option<(u64, Arc<Vec<u8>>)> = None;
+        for key in keys {
+            let seq = key.put_seq;
+            let Some(id) = manifest.pack_for(seq).map(|p| p.pack_id) else {
+                visit(key, None)?;
+                continue;
+            };
+            // As read_pinned: only a Pack the readers' view lists is read through the caches,
+            // and the view is held through the load.
+            let listed = |v: &super::View| v.pin.manifest().packs.iter().any(|q| q.pack_id == id);
+            if pack.as_ref().is_none_or(|h| h.0 != id) {
+                (pack, block) = (None, None);
+                let view = self.view();
+                if listed(&view) {
+                    let path = pack_path(&self.paths.segments, id);
+                    let dir = self.cached_dir(id, &path)?;
+                    pack = Some((id, path, dir));
+                }
+            }
+            let record = match &pack {
+                None => self.read_from_pack_uncached(id, seq, false)?,
+                Some((_, path, dir)) => match dir.locate(seq) {
+                    None => None,
+                    Some((_, offset, until)) => {
+                        if block.as_ref().is_none_or(|b| b.0 != offset) {
+                            let view = self.view();
+                            block = None;
+                            if listed(&view) {
+                                let caches = &self.engine.caches;
+                                let handle =
+                                    caches.handles.get_or_load(&(self.cache_tag, id), || {
+                                        Ok::<_, LogError>(self.fs.open(path)?)
+                                    })?;
+                                let load =
+                                    || read_block(&**handle, path, dir.layout, offset, until);
+                                let b = caches
+                                    .blocks
+                                    .get_or_load(&(self.cache_tag, id, offset), load)?;
+                                block = Some((offset, b));
+                            }
+                        }
+                        match &block {
+                            Some((_, b)) => {
+                                find_frame(b, seq).map_err(|e| corrupt(path, offset, e))?
+                            }
+                            None => self.read_from_pack_uncached(id, seq, false)?,
+                        }
+                    }
+                },
+            };
+            visit(
+                key,
+                record
+                    .map(|r| put_of(key, r, &self.paths.docs))
+                    .transpose()?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Pack `pack_id`'s directory, through the cache.
+    fn cached_dir(&self, pack_id: u64, pack: &Path) -> Result<Arc<PackDirectory>, LogError> {
+        let (fs, caches, key) = (&*self.fs, &self.engine.caches, (self.cache_tag, pack_id));
+        let dir_path = dir_path(&self.paths.segments, pack_id);
+        caches.dirs.get_or_load(&key, || {
+            let dir = read_dir(&*fs.open(&dir_path)?, &dir_path)?;
+            let handle = caches
+                .handles
+                .get_or_load(&key, || Ok::<_, LogError>(fs.open(pack)?))?;
+            PackDirectory::load(&**handle, pack, dir)
+        })
+    }
+
     /// [`Self::read_put_in`] for one of many scattered Puts (rerank): from a block with a frame
     /// table that the cache does not hold, only the Put's frame is read ([`table_frame`]) and
     /// cached on its own, keyed by its Seq with the top bit set, so it never names a block.
@@ -405,10 +489,7 @@ impl Shared {
                 .get_or_load(&key, || Ok::<_, LogError>(fs.open(&pack)?))
         };
         let dir_path = dir_path(&self.paths.segments, pack_id);
-        let dir = caches.dirs.get_or_load(&key, || {
-            let dir = read_dir(&*fs.open(&dir_path)?, &dir_path)?;
-            PackDirectory::load(&**handle()?, &pack, dir)
-        })?;
+        let dir = self.cached_dir(pack_id, &pack)?;
         let Some((i, offset, until)) = dir.locate(seq) else {
             return Ok(None);
         };
