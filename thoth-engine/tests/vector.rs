@@ -581,6 +581,39 @@ fn an_exact_scan_over_the_readers_answers_as_brute_force() {
     }
 }
 
+/// Each chunk of an exact scan starts from the best live hits merged so far, so a candidate
+/// they already beat is never checked for liveness (thoth-ng-o63).
+#[test]
+fn an_exact_scan_checks_no_candidate_the_live_hits_so_far_beat() {
+    let mut c = vector_config(64, 8, 8);
+    c.log.seal_size_bytes = 64 << 20;
+    c.cpu.max_searching_cores = 4;
+    let h = harness_with(c);
+    let (shard, model) = small_shard(&h, 4_500);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    // A second Segment of two chunks, far from every query, then deleted: every one is dead.
+    let far: Vec<(String, Vec<f32>)> = (0..4_500)
+        .map(|i| (format!("far-{i:04}"), vec![50.0; DIMS]))
+        .collect();
+    ingest(&h, &shard, &far);
+    until_idle(&mut d);
+    assert_eq!(shard.pin().manifest().segments.len(), 2);
+    for (i, batch) in far.chunks(100).enumerate() {
+        let deletes = batch.iter().map(|(pk, _)| delete(pk)).collect();
+        append(&shard, &format!("kill-{i}"), deletes).unwrap();
+    }
+    let live = live(&shard, &model);
+    for q in model.values().step_by(997) {
+        let r = search(&shard, &index, q, 10);
+        assert_eq!(r.exact_segments, 2);
+        assert_eq!(r.hits, brute_force(&live, q, 10));
+        // From empty heaps, all 4,500 dead ones were checked.
+        assert_eq!(r.excluded, 0);
+    }
+}
+
 /// ADR-0011's C: a Codebook is trained with the list count the Shard's size schedules, a
 /// retrain is due once the Shard has quadrupled past it, and the next training doubles the
 /// lists, up to the cap; search matches brute force through the change.
