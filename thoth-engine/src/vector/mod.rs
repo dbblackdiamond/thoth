@@ -491,6 +491,10 @@ impl VectorIndex {
                 .filter_map(|(_, v)| v.as_deref())
                 .for_each(|v| sample.push(v));
         }
+        // Its PK snapshot keeps every PK memtable flushed since in memory (fjall keeps each
+        // version newer than the oldest snapshot): through k-means that was ~500 MB beyond
+        // the 1 GiB cap at 20K docs/s (thoth-ng-j7v).
+        drop(view);
         let have = sample.len() as u64;
         if have < nlist as u64 {
             return Err(VectorError::NotEnoughVectors {

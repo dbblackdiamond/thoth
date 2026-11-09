@@ -38,7 +38,14 @@ pub(super) struct IvfBuild {
     /// memory.
     held: usize,
     spill: Option<Spill>,
+    /// Vectors waiting for their lists and codes, `dims` floats each, and their keys: placed
+    /// a batch at a time, on every indexing core free then ([`IvfBuild::place`]).
+    pending: Vec<f32>,
+    keys: Vec<(u32, u16)>,
 }
+
+/// Fewest vectors a placing thread takes: below, a thread costs more than it saves.
+const PER_THREAD: usize = 64;
 
 fn failed(e: impl std::fmt::Display) -> IndexBuildError {
     IndexBuildError::Failed(e.to_string())
@@ -53,7 +60,52 @@ impl IvfBuild {
             segment: segment.clone(),
             held: 0,
             spill: None,
+            pending: Vec::new(),
+            keys: Vec::new(),
         }
+    }
+
+    /// Vectors per batch: an eighth of the build's memory, beside the half the lists may hold
+    /// and the quarter the file's assembly reads through.
+    fn batch(&self) -> usize {
+        let per = 4 * self.codebook.dims() as usize + 8;
+        (self.segment.memory_bytes as usize / 8 / per).max(1)
+    }
+
+    /// Assigns and quantizes the pending vectors, split over this thread and every indexing
+    /// core free now, then appends them to their lists in arrival order: the lists are the
+    /// ones a vector-at-a-time build writes. At 2,048 lists a vector costs ~0.1 ms, so a
+    /// retrain's refresh of 5M vectors on one thread took 12 minutes (thoth-ng-oc5).
+    fn place(&mut self) -> Result<(), IndexBuildError> {
+        let n = self.keys.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let want = (n / PER_THREAD).saturating_sub(1);
+        let shared = self.index.files.shared.upgrade();
+        let cores = shared
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.engine.indexing.try_take_up_to(want));
+        let placed = place_on(&self.codebook, &self.pending, cores.len() + 1);
+        drop(cores);
+        let code_len = self.codebook.code_len();
+        let keys = std::mem::take(&mut self.keys);
+        let lists = placed.iter().flat_map(|(l, _)| l);
+        let codes = placed.iter().flat_map(|(_, c)| c.chunks_exact(code_len));
+        for ((&(ordinal, row), &l), code) in keys.iter().zip(lists).zip(codes) {
+            let list = &mut self.lists[l as usize];
+            let before = list.capacity();
+            SHAPE.push_key(list, ordinal, row);
+            list.extend_from_slice(code);
+            self.held += list.capacity() - before;
+            if self.held as u64 >= self.segment.memory_bytes / 2 {
+                self.spill()?;
+            }
+        }
+        self.keys = keys;
+        self.keys.clear();
+        self.pending.clear();
+        Ok(())
     }
 
     fn entry_len(&self) -> usize {
@@ -119,6 +171,39 @@ impl IvfBuild {
         }
         Ok(())
     }
+}
+
+/// The lists and codes of `pending`'s vectors, in runs of about equal length, one per
+/// thread: the calling one and `threads - 1` others.
+fn place_on(cb: &Codebook, pending: &[f32], threads: usize) -> Vec<(Vec<u32>, Vec<u8>)> {
+    let dims = cb.dims() as usize;
+    let rows = (pending.len() / dims).div_ceil(threads.max(1)).max(1) * dims;
+    let place = |v: &[f32]| {
+        let mut out = (Vec::with_capacity(v.len() / dims), Vec::new());
+        for v in v.chunks_exact(dims) {
+            out.0.push(cb.assign(v));
+            cb.quantize(v, &mut out.1);
+        }
+        out
+    };
+    std::thread::scope(|scope| {
+        let mut runs = pending.chunks(rows);
+        let mine = runs.next().map(place);
+        let theirs: Vec<_> = runs
+            .map(|run| {
+                std::thread::Builder::new()
+                    .name("thoth-derived".into())
+                    .spawn_scoped(scope, move || place(run))
+                    .expect("spawn an IVF placing thread")
+            })
+            .collect();
+        mine.into_iter()
+            .chain(theirs.into_iter().map(|t| {
+                t.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }))
+            .collect()
+    })
 }
 
 /// Bytes copied per read when assembling the file: with the output buffer, at most a quarter
@@ -221,14 +306,11 @@ impl SegmentIndexBuild for IvfBuild {
     fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
         let def = &self.index.def;
         for (row, v) in canonical_rows(&put.vectors, def, SKIPPED).enumerate() {
-            let list = &mut self.lists[self.codebook.assign(&v) as usize];
-            let before = list.capacity();
-            SHAPE.push_key(list, ordinal, row as u16);
-            self.codebook.quantize(&v, list);
-            self.held += list.capacity() - before;
-            if self.held as u64 >= self.segment.memory_bytes / 2 {
-                self.spill()?;
-            }
+            self.pending.extend_from_slice(&v);
+            self.keys.push((ordinal, row as u16));
+        }
+        if self.keys.len() >= self.batch() {
+            self.place()?;
         }
         Ok(())
     }
@@ -241,6 +323,8 @@ impl SegmentIndexBuild for IvfBuild {
     }
 
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+        self.place()?;
+        (self.pending, self.keys) = (Vec::new(), Vec::new());
         let cb = &self.codebook;
         let header = FileHeader {
             first_seq: self.segment.first_seq,
@@ -457,6 +541,44 @@ mod tests {
             total += list.len();
         }
         assert_eq!(total, 240);
+    }
+
+    #[test]
+    fn vectors_placed_on_several_threads_get_the_lists_and_codes_of_one() {
+        let header = FileHeader {
+            tenant_id: 1,
+            collection_id: 2,
+            origin_shard_id: 0,
+            pack_id: 0,
+            first_seq: 0,
+            block_codec: 0,
+        };
+        let (dims, nlist) = (8usize, 1024usize);
+        let mut x = 7u64;
+        let mut next = move || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let centroids: Vec<f32> = (0..nlist * dims).map(|_| next()).collect();
+        let pq = thoth_format::Pq::new(dims, 4, (0..256 * dims).map(|_| next()).collect());
+        // 1,024 lists: assignment goes through groups too.
+        let cb = Codebook::new_pq(header, 9, 1, dims as u32, centroids, pq.unwrap()).unwrap();
+        let pending: Vec<f32> = (0..1001 * dims).map(|_| next()).collect();
+        let flat = |threads| {
+            let placed = place_on(&cb, &pending, threads);
+            let lists: Vec<u32> = placed.iter().flat_map(|p| p.0.clone()).collect();
+            let codes: Vec<u8> = placed.iter().flat_map(|p| p.1.clone()).collect();
+            (placed.len(), lists, codes)
+        };
+        let (runs, lists, codes) = flat(1);
+        assert_eq!((runs, lists.len(), codes.len()), (1, 1001, 1001 * 4));
+        for threads in [2, 3, 7] {
+            let (runs, l, c) = flat(threads);
+            assert_eq!(runs, threads);
+            assert!(l == lists && c == codes, "{threads} threads");
+        }
     }
 
     #[test]

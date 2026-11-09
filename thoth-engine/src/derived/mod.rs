@@ -154,6 +154,9 @@ pub enum Step {
     /// Began merging `inputs` Segments into `segment_id` on a thread of its own, beside the
     /// steps that follow ([`DerivedWorker`]).
     Merging { segment_id: u64, inputs: usize },
+    /// Began rebuilding one stale definition's entry on one Segment on a thread of its own,
+    /// beside the steps that follow ([`DerivedWorker`]).
+    Refreshing { segment_id: u64, definition_id: u64 },
     /// Rebuilt one stale definition's entry on one Segment, or built a missing one there.
     Refreshed { segment_id: u64, definition_id: u64 },
     /// Dropped the entries of these retired definitions from every Segment.
@@ -224,12 +227,14 @@ pub struct Deriver {
     _attached: Arc<crate::log::throttle::Attached>,
 }
 
-/// A merge running beside the steps, and what they leave alone until it ends.
+/// A merge or a refresh running beside the steps, and what they leave alone until it ends.
 struct Merging {
     /// Its input Segments, which no refresh rebuilds: the merge removes them.
     inputs: Vec<u64>,
     /// The definitions it builds, which no step drops: the merge would publish them back.
     definitions: Vec<u64>,
+    /// A refresh: once it succeeds, the next refresh of missing lists need not wait its turn.
+    refresh: bool,
     thread: Option<JoinHandle<Result<Step, DerivedError>>>,
 }
 
@@ -440,9 +445,46 @@ impl Deriver {
         self.merging = Some(Merging {
             inputs,
             definitions: self.builders.iter().map(|b| b.definition_id()).collect(),
+            refresh: false,
             thread: Some(thread),
         });
         step
+    }
+
+    /// Starts refreshing builder `builder`'s entry on Segment `segment` on a thread of its own,
+    /// as [`Self::start_merge`] starts a merge: the builds go on meanwhile, so a retrain's
+    /// rebuild of every Segment's lists no longer stops them for its whole length (thoth-ng-oc5:
+    /// indexing lag 117 -> 836 s through one at 4.9M docs).
+    fn start_refresh(
+        &mut self,
+        shared: &Arc<Shared>,
+        pin: Pin,
+        segment: usize,
+        builder: usize,
+        reservation: Reservation,
+    ) -> Step {
+        let segment_id = pin.manifest().segments[segment].segment_id;
+        let definition_id = self.builders[builder].definition_id();
+        let mut refresher = self.for_merge();
+        let shared = Arc::clone(shared);
+        let thread = std::thread::Builder::new()
+            .name("thoth-derived".into())
+            .spawn(move || {
+                let _reservation = reservation;
+                let _own = shared.engine.indexing.try_take();
+                refresher.refresh(&shared, pin.manifest(), segment, builder)
+            })
+            .expect("spawn a derived refresh thread");
+        self.merging = Some(Merging {
+            inputs: vec![segment_id],
+            definitions: vec![definition_id],
+            refresh: true,
+            thread: Some(thread),
+        });
+        Step::Refreshing {
+            segment_id,
+            definition_id,
+        }
     }
 
     /// Joins the merge in flight once it has ended, or waits for it if `wait`, and returns its
@@ -452,15 +494,20 @@ impl Deriver {
             .merging
             .as_ref()
             .is_some_and(|g| wait || g.thread.as_ref().is_some_and(JoinHandle::is_finished));
-        let Some(thread) = ended
+        let Some((refresh, thread)) = ended
             .then(|| self.merging.take())
             .flatten()
-            .and_then(|mut g| g.thread.take())
+            .and_then(|mut g| Some((g.refresh, g.thread.take()?)))
         else {
             return Ok(());
         };
         match thread.join() {
-            Ok(merged) => merged.map(drop),
+            Ok(done) => {
+                done?;
+                // Cleared only once it succeeds, as inline.
+                self.refresh_failed &= !refresh;
+                Ok(())
+            }
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
@@ -542,6 +589,8 @@ impl Deriver {
         }
         let (stale, refresh) = self.plan_refresh(m);
         self.metrics.stale.set(stale as f64);
+        // Beside the steps, one merge or refresh at a time.
+        let refresh = refresh.filter(|_| !(self.beside && self.merging.is_some()));
         // Under sustained ingest builds never run out: every `refresh_every_steps`-th step
         // rebuilds a stale entry first, so a Codebook change is not starved. ANN searches scan
         // a Segment without lists exactly, so missing lists go ahead of every build unless the
@@ -623,6 +672,11 @@ impl Deriver {
             Work::Merge(run) => {
                 let id = self.take_id();
                 self.merge(&shared, m, run, id)
+            }
+            Work::Refresh(segment, builder) if self.beside => {
+                // Cleared once it is reaped having succeeded.
+                self.refresh_failed = true;
+                Ok(self.start_refresh(&shared, pin.clone(), segment, builder, reservation))
             }
             Work::Refresh(segment, builder) => {
                 // Cleared only once it succeeds: a panic counts as a failure too.
@@ -1946,6 +2000,7 @@ impl DerivedWorker {
                             Step::Built { .. }
                             | Step::Merged { .. }
                             | Step::Merging { .. }
+                            | Step::Refreshing { .. }
                             | Step::Refreshed { .. }
                             | Step::Dropped { .. },
                         ) => {}
