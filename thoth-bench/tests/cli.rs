@@ -61,7 +61,7 @@ fn the_shipped_gate_budgets_load() {
         ("gate-512m.yaml", 536870912u64),
         ("gate-4g.yaml", 4294967296),
         ("gate-16g.yaml", 17179869184),
-        ("soak-1m.yaml", 1073741824),
+        ("soak-1m.yaml", 1610612736), // no budget line: the 1.5 GiB default
     ] {
         let path = format!("{}/config/{file}", env!("CARGO_MANIFEST_DIR"));
         let config =
