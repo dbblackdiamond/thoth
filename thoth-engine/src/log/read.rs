@@ -457,7 +457,9 @@ impl Shared {
                         crate::cgediag::add(2, 1);
                         crate::cgediag::add(3, f.len() as u64);
                         let f = Arc::new(f);
-                        caches.blocks.put(frame_key, Arc::clone(&f));
+                        if !crate::cgediag::nocache() {
+                            caches.blocks.put(frame_key, Arc::clone(&f));
+                        }
                         f
                     })
                 }
@@ -467,6 +469,13 @@ impl Shared {
             }
         } else if frame {
             crate::cgediag::add(8, 1);
+        }
+        if crate::cgediag::nocache() {
+            let block = match caches.blocks.get(&(self.cache_tag, pack_id, offset)) {
+                Some(b) => b,
+                None => Arc::new(read_block(&**handle()?, &pack, dir.layout, offset, until)?),
+            };
+            return find_frame(&block, seq).map_err(|e| corrupt(&pack, offset, e));
         }
         let block = caches
             .blocks
