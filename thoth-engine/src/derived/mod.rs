@@ -252,6 +252,9 @@ type Panic = Box<dyn std::any::Any + Send>;
 /// What one range's build came to: built, failed, or panicked.
 type Outcome = Result<Result<Built, DerivedError>, Panic>;
 
+/// A Segment's entry for a builder: their indexes in the manifest and the step's builders.
+type Entry = (usize, usize);
+
 /// A step's built Segments waiting for those before them, and the lowest failed range: its
 /// error, or its build's panic.
 struct Publishing {
@@ -588,7 +591,7 @@ impl Deriver {
             });
         }
         let (stale, picked) = self.plan_refresh(m);
-        self.metrics.stale.set(stale as f64);
+        self.metrics.stale.set(stale.len() as f64);
         // Beside the steps, one merge or refresh at a time.
         let refresh = (picked.first())
             .map(|&(s, b)| Work::Refresh(s, b))
@@ -603,12 +606,19 @@ impl Deriver {
         // A merge beside the builds starts whenever one is due: waiting for the builds to run
         // out left every merge for after ingest, and the Segments a search fans out to grew
         // with N (thoth-ng-f4u: ~400 at 10M). Inline, a merge would stall the builds: it waits.
-        // Not while an entry is stale: a merge of Segments still without vector lists makes a
-        // big one ANN searches scan exactly until its refresh (f4u: vector p99 1.8 -> 10.8 s).
-        let beside_merge = (self.beside && stale == 0)
+        // Not while an entry lacks lists: a merge of Segments still without vector lists made a
+        // big one ANN searches scanned exactly until its refresh (f4u: vector p99 1.8 -> 10.8 s).
+        let beside_merge = (self.beside && !lists)
             .then(|| self.plan_merge(m))
             .flatten();
-        let work = if due && refresh.is_some() {
+        // A merge rebuilds its stale inputs' entries (vector lists against the latest Codebook),
+        // so one over a stale entry goes ahead of a due rebuild: under lag a rebuild was due at
+        // nearly every step and a retrain's rebuilds outlasted the next, so a 10M soak merged
+        // nothing until ingest ended (thoth-ng-5r2). Each such merge leaves fewer stale
+        // entries, so none is starved.
+        let merge_first =
+            (beside_merge.as_ref()).is_some_and(|run| stale.iter().any(|(s, _)| run.contains(s)));
+        let work = if due && refresh.is_some() && !merge_first {
             refresh
         } else if let Some(run) = beside_merge {
             Some(Work::Merge(run))
@@ -869,10 +879,10 @@ impl Deriver {
             })
     }
 
-    /// How many (Segment, definition) entries their builders report stale, and those to
-    /// rebuild: every one lacking lists, else the first Segment's first stale definition. A
-    /// merge's inputs wait for its output.
-    fn plan_refresh(&self, m: &Manifest) -> (usize, Vec<(usize, usize)>) {
+    /// The (Segment, definition) entries their builders report stale, and those to rebuild:
+    /// every one lacking lists, else the first Segment's first stale definition. A merge's
+    /// inputs wait for its output.
+    fn plan_refresh(&self, m: &Manifest) -> (Vec<Entry>, Vec<Entry>) {
         let merging = |seg: &SegmentInfo| {
             self.merging
                 .as_ref()
@@ -902,7 +912,7 @@ impl Deriver {
             true => stale.first().copied().into_iter().collect(),
             false => missing,
         };
-        (stale.len(), picked)
+        (stale, picked)
     }
 
     /// Whether builder `b`'s entry on Segment `s` is a vector definition's without lists of a
