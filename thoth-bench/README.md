@@ -191,6 +191,59 @@ for `scripts/soak-profile.sh`) still works but overrides nothing any more: since
 2,048 from 4Mi; the soak's trainer retrains at each step) and the default `nprobe` 64 with
 rerank 16 measured recall@10 0.968 to 0.982 on the soak's vectors at 1M (thoth-ng-4x8).
 
+### Real data (thoth-ng-f93)
+
+With `real`, the soak runs on real embeddings instead of its generated vectors, in the layout
+`scripts/fetch-cohere-wiki.py` writes (Cohere's Wikipedia 2023-11 embed-multilingual-v3, 1024
+dims, unit norm):
+
+```yaml
+real:
+  dir: /path/to/cohere-wiki-v3   # base.fbin, queries.fbin; with text also corpus.jsonl, queries.jsonl
+  text: false                    # the default
+```
+
+- Document `i`'s vector is `base.fbin` row `i`, stored as every Put's is (f16, ADR-0013), so a
+  soak of `docs` documents needs only the file's first `docs` rows, in file order (an article's
+  paragraphs are adjacent rows, so a Batch holds a few articles). `vector_dims` must equal the
+  files' dims, else the run stops before it starts, as it does if `base.fbin` has fewer than
+  `docs` rows, `queries.fbin` fewer than the 100 recall queries, or either is not a whole
+  `rows × dims` f32 file. A non-finite row stops the writer that reads it.
+- A rewrite keeps its document's row: the new version has the same vector and a new payload, as
+  an edit mostly keeps a passage's meaning. The engine sees the same work as with a new vector (a
+  new Put, the old one superseded in every index, its list entries dead), the truth and the
+  checks stay a function of the document alone, and no rows beyond `docs` are needed. So the
+  live corpus does not drift with the churn as it does in the ANN comparison's churn
+  (`ann::workload::churn`, rewrites take rows from `docs` on).
+- Vector searches, hybrid ones and the recall after the run take their vectors from
+  `queries.fbin` (held-out rows, none in `base.fbin`): search `x` takes row `x` modulo the rows,
+  the recall rows 0 to 99. The exact truth is unchanged, one pass over every live document's row
+  (read from the map, so at 10M 41 GB from the page cache or the disk).
+- With `text`, document `i`'s text is `corpus.jsonl` line `i`'s title, a newline and its text
+  (one text field, as generated), and text and hybrid searches take `queries.jsonl`'s titles (a
+  hybrid search's title and vector are of the same query). The first `docs` lines are indexed by
+  offset before the run (8 bytes each, in the tick-0 baseline) and each is read and parsed when a
+  Put or a check needs it; a line past 1 MiB or a short corpus is an error before the run, a line
+  that is no JSON row when it is first written. Without `text` the text is generated, as
+  are text queries (`payload_bytes`, `vocab_size`, `zipf_s`).
+- The readers' concurrent `get` checks judge the payload, its version included, but not the
+  vector: reading the row would be a random read of `base.fbin`, more I/O than the get itself.
+  The final pass reads every document and checks its vector too. With text, the readers' checks
+  read the corpus line (`pread`), so they add a small random read per get.
+
+`config/soak-cohere.yaml` is the 10M-document soak on that data (plexsrv's path; edit `dir`). The
+10M rows are 41 GB, read through the page cache next to the engine's own files. Fetch the data
+on a new host with:
+
+```bash
+python3 -I -m venv ~/venv-cohere && ~/venv-cohere/bin/pip install pyarrow numpy huggingface_hub
+~/venv-cohere/bin/python -I thoth-bench/scripts/fetch-cohere-wiki.py ~/datasets/cohere-wiki-v3          # 10M rows, queries
+~/venv-cohere/bin/python -I thoth-bench/scripts/fetch-cohere-wiki.py ~/datasets/cohere-wiki-v3 text     # corpus.jsonl, queries.jsonl
+```
+
+and compare its first rows with another copy's (`head -c 409600008 base.fbin | tail -c +9 |
+sha256sum`, the first 100k rows, on each; the headers differ with the row counts).
+
 For the Shard sweep, run the same workload with `shards: 1`, `2`, `4` and `8` (one Engine, so
 one fjall Database and journal) and compare `commit_p99_s` and `pk_stall_seconds` across runs.
 
@@ -233,7 +286,9 @@ bytes go, as rates over the tick:
 that stay zero (any workload's CSV plots).
 
 Resident bytes are the physical footprint on macOS (`proc_pid_rusage`; `ps` RSS overstates under
-random reads, see above) and `VmRSS` on Linux.
+random reads, see above) and `RssAnon` plus `RssShmem` on Linux: `VmRSS` less mapped files'
+pages, which are page cache and which the footprint leaves out too. The engine maps no files; the
+real-data soak maps `base.fbin`, which would otherwise count as engine memory.
 
 A test runs the workload at small N on one and two Shards on every `cargo test`
 (`tests/soak.rs`); the criteria are tested on hand-made samples (`tests/soak_criteria.rs`).
