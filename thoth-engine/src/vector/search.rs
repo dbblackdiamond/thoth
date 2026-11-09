@@ -527,25 +527,30 @@ fn exact_over(
         .step_by(EXACT_CHUNK as usize)
         .map(|lo| lo..lo.saturating_add(EXACT_CHUNK).min(doc_keys as u32))
         .collect();
-    let cap = exact.cap;
+    // Every hit merged into `best` passed the liveness check, so a chunk's heap starts from it:
+    // a candidate that cannot beat k live hits is never checked (thoth-ng-o63: from empty
+    // heaps, is_current at admission dominated the scan).
+    let best = std::sync::Mutex::new(std::mem::replace(exact, TopK::new(exact.cap)));
     let outs = view.readers().map(chunks, |r| {
-        let (mut heap, mut vis) = (TopK::new(cap), Visibility { view, excluded: 0 });
+        let mut heap = super::lock(&best).clone();
+        let mut vis = Visibility { view, excluded: 0 };
         let all = rowset.doc_keys_in(r.clone())?;
         let keys = matches
             .range(r.clone())
             .map(|o| all[(o - r.start) as usize]);
         view.read_puts(keys, |key, put| vis.compare(d, key, put, q, &mut heap))?;
-        Ok::<_, VectorError>((heap, vis.excluded))
-    });
-    for out in outs {
-        let (heap, excluded) = out?;
-        vis.excluded += excluded;
+        let mut best = super::lock(&best);
         for hit in heap.heap {
-            if exact.admits(hit) {
-                exact.push(hit);
+            if best.admits(hit) {
+                best.push(hit);
             }
         }
+        Ok::<_, VectorError>(vis.excluded)
+    });
+    for excluded in outs {
+        vis.excluded += excluded?;
     }
+    *exact = best.into_inner().unwrap_or_else(|p| p.into_inner());
     Ok(())
 }
 
