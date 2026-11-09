@@ -251,6 +251,31 @@ python3 -I -m venv ~/venv-cohere && ~/venv-cohere/bin/pip install pyarrow numpy 
 and compare its first rows with another copy's (`head -c 409600008 base.fbin | tail -c +9 |
 sha256sum`, the first 100k rows, on each; the headers differ with the row counts).
 
+### Token vectors (thoth-ng-nre.6)
+
+With `multi_vector`, every document also carries token vectors (ADR-0013) on a second field
+with a `MultiVector` definition (L2, `max_vectors` = `max_rows`, f16), so ingest, the Packs,
+compaction and reads carry records of tens of KB before anything scores them:
+
+```yaml
+multi_vector:      # absent by default: no token vectors
+  min_rows: 32     # each version's row count is drawn from min_rows..=max_rows
+  max_rows: 128
+  dims: 128
+```
+
+- The rows are drawn like the vectors (`vector_latent_dims` mapped into `dims`, from the seed,
+  the document and its version), so every check regenerates them: the readers' gets (with
+  generated vectors) and the final read-back after settle compare every row, so a row lost or
+  altered by a seal, compaction or rewrite is a mismatch.
+- Before the run each Shard is sent one Put whose rows have `dims + 1` dimensions: ingest must
+  refuse it with its shape error (`InvalidVector`) and commit nothing, else the run stops. The
+  report counts it in `refused_shapes`.
+- No search reads them (no MaxSim yet), but single-vector rerank reads each candidate's whole
+  Put frame (ADR-0013 item 3), so `fs_read_bytes_per_search` grows with them, as
+  `fs_read_bytes_per_get` does. Their footprint is in `data_bytes`: compare it with a run
+  without them. The CSV has the same columns either way.
+
 For the Shard sweep, run the same workload with `shards: 1`, `2`, `4` and `8` (one Engine, so
 one fjall Database and journal) and compare `commit_p99_s` and `pk_stall_seconds` across runs.
 
