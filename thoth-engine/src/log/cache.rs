@@ -12,15 +12,21 @@ use thoth_format::{BlockDirectory, DirEntry, FrameSlot};
 
 /// At least the bytes the system allocator holds for an `n`-byte request: `n` plus 32 bytes
 /// (glibc sizes a mapped chunk `roundup(roundup(n + 8, 16) + 8, page)`, so up to `n + 31` before
-/// the page rounding), rounded up to the largest size class quantum of macOS libmalloc and glibc
-/// for that size. macOS rounds to 16 B up to 1008 B,
-/// 512 B up to 32 KiB, 32 KiB up to 8 MiB and a 16 KiB page beyond; glibc rounds to 16 B on its
-/// heap and to a 4 KiB page when it maps a chunk. Not covered: jemalloc or mimalloc size
-/// classes, musl's mallocng, and glibc mapping chunks on a kernel with 64 KiB pages.
+/// the page rounding), rounded up to the size class quantum of the target's allocator for that
+/// size. macOS rounds to 16 B up to 1008 B, 512 B up to 32 KiB, 32 KiB up to 8 MiB and a 16 KiB
+/// page beyond. Elsewhere glibc is assumed: 16 B on its heap below 128 KiB, its lowest mmap
+/// threshold (it only rises), and a 4 KiB page from there, where it may map the chunk. macOS's
+/// 32 KiB quantum charged glibc's 64-69 KiB soak blocks ~1.45x their heap (thoth-ng-d9f). Not
+/// covered: jemalloc or mimalloc size classes, musl's mallocng, a lowered `M_MMAP_THRESHOLD`,
+/// and glibc mapping chunks on a kernel with 64 KiB pages.
 pub const fn allocated(n: usize) -> u64 {
     const KIB: usize = 1024;
     let quantum = match n {
         0 => return 0,
+        _ if !cfg!(target_os = "macos") => match n < 128 * KIB {
+            true => 16,
+            false => 4 * KIB,
+        },
         1..=1008 => 16,
         1009..=32768 => 512,
         32769..=8388608 => 32 * KIB,
