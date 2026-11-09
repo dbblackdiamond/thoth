@@ -655,34 +655,42 @@ impl SegmentIndexBuilder for VectorIndex {
         })
     }
 
-    /// Concatenates the inputs' lists when every input holds lists of the latest Codebook,
-    /// else leaves them to a rebuild (a Codebook installed since an input was built, or an
-    /// input whose stale lists a refresh has not reached). Before any Codebook a build writes
-    /// nothing, and so does the merge.
+    /// Concatenates the inputs' lists when every input holds lists of one Codebook, else leaves
+    /// them to a rebuild against the latest (inputs of mixed versions, or one without lists).
+    /// Lists of an older Codebook stay at it, so the merged entry is stale and a refresh
+    /// rebuilds it (R7): rebuilding them here held a worker share for minutes and halved
+    /// ingest's derive rate (thoth-ng-ea8). Before any Codebook a build writes nothing, and so
+    /// does the merge.
     fn merge(
         &self,
         segment: &SegmentBuild,
         inputs: &[MergeInput<'_>],
         out: &mut IndexOutput<'_>,
     ) -> Result<bool, IndexBuildError> {
-        let latest = self
-            .0
-            .latest()
-            .map_err(|e| IndexBuildError::Failed(e.to_string()))?;
-        let Some(cb) = latest else {
+        let failed = |e: VectorError| IndexBuildError::Failed(e.to_string());
+        if self.0.latest().map_err(failed)?.is_none() {
             return Ok(true);
-        };
-        let suffix = lists_suffix(cb.version());
-        let lists: Option<Vec<_>> = inputs
-            .iter()
-            .map(|i| match i.index.map(|x| &x.files[..]) {
-                Some([f]) if f.ends_with(&suffix) => Some((i.segment, f.as_str(), i.remap)),
-                _ => None,
+        }
+        let m = self.0.store.current();
+        let lists: Option<Vec<_>> = (inputs.iter())
+            .map(|i| {
+                let index = i.index.filter(|x| x.files.len() == 1)?;
+                Some((m.as_ref()?.codebook_of(index)?, index.files[0].as_str()))
             })
             .collect();
         let Some(lists) = lists else {
             return Ok(false);
         };
+        let Some(&(info, _)) = lists.first() else {
+            return Ok(false);
+        };
+        if lists.iter().any(|(c, _)| c.version != info.version) {
+            return Ok(false);
+        }
+        let cb = self.0.codebook_for(info).map_err(failed)?;
+        let lists: Vec<_> = (inputs.iter().zip(&lists))
+            .map(|(i, &(_, f))| (i.segment, f, i.remap))
+            .collect();
         build::merge(&self.0, &cb, segment, &lists, out)?;
         Ok(true)
     }
