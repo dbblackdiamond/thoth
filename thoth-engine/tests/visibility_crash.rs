@@ -599,11 +599,12 @@ fn the_shards_worker_reopens_after_a_step_fails_before_applying_vis() {
     );
 }
 
-/// Worker A publishes a generation and fails before applying `vis`; worker B, opened before,
-/// must not step from the manifest with `vis` behind it (later Puts would miss their
-/// predecessors): it reports `Behind`, and a reopened B catches up.
+/// Worker A publishes a generation and fails before applying `vis` (notes/41 #6). Neither A
+/// nor B, opened before, may step from the manifest with `vis` behind it: X2 would miss its
+/// predecessor X1, and deleting the key would leave X1 visible. Each step replays `vis`
+/// forward first, so both step on without a reopen.
 #[test]
-fn a_worker_refuses_to_step_past_another_workers_failed_apply() {
+fn live_workers_replay_a_failed_vis_apply_before_stepping_on() {
     let h = harness_with(search_config(64));
     let fault = Arc::new(FaultFs::new(unsynced_fs()));
     let shard = h.open(fault.clone());
@@ -613,12 +614,17 @@ fn a_worker_refuses_to_step_past_another_workers_failed_apply() {
     fault.fail_crash_point_at("visibility.published", 1);
     assert!(a.step(&shard).is_err() && !fault.crashed());
     append(&shard, "b", vec![doc("pk-x", "blue")]).unwrap();
-    let r = b.step(&shard);
-    assert!(matches!(r, Err(VisibilityError::Behind { .. })), "{r:?}");
-    let mut b = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
     while b.step(&shard).unwrap() != VisibilityStep::Idle {}
+    append(&shard, "c", vec![delete("pk-x")]).unwrap();
+    while a.step(&shard).unwrap() != VisibilityStep::Idle {}
     assert_eq!(
         shard.pin().manifest().derived_checkpoints.visibility_seq,
         shard.committed_seq()
     );
+    let view = shard.search_view();
+    let shown: Vec<DocKey> = put_keys(&shard)
+        .into_iter()
+        .filter(|k| view.is_current(*k).unwrap())
+        .collect();
+    assert!(shown.is_empty(), "a deleted key shows: {shown:?}");
 }

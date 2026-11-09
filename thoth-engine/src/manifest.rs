@@ -146,9 +146,13 @@ pub struct VisibilityState {
     pub direct: TombstoneSet,
     pub jobs: TombstoneSet,
     pub pending_jobs: Vec<PendingJob>,
+    /// Every job that ran, so a command re-appended after the dedupe window runs no more.
     pub completed_jobs: Vec<u64>,
     #[serde(default)]
     pub deferred: Vec<DeferredRun>,
+    /// The completed jobs that aborted, deleting nothing.
+    #[serde(default)]
+    pub aborted_jobs: Vec<u64>,
 }
 
 impl VisibilityState {
