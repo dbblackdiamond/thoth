@@ -138,9 +138,13 @@ impl Shuffle {
     }
 }
 
-/// Bytes training holds: the sample; k-means' centroids and their groups, per row its list,
-/// distance and place in the order by list, per list its start, and each thread's row; then,
-/// beside the coarse centroids, the PQ centroids and one subspace's rows of `sub_dims`.
+/// Sampled vectors read from the Segments at a time, as f32 before they join the sample.
+pub const READ_ROWS: usize = 1024;
+
+/// Bytes training holds: the sample and a read of [`READ_ROWS`] f32 rows; k-means' centroids
+/// and their groups, per row its list, distance and place in the order by list, per list its
+/// start, and each thread's row; then, beside the coarse centroids, the PQ centroids and one
+/// subspace's rows of `sub_dims`.
 pub fn training_bytes(
     rows: usize,
     dims: usize,
@@ -149,6 +153,7 @@ pub fn training_bytes(
     threads: usize,
 ) -> u64 {
     Rows::bytes(rows, dims)
+        + (4 * READ_ROWS.min(rows) * dims) as u64
         + Rows::bytes(rows, sub_dims)
         + (Coarse::bytes(nlist, dims)
             + 4 * PQ_CENTROIDS * dims
