@@ -15,7 +15,10 @@ use thoth_engine::search::{Filter, FilterValue, Query, Searcher};
 use thoth_engine::visibility::{
     submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
 };
-use thoth_format::{encode_payload, DocKey, PayloadEncoding, Put, RecordBody};
+use thoth_format::{
+    encode_payload, DeleteByFilter, DeleteDocKeys, DeleteJobDone, DocKey, PayloadEncoding, Put,
+    RecordBody,
+};
 
 /// Small steps, runs, chunks and blocks, so a few dozen mutations use every path.
 fn config() -> EngineConfig {
@@ -763,8 +766,20 @@ fn when_deleted_candidates_dominate_search_probes_on_or_says_it_is_incomplete() 
 
 #[test]
 fn coverage_between_two_upserts_of_one_step_excludes_exactly_the_covered_ones_predecessor() {
+    coverage_between_two_upserts(config().memory.query_bytes);
+}
+
+/// Review M8: no run fits a 1-byte exclusion cache, so every key reads the run files instead
+/// (`Excluded::TooLarge`), and each view answers as the cached ones above.
+#[test]
+fn runs_too_large_for_the_exclusion_cache_exclude_the_same_keys() {
+    coverage_between_two_upserts(1);
+}
+
+fn coverage_between_two_upserts(query_bytes: u64) {
     let mut c = config();
     c.visibility.step_records = 100;
+    c.memory.query_bytes = query_bytes;
     let h = harness_with(c);
     let shard = h.open_real();
     let searcher = Arc::new(searcher(&h, &shard));
@@ -776,14 +791,15 @@ fn coverage_between_two_upserts_of_one_step_excludes_exactly_the_covered_ones_pr
     let old = append(
         &t.shard,
         "old",
-        vec![doc("pk-a", "red"), doc("pk-b", "red")],
+        vec![doc("pk-a", "red"), doc("pk-b", "red"), doc("pk-c", "red")],
     )
     .unwrap();
     t.index();
     let new_a = append(&t.shard, "new-a", vec![doc("pk-a", "blue")]).unwrap();
     // Sealed, so the Segments can reach pk-a's upsert and not pk-b's.
     seal_now(&t.h, &t.shard);
-    let new_b = append(&t.shard, "new-b", vec![doc("pk-b", "blue")]).unwrap();
+    // pk-c's delete adds a direct run next to the deferred one.
+    let new_b = append(&t.shard, "new-b", vec![doc("pk-b", "blue"), delete("pk-c")]).unwrap();
     let mut w = t.worker();
     // One step consumes both upserts while no Segment covers either: one deferred run.
     run(&mut w, &t.shard);
@@ -972,6 +988,160 @@ fn client_batches_may_not_take_the_engines_op_id_prefix() {
     assert_eq!(t.search_all(), [t.key("pk-b")]);
 }
 
+/// Review notes/41 #5: Delete job records are the engine's. A client Batch carrying one is
+/// refused whatever its Op id, so it can neither delete arbitrary DocKeys, complete a job, nor
+/// set a snapshot cut past its own Seq; nothing of it reaches the log.
+#[test]
+fn client_batches_may_not_append_delete_job_records() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    let a = t.key("pk-a");
+    let committed = t.shard.committed_seq();
+    for (what, record) in [
+        (
+            "DeleteByFilter",
+            RecordBody::DeleteByFilter(DeleteByFilter {
+                job_id: 1,
+                snapshot_cut: u64::MAX,
+                schema: vec![0x81, 0x01],
+                predicate: vec![],
+            }),
+        ),
+        (
+            "DeleteDocKeys",
+            RecordBody::DeleteDocKeys(DeleteDocKeys {
+                job_id: 1,
+                chunk_id: 0,
+                doc_keys: vec![a],
+                pks: vec![b"pk-a".to_vec()],
+            }),
+        ),
+        (
+            "DeleteJobDone",
+            RecordBody::DeleteJobDone(DeleteJobDone {
+                job_id: 1,
+                resolved_count: 1,
+                outcome_digest: [0; 32],
+            }),
+        ),
+    ] {
+        let r = append(&t.shard, what, vec![doc("pk-b", "blue"), record]);
+        assert!(matches!(r, Err(AppendError::EngineRecord)), "{what}: {r:?}");
+    }
+    assert_eq!(t.shard.committed_seq(), committed);
+    assert_eq!(t.key("pk-a"), a);
+}
+
+/// Appends `record` under a reserved Op id, as only the engine can: a test-only door.
+fn forge(shard: &Shard, name: &str, record: RecordBody) {
+    let op = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
+    block_on(shard.append_batch_unvalidated(op, vec![record])).unwrap();
+}
+
+fn chunk(job_id: u64, chunk_id: u32, key: DocKey, pk: &str) -> RecordBody {
+    RecordBody::DeleteDocKeys(DeleteDocKeys {
+        job_id,
+        chunk_id,
+        doc_keys: vec![key],
+        pks: vec![pk.as_bytes().to_vec()],
+    })
+}
+
+/// Review M1 (V5): a chunk whose id is not the job's next, a repeat or one out of order, adds
+/// nothing to the job.
+#[test]
+fn a_chunk_out_of_order_adds_nothing_to_its_job() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    let b = t.key("pk-b");
+    t.submit(1, &red());
+    while !matches!(
+        w.step(&t.shard).unwrap(),
+        VisibilityStep::Resolved { job_id: 1, .. }
+    ) {}
+    forge(&t.shard, "again", chunk(1, 0, b, "pk-b"));
+    forge(&t.shard, "ahead", chunk(1, 5, b, "pk-b"));
+    t.finish(&mut w);
+    assert_eq!(t.shard.pin().manifest().visibility.completed_jobs, [1]);
+    assert_eq!(t.search_all(), [b], "only pk-a was the job's");
+}
+
+/// Review M1 (V6): a chunk the step consumes after its job's `DeleteJobDone` adds nothing,
+/// even with the next chunk id.
+#[test]
+fn a_chunk_after_its_jobs_done_in_one_step_adds_nothing() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    let b = t.key("pk-b");
+    t.submit(1, &red());
+    while !matches!(
+        w.step(&t.shard).unwrap(),
+        VisibilityStep::Resolving { job_id: 1 }
+    ) {}
+    let next = t.shard.pin().manifest().visibility.pending_jobs[0].chunks;
+    forge(&t.shard, "late", chunk(1, next, b, "pk-b"));
+    // The Done and the chunk fit one step.
+    let committed = t.shard.committed_seq();
+    assert_eq!(
+        w.step(&t.shard).unwrap(),
+        VisibilityStep::Applied { through: committed }
+    );
+    t.finish(&mut w);
+    assert_eq!(t.shard.pin().manifest().visibility.completed_jobs, [1]);
+    assert_eq!(t.search_all(), [b], "only pk-a was the job's");
+}
+
+/// Review notes/41 #4: a job whose resolution fails for another reason than decoding (here a
+/// failed read) is not aborted: the step fails, the job stays pending, and a later step
+/// resolves it. An abort would turn a passing I/O error into a delete that never happens.
+#[test]
+fn a_job_whose_resolution_fails_stays_pending_and_completes_on_a_later_step() {
+    use thoth_engine::fs::{FaultFs, OpKind};
+    let h = harness_with(config());
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let shard = h.open(fault.clone());
+    append(&shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    seal_now(&h, &shard);
+    block_on(submit_delete_job(&shard, &h.config, 1, &red())).unwrap();
+    let mut w = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    while shard.pin().manifest().derived_checkpoints.visibility_seq < shard.committed_seq() {
+        w.step(&shard).unwrap();
+    }
+    fault.fail_at(OpKind::ReadAt, fault.op_count(OpKind::ReadAt) + 1);
+    assert!(w.step(&shard).is_err());
+    let v = shard.pin().manifest().visibility.clone();
+    assert_eq!(v.pending_jobs.len(), 1);
+    assert!(v.completed_jobs.is_empty());
+    run(&mut w, &shard);
+    let v = shard.pin().manifest().visibility.clone();
+    assert_eq!((v.completed_jobs, v.aborted_jobs), (vec![1], vec![]));
+    assert!(shard.get(b"pk-a").unwrap().is_none());
+    assert!(shard.get(b"pk-b").unwrap().is_some());
+}
+
+/// Review M6: `completed_jobs` keeps every job id a Shard ran, in every manifest, at most 9
+/// CBOR bytes each (VG1).
+#[test]
+fn each_completed_job_costs_the_manifest_at_most_nine_bytes() {
+    let size = |n: u64| {
+        let v = thoth_engine::manifest::VisibilityState {
+            completed_jobs: (0..n).map(|i| u64::MAX - i).collect(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        ciborium::into_writer(&v, &mut out).unwrap();
+        out.len()
+    };
+    // Plus the array's own length prefix, which grows by up to 8 bytes.
+    assert!(size(10_000) - size(0) <= 9 * 10_000 + 8);
+}
+
 /// Review M2: the cut is the Seq just before the command, so a retry after other commits is
 /// the same Batch and returns the first Ack; another filter under the job id is a conflict.
 #[test]
@@ -1012,6 +1182,8 @@ fn a_job_whose_predicate_no_longer_decodes_aborts_and_the_next_job_runs() {
         "{steps:?}"
     );
     assert_eq!(t.search_all(), [t.key("pk-b")], "job 1 deleted nothing");
+    let v = t.shard.pin().manifest().visibility.clone();
+    assert_eq!((v.completed_jobs, v.aborted_jobs), (vec![1, 2], vec![1]));
 }
 
 /// pk-a X1 (red) is consumed; a Delete job on red is submitted, then X2 (blue) supersedes X1,

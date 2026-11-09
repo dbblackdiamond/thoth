@@ -61,10 +61,6 @@ pub enum VisibilityError {
     Job { job_id: u64, reason: String },
     #[error("the worker belongs to another Shard")]
     OtherShard,
-    /// Another worker of the Shard published a generation and failed before applying `vis`:
-    /// reopen this worker, whose `recover` replays it forward.
-    #[error("the visibility directory is applied through Seq {applied}, behind the manifest's visibility_seq {visibility_seq}; reopen the worker")]
-    Behind { applied: u64, visibility_seq: u64 },
 }
 
 impl VisibilityError {
@@ -545,13 +541,9 @@ impl VisibilityWorker {
         let listed = m.visibility.files().map(|r| r.run_id).max().unwrap_or(0);
         self.next_run = self.next_run.max(listed + 1);
         let from = m.derived_checkpoints.visibility_seq;
-        let applied = vis_applied(shared)?;
-        if applied < from {
-            return Err(VisibilityError::Behind {
-                applied,
-                visibility_seq: from,
-            });
-        }
+        // A failed `vis` apply, this worker's or another's, left it behind the generation:
+        // stepping on would look predecessors up in stale state.
+        self.recover(shared, from)?;
         let coverage = m.segment_coverage();
         let committed = shared.committed_seq();
         self.job_waited = false;
@@ -774,8 +766,9 @@ impl VisibilityWorker {
                 .position(|j| j.job_id == id)
                 .expect("done only of pending jobs");
             let job = v.pending_jobs.remove(i);
-            if !aborted {
-                v.jobs.runs.extend(job.runs);
+            match aborted {
+                true => v.aborted_jobs.push(id),
+                false => v.jobs.runs.extend(job.runs),
             }
             v.completed_jobs.push(id);
         }

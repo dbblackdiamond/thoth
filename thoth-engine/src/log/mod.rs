@@ -138,6 +138,10 @@ pub enum AppendError {
     /// Op ids starting with [`RESERVED_OP_ID_PREFIX`] are the engine's own.
     #[error("op ids starting with the reserved prefix are the engine's")]
     ReservedOpId,
+    /// `DeleteByFilter`, `DeleteDocKeys` and `DeleteJobDone` are the engine's own records:
+    /// a forged one could delete any DocKey or set any snapshot cut.
+    #[error("Delete job records are the engine's, appended under its reserved Op ids")]
+    EngineRecord,
     /// The writer failed (a failed sync is fatal) or the Operation directory failed. The Batch
     /// may or may not be durable: reopen the Shard and retry with the same Op id.
     #[error("canonical log failed: {0}")]
@@ -561,7 +565,8 @@ fn prepare(
             }
             RecordBody::Put(p) => pk_writes.push((i, p.pk.clone(), true)),
             RecordBody::DeleteById { pk } => pk_writes.push((i, pk.clone(), false)),
-            _ => job_writes.extend(pk::JobWrite::of(&body).filter(|_| engine)),
+            _ if !engine => return Err(AppendError::EngineRecord),
+            _ => job_writes.extend(pk::JobWrite::of(&body)),
         }
         let before = frames.len();
         LogRecord { seq: 0, body }
@@ -861,9 +866,9 @@ impl Shard {
     /// same content inside the retention window returns the recorded outcome without appending;
     /// a retry while the first attempt is in flight waits for it.
     ///
-    /// Any record but the `BatchStart`/`BatchCommit` framing is accepted, including the engine's
-    /// own Delete job records (`DeleteDocKeys`, `DeleteJobDone`): the delete worker (ds2.8)
-    /// appends them through this same path. Gating client batches is the caller's job.
+    /// Puts and DeleteByIds only: the framing is the log's, and Delete job records
+    /// (`DeleteByFilter`, `DeleteDocKeys`, `DeleteJobDone`) are the engine's, appended under
+    /// [`RESERVED_OP_ID_PREFIX`] (`submit_delete_job` and the visibility worker).
     pub async fn append_batch(
         &self,
         op_id: Vec<u8>,
