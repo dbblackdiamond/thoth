@@ -1,0 +1,12 @@
+# The soak on real embeddings and text (thoth-ng-f93): Cohere's Wikipedia 2023-11
+# embed-multilingual-v3 (1024 dims, unit norm), as `scripts/fetch-cohere-wiki.py` writes it.
+# Document i is base.fbin row i (in every version) with corpus.jsonl line i's title and text;
+# queries are the held-out queries.fbin rows and queries.jsonl titles. 10M documents need the
+# first 10M rows (41 GB, the script's default) and lines. Point `dir` at your copy. Omitted fields
+# take the defaults (README.md); payload_bytes, vector_latent_dims, vocab_size and zipf_s go
+# unused.
+docs: 10000000
+settle_timeout: 1h
+real:
+  dir: /home/bertrand/datasets/cohere-wiki-v3
+  text: true
