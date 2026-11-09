@@ -244,10 +244,29 @@ impl SearchView {
         keys: Vec<DocKey>,
         f: impl Fn(DocKey, Option<Revision>) -> R + Send + Sync + 'static,
     ) -> Vec<Result<R, LogError>> {
+        self.read_each(keys, Shared::read_frame_in, f)
+    }
+
+    /// As [`Self::read_frames`], caching nothing it reads: a training sample's Puts.
+    pub(crate) fn read_samples<R: Send + 'static>(
+        &self,
+        keys: Vec<DocKey>,
+        f: impl Fn(DocKey, Option<Revision>) -> R + Send + Sync + 'static,
+    ) -> Vec<Result<R, LogError>> {
+        self.read_each(keys, Shared::read_sample_in, f)
+    }
+
+    fn read_each<R: Send + 'static>(
+        &self,
+        keys: Vec<DocKey>,
+        read: fn(&Shared, &Manifest, DocKey) -> Result<Option<Revision>, LogError>,
+        f: impl Fn(DocKey, Option<Revision>) -> R + Send + Sync + 'static,
+    ) -> Vec<Result<R, LogError>> {
         let (shared, manifest) = (Arc::clone(&self.shared), Arc::clone(self.pin.manifest()));
-        self.shared.engine.readers.map(keys, move |&key| {
-            Ok(f(key, shared.read_frame_in(&manifest, key)?))
-        })
+        self.shared
+            .engine
+            .readers
+            .map(keys, move |&key| Ok(f(key, read(&shared, &manifest, key)?)))
     }
 
     /// As [`Self::read_frames`], each key's inline vector of `field_id` mapped by `f`: all
