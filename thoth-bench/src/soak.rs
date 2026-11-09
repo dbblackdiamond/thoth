@@ -1,7 +1,7 @@
-//! The `soak` gate workload (ADR-0001): Zipfian text and vectors of low intrinsic dimension
-//! ingested into `shards` Shards of one Engine by concurrent writers, which also rewrite their
-//! own earlier Batches (new versions, deletes, revivals) and periodically delete one of them with
-//! a Delete job (`cohort == b`). Meanwhile readers `get` random documents, and searchers run BM25, ANN,
+//! The `soak` gate workload (ADR-0001): Zipfian text and vectors of low intrinsic dimension (or
+//! real embeddings and text, [`RealSet`]) ingested into `shards` Shards of one Engine by
+//! concurrent writers, which also rewrite their own earlier Batches (new versions, deletes,
+//! revivals) and periodically delete one of them with a Delete job (`cohort == b`). Meanwhile readers `get` random documents, and searchers run BM25, ANN,
 //! hybrid and filter queries. Every read and every search hit is checked against a reference
 //! model; each tick appends one CSV row and one [`Sample`] the pass criteria judge. After the run,
 //! the ANN recall@10 is measured against exact neighbours.
@@ -10,7 +10,8 @@ use crate::usage::{usage, CountingFs, FsIo, Usage, GROUPS, KINDS};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -72,6 +73,19 @@ pub struct SoakConfig {
     #[serde(with = "humantime_serde")]
     pub settle_timeout: Duration,
     pub criteria: Criteria,
+    /// Real data instead of generated vectors (and text); `None` generates them.
+    pub real: Option<RealConfig>,
+}
+
+/// Where the real data is (thoth-ng-f93): `scripts/fetch-cohere-wiki.py`'s output directory.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealConfig {
+    /// Holds `base.fbin` and `queries.fbin`, and with `text` `corpus.jsonl` and `queries.jsonl`.
+    pub dir: PathBuf,
+    /// Document text from `corpus.jsonl` and text queries from `queries.jsonl`; else generated.
+    #[serde(default)]
+    pub text: bool,
 }
 
 /// Limits of the pass criteria besides the zero-tolerance ones.
@@ -139,6 +153,7 @@ impl Default for SoakConfig {
             tick_interval: Duration::from_secs(1),
             settle_timeout: Duration::from_secs(120),
             criteria: Criteria::default(),
+            real: None,
         }
     }
 }
@@ -525,6 +540,165 @@ pub fn recall(found: &[Vec<u64>], truth: &[Vec<u64>]) -> f64 {
     hits as f64 / truth.iter().map(Vec::len).sum::<usize>().max(1) as f64
 }
 
+/// The real data a soak runs on (thoth-ng-f93), checked when opened: document `i`'s vector is
+/// `base.fbin` row `i` in every version (a rewrite keeps its document's row), search and recall
+/// queries are `queries.fbin`'s held-out rows; with text, document `i`'s text is `corpus.jsonl`
+/// line `i`'s title and text, and text queries are `queries.jsonl`'s titles.
+pub struct RealSet {
+    pub vectors: crate::ann::workload::Real,
+    corpus: Option<Corpus>,
+}
+
+struct Corpus {
+    file: std::fs::File,
+    /// Where each line of the first `docs` starts, and where the last of them ends.
+    lines: Vec<u64>,
+    titles: Vec<String>,
+}
+
+/// A `corpus.jsonl` or `queries.jsonl` line; its other fields (`_id`, `url`) are ignored.
+#[derive(Deserialize)]
+struct Row {
+    title: String,
+    text: String,
+}
+
+/// Longest line read, so a corrupt file cannot make one read allocate without bound.
+const MAX_LINE_BYTES: usize = 1 << 20;
+
+impl RealSet {
+    /// Opens `c.dir` for `docs` documents of `dims`-dim vectors; any shortfall is an error.
+    pub fn open(c: &RealConfig, docs: u64, dims: usize) -> Result<Self, String> {
+        let at = |f: &str| c.dir.join(f);
+        let vectors = crate::ann::workload::Real::open(&c.dir)
+            .map_err(|e| format!("{}: {e}", c.dir.display()))?;
+        let (base, queries) = (&vectors.base, &vectors.queries);
+        if base.dims() != dims || queries.dims() != dims {
+            return Err(format!(
+                "{}: base.fbin has {} dims and queries.fbin {}, vector_dims is {dims}: set \
+                 vector_dims to the files'",
+                c.dir.display(),
+                base.dims(),
+                queries.dims()
+            ));
+        }
+        if (base.rows() as u64) < docs || queries.rows() < RECALL_QUERIES {
+            return Err(format!(
+                "{}: base.fbin has {} rows for {docs} docs (a rewrite keeps its row, so docs \
+                 rows suffice) and queries.fbin {} of the {RECALL_QUERIES} the recall needs",
+                c.dir.display(),
+                base.rows(),
+                queries.rows()
+            ));
+        }
+        if let Some(i) =
+            (0..queries.rows()).find(|&i| queries.row(i).iter().any(|x| !x.is_finite()))
+        {
+            return Err(format!(
+                "{}: query {i} is not finite",
+                at("queries.fbin").display()
+            ));
+        }
+        let corpus = c
+            .text
+            .then(|| Corpus::open(&at("corpus.jsonl"), &at("queries.jsonl"), docs));
+        Ok(Self {
+            vectors,
+            corpus: corpus.transpose()?,
+        })
+    }
+
+    pub fn vector(&self, doc: u64) -> &[f32] {
+        self.vectors.base.row(doc as usize)
+    }
+
+    /// Query `i` modulo the queries.
+    pub fn query(&self, i: u64) -> &[f32] {
+        let q = &self.vectors.queries;
+        q.row((i % q.rows() as u64) as usize)
+    }
+
+    /// Document `doc`'s text, title first; `None` without text.
+    pub fn text(&self, doc: u64) -> Option<Result<String, String>> {
+        let c = self.corpus.as_ref()?;
+        let (from, to) = (c.lines[doc as usize], c.lines[doc as usize + 1]);
+        let mut line = vec![0; (to - from) as usize];
+        let row = (c
+            .file
+            .read_exact_at(&mut line, from)
+            .map_err(|e| e.to_string()))
+        .and_then(|()| serde_json::from_slice::<Row>(&line).map_err(|e| e.to_string()));
+        Some(
+            row.map(|r| format!("{}\n{}", r.title, r.text))
+                .map_err(|e| format!("corpus.jsonl line {}: {e}", doc + 1)),
+        )
+    }
+
+    /// Text query `i` modulo the queries' titles; `None` without text.
+    pub fn query_text(&self, i: u64) -> Option<&str> {
+        let t = &self.corpus.as_ref()?.titles;
+        Some(&t[(i % t.len() as u64) as usize])
+    }
+}
+
+impl Corpus {
+    /// Indexes the first `docs` lines of `corpus` (parsed when read) and reads every title of
+    /// `queries`.
+    fn open(corpus: &Path, queries: &Path, docs: u64) -> Result<Self, String> {
+        use std::io::BufRead;
+        let err = |p: &Path, e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
+        let lines_of = |p: &Path, n: u64, each: &mut dyn FnMut(&[u8]) -> Result<(), String>| {
+            let f = std::fs::File::open(p).map_err(|e| err(p, &e))?;
+            let mut r = std::io::BufReader::with_capacity(1 << 20, f);
+            let (mut line, mut count) = (Vec::new(), 0);
+            while count < n {
+                line.clear();
+                // Bounded: a line past the limit is an error, whatever its length.
+                let read = std::io::Read::take(&mut r, MAX_LINE_BYTES as u64 + 1)
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| err(p, &e))?;
+                if read == 0 {
+                    break;
+                }
+                if line.len() > MAX_LINE_BYTES {
+                    return Err(err(
+                        p,
+                        &format!("line {} is over {MAX_LINE_BYTES} bytes", count + 1),
+                    ));
+                }
+                each(&line).map_err(|e| err(p, &format!("line {}: {e}", count + 1)))?;
+                count += 1;
+            }
+            Ok(count)
+        };
+        let mut lines = vec![0u64];
+        let n = lines_of(corpus, docs, &mut |l| {
+            lines.push(lines.last().unwrap() + l.len() as u64);
+            Ok(())
+        })?;
+        if n < docs {
+            return Err(err(corpus, &format!("{n} lines for {docs} docs")));
+        }
+        let mut titles = Vec::new();
+        lines_of(queries, u64::MAX, &mut |l| {
+            let r: Row = serde_json::from_slice(l).map_err(|e| e.to_string())?;
+            // A blank title would be an empty text query.
+            if !r.title.trim().is_empty() {
+                titles.push(r.title);
+            }
+            Ok(())
+        })?;
+        if titles.is_empty() {
+            return Err(err(queries, &"no titles"));
+        }
+        Ok(Self {
+            file: std::fs::File::open(corpus).map_err(|e| err(corpus, &e))?,
+            lines,
+            titles,
+        })
+    }
+}
+
 /// Bytes of the files under `dir`, through the OS (0 for an in-memory Fs).
 fn dir_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -553,7 +727,7 @@ fn ram_bytes() -> u64 {
 }
 
 /// Resident bytes of this process: the physical footprint on macOS (whose RSS counts freed
-/// allocations the OS has not reclaimed), `VmRSS` on Linux, else `ps`.
+/// allocations the OS has not reclaimed), `RssAnon` + `RssShmem` on Linux, else `ps`.
 pub fn resident_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -569,11 +743,14 @@ pub fn resident_bytes() -> Option<u64> {
     }
     #[cfg(target_os = "linux")]
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        let kib = status
-            .lines()
-            .find_map(|l| l.strip_prefix("VmRSS:"))
-            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
-        if let Some(kib) = kib {
+        let kib = |key: &str| {
+            (status.lines().find_map(|l| l.strip_prefix(key)))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        };
+        // Less mapped files' pages, which VmRSS counts: page cache, as macOS's footprint leaves
+        // them out. The engine maps no files; the real-data soak maps base.fbin (thoth-ng-f93).
+        let anon = kib("RssAnon:").zip(kib("RssShmem:")).map(|(a, s)| a + s);
+        if let Some(kib) = anon.or_else(|| kib("VmRSS:")) {
             return Some(kib * 1024);
         }
     }
@@ -685,6 +862,7 @@ struct Soak<'a> {
     c: &'a SoakConfig,
     engine: &'a EngineConfig,
     data: Dataset,
+    real: Option<RealSet>,
     rigs: Vec<ShardRig>,
     state: Vec<AtomicU64>,
     next_batch: AtomicU64,
@@ -718,43 +896,53 @@ impl Soak<'_> {
         &self.state[doc as usize]
     }
 
-    /// Deterministic content of `version` of `doc`: (payload, vector).
-    fn content(&self, doc: u64, version: u64) -> (Vec<u8>, Vec<f32>) {
+    /// Deterministic payload of `version` of `doc`.
+    fn payload(&self, doc: u64, version: u64) -> Result<Vec<u8>, String> {
         let mut x = self.c.seed ^ doc.wrapping_mul(0xA24B_AED4_963E_E407) ^ version << 48;
-        let body = self.data.text(&mut x, self.c.payload_bytes);
-        let payload = encode_payload(&[
+        let body = match self.real.as_ref().and_then(|r| r.text(doc)) {
+            Some(text) => text?,
+            None => self.data.text(&mut x, self.c.payload_bytes),
+        };
+        Ok(encode_payload(&[
             (BODY, ciborium::Value::Text(body)),
             (
                 COHORT,
                 ciborium::Value::Integer((doc / self.c.batch_docs).into()),
             ),
             (VERSION, ciborium::Value::Integer(version.into())),
-        ]);
-        (payload, self.vector(doc, version))
+        ]))
     }
 
     /// The vector of `version` of `doc`, drawn apart from its text so recall regenerates it
     /// alone.
     fn vector(&self, doc: u64, version: u64) -> Vec<f32> {
+        if let Some(r) = &self.real {
+            return r.vector(doc).to_vec();
+        }
         let x = self.c.seed ^ doc.wrapping_mul(0xA24B_AED4_963E_E407) ^ version << 48;
         self.data.vector(&mut (x ^ 0x5EC7_5EC7))
     }
 
-    fn put(&self, doc: u64, version: u64) -> RecordBody {
-        let (payload, values) = self.content(doc, version);
-        RecordBody::Put(Put {
+    fn put(&self, doc: u64, version: u64) -> Result<RecordBody, String> {
+        let values = self.vector(doc, version);
+        // The real files are untrusted: a NaN would poison every distance to it.
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(format!("base.fbin row {doc} is not finite"));
+        }
+        Ok(RecordBody::Put(Put {
             pk: pk(doc),
             vectors: vec![InlineVector::f32(VECTOR_FIELD, values)],
             payload_encoding: PayloadEncoding::Cbor,
-            payload,
-        })
+            payload: self.payload(doc, version)?,
+        }))
     }
 
-    fn matches(&self, doc: u64, version: u64, r: &Revision) -> bool {
-        let (payload, values) = self.content(doc, version);
+    /// Whether `r` is `version` of `doc`, its vector included if `vector`.
+    fn matches(&self, doc: u64, version: u64, r: &Revision, vector: bool) -> bool {
         r.pk == pk(doc)
-            && r.payload == payload
-            && r.vectors == [InlineVector::f32(VECTOR_FIELD, values)]
+            && self.payload(doc, version).is_ok_and(|p| r.payload == p)
+            && (!vector
+                || r.vectors == [InlineVector::f32(VECTOR_FIELD, self.vector(doc, version))])
     }
 
     fn get(&self, doc: u64) -> Result<Option<Revision>, String> {
@@ -764,8 +952,9 @@ impl Soak<'_> {
             .map_err(|e| format!("get doc {doc}: {e}"))
     }
 
-    /// Checks a read of `doc` against its settled `state`, counting what is wrong.
-    fn verify_get(&self, doc: u64, state: u64, got: Option<Revision>) {
+    /// Checks a read of `doc` against its settled `state`, counting what is wrong; its vector
+    /// too if `vector`.
+    fn verify_get(&self, doc: u64, state: u64, got: Option<Revision>, vector: bool) {
         let n = &self.n;
         add(&n.gets, 1);
         let v = version(state);
@@ -773,8 +962,8 @@ impl Soak<'_> {
             (None, true) => return,
             (None, false) => &n.misses,
             (Some(_), true) => &n.resurrected,
-            (Some(r), false) if self.matches(doc, v, &r) => return,
-            (Some(r), false) if (1..v).any(|old| self.matches(doc, old, &r)) => &n.stale,
+            (Some(r), false) if self.matches(doc, v, &r, vector) => return,
+            (Some(r), false) if (1..v).any(|old| self.matches(doc, old, &r, vector)) => &n.stale,
             (Some(_), false) => &n.mismatches,
         };
         add(counter, 1);
@@ -836,11 +1025,15 @@ impl Soak<'_> {
             top_k: self.c.search_top_k,
             ..Query::default()
         };
+        // A real query's title and vector are of the same query: `x` picks both.
         let text = |x: &mut u64| TextQuery {
-            text: (0..1 + *x % 3)
-                .map(|_| self.data.word(x))
-                .collect::<Vec<_>>()
-                .join(" "),
+            text: match self.real.as_ref().and_then(|r| r.query_text(*x)) {
+                Some(title) => title.to_string(),
+                None => (0..1 + *x % 3)
+                    .map(|_| self.data.word(x))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            },
             fields: vec![FieldBoost {
                 field_id: BODY,
                 boost: 1.0,
@@ -848,7 +1041,10 @@ impl Soak<'_> {
         };
         let vector = |x: &mut u64| VectorQuery {
             index: rig.index.clone(),
-            vector: self.data.vector(x),
+            vector: match &self.real {
+                Some(r) => r.query(*x).to_vec(),
+                None => self.data.vector(x),
+            },
         };
         match kind % 4 {
             0 => q.text = Some(text(x)),
@@ -939,7 +1135,10 @@ impl Soak<'_> {
                 break;
             }
             let rig = self.rig_of(b);
-            let batch = self.docs_of(b).map(|d| self.put(d, 1)).collect();
+            let batch = self
+                .docs_of(b)
+                .map(|d| self.put(d, 1))
+                .collect::<Result<_, _>>()?;
             let ack = self.append(t, &rt, rig, format!("b{b}"), batch)?;
             rig.batches.lock().unwrap().insert(ack.first_seq, b);
             for (i, d) in self.docs_of(b).enumerate() {
@@ -964,7 +1163,7 @@ impl Soak<'_> {
                         batch.push(RecordBody::DeleteById { pk: pk(d) });
                         (version(s), DELETED)
                     } else {
-                        batch.push(self.put(d, version(s) + 1));
+                        batch.push(self.put(d, version(s) + 1)?);
                         (version(s) + 1, 0)
                     };
                     self.state(d).store(s | IN_FLIGHT, Ordering::Release);
@@ -1034,7 +1233,9 @@ impl Soak<'_> {
             if self.state(doc).load(Ordering::Acquire) != before {
                 continue; // rewritten during the read: either answer is allowed
             }
-            self.verify_get(doc, before, got);
+            // A real vector is a random read of base.fbin, more I/O than the get's own: the
+            // readers judge the payload (its version included) and the final pass the vector.
+            self.verify_get(doc, before, got, self.real.is_none());
         }
         Ok(())
     }
@@ -1162,8 +1363,11 @@ impl Soak<'_> {
     fn recall_at_10(&self) -> Result<(f64, f64), String> {
         const K: usize = 10;
         let mut x = self.c.seed ^ 0x2EC4_11A7;
-        let queries: Vec<Vec<f32>> = (0..RECALL_QUERIES)
-            .map(|_| self.data.vector(&mut x))
+        let queries: Vec<Vec<f32>> = (0..RECALL_QUERIES as u64)
+            .map(|i| match &self.real {
+                Some(r) => r.query(i).to_vec(),
+                None => self.data.vector(&mut x),
+            })
             .collect();
         let rigs: Vec<&ShardRig> = (self.rigs.iter())
             .filter(|r| r.trained.load(Ordering::Relaxed))
@@ -1504,6 +1708,9 @@ pub fn run(
         c.vector_dims,
         c.vector_latent_dims,
     );
+    let real = (c.real.as_ref())
+        .map(|r| RealSet::open(r, c.docs, c.vector_dims))
+        .transpose()?;
     let baseline = resident_bytes().unwrap_or(0);
     let row0: Vec<String> = csv_header()
         .split(',')
@@ -1563,6 +1770,7 @@ pub fn run(
         c,
         engine: &engine,
         data,
+        real,
         rigs,
         state,
         next_batch: AtomicU64::new(0),
@@ -1704,7 +1912,7 @@ pub fn run(
                         return Ok(());
                     }
                     let st = s.state(d).load(Ordering::Acquire);
-                    s.verify_get(d, st, s.get(d)?);
+                    s.verify_get(d, st, s.get(d)?, true);
                 })
             })
             .collect();

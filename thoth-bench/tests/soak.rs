@@ -3,7 +3,8 @@
 //! and on two sharing an Engine, and every tick reports the gate's columns.
 use std::sync::Arc;
 use std::time::Duration;
-use thoth_bench::soak::{run, Report, SoakConfig};
+use thoth_bench::dataset::Dataset;
+use thoth_bench::soak::{run, RealConfig, RealSet, Report, SoakConfig};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::RealFs;
 use thoth_engine::telemetry::Telemetry;
@@ -28,13 +29,18 @@ fn small_engine() -> EngineConfig {
 }
 
 fn soak(shards: u32) -> (Report, String) {
+    soak_with(shards, "")
+}
+
+/// The small soak, with `extra` YAML appended.
+fn soak_with(shards: u32, extra: &str) -> (Report, String) {
     let dir = tempfile::tempdir().unwrap();
     // 2 of 8 lists probed over ~1000 documents measured recall@10 0.92 to 0.94.
     let workload = SoakConfig::from_yaml(&format!(
         "docs: 1200\nbatch_docs: 10\npayload_bytes: 200\nvector_dims: 16\nvector_latent_dims: 4\n\
          vocab_size: 500\nshards: {shards}\ningest_threads: 4\nget_threads: 2\nsearch_threads: 2\n\
          rewrite_every: 2\ndelete_every: 5\nfinal_search_checks: 200\ntick_interval: 20ms\n\
-         settle_timeout: 30s\ncriteria:\n  min_recall_at_10: 0.8\n"
+         settle_timeout: 30s\ncriteria:\n  min_recall_at_10: 0.8\n{extra}"
     ))
     .unwrap();
     let telemetry = Telemetry::new();
@@ -165,4 +171,106 @@ fn a_soak_config_rejects_unknown_fields_and_zero_sizes() {
         c.criteria.max_slope_fraction, 0.05,
         "the rest keep defaults"
     );
+}
+
+fn fbin(path: &std::path::Path, rows: &[Vec<f32>]) {
+    let mut b = Vec::new();
+    b.extend((rows.len() as u32).to_le_bytes());
+    b.extend((rows[0].len() as u32).to_le_bytes());
+    b.extend(rows.iter().flatten().flat_map(|x| x.to_le_bytes()));
+    std::fs::write(path, b).unwrap();
+}
+
+/// `scripts/fetch-cohere-wiki.py`'s layout for 1200 documents of 16 dims and 100 queries, drawn
+/// from a distribution unlike the soak's own (other seed and latent dims).
+fn real_fixture() -> (tempfile::TempDir, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let data = Dataset::new(7, 300, 1.0, 16, 3);
+    let mut x = 99u64;
+    let base: Vec<Vec<f32>> = (0..1200).map(|_| data.vector(&mut x)).collect();
+    let queries: Vec<Vec<f32>> = (0..100).map(|_| data.vector(&mut x)).collect();
+    fbin(&dir.path().join("base.fbin"), &base);
+    fbin(&dir.path().join("queries.fbin"), &queries);
+    let line = |i: usize, x: &mut u64| {
+        format!(
+            "{{\"_id\": \"{i}\", \"url\": \"u\", \"title\": \"t{i} \\\"q\\\" é\", \"text\": \"{}\"}}\n",
+            data.text(x, 120)
+        )
+    };
+    let corpus: String = (0..1200).map(|i| line(i, &mut x)).collect();
+    std::fs::write(dir.path().join("corpus.jsonl"), corpus).unwrap();
+    let qs: String = (0..10).map(|i| line(i, &mut x)).collect();
+    std::fs::write(dir.path().join("queries.jsonl"), qs).unwrap();
+    (dir, base, queries)
+}
+
+#[test]
+fn a_real_data_soak_takes_vectors_queries_and_text_from_the_files() {
+    let (dir, base, queries) = real_fixture();
+    let c = RealConfig {
+        dir: dir.path().into(),
+        text: true,
+    };
+    let real = RealSet::open(&c, 1200, 16).unwrap();
+    assert_eq!(real.vector(5), &base[5][..]);
+    assert_eq!(real.query(103), &queries[3][..], "queries wrap around");
+    let text = real.text(7).unwrap().unwrap();
+    assert!(text.starts_with("t7 \"q\" é\nw"), "{text}");
+    assert_eq!(real.query_text(12), Some("t2 \"q\" é"));
+    let off = RealSet::open(
+        &RealConfig {
+            text: false,
+            ..c.clone()
+        },
+        1200,
+        16,
+    )
+    .unwrap();
+    assert!(off.text(7).is_none() && off.query_text(0).is_none());
+
+    // The run's every read is checked against those rows and lines, the final pass's vectors too.
+    let yaml = format!("real:\n  dir: {}\n  text: true\n", dir.path().display());
+    let (report, _) = soak_with(1, &yaml);
+    check(&report);
+}
+
+#[test]
+fn real_data_that_does_not_fit_the_soak_is_an_error() {
+    let (dir, _, _) = real_fixture();
+    let c = RealConfig {
+        dir: dir.path().into(),
+        text: true,
+    };
+    let err = |docs, dims| RealSet::open(&c, docs, dims).err().unwrap();
+    assert!(err(1200, 8).contains("16 dims"), "{}", err(1200, 8));
+    assert!(err(1201, 16).contains("1200 rows"), "{}", err(1201, 16));
+    let p = dir.path();
+    // A corpus short of the docs, a line that is no JSON row, a truncated vector file.
+    let corpus = std::fs::read_to_string(p.join("corpus.jsonl")).unwrap();
+    let short: String = corpus
+        .lines()
+        .take(1000)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(p.join("corpus.jsonl"), &short).unwrap();
+    assert!(err(1200, 16).contains("1000 lines"), "{}", err(1200, 16));
+    std::fs::write(
+        p.join("corpus.jsonl"),
+        format!("{short}{}", "{\"title\": 3}\n".repeat(200)),
+    )
+    .unwrap();
+    let real = RealSet::open(&c, 1200, 16).unwrap();
+    assert!(
+        real.text(1100).unwrap().is_err(),
+        "parsed when read: the writer fails on it"
+    );
+    std::fs::write(p.join("queries.jsonl"), "not json\n").unwrap();
+    assert!(
+        err(1200, 16).contains("queries.jsonl: line 1"),
+        "{}",
+        err(1200, 16)
+    );
+    let b = std::fs::read(p.join("base.fbin")).unwrap();
+    std::fs::write(p.join("base.fbin"), &b[..b.len() - 1]).unwrap();
+    assert!(err(1200, 16).contains("base.fbin"), "{}", err(1200, 16));
 }

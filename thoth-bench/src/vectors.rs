@@ -39,7 +39,9 @@ impl Fbin {
         let rows = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
         let dims = u32::from_le_bytes(h[4..].try_into().unwrap()) as usize;
         let len = f.metadata()?.len() as usize;
-        if dims == 0 || len != 8 + rows * dims * 4 {
+        // Checked: a crafted header must not wrap around to the file's length.
+        let want = rows.checked_mul(dims).and_then(|n| n.checked_mul(4));
+        if dims == 0 || want.and_then(|n| n.checked_add(8)) != Some(len) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: {rows} × {dims} f32 is not {len} bytes", path.display()),
@@ -205,6 +207,13 @@ mod tests {
         assert_eq!(f.row(250), &rows[250][..]);
         std::fs::write(&p, &b[..b.len() - 4]).unwrap();
         assert!(Fbin::open(&p).is_err());
+        // 2^31 × 2^31 × 4 wraps to 0 in 64 bits: a header claiming it is refused, not mapped.
+        // Another file: `f` still maps `p`, and reading past a shrunk file's end is SIGBUS on Linux.
+        let bad = dir.path().join("bad.fbin");
+        std::fs::write(&bad, [0, 0, 0, 128, 0, 0, 0, 128]).unwrap();
+        assert!(Fbin::open(&bad).is_err());
+        std::fs::write(&bad, [1, 0, 0]).unwrap();
+        assert!(Fbin::open(&bad).is_err(), "shorter than the header");
 
         let ids = vec![vec![3, 1, 2], vec![7, 8, 9]];
         let q = dir.path().join("t.ibin");
