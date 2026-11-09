@@ -441,6 +441,8 @@ impl VectorIndex {
         // batches of what is still missing, each sorted by entry and read frame by frame, so
         // training reads about `capacity` Puts, not every one. An entry whose Put is gone or
         // whose vector is unusable is skipped and the next batch draws past it (resampling).
+        let cge_bytes = || shard.shared().engine.caches.block_bytes();
+        crate::cgediag::snap(&format!("v{version}-before"), cge_bytes());
         let mut order = kmeans::Shuffle::new(total);
         let mut sample = kmeans::Rows::new(dims);
         // No Segment yet: the first `capacity` usable Puts of the sealed Packs in Seq order, so
@@ -485,7 +487,7 @@ impl VectorIndex {
             // for seconds at each retrain (thoth-ng-j7v).
             for keys in keys.chunks(kmeans::READ_ROWS) {
                 let def = d.def;
-                let read = view.read_frames(keys.to_vec(), move |key, put| {
+                let read = view.read_frames_diag(keys.to_vec(), move |key, put| {
                     let v = put.and_then(|p| {
                         canonical_vector(&p.vectors, &def, SKIPPED).map(Cow::into_owned)
                     });
@@ -501,6 +503,13 @@ impl VectorIndex {
         // Its PK snapshot keeps every PK memtable flushed since in memory (fjall keeps each
         // version newer than the oldest snapshot): through k-means that was ~500 MB beyond
         // the 1 GiB cap at 20K docs/s (thoth-ng-j7v).
+        crate::cgediag::snap(&format!("v{version}-after"), cge_bytes());
+        if std::env::var("THOTH_CGE_TRIM").as_deref() == Ok("after") {
+            let t = std::time::Instant::now();
+            crate::cgediag::trim();
+            let took = t.elapsed();
+            crate::cgediag::snap(&format!("v{version}-trimmed-{}ms", took.as_millis()), cge_bytes());
+        }
         drop(view);
         let have = sample.len() as u64;
         if have < nlist as u64 {

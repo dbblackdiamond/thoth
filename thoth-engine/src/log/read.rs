@@ -190,6 +190,10 @@ impl Caches {
         }
     }
 
+    pub fn block_bytes(&self) -> u64 {
+        self.blocks.bytes()
+    }
+
     /// Drops a closing Shard's entries, closing its cached Pack handles.
     pub fn release(&self, tag: u64) {
         self.blocks.retain(|k| k.0 != tag);
@@ -405,7 +409,10 @@ impl Shared {
                 .get(&frame_key)
                 .or_else(|| caches.blocks.get(&(self.cache_tag, pack_id, offset)));
             let found = match cached {
-                Some(b) => Some(b),
+                Some(b) => {
+                    crate::cgediag::add(if b.len() < 200_000 { 0 } else { 1 }, 1);
+                    Some(b)
+                }
                 None => {
                     // A miss reads the Pack's every table only if they fit the pool's free
                     // room, and caches them without evicting anything; else, or if one is
@@ -422,7 +429,10 @@ impl Shared {
                             let charge = allocated(total as usize * size_of::<FrameSlot>())
                                 + Lru::<(u64, u64), Vec<FrameSlot>>::ENTRY_BYTES;
                             let whole = match caches.frame_tables.has_room(charge) {
-                                true => read_tables(&**dir_file, &dir)?,
+                                true => {
+                                    crate::cgediag::add(6, 1);
+                                    read_tables(&**dir_file, &dir)?
+                                }
                                 false => None,
                             };
                             match whole {
@@ -432,6 +442,7 @@ impl Shared {
                                     Some((t, dir.slots(i)))
                                 }
                                 None => read_table(&**dir_file, &dir, i)?.map(|s| {
+                                    crate::cgediag::add(7, 1);
                                     let n = s.len();
                                     (Arc::new(s), 0..n)
                                 }),
@@ -443,6 +454,8 @@ impl Shared {
                         None => None,
                     };
                     f.map(|f| {
+                        crate::cgediag::add(2, 1);
+                        crate::cgediag::add(3, f.len() as u64);
                         let f = Arc::new(f);
                         caches.blocks.put(frame_key, Arc::clone(&f));
                         f
@@ -452,11 +465,18 @@ impl Shared {
             if let Some(b) = found {
                 return find_frame(&b, seq).map_err(|e| corrupt(&pack, offset, e));
             }
+        } else if frame {
+            crate::cgediag::add(8, 1);
         }
         let block = caches
             .blocks
             .get_or_load(&(self.cache_tag, pack_id, offset), || {
-                read_block(&**handle()?, &pack, dir.layout, offset, until)
+                let b = read_block(&**handle()?, &pack, dir.layout, offset, until);
+                if let Ok(b) = &b {
+                    crate::cgediag::add(4, 1);
+                    crate::cgediag::add(5, b.capacity() as u64);
+                }
+                b
             })?;
         find_frame(&block, seq).map_err(|e| corrupt(&pack, offset, e))
     }

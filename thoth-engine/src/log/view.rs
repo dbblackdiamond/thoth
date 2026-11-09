@@ -250,6 +250,22 @@ impl SearchView {
         })
     }
 
+    pub fn read_frames_diag<R: Send + 'static>(
+        &self,
+        keys: Vec<DocKey>,
+        f: impl Fn(DocKey, Option<Revision>) -> R + Send + Sync + 'static,
+    ) -> Vec<Result<R, LogError>> {
+        let (shared, manifest) = (Arc::clone(&self.shared), Arc::clone(self.pin.manifest()));
+        self.shared.engine.readers.map(keys, move |&key| {
+            crate::cgediag::ON.with(|c| c.set(true));
+            let reader = std::thread::current().name().is_some_and(|n| n.starts_with("thoth-rerank"));
+            crate::cgediag::add(13, reader as u64);
+            let r = shared.read_frame_in(&manifest, key);
+            crate::cgediag::ON.with(|c| c.set(false));
+            Ok(f(key, r?))
+        })
+    }
+
     /// As [`Self::read_frames`], each key's inline vector of `field_id` mapped by `f`: all
     /// its rows (1 for a single vector, 1..=`max_vectors` for token vectors, ADR-0013).
     /// `None` where no pinned Pack holds the Put, or it holds no vector of the field or two
