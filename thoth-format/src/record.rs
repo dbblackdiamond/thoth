@@ -153,6 +153,10 @@ pub struct DeleteDocKeys {
     pub job_id: u64,
     pub chunk_id: u32,
     pub doc_keys: Vec<DocKey>,
+    /// `pks[i]` is the Primary key of `doc_keys[i]`, so the PK directory can retire it once
+    /// the job completes; empty when the Put was already gone (compacted: dead). As many as
+    /// `doc_keys`, or the record does not encode.
+    pub pks: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,10 +408,17 @@ impl LogRecord {
             RecordBody::DeleteDocKeys(d) => {
                 out.extend_from_slice(&d.job_id.to_le_bytes());
                 out.extend_from_slice(&d.chunk_id.to_le_bytes());
+                if d.pks.len() != d.doc_keys.len() {
+                    return Err(FormatError::Malformed(
+                        "DeleteDocKeys needs one Primary key per DocKey",
+                    ));
+                }
                 out.extend_from_slice(&(d.doc_keys.len() as u32).to_le_bytes());
-                d.doc_keys
-                    .iter()
-                    .for_each(|k| out.extend_from_slice(&k.encode()));
+                for (k, pk) in d.doc_keys.iter().zip(&d.pks) {
+                    check_pk(pk.len())?;
+                    out.extend_from_slice(&k.encode());
+                    put_short_bytes(out, pk);
+                }
             }
             RecordBody::DeleteJobDone(d) => {
                 out.extend_from_slice(&d.job_id.to_le_bytes());
@@ -521,15 +532,27 @@ fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
             let job_id = r.u64()?;
             let chunk_id = r.u32()?;
             let count = r.u32()? as usize;
-            // Bound by bytes present before allocating for an untrusted count.
-            let mut keys = Reader::new(r.bytes(count.saturating_mul(DocKey::ENCODED_LEN))?);
-            let doc_keys = (0..count)
-                .map(|_| DocKey::read(&mut keys))
-                .collect::<Result<_, _>>()?;
+            // Bound by bytes present (a DocKey and a pk length each) before allocating for an
+            // untrusted count.
+            let least = count.saturating_mul(DocKey::ENCODED_LEN + 2);
+            if least > r.remaining() {
+                return Err(FormatError::Truncated {
+                    needed: least,
+                    available: r.remaining(),
+                });
+            }
+            let (mut doc_keys, mut pks) = (Vec::with_capacity(count), Vec::with_capacity(count));
+            for _ in 0..count {
+                doc_keys.push(DocKey::read(&mut r)?);
+                let pk = read_short_bytes(&mut r)?;
+                check_pk(pk.len())?;
+                pks.push(pk);
+            }
             RecordBody::DeleteDocKeys(DeleteDocKeys {
                 job_id,
                 chunk_id,
                 doc_keys,
+                pks,
             })
         }
         tag::DELETE_JOB_DONE => RecordBody::DeleteJobDone(DeleteJobDone {
