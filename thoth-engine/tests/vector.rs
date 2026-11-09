@@ -891,6 +891,46 @@ fn merged_segments_keep_lists_of_the_current_codebook_over_live_revisions_only()
     }
 }
 
+/// A rebuild-merge held a worker share for minutes and halved ingest (thoth-ng-ea8): a merge of
+/// lists of one older Codebook concatenates them at it, and a refresh rebuilds the output later.
+#[test]
+fn a_merge_over_lists_of_one_older_codebook_keeps_them_until_a_refresh() {
+    let h = harness_with(vector_config(64, 8, 8));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let v1 = assert_lists_of(&shard, 1);
+    assert!(v1.len() >= 2, "{} Segments", v1.len());
+    assert_eq!(train_and_install(&h, &shard, &index), 2);
+    let live = live(&shard, &model);
+    let queries = ["doc-0003", "doc-0150", "doc-0377"].map(|k| &model[k]);
+    let before = queries.map(|q| search(&shard, &index, q, 5).hits);
+
+    // At fan-in 2 the first step merges, before a refresh is due.
+    let mut c = h.config.clone();
+    c.segments.merge_fan_in = 2;
+    let builder: Arc<dyn SegmentIndexBuilder> = Arc::new(index.clone());
+    let mut d = Deriver::new(&shard, IndexBuildPool::new(&c), vec![builder], c).unwrap();
+    assert!(matches!(d.step().unwrap(), Step::Merged { inputs: 2, .. }));
+    let merged = assert_lists_of(&shard, 1);
+    assert_eq!(merged.len(), v1.len() - 1);
+    assert!(shard.pin().manifest().segments[0].tier > 0);
+    for (q, hits) in queries.iter().zip(&before) {
+        let r = search(&shard, &index, q, 5);
+        assert_eq!(r.exact_segments, 0);
+        assert_eq!(&r.hits, hits);
+    }
+
+    until_idle(&mut d);
+    assert_lists_of(&shard, 2);
+    for q in queries {
+        assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
+    }
+}
+
 #[test]
 fn candidates_that_are_not_the_current_revision_are_dropped_before_they_take_a_slot() {
     let h = harness_with(vector_config(8, 8, 2));
