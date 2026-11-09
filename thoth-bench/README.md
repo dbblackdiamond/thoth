@@ -99,7 +99,10 @@ What is checked, against a model of each document's latest acknowledged mutation
   M3 Max, so about 3 min at 100M (scaling with documents over cores). The run report prints it,
   and the CSV's last row has it in `recall_at_10`.
 
-Pass criteria (`gate_failures`, exit 1 if any fails):
+Pass criteria (`gate_failures`, exit 1 if any fails). Every run, pass or fail, prints one
+`soak gate:` line per criterion to stderr before its summary, with the measured value, its limit
+and `ok`, `FAIL` or `not judged` (e.g. `soak gate: engine resident peak 1,033,270,336 B (cap
+1,073,741,824 B, margin 40,471,488 B): ok`), so a pass shows its margin (thoth-ng-byh):
 
 - zero get misses, stale or resurrected gets, mismatches, search misses, stale search hits and
   phantom hits, and every Shard trained its Codebook (else ANN only ever searched exactly);

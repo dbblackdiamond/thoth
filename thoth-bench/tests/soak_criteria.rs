@@ -53,6 +53,44 @@ fn a_flat_run_under_its_caps_passes() {
 }
 
 #[test]
+fn a_pass_states_each_criterion_with_its_value_and_limit() {
+    let r = Report {
+        recall_at_10: Some(0.97),
+        ..flat()
+    };
+    let (lines, failures) = r.gate();
+    assert!(failures.is_empty(), "{failures:?}");
+    for expected in [
+        "get misses 0 (limit 0): ok",
+        "recall@10 0.970 (floor 0.95): ok",
+        "PK directory write stall 0.000 s (limit 0 s): ok",
+        "pool memtable peak 600 B (budget 1,000 B): ok",
+        "engine resident peak 1,100 B (cap 2,000 B, margin 900 B): ok",
+        "pool memtable grew 0 B over the last 11 ticks (limit 50 B): ok",
+        "unaccounted memory grew 0 B over the last 11 ticks (limit 100 B): ok",
+        "get p99 0.001000 s over docs 75-100, from 0.001000 s over docs 25-50 (limit 0.002000 s): ok",
+        "search hybrid p99 0.100000 s over docs 75-100 (limit 0.3 s): ok",
+    ] {
+        assert!(lines.iter().any(|l| l == expected), "{expected}: {lines:#?}");
+    }
+    assert!(lines.iter().all(|l| l.ends_with(": ok")), "{lines:#?}");
+    let r = Report {
+        engine_budget: 1000,
+        ..flat()
+    };
+    let (lines, failures) = r.gate();
+    assert!(
+        lines.contains(&"engine resident peak 1,100 B (cap 1,000 B, margin -100 B): FAIL".into()),
+        "{lines:#?}"
+    );
+    assert_eq!(
+        failures,
+        ["engine resident memory peaked at 1100 bytes, over its 1000 cap"],
+        "the failure line keeps its wording"
+    );
+}
+
+#[test]
 fn wrong_reads_wrong_hits_and_a_stall_fail() {
     for (r, expected) in [
         (
