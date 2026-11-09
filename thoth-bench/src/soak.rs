@@ -365,7 +365,9 @@ impl Report {
             let low = || growth(&points.iter().map(|p| -p).collect::<Vec<_>>()).map(|g| -g);
             let g = match Pool::ALL[i] {
                 Pool::Memtable => growth(&points).zip(low()).map(|(u, l)| u.min(l)),
-                _ => growth(&points),
+                // The rest are reservations against a fixed budget: peaks are reservations in
+                // flight, bounded by the budget cap above; one never released lifts the floor (7hk).
+                _ => low(),
             };
             if let Some(g) = g {
                 if g > frac * budget as f64 {
