@@ -5,7 +5,8 @@
 //! every core at once (each core's own share of the vectors), and what `assign_batch` costs
 //! instead of `assign` (thoth-ng-a9z), checking it gives every vector the same list.
 //!
-//! `cargo run --release -p thoth-bench --example ivf_place -- <N> <nlist,..>`
+//! `cargo run --release -p thoth-bench --example ivf_place -- <N> <nlist,..> [threads,..]`
+//! (threads default: 1 and every core)
 use std::time::Instant;
 use thoth_bench::ann::par;
 use thoth_bench::dataset::{splitmix, Dataset};
@@ -20,6 +21,9 @@ fn main() {
     let n: usize = a[1].parse().unwrap();
     let nlists: Vec<usize> = a[2].split(',').map(|s| s.parse().unwrap()).collect();
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let runs: Vec<usize> = a.get(3).map_or(vec![1, threads], |l| {
+        l.split(',').map(|s| s.parse().unwrap()).collect()
+    });
     let data = Dataset::new(42, 16, 1.0, DIMS, 16);
     let v: Vec<f32> = par(n, |i| data.vector(&mut splitmix(i as u64 ^ 0x5EED)))
         .into_iter()
@@ -45,7 +49,7 @@ fn main() {
         let pq = Pq::new(DIMS, M, kmeans::pq(&sample, M, 10, &mut rng, threads)).unwrap();
         let cb = Codebook::new_pq(header, 1, 1, DIMS as u32, centroids, pq).unwrap();
         cb.assign(row(0)); // builds the groups
-        for t in [1, threads] {
+        for &t in &runs {
             // Each thread places its own run of the vectors, as `place_on` does.
             let run = |f: &(dyn Fn(&[f32]) + Sync)| {
                 let t0 = Instant::now();
