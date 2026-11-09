@@ -242,10 +242,10 @@ pub struct CpuConfig {
     /// (`std::thread::available_parallelism`).
     pub cores: u32,
     /// Threads every Shard's derived worker together builds Segments on: each lagging Pack
-    /// built at once, and each definition built on its own thread beside it. Zero is 40% of
+    /// built at once, and each definition built on its own thread beside it. Zero is 50% of
     /// `cores`, at least one. A Shard's worker always builds on its own thread.
     pub max_indexing_cores: u32,
-    /// Searches the Engine runs at once; more wait their turn. Zero is 40% of `cores`, at least
+    /// Searches the Engine runs at once; more wait their turn. Zero is 30% of `cores`, at least
     /// one. The Engine also starts this many rerank readers, threads every vector search shares
     /// its candidates' reads and its probed lists' scoring with. They take no turn, so the 20%
     /// left is their room, beside the Shards' own threads, not a bound.
@@ -261,16 +261,17 @@ impl CpuConfig {
     }
 
     pub fn indexing_cores(&self) -> u32 {
-        self.or_two_fifths(self.max_indexing_cores)
+        self.or_share(self.max_indexing_cores, 5)
     }
 
     pub fn searching_cores(&self) -> u32 {
-        self.or_two_fifths(self.max_searching_cores)
+        self.or_share(self.max_searching_cores, 3)
     }
 
-    fn or_two_fifths(&self, cap: u32) -> u32 {
+    /// `cap`, or `tenths` of the cores when it is zero (thoth-ng-i2l: 50/30 from the 3M A/B).
+    fn or_share(&self, cap: u32, tenths: u32) -> u32 {
         match cap {
-            0 => (self.cores() * 2 / 5).max(1),
+            0 => (self.cores() * tenths / 10).max(1),
             n => n,
         }
     }
@@ -989,7 +990,7 @@ mod tests {
     use super::CpuConfig;
 
     #[test]
-    fn the_core_caps_default_to_two_fifths_of_the_cores_each_unless_set() {
+    fn the_core_caps_default_to_half_and_three_tenths_of_the_cores_unless_set() {
         let caps = |cores, indexing, searching| {
             let c = CpuConfig {
                 cores,
@@ -998,8 +999,8 @@ mod tests {
             };
             (c.indexing_cores(), c.searching_cores())
         };
-        assert_eq!(caps(12, 0, 0), (4, 4));
-        assert_eq!(caps(32, 0, 0), (12, 12));
+        assert_eq!(caps(12, 0, 0), (6, 3));
+        assert_eq!(caps(32, 0, 0), (16, 9));
         assert_eq!(caps(1, 0, 0), (1, 1));
         assert_eq!(caps(12, 3, 9), (3, 9));
         let machine = CpuConfig::default();
