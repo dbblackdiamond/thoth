@@ -520,12 +520,34 @@ fn exact_over(
             s.segment_id
         )));
     }
-    for o in matches {
-        let key = rowset.doc_key(o)?;
-        vis.compare(d, key, q, exact)?;
+    // Chunks of ordinals over this thread and the readers, as probes are: on one thread a
+    // Segment without lists took seconds per search (thoth-ng-swv).
+    let chunks: Vec<std::ops::Range<u32>> = (0..doc_keys as u32)
+        .step_by(EXACT_CHUNK as usize)
+        .map(|lo| lo..lo.saturating_add(EXACT_CHUNK).min(doc_keys as u32))
+        .collect();
+    let cap = exact.cap;
+    let outs = view.readers().map(chunks, |r| {
+        let (mut heap, mut vis) = (TopK::new(cap), Visibility { view, excluded: 0 });
+        for o in matches.range(r.clone()) {
+            vis.compare(d, rowset.doc_key(o)?, q, &mut heap)?;
+        }
+        Ok::<_, VectorError>((heap, vis.excluded))
+    });
+    for out in outs {
+        let (heap, excluded) = out?;
+        vis.excluded += excluded;
+        for hit in heap.heap {
+            if exact.admits(hit) {
+                exact.push(hit);
+            }
+        }
     }
     Ok(())
 }
+
+/// Rowset ordinals an exact scan hands a thread at a time.
+const EXACT_CHUNK: u32 = 4096;
 
 /// One Segment's whole lists file, verified at load ([`IvfDirectory::decode_file`]) and kept
 /// in `memory.ann_resident_bytes` (P6: admitted into free room, never evicted for), so a probe
