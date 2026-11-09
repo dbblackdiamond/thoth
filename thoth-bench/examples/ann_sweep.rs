@@ -19,6 +19,12 @@
 //! their share of the live documents and the filtered probe's start width the engine derives
 //! from `nprobe` and that share.
 //!
+//! thoth-ng-1nh: `FILTER_KIND=one` makes each filter ONE Range over the first cohorts (the same
+//! count, contiguous documents) instead of 100; `FILTER_ONLY=1` runs the filtered rows with no
+//! vector clause (the filter's evaluation and the first 10 live matches; the pass skips the
+//! truth, so recall is meaningless).
+//! A `filter` line per filter gives its matches' spread over the lists.
+//!
 //! `cargo run --release -p thoth-bench --example ann_sweep -- <data dir> <engine.yaml> <fbin dir>`
 use std::collections::HashMap;
 use std::ops::Bound::Included;
@@ -84,7 +90,13 @@ fn main() -> Result<(), String> {
     for (p, w) in filters.iter().zip(&widths) {
         assert!(*p == 0.0 || *w >= 1, "{p}% is under one cohort per range");
     }
-    let matches = |w: usize, doc: usize| w == 0 || doc / BATCH_DOCS % stride < w;
+    let one = env::<String>("FILTER_KIND", "ranges".into()) == "one";
+    let filter_only = env("FILTER_ONLY", 0u8) == 1;
+    let matches = |w: usize, doc: usize| match one {
+        _ if w == 0 => true,
+        true => doc / BATCH_DOCS < RANGES * w,
+        false => doc / BATCH_DOCS % stride < w,
+    };
     let base = Fbin::open(&fbin.join("base.fbin")).map_err(|e| e.to_string())?;
     let qf = Fbin::open(&fbin.join("queries.fbin")).map_err(|e| e.to_string())?;
     let dims = base.dims();
@@ -161,7 +173,8 @@ fn main() -> Result<(), String> {
                                 (doc, true)
                             })
                             .collect();
-                        for (qi, q) in queries.iter().enumerate() {
+                        // A filter-only run needs no truth.
+                        for (qi, q) in queries.iter().enumerate().filter(|_| !filter_only) {
                             for &(doc, is_live) in &chunk {
                                 let d = l2_squared(q, base.row(doc));
                                 if all[qi].admits(d) {
@@ -303,8 +316,28 @@ fn main() -> Result<(), String> {
             n as f64 / live as f64
         })
         .collect();
-    let filter_of = |w: usize| {
-        Filter::Or(
+    println!("filter,filter_pct,matches,lists_holding,max_list,top1pct_lists_share");
+    for (p, &w) in filters.iter().zip(&widths).filter(|(_, &w)| w > 0) {
+        let mut per = vec![0u64; cb.nlist() as usize];
+        (list_of.iter().enumerate())
+            .filter(|(doc, l)| l.load(Relaxed) != u64::MAX && matches(w, *doc))
+            .for_each(|(_, l)| per[l.load(Relaxed) as usize] += 1);
+        per.sort_unstable();
+        let n: u64 = per.iter().sum();
+        println!(
+            "filter,{p},{n},{},{},{:.4}",
+            per.iter().filter(|&&c| c > 0).count(),
+            per[per.len() - 1],
+            per[per.len() - top1..].iter().sum::<u64>() as f64 / n.max(1) as f64
+        );
+    }
+    let filter_of = |w: usize| match one {
+        true => Filter::Range {
+            field_id: COHORT,
+            lower: Included(Number::Int(0)),
+            upper: Included(Number::Int((RANGES * w - 1) as i64)),
+        },
+        false => Filter::Or(
             (0..RANGES)
                 .map(|i| Filter::Range {
                     field_id: COHORT,
@@ -312,7 +345,7 @@ fn main() -> Result<(), String> {
                     upper: Included(Number::Int((i * stride + w - 1) as i64)),
                 })
                 .collect(),
-        )
+        ),
     };
 
     // The sweep: every query, one at a time.
@@ -332,7 +365,7 @@ fn main() -> Result<(), String> {
                 h.hits.iter().map(|(k, _)| k.put_seq).collect()
             } else {
                 let query = Query {
-                    vector: Some(VectorQuery {
+                    vector: (!filter_only).then(|| VectorQuery {
                         index: idx.clone(),
                         vector: q.to_vec(),
                     }),
