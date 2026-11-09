@@ -977,11 +977,20 @@ mod review {
         stale: std::sync::Mutex<std::collections::HashSet<u64>>,
         entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        /// Reads a vector field: its entries, never of a listed Codebook, lack lists.
+        vector: bool,
     }
 
     impl SegmentIndexBuilder for StaleBlocking {
         fn definition_id(&self) -> u64 {
             8
+        }
+
+        fn input(&self) -> thoth_engine::derived::BuildInput {
+            match self.vector {
+                true => thoth_engine::derived::BuildInput::Vector(DENSE),
+                false => thoth_engine::derived::BuildInput::Puts,
+            }
         }
 
         fn begin(
@@ -1015,6 +1024,7 @@ mod review {
             stale: Default::default(),
             entered: entered.into(),
             release: release_rx.into(),
+            vector: false,
         });
         worker = Arc::new(DerivedWorker::start(
             deriver(&h, &shard, vec![b.clone()]),
@@ -1054,6 +1064,50 @@ mod review {
         assert!(ids
             .iter()
             .all(|id| m.segments.iter().any(|s| s.segment_id == *id)));
+    }
+
+    #[test]
+    fn missing_lists_are_rebuilt_ahead_of_the_builds_under_the_worker() {
+        // Searches scan a Segment without lists exactly: its rebuild must not wait out a
+        // lagging build step beside it (thoth-ng-swv).
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        // Dropped last, so a failed assertion releases the rebuild before the join.
+        let _worker: DerivedWorker;
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let b = Arc::new(StaleBlocking {
+            stale: Default::default(),
+            entered: entered.into(),
+            release: release_rx.into(),
+            vector: true,
+        });
+        _worker = DerivedWorker::start(deriver(&h, &shard, vec![b.clone()]), &h.config);
+        ingest(&h, &shard, &upserting_batches(10));
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        eventually("the Packs are built", || {
+            shard.pin().manifest().segment_coverage() == sealed
+        });
+        let ids: Vec<u64> = (shard.pin().manifest().segments.iter())
+            .map(|s| s.segment_id)
+            .collect();
+        b.stale.lock().unwrap().extend(&ids);
+        let wait = std::time::Duration::from_secs(10);
+        entered_rx.recv_timeout(wait).unwrap(); // a rebuild began, and holds
+        ingest(&h, &shard, &upserting_batches(11));
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            shard.pin().manifest().segment_coverage() < sealed,
+            "a Pack was built beside a rebuild of missing lists"
+        );
+        drop(release);
+        eventually("the Pack is built once the lists are", || {
+            shard.pin().manifest().segment_coverage() == sealed
+        });
+        eventually("every stale entry is rebuilt", || {
+            b.stale.lock().unwrap().is_empty()
+        });
     }
 
     #[test]

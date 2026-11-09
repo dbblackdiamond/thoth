@@ -24,7 +24,7 @@
 use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUERY_SKIPPED};
 use crate::derived::RowsetReader;
 use crate::log::cache::{allocated, HeapBytes, Lru};
-use crate::log::SearchView;
+use crate::log::{Revision, SearchView};
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
 use std::collections::BinaryHeap;
@@ -138,16 +138,17 @@ impl Visibility<'_> {
         Ok(())
     }
 
-    /// Compares `key`'s raw vector, read from its Pack, exactly. A Put no pinned Pack holds
-    /// any more was compacted away, so it is dead: counted as excluded.
+    /// Compares `key`'s raw vector, its Put read from its Pack, exactly. A Put no pinned Pack
+    /// holds any more was compacted away, so it is dead: counted as excluded.
     fn compare(
         &mut self,
         d: &Definition,
         key: DocKey,
+        put: Option<Revision>,
         q: &[f32],
         exact: &mut TopK,
     ) -> Result<(), VectorError> {
-        let Some(put) = self.view.read_put(key)? else {
+        let Some(put) = put else {
             self.excluded += 1;
             return Ok(());
         };
@@ -440,10 +441,10 @@ fn exact_keys(
     exact: &mut TopK,
     vis: &mut Visibility<'_>,
 ) -> Result<(), VectorError> {
-    for &key in keys {
-        vis.compare(d, key, q, exact)?;
-    }
-    Ok(())
+    let view = vis.view;
+    view.read_puts(keys.iter().copied(), |key, put| {
+        vis.compare(d, key, put, q, exact)
+    })
 }
 
 fn finish(mut out: VectorHits, exact: TopK, vis: Visibility<'_>) -> VectorHits {
@@ -520,12 +521,36 @@ fn exact_over(
             s.segment_id
         )));
     }
-    for o in matches {
-        let key = rowset.doc_key(o)?;
-        vis.compare(d, key, q, exact)?;
+    // Chunks of ordinals over this thread and the readers, as probes are: on one thread a
+    // Segment without lists took seconds per search (thoth-ng-swv).
+    let chunks: Vec<std::ops::Range<u32>> = (0..doc_keys as u32)
+        .step_by(EXACT_CHUNK as usize)
+        .map(|lo| lo..lo.saturating_add(EXACT_CHUNK).min(doc_keys as u32))
+        .collect();
+    let cap = exact.cap;
+    let outs = view.readers().map(chunks, |r| {
+        let (mut heap, mut vis) = (TopK::new(cap), Visibility { view, excluded: 0 });
+        let all = rowset.doc_keys_in(r.clone())?;
+        let keys = matches
+            .range(r.clone())
+            .map(|o| all[(o - r.start) as usize]);
+        view.read_puts(keys, |key, put| vis.compare(d, key, put, q, &mut heap))?;
+        Ok::<_, VectorError>((heap, vis.excluded))
+    });
+    for out in outs {
+        let (heap, excluded) = out?;
+        vis.excluded += excluded;
+        for hit in heap.heap {
+            if exact.admits(hit) {
+                exact.push(hit);
+            }
+        }
     }
     Ok(())
 }
+
+/// Rowset ordinals an exact scan hands a thread at a time.
+const EXACT_CHUNK: u32 = 4096;
 
 /// One Segment's whole lists file, verified at load ([`IvfDirectory::decode_file`]) and kept
 /// in `memory.ann_resident_bytes` (P6: admitted into free room, never evicted for), so a probe

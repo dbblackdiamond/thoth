@@ -673,7 +673,9 @@ impl Deriver {
                 let id = self.take_id();
                 self.merge(&shared, m, run, id)
             }
-            Work::Refresh(segment, builder) if self.beside => {
+            // Missing lists inline, ahead of the builds and on their cores: beside, each waited
+            // out a whole lagging build step while searches scanned it exactly (thoth-ng-swv).
+            Work::Refresh(segment, builder) if self.beside && !lists => {
                 // Cleared once it is reaped having succeeded.
                 self.refresh_failed = true;
                 Ok(self.start_refresh(&shared, pin.clone(), segment, builder, reservation))
