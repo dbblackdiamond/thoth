@@ -2475,6 +2475,39 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
     }
 }
 
+/// thoth-ng-cge: a training sample's reads cache nothing, so a retrain does not replace the
+/// block cache: training twice at one version reads the Packs' bytes again, and trains the
+/// same Codebook.
+#[test]
+fn a_training_sample_is_read_without_caching_its_frames() {
+    let h = harness_with(vector_config(8, 8, 2));
+    let (shard, _) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    drop((d, index, shard));
+    let fs = Arc::new(ReadCountingFs::default());
+    let shard = h.open(fs.clone());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let packs = h.segments();
+    let train = || {
+        let before = fs.bytes_read_under(&packs);
+        let cb = index
+            .train(&shard, &IndexBuildPool::new(&h.config))
+            .unwrap();
+        (cb, fs.bytes_read_under(&packs) - before)
+    };
+    let (first, read) = train();
+    let (again, reread) = train();
+    assert_eq!(again, first, "the same sample at the same version");
+    assert!(read > 0);
+    // The second reads every frame again; only the frame tables were cached.
+    assert!(
+        reread * 10 >= read * 9,
+        "{reread} of {read} bytes read again"
+    );
+}
+
 /// The frame table cache (`memory.frame_table_cache_bytes`) admits a Pack's tables only into
 /// free room, evicting nothing. A pool that holds every Pack's tables converges to one read per
 /// candidate; one that holds about one Pack's keeps what it admitted, and its other misses read

@@ -273,7 +273,7 @@ impl Shared {
             match manifest.pack_for(seq) {
                 // A get reads the frame alone as rerank does (thoth-ng-122): one wanted Put
                 // per 64-256 KiB block, so the block read was ~14x the bytes.
-                Some(pack) => self.read_from_pack(pack.pack_id, seq, true)?,
+                Some(pack) => self.read_from_pack(pack.pack_id, seq, true, true)?,
                 None => None,
             }
         };
@@ -292,7 +292,7 @@ impl Shared {
         manifest: &Manifest,
         doc_key: DocKey,
     ) -> Result<Option<Revision>, LogError> {
-        self.read_pinned(manifest, doc_key, false)
+        self.read_pinned(manifest, doc_key, false, true)
     }
 
     /// [`Self::read_put_in`] for one of many scattered Puts (rerank): from a block with a frame
@@ -303,7 +303,18 @@ impl Shared {
         manifest: &Manifest,
         doc_key: DocKey,
     ) -> Result<Option<Revision>, LogError> {
-        self.read_pinned(manifest, doc_key, true)
+        self.read_pinned(manifest, doc_key, true, true)
+    }
+
+    /// [`Self::read_frame_in`] for a training sample: what it reads is not cached, so a
+    /// retrain's 32,768 one-off reads do not replace the block cache, whose entries the
+    /// other threads' arenas then hold freed until a trim (+150-250 MB resident, thoth-ng-cge).
+    pub(crate) fn read_sample_in(
+        &self,
+        manifest: &Manifest,
+        doc_key: DocKey,
+    ) -> Result<Option<Revision>, LogError> {
+        self.read_pinned(manifest, doc_key, true, false)
     }
 
     fn read_pinned(
@@ -311,6 +322,7 @@ impl Shared {
         manifest: &Manifest,
         doc_key: DocKey,
         frame: bool,
+        cache: bool,
     ) -> Result<Option<Revision>, LogError> {
         let seq = doc_key.put_seq;
         let Some(pack) = manifest.pack_for(seq) else {
@@ -324,7 +336,7 @@ impl Shared {
             .iter()
             .any(|p| p.pack_id == pack.pack_id);
         let record = if current {
-            self.read_from_pack(pack.pack_id, seq, frame)?
+            self.read_from_pack(pack.pack_id, seq, frame, cache)?
         } else {
             drop(view);
             self.read_from_pack_uncached(pack.pack_id, seq, frame)?
@@ -375,11 +387,13 @@ impl Shared {
     }
 
     /// `None` when the Pack holds no frame at `seq`. `frame`: as [`Self::read_frame_in`].
+    /// `cache`: whether the frame or block read is cached (lookups are made either way).
     fn read_from_pack(
         &self,
         pack_id: u64,
         seq: u64,
         frame: bool,
+        cache: bool,
     ) -> Result<Option<LogRecord>, LogError> {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
@@ -444,7 +458,9 @@ impl Shared {
                     };
                     f.map(|f| {
                         let f = Arc::new(f);
-                        caches.blocks.put(frame_key, Arc::clone(&f));
+                        if cache {
+                            caches.blocks.put(frame_key, Arc::clone(&f));
+                        }
                         f
                     })
                 }
@@ -453,11 +469,15 @@ impl Shared {
                 return find_frame(&b, seq).map_err(|e| corrupt(&pack, offset, e));
             }
         }
-        let block = caches
-            .blocks
-            .get_or_load(&(self.cache_tag, pack_id, offset), || {
-                read_block(&**handle()?, &pack, dir.layout, offset, until)
-            })?;
+        let key = (self.cache_tag, pack_id, offset);
+        let load = || read_block(&**handle()?, &pack, dir.layout, offset, until);
+        let block = match cache {
+            true => caches.blocks.get_or_load(&key, load)?,
+            false => caches
+                .blocks
+                .get(&key)
+                .map_or_else(|| load().map(Arc::new), Ok)?,
+        };
         find_frame(&block, seq).map_err(|e| corrupt(&pack, offset, e))
     }
 }

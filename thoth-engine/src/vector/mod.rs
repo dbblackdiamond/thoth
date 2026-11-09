@@ -392,7 +392,7 @@ impl VectorIndex {
     /// pinned manifest's Rowset entries, from a uniform sample of up to
     /// `vector.training_sample_vectors` of the field's raw vectors of the definition's dims in
     /// the pinned manifest's Segments' Rowset entries: entries are drawn first, then only
-    /// their Puts are read, each frame alone where its block is not cached; vectors of other
+    /// their Puts are read, each frame alone where its block is not cached, and none cached; vectors of other
     /// dims and non-finite ones are left out and drawn past. With no Segment yet, the first
     /// usable Puts of the sealed Packs in Seq order instead. Holds one
     /// index-build worker's share while it runs, and runs k-means' assignment step on its own
@@ -412,7 +412,7 @@ impl VectorIndex {
         );
         let cores = &shard.shared().engine.indexing;
         let max_threads = d.config.cpu.indexing_cores() as usize + 1;
-        // Pack blocks are the block cache's.
+        // A sample read caches nothing: each reading thread holds one frame at a time.
         let subq = PQ_SUBQUANTIZERS.min(dims);
         let needed =
             kmeans::training_bytes(capacity, dims, nlist, dims.div_ceil(subq), max_threads);
@@ -485,7 +485,7 @@ impl VectorIndex {
             // for seconds at each retrain (thoth-ng-j7v).
             for keys in keys.chunks(kmeans::READ_ROWS) {
                 let def = d.def;
-                let read = view.read_frames(keys.to_vec(), move |key, put| {
+                let read = view.read_samples(keys.to_vec(), move |key, put| {
                     let v = put.and_then(|p| {
                         canonical_vector(&p.vectors, &def, SKIPPED).map(Cow::into_owned)
                     });
