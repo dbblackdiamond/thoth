@@ -299,9 +299,38 @@ fn judged_by_slope(p: Pool) -> bool {
     )
 }
 
+/// The verdict word of a criterion's line.
+fn verdict(failed: bool) -> &'static str {
+    if failed {
+        "FAIL"
+    } else {
+        "ok"
+    }
+}
+
+/// `n` with a comma every three digits.
+fn commas(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut s = String::from(if n < 0 { "-" } else { "" });
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            s.push(',');
+        }
+        s.push(c);
+    }
+    s
+}
+
 impl Report {
     /// Why the gate fails; empty when it passes.
     pub fn gate_failures(&self) -> Vec<String> {
+        self.gate().1
+    }
+
+    /// One line per criterion with its measured value and its limit, pass or fail (thoth-ng-byh),
+    /// and why the gate fails: empty when it passes.
+    pub fn gate(&self) -> (Vec<String>, Vec<String>) {
+        let mut lines = Vec::new();
         let mut out = Vec::new();
         for (what, n) in [
             ("get misses", self.misses),
@@ -313,18 +342,31 @@ impl Report {
             ("phantom search hits", self.phantom_hits),
             ("Shards without a Codebook", self.untrained_shards),
         ] {
+            lines.push(format!("{what} {n} (limit 0): {}", verdict(n > 0)));
             if n > 0 {
                 out.push(format!("{n} {what}"));
             }
         }
-        if let Some(r) = self.recall_at_10 {
-            if r < self.criteria.min_recall_at_10 {
-                out.push(format!(
-                    "recall@10 {r:.3}, under {}",
-                    self.criteria.min_recall_at_10
+        let floor = self.criteria.min_recall_at_10;
+        match self.recall_at_10 {
+            Some(r) => {
+                lines.push(format!(
+                    "recall@10 {r:.3} (floor {floor}): {}",
+                    verdict(r < floor)
                 ));
+                if r < floor {
+                    out.push(format!("recall@10 {r:.3}, under {floor}"));
+                }
             }
+            None => lines.push(format!(
+                "recall@10 not measured (floor {floor}): not judged"
+            )),
         }
+        lines.push(format!(
+            "PK directory write stall {:.3} s (limit 0 s): {}",
+            self.max_stall_seconds,
+            verdict(self.max_stall_seconds > 0.0)
+        ));
         if self.max_stall_seconds > 0.0 {
             out.push(format!(
                 "PK directory write stall of {:.3} s",
@@ -333,6 +375,13 @@ impl Report {
         }
         for (i, &budget) in self.budgets.iter().enumerate() {
             let peak = self.samples.iter().map(|s| s.pools[i]).max().unwrap_or(0);
+            lines.push(format!(
+                "pool {} peak {} B (budget {} B): {}",
+                Pool::ALL[i].name(),
+                commas(peak as i64),
+                commas(budget as i64),
+                verdict(peak > budget)
+            ));
             if peak > budget {
                 out.push(format!(
                     "pool {} peaked at {peak} bytes, over its {budget} budget",
@@ -341,12 +390,25 @@ impl Report {
             }
         }
         let cap = self.engine_budget + self.criteria.rss_slack_bytes;
-        if let Some(peak) = self.samples.iter().map(|s| s.engine_resident).max() {
-            if peak > cap as i64 {
-                out.push(format!(
-                    "engine resident memory peaked at {peak} bytes, over its {cap} cap"
+        match self.samples.iter().map(|s| s.engine_resident).max() {
+            Some(peak) => {
+                lines.push(format!(
+                    "engine resident peak {} B (cap {} B, margin {} B): {}",
+                    commas(peak),
+                    commas(cap as i64),
+                    commas(cap as i64 - peak),
+                    verdict(peak > cap as i64)
                 ));
+                if peak > cap as i64 {
+                    out.push(format!(
+                        "engine resident memory peaked at {peak} bytes, over its {cap} cap"
+                    ));
+                }
             }
+            None => lines.push(format!(
+                "engine resident peak none (cap {} B): not judged",
+                commas(cap as i64)
+            )),
         }
         // Slopes over the second half of the docs, past the warm-up, and the settle after it.
         let last = self.samples.last().map_or(0, |s| s.docs);
@@ -369,8 +431,24 @@ impl Report {
                 // flight, bounded by the budget cap above; one never released lifts the floor (7hk).
                 _ => low(),
             };
+            let limit = frac * budget as f64;
+            lines.push(match g {
+                Some(g) => format!(
+                    "pool {} grew {} B over the last {ticks} ticks (limit {} B): {}",
+                    Pool::ALL[i].name(),
+                    commas(g as i64),
+                    commas(limit as i64),
+                    verdict(g > limit)
+                ),
+                None => format!(
+                    "pool {} growth over the last {ticks} ticks (limit {} B): not judged, \
+                     under {ENVELOPE_WINDOWS} ticks",
+                    Pool::ALL[i].name(),
+                    commas(limit as i64)
+                ),
+            });
             if let Some(g) = g {
-                if g > frac * budget as f64 {
+                if g > limit {
                     out.push(format!(
                         "pool {} grew {g:.0} bytes over the last {ticks} ticks",
                         Pool::ALL[i].name()
@@ -408,8 +486,23 @@ impl Report {
             .map(|(s, p)| s.engine_heap.map(|h| (h - p) as f64))
             .collect();
         let held = heap.as_deref().and_then(growth);
-        if let Some(g) = growth(&unaccounted).map(|g| held.map_or(g, |h| g.min(h))) {
-            if g > frac * self.engine_budget as f64 {
+        let g = growth(&unaccounted).map(|g| held.map_or(g, |h| g.min(h)));
+        let limit = frac * self.engine_budget as f64;
+        lines.push(match g {
+            Some(g) => format!(
+                "unaccounted memory grew {} B over the last {ticks} ticks (limit {} B): {}",
+                commas(g as i64),
+                commas(limit as i64),
+                verdict(g > limit)
+            ),
+            None => format!(
+                "unaccounted memory growth over the last {ticks} ticks (limit {} B): not judged, \
+                 under {ENVELOPE_WINDOWS} ticks",
+                commas(limit as i64)
+            ),
+        });
+        if let Some(g) = g {
+            if g > limit {
                 out.push(format!(
                     "unaccounted memory grew {g:.0} bytes over the last {ticks} ticks"
                 ));
@@ -435,9 +528,20 @@ impl Report {
         let (base, end) = (p99s(at(1), at(2)), p99s(at(3), n));
         if base.len() >= 2 && end.len() >= 2 {
             let (base, end) = (median(base), median(end));
-            if end > c.max_get_p99_growth * base.max(c.get_p99_floor_s) {
+            let limit = c.max_get_p99_growth * base.max(c.get_p99_floor_s);
+            lines.push(format!(
+                "get p99 {end:.6} s over docs {}-{n}, from {base:.6} s over docs {}-{} \
+                 (limit {limit:.6} s): {}",
+                at(3),
+                at(1),
+                at(2),
+                verdict(end > limit)
+            ));
+            if end > limit {
                 out.push(format!("get p99 grew from {base:.6} s to {end:.6} s"));
             }
+        } else {
+            lines.push("get p99 growth: not judged, under 2 ticks a quarter".into());
         }
         // Searches: an absolute limit per kind on the p99 of all of them over the last quarter
         // of the docs, not counted from the RAM crossing: no base to compare with.
@@ -451,14 +555,26 @@ impl Report {
             let mut all: Vec<f64> = (self.samples.iter().filter(|s| s.docs > lo))
                 .flat_map(|s| s.search_seconds[k].iter().copied())
                 .collect();
-            if let Some(p) = p99(&mut all).filter(|&p| p > limit) {
+            let p = p99(&mut all);
+            lines.push(match p {
+                Some(p) => format!(
+                    "search {} p99 {p:.6} s over docs {lo}-{n} (limit {limit} s): {}",
+                    SEARCH_KINDS[k],
+                    verdict(p > limit)
+                ),
+                None => format!(
+                    "search {} p99 over docs {lo}-{n} (limit {limit} s): not judged, no searches",
+                    SEARCH_KINDS[k]
+                ),
+            });
+            if let Some(p) = p.filter(|&p| p > limit) {
                 out.push(format!(
                     "search {} p99 {p:.6} s over docs {lo}-{n}, over its {limit} s limit",
                     SEARCH_KINDS[k]
                 ));
             }
         }
-        out
+        (lines, out)
     }
 }
 
