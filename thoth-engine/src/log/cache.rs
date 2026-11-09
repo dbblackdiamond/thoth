@@ -192,10 +192,14 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         }
         inner.order.insert(tick, key);
         inner.bytes += bytes;
+        crate::cgediag::add(11, 1);
+        crate::cgediag::add(12, bytes);
         while inner.bytes > self.budget || inner.map.len() > self.max_entries {
             let (_, k) = inner.order.pop_first().expect("bytes > 0 means entries");
             let e = inner.map.remove(&k).expect("order tracks every entry");
             inner.bytes -= e.bytes;
+            crate::cgediag::add(9, 1);
+            crate::cgediag::add(10, e.bytes);
             removed.push(e);
         }
         self.settle(&mut inner);

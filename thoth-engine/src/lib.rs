@@ -1,4 +1,5 @@
 //! thoth storage engine.
+pub mod cgediag;
 pub mod clock;
 pub mod config;
 pub mod cores;
