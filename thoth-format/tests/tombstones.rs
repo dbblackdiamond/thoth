@@ -58,6 +58,34 @@ fn deferred_runs_carry_each_killer_and_refuse_a_killer_not_after_its_tombstone()
     assert!(plain.push_killed(5, 9, &mut Vec::new()).is_err());
     let mut deferred = TombstoneWriter::deferred(header(), 2).unwrap();
     assert!(deferred.push(5, &mut Vec::new()).is_err());
+    // The reader refuses a checksummed killer distance of 0 (5 killed at 5), and takes 4.
+    let block = |b: &[u8]| {
+        let r = TombstoneBlockRef {
+            first: 5,
+            last: 5,
+            count: 1,
+            offset: 64,
+            len: b.len() as u32,
+            crc: crc32c::crc32c(b),
+            deferred: true,
+        };
+        decode_tombstone_entries(b, &r)
+    };
+    assert_eq!(block(&[5, 4]).unwrap(), [(5, 9)]);
+    assert!(matches!(block(&[5, 0]), Err(FormatError::Malformed(_))));
+}
+
+/// A run's footer: `field_id` 0 (plain) or 1 (deferred), nothing else, even checksummed.
+#[test]
+fn a_run_footer_with_another_field_id_is_refused() {
+    let bytes = sample();
+    let f = verify_index_file(&bytes, FileKind::Tombstones).unwrap();
+    let decode = |field_id| {
+        let footer = IndexFooter { field_id, ..f }.encode();
+        IndexFooter::decode(&footer, bytes.len() as u64, FileKind::Tombstones)
+    };
+    assert!(decode(1).is_ok());
+    assert!(matches!(decode(2), Err(FormatError::Malformed(_))));
 }
 
 #[test]
@@ -190,6 +218,13 @@ fn forged_blocks_and_directories_are_malformed() {
             "{what}: {e:?}"
         );
     }
+    // Every block but the last is full: the same blocks under block size 3 leave the first
+    // with 2 of 3.
+    let wider = IndexFooter { block_size: 3, ..f };
+    assert!(matches!(
+        TombstoneDirectory::decode(&dir, &wider),
+        Err(FormatError::Malformed(_))
+    ));
 }
 
 #[test]
