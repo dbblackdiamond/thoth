@@ -194,6 +194,11 @@ fn run_soak(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(
             plot::svg(&read(csv_path)?).map_err(|e| Failure::Run(format!("{csv_path}: {e}")))?;
         std::fs::write(out, svg).map_err(|e| Failure::Run(format!("{out}: {e}")))?;
     }
+    // Before the summary, so the log still ends with it, or with the failure.
+    let (lines, failures) = r.gate();
+    for line in lines {
+        eprintln!("soak gate: {line}");
+    }
     eprintln!(
         "soak: {} docs and {} rewrites in {:.1} s ({:.0} docs/s), {} Delete jobs done at {:.1} s, on \
          {} Shards, \
@@ -224,7 +229,6 @@ fn run_soak(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(
         soak::RECALL_QUERIES,
         r.recall_truth_seconds,
     );
-    let failures = r.gate_failures();
     if !failures.is_empty() {
         return Err(Failure::Run(format!(
             "gate failed: {}",
