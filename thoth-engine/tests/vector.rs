@@ -552,6 +552,35 @@ fn probes_over_the_readers_answer_as_one_thread_does() {
     }
 }
 
+#[test]
+fn an_exact_scan_over_the_readers_answers_as_brute_force() {
+    // One Segment without lists of more entries than a thread's chunk (thoth-ng-swv).
+    let mut c = vector_config(64, 8, 8);
+    c.log.seal_size_bytes = 64 << 20;
+    c.cpu.max_searching_cores = 4;
+    let h = harness_with(c);
+    let (shard, model) = small_shard(&h, 9_000);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    assert_eq!(shard.pin().manifest().segments.len(), 1);
+    let live = live(&shard, &model);
+    // Ordinals follow put_seq, so the DocKey order: the filter keeps the even ones.
+    let even: Vec<(DocKey, Vec<f32>)> = live.iter().step_by(2).cloned().collect();
+    let filter = [(0..9_000u32).step_by(2).collect::<roaring::RoaringBitmap>()];
+    let view = shard.search_view_latest();
+    for q in model.values().step_by(997) {
+        let r = search(&shard, &index, q, 10);
+        assert_eq!(r.exact_segments, 1);
+        assert_eq!(r.hits, brute_force(&live, q, 10));
+        let f = index.search_filtered(&view, q, 10, &filter, 1).unwrap();
+        assert!(
+            !f.filter_exact,
+            "4,500 matches are over exact_filter_max_docs"
+        );
+        assert_eq!(f.hits, brute_force(&even, q, 10));
+    }
+}
+
 /// ADR-0011's C: a Codebook is trained with the list count the Shard's size schedules, a
 /// retrain is due once the Shard has quadrupled past it, and the next training doubles the
 /// lists, up to the cap; search matches brute force through the change.
