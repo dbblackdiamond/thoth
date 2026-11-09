@@ -123,7 +123,8 @@ fn a_pool_or_the_engine_over_its_cap_fails() {
 #[test]
 fn memory_growing_with_n_in_the_second_half_fails() {
     // Pool 0 grows 10 bytes per doc from 50 docs on: 500 bytes over the last 11 ticks, half
-    // its budget, far above the 5% allowed.
+    // its budget, far above the 5% allowed. Judged at its troughs (7hk), each placed at its
+    // window's last tick, the half-width last window reads it as 534.
     let mut r = flat();
     for s in &mut r.samples {
         s.pools[INGEST] = 400 + 10 * s.docs.saturating_sub(50);
@@ -132,7 +133,7 @@ fn memory_growing_with_n_in_the_second_half_fails() {
     let f = r.gate_failures();
     assert!(
         f.iter()
-            .any(|f| f.contains("pool ingest grew 500 bytes over the last 11 ticks")),
+            .any(|f| f.contains("pool ingest grew 534 bytes over the last 11 ticks")),
         "{f:?}"
     );
     assert!(
@@ -173,6 +174,38 @@ fn a_cache_filling_within_its_budget_and_a_sawtooth_reservation_pass() {
         s.engine_resident = 500 + (s.pools[INGEST] + s.pools[MEMTABLE]) as i64;
     }
     assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+}
+
+/// [`flat`] over 80 ticks, one doc each, with index_build (two 500-byte workers) at
+/// `reserved(t)` over the second half, `t` its ticks from 0 to 40.
+fn index_builds(reserved: impl Fn(u64) -> u64) -> Report {
+    let mut r = flat();
+    let s = r.samples[0].clone();
+    r.samples = (1..=80)
+        .map(|docs| {
+            let mut s = Sample { docs, ..s.clone() };
+            s.pools[INDEX_BUILD] = reserved(docs.saturating_sub(40));
+            s
+        })
+        .collect();
+    r
+}
+
+#[test]
+fn reservations_more_often_concurrent_pass_and_one_never_released_fails() {
+    // 7hk (b0ed2af): one build held through a stall, then two at once more of the time. The
+    // peaks rise 500 -> 1000, at the budget, but every reservation is released.
+    let r = index_builds(|t| match t < 20 {
+        true => 500,
+        false => [0, 500, 1000, 1000, 500][t as usize % 5],
+    });
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // One reservation leaks halfway: the peaks stay at the budget, the floor rises to 500.
+    let r = index_builds(|t| match t < 20 {
+        true => [0, 500, 1000, 500, 0][t as usize % 5],
+        false => [500, 1000, 1000, 500, 500][t as usize % 5],
+    });
+    fails_with(&r, "pool index_build grew");
 }
 
 #[test]
