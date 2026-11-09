@@ -159,7 +159,7 @@ fn work(h: &Harness, shard: &Shard, cut: &dyn Fn() -> bool) -> Result<(), String
 /// complete, get agrees, and GC leaves no visibility file unreferenced.
 fn check(h: &Harness, fs: Arc<dyn Fs>, expected: &BTreeSet<DocKey>, what: &str) {
     let shard = h
-        .try_open(fs)
+        .try_open(fs.clone())
         .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
     let recovered = excluded(&shard);
     assert!(recovered.is_subset(expected), "{what}: wrongly excluded");
@@ -201,6 +201,35 @@ fn check(h: &Harness, fs: Arc<dyn Fs>, expected: &BTreeSet<DocKey>, what: &str) 
             "{what}: {n} left behind"
         );
     }
+    // ds2.39: the job's keys left the PK directory, so compacting every Pack reclaims every
+    // Put of a key get says is gone, and neither that nor a PK directory rebuilt from the log
+    // changes a get.
+    let gets = |shard: &Shard| -> Vec<Option<DocKey>> {
+        (0..12)
+            .map(|i| {
+                let pk = format!("pk-{i}");
+                shard.get(pk.as_bytes()).unwrap().map(|r| r.doc_key)
+            })
+            .collect()
+    };
+    let before = gets(&shard);
+    shard.flush_pk_directory().unwrap();
+    let ids: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    shard
+        .compact_packs(&ids)
+        .unwrap_or_else(|e| panic!("{what}: compaction: {e}"));
+    assert_eq!(gets(&shard), before, "{what}: after compaction");
+    let sealed = shard.packs().last().unwrap().last_seq;
+    for (seq, put) in puts_through(&shard, sealed) {
+        let i: usize = std::str::from_utf8(&put.pk).unwrap()[3..].parse().unwrap();
+        assert!(before[i].is_some(), "{what}: Seq {seq} of gone pk-{i} kept");
+    }
+    drop(shard);
+    std::fs::remove_dir_all(h.root.join("derived").join("directories")).unwrap();
+    let shard = h
+        .try_open(fs)
+        .unwrap_or_else(|e| panic!("{what}: rebuild: {e}"));
+    assert_eq!(gets(&shard), before, "{what}: after a PK rebuild");
 }
 
 /// Opens the Shard on `fault`, arms it, runs the worker.

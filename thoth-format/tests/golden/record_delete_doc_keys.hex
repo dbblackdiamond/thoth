@@ -1,11 +1,13 @@
-# Log frame: DeleteDocKeys
-31 00 00 00                # frame len u32 = 49
-c9 44 63 ab                # len_crc32c over the 4 len bytes = 0xab6344c9
-bd 20 8f 76                # body crc32c over tag..body = 0x768f20bd
+# Log frame: DeleteDocKeys (ds2.39: each DocKey followed by its Primary key)
+3a 00 00 00                # frame len u32 = 58
+16 ae 05 3f                # len_crc32c over the 4 len bytes = 0x3f05ae16
+af f8 e7 e6                # body crc32c over tag..body = 0xe6e7f8af
 05                         # tag = DeleteDocKeys
 ec 03 00 00 00 00 00 00    # seq u64 = 1004
 09 00 00 00 00 00 00 00    # job_id u64 = 9
 00 00 00 00                # chunk_id u32 = 0
-02 00 00 00                # doc_key count u32 = 2
+02 00 00 00                # entry count u32 = 2
 03 00 00 00  e9 03 00 00 00 00 00 00    # DocKey (3, 1001)
+05 00  64 6f 63 2d 30                   # pk: len u16 = 5, "doc-0"
 03 00 00 00  ed 03 00 00 00 00 00 00    # DocKey (3, 1005)
+00 00                                   # pk: len u16 = 0 (its Put was already gone)

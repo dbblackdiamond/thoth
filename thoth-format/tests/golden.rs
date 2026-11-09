@@ -241,6 +241,7 @@ fn sample_records() -> Vec<(&'static str, LogRecord)> {
                             put_seq: 1005,
                         },
                     ],
+                    pks: vec![b"doc-0".to_vec(), Vec::new()],
                 }),
             },
         ),

@@ -473,6 +473,8 @@ struct Prepared {
     frame_lens: Vec<u32>,
     /// PK directory writes, in mutation order: (mutation index, Primary key, is a Put).
     pk_writes: Vec<(usize, Vec<u8>, bool)>,
+    /// The Delete job records of an engine Batch, in order (ds2.39).
+    job_writes: Vec<pk::JobWrite>,
     /// A vector the registered definitions refuse (SC7). Decided after the Op id is admitted,
     /// so a retry of a Batch committed before a registration still gets its Ack.
     refused: Option<AppendError>,
@@ -550,6 +552,8 @@ fn prepare(
     let mut frames = Vec::new();
     let mut frame_lens = Vec::with_capacity(mutations.len());
     let mut pk_writes = Vec::new();
+    let mut job_writes = Vec::new();
+    let engine = op_id.starts_with(RESERVED_OP_ID_PREFIX);
     for (i, body) in mutations.into_iter().enumerate() {
         match &body {
             RecordBody::BatchStart(_) | RecordBody::BatchCommit(_) => {
@@ -557,7 +561,7 @@ fn prepare(
             }
             RecordBody::Put(p) => pk_writes.push((i, p.pk.clone(), true)),
             RecordBody::DeleteById { pk } => pk_writes.push((i, pk.clone(), false)),
-            _ => {}
+            _ => job_writes.extend(pk::JobWrite::of(&body).filter(|_| engine)),
         }
         let before = frames.len();
         LogRecord { seq: 0, body }
@@ -571,6 +575,7 @@ fn prepare(
         frames,
         frame_lens,
         pk_writes,
+        job_writes,
         refused,
     })
 }
@@ -930,26 +935,16 @@ impl Shard {
     }
 
     /// The Current revision of `pk`, or `None` if it was never written or is deleted. Reflects
-    /// every acknowledged Batch: the PK directory applies a group before it is acknowledged.
+    /// every acknowledged Batch: the PK directory applies a group before it is acknowledged,
+    /// and a Delete job's `DeleteJobDone` retires its keys from it (ds2.39).
     pub fn get(&self, pk: &[u8]) -> Result<Option<Revision>, LogError> {
         let started = Instant::now();
         let revision = match self.shared.pk.get(pk)? {
-            // A completed Delete job leaves the directory naming the Revision: it is gone.
-            Some(doc_key) if self.deleted_by_job(doc_key)? => None,
             Some(doc_key) => Some(self.shared.read_revision(doc_key)?),
             None => None,
         };
         self.get_seconds.record(started.elapsed().as_secs_f64());
         Ok(revision)
-    }
-
-    /// Whether a completed Delete job of the latest published visibility generation holds
-    /// `doc_key`. Not the readers' view, which moves only after a publish: once any pin shows
-    /// a job completed, `get` must not return what it deleted.
-    fn deleted_by_job(&self, doc_key: thoth_format::DocKey) -> Result<bool, LogError> {
-        let pin = self.pin();
-        let m = pin.manifest();
-        view::Exclusions::new(m, &[&m.visibility.jobs], &[]).contains(&self.shared, doc_key.put_seq)
     }
 
     /// Seq covered by the PK directory's durable runs (`pk_directory_seq`, ADR-0004).

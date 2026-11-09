@@ -3,6 +3,8 @@
 //!
 //! Keys: `p | pk` -> DocKey (12 B, F10). A DeleteById removes the key: fjall's tombstone is the
 //! deleted state. `m` -> the last Seq applied (LE), in the same fjall batch as the entries.
+//! `j | job_id (BE) | DocKey` -> pk: a Delete job's resolved keys, from its `DeleteDocKeys`
+//! chunks, waiting for its `DeleteJobDone`, which retires them unless it aborts (ds2.39).
 //!
 //! The memtable is the committed tail: the writer applies a group's entries in memory before it
 //! acknowledges, so an acknowledged Put is readable at once. `pk_directory_seq` is the Seq
@@ -15,14 +17,53 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use thoth_format::DocKey;
+use thoth_format::{DocKey, RecordBody};
 
 const ENTRY: u8 = b'p';
 const APPLIED: &[u8] = b"m";
+const WAITING: u8 = b'j';
 
 /// Last write per Primary key in one fjall batch: `None` deletes. One fjall batch has one
 /// seqno, so two writes of a key in it would be ambiguous; the map keeps the last.
 pub(crate) type PkWrites = HashMap<Vec<u8>, Option<DocKey>>;
+
+/// A Delete job's record as the PK directory applies it (ds2.39), from the engine's own
+/// Batches only: a client cannot retire keys through a job it did not submit.
+pub(crate) enum JobWrite {
+    /// A `DeleteDocKeys` chunk: its keys wait in the directory for the job's end.
+    Keys {
+        job_id: u64,
+        keys: Vec<(DocKey, Vec<u8>)>,
+    },
+    /// A `DeleteJobDone`: unless it aborts the job, retires every waiting key; either way the
+    /// waiting keys go.
+    Done { job_id: u64, aborted: bool },
+}
+
+impl JobWrite {
+    pub fn of(body: &RecordBody) -> Option<Self> {
+        match body {
+            RecordBody::DeleteDocKeys(c) => Some(Self::Keys {
+                job_id: c.job_id,
+                keys: c
+                    .doc_keys
+                    .iter()
+                    .copied()
+                    .zip(c.pks.iter().cloned())
+                    .collect(),
+            }),
+            RecordBody::DeleteJobDone(d) => Some(Self::Done {
+                job_id: d.job_id,
+                aborted: d.resolved_count == crate::visibility::ABORTED,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn waiting_prefix(job_id: u64) -> Vec<u8> {
+    [&[WAITING][..], &job_id.to_be_bytes()].concat()
+}
 
 pub(crate) struct PkDirectory {
     /// The fjall database's directory, for errors.
@@ -98,14 +139,74 @@ impl PkDirectory {
         self.decode(snapshot.get(&self.ks, entry_key(pk))?)
     }
 
-    pub fn stage(&self, batch: &mut WriteBatch, writes: &PkWrites, applied_seq: u64) {
-        for (pk, doc_key) in writes {
+    /// Stages `writes` and the Delete job records `jobs`, in log order, with `applied_seq`. A
+    /// `DeleteJobDone` is applied against the final `writes`: every mutation of the batch
+    /// comes after the job's cut, so it wins over the retirement.
+    pub fn stage<'a>(
+        &self,
+        batch: &mut WriteBatch,
+        writes: &mut PkWrites,
+        jobs: impl IntoIterator<Item = &'a JobWrite>,
+        applied_seq: u64,
+    ) -> Result<(), LogError> {
+        let mut waiting: HashMap<u64, Vec<(DocKey, Vec<u8>)>> = HashMap::new();
+        for job in jobs {
+            match job {
+                // A key whose Put was already gone (empty pk) has nothing to retire.
+                JobWrite::Keys { job_id, keys } => waiting
+                    .entry(*job_id)
+                    .or_default()
+                    .extend(keys.iter().filter(|(_, pk)| !pk.is_empty()).cloned()),
+                JobWrite::Done { job_id, aborted } => {
+                    let mut keys = waiting.remove(job_id).unwrap_or_default();
+                    let prefix = waiting_prefix(*job_id);
+                    for kv in self.ks.prefix(&prefix) {
+                        let (k, pk) = kv.into_inner()?;
+                        let doc_key = DocKey::decode(&k[prefix.len()..]).map_err(|e| {
+                            self.malformed(format!("waiting job key is not a DocKey: {e}"))
+                        })?;
+                        batch.remove(&self.ks, k.to_vec());
+                        keys.push((doc_key, pk.to_vec()));
+                    }
+                    if !aborted {
+                        for (doc_key, pk) in keys {
+                            self.retire(writes, pk, doc_key)?;
+                        }
+                    }
+                }
+            }
+        }
+        for (job_id, keys) in waiting {
+            for (doc_key, pk) in keys {
+                let key = [waiting_prefix(job_id), doc_key.encode().to_vec()].concat();
+                batch.insert(&self.ks, key, pk);
+            }
+        }
+        for (pk, doc_key) in writes.iter() {
             match doc_key {
                 Some(k) => batch.insert(&self.ks, entry_key(pk), k.encode().to_vec()),
                 None => batch.remove(&self.ks, entry_key(pk)),
             }
         }
         batch.insert(&self.ks, APPLIED, applied_seq.to_le_bytes().to_vec());
+        Ok(())
+    }
+
+    /// Removes `pk` if the directory, with `writes` over it, names a Revision of `doc_key`'s
+    /// origin at or below it: the job deleted that one, so any older one is dead too (a
+    /// rebuild may read an older Put back once compaction dropped the job's), and a later Put
+    /// survives.
+    fn retire(&self, writes: &mut PkWrites, pk: Vec<u8>, doc_key: DocKey) -> Result<(), LogError> {
+        let current = match writes.get(&pk) {
+            Some(w) => *w,
+            None => self.get(&pk)?,
+        };
+        if current.is_some_and(|c| {
+            c.origin_shard_id == doc_key.origin_shard_id && c.put_seq <= doc_key.put_seq
+        }) {
+            writes.insert(pk, None);
+        }
+        Ok(())
     }
 
     /// Records the batch just committed and advances the durable watermark. Only this Shard's

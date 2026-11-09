@@ -352,10 +352,10 @@ impl Default for VisibilityConfig {
 
 impl VisibilityConfig {
     /// What one visibility step or Delete job chunk holds at most: each record's Primary key
-    /// and DocKeys in the step's overlay, and a chunk's keys.
+    /// and DocKeys in the step's overlay, and a chunk's keys with their Primary keys (ds2.39).
     pub fn working_bytes(&self) -> u64 {
         u64::from(self.step_records) * (limits::MAX_PK_BYTES as u64 + 64)
-            + u64::from(self.delete_chunk_keys) * 64
+            + u64::from(self.delete_chunk_keys) * (limits::MAX_PK_BYTES as u64 + 64)
     }
 }
 
