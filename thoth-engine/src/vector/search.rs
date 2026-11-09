@@ -530,8 +530,10 @@ fn exact_over(
     let cap = exact.cap;
     let outs = view.readers().map(chunks, |r| {
         let (mut heap, mut vis) = (TopK::new(cap), Visibility { view, excluded: 0 });
-        let keys: Vec<DocKey> =
-            (matches.range(r.clone()).map(|o| rowset.doc_key(o))).collect::<Result<_, _>>()?;
+        let all = rowset.doc_keys_in(r.clone())?;
+        let keys = matches
+            .range(r.clone())
+            .map(|o| all[(o - r.start) as usize]);
         view.read_puts(keys, |key, put| vis.compare(d, key, put, q, &mut heap))?;
         Ok::<_, VectorError>((heap, vis.excluded))
     });

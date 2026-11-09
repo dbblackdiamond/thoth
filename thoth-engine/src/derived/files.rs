@@ -298,8 +298,21 @@ impl RowsetReader {
 
     /// Every DocKey in ordinal order. Holds the whole Rowset: for tests and small Rowsets.
     pub fn doc_keys(&self) -> Result<Vec<DocKey>, DerivedError> {
-        let mut buf = vec![0u8; self.footer.count as usize * DocKey::ENCODED_LEN];
-        self.file.read_at(FileHeader::LEN as u64, &mut buf)?;
+        self.doc_keys_in(0..self.footer.count as u32)
+    }
+
+    /// The DocKeys of the ordinals in `range`, in one read: an exact scan's chunk, where a
+    /// read per ordinal cost it a quarter of its time (thoth-ng-swv).
+    pub fn doc_keys_in(&self, range: std::ops::Range<u32>) -> Result<Vec<DocKey>, DerivedError> {
+        if u64::from(range.end) > self.footer.count {
+            return Err(DerivedError::Inconsistent(format!(
+                "ordinals {range:?} beyond Rowset {} of {}",
+                self.footer.rowset_id, self.footer.count
+            )));
+        }
+        let mut buf = vec![0u8; range.len() * DocKey::ENCODED_LEN];
+        let at = FileHeader::LEN as u64 + u64::from(range.start) * DocKey::ENCODED_LEN as u64;
+        self.file.read_at(at, &mut buf)?;
         buf.as_chunks::<{ DocKey::ENCODED_LEN }>()
             .0
             .iter()
