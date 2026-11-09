@@ -954,6 +954,52 @@ fn grouped_assignment_agrees_with_comparing_every_centroid_on_nearly_every_vecto
     assert_eq!(nan.assign(&[f32::MAX, f32::MAX], false), 0);
 }
 
+/// `assign_batch` blocks vectors against centroids (thoth-ng-a9z) but gives every vector the
+/// list `assign` does, bit for bit: flat and grouped, by either distance, on near ties (equal
+/// centroids), non-finite vectors, and batches that end in a partial tile.
+#[test]
+fn a_batch_of_vectors_gets_the_lists_assign_gives_each() {
+    let dims = 16;
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    };
+    for nlist in [300, GROUPED_LISTS + 37] {
+        let mut centroids: Vec<f32> = (0..nlist * dims).map(|_| rnd()).collect();
+        // Lists 5 and 9 share a centroid, as do 200 and 7: ties go to the lower list.
+        centroids.copy_within(5 * dims..6 * dims, 9 * dims);
+        centroids.copy_within(200 * dims..201 * dims, 7 * dims);
+        let c = Coarse::new(centroids, dims);
+        let mut vs: Vec<f32> = Vec::new();
+        for i in 0..1000 {
+            let near = c.centroid((i * 7919 % nlist) as u32).to_vec();
+            vs.extend(near.iter().map(|v| v + 0.3 * rnd()));
+        }
+        vs.extend(c.centroid(9).to_vec());
+        vs.extend([f32::NAN; 16]);
+        vs.extend([f32::INFINITY; 16]);
+        vs.extend((0..16).map(|d| if d % 2 == 0 { f32::MAX } else { -f32::MAX }));
+        for l2 in [true, false] {
+            for n in [1, 63, 64, 65, vs.len() / dims] {
+                let mut got = vec![7];
+                c.assign_batch(&vs[..n * dims], l2, &mut got);
+                let want: Vec<u32> = vs[..n * dims]
+                    .chunks_exact(dims)
+                    .map(|v| c.assign(v, l2))
+                    .collect();
+                assert_eq!(
+                    (got[0], &got[1..]),
+                    (7, &want[..]),
+                    "{nlist} lists, l2 {l2}, {n}"
+                );
+            }
+        }
+    }
+}
+
 /// The Codebook of `codebook_pq.hex`: 3 dims, 2 lists, PQ of 2 subspaces (dimension 0 and
 /// dimensions 1, 2), centroid `c`'s value at dimension `d` being `c × [1, -1, 0.5][d]`.
 fn sample_pq_codebook() -> Codebook {

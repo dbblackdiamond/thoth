@@ -361,6 +361,12 @@ impl Codebook {
         self.coarse.assign(v, self.l2_lists())
     }
 
+    /// [`Self::assign`] of each of the prepared vectors `vs` (rows of `dims`), appended to
+    /// `out`: the same lists, cheaper per vector ([`Coarse::assign_batch`]).
+    pub fn assign_batch(&self, vs: &[f32], out: &mut Vec<u32>) {
+        self.coarse.assign_batch(vs, self.l2_lists(), out)
+    }
+
     /// The `n` lists whose centroids are nearest a prepared query `q` by the metric, nearest
     /// first, ties by list id. Every centroid is compared.
     pub fn nearest_lists(&self, q: &[f32], n: usize) -> Vec<u32> {
