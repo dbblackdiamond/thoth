@@ -230,12 +230,17 @@ impl SearchView {
         Ok(self.shared.pk.get_at(&self.pk, &revision.pk)? == Some(key))
     }
 
-    /// The Put at `key` through the pinned Packs, `None` if no pinned Pack holds it.
-    pub(crate) fn read_put(&self, key: DocKey) -> Result<Option<Revision>, LogError> {
-        self.shared.read_put_in(self.pin.manifest(), key)
+    /// The Put at each of `keys`, ascending, through the pinned Packs (`None` if no pinned Pack
+    /// holds it), handed to `visit` in turn.
+    pub(crate) fn read_puts<E: From<LogError>>(
+        &self,
+        keys: impl IntoIterator<Item = DocKey>,
+        visit: impl FnMut(DocKey, Option<Revision>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.shared.read_puts_in(self.pin.manifest(), keys, visit)
     }
 
-    /// As [`Self::read_put`] of each of `keys`, reading only each Put's frame where it can
+    /// As [`Self::read_puts`] of each of `keys`, reading only each Put's frame where it can
     /// (rerank), mapped by `f`; in any order. Read on this thread and the Engine's rerank
     /// readers together, each taking the next key; all are read before this returns, so this
     /// view's pin covers every read. Public for the ANN harness's Pack-backed vectors (lvp).
