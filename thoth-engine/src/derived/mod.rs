@@ -1400,6 +1400,7 @@ impl Deriver {
         segment: usize,
         builder: usize,
     ) -> Result<Step, DerivedError> {
+        let started = std::time::Instant::now();
         let s = &m.segments[segment];
         let info = rowset_info(m, s)?;
         let b = Arc::clone(&self.builders[builder]);
@@ -1477,6 +1478,15 @@ impl Deriver {
             ..Default::default()
         })?;
         drop(staging);
+        // Logged as merges are: a rebuild holds a worker share as long, and without this a soak
+        // told a retrain's rebuilds from its merges only by their Pack reads (thoth-ng-ea8).
+        tracing::info!(
+            segment_id = s.segment_id,
+            definition_id,
+            doc_keys = info.doc_keys,
+            seconds = started.elapsed().as_secs_f64(),
+            "refreshed a Segment's definition"
+        );
         Ok(Step::Refreshed {
             segment_id: s.segment_id,
             definition_id,
