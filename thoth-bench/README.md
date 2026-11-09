@@ -123,7 +123,11 @@ Pass criteria (`gate_failures`, exit 1 if any fails):
   the upper envelope (the peak in each eighth of the ticks), so a sawtooth with level peaks
   passes. The memtable pool must also have grown at its lower envelope (the trough in each eighth),
   so a transient spike under its budget, a flush held behind a PK-directory compaction (1da), is
-  not growth; a leak lifts the troughs too. The LRU caches fill to their budgets by design and are judged by their cap only;
+  not growth; a leak lifts the troughs too. The other reservation pools (ingest, index_build,
+  delete_worker, compaction) are judged at their lower envelope only: their peaks are
+  reservations in flight, bounded by the budget cap, and sitting near the budget more of the time
+  (two index builds at once after one alone) is no leak; a reservation never released lifts the
+  troughs (thoth-ng-7hk). The LRU caches fill to their budgets by design and are judged by their cap only;
 - the median per-tick `get` p99 over the last quarter of the documents ingested (settle ticks
   included) is at most `criteria.max_get_p99_growth` times that over the second quarter, or
   `criteria.get_p99_floor_s` if that is higher, so growth within sub-millisecond latencies
