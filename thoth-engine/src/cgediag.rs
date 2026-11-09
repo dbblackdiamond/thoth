@@ -68,3 +68,8 @@ pub fn trim() {
 }
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn trim() {}
+
+pub fn nocache() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    on() && *N.get_or_init(|| std::env::var_os("THOTH_CGE_NOCACHE").is_some())
+}
