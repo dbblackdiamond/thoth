@@ -57,13 +57,18 @@ fn body() -> impl Strategy<Value = RecordBody> {
         (
             any::<u64>(),
             any::<u32>(),
-            prop::collection::vec(doc_key(), 0..64)
+            prop::collection::vec(
+                (doc_key(), prop::collection::vec(any::<u8>(), 0..16)),
+                0..64
+            )
         )
-            .prop_map(|(job_id, chunk_id, doc_keys)| {
+            .prop_map(|(job_id, chunk_id, entries)| {
+                let (doc_keys, pks) = entries.into_iter().unzip();
                 RecordBody::DeleteDocKeys(DeleteDocKeys {
                     job_id,
                     chunk_id,
                     doc_keys,
+                    pks,
                 })
             }),
         (any::<u64>(), any::<u64>(), any::<[u8; 32]>()).prop_map(

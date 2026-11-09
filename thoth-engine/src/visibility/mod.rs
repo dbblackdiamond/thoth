@@ -126,7 +126,7 @@ pub enum VisibilityStep {
 }
 
 /// The `resolved_count` of a `DeleteJobDone` that aborts its job.
-const ABORTED: u64 = u64::MAX;
+pub(crate) const ABORTED: u64 = u64::MAX;
 
 const ENTRY: u8 = b'p';
 const APPLIED: &[u8] = b"m";
@@ -920,7 +920,13 @@ impl VisibilityWorker {
                     if key.put_seq <= after {
                         continue;
                     }
-                    keys.push(key);
+                    // Its pk lets the writer retire it (ds2.39); a Put compaction dropped is
+                    // dead already, and has nothing to retire.
+                    let pk = shared
+                        .read_put_in(m, key)?
+                        .map(|r| r.pk)
+                        .unwrap_or_default();
+                    keys.push((key, pk));
                     if keys.len() == limit {
                         break 'segments;
                     }
@@ -949,7 +955,7 @@ impl VisibilityWorker {
                     }
                     if let RecordBody::Put(p) = &r.body {
                         if put_matches(&filter, p) {
-                            keys.push(self.key(r.seq));
+                            keys.push((self.key(r.seq), p.pk.clone()));
                         }
                     }
                 },
@@ -971,12 +977,14 @@ impl VisibilityWorker {
             )
         } else {
             let n = keys.len();
+            let (doc_keys, pks) = keys.into_iter().unzip();
             (
                 format!("delete-job-{}-chunk-{}", job.job_id, job.chunks),
                 RecordBody::DeleteDocKeys(DeleteDocKeys {
                     job_id: job.job_id,
                     chunk_id: job.chunks,
-                    doc_keys: keys,
+                    doc_keys,
+                    pks,
                 }),
                 VisibilityStep::Resolved {
                     job_id: job.job_id,
