@@ -86,7 +86,16 @@ pub enum DerivedError {
 /// index_build}`: the bytes workers reserved. An [`crate::log::Engine`] owns one for all its
 /// Shards ([`Shard::index_build_pool`]).
 #[derive(Clone)]
-pub struct IndexBuildPool(Budget);
+pub struct IndexBuildPool(Budget, Arc<std::sync::atomic::AtomicUsize>);
+
+/// One of the pool's merges or refreshes beside the steps, counted until dropped.
+struct Beside(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Bytes held from the [`IndexBuildPool`] until dropped.
 pub struct Reservation {
@@ -108,10 +117,24 @@ impl IndexBuildPool {
     /// recorder in scope.
     #[doc(hidden)]
     pub fn new(config: &EngineConfig) -> Self {
-        Self(Budget::new(
+        Self::of(Budget::new(
             Pool::IndexBuild.budget_bytes(config),
             ::metrics::gauge!(POOL_BYTES, "pool" => Pool::IndexBuild.name(), "owner" => "standalone"),
         ))
+    }
+
+    pub(crate) fn of(budget: Budget) -> Self {
+        Self(budget, Arc::default())
+    }
+
+    /// A slot for a merge or refresh beside the steps if fewer than `max` hold one, whichever
+    /// Shard runs them.
+    fn take_beside(&self, max: usize) -> Option<Beside> {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.1)
+            .fetch_update(Relaxed, Relaxed, |n| (n < max).then_some(n + 1))
+            .ok()?;
+        Some(Beside(Arc::clone(&self.1)))
     }
 
     /// Waits up to `timeout` for `bytes`, served in arrival order before any later
@@ -170,7 +193,7 @@ pub enum Step {
 impl Shard {
     /// Its Engine's index-build pool, shared by every Shard of that Engine.
     pub fn index_build_pool(&self) -> IndexBuildPool {
-        IndexBuildPool(self.shared().engine.index_build.clone())
+        self.shared().engine.index_build.clone()
     }
 
     /// Reads the derived files this Shard's manifests reference.
@@ -420,14 +443,14 @@ impl Deriver {
         }
     }
 
-    /// Starts merging `run` on a thread of its own, which holds `reservation`, the pin and an
-    /// indexing core if one is free.
+    /// Starts merging `run` on a thread of its own, which holds the reservation and beside slot
+    /// `held`, the pin and an indexing core if one is free.
     fn start_merge(
         &mut self,
         shared: &Arc<Shared>,
         pin: Pin,
         run: std::ops::Range<usize>,
-        reservation: Reservation,
+        held: (Reservation, Option<Beside>),
     ) -> Step {
         let id = self.take_id();
         let inputs: Vec<u64> = pin.manifest().segments[run.clone()]
@@ -443,7 +466,7 @@ impl Deriver {
         let thread = std::thread::Builder::new()
             .name("thoth-derived".into())
             .spawn(move || {
-                let _reservation = reservation;
+                let _held = held;
                 let _own = shared.engine.indexing.try_take();
                 merger.merge(&shared, pin.manifest(), run, id)
             })
@@ -467,7 +490,7 @@ impl Deriver {
         pin: Pin,
         segment: usize,
         builder: usize,
-        reservation: Reservation,
+        held: (Reservation, Option<Beside>),
     ) -> Step {
         let segment_id = pin.manifest().segments[segment].segment_id;
         let definition_id = self.builders[builder].definition_id();
@@ -476,7 +499,7 @@ impl Deriver {
         let thread = std::thread::Builder::new()
             .name("thoth-derived".into())
             .spawn(move || {
-                let _reservation = reservation;
+                let _held = held;
                 let _own = shared.engine.indexing.try_take();
                 refresher.refresh(&shared, pin.manifest(), segment, builder)
             })
@@ -595,15 +618,24 @@ impl Deriver {
         }
         let (stale, picked) = self.plan_refresh(m);
         self.metrics.stale.set(stale.len() as f64);
-        let refresh = (picked.first())
-            .map(|&(s, b)| Work::Refresh(s, b))
-            .filter(|_| !self.busy(true));
+        // Engine-wide, the merges and refreshes beside the steps leave the builds a share (the
+        // only one at one share): each Shard's worker may run two, and several Shards' took every
+        // share. Taken now so two Shards cannot both take the last; dropped below unless used.
+        let workers = self.config.memory.index_build_workers as usize;
+        let slot = (self.beside)
+            .then(|| self.pool.take_beside(workers.saturating_sub(1).max(1)))
+            .flatten();
+        let room = !self.beside || slot.is_some();
         // Under sustained ingest builds never run out: every `refresh_every_steps`-th step
         // rebuilds a stale entry first, so a Codebook change is not starved. ANN searches scan
         // a Segment without lists exactly, so missing lists go ahead of every build unless the
         // last rebuild failed. Lists of an older Codebook are still probed (V4): they wait.
         // Read from `picked`, so no merge starts beside a refresh while an entry lacks lists.
         let lists = (picked.first()).is_some_and(|&w| self.lacks_lists(m, w));
+        // Missing lists are rebuilt inline (below), on no beside slot.
+        let refresh = (picked.first())
+            .map(|&(s, b)| Work::Refresh(s, b))
+            .filter(|_| !self.busy(true) && (room || lists));
         let due = self.since_refresh + 1 >= self.config.segments.refresh_every_steps
             || (lists && !self.refresh_failed);
         // A merge beside the builds starts whenever one is due: waiting for the builds to run
@@ -611,7 +643,7 @@ impl Deriver {
         // with N (thoth-ng-f4u: ~400 at 10M). Inline, a merge would stall the builds: it waits.
         // Not while an entry lacks lists: a merge of Segments still without vector lists made a
         // big one ANN searches scanned exactly until its refresh (f4u: vector p99 1.8 -> 10.8 s).
-        let beside_merge = (self.beside && !lists)
+        let beside_merge = (self.beside && !lists && room)
             .then(|| self.plan_merge(m))
             .flatten();
         // A merge over stale entries leaves fewer of them (vector lists of one older Codebook
@@ -632,11 +664,18 @@ impl Deriver {
             })?;
             Some(Work::Build(covered + 1, pack.last_seq))
         } else {
-            self.plan_merge(m).map(Work::Merge).or(refresh)
+            (self.plan_merge(m).filter(|_| room))
+                .map(Work::Merge)
+                .or(refresh)
         };
         let Some(work) = work else {
             return Ok(Step::Idle);
         };
+        let slot = slot.filter(|_| match work {
+            Work::Merge(_) => true,
+            Work::Refresh(..) => !lists,
+            Work::Build(..) => false,
+        });
         let worker_bytes = self.config.memory.index_build_worker_bytes;
         let Some(reservation) = reservation.or_else(|| self.pool.try_reserve(worker_bytes)) else {
             self.metrics.backoffs.increment(1);
@@ -683,7 +722,7 @@ impl Deriver {
                 self.build(&shared, m, &ranges, shares.len() + 1)
             }
             Work::Merge(run) if self.beside => {
-                Ok(self.start_merge(&shared, pin.clone(), run, reservation))
+                Ok(self.start_merge(&shared, pin.clone(), run, (reservation, slot)))
             }
             Work::Merge(run) => {
                 let id = self.take_id();
@@ -694,7 +733,8 @@ impl Deriver {
             Work::Refresh(segment, builder) if self.beside && !lists => {
                 // Cleared once it is reaped having succeeded.
                 self.refresh_failed = true;
-                Ok(self.start_refresh(&shared, pin.clone(), segment, builder, reservation))
+                let held = (reservation, slot);
+                Ok(self.start_refresh(&shared, pin.clone(), segment, builder, held))
             }
             Work::Refresh(segment, builder) => {
                 // Missing lists on a thread per free indexing core and worker share, as lagging
