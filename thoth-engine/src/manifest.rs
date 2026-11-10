@@ -482,6 +482,9 @@ pub struct ManifestDelta {
     /// Checkpoints only advance: a stale proposal keeps the newer value.
     pub committed_seq: Option<u64>,
     pub pk_directory_seq: Option<u64>,
+    /// Projection chunks that must be listed; they leave before `add_projections` joins, so a
+    /// compacted chunk replaces its input over the same Seqs.
+    pub remove_projections: Vec<ProjectionChunk>,
     /// Projection chunks to append; the result stays gapless over sealed Seqs.
     pub add_projections: Vec<ProjectionChunk>,
     /// Per-field projection coverage; each only advances.
@@ -601,6 +604,15 @@ impl ManifestDelta {
             m.segments.retain(|s| s.last_seq <= to);
             m.rowsets.retain(|r| r.last_seq <= to);
             m.projections.retain(|c| c.last_seq <= to);
+        }
+        for c in &self.remove_projections {
+            let Some(i) = m.projections.iter().position(|p| p == c) else {
+                return conflict(format!(
+                    "Projection chunk {}..={} g{} is not in manifest {}",
+                    c.first_seq, c.last_seq, c.generation, base.manifest_id
+                ));
+            };
+            m.projections.remove(i);
         }
         m.projections.extend(self.add_projections.iter().cloned());
         m.projections.sort_by_key(|p| p.first_seq);
