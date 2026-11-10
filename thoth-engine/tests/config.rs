@@ -26,8 +26,8 @@ fn defaults_match_the_spec_and_beads() {
     assert_eq!(c.projection.backoff_interval, Duration::from_secs(1));
     assert_eq!(c.visibility.consolidate_at_runs, 8);
     assert_eq!(c.search.rrf_k, 60);
-    assert_eq!(c.search.freshness_target, Duration::from_secs(120));
-    assert_eq!(c.search.freshness_resume, Duration::from_secs(40));
+    assert_eq!(c.search.freshness_target, Duration::from_secs(30));
+    assert_eq!(c.search.freshness_resume, Duration::from_secs(10));
     assert_eq!(c.memory.engine_budget_bytes, GIB + 512 * MIB);
     for pool in [
         c.memory.ingest_bytes,
