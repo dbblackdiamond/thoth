@@ -66,6 +66,9 @@ pub(crate) struct Writer {
     last_gc: u64,
     /// The last sweep hit its batch limit: continue on the next tick.
     sweep_pending: bool,
+    /// The committed and visibility-applied Seqs at the last tick that saw them move, and when;
+    /// `None` once the idle flush has run for them.
+    quiet: ((u64, u64), Option<u64>),
     failure: Option<Arc<LogError>>,
 }
 
@@ -110,6 +113,7 @@ impl Writer {
             last_sweep: now,
             last_gc: now,
             sweep_pending: false,
+            quiet: ((0, 0), None),
             failure: None,
         };
         // A log rotated before the crash whose Pack was not published: seal it again.
@@ -435,6 +439,23 @@ impl Writer {
         }
         if self.rotation_due() {
             self.rotate(0)?;
+        }
+        // A Shard quiet for `seal_age` flushes its directory memtables, or they hold their share
+        // of the memtable pool until writes resume (thoth-ng-4dk). Once per quiet period.
+        let mark = (
+            self.shared.committed().seq,
+            self.shared
+                .vis_applied
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        if mark != self.quiet.0 {
+            self.quiet = (mark, Some(now));
+        } else if (self.quiet.1)
+            .is_some_and(|since| now.saturating_sub(since) >= log.seal_age.as_millis() as u64)
+        {
+            self.quiet.1 = None;
+            self.shared.pk.rotate()?;
+            self.shared.vis.rotate_memtable()?;
         }
         let gc_every = self.config.manifest.gc_interval.as_millis() as u64;
         if now.saturating_sub(self.last_gc) >= gc_every {
