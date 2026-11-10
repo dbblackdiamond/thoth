@@ -1,9 +1,11 @@
 //! Ingest flow control (ADR-0007): a Shard whose indexing lag passes `search.freshness_target`
-//! has its appends rate limited to a fraction of its derive rate, stepping down while the lag
-//! does not fall, until the lag falls below `search.freshness_resume`; the factor then steps up
-//! a window at a time to 150% before the throttle turns off.
+//! has its appends rate limited to a cap, a fraction of its capacity estimate (its derive rate
+//! while backlogged), stepping down while the lag does not fall, until the lag falls below
+//! `search.freshness_resume`; the cap then rises a quarter a window, and the throttle turns off
+//! after a window in which no Batch waited for it.
 mod common;
 use common::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::clock::ManualClock;
@@ -104,14 +106,19 @@ impl Multi {
         self.gauge(metric_names::INGEST_LAG_SECONDS, rig)
     }
 
+    /// The capacity estimate, Seqs per second.
+    fn capacity(&self, rig: usize) -> f64 {
+        self.gauge(metric_names::INGEST_CAPACITY, rig)
+    }
+
     /// Whether `rig` is throttled at `factor`.
     fn at(&self, rig: usize, factor: f64) -> bool {
         self.throttled(rig) && (self.factor(rig) - factor).abs() < 1e-9
     }
 
-    /// With the lag under the resume and nothing appended, steps the clock a window at a time:
-    /// the factor rises 0.1 a window from where it is to 1.5, and a window later the throttle
-    /// is off. Returns the windows taken.
+    /// With the lag under the resume, steps the clock a window at a time: the cap rises a
+    /// quarter after each window in which a Batch waited for it, and the throttle turns off
+    /// after the first in which none did. Returns the windows taken.
     fn ramp_off(&self, rig: usize) -> u32 {
         let mut windows = 0;
         loop {
@@ -123,14 +130,24 @@ impl Multi {
             let before = self.factor(rig);
             self.clock.advance(10 * SECOND);
             windows += 1;
-            if before > 1.5 - 1e-9 {
-                eventually("off a window after the ceiling", || !self.throttled(rig));
-            } else {
-                eventually("a step up", || self.at(rig, before + 0.1));
-            }
+            eventually("off, or the cap a quarter up", || {
+                !self.throttled(rig) || self.at(rig, before * 1.25)
+            });
         }
         assert_eq!(self.factor(rig), 1.0);
         windows
+    }
+
+    /// Waits until `rig`'s throttled writer has spent its tokens: no commit for 30 ms.
+    fn quiet(&self, rig: usize) {
+        let shard = &self.rigs[rig].shard;
+        loop {
+            let before = shard.committed_seq();
+            std::thread::sleep(Duration::from_millis(30));
+            if shard.committed_seq() == before {
+                return;
+            }
+        }
     }
 
     /// Advances the clock by `by` and waits for each of `rigs` to seal what it committed.
@@ -278,22 +295,19 @@ fn a_stalled_derive_steps_the_factor_down_and_the_throttle_releases_with_ingest_
         assert_eq!(m.gauge(metric_names::INGEST_COVERAGE_LAG_SECONDS, 0), lag);
     }
 
-    // The derived state catches up with no append in flight: the lag falls and the factor
-    // steps up from the floor, then the throttle releases, on the writer's tick alone.
+    // The derived state catches up with no append in flight: the lag falls and the cap rises
+    // a quarter from the floor, then, no Batch having waited for it over a window, the throttle
+    // releases, on the writer's tick alone.
     m.catch_up(0);
-    eventually("a step up from the floor", || m.at(0, 0.3));
-    assert_eq!(
-        m.ramp_off(0),
-        13,
-        "12 windows from 0.3 to 1.5, then one at 1.5"
-    );
+    eventually("the cap a quarter up from the floor", || m.at(0, 0.25));
+    assert_eq!(m.ramp_off(0), 1, "a window in which nothing waited");
     let snap = m.telemetry.snapshot();
     let label = m.rigs[0].label.as_str();
     let millis = snap.counter(metric_names::INGEST_THROTTLED_MILLIS, &[("shard", label)]);
     assert_eq!(
         millis,
-        Some(210_000),
-        "throttled for the 80 s its lag went from 31 s to 111 s, then 130 s stepping up"
+        Some(90_000),
+        "throttled for the 80 s its lag went from 31 s to 111 s, then the 10 s window unbound"
     );
     append(&m.rigs[0].shard, "after", puts("after", 10)).unwrap();
 
@@ -400,50 +414,111 @@ fn a_pending_delete_job_counts_in_the_lag_and_its_records_are_never_throttled() 
         .visibility
         .pending_jobs
         .is_empty());
-    eventually("a step up", || m.at(0, 1.0));
+    eventually("the cap a quarter up", || m.at(0, 1.125));
     assert_eq!(m.lag(0), 0.0);
     assert_eq!(m.gauge(metric_names::DELETE_JOBS_PENDING, 0), 0.0);
-    // The job's records are derived too, then the factor steps up to the ceiling and off.
+    // The job's records are derived too; no client Batch waited (the worker's take no
+    // tokens): off after the window.
     m.seal(m.clock_step(), &[0]);
     m.catch_up(0);
-    m.ramp_off(0);
+    assert_eq!(m.ramp_off(0), 1);
 }
 
 #[test]
-fn after_the_lag_falls_the_factor_steps_up_to_the_ceiling_and_down_again_if_it_rises() {
+fn while_the_cap_binds_it_rises_a_quarter_a_window_without_bound_and_steps_down_from_there() {
     let mut m = multi(1);
     m.warm_up(&[0]);
+    assert_eq!(
+        m.capacity(0),
+        0.0,
+        "not measured: the lag stayed under the resume"
+    );
     append(&m.rigs[0].shard, "lag", puts("lag", 10)).unwrap();
     m.seal(31 * SECOND, &[0]);
     eventually("throttled", || m.at(0, 0.9));
-    m.clock.advance(10 * SECOND);
-    eventually("a step down", || m.lag(0) == 41.0 && m.at(0, 0.8));
+    // The warm-up's 1104 Seqs per 10 s, measured once the lag passed the resume.
+    let capacity = m.capacity(0);
+    assert!((capacity - 110.4).abs() < 1e-6, "{capacity}");
 
-    // Caught up: one step up at once, from where the factor was, then one per window.
+    // A client that always wants more than the cap.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (shard, stop) = (Arc::clone(&m.rigs[0].shard), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            for i in 0.. {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                append(&shard, &format!("t{i}"), puts(&format!("t{i}"), 300)).unwrap();
+            }
+        })
+    };
+
+    // Caught up: the cap rises a quarter at once, from where it was, then a quarter after each
+    // window the writer waited in, past the old 150% ceiling. The derive rate below the resume
+    // follows the admitted rate; the capacity estimate keeps the last measured above it.
     m.catch_up(0);
-    eventually("a step up from 0.8", || m.at(0, 0.9));
-    for factor in [1.0, 1.1, 1.2] {
-        m.clock.advance(5 * SECOND);
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(m.at(0, factor - 0.1), "no step inside a window");
-        m.clock.advance(5 * SECOND);
-        eventually("a step up per window", || m.at(0, factor));
+    let mut factor = 0.9 * 1.25;
+    eventually("the cap a quarter up", || m.at(0, factor));
+    let frozen = m.capacity(0);
+    for _ in 0..6 {
+        // Each half window the writer's Seqs are sealed (the lag at 5 s) and derived.
+        m.quiet(0);
+        m.seal(m.clock_step(), &[0]);
+        m.catch_up(0);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(m.at(0, factor), "no rise inside a window");
+        m.quiet(0);
+        m.seal(m.clock_step(), &[0]);
+        factor *= 1.25;
+        eventually("the cap a quarter up a window", || m.at(0, factor));
+        assert_eq!(m.lag(0), 5.0);
+        assert_eq!(m.capacity(0), frozen, "frozen below the resume");
+        m.catch_up(0);
     }
+    assert!(factor > 4.0, "{factor}: unbounded");
+    let cap = factor * frozen;
 
-    // The lag passes the target again: one step down at once, from the current factor, then
-    // one per window whose backlog did not shrink.
-    append(&m.rigs[0].shard, "again", puts("again", 10)).unwrap();
+    // The lag passes the target while the cap rises: the capacity is measured again, and the
+    // cap steps down one step at once from where it is, in points of that capacity, then one
+    // per window whose backlog did not shrink.
+    m.quiet(0);
     m.seal(31 * SECOND, &[0]);
-    eventually("a step down from 1.2", || m.lag(0) == 31.0 && m.at(0, 1.1));
-    m.clock.advance(10 * SECOND);
-    eventually("a step down", || m.lag(0) == 41.0 && m.at(0, 1.0));
-
-    // Caught up again: up from 1.0, to the ceiling, a window there, then off.
-    m.catch_up(0);
-    eventually("a step up from 1.0", || m.at(0, 1.1));
-    assert_eq!(
-        m.ramp_off(0),
-        5,
-        "4 windows from 1.1 to 1.5, then one at 1.5"
+    eventually("a step down", || m.lag(0) == 31.0 && m.factor(0) < factor);
+    assert!(m.throttled(0));
+    let measured = m.capacity(0);
+    assert_ne!(
+        measured, frozen,
+        "measured again with the lag above the resume"
     );
+    let stepped = m.factor(0);
+    let expected = ((cap / measured * 100.0).round() - 10.0).max(20.0) / 100.0;
+    assert!((stepped - expected).abs() < 1e-9, "{stepped} vs {expected}");
+    assert!(
+        stepped > 0.9,
+        "{stepped}: from the current cap, not a fresh 90%"
+    );
+    m.quiet(0);
+    m.seal(10 * SECOND, &[0]);
+    let stepped = stepped - 0.1;
+    eventually("a step down a window", || {
+        m.lag(0) == 41.0 && m.at(0, stepped)
+    });
+
+    // Caught up again: a quarter up at once from the current cap; the writer stops, but waited
+    // in this window: a quarter up again; then a window in which nothing waited: off.
+    m.catch_up(0);
+    let factor = stepped * 1.25;
+    eventually("the cap a quarter up again", || m.at(0, factor));
+    std::thread::sleep(Duration::from_millis(20));
+    stop.store(true, Ordering::Relaxed);
+    m.seal(m.clock_step(), &[0]);
+    writer.join().unwrap();
+    m.catch_up(0);
+    m.clock.advance(5 * SECOND);
+    eventually("on while the cap binds", || m.at(0, factor * 1.25));
+    // The writer's last Batch, 5 s old, seals now.
+    m.seal(Duration::ZERO, &[0]);
+    m.catch_up(0);
+    assert_eq!(m.ramp_off(0), 1);
 }
