@@ -96,10 +96,11 @@ pub trait FsFile: Send + Sync {
     /// wrapping filesystem passes it on.
     fn will_need(&self, _offset: u64, _len: u64) {}
     fn set_len(&mut self, len: u64) -> Result<(), FsError>;
-    /// Flushes data to stable storage (`F_FULLFSYNC` on macOS, `fdatasync` on Linux).
+    /// Flushes data to stable storage (`fdatasync` on Linux; on macOS `fsync`, then an
+    /// `F_FULLFSYNC` on the same device, shared with concurrent syncs).
     /// After one failure every later sync of the file returns [`FsError::SyncPoisoned`].
     fn sync_data(&self) -> Result<(), FsError>;
-    /// Flushes data and metadata to stable storage (`F_FULLFSYNC` on macOS, `fsync` on Linux).
+    /// Flushes data and metadata to stable storage (`fsync` on Linux; on macOS as `sync_data`).
     /// Poisoned by a failure exactly like [`FsFile::sync_data`].
     fn sync_all(&self) -> Result<(), FsError>;
 }
