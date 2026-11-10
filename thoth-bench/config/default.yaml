@@ -44,8 +44,8 @@ vector:
   exact_filter_max_docs: 4096         # a filter this selective is searched exactly
 search:
   rrf_k: 60
-  freshness_target: 30s               # a Shard lagging more has its ingest throttled (ADR-0007)...
-  freshness_resume: 10s               # ...until its lag falls below this
+  freshness_target: 120s              # a Shard lagging more has its ingest throttled (ADR-0007)...
+  freshness_resume: 40s               # ...until its lag falls below this
 memory:                               # pools must sum to at most engine_budget_bytes
   engine_budget_bytes: 1610612736     # 1.5 GiB (owner, 2026-11-09): the pools sum to ~1 GiB; the rest is headroom for what glibc keeps between trims
   ingest_bytes: 83886080              # 80 MiB: one maximal batch and the largest block

@@ -426,8 +426,9 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             rrf_k: 60,
-            freshness_target: Duration::from_secs(30),
-            freshness_resume: Duration::from_secs(10),
+            // Owner, 2026-11-10: 30 s was aggressive; 120 s, resume at a third of it as before.
+            freshness_target: Duration::from_secs(120),
+            freshness_resume: Duration::from_secs(40),
         }
     }
 }

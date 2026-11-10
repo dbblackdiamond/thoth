@@ -13,7 +13,7 @@ const START_PERCENT: u32 = 90;
 /// ...and steps down by this much each window its backlog of Seqs did not shrink...
 const STEP_PERCENT: u32 = 10;
 /// ...to at most this floor.
-const FLOOR_PERCENT: u32 = 50;
+const FLOOR_PERCENT: u32 = 20;
 /// A stage's check window, and how far back the derive rate is measured.
 const WINDOW_MS: u64 = 10_000;
 
