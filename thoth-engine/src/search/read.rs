@@ -11,15 +11,15 @@ use thoth_format::{
     TermEntry,
 };
 
-/// The Engine's lexicon cache: index files' roots, pages and numeric filters' matches by
-/// `(cache tag, file, page)`.
+/// The Engine's lexicon cache, index files' roots and pages by `(cache tag, file, page)`, and
+/// its filter cache, numeric filters' matches by `(cache tag, file and bounds, MATCHES)`.
 pub(crate) type LexiconCache = Lru<(u64, String, u32), Cached>;
 
 /// What a lexicon entry's wide key and value add to the cache's flat `ENTRY_BYTES`: 1035 B per
 /// entry by `size_of` (a unit test recomputes it) against 768.
 pub(crate) const LEXICON_ENTRY_EXTRA: u64 = 320;
 
-/// What the lexicon cache holds, with the bytes of the `String` it is keyed by.
+/// What the lexicon and filter caches hold, with the bytes of the `String` it is keyed by.
 pub(crate) struct Cached {
     part: Part,
     key_bytes: u64,
@@ -76,14 +76,19 @@ const ROOT: u32 = u32::MAX;
 /// Key of a filter's matches, beside the file and predicate.
 const MATCHES: u32 = u32::MAX - 1;
 
+/// Blocks an evaluation must read beyond for its matches to be cached: a one-block predicate
+/// costs ~0.4 ms at 10M rows, not worth a slot; a 10% one reads hundreds, tens of ms (1nh).
+pub(crate) const CACHE_MIN_BLOCKS: usize = 8;
+
 /// The matches of the predicate `key` names (with its index file, so its Segment and
-/// definition), from the lexicon cache or by `load`, then cached. A Segment's files never
+/// definition), from the filter cache or by `load`, which also returns the numeric blocks it
+/// read, then cached if those were more than [`CACHE_MIN_BLOCKS`]. A Segment's files never
 /// change, so an entry is exact until it ages out; the Shard's close releases it.
 pub(crate) fn matches(
     cache: &LexiconCache,
     tag: u64,
     mut key: String,
-    load: impl FnOnce() -> Result<roaring::RoaringBitmap, SearchError>,
+    load: impl FnOnce() -> Result<(roaring::RoaringBitmap, usize), SearchError>,
 ) -> Result<roaring::RoaringBitmap, SearchError> {
     key.shrink_to_fit();
     let key = (tag, key, MATCHES);
@@ -94,7 +99,10 @@ pub(crate) fn matches(
         return Ok(roaring::RoaringBitmap::deserialize_unchecked_from(&m[..])
             .expect("serialized by this process"));
     }
-    let b = load()?;
+    let (b, blocks) = load()?;
+    if blocks <= CACHE_MIN_BLOCKS {
+        return Ok(b);
+    }
     let mut m = Vec::with_capacity(b.serialized_size());
     b.serialize_into(&mut m).expect("a Vec takes every write");
     let c = cached(Part::Matches(m), &key.1);

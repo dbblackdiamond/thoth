@@ -123,10 +123,12 @@ pub(crate) struct Caches {
     handles: Lru<(u64, u64), Box<dyn FsFile>>,
     /// Verified Projection indexes for positioned row reads: `memory.projection_cache_bytes`.
     pub projections: Lru<ProjectionKey, Box<ProjectionIndex>>,
-    /// Index files' roots, lexicon pages and numeric filters' matches, keyed by
-    /// `(cache tag, file, page)`:
+    /// Index files' roots and lexicon pages, keyed by `(cache tag, file, page)`:
     /// `memory.lexicon_cache_bytes`.
     pub lexicons: crate::search::LexiconCache,
+    /// Numeric filters' matches that took many blocks to read, keyed by
+    /// `(cache tag, file and bounds, u32::MAX - 1)`: `memory.filter_cache_bytes` (B7).
+    pub filters: crate::search::LexiconCache,
     /// Vector Index definitions' Codebooks, keyed by `(cache tag, definition id, version)`:
     /// `memory.ann_cache_bytes`.
     pub codebooks: Lru<(u64, u64, u64), thoth_format::Codebook>,
@@ -173,6 +175,11 @@ impl Caches {
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::LexiconCache.name()),
             )
             .counted(Pool::LexiconCache),
+            filters: Lru::new(
+                config.memory.filter_cache_bytes,
+                ::metrics::gauge!(POOL_BYTES, "pool" => Pool::FilterCache.name()),
+            )
+            .counted(Pool::FilterCache),
             codebooks: Lru::new(
                 config.memory.ann_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnCache.name()),
@@ -199,6 +206,7 @@ impl Caches {
         self.handles.retain(|k| k.0 != tag);
         self.projections.retain(|k| k.0 != tag);
         self.lexicons.retain(|k| k.0 != tag);
+        self.filters.retain(|k| k.0 != tag);
         self.codebooks.retain(|k| k.0 != tag);
         self.resident_lists.retain(|k| k.0 != tag);
         self.exclusions.retain(|k| k.0 != tag);

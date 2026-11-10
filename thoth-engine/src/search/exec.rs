@@ -498,7 +498,7 @@ impl Searcher {
         self.ranges(seg, def, &[(Bound::Included(n), Bound::Included(n))])
     }
 
-    /// Ordinals with a number in any of `bounds`, through the lexicon cache (B7).
+    /// Ordinals with a number in any of `bounds`, through the filter cache (B7).
     fn ranges(
         &self,
         seg: &SegmentCtx<'_>,
@@ -509,19 +509,19 @@ impl Searcher {
             return Ok(RoaringBitmap::new());
         }
         let key = format!("{} {bounds:?}", Self::rel(seg, def, NUMERIC_FILE)?);
-        read::matches(&self.caches.lexicons, self.tag, key, || {
+        read::matches(&self.caches.filters, self.tag, key, || {
             self.numbers(seg, def, bounds)
         })
     }
 
     /// [`Self::ranges`] in one pass over the blocks that can hold a match, found by binary
-    /// search of each run of the directory.
+    /// search of each run of the directory, and how many blocks that read.
     fn numbers(
         &self,
         seg: &SegmentCtx<'_>,
         def: &Definition,
         bounds: &[Interval],
-    ) -> Result<RoaringBitmap, SearchError> {
+    ) -> Result<(RoaringBitmap, usize), SearchError> {
         let file = self.index_file(seg, def, NUMERIC_FILE, FileKind::NumericIndex)?;
         let blocks = &file.numeric().blocks;
         let ints = blocks.partition_point(|b| matches!(b.first, Number::Int(_)));
@@ -540,6 +540,7 @@ impl Searcher {
         // each (thoth-ng-1nh), set in a bit per ordinal of the Rowset ~3 ns, plus its scan.
         let mut bits = vec![0u8; (seg.len as usize).div_ceil(8)];
         let mut buf = Vec::new();
+        let read = want.len();
         for b in want.into_iter().map(|i| &blocks[i]) {
             file.read_into(b.offset, b.byte_len(), &mut buf)?;
             let entries =
@@ -555,7 +556,7 @@ impl Searcher {
                 }
             }
         }
-        Ok(RoaringBitmap::from_lsb0_bytes(0, &bits))
+        Ok((RoaringBitmap::from_lsb0_bytes(0, &bits), read))
     }
 
     /// The BM25 clause: per-field BM25 with boosts, statistics over every pinned Segment.
