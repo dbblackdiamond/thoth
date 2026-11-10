@@ -2,7 +2,7 @@
 //! bitmaps, then the BM25 clause by MaxScore over the terms' impact tiers (ADR-0014), Segment
 //! by Segment in DocKey order into one top-k heap.
 use super::build::{EQUALITY_FILE, NUMERIC_FILE, TEXT_FILE};
-use super::read::{corrupt, Expected, IndexFile};
+use super::read::{self, corrupt, Expected, IndexFile};
 use super::{
     equality_key, Definition, Filter, FilterValue, Freshness, Hit, IndexKind, Query, Rescore,
     Results, ScoreKind, SearchError, Searcher, TextQuery,
@@ -371,13 +371,8 @@ impl Searcher {
             .collect()
     }
 
-    fn index_file(
-        &self,
-        seg: &SegmentCtx<'_>,
-        def: &Definition,
-        name: &str,
-        kind: FileKind,
-    ) -> Result<IndexFile, SearchError> {
+    /// The Segment's file `name` of `def`, by its path in the Shard.
+    fn rel<'m>(seg: &SegmentCtx<'m>, def: &Definition, name: &str) -> Result<&'m str, SearchError> {
         let not_covered = || SearchError::NotCovered {
             definition_id: def.id,
             segment_id: seg.info.segment_id,
@@ -389,11 +384,18 @@ impl Searcher {
             .find(|i| i.definition_id == def.id)
             .ok_or_else(not_covered)?;
         let suffix = format!("-{name}");
-        let rel = index
-            .files
-            .iter()
-            .find(|f| f.ends_with(&suffix))
-            .ok_or_else(not_covered)?;
+        let rel = index.files.iter().find(|f| f.ends_with(&suffix));
+        rel.map(String::as_str).ok_or_else(not_covered)
+    }
+
+    fn index_file(
+        &self,
+        seg: &SegmentCtx<'_>,
+        def: &Definition,
+        name: &str,
+        kind: FileKind,
+    ) -> Result<IndexFile, SearchError> {
+        let rel = Self::rel(seg, def, name)?;
         let expected = Expected {
             kind,
             header: FileHeader {
@@ -416,8 +418,9 @@ impl Searcher {
 
     /// The Segment's ordinals matching `f`.
     ///
-    /// shortcut: materializes a bitmap per node, up to the Rowset's size for `Not` (8 MiB at
-    /// the largest Rowset); streaming iterators and query-pool reservations are thoth-ng-ds2.36.
+    /// shortcut: materializes a bitmap per node, up to the Rowset's size for `Not` and a bit
+    /// per ordinal for a numeric leaf (8 MiB at the largest Rowset); streaming iterators and
+    /// query-pool reservations are thoth-ng-ds2.36.
     fn eval(
         &self,
         f: &Filter,
@@ -437,25 +440,39 @@ impl Searcher {
             }
             Filter::Or(fs) => {
                 let mut acc = RoaringBitmap::new();
+                // Numeric leaves are read in one pass per field.
+                let mut fields: Vec<(u16, Vec<Interval>)> = Vec::new();
                 for f in fs {
-                    acc |= self.eval(f, seg, defs)?;
+                    match intervals(f) {
+                        Some((field, iv)) => match fields.iter_mut().find(|g| g.0 == field) {
+                            Some(g) => g.1.extend(iv),
+                            None => fields.push((field, iv)),
+                        },
+                        None => acc |= self.eval(f, seg, defs)?,
+                    }
+                }
+                for (field, iv) in fields {
+                    acc |= self.ranges(seg, defs.get(field, false), &iv)?;
                 }
                 acc
             }
             Filter::Not(f) => all(seg.len) - self.eval(f, seg, defs)?,
             Filter::Eq { field_id, value } => self.eq(seg, defs.get(*field_id, false), value)?,
-            Filter::In { field_id, values } => {
-                let mut acc = RoaringBitmap::new();
-                for v in values {
-                    acc |= self.eq(seg, defs.get(*field_id, false), v)?;
+            Filter::In { field_id, values } => match intervals(f) {
+                Some((_, iv)) => self.ranges(seg, defs.get(*field_id, false), &iv)?,
+                None => {
+                    let mut acc = RoaringBitmap::new();
+                    for v in values {
+                        acc |= self.eq(seg, defs.get(*field_id, false), v)?;
+                    }
+                    acc
                 }
-                acc
-            }
+            },
             Filter::Range {
                 field_id,
                 lower,
                 upper,
-            } => self.range(seg, defs.get(*field_id, false), *lower, *upper)?,
+            } => self.ranges(seg, defs.get(*field_id, false), &[(*lower, *upper)])?,
         })
     }
 
@@ -478,33 +495,67 @@ impl Searcher {
                 return decode_bitmap(&bytes, &e, seg.len).map_err(|e| corrupt(file.path(), e));
             }
         };
-        self.range(seg, def, Bound::Included(n), Bound::Included(n))
+        self.ranges(seg, def, &[(Bound::Included(n), Bound::Included(n))])
     }
 
-    /// Ordinals with a number in the bounds, reading only the blocks that can hold one.
-    fn range(
+    /// Ordinals with a number in any of `bounds`, through the lexicon cache (B7).
+    fn ranges(
         &self,
         seg: &SegmentCtx<'_>,
         def: &Definition,
-        lower: Bound<Number>,
-        upper: Bound<Number>,
+        bounds: &[Interval],
+    ) -> Result<RoaringBitmap, SearchError> {
+        if bounds.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        let key = format!("{} {bounds:?}", Self::rel(seg, def, NUMERIC_FILE)?);
+        read::matches(&self.caches.lexicons, self.tag, key, || {
+            self.numbers(seg, def, bounds)
+        })
+    }
+
+    /// [`Self::ranges`] in one pass over the blocks that can hold a match, found by binary
+    /// search of each run of the directory.
+    fn numbers(
+        &self,
+        seg: &SegmentCtx<'_>,
+        def: &Definition,
+        bounds: &[Interval],
     ) -> Result<RoaringBitmap, SearchError> {
         let file = self.index_file(seg, def, NUMERIC_FILE, FileKind::NumericIndex)?;
-        let mut out = RoaringBitmap::new();
-        for b in &file.numeric().blocks {
-            if !above(lower, b.last) || !below(upper, b.first) {
-                continue;
+        let blocks = &file.numeric().blocks;
+        let ints = blocks.partition_point(|b| matches!(b.first, Number::Int(_)));
+        let mut want = Vec::new();
+        for &(lower, upper) in bounds {
+            for run in [0..ints, ints..blocks.len()] {
+                let r = &blocks[run.clone()];
+                let from = r.partition_point(|b| !above(lower, b.last));
+                let to = r.partition_point(|b| below(upper, b.first));
+                want.extend(run.start + from..run.start + to);
             }
-            let bytes = file.read(b.offset, b.byte_len())?;
+        }
+        want.sort_unstable();
+        want.dedup();
+        // Ordinals come in value order: inserted one by one into the bitmap they cost ~45 ns
+        // each (thoth-ng-1nh), set in a bit per ordinal of the Rowset ~3 ns, plus its scan.
+        let mut bits = vec![0u8; (seg.len as usize).div_ceil(8)];
+        let mut buf = Vec::new();
+        for b in want.into_iter().map(|i| &blocks[i]) {
+            file.read_into(b.offset, b.byte_len(), &mut buf)?;
             let entries =
-                decode_numeric_block(&bytes, b, seg.len).map_err(|e| corrupt(file.path(), e))?;
-            for (n, o) in entries {
-                if above(lower, n) && below(upper, n) {
-                    out.insert(o);
+                decode_numeric_block(&buf, b, seg.len).map_err(|e| corrupt(file.path(), e))?;
+            let held = bounds
+                .iter()
+                .filter(|(l, u)| above(*l, b.last) && below(*u, b.first));
+            for &(lower, upper) in held {
+                let from = entries.partition_point(|e| !above(lower, e.0));
+                let to = entries.partition_point(|e| below(upper, e.0));
+                for &(_, o) in &entries[from..to.max(from)] {
+                    bits[o as usize / 8] |= 1 << (o % 8);
                 }
             }
         }
-        Ok(out)
+        Ok(RoaringBitmap::from_lsb0_bytes(0, &bits))
     }
 
     /// The BM25 clause: per-field BM25 with boosts, statistics over every pinned Segment.
@@ -627,6 +678,34 @@ impl Searcher {
         metrics::counter!(TEXT_BLOCKS_DECODED).increment(decoded);
         metrics::counter!(TEXT_DOCS_SCORED).increment(scored);
         Ok(())
+    }
+}
+
+/// A Range's bounds; an equality's are an inclusive point.
+type Interval = (Bound<Number>, Bound<Number>);
+
+/// The field and intervals of a leaf that matches numbers only: a Range, or an Eq or In of
+/// numbers.
+fn intervals(f: &Filter) -> Option<(u16, Vec<Interval>)> {
+    let point = |v: &FilterValue| {
+        let n = match *v {
+            FilterValue::Int(i) => Number::Int(i),
+            FilterValue::Float(x) => Number::Float(x),
+            _ => return None,
+        };
+        Some((Bound::Included(n), Bound::Included(n)))
+    };
+    match f {
+        Filter::Range {
+            field_id,
+            lower,
+            upper,
+        } => Some((*field_id, vec![(*lower, *upper)])),
+        Filter::Eq { field_id, value } => Some((*field_id, vec![point(value)?])),
+        Filter::In { field_id, values } => {
+            Some((*field_id, values.iter().map(point).collect::<Option<_>>()?))
+        }
+        _ => None,
     }
 }
 

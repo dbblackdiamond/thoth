@@ -2277,3 +2277,169 @@ fn read_rows_returns_each_candidates_rows_of_a_field_exactly() {
     assert_eq!((four.rows(), four.dims()), (4, 3));
     assert_eq!(four.row(3), rows(2, 4).row(3));
 }
+
+/// Numbers over several Segments of 4-entry blocks: ints and floats (NaN and -0.0 among them),
+/// arrays, documents without one, a Segment with none at all, upserts and deletes.
+fn numeric_corpus(h: &Harness, shard: &Shard, s: &Searcher) {
+    let mut x = 11u64;
+    let batches: Vec<Vec<Mutation>> = (0..24)
+        .map(|b| {
+            (0..8)
+                .map(|_| {
+                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let (r, pk) = (x >> 33, (x >> 20) as u8 % 60);
+                    let one = |r: u64| match r % 6 {
+                        0 => Value::Float((r % 40) as f64 / 2.0 - 10.0),
+                        1 => Value::Float([f64::NAN, -0.0][r as usize / 6 % 2]),
+                        _ => Value::Integer(((r % 40) as i64 - 20).into()),
+                    };
+                    let num = match r % 9 {
+                        _ if (3..6).contains(&b) => None,
+                        0 => None,
+                        1 => Some(Value::Array(vec![one(r / 9), one(r / 81)])),
+                        _ => Some(one(r / 9)),
+                    };
+                    let tag = Value::Text(["red", "blue"][r as usize % 2].into());
+                    let mut fields = vec![(TAG, tag)];
+                    fields.extend(num.map(|n| (NUM, n)));
+                    match r % 10 {
+                        0 => Mutation::Delete(pk),
+                        _ => Mutation::Put(pk, Doc { fields }),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    corpus(h, shard, s, &batches, 3);
+}
+
+#[test]
+fn numeric_leaves_read_in_one_pass_and_cached_equal_a_brute_force_evaluator() {
+    use Bound::{Excluded, Included, Unbounded};
+    let h = harness_with(search_config(3));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    numeric_corpus(&h, &shard, &s);
+    assert!(shard.search_view().manifest().segments.len() > 1);
+    let range = |field_id, lower, upper| Filter::Range {
+        field_id,
+        lower,
+        upper,
+    };
+    let (int, float) = (Number::Int, Number::Float);
+    // Overlapping, adjacent and repeated Ranges, across the integer and float runs.
+    let many: Vec<Filter> = (0..100)
+        .map(|i| {
+            let lo = i % 45 - 22;
+            range(NUM, Included(int(lo)), Included(float(lo as f64 + 0.5)))
+        })
+        .collect();
+    let eq = |value| Filter::Eq {
+        field_id: NUM,
+        value,
+    };
+    let filters = [
+        range(NUM, Included(int(-5)), Excluded(float(7.5))),
+        range(NUM, Excluded(float(-3.5)), Unbounded),
+        range(NUM, Unbounded, Unbounded),
+        range(NUM, Included(float(f64::NAN)), Unbounded),
+        range(NUM, Included(int(30)), Unbounded),
+        Filter::Or(many.clone()),
+        Filter::Or(vec![
+            Filter::Or(many[..7].to_vec()),
+            eq(FilterValue::Float(-0.0)),
+            eq(FilterValue::Int(3)),
+            Filter::In {
+                field_id: NUM,
+                values: vec![FilterValue::Int(-20), FilterValue::Float(2.5)],
+            },
+            Filter::In {
+                field_id: NUM,
+                values: vec![FilterValue::Int(1), FilterValue::Text("red".into())],
+            },
+            Filter::Eq {
+                field_id: TAG,
+                value: FilterValue::Text("red".into()),
+            },
+            range(TAG, Unbounded, Unbounded),
+        ]),
+        Filter::And(vec![
+            Filter::Or(many[40..].to_vec()),
+            Filter::Not(Box::new(range(NUM, Included(int(0)), Included(int(4))))),
+            Filter::Eq {
+                field_id: TAG,
+                value: FilterValue::Text("blue".into()),
+            },
+        ]),
+        Filter::In {
+            field_id: NUM,
+            values: vec![],
+        },
+    ];
+    for f in filters {
+        let want = filter_reference(&shard, Some(&f));
+        let q = Query {
+            filter: Some(f.clone()),
+            top_k: 10_000,
+            ..Default::default()
+        };
+        // The second search reads the matches the first cached.
+        for _ in 0..2 {
+            let got = s.search(&shard.search_view(), &q).unwrap();
+            assert_eq!(keys(&got.hits), want, "{f:?}");
+        }
+    }
+}
+
+#[test]
+fn cached_matches_are_charged_to_the_lexicon_pool_and_evicted_within_it() {
+    use thoth_engine::config::Pool;
+    use thoth_engine::telemetry::CACHE_MISSES;
+    let budget = 48 * 1024;
+    let mut c = search_config(3);
+    c.memory.lexicon_cache_bytes = budget;
+    let h = harness_with(c);
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    let s = searcher(&h, &shard);
+    numeric_corpus(&h, &shard, &s);
+    let pool = [("pool", Pool::LexiconCache.name())];
+    let misses = || {
+        telemetry
+            .snapshot()
+            .counter(CACHE_MISSES, &pool)
+            .unwrap_or(0)
+    };
+    let bytes = || telemetry.snapshot().pool_bytes(Pool::LexiconCache).unwrap();
+    let search = |lo: i64| {
+        let f = Filter::Range {
+            field_id: NUM,
+            lower: Bound::Included(Number::Int(lo)),
+            upper: Bound::Included(Number::Int(lo + 5)),
+        };
+        let q = Query {
+            filter: Some(f.clone()),
+            top_k: 10_000,
+            ..Default::default()
+        };
+        let got = keys(&s.search(&shard.search_view(), &q).unwrap().hits);
+        assert_eq!(got, filter_reference(&shard, Some(&f)), "{f:?}");
+        assert!(bytes() <= budget, "{}", bytes());
+    };
+    search(0);
+    let (before, held) = (misses(), bytes());
+    search(0);
+    assert_eq!(misses(), before, "a repeated predicate reads no file");
+    assert_eq!(bytes(), held);
+    search(1);
+    assert!(
+        bytes() > held,
+        "a new predicate's matches are charged beside the cached roots"
+    );
+    for lo in 2..200 {
+        search(lo);
+    }
+    let before = misses();
+    search(0);
+    assert!(misses() > before, "evicted by the later predicates");
+}
