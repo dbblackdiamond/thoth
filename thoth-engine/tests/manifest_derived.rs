@@ -148,6 +148,39 @@ fn projection_chunks_publish_gapless_over_sealed_seqs_and_coverage_only_advances
         10,
         "a stale proposal never regresses"
     );
+    // A compacted chunk replaces its input over the same Seqs (CC9); the input must be listed,
+    // and a replacement over other Seqs leaves a gap.
+    let compacted = ProjectionChunk {
+        fields: vec![],
+        generation: 9,
+        ..chunk(1, 10, &[0, 2])
+    };
+    let m = s
+        .publish(ManifestDelta {
+            remove_projections: vec![chunk(1, 10, &[0, 2])],
+            add_projections: vec![compacted.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m.projections, vec![compacted.clone(), chunk(11, 20, &[0])]);
+    assert_eq!(m.projection_coverage(0), 20, "coverage stays");
+    for (what, removed, added) in [
+        (
+            "an input already replaced",
+            chunk(1, 10, &[0, 2]),
+            chunk(1, 10, &[]),
+        ),
+        ("other Seqs", compacted.clone(), chunk(1, 9, &[])),
+    ] {
+        conflict(
+            s.publish(ManifestDelta {
+                remove_projections: vec![removed],
+                add_projections: vec![added],
+                ..Default::default()
+            }),
+            what,
+        );
+    }
 }
 
 #[test]

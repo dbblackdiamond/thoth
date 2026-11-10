@@ -178,8 +178,10 @@ pub fn cbor(v: &Value) -> Vec<u8> {
 
 /// Every sealed Put's every field reads back from its Projection exactly as its payload holds
 /// it.
+/// A compacted chunk (CC9) may lack a row only of a Revision search no longer shows.
 pub fn check_projections(shard: &Shard) {
-    let pin = shard.pin();
+    let view = shard.search_view();
+    let pin = view.pin();
     let m = pin.manifest();
     let sealed = m.canonical_checkpoint();
     assert_eq!(m.projections.last().map(|c| c.last_seq), Some(sealed));
@@ -201,9 +203,18 @@ pub fn check_projections(shard: &Shard) {
                 let got = projection.as_ref().and_then(|p| p.get(*put_seq));
                 match payload.get(f) {
                     None => assert!(got.is_none(), "put_seq {put_seq} field {f}: {got:?}"),
+                    Some(_) if got.is_none() => {
+                        let key = DocKey {
+                            origin_shard_id: m.shard_id,
+                            put_seq: *put_seq,
+                        };
+                        assert!(
+                            !view.is_current(key).unwrap(),
+                            "put_seq {put_seq} field {f} missing"
+                        );
+                    }
                     Some(v) => {
-                        let got =
-                            got.unwrap_or_else(|| panic!("put_seq {put_seq} field {f} missing"));
+                        let got = got.unwrap();
                         let got = got.to_cbor().unwrap().expect("valid");
                         assert_eq!(cbor(&got), cbor(v), "put_seq {put_seq} field {f}");
                     }
@@ -385,6 +396,32 @@ pub fn check_rowsets_hold_every_current_revision(shard: &Shard) {
                     s.segment_id
                 );
             }
+        }
+    }
+}
+
+/// What one Projection chunk compaction replaced (CC9): `(removed, added, rows, dead_rows)`.
+pub type ChunkCompaction = (
+    thoth_engine::manifest::ProjectionChunk,
+    thoth_engine::manifest::ProjectionChunk,
+    u64,
+    u64,
+);
+
+/// Compacts Projection chunks until none is due.
+pub fn compact_projections(shard: &Shard) -> Vec<ChunkCompaction> {
+    use thoth_engine::log::CompactionOutcome;
+    let mut out = Vec::new();
+    loop {
+        match shard.compact_projections().unwrap() {
+            CompactionOutcome::Idle => return out,
+            CompactionOutcome::ProjectionCompacted {
+                removed,
+                added,
+                rows,
+                dead_rows,
+            } => out.push((removed, added, rows, dead_rows)),
+            other => panic!("{other:?}"),
         }
     }
 }

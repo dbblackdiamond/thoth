@@ -176,7 +176,8 @@ impl Default for ManifestConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CompactionConfig {
-    /// Compact a Pack once this fraction of its Revisions is dead.
+    /// Compact a Pack once this fraction of its Revisions is dead, and a Projection chunk once
+    /// this fraction of its rows is (CC9).
     pub dead_fraction_trigger: f64,
     /// ...or once this many small, seq-adjacent Packs exist.
     pub small_pack_count_trigger: u32,
