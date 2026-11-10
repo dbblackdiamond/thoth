@@ -1644,17 +1644,23 @@ fn csv_header() -> String {
 const SEARCH_KINDS: [&str; 4] = ["text", "vector", "hybrid", "filter"];
 
 /// The ingest throttle over every Shard (ADR-0007): the largest lag, the Shards throttled, the
-/// lowest factor (1 unthrottled) and the total throttled time.
-const THROTTLE_COLUMNS: [&str; 4] = [
+/// lowest factor (1 unthrottled) and the total throttled time; then what the lag waits on: the
+/// largest coverage lag (Segments and visibility, no Delete jobs), the Delete jobs pending and
+/// the largest visibility lag in Seqs.
+const THROTTLE_COLUMNS: [&str; 7] = [
     "ingest_lag_max_s",
     "ingest_throttled_shards",
     "ingest_throttle_factor_min",
     "ingest_throttled_seconds",
+    "ingest_coverage_lag_max_s",
+    "delete_jobs_pending",
+    "visibility_lag_seqs_max",
 ];
 
 /// [`THROTTLE_COLUMNS`] from `snap`, for Shards `1..=shards` as `run` opens them.
-fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 4] {
+fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 7] {
     let (mut lag, mut throttled, mut factor, mut millis) = (0f64, 0f64, 1f64, 0u64);
+    let (mut coverage, mut jobs, mut visibility) = (0f64, 0f64, 0f64);
     for shard_id in 1..=shards {
         let label = ShardIdentity {
             tenant_id: 1,
@@ -1665,6 +1671,9 @@ fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 4] {
         let labels = [("shard", label.as_str())];
         let gauge = |name| snap.gauge(name, &labels).unwrap_or(0.0);
         lag = lag.max(gauge(metric_names::INGEST_LAG_SECONDS));
+        coverage = coverage.max(gauge(metric_names::INGEST_COVERAGE_LAG_SECONDS));
+        jobs += gauge(metric_names::DELETE_JOBS_PENDING);
+        visibility = visibility.max(gauge(metric_names::VISIBILITY_LAG));
         throttled += gauge(metric_names::INGEST_THROTTLED);
         // Before the Shard opens (tick 0) there is no gauge: unthrottled.
         let f = snap.gauge(metric_names::INGEST_THROTTLE_FACTOR, &labels);
@@ -1678,6 +1687,9 @@ fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 4] {
         throttled.to_string(),
         factor.to_string(),
         (millis as f64 / 1000.0).to_string(),
+        coverage.to_string(),
+        jobs.to_string(),
+        visibility.to_string(),
     ]
 }
 
