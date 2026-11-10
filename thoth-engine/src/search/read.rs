@@ -11,7 +11,8 @@ use thoth_format::{
     TermEntry,
 };
 
-/// The Engine's lexicon cache: index files' roots and pages by `(cache tag, file, page)`.
+/// The Engine's lexicon cache: index files' roots, pages and numeric filters' matches by
+/// `(cache tag, file, page)`.
 pub(crate) type LexiconCache = Lru<(u64, String, u32), Cached>;
 
 /// What a lexicon entry's wide key and value add to the cache's flat `ENTRY_BYTES`: 1035 B per
@@ -24,7 +25,8 @@ pub(crate) struct Cached {
     key_bytes: u64,
 }
 
-/// A file's footer and directory, or one lexicon page.
+/// A file's footer and directory, one lexicon page, or a filter's matches in the file's
+/// Segment, serialized.
 enum Part {
     Root {
         footer: IndexFooter,
@@ -32,11 +34,13 @@ enum Part {
         numeric: NumericDirectory,
     },
     Page(LexiconPage),
+    Matches(Vec<u8>),
 }
 
 impl HeapBytes for Cached {
     /// Every allocation by [`allocated`] size: the key, the directory's vectors and each
-    /// first key, or the page's keys, key ends and entries; and [`LEXICON_ENTRY_EXTRA`].
+    /// first key, the page's keys, key ends and entries, or the matches' bytes; and
+    /// [`LEXICON_ENTRY_EXTRA`].
     fn heap_bytes(&self) -> u64 {
         LEXICON_ENTRY_EXTRA
             + self.key_bytes
@@ -54,6 +58,7 @@ impl HeapBytes for Cached {
                     keys + allocated(pages) + allocated(numeric.heap_bytes())
                 }
                 Part::Page(p) => p.allocations().into_iter().map(allocated).sum(),
+                Part::Matches(m) => allocated(m.capacity()),
             }
     }
 }
@@ -61,12 +66,41 @@ impl HeapBytes for Cached {
 fn cached(part: Part, key: &str) -> Cached {
     Cached {
         part,
-        key_bytes: allocated(key.len()),
+        // The cache holds the key twice: in its map and in its use order.
+        key_bytes: 2 * allocated(key.len()),
     }
 }
 
 /// Key of a file's footer and directory in the cache; pages use their index.
 const ROOT: u32 = u32::MAX;
+/// Key of a filter's matches, beside the file and predicate.
+const MATCHES: u32 = u32::MAX - 1;
+
+/// The matches of the predicate `key` names (with its index file, so its Segment and
+/// definition), from the lexicon cache or by `load`, then cached. A Segment's files never
+/// change, so an entry is exact until it ages out; the Shard's close releases it.
+pub(crate) fn matches(
+    cache: &LexiconCache,
+    tag: u64,
+    mut key: String,
+    load: impl FnOnce() -> Result<roaring::RoaringBitmap, SearchError>,
+) -> Result<roaring::RoaringBitmap, SearchError> {
+    key.shrink_to_fit();
+    let key = (tag, key, MATCHES);
+    if let Some(c) = cache.get(&key) {
+        let Part::Matches(m) = &c.part else {
+            unreachable!("match keys hold matches")
+        };
+        return Ok(roaring::RoaringBitmap::deserialize_unchecked_from(&m[..])
+            .expect("serialized by this process"));
+    }
+    let b = load()?;
+    let mut m = Vec::with_capacity(b.serialized_size());
+    b.serialize_into(&mut m).expect("a Vec takes every write");
+    let c = cached(Part::Matches(m), &key.1);
+    cache.put(key, Arc::new(c));
+    Ok(b)
+}
 
 pub(crate) fn corrupt(path: &Path, error: FormatError) -> SearchError {
     SearchError::Corrupt {
@@ -128,7 +162,7 @@ impl IndexFile {
                 lexicon,
                 numeric,
             } => (footer, lexicon, numeric),
-            Part::Page(_) => unreachable!("ROOT keys hold roots"),
+            _ => unreachable!("ROOT keys hold roots"),
         }
     }
 
@@ -171,7 +205,7 @@ impl IndexFile {
         })?;
         match &page.part {
             Part::Page(p) => Ok(p.get(key)),
-            Part::Root { .. } => unreachable!("page keys hold pages"),
+            _ => unreachable!("page keys hold pages"),
         }
     }
 }
@@ -199,7 +233,7 @@ pub(crate) fn root(
             lexicon,
             numeric,
         } => Ok((footer, lexicon, numeric)),
-        Part::Page(_) => unreachable!("a root is loaded"),
+        _ => unreachable!("a root is loaded"),
     }
 }
 
@@ -302,8 +336,14 @@ mod tests {
         let page_bytes = |key: &str| cached(Part::Page(index(&[b"a"]).2), key).heap_bytes();
         assert_eq!(
             page_bytes(&long) - page_bytes(short),
-            allocated(5000) - allocated(1),
-            "the String key is charged"
+            2 * (allocated(5000) - allocated(1)),
+            "the String key is charged, both copies"
+        );
+        let matches = |m: Vec<u8>| cached(Part::Matches(m), short).heap_bytes();
+        assert_eq!(
+            matches(Vec::with_capacity(5000)) - matches(Vec::new()),
+            allocated(5000),
+            "the matches' bytes are charged by capacity"
         );
         drop(page);
         // A page per term (page_bytes 1): two first keys, each its own allocation.
