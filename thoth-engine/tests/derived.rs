@@ -1057,10 +1057,11 @@ mod review {
         drop(release);
     }
 
-    /// Stale on the Segments marked so; a rebuild of one waits in `begin` until released.
+    /// Stale on the Segments marked so; a rebuild of one, or a merge, reports what it builds
+    /// and waits in `begin` until released.
     struct StaleBlocking {
         stale: std::sync::Mutex<std::collections::HashSet<u64>>,
-        entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        entered: std::sync::Mutex<std::sync::mpsc::Sender<thoth_engine::derived::SegmentBuild>>,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
         /// Reads a vector field: its entries, never of a listed Codebook, lack lists.
         vector: bool,
@@ -1085,11 +1086,17 @@ mod review {
             Box<dyn thoth_engine::derived::SegmentIndexBuild>,
             thoth_engine::derived::IndexBuildError,
         > {
-            if self.stale.lock().unwrap().remove(&segment.segment_id) {
-                let _ = self.entered.lock().unwrap().send(());
+            let refresh = self.stale.lock().unwrap().remove(&segment.segment_id);
+            if refresh || segment.tier > 0 {
+                let _ = self.entered.lock().unwrap().send(segment.clone());
                 let _ = self.release.lock().unwrap().recv();
             }
-            Shared(RecordingBuilder::new(8)).begin(segment)
+            let b = RecordingBuilder::new(8);
+            if refresh {
+                // A rebuild must write new file names.
+                *b.file.lock().unwrap() = "rebuilt";
+            }
+            Shared(b).begin(segment)
         }
 
         fn is_stale(&self, index: Option<&thoth_engine::manifest::SegmentIndex>) -> bool {
@@ -1149,6 +1156,111 @@ mod review {
         assert!(ids
             .iter()
             .all(|id| m.segments.iter().any(|s| s.segment_id == *id)));
+    }
+
+    /// A refresh of the first Segment held beside the steps while the next two are built: with
+    /// `workers` shares, whether a merge of those two began beside it. The builds keep a share
+    /// throughout, and once both end every Segment, and the refresh's entry, is published once.
+    fn a_merge_beside_a_held_refresh(workers: u32) -> bool {
+        let mut c = derived_config(2);
+        c.memory.index_build_workers = workers;
+        c.segments.refresh_every_steps = 1; // the refresh goes ahead of the builds
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        // Dropped after `release`, so a failed assertion lets the held builds go first.
+        let worker: Arc<DerivedWorker>;
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let b = Arc::new(StaleBlocking {
+            stale: Default::default(),
+            entered: entered.into(),
+            release: release_rx.into(),
+            vector: false,
+        });
+        ingest(&h, &shard, &upserting_batches(10));
+        until_idle(&mut deriver(&h, &shard, vec![b.clone()]));
+        let first = shard.pin().manifest().segments[0].clone();
+        let entry = |m: &thoth_engine::manifest::Manifest| {
+            let s = m.segments.iter().find(|s| s.segment_id == first.segment_id);
+            s.map(|s| s.indexes[0].files.clone())
+        };
+        let before = entry(shard.pin().manifest());
+        b.stale.lock().unwrap().insert(first.segment_id);
+        ingest(&h, &shard, &upserting_batches(11));
+        ingest(&h, &shard, &upserting_batches(12));
+        worker = Arc::new(DerivedWorker::start(
+            deriver(&h, &shard, vec![b.clone()]),
+            &h.config,
+        ));
+        let wait = std::time::Duration::from_secs(10);
+        let refresh = entered_rx.recv_timeout(wait).unwrap();
+        assert_eq!(
+            refresh.segment_id, first.segment_id,
+            "the refresh began first"
+        );
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        eventually("the Packs are built beside the refresh", || {
+            shard.pin().manifest().segment_coverage() == sealed
+        });
+        let quiet = std::time::Duration::from_millis(300);
+        let merge = entered_rx
+            .recv_timeout(if workers >= 3 { wait } else { quiet })
+            .ok();
+        if let Some(merge) = &merge {
+            assert_eq!(merge.tier, 1);
+            assert!(
+                merge.first_seq > first.last_seq,
+                "a merge took the Segment a refresh is rebuilding: {merge:?}"
+            );
+        }
+        ingest(&h, &shard, &upserting_batches(13));
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        eventually("a Pack sealed meanwhile is built beside them", || {
+            shard.pin().manifest().segment_coverage() == sealed
+        });
+        drop(release);
+        eventually("the refresh and a merge both publish", || {
+            let m = shard.pin().manifest().clone();
+            b.stale.lock().unwrap().is_empty() && m.segments.iter().any(|s| s.tier > 0)
+        });
+        worker.pause();
+        let pin = shard.pin();
+        let m = pin.manifest();
+        if merge.is_some() {
+            let after = entry(m);
+            assert!(after.is_some() && after != before, "the refresh published");
+        }
+        let mut next = 1;
+        for s in &m.segments {
+            assert_eq!(
+                s.first_seq, next,
+                "no Segment lost or twice: {:?}",
+                m.segments
+            );
+            next = s.last_seq + 1;
+        }
+        assert_eq!(next - 1, m.segment_coverage());
+        check_rowsets_hold_every_current_revision(&shard);
+        merge.is_some()
+    }
+
+    #[test]
+    fn with_three_shares_a_merge_starts_beside_a_refresh_and_the_builds_keep_one() {
+        // A refresh of a big merged Segment held the one slot for minutes and the Segments
+        // piled up behind it (thoth-ng-nfn: 152 at the end of a 10M ingest instead of 14).
+        assert!(
+            a_merge_beside_a_held_refresh(3),
+            "no merge beside the refresh"
+        );
+    }
+
+    #[test]
+    fn with_two_shares_a_merge_waits_for_the_refresh_beside_the_steps() {
+        assert!(
+            !a_merge_beside_a_held_refresh(2),
+            "a merge began beside the refresh"
+        );
     }
 
     /// Stale on the Segments marked so until rebuilt; records the tier of each build begun.
@@ -1297,8 +1409,7 @@ mod review {
                 .take_while(|_| entered_rx.recv_timeout(wait).is_ok())
                 .count();
             drop(release);
-            // Fails publishing: this builder writes the same file names again.
-            let _ = step.join().unwrap();
+            step.join().unwrap().unwrap();
             assert_eq!(begun, 2, "one rebuild per indexing core, in one step");
         });
         assert_eq!(b.stale.lock().unwrap().len(), ids.len() - 2);
