@@ -8,8 +8,10 @@ use common::search::*;
 use common::*;
 use proptest::prelude::*;
 use std::ops::Bound;
+use std::path::Path;
 use std::sync::Arc;
 use thoth_engine::derived::{IndexBuildPool, Step};
+use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::Shard;
 use thoth_engine::search::{
     AnalyzerConfig, FieldBoost, Filter, FilterValue, IndexDefinition, Number, Query, SearchError,
@@ -2497,4 +2499,137 @@ fn only_matches_that_read_many_blocks_are_cached() {
     });
     assert!(filters() > 0, "every block's matches are cached");
     assert_eq!(lexicon(), roots, "in the filter pool only");
+}
+
+type Hook = Arc<dyn Fn() + Send + Sync>;
+
+/// RealFs calling its hook on every read of a numeric index file (`-num`).
+struct NumericReads(Hook);
+
+struct NumericFile(Box<dyn FsFile>, Hook);
+
+impl Fs for NumericReads {
+    fn create(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.create(p)
+    }
+    fn open(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        let f = RealFs.open(p)?;
+        Ok(match p.to_string_lossy().ends_with("-num") {
+            true => Box::new(NumericFile(f, self.0.clone())),
+            false => f,
+        })
+    }
+    fn open_append(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open_append(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> Result<(), FsError> {
+        RealFs.rename(a, b)
+    }
+    fn remove(&self, p: &Path) -> Result<(), FsError> {
+        RealFs.remove(p)
+    }
+    fn list(&self, d: &Path) -> Result<Vec<String>, FsError> {
+        RealFs.list(d)
+    }
+    fn create_dir_all(&self, p: &Path) -> Result<(), FsError> {
+        RealFs.create_dir_all(p)
+    }
+    fn sync_dir(&self, d: &Path) -> Result<(), FsError> {
+        RealFs.sync_dir(d)
+    }
+}
+
+impl FsFile for NumericFile {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.0.append(buf)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        (self.1)();
+        self.0.read_at(offset, buf)
+    }
+    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.0.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), FsError> {
+        self.0.sync_data()
+    }
+    fn sync_all(&self) -> Result<(), FsError> {
+        self.0.sync_all()
+    }
+}
+
+/// A numeric leaf's bit array and the bitmap built from it are charged to `memory.query_bytes`
+/// while it reads its blocks and released after; a pool with no room for them charges nothing
+/// and the search answers alike, as a value over the budget is served uncached (P6, B7).
+#[test]
+fn a_numeric_leaf_holds_its_bit_array_from_the_query_pool_while_it_reads() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use thoth_engine::config::Pool;
+    let rows = 1_000u64;
+    for budget in [64 << 20, 64] {
+        let mut c = search_config(3);
+        c.memory.query_bytes = budget;
+        let h = harness_with(c);
+        let telemetry = Arc::new(Telemetry::new());
+        let pool = {
+            let t = telemetry.clone();
+            move || t.snapshot().pool_bytes(Pool::Query).unwrap_or(0)
+        };
+        let peak = Arc::new(AtomicU64::new(0));
+        let hook = {
+            let (pool, peak) = (pool.clone(), peak.clone());
+            move || {
+                peak.fetch_max(pool(), Relaxed);
+            }
+        };
+        let shard = telemetry.in_scope(|| h.open(Arc::new(NumericReads(Arc::new(hook)))));
+        let s = searcher(&h, &shard);
+        // `rows` documents, in Segments of a few hundred.
+        for b in 0..rows / 100 {
+            let puts = (b * 100..b * 100 + 100).map(|n| {
+                RecordBody::Put(Put {
+                    pk: format!("pk-{n}").into_bytes(),
+                    vectors: vec![],
+                    payload_encoding: PayloadEncoding::Cbor,
+                    payload: encode_payload(&[(NUM, Value::Integer((n as i64).into()))]),
+                })
+            });
+            append(&shard, &format!("op-{b}"), puts.collect()).unwrap();
+        }
+        corpus(&h, &shard, &s, &[], 1);
+        let f = Filter::Range {
+            field_id: NUM,
+            lower: Bound::Included(Number::Int(rows as i64 - 20)),
+            upper: Bound::Unbounded,
+        };
+        let q = Query {
+            filter: Some(f.clone()),
+            top_k: 10_000,
+            ..Default::default()
+        };
+        let want = filter_reference(&shard, Some(&f));
+        assert_eq!(want.len(), 20, "a few blocks: never cached");
+        let search = || keys(&s.search(&shard.search_view(), &q).unwrap().hits);
+        assert_eq!(search(), want, "the first search caches the exclusion sets");
+        let before = pool();
+        peak.store(0, Relaxed);
+        assert_eq!(search(), want);
+        assert_eq!(pool(), before, "released once the leaf returns");
+        let peak = peak.load(Relaxed);
+        // The matches are in the newest Segment, the only one whose blocks are read.
+        let pin = shard.pin();
+        let newest = pin.manifest().segments.iter().max_by_key(|s| s.last_seq);
+        let newest = newest.unwrap();
+        let bits = (newest.last_seq - newest.first_seq + 1) / 8;
+        match budget > 64 {
+            true => assert!(
+                peak >= before + 2 * bits,
+                "{peak} held over {before}, {bits}"
+            ),
+            false => assert!(peak <= budget, "{peak} charged past the pool"),
+        }
+    }
 }
