@@ -311,8 +311,12 @@ bytes go, as rates over the tick:
   `thoth_cache_misses_total`, labelled `pool`).
 - The ingest throttle (ADR-0007) over every Shard: `ingest_lag_max_s`, the worst Shard's
   indexing lag; `ingest_throttled_shards`, how many are throttled; `ingest_throttle_factor_min`,
-  the lowest fraction of its derive rate a throttled Shard admits (1 when none is); and
-  `ingest_throttled_seconds`, their total throttled time so far.
+  the lowest fraction of its derive rate a throttled Shard admits (1 when none is, up to 1.5
+  while a Shard steps up after its lag fell); and `ingest_throttled_seconds`, their total
+  throttled time so far. What the lag waits on: `ingest_coverage_lag_max_s`, the worst Shard's
+  lag without the pending Delete jobs (Segments and visibility only); `delete_jobs_pending`, the
+  Delete jobs submitted and not completed over every Shard; and `visibility_lag_seqs_max`, the
+  worst Shard's committed Seq minus its `visibility_seq`.
 
 `--plot` draws these against `docs_acked` into one SVG, a panel per kind, leaving out columns
 that stay zero (any workload's CSV plots).
