@@ -96,6 +96,11 @@ impl<'a> Reader<'a> {
         unreachable!("the tenth byte either ends the varint or is refused")
     }
 
+    /// The bytes not read yet.
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        &self.buf[self.pos..]
+    }
+
     pub(crate) fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }

@@ -24,7 +24,7 @@
 use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUERY_SKIPPED};
 use crate::derived::RowsetReader;
 use crate::log::cache::{allocated, HeapBytes, Lru};
-use crate::log::{Revision, SearchView};
+use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
 use std::collections::BinaryHeap;
@@ -33,7 +33,7 @@ use std::sync::Arc;
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
     Codebook, DocKey, EntryShape, FileHeader, FormatError, IvfDirectory, IvfFooter, IvfList,
-    Metric, PreparedQuery,
+    Metric, PreparedQuery, PutRef,
 };
 
 /// What [`VectorIndex::search`] found.
@@ -123,14 +123,25 @@ impl TopK {
 struct Visibility<'a> {
     view: &'a SearchView,
     excluded: u64,
+    /// The vector an exact comparison widens a Put's f16 values into, reused.
+    scratch: Vec<f32>,
 }
 
-impl Visibility<'_> {
-    fn offer(&mut self, heap: &mut TopK, hit: Hit) -> Result<(), VectorError> {
+impl<'a> Visibility<'a> {
+    fn new(view: &'a SearchView) -> Self {
+        Self {
+            view,
+            excluded: 0,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// `pk`: the hit's Primary key if its Put was read through the view.
+    fn offer(&mut self, heap: &mut TopK, hit: Hit, pk: Option<&[u8]>) -> Result<(), VectorError> {
         if !heap.admits(hit) {
             return Ok(());
         }
-        if self.view.is_current(hit.1)? {
+        if self.view.is_current_put(hit.1, pk)? {
             heap.push(hit);
         } else {
             self.excluded += 1;
@@ -140,11 +151,12 @@ impl Visibility<'_> {
 
     /// Compares `key`'s raw vector, its Put read from its Pack, exactly. A Put no pinned Pack
     /// holds any more was compacted away, so it is dead: counted as excluded.
+    /// As [`canonical_vector`] picks it, widened into `scratch` rather than a new vector.
     fn compare(
         &mut self,
         d: &Definition,
         key: DocKey,
-        put: Option<Revision>,
+        put: Option<PutRef<'_>>,
         q: &[f32],
         exact: &mut TopK,
     ) -> Result<(), VectorError> {
@@ -152,12 +164,23 @@ impl Visibility<'_> {
             self.excluded += 1;
             return Ok(());
         };
-        let Some(v) = canonical_vector(&put.vectors, &d.def, QUERY_SKIPPED) else {
+        let mut of_field = put.vectors().filter(|v| v.field_id == d.def.field_id);
+        let (Some(v), None) = (of_field.next(), of_field.next()) else {
             return Ok(());
         };
-        let dist = d.def.metric.distance(q, &v);
+        let (metric, scratch) = (d.def.metric, &mut self.scratch);
+        let dist = (v.rows == 1 && v.dims == d.def.dims)
+            .then(|| {
+                v.widen_into(scratch);
+                metric.prepare(scratch).map(|v| metric.distance(q, &v))
+            })
+            .flatten();
+        let Some(dist) = dist else {
+            metrics::counter!(QUERY_SKIPPED).increment(1);
+            return Ok(());
+        };
         if exact.may_admit(dist) {
-            self.offer(exact, Hit(dist, key))?;
+            self.offer(exact, Hit(dist, key), Some(put.pk))?;
         }
         Ok(())
     }
@@ -225,7 +248,7 @@ pub(super) fn search(
         return Ok(out);
     }
     let v = &d.config.vector;
-    let mut vis = Visibility { view, excluded: 0 };
+    let mut vis = Visibility::new(view);
     let mut exact = TopK::new(k);
     if let Some(f) = filter {
         let all: Vec<(&SegmentInfo, &RoaringBitmap)> = m.segments.iter().zip(f).collect();
@@ -533,7 +556,7 @@ fn exact_over(
     let best = std::sync::Mutex::new(std::mem::replace(exact, TopK::new(exact.cap)));
     let outs = view.readers().map(chunks, |r| {
         let mut heap = super::lock(&best).clone();
-        let mut vis = Visibility { view, excluded: 0 };
+        let mut vis = Visibility::new(view);
         let all = rowset.doc_keys_in(r.clone())?;
         let keys = matches
             .range(r.clone())
@@ -778,7 +801,7 @@ fn scan_share(
         excluded: 0,
         seen: Vec::new(),
     };
-    let mut vis = Visibility { view, excluded: 0 };
+    let mut vis = Visibility::new(view);
     let mut rows: Vec<Vec<(u32, f32)>> = vec![Vec::new(); probed.len()];
     let mut buf = Vec::new();
     for &(i, l) in share {
@@ -813,13 +836,13 @@ fn scan_share(
                 rows[i].push((ordinal, dist));
                 continue;
             }
-            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?))?;
+            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?), None)?;
         }
     }
     for (i, rows) in rows.into_iter().enumerate().filter(|(_, r)| !r.is_empty()) {
         let pr = probed[i].as_ref().expect("rows come from probed Segments");
         for (ordinal, dist) in best_rows(rows) {
-            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?))?;
+            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?), None)?;
         }
     }
     out.excluded = vis.excluded;

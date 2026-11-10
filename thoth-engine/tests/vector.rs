@@ -614,6 +614,77 @@ fn an_exact_scan_checks_no_candidate_the_live_hits_so_far_beat() {
     }
 }
 
+/// An exact scan reads each Put in place, only the searched field's vector widened
+/// (thoth-ng-e6m): over Puts with large payloads and several vector fields it answers as brute
+/// force, and a damaged payload byte of a scanned Put still fails the search as a bad CRC.
+#[test]
+fn an_exact_scan_of_large_multi_field_puts_answers_as_brute_force_and_checks_them() {
+    let mut c = vector_config(64, 8, 8);
+    c.log.seal_size_bytes = 64 << 20;
+    c.cpu.max_searching_cores = 2;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let docs: BTreeMap<String, Vec<f32>> = clustered(&mut Rng(5), 5_000, 8, 0.4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{i:04}"), v))
+        .collect();
+    let all: Vec<_> = docs.iter().collect();
+    for (i, batch) in all.chunks(100).enumerate() {
+        let mutations = batch
+            .iter()
+            .map(|(pk, v)| {
+                RecordBody::Put(Put {
+                    pk: pk.as_bytes().to_vec(),
+                    // The searched field between a shorter one and one of several rows.
+                    vectors: vec![
+                        InlineVector::f32(VEC + 1, v[..16].to_vec()),
+                        InlineVector::f32(VEC, v.to_vec()),
+                        InlineVector::f32_rows(VEC + 2, 4, 8, v[..32].to_vec()),
+                    ],
+                    payload_encoding: PayloadEncoding::Cbor,
+                    // About 4 KiB.
+                    payload: encode_payload(&[(1, Value::Text(format!("{pk}:").repeat(400)))]),
+                })
+            })
+            .collect();
+        append(&shard, &format!("op-{i}"), mutations).unwrap();
+    }
+    seal_now(&h, &shard);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    let live = live(&shard, &docs);
+    for q in docs.values().step_by(997) {
+        let r = search(&shard, &index, q, 10);
+        assert_eq!(r.exact_segments, 1);
+        assert_eq!(r.hits, brute_force(&live, q, 10));
+    }
+
+    // Reopened, so no block is cached; one payload byte of one Put flipped.
+    drop((index, shard));
+    let shard = h.open_real();
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let marker = b"doc-2500:doc-2500:";
+    let damaged = shard.packs().iter().any(|p| {
+        let pack = h.segments().join(format!("doc-{:06}.pack", p.pack_id));
+        let mut bytes = std::fs::read(&pack).unwrap();
+        let Some(at) = bytes.windows(marker.len()).position(|w| w == marker) else {
+            return false;
+        };
+        bytes[at + 2] ^= 0x01;
+        std::fs::write(&pack, &bytes).unwrap();
+        true
+    });
+    assert!(damaged);
+    match index.search(&shard.search_view_latest(), &docs["doc-0001"], 10) {
+        Err(VectorError::Log(LogError::Corrupt {
+            error: thoth_format::FormatError::BadCrc { .. },
+            ..
+        })) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
 /// ADR-0011's C: a Codebook is trained with the list count the Shard's size schedules, a
 /// retrain is due once the Shard has quadrupled past it, and the next training doubles the
 /// lists, up to the cap; search matches brute force through the change.
@@ -2944,5 +3015,107 @@ fn ann_search_read_bench() {
         queries.len() as f64 / secs,
         per(0),
         per(1)
+    );
+}
+
+/// An exact scan's cost per Put (thoth-ng-e6m): `EXACT_PUTS` (200,000) Puts of a 1024-dim
+/// vector and a ~1 KiB payload in one list-less pass, every block cached, on the caller and one
+/// reader; then a frame's CRC and decode alone and an `is_current` per call. `cargo test
+/// --release -p thoth-engine --test vector -- --ignored --nocapture exact_scan_bench`.
+#[test]
+#[ignore]
+fn exact_scan_bench() {
+    let n: usize = std::env::var("EXACT_PUTS").map_or(200_000, |v| v.parse().unwrap());
+    let mut c = vector_config(64, 8, 8);
+    c.log.seal_size_bytes = 64 << 20;
+    c.pack.block_target_min_bytes = 64 << 10;
+    c.pack.block_target_max_bytes = 256 << 10;
+    c.memory.block_cache_bytes = 2 << 30;
+    c.cpu.max_searching_cores = 1;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let mut rng = Rng(7);
+    let put = |j: usize, v: Vec<f32>| Put {
+        pk: format!("doc-{j:07}").into_bytes(),
+        vectors: vec![InlineVector::f32(VEC, v)],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[(1, Value::Bytes(vec![j as u8; 1000]))]),
+    };
+    let mut queries = Vec::new();
+    for i in (0..n).step_by(500) {
+        let batch = (i..(i + 500).min(n))
+            .map(|j| {
+                let v: Vec<f32> = (0..DIMS).map(|_| rng.unit()).collect();
+                if j % 20_000 == 0 {
+                    queries.push(v.clone());
+                }
+                RecordBody::Put(put(j, v))
+            })
+            .collect();
+        append(&shard, &format!("op-{i}"), batch).unwrap();
+    }
+    seal_now(&h, &shard);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    until_idle(&mut deriver(&h, &shard, &index));
+    let segments = shard.pin().manifest().segments.len() as u32;
+    search(&shard, &index, &queries[0], 10);
+    // The fastest of three rounds over the queries: the host is shared.
+    let scan = (0..3)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            for q in &queries {
+                assert_eq!(search(&shard, &index, q, 10).exact_segments, segments);
+            }
+            t.elapsed().as_nanos() as f64 / (queries.len() * n) as f64
+        })
+        .fold(f64::MAX, f64::min);
+
+    let frames: Vec<Vec<u8>> = (0..10_000)
+        .map(|j| {
+            let mut f = Vec::new();
+            let v = (0..DIMS).map(|_| rng.unit()).collect();
+            thoth_format::LogRecord {
+                seq: j as u64 + 1,
+                body: RecordBody::Put(put(j, v)),
+            }
+            .encode(&mut f)
+            .unwrap();
+            f
+        })
+        .collect();
+    let per = |f: &dyn Fn(&[u8]) -> usize| {
+        let t = std::time::Instant::now();
+        let sum: usize = (0..5).flat_map(|_| &frames).map(|b| f(b)).sum();
+        assert!(sum > 0);
+        t.elapsed().as_nanos() as f64 / (5 * frames.len()) as f64
+    };
+    let crc = per(&|b| crc32c::crc32c(&b[12..]) as usize | 1);
+    let decode = per(&|b| thoth_format::LogRecord::decode(b).unwrap().1);
+    // Widened into a reused vector, as the scan does.
+    let scratch = std::cell::RefCell::new(Vec::new());
+    let in_place = per(&|b| {
+        let (_, put) = thoth_format::PutRef::decode(b).unwrap().unwrap();
+        let mut v = scratch.borrow_mut();
+        put.vectors().next().unwrap().widen_into(&mut v);
+        std::hint::black_box(&v).len()
+    });
+    let view = shard.search_view_latest();
+    let keys: Vec<DocKey> = (0..n)
+        .step_by(20)
+        .map(|j| {
+            shard
+                .get(format!("doc-{j:07}").as_bytes())
+                .unwrap()
+                .unwrap()
+                .doc_key
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    assert!(keys.iter().all(|k| view.is_current(*k).unwrap()));
+    let current = t.elapsed().as_nanos() as f64 / keys.len() as f64;
+    println!(
+        "{n} Puts, {segments} Segments: exact scan {scan:.0} ns per Put (2 threads); per frame \
+         alone: CRC {crc:.0} ns, LogRecord::decode {decode:.0} ns, PutRef::decode and widen \
+         {in_place:.0} ns; is_current {current:.0} ns a call"
     );
 }
