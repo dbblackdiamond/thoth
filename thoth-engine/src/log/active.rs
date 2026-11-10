@@ -382,7 +382,8 @@ fn scan_log(
 
 /// Visits the records of a log's committed `[start, end)` in order, from the frame at `start`,
 /// until one past `through`. Every frame below `end` belongs to a committed Batch, checked when
-/// the log was opened or written, so a range may start mid-Batch.
+/// the log was opened or written, so a range may start mid-Batch. Stops early once `visit`
+/// returns false.
 pub(crate) fn scan_from(
     file: &dyn FsFile,
     path: &Path,
@@ -390,13 +391,17 @@ pub(crate) fn scan_from(
     end: u64,
     chunk: usize,
     through: u64,
-    mut visit: impl FnMut(&LogRecord),
+    mut visit: impl FnMut(&LogRecord) -> bool,
 ) -> Result<(), LogError> {
     let mut reader = FrameReader::new(file, start, end, chunk);
     loop {
         match reader.next_frame() {
             Ok(Some(f)) if f.record.seq > through => return Ok(()),
-            Ok(Some(f)) => visit(&f.record),
+            Ok(Some(f)) => {
+                if !visit(&f.record) {
+                    return Ok(());
+                }
+            }
             Ok(None) => return Ok(()),
             Err(ReadError::Fs(e)) => return Err(e.into()),
             Err(ReadError::Invalid { offset, error }) => {
