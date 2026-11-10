@@ -223,7 +223,7 @@ pub(crate) struct Shared {
     /// Held across each visibility worker step, so a Shard's workers take turns.
     pub(crate) visibility_turn: Mutex<()>,
     /// Committed Seq minus `visibility_seq`, and minus the compaction horizon (per `shard`).
-    visibility_lag: [::metrics::Gauge; 2],
+    visibility_lag: [::metrics::Gauge; 3],
     /// Rate limits client appends while the indexing lag is over the freshness target.
     pub(crate) throttle: throttle::Throttle,
     pub manifests: Arc<ManifestStore>,
@@ -278,18 +278,21 @@ impl Shared {
     /// the writer's on each commit and maintenance tick, so they trail a worker's step by at
     /// most `log.maintenance_interval`.
     pub(crate) fn report_visibility(&self, committed_seq: u64) {
-        let (visibility_seq, frontier, settled) = {
+        let (visibility_seq, frontier, settled, pending) = {
             let view = self.view();
             let m = view.pin.manifest();
             let visibility_seq = m.derived_checkpoints.visibility_seq;
             let frontier = visibility_seq.min(m.segment_coverage());
             // A submitted Delete job settles only once completed.
-            let jobs = m.visibility.pending_jobs.iter().map(|j| j.command_seq - 1);
-            (visibility_seq, frontier, jobs.fold(frontier, u64::min))
+            let pending = &m.visibility.pending_jobs;
+            let jobs = pending.iter().map(|j| j.command_seq - 1);
+            let settled = jobs.fold(frontier, u64::min);
+            (visibility_seq, frontier, settled, pending.len())
         };
-        let [generation, horizon] = &self.visibility_lag;
+        let [generation, horizon, jobs] = &self.visibility_lag;
         generation.set(committed_seq.saturating_sub(visibility_seq) as f64);
         horizon.set(committed_seq.saturating_sub(self.compaction_horizon()) as f64);
+        jobs.set(pending as f64);
         self.throttle
             .update(self.clock.now_ms(), committed_seq, frontier, settled);
     }

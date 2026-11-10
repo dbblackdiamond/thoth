@@ -1,6 +1,7 @@
 //! Ingest flow control (ADR-0007): a Shard whose indexing lag passes `search.freshness_target`
 //! has its appends rate limited to a fraction of its derive rate, stepping down while the lag
-//! does not fall, until the lag falls below `search.freshness_resume`.
+//! does not fall, until the lag falls below `search.freshness_resume`; the factor then steps up
+//! a window at a time to 150% before the throttle turns off.
 mod common;
 use common::*;
 use std::sync::Arc;
@@ -103,6 +104,35 @@ impl Multi {
         self.gauge(metric_names::INGEST_LAG_SECONDS, rig)
     }
 
+    /// Whether `rig` is throttled at `factor`.
+    fn at(&self, rig: usize, factor: f64) -> bool {
+        self.throttled(rig) && (self.factor(rig) - factor).abs() < 1e-9
+    }
+
+    /// With the lag under the resume and nothing appended, steps the clock a window at a time:
+    /// the factor rises 0.1 a window from where it is to 1.5, and a window later the throttle
+    /// is off. Returns the windows taken.
+    fn ramp_off(&self, rig: usize) -> u32 {
+        let mut windows = 0;
+        loop {
+            // A tick (every 2 ms) has seen the clock: no step is pending.
+            std::thread::sleep(Duration::from_millis(20));
+            if !self.throttled(rig) {
+                break;
+            }
+            let before = self.factor(rig);
+            self.clock.advance(10 * SECOND);
+            windows += 1;
+            if before > 1.5 - 1e-9 {
+                eventually("off a window after the ceiling", || !self.throttled(rig));
+            } else {
+                eventually("a step up", || self.at(rig, before + 0.1));
+            }
+        }
+        assert_eq!(self.factor(rig), 1.0);
+        windows
+    }
+
     /// Advances the clock by `by` and waits for each of `rigs` to seal what it committed.
     fn seal(&self, by: Duration, rigs: &[usize]) {
         let committed: Vec<u64> = rigs
@@ -166,8 +196,9 @@ fn a_lagging_shard_is_rate_limited_to_its_derive_rate_while_another_runs_free() 
     // A commits at t and is left unbuilt for 31 s; B keeps up.
     append(&m.rigs[a].shard, "lag", puts("lag", 10)).unwrap();
     append(&m.rigs[b].shard, "lag", puts("lag", 10)).unwrap();
-    m.seal(31 * SECOND, &[a, b]);
+    m.seal(m.clock_step(), &[a, b]);
     m.catch_up(b);
+    m.clock.advance(26 * SECOND);
     eventually("A is throttled", || m.throttled(a));
     assert_eq!(m.lag(a), 31.0);
     assert_eq!(m.factor(a), 0.9);
@@ -204,12 +235,19 @@ fn a_lagging_shard_is_rate_limited_to_its_derive_rate_while_another_runs_free() 
     }
     assert!(m.throttled(a));
 
-    // A catches up: the throttle releases and the rest run at full speed.
+    // A keeps up while its writer runs out, then the factor steps up to 1.5 and the throttle
+    // turns off.
+    for _ in 0..30 {
+        if writer.is_finished() {
+            break;
+        }
+        m.seal(m.clock_step(), &[a]);
+        m.catch_up(a);
+    }
+    writer.join().unwrap();
     m.seal(m.clock_step(), &[a]);
     m.catch_up(a);
-    eventually("A is released", || !m.throttled(a));
-    writer.join().unwrap();
-    assert_eq!(m.factor(a), 1.0);
+    m.ramp_off(a);
 }
 
 #[test]
@@ -236,20 +274,26 @@ fn a_stalled_derive_steps_the_factor_down_and_the_throttle_releases_with_ingest_
         eventually("the factor steps down", || {
             m.lag(0) == lag && (m.factor(0) - factor).abs() < 1e-9
         });
+        // No Delete job: the coverage lag is the lag.
+        assert_eq!(m.gauge(metric_names::INGEST_COVERAGE_LAG_SECONDS, 0), lag);
     }
 
-    // The derived state catches up with no append in flight: the lag falls and the throttle
-    // releases on the writer's tick alone.
+    // The derived state catches up with no append in flight: the lag falls and the factor
+    // steps up from the floor, then the throttle releases, on the writer's tick alone.
     m.catch_up(0);
-    eventually("released", || !m.throttled(0));
-    assert_eq!(m.factor(0), 1.0);
+    eventually("a step up from the floor", || m.at(0, 0.3));
+    assert_eq!(
+        m.ramp_off(0),
+        13,
+        "12 windows from 0.3 to 1.5, then one at 1.5"
+    );
     let snap = m.telemetry.snapshot();
     let label = m.rigs[0].label.as_str();
     let millis = snap.counter(metric_names::INGEST_THROTTLED_MILLIS, &[("shard", label)]);
     assert_eq!(
         millis,
-        Some(80_000),
-        "throttled for the 80 s its lag went from 31 s to 111 s"
+        Some(210_000),
+        "throttled for the 80 s its lag went from 31 s to 111 s, then 130 s stepping up"
     );
     append(&m.rigs[0].shard, "after", puts("after", 10)).unwrap();
 
@@ -341,6 +385,9 @@ fn a_pending_delete_job_counts_in_the_lag_and_its_records_are_never_throttled() 
     m.clock.advance(26 * SECOND);
     eventually("the job's age is the lag", || m.lag(0) == 31.0);
     eventually("throttled", || m.throttled(0));
+    let coverage_lag = m.gauge(metric_names::INGEST_COVERAGE_LAG_SECONDS, 0);
+    assert_eq!(coverage_lag, 0.0, "the Segments and visibility caught up");
+    assert_eq!(m.gauge(metric_names::DELETE_JOBS_PENDING, 0), 1.0);
 
     // The worker appends the job's records while the Shard is throttled, and completing it
     // releases the throttle.
@@ -353,6 +400,50 @@ fn a_pending_delete_job_counts_in_the_lag_and_its_records_are_never_throttled() 
         .visibility
         .pending_jobs
         .is_empty());
-    eventually("released", || !m.throttled(0));
+    eventually("a step up", || m.at(0, 1.0));
     assert_eq!(m.lag(0), 0.0);
+    assert_eq!(m.gauge(metric_names::DELETE_JOBS_PENDING, 0), 0.0);
+    // The job's records are derived too, then the factor steps up to the ceiling and off.
+    m.seal(m.clock_step(), &[0]);
+    m.catch_up(0);
+    m.ramp_off(0);
+}
+
+#[test]
+fn after_the_lag_falls_the_factor_steps_up_to_the_ceiling_and_down_again_if_it_rises() {
+    let mut m = multi(1);
+    m.warm_up(&[0]);
+    append(&m.rigs[0].shard, "lag", puts("lag", 10)).unwrap();
+    m.seal(31 * SECOND, &[0]);
+    eventually("throttled", || m.at(0, 0.9));
+    m.clock.advance(10 * SECOND);
+    eventually("a step down", || m.lag(0) == 41.0 && m.at(0, 0.8));
+
+    // Caught up: one step up at once, from where the factor was, then one per window.
+    m.catch_up(0);
+    eventually("a step up from 0.8", || m.at(0, 0.9));
+    for factor in [1.0, 1.1, 1.2] {
+        m.clock.advance(5 * SECOND);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(m.at(0, factor - 0.1), "no step inside a window");
+        m.clock.advance(5 * SECOND);
+        eventually("a step up per window", || m.at(0, factor));
+    }
+
+    // The lag passes the target again: one step down at once, from the current factor, then
+    // one per window whose backlog did not shrink.
+    append(&m.rigs[0].shard, "again", puts("again", 10)).unwrap();
+    m.seal(31 * SECOND, &[0]);
+    eventually("a step down from 1.2", || m.lag(0) == 31.0 && m.at(0, 1.1));
+    m.clock.advance(10 * SECOND);
+    eventually("a step down", || m.lag(0) == 41.0 && m.at(0, 1.0));
+
+    // Caught up again: up from 1.0, to the ceiling, a window there, then off.
+    m.catch_up(0);
+    eventually("a step up from 1.0", || m.at(0, 1.1));
+    assert_eq!(
+        m.ramp_off(0),
+        5,
+        "4 windows from 1.1 to 1.5, then one at 1.5"
+    );
 }
