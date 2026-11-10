@@ -1,13 +1,16 @@
 //! Streaming frame reader over an [`FsFile`], so neither recovery nor sealing loads a whole log.
 use super::prefix_crc::PrefixCrcs;
 use crate::fs::{FsError, FsFile};
-use thoth_format::limits::{FRAME_HEADER_BYTES, MAX_FRAME_BYTES};
-use thoth_format::{frame_body_crc, FormatError, LogRecord};
+use thoth_format::limits::{FRAME_HEADER_BYTES, FRAME_HEAD_BYTES, MAX_FRAME_BYTES};
+use thoth_format::{frame_body_crc, peek_frame_head, FormatError, LogRecord, RecordKind};
 
 pub(crate) struct Frame {
     pub offset: u64,
     pub len: u64,
-    pub record: LogRecord,
+    pub seq: u64,
+    pub kind: RecordKind,
+    /// The decoded record; `None` for a frame the reader streamed ([`FrameReader::streaming`]).
+    pub record: Option<LogRecord>,
     /// The frame's stored body CRC, which the batch checksum is built from.
     pub body_crc: u32,
 }
@@ -29,6 +32,8 @@ pub(crate) struct FrameReader<'a> {
     /// File offset of the next frame.
     pos: u64,
     chunk: usize,
+    /// Frames longer than this are checked in pieces and returned undecoded.
+    stream_over: usize,
     /// Most bytes the buffer has allocated at once.
     peak: usize,
     /// Range CRCs over the bytes `next_valid_frame` searches, from its first candidate whose
@@ -42,6 +47,20 @@ pub(crate) struct FrameReader<'a> {
 impl<'a> FrameReader<'a> {
     /// Reads frames in `[start, end)`, fetching at least `chunk` bytes per read.
     pub fn new(file: &'a dyn FsFile, start: u64, end: u64, chunk: usize) -> Self {
+        Self::streaming(file, start, end, chunk, usize::MAX)
+    }
+
+    /// Like [`FrameReader::new`], but a frame longer than `over` bytes is never buffered whole:
+    /// its body CRC is checked `chunk` bytes at a time and it comes back with `record: None`.
+    /// Its content is not decoded, so a streamed frame whose CRCs pass is taken as written, and
+    /// only a mutation streams (a Batch marker that long is `Malformed`).
+    pub fn streaming(
+        file: &'a dyn FsFile,
+        start: u64,
+        end: u64,
+        chunk: usize,
+        over: usize,
+    ) -> Self {
         Self {
             file,
             end,
@@ -49,6 +68,7 @@ impl<'a> FrameReader<'a> {
             buf: Vec::new(),
             pos: start,
             chunk,
+            stream_over: over,
             peak: 0,
             prefix: None,
             #[cfg(test)]
@@ -78,7 +98,9 @@ impl<'a> FrameReader<'a> {
                     let frame = Frame {
                         offset: self.pos,
                         len: len as u64,
-                        record,
+                        seq: record.seq,
+                        kind: record.body.kind(),
+                        record: Some(record),
                         body_crc,
                     };
                     self.pos += len as u64;
@@ -86,6 +108,9 @@ impl<'a> FrameReader<'a> {
                 }
                 // decode checks the length CRC and bound before asking for the body (F5), so
                 // `needed` is trustworthy here.
+                Err(FormatError::Truncated { needed, .. }) if needed > self.stream_over => {
+                    return self.streamed(needed).map(Some)
+                }
                 Err(FormatError::Truncated { needed, .. }) if self.fill(needed)? => {}
                 Err(error) => {
                     return Err(ReadError::Invalid {
@@ -112,6 +137,11 @@ impl<'a> FrameReader<'a> {
             self.pos += 1;
             if self.pos >= self.end {
                 return Ok(None);
+            }
+            // A refused streamed frame leaves the buffer empty at its offset.
+            if self.pos > self.buf_at + self.buf.len() as u64 {
+                self.buf.clear();
+                self.buf_at = self.pos;
             }
             if !self.crcs_pass()? {
                 continue;
@@ -147,6 +177,68 @@ impl<'a> FrameReader<'a> {
         }
         let prefix = self.prefix.get_or_insert_with(|| PrefixCrcs::new(body));
         Ok(prefix.range_crc(self.file, self.end, body, len)? == stored)
+    }
+
+    /// Checks the `len`-byte frame at `pos` without holding it: its body CRC `chunk` bytes at a
+    /// time, then its head. Fails as `decode` would: `Truncated` if the range cuts it, `BadCrc`,
+    /// then `Malformed`. On failure `pos` stays at the frame, as for `next_frame`.
+    fn streamed(&mut self, len: usize) -> Result<Frame, ReadError> {
+        let offset = self.pos;
+        let invalid = |error| ReadError::Invalid { offset, error };
+        let available = self.end - offset;
+        if len as u64 > available {
+            return Err(invalid(FormatError::Truncated {
+                needed: len,
+                available: available as usize,
+            }));
+        }
+        let end = offset + len as u64;
+        self.fill(FRAME_HEAD_BYTES)?;
+        let start = (offset - self.buf_at) as usize;
+        let buffered = &self.buf[start..(start + len).min(self.buf.len())];
+        let head = buffered[..buffered.len().min(FRAME_HEAD_BYTES)].to_vec();
+        let mut crc = crc32c::crc32c(&buffered[FRAME_HEADER_BYTES..]);
+        let mut at = offset + buffered.len() as u64;
+        // The buffer becomes the piece buffer, then is left empty at `pos` whatever happens.
+        self.buf.clear();
+        self.buf_at = offset;
+        let piece = self.chunk.max(1).min((end - at) as usize);
+        self.buf.resize(piece, 0);
+        self.peak = self.peak.max(self.buf.capacity());
+        while at < end {
+            let n = piece.min((end - at) as usize);
+            if let Err(e) = self.file.read_at(at, &mut self.buf[..n]) {
+                self.buf.clear();
+                return Err(e.into());
+            }
+            crc = crc32c::crc32c_append(crc, &self.buf[..n]);
+            at += n as u64;
+        }
+        self.buf.clear();
+        let stored = frame_body_crc(&head);
+        if crc != stored {
+            return Err(invalid(FormatError::BadCrc {
+                stored,
+                computed: crc,
+            }));
+        }
+        let head = peek_frame_head(&head)
+            .ok_or_else(|| invalid(FormatError::Malformed("frame body shorter than its fields")))?;
+        if matches!(head.kind, RecordKind::BatchStart | RecordKind::BatchCommit) {
+            return Err(invalid(FormatError::Malformed(
+                "a Batch marker longer than a streamed frame",
+            )));
+        }
+        self.pos = end;
+        self.buf_at = end;
+        Ok(Frame {
+            offset,
+            len: len as u64,
+            seq: head.seq,
+            kind: head.kind,
+            record: None,
+            body_crc: stored,
+        })
     }
 
     /// Buffers at least `needed` bytes from `pos`, if the range holds them. Returns whether any
@@ -186,6 +278,13 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use thoth_format::{scan_frames, FrameScan, PayloadEncoding, Put, RecordBody, Tail};
+
+    /// Like [`stream`], with frames over `over` bytes checked in pieces and never decoded.
+    fn stream_over(bytes: &[u8], chunk: usize, over: usize) -> FrameScan {
+        let file = MemFile(bytes.to_vec());
+        let mut reader = FrameReader::streaming(&file, 0, file.len(), chunk, over);
+        scan_with(&mut reader, bytes.len())
+    }
 
     struct MemFile(Vec<u8>);
 
@@ -310,6 +409,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_frame_over_the_streaming_size_is_checked_in_pieces_and_never_buffered_whole() {
+        let small = frame(1, b"small");
+        let big = frame(2, &vec![0x33; 1 << 20]);
+        let after = frame(3, b"after");
+        let bytes = [small.clone(), big.clone(), after.clone()].concat();
+        let file = MemFile(bytes.clone());
+        let (chunk, over) = (4096, 64 * 1024);
+        let mut reader = FrameReader::streaming(&file, 0, file.len(), chunk, over);
+        let first = reader.next_frame().unwrap().unwrap();
+        assert!(first.record.is_some(), "a small frame is decoded");
+        let large = reader.next_frame().unwrap().unwrap();
+        assert_eq!(
+            (large.offset, large.len, large.seq, large.kind),
+            (small.len() as u64, big.len() as u64, 2, RecordKind::Put)
+        );
+        assert!(large.record.is_none(), "a large frame is not decoded");
+        assert_eq!(large.body_crc, frame_body_crc(&big));
+        let last = reader.next_frame().unwrap().unwrap();
+        assert_eq!(last.record.unwrap().seq, 3);
+        assert!(reader.next_frame().unwrap().is_none());
+        assert!(
+            reader.peak_bytes() <= over + chunk,
+            "{} bytes buffered",
+            reader.peak_bytes()
+        );
+
+        // A flipped body byte anywhere, first or last piece included, fails the frame at its
+        // offset, and the frame after it is found; cut short, it is torn.
+        for at in [12, 13, 4095, 4096, 500_000, big.len() - 1] {
+            let mut bad = big.clone();
+            bad[at] ^= 1;
+            let bytes = [small.clone(), bad, after.clone()].concat();
+            let scan = stream_over(&bytes, chunk, over);
+            assert_eq!(scan.valid_len, small.len(), "byte {at}");
+            assert!(
+                matches!(
+                    scan.tail,
+                    Tail::Corrupt { next_valid, error: FormatError::BadCrc { .. } }
+                        if next_valid == small.len() + big.len()
+                ),
+                "byte {at}: {:?}",
+                scan.tail
+            );
+        }
+        let cut = [small.clone(), big[..big.len() - 1].to_vec()].concat();
+        assert_eq!(
+            stream_over(&cut, chunk, over),
+            FrameScan {
+                valid_len: small.len(),
+                tail: Tail::Torn
+            }
+        );
     }
 
     #[test]
@@ -475,6 +629,7 @@ mod tests {
             flip_it in any::<bool>(),
             tails in proptest::collection::vec(tail(), 0..3),
             chunk in 1usize..96,
+            over in 12usize..120,
         ) {
             let mut bytes: Vec<u8> = payloads.iter().enumerate()
                 .flat_map(|(i, p)| frame(i as u64 + 1, p)).collect();
@@ -485,6 +640,10 @@ mod tests {
             if cut_it && !bytes.is_empty() {
                 bytes.truncate(cut.index(bytes.len()));
             }
+            // Streaming every frame over a few bytes classifies encoded frames the same way. Not
+            // the tails: a streamed frame is not decoded, so one whose CRCs pass over a
+            // malformed body (`checksummed`) is taken as written.
+            prop_assert_eq!(stream_over(&bytes, chunk, over), scan_frames(&bytes, |_, _| {}));
             for t in &tails {
                 bytes.extend_from_slice(t);
             }

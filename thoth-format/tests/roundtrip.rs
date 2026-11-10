@@ -165,6 +165,8 @@ proptest! {
         let _ = BlockDirectory::decode_index(&garbage, &garbage, garbage.len() as u64);
         let _ = FrameSlot::decode_table(&garbage, crc32c::crc32c(&garbage));
         let _ = BlockHeader::decode(&garbage);
+        let _ = BlockHeader::for_frame(1, &garbage);
+        let _ = thoth_format::peek_frame_head(&garbage);
         let _ = decode_payload(&garbage);
         let _ = RowsetMap::decode(&garbage);
         let _ = FieldProjection::decode(&garbage);
@@ -370,4 +372,37 @@ proptest! {
     fn payload_validation_agrees_with_decoding_on_arbitrary_bytes(garbage in bytes(64)) {
         prop_assert_eq!(validate_payload(&garbage).is_ok(), decode_payload(&garbage).is_ok());
     }
+}
+
+#[test]
+fn peek_frame_head_reads_a_large_frame_from_its_first_bytes() {
+    use thoth_format::limits::FRAME_HEAD_BYTES;
+    use thoth_format::{peek_frame, peek_frame_head, LogRecord, RecordBody, RecordKind};
+    let pk = vec![b'k'; thoth_format::limits::MAX_PK_BYTES];
+    let mut frame = Vec::new();
+    LogRecord {
+        seq: 77,
+        body: RecordBody::Put(thoth_format::Put {
+            pk: pk.clone(),
+            vectors: vec![],
+            payload_encoding: thoth_format::PayloadEncoding::Cbor,
+            payload: vec![0x5a; 10_000],
+        }),
+    }
+    .encode(&mut frame)
+    .unwrap();
+    let head = peek_frame_head(&frame[..FRAME_HEAD_BYTES]).expect("the head fits");
+    assert_eq!(
+        (head.len, head.kind, head.seq, head.pk),
+        (frame.len(), RecordKind::Put, 77, Some(&pk[..]))
+    );
+    assert!(
+        peek_frame(&frame[..FRAME_HEAD_BYTES]).is_none(),
+        "not whole"
+    );
+    // Too short for its Primary key, or a key running past the frame, is refused.
+    assert!(peek_frame_head(&frame[..FRAME_HEAD_BYTES - 1]).is_none());
+    let mut short = frame.clone();
+    short[..4].copy_from_slice(&20u32.to_le_bytes());
+    assert!(peek_frame_head(&short).is_none());
 }

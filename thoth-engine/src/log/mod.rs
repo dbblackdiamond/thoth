@@ -38,6 +38,8 @@ pub(crate) mod throttle;
 pub(crate) mod view;
 mod writer;
 
+#[doc(hidden)]
+pub use compaction::PoolHold;
 pub use compaction::{CompactionOutcome, CompactionReport};
 pub use engine::Engine;
 pub use metrics::names as metric_names;
@@ -1042,6 +1044,15 @@ impl Shard {
     /// after [`Self::compact`].
     pub fn compact_projections(&self) -> Result<CompactionOutcome, crate::derived::DerivedError> {
         self.compactor().compact_projections()
+    }
+
+    /// Holds `bytes` of the Engine's compaction pool until dropped, as another Shard's seal
+    /// would, so tests can make a run back off.
+    #[doc(hidden)]
+    pub fn hold_compaction_pool(&self, bytes: u64) -> PoolHold {
+        let hold = PoolHold::new(&self.shared.engine.compaction);
+        hold.set_seal(bytes);
+        hold
     }
 
     fn compactor(&self) -> &compaction::Compactor {

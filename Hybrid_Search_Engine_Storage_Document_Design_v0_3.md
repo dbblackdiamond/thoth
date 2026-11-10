@@ -208,7 +208,7 @@ The original revision proposed the following limits; they remain **candidates** 
 | Index/rowset fragmentation | Merge before query fan-out becomes excessive | Tune threshold (originally 64 index segments) |
 | Rowset size | 64 M DocKeys | Ordinals are `u32`, but rowset tables and bitmaps should stay cache-friendly |
 
-Implementations must distinguish **maximum sizes** from **RAM reservations**. A 64 MiB record is legal only when the worker can stream or reserve the necessary bounded buffers; segment size must never dictate required indexer memory.
+Implementations must distinguish **maximum sizes** from **RAM reservations**. A 64 MiB record is legal only when the worker can stream or reserve the necessary bounded buffers; segment size must never dictate required indexer memory. Thoth streams: a block over the 256 KiB block target max is raw and holds one frame, which the open scan, the seal and compaction check and copy in block-sized pieces, so a pool that reads blocks reserves one block read (512 KiB), not a maximal record; only ingest holds a whole 64 MiB batch (INVARIANTS F11, C2; thoth-ng-ds2.13).
 
 ### Sealing and authoritative compaction
 

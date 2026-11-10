@@ -37,8 +37,9 @@ use metrics::{Counter, Gauge};
 use roaring::RoaringTreemap;
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use thoth_format::limits::FRAME_HEAD_BYTES;
 use thoth_format::{
-    peek_frame, DocKey, FieldProjection, FileHeader, FormatError, LogRecord, PeekedFrame,
+    peek_frame, peek_frame_head, DocKey, FieldProjection, FileHeader, FormatError, LogRecord,
     RecordBody, RecordKind,
 };
 
@@ -98,13 +99,14 @@ impl CompactionPool {
 }
 
 /// One holder's share of the [`CompactionPool`]: a writer's seals, or a Shard's compactions.
-pub(crate) struct PoolHold {
+#[doc(hidden)]
+pub struct PoolHold {
     pool: Arc<CompactionPool>,
     mine: Mutex<u64>,
 }
 
 impl PoolHold {
-    pub fn new(pool: &Arc<CompactionPool>) -> Self {
+    pub(crate) fn new(pool: &Arc<CompactionPool>) -> Self {
         Self {
             pool: Arc::clone(pool),
             mine: Mutex::new(0),
@@ -127,12 +129,12 @@ impl PoolHold {
     }
 
     /// A seal's buffers: never refused.
-    pub fn set_seal(&self, bytes: u64) {
+    pub(crate) fn set_seal(&self, bytes: u64) {
         self.set(bytes, true);
     }
 
     /// A compaction's reservation: refused when it does not fit.
-    pub fn try_hold(&self, bytes: u64) -> bool {
+    pub(crate) fn try_hold(&self, bytes: u64) -> bool {
         self.set(bytes, false)
     }
 }
@@ -324,15 +326,15 @@ struct Outputs<'a> {
 }
 
 impl<'a> Outputs<'a> {
-    /// Adds a kept frame, after the BatchStart its Batch still owes the output.
+    /// The builder for a kept frame at `seq`, once it holds the BatchStart the frame's Batch
+    /// still owes the output.
     fn keep(
         &mut self,
         start: &mut Option<(u64, Vec<u8>)>,
-        frame: &PeekedFrame<'_>,
-        kind: FrameKind,
-    ) -> Result<(), LogError> {
+        seq: u64,
+    ) -> Result<&mut PackBuilder<'a>, LogError> {
         if self.split_due {
-            let first_seq = start.as_ref().map_or(frame.seq, |(seq, _)| *seq);
+            let first_seq = start.as_ref().map_or(seq, |(seq, _)| *seq);
             let next = FileHeader {
                 pack_id: self
                     .ids
@@ -349,7 +351,7 @@ impl<'a> Outputs<'a> {
         if let Some((seq, bytes)) = start.take() {
             self.builder.add(&bytes, seq, FrameKind::Other)?;
         }
-        self.builder.add(frame.bytes, frame.seq, kind)
+        Ok(&mut self.builder)
     }
 
     /// After each Batch, kept or dropped: outputs split at Batch boundaries past `target` bytes.
@@ -578,6 +580,26 @@ impl Compactor {
             let block = blocks.next_header()?.ok_or_else(|| {
                 super::active::inconsistent(&path, "a .dir entry points past the blocks")
             })?;
+            if block.is_oversized() {
+                // An estimate reads only the lone frame's head (F11), its body unchecked: the
+                // run that acts on it checks every byte.
+                if !self.pool.try_hold(FRAME_HEAD_BYTES as u64) {
+                    self.pool.try_hold(0);
+                    return Ok(None);
+                }
+                let head = blocks.read_frame_head(&block)?;
+                let frame = peek_frame_head(&head).ok_or_else(|| malformed(&path, offset))?;
+                read += 1;
+                if let (RecordKind::Put, Some(pk)) = (frame.kind, frame.pk) {
+                    checked += 1;
+                    match self.fate(pk, origin, frame.seq, floor)? {
+                        Fate::Current => {}
+                        Fate::Held => held += 1,
+                        Fate::Dropped => dead += 1,
+                    }
+                }
+                continue;
+            }
             if !self.pool.try_hold(PackBlocks::read_bytes(&block)) {
                 self.pool.try_hold(0);
                 return Ok(None);
@@ -921,6 +943,7 @@ impl Compactor {
         let fs = &*shared.fs;
         let segments = &shared.paths.segments;
         let config = &self.config.pack;
+        let piece = config.block_target_max_bytes;
         let target = self.config.log.seal_size_bytes;
         let now = shared.clock.now_ms();
         let mut report = CompactionReport {
@@ -959,6 +982,46 @@ impl Compactor {
             let mut blocks = PackBlocks::open(fs, &path)?;
             let mut records = 0u64;
             while let Some(block) = blocks.next_header()? {
+                if block.is_oversized() {
+                    // One frame (F11), never held: copied, or only checked, a piece at a time.
+                    if !self.pool.try_hold(working + piece) {
+                        return Err(Stop::BackOff);
+                    }
+                    let head = blocks.read_frame_head(&block)?;
+                    let frame = peek_frame_head(&head).ok_or_else(|| malformed(&path, 0))?;
+                    records += 1;
+                    // Decided on the head before its CRC is checked: a damaged frame fails
+                    // `stream` either way, so the run publishes nothing.
+                    let kind = match frame.kind {
+                        RecordKind::Put => {
+                            report.puts_in += 1;
+                            let pk = frame.pk.ok_or_else(|| malformed(&path, 0))?;
+                            let fate = self.fate(pk, origin, frame.seq, floor)?;
+                            let dropped = matches!(fate, Fate::Dropped);
+                            report.dead_puts += u64::from(dropped);
+                            (!dropped).then_some(FrameKind::Put)
+                        }
+                        RecordKind::DeleteById if oldest => None,
+                        RecordKind::BatchStart | RecordKind::BatchCommit => {
+                            return Err(malformed(&path, 0).into())
+                        }
+                        _ => Some(FrameKind::Other),
+                    };
+                    match kind {
+                        Some(kind) => {
+                            out.keep(&mut start, frame.seq)?.add_streamed(
+                                &mut blocks,
+                                &block,
+                                &head,
+                                frame.seq,
+                                kind,
+                            )?;
+                            batch_kept = true;
+                        }
+                        None => blocks.stream(&block, &head, piece as usize, |_| Ok(()))?,
+                    }
+                    continue;
+                }
                 if !self.pool.try_hold(working + PackBlocks::read_bytes(&block)) {
                     return Err(Stop::BackOff);
                 }
@@ -977,7 +1040,11 @@ impl Compactor {
                             report.puts_in += 1;
                             let pk = frame.pk.ok_or_else(|| malformed(&path, at as u64))?;
                             if !matches!(self.fate(pk, origin, frame.seq, floor)?, Fate::Dropped) {
-                                out.keep(&mut start, &frame, FrameKind::Put)?;
+                                out.keep(&mut start, frame.seq)?.add(
+                                    frame.bytes,
+                                    frame.seq,
+                                    FrameKind::Put,
+                                )?;
                                 batch_kept = true;
                             } else {
                                 report.dead_puts += 1;
@@ -994,13 +1061,19 @@ impl Compactor {
                             let committed_at_ms = commit.committed_at_ms;
                             if batch_kept || !shared.ops.expired(committed_at_ms, now) {
                                 let kind = FrameKind::Commit { committed_at_ms };
-                                out.keep(&mut start, &frame, kind)?;
+                                out.keep(&mut start, frame.seq)?.add(
+                                    frame.bytes,
+                                    frame.seq,
+                                    kind,
+                                )?;
                             }
                             start = None;
                             out.batch_end(target);
                         }
                         _ => {
-                            out.keep(&mut start, &frame, FrameKind::Other)?;
+                            let kind = FrameKind::Other;
+                            out.keep(&mut start, frame.seq)?
+                                .add(frame.bytes, frame.seq, kind)?;
                             batch_kept = true;
                         }
                     }
