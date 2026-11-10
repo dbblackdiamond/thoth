@@ -55,10 +55,10 @@ fn every_single_bit_flip_in_a_frame_is_rejected() {
             for bit in 0..8 {
                 let mut corrupt = bytes.clone();
                 corrupt[i] ^= 1 << bit;
-                assert!(
-                    LogRecord::decode(&corrupt).is_err(),
-                    "{fixture} byte {i} bit {bit} decoded"
-                );
+                let error = LogRecord::decode(&corrupt).err();
+                assert!(error.is_some(), "{fixture} byte {i} bit {bit} decoded");
+                // A Put read in place (exact scans, thoth-ng-e6m) fails alike.
+                assert_eq!(PutRef::decode(&corrupt).err(), error);
             }
         }
     }

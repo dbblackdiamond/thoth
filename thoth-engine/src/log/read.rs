@@ -22,7 +22,7 @@ use thoth_format::limits::{
 };
 use thoth_format::{
     whole_frames, BlockDirectory, BlockHeader, DocKey, FieldIndex, FormatError, FrameSlot,
-    InlineVector, LogRecord, PayloadEncoding, RecordBody,
+    InlineVector, LogRecord, PayloadEncoding, PutRef, RecordBody,
 };
 
 /// One committed Put as `get` returns it.
@@ -306,16 +306,21 @@ impl Shared {
 
     /// [`Self::read_put_in`] of each of `keys`, ascending, handed to `visit` in turn: the Puts
     /// of one block share one directory and block lookup. Per Put, the lookups, locks and
-    /// paths cost an exact scan most of its ~5 µs a Put (thoth-ng-swv).
+    /// paths cost an exact scan most of its ~5 µs a Put (thoth-ng-swv). Each is checked as a
+    /// decode checks it but read in place ([`PutRef`]): its payload is neither copied nor its
+    /// vectors widened (thoth-ng-e6m).
     pub(crate) fn read_puts_in<E: From<LogError>>(
         &self,
         manifest: &Manifest,
         keys: impl IntoIterator<Item = DocKey>,
-        mut visit: impl FnMut(DocKey, Option<Revision>) -> Result<(), E>,
+        mut visit: impl FnMut(DocKey, Option<PutRef<'_>>) -> Result<(), E>,
     ) -> Result<(), E> {
         // The last key's Pack (path, directory) if the readers' view listed it, and block.
         let mut pack: Option<(u64, std::path::PathBuf, Arc<PackDirectory>)> = None;
         let mut block: Option<(u64, Arc<Vec<u8>>)> = None;
+        // Where the last key's frame starts in `block`: keys ascend, so the next is not before
+        // it, and a block's frames are walked once, not once per key.
+        let mut from = 0;
         for key in keys {
             let seq = key.put_seq;
             let Some(id) = manifest.pack_for(seq).map(|p| p.pack_id) else {
@@ -334,8 +339,13 @@ impl Shared {
                     pack = Some((id, path, dir));
                 }
             }
-            let record = match &pack {
-                None => self.read_from_pack_uncached(id, seq, false)?,
+            // The block (or an uncached copy of it) holding `seq`, and its offset.
+            let owned;
+            let found = match &pack {
+                None => {
+                    owned = self.uncached_bytes(id, seq, false)?;
+                    owned.as_ref().map(|(b, at)| (&b[..], *at, 0))
+                }
                 Some((_, path, dir)) => match dir.locate(seq) {
                     None => None,
                     Some((_, offset, until)) => {
@@ -353,24 +363,36 @@ impl Shared {
                                 let b = caches
                                     .blocks
                                     .get_or_load(&(self.cache_tag, id, offset), load)?;
-                                block = Some((offset, b));
+                                (block, from) = (Some((offset, b)), 0);
                             }
                         }
                         match &block {
-                            Some((_, b)) => {
-                                find_frame(b, seq).map_err(|e| corrupt(path, offset, e))?
+                            Some((_, b)) => Some((&b[..], offset, from)),
+                            None => {
+                                owned = self.uncached_bytes(id, seq, false)?;
+                                owned.as_ref().map(|(b, at)| (&b[..], *at, 0))
                             }
-                            None => self.read_from_pack_uncached(id, seq, false)?,
                         }
                     }
                 },
             };
-            visit(
-                key,
-                record
-                    .map(|r| put_of(key, r, &self.paths.docs))
-                    .transpose()?,
-            )?;
+            // A miss past `from` is looked for from the block's start: keys out of order still
+            // find their frames.
+            let find = |b, start| frame_at(b, start, seq).or_else(|| frame_at(b, 0, seq));
+            let frame = found.and_then(|(b, at, start)| Some((b, find(b, start)?, at)));
+            let put = match frame {
+                None => None,
+                Some((b, pos, at)) => {
+                    // Kept for a cached block only: any other is replaced before its next use.
+                    from = pos;
+                    match PutRef::decode(&b[pos..]) {
+                        Ok(Some((_, put))) => Some(put),
+                        Ok(None) => Err(not_a_put(&self.paths.docs, seq))?,
+                        Err(e) => Err(corrupt(&pack_path(&self.paths.segments, id), at, e))?,
+                    }
+                }
+            };
+            visit(key, put)?;
         }
         Ok(())
     }
@@ -448,6 +470,21 @@ impl Shared {
         seq: u64,
         frame: bool,
     ) -> Result<Option<LogRecord>, LogError> {
+        let Some((bytes, offset)) = self.uncached_bytes(pack_id, seq, frame)? else {
+            return Ok(None);
+        };
+        let pack = pack_path(&self.paths.segments, pack_id);
+        find_frame(&bytes, seq).map_err(|e| corrupt(&pack, offset, e))
+    }
+
+    /// What [`Self::read_from_pack_uncached`] finds `seq`'s frame in: its frame alone or its
+    /// block, and the block's offset.
+    fn uncached_bytes(
+        &self,
+        pack_id: u64,
+        seq: u64,
+        frame: bool,
+    ) -> Result<Option<(Vec<u8>, u64)>, LogError> {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
         let path = dir_path(&self.paths.segments, pack_id);
@@ -461,12 +498,12 @@ impl Shared {
         if frame && dir.has_frames(i) {
             if let Some(slots) = read_table(&*dir_file, &dir, i)? {
                 if let Some(f) = table_frame(&*file, &dir, i, until, seq, &slots)? {
-                    return find_frame(&f, seq).map_err(|e| corrupt(&pack, offset, e));
+                    return Ok(Some((f, offset)));
                 }
             }
         }
         let raw = read_block(&*file, &pack, dir.layout, offset, until)?;
-        find_frame(&raw, seq).map_err(|e| corrupt(&pack, offset, e))
+        Ok(Some((raw, offset)))
     }
 
     fn read_active(&self, view: &super::View, seq: u64) -> Result<LogRecord, LogError> {
@@ -609,14 +646,15 @@ fn put_of(doc_key: DocKey, record: LogRecord, docs: &Path) -> Result<Revision, L
             payload: p.payload,
             vectors: p.vectors,
         }),
-        _ => Err(inconsistent(
-            docs,
-            format!(
-                "Seq {} named by the PK directory is not a Put",
-                doc_key.put_seq
-            ),
-        )),
+        _ => Err(not_a_put(docs, doc_key.put_seq)),
     }
+}
+
+fn not_a_put(docs: &Path, seq: u64) -> LogError {
+    inconsistent(
+        docs,
+        format!("Seq {seq} named by the PK directory is not a Put"),
+    )
 }
 
 /// The block at `offset` of `file`, read, verified and decompressed. An unblocked Pack's block
@@ -737,18 +775,24 @@ fn table_frame(
 /// u8 | seq u64 | body` with `len` counting `tag..body`, so frames are skipped by length and
 /// only the match is decoded (and its CRCs checked again).
 fn find_frame(block: &[u8], seq: u64) -> Result<Option<LogRecord>, FormatError> {
+    frame_at(block, 0, seq)
+        .map(|pos| LogRecord::decode(&block[pos..]).map(|(r, _)| r))
+        .transpose()
+}
+
+/// Where the frame with `seq` starts in a verified block, walking from the frame at `pos`.
+fn frame_at(block: &[u8], mut pos: usize, seq: u64) -> Option<usize> {
     const SEQ_AT: usize = 13;
-    let mut pos = 0;
     while let Some(head) = block.get(pos..pos + SEQ_AT + 8) {
         let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
         let at = u64::from_le_bytes(head[SEQ_AT..].try_into().unwrap());
         if at == seq {
-            return LogRecord::decode(&block[pos..]).map(|(r, _)| Some(r));
+            return Some(pos);
         }
         if at > seq {
             break;
         }
         pos += thoth_format::limits::FRAME_HEADER_BYTES + len;
     }
-    Ok(None)
+    None
 }
