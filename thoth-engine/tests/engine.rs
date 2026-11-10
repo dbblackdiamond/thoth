@@ -152,25 +152,24 @@ fn the_shared_backlog_serves_shards_first_come_first_served() {
     gate_a.close();
     gate_b.close();
     let one = |s: &Arc<Shard>, op: &str| spawn_append(s, op.into(), vec![put(op, b"x")]);
-    let pause = || std::thread::sleep(std::time::Duration::from_millis(30));
-    // Shard A holds the whole backlog: a0 in its sync, a1 queued behind it.
-    let a0 = one(&a, "a0");
-    gate_a.wait_for_blocked(1);
-    let a1 = one(&a, "a1");
-    pause();
-    // Then a2, b0 and a3 wait for a unit, in that order.
-    let a2 = one(&a, "a2");
-    pause();
-    let b0 = one(&b, "b0");
-    pause();
-    let a3 = one(&a, "a3");
-    pause();
     let backlog = || {
         telemetry
             .snapshot()
             .gauge(thoth_engine::log::metric_names::BACKLOG_BATCHES, &[])
     };
-    assert_eq!(backlog(), Some(2.0));
+    // Shard A holds the whole backlog: a0 in its sync, a1 queued behind it.
+    let a0 = one(&a, "a0");
+    gate_a.wait_for_blocked(1);
+    let a1 = one(&a, "a1");
+    eventually("a1 holds the second unit", || backlog() == Some(2.0));
+    // Then a2, b0 and a3 wait for a unit, in that order: each is queued before the next starts.
+    let queued = |n| eventually("the append queued", || engine.backlog_queued() == n);
+    let a2 = one(&a, "a2");
+    queued(1);
+    let b0 = one(&b, "b0");
+    queued(2);
+    let a3 = one(&a, "a3");
+    queued(3);
     // a0 commits: its unit goes to a2, the first waiter.
     gate_a.allow(1);
     a0.join().unwrap().unwrap();
@@ -178,7 +177,7 @@ fn the_shared_backlog_serves_shards_first_come_first_served() {
     gate_a.allow(1);
     a1.join().unwrap().unwrap();
     gate_b.wait_for_blocked(1);
-    pause();
+    std::thread::sleep(std::time::Duration::from_millis(30));
     assert!(!a3.is_finished(), "a3 waits behind b0");
     assert_eq!(backlog(), Some(2.0), "a2 and b0 hold the backlog");
     gate_a.open(false);
@@ -350,6 +349,8 @@ fn a_failed_writer_in_one_shard_leaves_the_others_committed_prefix_alone() {
 fn each_shards_pk_directory_seq_follows_only_its_own_flushes() {
     let mut config = small_config();
     config.memory.memtable_bytes = 64 * 1024;
+    // Room for a starved flush worker (thoth-ng-b98): the stall is not what this test checks.
+    config.pk_directory.memtable_queue_depth = 64;
     config.validate().unwrap();
     let m = multi(config.clone());
     let telemetry = Telemetry::new();
