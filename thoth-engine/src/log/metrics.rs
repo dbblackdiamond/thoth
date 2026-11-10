@@ -177,6 +177,8 @@ pub(crate) struct Budget {
     gauge: Gauge,
     /// Requests that ever found too few units and queued, for tests that order waiters.
     queued: Arc<std::sync::atomic::AtomicU64>,
+    /// Requests queued now, so a holder can give units back to them (INVARIANTS R5).
+    waiting: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Budget {
@@ -190,6 +192,7 @@ impl Budget {
             granules,
             gauge,
             queued: Arc::default(),
+            waiting: Arc::default(),
         };
         budget.report();
         budget
@@ -202,22 +205,39 @@ impl Budget {
 
     /// Holds `units`, capped at the whole budget so one maximal Batch always fits.
     pub async fn acquire(&self, units: u64) -> OwnedSemaphorePermit {
-        let mut acquire =
-            std::pin::pin!(Arc::clone(&self.sem).acquire_many_owned(self.granules(units)));
+        let permit = self.queue(self.granules(units)).await;
+        self.report();
+        permit
+    }
+
+    /// Waits for `granules` in the semaphore's FIFO order, counted in `queued` and, while it
+    /// waits, in `waiting`.
+    async fn queue(&self, granules: u32) -> OwnedSemaphorePermit {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        /// Counted in `waiting` while true, until the request is served or dropped.
+        struct Waiting<'a>(&'a AtomicU64, bool);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.fetch_sub(1, Relaxed);
+                }
+            }
+        }
+        let mut acquire = std::pin::pin!(Arc::clone(&self.sem).acquire_many_owned(granules));
+        let mut waiting = Waiting(&self.waiting, false);
         let mut first = true;
-        let permit = std::future::poll_fn(|cx| {
+        std::future::poll_fn(|cx| {
             let poll = std::future::Future::poll(acquire.as_mut(), cx);
             // A pending first poll has joined the semaphore's queue.
             if std::mem::take(&mut first) && poll.is_pending() {
-                self.queued
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.queued.fetch_add(1, Relaxed);
+                waiting.0.fetch_add(1, Relaxed);
+                waiting.1 = true;
             }
             poll
         })
         .await
-        .expect("the semaphore is never closed");
-        self.report();
-        permit
+        .expect("the semaphore is never closed")
     }
 
     /// Holds `units` if they are free right now; more than the whole budget never fits.
@@ -248,7 +268,6 @@ impl Budget {
             .enable_time()
             .build()
             .expect("a current-thread runtime builds");
-        let sem = Arc::clone(&self.sem);
         let granules = self.granules(units);
         let permit = runtime.block_on(async {
             let cancelled = async {
@@ -258,9 +277,7 @@ impl Budget {
                 }
             };
             tokio::select! {
-                permit = sem.acquire_many_owned(granules) => {
-                    Some(permit.expect("the semaphore is never closed"))
-                }
+                permit = self.queue(granules) => Some(permit),
                 _ = tokio::time::sleep(timeout) => None,
                 _ = cancelled => None,
             }
@@ -269,9 +286,14 @@ impl Budget {
         Some(permit)
     }
 
-    /// Requests that have queued in [`Self::acquire`] so far, for tests that order waiters.
+    /// Requests that have queued so far, for tests that order waiters.
     pub fn queued(&self) -> u64 {
         self.queued.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Requests queued now, waiting for units.
+    pub fn waiting(&self) -> u64 {
+        self.waiting.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn report(&self) {

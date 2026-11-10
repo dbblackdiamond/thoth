@@ -51,7 +51,7 @@ pub(crate) struct EngineInner {
     /// Seals' and compactions' buffers, all Shards' (INVARIANTS C2, CC6).
     pub compaction: Arc<CompactionPool>,
     /// The index-build pool every Shard's derived worker and backfill reserves from.
-    pub index_build: Budget,
+    pub index_build: crate::derived::IndexBuildPool,
     /// Cores every Shard's derived worker builds on together (`cpu.max_indexing_cores`).
     pub indexing: Cores,
     /// Cores searches run on together (`cpu.max_searching_cores`).
@@ -101,10 +101,10 @@ impl Engine {
                     config.memory.compaction_bytes,
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Compaction.name()),
                 )),
-                index_build: Budget::new(
+                index_build: crate::derived::IndexBuildPool::of(Budget::new(
                     Pool::IndexBuild.budget_bytes(&config),
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::IndexBuild.name()),
-                ),
+                )),
                 indexing: Cores::new(config.cpu.indexing_cores(), "indexing"),
                 searching: Cores::new(config.cpu.searching_cores(), "searching"),
                 readers: Readers::new(config.cpu.searching_cores()),
