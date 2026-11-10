@@ -38,8 +38,11 @@ if [ -n "$extra" ]; then cat "$extra" >>"$out/soak.yaml" || exit 1; fi
 } >"$out/machine.txt" 2>&1
 
 # Line tables and frame pointers give perf whole stacks; the code is the same. x86-64-v3
-# (AVX2, FMA) lets the vector distance loops use 8-wide lanes instead of SSE2's 4.
-RUSTFLAGS="-C force-frame-pointers=yes -C target-cpu=x86-64-v3" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+# (AVX2, FMA) lets the vector distance loops use 8-wide lanes instead of SSE2's 4. x86 only:
+# on arm64 rustc ignores the unknown CPU and the build then misreads floats (thoth-ng-pfu).
+rustflags="-C force-frame-pointers=yes"
+[ "$(uname -m)" = x86_64 ] && rustflags="$rustflags -C target-cpu=x86-64-v3"
+RUSTFLAGS=$rustflags CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
   cargo build --release -p thoth-bench || exit 1
 
 rm -rf "$out/data"
