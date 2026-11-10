@@ -319,7 +319,7 @@ fn a_delete_job_completes_while_the_deriver_is_paused_and_a_pinned_view_keeps_it
     assert!(
         steps
             .iter()
-            .any(|st| matches!(st, VisibilityStep::Resolving { job_id: 1 })),
+            .any(|st| matches!(st, VisibilityStep::Resolving { job_id: 1, .. })),
         "{steps:?}"
     );
     let v = s.shard.pin().manifest().visibility.clone();
@@ -1210,7 +1210,9 @@ fn chunk(job_id: u64, chunk_id: u32, key: DocKey, pk: &str) -> RecordBody {
 #[test]
 fn a_chunk_out_of_order_adds_nothing_to_its_job() {
     let t = setup();
-    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "blue")]).unwrap();
+    // Four red: a first chunk of three, before the last one goes with the Done.
+    let docs = ["pk-a", "pk-c", "pk-d", "pk-e"].map(|pk| doc(pk, "red"));
+    append(&t.shard, "a", [&docs[..], &[doc("pk-b", "blue")]].concat()).unwrap();
     t.index();
     let mut w = t.worker();
     run(&mut w, &t.shard);
@@ -1238,11 +1240,14 @@ fn a_chunk_after_its_jobs_done_in_one_step_adds_nothing() {
     run(&mut w, &t.shard);
     let b = t.key("pk-b");
     t.submit(1, &red());
-    while !matches!(
-        w.step(&t.shard).unwrap(),
-        VisibilityStep::Resolving { job_id: 1 }
-    ) {}
-    let next = t.shard.pin().manifest().visibility.pending_jobs[0].chunks;
+    let keys = loop {
+        if let VisibilityStep::Resolving { job_id: 1, keys } = w.step(&t.shard).unwrap() {
+            break keys;
+        }
+    };
+    // The Done's Batch carries the job's last chunk: the forged one takes the id after it.
+    let next = t.shard.pin().manifest().visibility.pending_jobs[0].chunks + u32::from(keys > 0);
+    assert_eq!(next, 1);
     forge(&t.shard, "late", chunk(1, next, b, "pk-b"));
     // The Done and the chunk fit one step.
     let committed = t.shard.committed_seq();
@@ -1534,6 +1539,85 @@ fn the_shards_own_worker_hides_deletes_completes_jobs_and_lets_compaction_run() 
     eventually("the lag gauges at zero", || {
         lag(metric_names::VISIBILITY_LAG) == 0.0 && lag(metric_names::COMPACTION_HORIZON_LAG) == 0.0
     });
+}
+
+/// Dropping a Shard interrupts its worker's Delete job mid-scan, without appending a partial
+/// chunk: the drop does not wait for the scan, and the reopened Shard resumes the job from the
+/// chunks it applied and deletes exactly its matches (z90). Pack reads are slowed while the job
+/// resolves, so a scan the drop had to wait for would take about a second.
+#[test]
+fn dropping_a_shard_interrupts_a_resolving_delete_job_which_the_reopened_shard_completes() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let mut c = config();
+    c.visibility.interval = std::time::Duration::from_millis(1);
+    c.visibility.delete_chunk_keys = 150;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let (slow, reads) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let open = || {
+        let (slow, reads) = (Arc::clone(&slow), Arc::clone(&reads));
+        h.open(Arc::new(HookedReads(
+            ".pack",
+            Arc::new(move || {
+                if slow.load(Ordering::SeqCst) {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }),
+        )))
+    };
+    let shard = open();
+    // About 50 small Packs; every tenth key red, so each chunk scans half of them.
+    let pk = |i: usize| format!("pk-{i}");
+    for b in 0..30 {
+        let docs = (b * 100..(b + 1) * 100)
+            .map(|i| doc(&pk(i), if i % 10 == 0 { "red" } else { "blue" }))
+            .collect();
+        append(&shard, &format!("b{b}"), docs).unwrap();
+    }
+    seal_now(&h, &shard);
+    let committed = shard.committed_seq();
+    eventually("the worker catches up", || {
+        shard.pin().manifest().derived_checkpoints.visibility_seq >= committed
+    });
+    slow.store(true, Ordering::SeqCst);
+    block_on(submit_delete_job(&shard, &h.config, 1, &red())).unwrap();
+    eventually("the job's first chunk applied", || {
+        let v = shard.pin().manifest().visibility.clone();
+        v.pending_jobs.first().is_some_and(|j| j.chunks == 1)
+    });
+    // Only the job's payload scan reads Packs: the second chunk's has started.
+    let before = reads.load(Ordering::SeqCst);
+    eventually("the second chunk's scan", || {
+        reads.load(Ordering::SeqCst) > before
+    });
+    let committed = shard.committed_seq();
+    let started = std::time::Instant::now();
+    drop(shard);
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_millis(500),
+        "the drop waited {took:?} for the scan"
+    );
+    // Still slow: the reopened worker's own scan cannot have appended yet.
+    let shard = open();
+    assert_eq!(
+        shard.committed_seq(),
+        committed,
+        "no partial chunk appended"
+    );
+    slow.store(false, Ordering::SeqCst);
+    eventually("the Delete job completes", || {
+        let v = shard.pin().manifest().visibility.clone();
+        v.pending_jobs.is_empty() && v.completed_jobs.contains(&1)
+    });
+    for i in 0..3000 {
+        let got = shard.get(pk(i).as_bytes()).unwrap();
+        assert_eq!(got.is_none(), i % 10 == 0, "{}", pk(i));
+    }
 }
 
 /// The Shard's own worker resolves a Delete job's indexed Segments through the filter indexes,
@@ -2130,14 +2214,17 @@ fn a_pending_job_resolves_between_apply_steps_while_the_log_grows() {
             "every step finds log left"
         );
         let step = w.step(&shard).unwrap();
-        let done = matches!(step, VisibilityStep::Resolving { job_id: 1 });
+        let done = matches!(step, VisibilityStep::Resolving { job_id: 1, .. });
         steps.push(step);
         if done {
             break;
         }
     }
     assert!(
-        matches!(steps.last(), Some(VisibilityStep::Resolving { job_id: 1 })),
+        matches!(
+            steps.last(),
+            Some(VisibilityStep::Resolving { job_id: 1, .. })
+        ),
         "{steps:?}"
     );
     run(&mut w, &shard);

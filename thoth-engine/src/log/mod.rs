@@ -395,6 +395,21 @@ impl Shared {
         skip_pack: impl Fn(&PackInfo) -> bool,
         mut visit: impl FnMut(&LogRecord),
     ) -> Result<(), LogError> {
+        self.replay_while(from_seq, through, skip_pack, |r| {
+            visit(r);
+            true
+        })
+    }
+
+    /// [`Self::replay`] until `visit` returns false: a long scan can stop as soon as it has
+    /// what it needs, or its caller is closing.
+    pub(crate) fn replay_while(
+        &self,
+        from_seq: u64,
+        through: u64,
+        skip_pack: impl Fn(&PackInfo) -> bool,
+        mut visit: impl FnMut(&LogRecord) -> bool,
+    ) -> Result<(), LogError> {
         // Copy the view under the lock, read without it, so a long replay never holds up a seal.
         // The pin keeps the Packs from GC; the handle keeps reading this active log after a seal
         // renames a new one over it. Rotation swaps the index under the same lock, so each
@@ -411,10 +426,12 @@ impl Shared {
                 start,
             )
         };
+        let more = std::cell::Cell::new(true);
         let mut filtered = |r: &LogRecord| {
             if (from_seq..=through).contains(&r.seq) {
-                visit(r)
+                more.set(visit(r));
             }
+            more.get()
         };
         for p in pin
             .manifest()
@@ -422,7 +439,10 @@ impl Shared {
             .iter()
             .filter(|p| p.last_seq >= from_seq && p.first_seq <= through && !skip_pack(p))
         {
-            pack::read_pack(
+            if !more.get() {
+                return Ok(());
+            }
+            pack::read_pack_while(
                 &*self.fs,
                 &pack::pack_path(&self.paths.segments, p.pack_id),
                 &mut filtered,
@@ -432,7 +452,7 @@ impl Shared {
         // while the old log still holds its records: read each Seq from one place.
         let mut sealed = pin.manifest().canonical_checkpoint();
         if let Some(s) = sealing.filter(|s| s.last_seq > sealed) {
-            if s.last_seq >= from_seq && sealed < through {
+            if more.get() && s.last_seq >= from_seq && sealed < through {
                 active::scan_from(
                     &*s.file,
                     &self.paths.sealing,
@@ -440,16 +460,12 @@ impl Shared {
                     s.len,
                     self.read_chunk,
                     through,
-                    |r: &LogRecord| {
-                        if r.seq > sealed {
-                            filtered(r)
-                        }
-                    },
+                    |r: &LogRecord| r.seq <= sealed || filtered(r),
                 )?;
             }
             sealed = s.last_seq;
         }
-        if committed.seq >= from_seq.max(sealed + 1) && sealed < through {
+        if more.get() && committed.seq >= from_seq.max(sealed + 1) && sealed < through {
             active::scan_from(
                 &*active,
                 &self.paths.active,
@@ -457,11 +473,7 @@ impl Shared {
                 committed.len,
                 self.read_chunk,
                 through,
-                |r: &LogRecord| {
-                    if r.seq > sealed {
-                        filtered(r)
-                    }
-                },
+                |r: &LogRecord| r.seq <= sealed || filtered(r),
             )?;
         }
         Ok(())
