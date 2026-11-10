@@ -200,10 +200,12 @@ pub(crate) fn scan_active(
 ) -> Result<Scanned, LogError> {
     let file = fs.open_append(path)?;
     let len = file.len();
-    let mut reader = FrameReader::new(&*file, FileHeader::LEN as u64, len, chunk);
+    // Open needs no record's content, so an oversized frame is checked in pieces, not held.
+    let over = thoth_format::limits::BLOCK_TARGET_MAX_BYTES;
+    let mut reader = FrameReader::streaming(&*file, FileHeader::LEN as u64, len, chunk, over);
     let mut index = ActiveIndex::new(index_stride);
-    let scanned = scan_log(&*file, path, &mut reader, |offset, r| {
-        index.note(r.seq, offset)
+    let scanned = scan_log(&*file, path, &mut reader, |offset, seq| {
+        index.note(seq, offset)
     });
     // Reported before any refusal, so a refused open still shows what its scan held.
     recovery_peak.set(reader.peak_bytes() as f64);
@@ -299,7 +301,7 @@ fn scan_log(
     file: &dyn FsFile,
     path: &Path,
     reader: &mut FrameReader,
-    mut visit: impl FnMut(u64, &LogRecord),
+    mut visit: impl FnMut(u64, u64),
 ) -> Result<(FileHeader, ScanEnd), LogError> {
     let header = read_header(file, path)?;
     let mut next_seq = header.first_seq;
@@ -325,19 +327,19 @@ fn scan_log(
                 break;
             }
         };
-        let record = &frame.record;
-        if record.seq != next_seq {
+        if frame.seq != next_seq {
             return Err(inconsistent(
                 path,
                 format!(
                     "Seq {} at offset {} where {next_seq} was expected",
-                    record.seq, frame.offset
+                    frame.seq, frame.offset
                 ),
             ));
         }
         next_seq += 1;
-        match &record.body {
-            RecordBody::BatchStart(start) => {
+        // A streamed frame (no record) is always a mutation.
+        match frame.record.as_ref().map(|r| &r.body) {
+            Some(RecordBody::BatchStart(start)) => {
                 if open.is_some() {
                     return Err(inconsistent(path, "BatchStart inside an open Batch"));
                 }
@@ -348,7 +350,7 @@ fn scan_log(
                     crc: 0,
                 });
             }
-            RecordBody::BatchCommit(commit) => {
+            Some(RecordBody::BatchCommit(commit)) => {
                 let batch = open
                     .take()
                     .ok_or_else(|| inconsistent(path, "BatchCommit outside a Batch"))?;
@@ -359,12 +361,12 @@ fn scan_log(
                 {
                     return Err(inconsistent(
                         path,
-                        format!("BatchCommit at Seq {} does not match its Batch", record.seq),
+                        format!("BatchCommit at Seq {} does not match its Batch", frame.seq),
                     ));
                 }
                 committed = ScanEnd {
                     committed_len: frame.offset + frame.len,
-                    committed_seq: record.seq,
+                    committed_seq: frame.seq,
                 };
             }
             _ => {
@@ -375,7 +377,7 @@ fn scan_log(
                 batch.crc = batch_crc_append(batch.crc, frame.body_crc);
             }
         }
-        visit(frame.offset, record);
+        visit(frame.offset, frame.seq);
     }
     Ok((header, committed))
 }
@@ -396,9 +398,12 @@ pub(crate) fn scan_from(
     let mut reader = FrameReader::new(file, start, end, chunk);
     loop {
         match reader.next_frame() {
-            Ok(Some(f)) if f.record.seq > through => return Ok(()),
+            Ok(Some(f)) if f.seq > through => return Ok(()),
             Ok(Some(f)) => {
-                if !visit(&f.record) {
+                let record = f
+                    .record
+                    .expect("a reader that does not stream decodes every frame");
+                if !visit(&record) {
                     return Ok(());
                 }
             }

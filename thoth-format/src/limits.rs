@@ -34,8 +34,13 @@ pub const MAX_ROWSET_DOC_KEYS: u64 = 64 * 1024 * 1024;
 pub const MAX_OP_ID_BYTES: usize = 128;
 /// Frame header bytes in front of each frame body: `len u32 | len_crc32c u32 | crc32c u32`.
 pub const FRAME_HEADER_BYTES: usize = 12;
+/// Bytes from a frame's start that hold its head: frame header, tag, Seq, and a Primary key of
+/// at most [`MAX_PK_BYTES`] with its length.
+pub const FRAME_HEAD_BYTES: usize = FRAME_HEADER_BYTES + 1 + 8 + 2 + MAX_PK_BYTES;
 /// Largest block: a block closes once it reaches the target, so it can overrun the largest
-/// target by at most one frame; an oversized record gets a block of its own.
+/// target by at most one frame; an oversized record gets a block of its own. A block over
+/// [`BLOCK_TARGET_MAX_BYTES`] is stored raw and holds exactly one frame, so readers stream it
+/// (F11).
 pub const MAX_BLOCK_BYTES: usize = BLOCK_TARGET_MAX_BYTES + FRAME_HEADER_BYTES + MAX_FRAME_BYTES;
 /// Field name in the field dictionary, UTF-8 bytes.
 pub const MAX_FIELD_NAME_BYTES: usize = 256;

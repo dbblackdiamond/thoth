@@ -12,6 +12,9 @@ use thoth_engine::log::Ack;
 use thoth_format::RecordBody;
 
 const BATCHES: usize = 16;
+/// This Batch's Put is over the 256 KiB format block target max (F11): the open scan and the
+/// seal check it in pieces instead of buffering it.
+const OVERSIZED: usize = 9;
 
 fn crash_config() -> EngineConfig {
     let mut c = small_config();
@@ -24,7 +27,8 @@ fn crash_config() -> EngineConfig {
 }
 
 fn batch(i: usize) -> (String, Vec<RecordBody>) {
-    let payload = format!("payload {i} ").repeat(40);
+    let repeat = if i == OVERSIZED { 30_000 } else { 40 };
+    let payload = format!("payload {i} ").repeat(repeat);
     (
         format!("op-{i}"),
         vec![put(&format!("pk-{i}"), payload.as_bytes()), delete("x")],
@@ -108,6 +112,13 @@ fn a_crash_at_every_occurrence_of_every_named_crash_point_recovers_the_committed
         assert!(
             shard.packs().len() >= 2,
             "the scenario seals at least twice"
+        );
+        assert!(
+            shard
+                .packs()
+                .iter()
+                .any(|p| p.bytes > thoth_format::limits::BLOCK_TARGET_MAX_BYTES as u64),
+            "a seal streams the oversized record"
         );
         drop(shard);
         fault
