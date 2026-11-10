@@ -36,6 +36,9 @@ struct Multi {
 fn multi(shards: u32) -> Multi {
     let mut config = small_config();
     assert_eq!(config.log.seal_age, 5 * SECOND);
+    // The timelines below are written for a 30 s target and a 10 s resume.
+    config.search.freshness_target = 30 * SECOND;
+    config.search.freshness_resume = 10 * SECOND;
     // A visibility step applies a part of a Batch: the frontier can move inside one.
     config.visibility.step_records = 20;
     let dir = tempfile::tempdir().unwrap();
@@ -224,7 +227,10 @@ fn a_stalled_derive_steps_the_factor_down_and_the_throttle_releases_with_ingest_
         (51.0, 0.7),
         (61.0, 0.6),
         (71.0, 0.5),
-        (81.0, 0.5),
+        (81.0, 0.4),
+        (91.0, 0.3),
+        (101.0, 0.2),
+        (111.0, 0.2),
     ] {
         m.clock.advance(10 * SECOND);
         eventually("the factor steps down", || {
@@ -242,8 +248,8 @@ fn a_stalled_derive_steps_the_factor_down_and_the_throttle_releases_with_ingest_
     let millis = snap.counter(metric_names::INGEST_THROTTLED_MILLIS, &[("shard", label)]);
     assert_eq!(
         millis,
-        Some(50_000),
-        "throttled for the 50 s its lag went from 31 s to 81 s"
+        Some(80_000),
+        "throttled for the 80 s its lag went from 31 s to 111 s"
     );
     append(&m.rigs[0].shard, "after", puts("after", 10)).unwrap();
 
