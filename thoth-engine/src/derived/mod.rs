@@ -127,6 +127,12 @@ impl IndexBuildPool {
         Self(budget, Arc::default())
     }
 
+    /// Reservations queued for room now (a training's or a backed-off worker's).
+    #[doc(hidden)]
+    pub fn waiting(&self) -> u64 {
+        self.0.waiting()
+    }
+
     /// A slot for a merge or refresh beside the steps if fewer than `max` hold one, whichever
     /// Shard runs them.
     fn take_beside(&self, max: usize) -> Option<Beside> {
@@ -691,7 +697,8 @@ impl Deriver {
                 // Lagging: a thread per free indexing core and worker share, each building up
                 // to BUILDS_PER_THREAD of the next sealed Packs in this step; one thread builds
                 // one Pack, as there is no other to keep busy. The step's own thread builds
-                // whether or not a core is free.
+                // whether or not a core is free; each other gives its core and share back
+                // between Packs once anyone queues on the pool (`build`).
                 let _own = shared.engine.indexing.try_take();
                 let mut shares = Vec::new();
                 while let Some(core) = shared.engine.indexing.try_take() {
@@ -719,7 +726,7 @@ impl Deriver {
                 shares.truncate(ranges.len() - 1);
                 // Each Pack counts toward a stale definition's turn, as if built one a step.
                 self.since_refresh = self.since_refresh.saturating_add(ranges.len() as u32 - 1);
-                self.build(&shared, m, &ranges, shares.len() + 1)
+                self.build(&shared, m, &ranges, shares)
             }
             Work::Merge(run) if self.beside => {
                 Ok(self.start_merge(&shared, pin.clone(), run, (reservation, slot)))
@@ -1076,18 +1083,18 @@ impl Deriver {
         id
     }
 
-    /// Builds a Segment per range on `threads` threads, one worker share each, every thread
-    /// taking the next range as it finishes one, and publishes each in Seq order as soon as
-    /// those before it are. A failed or panicking build stops new ones and publishes the ones
-    /// before it; the step fails with its error or re-raises its panic. The step's own thread
-    /// is one of them, so a one-thread step spawns nothing and every build's metrics reach a
-    /// caller's telemetry scope; it publishes between its builds.
+    /// Builds a Segment per range on the step's own thread and one thread per core and worker
+    /// share in `shares`, every thread taking the next range as it finishes one, and publishes
+    /// each in Seq order as soon as those before it are. A failed or panicking build stops new
+    /// ones and publishes the ones before it; the step fails with its error or re-raises its
+    /// panic. A one-thread step spawns nothing, so every build's metrics reach a caller's
+    /// telemetry scope; the step's thread publishes between its builds.
     fn build(
         &mut self,
         shared: &Shared,
         m: &Manifest,
         ranges: &[(u64, u64)],
-        threads: usize,
+        shares: Vec<(crate::cores::Core, Reservation)>,
     ) -> Result<Step, DerivedError> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
         let ids: Vec<u64> = ranges.iter().map(|_| self.take_id()).collect();
@@ -1108,13 +1115,17 @@ impl Deriver {
         };
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
-            for _ in 1..threads {
+            for held in shares {
                 let tx = tx.clone();
                 std::thread::Builder::new()
                     .name("thoth-derived".into())
                     .spawn_scoped(scope, move || {
+                        let _held = held;
                         while let Some(built) = build_next() {
-                            if tx.send(built).is_err() {
+                            // Between Packs its core and share go back to a queued training or
+                            // Shard (thoth-ng-gz4: one waited out whole steps); the step's own
+                            // thread builds the rest.
+                            if tx.send(built).is_err() || this.pool.waiting() > 0 {
                                 return;
                             }
                         }
