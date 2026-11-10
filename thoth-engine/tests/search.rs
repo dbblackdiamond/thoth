@@ -8,10 +8,8 @@ use common::search::*;
 use common::*;
 use proptest::prelude::*;
 use std::ops::Bound;
-use std::path::Path;
 use std::sync::Arc;
 use thoth_engine::derived::{IndexBuildPool, Step};
-use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::Shard;
 use thoth_engine::search::{
     AnalyzerConfig, FieldBoost, Filter, FilterValue, IndexDefinition, Number, Query, SearchError,
@@ -2501,66 +2499,6 @@ fn only_matches_that_read_many_blocks_are_cached() {
     assert_eq!(lexicon(), roots, "in the filter pool only");
 }
 
-type Hook = Arc<dyn Fn() + Send + Sync>;
-
-/// RealFs calling its hook on every read of a numeric index file (`-num`).
-struct NumericReads(Hook);
-
-struct NumericFile(Box<dyn FsFile>, Hook);
-
-impl Fs for NumericReads {
-    fn create(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        RealFs.create(p)
-    }
-    fn open(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        let f = RealFs.open(p)?;
-        Ok(match p.to_string_lossy().ends_with("-num") {
-            true => Box::new(NumericFile(f, self.0.clone())),
-            false => f,
-        })
-    }
-    fn open_append(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        RealFs.open_append(p)
-    }
-    fn rename(&self, a: &Path, b: &Path) -> Result<(), FsError> {
-        RealFs.rename(a, b)
-    }
-    fn remove(&self, p: &Path) -> Result<(), FsError> {
-        RealFs.remove(p)
-    }
-    fn list(&self, d: &Path) -> Result<Vec<String>, FsError> {
-        RealFs.list(d)
-    }
-    fn create_dir_all(&self, p: &Path) -> Result<(), FsError> {
-        RealFs.create_dir_all(p)
-    }
-    fn sync_dir(&self, d: &Path) -> Result<(), FsError> {
-        RealFs.sync_dir(d)
-    }
-}
-
-impl FsFile for NumericFile {
-    fn len(&self) -> u64 {
-        self.0.len()
-    }
-    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
-        self.0.append(buf)
-    }
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
-        (self.1)();
-        self.0.read_at(offset, buf)
-    }
-    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
-        self.0.set_len(len)
-    }
-    fn sync_data(&self) -> Result<(), FsError> {
-        self.0.sync_data()
-    }
-    fn sync_all(&self) -> Result<(), FsError> {
-        self.0.sync_all()
-    }
-}
-
 /// A numeric leaf's bit array and the bitmap built from it are charged to `memory.query_bytes`
 /// while it reads its blocks and released after; a pool with no room for them charges nothing
 /// and the search answers alike, as a value over the budget is served uncached (P6, B7).
@@ -2585,7 +2523,7 @@ fn a_numeric_leaf_holds_its_bit_array_from_the_query_pool_while_it_reads() {
                 peak.fetch_max(pool(), Relaxed);
             }
         };
-        let shard = telemetry.in_scope(|| h.open(Arc::new(NumericReads(Arc::new(hook)))));
+        let shard = telemetry.in_scope(|| h.open(Arc::new(HookedReads("-num", Arc::new(hook)))));
         let s = searcher(&h, &shard);
         // `rows` documents, in Segments of a few hundred.
         for b in 0..rows / 100 {
