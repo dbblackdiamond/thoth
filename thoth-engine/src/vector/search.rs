@@ -19,8 +19,8 @@
 //! while fewer than `k` hits come back the probe widens, doubling `nprobe` up to the caller's
 //! expansion times `nprobe`. A result still short with lists left unprobed is `incomplete`.
 //!
-//! shortcut: query memory (lists read, heaps) is not reserved from `memory.query_bytes` yet
-//! (thoth-ng-ds2.32).
+//! The working memory a search holds (exact scans' chunks, probed lists read from disk, heaps,
+//! rerank) is charged to `memory.query_bytes` while it runs, estimated up front (P6, V4).
 use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUERY_SKIPPED};
 use crate::derived::RowsetReader;
 use crate::log::cache::{allocated, HeapBytes, Lru};
@@ -248,6 +248,13 @@ pub(super) fn search(
         return Ok(out);
     }
     let v = &d.config.vector;
+    let (shares, dims) = (view.readers().threads() + 1, d.def.dims as usize);
+    // A heap takes each document once: it never outgrows the Segments' Puts.
+    let docs: usize = m
+        .segments
+        .iter()
+        .map(|s| (s.last_seq - s.first_seq + 1) as usize)
+        .sum();
     let mut vis = Visibility::new(view);
     let mut exact = TopK::new(k);
     if let Some(f) = filter {
@@ -298,6 +305,13 @@ pub(super) fn search(
                 .map(|f| (p, f)),
         );
     }
+    // `memory.query_bytes` (P6): each share's chunk of DocKeys, heap and widened vector.
+    let held = lists.contains(&None).then(|| {
+        let chunk = allocated(EXACT_CHUNK as usize * size_of::<DocKey>())
+            + allocated((k.min(docs) + 1).next_power_of_two() * size_of::<Hit>())
+            + allocated(dims * 4);
+        d.caches.exclusions.hold(shares as u64 * chunk)
+    });
     for (i, s) in m.segments.iter().enumerate() {
         if lists[i].is_some() {
             continue;
@@ -309,6 +323,7 @@ pub(super) fn search(
             None => exact_over(d, view, s, None, &q, &mut exact, &mut vis)?,
         }
     }
+    drop(held);
     if !plans.is_empty() {
         let cap = k.saturating_mul(v.rerank_factor as usize);
         let mut approx = TopK::new(cap);
@@ -349,7 +364,27 @@ pub(super) fn search(
                 }
             }
         }
-        let shares = view.readers().threads() + 1;
+        // `memory.query_bytes` (P6), held through the rerank: the merged heap, each share's
+        // heap and the largest list it may read from disk (resident lists are charged to their
+        // own pool), or the rerank's candidates, results and each reader's decoded vectors.
+        let list = probed
+            .iter()
+            .flatten()
+            .filter_map(|pr| match &pr.lists.source {
+                Source::File(_, dir) => plans[pr.plan]
+                    .order
+                    .iter()
+                    .map(|&l| dir.list_span(l).1)
+                    .max(),
+                Source::Resident(_) => None,
+            });
+        let n = cap.min(docs);
+        let probe = (shares as u64 + 1) * allocated((n + 1).next_power_of_two() * size_of::<Hit>())
+            + shares as u64 * allocated(list.max().unwrap_or(0));
+        let reranked = allocated(n * size_of::<DocKey>())
+            + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
+            + shares as u64 * 2 * allocated(dims * 4);
+        let _held = d.caches.exclusions.hold(probe.max(reranked));
         loop {
             // Each round probes only the lists it adds: the `(Segment, list)` pairs, nearest
             // first, dealt round-robin to this thread and the readers, each scoring its share

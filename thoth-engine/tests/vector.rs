@@ -512,6 +512,75 @@ fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by
     assert_eq!(count(&telemetry, CACHE_HITS), 0);
 }
 
+/// A search holds its candidate heaps and the lists it reads from disk from
+/// `memory.query_bytes` while it probes them and returns the pool to where it was; a pool with
+/// no room for them charges nothing and the search answers alike (P6, V4).
+#[test]
+fn a_search_holds_its_heaps_and_probed_lists_from_the_query_pool_while_it_reads() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let k = 5;
+    let mut answers = Vec::new();
+    for budget in [64 << 20, 64] {
+        let mut c = vector_config(8, 8, 8);
+        // No lists file resident: each probed list is read from disk while the search holds.
+        c.memory.ann_resident_bytes = 1024;
+        c.memory.query_bytes = budget;
+        let h = harness_with(c);
+        let telemetry = Arc::new(Telemetry::new());
+        let pool = {
+            let t = telemetry.clone();
+            move || t.snapshot().pool_bytes(Pool::Query).unwrap_or(0)
+        };
+        let peak = Arc::new(AtomicU64::new(0));
+        let hook = {
+            let (pool, peak) = (pool.clone(), peak.clone());
+            move || {
+                peak.fetch_max(pool(), Relaxed);
+            }
+        };
+        let fs = Arc::new(HookedReads(".lists", Arc::new(hook)));
+        let shard = telemetry.in_scope(|| h.open(fs));
+        let mut rng = Rng(7);
+        let docs: Vec<(String, Vec<f32>)> = clustered(&mut rng, 400, 8, 0.4)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (format!("doc-{i:04}"), v))
+            .collect();
+        ingest(&h, &shard, &docs);
+        let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+        let mut d = deriver(&h, &shard, &index);
+        until_idle(&mut d);
+        train_and_install(&h, &shard, &index);
+        until_idle(&mut d);
+        let q = &docs[3].1;
+        search(&shard, &index, q, k);
+        let before = pool();
+        peak.store(0, Relaxed);
+        answers.push(search(&shard, &index, q, k).hits);
+        assert_eq!(pool(), before, "released once the search returns");
+        let peak = peak.load(Relaxed);
+        // nprobe is nlist: every list is probed, the largest read whole beside the heap.
+        let list = assert_lists_of(&shard, 1)
+            .iter()
+            .flat_map(|f| {
+                let dir = IvfDirectory::decode_file(&std::fs::read(h.root.join(f)).unwrap());
+                let dir = dir.unwrap();
+                (0..8).map(move |l| dir.list_span(l).1 as u64)
+            })
+            .max()
+            .unwrap();
+        let heap = (k * h.config.vector.rerank_factor as usize * size_of::<(f32, DocKey)>()) as u64;
+        match budget > 64 {
+            true => assert!(
+                peak >= before + heap + list,
+                "{peak} held over {before}, {heap} + {list}"
+            ),
+            false => assert_eq!(peak, before, "nothing charged past the pool"),
+        }
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
 /// ADR-0011's C: a query's probed lists are dealt to the caller and the Engine's rerank
 /// readers; whatever their number, the answer is the one thread's (the heaps keep the smallest
 /// by distance, then DocKey), and equals brute force where every list is probed.
