@@ -586,3 +586,63 @@ impl FsFile for CountedFile {
         self.inner.sync_all()
     }
 }
+
+pub type Hook = Arc<dyn Fn() + Send + Sync>;
+
+/// RealFs calling its hook on every read of a file whose path ends with the suffix.
+pub struct HookedReads(pub &'static str, pub Hook);
+
+struct HookedFile(Box<dyn FsFile>, Hook);
+
+impl Fs for HookedReads {
+    fn create(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.create(p)
+    }
+    fn open(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        let f = RealFs.open(p)?;
+        Ok(match p.to_string_lossy().ends_with(self.0) {
+            true => Box::new(HookedFile(f, self.1.clone())),
+            false => f,
+        })
+    }
+    fn open_append(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open_append(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> Result<(), FsError> {
+        RealFs.rename(a, b)
+    }
+    fn remove(&self, p: &Path) -> Result<(), FsError> {
+        RealFs.remove(p)
+    }
+    fn list(&self, d: &Path) -> Result<Vec<String>, FsError> {
+        RealFs.list(d)
+    }
+    fn create_dir_all(&self, p: &Path) -> Result<(), FsError> {
+        RealFs.create_dir_all(p)
+    }
+    fn sync_dir(&self, d: &Path) -> Result<(), FsError> {
+        RealFs.sync_dir(d)
+    }
+}
+
+impl FsFile for HookedFile {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.0.append(buf)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        (self.1)();
+        self.0.read_at(offset, buf)
+    }
+    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.0.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), FsError> {
+        self.0.sync_data()
+    }
+    fn sync_all(&self) -> Result<(), FsError> {
+        self.0.sync_all()
+    }
+}
