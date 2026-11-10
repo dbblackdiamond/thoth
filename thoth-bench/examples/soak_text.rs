@@ -7,7 +7,9 @@
 //! `merged` runs the worker until the indexes cover every Seq and no Segment changed for 30 s.
 //! Then the soak's generator (1-3 Zipf words, `Soak::search`) runs once at concurrency 2 to
 //! warm the caches, then serially, then at concurrency 2 (the soak's `search_threads`).
-//! Prints one `RESULT` line per run, with the lexicon cache misses per query.
+//! Prints one `RESULT` line per run, with the lexicon cache misses per query. `FILTER=1` adds
+//! a dense filter combining bitmaps to each query: not the cohorts below a varying one.
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,7 @@ use thoth_engine::derived::{DerivedWorker, Deriver};
 use thoth_engine::fs::RealFs;
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
 use thoth_engine::search::{
-    AnalyzerConfig, FieldBoost, IndexDefinition, Query, Searcher, TextQuery,
+    AnalyzerConfig, FieldBoost, Filter, IndexDefinition, Number, Query, Searcher, TextQuery,
 };
 use thoth_engine::telemetry::{Telemetry, CACHE_HITS, CACHE_MISSES};
 
@@ -57,6 +59,13 @@ fn run(shard: &Shard, searcher: &Searcher, queries: &[String], threads: usize) -
                         }],
                     }),
                     top_k: TOP_K,
+                    filter: std::env::var_os("FILTER").map(|_| {
+                        Filter::Not(Box::new(Filter::Range {
+                            field_id: COHORT,
+                            lower: Bound::Unbounded,
+                            upper: Bound::Excluded(Number::Int((i * 7919 % 10_000) as i64)),
+                        }))
+                    }),
                     ..Query::default()
                 };
                 let started = Instant::now();

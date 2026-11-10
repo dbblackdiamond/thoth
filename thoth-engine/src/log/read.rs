@@ -137,7 +137,7 @@ pub(crate) struct Caches {
     /// `memory.ann_resident_bytes` (ADR-0011).
     pub resident_lists: Lru<(u64, String), crate::vector::ResidentLists>,
     /// Each visibility run file's put_seqs, keyed by `(cache tag, run id)`:
-    /// `memory.query_bytes`, beside what numeric filter leaves and vector searches [`Lru::hold`] while
+    /// `memory.query_bytes`, beside what filters, text cursors and vector searches [`Lru::hold`] while
     /// they run.
     pub exclusions: Lru<(u64, u64), super::view::Excluded>,
 }
