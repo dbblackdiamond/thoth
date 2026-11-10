@@ -273,6 +273,9 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("memory.lexicon_cache_bytes", |c| {
             c.memory.lexicon_cache_bytes = 0
         }),
+        ("memory.filter_cache_bytes", |c| {
+            c.memory.filter_cache_bytes = 0
+        }),
         ("memory.ann_cache_bytes", |c| c.memory.ann_cache_bytes = 0),
         ("memory.ann_resident_bytes", |c| {
             c.memory.ann_resident_bytes = 0
@@ -334,11 +337,11 @@ fn a_seal_age_at_the_resume_point_is_refused_with_the_reason() {
 #[test]
 fn the_pool_sum_counts_frozen_memtables_and_every_index_worker() {
     let mut c = EngineConfig::default();
-    // ingest 80 + memtable 32 x (1 active + 2 frozen) + op cache 8 + block cache 256 + block dir 16
-    // + frame tables 16 + projection 16 + lexicon 64 + ann 128 + index build 80 x 3 workers
-    // + delete 32 + query 64 + compaction 80
-    assert_eq!(c.pool_total_bytes(), 1096 * MIB);
-    c.memory.engine_budget_bytes = 1096 * MIB;
+    // ingest 80 + memtable 32 x (1 active + 2 frozen) + op cache 8 + block cache 192 + block dir 80
+    // + frame tables 16 + projection 16 + lexicon 64 + filter 16 + ann 96 + ann resident 32
+    // + index build 80 x 3 workers + delete 32 + query 64 + compaction 80
+    assert_eq!(c.pool_total_bytes(), 1112 * MIB);
+    c.memory.engine_budget_bytes = 1112 * MIB;
     c.validate().unwrap();
     c.pk_directory.memtable_queue_depth += 1;
     assert!(

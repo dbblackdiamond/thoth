@@ -9,7 +9,7 @@ const INGEST: usize = 0;
 const MEMTABLE: usize = 1;
 const BLOCK_CACHE: usize = 3;
 const LEXICON_CACHE: usize = 7;
-const INDEX_BUILD: usize = 10; // after AnnResident (26c.2)
+const INDEX_BUILD: usize = 11; // after AnnResident (26c.2) and FilterCache (yzi)
 
 /// Ticks every 5 docs up to 100; ingest and memtable (the first two pools) hold 400 and 600
 /// bytes, the others nothing, the engine 1100 resident; 10 searches of each kind a tick, 0.1 s each.

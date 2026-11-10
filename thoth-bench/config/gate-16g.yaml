@@ -11,6 +11,7 @@ memory:
   frame_table_cache_bytes: 1342177280 # 1.25 GiB: ~12 B per Put at 100M Puts
   projection_cache_bytes: 268435456
   lexicon_cache_bytes: 1073741824     # 1 GiB
+  filter_cache_bytes: 134217728       # 128 MiB
   ann_cache_bytes: 536870912
   ann_resident_bytes: 8589934592      # 8 GiB: ADR-0011's 7.2 GiB of codes per 100M, dead included
   index_build_worker_bytes: 83886080

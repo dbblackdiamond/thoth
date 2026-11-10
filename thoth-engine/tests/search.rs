@@ -2391,31 +2391,35 @@ fn numeric_leaves_read_in_one_pass_and_cached_equal_a_brute_force_evaluator() {
     }
 }
 
+/// Every predicate here reads all of a Segment's numbers, a block each, so each Segment
+/// holding more than `CACHE_MIN_BLOCKS` (8) caches its matches.
 #[test]
-fn cached_matches_are_charged_to_the_lexicon_pool_and_evicted_within_it() {
+fn cached_matches_are_charged_to_the_filter_pool_and_evicted_within_it() {
     use thoth_engine::config::Pool;
-    use thoth_engine::telemetry::CACHE_MISSES;
+    use thoth_engine::telemetry::CACHE_HITS;
     let budget = 48 * 1024;
     let mut c = search_config(3);
-    c.memory.lexicon_cache_bytes = budget;
+    c.text_index.numeric_block_entries = 1;
+    c.memory.filter_cache_bytes = budget;
     let h = harness_with(c);
     let telemetry = Telemetry::new();
     let shard = telemetry.in_scope(|| h.open_real());
     let s = searcher(&h, &shard);
     numeric_corpus(&h, &shard, &s);
-    let pool = [("pool", Pool::LexiconCache.name())];
-    let misses = || {
+    let pool = [("pool", Pool::FilterCache.name())];
+    let hits = || telemetry.snapshot().counter(CACHE_HITS, &pool).unwrap_or(0);
+    let bytes = || {
         telemetry
             .snapshot()
-            .counter(CACHE_MISSES, &pool)
+            .pool_bytes(Pool::FilterCache)
             .unwrap_or(0)
     };
-    let bytes = || telemetry.snapshot().pool_bytes(Pool::LexiconCache).unwrap();
+    let lexicon = || telemetry.snapshot().pool_bytes(Pool::LexiconCache).unwrap();
     let search = |lo: i64| {
         let f = Filter::Range {
             field_id: NUM,
-            lower: Bound::Included(Number::Int(lo)),
-            upper: Bound::Included(Number::Int(lo + 5)),
+            lower: Bound::Included(Number::Int(-100 - lo)),
+            upper: Bound::Unbounded,
         };
         let q = Query {
             filter: Some(f.clone()),
@@ -2427,19 +2431,70 @@ fn cached_matches_are_charged_to_the_lexicon_pool_and_evicted_within_it() {
         assert!(bytes() <= budget, "{}", bytes());
     };
     search(0);
-    let (before, held) = (misses(), bytes());
+    let (before, held, roots) = (hits(), bytes(), lexicon());
+    assert!(held > 0, "the matches are cached");
     search(0);
-    assert_eq!(misses(), before, "a repeated predicate reads no file");
+    let repeat = hits() - before;
+    assert!(repeat > 0, "a repeated predicate reads the cached matches");
     assert_eq!(bytes(), held);
     search(1);
     assert!(
         bytes() > held,
-        "a new predicate's matches are charged beside the cached roots"
+        "a new predicate's matches are charged beside"
     );
     for lo in 2..200 {
         search(lo);
     }
-    let before = misses();
+    assert_eq!(lexicon(), roots, "the matches never touch the lexicon pool");
+    let before = hits();
     search(0);
-    assert!(misses() > before, "evicted by the later predicates");
+    assert!(hits() - before < repeat, "evicted by the later predicates");
+}
+
+/// A predicate reading at most `CACHE_MIN_BLOCKS` (8) blocks of a Segment is recomputed, not
+/// cached; one reading more is cached in the filter pool, never the lexicon pool.
+#[test]
+fn only_matches_that_read_many_blocks_are_cached() {
+    use thoth_engine::config::Pool;
+    let mut c = search_config(3);
+    c.text_index.numeric_block_entries = 1;
+    let h = harness_with(c);
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    let s = searcher(&h, &shard);
+    numeric_corpus(&h, &shard, &s);
+    let filters = || {
+        telemetry
+            .snapshot()
+            .pool_bytes(Pool::FilterCache)
+            .unwrap_or(0)
+    };
+    let lexicon = || telemetry.snapshot().pool_bytes(Pool::LexiconCache).unwrap();
+    let search = |f: Filter| {
+        let q = Query {
+            filter: Some(f.clone()),
+            top_k: 10_000,
+            ..Default::default()
+        };
+        let got = keys(&s.search(&shard.search_view(), &q).unwrap().hits);
+        let want = filter_reference(&shard, Some(&f));
+        assert!(!want.is_empty(), "{f:?}");
+        assert_eq!(got, want, "{f:?}");
+    };
+    let one = Filter::Eq {
+        field_id: NUM,
+        value: FilterValue::Int(3),
+    };
+    search(one.clone());
+    let roots = lexicon();
+    search(one);
+    assert_eq!(filters(), 0, "a few blocks' matches are recomputed");
+    assert_eq!(lexicon(), roots);
+    search(Filter::Range {
+        field_id: NUM,
+        lower: Bound::Unbounded,
+        upper: Bound::Unbounded,
+    });
+    assert!(filters() > 0, "every block's matches are cached");
+    assert_eq!(lexicon(), roots, "in the filter pool only");
 }

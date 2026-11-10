@@ -1711,12 +1711,13 @@ const ENGINE_RATES: [(&str, &str, f64); 9] = [
 ];
 
 /// The pools whose caches count hits and misses.
-const CACHED: [Pool; 7] = [
+const CACHED: [Pool; 8] = [
     Pool::BlockCache,
     Pool::BlockDirCache,
     Pool::FrameTableCache,
     Pool::ProjectionCache,
     Pool::LexiconCache,
+    Pool::FilterCache,
     Pool::AnnCache,
     Pool::Query,
 ];
