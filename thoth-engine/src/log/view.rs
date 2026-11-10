@@ -217,25 +217,39 @@ impl SearchView {
     /// in the PK snapshot (a Revision whose Put no pinned Pack holds was compacted away, so it
     /// is not).
     pub fn is_current(&self, key: DocKey) -> Result<bool, LogError> {
+        self.is_current_put(key, None)
+    }
+
+    /// [`Self::is_current`], given `key`'s Primary key where the caller read its Put through
+    /// this view's pin ([`Self::read_puts`]), so the Put is not read again (thoth-ng-e6m).
+    pub(crate) fn is_current_put(&self, key: DocKey, pk: Option<&[u8]>) -> Result<bool, LogError> {
         if self.exclusions.contains(&self.shared, key.put_seq)? {
             return Ok(false);
         }
         if !self.latest {
             return Ok(true);
         }
-        // One frame per offered candidate, as gets and rerank read (0yp), not a whole block.
-        let Some(revision) = self.shared.read_frame_in(self.pin.manifest(), key)? else {
-            return Ok(false);
+        let read;
+        let pk = match pk {
+            Some(pk) => pk,
+            // One frame per offered candidate, as gets and rerank read (0yp), not a whole block.
+            None => match self.shared.read_frame_in(self.pin.manifest(), key)? {
+                Some(revision) => {
+                    read = revision;
+                    &read.pk
+                }
+                None => return Ok(false),
+            },
         };
-        Ok(self.shared.pk.get_at(&self.pk, &revision.pk)? == Some(key))
+        Ok(self.shared.pk.get_at(&self.pk, pk)? == Some(key))
     }
 
     /// The Put at each of `keys`, ascending, through the pinned Packs (`None` if no pinned Pack
-    /// holds it), handed to `visit` in turn.
+    /// holds it), handed to `visit` in turn, read in place.
     pub(crate) fn read_puts<E: From<LogError>>(
         &self,
         keys: impl IntoIterator<Item = DocKey>,
-        visit: impl FnMut(DocKey, Option<Revision>) -> Result<(), E>,
+        visit: impl FnMut(DocKey, Option<thoth_format::PutRef<'_>>) -> Result<(), E>,
     ) -> Result<(), E> {
         self.shared.read_puts_in(self.pin.manifest(), keys, visit)
     }

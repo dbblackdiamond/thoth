@@ -93,6 +93,24 @@ fn body() -> impl Strategy<Value = RecordBody> {
     ]
 }
 
+/// The Put framed at the start of `frame` read in place ([`PutRef`]), made owned to compare.
+fn in_place(frame: &[u8]) -> Result<Option<(u64, Put)>, FormatError> {
+    let owned = |p: PutRef<'_>| Put {
+        pk: p.pk.to_vec(),
+        vectors: p
+            .vectors()
+            .map(|v| {
+                let mut values = Vec::new();
+                v.widen_into(&mut values);
+                InlineVector::f32_rows(v.field_id, v.rows, v.dims, values)
+            })
+            .collect(),
+        payload_encoding: p.payload_encoding,
+        payload: p.payload.to_vec(),
+    };
+    Ok(PutRef::decode(frame)?.map(|(seq, p)| (seq, owned(p))))
+}
+
 fn record() -> impl Strategy<Value = LogRecord> {
     (any::<u64>(), body()).prop_map(|(seq, body)| LogRecord { seq, body })
 }
@@ -108,6 +126,11 @@ proptest! {
         for expected in &records {
             let (decoded, consumed) = LogRecord::decode(rest).unwrap();
             prop_assert_eq!(&decoded, expected);
+            let put = match &decoded.body {
+                RecordBody::Put(p) => Some((decoded.seq, p.clone())),
+                _ => None,
+            };
+            prop_assert_eq!(in_place(rest).unwrap(), put);
             rest = &rest[consumed..];
         }
         prop_assert!(rest.is_empty());
@@ -195,11 +218,21 @@ proptest! {
     #[test]
     fn forged_frames_reach_the_decoders_and_never_panic(tag in 0u8..=8, seq in any::<u64>(), body in bytes(256)) {
         // Past the CRCs, every failure is about content: never a CRC or a torn-tail verdict.
-        match LogRecord::decode(&forge_frame(tag, seq, &body)) {
+        let frame = forge_frame(tag, seq, &body);
+        let decoded = LogRecord::decode(&frame);
+        match &decoded {
             Ok((record, _)) => prop_assert_eq!(record.seq, seq),
             Err(FormatError::BadCrc { .. } | FormatError::Truncated { .. }) => prop_assert!(false, "CRC-valid frame misread"),
             Err(_) => {}
         }
+        // A Put read in place accepts and refuses exactly what decoding does; another record
+        // is `None`, left to decoding.
+        let want = match decoded {
+            Ok((LogRecord { seq, body: RecordBody::Put(p) }, _)) => Ok(Some((seq, p))),
+            Err(e) if tag == 2 => Err(e),
+            _ => Ok(None),
+        };
+        prop_assert_eq!(in_place(&frame), want);
     }
 
     #[test]
