@@ -99,6 +99,11 @@ fn field_agrees(
         }
         (Ok(p), Ok(index)) => {
             prop_assert_eq!(index.file_len(), bytes.len() as u64);
+            // The rows a Projection compaction counts (CC9), read without the columns.
+            let counted: Vec<u64> = FieldProjection::put_seqs(bytes.len() as u64, reader(bytes))
+                .unwrap()
+                .collect();
+            prop_assert_eq!(counted, p.iter().map(|(s, _)| s).collect::<Vec<_>>());
             for seq in seqs {
                 let row = index.row(seq, reader(bytes)).unwrap();
                 // Debug, so NaN bit patterns from a forgery compare equal.
@@ -127,6 +132,8 @@ proptest! {
         if let Some((at, xor, fix_crc)) = mutation {
             mutate(&mut bytes, at, xor, fix_crc);
         }
+        // Unverified, but never a panic or a read past the file.
+        let _ = FieldProjection::put_seqs(bytes.len() as u64, reader(&bytes)).map(|s| s.count());
         field_agrees(&bytes, granule, 99..103 + rows.len() as u64)?;
     }
 

@@ -900,11 +900,22 @@ fn fox_scores(s: &Searcher, shard: &Shard) -> Vec<f64> {
 }
 
 /// A Revision canonical compaction dropped holds nothing in a backfill, as in a rebuild from
-/// the Packs: N, df and avgdl are those of the same live data without it (notes/43 P1).
+/// the Packs: N, df and avgdl are those of the same live data without it (notes/43 P1). So
+/// does one whose row a Projection chunk compaction dropped (CC9), the Pack still holding it,
+/// and the backfill finds every live row of the compacted chunk.
 #[test]
 fn a_backfill_after_compaction_scores_as_if_the_dropped_revision_never_was() {
-    let run = |with_dead: bool| -> Vec<f64> {
-        let h = harness_with(search_config(64));
+    #[derive(PartialEq)]
+    enum Dead {
+        None,
+        PacksCompacted,
+        ChunkCompacted,
+    }
+    let run = |dead: Dead| -> Vec<f64> {
+        let mut c = search_config(64);
+        // One dead row of three is due.
+        c.compaction.dead_fraction_trigger = 0.3;
+        let h = harness_with(c);
         let shard = h.open_real();
         let s = Searcher::new(
             &shard,
@@ -914,7 +925,7 @@ fn a_backfill_after_compaction_scores_as_if_the_dropped_revision_never_was() {
         .unwrap();
         let mut d = deriver_for(&h, &shard, &s);
         let mut first = vec![title_doc("a", "fox"), title_doc("b", "dog")];
-        if with_dead {
+        if dead != Dead::None {
             first.push(title_doc("x", &"fox ".repeat(8)));
         }
         append(&shard, "op-0", first).unwrap();
@@ -922,7 +933,17 @@ fn a_backfill_after_compaction_scores_as_if_the_dropped_revision_never_was() {
         append(&shard, "op-1", vec![title_doc("x", "fox")]).unwrap();
         seal_now(&h, &shard);
         derive_all(&mut d, &shard);
-        if with_dead {
+        if dead == Dead::ChunkCompacted {
+            let o = shard.compact_projections().unwrap();
+            assert!(
+                matches!(
+                    &o,
+                    thoth_engine::log::CompactionOutcome::ProjectionCompacted { dead_rows: 1, .. }
+                ),
+                "{o:?}"
+            );
+        }
+        if dead == Dead::PacksCompacted {
             flush_for_compaction(&shard, &h.config);
             let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
             let o = shard.compact_packs(&inputs).unwrap();
@@ -937,9 +958,10 @@ fn a_backfill_after_compaction_scores_as_if_the_dropped_revision_never_was() {
         steps(&mut d);
         fox_scores(&s, &shard)
     };
-    let (dead, clean) = (run(true), run(false));
-    assert_eq!(dead.len(), 2);
-    assert_eq!(dead, clean);
+    let clean = run(Dead::None);
+    assert_eq!(clean.len(), 2);
+    assert_eq!(run(Dead::PacksCompacted), clean);
+    assert_eq!(run(Dead::ChunkCompacted), clean);
 }
 
 /// A retry of a Batch committed before a vector registration is its duplicate, not refused

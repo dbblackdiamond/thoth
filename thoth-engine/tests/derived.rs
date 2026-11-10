@@ -135,7 +135,10 @@ proptest! {
     fn projection_values_equal_the_canonical_payload_for_every_field_and_every_put(
         batches in proptest::collection::vec(proptest::collection::vec(mutation(), 1..4), 20..60),
     ) {
-        let h = harness_with(derived_config(64));
+        let mut c = derived_config(64);
+        // Any dead row makes a chunk due (CC9).
+        c.compaction.dead_fraction_trigger = 0.01;
+        let h = harness_with(c);
         let shard = h.open_real();
         ingest(&h, &shard, &batches);
         // A tail after the last seal: never projected.
@@ -146,6 +149,19 @@ proptest! {
         check_projections(&shard);
         check_projection_rows(&shard);
         check_rowsets(&shard, false);
+        // Upserts' exclusions turn direct once the Segments cover them; then every chunk with
+        // a dead row is compacted, and every live value still reads back the payload's.
+        common::search::settle(&shard);
+        let before: Vec<_> = (shard.pin().manifest().projections.iter())
+            .map(|c| (c.first_seq, c.last_seq))
+            .collect();
+        compact_projections(&shard);
+        let after: Vec<_> = (shard.pin().manifest().projections.iter())
+            .map(|c| (c.first_seq, c.last_seq))
+            .collect();
+        prop_assert_eq!(before, after, "the same Seq ranges");
+        check_projections(&shard);
+        check_projection_rows(&shard);
     }
 }
 
@@ -200,6 +216,75 @@ fn upserting_batches(n: usize) -> Vec<Vec<Mutation>> {
             b
         })
         .collect()
+}
+
+/// CC9: a chunk whose dead rows reach `compaction.dead_fraction_trigger` is rewritten over the
+/// same Seqs with only its live rows, one with none live keeps no file, `projections[]` stays
+/// gapless over sealed Seqs, and GC removes the old files only once no root lists them.
+#[test]
+fn a_chunk_past_the_dead_fraction_trigger_keeps_only_live_rows_and_a_dead_one_is_dropped() {
+    let mut c = derived_config(64);
+    c.projection.chunk_bytes = 2048;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    ingest(&h, &shard, &upserting_batches(60));
+    until_idle(&mut deriver(&h, &shard, vec![]));
+    // Upserts' exclusions turn direct once the Segments cover their killers.
+    common::search::settle(&shard);
+    assert!(shard.pin().manifest().projections.len() >= 4);
+    let done = compact_projections(&shard);
+    assert!(
+        done.iter().any(|(_, added, ..)| added.fields.is_empty()),
+        "an early chunk holds only superseded Revisions: {done:?}"
+    );
+    assert!(
+        done.iter().any(|(_, added, ..)| !added.fields.is_empty()),
+        "{done:?}"
+    );
+    for (removed, added, rows, dead) in &done {
+        assert!(*dead as f64 >= 0.5 * *rows as f64, "{dead} of {rows}");
+        let range = |c: &thoth_engine::manifest::ProjectionChunk| {
+            (c.first_seq, c.last_seq, c.first_put_seq)
+        };
+        assert_eq!(range(removed), range(added));
+        assert_ne!(removed.generation, added.generation);
+    }
+    let view = shard.search_view();
+    let m = view.manifest();
+    let mut next = 1;
+    for c in &m.projections {
+        assert_eq!(c.first_seq, next, "gapless: {:?}", m.projections);
+        next = c.last_seq + 1;
+    }
+    assert_eq!(next - 1, m.canonical_checkpoint());
+    let files = shard.derived_files();
+    for (_, added, ..) in &done {
+        for &f in &added.fields {
+            for (put_seq, _) in files.field(added, f).unwrap().unwrap().iter() {
+                let key = thoth_format::DocKey {
+                    origin_shard_id: m.shard_id,
+                    put_seq,
+                };
+                assert!(view.is_current(key).unwrap(), "{key:?} is dead");
+            }
+        }
+    }
+    drop(view);
+    check_projections(&shard);
+    check_projection_rows(&shard);
+    // The last run's old files stay while its predecessor manifest is a GC root.
+    let (removed, ..) = done.last().unwrap();
+    let old: Vec<String> = (removed.fields.iter())
+        .map(|&f| removed.field_path(f))
+        .collect();
+    assert!(old.iter().all(|f| h.root.join(f).exists()), "{old:?}");
+    shard.publish(Default::default()).unwrap();
+    shard.gc().unwrap();
+    assert!(old.iter().all(|f| !h.root.join(f).exists()), "{old:?}");
+    assert!(
+        compact_projections(&shard).is_empty(),
+        "nothing is due again"
+    );
 }
 
 #[test]

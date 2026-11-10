@@ -1,5 +1,6 @@
 //! Power cuts at every named crash point and every filesystem operation of Projection builds,
-//! Segment publishes and merges, keeping a seeded subset of unsynced namespace operations.
+//! Segment publishes and merges, the visibility steps after them and the Projection chunk
+//! compactions they make due (CC9), keeping a seeded subset of unsynced namespace operations.
 //! Recovery always finds the old or the new derived state, every referenced file whole, and
 //! coverage never below what was published before the cut. A rerun then finishes the work.
 mod common;
@@ -10,6 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 use thoth_engine::derived::{Deriver, IndexBuildPool, SegmentIndexBuilder, Step};
 use thoth_engine::fs::{FaultFs, Fs, OpKind};
+use thoth_engine::log::CompactionOutcome;
+use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
 use thoth_format::{encode_payload, InlineVector, PayloadEncoding, Put, RecordBody};
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -59,9 +62,23 @@ fn fresh(template: &Harness) -> Harness {
     h
 }
 
-/// Steps a Deriver until idle or a failure. Returns the coverage of the last manifest a step
-/// published, which must survive any later cut.
+/// Steps a Deriver until idle or a failure, then a visibility worker, whose upsert exclusions
+/// the Segments now cover, then compacts Projection chunks until none is due. Returns the
+/// coverage of the last manifest a step published, which must survive any later cut.
 fn derive(h: &Harness, shard: &thoth_engine::log::Shard) -> u64 {
+    let published = build(h, shard);
+    let Ok(mut w) = VisibilityWorker::new(shard, None, h.config.clone()) else {
+        return published;
+    };
+    while matches!(w.step(shard), Ok(s) if s != VisibilityStep::Idle) {}
+    while matches!(
+        shard.compact_projections(),
+        Ok(CompactionOutcome::ProjectionCompacted { .. })
+    ) {}
+    published
+}
+
+fn build(h: &Harness, shard: &thoth_engine::log::Shard) -> u64 {
     let builder: Arc<dyn SegmentIndexBuilder> = Arc::new(Shared(RecordingBuilder::new(5)));
     let Ok(mut d) = Deriver::new(
         shard,
@@ -224,6 +241,8 @@ fn a_crash_at_every_derived_step_recovers_old_or_new_state_and_never_regresses_c
     };
     for p in [
         "projection.chunk_synced",
+        "projection.compacted_synced",
+        "gc.derived_removed",
         "segment.indexes_synced",
         "derived.renamed",
         "derived.dirs_synced",

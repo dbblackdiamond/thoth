@@ -1022,6 +1022,13 @@ impl Shard {
         self.compactor().compact_packs(pack_ids)
     }
 
+    /// Compacts the Projection chunk whose dead fraction is largest at or above
+    /// `compaction.dead_fraction_trigger`, if any (CC9). The background worker calls this
+    /// after [`Self::compact`].
+    pub fn compact_projections(&self) -> Result<CompactionOutcome, crate::derived::DerivedError> {
+        self.compactor().compact_projections()
+    }
+
     fn compactor(&self) -> &compaction::Compactor {
         self.compactor.as_ref().expect("lives as long as the Shard")
     }
