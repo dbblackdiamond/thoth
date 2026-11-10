@@ -623,8 +623,12 @@ fn read_log(
     let mut reader = FrameReader::new(file, start, end, chunk as usize);
     loop {
         match reader.next_frame() {
-            Ok(Some(f)) if f.record.seq == seq => return Ok(f.record),
-            Ok(Some(f)) if f.record.seq < seq => {}
+            Ok(Some(f)) if f.seq == seq => {
+                return Ok(f
+                    .record
+                    .expect("a reader that does not stream decodes every frame"))
+            }
+            Ok(Some(f)) if f.seq < seq => {}
             Ok(_) => {
                 return Err(inconsistent(
                     path,

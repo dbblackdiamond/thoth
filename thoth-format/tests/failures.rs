@@ -809,3 +809,83 @@ fn a_block_directory_must_be_strictly_increasing_and_never_name_seq_zero() {
         );
     }
 }
+
+#[test]
+fn a_block_over_the_target_max_must_be_stored_raw() {
+    let len = BLOCK_TARGET_MAX_BYTES as u32 + 1;
+    let raw = vec![0u8; len as usize];
+    assert!(BlockHeader::new(1, 0, len, &raw).is_ok());
+    assert!(matches!(
+        BlockHeader::new(1, 0, len, &raw[..100]),
+        Err(FormatError::Malformed(_))
+    ));
+    let mut forged = golden("block.hex")[..BlockHeader::LEN].to_vec();
+    forged[0..4].copy_from_slice(&100u32.to_le_bytes());
+    forged[4..8].copy_from_slice(&len.to_le_bytes());
+    assert!(matches!(
+        BlockHeader::decode(&forged),
+        Err(FormatError::Malformed(_))
+    ));
+    // At the target max a compressed block is still fine.
+    forged[4..8].copy_from_slice(&(len - 1).to_le_bytes());
+    assert!(BlockHeader::decode(&forged).is_ok());
+}
+
+#[test]
+fn a_block_header_built_from_a_frame_head_matches_one_built_from_its_bytes() {
+    let mut frame = Vec::new();
+    put_with(b"pk".to_vec(), vec![], vec![0xa0; 300_000])
+        .encode(&mut frame)
+        .unwrap();
+    let whole = BlockHeader::new(1, 0, frame.len() as u32, &frame).unwrap();
+    assert_eq!(BlockHeader::for_frame(1, &frame[..12]).unwrap(), whole);
+    assert_eq!(whole.check_frame_head(&frame[..FRAME_HEAD_BYTES]), Ok(()));
+    let mut bad_len = frame[..12].to_vec();
+    bad_len[0] ^= 1;
+    assert!(matches!(
+        BlockHeader::for_frame(1, &bad_len),
+        Err(FormatError::BadCrc { .. })
+    ));
+    assert!(matches!(
+        BlockHeader::for_frame(1, &frame[..11]),
+        Err(FormatError::Truncated { .. })
+    ));
+    // A stored body CRC that is not the block's, or a block CRC that is not the frame's, fails.
+    let mut bad_crc = frame[..12].to_vec();
+    bad_crc[8] ^= 1;
+    assert!(matches!(
+        whole.check_frame_head(&bad_crc),
+        Err(FormatError::BadCrc { .. })
+    ));
+    let other = BlockHeader {
+        crc32c: whole.crc32c ^ 1,
+        ..whole
+    };
+    assert!(matches!(
+        other.check_frame_head(&frame[..12]),
+        Err(FormatError::BadCrc { .. })
+    ));
+}
+
+#[test]
+fn a_frame_that_does_not_fill_its_oversized_block_is_refused() {
+    // Two frames in one block over the target max: valid CRCs, but the first frame does not
+    // fill the block, so a reader streaming it refuses rather than skip the second frame.
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    put_with(b"a".to_vec(), vec![], vec![1; 200_000])
+        .encode(&mut first)
+        .unwrap();
+    put_with(b"b".to_vec(), vec![], vec![2; 200_000])
+        .encode(&mut second)
+        .unwrap();
+    let both = [first.clone(), second].concat();
+    let block = BlockHeader::new(1, 0, both.len() as u32, &both).unwrap();
+    assert!(block.is_oversized());
+    assert!(matches!(
+        block.check_frame_head(&first[..FRAME_HEAD_BYTES]),
+        Err(FormatError::Malformed(_))
+    ));
+    // A block at or under the target max is never oversized, whatever it holds.
+    let small = BlockHeader::new(1, 0, first.len() as u32, &first).unwrap();
+    assert!(!small.is_oversized());
+}

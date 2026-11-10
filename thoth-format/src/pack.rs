@@ -21,7 +21,8 @@ impl BlockHeader {
     pub const LEN: usize = 24;
 
     /// Builds the header for `compressed`. A writer stores a block raw (codec 0) whenever
-    /// compression does not shrink it, so `compressed_len <= uncompressed_len <= MAX_BLOCK_BYTES`.
+    /// compression does not shrink it, so `compressed_len <= uncompressed_len <= MAX_BLOCK_BYTES`,
+    /// and always over `BLOCK_TARGET_MAX_BYTES` (F11).
     pub fn new(
         first_put_seq: u64,
         dict_id: u32,
@@ -44,6 +45,68 @@ impl BlockHeader {
         Ok(header)
     }
 
+    /// The header of a raw block holding exactly the frame whose first
+    /// [`FRAME_HEADER_BYTES`](limits::FRAME_HEADER_BYTES) bytes are `frame_head`. The CRC comes
+    /// from the frame's stored body CRC, so a writer appends the header before streaming the
+    /// body, and must check the body against that CRC as it copies it.
+    pub fn for_frame(first_put_seq: u64, frame_head: &[u8]) -> Result<Self, FormatError> {
+        let mut r = Reader::new(frame_head);
+        let len_bytes = r.array::<4>()?;
+        let len_crc = r.u32()?;
+        let body_crc = r.u32()?;
+        let computed = crc32c::crc32c(&len_bytes);
+        if computed != len_crc {
+            return Err(FormatError::BadCrc {
+                stored: len_crc,
+                computed,
+            });
+        }
+        let body_len = u32::from_le_bytes(len_bytes) as usize;
+        let len = body_len
+            .checked_add(limits::FRAME_HEADER_BYTES)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(FormatError::BlockTooLarge { len: body_len })?;
+        let mut header = Self {
+            compressed_len: len,
+            uncompressed_len: len,
+            first_put_seq,
+            dict_id: 0,
+            crc32c: 0,
+        };
+        header.check_lengths()?;
+        let start = crc32c::crc32c_append(
+            crc32c::crc32c(&header.encode()[..Self::LEN - 4]),
+            &frame_head[..limits::FRAME_HEADER_BYTES],
+        );
+        header.crc32c = crc32c::crc32c_combine(start, body_crc, body_len);
+        Ok(header)
+    }
+
+    /// Whether the block is over the largest block target, so it is raw, holds exactly one
+    /// frame, and is read in pieces rather than whole (F11).
+    pub fn is_oversized(&self) -> bool {
+        self.uncompressed_len as usize > limits::BLOCK_TARGET_MAX_BYTES
+    }
+
+    /// For an oversized block read in pieces: checks that the frame whose first bytes are
+    /// `frame_head` fills it exactly and that its header is the one that frame implies, CRC
+    /// included. The frame's body is left to whoever streams it, against its stored body CRC.
+    pub fn check_frame_head(&self, frame_head: &[u8]) -> Result<(), FormatError> {
+        let implied = Self::for_frame(self.first_put_seq, frame_head)?;
+        if implied.uncompressed_len != self.uncompressed_len {
+            return Err(FormatError::Malformed(
+                "an oversized block's frame does not fill it",
+            ));
+        }
+        if implied != *self {
+            return Err(FormatError::BadCrc {
+                stored: self.crc32c,
+                computed: implied.crc32c,
+            });
+        }
+        Ok(())
+    }
+
     fn check_lengths(&self) -> Result<(), FormatError> {
         if self.uncompressed_len as usize > limits::MAX_BLOCK_BYTES {
             return Err(FormatError::BlockTooLarge {
@@ -53,6 +116,11 @@ impl BlockHeader {
         if self.compressed_len > self.uncompressed_len {
             return Err(FormatError::Malformed(
                 "compressed block larger than its raw bytes",
+            ));
+        }
+        if self.is_oversized() && self.compressed_len != self.uncompressed_len {
+            return Err(FormatError::Malformed(
+                "a block over the block target max must be stored raw",
             ));
         }
         Ok(())

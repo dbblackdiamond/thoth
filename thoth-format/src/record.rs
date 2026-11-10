@@ -240,28 +240,61 @@ pub struct PeekedFrame<'a> {
     pub pk: Option<&'a [u8]>,
 }
 
-/// Peeks at the frame at the start of `buf`. `None` if it does not fit `buf`, has an unknown
-/// tag, or a Put or DeleteById whose Primary key runs past the frame.
-pub fn peek_frame(buf: &[u8]) -> Option<PeekedFrame<'_>> {
-    let len = u32::from_le_bytes(buf.get(..4)?.try_into().ok()?) as usize;
-    let bytes = buf.get(..FRAME_HEADER_BYTES.checked_add(len)?)?;
-    let rest = &bytes[FRAME_HEADER_BYTES..];
+/// A frame's length, kind, Seq and, for a Put or DeleteById, Primary key, read from its first
+/// bytes without checking the CRCs. [`FRAME_HEAD_BYTES`](crate::limits::FRAME_HEAD_BYTES) bytes
+/// (or the whole frame, if shorter) always hold it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHead<'a> {
+    /// The whole frame's bytes, header included.
+    pub len: usize,
+    pub kind: RecordKind,
+    pub seq: u64,
+    pub pk: Option<&'a [u8]>,
+}
+
+/// Peeks at the head of the frame starting `buf`, which may hold only a prefix of it. `None` if
+/// the head does not fit `buf`, has an unknown tag, or a Put or DeleteById whose Primary key
+/// runs past the frame.
+pub fn peek_frame_head(buf: &[u8]) -> Option<FrameHead<'_>> {
+    let body_len = u32::from_le_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+    let len = FRAME_HEADER_BYTES.checked_add(body_len)?;
+    let rest = buf.get(FRAME_HEADER_BYTES..len.min(buf.len()))?;
     let kind = RecordKind::from_tag(*rest.first()?)?;
     let seq = u64::from_le_bytes(rest.get(1..9)?.try_into().ok()?);
     let pk = match kind {
         RecordKind::Put | RecordKind::DeleteById => {
-            let body = &rest[9..];
-            let pk_len = u16::from_le_bytes(body.get(..2)?.try_into().ok()?) as usize;
-            Some(body.get(2..2 + pk_len)?)
+            let pk_len = u16::from_le_bytes(rest.get(9..11)?.try_into().ok()?) as usize;
+            Some(rest.get(11..11 + pk_len)?)
         }
         _ => None,
     };
+    Some(FrameHead { len, kind, seq, pk })
+}
+
+/// Peeks at the frame at the start of `buf`. `None` if it does not fit `buf`, has an unknown
+/// tag, or a Put or DeleteById whose Primary key runs past the frame.
+pub fn peek_frame(buf: &[u8]) -> Option<PeekedFrame<'_>> {
+    let head = peek_frame_head(buf)?;
     Some(PeekedFrame {
-        bytes,
-        kind,
-        seq,
-        pk,
+        bytes: buf.get(..head.len)?,
+        kind: head.kind,
+        seq: head.seq,
+        pk: head.pk,
     })
+}
+
+impl RecordBody {
+    pub fn kind(&self) -> RecordKind {
+        match self {
+            RecordBody::BatchStart(_) => RecordKind::BatchStart,
+            RecordBody::Put(_) => RecordKind::Put,
+            RecordBody::DeleteById { .. } => RecordKind::DeleteById,
+            RecordBody::DeleteByFilter(_) => RecordKind::DeleteByFilter,
+            RecordBody::DeleteDocKeys(_) => RecordKind::DeleteDocKeys,
+            RecordBody::DeleteJobDone(_) => RecordKind::DeleteJobDone,
+            RecordBody::BatchCommit(_) => RecordKind::BatchCommit,
+        }
+    }
 }
 
 impl Put {

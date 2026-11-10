@@ -10,10 +10,13 @@ use super::{LogError, ShardIdentity};
 use crate::config::{BlockCodec, PackConfig};
 use crate::fs::{Fs, FsFile};
 use std::path::{Path, PathBuf};
-use thoth_format::limits::{BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES};
+use thoth_format::limits::{
+    BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, FRAME_HEAD_BYTES, MAX_FRAME_BYTES,
+};
 use thoth_format::{
-    scan_frames, whole_frames, BlockDirectory, BlockHeader, DirEntry, FileHeader, FileKind,
-    FormatError, FrameSlot, LogRecord, RecordBody, SealFooter, Tail, FRAMES_LAYOUT, NO_PUT_SEQ,
+    frame_body_crc, scan_frames, whole_frames, BlockDirectory, BlockHeader, DirEntry, FileHeader,
+    FileKind, FormatError, FrameSlot, LogRecord, RecordBody, RecordKind, SealFooter, Tail,
+    FRAMES_LAYOUT, NO_PUT_SEQ,
 };
 
 /// How a Pack's body is laid out, from its header's codec id.
@@ -369,6 +372,70 @@ impl PackBlocks {
         self.until = until;
     }
 
+    /// Offset of the current block's first frame: past its header in a blocked Pack.
+    fn frame_at(&self) -> u64 {
+        match self.layout {
+            Layout::Frames => self.pos,
+            Layout::Blocks(_) => self.pos + BlockHeader::LEN as u64,
+        }
+    }
+
+    /// For an oversized block ([`BlockHeader::is_oversized`], F11), never read whole: its frame's
+    /// first [`FRAME_HEAD_BYTES`]. In a blocked Pack it also checks the block is that one frame,
+    /// raw, its header's CRC included; an unblocked Pack's oversized block is one frame by
+    /// construction ([`frames_read_len`]). The body is checked by [`PackBlocks::stream`].
+    pub fn read_frame_head(&mut self, block: &BlockHeader) -> Result<Vec<u8>, LogError> {
+        let mut head = vec![0u8; FRAME_HEAD_BYTES];
+        self.file.read_at(self.frame_at(), &mut head)?;
+        if let Layout::Blocks(_) = self.layout {
+            block
+                .check_frame_head(&head)
+                .map_err(|e| corrupt(&self.path, self.pos, e))?;
+        }
+        Ok(head)
+    }
+
+    /// Hands the oversized `block`'s frame to `sink` `chunk` bytes at a time, `head` (from
+    /// [`PackBlocks::read_frame_head`]) first, checking its body against the CRC `head` stores,
+    /// so every byte `sink` got is checked before this returns `Ok`; then moves past the block.
+    pub fn stream(
+        &mut self,
+        block: &BlockHeader,
+        head: &[u8],
+        chunk: usize,
+        mut sink: impl FnMut(&[u8]) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        let (at, len) = (self.frame_at(), u64::from(block.uncompressed_len));
+        let head = &head[..FRAME_HEADER_BYTES];
+        let body_len = u64::from(u32::from_le_bytes(head[..4].try_into().unwrap()));
+        if body_len + FRAME_HEADER_BYTES as u64 != len {
+            let error = FormatError::Malformed("an oversized block's frame does not fill it");
+            return Err(corrupt(&self.path, at, error));
+        }
+        sink(head)?;
+        let chunk = chunk.max(1);
+        let mut buf = vec![0u8; chunk.min(body_len as usize)];
+        let (mut pos, end, mut crc) = (at + FRAME_HEADER_BYTES as u64, at + len, 0);
+        while pos < end {
+            let piece = &mut buf[..(end - pos).min(chunk as u64) as usize];
+            self.file.read_at(pos, piece)?;
+            crc = crc32c::crc32c_append(crc, piece);
+            sink(piece)?;
+            pos += piece.len() as u64;
+        }
+        let stored = frame_body_crc(head);
+        if crc != stored {
+            let error = FormatError::BadCrc {
+                stored,
+                computed: crc,
+            };
+            return Err(corrupt(&self.path, at, error));
+        }
+        self.pos = end;
+        self.blocks += 1;
+        Ok(())
+    }
+
     /// Reads, verifies and decompresses the block whose header [`PackBlocks::next_header`] just
     /// returned.
     pub fn read(&mut self, block: &BlockHeader) -> Result<Vec<u8>, LogError> {
@@ -696,8 +763,9 @@ impl<'a> PackBuilder<'a> {
         // A raw block's frames follow its header: slots count from the header (F12).
         let head = BlockHeader::LEN as u64;
         if frame.len() as u64 > max {
-            // An oversized record is its own block, written straight from the reader's buffer so
-            // it is held once. shortcut: stored raw; compress it once ds2.13 streams blocks.
+            // An oversized record is its own raw block (F11), written straight from the reader's
+            // buffer so it is held once. shortcut: never compressed; compressing records over
+            // 256 KiB needs chunked blocks, a format change.
             self.report(0);
             if put_seq != NO_PUT_SEQ {
                 self.table.add(0, head, frame.len() as u64);
@@ -716,6 +784,36 @@ impl<'a> PackBuilder<'a> {
         if self.block.len() as u64 >= self.config.block_target_min_bytes {
             self.flush()?;
         }
+        Ok(())
+    }
+
+    /// Adds the oversized frame of `input`'s current `block` as a raw block of its own, copied
+    /// `block_target_max_bytes` at a time and checked on the way ([`PackBlocks::stream`]): no
+    /// one holds it whole. `head` is its first bytes, from [`PackBlocks::read_frame_head`].
+    pub fn add_streamed(
+        &mut self,
+        input: &mut PackBlocks,
+        block: &BlockHeader,
+        head: &[u8],
+        seq: u64,
+        kind: FrameKind,
+    ) -> Result<(), LogError> {
+        self.flush()?;
+        let put_seq = count(&mut self.footer, seq, kind);
+        let at = self.out.len();
+        let header =
+            BlockHeader::for_frame(put_seq, head).map_err(|e| corrupt(&self.path, at, e))?;
+        if put_seq != NO_PUT_SEQ {
+            let len = u64::from(header.uncompressed_len);
+            self.table.add(0, BlockHeader::LEN as u64, len);
+            self.table.close(&mut self.entries, put_seq, at, true)?;
+        }
+        self.out.append(&header.encode())?;
+        let chunk = self.config.block_target_max_bytes as usize;
+        self.report(chunk);
+        let out = &mut self.out;
+        input.stream(block, head, chunk, |piece| Ok(out.append(piece)?))?;
+        self.footer.block_count += 1;
         Ok(())
     }
 
@@ -946,7 +1044,14 @@ pub(crate) fn seal(
         first_put: NO_PUT_SEQ,
     };
     let chunk = config.block_target_max_bytes as usize;
-    let mut reader = FrameReader::new(&*log, FileHeader::LEN as u64, committed_len, chunk);
+    // An oversized frame is checked in pieces, never held: the seal needs only its Seq and kind.
+    let mut reader = FrameReader::streaming(
+        &*log,
+        FileHeader::LEN as u64,
+        committed_len,
+        chunk,
+        BLOCK_TARGET_MAX_BYTES,
+    );
     loop {
         let frame = match reader.next_frame() {
             Ok(Some(frame)) => frame,
@@ -957,8 +1062,13 @@ pub(crate) fn seal(
             }
         };
         pool.set_seal(reader.buffered_bytes() as u64);
-        let kind = FrameKind::of(&frame.record.body);
-        blocks.add(frame.offset, frame.len, frame.record.seq, kind)?;
+        let kind = match (&frame.record, frame.kind) {
+            (Some(record), _) => FrameKind::of(&record.body),
+            // A streamed frame is a mutation, never a BatchCommit.
+            (None, RecordKind::Put) => FrameKind::Put,
+            (None, _) => FrameKind::Other,
+        };
+        blocks.add(frame.offset, frame.len, frame.seq, kind)?;
     }
     let peak = reader.peak_bytes();
     pool.set_seal(0);

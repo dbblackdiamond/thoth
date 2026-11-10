@@ -460,15 +460,17 @@ fn a_wholly_dead_expired_input_leaves_a_footer_only_pack_that_keeps_seq_coverage
 
 #[test]
 fn a_compaction_that_does_not_fit_the_pool_backs_off_then_lets_others_run_without_resealing() {
-    use thoth_format::limits::{MAX_BLOCK_BYTES, MAX_RECORD_BYTES};
+    use thoth_engine::config::BLOCK_READ_BYTES;
+    use thoth_format::limits::MAX_RECORD_BYTES;
     let mut config = small_config();
-    config.memory.compaction_bytes = MAX_BLOCK_BYTES as u64;
+    config.memory.compaction_bytes = config.compaction_floor_bytes();
     config.validate().unwrap();
+    let floor = config.memory.compaction_bytes;
+    let (working, piece) = (floor - BLOCK_READ_BYTES, config.pack.block_target_max_bytes);
     let h = harness_with(config);
     let telemetry = Telemetry::new();
     let shard = telemetry.in_scope(|| h.open_real());
-    // One maximal record is a raw block of its own: with two output block buffers beside it,
-    // compacting it needs more than the pool's floor.
+    // One maximal record is a block of its own, streamed a piece at a time (F11).
     let big = vec![7u8; MAX_RECORD_BYTES - 64];
     append(&shard, "big", vec![put("big", &big)]).unwrap();
     age_seal(&h, &shard);
@@ -486,13 +488,20 @@ fn a_compaction_that_does_not_fit_the_pool_backs_off_then_lets_others_run_withou
     let before = shard.packs();
     assert_eq!(before.len(), 3);
 
-    // The deadest Pack does not fit: the run backs off and publishes nothing. The active log
-    // is empty after the age seal, so the id reservation rotates it and adds no Pack.
+    // Another holder leaves room for the builder's buffers but not one more piece: streaming
+    // the deadest Pack backs off and publishes nothing. The active log is empty after the age
+    // seal, so the id reservation rotates it and adds no Pack.
+    let other_bytes = floor - working - piece + 1;
+    let other = shard.hold_compaction_pool(other_bytes);
     assert_eq!(shard.compact().unwrap(), CompactionOutcome::BackedOff);
     assert_eq!(shard.packs(), before, "nothing published");
     let m = telemetry.snapshot();
     assert_eq!(m.counter(metric_names::COMPACTION_BACKOFFS, &[]), Some(1));
-    assert_eq!(m.pool_bytes(Pool::Compaction), Some(0));
+    assert_eq!(
+        m.pool_bytes(Pool::Compaction),
+        Some(other_bytes),
+        "only the other holder's bytes"
+    );
     let staged: Vec<String> = std::fs::read_dir(h.segments())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -503,8 +512,9 @@ fn a_compaction_that_does_not_fit_the_pool_backs_off_then_lets_others_run_withou
         "the abandoned outputs are removed: {staged:?}"
     );
 
-    // The next run skips the Pack that backed off and takes the next candidate, on the ids the
-    // abandoned run reserved: no second seal although the active log now holds a Batch.
+    // The next run skips the Pack that backed off and takes the next candidate, whose small
+    // blocks fit, on the ids the abandoned run reserved: no second seal although the active
+    // log now holds a Batch.
     append(&shard, "pending", vec![put("z", b"z")]).unwrap();
     let report = compacted(shard.compact());
     assert_eq!(report.inputs, vec![before[1].pack_id]);
@@ -516,22 +526,16 @@ fn a_compaction_that_does_not_fit_the_pool_backs_off_then_lets_others_run_withou
         "no Pack added by a reservation seal"
     );
     assert_eq!(after[0], before[0]);
-    drop(shard);
 
-    let mut config = h.config.clone();
-    config.memory.compaction_bytes = 2 * MAX_BLOCK_BYTES as u64;
-    config.memory.block_cache_bytes = 128 << 20;
-    config.validate().unwrap();
-    let mut h = h;
-    h.config = config;
-    let shard = h.open_real();
-    flush_for_compaction(&shard, &h.config);
+    // Alone in the pool at its floor, the maximal record streams through its CRC and is dropped.
+    drop(other);
     let report = compacted(shard.compact_packs(&[before[0].pack_id]));
     assert_eq!(report.dead_puts, 1);
     assert!(
         report.bytes_out < 1 << 20,
         "the dead maximal record is gone"
     );
+    assert_eq!(telemetry.snapshot().pool_bytes(Pool::Compaction), Some(0));
     for (k, v) in [
         ("big", &b"no longer big"[..]),
         ("x", b"x2"),
