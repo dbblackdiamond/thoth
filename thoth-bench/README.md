@@ -307,7 +307,7 @@ bytes go, as rates over the tick:
 - The engine's counters per second: log syncs and seconds spent syncing, seals, compaction runs
   and bytes in and out, Segment merges and index spill runs.
 - `cache_<pool>_hit_ratio` and `cache_<pool>_misses_per_s` for the block, block directory,
-  Projection, lexicon, ANN and query caches (`thoth_cache_hits_total` and
+  Projection, lexicon, filter, ANN and query caches (`thoth_cache_hits_total` and
   `thoth_cache_misses_total`, labelled `pool`).
 - The ingest throttle (ADR-0007) over every Shard: `ingest_lag_max_s`, the worst Shard's
   indexing lag; `ingest_throttled_shards`, how many are throttled; `ingest_throttle_factor_min`,

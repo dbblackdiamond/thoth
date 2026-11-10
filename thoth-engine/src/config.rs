@@ -497,6 +497,9 @@ pub struct MemoryConfig {
     pub projection_cache_bytes: u64,
     /// BM25 lexicon and filter dictionary blocks.
     pub lexicon_cache_bytes: u64,
+    /// Numeric filters' matches per Segment and predicate, kept only for evaluations that read
+    /// many blocks (B7), one cache per Engine.
+    pub filter_cache_bytes: u64,
     /// ANN routing, codebooks and candidate buffers.
     pub ann_cache_bytes: u64,
     /// Resident IVF lists (PQ codes and ordinals of whole Segments' lists files), one cache per
@@ -527,6 +530,7 @@ impl Default for MemoryConfig {
             frame_table_cache_bytes: 16 * MIB,
             projection_cache_bytes: 16 * MIB,
             lexicon_cache_bytes: 64 * MIB,
+            filter_cache_bytes: 16 * MIB,
             ann_cache_bytes: 96 * MIB,
             ann_resident_bytes: 32 * MIB, // ~490k entries' lists at 68 B each
             index_build_worker_bytes: 80 * MIB,
@@ -549,6 +553,7 @@ pub enum Pool {
     FrameTableCache,
     ProjectionCache,
     LexiconCache,
+    FilterCache,
     AnnCache,
     AnnResident,
     IndexBuild,
@@ -558,7 +563,7 @@ pub enum Pool {
 }
 
 impl Pool {
-    pub const ALL: [Pool; 14] = [
+    pub const ALL: [Pool; 15] = [
         Pool::Ingest,
         Pool::Memtable,
         Pool::OpCache,
@@ -567,6 +572,7 @@ impl Pool {
         Pool::FrameTableCache,
         Pool::ProjectionCache,
         Pool::LexiconCache,
+        Pool::FilterCache,
         Pool::AnnCache,
         Pool::AnnResident,
         Pool::IndexBuild,
@@ -586,6 +592,7 @@ impl Pool {
             Pool::FrameTableCache => "frame_table_cache",
             Pool::ProjectionCache => "projection_cache",
             Pool::LexiconCache => "lexicon_cache",
+            Pool::FilterCache => "filter_cache",
             Pool::AnnCache => "ann_cache",
             Pool::AnnResident => "ann_resident",
             Pool::IndexBuild => "index_build",
@@ -609,6 +616,7 @@ impl Pool {
             Pool::FrameTableCache => m.frame_table_cache_bytes,
             Pool::ProjectionCache => m.projection_cache_bytes,
             Pool::LexiconCache => m.lexicon_cache_bytes,
+            Pool::FilterCache => m.filter_cache_bytes,
             Pool::AnnCache => m.ann_cache_bytes,
             Pool::AnnResident => m.ann_resident_bytes,
             Pool::IndexBuild => m
@@ -909,6 +917,7 @@ impl EngineConfig {
             ),
             (mem.projection_cache_bytes, "memory.projection_cache_bytes"),
             (mem.lexicon_cache_bytes, "memory.lexicon_cache_bytes"),
+            (mem.filter_cache_bytes, "memory.filter_cache_bytes"),
             (mem.ann_cache_bytes, "memory.ann_cache_bytes"),
             (mem.ann_resident_bytes, "memory.ann_resident_bytes"),
             (

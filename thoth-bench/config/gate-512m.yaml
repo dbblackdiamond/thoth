@@ -9,7 +9,8 @@ memory:
   block_dir_cache_bytes: 8388608
   frame_table_cache_bytes: 8388608   # fills the budget to 512 MiB
   projection_cache_bytes: 8388608
-  lexicon_cache_bytes: 33554432
+  lexicon_cache_bytes: 29360128       # 28 MiB: with the filter cache, the 32 MiB both shared before
+  filter_cache_bytes: 4194304
   ann_cache_bytes: 16777216
   ann_resident_bytes: 16777216        # ~250k entries' lists at 68 B; the rest read per probe
   index_build_worker_bytes: 83886080
