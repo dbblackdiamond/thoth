@@ -1,20 +1,22 @@
-# Gate engine budget of 512 MiB; omitted fields take default.yaml's values. The four pools that
-# hold a whole block stay at 80 MiB (thoth-ng-ds2.13 lifts that floor); the caches shrink.
+# Gate engine budget of 512 MiB; omitted fields take default.yaml's values. Informational only
+# (owner, 2026-11-10): 512 MiB suits a few thousand docs; the first real profile is 1 GiB. Since
+# ds2.13 streams oversized blocks, the block pools no longer need 64 MiB each, so this trials
+# two index workers; if it fails, the previous profile (four pools at 80 MiB, one worker) stands.
 memory:
   engine_budget_bytes: 536870912     # 512 MiB
-  ingest_bytes: 83886080
+  ingest_bytes: 67108864             # 64 MiB: a client batch still arrives whole
   memtable_bytes: 16777216            # x (1 + memtable_queue_depth)
   op_cache_bytes: 8388608
-  block_cache_bytes: 83886080
+  block_cache_bytes: 33554432
   block_dir_cache_bytes: 8388608
-  frame_table_cache_bytes: 8388608   # fills the budget to 512 MiB
+  frame_table_cache_bytes: 8388608
   projection_cache_bytes: 8388608
   lexicon_cache_bytes: 29360128       # 28 MiB: with the filter cache, the 32 MiB both shared before
   filter_cache_bytes: 4194304
   ann_cache_bytes: 16777216
   ann_resident_bytes: 16777216        # ~250k entries' lists at 68 B; the rest read per probe
   index_build_worker_bytes: 83886080
-  index_build_workers: 1
+  index_build_workers: 2
   delete_worker_bytes: 16777216
   query_bytes: 33554432
-  compaction_bytes: 83886080
+  compaction_bytes: 16777216
