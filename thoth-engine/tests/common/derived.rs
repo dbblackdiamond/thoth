@@ -80,6 +80,8 @@ pub struct RecordingBuilder {
     pub threads: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
     /// Its builds' `SegmentIndexBuild::thread_rank`, 1 unless set.
     pub rank: AtomicU8,
+    /// The name its builds write their file under, "keys" unless set.
+    pub file: Mutex<&'static str>,
 }
 
 impl RecordingBuilder {
@@ -93,6 +95,7 @@ impl RecordingBuilder {
             peak: AtomicUsize::new(0),
             threads: Mutex::default(),
             rank: AtomicU8::new(1),
+            file: Mutex::new("keys"),
         })
     }
 }
@@ -158,7 +161,7 @@ impl SegmentIndexBuild for RecordingBuild {
             return Err(IndexBuildError::Failed("injected failure at finish".into()));
         }
         let bytes: Vec<u8> = self.keys.iter().flat_map(|k| k.encode()).collect();
-        out.write("keys", &bytes)?;
+        out.write(&self.owner.file.lock().unwrap(), &bytes)?;
         self.owner.builds.lock().unwrap().push(Built {
             segment_id: self.segment.segment_id,
             rowset_id: self.segment.rowset_id,
