@@ -135,6 +135,13 @@ impl Engine {
     pub fn write_buffer_bytes(&self) -> u64 {
         self.inner.db.write_buffer_size()
     }
+
+    /// Batches that have queued for a group-commit backlog unit so far, every Shard's. For
+    /// tests that order the backlog's waiters.
+    #[doc(hidden)]
+    pub fn backlog_queued(&self) -> u64 {
+        self.inner.backlog.queued()
+    }
 }
 
 /// How often the process's free glibc heap is handed back to the kernel (INVARIANTS P6).
