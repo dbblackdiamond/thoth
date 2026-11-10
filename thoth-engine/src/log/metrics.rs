@@ -47,6 +47,8 @@ pub mod names {
     pub const VISIBILITY_LAG: &str = "thoth_visibility_lag_seqs";
     /// Committed Seq minus the compaction horizon (gauge, per `shard`).
     pub const COMPACTION_HORIZON_LAG: &str = "thoth_compaction_horizon_lag_seqs";
+    /// Delete jobs submitted and not completed (gauge, per `shard`).
+    pub const DELETE_JOBS_PENDING: &str = "thoth_delete_jobs_pending";
     /// Failed steps of the Shard's background visibility worker, the last one included when an
     /// error only a reopened Shard clears stops it (counter, per `shard`).
     pub const VISIBILITY_FAILURES: &str = "thoth_visibility_failures_total";
@@ -59,10 +61,14 @@ pub mod names {
     /// visibility has not applied, seconds; 0 when caught up or without a Deriver (gauge, per
     /// `shard`, ADR-0007).
     pub const INGEST_LAG_SECONDS: &str = "thoth_ingest_lag_seconds";
+    /// [`INGEST_LAG_SECONDS`] without the pending Delete jobs: now minus the commit time of the
+    /// oldest committed Seq above `min(segment_coverage, visibility_seq)`, seconds (gauge, per
+    /// `shard`).
+    pub const INGEST_COVERAGE_LAG_SECONDS: &str = "thoth_ingest_coverage_lag_seconds";
     /// 1 while the Shard's appends are rate limited to its derive rate (gauge, per `shard`).
     pub const INGEST_THROTTLED: &str = "thoth_ingest_throttled";
-    /// The fraction of the derive rate a throttled Shard admits, 1 when not throttled (gauge,
-    /// per `shard`).
+    /// The fraction of the derive rate a throttled Shard admits, up to 1.5 while it steps up
+    /// after the lag fell, 1 when not throttled (gauge, per `shard`).
     pub const INGEST_THROTTLE_FACTOR: &str = "thoth_ingest_throttle_factor";
     /// Time the Shard's appends were rate limited, milliseconds (counter, per `shard`).
     pub const INGEST_THROTTLED_MILLIS: &str = "thoth_ingest_throttled_millis_total";
@@ -96,21 +102,23 @@ pub(crate) struct LogMetrics {
     pub ops_swept: Counter,
     pub pk_seq: Gauge,
     pub pk_lag: Gauge,
-    /// [`names::VISIBILITY_LAG`] and [`names::COMPACTION_HORIZON_LAG`], set through `Shared`.
-    pub visibility_lag: [Gauge; 2],
+    /// [`names::VISIBILITY_LAG`], [`names::COMPACTION_HORIZON_LAG`] and
+    /// [`names::DELETE_JOBS_PENDING`], set through `Shared`.
+    pub visibility_lag: [Gauge; 3],
     pub pk_stall_seconds: Gauge,
     pub pk_frozen_peak: Gauge,
     pub memtable_pool: Gauge,
     pub ops_sweep_batch: Histogram,
-    /// [`names::INGEST_LAG_SECONDS`], [`names::INGEST_THROTTLED`] and
-    /// [`names::INGEST_THROTTLE_FACTOR`], set through `Shared`'s throttle.
-    pub throttle: [Gauge; 3],
+    /// [`names::INGEST_LAG_SECONDS`], [`names::INGEST_THROTTLED`],
+    /// [`names::INGEST_THROTTLE_FACTOR`] and [`names::INGEST_COVERAGE_LAG_SECONDS`], set through
+    /// `Shared`'s throttle.
+    pub throttle: [Gauge; 4],
     pub throttled_millis: Counter,
 }
 
 impl LogMetrics {
     /// The gauges labeled with this Shard, which its close zeroes.
-    pub fn shard_gauges(&self) -> [Gauge; 10] {
+    pub fn shard_gauges(&self) -> [Gauge; 12] {
         [
             self.active_bytes.clone(),
             self.seal_peak.clone(),
@@ -119,9 +127,11 @@ impl LogMetrics {
             self.pk_lag.clone(),
             self.visibility_lag[0].clone(),
             self.visibility_lag[1].clone(),
+            self.visibility_lag[2].clone(),
             self.throttle[0].clone(),
             self.throttle[1].clone(),
             self.throttle[2].clone(),
+            self.throttle[3].clone(),
         ]
     }
 
@@ -146,6 +156,7 @@ impl LogMetrics {
             visibility_lag: [
                 metrics::gauge!(VISIBILITY_LAG, "shard" => shard.clone()),
                 metrics::gauge!(COMPACTION_HORIZON_LAG, "shard" => shard.clone()),
+                metrics::gauge!(DELETE_JOBS_PENDING, "shard" => shard.clone()),
             ],
             pk_stall_seconds: metrics::gauge!(PK_STALL_SECONDS),
             pk_frozen_peak: metrics::gauge!(PK_FROZEN_MEMTABLES_PEAK),
@@ -155,6 +166,7 @@ impl LogMetrics {
                 metrics::gauge!(INGEST_LAG_SECONDS, "shard" => shard.clone()),
                 metrics::gauge!(INGEST_THROTTLED, "shard" => shard.clone()),
                 metrics::gauge!(INGEST_THROTTLE_FACTOR, "shard" => shard.clone()),
+                metrics::gauge!(INGEST_COVERAGE_LAG_SECONDS, "shard" => shard.clone()),
             ],
             throttled_millis: metrics::counter!(INGEST_THROTTLED_MILLIS, "shard" => shard),
         }

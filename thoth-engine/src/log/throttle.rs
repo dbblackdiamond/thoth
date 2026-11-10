@@ -2,7 +2,8 @@
 //! oldest committed Seq that the Segments do not cover, visibility has not applied, or that
 //! submitted a Delete job not completed yet. Above
 //! `search.freshness_target` the Shard's client appends are rate limited to a fraction of its
-//! recent derive rate, until the lag falls below `search.freshness_resume`.
+//! recent derive rate, until the lag falls below `search.freshness_resume`; the factor then steps
+//! up to [`CEILING_PERCENT`] before the throttle turns off.
 use super::metrics::LogMetrics;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,8 +13,11 @@ use std::sync::{Arc, Mutex};
 const START_PERCENT: u32 = 90;
 /// ...and steps down by this much each window its backlog of Seqs did not shrink...
 const STEP_PERCENT: u32 = 10;
-/// ...to at most this floor.
+/// ...to at most this floor. Once the lag is below the resume it steps up as much each window...
 const FLOOR_PERCENT: u32 = 20;
+/// ...to this ceiling, held a window before the throttle turns off: released straight to full
+/// speed, ingest outran the derive rate ~5x and the lag (an age) overshot to ~200 s (q6s).
+const CEILING_PERCENT: u32 = 150;
 /// A stage's check window, and how far back the derive rate is measured.
 const WINDOW_MS: u64 = 10_000;
 
@@ -29,7 +33,7 @@ pub(crate) struct Throttle {
     resume_ms: u64,
     /// Commit times are sampled at most this often (`log.maintenance_interval`).
     sample_ms: u64,
-    metrics: [::metrics::Gauge; 3],
+    metrics: [::metrics::Gauge; 4],
     throttled_millis: ::metrics::Counter,
 }
 
@@ -48,6 +52,8 @@ struct State {
     /// Seqs per millisecond admitted while throttled.
     rate: f64,
     percent: u32,
+    /// The lag fell below the resume: the factor steps up, not down.
+    rising: bool,
     /// When the current stage started, and the backlog of Seqs then.
     stage: (u64, u64),
     /// Throttled time is counted up to here.
@@ -164,6 +170,7 @@ impl Throttle {
         if self.derivers.load(Ordering::Relaxed) == 0 {
             s.commits.clear();
             s.advances.clear();
+            self.metrics[3].set(0.0);
             self.switch(&mut s, now, 0, 0, 0.0);
             drop(s);
             if was_on {
@@ -199,6 +206,14 @@ impl Throttle {
             }
             now.saturating_sub(s.commits[0].1)
         };
+        // The same deque for the frontier alone: the entry at or below the Seq after it.
+        let coverage_lag = if frontier >= committed {
+            0
+        } else {
+            let i = s.commits.partition_point(|&(seq, _)| seq <= frontier + 1);
+            now.saturating_sub(s.commits[i - 1].1)
+        };
+        self.metrics[3].set(coverage_lag as f64 / 1000.0);
         let backlog = committed.saturating_sub(settled);
         self.switch(&mut s, now, lag, backlog, derive_rate);
         drop(s);
@@ -207,18 +222,37 @@ impl Throttle {
         }
     }
 
-    /// Engages and releases on `lag` (ms); steps down on `backlog` (Seqs), which shrinks as
-    /// soon as the admitted rate is below the derive rate, while the lag keeps rising until
-    /// the Seqs committed at full speed are derived.
+    /// Engages on `lag` (ms); steps down on `backlog` (Seqs), which shrinks as soon as the
+    /// admitted rate is below the derive rate, while the lag keeps rising until the Seqs
+    /// committed at full speed are derived. Below the resume steps up a window at a time, down
+    /// again at once if the lag passes the target meanwhile, and turns off a window after the
+    /// ceiling.
     fn switch(&self, s: &mut State, now: u64, lag: u64, backlog: u64, derive_rate: f64) {
         let mut on = self.on.load(Ordering::Acquire);
+        let window = now >= s.stage.0 + WINDOW_MS;
         if on {
             self.throttled_millis
                 .increment(now.saturating_sub(s.counted_at));
             s.counted_at = s.counted_at.max(now);
-            if lag < self.resume_ms {
+            if derive_rate == 0.0 {
+                // No Deriver attached (`update` cleared the advances): nothing to limit to.
                 on = false;
-            } else if now >= s.stage.0 + WINDOW_MS {
+            } else if s.rising && lag > self.target_ms {
+                s.rising = false;
+                s.percent = (s.percent - STEP_PERCENT).max(FLOOR_PERCENT);
+                s.stage = (now, backlog);
+            } else if !s.rising && lag < self.resume_ms {
+                s.rising = true;
+                s.percent = (s.percent + STEP_PERCENT).min(CEILING_PERCENT);
+                s.stage = (now, backlog);
+            } else if s.rising && window {
+                // Between resume and target the factor holds.
+                if lag < self.resume_ms {
+                    on = s.percent < CEILING_PERCENT;
+                    s.percent = (s.percent + STEP_PERCENT).min(CEILING_PERCENT);
+                }
+                s.stage = (now, backlog);
+            } else if window {
                 // Backlog not shrinking: the derive rate dropped, or was overestimated.
                 if backlog >= s.stage.1 {
                     s.percent = (s.percent - STEP_PERCENT).max(FLOOR_PERCENT);
@@ -228,6 +262,7 @@ impl Throttle {
         } else if lag > self.target_ms && derive_rate > 0.0 {
             // No derive rate measured yet (fewer than two advances): nothing to limit to.
             on = true;
+            s.rising = false;
             s.percent = START_PERCENT;
             s.stage = (now, backlog);
             s.tokens = 0.0;
@@ -239,7 +274,7 @@ impl Throttle {
             s.rate = derive_rate * f64::from(s.percent) / 100.0;
         }
         self.on.store(on, Ordering::Release);
-        let [lag_seconds, throttled, factor] = &self.metrics;
+        let [lag_seconds, throttled, factor, _] = &self.metrics;
         lag_seconds.set(lag as f64 / 1000.0);
         throttled.set(f64::from(u8::from(on)));
         factor.set(if on {
