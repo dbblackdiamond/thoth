@@ -1,23 +1,26 @@
 //! Ingest flow control (ADR-0007). A Shard's indexing lag is now minus the commit time of its
 //! oldest committed Seq that the Segments do not cover, visibility has not applied, or that
 //! submitted a Delete job not completed yet. Above
-//! `search.freshness_target` the Shard's client appends are rate limited to a fraction of its
-//! recent derive rate, until the lag falls below `search.freshness_resume`; the factor then steps
-//! up to [`CEILING_PERCENT`] before the throttle turns off.
+//! `search.freshness_target` the Shard's client appends are rate limited to a cap, a fraction of
+//! its capacity estimate (its derive rate while backlogged), until the lag falls below
+//! `search.freshness_resume`; the cap then rises [`RAMP`]-fold a window until it no longer binds,
+//! and only then does the throttle turn off.
 use super::metrics::LogMetrics;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// A throttle starts admitting this percentage of the derive rate...
+/// A throttle starts admitting this percentage of its capacity estimate...
 const START_PERCENT: u32 = 90;
 /// ...and steps down by this much each window its backlog of Seqs did not shrink...
 const STEP_PERCENT: u32 = 10;
-/// ...to at most this floor. Once the lag is below the resume it steps up as much each window...
+/// ...to at most this floor.
 const FLOOR_PERCENT: u32 = 20;
-/// ...to this ceiling, held a window before the throttle turns off: released straight to full
-/// speed, ingest outran the derive rate ~5x and the lag (an age) overshot to ~200 s (q6s).
-const CEILING_PERCENT: u32 = 150;
+/// Once the lag is below the resume the cap rises this many times a window, without bound,
+/// until no Batch waits for it: below the resume the frontier tracks the admitted rate, so a
+/// cap tied to the derive rate then never reached capacity, and switching off from it released
+/// a ~10x burst (q6s, a4f2bca).
+const RAMP: f64 = 1.25;
 /// A stage's check window, and how far back the derive rate is measured.
 const WINDOW_MS: u64 = 10_000;
 
@@ -33,7 +36,7 @@ pub(crate) struct Throttle {
     resume_ms: u64,
     /// Commit times are sampled at most this often (`log.maintenance_interval`).
     sample_ms: u64,
-    metrics: [::metrics::Gauge; 4],
+    metrics: [::metrics::Gauge; 5],
     throttled_millis: ::metrics::Counter,
 }
 
@@ -49,11 +52,17 @@ struct State {
     /// Seqs that may be admitted; negative after a Batch larger than what was left.
     tokens: f64,
     refilled_at: u64,
-    /// Seqs per millisecond admitted while throttled.
+    /// Seqs per millisecond admitted while throttled: the cap.
     rate: f64,
+    /// The derive rate (Seqs per millisecond) last measured with the lag at or above the
+    /// resume. Below it the frontier tracks the admitted rate, which says nothing of capacity.
+    capacity: f64,
+    /// The cap in percent of `capacity` while stepping down.
     percent: u32,
-    /// The lag fell below the resume: the factor steps up, not down.
+    /// The lag fell below the resume: the cap rises, not the percent down.
     rising: bool,
+    /// A client Batch found no tokens since the stage started: the cap binds.
+    waited: bool,
     /// When the current stage started, and the backlog of Seqs then.
     stage: (u64, u64),
     /// Throttled time is counted up to here.
@@ -131,6 +140,7 @@ impl Throttle {
         }
         s.refill(now);
         if s.tokens <= 0.0 {
+            s.waited = true;
             return false;
         }
         s.tokens -= seqs as f64;
@@ -170,6 +180,7 @@ impl Throttle {
         if self.derivers.load(Ordering::Relaxed) == 0 {
             s.commits.clear();
             s.advances.clear();
+            s.capacity = 0.0;
             self.metrics[3].set(0.0);
             self.switch(&mut s, now, 0, 0, 0.0);
             drop(s);
@@ -222,44 +233,55 @@ impl Throttle {
         }
     }
 
-    /// Engages on `lag` (ms); steps down on `backlog` (Seqs), which shrinks as soon as the
-    /// admitted rate is below the derive rate, while the lag keeps rising until the Seqs
-    /// committed at full speed are derived. Below the resume steps up a window at a time, down
-    /// again at once if the lag passes the target meanwhile, and turns off a window after the
-    /// ceiling.
+    /// Engages on `lag` (ms), at a percentage of the capacity estimate; steps down on `backlog`
+    /// (Seqs), which shrinks as soon as the admitted rate is below the derive rate, while the
+    /// lag keeps rising until the Seqs committed at full speed are derived. Below the resume the
+    /// cap rises a window at a time, steps down again at once from where it is if the lag passes
+    /// the target meanwhile, and turns off after a window in which no Batch waited for it.
     fn switch(&self, s: &mut State, now: u64, lag: u64, backlog: u64, derive_rate: f64) {
+        if lag >= self.resume_ms && derive_rate > 0.0 {
+            s.capacity = derive_rate;
+        }
         let mut on = self.on.load(Ordering::Acquire);
         let window = now >= s.stage.0 + WINDOW_MS;
         if on {
             self.throttled_millis
                 .increment(now.saturating_sub(s.counted_at));
             s.counted_at = s.counted_at.max(now);
+            // Tokens up to now at the cap so far, whatever it becomes.
+            s.refill(now);
             if derive_rate == 0.0 {
                 // No Deriver attached (`update` cleared the advances): nothing to limit to.
                 on = false;
             } else if s.rising && lag > self.target_ms {
+                // In points of the capacity measured just now, the lag being above the resume.
                 s.rising = false;
-                s.percent = (s.percent - STEP_PERCENT).max(FLOOR_PERCENT);
+                let percent = (s.rate / s.capacity * 100.0).round() as u32;
+                s.percent = percent.saturating_sub(STEP_PERCENT).max(FLOOR_PERCENT);
                 s.stage = (now, backlog);
             } else if !s.rising && lag < self.resume_ms {
                 s.rising = true;
-                s.percent = (s.percent + STEP_PERCENT).min(CEILING_PERCENT);
+                s.rate *= RAMP;
                 s.stage = (now, backlog);
+                s.waited = false;
             } else if s.rising && window {
-                // Between resume and target the factor holds.
-                if lag < self.resume_ms {
-                    on = s.percent < CEILING_PERCENT;
-                    s.percent = (s.percent + STEP_PERCENT).min(CEILING_PERCENT);
+                if !s.waited {
+                    // Demand stayed below the cap: turning off releases no burst.
+                    on = false;
+                } else if lag < self.resume_ms {
+                    s.rate *= RAMP;
                 }
+                // Between resume and target the cap holds.
                 s.stage = (now, backlog);
-            } else if window {
+                s.waited = false;
+            } else if !s.rising && window {
                 // Backlog not shrinking: the derive rate dropped, or was overestimated.
                 if backlog >= s.stage.1 {
                     s.percent = (s.percent - STEP_PERCENT).max(FLOOR_PERCENT);
                 }
                 s.stage = (now, backlog);
             }
-        } else if lag > self.target_ms && derive_rate > 0.0 {
+        } else if lag > self.target_ms && s.capacity > 0.0 {
             // No derive rate measured yet (fewer than two advances): nothing to limit to.
             on = true;
             s.rising = false;
@@ -269,18 +291,18 @@ impl Throttle {
             s.refilled_at = now;
             s.counted_at = now;
         }
-        if on {
-            s.refill(now);
-            s.rate = derive_rate * f64::from(s.percent) / 100.0;
+        if on && !s.rising {
+            s.rate = s.capacity * f64::from(s.percent) / 100.0;
         }
         self.on.store(on, Ordering::Release);
-        let [lag_seconds, throttled, factor, _] = &self.metrics;
+        let [lag_seconds, throttled, factor, _, capacity] = &self.metrics;
         lag_seconds.set(lag as f64 / 1000.0);
         throttled.set(f64::from(u8::from(on)));
-        factor.set(if on {
-            f64::from(s.percent) / 100.0
-        } else {
-            1.0
+        factor.set(match (on, s.rising) {
+            (false, _) => 1.0,
+            (true, true) => s.rate / s.capacity,
+            (true, false) => f64::from(s.percent) / 100.0,
         });
+        capacity.set(s.capacity * 1000.0);
     }
 }
