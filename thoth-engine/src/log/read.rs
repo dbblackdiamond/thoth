@@ -123,7 +123,8 @@ pub(crate) struct Caches {
     handles: Lru<(u64, u64), Box<dyn FsFile>>,
     /// Verified Projection indexes for positioned row reads: `memory.projection_cache_bytes`.
     pub projections: Lru<ProjectionKey, Box<ProjectionIndex>>,
-    /// Index files' roots and lexicon pages, keyed by `(cache tag, file, page)`:
+    /// Index files' roots, lexicon pages and numeric filters' matches, keyed by
+    /// `(cache tag, file, page)`:
     /// `memory.lexicon_cache_bytes`.
     pub lexicons: crate::search::LexiconCache,
     /// Vector Index definitions' Codebooks, keyed by `(cache tag, definition id, version)`:
