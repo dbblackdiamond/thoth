@@ -802,10 +802,13 @@ impl Compactor {
         excluded: &RoaringTreemap,
         count: ChunkCount,
     ) -> Result<CompactionOutcome, DerivedError> {
+        let started = std::time::Instant::now();
         let shared = &self.shared;
         let files = DerivedFiles::of(shared);
-        let read = |f: u16| -> Result<Option<FieldProjection>, DerivedError> {
+        let (mut bytes_before, mut bytes_after) = (0, 0);
+        let mut read = |f: u16| -> Result<Option<FieldProjection>, DerivedError> {
             let len = shared.fs.open(&files.root.join(chunk.field_path(f)))?.len();
+            bytes_before += len;
             if !self.pool.try_hold(2 * len) {
                 return Ok(None);
             }
@@ -838,7 +841,9 @@ impl Compactor {
                 live
             };
             if live.rows() > 0 {
-                staging.write_all(&added.field_path(f), &live.encode()?)?;
+                let encoded = live.encode()?;
+                bytes_after += encoded.len() as u64;
+                staging.write_all(&added.field_path(f), &encoded)?;
                 added.fields.push(f);
             }
         }
@@ -867,6 +872,9 @@ impl Compactor {
             rows,
             dead_rows = dead,
             fields_left = added.fields.len(),
+            bytes_before,
+            bytes_after,
+            seconds = started.elapsed().as_secs_f64(),
             "compacted a Projection chunk"
         );
         Ok(CompactionOutcome::ProjectionCompacted {
