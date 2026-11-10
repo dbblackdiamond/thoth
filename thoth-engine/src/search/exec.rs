@@ -8,6 +8,7 @@ use super::{
     Results, ScoreKind, SearchError, Searcher, TextQuery,
 };
 use crate::derived::{DerivedError, RowsetReader};
+use crate::log::cache::allocated;
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
@@ -418,9 +419,8 @@ impl Searcher {
 
     /// The Segment's ordinals matching `f`.
     ///
-    /// shortcut: materializes a bitmap per node, up to the Rowset's size for `Not` and a bit
-    /// per ordinal for a numeric leaf (8 MiB at the largest Rowset); streaming iterators and
-    /// query-pool reservations are thoth-ng-ds2.36.
+    /// shortcut: materializes a bitmap per node, up to the Rowset's size for `Not`, uncharged
+    /// once a leaf returns it; streaming iterators are thoth-ng-ds2.36.
     fn eval(
         &self,
         f: &Filter,
@@ -538,7 +538,10 @@ impl Searcher {
         want.dedup();
         // Ordinals come in value order: inserted one by one into the bitmap they cost ~45 ns
         // each (thoth-ng-1nh), set in a bit per ordinal of the Rowset ~3 ns, plus its scan.
-        let mut bits = vec![0u8; (seg.len as usize).div_ceil(8)];
+        let len = (seg.len as usize).div_ceil(8);
+        // `memory.query_bytes` (P6): the bit array and the bitmap built from it, about as large.
+        let _held = self.caches.exclusions.hold(2 * allocated(len));
+        let mut bits = vec![0u8; len];
         let mut buf = Vec::new();
         let read = want.len();
         for b in want.into_iter().map(|i| &blocks[i]) {
