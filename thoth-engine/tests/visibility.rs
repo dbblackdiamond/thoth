@@ -462,6 +462,164 @@ fn a_job_resolves_the_same_keys_through_indexes_an_uncovered_tail_or_payloads_al
     ));
 }
 
+/// A field no definition indexes: a filter on it resolves through the payloads.
+const UNINDEXED: u16 = 4;
+const COLORS: [&str; 3] = ["red", "blue", "green"];
+
+/// A Put of `pk` with an optional TAG, NUM and UNINDEXED value, or a DeleteById of `pk`.
+#[derive(Debug, Clone)]
+enum Mutation {
+    Put(u8, Option<usize>, Option<i64>, Option<i64>),
+    Delete(u8),
+}
+
+fn mutation() -> impl Strategy<Value = Mutation> {
+    let num = proptest::option::of(0i64..5);
+    prop_oneof![
+        5 => (0u8..10, proptest::option::of(0usize..3), num.clone(), num)
+            .prop_map(|(pk, t, n, u)| Mutation::Put(pk, t, n, u)),
+        1 => (0u8..10).prop_map(Mutation::Delete),
+    ]
+}
+
+fn record(m: &Mutation) -> RecordBody {
+    match m {
+        Mutation::Put(pk, tag, num, other) => {
+            let mut fields = vec![(BODY, Value::Text(format!("fox {pk}")))];
+            fields.extend(tag.map(|t| (TAG, Value::Text(COLORS[t].into()))));
+            fields.extend(num.map(|n| (NUM, Value::Integer(n.into()))));
+            fields.extend(other.map(|n| (UNINDEXED, Value::Integer(n.into()))));
+            RecordBody::Put(Put {
+                pk: format!("pk-{pk}").into_bytes(),
+                vectors: vec![],
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: encode_payload(&fields),
+            })
+        }
+        Mutation::Delete(pk) => delete(&format!("pk-{pk}")),
+    }
+}
+
+fn job_filter() -> impl Strategy<Value = Filter> {
+    use std::ops::Bound;
+    use thoth_engine::search::Number;
+    let field = prop_oneof![Just(TAG), Just(NUM), Just(UNINDEXED)];
+    let value = prop_oneof![
+        (0i64..5).prop_map(FilterValue::Int),
+        (0usize..3).prop_map(|i| FilterValue::Text(COLORS[i].into())),
+    ];
+    let bound = prop_oneof![
+        Just(Bound::Unbounded),
+        (0i64..5).prop_map(|n| Bound::Included(Number::Int(n))),
+        (0i64..5).prop_map(|n| Bound::Excluded(Number::Int(n))),
+    ];
+    let leaf = prop_oneof![
+        (field.clone(), value.clone()).prop_map(|(field_id, value)| Filter::Eq { field_id, value }),
+        (field, proptest::collection::vec(value, 0..3))
+            .prop_map(|(field_id, values)| Filter::In { field_id, values }),
+        (
+            prop_oneof![Just(NUM), Just(UNINDEXED)],
+            bound.clone(),
+            bound
+        )
+            .prop_map(|(field_id, lower, upper)| Filter::Range {
+                field_id,
+                lower,
+                upper
+            }),
+    ];
+    leaf.prop_recursive(3, 12, 3, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..3).prop_map(Filter::And),
+            proptest::collection::vec(inner.clone(), 0..3).prop_map(Filter::Or),
+            inner.prop_map(|f| Filter::Not(Box::new(f))),
+        ]
+    })
+}
+
+/// How a job resolves: from the payloads alone (no Searcher), through the indexes and the
+/// uncovered tail's payloads at once, or through the indexes after waiting for the tail's
+/// Segments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Path {
+    Payloads,
+    Tail,
+    Wait,
+}
+
+/// The keys job 1 resolves along `path`, read from its `DeleteDocKeys` records: `f`, submitted
+/// after `before` (its first `indexed` Batches in Segments), then `after` appended.
+fn job_keys(
+    before: &[Vec<Mutation>],
+    indexed: usize,
+    after: &[Vec<Mutation>],
+    f: &Filter,
+    path: Path,
+) -> BTreeSet<DocKey> {
+    let mut c = config();
+    if path == Path::Wait {
+        c.visibility.index_wait = std::time::Duration::from_secs(3600);
+    }
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    let s = Setup { h, shard, searcher };
+    for (i, b) in before.iter().enumerate() {
+        append(&s.shard, &format!("b-{i}"), b.iter().map(record).collect()).unwrap();
+        if i < indexed {
+            s.index();
+        }
+    }
+    s.submit(1, f);
+    for (i, b) in after.iter().enumerate() {
+        append(&s.shard, &format!("a-{i}"), b.iter().map(record).collect()).unwrap();
+    }
+    let searcher = (path != Path::Payloads).then(|| Arc::clone(&s.searcher));
+    let mut w = VisibilityWorker::new(&s.shard, searcher, s.h.config.clone()).unwrap();
+    loop {
+        match w.step(&s.shard).unwrap() {
+            VisibilityStep::Idle => break,
+            VisibilityStep::Waiting { .. } => {
+                assert_eq!(path, Path::Wait);
+                s.index();
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(s.shard.pin().manifest().visibility.completed_jobs, [1]);
+    let mut keys = BTreeSet::new();
+    s.shard
+        .replay(1, |r| {
+            if let RecordBody::DeleteDocKeys(c) = &r.body {
+                keys.extend(c.doc_keys.iter().copied());
+            }
+        })
+        .unwrap();
+    keys
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 12, ..ProptestConfig::default() })]
+
+    /// Random filters (Eq, In, Range, And, Or, Not over indexed and unindexed fields) over
+    /// Puts, rewrites and deletes, part in Segments and part not, with mutations after the
+    /// cut: the indexes with the tail's payloads, or with a wait for the tail's Segments,
+    /// resolve exactly the keys the payloads alone do.
+    #[test]
+    fn a_job_resolves_the_same_keys_through_the_indexes_as_through_the_payloads(
+        before in proptest::collection::vec(proptest::collection::vec(mutation(), 1..6), 1..6),
+        indexed in 0usize..6,
+        after in proptest::collection::vec(proptest::collection::vec(mutation(), 1..6), 0..3),
+        f in job_filter(),
+    ) {
+        let want = job_keys(&before, indexed, &after, &f, Path::Payloads);
+        for path in [Path::Tail, Path::Wait] {
+            let got = job_keys(&before, indexed, &after, &f, path);
+            prop_assert_eq!(&got, &want, "{:?} {:?}", path, f);
+        }
+    }
+}
+
 #[test]
 fn runs_consolidate_into_the_base_and_reads_see_the_same_exclusions() {
     let s = setup();
