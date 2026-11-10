@@ -69,7 +69,10 @@ struct Inner<K, V> {
     /// Use order: oldest tick first.
     order: BTreeMap<u64, K>,
     tick: u64,
+    /// Charged for the entries and for the [`Held`] working memory.
     bytes: u64,
+    /// Charged for the [`Held`] working memory, at most the budget.
+    held: u64,
 }
 
 /// Holds at most `budget` bytes, each entry charged [`Lru::charge`]. A value charged more than
@@ -111,6 +114,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
                 order: BTreeMap::new(),
                 tick: 0,
                 bytes: 0,
+                held: 0,
             }),
             budget,
             max_entries,
@@ -198,13 +202,38 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         }
         inner.order.insert(tick, key);
         inner.bytes += bytes;
+        self.evict(&mut inner, &mut removed);
+    }
+
+    /// Evicts the least recently used entries until the cache is within its budget and cap.
+    /// Held bytes never exceed the budget, so the entries always cover what is over it.
+    fn evict(&self, inner: &mut Inner<K, V>, removed: &mut Vec<Entry<V>>) {
         while inner.bytes > self.budget || inner.map.len() > self.max_entries {
-            let (_, k) = inner.order.pop_first().expect("bytes > 0 means entries");
+            let (_, k) = inner.order.pop_first().expect("bytes > held means entries");
             let e = inner.map.remove(&k).expect("order tracks every entry");
             inner.bytes -= e.bytes;
             removed.push(e);
         }
-        self.settle(&mut inner);
+        self.settle(inner);
+    }
+
+    /// Charges `bytes` of working memory beside the entries until the guard drops, evicting
+    /// the least recently used to make room. When the other holds leave less than `bytes` of
+    /// the budget nothing is charged and the caller goes on, as a value charged more than the
+    /// budget is served and not cached.
+    pub fn hold(&self, bytes: u64) -> Held<'_, K, V> {
+        let mut removed = Vec::new();
+        let mut inner = self.lock();
+        let bytes = if inner.held + bytes <= self.budget {
+            bytes
+        } else {
+            0
+        };
+        inner.held += bytes;
+        inner.bytes += bytes;
+        self.evict(&mut inner, &mut removed);
+        drop(inner);
+        Held { lru: self, bytes }
     }
 
     /// Whether `bytes` more fit beside the cached entries, evicting nothing.
@@ -252,6 +281,21 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
             inner.map.shrink_to(len);
         }
         self.gauge.set(inner.bytes as f64);
+    }
+}
+
+/// Working memory charged to an [`Lru`]'s budget until dropped ([`Lru::hold`]).
+pub struct Held<'a, K: Hash + Eq + Clone, V: HeapBytes> {
+    lru: &'a Lru<K, V>,
+    bytes: u64,
+}
+
+impl<K: Hash + Eq + Clone, V: HeapBytes> Drop for Held<'_, K, V> {
+    fn drop(&mut self) {
+        let mut inner = self.lru.lock();
+        inner.held -= self.bytes;
+        inner.bytes -= self.bytes;
+        self.lru.settle(&mut inner);
     }
 }
 
@@ -334,6 +378,33 @@ mod tests {
         let cached: Vec<u8> = (0..3).filter(|k| lru.lock().map.contains_key(k)).collect();
         assert_eq!(cached, vec![0, 1]);
         assert_eq!(*lru.get(&0).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn held_bytes_evict_entries_until_dropped_and_beyond_the_room_charge_nothing() {
+        let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
+        let lru = Lru::<u8, Vec<u8>>::new(3 * one, metrics::gauge!("lru"));
+        for k in 0..3 {
+            lru.put(k, Arc::new(vec![k]));
+        }
+        let held = lru.hold(2 * one);
+        assert_eq!(lru.bytes(), 3 * one);
+        let cached: Vec<u8> = (0..3).filter(|k| lru.lock().map.contains_key(k)).collect();
+        assert_eq!(cached, vec![2], "the least recently used made room");
+        assert_eq!(
+            lru.hold(2 * one).bytes,
+            0,
+            "only one entry's room is left to hold"
+        );
+        lru.put(3, Arc::new(vec![3]));
+        lru.put(4, Arc::new(vec![4]));
+        assert_eq!(
+            lru.bytes(),
+            3 * one,
+            "entries take only what the hold leaves"
+        );
+        drop(held);
+        assert_eq!(lru.bytes(), one);
     }
 
     #[test]
