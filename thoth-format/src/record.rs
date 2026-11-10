@@ -11,6 +11,7 @@ use crate::limits::{
 };
 use crate::{DocKey, FormatError};
 use half::f16;
+use half::slice::HalfFloatSliceExt;
 
 /// One framed mutation with its Seq. Every record type has a Seq; only a Put's becomes a DocKey.
 #[derive(Debug, Clone, PartialEq)]
@@ -454,35 +455,164 @@ impl LogRecord {
     /// invalid frame is a torn tail or corruption depends on what follows it: see
     /// [`crate::scan_frames`].
     pub fn decode(buf: &[u8]) -> Result<(Self, usize), FormatError> {
-        let mut r = Reader::new(buf);
-        let len_bytes = r.array::<4>()?;
-        let len_crc = r.u32()?;
-        let stored = r.u32()?;
-        let computed = crc32c::crc32c(&len_bytes);
-        if computed != len_crc {
-            return Err(FormatError::BadCrc {
-                stored: len_crc,
-                computed,
-            });
+        let (frame, len) = verified_frame(buf)?;
+        let record = decode_body(frame).map_err(body_error)?;
+        Ok((record, len))
+    }
+}
+
+/// The `tag..body` bytes of the frame at the start of `buf`, both CRCs checked, and the bytes
+/// the frame occupies: [`LogRecord::decode`]'s checks before the content.
+fn verified_frame(buf: &[u8]) -> Result<(&[u8], usize), FormatError> {
+    let mut r = Reader::new(buf);
+    let len_bytes = r.array::<4>()?;
+    let len_crc = r.u32()?;
+    let stored = r.u32()?;
+    let computed = crc32c::crc32c(&len_bytes);
+    if computed != len_crc {
+        return Err(FormatError::BadCrc {
+            stored: len_crc,
+            computed,
+        });
+    }
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(FormatError::RecordTooLarge { len });
+    }
+    let frame = r.bytes(len)?;
+    let computed = crc32c::crc32c(frame);
+    if computed != stored {
+        return Err(FormatError::BadCrc { stored, computed });
+    }
+    Ok((frame, FRAME_HEADER_BYTES + len))
+}
+
+/// After the CRCs pass, a body cut short or too long is `Malformed`.
+fn body_error(e: FormatError) -> FormatError {
+    match e {
+        FormatError::Truncated { .. } => {
+            FormatError::Malformed("frame body shorter than its fields")
         }
-        let len = u32::from_le_bytes(len_bytes) as usize;
-        if len > MAX_FRAME_BYTES {
+        FormatError::TrailingBytes(_) => FormatError::Malformed("trailing bytes in frame body"),
+        other => other,
+    }
+}
+
+/// A Put read in place from its frame, checked as [`LogRecord::decode`] checks it (both CRCs,
+/// then every field, with the same errors), its payload and vector values borrowed, neither
+/// copied nor widened: an exact scan wants one field's vector of every Put (thoth-ng-e6m).
+#[derive(Debug, Clone, Copy)]
+pub struct PutRef<'a> {
+    pub pk: &'a [u8],
+    /// The inline vectors as encoded, each checked.
+    vectors: &'a [u8],
+    pub payload_encoding: PayloadEncoding,
+    pub payload: &'a [u8],
+}
+
+/// One inline vector of a [`PutRef`], its values as stored.
+#[derive(Debug, Clone, Copy)]
+pub struct VectorRef<'a> {
+    pub field_id: u16,
+    pub rows: u32,
+    pub dims: u32,
+    values: &'a [u8],
+}
+
+impl<'a> VectorRef<'a> {
+    /// Its `rows × dims` values, row-major, widened from f16 as [`InlineVector::row`] gives them,
+    /// into `out` (cleared first).
+    pub fn widen_into(&self, out: &mut Vec<f32>) {
+        // Through an aligned buffer, so `half` widens 4 lanes at a time: one by one cost about
+        // 0.3 ns a value, as much as the frame's CRC for 1024 dims (thoth-ng-e6m).
+        let mut h = [f16::ZERO; 256];
+        let bits = self.values.as_chunks::<F16_BYTES>().0;
+        out.clear();
+        out.resize(bits.len(), 0.0);
+        for (bits, out) in bits.chunks(h.len()).zip(out.chunks_mut(h.len())) {
+            let h = &mut h[..bits.len()];
+            h.iter_mut()
+                .zip(bits)
+                .for_each(|(h, b)| *h = f16::from_le_bytes(*b));
+            h.convert_to_f32_slice(out);
+        }
+    }
+}
+
+impl<'a> PutRef<'a> {
+    /// The frame at the start of `buf` with its Seq if it is a Put; `None` if it is a valid
+    /// frame of another record ([`LogRecord::decode`] gives that record or its error).
+    pub fn decode(buf: &'a [u8]) -> Result<Option<(u64, Self)>, FormatError> {
+        let (frame, _) = verified_frame(buf)?;
+        if frame.first() != Some(&tag::PUT) {
+            return Ok(None);
+        }
+        let read = || {
+            let mut r = Reader::new(&frame[1..]);
+            let seq = r.u64()?;
+            let put = Self::read(&mut r)?;
+            r.finish()?;
+            Ok((seq, put))
+        };
+        read().map(Some).map_err(body_error)
+    }
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, FormatError> {
+        let len = r.u16()? as usize;
+        let pk = r.bytes(len)?;
+        check_pk(pk.len())?;
+        let count = r.u8()? as usize;
+        if count > MAX_VECTOR_FIELDS_PER_RECORD {
+            return Err(FormatError::TooManyVectors { count });
+        }
+        let (start, mut value_bytes) = (r.rest(), 0);
+        for _ in 0..count {
+            value_bytes += read_vector(r)?.values.len();
+        }
+        let vectors = &start[..start.len() - r.remaining()];
+        let payload_encoding = match r.u8()? {
+            1 => PayloadEncoding::Cbor,
+            other => return Err(FormatError::UnknownPayloadEncoding(other)),
+        };
+        let len = r.u32()? as usize;
+        let payload = r.bytes(len)?;
+        let len = payload.len() + value_bytes;
+        if len > MAX_RECORD_BYTES {
             return Err(FormatError::RecordTooLarge { len });
         }
-        let frame = r.bytes(len)?;
-        let computed = crc32c::crc32c(frame);
-        if computed != stored {
-            return Err(FormatError::BadCrc { stored, computed });
-        }
-        let record = decode_body(frame).map_err(|e| match e {
-            FormatError::Truncated { .. } => {
-                FormatError::Malformed("frame body shorter than its fields")
-            }
-            FormatError::TrailingBytes(_) => FormatError::Malformed("trailing bytes in frame body"),
-            other => other,
-        })?;
-        Ok((record, FRAME_HEADER_BYTES + len))
+        Ok(Self {
+            pk,
+            vectors,
+            payload_encoding,
+            payload,
+        })
     }
+
+    /// Its inline vectors, in record order.
+    pub fn vectors(&self) -> impl Iterator<Item = VectorRef<'a>> {
+        let mut r = Reader::new(self.vectors);
+        // Checked by `read`: only the end stops it.
+        std::iter::from_fn(move || read_vector(&mut r).ok())
+    }
+}
+
+/// `field_id u16 | element u8 | rows u32 | dims u32 | values`, element and shape checked.
+fn read_vector<'a>(r: &mut Reader<'a>) -> Result<VectorRef<'a>, FormatError> {
+    let field_id = r.u16()?;
+    let element = r.u8()?;
+    if element != ELEMENT_F16 {
+        return Err(FormatError::UnknownVectorElement(element));
+    }
+    let (rows, dims) = (r.u32()?, r.u32()?);
+    // Both bounded before sizing the read: at most 512 × 16,384 values.
+    check_vector_shape(rows as usize, dims as usize)?;
+    let values = r.bytes(rows as usize * dims as usize * F16_BYTES)?;
+    Ok(VectorRef {
+        field_id,
+        rows,
+        dims,
+        values,
+    })
 }
 
 /// Rewrites the Seq of one encoded frame (as written by [`LogRecord::encode`]) and its body CRC,
@@ -581,51 +711,21 @@ fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
 }
 
 fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {
-    let pk = read_short_bytes(r)?;
-    check_pk(pk.len())?;
-    let count = r.u8()? as usize;
-    if count > MAX_VECTOR_FIELDS_PER_RECORD {
-        return Err(FormatError::TooManyVectors { count });
-    }
-    let mut vectors = Vec::with_capacity(count);
-    for _ in 0..count {
-        let field_id = r.u16()?;
-        let element = r.u8()?;
-        if element != ELEMENT_F16 {
-            return Err(FormatError::UnknownVectorElement(element));
-        }
-        let (rows, dims) = (r.u32()?, r.u32()?);
-        // Both bounded before sizing the read: at most 512 × 16,384 values.
-        check_vector_shape(rows as usize, dims as usize)?;
-        let raw = r.bytes(rows as usize * dims as usize * F16_BYTES)?;
-        let values = raw
-            .as_chunks::<F16_BYTES>()
-            .0
-            .iter()
-            .map(|c| f16::from_le_bytes(*c).to_f32())
-            .collect();
-        vectors.push(InlineVector {
-            field_id,
-            rows,
-            dims,
+    let p = PutRef::read(r)?;
+    let vectors = p.vectors().map(|v| {
+        let mut values = Vec::new();
+        v.widen_into(&mut values);
+        InlineVector {
+            field_id: v.field_id,
+            rows: v.rows,
+            dims: v.dims,
             values,
-        });
-    }
-    let payload_encoding = match r.u8()? {
-        1 => PayloadEncoding::Cbor,
-        other => return Err(FormatError::UnknownPayloadEncoding(other)),
-    };
-    let payload = read_long_bytes(r)?;
-    let put = Put {
-        pk,
-        vectors,
-        payload_encoding,
-        payload,
-    };
-    if put.record_bytes() > MAX_RECORD_BYTES {
-        return Err(FormatError::RecordTooLarge {
-            len: put.record_bytes(),
-        });
-    }
-    Ok(put)
+        }
+    });
+    Ok(Put {
+        pk: p.pk.to_vec(),
+        vectors: vectors.collect(),
+        payload_encoding: p.payload_encoding,
+        payload: p.payload.to_vec(),
+    })
 }
