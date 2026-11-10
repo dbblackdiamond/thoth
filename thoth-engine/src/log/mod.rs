@@ -320,10 +320,11 @@ impl Shared {
     }
 
     /// Deletes the files no live root reaches (`ManifestStore::gc`), then frees the resident
-    /// IVF lists of files the committed manifest no longer names (P6): a merged-away or
-    /// rebuilt Segment's lists leave the pool with the GC that removes them.
+    /// IVF lists and closes the index file handles of files the committed manifest no longer
+    /// names (P6): a merged-away or rebuilt Segment's lists leave the pool, and its handles
+    /// close, with the GC that removes them, even one that failed part way.
     pub(crate) fn gc(&self) -> Result<GcReport, ManifestError> {
-        let report = self.manifests.gc()?;
+        let report = self.manifests.gc();
         if let Some(m) = self.manifests.current() {
             let live: std::collections::HashSet<&str> = m
                 .segments
@@ -333,9 +334,9 @@ impl Shared {
                 .collect();
             self.engine
                 .caches
-                .release_lists(self.cache_tag, |f| live.contains(f));
+                .release_files(self.cache_tag, |f| live.contains(f));
         }
-        Ok(report)
+        report
     }
 
     /// The install lock of vector Index definition `definition_id` on this Shard.

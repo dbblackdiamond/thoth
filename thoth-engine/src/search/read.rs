@@ -4,6 +4,7 @@
 use super::SearchError;
 use crate::fs::{Fs, FsError, FsFile};
 use crate::log::cache::{allocated, HeapBytes, Lru};
+use crate::log::read::Caches;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thoth_format::{
@@ -128,7 +129,9 @@ pub(crate) struct Expected {
 
 /// One open index file.
 pub(crate) struct IndexFile {
-    file: Box<dyn FsFile>,
+    /// From the Engine's index handle cache (P6): kept open across queries until evicted, the
+    /// Shard closes, or GC finds the committed manifest no longer names the file.
+    file: Arc<Box<dyn FsFile>>,
     path: PathBuf,
     rel: String,
     /// The Shard's tag in the lexicon cache.
@@ -142,14 +145,19 @@ impl IndexFile {
         root_dir: &Path,
         rel: &str,
         expected: &Expected,
-        cache: &LexiconCache,
+        caches: &Caches,
         tag: u64,
     ) -> Result<Self, SearchError> {
         let path = root_dir.join(rel);
-        let file = fs.open(&path)?;
-        let root = cache.get_or_load(&(tag, rel.to_owned(), ROOT), || {
-            load_root(&*file, &path, expected).map(|part| cached(part, rel))
+        // Published index files never change (B7); GC closes the handles of dropped ones (P6).
+        let file = (caches.index_handles).get_or_load(&(tag, rel.to_owned()), || {
+            Ok::<_, SearchError>(fs.open(&path)?)
         })?;
+        let root = caches
+            .lexicons
+            .get_or_load(&(tag, rel.to_owned(), ROOT), || {
+                load_root(&**file, &path, expected).map(|part| cached(part, rel))
+            })?;
         Ok(Self {
             file,
             path,
