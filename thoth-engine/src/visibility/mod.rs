@@ -16,7 +16,9 @@
 //!   filter indexes answer for the Segments up to the job's snapshot cut S, and every Put's
 //!   payload above them (a lagging Deriver, or no filter index at all), so indexing never
 //!   stalls a job. It keeps each match at or below S that is not dead now (ADR-0006) and
-//!   appends the next `DeleteDocKeys` chunk, or `DeleteJobDone`.
+//!   appends the next `DeleteDocKeys` chunk, or its last one with `DeleteJobDone` in one Batch.
+//!   Dropping the Shard interrupts a resolve before it appends anything; the reopened Shard
+//!   resumes the job from its applied chunks.
 //!
 //! Each step stages and syncs its run files, publishes the generation, then applies the `vis`
 //! keyspace with the Seq it reached. On open a keyspace behind the manifest replays forward
@@ -61,6 +63,9 @@ pub enum VisibilityError {
     Job { job_id: u64, reason: String },
     #[error("the worker belongs to another Shard")]
     OtherShard,
+    /// The Shard is closing: the step stopped before appending or publishing anything.
+    #[error("the Shard is closing")]
+    Interrupted,
 }
 
 impl VisibilityError {
@@ -103,9 +108,11 @@ pub enum VisibilityStep {
         job_id: u64,
         keys: usize,
     },
-    /// Appended the job's `DeleteJobDone`; the next step activates it.
+    /// Appended the job's `DeleteJobDone`, after its last chunk of `keys` keys (none if the
+    /// chunk before was its last) in the same Batch; the next step activates it.
     Resolving {
         job_id: u64,
+        keys: usize,
     },
     /// Appended an aborting `DeleteJobDone`: the job's predicate cannot be read any more, so
     /// the next step drops its chunks unseen and the jobs after it proceed.
@@ -518,16 +525,24 @@ impl VisibilityWorker {
 
     /// Consumes the log, or consolidates, or resolves a Delete job, or reports idle.
     pub fn step(&mut self, shard: &Shard) -> Result<VisibilityStep, VisibilityError> {
-        self.step_on(&shard.handle())
+        self.step_on(&shard.handle(), &|| false)
     }
 
     /// [`Self::step`], in turn with the Shard's other workers.
-    fn step_on(&mut self, h: &ShardHandle) -> Result<VisibilityStep, VisibilityError> {
+    fn step_on(
+        &mut self,
+        h: &ShardHandle,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<VisibilityStep, VisibilityError> {
         let _turn = lock(&h.shared.visibility_turn);
-        self.step_in_turn(h)
+        self.step_in_turn(h, stopped)
     }
 
-    fn step_in_turn(&mut self, h: &ShardHandle) -> Result<VisibilityStep, VisibilityError> {
+    fn step_in_turn(
+        &mut self,
+        h: &ShardHandle,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<VisibilityStep, VisibilityError> {
         let shared = &*h.shared;
         if !Arc::ptr_eq(&shared.manifests, &self.store) {
             return Err(VisibilityError::OtherShard);
@@ -552,7 +567,7 @@ impl VisibilityWorker {
             // between apply steps, else every job waits for ingest to stop (ADR-0007).
             if let Some(job) = m.visibility.pending_jobs.first() {
                 if self.appended <= from {
-                    match self.resolve(h, m, job)? {
+                    match self.resolve(h, m, job, stopped)? {
                         VisibilityStep::Waiting { .. } => self.job_waited = true,
                         step => return Ok(step),
                     }
@@ -578,7 +593,7 @@ impl VisibilityWorker {
         }
         match m.visibility.pending_jobs.first() {
             Some(job) => {
-                let step = self.resolve(h, m, job)?;
+                let step = self.resolve(h, m, job, stopped)?;
                 self.job_waited = matches!(step, VisibilityStep::Waiting { .. });
                 Ok(step)
             }
@@ -849,6 +864,7 @@ impl VisibilityWorker {
         h: &ShardHandle,
         m: &crate::manifest::Manifest,
         job: &PendingJob,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<VisibilityStep, VisibilityError> {
         let shared = &*h.shared;
         let fail = |reason: String| VisibilityError::Job {
@@ -913,6 +929,9 @@ impl VisibilityWorker {
                     if key.put_seq <= after {
                         continue;
                     }
+                    if stopped() {
+                        return Err(VisibilityError::Interrupted);
+                    }
                     // Its pk lets the writer retire it (ds2.39); a Put compaction dropped is
                     // dead already, and has nothing to retire.
                     let pk = shared
@@ -938,55 +957,58 @@ impl VisibilityWorker {
         if keys.len() < limit && uncovered && !wait {
             // The Seqs no Segment covers, with no filter index to wait for or a Deriver that
             // stopped advancing: every Put's payload, in order, never past the cut.
-            shared.replay(
+            let mut interrupted = false;
+            shared.replay_while(
                 indexed_to.max(after) + 1,
                 cut,
                 |_| false,
                 |r| {
-                    if r.seq > cut || keys.len() >= limit {
-                        return;
-                    }
                     if let RecordBody::Put(p) = &r.body {
                         if put_matches(&filter, p) {
                             keys.push((self.key(r.seq), p.pk.clone()));
                         }
                     }
+                    interrupted = stopped();
+                    keys.len() < limit && !interrupted
                 },
             )?;
+            if interrupted {
+                return Err(VisibilityError::Interrupted);
+            }
         }
-        let (op, body, step) = if keys.is_empty() {
-            (
-                format!("delete-job-{}-done", job.job_id),
-                RecordBody::DeleteJobDone(DeleteJobDone {
-                    job_id: job.job_id,
-                    resolved_count: job.resolved,
-                    outcome_digest: job
-                        .digest
-                        .clone()
-                        .try_into()
-                        .map_err(|_| fail("digest of other length".into()))?,
-                }),
-                VisibilityStep::Resolving { job_id: job.job_id },
-            )
-        } else {
-            let n = keys.len();
+        // Every match is read: the job's last chunk and its DeleteJobDone go in one Batch, so
+        // the job costs one apply step less (z90).
+        let (n, last) = (keys.len(), keys.len() < limit && !wait);
+        let (mut end, mut records) = (job.clone(), Vec::new());
+        let mut op = format!("delete-job-{}-done", job.job_id);
+        if n > 0 {
+            op = format!("delete-job-{}-chunk-{}", job.job_id, job.chunks);
             let (doc_keys, pks) = keys.into_iter().unzip();
-            (
-                format!("delete-job-{}-chunk-{}", job.job_id, job.chunks),
-                RecordBody::DeleteDocKeys(DeleteDocKeys {
-                    job_id: job.job_id,
-                    chunk_id: job.chunks,
-                    doc_keys,
-                    pks,
-                }),
-                VisibilityStep::Resolved {
-                    job_id: job.job_id,
-                    keys: n,
-                },
-            )
-        };
-        self.appended = block_on(h.append_engine_batch(&op, vec![body]))?.last_seq;
-        Ok(step)
+            let chunk = DeleteDocKeys {
+                job_id: job.job_id,
+                chunk_id: job.chunks,
+                doc_keys,
+                pks,
+            };
+            absorb(&mut end, &chunk);
+            records.push(RecordBody::DeleteDocKeys(chunk));
+        }
+        if last {
+            records.push(RecordBody::DeleteJobDone(DeleteJobDone {
+                job_id: job.job_id,
+                resolved_count: end.resolved,
+                outcome_digest: end
+                    .digest
+                    .try_into()
+                    .map_err(|_| fail("digest of other length".into()))?,
+            }));
+        }
+        self.appended = block_on(h.append_engine_batch(&op, records))?.last_seq;
+        let job_id = job.job_id;
+        Ok(match last {
+            true => VisibilityStep::Resolving { job_id, keys: n },
+            false => VisibilityStep::Resolved { job_id, keys: n },
+        })
     }
 }
 
@@ -1017,7 +1039,7 @@ pub(crate) fn background(
     failures: &::metrics::Counter,
 ) {
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::mpsc::RecvTimeoutError;
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     use std::time::{Duration, Instant};
     let (interval, apply_interval) = (config.visibility.interval, config.visibility.apply_interval);
     let step_records = u64::from(config.visibility.step_records);
@@ -1038,7 +1060,9 @@ pub(crate) fn background(
                     worker.insert(VisibilityWorker::open(h, Some(searcher), config.clone())?)
                 }
             };
-            w.step_on(h)
+            w.step_on(h, &|| {
+                matches!(stop.try_recv(), Err(TryRecvError::Disconnected))
+            })
         }));
         let what = match step {
             Ok(Ok(step)) => {
@@ -1060,6 +1084,7 @@ pub(crate) fn background(
                 };
                 continue;
             }
+            Ok(Err(VisibilityError::Interrupted)) => return,
             Ok(Err(error)) if error.needs_reopened_shard() => {
                 failures.increment(1);
                 tracing::error!(%error, "the visibility worker stopped; reopen the Shard");

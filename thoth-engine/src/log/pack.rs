@@ -412,7 +412,20 @@ pub(crate) fn read_pack(
     path: &Path,
     mut visit: impl FnMut(&LogRecord),
 ) -> Result<(), LogError> {
+    read_pack_while(fs, path, |r| {
+        visit(r);
+        true
+    })
+}
+
+/// [`read_pack`] until `visit` returns false; the rest of that block is read, not visited.
+pub(crate) fn read_pack_while(
+    fs: &dyn Fs,
+    path: &Path,
+    mut visit: impl FnMut(&LogRecord) -> bool,
+) -> Result<(), LogError> {
     let mut blocks = PackBlocks::open(fs, path)?;
+    let mut more = true;
     let mut records = 0u64;
     let mut advised = blocks.pos;
     loop {
@@ -430,7 +443,7 @@ pub(crate) fn read_pack(
         let raw = blocks.read(&block)?;
         let scan = scan_frames(&raw, |_, record| {
             records += 1;
-            visit(&record);
+            more = more && visit(&record);
         });
         if scan.tail != Tail::Clean {
             return Err(corrupt(
@@ -438,6 +451,9 @@ pub(crate) fn read_pack(
                 pos,
                 FormatError::Malformed("invalid frame inside a verified block"),
             ));
+        }
+        if !more {
+            return Ok(());
         }
     }
     if records != blocks.footer.record_count {
