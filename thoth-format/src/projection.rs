@@ -386,6 +386,37 @@ impl FieldProjection {
             .then(|| self.row(self.present.rank(offset) as usize - 1))
     }
 
+    /// The put_seqs holding a row, read in place from a file of `file_len` bytes: the header,
+    /// the fixed body and the presence bitmap only. The body's CRC covers the whole body, so
+    /// these bytes are unverified: for counting rows, never for serving them.
+    pub fn put_seqs<E>(
+        file_len: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    ) -> Result<impl Iterator<Item = u64>, RowError<E>> {
+        let mut head = [0u8; FileHeader::LEN + BODY_FIXED];
+        if file_len < head.len() as u64 {
+            return Err(FormatError::Truncated {
+                needed: head.len(),
+                available: file_len as usize,
+            }
+            .into());
+        }
+        read(0, &mut head).map_err(RowError::Read)?;
+        check_derived_header(&FileHeader::decode(&head, FileKind::FieldProjection)?)?;
+        let mut r = Reader::new(&head[FileHeader::LEN + 12..]);
+        let first_put_seq = r.u64()?;
+        let present_len = u64::from(Reader::new(&head[head.len() - 4..]).u32()?);
+        if head.len() as u64 + present_len > file_len {
+            return Err(FormatError::Malformed("presence bitmap past the file's end").into());
+        }
+        let mut present = vec![0u8; present_len as usize];
+        read(head.len() as u64, &mut present).map_err(RowError::Read)?;
+        let present = read_bitmap(&mut Reader::new(&present), present.len())?;
+        Ok(present
+            .into_iter()
+            .map(move |o| first_put_seq + u64::from(o)))
+    }
+
     /// Every row as `(put_seq, value)`, in put_seq order.
     pub fn iter(&self) -> impl Iterator<Item = (u64, Projected<'_>)> + '_ {
         self.present

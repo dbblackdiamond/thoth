@@ -1501,8 +1501,11 @@ impl Deriver {
     /// canonical compaction changes nothing for it. A Revision compaction dropped is fed as
     /// holding nothing, as the Pack path feeds it: it is looked for in the Packs only when the
     /// visibility generation excludes it, since compaction drops only what it excludes (a
-    /// dropped one whose exclusion is still deferred is visible, and fed as projected). An
-    /// invalid field row (the key twice) holds nothing, as for every definition.
+    /// dropped one whose exclusion is still deferred is visible, and fed as projected). A
+    /// compacted chunk (CC9) lacks only rows of Revisions the generation excludes, as a
+    /// merge's Rowset does, so every live Seq still finds its row, and a dead one is fed as
+    /// holding nothing, which no search shows. An invalid field row (the key twice) holds nothing, as for every
+    /// definition.
     fn read_projected(
         &self,
         shared: &Shared,
