@@ -8,6 +8,11 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 
+/// Most bytes reading one block holds: its stored and raw bytes, each at most
+/// `BLOCK_TARGET_MAX_BYTES`, because a larger block holds one raw frame that readers stream
+/// (F11). The floor of every pool that reads blocks.
+pub const BLOCK_READ_BYTES: u64 = 2 * limits::BLOCK_TARGET_MAX_BYTES as u64;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("config does not parse: {0}")]
@@ -672,6 +677,11 @@ impl EngineConfig {
             .fold(0, u64::saturating_add)
     }
 
+    /// Least `memory.compaction_bytes`: a run's Pack builder buffers plus one block read.
+    pub fn compaction_floor_bytes(&self) -> u64 {
+        crate::log::pack::PackBuilder::working_bytes(&self.pack) + BLOCK_READ_BYTES
+    }
+
     pub fn to_yaml(&self) -> String {
         serde_yaml_ng::to_string(self).expect("EngineConfig always serializes")
     }
@@ -950,21 +960,27 @@ impl EngineConfig {
                 )
             },
         )?;
-        for (value, field) in [
-            (mem.ingest_bytes, "memory.ingest_bytes"),
-            (mem.block_cache_bytes, "memory.block_cache_bytes"),
+        // A block over the target max is one raw frame that readers stream (F11), so these
+        // pools hold one block read, not a maximal record.
+        for (value, floor, field) in [
+            (
+                mem.block_cache_bytes,
+                BLOCK_READ_BYTES,
+                "memory.block_cache_bytes",
+            ),
             (
                 mem.index_build_worker_bytes,
+                BLOCK_READ_BYTES,
                 "memory.index_build_worker_bytes",
             ),
-            (mem.compaction_bytes, "memory.compaction_bytes"),
+            (
+                mem.compaction_bytes,
+                self.compaction_floor_bytes(),
+                "memory.compaction_bytes",
+            ),
         ] {
-            // shortcut: these pools hold a whole block; lift the floor once readers stream blocks.
-            require(value >= limits::MAX_BLOCK_BYTES as u64, field, || {
-                format!(
-                    "must hold the largest block of {} bytes",
-                    limits::MAX_BLOCK_BYTES
-                )
+            require(value >= floor, field, || {
+                format!("must hold the Pack builder's buffers (if any) and one block read: {floor} bytes")
             })?;
         }
         let proj = &self.projection;

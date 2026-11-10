@@ -866,7 +866,7 @@ fn compacting_one_shard_evicts_only_its_own_packs() {
     read_all(&b, &model_b);
 }
 
-/// 1 MiB blocks in Packs of about 8 MiB under the smallest block cache allowed, which `n` per
+/// 1 MiB blocks in Packs of about 8 MiB under a block cache of about 64 MiB, which `n` per
 /// Shard over three Shards outgrow.
 fn big_block_config() -> EngineConfig {
     let mut config = small_config();

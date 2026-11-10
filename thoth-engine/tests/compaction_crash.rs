@@ -39,13 +39,16 @@ fn gets(shard: &Shard) -> Gets {
 }
 
 /// Four rounds of rewrites with deletes, then a flushed PK directory: every Pack is eligible.
+/// Two Puts are over the 256 KiB format block target max (F11), so compaction streams one it
+/// drops (round 0's pk-2) and one it keeps (round 3's pk-1).
 /// With `empty_active`, an age seal first empties the active log, so the id reservation rotates
 /// it instead of sealing.
 fn setup(h: &Harness, fs: Arc<dyn Fs>, empty_active: bool) -> (Shard, Vec<PackInfo>, Gets) {
     let shard = h.open(fs);
     for r in 0..4 {
         for k in 0..KEYS {
-            let payload = format!("round {r} key {k} ").repeat(20);
+            let oversized = (r, k) == (0, 2) || (r, k) == (3, 1);
+            let payload = format!("round {r} key {k} ").repeat(if oversized { 20_000 } else { 20 });
             let pk = format!("pk-{k}");
             append(
                 &shard,

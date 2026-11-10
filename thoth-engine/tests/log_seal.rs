@@ -515,7 +515,7 @@ fn a_seal_that_fails_after_swapping_the_active_log_leaves_replay_consistent() {
 }
 
 #[test]
-fn sealing_an_oversized_record_holds_it_once() {
+fn sealing_an_oversized_record_streams_it_through_block_sized_buffers() {
     let config = seal_config(BlockCodec::Lz4);
     let block_max = config.pack.block_target_max_bytes as f64;
     let h = harness_with(config);
@@ -531,11 +531,11 @@ fn sealing_an_oversized_record_holds_it_once() {
             &[("shard", &IDENTITY.label())],
         )
         .unwrap();
-    // One copy of the frame (record plus framing) and at most two block-sized buffers.
-    assert!(peak >= record as f64, "the frame itself is counted: {peak}");
+    // The frame is checked a read chunk at a time (F11, L4), never held whole.
+    assert!(peak > 0.0);
     assert!(
-        peak <= record as f64 + 64.0 + 2.0 * block_max,
-        "held twice: {peak}"
+        peak <= 2.0 * block_max,
+        "held more than block-sized buffers: {peak}"
     );
     assert_eq!(
         snap.pool_bytes(thoth_engine::config::Pool::Compaction),

@@ -5,7 +5,7 @@ use thoth_engine::config::{ConfigError, EngineConfig};
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
-const MAX_BLOCK: u64 = thoth_format::limits::MAX_BLOCK_BYTES as u64;
+use thoth_engine::config::BLOCK_READ_BYTES;
 
 #[test]
 fn defaults_match_the_spec_and_beads() {
@@ -29,18 +29,46 @@ fn defaults_match_the_spec_and_beads() {
     assert_eq!(c.search.freshness_target, Duration::from_secs(30));
     assert_eq!(c.search.freshness_resume, Duration::from_secs(10));
     assert_eq!(c.memory.engine_budget_bytes, GIB + 512 * MIB);
-    for pool in [
-        c.memory.ingest_bytes,
-        c.memory.block_cache_bytes,
-        c.memory.index_build_worker_bytes,
-        c.memory.compaction_bytes,
-    ] {
-        assert!(
-            pool >= MAX_BLOCK,
-            "pools that read whole blocks hold the largest block"
-        );
-    }
+    assert!(
+        c.memory.ingest_bytes >= 64 * MIB,
+        "ingest holds a maximal batch"
+    );
     c.validate().unwrap();
+}
+
+#[test]
+fn pools_that_read_blocks_need_one_block_read_not_a_maximal_record() {
+    // Blocks over the 256 KiB target max hold one raw frame that readers stream (F11), so a
+    // reading pool needs one block's stored and raw bytes. Ingest still holds a maximal batch.
+    assert_eq!(BLOCK_READ_BYTES, 512 * KIB);
+    let mut c = EngineConfig::default();
+    c.memory.ingest_bytes = 64 * MIB;
+    c.memory.block_cache_bytes = BLOCK_READ_BYTES;
+    c.memory.index_build_worker_bytes = BLOCK_READ_BYTES;
+    // Twice a Projection chunk must fit an index-build worker (a separate floor).
+    c.projection.chunk_bytes = BLOCK_READ_BYTES / 2;
+    c.memory.compaction_bytes = c.compaction_floor_bytes();
+    assert!(
+        c.compaction_floor_bytes() < 2 * MIB,
+        "{}",
+        c.compaction_floor_bytes()
+    );
+    c.validate().unwrap();
+    // At three index workers these floors were about 386 MiB (each pool >= MAX_BLOCK_BYTES).
+    assert_eq!(c.memory.index_build_workers, 3);
+    let floors = c.memory.ingest_bytes
+        + c.memory.block_cache_bytes
+        + 3 * c.memory.index_build_worker_bytes
+        + c.memory.compaction_bytes;
+    assert!(floors < 68 * MIB, "the floors need {floors} bytes");
+    for codec in [
+        thoth_engine::config::BlockCodec::None,
+        thoth_engine::config::BlockCodec::Zstd,
+    ] {
+        c.pack.block_codec = codec;
+        c.memory.compaction_bytes = c.compaction_floor_bytes();
+        c.validate().unwrap();
+    }
 }
 
 #[test]
@@ -241,17 +269,14 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("memory.ingest_bytes", |c| {
             c.memory.ingest_bytes = 64 * MIB - 1
         }),
-        ("memory.ingest_bytes", |c| {
-            c.memory.ingest_bytes = MAX_BLOCK - 1
-        }),
         ("memory.block_cache_bytes", |c| {
-            c.memory.block_cache_bytes = MAX_BLOCK - 1
+            c.memory.block_cache_bytes = BLOCK_READ_BYTES - 1
         }),
         ("memory.index_build_worker_bytes", |c| {
-            c.memory.index_build_worker_bytes = MAX_BLOCK - 1
+            c.memory.index_build_worker_bytes = BLOCK_READ_BYTES - 1
         }),
         ("memory.compaction_bytes", |c| {
-            c.memory.compaction_bytes = MAX_BLOCK - 1
+            c.memory.compaction_bytes = c.compaction_floor_bytes() - 1
         }),
         ("memory.memtable_bytes", |c| c.memory.memtable_bytes = 0),
         ("memory.op_cache_bytes", |c| c.memory.op_cache_bytes = 0),
