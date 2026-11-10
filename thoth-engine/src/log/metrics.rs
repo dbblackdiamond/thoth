@@ -65,11 +65,15 @@ pub mod names {
     /// oldest committed Seq above `min(segment_coverage, visibility_seq)`, seconds (gauge, per
     /// `shard`).
     pub const INGEST_COVERAGE_LAG_SECONDS: &str = "thoth_ingest_coverage_lag_seconds";
-    /// 1 while the Shard's appends are rate limited to its derive rate (gauge, per `shard`).
+    /// 1 while the Shard's appends are rate limited to a cap (gauge, per `shard`).
     pub const INGEST_THROTTLED: &str = "thoth_ingest_throttled";
-    /// The fraction of the derive rate a throttled Shard admits, up to 1.5 while it steps up
-    /// after the lag fell, 1 when not throttled (gauge, per `shard`).
+    /// A throttled Shard's cap over its capacity estimate, unbounded while the cap rises after
+    /// the lag fell, 1 when not throttled (gauge, per `shard`).
     pub const INGEST_THROTTLE_FACTOR: &str = "thoth_ingest_throttle_factor";
+    /// The capacity estimate the cap is a fraction of: the Shard's derive rate last measured
+    /// with its lag at or above `search.freshness_resume`, Seqs per second; 0 until measured
+    /// (gauge, per `shard`).
+    pub const INGEST_CAPACITY: &str = "thoth_ingest_capacity_seqs_per_second";
     /// Time the Shard's appends were rate limited, milliseconds (counter, per `shard`).
     pub const INGEST_THROTTLED_MILLIS: &str = "thoth_ingest_throttled_millis_total";
     /// Duration of each `get`, seconds (histogram).
@@ -110,15 +114,16 @@ pub(crate) struct LogMetrics {
     pub memtable_pool: Gauge,
     pub ops_sweep_batch: Histogram,
     /// [`names::INGEST_LAG_SECONDS`], [`names::INGEST_THROTTLED`],
-    /// [`names::INGEST_THROTTLE_FACTOR`] and [`names::INGEST_COVERAGE_LAG_SECONDS`], set through
+    /// [`names::INGEST_THROTTLE_FACTOR`], [`names::INGEST_COVERAGE_LAG_SECONDS`] and
+    /// [`names::INGEST_CAPACITY`], set through
     /// `Shared`'s throttle.
-    pub throttle: [Gauge; 4],
+    pub throttle: [Gauge; 5],
     pub throttled_millis: Counter,
 }
 
 impl LogMetrics {
     /// The gauges labeled with this Shard, which its close zeroes.
-    pub fn shard_gauges(&self) -> [Gauge; 12] {
+    pub fn shard_gauges(&self) -> [Gauge; 13] {
         [
             self.active_bytes.clone(),
             self.seal_peak.clone(),
@@ -132,6 +137,7 @@ impl LogMetrics {
             self.throttle[1].clone(),
             self.throttle[2].clone(),
             self.throttle[3].clone(),
+            self.throttle[4].clone(),
         ]
     }
 
@@ -167,6 +173,7 @@ impl LogMetrics {
                 metrics::gauge!(INGEST_THROTTLED, "shard" => shard.clone()),
                 metrics::gauge!(INGEST_THROTTLE_FACTOR, "shard" => shard.clone()),
                 metrics::gauge!(INGEST_COVERAGE_LAG_SECONDS, "shard" => shard.clone()),
+                metrics::gauge!(INGEST_CAPACITY, "shard" => shard.clone()),
             ],
             throttled_millis: metrics::counter!(INGEST_THROTTLED_MILLIS, "shard" => shard),
         }

@@ -1644,10 +1644,11 @@ fn csv_header() -> String {
 const SEARCH_KINDS: [&str; 4] = ["text", "vector", "hybrid", "filter"];
 
 /// The ingest throttle over every Shard (ADR-0007): the largest lag, the Shards throttled, the
-/// lowest factor (1 unthrottled) and the total throttled time; then what the lag waits on: the
-/// largest coverage lag (Segments and visibility, no Delete jobs), the Delete jobs pending and
-/// the largest visibility lag in Seqs.
-const THROTTLE_COLUMNS: [&str; 7] = [
+/// lowest factor among the throttled Shards (1 when none is; above 1 while a cap rises) and the
+/// total throttled time; then what the lag waits on: the largest coverage lag (Segments and
+/// visibility, no Delete jobs), the Delete jobs pending and the largest visibility lag in Seqs;
+/// and the capacity estimates summed.
+const THROTTLE_COLUMNS: [&str; 8] = [
     "ingest_lag_max_s",
     "ingest_throttled_shards",
     "ingest_throttle_factor_min",
@@ -1655,12 +1656,13 @@ const THROTTLE_COLUMNS: [&str; 7] = [
     "ingest_coverage_lag_max_s",
     "delete_jobs_pending",
     "visibility_lag_seqs_max",
+    "ingest_capacity_seqs_per_s",
 ];
 
 /// [`THROTTLE_COLUMNS`] from `snap`, for Shards `1..=shards` as `run` opens them.
-fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 7] {
-    let (mut lag, mut throttled, mut factor, mut millis) = (0f64, 0f64, 1f64, 0u64);
-    let (mut coverage, mut jobs, mut visibility) = (0f64, 0f64, 0f64);
+fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 8] {
+    let (mut lag, mut throttled, mut factor, mut millis) = (0f64, 0f64, f64::INFINITY, 0u64);
+    let (mut coverage, mut jobs, mut visibility, mut capacity) = (0f64, 0f64, 0f64, 0f64);
     for shard_id in 1..=shards {
         let label = ShardIdentity {
             tenant_id: 1,
@@ -1674,10 +1676,12 @@ fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 7] {
         coverage = coverage.max(gauge(metric_names::INGEST_COVERAGE_LAG_SECONDS));
         jobs += gauge(metric_names::DELETE_JOBS_PENDING);
         visibility = visibility.max(gauge(metric_names::VISIBILITY_LAG));
-        throttled += gauge(metric_names::INGEST_THROTTLED);
-        // Before the Shard opens (tick 0) there is no gauge: unthrottled.
-        let f = snap.gauge(metric_names::INGEST_THROTTLE_FACTOR, &labels);
-        factor = factor.min(f.unwrap_or(1.0));
+        capacity += gauge(metric_names::INGEST_CAPACITY);
+        // Over the throttled Shards alone: an unthrottled one's 1 would hide a rising cap's > 1.
+        if gauge(metric_names::INGEST_THROTTLED) == 1.0 {
+            throttled += 1.0;
+            factor = factor.min(gauge(metric_names::INGEST_THROTTLE_FACTOR));
+        }
         millis += snap
             .counter(metric_names::INGEST_THROTTLED_MILLIS, &labels)
             .unwrap_or(0);
@@ -1685,11 +1689,12 @@ fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 7] {
     [
         lag.to_string(),
         throttled.to_string(),
-        factor.to_string(),
+        if throttled > 0.0 { factor } else { 1.0 }.to_string(),
         (millis as f64 / 1000.0).to_string(),
         coverage.to_string(),
         jobs.to_string(),
         visibility.to_string(),
+        capacity.to_string(),
     ]
 }
 
