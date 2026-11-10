@@ -58,7 +58,10 @@ pub struct LogConfig {
     /// How often an idle writer wakes to check the seal age and the sweep interval.
     #[serde(with = "humantime_serde")]
     pub maintenance_interval: Duration,
-    /// Flush and compaction threads of the fjall database holding the Operation directory.
+    /// Flush and compaction threads of the fjall Database holding every Shard's Operation and PK
+    /// directories. From 2, fjall keeps its first thread for flushes, so a flush never queues
+    /// behind fjall's own table merges (thoth-ng-lwy); that thread re-queues merge requests while
+    /// another merges, a busy loop of up to one core during merges.
     pub op_directory_worker_threads: u32,
 }
 
@@ -73,7 +76,7 @@ impl Default for LogConfig {
             op_id_sweep_batch_entries: 4096,
             op_directory_catch_up_batches: 1024,
             maintenance_interval: Duration::from_millis(100),
-            op_directory_worker_threads: 1,
+            op_directory_worker_threads: 2,
         }
     }
 }
