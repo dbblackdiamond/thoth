@@ -1263,6 +1263,83 @@ mod review {
         );
     }
 
+    /// Two Shards of one Engine with 3 shares, each with a refresh and a merge due beside its
+    /// steps: at most 2 run beside at once, Engine-wide, so the builds keep a share.
+    #[test]
+    fn shards_of_one_engine_leave_the_builds_a_share_beside_their_merges_and_refreshes() {
+        let mut c = derived_config(2);
+        c.memory.index_build_workers = 3;
+        c.segments.refresh_every_steps = 1; // a refresh goes ahead of the builds
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            thoth_engine::log::Engine::open(&dir.path().join("directories"), h.config.clone())
+                .unwrap();
+        // Two collections' Shards, so DocKeys carry IDENTITY's shard id as the checks expect.
+        let shards: Vec<Shard> = (1..=2)
+            .map(|c| {
+                let identity = thoth_engine::log::ShardIdentity {
+                    collection_id: IDENTITY.collection_id + c,
+                    ..IDENTITY
+                };
+                let root = dir.path().join(format!("shard-{c}"));
+                let fs = Arc::new(thoth_engine::fs::RealFs);
+                engine
+                    .open_shard(fs, &root, identity, h.clock.clone())
+                    .unwrap()
+            })
+            .collect();
+        // Dropped after the releases, so a failed assertion lets the held builds go first.
+        let mut workers = Vec::new();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (mut releases, mut builders) = (Vec::new(), Vec::new());
+        for shard in &shards {
+            let (release, release_rx) = std::sync::mpsc::channel::<()>();
+            releases.push(release);
+            let b = Arc::new(StaleBlocking {
+                stale: Default::default(),
+                entered: entered.clone().into(),
+                release: release_rx.into(),
+                vector: false,
+            });
+            ingest(&h, shard, &upserting_batches(10));
+            until_idle(&mut deriver(&h, shard, vec![b.clone()]));
+            let first = shard.pin().manifest().segments[0].segment_id;
+            b.stale.lock().unwrap().insert(first);
+            ingest(&h, shard, &upserting_batches(11));
+            ingest(&h, shard, &upserting_batches(12));
+            builders.push(b);
+        }
+        for (shard, b) in shards.iter().zip(&builders) {
+            workers.push(DerivedWorker::start(
+                deriver(&h, shard, vec![b.clone()]),
+                &h.config,
+            ));
+        }
+        let wait = std::time::Duration::from_secs(10);
+        for _ in 0..2 {
+            entered_rx.recv_timeout(wait).expect("two run beside");
+        }
+        let third = entered_rx.recv_timeout(std::time::Duration::from_millis(500));
+        assert!(third.is_err(), "a third ran beside: {third:?}");
+        for shard in &shards {
+            ingest(&h, shard, &upserting_batches(13));
+            let sealed = shard.pin().manifest().canonical_checkpoint();
+            eventually("a Pack sealed meanwhile is built", || {
+                shard.pin().manifest().segment_coverage() == sealed
+            });
+        }
+        drop(releases);
+        for ((shard, worker), b) in shards.iter().zip(&workers).zip(&builders) {
+            eventually("every refresh publishes", || {
+                b.stale.lock().unwrap().is_empty()
+            });
+            worker.pause();
+            check_rowsets_hold_every_current_revision(shard);
+        }
+    }
+
     /// Stale on the Segments marked so until rebuilt; records the tier of each build begun.
     #[derive(Default)]
     struct StaleTiers {
