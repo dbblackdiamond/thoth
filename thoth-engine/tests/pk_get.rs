@@ -328,6 +328,38 @@ fn sustained_ingest_at_a_small_memtable_budget_never_stalls_and_reports_its_pool
     );
 }
 
+/// A Shard quiet for `log.seal_age` flushes its PK memtable and releases its memtable pool
+/// bytes; one written to more often never flushes for idleness (thoth-ng-4dk: the last memtable
+/// of an ingest stayed resident through the quiet period).
+#[test]
+fn a_quiet_shard_flushes_its_pk_memtable_and_a_busy_one_does_not() {
+    let h = harness();
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open(unsynced_fs()));
+    let pool = || telemetry.snapshot().pool_bytes(Pool::Memtable).unwrap();
+    for i in 0..12 {
+        append(
+            &shard,
+            &format!("op-{i}"),
+            vec![put(&format!("k-{i}"), b"x")],
+        )
+        .unwrap();
+        h.clock.advance(h.config.log.seal_age / 4);
+        std::thread::sleep(h.config.log.maintenance_interval * 10);
+    }
+    assert_eq!(
+        shard.pk_directory_seq(),
+        0,
+        "flushed under continuous writes"
+    );
+    assert!(pool() > 0);
+    h.clock.advance(h.config.log.seal_age);
+    eventually("the quiet Shard's memtable flushes", || {
+        shard.pk_directory_seq() == shard.committed_seq()
+    });
+    eventually("its memtable pool bytes are released", || pool() == 0);
+}
+
 #[test]
 fn a_malformed_pk_directory_value_fails_the_read_as_inconsistent() {
     let h = harness();

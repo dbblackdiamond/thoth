@@ -250,6 +250,13 @@ impl PkDirectory {
         Ok(())
     }
 
+    /// Rotates the active memtable, if not empty, for fjall to flush in the background; the
+    /// next [`Self::poll_durable`] after its table lands advances the watermark.
+    pub fn rotate(&self) -> Result<(), LogError> {
+        self.ks.rotate_memtable()?;
+        Ok(())
+    }
+
     /// Seq covered by durable runs.
     pub fn durable_seq(&self) -> u64 {
         self.durable.load(Ordering::Acquire)
