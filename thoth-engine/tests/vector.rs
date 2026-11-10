@@ -2440,6 +2440,58 @@ fn training_waits_its_turn_for_the_pool_instead_of_backing_off() {
     release.join().unwrap();
 }
 
+/// A lagging step's other build thread gives its share back between Packs to a queued
+/// training, so the training runs before the step ends (thoth-ng-gz4: a training waited out
+/// whole steps, 9-32 backoffs per Codebook at 1M).
+#[test]
+fn a_lagging_step_gives_a_share_back_between_packs_to_a_queued_training() {
+    let mut c = vector_config(64, 8, 8);
+    c.memory.engine_budget_bytes = 2 << 30;
+    c.memory.index_build_workers = 4;
+    c.cpu.max_indexing_cores = 2;
+    c.projection.backoff_interval = std::time::Duration::from_secs(30);
+    c.validate().unwrap();
+    let worker = c.memory.index_build_worker_bytes;
+    let h = harness_with(c);
+    let (shard, _) = small_shard(&h, 400);
+    let packs = shard.packs();
+    assert!((3..=8).contains(&packs.len()), "{} Packs", packs.len());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let pool = shard.index_build_pool();
+    // Two of the four shares held elsewhere: the step takes the other two.
+    let _held = pool.try_reserve(2 * worker).unwrap();
+    let (b, entered, release) = BlockingBuilder::new();
+    let mut d = Deriver::new(&shard, pool.clone(), vec![b], h.config.clone()).unwrap();
+    std::thread::scope(|s| {
+        let step = s.spawn(|| d.step());
+        entered.recv().unwrap();
+        entered.recv().unwrap(); // both threads mid-build, the pool full
+        let training = s.spawn(|| index.train(&shard, &pool));
+        eventually("the training queues", || pool.waiting() == 1);
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        // The step's own thread blocks in its next Pack; the other gave its share back.
+        eventually("the training ends", || training.is_finished());
+        assert_eq!(training.join().unwrap().expect("trains").version(), 1);
+        assert!(!step.is_finished(), "the step ended before the training");
+        drop(release);
+        let built = step.join().unwrap().unwrap();
+        assert_eq!(
+            built,
+            Step::Built {
+                first_seq: packs[0].first_seq,
+                last_seq: packs[packs.len() - 1].last_seq,
+            },
+            "every Pack built in the one step"
+        );
+    });
+    let m = shard.pin().manifest().clone();
+    for (s, p) in m.segments.iter().zip(&packs) {
+        assert_eq!((s.first_seq, s.last_seq), (p.first_seq, p.last_seq));
+    }
+    assert_eq!(m.segments.len(), packs.len());
+}
+
 /// Before the Deriver's first build, training samples the sealed Packs' Puts, so the first
 /// Codebook need not wait for a Segment and every build after its install has lists
 /// (thoth-ng-bfc).
