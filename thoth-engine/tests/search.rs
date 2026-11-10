@@ -8,6 +8,7 @@ use common::search::*;
 use common::*;
 use proptest::prelude::*;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use thoth_engine::derived::{IndexBuildPool, Step};
 use thoth_engine::log::Shard;
@@ -2499,45 +2500,74 @@ fn only_matches_that_read_many_blocks_are_cached() {
     assert_eq!(lexicon(), roots, "in the filter pool only");
 }
 
+/// A Shard with `memory.query_bytes` of `budget` whose reads of files ending in `suffix`
+/// record the query pool's peak: its harness, Searcher, the pool's bytes now and the peak.
+fn query_pool_shard(
+    budget: u64,
+    suffix: &'static str,
+) -> (
+    Harness,
+    Shard,
+    Searcher,
+    impl Fn() -> u64 + Clone,
+    Arc<AtomicU64>,
+) {
+    use thoth_engine::config::Pool;
+    let mut c = search_config(3);
+    c.memory.query_bytes = budget;
+    let h = harness_with(c);
+    let telemetry = Arc::new(Telemetry::new());
+    let pool = {
+        let t = telemetry.clone();
+        move || t.snapshot().pool_bytes(Pool::Query).unwrap_or(0)
+    };
+    let peak = Arc::new(AtomicU64::new(0));
+    let hook = {
+        let (pool, peak) = (pool.clone(), peak.clone());
+        move || {
+            peak.fetch_max(pool(), Relaxed);
+        }
+    };
+    let shard = telemetry.in_scope(|| h.open(Arc::new(HookedReads(suffix, Arc::new(hook)))));
+    let s = searcher(&h, &shard);
+    (h, shard, s, pool, peak)
+}
+
+/// `rows` documents numbered by NUM, in Segments of a few hundred, indexed.
+fn numbered(h: &Harness, shard: &Shard, s: &Searcher, rows: u64) {
+    for b in 0..rows / 100 {
+        let puts = (b * 100..b * 100 + 100).map(|n| {
+            put_doc(
+                &format!("pk-{n}"),
+                &[(NUM, Value::Integer((n as i64).into()))],
+            )
+        });
+        append(shard, &format!("op-{b}"), puts.collect()).unwrap();
+    }
+    corpus(h, shard, s, &[], 1);
+}
+
+/// The allocation of a bit per ordinal of each pinned Segment's Rowset summed, and the newest's.
+fn segment_bits(shard: &Shard) -> (u64, u64) {
+    let pin = shard.pin();
+    let m = pin.manifest();
+    let bits = |s: &thoth_engine::manifest::SegmentInfo| {
+        let r = m.rowsets.iter().find(|r| r.rowset_id == s.rowset_id);
+        thoth_engine::log::cache::allocated(r.unwrap().doc_keys.div_ceil(8) as usize)
+    };
+    let newest = m.segments.iter().max_by_key(|s| s.last_seq).unwrap();
+    (m.segments.iter().map(bits).sum(), bits(newest))
+}
+
 /// A numeric leaf's bit array and the bitmap built from it are charged to `memory.query_bytes`
 /// while it reads its blocks and released after; a pool with no room for them charges nothing
 /// and the search answers alike, as a value over the budget is served uncached (P6, B7).
 #[test]
 fn a_numeric_leaf_holds_its_bit_array_from_the_query_pool_while_it_reads() {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use thoth_engine::config::Pool;
     let rows = 1_000u64;
     for budget in [64 << 20, 64] {
-        let mut c = search_config(3);
-        c.memory.query_bytes = budget;
-        let h = harness_with(c);
-        let telemetry = Arc::new(Telemetry::new());
-        let pool = {
-            let t = telemetry.clone();
-            move || t.snapshot().pool_bytes(Pool::Query).unwrap_or(0)
-        };
-        let peak = Arc::new(AtomicU64::new(0));
-        let hook = {
-            let (pool, peak) = (pool.clone(), peak.clone());
-            move || {
-                peak.fetch_max(pool(), Relaxed);
-            }
-        };
-        let shard = telemetry.in_scope(|| h.open(Arc::new(HookedReads("-num", Arc::new(hook)))));
-        let s = searcher(&h, &shard);
-        // `rows` documents, in Segments of a few hundred.
-        for b in 0..rows / 100 {
-            let puts = (b * 100..b * 100 + 100).map(|n| {
-                RecordBody::Put(Put {
-                    pk: format!("pk-{n}").into_bytes(),
-                    vectors: vec![],
-                    payload_encoding: PayloadEncoding::Cbor,
-                    payload: encode_payload(&[(NUM, Value::Integer((n as i64).into()))]),
-                })
-            });
-            append(&shard, &format!("op-{b}"), puts.collect()).unwrap();
-        }
-        corpus(&h, &shard, &s, &[], 1);
+        let (h, shard, s, pool, peak) = query_pool_shard(budget, "-num");
+        numbered(&h, &shard, &s, rows);
         let f = Filter::Range {
             field_id: NUM,
             lower: Bound::Included(Number::Int(rows as i64 - 20)),
@@ -2557,17 +2587,92 @@ fn a_numeric_leaf_holds_its_bit_array_from_the_query_pool_while_it_reads() {
         assert_eq!(search(), want);
         assert_eq!(pool(), before, "released once the leaf returns");
         let peak = peak.load(Relaxed);
-        // The matches are in the newest Segment, the only one whose blocks are read.
-        let pin = shard.pin();
-        let newest = pin.manifest().segments.iter().max_by_key(|s| s.last_seq);
-        let newest = newest.unwrap();
-        let bits = (newest.last_seq - newest.first_seq + 1) / 8;
+        // The matches are in the newest Segment, the only one whose blocks are read, beside
+        // every Segment's matches the query keeps.
+        let (all, bits) = segment_bits(&shard);
         match budget > 64 {
             true => assert!(
-                peak >= before + 2 * bits,
-                "{peak} held over {before}, {bits}"
+                peak >= before + all + 2 * bits,
+                "{peak} held over {before}, {all} + 2 x {bits}"
             ),
             false => assert!(peak <= budget, "{peak} charged past the pool"),
         }
     }
+}
+
+/// `And`, `Or` and `Not` each hold two bitmaps over the Rowset from `memory.query_bytes` while
+/// they evaluate (the accumulator and the one folded in), and the query every Segment's
+/// matches until it ends; all released after, and a pool with no room charges nothing and
+/// answers alike (P6, B7).
+#[test]
+fn combined_filters_hold_their_bitmaps_from_the_query_pool_while_they_evaluate() {
+    let rows = 1_000u64;
+    let at_least = |n: u64| Filter::Range {
+        field_id: NUM,
+        lower: Bound::Included(Number::Int((rows - n) as i64)),
+        upper: Bound::Unbounded,
+    };
+    // NUM in [rows - 20, rows - 10): the Not's leaf reads while And and Not hold theirs.
+    let f = Filter::And(vec![
+        Filter::Or(vec![at_least(20)]),
+        Filter::Not(Box::new(at_least(10))),
+    ]);
+    for budget in [64 << 20, 64] {
+        let (h, shard, s, pool, peak) = query_pool_shard(budget, "-num");
+        numbered(&h, &shard, &s, rows);
+        let q = Query {
+            filter: Some(f.clone()),
+            top_k: 10_000,
+            ..Default::default()
+        };
+        let want = filter_reference(&shard, Some(&f));
+        assert_eq!(want.len(), 10);
+        let search = || keys(&s.search(&shard.search_view(), &q).unwrap().hits);
+        assert_eq!(search(), want, "the first search caches the exclusion sets");
+        let before = pool();
+        peak.store(0, Relaxed);
+        assert_eq!(search(), want);
+        assert_eq!(pool(), before, "released once the query returns");
+        let peak = peak.load(Relaxed);
+        let (all, bits) = segment_bits(&shard);
+        match budget > 64 {
+            // The query's matches, And's and Not's pairs and the leaf's bit array and bitmap.
+            true => assert!(
+                peak >= before + all + 6 * bits,
+                "{peak} held over {before}, {all} + 6 x {bits}"
+            ),
+            false => assert!(peak <= budget, "{peak} charged past the pool"),
+        }
+    }
+}
+
+/// A text clause's cursors hold their skip tables (each block's skip entry, start and bound)
+/// from `memory.query_bytes` while they read the Segment's postings, released after; a pool
+/// with no room charges nothing and answers alike (P6, B4).
+#[test]
+fn text_cursors_hold_their_skip_tables_from_the_query_pool_while_they_read() {
+    let mut answers = Vec::new();
+    for budget in [64 << 20, 64] {
+        let (h, shard, s, pool, peak) = query_pool_shard(budget, "-bm25");
+        // One Segment where "fox" holds 300 postings: 100 blocks of 3 at least.
+        let docs = (0..300)
+            .map(|i| put_doc(&format!("pk-{i}"), &body(["fox", "fox fox"][i % 2])))
+            .collect();
+        append(&shard, "a", docs).unwrap();
+        corpus(&h, &shard, &s, &[], 1);
+        assert_eq!(shard.pin().manifest().segments.len(), 1);
+        search_body(&s, &shard, "fox");
+        let before = pool();
+        peak.store(0, Relaxed);
+        answers.push(search_body(&s, &shard, "fox"));
+        assert_eq!(pool(), before, "released once the Segment is scored");
+        let peak = peak.load(Relaxed);
+        let table = 100 * (size_of::<thoth_format::SkipEntry>() + 2 * size_of::<u64>()) as u64;
+        match budget > 64 {
+            true => assert!(peak >= before + table, "{peak} held over {before}, {table}"),
+            false => assert!(peak <= budget, "{peak} charged past the pool"),
+        }
+    }
+    assert_eq!(answers[0].len(), 100);
+    assert_eq!(answers[0], answers[1]);
 }

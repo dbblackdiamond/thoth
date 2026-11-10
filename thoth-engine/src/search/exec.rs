@@ -18,9 +18,9 @@ use std::ops::Bound;
 use std::sync::Arc;
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
-    block_postings, decode_bitmap, decode_numeric_block, decode_postings_block_into, decode_tiers,
-    tail_len, tail_read_len, DocKey, FileHeader, FileKind, Number, Posting, SkipEntry, TermEntry,
-    Tier,
+    block_count, block_postings, decode_bitmap, decode_numeric_block, decode_postings_block_into,
+    decode_tiers, tail_len, tail_read_len, DocKey, FileHeader, FileKind, Number, Posting,
+    SkipEntry, TermEntry, Tier, MAX_TIERS,
 };
 
 /// An exhausted cursor's document: above every ordinal (Rowsets hold at most 64 Mi).
@@ -113,6 +113,11 @@ impl Searcher {
         if query.top_k > 0 {
             let segments = self.segments(m)?;
             incomplete = segments.iter().any(|s| !defs.covered(s.info));
+            // `memory.query_bytes` (P6): each Segment's matches, kept until the query ends.
+            let _matches = query.filter.as_ref().map(|_| {
+                let bytes = segments.iter().map(|s| bitmap_bytes(s.len)).sum();
+                self.caches.exclusions.hold(bytes)
+            });
             let filters = match &query.filter {
                 Some(f) => Some(
                     segments
@@ -417,18 +422,21 @@ impl Searcher {
         )
     }
 
-    /// The Segment's ordinals matching `f`.
+    /// The Segment's ordinals matching `f`. A node combining bitmaps holds two from
+    /// `memory.query_bytes` (P6) while it runs: its accumulator and the one it folds in.
     ///
-    /// shortcut: materializes a bitmap per node, up to the Rowset's size for `Not`, uncharged
-    /// once a leaf returns it; streaming iterators are thoth-ng-ds2.36.
+    /// shortcut: materializes a bitmap per node, up to the Rowset's size for `Not`; streaming
+    /// iterators would hold none, if filter memory shows up beside the query pool.
     fn eval(
         &self,
         f: &Filter,
         seg: &SegmentCtx<'_>,
         defs: &Defs,
     ) -> Result<RoaringBitmap, SearchError> {
+        let pair = || self.caches.exclusions.hold(2 * bitmap_bytes(seg.len));
         Ok(match f {
             Filter::And(fs) => {
+                let _held = pair();
                 let mut acc = all(seg.len);
                 for f in fs {
                     if acc.is_empty() {
@@ -439,6 +447,7 @@ impl Searcher {
                 acc
             }
             Filter::Or(fs) => {
+                let _held = pair();
                 let mut acc = RoaringBitmap::new();
                 // Numeric leaves are read in one pass per field.
                 let mut fields: Vec<(u16, Vec<Interval>)> = Vec::new();
@@ -456,11 +465,15 @@ impl Searcher {
                 }
                 acc
             }
-            Filter::Not(f) => all(seg.len) - self.eval(f, seg, defs)?,
+            Filter::Not(f) => {
+                let _held = pair();
+                all(seg.len) - self.eval(f, seg, defs)?
+            }
             Filter::Eq { field_id, value } => self.eq(seg, defs.get(*field_id, false), value)?,
             Filter::In { field_id, values } => match intervals(f) {
                 Some((_, iv)) => self.ranges(seg, defs.get(*field_id, false), &iv)?,
                 None => {
+                    let _held = pair();
                     let mut acc = RoaringBitmap::new();
                     for v in values {
                         acc |= self.eq(seg, defs.get(*field_id, false), v)?;
@@ -540,7 +553,7 @@ impl Searcher {
         // each (thoth-ng-1nh), set in a bit per ordinal of the Rowset ~3 ns, plus its scan.
         let len = (seg.len as usize).div_ceil(8);
         // `memory.query_bytes` (P6): the bit array and the bitmap built from it, about as large.
-        let _held = self.caches.exclusions.hold(2 * allocated(len));
+        let _held = self.caches.exclusions.hold(2 * bitmap_bytes(seg.len));
         let mut bits = vec![0u8; len];
         let mut buf = Vec::new();
         let read = want.len();
@@ -648,6 +661,17 @@ impl Searcher {
             let Some((files, entries)) = opened else {
                 continue;
             };
+            // `memory.query_bytes` (P6): the cursors' skip tables, read whole, and one term's
+            // tail as it decodes.
+            let (mut skips, mut tail) = (0, 0);
+            for (c, e) in entries.iter().enumerate() {
+                if let Some(e) = e {
+                    let block_size = files[clauses[c].0].footer().block_size;
+                    let (held, read) = skip_bytes(e, block_size);
+                    (skips, tail) = (skips + held, tail.max(read));
+                }
+            }
+            let _held = self.caches.exclusions.hold(skips + tail);
             let mut cursors = Vec::new();
             for (c, e) in entries.iter().enumerate() {
                 if let Some(e) = e {
@@ -711,6 +735,21 @@ fn intervals(f: &Filter) -> Option<(u16, Vec<Interval>)> {
         }
         _ => None,
     }
+}
+
+/// A bitmap over a Rowset of `len` ordinals, at most: a bit per ordinal (a container holds
+/// 8 KiB per 64 Ki ordinals at most).
+fn bitmap_bytes(len: u64) -> u64 {
+    allocated((len as usize).div_ceil(8))
+}
+
+/// The skip tables a term's [`Cursor`]s hold (each tier's skip entries, block starts and block
+/// bounds), and its tail read to decode them. A tier's blocks are at most one more than its
+/// share of the term's; each tier allocates its own, rounded alike, so this is about the size.
+fn skip_bytes(e: &TermEntry, block_size: u32) -> (u64, u64) {
+    let n = block_count(e.count, block_size) + MAX_TIERS - 1;
+    let held = allocated(n * size_of::<SkipEntry>()) + 2 * allocated(n * size_of::<u64>());
+    (held, allocated(tail_read_len(e, block_size)))
 }
 
 fn all(len: u64) -> RoaringBitmap {
