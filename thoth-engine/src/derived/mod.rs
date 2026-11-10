@@ -137,10 +137,16 @@ impl IndexBuildPool {
     /// Shard runs them.
     fn take_beside(&self, max: usize) -> Option<Beside> {
         use std::sync::atomic::Ordering::Relaxed;
-        (self.1)
-            .fetch_update(Relaxed, Relaxed, |n| (n < max).then_some(n + 1))
-            .ok()?;
-        Some(Beside(Arc::clone(&self.1)))
+        // A CAS loop, not fetch_update: deprecated (renamed try_update) on newer rustc, which
+        // the Mac's toolchain does not have yet.
+        let mut n = self.1.load(Relaxed);
+        while n < max {
+            match self.1.compare_exchange_weak(n, n + 1, Relaxed, Relaxed) {
+                Ok(_) => return Some(Beside(Arc::clone(&self.1))),
+                Err(now) => n = now,
+            }
+        }
+        None
     }
 
     /// Waits up to `timeout` for `bytes`, served in arrival order before any later
