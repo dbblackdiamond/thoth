@@ -3,9 +3,11 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 
-/// The real filesystem. Positioned reads and writes; Rust's `sync_data`/`sync_all` issue
-/// `F_FULLFSYNC` on macOS, so a returned sync means the drive was told to flush its cache.
+/// The real filesystem. Positioned reads and writes. A returned sync means the drive was told to
+/// flush its cache: `fdatasync`/`fsync` on Linux; on macOS `fsync`, then an `F_FULLFSYNC` that
+/// may be another file's on the same device (see [`full_sync`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RealFs;
 
@@ -98,7 +100,12 @@ impl Fs for RealFs {
     }
 
     fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
-        Ok(File::open(dir)?.sync_all()?)
+        let dir = File::open(dir)?;
+        #[cfg(target_os = "macos")]
+        full_sync(&dir)?;
+        #[cfg(not(target_os = "macos"))]
+        dir.sync_all()?;
+        Ok(())
     }
 }
 
@@ -146,10 +153,182 @@ impl FsFile for RealFile {
     }
 
     fn sync_data(&self) -> Result<(), FsError> {
+        #[cfg(target_os = "macos")]
+        return self.sync(full_sync);
+        #[cfg(not(target_os = "macos"))]
         self.sync(|f| f.sync_data())
     }
 
     fn sync_all(&self) -> Result<(), FsError> {
+        #[cfg(target_os = "macos")]
+        return self.sync(full_sync);
+        #[cfg(not(target_os = "macos"))]
         self.sync(|f| f.sync_all())
+    }
+}
+
+/// Makes `file` durable with one drive-cache flush shared by every file of its device synced
+/// at the time (thoth-ng-1cb). An `F_FULLFSYNC` costs ~4 ms, and concurrent ones queue on the
+/// one drive (~16 ms each at 8), while a plain `fsync` costs ~0.05 ms.
+///
+/// Durability: `fsync(2)` moves the file's modified data and attributes to the drive, whose
+/// cache may still lose them. `fcntl(2)` documents that `F_FULLFSYNC` "drains the entire queue
+/// of the device and acts as a barrier, data that had been fsync'd on the same device before is
+/// guaranteed to be persisted when this call returns". So once this file's `fsync` has
+/// returned, any `F_FULLFSYNC` on the same device (same `st_dev`) that starts afterwards and
+/// succeeds makes it durable, whichever file it is issued on. [`DeviceFlush::cover`] returns
+/// only after one has.
+#[cfg(target_os = "macos")]
+fn full_sync(file: &File) -> std::io::Result<()> {
+    use std::collections::BTreeMap;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Arc;
+    static DEVICES: Mutex<BTreeMap<u64, Arc<DeviceFlush>>> = Mutex::new(BTreeMap::new());
+    // Retried on EINTR, as std's own syncs are.
+    let check = |call: &dyn Fn() -> libc::c_int| loop {
+        if call() != -1 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    };
+    let fd = file.as_raw_fd();
+    // SAFETY: a syscall on a descriptor `file` owns; it touches none of our memory.
+    check(&|| unsafe { libc::fsync(fd) })?;
+    let device = Arc::clone(
+        (DEVICES.lock().unwrap_or_else(PoisonError::into_inner))
+            .entry(file.metadata()?.dev())
+            .or_default(),
+    );
+    // SAFETY: as above.
+    device.cover(|| check(&|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }))
+}
+
+/// Combines the drive-cache flushes of one device. One round runs at a time; a caller that
+/// arrives while one runs waits for the next, which then covers every caller that queued for it.
+#[derive(Default)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct DeviceFlush {
+    rounds: Mutex<Rounds>,
+    finished: Condvar,
+}
+
+#[derive(Default)]
+struct Rounds {
+    /// Rounds started so far; round `n` is the `n`th.
+    started: u64,
+    running: bool,
+    /// The last round whose flush succeeded. Rounds run one at a time, so it only grows.
+    last_ok: u64,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl DeviceFlush {
+    /// Returns once a run of `flush` that started after this call has succeeded: another
+    /// caller's, or this caller's own when it leads a round, whose error it then returns. A
+    /// round already running never covers the caller, since it may have started before the
+    /// caller's `fsync` returned. A failed round fails only its leader (the error may be its
+    /// file's): the callers it would have covered lead or join a later round.
+    fn cover(&self, flush: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = rounds.started + 1;
+        loop {
+            if rounds.last_ok >= first {
+                return Ok(());
+            }
+            if !rounds.running {
+                rounds.running = true;
+                rounds.started += 1;
+                let round = rounds.started;
+                drop(rounds);
+                let result = flush();
+                let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+                rounds.running = false;
+                if result.is_ok() {
+                    rounds.last_ok = round;
+                }
+                self.finished.notify_all();
+                return result;
+            }
+            rounds = (self.finished.wait(rounds)).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceFlush;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::sync::Mutex;
+
+    /// No ack before the covering sync: every call `cover` returns Ok to saw a successful flush
+    /// start after the call and end before its return. A failing leader gets its own error and
+    /// nobody else does, and concurrent callers share rounds.
+    #[test]
+    fn a_device_flush_returns_only_after_a_successful_round_that_started_after_the_call() {
+        let (device, clock) = (DeviceFlush::default(), AtomicU64::new(0));
+        // (start, end, ok) per round; (thread, called, returned, ok) per call.
+        let (rounds, calls) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        std::thread::scope(|s| {
+            for thread in 0..8u64 {
+                let (device, clock, rounds, calls) = (&device, &clock, &rounds, &calls);
+                s.spawn(move || {
+                    for _ in 0..50 {
+                        let called = clock.fetch_add(1, SeqCst);
+                        let result = device.cover(|| {
+                            let start = clock.fetch_add(1, SeqCst);
+                            std::thread::sleep(std::time::Duration::from_micros(300));
+                            // Thread 0's flushes fail, as on an I/O error of its own file.
+                            let ok = thread != 0;
+                            let end = clock.fetch_add(1, SeqCst);
+                            rounds.lock().unwrap().push((start, end, ok));
+                            ok.then_some(()).ok_or_else(|| std::io::Error::other("eio"))
+                        });
+                        let returned = clock.fetch_add(1, SeqCst);
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push((thread, called, returned, result.is_ok()));
+                    }
+                });
+            }
+        });
+        let (rounds, calls) = (rounds.into_inner().unwrap(), calls.into_inner().unwrap());
+        for &(thread, called, returned, ok) in &calls {
+            assert!(ok || thread == 0, "only a failing leader sees an error");
+            if ok {
+                assert!(
+                    rounds
+                        .iter()
+                        .any(|&(s, e, r)| r && s > called && e < returned),
+                    "a call returned Ok without a successful round inside it"
+                );
+            }
+        }
+        assert!(
+            rounds.len() < calls.len(),
+            "concurrent callers share rounds"
+        );
+    }
+
+    #[test]
+    fn a_failed_round_covers_nobody_and_the_next_caller_leads_its_own() {
+        let device = DeviceFlush::default();
+        let eio = || Err(std::io::Error::other("eio"));
+        assert!(device.cover(eio).is_err());
+        let mut led = false;
+        assert!(device
+            .cover(|| {
+                led = true;
+                Ok(())
+            })
+            .is_ok());
+        assert!(
+            led,
+            "the failed round must not count as covering the next caller"
+        );
     }
 }
