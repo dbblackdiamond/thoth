@@ -121,6 +121,10 @@ pub(crate) struct Caches {
     /// so the cap never limits how many Packs' blocks stay cached. Bounded by count, outside the pools: each
     /// costs [`Lru::ENTRY_BYTES`] and its box.
     handles: Lru<(u64, u64), Box<dyn FsFile>>,
+    /// Open index file handles, keyed by `(cache tag, path in the Shard)`: their own
+    /// `pack.max_open_packs`, so a search sweeping more Segments than that never evicts the
+    /// Pack handles gets hold, nor gets a search's. Bounded and charged as `handles` are.
+    pub index_handles: Lru<(u64, String), Box<dyn FsFile>>,
     /// Verified Projection indexes for positioned row reads: `memory.projection_cache_bytes`.
     pub projections: Lru<ProjectionKey, Box<ProjectionIndex>>,
     /// Index files' roots and lexicon pages, keyed by `(cache tag, file, page)`:
@@ -166,6 +170,11 @@ impl Caches {
                 config.pack.max_open_packs as usize,
                 ::metrics::Gauge::noop(),
             ),
+            index_handles: Lru::with_max_entries(
+                u64::MAX,
+                config.pack.max_open_packs as usize,
+                ::metrics::Gauge::noop(),
+            ),
             projections: Lru::new(
                 config.memory.projection_cache_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::ProjectionCache.name()),
@@ -205,6 +214,7 @@ impl Caches {
         self.dirs.retain(|k| k.0 != tag);
         self.frame_tables.retain(|k| k.0 != tag);
         self.handles.retain(|k| k.0 != tag);
+        self.index_handles.retain(|k| k.0 != tag);
         self.projections.retain(|k| k.0 != tag);
         self.lexicons.retain(|k| k.0 != tag);
         self.filters.retain(|k| k.0 != tag);
@@ -213,10 +223,12 @@ impl Caches {
         self.exclusions.retain(|k| k.0 != tag);
     }
 
-    /// Drops one Shard's resident lists whose file `live` no longer names, after GC removed
-    /// the files no root reaches, so a merged-away or rebuilt Segment's lists free their room.
-    pub fn release_lists(&self, tag: u64, live: impl Fn(&str) -> bool) {
+    /// Drops one Shard's resident lists and index file handles whose file `live` no longer
+    /// names, after GC removed the files no root reaches, so a merged-away or rebuilt Segment's
+    /// lists free their room and no handle keeps a deleted file open.
+    pub fn release_files(&self, tag: u64, live: impl Fn(&str) -> bool) {
         self.resident_lists.retain(|k| k.0 != tag || live(&k.1));
+        self.index_handles.retain(|k| k.0 != tag || live(&k.1));
     }
 
     /// Drops one Shard's entries for `pack_ids`, closing their handles, so a replaced Pack's

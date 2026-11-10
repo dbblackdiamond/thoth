@@ -307,10 +307,12 @@ impl Searcher {
         }
     }
 
-    /// The pinned Segments with their Rowsets, opened once per Searcher.
+    /// The pinned Segments with their Rowsets, opened once per Searcher. A Rowset is opened
+    /// and verified outside the lock, so one search's first open of a new Rowset never stalls
+    /// others; of two racing opens the first inserted is kept and the other dropped.
     fn segments<'m>(&self, m: &'m Manifest) -> Result<Vec<SegmentCtx<'m>>, SearchError> {
-        let mut open = self.rowsets.lock().unwrap_or_else(|p| p.into_inner());
-        open.retain(|id, _| m.rowsets.iter().any(|r| r.rowset_id == *id));
+        let open = || self.rowsets.lock().unwrap_or_else(|p| p.into_inner());
+        open().retain(|id, _| m.rowsets.iter().any(|r| r.rowset_id == *id));
         let segments = m
             .segments
             .iter()
@@ -325,12 +327,12 @@ impl Searcher {
                             s.segment_id
                         ))
                     })?;
-                let rowset = match open.get(&info.rowset_id) {
-                    Some(r) => Arc::clone(r),
+                let cached = open().get(&info.rowset_id).cloned();
+                let rowset = match cached {
+                    Some(r) => r,
                     None => {
                         let r = Arc::new(self.files.rowset(info)?);
-                        open.insert(info.rowset_id, Arc::clone(&r));
-                        r
+                        Arc::clone(open().entry(info.rowset_id).or_insert(r))
                     }
                 };
                 Ok(SegmentCtx {
@@ -417,7 +419,7 @@ impl Searcher {
             &self.files.root,
             rel,
             &expected,
-            &self.caches.lexicons,
+            &self.caches,
             self.tag,
         )
     }

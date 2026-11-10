@@ -646,3 +646,41 @@ impl FsFile for HookedFile {
         self.0.sync_all()
     }
 }
+
+/// RealFs asking its callback, on every open, for a hook to call on that file's reads: `None`
+/// leaves the file as RealFs opens it. The file holds the hook until it is closed, so a hook
+/// capturing a token tells whether the handle is still open.
+pub struct HookedOpens(pub OpenHook);
+
+pub type OpenHook = Arc<dyn Fn(&Path) -> Option<Hook> + Send + Sync>;
+
+impl Fs for HookedOpens {
+    fn create(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.create(p)
+    }
+    fn open(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        let f = RealFs.open(p)?;
+        Ok(match (self.0)(p) {
+            Some(hook) => Box::new(HookedFile(f, hook)),
+            None => f,
+        })
+    }
+    fn open_append(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open_append(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> Result<(), FsError> {
+        RealFs.rename(a, b)
+    }
+    fn remove(&self, p: &Path) -> Result<(), FsError> {
+        RealFs.remove(p)
+    }
+    fn list(&self, d: &Path) -> Result<Vec<String>, FsError> {
+        RealFs.list(d)
+    }
+    fn create_dir_all(&self, p: &Path) -> Result<(), FsError> {
+        RealFs.create_dir_all(p)
+    }
+    fn sync_dir(&self, d: &Path) -> Result<(), FsError> {
+        RealFs.sync_dir(d)
+    }
+}
