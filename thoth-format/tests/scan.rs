@@ -113,6 +113,27 @@ fn a_corrupt_frame_followed_by_valid_frames_is_corruption() {
 }
 
 #[test]
+fn a_frame_whose_crcs_pass_after_damage_is_corruption_even_if_it_fails_to_decode() {
+    // ds2.31: content failing after both CRCs is a writer bug, never a torn write (F5).
+    let (mut buf, offsets) = log();
+    buf.truncate(offsets[2] + 5);
+    let at = buf.len();
+    let body = [0u8; 20]; // tag 0 is no record kind
+    let len = (body.len() as u32).to_le_bytes();
+    buf.extend_from_slice(&len);
+    buf.extend_from_slice(&crc32c::crc32c(&len).to_le_bytes());
+    buf.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
+    buf.extend_from_slice(&body);
+    assert!(LogRecord::decode(&buf[at..]).is_err());
+    let result = scan(&buf).1;
+    assert_eq!(result.valid_len, offsets[2]);
+    assert!(
+        matches!(result.tail, Tail::Corrupt { next_valid, .. } if next_valid == at),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn a_corrupt_length_mid_log_is_corruption_not_a_torn_tail() {
     let (mut buf, offsets) = log();
     buf[offsets[1] + 1] ^= 0x10; // grow the Put's length past the end of the log
