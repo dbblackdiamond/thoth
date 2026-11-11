@@ -391,6 +391,31 @@ fn small_seq_adjacent_chunks_of_a_segment_merge_into_one_with_the_same_rows() {
 }
 
 #[test]
+fn small_chunks_stay_apart_when_chunk_merging_is_off() {
+    let mut c = derived_config(2);
+    c.projection.chunk_bytes = 2048;
+    c.compaction.merge_projection_chunks = false;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let batches: Vec<Vec<Mutation>> = (0..60u8)
+        .map(|i| {
+            vec![Mutation::Put {
+                pk: i,
+                fields: [(1, Value::Text(format!("{i} ").repeat(20)))].into(),
+                dense: None,
+                sparse: None,
+            }]
+        })
+        .collect();
+    ingest(&h, &shard, &batches);
+    until_idle(&mut deriver(&h, &shard, vec![]));
+    let before = shard.pin().manifest().projections.clone();
+    assert!(before.len() >= 2, "{} chunks", before.len());
+    assert!(compact_projections(&shard).is_empty());
+    assert_eq!(shard.pin().manifest().projections, before);
+}
+
+#[test]
 fn merges_drop_dead_revisions_and_rebuild_every_definition_in_lockstep() {
     let h = harness_with(derived_config(2));
     let telemetry = Telemetry::new();
