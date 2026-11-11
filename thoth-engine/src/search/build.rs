@@ -3,9 +3,11 @@
 //! appends them sorted by key as a run to its one spill file (`.tmp`, which GC and the next
 //! Deriver's cleanup know). Finishing merges the runs and what is left in memory by key and
 //! streams the index file; lexicon pages that outgrow a read piece wait in the spill file
-//! too. Ordinals arrive in order, so a key's entries in run 1, run 2, ..., then memory are
-//! already in ordinal order. A Segment merge merges its inputs' index files the same way, by
-//! key, their ordinals remapped, without a Put or a spilled run ([`MergeInput`]).
+//! too. Runs too many for one pass's read pieces are first merged a group at a time into
+//! larger runs, appended to the same file, until one pass can read them all. Ordinals arrive
+//! in order, so a key's entries in run 1, run 2, ..., then memory are already in ordinal
+//! order. A Segment merge merges its inputs' index files the same way, by key, their
+//! ordinals remapped, without a Put or a spilled run ([`MergeInput`]).
 use super::exec::Bm25;
 use super::read::{root, Expected};
 use super::{
@@ -104,6 +106,7 @@ struct Common {
 /// What every build of a Searcher's definitions reports.
 pub(crate) struct BuildMetrics {
     spill_runs: Counter,
+    merge_passes: Counter,
     /// The largest heap any build held, its buffers included.
     peak: AtomicU64,
     peak_gauge: Gauge,
@@ -114,8 +117,11 @@ impl BuildMetrics {
     pub fn new() -> Self {
         let spill_runs = metrics::counter!(super::metric_names::INDEX_SPILL_RUNS);
         spill_runs.increment(0);
+        let merge_passes = metrics::counter!(super::metric_names::INDEX_MERGE_PASSES);
+        merge_passes.increment(0);
         Self {
             spill_runs,
+            merge_passes,
             peak: AtomicU64::new(0),
             peak_gauge: metrics::gauge!(super::metric_names::INDEX_BUILD_PEAK_BYTES),
         }
@@ -437,9 +443,6 @@ impl Segment {
 
     /// Records that the build holds `bytes`, and its analysis batch, refusing more than its
     /// memory.
-    ///
-    /// shortcut: one merge pass; a finish whose runs' read pieces, at their floor, outgrow the
-    /// share fails its step rather than merging in passes (thoth-ng-ds2.36).
     fn track(&self, bytes: u64) -> Result<(), IndexBuildError> {
         let bytes = bytes + self.batch;
         if bytes > self.segment.memory_bytes {
@@ -491,6 +494,56 @@ impl Segment {
         let piece = self.piece(runs);
         self.track(self.held + ((runs + 2) * piece) as u64)?;
         Ok(piece)
+    }
+
+    /// Merges `runs` a group of consecutive ones at a time, each group into one run appended
+    /// to the spill file, until one pass can read them all beside what memory holds; `merge`
+    /// writes a group's records through the buffer it is given. Consecutive groups keep a
+    /// key's entries in ordinal order, so the finish reads what it would have read from the
+    /// runs themselves. A share too small for two runs' pieces fails as one pass would.
+    fn narrow(
+        &mut self,
+        runs: &mut Vec<(u64, u64)>,
+        mut merge: impl FnMut(
+            &mut Segment,
+            &mut [RunReader],
+            &mut Vec<u8>,
+            usize,
+        ) -> Result<(), IndexBuildError>,
+    ) -> Result<(), IndexBuildError> {
+        // `r` runs' pieces fit as `merge_piece` plans, and, unless there are only two, stay
+        // above their floor: within a quarter of the share, leaving the rest to the writers.
+        let fits = |seg: &Segment, r: usize| {
+            let pieces = ((r + 2) * seg.piece(r)) as u64;
+            let memory = seg.segment.memory_bytes;
+            seg.held + seg.batch + pieces <= memory && (r <= 2 || pieces <= memory / 4)
+        };
+        if fits(self, runs.len()) {
+            return Ok(());
+        }
+        let Some(fan_in) = (2..runs.len()).take_while(|&r| fits(self, r)).last() else {
+            return self.merge_piece(runs.len()).map(drop);
+        };
+        while runs.len() > fan_in {
+            let mut merged = Vec::new();
+            for group in runs.chunks(fan_in) {
+                if let [run] = group {
+                    merged.push(*run);
+                    continue;
+                }
+                let piece = self.merge_piece(group.len())?;
+                let mut readers: Vec<RunReader> =
+                    group.iter().map(|&(o, l)| RunReader::new(o, l)).collect();
+                let start = self.spill.len;
+                let mut buf = Vec::with_capacity(piece);
+                merge(self, &mut readers, &mut buf, piece)?;
+                self.spill.append(&buf)?;
+                merged.push((start, self.spill.len - start));
+            }
+            *runs = merged;
+            self.common.metrics.merge_passes.increment(1);
+        }
+        Ok(())
     }
 
     /// Appends `records` (already sorted) as one run; returns its `(offset, len)`.
@@ -760,6 +813,49 @@ fn read_postings(
     Ok(())
 }
 
+/// Merges a group of text runs into one run: each key's postings run by run, re-encoded as
+/// one record whose gaps start from 0 again.
+fn merge_text_runs(
+    seg: &mut Segment,
+    readers: &mut [RunReader],
+    buf: &mut Vec<u8>,
+    piece: usize,
+) -> Result<(), IndexBuildError> {
+    let mut keys = Vec::with_capacity(readers.len());
+    for r in readers.iter_mut() {
+        keys.push(r.key(&seg.spill, piece)?);
+    }
+    while let Some(key) = smallest(&keys, None) {
+        let mut counts = vec![0u32; readers.len()];
+        for ((r, k), c) in readers.iter_mut().zip(&keys).zip(&mut counts) {
+            if k.as_deref() == Some(&key[..]) {
+                *c = r.varint(&seg.spill, piece)?;
+            }
+        }
+        put_key(buf, &key);
+        put_varint(buf, counts.iter().sum());
+        let mut last = 0;
+        for ((r, k), &c) in readers.iter_mut().zip(&mut keys).zip(&counts) {
+            if k.as_deref() != Some(&key[..]) {
+                continue;
+            }
+            let mut prev = 0;
+            for _ in 0..c {
+                let p = r.posting(&seg.spill, piece, &mut prev)?;
+                for v in [p.ordinal - last, p.tf, p.len] {
+                    put_varint(buf, v);
+                }
+                last = p.ordinal;
+                flush_into(buf, &mut seg.spill, piece)?;
+            }
+            *k = r.key(&seg.spill, piece)?;
+        }
+        seg.track(seg.held + (buffered(readers) + buf.capacity()) as u64)?;
+        flush_into(buf, &mut seg.spill, piece)?;
+    }
+    Ok(())
+}
+
 /// A text build's run records: `key_len u16 | key | count varint |` its [`Term`]'s bytes.
 struct TextBuild {
     seg: Segment,
@@ -935,6 +1031,7 @@ impl SegmentIndexBuild for TextBuild {
             self.seg.common.config.lexicon_page_bytes,
         )
         .map_err(failed)?;
+        self.seg.narrow(&mut self.runs, merge_text_runs)?;
         let piece = self.seg.merge_piece(self.runs.len())?;
         let (_, mut file) = out.create(TEXT_FILE)?;
         let mut buf = w.header_bytes().to_vec();
@@ -1079,10 +1176,8 @@ impl FilterBuild {
         })?;
         self.equality_runs.push(run);
         let run = self.seg.spill_run(|buf, spill, piece| {
-            for ((kind, key), o) in &numbers {
-                buf.push(*kind);
-                buf.extend_from_slice(&key.to_le_bytes());
-                buf.extend_from_slice(&o.to_le_bytes());
+            for &e in &numbers {
+                put_number(buf, e);
                 flush_into(buf, spill, piece)?;
             }
             Ok(())
@@ -1101,6 +1196,7 @@ impl FilterBuild {
             seg.common.config.lexicon_page_bytes,
         )
         .map_err(failed)?;
+        seg.narrow(&mut self.equality_runs, merge_equality_runs)?;
         let piece = seg.merge_piece(self.equality_runs.len())?;
         let (_, mut file) = out.create(EQUALITY_FILE)?;
         let mut buf = w.header_bytes().to_vec();
@@ -1120,16 +1216,7 @@ impl FilterBuild {
         while let Some(key) = smallest(&keys, memory.peek().map(|(k, _)| k.as_slice())) {
             // shortcut: one value's bitmap is held whole, up to an eighth of the Rowset's
             // ordinals in bytes (thoth-ng-ds2.36).
-            let mut bitmap = RoaringBitmap::new();
-            for (r, k) in readers.iter_mut().zip(&mut keys) {
-                if k.as_deref() != Some(&key[..]) {
-                    continue;
-                }
-                let n = r.u32(&seg.spill, piece)? as usize;
-                let bytes = r.take(&seg.spill, n, piece)?;
-                bitmap |= RoaringBitmap::deserialize_from(bytes).map_err(|_| corrupt_spill())?;
-                *k = r.key(&seg.spill, piece)?;
-            }
+            let mut bitmap = union_runs(seg, &mut readers, &mut keys, &key, piece)?;
             if memory.peek().is_some_and(|(k, _)| *k == key) {
                 bitmap |= memory.next().expect("peeked").1;
             }
@@ -1150,6 +1237,8 @@ impl FilterBuild {
     }
 
     fn finish_numeric(&mut self, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+        self.seg
+            .narrow(&mut self.numeric_runs, merge_numeric_runs)?;
         let seg = &self.seg;
         let mut w = NumericIndexWriter::new(
             seg.header(),
@@ -1173,15 +1262,7 @@ impl FilterBuild {
         let mut memory = memory.into_iter();
         // The next entry of each source, the memory last, merged smallest first.
         let mut heap = BinaryHeap::new();
-        let next_run = |r: &mut RunReader| -> Result<Option<NumericEntry>, IndexBuildError> {
-            if r.done() {
-                return Ok(None);
-            }
-            let b = r.take(&seg.spill, NUMERIC_RECORD, piece)?;
-            let key = u64::from_le_bytes(b[1..9].try_into().unwrap());
-            let o = u32::from_le_bytes(b[9..13].try_into().unwrap());
-            Ok(Some(((b[0], key), o)))
-        };
+        let next_run = |r: &mut RunReader| next_number(r, &seg.spill, piece);
         for (i, r) in readers.iter_mut().enumerate() {
             if let Some(e) = next_run(r)? {
                 heap.push(Reverse((e, i)));
@@ -1215,6 +1296,100 @@ impl FilterBuild {
         file.append(&tail)?;
         file.finish()
     }
+}
+
+/// Appends a numeric run record.
+fn put_number(buf: &mut Vec<u8>, ((kind, key), o): NumericEntry) {
+    buf.push(kind);
+    buf.extend_from_slice(&key.to_le_bytes());
+    buf.extend_from_slice(&o.to_le_bytes());
+}
+
+/// The numeric run's next record, `None` at its end.
+fn next_number(
+    r: &mut RunReader,
+    spill: &Spill,
+    piece: usize,
+) -> Result<Option<NumericEntry>, IndexBuildError> {
+    if r.done() {
+        return Ok(None);
+    }
+    let b = r.take(spill, NUMERIC_RECORD, piece)?;
+    let key = u64::from_le_bytes(b[1..9].try_into().unwrap());
+    let o = u32::from_le_bytes(b[9..13].try_into().unwrap());
+    Ok(Some(((b[0], key), o)))
+}
+
+/// Merges a group of numeric runs into one run, smallest first.
+fn merge_numeric_runs(
+    seg: &mut Segment,
+    readers: &mut [RunReader],
+    buf: &mut Vec<u8>,
+    piece: usize,
+) -> Result<(), IndexBuildError> {
+    let mut heap = BinaryHeap::new();
+    for (i, r) in readers.iter_mut().enumerate() {
+        if let Some(e) = next_number(r, &seg.spill, piece)? {
+            heap.push(Reverse((e, i)));
+        }
+    }
+    while let Some(Reverse((e, i))) = heap.pop() {
+        put_number(buf, e);
+        seg.track(seg.held + (buffered(readers) + buf.capacity()) as u64)?;
+        flush_into(buf, &mut seg.spill, piece)?;
+        if let Some(e) = next_number(&mut readers[i], &seg.spill, piece)? {
+            heap.push(Reverse((e, i)));
+        }
+    }
+    Ok(())
+}
+
+/// The union of the bitmaps the equality runs whose current key is `key` hold, each such run
+/// then moved on to its next key.
+fn union_runs(
+    seg: &Segment,
+    readers: &mut [RunReader],
+    keys: &mut [Option<Vec<u8>>],
+    key: &[u8],
+    piece: usize,
+) -> Result<RoaringBitmap, IndexBuildError> {
+    let mut bitmap = RoaringBitmap::new();
+    for (r, k) in readers.iter_mut().zip(keys) {
+        if k.as_deref() != Some(key) {
+            continue;
+        }
+        let n = r.u32(&seg.spill, piece)? as usize;
+        let bytes = r.take(&seg.spill, n, piece)?;
+        bitmap |= RoaringBitmap::deserialize_from(bytes).map_err(|_| corrupt_spill())?;
+        *k = r.key(&seg.spill, piece)?;
+    }
+    Ok(bitmap)
+}
+
+/// Merges a group of equality runs into one run: each key's bitmaps as their union.
+fn merge_equality_runs(
+    seg: &mut Segment,
+    readers: &mut [RunReader],
+    buf: &mut Vec<u8>,
+    piece: usize,
+) -> Result<(), IndexBuildError> {
+    let mut keys = Vec::with_capacity(readers.len());
+    for r in readers.iter_mut() {
+        keys.push(r.key(&seg.spill, piece)?);
+    }
+    while let Some(key) = smallest(&keys, None) {
+        let bitmap = union_runs(seg, readers, &mut keys, &key, piece)?;
+        put_key(buf, &key);
+        buf.extend_from_slice(&(bitmap.serialized_size() as u32).to_le_bytes());
+        bitmap
+            .serialize_into(&mut *buf)
+            .expect("writing to a Vec cannot fail");
+        // The union is held whole beside its copy in the buffer.
+        let bitmap_bytes = bitmap.serialized_size();
+        seg.track(seg.held + (buffered(readers) + buf.capacity() + bitmap_bytes) as u64)?;
+        flush_into(buf, &mut seg.spill, piece)?;
+    }
+    Ok(())
 }
 
 /// One merge input's index file, read once outside the lexicon cache: its footer and
@@ -2051,5 +2226,142 @@ mod tests {
             let r = run(dir.path(), build, puts());
             assert_eq!(r.is_ok(), ok, "{memory} B: {r:?}");
         }
+    }
+
+    /// A filter build's values, both kinds: 61 text values and 600 numbers in 6000 documents.
+    fn mixed_values() -> impl Iterator<Item = Put> {
+        (0..6000u32).map(|i| {
+            put(Some(if i % 10 != 1 {
+                Value::Text(format!("v{}", i % 61))
+            } else {
+                Value::Integer((i * 7919 % 1000).into())
+            }))
+        })
+    }
+
+    /// Small lexicon pages and numeric blocks, so the writers stay small beside a tiny share.
+    fn small_writers(c: Common) -> Common {
+        Common {
+            config: TextIndexConfig {
+                lexicon_page_bytes: 256,
+                numeric_block_entries: 32,
+                ..c.config
+            },
+            ..c
+        }
+    }
+
+    /// The files under `indexes/`, by name.
+    fn indexes(root: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(root.join(INDEXES_DIR))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), std::fs::read(e.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn finishes_merge_too_many_runs_in_passes_to_the_files_one_pass_writes() {
+        // 8 KiB: over a hundred runs of each kind, more than one pass's 30 pieces of 64 B in a
+        // quarter of the share. A text build of 151 terms, each in at most 120 documents.
+        let texts =
+            || (0..6000).map(|i| put(Some(Value::Text(format!("w{} v{}", i % 50, i % 101)))));
+        for kind in ["filter", "text"] {
+            let mut built = Vec::new();
+            for memory in [1 << 30, 8192] {
+                let dir = tempfile::tempdir().unwrap();
+                let telemetry = crate::telemetry::Telemetry::new();
+                let common = telemetry.in_scope(|| small_writers(common(dir.path(), 16)));
+                let (builder, puts): (Arc<dyn SegmentIndexBuilder>, Box<dyn Iterator<Item = Put>>) =
+                    match kind {
+                        "filter" => (Arc::new(FilterBuilder(common)), Box::new(mixed_values())),
+                        _ => {
+                            let analyzer = Arc::new(Analyzer::new(&AnalyzerConfig::default()));
+                            let b = TextBuilder { common, analyzer };
+                            (Arc::new(b), Box::new(texts()))
+                        }
+                    };
+                let build = builder.begin(&segment(memory)).unwrap();
+                run(dir.path(), build, puts).unwrap();
+                let snap = telemetry.snapshot();
+                let passes = snap.counter(super::super::metric_names::INDEX_MERGE_PASSES, &[]);
+                assert_eq!(passes.unwrap() > 0, memory == 8192, "{kind} {memory} B");
+                let files = indexes(dir.path());
+                assert!(
+                    files
+                        .iter()
+                        .all(|(n, _)| !n.to_string_lossy().ends_with(".tmp")),
+                    "{kind}: spill left behind"
+                );
+                built.push(files);
+            }
+            assert!(!built[0].is_empty());
+            assert_eq!(built[0], built[1], "{kind}: passes change no byte");
+        }
+    }
+
+    #[test]
+    fn a_share_too_small_for_two_runs_pieces_fails_without_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        RealFs
+            .create_dir_all(&dir.path().join(INDEXES_DIR))
+            .unwrap();
+        let mut seg = Segment::new(&common(dir.path(), 128), &segment(1000));
+        // Two runs' pieces and the output's (4 x 64 B) beside 800 B of entries outgrow 1000 B.
+        seg.held = 800;
+        let mut runs = vec![(0, 0); 10];
+        let e = seg
+            .narrow(&mut runs, |_, _, _, _| panic!("no pass can run"))
+            .unwrap_err();
+        assert!(e.to_string().contains("more than its 1000"), "{e}");
+        assert_eq!(runs.len(), 10);
+        seg.held = 700;
+        let mut merged = 0;
+        seg.narrow(&mut runs, |_, _, _, _| {
+            merged += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            (merged, runs.len()),
+            (8, 2),
+            "two at a time: 10 -> 5 -> 3 -> 2"
+        );
+    }
+
+    #[test]
+    fn a_failed_merge_pass_leaves_no_spill_behind() {
+        use crate::fs::{FaultFs, OpKind};
+        // 8 KiB merges in passes: an append failing in the first pass fails the finish, and
+        // the spill file, its runs and the pass's own, goes with the build.
+        let dir = tempfile::tempdir().unwrap();
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let c = Common {
+            files: DerivedFiles {
+                fs: fault.clone(),
+                ..common(dir.path(), 16).files
+            },
+            ..small_writers(common(dir.path(), 16))
+        };
+        let mut build = FilterBuilder(c).begin(&segment(8192)).unwrap();
+        RealFs
+            .create_dir_all(&dir.path().join(INDEXES_DIR))
+            .unwrap();
+        for (i, p) in mixed_values().enumerate() {
+            let key = DocKey {
+                origin_shard_id: 3,
+                put_seq: i as u64 + 1,
+            };
+            build.add(i as u32, key, &p).unwrap();
+        }
+        // The finish's first append is the first pass's first flush: fail the second.
+        fault.fail_at(OpKind::Append, fault.op_count(OpKind::Append) + 2);
+        let e = run(dir.path(), build, std::iter::empty()).unwrap_err();
+        assert!(matches!(e, IndexBuildError::Fs(_)), "{e}");
+        assert!(indexes(dir.path()).is_empty(), "{:?}", indexes(dir.path()));
     }
 }
