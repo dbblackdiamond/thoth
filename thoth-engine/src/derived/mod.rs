@@ -264,6 +264,10 @@ pub struct Deriver {
     rebuild_merges: bool,
     /// Over `segments.max_segments_per_shard` with no run under the Rowset limit: logged once.
     stuck_over_cap: bool,
+    /// The last step failed over a build's share: the next build asks for two (thoth-ng-3uv).
+    wide: bool,
+    /// Worker shares this step's builds split ([`Self::builder_memory`]): 2 on a wide retry.
+    build_shares: u64,
     /// Has the Shard track its indexing lag for the ingest throttle (ADR-0007).
     _attached: Arc<crate::log::throttle::Attached>,
 }
@@ -443,6 +447,8 @@ impl Deriver {
             merging: Vec::new(),
             rebuild_merges: false,
             stuck_over_cap: false,
+            wide: false,
+            build_shares: 1,
             _attached: Arc::new(shard.attach_deriver()),
         })
     }
@@ -468,6 +474,8 @@ impl Deriver {
             fed: self.fed,
             rebuild_merges: self.rebuild_merges,
             stuck_over_cap: false,
+            wide: false,
+            build_shares: 1,
             _attached: Arc::clone(&self._attached),
         }
     }
@@ -608,11 +616,28 @@ impl Deriver {
 
     /// A step on `reservation` if given, else on one taken without waiting.
     fn step_with(&mut self, reservation: Option<Reservation>) -> Result<Step, DerivedError> {
-        self.step_inner(reservation).map_err(|e| match e {
+        self.build_shares = 1;
+        let step = self.step_inner(reservation);
+        // Deterministic: the share and the next range are the same, so the retry asks for more.
+        self.wide = match &step {
+            Ok(Step::BackedOff) => self.wide,
+            Err(DerivedError::IndexBuild { error, .. }) => {
+                matches!(error, IndexBuildError::OverBudget { .. })
+            }
+            _ => false,
+        };
+        step.map_err(|e| match e {
             DerivedError::Log(LogError::Manifest(ManifestError::Closed))
             | DerivedError::Manifest(ManifestError::Closed) => DerivedError::Closed,
             other => other,
         })
+    }
+
+    /// The Seq the Shard's Segments cover, 0 once it is closed.
+    fn coverage(&self) -> u64 {
+        (self.shared.upgrade())
+            .and_then(|s| s.manifests.current())
+            .map_or(0, |m| m.segment_coverage())
     }
 
     fn step_inner(&mut self, reservation: Option<Reservation>) -> Result<Step, DerivedError> {
@@ -735,8 +760,18 @@ impl Deriver {
                 // whether or not a core is free; each other gives its core and share back
                 // between Packs once anyone queues on the pool (`build`).
                 let _own = shared.engine.indexing.try_take();
+                // After a build over its share: one build on a second share, taken as a further
+                // thread's is, only while it is free and nothing queues on the pool (3uv).
+                let wide = (self.wide && self.pool.waiting() == 0)
+                    .then(|| self.pool.try_reserve(worker_bytes))
+                    .flatten();
+                self.build_shares += u64::from(wide.is_some());
                 let mut shares = Vec::new();
-                while let Some(core) = shared.engine.indexing.try_take() {
+                while let Some(core) = wide
+                    .is_none()
+                    .then(|| shared.engine.indexing.try_take())
+                    .flatten()
+                {
                     let Some(share) = self.pool.try_reserve(worker_bytes) else {
                         break;
                     };
@@ -761,7 +796,9 @@ impl Deriver {
                 shares.truncate(ranges.len() - 1);
                 // Each Pack counts toward a stale definition's turn, as if built one a step.
                 self.since_refresh = self.since_refresh.saturating_add(ranges.len() as u32 - 1);
-                self.build(&shared, m, &ranges, shares)
+                let built = self.build(&shared, m, &ranges, shares);
+                drop(wide);
+                built
             }
             Work::Merge(run) if self.beside => {
                 Ok(self.start_merge(&shared, pin.clone(), run, (reservation, slot)))
@@ -1146,7 +1183,11 @@ impl Deriver {
             } else {
                 0
             };
-        c.memory.index_build_worker_bytes.saturating_sub(own) / self.builders.len().max(1) as u64
+        let shares = c
+            .memory
+            .index_build_worker_bytes
+            .saturating_mul(self.build_shares);
+        shares.saturating_sub(own) / self.builders.len().max(1) as u64
     }
 
     fn take_id(&mut self) -> u64 {
@@ -1812,7 +1853,7 @@ fn shard_label(m: &Manifest) -> String {
 }
 
 /// Handles on `identity`'s derived gauges, zeroed when its Shard closes.
-pub(crate) fn shard_gauges(identity: &ShardIdentity) -> [::metrics::Gauge; 3] {
+pub(crate) fn shard_gauges(identity: &ShardIdentity) -> [::metrics::Gauge; 4] {
     metrics::shard_gauges(&identity.label())
 }
 
@@ -2131,6 +2172,49 @@ struct Control {
     busy: bool,
 }
 
+/// Failures alike in a row (same error, same Segment coverage) that flag a Shard stuck.
+const STUCK_AFTER: u32 = 3;
+/// A stuck worker waits twice as long after each failure, up to this many backoff intervals.
+const STUCK_MAX_BACKOFFS: u32 = 64;
+
+/// A worker's run of failed steps that failed alike: a build over its share fails the same way
+/// every retry (the share and the next range are the same), so the Shard's indexing stalls
+/// (thoth-ng-3uv).
+#[derive(Default)]
+struct Failures {
+    last: Option<(u64, String)>,
+    count: u32,
+    flagged: bool,
+}
+
+impl Failures {
+    /// Records a failure; returns the wait before the next step, and whether it just flagged
+    /// the Shard stuck.
+    fn failed(
+        &mut self,
+        key: (u64, String),
+        backoff: std::time::Duration,
+    ) -> (std::time::Duration, bool) {
+        if self.last.as_ref() == Some(&key) {
+            self.count = self.count.saturating_add(1);
+        } else {
+            (self.last, self.count) = (Some(key), 1);
+        }
+        let doublings = self.count.saturating_add(1).saturating_sub(STUCK_AFTER);
+        let wait = backoff * (1 << doublings.min(STUCK_MAX_BACKOFFS.ilog2()));
+        let newly = self.count == STUCK_AFTER;
+        self.flagged |= newly;
+        (wait, newly)
+    }
+
+    /// Ends the run; returns whether the Shard was flagged stuck.
+    fn succeeded(&mut self) -> bool {
+        let flagged = self.flagged;
+        *self = Self::default();
+        flagged
+    }
+}
+
 /// Runs a [`Deriver`] on its own thread: steps back to back while there is work, polls every
 /// `projection.poll_interval` when idle, and waits `projection.backoff_interval` after a
 /// backoff or a failure. A merge runs on a thread of its own, beside the steps. Dropping it
@@ -2163,6 +2247,7 @@ impl DerivedWorker {
                 let (state, cv) = &*c;
                 let mut wait = None;
                 let mut panicked_before = false;
+                let mut failures = Failures::default();
                 // After a backoff the worker queues for its share instead of sleeping, so the
                 // pool goes round in arrival order across Shards.
                 let mut queue_for_share = false;
@@ -2226,6 +2311,10 @@ impl DerivedWorker {
                             continue;
                         }
                     };
+                    if step.as_ref().is_ok_and(|s| *s != Step::BackedOff) && failures.succeeded() {
+                        deriver.metrics.stuck.set(0.0);
+                        tracing::info!("derived steps succeed again");
+                    }
                     match step {
                         Ok(
                             Step::Built { .. }
@@ -2239,8 +2328,24 @@ impl DerivedWorker {
                         Ok(Step::BackedOff) => queue_for_share = true,
                         Err(DerivedError::Closed) => return,
                         Err(error) => {
-                            tracing::warn!(%error, "derived step failed; retrying after backoff");
-                            wait = Some(backoff);
+                            let covered = deriver.coverage();
+                            let (pause, newly) =
+                                failures.failed((covered, error.to_string()), backoff);
+                            if newly {
+                                deriver.metrics.stuck.set(1.0);
+                                tracing::error!(
+                                    %error,
+                                    first_seq = covered + 1,
+                                    "derived steps keep failing the same way: the Shard's \
+                                     indexing is stuck; retrying less often until one succeeds"
+                                );
+                            } else if failures.count < STUCK_AFTER {
+                                tracing::warn!(
+                                    %error,
+                                    "derived step failed; retrying after backoff"
+                                );
+                            }
+                            wait = Some(pause);
                         }
                     }
                 }
@@ -2290,6 +2395,34 @@ impl Drop for DerivedWorker {
 mod tests {
     use super::*;
     use std::thread::ThreadId;
+
+    /// thoth-ng-3uv: the same failure `STUCK_AFTER` times in a row flags the Shard stuck once,
+    /// not every retry, and doubles the wait from there up to its cap; a different failure
+    /// starts over at the plain backoff, and a success clears the flag.
+    #[test]
+    fn failing_alike_flags_stuck_once_and_backs_off_harder_until_a_success() {
+        let b = std::time::Duration::from_millis(10);
+        let mut f = Failures::default();
+        let over = || (5, "over budget".to_string());
+        let mut flagged = Vec::new();
+        let mut waits = Vec::new();
+        for _ in 0..12 {
+            let (wait, newly) = f.failed(over(), b);
+            waits.push(wait.as_millis() as u64);
+            flagged.push(newly);
+        }
+        let once: Vec<bool> = (1..=12).map(|n| n == STUCK_AFTER).collect();
+        assert_eq!(flagged, once, "flagged once, at the {STUCK_AFTER}th");
+        assert_eq!(
+            waits,
+            [10, 10, 20, 40, 80, 160, 320, 640, 640, 640, 640, 640]
+        );
+        // Transient: another failure starts a streak of its own at the plain backoff.
+        assert_eq!(f.failed((6, "io".into()), b), (b, false));
+        assert!(f.succeeded(), "still flagged until a step succeeds");
+        assert!(!f.succeeded());
+        assert_eq!(f.failed(over(), b), (b, false));
+    }
 
     /// Records the thread each Put reached it on.
     struct Threads(u8, Arc<Mutex<Vec<ThreadId>>>);

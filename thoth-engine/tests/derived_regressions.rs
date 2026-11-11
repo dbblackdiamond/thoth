@@ -572,3 +572,132 @@ mod verify {
         );
     }
 }
+
+mod stuck {
+    //! thoth-ng-3uv: a step that fails the same way every retry (a build over its share) was
+    //! retried every `projection.backoff_interval` forever, with a warning each time.
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+    use thoth_engine::derived::{
+        metric_names, DerivedWorker, IndexBuildError, SegmentBuild, SegmentIndexBuild,
+    };
+    use thoth_engine::log::Shard;
+    use thoth_engine::telemetry::Telemetry;
+
+    /// Fails each build begun with less than `needs` bytes, as a build over its share does;
+    /// else records it.
+    struct Needs {
+        needs: AtomicU64,
+        refused: AtomicUsize,
+        rec: Arc<RecordingBuilder>,
+    }
+
+    struct Of(Arc<Needs>);
+
+    impl SegmentIndexBuilder for Of {
+        fn definition_id(&self) -> u64 {
+            self.0.rec.id
+        }
+        fn begin(
+            &self,
+            segment: &SegmentBuild,
+        ) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
+            let needed = self.0.needs.load(Ordering::SeqCst);
+            if segment.memory_bytes < needed {
+                self.0.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(IndexBuildError::OverBudget {
+                    needed,
+                    budget: segment.memory_bytes,
+                });
+            }
+            common::derived::Shared(self.0.rec.clone()).begin(segment)
+        }
+    }
+
+    fn start(workers: u32, needs: u64) -> (Harness, Telemetry, Shard, Arc<Needs>, DerivedWorker) {
+        let mut config = derived_config(64);
+        config.memory.index_build_workers = workers;
+        config.validate().unwrap();
+        let h = harness_with(config);
+        let telemetry = Telemetry::new();
+        let shard = telemetry.in_scope(|| h.open_real());
+        let needs = Arc::new(Needs {
+            needs: AtomicU64::new(needs),
+            refused: AtomicUsize::new(0),
+            rec: RecordingBuilder::new(9),
+        });
+        let d = telemetry.in_scope(|| {
+            Deriver::new(
+                &shard,
+                IndexBuildPool::new(&h.config),
+                vec![Arc::new(Of(needs.clone()))],
+                h.config.clone(),
+            )
+            .unwrap()
+        });
+        let worker = DerivedWorker::start(d, &h.config);
+        append(
+            &shard,
+            "a",
+            vec![put("a", &encode_payload(&[(0, Value::Bool(true))]))],
+        )
+        .unwrap();
+        seal_now(&h, &shard);
+        (h, telemetry, shard, needs, worker)
+    }
+
+    fn stuck(t: &Telemetry) -> Option<f64> {
+        t.snapshot()
+            .gauge(metric_names::DERIVED_STUCK, &[("shard", "7.c011.3")])
+    }
+
+    /// A build that never fits flags the Shard stuck and backs off harder each retry instead of
+    /// redoing the build every interval; a later step that succeeds clears the flag.
+    #[test]
+    fn a_build_that_never_fits_its_share_flags_the_shard_stuck_until_a_step_succeeds() {
+        // One share: no larger reservation to retry with.
+        let (_h, telemetry, shard, needs, worker) = start(1, u64::MAX);
+        eventually("the Shard is flagged stuck", || {
+            stuck(&telemetry) == Some(1.0)
+        });
+        // At a 2 ms backoff a retry every interval refuses ~150 builds in 300 ms; doubling
+        // from the third failure leaves a handful.
+        let before = needs.refused.load(Ordering::SeqCst);
+        let t = Instant::now();
+        std::thread::sleep(Duration::from_millis(300));
+        let retries = needs.refused.load(Ordering::SeqCst) - before;
+        assert!(
+            retries <= 10,
+            "{retries} retries in {:?}: the backoff grows while stuck",
+            t.elapsed()
+        );
+        assert_eq!(shard.pin().manifest().segment_coverage(), 0);
+        needs.needs.store(0, Ordering::SeqCst);
+        eventually("the build succeeds and the flag clears", || {
+            shard.pin().manifest().segment_coverage() == shard.committed_seq()
+                && stuck(&telemetry) == Some(0.0)
+        });
+        drop(worker);
+    }
+
+    /// A build over its share retries on two when the pool can spare them, and builds.
+    #[test]
+    fn a_build_over_its_share_retries_on_two_shares_and_builds_the_range() {
+        let share = derived_config(64).memory.index_build_worker_bytes;
+        // More than one share leaves the build, less than two.
+        let (_h, telemetry, shard, needs, worker) = start(2, share);
+        eventually("the range is built on two shares", || {
+            shard.pin().manifest().segment_coverage() == shard.committed_seq()
+        });
+        drop(worker);
+        assert!(
+            needs.refused.load(Ordering::SeqCst) >= 1,
+            "one share was refused"
+        );
+        let built = needs.rec.builds.lock().unwrap();
+        assert_eq!(built.len(), 1);
+        assert!(built[0].memory_bytes >= share);
+        assert_ne!(stuck(&telemetry), Some(1.0));
+    }
+}
