@@ -362,9 +362,18 @@ impl Deriver {
             let dir = files.root.join(rel);
             fs.create_dir_all(&dir)?;
             let names = fs.list(&dir)?;
-            let staged: Vec<&String> = names.iter().filter(|n| n.ends_with(".tmp")).collect();
+            // A Codebook's staging is its index's: an install may be writing it under the
+            // definition's install lock (the trainer converges a Shard just opened), and the
+            // index removes the leftovers when it opens (ADR-0015).
+            let codebook = |n: &str| n.starts_with("cb-d") && n.ends_with(".cbk.tmp");
+            let staged: Vec<&String> = (names.iter())
+                .filter(|n| n.ends_with(".tmp") && !codebook(n))
+                .collect();
             for n in &staged {
-                fs.remove(&dir.join(n))?;
+                match fs.remove(&dir.join(n)) {
+                    Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    other => other?,
+                }
             }
             if !staged.is_empty() {
                 fs.sync_dir(&dir)?;

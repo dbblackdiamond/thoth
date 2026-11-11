@@ -1008,6 +1008,11 @@ impl ManifestStore {
         lock(&self.latest).closed = true;
     }
 
+    /// Whether the owning Shard closed: every publish and GC is refused.
+    pub fn is_closed(&self) -> bool {
+        lock(&self.latest).closed
+    }
+
     /// The committed manifest; `None` before the first publish.
     pub fn current(&self) -> Option<Arc<Manifest>> {
         lock(&self.committed).clone()

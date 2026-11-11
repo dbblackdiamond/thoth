@@ -401,6 +401,8 @@ impl SegmentIndexBuild for IvfBuild {
         }
         file.append(&writer.finish())?;
         file.finish()?;
+        // Before publication: a build that fails to publish and runs again counts twice, which
+        // only weighs its vectors double in the estimate's mean (ADR 0015).
         if let Some((sums, n)) = self.measured.filter(|(_, n)| *n > 0) {
             let config = &self.index.config.vector;
             self.index.group.measured(&self.codebook, sums, n, config);
