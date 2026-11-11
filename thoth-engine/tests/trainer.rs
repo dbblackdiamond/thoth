@@ -8,14 +8,14 @@ use common::derived::*;
 use common::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thoth_engine::clock::ManualClock;
 use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::derived::{Deriver, SegmentIndexBuilder, Step};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
 use thoth_engine::manifest::CodebookInfo;
-use thoth_engine::telemetry::Telemetry;
+use thoth_engine::telemetry::{Telemetry, CORES_IN_USE};
 use thoth_engine::vector::{Maintained, Reason, VectorDefinition, VectorError, VectorIndex, DRIFT};
 use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
 
@@ -636,4 +636,58 @@ fn the_first_codebook_samples_shards_without_segments_too() {
         (c.iter().sum::<f32>() / c.len() as f32 - 8.0).abs() < 1.5
     });
     assert!(near, "no list covers the underived Shard's vectors");
+}
+
+/// A training no stop interrupts trains the bytes it did before k-means could stop: same
+/// sample, same seed, same Codebook (pinned from the trainer before thoth-ng-4lg).
+#[test]
+fn an_unstopped_training_trains_the_same_codebook_bytes() {
+    let mut w = World::new(config(), 2);
+    let mut rng = Rng(12);
+    for i in 0..2 {
+        w.ingest(i, &cloud(&mut rng, 40, 4.0 * i as f32, 0.2));
+    }
+    w.rigs[0].index.maintain().unwrap();
+    let crc = w.rigs[0].index.codebook().unwrap().unwrap().crc();
+    assert_eq!(crc, 0x0351_bff3, "{crc:#010x}");
+}
+
+/// Closing the Engine (its Shards, then itself) while a training is in k-means stops it
+/// within a bound: it installs nothing and gives its index-build share and cores back at
+/// once (thoth-ng-4lg).
+#[test]
+fn closing_the_engine_stops_a_training_in_kmeans() {
+    let mut c = config();
+    // Seconds of k-means in a debug build: 1,024 rows of 256 dims into 64 lists, then 64
+    // subspaces of 256 centroids, up to 50 rounds each.
+    (c.vector.ivf_list_count, c.vector.max_ivf_lists) = (64, 64);
+    c.vector.training_sample_vectors = 1024;
+    c.vector.kmeans_iterations = 50;
+    c.validate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let telemetry = Telemetry::new();
+    let mut w = World::open(dir.path(), c.clone(), 1, Arc::new(RealFs), &telemetry);
+    w.append_sealed(0, &cloud(&mut Rng(13), 1200, 0.0, 1.0));
+    let index = w.rigs[0].index.clone();
+    let training = std::thread::spawn(move || index.maintain());
+    // No Deriver steps meanwhile, so an indexing core in use is k-means'.
+    let cores = || {
+        let s = telemetry.snapshot();
+        s.gauge(CORES_IN_USE, &[("work", "indexing")])
+            .unwrap_or(0.0)
+    };
+    eventually("k-means starts", || cores() > 0.0);
+    std::thread::sleep(Duration::from_millis(200));
+    let closed = Instant::now();
+    drop(w);
+    println!("closed in {:?}", closed.elapsed());
+    let result = training.join().unwrap();
+    let took = closed.elapsed();
+    println!("stopped {took:?} after close");
+    assert!(took < Duration::from_secs(1));
+    assert!(matches!(result, Err(VectorError::Stopped)), "{result:?}");
+    assert_eq!(telemetry.snapshot().pool_bytes(Pool::IndexBuild), Some(0));
+    assert_eq!(cores(), 0.0);
+    let reopened = World::open(dir.path(), c, 1, Arc::new(RealFs), &Telemetry::new());
+    assert_eq!(reopened.installed(), vec![None]);
 }
