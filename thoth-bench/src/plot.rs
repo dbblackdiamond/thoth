@@ -13,7 +13,7 @@ const COLORS: [&str; 12] = [
 type Keep = fn(&str) -> bool;
 
 /// Panels: a title and which columns it plots.
-const PANELS: [(&str, Keep); 20] = [
+const PANELS: [(&str, Keep); 22] = [
     ("memory (bytes)", |c| {
         matches!(
             c,
@@ -40,6 +40,12 @@ const PANELS: [(&str, Keep); 20] = [
     }),
     ("ingest throttle", |c| {
         c == "ingest_throttled_shards" || c == "ingest_throttle_factor_min"
+    }),
+    ("ingest lag per Shard (s)", |c| {
+        c.starts_with("ingest_lag_s_shard")
+    }),
+    ("ingest throttle factor per Shard", |c| {
+        c.starts_with("ingest_throttle_factor_shard")
     }),
     ("ingest capacity estimate (Seqs/s)", |c| {
         c == "ingest_capacity_seqs_per_s"
