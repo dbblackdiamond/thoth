@@ -811,6 +811,10 @@ impl Compactor {
         }
         let run = match deadest {
             Some((_, chunk)) => vec![chunk.clone()],
+            None if !self.config.compaction.merge_projection_chunks => {
+                state.chunks_idle_at = Some(m.manifest_id);
+                return Ok(CompactionOutcome::Idle);
+            }
             None => match self.mergeable(&mut state, m, &files)? {
                 Some(run) => run.to_vec(),
                 None => {
