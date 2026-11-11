@@ -30,7 +30,7 @@ use thoth_engine::telemetry::{
     record_pool_budgets, MetricsSnapshot, Telemetry, CACHE_HITS, CACHE_MISSES,
     SEARCH_TURN_WAIT_SECONDS,
 };
-use thoth_engine::vector::{VectorDefinition, VectorError, VectorIndex};
+use thoth_engine::vector::{VectorDefinition, VectorIndex, DRIFT};
 use thoth_engine::visibility::submit_delete_job;
 use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
 
@@ -995,7 +995,13 @@ struct ShardRig {
     /// document. New Batches and rewrites hold `docs_of(b)` in order, one record each.
     batches: Mutex<BTreeMap<u64, u64>>,
     acked_docs: AtomicU64,
-    trained: AtomicBool,
+}
+
+impl ShardRig {
+    /// Whether the Engine's trainer installed a Codebook in this Shard (ADR-0015).
+    fn trained(&self) -> bool {
+        self.index.codebook().is_ok_and(|c| c.is_some())
+    }
 }
 
 struct Soak<'a> {
@@ -1408,54 +1414,6 @@ impl Soak<'_> {
         Ok(())
     }
 
-    /// Trains and installs each Shard's Codebook once it holds enough vectors, then again
-    /// whenever the Shard has grown enough for the schedule to want more lists (ADR-0011's C:
-    /// `VectorIndex::retrain_due`); the older Codebook serves until every Segment is rebuilt.
-    fn trainer(&self, done: &AtomicBool) -> Result<(), String> {
-        let per_shard = self.c.docs / self.rigs.len() as u64;
-        let after = u64::from(self.engine.vector.training_sample_vectors).min(per_shard / 2);
-        let mut backoffs = vec![0u64; self.rigs.len()];
-        while !done.load(Ordering::Relaxed) {
-            for (i, rig) in self.rigs.iter().enumerate() {
-                let trained = rig.trained.load(Ordering::Relaxed);
-                let due = if trained {
-                    rig.index
-                        .retrain_due()
-                        .map_err(|e| format!("retrain check: {e}"))?
-                } else {
-                    load(&rig.acked_docs) >= after
-                };
-                if !due {
-                    continue;
-                }
-                let since = Instant::now();
-                match rig.index.train(&rig.shard, &rig.shard.index_build_pool()) {
-                    Ok(cb) => {
-                        let (version, lists) = (cb.version(), cb.nlist());
-                        rig.index
-                            .install(&rig.shard, cb)
-                            .map_err(|e| format!("install Codebook: {e}"))?;
-                        rig.trained.store(true, Ordering::Relaxed);
-                        eprintln!(
-                            "trainer: Shard {i} Codebook v{version} ({lists} lists) at {} docs, \
-                             {:.1} s (trained in {:.1} s), after {} backoffs",
-                            load(&rig.acked_docs),
-                            self.started.elapsed().as_secs_f64(),
-                            since.elapsed().as_secs_f64(),
-                            std::mem::take(&mut backoffs[i]),
-                        );
-                    }
-                    Err(VectorError::BackedOff) => backoffs[i] += 1,
-                    // Not projected yet: retry.
-                    Err(VectorError::NotEnoughVectors { .. }) => {}
-                    Err(e) => return Err(format!("train Codebook: {e}")),
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
-    }
-
     /// Waits until every Shard's indexes and visibility generation cover all it committed and
     /// every Segment's lists are of the installed Codebook (a retrain near the end of ingest
     /// rebuilds them after it: ADR-0011's "work left after ingest"), calling `tick` every
@@ -1524,9 +1482,7 @@ impl Soak<'_> {
                 None => self.data.vector(&mut x),
             })
             .collect();
-        let rigs: Vec<&ShardRig> = (self.rigs.iter())
-            .filter(|r| r.trained.load(Ordering::Relaxed))
-            .collect();
+        let rigs: Vec<&ShardRig> = (self.rigs.iter()).filter(|r| r.trained()).collect();
         let search = |rig: &ShardRig, q: &[f32]| {
             (rig.index.search(&rig.shard.search_view(), q, K))
                 .map_err(|e| format!("recall query: {e}"))
@@ -1635,10 +1591,20 @@ fn csv_header() -> String {
         cols.push(format!("search_{k}_p99_s"));
     }
     cols.push("search_turn_wait_p99_s".into());
+    cols.extend(CODEBOOK_COLUMNS.map(String::from));
     // Empty until the last row, after the run.
     cols.push("recall_at_10".into());
     cols.join(",")
 }
+
+/// The Engine's trainer (ADR-0015): the drift gauge of the soak's vector definition, and the
+/// lowest and highest Codebook version the Shards' manifests name (0 for none): equal once
+/// every install across the Shards has landed.
+const CODEBOOK_COLUMNS: [&str; 3] = [
+    "vector_drift",
+    "codebook_version_min",
+    "codebook_version_max",
+];
 
 /// The soak's query kinds: BM25, ANN, both fused, and a filter check.
 const SEARCH_KINDS: [&str; 4] = ["text", "vector", "hybrid", "filter"];
@@ -1940,7 +1906,6 @@ pub fn run(
                     index,
                     batches: Mutex::default(),
                     acked_docs: AtomicU64::new(0),
-                    trained: AtomicBool::new(false),
                 })
             })
             .collect()
@@ -2040,6 +2005,18 @@ pub fn run(
         let [text, vector, hybrid, _filter] = kinds;
         let turn_wait = snap.histogram_since(&last_snap, SEARCH_TURN_WAIT_SECONDS, &[]);
         row.push(turn_wait.map_or(0.0, |h| h.p99).to_string());
+        let def = s.rigs[0].index.definition().definition_id;
+        let labels = [("collection", "1-1"), ("definition", &def.to_string())];
+        row.push(snap.gauge(DRIFT, &labels).unwrap_or(0.0).to_string());
+        let versions = (s.rigs.iter()).map(|r| {
+            r.shard
+                .pin()
+                .manifest()
+                .codebook(def)
+                .map_or(0, |c| c.version)
+        });
+        let (min, max) = versions.fold((u64::MAX, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        row.extend([min.to_string(), max.to_string()]);
         last_snap = snap;
         // The latencies stay in the report until judged: the harness's own memory.
         kept += 8 * (text.capacity() + vector.capacity() + hybrid.capacity()) as u64;
@@ -2067,9 +2044,6 @@ pub fn run(
                     s.searcher(t, done)
                 })
             }))
-            .chain([spawn_named(scope, "soak-trainer".into(), move || {
-                s.trainer(done)
-            })])
             .collect();
         let mut last = Instant::now();
         let mut ticked = Ok(());
@@ -2131,11 +2105,7 @@ pub fn run(
         search_stale: load(&n.search_stale),
         unmapped_hits: load(&n.unmapped),
         phantom_hits: load(&n.phantoms),
-        untrained_shards: soak
-            .rigs
-            .iter()
-            .filter(|r| !r.trained.load(Ordering::Relaxed))
-            .count() as u64,
+        untrained_shards: soak.rigs.iter().filter(|r| !r.trained()).count() as u64,
         refused_shapes: c.multi_vector.map_or(0, |_| c.shards.into()),
         ..report
     })

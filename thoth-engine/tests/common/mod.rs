@@ -33,6 +33,8 @@ pub fn small_config() -> EngineConfig {
     config.log.maintenance_interval = Duration::from_millis(2);
     config.compaction.interval = Duration::ZERO;
     config.visibility.interval = Duration::ZERO;
+    // Tests train Codebooks by hand (`train` and `install`, or `VectorIndex::maintain`).
+    config.vector.trainer_interval = Duration::ZERO;
     // Tests step the Deriver by hand: Delete jobs read unindexed payloads at once, and each
     // step builds one Pack on one thread.
     config.visibility.index_wait = Duration::ZERO;

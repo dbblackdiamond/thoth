@@ -159,6 +159,20 @@ pub struct SearchView {
     exclusions: Exclusions,
 }
 
+impl SearchView {
+    pub(crate) fn of(shared: &Arc<Shared>, pin: Pin, latest: bool) -> Self {
+        let (m, v) = (pin.manifest(), &pin.manifest().visibility);
+        let exclusions = Exclusions::new(m, &[&v.direct, &v.jobs], &v.deferred);
+        SearchView {
+            pk: shared.engine.db.snapshot(),
+            shared: Arc::clone(shared),
+            pin,
+            latest,
+            exclusions,
+        }
+    }
+}
+
 impl Shard {
     /// Pins the committed manifest and snapshots the PK directory with it. Exclusions are the
     /// pinned visibility generation's (`Snapshot`): a Revision killed by a mutation the
@@ -174,16 +188,7 @@ impl Shard {
     }
 
     fn view_of(&self, latest: bool) -> SearchView {
-        let pin = self.pin();
-        let (m, v) = (pin.manifest(), &pin.manifest().visibility);
-        let exclusions = Exclusions::new(m, &[&v.direct, &v.jobs], &v.deferred);
-        SearchView {
-            pk: self.shared.engine.db.snapshot(),
-            shared: Arc::clone(&self.shared),
-            pin,
-            latest,
-            exclusions,
-        }
+        SearchView::of(&self.shared, self.pin(), latest)
     }
 }
 
