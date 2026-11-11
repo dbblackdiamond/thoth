@@ -254,7 +254,7 @@ pub struct Deriver {
     /// else a step merges inline.
     beside: bool,
     /// A merge or a refresh beside the steps; with `memory.index_build_workers` at 3 or more,
-    /// a merge and a refresh at once ([`Self::busy`]).
+    /// a refresh and merges of distinct tiers at once ([`Self::busy`], [`Self::plan_merge`]).
     merging: Vec<Merging>,
     /// Bytes per batch fed to a build on a thread of its own, and batches queued per thread.
     fed: (usize, usize),
@@ -273,6 +273,8 @@ struct Merging {
     definitions: Vec<u64>,
     /// A refresh: once it succeeds, the next refresh of missing lists need not wait its turn.
     refresh: bool,
+    /// A merge's input tier: another merge starts beside it only below that tier.
+    tier: u32,
     thread: Option<JoinHandle<Result<Step, DerivedError>>>,
 }
 
@@ -469,6 +471,7 @@ impl Deriver {
             .iter()
             .map(|s| s.segment_id)
             .collect();
+        let tier = pin.manifest().segments[run.start].tier;
         let step = Step::Merging {
             segment_id: id,
             inputs: inputs.len(),
@@ -487,6 +490,7 @@ impl Deriver {
             inputs,
             definitions: self.builders.iter().map(|b| b.definition_id()).collect(),
             refresh: false,
+            tier,
             thread: Some(thread),
         });
         step
@@ -520,6 +524,7 @@ impl Deriver {
             inputs: vec![segment_id],
             definitions: vec![definition_id],
             refresh: true,
+            tier: 0,
             thread: Some(thread),
         });
         Step::Refreshing {
@@ -549,13 +554,13 @@ impl Deriver {
         Ok(())
     }
 
-    /// Whether a refresh (or a merge) cannot start beside the steps: one merge or refresh at a
-    /// time, or with three shares or more one of each, so the steps keep one; with one slot a
-    /// refresh of a big merged Segment held it for minutes and the Segments piled up behind it
-    /// (thoth-ng-nfn: 152 at the end of a 10M ingest instead of 14).
-    fn busy(&self, refresh: bool) -> bool {
+    /// Whether a refresh cannot start beside the steps: one merge or refresh at a time, or with
+    /// three shares or more one refresh beside the merges ([`Self::plan_merge`]), so the steps
+    /// keep one; with one slot a refresh of a big merged Segment held it for minutes and the
+    /// Segments piled up behind it (thoth-ng-nfn: 152 at the end of a 10M ingest instead of 14).
+    fn busy(&self) -> bool {
         let both = self.config.memory.index_build_workers >= 3;
-        (self.merging.iter()).any(|g| !both || g.refresh == refresh)
+        (self.merging.iter()).any(|g| !both || g.refresh)
     }
 
     /// Feeds builds on threads of their own batches of `bytes` (one Put each at 0), `queue` of
@@ -647,7 +652,7 @@ impl Deriver {
         // Missing lists are rebuilt inline (below), on no beside slot.
         let refresh = (picked.first())
             .map(|&(s, b)| Work::Refresh(s, b))
-            .filter(|_| !self.busy(true) && (room || lists));
+            .filter(|_| !self.busy() && (room || lists));
         let due = self.since_refresh + 1 >= self.config.segments.refresh_every_steps
             || (lists && !self.refresh_failed);
         // A merge beside the builds starts whenever one is due: waiting for the builds to run
@@ -916,11 +921,20 @@ impl Deriver {
     ///
     /// shortcut: `segments.max_segments_per_shard` is not enforced yet (thoth-ng-ds2.28).
     fn plan_merge(&self, m: &Manifest) -> Option<std::ops::Range<usize>> {
-        if self.busy(false) {
+        if self.config.memory.index_build_workers < 3 && !self.merging.is_empty() {
             return None;
         }
-        // Not over a Segment a refresh is rebuilding: the merge would remove it.
-        let refreshing =
+        // With three shares, a merge starts beside others only below each one's tier, so a long
+        // top-tier merge no longer starves the small ones (thoth-ng-ds2.28: one 8-input merge
+        // held the only merge slot 336 s at 18.3M and the Segments grew 18 -> 81) and no two
+        // big merges run at once. The Engine's beside slots (R5) still cap them all.
+        let below = (self.merging.iter().filter(|g| !g.refresh))
+            .map(|g| g.tier)
+            .min()
+            .unwrap_or(u32::MAX);
+        // Not over a Segment a merge or a refresh in flight holds: the merges' inputs stay
+        // disjoint, and a merge would remove the Segment a refresh is rebuilding.
+        let taken =
             |s: &SegmentInfo| (self.merging.iter()).any(|g| g.inputs.contains(&s.segment_id));
         let k = self.config.segments.merge_fan_in as usize;
         let size = |s: &SegmentInfo| {
@@ -933,7 +947,8 @@ impl Deriver {
             .map(|i| i..i + k)
             .find(|r| {
                 let run = &m.segments[r.clone()];
-                run.iter().all(|s| s.tier == run[0].tier && !refreshing(s))
+                run[0].tier < below
+                    && run.iter().all(|s| s.tier == run[0].tier && !taken(s))
                     && run.iter().map(size).sum::<u64>() <= self.config.segments.max_rowset_doc_keys
             })
     }
