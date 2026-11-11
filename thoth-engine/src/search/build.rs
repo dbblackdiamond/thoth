@@ -446,10 +446,10 @@ impl Segment {
     fn track(&self, bytes: u64) -> Result<(), IndexBuildError> {
         let bytes = bytes + self.batch;
         if bytes > self.segment.memory_bytes {
-            return Err(IndexBuildError::Failed(format!(
-                "index build needs {bytes} bytes, more than its {}",
-                self.segment.memory_bytes
-            )));
+            return Err(IndexBuildError::OverBudget {
+                needed: bytes,
+                budget: self.segment.memory_bytes,
+            });
         }
         let m = &self.common.metrics;
         // Relaxed: a statistic; nothing is ordered by it.
@@ -2317,7 +2317,11 @@ mod tests {
         let e = seg
             .narrow(&mut runs, |_, _, _, _| panic!("no pass can run"))
             .unwrap_err();
-        assert!(e.to_string().contains("more than its 1000"), "{e}");
+        // Over budget, so the worker can tell it from a transient failure (thoth-ng-3uv).
+        assert!(
+            matches!(e, IndexBuildError::OverBudget { budget: 1000, .. }),
+            "{e}"
+        );
         assert_eq!(runs.len(), 10);
         seg.held = 700;
         let mut merged = 0;
