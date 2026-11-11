@@ -215,7 +215,8 @@ impl Caches {
                 config.memory.query_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Query.name()),
             )
-            .counted(Pool::Query),
+            .counted(Pool::Query)
+            .by_kind(),
         }
     }
 

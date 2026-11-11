@@ -8,7 +8,7 @@ use super::{
     Results, ScoreKind, SearchError, Searcher, TextQuery,
 };
 use crate::derived::{DerivedError, RowsetReader};
-use crate::log::cache::allocated;
+use crate::log::cache::{allocated, HoldKind};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
@@ -116,7 +116,7 @@ impl Searcher {
             // `memory.query_bytes` (P6): each Segment's matches, kept until the query ends.
             let _matches = query.filter.as_ref().map(|_| {
                 let bytes = segments.iter().map(|s| bitmap_bytes(s.len)).sum();
-                self.caches.exclusions.hold(bytes)
+                self.caches.exclusions.hold(HoldKind::FilterMatches, bytes)
             });
             let filters = match &query.filter {
                 Some(f) => Some(
@@ -435,7 +435,8 @@ impl Searcher {
         seg: &SegmentCtx<'_>,
         defs: &Defs,
     ) -> Result<RoaringBitmap, SearchError> {
-        let pair = || self.caches.exclusions.hold(2 * bitmap_bytes(seg.len));
+        let pair =
+            || (self.caches.exclusions).hold(HoldKind::FilterNode, 2 * bitmap_bytes(seg.len));
         Ok(match f {
             Filter::And(fs) => {
                 let _held = pair();
@@ -555,7 +556,8 @@ impl Searcher {
         // each (thoth-ng-1nh), set in a bit per ordinal of the Rowset ~3 ns, plus its scan.
         let len = (seg.len as usize).div_ceil(8);
         // `memory.query_bytes` (P6): the bit array and the bitmap built from it, about as large.
-        let _held = self.caches.exclusions.hold(2 * bitmap_bytes(seg.len));
+        let _held =
+            (self.caches.exclusions).hold(HoldKind::FilterNumeric, 2 * bitmap_bytes(seg.len));
         let mut bits = vec![0u8; len];
         let mut buf = Vec::new();
         let read = want.len();
@@ -673,7 +675,10 @@ impl Searcher {
                     (skips, tail) = (skips + held, tail.max(read));
                 }
             }
-            let _held = self.caches.exclusions.hold(skips + tail);
+            let _held = self
+                .caches
+                .exclusions
+                .hold(HoldKind::SkipTables, skips + tail);
             let mut cursors = Vec::new();
             for (c, e) in entries.iter().enumerate() {
                 if let Some(e) = e {

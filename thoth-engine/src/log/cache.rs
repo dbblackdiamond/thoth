@@ -2,7 +2,10 @@
 //! entry is charged the heap its value owns plus the heap the cache spends on the entry, both
 //! as the allocator rounds them.
 use crate::config::Pool;
-use crate::telemetry::{CACHE_HITS, CACHE_MISSES};
+use crate::telemetry::{
+    CACHE_HITS, CACHE_MISSES, QUERY_EVICTED, QUERY_HOLDS, QUERY_KIND_BYTES, QUERY_KIND_PEAK,
+    QUERY_OVERSHOOT, QUERY_OVERSHOOT_MAX, QUERY_OVER_BUDGET,
+};
 use metrics::{Counter, Gauge};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
@@ -58,6 +61,48 @@ impl HeapBytes for BlockDirectory {
     }
 }
 
+/// What a [`Lru::hold`] charges, for the query pool's per-kind telemetry (thoth-ng-ds2.61,
+/// ds2.62). The cached entries are kind [`HoldKind::NAMES`]`[0]`.
+#[derive(Clone, Copy, Debug)]
+pub enum HoldKind {
+    /// Each Segment's filter matches, kept for the whole query.
+    FilterMatches = 1,
+    /// A combining filter node's accumulator and operand, while it evaluates.
+    FilterNode,
+    /// A numeric range leaf's bit array and the bitmap built from it.
+    FilterNumeric,
+    /// A Segment's text cursors' skip tables and one term's tail.
+    SkipTables,
+    /// The vector exact scan's per-share chunk, heap and widened vector.
+    VectorExact,
+    /// The vector probe's heaps and largest list, or the rerank's candidates and vectors.
+    VectorProbe,
+}
+
+impl HoldKind {
+    /// Label values, the cached entries first.
+    pub const NAMES: [&str; 7] = [
+        "entries",
+        "filter_matches",
+        "filter_node",
+        "filter_numeric",
+        "skip_tables",
+        "vector_exact",
+        "vector_probe",
+    ];
+}
+
+/// Per-kind gauges and counters ([`Lru::by_kind`]), indexed as [`HoldKind::NAMES`].
+struct KindMetrics {
+    bytes: Vec<Gauge>,
+    peak: Vec<Gauge>,
+    holds: Vec<Counter>,
+    over_budget: Vec<Counter>,
+    overshoot: Vec<Counter>,
+    overshoot_max: Vec<Gauge>,
+    evicted: Vec<Counter>,
+}
+
 struct Entry<V> {
     value: Arc<V>,
     bytes: u64,
@@ -73,6 +118,11 @@ struct Inner<K, V> {
     bytes: u64,
     /// Charged for the [`Held`] working memory, at most the budget.
     held: u64,
+    /// `bytes` by [`HoldKind::NAMES`]: the entries, then each kind's holds; their peaks, and
+    /// each kind's largest overshoot.
+    by_kind: [u64; 7],
+    peak_by_kind: [u64; 7],
+    overshoot_max: [u64; 7],
 }
 
 /// Holds at most `budget` bytes, each entry charged [`Lru::charge`]. A value charged more than
@@ -85,6 +135,7 @@ pub struct Lru<K, V> {
     gauge: Gauge,
     hits: Counter,
     misses: Counter,
+    kinds: Option<KindMetrics>,
 }
 
 impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
@@ -115,13 +166,47 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
                 tick: 0,
                 bytes: 0,
                 held: 0,
+                by_kind: [0; 7],
+                peak_by_kind: [0; 7],
+                overshoot_max: [0; 7],
             }),
             budget,
             max_entries,
             gauge,
             hits: Counter::noop(),
             misses: Counter::noop(),
+            kinds: None,
         }
+    }
+
+    /// Reports bytes by [`HoldKind`] beside the pool's gauge: [`QUERY_KIND_BYTES`] and its
+    /// peak, holds, holds over the budget (charged nothing) and by how much, and the entries
+    /// each kind's holds evicted. Call it in the telemetry scope that should receive them.
+    pub fn by_kind(mut self) -> Self {
+        let gauges = |name: &'static str| {
+            (HoldKind::NAMES)
+                .map(|k| metrics::gauge!(name, "kind" => k))
+                .to_vec()
+        };
+        let counters = |name: &'static str| {
+            (HoldKind::NAMES)
+                .map(|k| metrics::counter!(name, "kind" => k))
+                .to_vec()
+        };
+        let m = KindMetrics {
+            bytes: gauges(QUERY_KIND_BYTES),
+            peak: gauges(QUERY_KIND_PEAK),
+            holds: counters(QUERY_HOLDS),
+            over_budget: counters(QUERY_OVER_BUDGET),
+            overshoot: counters(QUERY_OVERSHOOT),
+            overshoot_max: gauges(QUERY_OVERSHOOT_MAX),
+            evicted: counters(QUERY_EVICTED),
+        };
+        for g in m.bytes.iter().chain(&m.peak).chain(&m.overshoot_max) {
+            g.set(0.0);
+        }
+        self.kinds = Some(m);
+        self
     }
 
     /// Counts `get`s, `get_or_load`'s included, in [`CACHE_HITS`] and [`CACHE_MISSES`] labelled
@@ -221,19 +306,36 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// the least recently used to make room. When the other holds leave less than `bytes` of
     /// the budget nothing is charged and the caller goes on, as a value charged more than the
     /// budget is served and not cached.
-    pub fn hold(&self, bytes: u64) -> Held<'_, K, V> {
+    pub fn hold(&self, kind: HoldKind, bytes: u64) -> Held<'_, K, V> {
         let mut removed = Vec::new();
         let mut inner = self.lock();
-        let bytes = if inner.held + bytes <= self.budget {
-            bytes
-        } else {
-            0
-        };
+        let k = kind as usize;
+        let over = (inner.held + bytes).saturating_sub(self.budget);
+        let bytes = if over == 0 { bytes } else { 0 };
         inner.held += bytes;
         inner.bytes += bytes;
+        inner.by_kind[k] += bytes;
+        if let Some(m) = &self.kinds {
+            m.holds[k].increment(1);
+            if over > 0 {
+                m.over_budget[k].increment(1);
+                m.overshoot[k].increment(over);
+                if over > inner.overshoot_max[k] {
+                    inner.overshoot_max[k] = over;
+                    m.overshoot_max[k].set(over as f64);
+                }
+            }
+        }
         self.evict(&mut inner, &mut removed);
         drop(inner);
-        Held { lru: self, bytes }
+        if let Some(m) = &self.kinds {
+            m.evicted[k].increment(removed.iter().map(|e| e.bytes).sum());
+        }
+        Held {
+            lru: self,
+            bytes,
+            kind,
+        }
     }
 
     /// Whether `bytes` more fit beside the cached entries, evicting nothing.
@@ -281,6 +383,16 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
             inner.map.shrink_to(len);
         }
         self.gauge.set(inner.bytes as f64);
+        if let Some(m) = &self.kinds {
+            inner.by_kind[0] = inner.bytes - inner.held;
+            for k in 0..HoldKind::NAMES.len() {
+                m.bytes[k].set(inner.by_kind[k] as f64);
+                if inner.by_kind[k] > inner.peak_by_kind[k] {
+                    inner.peak_by_kind[k] = inner.by_kind[k];
+                    m.peak[k].set(inner.by_kind[k] as f64);
+                }
+            }
+        }
     }
 }
 
@@ -288,6 +400,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
 pub struct Held<'a, K: Hash + Eq + Clone, V: HeapBytes> {
     lru: &'a Lru<K, V>,
     bytes: u64,
+    kind: HoldKind,
 }
 
 impl<K: Hash + Eq + Clone, V: HeapBytes> Drop for Held<'_, K, V> {
@@ -295,6 +408,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Drop for Held<'_, K, V> {
         let mut inner = self.lru.lock();
         inner.held -= self.bytes;
         inner.bytes -= self.bytes;
+        inner.by_kind[self.kind as usize] -= self.bytes;
         self.lru.settle(&mut inner);
     }
 }
@@ -387,12 +501,12 @@ mod tests {
         for k in 0..3 {
             lru.put(k, Arc::new(vec![k]));
         }
-        let held = lru.hold(2 * one);
+        let held = lru.hold(HoldKind::FilterNode, 2 * one);
         assert_eq!(lru.bytes(), 3 * one);
         let cached: Vec<u8> = (0..3).filter(|k| lru.lock().map.contains_key(k)).collect();
         assert_eq!(cached, vec![2], "the least recently used made room");
         assert_eq!(
-            lru.hold(2 * one).bytes,
+            lru.hold(HoldKind::FilterNode, 2 * one).bytes,
             0,
             "only one entry's room is left to hold"
         );
@@ -405,6 +519,48 @@ mod tests {
         );
         drop(held);
         assert_eq!(lru.bytes(), one);
+    }
+
+    #[test]
+    fn the_per_kind_gauges_sum_to_the_pool_and_count_what_went_over() {
+        use crate::telemetry::*;
+        let telemetry = Telemetry::new();
+        let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
+        let lru = telemetry.in_scope(|| Lru::new(4 * one, metrics::gauge!("pool")).by_kind());
+        let check = |want: [u64; 7]| {
+            let snap = telemetry.snapshot();
+            let kind = |n, k| snap.gauge(n, &[("kind", k)]).unwrap() as u64;
+            let got = HoldKind::NAMES.map(|k| kind(QUERY_KIND_BYTES, k));
+            assert_eq!(got, want);
+            assert_eq!(
+                got.iter().sum::<u64>() as f64,
+                snap.gauge("pool", &[]).unwrap()
+            );
+        };
+        for k in 0..3 {
+            lru.put(k, Arc::new(vec![k]));
+        }
+        check([3 * one, 0, 0, 0, 0, 0, 0]);
+        let skips = lru.hold(HoldKind::SkipTables, 2 * one);
+        let node = lru.hold(HoldKind::FilterNode, one);
+        check([one, 0, one, 0, 2 * one, 0, 0]);
+        let over = lru.hold(HoldKind::VectorProbe, 3 * one);
+        assert_eq!(over.bytes, 0, "beyond the room: charged nothing");
+        check([one, 0, one, 0, 2 * one, 0, 0]);
+        drop((skips, node, over));
+        check([one, 0, 0, 0, 0, 0, 0]);
+        let snap = telemetry.snapshot();
+        let count = |n, k| snap.counter(n, &[("kind", k)]).unwrap();
+        assert_eq!(count(QUERY_HOLDS, "vector_probe"), 1);
+        assert_eq!(count(QUERY_OVER_BUDGET, "vector_probe"), 1);
+        assert_eq!(count(QUERY_OVER_BUDGET, "skip_tables"), 0);
+        assert_eq!(count(QUERY_OVERSHOOT, "vector_probe"), 2 * one);
+        // Each hold evicted one entry to fit beside the cached ones.
+        assert_eq!(count(QUERY_EVICTED, "skip_tables"), one);
+        assert_eq!(count(QUERY_EVICTED, "filter_node"), one);
+        assert_eq!(count(QUERY_EVICTED, "vector_probe"), 0);
+        let peak = |k| snap.gauge(QUERY_KIND_PEAK, &[("kind", k)]).unwrap() as u64;
+        assert_eq!([peak("entries"), peak("skip_tables")], [3 * one, 2 * one]);
     }
 
     #[test]
