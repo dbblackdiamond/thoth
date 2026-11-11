@@ -16,7 +16,7 @@ use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
 use thoth_engine::manifest::CodebookInfo;
 use thoth_engine::telemetry::Telemetry;
-use thoth_engine::vector::{Maintained, Reason, VectorDefinition, VectorIndex, DRIFT};
+use thoth_engine::vector::{Maintained, Reason, VectorDefinition, VectorError, VectorIndex, DRIFT};
 use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
 
 /// 4-dim PQ subspaces: at 1-dim ones the sampled rows' 8-bit rounding is as large as the code
@@ -159,6 +159,12 @@ impl World {
 
     /// Appends `vectors` to Shard `i` (0-based), seals and derives every Shard to idle.
     fn ingest(&mut self, i: usize, vectors: &[Vec<f32>]) {
+        self.append_sealed(i, vectors);
+        self.derive();
+    }
+
+    /// Appends `vectors` to Shard `i` and seals them, deriving nothing.
+    fn append_sealed(&mut self, i: usize, vectors: &[Vec<f32>]) {
         let shard = &self.rigs[i].shard;
         for (b, batch) in vectors.chunks(20).enumerate() {
             let docs = (batch.iter())
@@ -180,17 +186,18 @@ impl World {
         eventually("the active log seals", || {
             (shard.packs().last()).is_some_and(|p| p.last_seq == committed)
         });
-        self.derive();
     }
 
     fn derive(&mut self) {
-        for rig in &mut self.rigs {
-            loop {
-                match rig.deriver.step().unwrap() {
-                    Step::Idle => break,
-                    Step::BackedOff => std::thread::sleep(Duration::from_millis(1)),
-                    _ => {}
-                }
+        (0..self.rigs.len()).for_each(|i| self.derive_one(i));
+    }
+
+    fn derive_one(&mut self, i: usize) {
+        loop {
+            match self.rigs[i].deriver.step().unwrap() {
+                Step::Idle => break,
+                Step::BackedOff => std::thread::sleep(Duration::from_millis(1)),
+                _ => {}
             }
         }
     }
@@ -505,4 +512,128 @@ fn a_crash_part_way_through_an_install_across_shards_converges_on_restart() {
         }
     }
     assert!(cuts > 20, "{cuts} cuts");
+}
+
+// ---- ds2.33 review ----
+
+/// Two Shards that each got a different Codebook of one version (a pass over one Shard opened
+/// alone while the other held a newer version) are retrained onto one version above both,
+/// instead of thrashing the Collection's cache entry between them.
+#[test]
+fn shards_holding_different_codebooks_of_one_version_are_retrained_onto_one() {
+    let mut w = World::new(config(), 2);
+    let mut rng = Rng(7);
+    for i in 0..2 {
+        w.ingest(i, &cloud(&mut rng, 40, 4.0 * i as f32, 0.2));
+    }
+    for rig in &w.rigs {
+        let cb = rig.index.train(&rig.shard, &rig.shard.index_build_pool());
+        rig.index.install(&rig.shard, cb.unwrap()).unwrap();
+    }
+    let installed = w.installed();
+    let (a, b) = (installed[0].clone().unwrap(), installed[1].clone().unwrap());
+    assert_eq!((a.version, b.version), (1, 1));
+    assert_ne!(a.crc32c, b.crc32c);
+    assert_eq!(
+        w.rigs[0].index.maintain().unwrap(),
+        Maintained::Trained {
+            version: 2,
+            reason: Reason::Diverged,
+            shards: 2
+        }
+    );
+    w.shared_version();
+    assert_eq!(w.rigs[1].index.maintain().unwrap(), Maintained::Idle);
+}
+
+/// A Deriver starting on a Shard leaves Codebook staging alone: an install may be writing it
+/// under the definition's install lock (the trainer converges a Shard just opened), and the
+/// index removes its own leftovers when it opens.
+#[test]
+fn a_starting_deriver_leaves_a_codebook_being_staged_alone() {
+    let mut w = World::new(config(), 1);
+    let staged = w.root(1).join(format!(
+        "indexes/cb-d{:06}-v{:06}.cbk.tmp",
+        def().definition_id,
+        1
+    ));
+    std::fs::write(&staged, b"an install in progress").unwrap();
+    let rig = &mut w.rigs[0];
+    let builder: Arc<dyn SegmentIndexBuilder> = Arc::new(rig.index.clone());
+    let pool = rig.shard.index_build_pool();
+    rig.deriver = Deriver::new(&rig.shard, pool, vec![builder], w.config.clone()).unwrap();
+    assert!(staged.exists(), "the Deriver removed a staged Codebook");
+}
+
+/// A Shard closed while a handle of its index lives on is no member: the pass trains and
+/// installs in the open Shards instead of failing on the closed one every interval.
+#[test]
+fn a_closed_shard_is_left_out_of_a_pass() {
+    let mut w = World::new(config(), 2);
+    let mut rng = Rng(8);
+    // Each Shard alone holds enough for a first Codebook.
+    for i in 0..2 {
+        w.ingest(i, &cloud(&mut rng, 70, 0.0, 0.3));
+    }
+    // A reader still holding Shard 2's state (a search, a late Deriver) outlives its close.
+    let (handle, view) = (w.rigs[1].index.clone(), w.rigs[1].shard.search_view());
+    drop(w.rigs.pop());
+    assert_eq!(
+        w.rigs[0].index.maintain().unwrap(),
+        Maintained::Trained {
+            version: 1,
+            reason: Reason::First,
+            shards: 1
+        }
+    );
+    drop((handle, view));
+}
+
+/// A training that fails after sampling backs off before the next: a lost Codebook whose
+/// schedule wants more lists than there are vectors is not re-sampled every pass.
+#[test]
+fn a_failed_training_backs_off_before_sampling_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = World::open(dir.path(), config(), 1, Arc::new(RealFs), &Telemetry::new());
+    w.ingest(0, &cloud(&mut Rng(9), 70, 0.0, 0.3));
+    w.rigs[0].index.maintain().unwrap();
+    drop(w);
+    std::fs::remove_dir_all(dir.path().join("shard-1/indexes")).unwrap();
+    std::fs::create_dir(dir.path().join("shard-1/indexes")).unwrap();
+    // 128 lists for 70 vectors: the retrain of the lost Codebook cannot succeed.
+    let mut c = config();
+    (c.vector.ivf_list_count, c.vector.max_ivf_lists) = (128, 128);
+    c.vector.training_sample_vectors = 128;
+    c.validate().unwrap();
+    let w = World::open(dir.path(), c, 1, Arc::new(RealFs), &Telemetry::new());
+    assert!(matches!(
+        w.rigs[0].index.maintain(),
+        Err(VectorError::NotEnoughVectors {
+            have: 70,
+            need: 128
+        })
+    ));
+    assert!(matches!(
+        w.rigs[0].index.maintain(),
+        Err(VectorError::Waiting(_))
+    ));
+}
+
+/// A Shard whose Packs are not derived yet still gives the first Codebook its share of the
+/// sample, by its Pack records.
+#[test]
+fn the_first_codebook_samples_shards_without_segments_too() {
+    let mut w = World::new(config(), 2);
+    let mut rng = Rng(10);
+    w.append_sealed(0, &cloud(&mut rng, 40, 0.0, 0.2));
+    w.append_sealed(1, &cloud(&mut rng, 40, 8.0, 0.2));
+    w.derive_one(0);
+    assert!(w.rigs[1].shard.pin().manifest().segments.is_empty());
+    w.rigs[0].index.maintain().unwrap();
+    let cb = w.rigs[0].index.codebook().unwrap().unwrap();
+    let near = (0..cb.nlist()).any(|l| {
+        let c = cb.centroid(l);
+        (c.iter().sum::<f32>() / c.len() as f32 - 8.0).abs() < 1.5
+    });
+    assert!(near, "no list covers the underived Shard's vectors");
 }
