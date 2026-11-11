@@ -16,6 +16,7 @@ use crate::schema::{Schema, SchemaChange};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAGIC: &[u8; 4] = b"THMF";
@@ -877,6 +878,8 @@ pub struct ManifestStore {
     /// and reads never wait out a publish's syncs or a GC (thoth-ng-e5h).
     committed: Mutex<Option<Arc<Manifest>>>,
     pins: Arc<Mutex<Pins>>,
+    /// `latest.closed`, read without waiting out a publish: the trainer polls it in k-means.
+    closed: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -922,6 +925,7 @@ impl ManifestStore {
             }),
             committed: Mutex::new(None),
             pins: Arc::default(),
+            closed: AtomicBool::new(false),
         };
         if names.iter().any(|n| n == CURRENT) {
             let current = store.load_current(&ids)?;
@@ -1006,11 +1010,12 @@ impl ManifestStore {
     /// in progress.
     pub fn close(&self) {
         lock(&self.latest).closed = true;
+        self.closed.store(true, Ordering::Release);
     }
 
     /// Whether the owning Shard closed: every publish and GC is refused.
     pub fn is_closed(&self) -> bool {
-        lock(&self.latest).closed
+        self.closed.load(Ordering::Acquire)
     }
 
     /// The committed manifest; `None` before the first publish.
