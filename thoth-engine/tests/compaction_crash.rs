@@ -137,6 +137,29 @@ fn fault_fs(seed: Option<u64>) -> Arc<FaultFs> {
     })
 }
 
+/// Every crash point's hit count so far.
+fn hits_by_point(f: &FaultFs) -> BTreeMap<String, u64> {
+    f.crash_points_seen()
+        .into_iter()
+        .map(|p| {
+            let n = f.crash_point_hits(&p);
+            (p, n)
+        })
+        .collect()
+}
+
+/// The points hit since `start`, with how often.
+fn hits_since(f: &FaultFs, start: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+    hits_by_point(f)
+        .into_iter()
+        .map(|(p, n)| {
+            let d = n - start.get(&p).copied().unwrap_or(0);
+            (p, d)
+        })
+        .filter(|(_, d)| *d > 0)
+        .collect()
+}
+
 const SEEDS: [Option<u64>; 3] = [None, Some(1), Some(2)];
 
 /// Runs independent cases on a few threads: each mostly waits on fjall's real syncs.
@@ -156,32 +179,18 @@ fn par_for_each<T: Sync>(cases: &[T], run: impl Fn(&T) + Sync) {
 #[test]
 fn a_crash_at_every_named_crash_point_of_a_compaction_recovers_the_old_or_the_new_packs() {
     let mut cases: Vec<(bool, String, u64, Option<u64>)> = Vec::new();
+    let mut dry: [Vec<(String, u64)>; 2] = Default::default();
     for empty_active in [false, true] {
         // Baseline: which points a compaction, its GC and the setup's variant reach, how often.
         let hits: Vec<(String, u64)> = {
             let h = harness_with(crash_config());
             let fault = fault_fs(None);
             let (shard, inputs, _) = setup(&h, fault.clone(), empty_active);
-            let seen = |f: &FaultFs| -> BTreeMap<String, u64> {
-                f.crash_points_seen()
-                    .into_iter()
-                    .map(|p| {
-                        let n = f.crash_point_hits(&p);
-                        (p, n)
-                    })
-                    .collect()
-            };
-            let start = seen(&fault);
+            let start = hits_by_point(&fault);
             compact(&shard, &inputs);
-            seen(&fault)
-                .into_iter()
-                .map(|(p, n)| {
-                    let d = n - start.get(&p).copied().unwrap_or(0);
-                    (p, d)
-                })
-                .filter(|(_, d)| *d > 0)
-                .collect()
+            hits_since(&fault, &start).into_iter().collect()
         };
+        dry[empty_active as usize] = hits.clone();
         let reached = |p: &str| hits.iter().any(|(q, _)| q == p);
         for expected in [
             "active.renamed",
@@ -215,13 +224,14 @@ fn a_crash_at_every_named_crash_point_of_a_compaction_recovers_the_old_or_the_ne
         let h = harness_with(crash_config());
         let fault = fault_fs(*seed);
         let (shard, inputs, before) = setup(&h, fault.clone(), *empty_active);
+        let start = hits_by_point(&fault);
         fault.arm_crash_point_at(point, fault.crash_point_hits(point) + k);
         compact(&shard, &inputs);
         assert!(
             fault.crashed(),
-            "{what} was reached: {} hits of {point}, all points {:?}",
-            fault.crash_point_hits(point),
-            fault.crash_points_seen()
+            "{what} was reached: this run's hits {:?}, the dry run's {:?}",
+            hits_since(&fault, &start),
+            dry[*empty_active as usize]
         );
         drop(shard);
         check(&h, fault.recover(), &inputs, &before, &what);
