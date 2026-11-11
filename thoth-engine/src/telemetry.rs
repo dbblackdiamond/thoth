@@ -23,6 +23,21 @@ pub const POOL_BUDGET_BYTES: &str = "thoth_pool_budget_bytes";
 pub const CACHE_HITS: &str = "thoth_cache_hits_total";
 /// Lookups a pool's cache did not hold, labelled `pool` (counter).
 pub const CACHE_MISSES: &str = "thoth_cache_misses_total";
+/// `memory.query_bytes` by `kind` (`log::cache::HoldKind::NAMES`): the cached exclusion sets
+/// (`entries`), then each kind of working memory held; they sum to the pool's [`POOL_BYTES`].
+pub const QUERY_KIND_BYTES: &str = "thoth_pool_query_bytes";
+/// The highest [`QUERY_KIND_BYTES`] so far, by `kind`.
+pub const QUERY_KIND_PEAK: &str = "thoth_pool_query_peak_bytes";
+/// Holds from the query pool, by `kind` (counter).
+pub const QUERY_HOLDS: &str = "thoth_pool_query_holds_total";
+/// Holds the other holds left no room for, so charged nothing, by `kind` (counter).
+pub const QUERY_OVER_BUDGET: &str = "thoth_pool_query_over_budget_total";
+/// How far those holds went over the budget, summed, bytes by `kind` (counter).
+pub const QUERY_OVERSHOOT: &str = "thoth_pool_query_overshoot_bytes_total";
+/// The largest of those overshoots so far, bytes by `kind`.
+pub const QUERY_OVERSHOOT_MAX: &str = "thoth_pool_query_overshoot_max_bytes";
+/// Cached exclusion sets evicted to make room for a hold, bytes by the hold's `kind` (counter).
+pub const QUERY_EVICTED: &str = "thoth_pool_query_evicted_bytes_total";
 
 pub fn record_pool_bytes(pool: Pool, bytes: u64) {
     metrics::gauge!(POOL_BYTES, "pool" => pool.name()).set(bytes as f64);
