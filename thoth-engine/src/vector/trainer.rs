@@ -16,9 +16,8 @@ use super::{
 use crate::config::VectorConfig;
 use crate::log::{SearchView, Shared};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thoth_format::Codebook;
 
 /// New vectors' mean squared errors over the installed Codebook's held-out baselines, the
@@ -35,6 +34,9 @@ pub enum Reason {
     First,
     /// A Shard's installed Codebook is lost or unreadable.
     Lost,
+    /// The Shards hold different Codebooks of one version: a pass over some of them trained
+    /// it while another, closed then, held that version already.
+    Diverged,
     /// The list-count schedule wants more lists for the largest Shard's entries (ADR-0011).
     Schedule,
     /// New vectors drifted past `vector.drift_retrain_ratio` (ADR 0015).
@@ -111,7 +113,12 @@ fn background(groups: &Groups, stopped: &mpsc::Receiver<()>, interval: Duration)
         };
         for group in all {
             match group.maintain() {
-                Ok(_) | Err(VectorError::BackedOff | VectorError::NotEnoughVectors { .. }) => {}
+                Ok(_)
+                | Err(
+                    VectorError::BackedOff
+                    | VectorError::Waiting(_)
+                    | VectorError::NotEnoughVectors { .. },
+                ) => {}
                 Err(error) => tracing::warn!(%error, "the Codebook trainer failed"),
             }
         }
@@ -125,9 +132,9 @@ pub(crate) struct Group {
     turn: Mutex<()>,
     drift: Mutex<Drift>,
     gauge: ::metrics::Gauge,
-    /// The Shards' entries when a first training last sampled too few vectors: the next
-    /// waits for twice as many, so a Collection with few vectors is not read every pass.
-    starved: AtomicU64,
+    /// Trainings failed in a row after sampling, and when the next may sample: each failure
+    /// doubles the wait, from `vector.trainer_interval` (at least 1 s) up to 64 times it.
+    failures: Mutex<(u32, Option<Instant>)>,
 }
 
 /// New vectors' errors against one Codebook version.
@@ -165,7 +172,7 @@ impl Group {
             turn: Mutex::default(),
             drift: Mutex::default(),
             gauge,
-            starved: AtomicU64::new(0),
+            failures: Mutex::default(),
         }
     }
 
@@ -182,8 +189,7 @@ impl Group {
             .filter_map(|w| {
                 let d = w.upgrade()?;
                 let shared = d.files.shared.upgrade()?;
-                d.store.pin()?;
-                Some((d, shared))
+                (!d.store.is_closed()).then_some((d, shared))
             })
             .collect();
         v.sort_by_key(|(d, _)| (d.shard_header.origin_shard_id, d.tag));
@@ -287,43 +293,81 @@ impl Group {
             .map(|m| m.as_deref().map_or(0, rowset_entries))
             .collect();
         let largest = entries.iter().copied().max().unwrap_or(0);
+        // What each Shard can give a sample: its entries, or before any Segment its sealed
+        // Packs' records, which stand for its vectors.
+        let weights: Vec<u64> = (manifests.iter().zip(&entries))
+            .map(|(m, &e)| match (m, e) {
+                (Some(m), 0) => m.packs.iter().map(|p| p.record_count).sum(),
+                _ => e,
+            })
+            .collect();
+        let held: u64 = weights.iter().sum();
+        let crcs = || installed.iter().flatten().map(|c| c.crc());
         let reason = match &newest {
             None if (0..members.len()).all(|i| floor(i) == 0) => {
-                // Before any Segment, the sealed Packs' records stand for the vectors.
-                let held: u64 = (manifests.iter().flatten())
-                    .map(|m| match rowset_entries(m) {
-                        0 => m.packs.iter().map(|p| p.record_count).sum(),
-                        e => e,
-                    })
-                    .sum();
-                let starved = self.starved.load(Ordering::Relaxed);
-                (held >= u64::from(v.training_sample_vectors) && held > 2 * starved)
-                    .then_some((Reason::First, held))
+                (held >= u64::from(v.training_sample_vectors)).then_some(Reason::First)
             }
-            None => Some((Reason::Lost, 0)),
-            Some(_) if installed.iter().any(Option::is_none) => Some((Reason::Lost, 0)),
-            Some(cb) if cb.nlist() < scheduled_lists(largest, v) => Some((Reason::Schedule, 0)),
-            Some(cb) => self.drifted(cb, largest, v).then_some((Reason::Drift, 0)),
+            None => Some(Reason::Lost),
+            Some(_) if installed.iter().any(Option::is_none) => Some(Reason::Lost),
+            // Every Shard is at the newest version here, so a second CRC is a second Codebook.
+            Some(cb) if crcs().any(|c| c != cb.crc()) => Some(Reason::Diverged),
+            Some(cb) if cb.nlist() < scheduled_lists(largest, v) => Some(Reason::Schedule),
+            Some(cb) => self.drifted(cb, largest, v).then_some(Reason::Drift),
         };
-        let Some((reason, held)) = reason else {
+        let Some(reason) = reason else {
             return Ok(Maintained::Idle);
         };
+        if let (_, Some(at)) = *lock(&self.failures) {
+            if let Some(wait) = at.checked_duration_since(Instant::now()) {
+                return Err(VectorError::Waiting(wait));
+            }
+        }
         let nlist = scheduled_lists(largest, v) as usize;
         let rows = sample_size(v.training_sample_vectors);
         let engine = &members[0].1.engine;
         let cores = engine.indexing.clone();
-        let _reservation = lead.reserve(&engine.index_build, nlist, rows[0] + rows[1])?;
-        let version = (0..members.len()).map(floor).max().unwrap_or(0) + 1;
-        let started = std::time::Instant::now();
+        // Waiting for a share is not a failure: the next pass queues again.
+        let reservation = lead.reserve(&engine.index_build, nlist, rows[0] + rows[1])?;
+        let trained = self.train(
+            (members, manifests),
+            (&lead, &cores, reason, nlist),
+            (&weights, held),
+        );
+        drop(reservation);
+        let mut failures = lock(&self.failures);
+        *failures = match &trained {
+            Ok(_) => (0, None),
+            Err(_) => {
+                let n = failures.0 + 1;
+                let base = v.trainer_interval.max(Duration::from_secs(1));
+                (n, Some(Instant::now() + base * (1 << (n - 1).min(6))))
+            }
+        };
+        trained
+    }
+
+    /// Samples `members` by `weights`, trains version `max floor + 1` and installs it in every
+    /// Shard still open: the part of a pass that backs off when it fails.
+    fn train(
+        &self,
+        (members, manifests): (Vec<Member>, Vec<Option<Arc<crate::manifest::Manifest>>>),
+        (lead, cores, reason, nlist): (&Definition, &crate::cores::Cores, Reason, usize),
+        (weights, total): (&[u64], u64),
+    ) -> Result<Maintained, VectorError> {
+        let def = lead.def.definition_id;
+        let rows = sample_size(lead.config.vector.training_sample_vectors);
+        let floor = |m: &Option<Arc<crate::manifest::Manifest>>| {
+            m.as_ref().map_or(0, |m| m.codebook_version_floor(def))
+        };
+        let version = manifests.iter().map(floor).max().unwrap_or(0) + 1;
+        let started = Instant::now();
         let mut rng = kmeans::Rng::new(def ^ version.rotate_left(32));
         let mut sample = Sample::new(lead.def.dims as usize);
-        // Each Shard's share of the sample follows its share of the entries; before any
-        // Segment, equal shares of the Packs' first vectors.
-        let total: u64 = entries.iter().sum();
-        for ((d, shared), &e) in members.iter().zip(&entries) {
+        // Each Shard's share of the sample follows its share of the weights.
+        for ((d, shared), &w) in members.iter().zip(weights) {
             let want = rows.map(|r| match total {
                 0 => r.div_ceil(members.len()),
-                _ => (r as u64 * e).div_ceil(total) as usize,
+                _ => (r as u64 * w).div_ceil(total) as usize,
             });
             let Some(pin) = shared.manifests.pin() else {
                 continue;
@@ -333,14 +377,8 @@ impl Group {
         }
         // No Shard is held through k-means: an Engine closing meanwhile closes at once, and
         // the install below finds its Shards gone.
-        drop((members, manifests, installed, newest));
-        let cb = match lead.fit(&cores, version, nlist, sample, &mut rng) {
-            Err(e @ VectorError::NotEnoughVectors { .. }) if reason == Reason::First => {
-                self.starved.store(held, Ordering::Relaxed);
-                return Err(e);
-            }
-            cb => cb?,
-        };
+        drop((members, manifests));
+        let cb = lead.fit(cores, version, nlist, sample, &mut rng)?;
         let members = self.members();
         for (d, shared) in &members {
             d.install_in(shared, cb.clone())?;

@@ -79,6 +79,9 @@ pub enum VectorError {
     /// The index-build pool has no room for a training worker now.
     #[error("the index-build pool has no room to train")]
     BackedOff,
+    /// The trainer waits this long after a failed training before sampling again.
+    #[error("the trainer retries in {0:?}, after a failed training")]
+    Waiting(std::time::Duration),
     #[error("training needs {needed} bytes, more than one index-build worker's {budget}")]
     TrainingOverBudget { needed: u64, budget: u64 },
     #[error("a Codebook of {bytes} bytes exceeds memory.ann_cache_bytes ({budget})")]
@@ -229,11 +232,14 @@ impl Sample {
 
 /// Squared L2 errors of prepared `v`, placed in `list` with `code`, to that list's centroid and
 /// to the vector its code decodes to: what drift compares against the baselines (ADR 0015).
+/// Summed in f64, so no finite vector makes them infinite.
 fn errors(cb: &Codebook, v: &[f32], list: u32, code: &[u8]) -> [f64; 2] {
-    [
-        f64::from(thoth_format::l2_squared(v, cb.centroid(list))),
-        f64::from(thoth_format::l2_squared(v, &cb.dequantize(code))),
-    ]
+    let l2 = |u: &[f32]| -> f64 {
+        (v.iter().zip(u))
+            .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+            .sum()
+    };
+    [l2(cb.centroid(list)), l2(&cb.dequantize(code))]
 }
 
 impl HeapBytes for Codebook {
@@ -430,6 +436,11 @@ impl Definition {
                 // share, and the readers' freed buffers took the Engine past its 1 GiB cap
                 // for seconds at each retrain (thoth-ng-j7v).
                 for keys in keys.chunks(kmeans::READ_ROWS) {
+                    // A Shard closed meanwhile: stop holding its state, so the Engine can close
+                    // and its directory reopen.
+                    if self.store.is_closed() {
+                        return Err(VectorError::Log(LogError::Manifest(ManifestError::Closed)));
+                    }
                     let def = self.def;
                     let read = view.read_samples(keys.to_vec(), move |key, put| {
                         let v = put.and_then(|p| {
@@ -494,8 +505,9 @@ impl Definition {
             let e = errors(&cb, &row, cb.assign(&row), &code);
             sums = [sums[0] + e[0], sums[1] + e[1]];
         }
-        let n = held_out.len() as f64;
-        Ok(cb.with_baselines((sums[0] / n) as f32, (sums[1] / n) as f32)?)
+        // Means past f32's range are kept at its largest value: finite, as baselines must be.
+        let mean = |s: f64| (s / held_out.len() as f64).min(f64::from(f32::MAX)) as f32;
+        Ok(cb.with_baselines(mean(sums[0]), mean(sums[1]))?)
     }
 
     /// Writes `codebook` into the Shard of `shared` and publishes it as this definition's
@@ -898,6 +910,23 @@ mod tests {
         for n in (0..50).map(|e| 1u64 << e) {
             assert!(at(n) <= 2048 && at(n) <= at(n * 2) && at(n).is_power_of_two());
         }
+    }
+
+    /// Stored vectors are f16, so f32 sums cannot overflow today; the errors are summed in
+    /// f64 so a wider element type cannot turn a baseline infinite and fail every training.
+    #[test]
+    fn errors_of_huge_finite_vectors_stay_finite() {
+        let header = FileHeader {
+            tenant_id: 1,
+            collection_id: 2,
+            origin_shard_id: 0,
+            pack_id: 0,
+            first_seq: 0,
+            block_codec: 0,
+        };
+        let cb = Codebook::new(header, 1, 1, 2, vec![0.0, 0.0], vec![0.0; 2], vec![1.0; 2]);
+        let e = errors(&cb.unwrap(), &[3e38, -3e38], 0, &[0, 0]);
+        assert!(e.iter().all(|e| e.is_finite() && *e > 1e77), "{e:?}");
     }
 
     #[test]
