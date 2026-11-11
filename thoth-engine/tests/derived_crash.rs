@@ -105,18 +105,25 @@ fn run(h: &Harness, fs: Arc<dyn Fs>, arm: impl FnOnce()) -> u64 {
     derive(h, &shard)
 }
 
+/// Segments `(first_seq, last_seq, tier)` and Projection chunks `(first_seq, last_seq)`.
+type Layout = (Vec<(u64, u64, u32)>, Vec<(u64, u64)>);
+
+fn layout(m: &thoth_engine::manifest::Manifest) -> Layout {
+    (
+        (m.segments.iter())
+            .map(|s| (s.first_seq, s.last_seq, s.tier))
+            .collect(),
+        (m.projections.iter())
+            .map(|c| (c.first_seq, c.last_seq))
+            .collect(),
+    )
+}
+
 /// Every file the recovered manifest references is whole, coverage did not regress, and a
 /// rerun reaches the same final state as an uninterrupted run.
 /// `full` also compares every Projection value and Rowset entry with the log: one cut in
 /// [`FULL_CHECK_EVERY`], since the rerun's build is the same code every cut exercises.
-fn check(
-    h: &Harness,
-    fs: Arc<dyn Fs>,
-    published: u64,
-    expected: &[(u64, u64, u32)],
-    full: bool,
-    what: &str,
-) {
+fn check(h: &Harness, fs: Arc<dyn Fs>, published: u64, expected: &Layout, full: bool, what: &str) {
     let shard = h
         .try_open(fs)
         .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
@@ -147,14 +154,9 @@ fn check(
     // The rerun, on the recovered Shard.
     derive(h, &shard);
     let pin = shard.pin();
-    let segments: Vec<_> = pin
-        .manifest()
-        .segments
-        .iter()
-        .map(|s| (s.first_seq, s.last_seq, s.tier))
-        .collect();
     assert_eq!(
-        segments, expected,
+        &layout(pin.manifest()),
+        expected,
         "{what}: the rerun finishes the same work"
     );
     if full {
@@ -227,15 +229,15 @@ fn a_crash_at_every_derived_step_recovers_old_or_new_state_and_never_regresses_c
             .collect();
         let shard = h.open(unsynced_fs());
         let pin = shard.pin();
-        let expected: Vec<_> = pin
-            .manifest()
-            .segments
-            .iter()
-            .map(|s| (s.first_seq, s.last_seq, s.tier))
-            .collect();
+        let expected = layout(pin.manifest());
         assert!(
-            expected.iter().any(|s| s.2 == 2),
+            expected.0.iter().any(|s| s.2 == 2),
             "the run merges twice: {expected:?}"
+        );
+        // One chunk per Pack is built; merging seq-adjacent ones (CC10) leaves fewer.
+        assert!(
+            expected.1.len() < shard.packs().len(),
+            "chunks merge: {expected:?}"
         );
         (expected, points, counts)
     };
