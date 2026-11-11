@@ -795,7 +795,7 @@ impl Shard {
             vis_applied: vis_applied.into(),
             visibility_turn: Mutex::default(),
             visibility_lag: metrics.visibility_lag.clone(),
-            throttle: throttle::Throttle::new(&config, &metrics),
+            throttle: throttle::Throttle::new(&config, &metrics, &engine.backlogged),
             manifests: Arc::new(manifests),
             cache_tag: slot.cache_tag,
             clock,
