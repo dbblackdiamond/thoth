@@ -524,12 +524,13 @@ fn while_the_cap_binds_it_rises_a_quarter_a_window_without_bound_and_steps_down_
 }
 
 #[test]
-fn at_start_up_a_backlog_the_first_derive_rate_cannot_clear_within_the_target_engages_at_once() {
+fn at_start_up_a_backlog_the_first_derive_rate_cannot_clear_within_the_target_engages_at_once_and_steps_down_only_above_it(
+) {
     let mut m = multi(1);
-    // A fresh Shard commits far more than it derives: nothing is derived for 11 s, then the
+    // A fresh Shard commits far more than it derives: nothing is derived for 10 s, then the
     // first advance of its frontier, visibility applying part of the Batch.
     append(&m.rigs[0].shard, "burst", puts("burst", 1000)).unwrap();
-    m.seal(11 * SECOND, &[0]);
+    m.seal(10 * SECOND, &[0]);
     let r = &mut m.rigs[0];
     while !matches!(r.deriver.step().unwrap(), Step::Idle) {}
     while m.visibility_seq(0) < 100 {
@@ -544,9 +545,9 @@ fn at_start_up_a_backlog_the_first_derive_rate_cannot_clear_within_the_target_en
     // would take the derive rate just measured longer than the target to clear. On the age
     // alone it would run free until 30 s, piling up ingest / derive times that.
     eventually("throttled at the first advance", || m.at(0, 0.9));
-    assert_eq!(m.lag(0), 11.0);
-    // The Seqs applied over the 11 s since the open.
-    let capacity = m.visibility_seq(0) as f64 / 11.0;
+    assert_eq!(m.lag(0), 10.0);
+    // The Seqs applied over the 10 s since the open.
+    let capacity = m.visibility_seq(0) as f64 / 10.0;
     eventually("the capacity measured", || {
         (m.capacity(0) - capacity).abs() < 1e-9
     });
@@ -583,12 +584,29 @@ fn at_start_up_a_backlog_the_first_derive_rate_cannot_clear_within_the_target_en
             "{admitted} Seqs admitted in {t} s, at most {allowed} + one Batch"
         );
     }
-    assert_eq!(m.lag(0), 16.0);
+    assert_eq!(m.lag(0), 15.0);
 
-    // The derived state catches up with the writer stopped: the cap ramps off as usual.
-    stop.store(true, Ordering::Relaxed);
+    // Nothing derives while the writer adds to the backlog: the windows that end with the lag
+    // at or under the target hold the factor; the next, above it, steps down.
     m.clock.advance(5 * SECOND);
+    eventually("the first window ends", || m.lag(0) == 20.0);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(m.at(0, 0.9), "under the target: no step down");
+    let before = shard.committed_seq();
+    m.clock.advance(10 * SECOND);
+    eventually("the second window ends", || m.lag(0) == 30.0);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(shard.committed_seq() > before, "the backlog grew");
+    assert!(m.at(0, 0.9), "at the target: no step down");
+    // Stopped: the writer's last Batch takes the next window's tokens, the backlog no smaller.
+    stop.store(true, Ordering::Relaxed);
+    m.clock.advance(10 * SECOND);
+    eventually("a step down above the target", || {
+        m.lag(0) == 40.0 && m.at(0, 0.8)
+    });
     writer.join().unwrap();
+
+    // The derived state catches up: the cap ramps off as usual.
     m.seal(m.clock_step(), &[0]);
     m.catch_up(0);
     assert_eq!(m.ramp_off(0), 1);
