@@ -35,20 +35,22 @@ impl HeapBytes for Excluded {
 /// run alone (thoth-ng-6rl: keyed by generation, every step rebuilt every Segment's set).
 pub(crate) struct Exclusions {
     header: thoth_format::FileHeader,
-    /// A deferred Revision counts once coverage reaches its killer.
+    /// An entry with a killer counts while coverage reaches it, wherever its run sits: an
+    /// activated run keeps its killers, so a derived rollback below one shows its Revision
+    /// again until the Segments re-cover the killer (thoth-ng-rgp).
     coverage: u64,
-    /// Every non-empty run, whether it is deferred, and its cache entry once taken.
-    runs: Vec<(TombstoneRun, bool, OnceLock<Arc<Excluded>>)>,
+    /// Every non-empty run and its cache entry once taken.
+    runs: Vec<(TombstoneRun, OnceLock<Arc<Excluded>>)>,
 }
 
 impl Exclusions {
     pub(crate) fn new(m: &Manifest, sets: &[&TombstoneSet], deferred: &[DeferredRun]) -> Self {
         let runs = sets
             .iter()
-            .flat_map(|s| s.files().map(|r| (r, false)))
-            .chain(deferred.iter().map(|d| (&d.run, true)))
-            .filter(|(r, _)| r.count > 0)
-            .map(|(r, d)| (r.clone(), d, OnceLock::new()))
+            .flat_map(|s| s.files())
+            .chain(deferred.iter().map(|d| &d.run))
+            .filter(|r| r.count > 0)
+            .map(|r| (r.clone(), OnceLock::new()))
             .collect();
         Self {
             header: crate::visibility::run_header(m),
@@ -64,7 +66,7 @@ impl Exclusions {
             root: &shared.paths.root,
             header: self.header,
         };
-        for (run, deferred, held) in &self.runs {
+        for (run, held) in &self.runs {
             if put_seq < run.first || put_seq > run.last {
                 continue;
             }
@@ -75,7 +77,8 @@ impl Exclusions {
                     held.get_or_init(|| loaded)
                 }
             };
-            let counts = |killer: u64| !deferred || killer <= self.coverage;
+            // Killer 0: an entry without one, which always counts.
+            let counts = |killer: u64| killer <= self.coverage;
             let hit = match &**set {
                 Excluded::Set(s) => s.contains(put_seq),
                 Excluded::Killed(e) => e
@@ -110,9 +113,9 @@ impl Exclusions {
             header: self.header,
         };
         let mut out = RoaringTreemap::new();
-        for (run, deferred, _) in &self.runs {
+        for (run, _) in &self.runs {
             runs.entries(run, first, last, |s, killer| {
-                if !deferred || killer <= self.coverage {
+                if killer <= self.coverage {
                     out.insert(s);
                 }
             })?;

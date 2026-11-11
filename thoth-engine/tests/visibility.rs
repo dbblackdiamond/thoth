@@ -987,6 +987,70 @@ fn coverage_between_two_upserts(query_bytes: u64) {
     assert_eq!(all, [a1, b1]);
 }
 
+/// thoth-ng-rgp: a derived rollback that uncovers an activated upsert's new Revision. pk-a's
+/// old Revision must show until the rebuild indexes its successor, never next to it; pk-b
+/// (deleted by id) and pk-c (upserted, then deleted by id) never show.
+#[test]
+fn a_rollback_below_an_activated_upsert_shows_the_old_revision_until_the_rebuild() {
+    let t = setup();
+    let key = |seq| DocKey {
+        origin_shard_id: IDENTITY.shard_id,
+        put_seq: seq,
+    };
+    let old = append(
+        &t.shard,
+        "old",
+        vec![doc("pk-a", "red"), doc("pk-b", "red"), doc("pk-c", "red")],
+    )
+    .unwrap();
+    t.index();
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    let new = append(
+        &t.shard,
+        "new",
+        vec![doc("pk-a", "blue"), doc("pk-c", "blue")],
+    )
+    .unwrap();
+    run(&mut w, &t.shard);
+    assert_eq!(t.shard.pin().manifest().visibility.deferred.len(), 1);
+    t.index();
+    assert!(run(&mut w, &t.shard).contains(&VisibilityStep::Activated));
+    append(&t.shard, "del", vec![delete("pk-b"), delete("pk-c")]).unwrap();
+    run(&mut w, &t.shard);
+    drop(w);
+    let (a0, a1) = (key(old.first_seq + 1), key(new.first_seq + 1));
+    assert_eq!(t.search_all(), [a1]);
+    // Lose the Rowset of the Segment holding the upserts: the rollback uncovers them.
+    let m = t.shard.pin().manifest().clone();
+    assert!(m.visibility.deferred.is_empty(), "activated");
+    let lost = m
+        .segments
+        .iter()
+        .find(|s| (s.first_seq..=s.last_seq).contains(&a1.put_seq))
+        .unwrap();
+    assert!(
+        lost.first_seq > a0.put_seq,
+        "the old Revisions' Segment stays"
+    );
+    std::fs::remove_file(
+        t.h.root
+            .join(thoth_engine::manifest::rowset_path(lost.rowset_id)),
+    )
+    .unwrap();
+    let mut d = deriver_for(&t.h, &t.shard, &t.searcher);
+    assert_eq!(
+        t.shard.pin().manifest().segment_coverage(),
+        lost.first_seq - 1
+    );
+    assert_eq!(t.search_all(), [a0], "the old Revision shows, once");
+    // A restarted worker leaves it so; the rebuild swaps it for the new one.
+    run(&mut t.worker(), &t.shard);
+    assert_eq!(t.search_all(), [a0]);
+    while d.step().unwrap() != thoth_engine::derived::Step::Idle {}
+    assert_eq!(t.search_all(), [a1]);
+}
+
 impl Setup {
     fn key(&self, pk: &str) -> DocKey {
         self.shard.get(pk.as_bytes()).unwrap().unwrap().doc_key
@@ -2418,4 +2482,65 @@ fn a_job_aborted_after_a_chunk_retires_none_of_its_keys() {
     assert!(named(&t));
     let t = rebuilt(t);
     assert!(named(&t));
+}
+
+/// thoth-ng-rgp, accepted: a merge after pk-a's new Revision was covered dropped the old one
+/// from its Segment (R4), so a rollback below the new one cannot show it. The key is absent,
+/// never shown twice, the results' freshness says the Segments are behind its upsert, and the
+/// rebuild brings it back.
+#[test]
+fn a_rollback_below_a_merge_that_dropped_the_old_revision_hides_the_key_until_the_rebuild() {
+    let mut c = config();
+    c.segments.merge_fan_in = 2;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    // Three Packs: the first two Segments merge, the third (pk-a's upsert) stays alone.
+    append(&t.shard, "old", vec![doc("pk-a", "red")]).unwrap();
+    seal_now(&t.h, &t.shard);
+    let filler = append(&t.shard, "filler", vec![doc("pk-f", "red")]).unwrap();
+    seal_now(&t.h, &t.shard);
+    let new = append(&t.shard, "new", vec![doc("pk-a", "blue")]).unwrap();
+    seal_now(&t.h, &t.shard);
+    let mut w = t.worker();
+    run(&mut w, &t.shard);
+    let mut d = deriver_for(&t.h, &t.shard, &t.searcher);
+    while d.step().unwrap() != thoth_engine::derived::Step::Idle {}
+    run(&mut w, &t.shard);
+    drop((d, w));
+    let key = |seq| DocKey {
+        origin_shard_id: IDENTITY.shard_id,
+        put_seq: seq,
+    };
+    let (f0, a1) = (key(filler.first_seq + 1), key(new.first_seq + 1));
+    let m = t.shard.pin().manifest().clone();
+    let lost = m.segments.last().unwrap();
+    assert_eq!(
+        m.segments[0].last_seq,
+        lost.first_seq - 1,
+        "merged, then alone"
+    );
+    assert!(lost.first_seq <= a1.put_seq);
+    std::fs::remove_file(
+        t.h.root
+            .join(thoth_engine::manifest::rowset_path(lost.rowset_id)),
+    )
+    .unwrap();
+    let mut d = deriver_for(&t.h, &t.shard, &t.searcher);
+    let q = Query {
+        top_k: 1000,
+        ..Default::default()
+    };
+    let r = t.searcher.search(&t.shard.search_view(), &q).unwrap();
+    let all: Vec<DocKey> = r.hits.iter().map(|h| h.doc_key).collect();
+    assert_eq!(all, [f0], "pk-a is absent, not shown twice");
+    assert!(
+        r.freshness.indexed_seq < a1.put_seq,
+        "and the results say why"
+    );
+    while d.step().unwrap() != thoth_engine::derived::Step::Idle {}
+    let mut all = t.search_all();
+    all.sort();
+    assert_eq!(all, [f0, a1]);
 }
