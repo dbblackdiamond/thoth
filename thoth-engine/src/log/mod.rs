@@ -980,6 +980,8 @@ impl Shard {
     #[doc(hidden)]
     pub fn release_caches(&self) {
         self.shared.engine.caches.release(self.shared.cache_tag);
+        let id = &self._slot.identity;
+        (self.shared.engine.caches).release_codebooks(id.tenant_id, id.collection_id);
     }
 
     /// The committed manifest's Packs, in Seq order.

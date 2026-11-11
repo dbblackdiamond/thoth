@@ -133,8 +133,10 @@ pub(crate) struct Caches {
     /// Numeric filters' matches that took many blocks to read, keyed by
     /// `(cache tag, file and bounds, u32::MAX - 1)`: `memory.filter_cache_bytes` (B7).
     pub filters: crate::search::LexiconCache,
-    /// Vector Index definitions' Codebooks, keyed by `(cache tag, definition id, version)`:
-    /// `memory.ann_cache_bytes`.
+    /// Vector Index definitions' Codebooks, keyed by `(Collection hash, definition id,
+    /// version)`, so the Shards of a Collection on this Engine share one copy of a version
+    /// (ADR 0015), each hit checked against its Collection and its manifest's CRC;
+    /// LRU-evicted, not released with a Shard: `memory.ann_cache_bytes`.
     pub codebooks: Lru<(u64, u64, u64), thoth_format::Codebook>,
     /// Whole IVF lists files verified at load, keyed by `(cache tag, lists path)`, admitted
     /// into free room only and released when GC drops the file or the Shard closes:
@@ -144,6 +146,15 @@ pub(crate) struct Caches {
     /// `memory.query_bytes`, beside what filters, text cursors and vector searches [`Lru::hold`] while
     /// they run.
     pub exclusions: Lru<(u64, u64), super::view::Excluded>,
+}
+
+/// The Codebook cache's key for a Collection: a hash of `(tenant, Collection)`, so its Shards
+/// share one entry per version (ADR 0015). A reader checks the owner of what it finds.
+pub(crate) fn collection_key(tenant_id: u64, collection_id: u128) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (tenant_id, collection_id).hash(&mut h);
+    h.finish()
 }
 
 impl Caches {
@@ -208,6 +219,13 @@ impl Caches {
         }
     }
 
+    /// Drops the Codebooks of `(tenant, Collection)`: a Shard of it closes, so the next open
+    /// reads and verifies them again (the Collection's other Shards read them back once).
+    pub fn release_codebooks(&self, tenant_id: u64, collection_id: u128) {
+        let key = collection_key(tenant_id, collection_id);
+        self.codebooks.retain(|k| k.0 != key);
+    }
+
     /// Drops a closing Shard's entries, closing its cached Pack handles.
     pub fn release(&self, tag: u64) {
         self.blocks.retain(|k| k.0 != tag);
@@ -218,7 +236,6 @@ impl Caches {
         self.projections.retain(|k| k.0 != tag);
         self.lexicons.retain(|k| k.0 != tag);
         self.filters.retain(|k| k.0 != tag);
-        self.codebooks.retain(|k| k.0 != tag);
         self.resident_lists.retain(|k| k.0 != tag);
         self.exclusions.retain(|k| k.0 != tag);
     }

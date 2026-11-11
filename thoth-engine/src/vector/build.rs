@@ -3,7 +3,7 @@
 //! list's pieces from run 1, run 2, ..., then from memory, copied without a merge. Runs are
 //! appended to one spill file per build. A merge's lists are its inputs' lists concatenated,
 //! list by list, their ordinals remapped ([`merge`]).
-use super::{canonical_rows, lists_suffix, Definition, SKIPPED};
+use super::{canonical_rows, errors, lists_suffix, Definition, SKIPPED};
 use crate::derived::{IndexBuildError, IndexOutput, Remap, SegmentBuild, SegmentIndexBuild};
 use crate::fs::{FsError, FsFile};
 use crate::manifest::{SegmentInfo, INDEXES_DIR};
@@ -42,6 +42,9 @@ pub(super) struct IvfBuild {
     /// a batch at a time, on every indexing core free then ([`IvfBuild::place`]).
     pending: Vec<f32>,
     keys: Vec<(u32, u16)>,
+    /// A new Segment's vectors' summed errors and count, reported to the drift estimate once
+    /// the file is written; `None` for a refresh or merge (ADR 0015).
+    measured: Option<([f64; 2], u64)>,
 }
 
 /// Fewest vectors a placing thread takes: below, a thread costs more than it saves.
@@ -52,7 +55,12 @@ fn failed(e: impl std::fmt::Display) -> IndexBuildError {
 }
 
 impl IvfBuild {
-    pub fn new(index: Arc<Definition>, codebook: Arc<Codebook>, segment: &SegmentBuild) -> Self {
+    pub fn new(
+        index: Arc<Definition>,
+        codebook: Arc<Codebook>,
+        segment: &SegmentBuild,
+        fresh: bool,
+    ) -> Self {
         Self {
             lists: vec![Vec::new(); codebook.nlist() as usize],
             index,
@@ -62,6 +70,7 @@ impl IvfBuild {
             spill: None,
             pending: Vec::new(),
             keys: Vec::new(),
+            measured: fresh.then_some(([0.0; 2], 0)),
         }
     }
 
@@ -86,12 +95,19 @@ impl IvfBuild {
         let cores = shared
             .as_ref()
             .map_or_else(Vec::new, |s| s.engine.indexing.try_take_up_to(want));
-        let placed = place_on(&self.codebook, &self.pending, cores.len() + 1);
+        let measure = self.measured.is_some();
+        let placed = place_on(&self.codebook, &self.pending, cores.len() + 1, measure);
         drop(cores);
+        if let Some((sums, count)) = &mut self.measured {
+            for (_, _, e) in &placed {
+                *sums = [sums[0] + e[0], sums[1] + e[1]];
+            }
+            *count += n as u64;
+        }
         let code_len = self.codebook.code_len();
         let keys = std::mem::take(&mut self.keys);
-        let lists = placed.iter().flat_map(|(l, _)| l);
-        let codes = placed.iter().flat_map(|(_, c)| c.chunks_exact(code_len));
+        let lists = placed.iter().flat_map(|(l, _, _)| l);
+        let codes = placed.iter().flat_map(|(_, c, _)| c.chunks_exact(code_len));
         for ((&(ordinal, row), &l), code) in keys.iter().zip(lists).zip(codes) {
             let list = &mut self.lists[l as usize];
             let before = list.capacity();
@@ -174,15 +190,25 @@ impl IvfBuild {
 }
 
 /// The lists and codes of `pending`'s vectors, in runs of about equal length, one per
-/// thread: the calling one and `threads - 1` others.
-fn place_on(cb: &Codebook, pending: &[f32], threads: usize) -> Vec<(Vec<u32>, Vec<u8>)> {
+/// thread: the calling one and `threads - 1` others; with `measure`, each run's summed
+/// [`errors`] too (two distances per vector beside the ~256 per subspace that coding takes).
+type Placed = (Vec<u32>, Vec<u8>, [f64; 2]);
+
+fn place_on(cb: &Codebook, pending: &[f32], threads: usize, measure: bool) -> Vec<Placed> {
     let dims = cb.dims() as usize;
     let rows = (pending.len() / dims).div_ceil(threads.max(1)).max(1) * dims;
     let place = |v: &[f32]| {
-        let mut out = (Vec::with_capacity(v.len() / dims), Vec::new());
+        let mut out = (Vec::with_capacity(v.len() / dims), Vec::new(), [0f64; 2]);
         cb.assign_batch(v, &mut out.0);
         v.chunks_exact(dims)
             .for_each(|v| cb.quantize(v, &mut out.1));
+        if measure {
+            let codes = out.1.chunks_exact(cb.code_len());
+            for ((v, &l), code) in v.chunks_exact(dims).zip(&out.0).zip(codes) {
+                let e = errors(cb, v, l, code);
+                out.2 = [out.2[0] + e[0], out.2[1] + e[1]];
+            }
+        }
         out
     };
     std::thread::scope(|scope| {
@@ -374,7 +400,12 @@ impl SegmentIndexBuild for IvfBuild {
             self.lists[list as usize] = Vec::new();
         }
         file.append(&writer.finish())?;
-        file.finish()
+        file.finish()?;
+        if let Some((sums, n)) = self.measured.filter(|(_, n)| *n > 0) {
+            let config = &self.index.config.vector;
+            self.index.group.measured(&self.codebook, sums, n, config);
+        }
+        Ok(())
     }
 }
 
@@ -470,6 +501,7 @@ mod tests {
             tag: 0,
             install: Arc::default(),
             rowsets: Mutex::default(),
+            group: Arc::new(crate::vector::trainer::Group::new(::metrics::Gauge::noop())),
         });
         let segment = SegmentBuild {
             segment_id: 4,
@@ -479,7 +511,7 @@ mod tests {
             tier: 0,
             memory_bytes,
         };
-        let mut b = Box::new(IvfBuild::new(Arc::clone(&d), codebook, &segment));
+        let mut b = Box::new(IvfBuild::new(Arc::clone(&d), codebook, &segment, true));
         for i in 0..300u32 {
             let x = (i * 7 % 13) as f32;
             let values = match i % 5 {
@@ -566,7 +598,7 @@ mod tests {
         let cb = Codebook::new_pq(header, 9, 1, dims as u32, centroids, pq.unwrap()).unwrap();
         let pending: Vec<f32> = (0..1001 * dims).map(|_| next()).collect();
         let flat = |threads| {
-            let placed = place_on(&cb, &pending, threads);
+            let placed = place_on(&cb, &pending, threads, true);
             let lists: Vec<u32> = placed.iter().flat_map(|p| p.0.clone()).collect();
             let codes: Vec<u8> = placed.iter().flat_map(|p| p.1.clone()).collect();
             (placed.len(), lists, codes)
@@ -632,6 +664,7 @@ mod tests {
             tag: 0,
             install: Arc::default(),
             rowsets: Mutex::default(),
+            group: Arc::new(crate::vector::trainer::Group::new(::metrics::Gauge::noop())),
         });
         let segment = SegmentBuild {
             segment_id: 4,
@@ -641,7 +674,7 @@ mod tests {
             tier: 0,
             memory_bytes: 16 * 1024,
         };
-        let mut b = IvfBuild::new(d, codebook, &segment);
+        let mut b = IvfBuild::new(d, codebook, &segment, true);
         let failure = (0..100_000u32).find_map(|i| {
             let put = Put {
                 pk: vec![],

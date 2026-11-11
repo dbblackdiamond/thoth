@@ -1,0 +1,508 @@
+//! The Engine's Codebook trainer (ADR 0015): one Codebook version per vector definition per
+//! Collection on an Engine, trained from a sample across its Shards and installed in each;
+//! retrains on the list-count schedule, a lost Codebook and drift, with or without a caller;
+//! and a crash part-way through an install across Shards converges on the next pass.
+mod common;
+use ciborium::Value;
+use common::derived::*;
+use common::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use thoth_engine::clock::ManualClock;
+use thoth_engine::config::{EngineConfig, Pool};
+use thoth_engine::derived::{Deriver, SegmentIndexBuilder, Step};
+use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
+use thoth_engine::log::{Engine, Shard, ShardIdentity};
+use thoth_engine::manifest::CodebookInfo;
+use thoth_engine::telemetry::Telemetry;
+use thoth_engine::vector::{Maintained, Reason, VectorDefinition, VectorIndex, DRIFT};
+use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
+
+/// 4-dim PQ subspaces: at 1-dim ones the sampled rows' 8-bit rounding is as large as the code
+/// error, and skews the held-out baseline by up to a quarter.
+const DIMS: usize = 256;
+
+fn def() -> VectorDefinition {
+    VectorDefinition::new(DENSE, DIMS as u32, Metric::L2)
+}
+
+/// 4 to 16 lists, a first Codebook from 64 vectors, drift judged over 100 new vectors.
+fn config() -> EngineConfig {
+    let mut c = derived_config(64);
+    c.vector.ivf_list_count = 4;
+    c.vector.max_ivf_lists = 16;
+    c.vector.nprobe = 4;
+    c.vector.training_sample_vectors = 64;
+    c.vector.kmeans_iterations = 8;
+    c.vector.drift_min_vectors = 100;
+    c.validate().unwrap();
+    c
+}
+
+/// SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in [-1, 1).
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    }
+}
+
+/// `n` vectors around 8 fixed cluster centers in [-1, 1]^DIMS moved by `offset` in every
+/// dimension, uniform noise of `spread` per dimension.
+fn cloud(rng: &mut Rng, n: usize, offset: f32, spread: f32) -> Vec<Vec<f32>> {
+    let mut centers = Rng(42);
+    let centers: Vec<Vec<f32>> = (0..8)
+        .map(|_| (0..DIMS).map(|_| centers.unit() + offset).collect())
+        .collect();
+    (0..n)
+        .map(|i| {
+            (centers[i % 8].iter())
+                .map(|c| c + rng.unit() * spread)
+                .collect()
+        })
+        .collect()
+}
+
+struct Rig {
+    // Dropped before the Shard: the Deriver holds its state.
+    deriver: Deriver,
+    index: VectorIndex,
+    shard: Shard,
+}
+
+/// Shards 1..=n of one Collection under one Engine, each with the vector definition and a
+/// Deriver stepped by hand.
+struct World {
+    rigs: Vec<Rig>,
+    engine: Engine,
+    clock: Arc<ManualClock>,
+    config: EngineConfig,
+    base: PathBuf,
+    docs: usize,
+    _dir: Option<tempfile::TempDir>,
+}
+
+fn identity(shard_id: u32) -> ShardIdentity {
+    ShardIdentity {
+        shard_id,
+        ..IDENTITY
+    }
+}
+
+impl World {
+    fn new(config: EngineConfig, shards: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_owned();
+        let mut w = Self::open(&base, config, shards, Arc::new(RealFs), &Telemetry::new());
+        w._dir = Some(dir);
+        w
+    }
+
+    fn open(
+        base: &Path,
+        config: EngineConfig,
+        shards: u32,
+        fs: Arc<dyn Fs>,
+        telemetry: &Telemetry,
+    ) -> Self {
+        telemetry.in_scope(|| {
+            let engine = Engine::open(&base.join("directories"), config.clone()).unwrap();
+            let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+            let mut w = Self {
+                rigs: Vec::new(),
+                engine,
+                clock,
+                config,
+                base: base.to_owned(),
+                docs: 0,
+                _dir: None,
+            };
+            for id in 1..=shards {
+                let rig = w.rig(Arc::clone(&fs), id).unwrap();
+                w.rigs.push(rig);
+            }
+            w
+        })
+    }
+
+    fn rig(&self, fs: Arc<dyn Fs>, id: u32) -> Result<Rig, String> {
+        let e = |e: &dyn std::fmt::Display| e.to_string();
+        let shard = (self.engine)
+            .open_shard(fs, &self.root(id), identity(id), self.clock.clone())
+            .map_err(|x| e(&x))?;
+        let index = VectorIndex::open(&shard, def(), &self.config).map_err(|x| e(&x))?;
+        let builder: Arc<dyn SegmentIndexBuilder> = Arc::new(index.clone());
+        let pool = shard.index_build_pool();
+        let deriver =
+            Deriver::new(&shard, pool, vec![builder], self.config.clone()).map_err(|x| e(&x))?;
+        Ok(Rig {
+            deriver,
+            index,
+            shard,
+        })
+    }
+
+    fn root(&self, id: u32) -> PathBuf {
+        self.base.join(format!("shard-{id}"))
+    }
+
+    /// Appends `vectors` to Shard `i` (0-based), seals and derives every Shard to idle.
+    fn ingest(&mut self, i: usize, vectors: &[Vec<f32>]) {
+        let shard = &self.rigs[i].shard;
+        for (b, batch) in vectors.chunks(20).enumerate() {
+            let docs = (batch.iter())
+                .map(|v| {
+                    self.docs += 1;
+                    let pk = format!("doc-{}", self.docs);
+                    RecordBody::Put(Put {
+                        pk: pk.clone().into_bytes(),
+                        vectors: vec![InlineVector::f32(DENSE, v.clone())],
+                        payload_encoding: PayloadEncoding::Cbor,
+                        payload: encode_payload(&[(0, Value::Text(pk))]),
+                    })
+                })
+                .collect();
+            append(shard, &format!("op-{}-{b}", self.docs), docs).unwrap();
+        }
+        let committed = shard.committed_seq();
+        self.clock.advance(self.config.log.seal_age);
+        eventually("the active log seals", || {
+            (shard.packs().last()).is_some_and(|p| p.last_seq == committed)
+        });
+        self.derive();
+    }
+
+    fn derive(&mut self) {
+        for rig in &mut self.rigs {
+            loop {
+                match rig.deriver.step().unwrap() {
+                    Step::Idle => break,
+                    Step::BackedOff => std::thread::sleep(Duration::from_millis(1)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Every Shard's installed Codebook entry.
+    fn installed(&self) -> Vec<Option<CodebookInfo>> {
+        (self.rigs.iter())
+            .map(|r| {
+                r.shard
+                    .pin()
+                    .manifest()
+                    .codebook(def().definition_id)
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// The one entry every Shard's manifest names, failing if they differ or one has none.
+    fn shared_version(&self) -> CodebookInfo {
+        let installed = self.installed();
+        let first = installed[0].clone().expect("a Codebook is installed");
+        assert!(
+            installed.iter().all(|c| c.as_ref() == Some(&first)),
+            "the Shards hold different Codebooks: {installed:?}"
+        );
+        first
+    }
+}
+
+#[test]
+fn one_version_is_trained_across_every_shard_and_installed_in_each() {
+    let mut w = World::new(config(), 3);
+    let mut rng = Rng(1);
+    // Each Shard holds its own region: only a sample across all three has lists in each.
+    for i in 0..3 {
+        w.ingest(i, &cloud(&mut rng, 40, 4.0 * i as f32, 0.2));
+    }
+    assert_eq!(
+        w.rigs[1].index.maintain().unwrap(),
+        Maintained::Trained {
+            version: 1,
+            reason: Reason::First,
+            shards: 3
+        }
+    );
+    let info = w.shared_version();
+    assert_eq!(info.version, 1);
+    let cb = w.rigs[2].index.codebook().unwrap().unwrap();
+    for i in 0..3 {
+        let region = 4.0 * i as f32;
+        let near = (0..cb.nlist()).any(|l| {
+            let c = cb.centroid(l);
+            (c.iter().sum::<f32>() / c.len() as f32 - region).abs() < 1.5
+        });
+        assert!(near, "no list covers Shard {}'s vectors", i + 1);
+    }
+    assert_eq!(w.rigs[0].index.maintain().unwrap(), Maintained::Idle);
+}
+
+#[test]
+fn the_shards_of_a_collection_cache_one_copy_of_its_codebook() {
+    let telemetry = Telemetry::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = World::open(dir.path(), config(), 3, Arc::new(RealFs), &telemetry);
+    let mut rng = Rng(2);
+    for i in 0..3 {
+        w.ingest(i, &cloud(&mut rng, 40, 0.0, 0.2));
+    }
+    w.rigs[0].index.maintain().unwrap();
+    w.derive();
+    let cb = w.rigs[0].index.codebook().unwrap().unwrap();
+    for rig in &w.rigs {
+        let hits = telemetry.in_scope(|| {
+            (rig.index)
+                .search(
+                    &rig.shard.search_view(),
+                    &cloud(&mut rng, 1, 0.0, 0.2)[0],
+                    3,
+                )
+                .unwrap()
+        });
+        assert_eq!((hits.hits.len(), hits.exact_segments), (3, 0));
+    }
+    let cached = telemetry.snapshot().pool_bytes(Pool::AnnCache).unwrap();
+    assert!(
+        cached >= cb.heap_bytes() as u64 && cached < 2 * cb.heap_bytes() as u64,
+        "{cached} bytes cached for a {}-byte Codebook in 3 Shards",
+        cb.heap_bytes()
+    );
+}
+
+#[test]
+fn the_list_count_schedule_retrains_every_shard_once_the_largest_grows() {
+    let mut w = World::new(config(), 2);
+    let mut rng = Rng(3);
+    // 40 entries a Shard: 4 lists.
+    for i in 0..2 {
+        w.ingest(i, &cloud(&mut rng, 40, 0.0, 0.3));
+    }
+    assert!(matches!(
+        w.rigs[0].index.maintain().unwrap(),
+        Maintained::Trained {
+            reason: Reason::First,
+            ..
+        }
+    ));
+    assert_eq!(w.rigs[0].index.codebook().unwrap().unwrap().nlist(), 4);
+    // Shard 2 alone grows to 70 entries: the schedule wants 8 lists, for both Shards.
+    w.ingest(1, &cloud(&mut rng, 30, 0.0, 0.3));
+    assert!(w.rigs[1].index.retrain_due().unwrap());
+    assert_eq!(
+        w.rigs[0].index.maintain().unwrap(),
+        Maintained::Trained {
+            version: 2,
+            reason: Reason::Schedule,
+            shards: 2
+        }
+    );
+    w.shared_version();
+    assert_eq!(w.rigs[0].index.codebook().unwrap().unwrap().nlist(), 8);
+    assert_eq!(w.rigs[0].index.maintain().unwrap(), Maintained::Idle);
+}
+
+#[test]
+fn new_vectors_that_drift_retrain_and_stationary_ones_do_not() {
+    let mut c = config();
+    // A fixed list count: only drift can retrain.
+    c.vector.max_ivf_lists = 4;
+    c.vector.training_sample_vectors = 256;
+    let telemetry = Telemetry::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = World::open(dir.path(), c.clone(), 1, Arc::new(RealFs), &telemetry);
+    let mut rng = Rng(4);
+    w.ingest(0, &cloud(&mut rng, 300, 0.0, 0.3));
+    w.rigs[0].index.maintain().unwrap();
+    let cb = w.rigs[0].index.codebook().unwrap().unwrap();
+    let (coarse, code) = cb
+        .baselines()
+        .expect("baselines measured on held-out vectors");
+    assert!(coarse > 0.0 && code > 0.0, "{coarse} {code}");
+    let gauge = || {
+        let labels = [
+            ("collection", "7-49169"),
+            ("definition", &def().definition_id.to_string()),
+        ];
+        telemetry.snapshot().gauge(DRIFT, &labels)
+    };
+    // Refreshes of the Segments built before it re-place old vectors: not counted.
+    w.derive();
+    assert_eq!(w.rigs[0].index.drift(), None);
+    // More of the same: the new vectors fit as the held-out ones did.
+    w.ingest(0, &cloud(&mut rng, 150, 0.0, 0.3));
+    let stationary = w.rigs[0].index.drift().expect("150 new vectors measured");
+    assert!(
+        (0.9..1.1).contains(&stationary),
+        "stationary drift {stationary}"
+    );
+    assert_eq!(gauge(), Some(stationary));
+    assert_eq!(w.rigs[0].index.maintain().unwrap(), Maintained::Idle);
+    // Vectors from elsewhere: far from every centroid.
+    w.ingest(0, &cloud(&mut rng, 200, 3.0, 0.3));
+    let drifted = w.rigs[0].index.drift().unwrap();
+    assert!(drifted > c.vector.drift_retrain_ratio, "drift {drifted}");
+    assert_eq!(
+        w.rigs[0].index.maintain().unwrap(),
+        Maintained::Trained {
+            version: 2,
+            reason: Reason::Drift,
+            shards: 1
+        }
+    );
+    assert_eq!(w.rigs[0].index.drift(), None, "the estimate starts afresh");
+}
+
+#[test]
+fn the_background_trainer_trains_and_retrains_a_lost_codebook_without_a_caller() {
+    let mut c = config();
+    c.vector.trainer_interval = Duration::from_millis(5);
+    let mut w = World::new(c, 2);
+    let mut rng = Rng(5);
+    for i in 0..2 {
+        w.ingest(i, &cloud(&mut rng, 40, 0.0, 0.3));
+    }
+    eventually("the trainer installs a first Codebook", || {
+        w.installed().iter().all(Option::is_some)
+    });
+    assert_eq!(w.shared_version().version, 1);
+    // Shard 2 loses its indexes directory: reopened, its Deriver marks the Codebook lost.
+    let rig = w.rigs.pop().unwrap();
+    drop(rig);
+    std::fs::remove_dir_all(w.root(2).join("indexes")).unwrap();
+    std::fs::create_dir(w.root(2).join("indexes")).unwrap();
+    let rig = w.rig(Arc::new(RealFs), 2).unwrap();
+    w.rigs.push(rig);
+    eventually("the trainer retrains past the lost version", || {
+        let installed = w.installed();
+        installed[0].as_ref().is_some_and(|c| c.version == 2) && installed[0] == installed[1]
+    });
+    w.derive();
+    let rig = &w.rigs[1];
+    let q = cloud(&mut rng, 1, 0.0, 0.3).remove(0);
+    let hits = rig.index.search(&rig.shard.search_view(), &q, 3).unwrap();
+    assert_eq!((hits.hits.len(), hits.exact_segments), (3, 0));
+}
+
+const DURABLE_KINDS: [OpKind; 6] = [
+    OpKind::Create,
+    OpKind::Append,
+    OpKind::SyncData,
+    OpKind::Rename,
+    OpKind::SyncDir,
+    OpKind::Remove,
+];
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), target).unwrap();
+        }
+    }
+}
+
+/// After a cut part-way through installing v2 in three Shards, each holds v1 or v2 whole, and
+/// passes of the trainer bring all three onto one version, without anyone choosing it.
+#[test]
+fn a_crash_part_way_through_an_install_across_shards_converges_on_restart() {
+    let template = tempfile::tempdir().unwrap();
+    let mut rng = Rng(6);
+    {
+        let mut w = World::open(
+            template.path(),
+            config(),
+            3,
+            Arc::new(RealFs),
+            &Telemetry::new(),
+        );
+        for i in 0..3 {
+            w.ingest(i, &cloud(&mut rng, 40, 0.0, 0.3));
+        }
+        w.rigs[0].index.maintain().unwrap();
+        // Shard 1 grows: the next pass trains v2 of 8 lists for all three.
+        w.ingest(0, &cloud(&mut rng, 30, 0.0, 0.3));
+        assert!(w.rigs[0].index.retrain_due().unwrap());
+    }
+    let fresh = || {
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(template.path(), dir.path());
+        dir
+    };
+    let open = |dir: &Path, fs: Arc<dyn Fs>| World::open(dir, config(), 3, fs, &Telemetry::new());
+    let check = |dir: &Path, fs: Arc<dyn Fs>, what: &str| {
+        let w = open(dir, fs);
+        // Each Shard holds the old or the new version, whole: its index opened and read it.
+        for (i, c) in w.installed().iter().enumerate() {
+            let v = c.as_ref().map(|c| c.version);
+            assert!(matches!(v, Some(1 | 2)), "{what}: Shard {}: {v:?}", i + 1);
+            assert!(w.rigs[i].index.codebook().unwrap().is_some(), "{what}");
+        }
+        let mut passes = 0;
+        while w.rigs[2].index.maintain().unwrap() != Maintained::Idle {
+            passes += 1;
+            assert!(passes <= 2, "{what}: no convergence");
+        }
+        assert_eq!(w.shared_version().version, 2, "{what}");
+    };
+    // An uninterrupted pass, counting each kind of durable operation it makes.
+    let dir = fresh();
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let w = open(dir.path(), fault.clone());
+    let base: Vec<u64> = DURABLE_KINDS.iter().map(|k| fault.op_count(*k)).collect();
+    assert_eq!(
+        w.rigs[0].index.maintain().unwrap(),
+        Maintained::Trained {
+            version: 2,
+            reason: Reason::Schedule,
+            shards: 3
+        }
+    );
+    let counts: Vec<u64> = DURABLE_KINDS.iter().map(|k| fault.op_count(*k)).collect();
+    assert_eq!(fault.crash_point_hits("codebook.synced"), 3);
+    drop(w);
+    check(dir.path(), Arc::new(RealFs), "uninterrupted");
+
+    let cut = |what: String, arm: &dyn Fn(&FaultFs), seed: u64| {
+        let dir = fresh();
+        let fault = Arc::new(FaultFs::with_partial_dir_entries(Arc::new(RealFs), seed));
+        let w = open(dir.path(), fault.clone());
+        arm(&fault);
+        assert!(w.rigs[0].index.maintain().is_err(), "{what}: no crash");
+        drop(w);
+        check(dir.path(), fault.recover(), &what);
+    };
+    let mut cuts = 0;
+    for nth in 1..=3 {
+        let arm = |f: &FaultFs| f.arm_crash_point_at("codebook.synced", nth);
+        cut(format!("codebook.synced #{nth}"), &arm, nth);
+        cuts += 1;
+    }
+    for (i, kind) in DURABLE_KINDS.iter().enumerate() {
+        for nth in base[i] + 1..=counts[i] {
+            cut(
+                format!("{kind:?} #{nth}"),
+                &|f: &FaultFs| f.crash_at(*kind, nth),
+                nth,
+            );
+            cuts += 1;
+        }
+    }
+    assert!(cuts > 20, "{cuts} cuts");
+}

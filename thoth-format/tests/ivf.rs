@@ -91,6 +91,29 @@ fn a_codebook_round_trips_golden_bytes() {
     assert_eq!(c.centroid(1), &[10.0, 10.0]);
 }
 
+/// Drift baselines (ADR 0015) are flag bit 0 and two f32 after the codes, inside the CRC; a
+/// Codebook without them keeps its bytes, and other flag bits or bad values are refused.
+#[test]
+fn a_codebook_with_drift_baselines_round_trips_golden_bytes() {
+    let bytes = golden("codebook_baselines.hex");
+    let with = sample_codebook().with_baselines(1.5, 0.25).unwrap();
+    assert_eq!(with.encode().unwrap(), bytes);
+    let c = Codebook::decode(&bytes).unwrap();
+    assert_eq!(c, with);
+    assert_eq!(c.baselines(), Some((1.5, 0.25)));
+    assert_eq!(sample_codebook().baselines(), None);
+    assert_ne!(c.crc(), sample_codebook().crc());
+    for bad in [f32::NAN, -1.0, f32::INFINITY] {
+        malformed(sample_codebook().with_baselines(bad, 0.0), "bad baseline");
+    }
+    let mut flags = bytes.clone();
+    flags[FileHeader::LEN + 3] = 3;
+    let crc_at = flags.len() - 4;
+    let crc = crc32c::crc32c(&flags[FileHeader::LEN..crc_at]);
+    flags[crc_at..].copy_from_slice(&crc.to_le_bytes());
+    malformed(Codebook::decode(&flags), "reserved flag bit");
+}
+
 #[test]
 fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
     let bytes = golden("ivf_lists.hex");

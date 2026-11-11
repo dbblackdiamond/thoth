@@ -58,6 +58,9 @@ pub(crate) struct EngineInner {
     pub searching: Cores,
     /// The threads every search shares its rerank reads with, one per searching core.
     pub readers: Readers,
+    /// Every Collection's vector definitions on this Engine's Shards: their shared Codebook
+    /// versions, drift estimates and background trainer (ADR 0015).
+    pub trainer: crate::vector::Trainer,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
     stalled: Mutex<f64>,
     /// Held across a budget rotation: two writers over budget at once would both pick the
@@ -108,6 +111,7 @@ impl Engine {
                 indexing: Cores::new(config.cpu.indexing_cores(), "indexing"),
                 searching: Cores::new(config.cpu.searching_cores(), "searching"),
                 readers: Readers::new(config.cpu.searching_cores()),
+                trainer: crate::vector::Trainer::default(),
                 config,
                 db,
                 open: Mutex::default(),
@@ -170,7 +174,7 @@ fn start_malloc_trimmer() {
 /// Registers an open Shard's keyspaces with its Engine; dropping it unregisters them.
 pub(crate) struct Slot {
     engine: Arc<EngineInner>,
-    identity: ShardIdentity,
+    pub identity: ShardIdentity,
     pub keyspaces: Keyspaces,
     /// Leads the Shard's keys in the Engine's caches.
     pub cache_tag: u64,
@@ -182,6 +186,8 @@ impl Drop for Slot {
     /// Its cache entries go too: no reader can reach them again, as its tag is never reused.
     fn drop(&mut self) {
         self.engine.caches.release(self.cache_tag);
+        (self.engine.caches)
+            .release_codebooks(self.identity.tenant_id, self.identity.collection_id);
         self.engine.lock_open().remove(&self.identity);
         let _ = self.keyspaces.pk.rotate_memtable();
         let _ = self.keyspaces.ops.rotate_memtable();

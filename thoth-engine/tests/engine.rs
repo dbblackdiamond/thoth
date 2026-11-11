@@ -1033,10 +1033,17 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
 
 /// A Shard of `m`'s Engine with 40 indexed documents, one deleted: text on field 0, a 4-dim
 /// vector on `common::derived::DENSE`, sealed, built into Segments, a Codebook trained and
-/// installed, and the visibility generation up to date.
+/// installed, and the visibility generation up to date. Each in a Collection of its own, so
+/// each has its own Codebook: a Collection's Shards share one (ADR-0015).
 fn indexed_shard(m: &Multi, engine: &Engine, id: u32) -> (Shard, Searcher, VectorIndex) {
     use thoth_engine::derived::{Deriver, SegmentIndexBuilder, Step};
-    let shard = m.shard(engine, Arc::new(RealFs), id);
+    let identity = ShardIdentity {
+        collection_id: IDENTITY.collection_id + u128::from(id),
+        ..identity(id)
+    };
+    let shard = (engine)
+        .open_shard(Arc::new(RealFs), &m.root(id), identity, m.clock.clone())
+        .unwrap();
     let text = IndexDefinition::text(0, AnalyzerConfig::default());
     let searcher = Searcher::new(&shard, vec![text], &m.config).unwrap();
     let def = VectorDefinition::new(common::derived::DENSE, 4, Metric::L2);

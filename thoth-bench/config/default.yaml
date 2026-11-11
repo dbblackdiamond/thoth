@@ -42,6 +42,9 @@ vector:
   training_sample_vectors: 32768      # 32 MiB of 1024-dim samples (8-bit codes): 16 per list at the cap
   kmeans_iterations: 10
   exact_filter_max_docs: 4096         # a filter this selective is searched exactly
+  trainer_interval: 1s                # the Engine's trainer: shared Codebook versions, retrains (ADR-0015)
+  drift_retrain_ratio: 1.3            # retrain once new vectors' error is 1.3x the held-out baseline
+  drift_min_vectors: 32768            # new vectors a drift ratio rests on
 search:
   rrf_k: 60
   freshness_target: 30s               # a Shard lagging more has its ingest throttled (ADR-0007)...

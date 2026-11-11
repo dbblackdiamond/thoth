@@ -17,8 +17,11 @@ mod build;
 #[doc(hidden)]
 pub mod kmeans;
 mod search;
+mod trainer;
 
 pub use search::{ResidentLists, VectorHits, RESIDENT_ENTRY_EXTRA};
+pub(crate) use trainer::Trainer;
+pub use trainer::{Maintained, Reason, DRIFT};
 
 use crate::config::EngineConfig;
 use crate::derived::{
@@ -183,6 +186,54 @@ pub(crate) struct Definition {
     install: Arc<Mutex<()>>,
     /// Verified Rowsets of recent searches, by id (ids are never reused).
     rowsets: Mutex<HashMap<u64, Arc<RowsetReader>>>,
+    /// The definition on the Collection's Shards of this Engine: its trainer turn, shared
+    /// Codebook version and drift estimate (ADR 0015).
+    group: Arc<trainer::Group>,
+}
+
+/// Rowset entries of `m`'s Segments, dead revisions included: what the list-count schedule
+/// counts.
+fn rowset_entries(m: &Manifest) -> u64 {
+    m.rowsets.iter().map(|r| r.doc_keys).sum()
+}
+
+/// Vectors a training draws for a sample of `capacity`: `capacity` for k-means, and an eighth
+/// more held out of it to measure the Codebook's drift baselines on (ADR 0015).
+fn sample_size(capacity: u32) -> [usize; 2] {
+    [capacity as usize, capacity as usize / 8]
+}
+
+/// A training sample: rows k-means trains on, and rows held out of it.
+struct Sample {
+    train: kmeans::Rows,
+    holdout: kmeans::Rows,
+}
+
+impl Sample {
+    fn new(dims: usize) -> Self {
+        Self {
+            train: kmeans::Rows::new(dims),
+            holdout: kmeans::Rows::new(dims),
+        }
+    }
+
+    /// The rows still short of their `target`, training rows first.
+    fn room(&mut self, target: [usize; 2]) -> Option<&mut kmeans::Rows> {
+        if self.train.len() < target[0] {
+            Some(&mut self.train)
+        } else {
+            (self.holdout.len() < target[1]).then_some(&mut self.holdout)
+        }
+    }
+}
+
+/// Squared L2 errors of prepared `v`, placed in `list` with `code`, to that list's centroid and
+/// to the vector its code decodes to: what drift compares against the baselines (ADR 0015).
+fn errors(cb: &Codebook, v: &[f32], list: u32, code: &[u8]) -> [f64; 2] {
+    [
+        f64::from(thoth_format::l2_squared(v, cb.centroid(list))),
+        f64::from(thoth_format::l2_squared(v, &cb.dequantize(code))),
+    ]
 }
 
 impl HeapBytes for Codebook {
@@ -192,15 +243,22 @@ impl HeapBytes for Codebook {
 }
 
 impl Definition {
+    /// A version is the Collection's (ADR 0015): its Shards on this Engine share one entry,
+    /// under a hash of the Collection ([`Self::held`] checks the owner, so a collision costs a
+    /// read, never a wrong Codebook).
     fn key(&self, version: u64) -> (u64, u64, u64) {
-        (self.tag, self.def.definition_id, version)
+        let h = &self.shard_header;
+        let collection = crate::log::read::collection_key(h.tenant_id, h.collection_id);
+        (collection, self.def.definition_id, version)
     }
 
     /// The cached Codebook of `version`, unless the cache evicted it. One of other dims or
     /// metric, cached through another handle of the same id, is not this definition's.
     fn held(&self, version: u64) -> Option<Arc<Codebook>> {
         let c = self.caches.codebooks.get(&self.key(version))?;
-        ((c.dims(), c.metric()) == (self.def.dims, self.def.metric)).then_some(c)
+        let owner = |h: &FileHeader| (h.tenant_id, h.collection_id);
+        let ours = owner(c.header()) == owner(&self.shard_header);
+        (ours && (c.dims(), c.metric()) == (self.def.dims, self.def.metric)).then_some(c)
     }
 
     fn remember(&self, c: Arc<Codebook>) {
@@ -274,6 +332,227 @@ impl Definition {
         cache.insert(info.rowset_id, Arc::clone(&r));
         Ok((r, info.doc_keys))
     }
+
+    /// One index-build worker's share for a training of `nlist` lists over `rows` sampled
+    /// rows, waited for in line with the derived workers (FIFO), so queued builds cannot
+    /// starve a training; refused before anything is reserved if it does not fit the share.
+    fn reserve(
+        &self,
+        pool: &IndexBuildPool,
+        nlist: usize,
+        rows: usize,
+    ) -> Result<crate::derived::Reservation, VectorError> {
+        let budget = self.config.memory.index_build_worker_bytes;
+        let dims = self.def.dims as usize;
+        let threads = self.config.cpu.indexing_cores() as usize + 1;
+        // A sample read caches nothing: each reading thread holds one frame at a time.
+        let subq = PQ_SUBQUANTIZERS.min(dims);
+        let needed = kmeans::training_bytes(rows, dims, nlist, dims.div_ceil(subq), threads);
+        if needed > budget {
+            return Err(VectorError::TrainingOverBudget { needed, budget });
+        }
+        let wait = self.config.projection.backoff_interval;
+        pool.reserve_within(budget, wait, None)
+            .ok_or(VectorError::BackedOff)
+    }
+
+    /// Adds up to `want[0]` of this Shard's usable vectors to `sample`'s training rows, then
+    /// up to `want[1]` more to its held-out rows, drawn uniformly from `view`'s Segments'
+    /// Rowset entries: the first usable vectors in a seeded uniform order of the entries, read
+    /// in batches of what is still missing, each sorted by entry and read frame by frame, so it
+    /// reads about `want` Puts, not every one. An entry whose Put is gone or whose vector is
+    /// unusable is skipped and the next batch draws past it (resampling). The held-out rows
+    /// continue the same order under a generator of their own, so the training rows, and `rng`
+    /// after them, are what a sample without them gives. With no Segment yet, the first usable
+    /// Puts of the sealed Packs in Seq order, so the first Codebook does not wait for the
+    /// Deriver's first build, whose next step takes every share free and builds Segments
+    /// without lists meanwhile (thoth-ng-bfc).
+    fn sample_into(
+        &self,
+        shared: &Shared,
+        view: &SearchView,
+        want: [usize; 2],
+        rng: &mut kmeans::Rng,
+        sample: &mut Sample,
+    ) -> Result<(), VectorError> {
+        let m = view.manifest();
+        let target = [sample.train.len() + want[0], sample.holdout.len() + want[1]];
+        // Every Segment's Rowset entries, numbered in manifest order: `(end, Rowset)`.
+        let mut rowsets = Vec::with_capacity(m.segments.len());
+        let mut total = 0;
+        for seg in &m.segments {
+            let (rowset, doc_keys) = self.rowset(m, seg.rowset_id)?;
+            total += doc_keys;
+            rowsets.push((total, rowset));
+        }
+        let mut order = kmeans::Shuffle::new(total);
+        if total == 0 {
+            for p in &m.packs {
+                if sample.room(target).is_none() {
+                    break;
+                }
+                let path = pack_path(&shared.paths.segments, p.pack_id);
+                read_pack(&*shared.fs, &path, |r| {
+                    if let RecordBody::Put(put) = &r.body {
+                        if let Some(rows) = sample.room(target) {
+                            if let Some(v) = canonical_vector(&put.vectors, &self.def, SKIPPED) {
+                                rows.push(&v);
+                            }
+                        }
+                    }
+                })?;
+            }
+        }
+        let shard = u64::from(self.shard_header.origin_shard_id);
+        let mut held_out = kmeans::Rng::new(!self.def.definition_id ^ shard.rotate_left(32));
+        let phases = [
+            (&mut sample.train, rng),
+            (&mut sample.holdout, &mut held_out),
+        ];
+        for ((rows, rng), target) in phases.into_iter().zip(target) {
+            while rows.len() < target && order.remaining() > 0 {
+                let missing = (target - rows.len()) as u64;
+                let mut batch: Vec<u64> = (0..missing.min(order.remaining()))
+                    .filter_map(|_| order.draw(rng))
+                    .collect();
+                batch.sort_unstable();
+                let mut keys = batch
+                    .into_iter()
+                    .map(|p| {
+                        let s = rowsets.partition_point(|(end, _)| *end <= p);
+                        let start = s.checked_sub(1).map_or(0, |s| rowsets[s].0);
+                        rowsets[s].1.doc_key((p - start) as u32)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                // The readers return in any order: the rows' order is k-means' (V1), by key.
+                keys.sort_unstable();
+                // A few at a time: all 32,768 vectors at once held 134 MiB of f32 beside the
+                // share, and the readers' freed buffers took the Engine past its 1 GiB cap
+                // for seconds at each retrain (thoth-ng-j7v).
+                for keys in keys.chunks(kmeans::READ_ROWS) {
+                    let def = self.def;
+                    let read = view.read_samples(keys.to_vec(), move |key, put| {
+                        let v = put.and_then(|p| {
+                            canonical_vector(&p.vectors, &def, SKIPPED).map(Cow::into_owned)
+                        });
+                        (key, v)
+                    });
+                    let mut read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
+                    read.sort_unstable_by_key(|(key, _)| *key);
+                    read.iter()
+                        .filter_map(|(_, v)| v.as_deref())
+                        .for_each(|v| rows.push(v));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Codebook `version` of `nlist` coarse centroids and PQ centroids trained on `sample`'s
+    /// training rows, k-means' assignment on this thread plus every core of `cores` free now,
+    /// with the drift baselines measured on its held-out rows (none without any).
+    fn fit(
+        &self,
+        cores: &crate::cores::Cores,
+        version: u64,
+        nlist: usize,
+        sample: Sample,
+        rng: &mut kmeans::Rng,
+    ) -> Result<Codebook, VectorError> {
+        let (rows, dims) = (&sample.train, self.def.dims as usize);
+        let have = rows.len() as u64;
+        if have < nlist as u64 {
+            return Err(VectorError::NotEnoughVectors {
+                have,
+                need: nlist as u64,
+            });
+        }
+        let max_threads = self.config.cpu.indexing_cores() as usize + 1;
+        let held = cores.try_take_up_to(max_threads - 1);
+        let (threads, iterations) = (held.len() + 1, self.config.vector.kmeans_iterations);
+        let subq = PQ_SUBQUANTIZERS.min(dims);
+        let centroids = kmeans::kmeans(rows, nlist, iterations, rng, threads);
+        let pq = kmeans::pq(rows, subq, iterations, rng, threads);
+        drop(held);
+        let pq = thoth_format::Pq::new(dims, subq, pq).expect("1 <= m <= dims, 256 × dims");
+        let header = FileHeader {
+            origin_shard_id: 0,
+            ..self.shard_header
+        };
+        let field = self.def.field_id;
+        let cb = Codebook::new_pq(header, field, version, self.def.dims, centroids, pq)?
+            .with_metric(self.def.metric);
+        let held_out = &sample.holdout;
+        if held_out.is_empty() {
+            return Ok(cb);
+        }
+        let (mut sums, mut row, mut code) = ([0f64; 2], vec![0f32; dims], Vec::new());
+        for i in 0..held_out.len() {
+            held_out.row(i, &mut row);
+            code.clear();
+            cb.quantize(&row, &mut code);
+            let e = errors(&cb, &row, cb.assign(&row), &code);
+            sums = [sums[0] + e[0], sums[1] + e[1]];
+        }
+        let n = held_out.len() as f64;
+        Ok(cb.with_baselines((sums[0] / n) as f32, (sums[1] / n) as f32)?)
+    }
+
+    /// Writes `codebook` into the Shard of `shared` and publishes it as this definition's
+    /// Codebook ([`VectorIndex::install`]).
+    fn install_in(&self, shared: &Arc<Shared>, codebook: Codebook) -> Result<(), VectorError> {
+        let owner = |h: &FileHeader| (h.tenant_id, h.collection_id);
+        if codebook.field_id() != self.def.field_id
+            || owner(codebook.header()) != owner(&self.shard_header)
+            || (codebook.dims(), codebook.metric()) != (self.def.dims, self.def.metric)
+        {
+            return Err(VectorError::Refused(
+                "a Codebook of another field, Collection, dims or metric".into(),
+            ));
+        }
+        let (bytes, budget) = (
+            codebook.heap_bytes() as u64,
+            self.config.memory.ann_cache_bytes,
+        );
+        if bytes > budget {
+            return Err(VectorError::CodebookOverBudget { bytes, budget });
+        }
+        let info = CodebookInfo {
+            definition_id: self.def.definition_id,
+            field_id: self.def.field_id,
+            version: codebook.version(),
+            crc32c: codebook.crc(),
+            lost: false,
+        };
+        let _serial = lock(&self.install);
+        let installed = self
+            .store
+            .current()
+            .map(|m| m.codebook_version_floor(self.def.definition_id))
+            .filter(|&v| v > 0);
+        if installed.is_some_and(|v| v >= codebook.version()) {
+            return Err(VectorError::Refused(format!(
+                "Codebook v{} does not advance the installed v{}",
+                codebook.version(),
+                installed.unwrap_or(0)
+            )));
+        }
+        let mut staging = Staging::new(
+            Arc::clone(&self.files.fs),
+            self.files.root.clone(),
+            Arc::clone(&shared.manifests),
+        );
+        staging.write_all(&info.path(), &codebook.encode()?)?;
+        self.files.fs.crash_point("codebook.synced")?;
+        staging.commit()?;
+        shared.publish(ManifestDelta {
+            add_codebooks: vec![info],
+            ..Default::default()
+        })?;
+        drop(staging);
+        self.remember(Arc::new(codebook));
+        Ok(())
+    }
 }
 
 /// One vector Index definition on one Shard. Cheap to clone; register it with the Shard's
@@ -333,6 +612,10 @@ impl VectorIndex {
             }
         }
         drop(sweep);
+        let group = shared.engine.trainer.group(
+            (m.tenant_id, m.collection_id, def.definition_id),
+            config.vector.trainer_interval,
+        );
         let d = Definition {
             def,
             files,
@@ -350,6 +633,7 @@ impl VectorIndex {
             tag,
             install,
             rowsets: Mutex::default(),
+            group: Arc::clone(&group),
         };
         if let Some(info) = m.codebook(def.definition_id) {
             match d.codebook_for(info) {
@@ -364,7 +648,9 @@ impl VectorIndex {
                 Err(e) => return Err(e),
             }
         }
-        Ok(Self(Arc::new(d)))
+        let d = Arc::new(d);
+        group.join(&d);
+        Ok(Self(d))
     }
 
     /// The newest Codebook of the latest manifest.
@@ -374,8 +660,8 @@ impl VectorIndex {
 
     /// Whether the installed Codebook has fewer lists than [`scheduled_lists`] wants for the
     /// latest manifest's Rowset entries, so a retrain is due (ADR-0011: a doubling per
-    /// quadrupling). `false` with no Codebook installed: the first training is the caller's
-    /// call, as is calling [`Self::train`] and [`Self::install`] when this says so.
+    /// quadrupling). `false` with no Codebook installed. The Engine's trainer checks this for
+    /// every Shard of the Collection ([`Self::maintain`]).
     pub fn retrain_due(&self) -> Result<bool, VectorError> {
         let d = &*self.0;
         let Some(m) = d.store.current() else {
@@ -384,207 +670,66 @@ impl VectorIndex {
         let Some(info) = m.codebook(d.def.definition_id) else {
             return Ok(false);
         };
-        let entries = m.rowsets.iter().map(|r| r.doc_keys).sum();
-        Ok(d.codebook_for(info)?.nlist() < scheduled_lists(entries, &d.config.vector))
+        Ok(d.codebook_for(info)?.nlist() < scheduled_lists(rowset_entries(&m), &d.config.vector))
     }
 
-    /// Trains the next Codebook version, of the list count [`scheduled_lists`] gives the
-    /// pinned manifest's Rowset entries, from a uniform sample of up to
-    /// `vector.training_sample_vectors` of the field's raw vectors of the definition's dims in
-    /// the pinned manifest's Segments' Rowset entries: entries are drawn first, then only
+    /// Trains the next Codebook version of this Shard alone, of the list count
+    /// [`scheduled_lists`] gives the pinned manifest's Rowset entries, from a uniform sample of
+    /// up to `vector.training_sample_vectors` of the field's raw vectors of the definition's
+    /// dims in the pinned manifest's Segments' Rowset entries, and an eighth more held out
+    /// to measure its drift baselines on: entries are drawn first, then only
     /// their Puts are read, each frame alone where its block is not cached, and none cached; vectors of other
     /// dims and non-finite ones are left out and drawn past. With no Segment yet, the first
     /// usable Puts of the sealed Packs in Seq order instead. Holds one
     /// index-build worker's share while it runs, and runs k-means' assignment step on its own
-    /// thread plus every indexing core free when k-means starts.
+    /// thread plus every indexing core free when k-means starts. The Engine's trainer trains
+    /// one version from every Shard of the Collection instead ([`Self::maintain`]).
     pub fn train(&self, shard: &Shard, pool: &IndexBuildPool) -> Result<Codebook, VectorError> {
         let d = &*self.0;
-        let v = &d.config.vector;
-        let budget = d.config.memory.index_build_worker_bytes;
-        let dims = d.def.dims as usize;
-        let entries = d
-            .store
-            .current()
-            .map_or(0, |m| m.rowsets.iter().map(|r| r.doc_keys).sum());
-        let (nlist, capacity) = (
-            scheduled_lists(entries, v) as usize,
-            v.training_sample_vectors as usize,
-        );
-        let cores = &shard.shared().engine.indexing;
-        let max_threads = d.config.cpu.indexing_cores() as usize + 1;
-        // A sample read caches nothing: each reading thread holds one frame at a time.
-        let subq = PQ_SUBQUANTIZERS.min(dims);
-        let needed =
-            kmeans::training_bytes(capacity, dims, nlist, dims.div_ceil(subq), max_threads);
-        if needed > budget {
-            return Err(VectorError::TrainingOverBudget { needed, budget });
-        }
-        // In line with the derived workers (FIFO), so queued builds cannot starve a training.
-        let wait = d.config.projection.backoff_interval;
-        let Some(_reservation) = pool.reserve_within(budget, wait, None) else {
-            return Err(VectorError::BackedOff);
-        };
+        let entries = d.store.current().map_or(0, |m| rowset_entries(&m));
+        let nlist = scheduled_lists(entries, &d.config.vector) as usize;
+        let rows = sample_size(d.config.vector.training_sample_vectors);
+        let _reservation = d.reserve(pool, nlist, rows[0] + rows[1])?;
         let view = shard.search_view();
-        let m = view.manifest();
         // Above a lost Codebook's version too: versions only advance (V1).
-        let version = m.codebook_version_floor(d.def.definition_id) + 1;
+        let version = view.manifest().codebook_version_floor(d.def.definition_id) + 1;
         let mut rng = kmeans::Rng::new(d.def.definition_id ^ version.rotate_left(32));
-        // Every Segment's Rowset entries, numbered in manifest order: `(end, Rowset)`.
-        let mut rowsets = Vec::with_capacity(m.segments.len());
-        let mut total = 0;
-        for seg in &m.segments {
-            let (rowset, doc_keys) = d.rowset(m, seg.rowset_id)?;
-            total += doc_keys;
-            rowsets.push((total, rowset));
-        }
-        // The first `capacity` usable vectors in a seeded uniform order of the entries, read in
-        // batches of what is still missing, each sorted by entry and read frame by frame, so
-        // training reads about `capacity` Puts, not every one. An entry whose Put is gone or
-        // whose vector is unusable is skipped and the next batch draws past it (resampling).
-        let mut order = kmeans::Shuffle::new(total);
-        let mut sample = kmeans::Rows::new(dims);
-        // No Segment yet: the first `capacity` usable Puts of the sealed Packs in Seq order, so
-        // the first Codebook does not wait for the Deriver's first build, whose next step takes
-        // every share free and builds Segments without lists meanwhile (thoth-ng-bfc).
-        if total == 0 {
-            let shared = shard.shared();
-            for p in &m.packs {
-                if sample.len() >= capacity {
-                    break;
-                }
-                let path = pack_path(&shared.paths.segments, p.pack_id);
-                read_pack(&*shared.fs, &path, |r| {
-                    if let RecordBody::Put(put) = &r.body {
-                        if sample.len() < capacity {
-                            if let Some(v) = canonical_vector(&put.vectors, &d.def, SKIPPED) {
-                                sample.push(&v);
-                            }
-                        }
-                    }
-                })?;
-            }
-        }
-        while sample.len() < capacity && order.remaining() > 0 {
-            let want = (capacity - sample.len()) as u64;
-            let mut batch: Vec<u64> = (0..want.min(order.remaining()))
-                .filter_map(|_| order.draw(&mut rng))
-                .collect();
-            batch.sort_unstable();
-            let mut keys = batch
-                .into_iter()
-                .map(|p| {
-                    let s = rowsets.partition_point(|(end, _)| *end <= p);
-                    let start = s.checked_sub(1).map_or(0, |s| rowsets[s].0);
-                    rowsets[s].1.doc_key((p - start) as u32)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            // The readers return in any order: the rows' order is k-means' (V1), by key.
-            keys.sort_unstable();
-            // A few at a time: all 32,768 vectors at once held 134 MiB of f32 beside the
-            // share, and the readers' freed buffers took the Engine past its 1 GiB cap
-            // for seconds at each retrain (thoth-ng-j7v).
-            for keys in keys.chunks(kmeans::READ_ROWS) {
-                let def = d.def;
-                let read = view.read_samples(keys.to_vec(), move |key, put| {
-                    let v = put.and_then(|p| {
-                        canonical_vector(&p.vectors, &def, SKIPPED).map(Cow::into_owned)
-                    });
-                    (key, v)
-                });
-                let mut read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
-                read.sort_unstable_by_key(|(key, _)| *key);
-                read.iter()
-                    .filter_map(|(_, v)| v.as_deref())
-                    .for_each(|v| sample.push(v));
-            }
-        }
+        let mut sample = Sample::new(d.def.dims as usize);
+        d.sample_into(shard.shared(), &view, rows, &mut rng, &mut sample)?;
         // Its PK snapshot keeps every PK memtable flushed since in memory (fjall keeps each
         // version newer than the oldest snapshot): through k-means that was ~500 MB beyond
         // the 1 GiB cap at 20K docs/s (thoth-ng-j7v).
         drop(view);
-        let have = sample.len() as u64;
-        if have < nlist as u64 {
-            return Err(VectorError::NotEnoughVectors {
-                have,
-                need: nlist as u64,
-            });
-        }
-        let held = cores.try_take_up_to(max_threads - 1);
-        let (rows, iterations) = (&sample, v.kmeans_iterations);
-        let threads = held.len() + 1;
-        let centroids = kmeans::kmeans(rows, nlist, iterations, &mut rng, threads);
-        let pq = kmeans::pq(rows, subq, iterations, &mut rng, threads);
-        drop(held);
-        let pq = thoth_format::Pq::new(dims, subq, pq).expect("1 <= m <= dims, 256 × dims");
-        let header = FileHeader {
-            origin_shard_id: 0,
-            ..d.shard_header
-        };
-        let field = d.def.field_id;
-        Ok(
-            Codebook::new_pq(header, field, version, d.def.dims, centroids, pq)?
-                .with_metric(d.def.metric),
-        )
+        let cores = shard.shared().engine.indexing.clone();
+        d.fit(&cores, version, nlist, sample, &mut rng)
     }
 
-    /// Writes `codebook` into the Shard and publishes it as this definition's Codebook. Its
-    /// version must exceed the installed one. Segments built against an older version turn
+    /// Writes `codebook` into this Shard alone and publishes it as this definition's Codebook.
+    /// Its version must exceed the installed one. Segments built against an older version turn
     /// stale, and the derived worker rebuilds their lists; searches probe them with the older
-    /// Codebook meanwhile.
+    /// Codebook meanwhile. The Engine's trainer installs one version in every Shard of the
+    /// Collection instead ([`Self::maintain`]).
     pub fn install(&self, shard: &Shard, codebook: Codebook) -> Result<(), VectorError> {
+        self.0.install_in(shard.shared(), codebook)
+    }
+
+    /// One pass of the Engine's trainer over this definition on the Collection's Shards of
+    /// this Engine, as its background thread runs every `vector.trainer_interval` (ADR 0015):
+    /// installs the newest Codebook any of them holds in those that hold an older one or none
+    /// (convergence after a crash part-way through an install, or a Shard opened since); else,
+    /// when a training is due ([`Reason`]), trains one version from a sample drawn across them
+    /// and installs it in each.
+    pub fn maintain(&self) -> Result<Maintained, VectorError> {
+        self.0.group.maintain()
+    }
+
+    /// New vectors' mean errors over the installed Codebook's held-out baselines, the larger
+    /// of coarse and code, as `thoth_vector_codebook_drift` reports it; `None` until
+    /// `vector.drift_min_vectors` new vectors were built against that version.
+    pub fn drift(&self) -> Option<f64> {
         let d = &*self.0;
-        let owner = |h: &FileHeader| (h.tenant_id, h.collection_id);
-        if codebook.field_id() != d.def.field_id
-            || owner(codebook.header()) != owner(&d.shard_header)
-            || (codebook.dims(), codebook.metric()) != (d.def.dims, d.def.metric)
-        {
-            return Err(VectorError::Refused(
-                "a Codebook of another field, Collection, dims or metric".into(),
-            ));
-        }
-        let (bytes, budget) = (
-            codebook.heap_bytes() as u64,
-            d.config.memory.ann_cache_bytes,
-        );
-        if bytes > budget {
-            return Err(VectorError::CodebookOverBudget { bytes, budget });
-        }
-        let info = CodebookInfo {
-            definition_id: d.def.definition_id,
-            field_id: d.def.field_id,
-            version: codebook.version(),
-            crc32c: codebook.crc(),
-            lost: false,
-        };
-        let _serial = lock(&d.install);
-        let installed = d
-            .store
-            .current()
-            .map(|m| m.codebook_version_floor(d.def.definition_id))
-            .filter(|&v| v > 0);
-        if installed.is_some_and(|v| v >= codebook.version()) {
-            return Err(VectorError::Refused(format!(
-                "Codebook v{} does not advance the installed v{}",
-                codebook.version(),
-                installed.unwrap_or(0)
-            )));
-        }
-        let shared = shard.shared();
-        let mut staging = Staging::new(
-            Arc::clone(&d.files.fs),
-            d.files.root.clone(),
-            Arc::clone(&shared.manifests),
-        );
-        staging.write_all(&info.path(), &codebook.encode()?)?;
-        d.files.fs.crash_point("codebook.synced")?;
-        staging.commit()?;
-        shared.publish(ManifestDelta {
-            add_codebooks: vec![info],
-            ..Default::default()
-        })?;
-        drop(staging);
-        d.remember(Arc::new(codebook));
-        Ok(())
+        let cb = d.latest().ok()??;
+        d.group.drift(&cb, &d.config.vector)
     }
 
     /// What the index indexes.
@@ -649,8 +794,21 @@ impl SegmentIndexBuilder for VectorIndex {
             .0
             .latest()
             .map_err(|e| IndexBuildError::Failed(e.to_string()))?;
+        // Only a new Segment's vectors are new to the Codebook: a refresh or a merge's rebuild
+        // places old ones again, which the drift estimate leaves out (ADR 0015).
+        let fresh = segment.tier == 0
+            && (self.0.store.current()).is_some_and(|m| {
+                m.segments
+                    .iter()
+                    .all(|s| s.segment_id != segment.segment_id)
+            });
         Ok(match latest {
-            Some(cb) => Box::new(build::IvfBuild::new(Arc::clone(&self.0), cb, segment)),
+            Some(cb) => Box::new(build::IvfBuild::new(
+                Arc::clone(&self.0),
+                cb,
+                segment,
+                fresh,
+            )),
             None => Box::new(NoCodebook),
         })
     }
@@ -797,6 +955,7 @@ mod tests {
             tag: 0,
             install: Arc::default(),
             rowsets: Mutex::default(),
+            group: Arc::new(crate::vector::trainer::Group::new(::metrics::Gauge::noop())),
         };
         d.remember(cb(2));
         d.remember(cb(1));

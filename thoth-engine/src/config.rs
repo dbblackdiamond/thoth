@@ -399,6 +399,19 @@ pub struct VectorConfig {
     /// filter matches at most this many DocKeys, instead of probing lists: one Put read
     /// through the block cache per match.
     pub exact_filter_max_docs: u32,
+    /// How often the Engine's trainer checks each Collection's vector definitions on its
+    /// Shards: it converges their Codebook versions, then trains and installs one shared
+    /// version when none is installed yet, one was lost, the list-count schedule wants more
+    /// lists, or new vectors drifted (ADR 0015). Zero disables it, leaving training to the
+    /// caller (`VectorIndex::maintain`, or `train` and `install`).
+    #[serde(with = "humantime_serde")]
+    pub trainer_interval: Duration,
+    /// Retrain once new vectors' mean squared error, to their list's centroid or to their
+    /// decoded code, exceeds the installed Codebook's held-out baseline by this ratio.
+    pub drift_retrain_ratio: f64,
+    /// New vectors a drift ratio rests on: none is reported below it, and the estimate halves
+    /// its sums once it holds twice as many, so it follows the latest of them.
+    pub drift_min_vectors: u32,
 }
 
 impl Default for VectorConfig {
@@ -412,6 +425,9 @@ impl Default for VectorConfig {
             training_sample_vectors: 32768,
             kmeans_iterations: 10,
             exact_filter_max_docs: 4096,
+            trainer_interval: Duration::from_secs(1),
+            drift_retrain_ratio: 1.3,
+            drift_min_vectors: 32768,
         }
     }
 }
@@ -878,6 +894,12 @@ impl EngineConfig {
             || "must be at least vector.ivf_list_count".into(),
         )?;
         positive(vec.kmeans_iterations.into(), "vector.kmeans_iterations")?;
+        require(
+            vec.drift_retrain_ratio > 1.0,
+            "vector.drift_retrain_ratio",
+            || "must be above 1".into(),
+        )?;
+        positive(vec.drift_min_vectors.into(), "vector.drift_min_vectors")?;
 
         let text = &self.text_index;
         require(
