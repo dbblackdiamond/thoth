@@ -358,6 +358,9 @@ impl Throttle {
         }
         if on && !s.rising {
             s.rate = s.capacity * f64::from(s.percent) / 100.0;
+        } else if on {
+            // The capacity is measured again whenever the lag is at or above the resume.
+            s.rate = s.rate.min(CEILING * s.capacity);
         }
         self.on.store(on, Ordering::Release);
         let [lag_seconds, throttled, factor, _, capacity] = &self.metrics;

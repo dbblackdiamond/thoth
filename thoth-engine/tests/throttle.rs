@@ -532,6 +532,36 @@ fn while_the_cap_binds_it_rises_a_quarter_a_window_to_twice_what_it_keeps_up_wit
 }
 
 #[test]
+fn a_rising_cap_stays_within_twice_a_capacity_estimate_that_drops() {
+    let mut m = multi(1);
+    m.warm_up(&[0]);
+    // The lag reaches the target with a Batch committed 4 s before, not sealed yet.
+    append(&m.rigs[0].shard, "lag", puts("lag", 10)).unwrap();
+    m.seal(27 * SECOND, &[0]);
+    append(&m.rigs[0].shard, "more", puts("more", 10)).unwrap();
+    m.clock.advance(4 * SECOND);
+    eventually("throttled", || m.at(0, 0.9));
+    let capacity = m.capacity(0);
+    assert!((capacity - 110.4).abs() < 1e-6, "{capacity}");
+
+    // The sealed Pack is derived: the lag is the unsealed Batch's 4 s, under the resume, and
+    // the cap rises a quarter. The derive rate is now that Pack's 10 Seqs over 31 s.
+    let r = &mut m.rigs[0];
+    while !matches!(r.deriver.step().unwrap(), Step::Idle) {}
+    while r.visibility.step(&r.shard).unwrap() != VisibilityStep::Idle {}
+    eventually("the cap a quarter up", || m.at(0, 1.125));
+
+    // 6 s on, inside the window, the lag is at the resume: the capacity is measured again, far
+    // lower, and the cap comes down to twice it (it read 2.95, 22r).
+    m.clock.advance(6 * SECOND);
+    eventually("the capacity measured again", || {
+        m.lag(0) == 10.0 && m.capacity(0) < capacity / 10.0
+    });
+    assert!(m.throttled(0));
+    assert!((m.factor(0) - 2.0).abs() < 1e-9, "{}", m.factor(0));
+}
+
+#[test]
 fn at_start_up_a_backlog_the_first_derive_rate_cannot_clear_within_the_target_engages_at_once_and_steps_down_only_above_it(
 ) {
     let mut m = multi(1);
