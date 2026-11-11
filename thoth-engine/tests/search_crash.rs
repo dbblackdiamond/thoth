@@ -29,10 +29,12 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// Upserts and deletes over a small key space: three sealed Packs, so a run builds three
-/// Segments and merges them once at fan-in 3, every build spilling runs.
+/// Segments and merges them once at fan-in 3, every build spilling runs, and text builds
+/// more runs than one pass can read, so they merge groups of them first.
 fn template() -> Harness {
     let mut c = search_config(3);
-    // A small build share, so builds and the merge spill runs: cuts land inside spills too.
+    // A small build share (2 KiB per definition), so builds and the merge spill runs and
+    // finishes merge them in passes: cuts land inside spills and passes too.
     c.projection.chunk_bytes =
         (c.memory.index_build_worker_bytes - 27 * c.pack.block_target_max_bytes - 8192) / 2;
     c.validate().unwrap();
@@ -40,13 +42,19 @@ fn template() -> Harness {
     let shard = h.open(unsynced_fs());
     // Registered before any crash is armed: a run's Searcher then publishes nothing.
     searcher(&h, &shard);
+    // Five terms of its own per body, so a text build of ten documents spills more runs
+    // than one pass reads.
     let words = ["fox", "dog", "lazy fox", "quick dogs", "zebra"];
     for i in 0..30u64 {
         let payload = encode_payload(&[
             (TITLE, Value::Text(words[i as usize % 5].into())),
             (
                 BODY,
-                Value::Text(format!("{} {}", words[(i as usize * 3) % 5], i % 4)),
+                Value::Text(format!(
+                    "{} {} a{i} b{i} c{i} d{i} e{i}",
+                    words[(i as usize * 3) % 5],
+                    i % 4
+                )),
             ),
             (
                 TAG,
@@ -266,11 +274,15 @@ fn a_crash_at_every_index_build_and_publish_step_recovers_and_searches_correctly
                     .collect();
             })
         });
-        let runs = telemetry
-            .snapshot()
+        let snap = telemetry.snapshot();
+        let runs = snap
             .counter(thoth_engine::search::metric_names::INDEX_SPILL_RUNS, &[])
             .unwrap();
         assert!(runs > 3, "builds spill: {runs} runs");
+        let passes = snap
+            .counter(thoth_engine::search::metric_names::INDEX_MERGE_PASSES, &[])
+            .unwrap();
+        assert!(passes > 0, "finishes merge in passes");
         let points: Vec<(String, u64, u64)> = fault
             .crash_points_seen()
             .into_iter()

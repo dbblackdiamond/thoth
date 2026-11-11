@@ -38,6 +38,9 @@ pub mod metric_names {
     /// Runs index builds spilled to disk because their entries reached half the build's memory
     /// (counter).
     pub const INDEX_SPILL_RUNS: &str = "thoth_index_spill_runs_total";
+    /// Passes index build finishes made merging groups of their spill runs into fewer, larger
+    /// ones, because one pass's read pieces would outgrow the build's memory (counter).
+    pub const INDEX_MERGE_PASSES: &str = "thoth_index_merge_passes_total";
     /// The largest heap one index build held, buffers included (gauge, bytes).
     pub const INDEX_BUILD_PEAK_BYTES: &str = "thoth_index_build_peak_bytes";
     /// Postings blocks in the BM25 clauses' terms on the Segments searched (counter). With
