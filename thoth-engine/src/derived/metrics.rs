@@ -21,6 +21,9 @@ pub mod names {
     pub const DERIVED_ROLLBACKS: &str = "thoth_derived_rollbacks_total";
     /// Derived steps that panicked (a bug in an Index definition): the worker retried (counter).
     pub const STEP_PANICS: &str = "thoth_derived_step_panics_total";
+    /// 1 once a Shard's derived steps fail the same way `STUCK_AFTER` times in a row (a build
+    /// over its share fails every retry), 0 once a step succeeds (gauge, thoth-ng-3uv).
+    pub const DERIVED_STUCK: &str = "thoth_derived_stuck";
     /// Retired Index definitions whose entries a step dropped from every Segment (counter).
     pub const DROPPED_DEFINITIONS: &str = "thoth_index_definitions_dropped_total";
     /// (Segment, definition) entries a builder reports stale, as of the last step: rebuilds
@@ -36,6 +39,7 @@ pub(super) struct DerivedMetrics {
     pub projection_lag: Gauge,
     pub segments: Gauge,
     pub stale: Gauge,
+    pub stuck: Gauge,
     pub invalid_payloads: Counter,
     pub merges: Counter,
     pub dead_dropped: Counter,
@@ -64,7 +68,8 @@ impl DerivedMetrics {
             projection_seq: metrics::gauge!(PROJECTION_SEQ, "shard" => shard.clone()),
             projection_lag: metrics::gauge!(PROJECTION_LAG, "shard" => shard.clone()),
             segments: metrics::gauge!(SEGMENTS, "shard" => shard.clone()),
-            stale: metrics::gauge!(STALE_INDEXES, "shard" => shard),
+            stale: metrics::gauge!(STALE_INDEXES, "shard" => shard.clone()),
+            stuck: metrics::gauge!(DERIVED_STUCK, "shard" => shard),
             invalid_payloads: metrics::counter!(PROJECTION_INVALID_PAYLOADS),
             merges: metrics::counter!(SEGMENT_MERGES),
             dead_dropped: metrics::counter!(ROWSET_DEAD_DROPPED),
@@ -84,17 +89,19 @@ impl DerivedMetrics {
         ] {
             c.increment(0);
         }
+        m.stuck.set(0.0);
         m
     }
 }
 
 /// Handles on the derived gauges of `shard` (a `ShardIdentity::label`), for the Shard to zero
 /// when it closes: the same series as a Deriver's under the same recorder.
-pub(crate) fn shard_gauges(shard: &str) -> [Gauge; 3] {
+pub(crate) fn shard_gauges(shard: &str) -> [Gauge; 4] {
     use names::*;
     [
         metrics::gauge!(PROJECTION_SEQ, "shard" => shard.to_owned()),
         metrics::gauge!(PROJECTION_LAG, "shard" => shard.to_owned()),
         metrics::gauge!(SEGMENTS, "shard" => shard.to_owned()),
+        metrics::gauge!(DERIVED_STUCK, "shard" => shard.to_owned()),
     ]
 }
