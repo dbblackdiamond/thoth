@@ -246,6 +246,11 @@ impl PkDirectory {
     /// Flushes the active memtable, waits for its table, and advances the durable watermark.
     pub fn flush(&self) -> Result<(), LogError> {
         self.ks.rotate_memtable_and_wait()?;
+        // fjall waits only for a memtable it rotated itself: one `rotate` sealed in the
+        // background (a quiet Shard's, 4dk) leaves the active one empty and is not waited for.
+        while self.ks.tree.sealed_memtable_count() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         self.poll_durable();
         Ok(())
     }
