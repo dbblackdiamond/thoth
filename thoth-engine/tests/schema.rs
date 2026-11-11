@@ -902,7 +902,8 @@ fn fox_scores(s: &Searcher, shard: &Shard) -> Vec<f64> {
 /// A Revision canonical compaction dropped holds nothing in a backfill, as in a rebuild from
 /// the Packs: N, df and avgdl are those of the same live data without it (notes/43 P1). So
 /// does one whose row a Projection chunk compaction dropped (CC9), the Pack still holding it,
-/// and the backfill finds every live row of the compacted chunk.
+/// and the backfill finds every live row of the compacted chunk, or of the one chunk both
+/// Packs' chunks merged into once their Segments merged (CC10).
 #[test]
 fn a_backfill_after_compaction_scores_as_if_the_dropped_revision_never_was() {
     #[derive(PartialEq)]
@@ -910,9 +911,10 @@ fn a_backfill_after_compaction_scores_as_if_the_dropped_revision_never_was() {
         None,
         PacksCompacted,
         ChunkCompacted,
+        ChunksMerged,
     }
     let run = |dead: Dead| -> Vec<f64> {
-        let mut c = search_config(64);
+        let mut c = search_config(if dead == Dead::ChunksMerged { 2 } else { 64 });
         // One dead row of three is due.
         c.compaction.dead_fraction_trigger = 0.3;
         let h = harness_with(c);
@@ -943,6 +945,11 @@ fn a_backfill_after_compaction_scores_as_if_the_dropped_revision_never_was() {
                 "{o:?}"
             );
         }
+        if dead == Dead::ChunksMerged {
+            let done = compact_projections(&shard);
+            assert!(done.iter().any(|(r, ..)| r.len() == 2), "{done:?}");
+            assert_eq!(shard.pin().manifest().projections.len(), 1);
+        }
         if dead == Dead::PacksCompacted {
             flush_for_compaction(&shard, &h.config);
             let inputs: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
@@ -962,6 +969,7 @@ fn a_backfill_after_compaction_scores_as_if_the_dropped_revision_never_was() {
     assert_eq!(clean.len(), 2);
     assert_eq!(run(Dead::PacksCompacted), clean);
     assert_eq!(run(Dead::ChunkCompacted), clean);
+    assert_eq!(run(Dead::ChunksMerged), clean);
 }
 
 /// A retry of a Batch committed before a vector registration is its duplicate, not refused
