@@ -1123,6 +1123,94 @@ mod review {
         assert_eq!(tiers, vec![1, 0]);
     }
 
+    /// Seals Packs `from..from + n` of one one-Put Batch each.
+    fn one_pack_each(h: &Harness, shard: &Shard, from: usize, n: usize) {
+        let batches = one_put_per_batch(from + n, 0);
+        for (p, batch) in batches.iter().enumerate().skip(from) {
+            append(shard, &format!("t-{p}"), batch.iter().map(record).collect()).unwrap();
+            seal_now(h, shard);
+        }
+    }
+
+    #[test]
+    fn over_max_segments_per_shard_the_smallest_run_merges_across_tiers() {
+        // Seven one-Put Packs at fan-in 2 leave tiers [2, 1, 0]: no two adjacent of one tier.
+        let mut c = derived_config(2);
+        c.segments.max_segments_per_shard = 2;
+        let h = harness_with(c);
+        let shard = h.open_real();
+        one_pack_each(&h, &shard, 0, 7);
+        let mut d = deriver(&h, &shard, vec![]);
+        until_idle(&mut d);
+        let pin = shard.pin();
+        let m = pin.manifest();
+        // The tier-1 and tier-0 Segments (3 keys) merge, not the tier-2 and tier-1 ones (6),
+        // and the output keeps its higher input tier.
+        let tiers: Vec<u32> = m.segments.iter().map(|s| s.tier).collect();
+        assert_eq!(tiers, vec![2, 1]);
+        let keys: Vec<u64> = m.rowsets.iter().map(|r| r.doc_keys).collect();
+        assert_eq!(keys, vec![4, 3]);
+        check_rowsets(&shard, false);
+    }
+
+    #[test]
+    fn over_max_segments_per_shard_with_no_run_under_the_rowset_limit_builds_on() {
+        // No two Segments fit the Rowset limit: the Shard stays over the cap (logged once) and
+        // the next Packs still build.
+        let mut c = derived_config(2);
+        c.segments.max_segments_per_shard = 2;
+        c.segments.max_rowset_doc_keys = 1;
+        let h = harness_with(c);
+        let shard = h.open_real();
+        one_pack_each(&h, &shard, 0, 3);
+        let mut d = deriver(&h, &shard, vec![]);
+        let steps = until_idle(&mut d);
+        assert!(
+            steps.iter().all(|s| matches!(s, Step::Built { .. })),
+            "{steps:?}"
+        );
+        one_pack_each(&h, &shard, 3, 2);
+        let steps = until_idle(&mut d);
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert_eq!(shard.pin().manifest().segments.len(), 5);
+        check_rowsets(&shard, false);
+    }
+
+    #[test]
+    fn a_pack_over_the_rowset_limit_builds_segments_that_end_at_batch_ends() {
+        let mut c = derived_config(64);
+        c.segments.max_rowset_doc_keys = 5;
+        let h = harness_with(c);
+        let shard = h.open_real();
+        let doc = |pk: String| put(&pk, &encode_payload(&[(0, Value::Null)]));
+        // Six Batches of two Puts (Seqs 4b+1..=4b+4), then one of seven Puts (25..=33).
+        for b in 0..6 {
+            let puts = (0..2).map(|i| doc(format!("k-{b}-{i}"))).collect();
+            append(&shard, &format!("b-{b}"), puts).unwrap();
+        }
+        append(
+            &shard,
+            "big",
+            (0..7).map(|i| doc(format!("big-{i}"))).collect(),
+        )
+        .unwrap();
+        seal_now(&h, &shard);
+        assert_eq!(shard.packs().len(), 1);
+        let mut d = deriver(&h, &shard, vec![]);
+        until_idle(&mut d);
+        let pin = shard.pin();
+        let m = pin.manifest();
+        // Two Batches (4 Puts) fit, three would not; the seven-Put Batch gets its own.
+        let ranges: Vec<(u64, u64)> = (m.segments.iter())
+            .map(|s| (s.first_seq, s.last_seq))
+            .collect();
+        assert_eq!(ranges, vec![(1, 8), (9, 16), (17, 24), (25, 33)]);
+        let keys: Vec<u64> = m.rowsets.iter().map(|r| r.doc_keys).collect();
+        assert_eq!(keys, vec![4, 4, 4, 7]);
+        check_rowsets(&shard, false);
+        check_projections(&shard);
+    }
+
     #[test]
     fn a_merge_runs_beside_the_builds_and_pause_waits_for_it() {
         let h = harness_with(derived_config(2));

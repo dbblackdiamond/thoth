@@ -1,10 +1,12 @@
 //! Derived state built from sealed Packs, never the active log: eager Projections of every
-//! field, and one Segment with its Rowset per sealed Pack, merged size-tiered.
+//! field, and one Segment with its Rowset per sealed Pack (several, split at Batch ends, for
+//! a Pack of more Puts than `segments.max_rowset_doc_keys`), merged size-tiered.
 //!
 //! A [`Deriver`] does one step at a time: drop retired definitions' entries from every
 //! Segment, or build the next sealed range not yet covered (its Projection chunks, Rowset and
 //! Segment, running every [`SegmentIndexBuilder`] over it), or merge `segments.merge_fan_in`
-//! adjacent Segments of one tier (dropping what the visibility generation excludes, and
+//! adjacent Segments of one tier, or of any tiers over `segments.max_segments_per_shard`
+//! (dropping what the visibility generation excludes, and
 //! merging each definition's files where it can, else rebuilding it from the Packs), or
 //! rebuild one definition a [`SegmentIndexBuilder::is_stale`] reports on one Segment, or
 //! report idle. A Segment that lacks a definition is stale for it: rebuilding it there is the
@@ -260,6 +262,8 @@ pub struct Deriver {
     fed: (usize, usize),
     /// Merges rebuild every definition from the Packs instead of merging its files.
     rebuild_merges: bool,
+    /// Over `segments.max_segments_per_shard` with no run under the Rowset limit: logged once.
+    stuck_over_cap: bool,
     /// Has the Shard track its indexing lag for the ingest throttle (ADR-0007).
     _attached: Arc<crate::log::throttle::Attached>,
 }
@@ -438,6 +442,7 @@ impl Deriver {
             beside: false,
             merging: Vec::new(),
             rebuild_merges: false,
+            stuck_over_cap: false,
             _attached: Arc::new(shard.attach_deriver()),
         })
     }
@@ -462,6 +467,7 @@ impl Deriver {
             merging: Vec::new(),
             fed: self.fed,
             rebuild_merges: self.rebuild_merges,
+            stuck_over_cap: false,
             _attached: Arc::clone(&self._attached),
         }
     }
@@ -480,7 +486,10 @@ impl Deriver {
             .iter()
             .map(|s| s.segment_id)
             .collect();
-        let tier = pin.manifest().segments[run.start].tier;
+        let tier = (pin.manifest().segments[run.clone()].iter())
+            .map(|s| s.tier)
+            .max()
+            .unwrap_or(0);
         let step = Step::Merging {
             segment_id: id,
             inputs: inputs.len(),
@@ -733,7 +742,7 @@ impl Deriver {
                     };
                     shares.push((core, share));
                 }
-                let mut ranges = vec![(first, last)];
+                let mut ranges = vec![(first, self.build_end(&shared, m, first, last)?)];
                 let queued = match shares.len() {
                     0 => 1,
                     n => (n + 1) * BUILDS_PER_THREAD,
@@ -746,7 +755,7 @@ impl Deriver {
                     let Some(pack) = m.pack_for(next) else {
                         break;
                     };
-                    ranges.push((next, pack.last_seq));
+                    ranges.push((next, self.build_end(&shared, m, next, pack.last_seq)?));
                 }
                 // Fewer Packs than shares: the spare ones go back now.
                 shares.truncate(ranges.len() - 1);
@@ -932,10 +941,10 @@ impl Deriver {
     }
 
     /// The first run of `merge_fan_in` adjacent Segments of one tier whose Rowsets together
-    /// fit `segments.max_rowset_doc_keys`.
-    ///
-    /// shortcut: `segments.max_segments_per_shard` is not enforced yet (thoth-ng-ds2.28).
-    fn plan_merge(&self, m: &Manifest) -> Option<std::ops::Range<usize>> {
+    /// fit `segments.max_rowset_doc_keys`; else, over `segments.max_segments_per_shard`, the
+    /// run of any tiers holding the fewest doc keys that fits, `merge_fan_in` long or, if none
+    /// is, the longest that is (at least two).
+    fn plan_merge(&mut self, m: &Manifest) -> Option<std::ops::Range<usize>> {
         if self.config.memory.index_build_workers < 3 && !self.merging.is_empty() {
             return None;
         }
@@ -951,21 +960,48 @@ impl Deriver {
         // disjoint, and a merge would remove the Segment a refresh is rebuilding.
         let taken =
             |s: &SegmentInfo| (self.merging.iter()).any(|g| g.inputs.contains(&s.segment_id));
-        let k = self.config.segments.merge_fan_in as usize;
-        let size = |s: &SegmentInfo| {
-            m.rowsets
-                .iter()
-                .find(|r| r.rowset_id == s.rowset_id)
-                .map_or(0, |r| r.doc_keys)
+        let seg = &self.config.segments;
+        let size = |r: &std::ops::Range<usize>| -> u64 {
+            (m.segments[r.clone()].iter())
+                .map(|s| {
+                    (m.rowsets.iter())
+                        .find(|r| r.rowset_id == s.rowset_id)
+                        .map_or(0, |r| r.doc_keys)
+                })
+                .sum()
         };
-        (0..=m.segments.len().checked_sub(k)?)
-            .map(|i| i..i + k)
-            .find(|r| {
-                let run = &m.segments[r.clone()];
-                run[0].tier < below
-                    && run.iter().all(|s| s.tier == run[0].tier && !taken(s))
-                    && run.iter().map(size).sum::<u64>() <= self.config.segments.max_rowset_doc_keys
-            })
+        let fits = |r: &std::ops::Range<usize>| size(r) <= seg.max_rowset_doc_keys;
+        let free = |r: &std::ops::Range<usize>| {
+            (m.segments[r.clone()].iter()).all(|s| s.tier < below && !taken(s))
+        };
+        let one_tier = |r: &std::ops::Range<usize>| {
+            (m.segments[r.clone()].iter()).all(|s| s.tier == m.segments[r.start].tier)
+        };
+        let runs = |n: usize| (0..(m.segments.len() + 1).saturating_sub(n)).map(move |i| i..i + n);
+        let k = seg.merge_fan_in as usize;
+        if let Some(run) = runs(k).find(|r| one_tier(r) && free(r) && fits(r)) {
+            return Some(run);
+        }
+        // Over the cap, searches fan out to too many Segments: merge the smallest run whatever
+        // its tiers (mixed tiers, or runs of one tier over the Rowset limit, never merged).
+        let over = m.segments.len() > seg.max_segments_per_shard as usize;
+        let run = (2..=k)
+            .rev()
+            .filter(|_| over)
+            .find_map(|n| runs(n).filter(|r| free(r) && fits(r)).min_by_key(size));
+        // No two adjacent Segments fit: nothing will ever merge, whatever ends. Ingest and
+        // builds go on over the cap.
+        let stuck = over && !runs(2).any(|r| fits(&r));
+        if stuck && !self.stuck_over_cap {
+            tracing::warn!(
+                segments = m.segments.len(),
+                max_segments_per_shard = seg.max_segments_per_shard,
+                max_rowset_doc_keys = seg.max_rowset_doc_keys,
+                "Segments over the cap, and no two adjacent ones fit the Rowset limit"
+            );
+        }
+        self.stuck_over_cap = stuck;
+        run
     }
 
     /// The (Segment, definition) entries their builders report stale, and those to rebuild:
@@ -1204,6 +1240,42 @@ impl Deriver {
         })
     }
 
+    /// Where a Segment built from Seq `first` of a Pack ending at `last` ends: `last`, unless
+    /// its Puts exceed `segments.max_rowset_doc_keys`; then the end of its last Batch that keeps
+    /// them within it, or of its first Batch if none does (one Batch is at most
+    /// `MAX_BATCH_RECORDS`). A Segment never ends inside a Batch, which a search would see
+    /// half of.
+    ///
+    /// shortcut: each Segment of such a Pack scans it once more, whole; cache the ends if one
+    /// ever matters (a Pack holds at most a few million Puts at the default sizes).
+    fn build_end(
+        &self,
+        shared: &Shared,
+        m: &Manifest,
+        first: u64,
+        last: u64,
+    ) -> Result<u64, DerivedError> {
+        let cap = self.config.segments.max_rowset_doc_keys;
+        // Every record has its own Seq, so a range of at most `cap` Seqs holds at most `cap` Puts.
+        if last - first < cap {
+            return Ok(last);
+        }
+        let (mut puts, mut end) = (0u64, None);
+        self.read_range(shared, m, first, last, |r| {
+            match r.body {
+                RecordBody::Put(_) => puts += 1,
+                RecordBody::BatchCommit(_) if puts <= cap || end.is_none() => end = Some(r.seq),
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(if puts <= cap {
+            last
+        } else {
+            end.unwrap_or(last)
+        })
+    }
+
     /// One Segment's Rowset, Projections and indexes over `[first, last]`, staged.
     fn build_one(
         &self,
@@ -1314,9 +1386,10 @@ impl Deriver {
         Ok(())
     }
 
-    /// Merges adjacent Segments into one of the next tier: a new Rowset of the entries the
-    /// pinned visibility generation does not exclude, and every definition's entry merged from
-    /// its inputs' files, or rebuilt from the Packs over the new Rowset where it cannot be.
+    /// Merges adjacent Segments into one of the next tier (of their highest tier if they mix
+    /// tiers): a new Rowset of the entries the pinned visibility generation does not exclude,
+    /// and every definition's entry merged from its inputs' files, or rebuilt from the Packs
+    /// over the new Rowset where it cannot be.
     fn merge(
         &self,
         shared: &Shared,
@@ -1327,12 +1400,14 @@ impl Deriver {
         let started = std::time::Instant::now();
         let inputs = &m.segments[run];
         let (first, last) = (inputs[0].first_seq, inputs[inputs.len() - 1].last_seq);
+        let top = inputs.iter().map(|s| s.tier).max().unwrap_or(0);
+        let cross_tier = inputs.iter().any(|s| s.tier != top);
         let segment = SegmentBuild {
             segment_id: id,
             rowset_id: id,
             first_seq: first,
             last_seq: last,
-            tier: inputs[0].tier + 1,
+            tier: if cross_tier { top } else { top + 1 },
             memory_bytes: self.builder_memory(false),
         };
         let mut staging = self.staging(shared);
@@ -1469,6 +1544,8 @@ impl Deriver {
         tracing::info!(
             segment_id = id,
             inputs = inputs.len(),
+            tier = segment.tier,
+            cross_tier,
             doc_keys,
             dropped,
             seconds = started.elapsed().as_secs_f64(),
