@@ -1261,6 +1261,60 @@ mod review {
             .all(|id| m.segments.iter().any(|s| s.segment_id == *id)));
     }
 
+    #[test]
+    fn stale_refreshes_run_several_at_once_once_the_builds_are_done() {
+        // One at a time, a retrain's rebuilds of big merged Segments ran back to back after
+        // ingest (thoth-ng-gz4: 174-240 s each at 10M).
+        let mut c = derived_config(64);
+        c.memory.index_build_workers = 3;
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        // Dropped after `release`, so a failed assertion lets the held refreshes go first.
+        let worker: DerivedWorker;
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let b = Arc::new(StaleBlocking {
+            stale: Default::default(),
+            entered: entered.into(),
+            release: release_rx.into(),
+            vector: false,
+        });
+        ingest(&h, &shard, &upserting_batches(40));
+        until_idle(&mut deriver(&h, &shard, vec![b.clone()]));
+        let ids: Vec<u64> = (shard.pin().manifest().segments.iter())
+            .map(|s| s.segment_id)
+            .collect();
+        assert!(ids.len() >= 3, "{} Segments", ids.len());
+        b.stale.lock().unwrap().extend(&ids);
+        // Ingest running: records committed, not sealed yet. One refresh at a time, as before.
+        let more = upserting_batches(41).pop().unwrap();
+        append(&shard, "unsealed", more.iter().map(record).collect()).unwrap();
+        worker = DerivedWorker::start(deriver(&h, &shard, vec![b.clone()]), &h.config);
+        let wait = std::time::Duration::from_secs(10);
+        let quiet = std::time::Duration::from_millis(300);
+        let first = entered_rx.recv_timeout(wait).expect("a refresh began");
+        let second = entered_rx.recv_timeout(quiet);
+        assert!(
+            second.is_err(),
+            "a second ran beside under ingest: {second:?}"
+        );
+        // Sealed and built: the Shard is quiet.
+        seal_now(&h, &shard);
+        let second = entered_rx
+            .recv_timeout(wait)
+            .expect("a second began beside it");
+        assert_ne!(first.segment_id, second.segment_id);
+        // Two beside at three shares: the builds keep one (R5).
+        let third = entered_rx.recv_timeout(quiet);
+        assert!(third.is_err(), "a third ran beside: {third:?}");
+        drop(release);
+        eventually("every stale entry is rebuilt", || {
+            b.stale.lock().unwrap().is_empty()
+        });
+        worker.pause();
+    }
+
     /// A refresh of the first Segment held beside the steps while the next two are built: with
     /// `workers` shares, whether a merge of those two began beside it. The builds keep a share
     /// throughout, and once both end every Segment, and the refresh's entry, is published once.
