@@ -125,12 +125,13 @@ impl<'a> FrameReader<'a> {
     /// After [`next_frame`](Self::next_frame) returned `Invalid`, tries every later offset for a
     /// valid frame and returns the first one's offset (F5: corruption if `Some`, a torn tail if
     /// `None`). Streams like `next_frame`: the buffer holds at most `max(chunk, one frame)`, so
-    /// classifying a long tail never loads it. Results equal `scan_frames` on the whole range
-    /// because a frame's decode reads only that frame's bytes, which `fill` always brings in.
+    /// classifying a long tail never loads it. Results equal `scan_frames` on the whole range.
     ///
-    /// A candidate is decoded only once its header and body CRC pass, and its body CRC comes
-    /// from prefix CRCs, so forged headers whose claims fit cost no hashing of their bodies
-    /// (ds2.19). The checkpoints hold 4 bytes per 256 bytes of the searched range.
+    /// A candidate is found once its header and body CRC pass, and is never decoded: content
+    /// that fails after both CRCs is a writer bug, never a torn write (F5), and decoding would
+    /// cost each crafted candidate its body (ds2.31). Its body CRC comes from prefix CRCs, so
+    /// forged headers whose claims fit cost no hashing of their bodies (ds2.19). The checkpoints
+    /// hold 4 bytes per 256 bytes of the searched range.
     pub fn next_valid_frame(&mut self) -> Result<Option<u64>, FsError> {
         self.prefix = None;
         loop {
@@ -143,13 +144,8 @@ impl<'a> FrameReader<'a> {
                 self.buf.clear();
                 self.buf_at = self.pos;
             }
-            if !self.crcs_pass()? {
-                continue;
-            }
-            match self.next_frame() {
-                Ok(frame) => return Ok(frame.map(|f| f.offset)),
-                Err(ReadError::Fs(e)) => return Err(e),
-                Err(ReadError::Invalid { .. }) => {}
+            if self.crcs_pass()? {
+                return Ok(Some(self.pos));
             }
         }
     }
@@ -580,6 +576,71 @@ mod tests {
             assert!(reader.next_frame().is_err());
             assert_eq!(reader.next_valid_frame().unwrap(), Some(at), "payload {n}");
         }
+    }
+
+    /// Counts the bytes read through it.
+    struct Counted(MemFile, std::sync::atomic::AtomicU64);
+
+    impl FsFile for Counted {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+        fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+            self.0.append(buf)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+            self.1
+                .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.0.read_at(offset, buf)
+        }
+        fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+            self.0.set_len(len)
+        }
+        fn sync_data(&self) -> Result<(), FsError> {
+            Ok(())
+        }
+        fn sync_all(&self) -> Result<(), FsError> {
+            Ok(())
+        }
+    }
+
+    /// `n` frames 12 bytes apart, each claiming `len` body bytes, built last first so each
+    /// passes both CRCs. Every body starts with the next frame's length (a tag of 0 when its low
+    /// byte is 0) or 0xFF filler, so none decodes.
+    fn crc_valid_chain(n: usize, len: u32) -> Vec<u8> {
+        let mut bytes = vec![0xFF; 12 * n + len as usize];
+        for at in (0..n).rev().map(|k| 12 * k) {
+            let body = crc32c::crc32c(&bytes[at + 12..at + 12 + len as usize]);
+            let l = len.to_le_bytes();
+            bytes[at..at + 4].copy_from_slice(&l);
+            bytes[at + 4..at + 8].copy_from_slice(&crc32c::crc32c(&l).to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&body.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn frames_that_pass_both_crcs_but_fail_to_decode_cost_no_body_each() {
+        // ds2.31: 500 frames 12 bytes apart, each claiming 80 KiB, all CRC-valid and undecodable.
+        // Decoding each candidate read (streamed) or copied (buffered) its whole body: 41 MB read
+        // for an 88 KB tail. A frame whose CRCs pass is a frame after the damage: corruption.
+        let (n, len) = (500, 80 << 10);
+        let bytes = crc_valid_chain(n, len);
+        let corrupt = |scan: &FrameScan| {
+            scan.valid_len == 0 && matches!(scan.tail, Tail::Corrupt { next_valid: 12, .. })
+        };
+        let file = Counted(MemFile(bytes.clone()), Default::default());
+        let mut reader = FrameReader::streaming(&file, 0, file.len(), 4096, 64 << 10);
+        let scan = scan_with(&mut reader, bytes.len());
+        let read = file.1.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read <= 4 * bytes.len() as u64, "{read} bytes read");
+        assert!(corrupt(&scan), "{scan:?}");
+
+        let (scan, moved) = stream_counting(&bytes, 4096);
+        assert!(moved <= 2 * bytes.len() as u64, "{moved} bytes moved");
+        assert!(corrupt(&scan), "{scan:?}");
+        let scan = scan_frames(&bytes, |_, _| {});
+        assert!(corrupt(&scan), "{scan:?}");
     }
 
     /// Bytes that pass the length CRC and claim `len` body bytes, so the reader must refill.

@@ -274,6 +274,31 @@ fn a_corrupt_block_fails_the_read_instead_of_returning_wrong_data() {
 }
 
 #[test]
+fn a_sealed_frame_that_passes_both_crcs_but_fails_to_decode_fails_the_replay() {
+    let h = harness_with(sealing_config());
+    let shard = h.open_real();
+    append(&shard, "op", vec![put("victim", &b"V".repeat(300))]).unwrap();
+    ingest_across_seals(&shard, 1);
+    let pack = shard.packs()[0].clone();
+    drop(shard);
+    let path = h.segments().join(format!("doc-{:06}.pack", pack.pack_id));
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The victim's Put frame (header, tag, Seq, pk_len, pk) gets tag 0 and a recomputed body
+    // CRC: both CRCs pass and the frame fails to decode (ds2.31).
+    let at = bytes.windows(6).position(|w| w == b"victim").unwrap() - 12 - 1 - 8 - 2;
+    let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    bytes[at + 12] = 0;
+    let crc = crc32c::crc32c(&bytes[at + 12..at + 12 + len]);
+    bytes[at + 8..at + 12].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let shard = h.open_real();
+    match shard.replay(1, |_| {}) {
+        Err(LogError::Corrupt { .. }) => {}
+        other => panic!("expected a corrupt Pack error, got {other:?}"),
+    }
+}
+
+#[test]
 fn sustained_ingest_at_a_small_memtable_budget_never_stalls_and_reports_its_pools() {
     let mut config = sealing_config();
     config.memory.memtable_bytes = 64 * 1024;
