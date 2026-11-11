@@ -19,7 +19,7 @@ The unit of placement, replica leadership and manifest publication within a Coll
 _Avoid_: Partition (reserved for ANN partitions), node
 
 **Engine**:
-The in-process host of Shards, of any Collections. It owns what they share: the ingest budgets, the memtable budgets and the one fjall Database holding every Shard's PK and Operation directories.
+The in-process host of Shards, of any Collections. It owns what they share: the ingest budgets, the memtable budgets, the one fjall Database holding every Shard's PK and Operation directories, and the Codebook trainer.
 _Avoid_: Node, instance, server
 
 **Origin shard**:
@@ -138,7 +138,7 @@ A subset of one term's postings in a Segment's text index, cut by BM25 tf part, 
 _Avoid_: Tier alone (a Segment's merge tier is another thing), layer
 
 **Codebook**:
-The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and the PQ centroids its codes use (older Codebooks hold SQ8 parameters instead, read until a retrain replaces them). A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
+The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and the PQ centroids its codes use (older Codebooks hold SQ8 parameters instead, read until a retrain replaces them), and the drift baselines of the vectors held out of its training. The Shards of a Collection in one Engine share one version, trained across them and installed in each manifest by the Codebook trainer (ADR 0015). A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
 _Avoid_: Centroids (that is one part), model
 
 **PQ code**:
@@ -152,6 +152,14 @@ _Avoid_: Lookup table, distance cache
 **List-count schedule**:
 How many lists a Codebook is trained with: the largest power of two at most the square root of the Shard's Rowset entries (dead revisions included), within `vector.ivf_list_count` and `vector.max_ivf_lists`, so lists double each time the Shard quadruples and stop at the cap (ADR 0011's C). `VectorIndex::retrain_due` says when the installed Codebook falls behind it.
 _Avoid_: Growth rule, nlist policy
+
+**Codebook trainer**:
+The Engine's background thread that keeps each Collection's vector definitions on one Codebook version across the Engine's Shards: each pass first installs the newest version any Shard holds in those behind it (convergence), then trains a version from a sample across the Shards and installs it in each when none is installed yet, one was lost, the list-count schedule wants more lists, or drift passes its threshold (ADR 0015).
+_Avoid_: Retrainer, training job
+
+**Drift**:
+How much worse new vectors fit the installed Codebook than vectors of its training distribution did: their mean squared error to their list's centroid and to their decoded code, over the same errors of the vectors held out of its training (its baselines), the larger of the two ratios. Measured on each new Segment's first build, reported as `thoth_vector_codebook_drift`; above `vector.drift_retrain_ratio` it triggers a retrain (ADR 0015).
+_Avoid_: Distribution shift (that is the cause), quantization error (that is one part)
 
 **Resident lists**:
 A Segment's whole IVF lists file kept in `memory.ann_resident_bytes`, verified once when loaded and admitted only into the pool's free room; a probe of it reads nothing from disk. A file the pool does not hold is probed list by list from disk (ADR 0011).

@@ -2,14 +2,18 @@
 //!
 //! Codebook: `FileHeader(PDSC) | body | crc32c u32`, the CRC over the body. The header's
 //! `origin_shard_id` is 0 and `first_seq` 0: a Codebook belongs to the Collection. The body is
-//! `field_id u16 | metric u8 | reserved u8 | dims u32 | version u64 | nlist u32 |
-//! subquantizers u32 | centroids (nlist × dims f32) | codes`, little-endian, where `codes` is
+//! `field_id u16 | metric u8 | flags u8 | dims u32 | version u64 | nlist u32 |
+//! subquantizers u32 | centroids (nlist × dims f32) | codes | baselines?`, little-endian, where `codes` is
 //! the PQ centroids (`dims × 256` f32, [`Pq`]) when `subquantizers` (`m`) is 1 or more, and
 //! the SQ8 parameters `sq_min (dims f32) | sq_step (dims f32)` when it is 0: the layout before
 //! PQ (thoth-ng-r46, ADR 0012), still read and still used while such a Codebook is installed.
 //! Metric 1 is squared L2, 2 inner product, 3 cosine ([`Metric`]). SQ8 maps `x` of dimension `d` to
 //! `clamp(round((x - sq_min[d]) / sq_step[d]), 0, 255)` (0 where the step is 0) and a code `c`
-//! back to `sq_min[d] + c × sq_step[d]`. A PQ code is `m` bytes ([`crate::pq`]).
+//! back to `sq_min[d] + c × sq_step[d]`. A PQ code is `m` bytes ([`crate::pq`]). Flag bit 0
+//! says `baselines` follow: `coarse f32 | code f32`, the mean squared L2 error of held-out
+//! training vectors to their list's centroid and to their decoded code, which builds compare
+//! new vectors' errors against (drift, ADR 0015). Other flag bits are reserved; a Codebook
+//! written before baselines existed has flags 0 and reads as it did.
 //!
 //! IVF lists: `FileHeader(PDSI) | list* | directory | footer`, the header naming the Segment's
 //! origin Shard and first Seq. List `i` is its entries, each a key then a code of
@@ -144,6 +148,8 @@ pub struct Codebook {
     /// Boxed: keeps a cached Codebook's entry within the cache's per-entry charge.
     coarse: Box<Coarse>,
     codes: Codes,
+    /// Held-out training vectors' mean squared errors `[coarse, code]` ([`Self::baselines`]).
+    baselines: Option<[f32; 2]>,
     /// CRC of the encoded body: names this Codebook's content.
     crc: u32,
 }
@@ -218,6 +224,7 @@ impl Codebook {
             dims,
             coarse: Box::new(Coarse::new(centroids, dims.max(1) as usize)),
             codes,
+            baselines: None,
             crc: 0,
         };
         c.check()?;
@@ -231,6 +238,21 @@ impl Codebook {
         self.metric = metric;
         self.crc = crc32c::crc32c(&self.body());
         self
+    }
+
+    /// The same Codebook with the drift baselines `coarse` and `code` (finite, at least 0),
+    /// its CRC recomputed.
+    pub fn with_baselines(mut self, coarse: f32, code: f32) -> Result<Self, FormatError> {
+        self.baselines = Some([coarse, code]);
+        self.check()?;
+        self.crc = crc32c::crc32c(&self.body());
+        Ok(self)
+    }
+
+    /// The mean squared L2 errors of the vectors held out of training to their assigned
+    /// list's centroid and to their decoded code, `(coarse, code)`; `None` if not recorded.
+    pub fn baselines(&self) -> Option<(f32, f32)> {
+        self.baselines.map(|[c, q]| (c, q))
     }
 
     /// The CRC32C of the encoded body, as the file stores it.
@@ -275,6 +297,9 @@ impl Codebook {
         }
         if !centroids.iter().all(|f| f.is_finite()) {
             return malformed("Codebook values not finite");
+        }
+        if (self.baselines.iter().flatten()).any(|b| !b.is_finite() || *b < 0.0) {
+            return malformed("Codebook baselines negative or not finite");
         }
         match &self.codes {
             Codes::Sq8 { min, step } => {
@@ -480,7 +505,7 @@ impl Codebook {
         let mut out = Vec::with_capacity(CODEBOOK_FIXED + 4 * floats);
         out.extend_from_slice(&self.field_id.to_le_bytes());
         out.push(self.metric.id());
-        out.push(0);
+        out.push(u8::from(self.baselines.is_some()));
         out.extend_from_slice(&self.dims.to_le_bytes());
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.nlist().to_le_bytes());
@@ -491,6 +516,9 @@ impl Codebook {
             .iter()
             .chain(codes.into_iter().flatten())
         {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in self.baselines.iter().flatten() {
             out.extend_from_slice(&f.to_le_bytes());
         }
         out
@@ -517,7 +545,8 @@ impl Codebook {
         let Some(metric) = Metric::from_id(r.u8()?) else {
             return malformed("unknown vector metric");
         };
-        if r.u8()? != 0 {
+        let flags = r.u8()?;
+        if flags & !1 != 0 {
             return malformed("reserved Codebook bits set");
         }
         let dims = r.u32()?;
@@ -545,6 +574,12 @@ impl Codebook {
             let c = floats(&mut r, PQ_CENTROIDS * dims as usize)?;
             Codes::Pq(Pq::new(dims as usize, m as usize, c).expect("1 <= m <= dims, 256 × dims"))
         };
+        let baselines = if flags & 1 == 1 {
+            let b = floats(&mut r, 2)?;
+            Some([b[0], b[1]])
+        } else {
+            None
+        };
         r.finish()?;
         let c = Self {
             header,
@@ -554,6 +589,7 @@ impl Codebook {
             dims,
             coarse: Box::new(Coarse::new(centroids, dims.max(1) as usize)),
             codes,
+            baselines,
             crc,
         };
         c.check()?;
