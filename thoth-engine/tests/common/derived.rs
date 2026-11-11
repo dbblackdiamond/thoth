@@ -403,9 +403,9 @@ pub fn check_rowsets_hold_every_current_revision(shard: &Shard) {
     }
 }
 
-/// What one Projection chunk compaction replaced (CC9): `(removed, added, rows, dead_rows)`.
+/// What one Projection chunk compaction replaced (CC9, CC10): `(removed, added, rows, dead_rows)`.
 pub type ChunkCompaction = (
-    thoth_engine::manifest::ProjectionChunk,
+    Vec<thoth_engine::manifest::ProjectionChunk>,
     thoth_engine::manifest::ProjectionChunk,
     u64,
     u64,

@@ -23,10 +23,12 @@
 //! Outputs split at Batch boundaries once they reach `log.seal_size_bytes`, so each holds whole
 //! Batches. When everything is dropped, one footer-only Pack still covers the inputs' Seqs.
 //!
-//! Projection chunks compact on the same worker, pool and trigger
-//! ([`Compactor::compact_projections`]): a chunk whose rows the visibility generation excludes
-//! reach `compaction.dead_fraction_trigger` is rewritten over the same Seqs with only the other
-//! rows, under a fresh generation, and swapped in one publish; GC removes the old files.
+//! Projection chunks compact on the same worker and pool ([`Compactor::compact_projections`]):
+//! a chunk whose rows the visibility generation excludes reach
+//! `compaction.dead_fraction_trigger`, or a run of seq-adjacent chunks inside one Segment whose
+//! files of each field fit `projection.chunk_bytes` together, is rewritten over the same Seqs
+//! as one chunk with only the other rows, under a fresh generation, and swapped in one publish;
+//! GC removes the old files.
 use super::pack::{self, FrameKind, PackBlocks, PackBuilder};
 use super::writer::Message;
 use super::{LogError, PackInfo, Shared};
@@ -52,10 +54,11 @@ pub enum CompactionOutcome {
     /// the next run tries again.
     BackedOff,
     Compacted(CompactionReport),
-    /// A Projection chunk whose dead rows reached the trigger was replaced by `added`, over the
-    /// same Seqs with only the live rows: no files when none was live.
+    /// Seq-adjacent Projection chunks (one whose dead rows reached the trigger, or a run small
+    /// enough to merge) were replaced by `added`, over the same Seqs with only the live rows: no
+    /// files when none was live.
     ProjectionCompacted {
-        removed: ProjectionChunk,
+        removed: Vec<ProjectionChunk>,
         added: ProjectionChunk,
         rows: u64,
         dead_rows: u64,
@@ -186,6 +189,9 @@ struct State {
     spare: Vec<u64>,
     /// Projection chunk `(first_seq, last_seq, generation)` -> its counted rows.
     chunks: HashMap<(u64, u64, u64), ChunkCount>,
+    /// Projection chunk `(first_seq, last_seq, generation)` -> its files' lengths, in `fields`
+    /// order.
+    chunk_lens: HashMap<(u64, u64, u64), Vec<u64>>,
     /// The manifest of the last chunk selection that found nothing due.
     chunks_idle_at: Option<u64>,
 }
@@ -780,6 +786,7 @@ impl Compactor {
         let trigger = self.config.compaction.dead_fraction_trigger;
         let listed: std::collections::HashSet<_> = m.projections.iter().map(chunk_key).collect();
         state.chunks.retain(|k, _| listed.contains(k));
+        state.chunk_lens.retain(|k, _| listed.contains(k));
         let files = DerivedFiles::of(&self.shared);
         let mut deadest: Option<(f64, &ProjectionChunk)> = None;
         for c in m.projections.iter().filter(|c| !c.fields.is_empty()) {
@@ -802,95 +809,164 @@ impl Compactor {
                 deadest = Some((f, c));
             }
         }
-        let Some((_, chunk)) = deadest else {
-            state.chunks_idle_at = Some(m.manifest_id);
-            return Ok(CompactionOutcome::Idle);
+        let run = match deadest {
+            Some((_, chunk)) => vec![chunk.clone()],
+            None => match self.mergeable(&mut state, m, &files)? {
+                Some(run) => run.to_vec(),
+                None => {
+                    state.chunks_idle_at = Some(m.manifest_id);
+                    return Ok(CompactionOutcome::Idle);
+                }
+            },
         };
-        let count = state.chunks[&chunk_key(chunk)];
-        let outcome = self.compact_chunk(&mut state, m, chunk.clone(), &excluded, count);
+        let outcome = self.compact_chunks(&mut state, m, run, &excluded);
         self.pool.try_hold(0);
         outcome
     }
 
-    /// Writes each field's live rows of `chunk` under a fresh generation and publishes the
-    /// swap. Reserves twice each file's length first (J1's working set: the read and its
-    /// decoding, then the decoding and the rewrite, then the rewrite and its encoding) and
-    /// backs off when it does not fit.
-    fn compact_chunk(
+    /// The first run of two or more seq-adjacent chunks inside one Segment whose files of each
+    /// field add up to at most `projection.chunk_bytes` (ds2.37). Never across Segments: a
+    /// Segment finds its chunks by containment, and a repair rolls back to a Segment's start.
+    /// Capped at half the compaction pool, as a merge reserves twice its inputs.
+    fn mergeable<'m>(
+        &self,
+        state: &mut State,
+        m: &'m Manifest,
+        files: &DerivedFiles,
+    ) -> Result<Option<&'m [ProjectionChunk]>, DerivedError> {
+        let target =
+            (self.config.projection.chunk_bytes).min(self.config.memory.compaction_bytes / 2);
+        let chunks = &m.projections;
+        for s in &m.segments {
+            let lo = chunks.partition_point(|c| c.first_seq < s.first_seq);
+            let hi = chunks.partition_point(|c| c.last_seq <= s.last_seq).max(lo);
+            let (mut start, mut sums) = (lo, HashMap::<u16, u64>::new());
+            for i in lo..hi {
+                let c = &chunks[i];
+                let lens = match state.chunk_lens.entry(chunk_key(c)) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                        (c.files())
+                            .map(|f| Ok(files.fs.open(&files.root.join(f))?.len()))
+                            .collect::<Result<_, DerivedError>>()?,
+                    ),
+                };
+                let fits = (c.fields.iter().zip(lens.iter()))
+                    .all(|(f, len)| sums.get(f).unwrap_or(&0) + len <= target);
+                if !fits {
+                    if i - start >= 2 {
+                        return Ok(Some(&chunks[start..i]));
+                    }
+                    (start, sums) = (i, HashMap::new());
+                }
+                for (f, len) in c.fields.iter().zip(lens.iter()) {
+                    *sums.entry(*f).or_default() += len;
+                }
+            }
+            if hi - start >= 2 {
+                return Ok(Some(&chunks[start..hi]));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Writes the live rows of the seq-adjacent `chunks`, field by field, as one chunk over
+    /// their Seqs under a fresh generation, and publishes the swap. Reserves twice the field's
+    /// input files first (J1's working set: the output so far with one input read and decoded,
+    /// then the output and its encoding) and backs off when it does not fit.
+    fn compact_chunks(
         &self,
         state: &mut State,
         m: &Manifest,
-        chunk: ProjectionChunk,
+        chunks: Vec<ProjectionChunk>,
         excluded: &RoaringTreemap,
-        count: ChunkCount,
     ) -> Result<CompactionOutcome, DerivedError> {
         let started = std::time::Instant::now();
         let shared = &self.shared;
         let files = DerivedFiles::of(shared);
-        let (mut bytes_before, mut bytes_after) = (0, 0);
-        let mut read = |f: u16| -> Result<Option<FieldProjection>, DerivedError> {
-            let len = shared.fs.open(&files.root.join(chunk.field_path(f)))?.len();
-            bytes_before += len;
-            if !self.pool.try_hold(2 * len) {
-                return Ok(None);
-            }
-            let p = files.field(&chunk, f)?;
-            Ok(Some(p.expect("a listed field has its file")))
-        };
+        let (mut bytes_before, mut bytes_after, mut rows, mut dead) = (0, 0, 0, 0);
         let mut added = ProjectionChunk {
+            last_seq: chunks.last().expect("at least one chunk").last_seq,
             fields: Vec::new(),
             generation: COMPACTED_GENERATION | m.manifest_id,
-            ..chunk.clone()
+            ..chunks[0].clone()
         };
         let mut staging = Staging::new(
             Arc::clone(&shared.fs),
             files.root.clone(),
             Arc::clone(&shared.manifests),
         );
-        for &f in &chunk.fields {
-            let live = {
-                let Some(old) = read(f)? else {
-                    return Ok(self.backed_off());
-                };
-                let mut live = FieldProjection::new(old.header, f, old.first_put_seq);
-                live.last_seq = old.last_seq;
-                for (s, row) in old.iter().filter(|(s, _)| !excluded.contains(*s)) {
+        let fields: std::collections::BTreeSet<u16> = chunks
+            .iter()
+            .flat_map(|c| c.fields.iter().copied())
+            .collect();
+        for f in fields {
+            let inputs: Vec<&ProjectionChunk> =
+                chunks.iter().filter(|c| c.fields.contains(&f)).collect();
+            let mut len = 0;
+            for c in &inputs {
+                len += shared.fs.open(&files.root.join(c.field_path(f)))?.len();
+            }
+            bytes_before += len;
+            if !self.pool.try_hold(2 * len) {
+                return Ok(self.backed_off());
+            }
+            let mut live: Option<FieldProjection> = None;
+            for c in inputs {
+                let old = files.field(c, f)?.expect("a listed field has its file");
+                let live = live.get_or_insert_with(|| {
+                    let header = FileHeader {
+                        first_seq: added.first_seq,
+                        ..old.header
+                    };
+                    FieldProjection::new(header, f, added.first_put_seq)
+                });
+                for (s, row) in old.iter() {
+                    rows += 1;
+                    if excluded.contains(s) {
+                        dead += 1;
+                        continue;
+                    }
                     match row.to_cbor()? {
                         Some(v) => live.push(s, &v)?,
                         None => live.push_invalid(s)?,
                     }
                 }
-                live
-            };
-            if live.rows() > 0 {
-                let encoded = live.encode()?;
-                bytes_after += encoded.len() as u64;
-                staging.write_all(&added.field_path(f), &encoded)?;
-                added.fields.push(f);
             }
+            let Some(mut live) = live.filter(|p| p.rows() > 0) else {
+                continue;
+            };
+            live.last_seq = added.last_seq;
+            let encoded = live.encode()?;
+            drop(live);
+            bytes_after += encoded.len() as u64;
+            staging.write_all(&added.field_path(f), &encoded)?;
+            added.fields.push(f);
         }
         shared.fs.crash_point("projection.compacted_synced")?;
         staging.commit()?;
         shared.publish(ManifestDelta {
-            remove_projections: vec![chunk.clone()],
+            remove_projections: chunks.clone(),
             add_projections: vec![added.clone()],
             ..Default::default()
         })?;
         drop(staging);
-        let (rows, dead) = (count.rows, count.dead);
+        let n =
+            excluded.rank(added.last_seq) - excluded.rank(added.first_put_seq.saturating_sub(1));
         let left = ChunkCount {
             rows: rows - dead,
             dead: 0,
-            ..count
+            excluded: n,
         };
         state.chunks.insert(chunk_key(&added), left);
         // Not fatal, like every GC: the old files go on a later run once unpinned.
         if let Err(error) = shared.gc() {
-            tracing::warn!(%error, "manifest GC after compacting a Projection chunk failed");
+            tracing::warn!(%error, "manifest GC after compacting Projection chunks failed");
         }
         tracing::info!(
-            first_seq = chunk.first_seq,
-            last_seq = chunk.last_seq,
+            first_seq = added.first_seq,
+            last_seq = added.last_seq,
+            chunks = chunks.len(),
             rows,
             dead_rows = dead,
             fields_left = added.fields.len(),
@@ -900,7 +976,7 @@ impl Compactor {
             "compacted a Projection chunk"
         );
         Ok(CompactionOutcome::ProjectionCompacted {
-            removed: chunk,
+            removed: chunks,
             added,
             rows,
             dead_rows: dead,
@@ -1103,9 +1179,9 @@ fn malformed(path: &std::path::Path, offset: u64) -> LogError {
 }
 
 /// The background worker: runs [`Compactor::compact`], then
-/// [`Compactor::compact_projections`], every `interval` until `stop` closes. A failed run is
-/// logged and retried next time; a stopped writer, which no run can get past, or a panic ends
-/// the worker, logged once.
+/// [`Compactor::compact_projections`] until none is due, every `interval` until `stop` closes.
+/// A failed run is logged and retried next time; a stopped writer, which no run can get past,
+/// or a panic ends the worker, logged once.
 pub(crate) fn background(
     compactor: &Compactor,
     stop: &mpsc::Receiver<()>,
@@ -1114,8 +1190,17 @@ pub(crate) fn background(
     while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(interval) {
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let packs = compactor.compact();
-            if let Err(error) = compactor.compact_projections() {
-                tracing::warn!(%error, "Projection chunk compaction failed");
+            // Every sealed range adds chunks: one per interval fell behind (ds2.37).
+            loop {
+                match compactor.compact_projections() {
+                    Ok(CompactionOutcome::ProjectionCompacted { .. })
+                        if matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) => {}
+                    Ok(_) => break,
+                    Err(error) => {
+                        tracing::warn!(%error, "Projection chunk compaction failed");
+                        break;
+                    }
+                }
             }
             packs
         }));
