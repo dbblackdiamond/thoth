@@ -4,7 +4,10 @@
 //! appended to one spill file per build. A merge's lists are its inputs' lists concatenated,
 //! list by list, their ordinals remapped ([`merge`]).
 use super::{canonical_rows, errors, lists_suffix, Definition, SKIPPED};
-use crate::derived::{IndexBuildError, IndexOutput, Remap, SegmentBuild, SegmentIndexBuild};
+use crate::cores::Core;
+use crate::derived::{
+    IndexBuildError, IndexOutput, Remap, Reservation, SegmentBuild, SegmentIndexBuild,
+};
 use crate::fs::{FsError, FsFile};
 use crate::manifest::{SegmentInfo, INDEXES_DIR};
 use std::sync::Arc;
@@ -45,6 +48,10 @@ pub(super) struct IvfBuild {
     /// A new Segment's vectors' summed errors and count, reported to the drift estimate once
     /// the file is written; `None` for a refresh or merge (ADR 0015).
     measured: Option<([f64; 2], u64)>,
+    /// A refresh's or merge's further placing threads' indexing cores and pool bytes, held
+    /// from batch to batch as a lagging step's build threads hold theirs (R5) and given back
+    /// once anything queues on the pool ([`IvfBuild::helpers`]).
+    helpers: Vec<(Core, Reservation)>,
 }
 
 /// Fewest vectors a placing thread takes: below, a thread costs more than it saves.
@@ -71,6 +78,45 @@ impl IvfBuild {
             pending: Vec::new(),
             keys: Vec::new(),
             measured: fresh.then_some(([0.0; 2], 0)),
+            helpers: Vec::new(),
+        }
+    }
+
+    /// A refresh's or merge's placing threads beyond its own (`want` at most), each holding an
+    /// indexing core and, from the index-build pool, what its run of a batch holds, from batch
+    /// to batch: a refresh beside the builds found no core free at most of its batches under
+    /// ingest, as the builds' threads took each one freed, and rebuilt a 2.5M-key Segment on
+    /// one thread in 240 s (thoth-ng-r10). They go back, all of them, once anything is queued
+    /// on the pool (a training, or another Shard's worker), as a lagging step's build threads
+    /// do between Packs; one is taken only while a whole worker share stays free for the
+    /// steps. Not a whole share each: a run's lists and codes are ~70 bytes a vector, and a
+    /// share held per helper through a settle-time refresh lifted the pool's floor past the
+    /// soak's growth gate. A new Segment's build takes none: its step's threads hold the shares.
+    fn helpers(&mut self, want: usize) {
+        let shared = self.index.files.shared.upgrade();
+        let Some(shared) = shared.filter(|_| self.measured.is_none()) else {
+            return;
+        };
+        let pool = &shared.engine.index_build;
+        if pool.waiting() > 0 {
+            self.helpers.clear();
+            return;
+        }
+        let share = self.index.config.memory.index_build_worker_bytes;
+        // Its run's lists and codes: at most the whole batch.
+        let run = (self.batch() * (4 + self.codebook.code_len())) as u64;
+        self.helpers.truncate(want);
+        while self.helpers.len() < want {
+            let Some(core) = shared.engine.indexing.try_take() else {
+                return;
+            };
+            let Some(held) = pool.try_reserve(run) else {
+                return;
+            };
+            if pool.try_reserve(share).is_none() {
+                return;
+            }
+            self.helpers.push((core, held));
         }
     }
 
@@ -81,9 +127,9 @@ impl IvfBuild {
         (self.segment.memory_bytes as usize / 8 / per).max(1)
     }
 
-    /// Assigns and quantizes the pending vectors, split over this thread and every indexing
-    /// core free now, then appends them to their lists in arrival order: the lists are the
-    /// ones a vector-at-a-time build writes. At 2,048 lists a vector costs ~0.1 ms, so a
+    /// Assigns and quantizes the pending vectors, split over this thread, its helpers (a
+    /// refresh's or merge's) and every indexing core free now, then appends them to their lists
+    /// in arrival order: the lists are the ones a vector-at-a-time build writes. At 2,048 lists a vector costs ~0.1 ms, so a
     /// retrain's refresh of 5M vectors on one thread took 12 minutes (thoth-ng-oc5).
     fn place(&mut self) -> Result<(), IndexBuildError> {
         let n = self.keys.len();
@@ -91,12 +137,14 @@ impl IvfBuild {
             return Ok(());
         }
         let want = (n / PER_THREAD).saturating_sub(1);
+        self.helpers(want);
         let shared = self.index.files.shared.upgrade();
-        let cores = shared
-            .as_ref()
-            .map_or_else(Vec::new, |s| s.engine.indexing.try_take_up_to(want));
+        let cores = shared.as_ref().map_or_else(Vec::new, |s| {
+            (s.engine.indexing).try_take_up_to(want - self.helpers.len())
+        });
+        let threads = 1 + self.helpers.len() + cores.len();
         let measure = self.measured.is_some();
-        let placed = place_on(&self.codebook, &self.pending, cores.len() + 1, measure);
+        let placed = place_on(&self.codebook, &self.pending, threads, measure);
         drop(cores);
         if let Some((sums, count)) = &mut self.measured {
             for (_, _, e) in &placed {
@@ -350,6 +398,8 @@ impl SegmentIndexBuild for IvfBuild {
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
         self.place()?;
         (self.pending, self.keys) = (Vec::new(), Vec::new());
+        // Writing the file places nothing.
+        self.helpers.clear();
         let cb = &self.codebook;
         let header = FileHeader {
             first_seq: self.segment.first_seq,
