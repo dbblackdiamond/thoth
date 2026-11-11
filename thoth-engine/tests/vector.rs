@@ -9,11 +9,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::config::Pool;
-use thoth_engine::derived::{metric_names, Deriver, IndexBuildPool, SegmentIndexBuilder, Step};
+use thoth_engine::derived::{
+    metric_names, BuildInput, Deriver, IndexBuildError, IndexBuildPool, IndexOutput, SegmentBuild,
+    SegmentIndexBuild, SegmentIndexBuilder, Step,
+};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{LogError, Shard};
 use thoth_engine::manifest::{CodebookInfo, ManifestDelta, ManifestError, SegmentIndex};
-use thoth_engine::telemetry::{Telemetry, CACHE_HITS, CACHE_MISSES, POOL_BYTES};
+use thoth_engine::telemetry::{Telemetry, CACHE_HITS, CACHE_MISSES, CORES_IN_USE, POOL_BYTES};
 use thoth_engine::vector::{
     VectorDefinition, VectorError, VectorIndex, CODEBOOK_LOADS, PQ_SUBQUANTIZERS, QUERY_SKIPPED,
     SKIPPED,
@@ -2630,6 +2633,262 @@ fn a_lagging_step_gives_a_share_back_between_packs_to_a_queued_training() {
         assert_eq!((s.first_seq, s.last_seq), (p.first_seq, p.last_seq));
     }
     assert_eq!(m.segments.len(), packs.len());
+}
+
+/// A Shard whose one Segment holds 1,200 vectors and lists of v1, then a v2 installed, so the
+/// next step refreshes it in batches of about 255 vectors (an eighth of an 8 MiB share), on
+/// `cores` indexing cores and 4 worker shares, the Deriver on the Engine's pool. Its builder
+/// holds the refresh at each Put of `at` once armed ([`Held`]).
+fn refresh_ready(
+    cores: u32,
+    at: &[u32],
+) -> (Harness, Telemetry, Shard, VectorIndex, Arc<Held>, Deriver) {
+    let mut c = vector_config(64, 8, 8);
+    c.log.seal_size_bytes = 8 << 20;
+    c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
+    c.memory.index_build_worker_bytes = 8 << 20;
+    c.memory.index_build_workers = 4;
+    c.memory.engine_budget_bytes = 2 << 30;
+    c.cpu.max_indexing_cores = cores;
+    c.vector.training_sample_vectors = 256;
+    c.projection.backoff_interval = std::time::Duration::from_secs(30);
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    let docs: Vec<(String, Vec<f32>)> = clustered(&mut Rng(7), 1200, 8, 0.4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{i:04}"), v))
+        .collect();
+    ingest_in(&h, &shard, &docs, 100);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let held = Arc::new(Held::new(index.clone(), at));
+    let builder: Arc<dyn SegmentIndexBuilder> = held.clone();
+    let pool = shard.index_build_pool();
+    let mut d = Deriver::new(&shard, pool, vec![builder], h.config.clone()).unwrap();
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    assert_eq!(shard.pin().manifest().segments.len(), 1);
+    assert_lists_of(&shard, 1);
+    assert_eq!(train_and_install(&h, &shard, &index), 2);
+    held.armed.store(true, std::sync::atomic::Ordering::Relaxed);
+    (h, telemetry, shard, index, held, d)
+}
+
+/// The vector index's builder, whose builds tell `entered` and wait for `release` at each
+/// ordinal of `at` once `armed`.
+struct Held {
+    index: VectorIndex,
+    at: Vec<u32>,
+    armed: std::sync::atomic::AtomicBool,
+    entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    entered_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_rx: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl Held {
+    fn new(index: VectorIndex, at: &[u32]) -> Self {
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        Self {
+            index,
+            at: at.to_vec(),
+            armed: Default::default(),
+            entered: entered.into(),
+            entered_rx: entered_rx.into(),
+            release: Some(release).into(),
+            release_rx: Arc::new(release_rx.into()),
+        }
+    }
+
+    /// Waits until the build is held.
+    fn entered(&self) {
+        let wait = std::time::Duration::from_secs(30);
+        self.entered_rx.lock().unwrap().recv_timeout(wait).unwrap();
+    }
+
+    /// Lets the held build go on, to the next ordinal of `at`.
+    fn release(&self) {
+        let release = self.release.lock().unwrap();
+        release.as_ref().unwrap().send(()).unwrap();
+    }
+
+    /// Lets every build go on to its end.
+    fn release_all(&self) {
+        self.release.lock().unwrap().take();
+    }
+}
+
+/// Lets every held build go on once dropped, so a failed assertion leaves none waiting.
+struct Go<'a>(&'a Held);
+
+impl Drop for Go<'_> {
+    fn drop(&mut self) {
+        self.0.release_all();
+    }
+}
+
+struct HeldBuild {
+    inner: Box<dyn SegmentIndexBuild>,
+    at: Vec<u32>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl SegmentIndexBuild for HeldBuild {
+    fn add(&mut self, ordinal: u32, key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
+        if self.at.contains(&ordinal) {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().unwrap().recv();
+        }
+        self.inner.add(ordinal, key, put)
+    }
+
+    fn finish(self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
+        self.inner.finish(out)
+    }
+}
+
+impl SegmentIndexBuilder for Held {
+    fn definition_id(&self) -> u64 {
+        self.index.definition_id()
+    }
+
+    fn input(&self) -> BuildInput {
+        SegmentIndexBuilder::input(&self.index)
+    }
+
+    fn is_stale(&self, i: Option<&SegmentIndex>) -> bool {
+        self.index.is_stale(i)
+    }
+
+    fn begin(&self, segment: &SegmentBuild) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
+        let inner = self.index.begin(segment)?;
+        if !self.armed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(inner);
+        }
+        Ok(Box::new(HeldBuild {
+            inner,
+            at: self.at.clone(),
+            entered: self.entered.lock().unwrap().clone(),
+            release: Arc::clone(&self.release_rx),
+        }))
+    }
+}
+
+/// Indexing cores in use, Engine-wide.
+fn indexing_cores(telemetry: &Telemetry) -> f64 {
+    let s = telemetry.snapshot();
+    s.gauge(CORES_IN_USE, &[("work", "indexing")])
+        .unwrap_or(0.0)
+}
+
+/// Every Segment's index files, in Segment order.
+fn index_bytes(h: &Harness, shard: &Shard) -> Vec<Vec<u8>> {
+    let pin = shard.pin();
+    let files = (pin.manifest().segments.iter())
+        .flat_map(|s| s.indexes.iter().flat_map(|i| i.files.clone()));
+    files
+        .map(|f| std::fs::read(h.root.join(f)).unwrap())
+        .collect()
+}
+
+/// A refresh places its vectors on threads beyond its own, each holding an indexing core and its
+/// run's bytes of the pool from batch to batch (leaving the steps a share), and gives them all
+/// back once a training queues on the pool, as a lagging step's build threads do between Packs.
+/// Before, it placed each batch on the cores free at that moment, which under ingest the
+/// builds' threads held, and rebuilt a 2.5M-key Segment on one thread in 240 s (thoth-ng-r10).
+#[test]
+fn a_refresh_places_on_held_cores_and_shares_and_gives_them_to_a_queued_training() {
+    let (h, telemetry, shard, index, held, mut d) = refresh_ready(4, &[300, 600]);
+    let pool = shard.index_build_pool();
+    let share = h.config.memory.index_build_worker_bytes;
+    std::thread::scope(|s| {
+        let step = s.spawn(|| d.step());
+        let _go = Go(&held);
+        // A batch placed. The step's thread, core and share, and two placing threads, each
+        // with a core and what its run holds from the pool.
+        held.entered();
+        assert_eq!(indexing_cores(&telemetry), 3.0);
+        let held_bytes = telemetry.snapshot().pool_bytes(Pool::IndexBuild).unwrap();
+        assert!(held_bytes > share, "{held_bytes} B held");
+        // Held so that a training fits only once the helpers' bytes are back.
+        let helpers = held_bytes - share;
+        let budget = Pool::IndexBuild.budget_bytes(&h.config);
+        let rest = (pool.try_reserve(budget - held_bytes - (share - helpers)))
+            .expect("all but a share less the helpers' bytes is free");
+        assert!(pool.try_reserve(share).is_none(), "no share is free");
+        let training = s.spawn(|| index.train(&shard, &pool));
+        eventually("the training queues", || pool.waiting() == 1);
+        held.release();
+        held.entered(); // the next batch placed, the helpers gone
+        eventually("the training ends", || training.is_finished());
+        assert_eq!(training.join().unwrap().expect("trains").version(), 3);
+        assert!(!step.is_finished(), "the refresh ended before the training");
+        assert_eq!(
+            indexing_cores(&telemetry),
+            1.0,
+            "the helpers' cores went back"
+        );
+        drop(rest);
+        held.release_all();
+        let refreshed = step.join().unwrap().unwrap();
+        assert!(matches!(refreshed, Step::Refreshed { .. }), "{refreshed:?}");
+    });
+    assert_eq!(indexing_cores(&telemetry), 0.0);
+    assert_eq!(telemetry.snapshot().pool_bytes(Pool::IndexBuild), Some(0));
+    assert_lists_of(&shard, 2);
+}
+
+/// A refresh writes the same lists on its own thread alone as with its helpers and every free
+/// core.
+#[test]
+fn a_refresh_writes_the_same_lists_whatever_its_threads() {
+    let refreshed = |cores| {
+        let (h, telemetry, shard, _index, held, mut d) = refresh_ready(cores, &[]);
+        held.release_all();
+        let cb = shard.pin().manifest().codebook(DEF).unwrap().crc32c;
+        let steps = until_idle(&mut d);
+        assert!(matches!(steps[..], [Step::Refreshed { .. }]), "{steps:?}");
+        assert_lists_of(&shard, 2);
+        assert_eq!(indexing_cores(&telemetry), 0.0);
+        (cb, index_bytes(&h, &shard))
+    };
+    let (cb, one) = refreshed(1);
+    for cores in [2, 8] {
+        let (c, several) = refreshed(cores);
+        assert_eq!(c, cb, "the same Codebook at {cores} cores");
+        assert!(several == one, "{cores} cores");
+    }
+}
+
+/// Pausing a worker whose refresh holds placing threads returns once the refresh ends, every
+/// core and share back, and dropping it is as prompt.
+#[test]
+fn pausing_a_refresh_with_placing_threads_gives_back_every_core_and_share() {
+    let (h, telemetry, shard, _index, held, d) = refresh_ready(4, &[300]);
+    let worker = Arc::new(thoth_engine::derived::DerivedWorker::start(d, &h.config));
+    let go = Go(&held);
+    held.entered();
+    assert_eq!(
+        indexing_cores(&telemetry),
+        3.0,
+        "the refresh's threads hold cores"
+    );
+    let w = Arc::clone(&worker);
+    let pause = std::thread::spawn(move || w.pause());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!pause.is_finished(), "pause returned while a refresh ran");
+    drop(go);
+    join_within(pause, "pause returns once the refresh ends");
+    assert_lists_of(&shard, 2);
+    assert_eq!(indexing_cores(&telemetry), 0.0);
+    assert_eq!(telemetry.snapshot().pool_bytes(Pool::IndexBuild), Some(0));
+    let dropped = std::thread::spawn(move || drop(worker));
+    join_within(dropped, "the worker drops at once");
 }
 
 /// Before the Deriver's first build, training samples the sealed Packs' Puts, so the first
