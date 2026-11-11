@@ -227,7 +227,8 @@ pub struct SegmentInfo {
     pub rowset_id: u64,
     pub first_seq: u64,
     pub last_seq: u64,
-    /// Size tier: 0 for a Segment built from a Pack, `t + 1` for a merge of tier `t`.
+    /// Size tier: 0 for a Segment built from a Pack, `t + 1` for a merge of tier `t`, the
+    /// highest input tier for a merge of mixed tiers (over `segments.max_segments_per_shard`).
     pub tier: u32,
     pub indexes: Vec<SegmentIndex>,
 }
