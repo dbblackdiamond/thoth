@@ -159,10 +159,22 @@ const MALLOC_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(10
 /// [`MALLOC_TRIM_EVERY`]. glibc returns an arena's free memory to the kernel only from its top,
 /// so memory freed below a live chunk stays resident: on the 3M soak ~0.6 GB of the arenas was
 /// free, mostly in 64 KiB-5 MiB chunks, against ~0.4 GB in use (thoth-ng-by8).
+///
+/// It also pins glibc's mmap and trim thresholds. Left dynamic, each freed mapping of up to
+/// 32 MiB raises them to its size and twice that, and `malloc_trim` never trims a thread arena's
+/// top: every arena whose top a big buffer once reached kept up to 32-64 MiB resident and free
+/// (thoth-ng-165: with Projection chunk merges' 8-16 MiB columns, a 4-Shard 10M soak peaked at
+/// 1,532 MB; pinned, 774 MB). Pinned, a chunk of 1 MiB or more is mapped and unmapped when
+/// freed, and an arena trims its top past 2 MiB.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn start_malloc_trimmer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        // SAFETY: mallopt only changes glibc's allocation policy; it is thread-safe.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 2 << 20);
+        }
         std::thread::Builder::new()
             .name("thoth-trim".into())
             .spawn(|| loop {
