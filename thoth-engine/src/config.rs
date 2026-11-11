@@ -222,8 +222,13 @@ impl Default for CompactionConfig {
 pub struct SegmentConfig {
     /// Size-tiered merge: this many Segments of a tier merge into one.
     pub merge_fan_in: u32,
+    /// Puts per Rowset: no merge exceeds it, and a Pack over it builds several Segments, split
+    /// at Batch ends (a single Batch larger than it gets a Segment of its own).
     pub max_rowset_doc_keys: u64,
-    /// Merge before query fan-out exceeds this many Segments per Shard.
+    /// Over this many Segments per Shard, the smallest run of any tiers merges when no run of
+    /// one tier can (the output keeps its highest tier), so query fan-out comes back under it.
+    /// When no two adjacent Segments fit `max_rowset_doc_keys`, a warning is logged and the
+    /// Shard stays over it.
     pub max_segments_per_shard: u32,
     /// While builds or merges are pending, every this-many-th step rebuilds a stale Index
     /// definition instead, so a Codebook change is not starved by sustained ingest. A step
