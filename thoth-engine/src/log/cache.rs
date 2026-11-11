@@ -469,6 +469,9 @@ mod tests {
         assert!(resident <= Lru::<u8, Vec<u8>>::ENTRY_BYTES + crate::vector::RESIDENT_ENTRY_EXTRA);
         let lexicons = entry_bound::<(u64, String, u32), crate::search::Cached>();
         assert_eq!(lexicons, 1035, "update LEXICON_ENTRY_EXTRA's doc");
+        // Uncharged, like Pack handles: P6's per-handle cost, beside the path's own allocation.
+        let index_handles = entry_bound::<(u64, String), Box<dyn crate::fs::FsFile>>();
+        assert_eq!(index_handles, 802, "update P6's index handle cost");
         let extra = crate::search::LEXICON_ENTRY_EXTRA;
         assert!(lexicons <= Lru::<u8, Vec<u8>>::ENTRY_BYTES + extra);
     }

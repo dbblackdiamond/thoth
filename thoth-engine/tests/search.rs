@@ -2676,3 +2676,192 @@ fn text_cursors_hold_their_skip_tables_from_the_query_pool_while_they_read() {
     assert_eq!(answers[0].len(), 100);
     assert_eq!(answers[0], answers[1]);
 }
+
+/// Each open of an index file, with a token its handle holds until it is closed.
+type Opens = Arc<std::sync::Mutex<Vec<(std::path::PathBuf, std::sync::Weak<()>)>>>;
+
+/// A Shard recording every open of an index file.
+fn tracked_shard(h: &Harness) -> (Shard, Opens) {
+    let opens: Opens = Arc::default();
+    let o = opens.clone();
+    let fs = HookedOpens(Arc::new(move |p: &std::path::Path| {
+        if !p.parent()?.ends_with("indexes") {
+            return None;
+        }
+        let token = Arc::new(());
+        o.lock()
+            .unwrap()
+            .push((p.to_owned(), Arc::downgrade(&token)));
+        Some(Arc::new(move || {
+            let _ = &token;
+        }) as Hook)
+    }));
+    (h.open(Arc::new(fs)), opens)
+}
+
+/// The paths of index files whose handles are still open.
+fn held(opens: &Opens) -> Vec<std::path::PathBuf> {
+    let o = opens.lock().unwrap();
+    o.iter()
+        .filter(|(_, t)| t.strong_count() > 0)
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
+/// `segments` Segments of documents with every field, indexed.
+fn fielded_segments(h: &Harness, shard: &Shard, s: &Searcher, from: usize, segments: usize) {
+    for seg in from..from + segments {
+        let docs = (0..12)
+            .map(|i| {
+                put_doc(
+                    &format!("pk-{seg}-{i}"),
+                    &[
+                        (TITLE, Value::Text(WORDS[(seg + i) % WORDS.len()].into())),
+                        (BODY, Value::Text(format!("fox {}", WORDS[i % WORDS.len()]))),
+                        (TAG, Value::Text(["red", "blue"][i % 2].into())),
+                        (NUM, Value::Integer((i as i64).into())),
+                    ],
+                )
+            })
+            .collect();
+        append(shard, &format!("op-{seg}"), docs).unwrap();
+        seal_now(h, shard);
+    }
+    derive_all(&mut deriver_for(h, shard, s), shard);
+}
+
+/// A text query over both text fields under a filter reading an equality and a numeric file.
+fn every_file_query() -> Query {
+    Query {
+        text: Some(text_query("fox dog quick", &[(TITLE, 1.0), (BODY, 1.0)])),
+        filter: Some(Filter::And(vec![
+            Filter::Eq {
+                field_id: TAG,
+                value: FilterValue::Text("red".into()),
+            },
+            Filter::Range {
+                field_id: NUM,
+                lower: Bound::Included(Number::Int(2)),
+                upper: Bound::Unbounded,
+            },
+        ])),
+        top_k: 100,
+        ..Default::default()
+    }
+}
+
+fn filtered_reference(h: &Harness, shard: &Shard, q: &Query) -> Vec<(DocKey, f64)> {
+    let mut want = bm25_reference(shard, &h.config, q.text.as_ref().unwrap());
+    let allowed = filter_reference(shard, q.filter.as_ref());
+    want.retain(|(k, _)| allowed.contains(k));
+    want
+}
+
+/// Repeated queries over the same Segments open each index file once: the handle stays in the
+/// Engine's index handle cache (P6, B7).
+#[test]
+fn repeated_queries_open_each_index_file_once() {
+    let h = harness_with(search_config(64));
+    let (shard, opens) = tracked_shard(&h);
+    let s = searcher(&h, &shard);
+    fielded_segments(&h, &shard, &s, 0, 3);
+    opens.lock().unwrap().clear();
+    let q = every_file_query();
+    let want = filtered_reference(&h, &shard, &q);
+    assert!(!want.is_empty());
+    for _ in 0..5 {
+        let hits = s.search(&shard.search_view(), &q).unwrap().hits;
+        assert_matches_reference(&hits, &want, "a repeated query");
+    }
+    let mut paths: Vec<_> = opens.lock().unwrap().iter().map(|o| o.0.clone()).collect();
+    let opened = paths.len();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(
+        paths.len(),
+        3 * 4,
+        "two text, one equality, one numeric file per Segment"
+    );
+    assert_eq!(opened, paths.len(), "each opened once over 5 queries");
+}
+
+/// GC closes the cached handles of index files the committed manifest no longer names, so a
+/// merged-away Segment's files are never held open once deleted, and queries still answer
+/// from the merged Segment (P6, B7).
+#[test]
+fn gc_closes_the_handles_of_merged_away_index_files() {
+    let h = harness_with(search_config(4));
+    let (shard, opens) = tracked_shard(&h);
+    let s = searcher(&h, &shard);
+    fielded_segments(&h, &shard, &s, 0, 2);
+    let q = every_file_query();
+    s.search(&shard.search_view(), &q).unwrap();
+    let old = held(&opens);
+    assert_eq!(old.len(), 2 * 4, "the query's handles stay cached");
+    fielded_segments(&h, &shard, &s, 2, 2);
+    assert_eq!(shard.pin().manifest().segments.len(), 1, "merged");
+    shard.gc().unwrap();
+    let still = held(&opens);
+    assert!(
+        still.iter().all(|p| !old.contains(p)),
+        "merged-away files still held: {still:?}"
+    );
+    let want = filtered_reference(&h, &shard, &q);
+    assert!(!want.is_empty());
+    for _ in 0..2 {
+        let hits = s.search(&shard.search_view(), &q).unwrap().hits;
+        assert_matches_reference(&hits, &want, "after the merge and GC");
+    }
+    let pin = shard.pin();
+    let live: Vec<&String> = (pin.manifest().segments.iter())
+        .flat_map(|s| s.indexes.iter().flat_map(|i| &i.files))
+        .collect();
+    let still = held(&opens);
+    assert_eq!(still.len(), 4, "the merged Segment's files: {still:?}");
+    assert!(still.iter().all(|p| live.iter().any(|f| p.ends_with(f))));
+}
+
+/// A search over Segments whose Rowsets are open never waits for another search's first open
+/// of a new Rowset: the open runs outside the Searcher's lock.
+#[test]
+fn a_slow_rowset_open_does_not_block_a_search_over_open_segments() {
+    use std::sync::mpsc;
+    type Gate = Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>;
+    let h = harness_with(search_config(64));
+    let gate: Arc<std::sync::Mutex<Gate>> = Arc::default();
+    let g = gate.clone();
+    let fs = HookedOpens(Arc::new(move |p: &std::path::Path| {
+        if p.extension().is_some_and(|e| e == "map") {
+            // The first armed open signals it began, then waits for the release.
+            let armed = g.lock().unwrap().take();
+            if let Some((entered, release)) = armed {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+        }
+        None
+    }));
+    let shard = h.open(Arc::new(fs));
+    let s = searcher(&h, &shard);
+    fielded_segments(&h, &shard, &s, 0, 2);
+    let q = every_file_query();
+    let old = shard.search_view();
+    let want = keys(&s.search(&old, &q).unwrap().hits);
+    fielded_segments(&h, &shard, &s, 2, 1);
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *gate.lock().unwrap() = Some((entered_tx, release_rx));
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| s.search(&shard.search_view(), &q).unwrap());
+        entered.recv().unwrap();
+        let (done_tx, done) = mpsc::channel();
+        let (s, old, q) = (&s, &old, &q);
+        let fast = scope.spawn(move || done_tx.send(keys(&s.search(old, q).unwrap().hits)));
+        let got = done.recv_timeout(std::time::Duration::from_secs(10));
+        release.send(()).unwrap();
+        fast.join().unwrap().ok();
+        let got = got.expect("the search over open Segments waited for the slow open");
+        assert_eq!(got, want);
+        assert!(slow.join().unwrap().hits.len() > want.len());
+    });
+}
