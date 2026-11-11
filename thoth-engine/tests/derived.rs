@@ -1340,6 +1340,141 @@ mod review {
         }
     }
 
+    /// Records each merge it begins and holds those of tier 2 and up until released.
+    struct HoldTier2 {
+        begun: std::sync::Mutex<Vec<thoth_engine::derived::SegmentBuild>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl SegmentIndexBuilder for HoldTier2 {
+        fn definition_id(&self) -> u64 {
+            8
+        }
+
+        fn begin(
+            &self,
+            segment: &thoth_engine::derived::SegmentBuild,
+        ) -> Result<
+            Box<dyn thoth_engine::derived::SegmentIndexBuild>,
+            thoth_engine::derived::IndexBuildError,
+        > {
+            if segment.tier > 0 {
+                self.begun.lock().unwrap().push(segment.clone());
+            }
+            if segment.tier >= 2 {
+                let _ = self.release.lock().unwrap().recv();
+            }
+            Shared(RecordingBuilder::new(8)).begin(segment)
+        }
+    }
+
+    /// At fan-in 2 and 3 shares, a tier-2 merge held while more Packs are sealed: the merges
+    /// begun while it held (it first), and whether a tier-1 Segment published meanwhile. Once
+    /// released, every Segment is published once and holds every current Revision.
+    fn merges_beside_a_held_tier_2_merge() -> (Vec<thoth_engine::derived::SegmentBuild>, bool) {
+        let mut c = derived_config(2);
+        c.memory.index_build_workers = 3;
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        // Dropped after `release`, so a failed assertion lets the held merge go first.
+        let worker: DerivedWorker;
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let b = Arc::new(HoldTier2 {
+            begun: Default::default(),
+            release: release_rx.into(),
+        });
+        worker = DerivedWorker::start(deriver(&h, &shard, vec![b.clone()]), &h.config);
+        let held = |b: &HoldTier2| b.begun.lock().unwrap().iter().position(|s| s.tier == 2);
+        let mut n = 10;
+        while held(&b).is_none() {
+            assert!(n < 40, "no tier-2 merge began");
+            ingest(&h, &shard, &upserting_batches(n));
+            n += 1;
+            let sealed = shard.pin().manifest().canonical_checkpoint();
+            eventually("the Packs are built", || {
+                shard.pin().manifest().segment_coverage() == sealed || held(&b).is_some()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let first = held(&b).unwrap();
+        let before: Vec<u64> = (shard.pin().manifest().segments.iter())
+            .map(|s| s.segment_id)
+            .collect();
+        let published = || {
+            let m = shard.pin().manifest().clone();
+            assert!(
+                m.segments.iter().all(|s| s.tier < 2),
+                "the held merge published"
+            );
+            (m.segments.iter()).any(|s| s.tier == 1 && !before.contains(&s.segment_id))
+        };
+        for k in 0..6 {
+            ingest(&h, &shard, &upserting_batches(n + k));
+        }
+        let sealed = shard.pin().manifest().canonical_checkpoint();
+        eventually("the Packs sealed meanwhile are built beside it", || {
+            shard.pin().manifest().segment_coverage() == sealed
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !published() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let beside = published();
+        let begun = b.begun.lock().unwrap()[first..].to_vec();
+        drop(release); // every held merge goes on
+        eventually("the held merge publishes", || {
+            (shard.pin().manifest().segments.iter()).any(|s| s.tier == 2)
+        });
+        worker.pause();
+        let pin = shard.pin();
+        let m = pin.manifest();
+        let mut next = 1;
+        for s in &m.segments {
+            assert_eq!(
+                s.first_seq, next,
+                "no Segment lost or twice: {:?}",
+                m.segments
+            );
+            next = s.last_seq + 1;
+        }
+        assert_eq!(next - 1, m.segment_coverage());
+        check_rowsets_hold_every_current_revision(&shard);
+        (begun, beside)
+    }
+
+    #[test]
+    fn a_lower_tier_merge_publishes_beside_a_held_higher_tier_one() {
+        // One 8-input top-tier merge held the only merge slot for 336 s at 18.3M docs and the
+        // Segments grew 18 -> 81 behind it (thoth-ng-ds2.28).
+        let (begun, beside) = merges_beside_a_held_tier_2_merge();
+        assert!(
+            beside,
+            "no tier-1 Segment published beside the held merge: {begun:?}"
+        );
+    }
+
+    #[test]
+    fn merges_beside_each_other_take_disjoint_runs_of_lower_tiers() {
+        let (begun, _) = merges_beside_a_held_tier_2_merge();
+        let held = &begun[0];
+        assert!(begun.len() > 1, "no merge began beside the held one");
+        for s in &begun[1..] {
+            assert_eq!(
+                s.tier, 1,
+                "a merge of the held one's tier began beside it: {begun:?}"
+            );
+            assert!(
+                s.last_seq < held.first_seq || s.first_seq > held.last_seq,
+                "a merge took the held one's inputs: {begun:?}"
+            );
+        }
+        // Each pair begun one after the other spans distinct Seqs.
+        for w in begun[1..].windows(2) {
+            assert!(w[0].last_seq < w[1].first_seq || w[1].last_seq < w[0].first_seq);
+        }
+    }
+
     /// Stale on the Segments marked so until rebuilt; records the tier of each build begun.
     #[derive(Default)]
     struct StaleTiers {
