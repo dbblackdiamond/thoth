@@ -496,7 +496,7 @@ impl LogRecord {
 
 /// The `tag..body` bytes of the frame at the start of `buf`, both CRCs checked, and the bytes
 /// the frame occupies: [`LogRecord::decode`]'s checks before the content.
-fn verified_frame(buf: &[u8]) -> Result<(&[u8], usize), FormatError> {
+pub(crate) fn verified_frame(buf: &[u8]) -> Result<(&[u8], usize), FormatError> {
     let mut r = Reader::new(buf);
     let len_bytes = r.array::<4>()?;
     let len_crc = r.u32()?;

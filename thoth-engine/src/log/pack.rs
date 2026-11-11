@@ -14,9 +14,9 @@ use thoth_format::limits::{
     BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, FRAME_HEAD_BYTES, MAX_FRAME_BYTES,
 };
 use thoth_format::{
-    frame_body_crc, scan_frames, whole_frames, BlockDirectory, BlockHeader, DirEntry, FileHeader,
-    FileKind, FormatError, FrameSlot, LogRecord, RecordBody, RecordKind, SealFooter, Tail,
-    FRAMES_LAYOUT, NO_PUT_SEQ,
+    frame_body_crc, whole_frames, BlockDirectory, BlockHeader, DirEntry, FileHeader, FileKind,
+    FormatError, FrameSlot, LogRecord, RecordBody, RecordKind, SealFooter, FRAMES_LAYOUT,
+    NO_PUT_SEQ,
 };
 
 /// How a Pack's body is laid out, from its header's codec id.
@@ -508,16 +508,19 @@ pub(crate) fn read_pack_while(
         };
         let pos = blocks.pos;
         let raw = blocks.read(&block)?;
-        let scan = scan_frames(&raw, |_, record| {
+        // Any invalid frame fails the read, so no search after it (ds2.31).
+        let mut at = 0;
+        while at < raw.len() {
+            let Ok((record, len)) = LogRecord::decode(&raw[at..]) else {
+                return Err(corrupt(
+                    path,
+                    pos,
+                    FormatError::Malformed("invalid frame inside a verified block"),
+                ));
+            };
             records += 1;
             more = more && visit(&record);
-        });
-        if scan.tail != Tail::Clean {
-            return Err(corrupt(
-                path,
-                pos,
-                FormatError::Malformed("invalid frame inside a verified block"),
-            ));
+            at += len;
         }
         if !more {
             return Ok(());

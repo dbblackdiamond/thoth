@@ -141,6 +141,72 @@ fn corruption_followed_by_valid_frames_refuses_to_open_and_leaves_the_log_alone(
     );
 }
 
+/// `n` frames 12 bytes apart, each claiming `len` body bytes, built last first so each passes
+/// both CRCs. Every body starts with the next frame's length (tag 0 when its low byte is 0) or
+/// 0xFF filler, so none decodes.
+fn crc_valid_chain(n: usize, len: u32) -> Vec<u8> {
+    let mut bytes = vec![0xFF; 12 * n + len as usize];
+    for at in (0..n).rev().map(|k| 12 * k) {
+        let body = crc32c::crc32c(&bytes[at + 12..at + 12 + len as usize]);
+        let l = len.to_le_bytes();
+        bytes[at..at + 4].copy_from_slice(&l);
+        bytes[at + 4..at + 8].copy_from_slice(&crc32c::crc32c(&l).to_le_bytes());
+        bytes[at + 8..at + 12].copy_from_slice(&body.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn a_torn_put_holding_frames_that_pass_both_crcs_refuses_to_open_in_a_few_reads() {
+    // ds2.31: a Put's payload holds 200 frames 12 bytes apart, each claiming 300 KiB (over the
+    // 256 KiB the open scan buffers), all CRC-valid and undecodable, and the Put is torn right
+    // after them. The search read each candidate's body before deciding it failed to decode.
+    let (n, len) = (200, 300 << 10);
+    let chain = crc_valid_chain(n, len);
+    let payload = [&chain[..], b"rest of the payload"].concat();
+    let mut frame = Vec::new();
+    LogRecord {
+        seq: 1,
+        body: put("b", &payload),
+    }
+    .encode(&mut frame)
+    .unwrap();
+    let keep = frame.windows(chain.len()).position(|w| w == chain).unwrap() + chain.len();
+    let h = harness();
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let shard = h.open(fault.clone());
+    append(&shard, "op-1", vec![put("a", b"1")]).unwrap();
+    let committed_len = file_len(&h.active_log());
+    // Batch 2's mutation frames are torn right after the chain.
+    fault.tear_append(fault.op_count(OpKind::Append) + 2, keep);
+    assert!(append(&shard, "op-2", vec![put("b", &payload)]).is_err());
+    drop(shard);
+    fault.recover();
+    let bytes = std::fs::read(h.active_log()).unwrap();
+    let at = bytes.len() - chain.len();
+    assert_eq!(bytes[at..], chain);
+
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let opened = h.try_open(fault.clone());
+    // Fewer reads than crafted frames: about 80, mostly checkpoints laid over one claimed frame
+    // (701 when each candidate was decoded).
+    let reads = fault.op_count(OpKind::ReadAt);
+    assert!(reads < n as u64, "{reads} reads");
+    let err = opened.err().expect("open refuses");
+    assert!(matches!(err, LogError::Corrupt { .. }), "{err}");
+    assert_eq!(
+        std::fs::read(h.active_log()).unwrap(),
+        bytes,
+        "nothing truncated"
+    );
+
+    // Torn inside the chain, no frame fits: a genuinely torn tail is still cut.
+    std::fs::write(h.active_log(), &bytes[..at + 12 * n]).unwrap();
+    let shard = h.open_real();
+    assert_eq!(ops(&committed(&shard)), ["op-1"]);
+    assert_eq!(file_len(&h.active_log()), committed_len);
+}
+
 /// Writes an active log of hand-built, checksum-valid frames.
 fn forge_active_log(h: &Harness, records: &[LogRecord]) {
     std::fs::create_dir_all(h.segments()).unwrap();
