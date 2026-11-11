@@ -166,14 +166,26 @@ const MALLOC_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(10
 /// (thoth-ng-165: with Projection chunk merges' 8-16 MiB columns, a 4-Shard 10M soak peaked at
 /// 1,532 MB; pinned, 774 MB). Pinned, a chunk of 1 MiB or more is mapped and unmapped when
 /// freed, and an arena trims its top past 2 MiB.
+///
+/// For A/B soaks (thoth-ng-m5g), `THOTH_M_MMAP_THRESHOLD` and `THOTH_M_TRIM_THRESHOLD`, read
+/// once here, override either pin in bytes; `0` skips that mallopt call. Setting either one
+/// still turns off both dynamic thresholds (glibc), so only both `0` is glibc's default.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn start_malloc_trimmer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        // SAFETY: mallopt only changes glibc's allocation policy; it is thread-safe.
-        unsafe {
-            libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
-            libc::mallopt(libc::M_TRIM_THRESHOLD, 2 << 20);
+        for (param, var, pinned) in [
+            (libc::M_MMAP_THRESHOLD, "THOTH_M_MMAP_THRESHOLD", 1 << 20),
+            (libc::M_TRIM_THRESHOLD, "THOTH_M_TRIM_THRESHOLD", 2 << 20),
+        ] {
+            let bytes = std::env::var(var).map_or(pinned, |v| {
+                v.parse()
+                    .unwrap_or_else(|_| panic!("{var}={v}: not a byte count"))
+            });
+            if bytes > 0 {
+                // SAFETY: mallopt only changes glibc's allocation policy; it is thread-safe.
+                unsafe { libc::mallopt(param, bytes) };
+            }
         }
         std::thread::Builder::new()
             .name("thoth-trim".into())
