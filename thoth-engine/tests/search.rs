@@ -1461,44 +1461,94 @@ fn filters_beyond_the_depth_and_leaf_limits_are_refused() {
 }
 
 #[test]
-fn a_finish_whose_merge_would_outgrow_the_build_memory_fails_its_step() {
-    let mut c = search_config(64);
-    // 512 B per definition: runs spill at 256 B, and merging more than four of them needs more
-    // read pieces (at least 64 B each) than the share holds.
-    c.projection.chunk_bytes =
-        (c.memory.index_build_worker_bytes - 27 * c.pack.block_target_max_bytes - 2048) / 2;
-    c.validate().unwrap();
-    let h = harness_with(c);
-    let telemetry = Telemetry::new();
-    let shard = h.open_real();
-    let s = telemetry.in_scope(|| searcher(&h, &shard));
-    let docs: Vec<RecordBody> = (0..200)
-        .map(|i| put_doc(&format!("pk-{i}"), &body(&format!("w{i} fox"))))
-        .collect();
-    append(&shard, "a", docs).unwrap();
-    seal_now(&h, &shard);
-    let manifest = shard.pin().manifest().manifest_id;
-    let mut d = deriver_for(&h, &shard, &s);
-    let e = d.step().unwrap_err();
-    assert!(
-        matches!(e, thoth_engine::derived::DerivedError::IndexBuild { .. }),
-        "{e}"
-    );
+fn a_finish_with_more_runs_than_one_pass_can_read_merges_them_in_passes_to_the_same_files() {
+    // Blocks, lexicon pages and numeric blocks big enough that a term's skip table and the
+    // writers' directories stay small beside a tiny share; a term is in at most 160 documents.
+    let config = || {
+        let mut c = search_config(64);
+        c.text_index.postings_block_docs = 16;
+        c.text_index.lexicon_page_bytes = 256;
+        c.text_index.numeric_block_entries = 128;
+        c
+    };
+    let mut tiny = config();
+    // 16 KiB per definition: runs spill at 8 KiB, and the text build's 320 runs need more read
+    // pieces (at least 64 B each) than the share holds, which failed its step: groups of runs
+    // merge first. (At 512 B, the share of the test this replaces, a text build fails adding
+    // its first documents, one Put's analysis batch beside half the share, before any merge.)
+    tiny.projection.chunk_bytes =
+        (tiny.memory.index_build_worker_bytes - 27 * tiny.pack.block_target_max_bytes - 65536) / 2;
+    tiny.validate().unwrap();
+    let mut files = Vec::new();
+    let mut passes = Vec::new();
+    for (config, share) in [(config(), None), (tiny, Some(16384.0))] {
+        let h = harness_with(config);
+        let telemetry = Telemetry::new();
+        let shard = h.open_real();
+        let s = telemetry.in_scope(|| searcher(&h, &shard));
+        let docs: Vec<RecordBody> = (0..8000)
+            .map(|i| {
+                let fields = [
+                    (BODY, Value::Text(format!("w{} v{}", i % 50, i % 101))),
+                    (TAG, Value::Text(format!("t{}", i % 97))),
+                    (NUM, Value::Integer((i as i64 * 7919 % 1000).into())),
+                ];
+                put_doc(&format!("pk-{i}"), &fields)
+            })
+            .collect();
+        append(&shard, "a", docs).unwrap();
+        seal_now(&h, &shard);
+        derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+        let snap = telemetry.snapshot();
+        let peak = snap
+            .gauge(
+                thoth_engine::search::metric_names::INDEX_BUILD_PEAK_BYTES,
+                &[],
+            )
+            .unwrap();
+        if let Some(share) = share {
+            assert!(peak <= share, "peak {peak} of a {share}-byte share");
+        }
+        passes.push(
+            snap.counter(thoth_engine::search::metric_names::INDEX_MERGE_PASSES, &[])
+                .unwrap(),
+        );
+        files.push(index_files(&h, &shard));
+        for name in std::fs::read_dir(h.root.join("indexes")).unwrap() {
+            let name = name.unwrap().file_name().into_string().unwrap();
+            assert!(!name.ends_with(".tmp"), "{name} left behind");
+        }
+        let tq = text_query("w7 v48", &[(BODY, 1.0)]);
+        let f = Filter::And(vec![
+            Filter::Not(Box::new(Filter::Eq {
+                field_id: TAG,
+                value: FilterValue::Text("t3".into()),
+            })),
+            Filter::Range {
+                field_id: NUM,
+                lower: Bound::Included(Number::Int(100)),
+                upper: Bound::Unbounded,
+            },
+        ]);
+        let q = Query {
+            text: Some(tq.clone()),
+            filter: Some(f.clone()),
+            top_k: 1000,
+            ..Default::default()
+        };
+        let got = s.search(&shard.search_view(), &q).unwrap();
+        let mut want = bm25_reference(&shard, &h.config, &tq);
+        let allowed = filter_reference(&shard, Some(&f));
+        want.retain(|(k, _)| allowed.contains(k));
+        assert!(!want.is_empty());
+        assert_matches_reference(&got.hits, &want, "passes");
+    }
+    assert_eq!(passes[0], 0, "the default memory merges in one pass");
+    assert!(passes[1] > 0, "the tiny share merges in passes");
+    assert!(!files[0].is_empty());
     assert_eq!(
-        shard.pin().manifest().manifest_id,
-        manifest,
-        "nothing published"
-    );
-    let peak = telemetry
-        .snapshot()
-        .gauge(
-            thoth_engine::search::metric_names::INDEX_BUILD_PEAK_BYTES,
-            &[],
-        )
-        .unwrap();
-    assert!(
-        peak <= 512.0,
-        "the refused merge never held its buffers: {peak}"
+        files[0], files[1],
+        "passes change no byte of any index file"
     );
 }
 
