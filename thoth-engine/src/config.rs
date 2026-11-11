@@ -201,6 +201,9 @@ pub struct CompactionConfig {
     /// Runs a trigger skips Packs whose compaction failed or backed off, so other candidates
     /// get their turn.
     pub failed_input_skip_runs: u32,
+    /// Merge runs of small seq-adjacent Projection chunks of one Segment (ds2.37); chunks past
+    /// the dead-fraction trigger are rewritten either way.
+    pub merge_projection_chunks: bool,
 }
 
 impl Default for CompactionConfig {
@@ -212,6 +215,7 @@ impl Default for CompactionConfig {
             interval: Duration::from_secs(10),
             dead_sample_puts: 256,
             failed_input_skip_runs: 8,
+            merge_projection_chunks: true,
         }
     }
 }
