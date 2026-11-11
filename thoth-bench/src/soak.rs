@@ -1533,7 +1533,7 @@ impl Soak<'_> {
     }
 }
 
-fn csv_header() -> String {
+fn csv_header(shards: u32) -> String {
     let mut cols = [
         "tick",
         "elapsed_s",
@@ -1594,6 +1594,9 @@ fn csv_header() -> String {
     cols.extend(CODEBOOK_COLUMNS.map(String::from));
     // Empty until the last row, after the run.
     cols.push("recall_at_10".into());
+    for (col, _) in SHARD_COLUMNS {
+        cols.extend((1..=shards).map(|n| format!("{col}_shard{n}")));
+    }
     cols.join(",")
 }
 
@@ -1624,6 +1627,33 @@ const THROTTLE_COLUMNS: [&str; 8] = [
     "visibility_lag_seqs_max",
     "ingest_capacity_seqs_per_s",
 ];
+
+/// The ingest throttle per Shard, last so the columns before keep their places: each column
+/// once per Shard `1..=shards` as `ingest_lag_s_shard1`, ..., from its gauge.
+const SHARD_COLUMNS: [(&str, &str); 3] = [
+    ("ingest_lag_s", metric_names::INGEST_LAG_SECONDS),
+    (
+        "ingest_throttle_factor",
+        metric_names::INGEST_THROTTLE_FACTOR,
+    ),
+    ("ingest_capacity_seqs_per_s", metric_names::INGEST_CAPACITY),
+];
+
+/// [`SHARD_COLUMNS`] from `snap`, for Shards `1..=shards` as `run` opens them.
+fn shard_row(snap: &MetricsSnapshot, shards: u32) -> impl Iterator<Item = String> + '_ {
+    SHARD_COLUMNS.into_iter().flat_map(move |(_, gauge)| {
+        (1..=shards).map(move |shard_id| {
+            let label = ShardIdentity {
+                tenant_id: 1,
+                collection_id: 1,
+                shard_id,
+            }
+            .label();
+            let value = snap.gauge(gauge, &[("shard", label.as_str())]);
+            value.unwrap_or(0.0).to_string()
+        })
+    })
+}
 
 /// [`THROTTLE_COLUMNS`] from `snap`, for Shards `1..=shards` as `run` opens them.
 fn throttle_row(snap: &MetricsSnapshot, shards: u32) -> [String; 8] {
@@ -1836,7 +1866,7 @@ pub fn run(
     let io = fs.io();
     let fs: Arc<dyn Fs> = Arc::new(fs);
     let w = |e: std::io::Error| e.to_string();
-    writeln!(csv, "{}", csv_header()).map_err(w)?;
+    writeln!(csv, "{}", csv_header(c.shards)).map_err(w)?;
     let budgets: Vec<u64> = Pool::ALL.iter().map(|p| p.budget_bytes(&engine)).collect();
     // The model is written through before the baseline, so the baseline holds it whole.
     let state: Vec<AtomicU64> = (0..c.docs).map(|_| AtomicU64::new(0)).collect();
@@ -1851,7 +1881,7 @@ pub fn run(
         .map(|r| RealSet::open(r, c.docs, c.vector_dims))
         .transpose()?;
     let baseline = resident_bytes().unwrap_or(0);
-    let row0: Vec<String> = csv_header()
+    let row0: Vec<String> = csv_header(c.shards)
         .split(',')
         .map(|col| match col {
             "resident_bytes" => baseline.to_string(),
@@ -2017,10 +2047,12 @@ pub fn run(
         });
         let (min, max) = versions.fold((u64::MAX, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
         row.extend([min.to_string(), max.to_string()]);
+        let per_shard: Vec<String> = shard_row(&snap, c.shards).collect();
         last_snap = snap;
         // The latencies stay in the report until judged: the harness's own memory.
         kept += 8 * (text.capacity() + vector.capacity() + hybrid.capacity()) as u64;
         row.push(report.recall_at_10.map_or(String::new(), |r| r.to_string()));
+        row.extend(per_shard);
         report.samples.push(Sample {
             docs,
             engine_resident,

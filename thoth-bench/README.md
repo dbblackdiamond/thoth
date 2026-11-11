@@ -322,6 +322,9 @@ bytes go, as rates over the tick:
   lag without the pending Delete jobs (Segments and visibility only); `delete_jobs_pending`, the
   Delete jobs submitted and not completed over every Shard; and `visibility_lag_seqs_max`, the
   worst Shard's committed Seq minus its `visibility_seq`.
+- Last, after `recall_at_10`, the throttle per Shard N (1-based, as opened):
+  `ingest_lag_s_shardN`, `ingest_throttle_factor_shardN` (1 while unthrottled) and
+  `ingest_capacity_seqs_per_s_shardN`, so a multi-Shard run shows which Shard starves.
 
 `--plot` draws these against `docs_acked` into one SVG, a panel per kind, leaving out columns
 that stay zero (any workload's CSV plots).
