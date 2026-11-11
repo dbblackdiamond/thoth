@@ -158,6 +158,7 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         "search_vector_p99_s",
         "search_hybrid_p99_s",
         "search_filter_p99_s",
+        "search_vector_p50_s",
     ] {
         assert!(busy(col), "{col} never above zero");
     }

@@ -1602,6 +1602,9 @@ fn csv_header(shards: u32) -> String {
     for (col, _) in QUERY_COLUMNS {
         cols.extend(HoldKind::NAMES.map(|k| format!("query_{k}_{col}")));
     }
+    for k in SEARCH_KINDS {
+        cols.push(format!("search_{k}_p50_s"));
+    }
     cols.join(",")
 }
 
@@ -2063,6 +2066,10 @@ pub fn run(
         for k in &mut kinds {
             row.push(p99(k).unwrap_or(0.0).to_string());
         }
+        // Sorted by p99: the medians, for the last columns.
+        let p50s = kinds
+            .each_ref()
+            .map(|k| k.get(k.len() / 2).copied().unwrap_or(0.0));
         let [text, vector, hybrid, _filter] = kinds;
         let turn_wait = snap.histogram_since(&last_snap, SEARCH_TURN_WAIT_SECONDS, &[]);
         row.push(turn_wait.map_or(0.0, |h| h.p99).to_string());
@@ -2086,6 +2093,7 @@ pub fn run(
         row.push(report.recall_at_10.map_or(String::new(), |r| r.to_string()));
         row.extend(per_shard);
         row.extend(by_kind);
+        row.extend(p50s.map(|p| p.to_string()));
         report.samples.push(Sample {
             docs,
             engine_resident,
