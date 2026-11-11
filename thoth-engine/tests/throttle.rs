@@ -1,8 +1,8 @@
 //! Ingest flow control (ADR-0007): a Shard whose indexing lag passes `search.freshness_target`
-//! has its appends rate limited to a cap, a fraction of its capacity estimate (its derive rate
-//! while backlogged), stepping down while the lag does not fall, until the lag falls below
-//! `search.freshness_resume`; the cap then rises a quarter a window, and the throttle turns off
-//! after a window in which no Batch waited for it.
+//! has its appends rate limited to a cap, a fraction of its capacity estimate (the mean derive
+//! rate of the Engine's backlogged Shards), stepping down while the lag does not fall, until the
+//! lag falls below `search.freshness_resume`; the cap then rises a quarter a window, to at most
+//! twice the capacity, and the throttle turns off after a window in which no Batch waited for it.
 mod common;
 use common::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,6 +111,16 @@ impl Multi {
         self.gauge(metric_names::INGEST_CAPACITY, rig)
     }
 
+    /// The cap, Seqs per second: what the factor is of.
+    fn cap(&self, rig: usize) -> f64 {
+        self.factor(rig) * self.capacity(rig)
+    }
+
+    /// Whether `rig` is throttled at `cap` Seqs per second.
+    fn capped(&self, rig: usize, cap: f64) -> bool {
+        self.throttled(rig) && (self.cap(rig) - cap).abs() <= 1e-9 * cap
+    }
+
     /// Whether `rig` is throttled at `factor`.
     fn at(&self, rig: usize, factor: f64) -> bool {
         self.throttled(rig) && (self.factor(rig) - factor).abs() < 1e-9
@@ -127,11 +137,11 @@ impl Multi {
             if !self.throttled(rig) {
                 break;
             }
-            let before = self.factor(rig);
+            let before = self.cap(rig);
             self.clock.advance(10 * SECOND);
             windows += 1;
             eventually("off, or the cap a quarter up", || {
-                !self.throttled(rig) || self.at(rig, before * 1.25)
+                !self.throttled(rig) || self.capped(rig, before * 1.25)
             });
         }
         assert_eq!(self.factor(rig), 1.0);
@@ -425,7 +435,8 @@ fn a_pending_delete_job_counts_in_the_lag_and_its_records_are_never_throttled() 
 }
 
 #[test]
-fn while_the_cap_binds_it_rises_a_quarter_a_window_without_bound_and_steps_down_from_there() {
+fn while_the_cap_binds_it_rises_a_quarter_a_window_to_twice_what_it_keeps_up_with_and_steps_down_from_there(
+) {
     let mut m = multi(1);
     m.warm_up(&[0]);
     assert_eq!(
@@ -456,44 +467,40 @@ fn while_the_cap_binds_it_rises_a_quarter_a_window_without_bound_and_steps_down_
 
     // Caught up: the cap rises a quarter at once, from where it was, then a quarter after each
     // window the writer waited in, past the old 150% ceiling. The derive rate below the resume
-    // follows the admitted rate; the capacity estimate keeps the last measured above it.
+    // follows the admitted rate, and the capacity estimate rises with it: the cap keeps rising
+    // while the derived state keeps up, but never past twice the estimate (it ran to 7x, 2nk).
     m.catch_up(0);
-    let mut factor = 0.9 * 1.25;
-    eventually("the cap a quarter up", || m.at(0, factor));
-    let frozen = m.capacity(0);
+    let mut cap = 0.9 * 1.25 * capacity;
+    eventually("the cap a quarter up", || m.capped(0, cap));
     for _ in 0..6 {
         // Each half window the writer's Seqs are sealed (the lag at 5 s) and derived.
         m.quiet(0);
         m.seal(m.clock_step(), &[0]);
         m.catch_up(0);
         std::thread::sleep(Duration::from_millis(20));
-        assert!(m.at(0, factor), "no rise inside a window");
+        assert!(m.capped(0, cap), "no rise inside a window");
+        assert!(m.factor(0) <= 2.0, "{}: at most twice", m.factor(0));
         m.quiet(0);
         m.seal(m.clock_step(), &[0]);
-        factor *= 1.25;
-        eventually("the cap a quarter up a window", || m.at(0, factor));
+        cap *= 1.25;
+        eventually("the cap a quarter up a window", || m.capped(0, cap));
         assert_eq!(m.lag(0), 5.0);
-        assert_eq!(m.capacity(0), frozen, "frozen below the resume");
+        assert!(m.factor(0) <= 2.0, "{}: at most twice", m.factor(0));
         m.catch_up(0);
     }
-    assert!(factor > 4.0, "{factor}: unbounded");
-    let cap = factor * frozen;
+    assert!(cap > 4.0 * capacity, "{cap}: still finds capacity");
 
     // The lag passes the target while the cap rises: the capacity is measured again, and the
     // cap steps down one step at once from where it is, in points of that capacity, then one
     // per window whose backlog did not shrink.
     m.quiet(0);
     m.seal(31 * SECOND, &[0]);
-    eventually("a step down", || m.lag(0) == 31.0 && m.factor(0) < factor);
+    let expected = |measured: f64| ((cap / measured * 100.0).round() - 10.0).max(20.0) / 100.0;
+    eventually("a step down", || {
+        m.lag(0) == 31.0 && (m.factor(0) - expected(m.capacity(0))).abs() < 1e-9
+    });
     assert!(m.throttled(0));
-    let measured = m.capacity(0);
-    assert_ne!(
-        measured, frozen,
-        "measured again with the lag above the resume"
-    );
     let stepped = m.factor(0);
-    let expected = ((cap / measured * 100.0).round() - 10.0).max(20.0) / 100.0;
-    assert!((stepped - expected).abs() < 1e-9, "{stepped} vs {expected}");
     assert!(
         stepped > 0.9,
         "{stepped}: from the current cap, not a fresh 90%"
@@ -515,8 +522,9 @@ fn while_the_cap_binds_it_rises_a_quarter_a_window_without_bound_and_steps_down_
     m.seal(m.clock_step(), &[0]);
     writer.join().unwrap();
     m.catch_up(0);
+    let cap = m.cap(0);
     m.clock.advance(5 * SECOND);
-    eventually("on while the cap binds", || m.at(0, factor * 1.25));
+    eventually("on while the cap binds", || m.capped(0, cap * 1.25));
     // The writer's last Batch, 5 s old, seals now.
     m.seal(Duration::ZERO, &[0]);
     m.catch_up(0);
@@ -610,4 +618,39 @@ fn at_start_up_a_backlog_the_first_derive_rate_cannot_clear_within_the_target_en
     m.seal(m.clock_step(), &[0]);
     m.catch_up(0);
     assert_eq!(m.ramp_off(0), 1);
+}
+
+#[test]
+fn at_start_up_shards_sharing_the_engine_engage_at_its_first_advance_on_the_mean_derive_rate() {
+    let mut m = multi(4);
+    // Four fresh Shards commit far more than they derive. As in the one-Shard start-up, nothing
+    // is derived for 10 s, then one Shard's frontier advances; the others' builds are still
+    // queued for the Engine's indexing cores and workers, so their frontiers have not moved.
+    for r in 0..4 {
+        append(&m.rigs[r].shard, "burst", puts("burst", 1000)).unwrap();
+    }
+    m.seal(10 * SECOND, &[0, 1, 2, 3]);
+    let r = &mut m.rigs[0];
+    while !matches!(r.deriver.step().unwrap(), Step::Idle) {}
+    while m.visibility_seq(0) < 100 {
+        let r = &mut m.rigs[0];
+        assert!(matches!(
+            r.visibility.step(&r.shard).unwrap(),
+            VisibilityStep::Applied { .. }
+        ));
+    }
+
+    // Every Shard is throttled at that first advance, in the window one Shard alone would be,
+    // on a quarter of the Engine's derive rate each: what the four share. Each alone would wait
+    // for its own first advance, running free until then.
+    let derived = m.visibility_seq(0) as f64 / 10.0;
+    for r in 0..4 {
+        eventually("throttled at the Engine's first advance", || m.at(r, 0.9));
+        assert_eq!(m.lag(r), 10.0);
+    }
+    for r in 0..4 {
+        eventually("a quarter of the Engine's rate", || {
+            (m.capacity(r) - derived / 4.0).abs() < 1e-9
+        });
+    }
 }
