@@ -567,9 +567,12 @@ impl Deriver {
     /// three shares or more one refresh beside the merges ([`Self::plan_merge`]), so the steps
     /// keep one; with one slot a refresh of a big merged Segment held it for minutes and the
     /// Segments piled up behind it (thoth-ng-nfn: 152 at the end of a 10M ingest instead of 14).
-    fn busy(&self) -> bool {
+    /// With three shares and the Shard `quiet` (every committed Seq sealed and built), refreshes
+    /// run several at once, as many as the beside slots allow: one at a time, a retrain's
+    /// rebuilds of big merged Segments (174-240 s each at 10M) ran back to back (thoth-ng-gz4).
+    fn busy(&self, quiet: bool) -> bool {
         let both = self.config.memory.index_build_workers >= 3;
-        (self.merging.iter()).any(|g| !both || g.refresh)
+        (self.merging.iter()).any(|g| !both || (g.refresh && !quiet))
     }
 
     /// Feeds builds on threads of their own batches of `bytes` (one Put each at 0), `queue` of
@@ -658,10 +661,13 @@ impl Deriver {
         // last rebuild failed. Lists of an older Codebook are still probed (V4): they wait.
         // Read from `picked`, so no merge starts beside a refresh while an entry lacks lists.
         let lists = (picked.first()).is_some_and(|&w| self.lacks_lists(m, w));
+        // Nothing to build and nothing unsealed: no ingest for at least `log.seal_age`, so no
+        // build is starved by refreshes holding the beside slots.
+        let quiet = covered == sealed && shared.committed_seq() <= sealed;
         // Missing lists are rebuilt inline (below), on no beside slot.
         let refresh = (picked.first())
             .map(|&(s, b)| Work::Refresh(s, b))
-            .filter(|_| !self.busy() && (room || lists));
+            .filter(|_| !self.busy(quiet) && (room || lists));
         let due = self.since_refresh + 1 >= self.config.segments.refresh_every_steps
             || (lists && !self.refresh_failed);
         // A merge beside the builds starts whenever one is due: waiting for the builds to run
