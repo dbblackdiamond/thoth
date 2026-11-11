@@ -150,7 +150,8 @@ proptest! {
         check_projection_rows(&shard);
         check_rowsets(&shard, false);
         // Upserts' exclusions turn direct once the Segments cover them; then every chunk with
-        // a dead row is compacted, and every live value still reads back the payload's.
+        // a dead row is compacted and small neighbours merged (CC10), and every live value
+        // still reads back the payload's.
         common::search::settle(&shard);
         let before: Vec<_> = (shard.pin().manifest().projections.iter())
             .map(|c| (c.first_seq, c.last_seq))
@@ -159,7 +160,11 @@ proptest! {
         let after: Vec<_> = (shard.pin().manifest().projections.iter())
             .map(|c| (c.first_seq, c.last_seq))
             .collect();
-        prop_assert_eq!(before, after, "the same Seq ranges");
+        prop_assert!(
+            after.iter().all(|(f, l)| before.iter().any(|b| b.0 == *f)
+                && before.iter().any(|b| b.1 == *l)),
+            "the same Seqs, between the old boundaries: {:?} -> {:?}", before, after
+        );
         check_projections(&shard);
         check_projection_rows(&shard);
     }
@@ -242,12 +247,16 @@ fn a_chunk_past_the_dead_fraction_trigger_keeps_only_live_rows_and_a_dead_one_is
         "{done:?}"
     );
     for (removed, added, rows, dead) in &done {
-        assert!(*dead as f64 >= 0.5 * *rows as f64, "{dead} of {rows}");
-        let range = |c: &thoth_engine::manifest::ProjectionChunk| {
-            (c.first_seq, c.last_seq, c.first_put_seq)
-        };
-        assert_eq!(range(removed), range(added));
-        assert_ne!(removed.generation, added.generation);
+        // One chunk is rewritten for its dead rows; a run of two or more is a merge (CC10).
+        if removed.len() == 1 {
+            assert!(*dead as f64 >= 0.5 * *rows as f64, "{dead} of {rows}");
+        }
+        let (first, last) = (&removed[0], removed.last().unwrap());
+        assert_eq!(
+            (first.first_seq, last.last_seq, first.first_put_seq),
+            (added.first_seq, added.last_seq, added.first_put_seq)
+        );
+        assert!(removed.iter().all(|r| r.generation != added.generation));
     }
     let view = shard.search_view();
     let m = view.manifest();
@@ -274,10 +283,104 @@ fn a_chunk_past_the_dead_fraction_trigger_keeps_only_live_rows_and_a_dead_one_is
     check_projection_rows(&shard);
     // The last run's old files stay while its predecessor manifest is a GC root.
     let (removed, ..) = done.last().unwrap();
-    let old: Vec<String> = (removed.fields.iter())
-        .map(|&f| removed.field_path(f))
+    let old: Vec<String> = (removed.iter())
+        .flat_map(|r| r.fields.iter().map(|&f| r.field_path(f)))
         .collect();
     assert!(old.iter().all(|f| h.root.join(f).exists()), "{old:?}");
+    shard.publish(Default::default()).unwrap();
+    shard.gc().unwrap();
+    assert!(old.iter().all(|f| !h.root.join(f).exists()), "{old:?}");
+    assert!(
+        compact_projections(&shard).is_empty(),
+        "nothing is due again"
+    );
+}
+
+/// Every row of every chunk, by `(field, put_seq)`.
+fn projection_rows(shard: &Shard) -> BTreeMap<(u16, u64), String> {
+    let pin = shard.pin();
+    let files = shard.derived_files();
+    let mut rows = BTreeMap::new();
+    for c in &pin.manifest().projections {
+        for &f in &c.fields {
+            for (s, row) in files.field(c, f).unwrap().unwrap().iter() {
+                assert!(rows.insert((f, s), format!("{row:?}")).is_none());
+            }
+        }
+    }
+    rows
+}
+
+/// CC10: seq-adjacent chunks of one Segment whose files of each field fit
+/// `projection.chunk_bytes` together merge into one chunk over the same Seqs, holding the same
+/// rows; no chunk spans two Segments, and GC removes the inputs once no root lists them.
+#[test]
+fn small_seq_adjacent_chunks_of_a_segment_merge_into_one_with_the_same_rows() {
+    let mut c = derived_config(2);
+    c.projection.chunk_bytes = 2048;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    // Distinct keys: no row is dead, so every compaction is a merge.
+    let batches: Vec<Vec<Mutation>> = (0..60u8)
+        .map(|i| {
+            vec![Mutation::Put {
+                pk: i,
+                fields: [
+                    (0, Value::Integer(i.into())),
+                    (1, Value::Text(format!("{i} ").repeat(20))),
+                ]
+                .into(),
+                dense: None,
+                sparse: None,
+            }]
+        })
+        .collect();
+    ingest(&h, &shard, &batches);
+    until_idle(&mut deriver(&h, &shard, vec![]));
+    let before_rows = projection_rows(&shard);
+    let before = shard.pin().manifest().projections.clone();
+    let done = compact_projections(&shard);
+    assert!(done.iter().any(|(r, ..)| r.len() >= 2), "{done:?}");
+    for (removed, added, rows, dead) in &done {
+        assert_eq!(*dead, 0);
+        let (first, last) = (&removed[0], removed.last().unwrap());
+        assert_eq!(
+            (first.first_seq, last.last_seq, first.first_put_seq),
+            (added.first_seq, added.last_seq, added.first_put_seq)
+        );
+        assert!(removed
+            .windows(2)
+            .all(|w| w[0].last_seq + 1 == w[1].first_seq));
+        let files = removed.iter().map(|r| r.fields.len() as u64).sum::<u64>();
+        assert!(*rows >= files, "{rows} rows over {files} files");
+        for &f in &added.fields {
+            let len = std::fs::metadata(h.root.join(added.field_path(f)))
+                .unwrap()
+                .len();
+            assert!(len <= 2048, "field {f}: {len} bytes");
+        }
+    }
+    let pin = shard.pin();
+    let m = pin.manifest();
+    assert!(m.projections.len() < before.len());
+    for c in &m.projections {
+        assert!(
+            (m.segments.iter()).any(|s| s.first_seq <= c.first_seq && c.last_seq <= s.last_seq),
+            "chunk {}..={} spans Segments",
+            c.first_seq,
+            c.last_seq
+        );
+    }
+    assert_eq!(projection_rows(&shard), before_rows, "the same rows");
+    check_projections(&shard);
+    check_projection_rows(&shard);
+    // The inputs' files go once no root lists them.
+    let old: Vec<String> = (before.iter())
+        .filter(|c| !m.projections.contains(c))
+        .flat_map(|c| c.fields.iter().map(|&f| c.field_path(f)))
+        .collect();
+    drop(pin);
+    shard.publish(Default::default()).unwrap();
     shard.publish(Default::default()).unwrap();
     shard.gc().unwrap();
     assert!(old.iter().all(|f| !h.root.join(f).exists()), "{old:?}");
