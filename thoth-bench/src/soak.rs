@@ -20,6 +20,7 @@ use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::derived::metric_names as derived_names;
 use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
 use thoth_engine::fs::Fs;
+use thoth_engine::log::cache::HoldKind;
 use thoth_engine::log::{metric_names, Ack, AppendError, Engine, Revision, Shard, ShardIdentity};
 use thoth_engine::search::metric_names as search_names;
 use thoth_engine::search::{
@@ -27,8 +28,9 @@ use thoth_engine::search::{
     SearchError, Searcher, TextQuery, VectorQuery,
 };
 use thoth_engine::telemetry::{
-    record_pool_budgets, MetricsSnapshot, Telemetry, CACHE_HITS, CACHE_MISSES,
-    SEARCH_TURN_WAIT_SECONDS,
+    record_pool_budgets, MetricsSnapshot, Telemetry, CACHE_HITS, CACHE_MISSES, QUERY_EVICTED,
+    QUERY_HOLDS, QUERY_KIND_BYTES, QUERY_KIND_PEAK, QUERY_OVERSHOOT, QUERY_OVERSHOOT_MAX,
+    QUERY_OVER_BUDGET, SEARCH_TURN_WAIT_SECONDS,
 };
 use thoth_engine::vector::{VectorDefinition, VectorIndex, DRIFT};
 use thoth_engine::visibility::submit_delete_job;
@@ -1597,6 +1599,12 @@ fn csv_header(shards: u32) -> String {
     for (col, _) in SHARD_COLUMNS {
         cols.extend((1..=shards).map(|n| format!("{col}_shard{n}")));
     }
+    for (col, _) in QUERY_COLUMNS {
+        cols.extend(HoldKind::NAMES.map(|k| format!("query_{k}_{col}")));
+    }
+    for k in SEARCH_KINDS {
+        cols.push(format!("search_{k}_p50_s"));
+    }
     cols.join(",")
 }
 
@@ -1638,6 +1646,32 @@ const SHARD_COLUMNS: [(&str, &str); 3] = [
     ),
     ("ingest_capacity_seqs_per_s", metric_names::INGEST_CAPACITY),
 ];
+
+/// The query pool by kind (thoth-ng-ds2.61, ds2.62), after the per-Shard columns so those keep
+/// their places: each column once per [`HoldKind::NAMES`] as `query_skip_tables_bytes`, ...
+/// Bytes now and their peak, then holds, holds over the budget, their overshoot summed and
+/// largest, and the entries the kind's holds evicted, all since the Engine opened.
+const QUERY_COLUMNS: [(&str, &str); 7] = [
+    ("bytes", QUERY_KIND_BYTES),
+    ("peak_bytes", QUERY_KIND_PEAK),
+    ("holds", QUERY_HOLDS),
+    ("over_budget", QUERY_OVER_BUDGET),
+    ("overshoot_bytes", QUERY_OVERSHOOT),
+    ("overshoot_max_bytes", QUERY_OVERSHOOT_MAX),
+    ("evicted_bytes", QUERY_EVICTED),
+];
+
+/// [`QUERY_COLUMNS`] from `snap`.
+fn query_row(snap: &MetricsSnapshot) -> impl Iterator<Item = String> + '_ {
+    QUERY_COLUMNS.into_iter().flat_map(move |(_, name)| {
+        HoldKind::NAMES.into_iter().map(move |k| {
+            let labels = [("kind", k)];
+            let counter = || snap.counter(name, &labels).map(|c| c as f64);
+            let value = snap.gauge(name, &labels).or_else(counter);
+            value.unwrap_or(0.0).to_string()
+        })
+    })
+}
 
 /// [`SHARD_COLUMNS`] from `snap`, for Shards `1..=shards` as `run` opens them.
 fn shard_row(snap: &MetricsSnapshot, shards: u32) -> impl Iterator<Item = String> + '_ {
@@ -2032,6 +2066,10 @@ pub fn run(
         for k in &mut kinds {
             row.push(p99(k).unwrap_or(0.0).to_string());
         }
+        // Sorted by p99: the medians, for the last columns.
+        let p50s = kinds
+            .each_ref()
+            .map(|k| k.get(k.len() / 2).copied().unwrap_or(0.0));
         let [text, vector, hybrid, _filter] = kinds;
         let turn_wait = snap.histogram_since(&last_snap, SEARCH_TURN_WAIT_SECONDS, &[]);
         row.push(turn_wait.map_or(0.0, |h| h.p99).to_string());
@@ -2048,11 +2086,14 @@ pub fn run(
         let (min, max) = versions.fold((u64::MAX, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
         row.extend([min.to_string(), max.to_string()]);
         let per_shard: Vec<String> = shard_row(&snap, c.shards).collect();
+        let by_kind: Vec<String> = query_row(&snap).collect();
         last_snap = snap;
         // The latencies stay in the report until judged: the harness's own memory.
         kept += 8 * (text.capacity() + vector.capacity() + hybrid.capacity()) as u64;
         row.push(report.recall_at_10.map_or(String::new(), |r| r.to_string()));
         row.extend(per_shard);
+        row.extend(by_kind);
+        row.extend(p50s.map(|p| p.to_string()));
         report.samples.push(Sample {
             docs,
             engine_resident,

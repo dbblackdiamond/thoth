@@ -106,6 +106,8 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         "compaction_bytes_in_per_s",
         "cache_block_cache_hit_ratio",
         "cache_lexicon_cache_misses_per_s",
+        "query_skip_tables_peak_bytes",
+        "query_vector_probe_over_budget",
     ] {
         assert!(header.contains(&col), "{col}: {header:?}");
     }
@@ -125,6 +127,15 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         report.recall_at_10.unwrap().to_string()
     );
     assert_eq!(at(&rows[1], "recall_at_10"), "", "only after the run");
+    // After the run no search holds anything: the kinds sum to the pool, all entries.
+    let kinds = ["entries", "filter_matches", "skip_tables", "vector_probe"];
+    let held: Vec<f64> = (kinds.iter())
+        .map(|k| at(last, &format!("query_{k}_bytes")).parse().unwrap())
+        .collect();
+    let pool: f64 = at(last, "pool_query_bytes").parse().unwrap();
+    assert_eq!((held[0], held[1..].iter().sum::<f64>()), (pool, 0.0));
+    let peak = |k: &str| -> f64 { at(last, &format!("query_{k}_peak_bytes")).parse().unwrap() };
+    assert!(peak("skip_tables") > 0.0 && peak("vector_probe") > 0.0);
     assert_eq!(report.samples.len(), rows.len() - 1, "one Sample per tick");
     // Who spent CPU and moved bytes: some tick saw each of these busy.
     let busy = |name: &str| {
@@ -147,6 +158,7 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         "search_vector_p99_s",
         "search_hybrid_p99_s",
         "search_filter_p99_s",
+        "search_vector_p50_s",
     ] {
         assert!(busy(col), "{col} never above zero");
     }

@@ -23,7 +23,7 @@
 //! rerank) is charged to `memory.query_bytes` while it runs, estimated up front (P6, V4).
 use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUERY_SKIPPED};
 use crate::derived::RowsetReader;
-use crate::log::cache::{allocated, HeapBytes, Lru};
+use crate::log::cache::{allocated, HeapBytes, HoldKind, Lru};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
@@ -310,7 +310,7 @@ pub(super) fn search(
         let chunk = allocated(EXACT_CHUNK as usize * size_of::<DocKey>())
             + allocated((k.min(docs) + 1).next_power_of_two() * size_of::<Hit>())
             + allocated(dims * 4);
-        d.caches.exclusions.hold(shares as u64 * chunk)
+        (d.caches.exclusions).hold(HoldKind::VectorExact, shares as u64 * chunk)
     });
     for (i, s) in m.segments.iter().enumerate() {
         if lists[i].is_some() {
@@ -384,7 +384,7 @@ pub(super) fn search(
         let reranked = allocated(n * size_of::<DocKey>())
             + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
             + shares as u64 * 2 * allocated(dims * 4);
-        let _held = d.caches.exclusions.hold(probe.max(reranked));
+        let _held = (d.caches.exclusions).hold(HoldKind::VectorProbe, probe.max(reranked));
         loop {
             // Each round probes only the lists it adds: the `(Segment, list)` pairs, nearest
             // first, dealt round-robin to this thread and the readers, each scoring its share
