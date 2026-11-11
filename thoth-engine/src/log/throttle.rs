@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 /// A throttle starts admitting this percentage of its capacity estimate...
 const START_PERCENT: u32 = 90;
-/// ...and steps down by this much each window its backlog of Seqs did not shrink...
+/// ...and steps down by this much each window, with the lag above the target, its backlog of
+/// Seqs did not shrink...
 const STEP_PERCENT: u32 = 10;
 /// ...to at most this floor.
 const FLOOR_PERCENT: u32 = 20;
@@ -235,8 +236,9 @@ impl Throttle {
     }
 
     /// Engages on `lag` (ms), or on `backlog` (Seqs) predicted to outlast the target, at a
-    /// percentage of the capacity estimate; steps down on `backlog`, which shrinks as soon as the admitted rate is below the derive rate, while the
-    /// lag keeps rising until the Seqs committed at full speed are derived. Below the resume the
+    /// percentage of the capacity estimate; above the target steps down on `backlog`, which
+    /// shrinks as soon as the admitted rate is below the derive rate, while the lag keeps
+    /// rising until the Seqs committed at full speed are derived. Below the resume the
     /// cap rises a window at a time, steps down again at once from where it is if the lag passes
     /// the target meanwhile, and turns off after a window in which no Batch waited for it.
     fn switch(&self, s: &mut State, now: u64, lag: u64, backlog: u64, derive_rate: f64) {
@@ -276,8 +278,10 @@ impl Throttle {
                 s.stage = (now, backlog);
                 s.waited = false;
             } else if !s.rising && window {
-                // Backlog not shrinking: the derive rate dropped, or was overestimated.
-                if backlog >= s.stage.1 {
+                // Backlog not shrinking: the derive rate dropped, or was overestimated. Only
+                // above the target: under it the bursty derive output alone leaves windows
+                // without progress, and stepping on them cost a quarter of ingest (q6s, 21c1d40).
+                if lag > self.target_ms && backlog >= s.stage.1 {
                     s.percent = (s.percent - STEP_PERCENT).max(FLOOR_PERCENT);
                 }
                 s.stage = (now, backlog);
