@@ -173,6 +173,22 @@ pub fn kmeans(
     rng: &mut Rng,
     threads: usize,
 ) -> Vec<f32> {
+    kmeans_until(sample, nlist, iterations, rng, threads, &|| false).expect("never stopped")
+}
+
+/// Rows each assigning thread places between two calls of a training's `stop`.
+const STOP_ROWS: usize = 1024;
+
+/// [`kmeans`], calling `stop` before each round and every [`STOP_ROWS`] rows each thread
+/// assigns: `None` once it returns true (thoth-ng-4lg). Until then the same centroids.
+pub fn kmeans_until(
+    sample: &Rows,
+    nlist: usize,
+    iterations: u32,
+    rng: &mut Rng,
+    threads: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<f32>> {
     let (n, dims) = (sample.len(), sample.dims);
     assert!(n >= nlist && nlist > 0, "{n} rows for {nlist} lists");
     let mut order: Vec<u32> = (0..n as u32).collect();
@@ -189,10 +205,13 @@ pub fn kmeans(
     let mut starts = vec![0u32; nlist + 1];
     let (mut sum, mut row) = (vec![0f64; dims], vec![0f32; dims]);
     for _ in 0..iterations {
+        if stop() {
+            return None;
+        }
         let coarse = Coarse::new(centroids, dims);
-        let moved = assign_rows(sample, &coarse, &mut assign, &mut dist, threads);
+        let moved = assign_rows(sample, &coarse, &mut assign, &mut dist, threads, stop);
         centroids = coarse.into_centroids();
-        if !moved {
+        if !moved? {
             break;
         }
         // Rows by list, ascending within one: a counting sort into `order`.
@@ -233,7 +252,7 @@ pub fn kmeans(
             }
         }
     }
-    centroids
+    Some(centroids)
 }
 
 /// PQ centroids for `m` subspaces, laid out as [`Pq::new`] takes them (per dimension, the
@@ -242,6 +261,18 @@ pub fn kmeans(
 /// sample of fewer than 256 rows trains one centroid per row and repeats the first in the
 /// slots left over, which encoding never picks (the lowest centroid wins a tie).
 pub fn pq(sample: &Rows, m: usize, iterations: u32, rng: &mut Rng, threads: usize) -> Vec<f32> {
+    pq_until(sample, m, iterations, rng, threads, &|| false).expect("never stopped")
+}
+
+/// [`pq`], each subspace's k-means [`kmeans_until`] `stop`: `None` once it stopped one.
+pub fn pq_until(
+    sample: &Rows,
+    m: usize,
+    iterations: u32,
+    rng: &mut Rng,
+    threads: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<f32>> {
     let (n, dims) = (sample.len(), sample.dims);
     let k = n.min(PQ_CENTROIDS);
     let mut out = vec![0f32; PQ_CENTROIDS * dims];
@@ -256,7 +287,7 @@ pub fn pq(sample: &Rows, m: usize, iterations: u32, rng: &mut Rng, threads: usiz
             }
             rows.push(&run);
         }
-        let c = kmeans(&rows, k, iterations, rng, threads);
+        let c = kmeans_until(&rows, k, iterations, rng, threads, stop)?;
         for (t, d) in r.enumerate() {
             for (slot, o) in out[PQ_CENTROIDS * d..][..PQ_CENTROIDS]
                 .iter_mut()
@@ -266,18 +297,19 @@ pub fn pq(sample: &Rows, m: usize, iterations: u32, rng: &mut Rng, threads: usiz
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// Assigns every row to its list and distance on `threads` threads, each over a contiguous
-/// run of rows; true if any row changed list.
+/// run of rows; true if any row changed list, `None` if `stop` did.
 fn assign_rows(
     sample: &Rows,
     coarse: &Coarse,
     assign: &mut [u32],
     dist: &mut [f32],
     threads: usize,
-) -> bool {
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<bool> {
     let chunk = assign.len().div_ceil(threads.max(1)).max(1);
     let nlist = coarse.nlist();
     // PQ's subspaces (16 dims at 1024): every centroid at once, dimension by dimension, so the
@@ -304,6 +336,9 @@ fn assign_rows(
                     let mut sums = vec![0f32; nlist];
                     let mut moved = false;
                     for (j, (a, d)) in assign.iter_mut().zip(dist).enumerate() {
+                        if j % STOP_ROWS == STOP_ROWS - 1 && stop() {
+                            return None;
+                        }
                         sample.row(t * chunk + j, &mut row);
                         let (l, at) = match by_dim {
                             Some(by_dim) => nearest_by_dim(by_dim, &row, &mut sums),
@@ -316,13 +351,13 @@ fn assign_rows(
                         *a = l;
                         *d = at;
                     }
-                    moved
+                    Some(moved)
                 })
             })
             .collect();
         runs.into_iter()
             .map(|r| r.join().expect("a k-means thread panicked"))
-            .fold(false, |a, b| a | b)
+            .try_fold(false, |a, b| Some(a | b?))
     })
 }
 
@@ -511,6 +546,25 @@ mod more_tests {
         let one = train(1);
         assert_eq!(one, train(5));
         assert!(one.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn a_stop_ends_kmeans_inside_an_assignment_and_pq_before_its_next_subspace() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let mut rng = Rng::new(9);
+        let flat: Vec<f32> = (0..4 * STOP_ROWS * 4)
+            .map(|_| rng.below(100) as f32)
+            .collect();
+        let sample = rows(&flat, 4);
+        // False before the first round, true at the first check inside its assignment.
+        let calls = AtomicU32::new(0);
+        let stop = || calls.fetch_add(1, Ordering::Relaxed) >= 1;
+        assert_eq!(
+            kmeans_until(&sample, 8, 5, &mut Rng::new(1), 1, &stop),
+            None
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(pq_until(&sample, 2, 5, &mut Rng::new(1), 2, &|| true), None);
     }
 
     #[test]

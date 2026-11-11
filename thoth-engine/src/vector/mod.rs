@@ -82,6 +82,10 @@ pub enum VectorError {
     /// The trainer waits this long after a failed training before sampling again.
     #[error("the trainer retries in {0:?}, after a failed training")]
     Waiting(std::time::Duration),
+    /// Training stopped, as every Shard it trained for closed: nothing was installed, and it
+    /// is no failure.
+    #[error("training stopped: its Shards closed")]
+    Stopped,
     #[error("training needs {needed} bytes, more than one index-build worker's {budget}")]
     TrainingOverBudget { needed: u64, budget: u64 },
     #[error("a Codebook of {bytes} bytes exceeds memory.ann_cache_bytes ({budget})")]
@@ -461,7 +465,9 @@ impl Definition {
 
     /// Codebook `version` of `nlist` coarse centroids and PQ centroids trained on `sample`'s
     /// training rows, k-means' assignment on this thread plus every core of `cores` free now,
-    /// with the drift baselines measured on its held-out rows (none without any).
+    /// with the drift baselines measured on its held-out rows (none without any). Stops once
+    /// `stop` returns true: it is called before each k-means round and every 1,024 rows a
+    /// thread places.
     fn fit(
         &self,
         cores: &crate::cores::Cores,
@@ -469,6 +475,7 @@ impl Definition {
         nlist: usize,
         sample: Sample,
         rng: &mut kmeans::Rng,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Codebook, VectorError> {
         let (rows, dims) = (&sample.train, self.def.dims as usize);
         let have = rows.len() as u64;
@@ -482,8 +489,10 @@ impl Definition {
         let held = cores.try_take_up_to(max_threads - 1);
         let (threads, iterations) = (held.len() + 1, self.config.vector.kmeans_iterations);
         let subq = PQ_SUBQUANTIZERS.min(dims);
-        let centroids = kmeans::kmeans(rows, nlist, iterations, rng, threads);
-        let pq = kmeans::pq(rows, subq, iterations, rng, threads);
+        let centroids = kmeans::kmeans_until(rows, nlist, iterations, rng, threads, stop)
+            .ok_or(VectorError::Stopped)?;
+        let pq = kmeans::pq_until(rows, subq, iterations, rng, threads, stop)
+            .ok_or(VectorError::Stopped)?;
         drop(held);
         let pq = thoth_format::Pq::new(dims, subq, pq).expect("1 <= m <= dims, 256 × dims");
         let header = FileHeader {
@@ -499,6 +508,9 @@ impl Definition {
         }
         let (mut sums, mut row, mut code) = ([0f64; 2], vec![0f32; dims], Vec::new());
         for i in 0..held_out.len() {
+            if i % 1024 == 1023 && stop() {
+                return Err(VectorError::Stopped);
+            }
             held_out.row(i, &mut row);
             code.clear();
             cb.quantize(&row, &mut code);
@@ -713,7 +725,9 @@ impl VectorIndex {
         // the 1 GiB cap at 20K docs/s (thoth-ng-j7v).
         drop(view);
         let cores = shard.shared().engine.indexing.clone();
-        d.fit(&cores, version, nlist, sample, &mut rng)
+        d.fit(&cores, version, nlist, sample, &mut rng, &|| {
+            d.store.is_closed()
+        })
     }
 
     /// Writes `codebook` into this Shard alone and publishes it as this definition's Codebook.

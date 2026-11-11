@@ -103,7 +103,7 @@ impl Trainer {
 
 /// Maintains every group each `interval` until the Engine drops. It holds no Shard between
 /// passes, and none through k-means (see [`Group::maintain`]), so it never keeps an Engine or
-/// a closed Shard's state alive past a pass.
+/// a closed Shard's state alive past a pass; a k-means whose Shards all closed stops.
 fn background(groups: &Groups, stopped: &mpsc::Receiver<()>, interval: Duration) {
     while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
         let all: Vec<Arc<Group>> = {
@@ -117,6 +117,7 @@ fn background(groups: &Groups, stopped: &mpsc::Receiver<()>, interval: Duration)
                 | Err(
                     VectorError::BackedOff
                     | VectorError::Waiting(_)
+                    | VectorError::Stopped
                     | VectorError::NotEnoughVectors { .. },
                 ) => {}
                 Err(error) => tracing::warn!(%error, "the Codebook trainer failed"),
@@ -337,6 +338,7 @@ impl Group {
         let mut failures = lock(&self.failures);
         *failures = match &trained {
             Ok(_) => (0, None),
+            Err(VectorError::Stopped) => *failures,
             Err(_) => {
                 let n = failures.0 + 1;
                 let base = v.trainer_interval.max(Duration::from_secs(1));
@@ -375,10 +377,13 @@ impl Group {
             let view = SearchView::of(shared, pin, false);
             d.sample_into(shared, &view, want, &mut rng, &mut sample)?;
         }
-        // No Shard is held through k-means: an Engine closing meanwhile closes at once, and
-        // the install below finds its Shards gone.
+        // No Shard is held through k-means: an Engine closing meanwhile closes at once. Once
+        // every Shard sampled closed, k-means stops within each thread's next 1,024 rows, and the pass
+        // gives its share back (thoth-ng-4lg).
+        let stores: Vec<_> = members.iter().map(|(d, _)| Arc::clone(&d.store)).collect();
         drop((members, manifests));
-        let cb = lead.fit(cores, version, nlist, sample, &mut rng)?;
+        let stop = || stores.iter().all(|s| s.is_closed());
+        let cb = lead.fit(cores, version, nlist, sample, &mut rng, &stop)?;
         let members = self.members();
         for (d, shared) in &members {
             d.install_in(shared, cb.clone())?;
