@@ -160,9 +160,9 @@ const MALLOC_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(10
 /// It also pins glibc's mmap and trim thresholds. Left dynamic, each freed mapping of up to
 /// 32 MiB raises them to its size and twice that, and `malloc_trim` never trims a thread arena's
 /// top: every arena whose top a big buffer once reached kept up to 32-64 MiB resident and free
-/// (thoth-ng-165: Projection chunk merges' 8-16 MiB columns cost ~260 MB at 4 Shards). Pinned,
-/// a chunk of 1 MiB or more is mapped and unmapped when freed, and an arena trims its top past
-/// 2 MiB.
+/// (thoth-ng-165: with Projection chunk merges' 8-16 MiB columns, a 4-Shard 10M soak peaked at
+/// 1,532 MB; pinned, 774 MB). Pinned, a chunk of 1 MiB or more is mapped and unmapped when
+/// freed, and an arena trims its top past 2 MiB.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn start_malloc_trimmer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
