@@ -61,6 +61,8 @@ pub(crate) struct EngineInner {
     /// Every Collection's vector definitions on this Engine's Shards: their shared Codebook
     /// versions, drift estimates and background trainer (ADR 0015).
     pub trainer: crate::vector::Trainer,
+    /// Every Shard's ingest throttle shares its capacity estimate through it (ADR-0007).
+    pub backlogged: Arc<super::throttle::Backlogged>,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
     stalled: Mutex<f64>,
     /// Held across a budget rotation: two writers over budget at once would both pick the
@@ -112,6 +114,7 @@ impl Engine {
                 searching: Cores::new(config.cpu.searching_cores(), "searching"),
                 readers: Readers::new(config.cpu.searching_cores()),
                 trainer: crate::vector::Trainer::default(),
+                backlogged: Arc::default(),
                 config,
                 db,
                 open: Mutex::default(),

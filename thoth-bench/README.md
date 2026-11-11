@@ -313,10 +313,11 @@ bytes go, as rates over the tick:
   indexing lag; `ingest_throttled_shards`, how many are throttled; `ingest_throttle_factor_min`,
   the lowest factor among the throttled Shards, a factor being a Shard's cap (Seqs per second it
   admits) over its capacity estimate: 0.2-0.9 while stepping down, above 1 while the cap rises
-  after the lag fell (unbounded), and 1 when no Shard is throttled (until 2026-11-10 the minimum
+  after the lag fell (at most 2), and 1 when no Shard is throttled (until 2026-11-10 the minimum
   also took the unthrottled Shards' 1, so it never showed a factor above 1);
-  `ingest_capacity_seqs_per_s`, the Shards' capacity estimates summed (each its derive rate last
-  measured with its lag at or above `search.freshness_resume`, 0 until measured); and
+  `ingest_capacity_seqs_per_s`, the Shards' capacity estimates summed (each the mean derive rate
+  of the Engine's Shards with a lag at or above `search.freshness_resume`, last measured with its
+  own lag there, 0 until measured); and
   `ingest_throttled_seconds`, their total
   throttled time so far. What the lag waits on: `ingest_coverage_lag_max_s`, the worst Shard's
   lag without the pending Delete jobs (Segments and visibility only); `delete_jobs_pending`, the

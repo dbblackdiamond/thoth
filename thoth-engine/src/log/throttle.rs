@@ -3,11 +3,12 @@
 //! submitted a Delete job not completed yet. Above `search.freshness_target`, or at or above
 //! `search.freshness_resume` with a backlog its capacity estimate would take longer than the
 //! target to clear, the Shard's client appends are rate limited to a cap, a fraction of its
-//! capacity estimate (its derive rate while backlogged), until the lag falls below
-//! `search.freshness_resume`; the cap then rises [`RAMP`]-fold a window until it no longer binds,
-//! and only then does the throttle turn off.
+//! capacity estimate (the mean derive rate of the Engine's backlogged Shards), until the lag
+//! falls below `search.freshness_resume`; the cap then rises [`RAMP`]-fold a window, to at most
+//! [`CEILING`] times the capacity, until it no longer binds, and only then does the throttle
+//! turn off.
 use super::metrics::LogMetrics;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -18,13 +19,44 @@ const START_PERCENT: u32 = 90;
 const STEP_PERCENT: u32 = 10;
 /// ...to at most this floor.
 const FLOOR_PERCENT: u32 = 20;
-/// Once the lag is below the resume the cap rises this many times a window, without bound,
-/// until no Batch waits for it: below the resume the frontier tracks the admitted rate, so a
-/// cap tied to the derive rate then never reached capacity, and switching off from it released
-/// a ~10x burst (q6s, a4f2bca).
+/// Once the lag is below the resume the cap rises this many times a window until no Batch waits
+/// for it: below the resume the frontier tracks the admitted rate, so a cap tied to the derive
+/// rate then never reached capacity, and switching off from it released a ~10x burst (q6s,
+/// a4f2bca)...
 const RAMP: f64 = 1.25;
+/// ...to at most this many times the capacity estimate, which below the resume rises to the
+/// derive rate it keeps up with: a ramp still finds capacity, a window at a time, but a cap
+/// no longer runs to 7x an estimate from the last backlog, which a step-down then takes
+/// 60 windows to undo (2nk, 4 Shards at 40aaab1).
+const CEILING: f64 = 2.0;
 /// A stage's check window, and how far back the derive rate is measured.
 const WINDOW_MS: u64 = 10_000;
+
+/// The derive rates of an Engine's backlogged Shards (lag at or above the resume), by Shard:
+/// they build on the Engine's indexing cores and index-build workers together, so a Shard's
+/// capacity is their mean, and one whose frontier has yet to advance engages on the others'
+/// (2nk: 4 Shards on 3 workers first advanced 22 s apart, two running free until then).
+#[derive(Default)]
+pub(crate) struct Backlogged(Mutex<(u64, HashMap<u64, f64>)>);
+
+impl Backlogged {
+    fn join(&self) -> u64 {
+        let mut b = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        b.0 += 1;
+        b.0
+    }
+
+    /// Records Shard `id`'s derive rate, or that it is not backlogged (`None`), and returns
+    /// the mean rate of the backlogged Shards: 0 if none.
+    fn share(&self, id: u64, rate: Option<f64>) -> f64 {
+        let mut b = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        match rate {
+            Some(rate) => b.1.insert(id, rate),
+            None => b.1.remove(&id),
+        };
+        b.1.values().sum::<f64>() / b.1.len().max(1) as f64
+    }
+}
 
 pub(crate) struct Throttle {
     /// Appends are rate limited: the only thing an unthrottled append reads.
@@ -40,6 +72,15 @@ pub(crate) struct Throttle {
     sample_ms: u64,
     metrics: [::metrics::Gauge; 5],
     throttled_millis: ::metrics::Counter,
+    backlogged: Arc<Backlogged>,
+    /// This Shard's key in `backlogged`.
+    id: u64,
+}
+
+impl Drop for Throttle {
+    fn drop(&mut self) {
+        self.backlogged.share(self.id, None);
+    }
 }
 
 #[derive(Default)]
@@ -56,8 +97,9 @@ struct State {
     refilled_at: u64,
     /// Seqs per millisecond admitted while throttled: the cap.
     rate: f64,
-    /// The derive rate (Seqs per millisecond) last measured with the lag at or above the
-    /// resume. Below it the frontier tracks the admitted rate, which says nothing of capacity.
+    /// The Engine's backlogged Shards' mean derive rate (Seqs per millisecond), last measured
+    /// with the lag at or above the resume. Below it the frontier tracks the admitted rate,
+    /// which says no more of capacity than that it keeps up with that.
     capacity: f64,
     /// The cap in percent of `capacity` while stepping down.
     percent: u32,
@@ -90,7 +132,11 @@ impl Drop for Attached {
 }
 
 impl Throttle {
-    pub fn new(config: &crate::config::EngineConfig, metrics: &LogMetrics) -> Self {
+    pub fn new(
+        config: &crate::config::EngineConfig,
+        metrics: &LogMetrics,
+        backlogged: &Arc<Backlogged>,
+    ) -> Self {
         let ms = |d: std::time::Duration| d.as_millis() as u64;
         metrics.throttle[2].set(1.0);
         Self {
@@ -103,6 +149,8 @@ impl Throttle {
             sample_ms: ms(config.log.maintenance_interval),
             metrics: metrics.throttle.clone(),
             throttled_millis: metrics.throttled_millis.clone(),
+            backlogged: Arc::clone(backlogged),
+            id: backlogged.join(),
         }
     }
 
@@ -152,6 +200,7 @@ impl Throttle {
     /// The writer's when it fails: it updates no more, and the Batches fail at the writer.
     pub fn release(&self) {
         let _s = self.state();
+        self.backlogged.share(self.id, None);
         self.on.store(false, Ordering::Release);
         self.metrics[1].set(0.0);
         self.metrics[2].set(1.0);
@@ -184,7 +233,7 @@ impl Throttle {
             s.advances.clear();
             s.capacity = 0.0;
             self.metrics[3].set(0.0);
-            self.switch(&mut s, now, 0, 0, 0.0);
+            self.switch(&mut s, now, 0, 0, None);
             drop(s);
             if was_on {
                 self.wake.notify_waiters();
@@ -228,7 +277,7 @@ impl Throttle {
         };
         self.metrics[3].set(coverage_lag as f64 / 1000.0);
         let backlog = committed.saturating_sub(settled);
-        self.switch(&mut s, now, lag, backlog, derive_rate);
+        self.switch(&mut s, now, lag, backlog, Some(derive_rate));
         drop(s);
         if was_on {
             self.wake.notify_waiters();
@@ -241,11 +290,14 @@ impl Throttle {
     /// rising until the Seqs committed at full speed are derived. Below the resume the
     /// cap rises a window at a time, steps down again at once from where it is if the lag passes
     /// the target meanwhile, and turns off after a window in which no Batch waited for it.
-    fn switch(&self, s: &mut State, now: u64, lag: u64, backlog: u64, derive_rate: f64) {
-        if lag >= self.resume_ms && derive_rate > 0.0 {
-            s.capacity = derive_rate;
-        }
+    /// `derive_rate` is `None` with no Deriver attached.
+    fn switch(&self, s: &mut State, now: u64, lag: u64, backlog: u64, derive_rate: Option<f64>) {
+        let backlogged = lag >= self.resume_ms;
+        let share = (self.backlogged).share(self.id, derive_rate.filter(|_| backlogged));
         let mut on = self.on.load(Ordering::Acquire);
+        if backlogged && share > 0.0 {
+            s.capacity = share;
+        }
         let window = now >= s.stage.0 + WINDOW_MS;
         if on {
             self.throttled_millis
@@ -253,8 +305,8 @@ impl Throttle {
             s.counted_at = s.counted_at.max(now);
             // Tokens up to now at the cap so far, whatever it becomes.
             s.refill(now);
-            if derive_rate == 0.0 {
-                // No Deriver attached (`update` cleared the advances): nothing to limit to.
+            if derive_rate.is_none() {
+                // No Deriver attached: nothing to limit to.
                 on = false;
             } else if s.rising && lag > self.target_ms {
                 // In points of the capacity measured just now, the lag being above the resume.
@@ -264,7 +316,7 @@ impl Throttle {
                 s.stage = (now, backlog);
             } else if !s.rising && lag < self.resume_ms {
                 s.rising = true;
-                s.rate *= RAMP;
+                s.rate = (s.rate * RAMP).min(CEILING * s.capacity);
                 s.stage = (now, backlog);
                 s.waited = false;
             } else if s.rising && window {
@@ -272,7 +324,9 @@ impl Throttle {
                     // Demand stayed below the cap: turning off releases no burst.
                     on = false;
                 } else if lag < self.resume_ms {
-                    s.rate *= RAMP;
+                    // It kept up with this much: a lower bound, which the ceiling rises with.
+                    s.capacity = s.capacity.max(derive_rate.unwrap_or(0.0));
+                    s.rate = (s.rate * RAMP).min(CEILING * s.capacity);
                 }
                 // Between resume and target the cap holds.
                 s.stage = (now, backlog);
