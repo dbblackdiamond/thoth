@@ -9,6 +9,7 @@
 #
 # Usage, from the repository root: thoth-bench/scripts/soak-profile.sh OUT [DOCS] [EXTRA.yaml]
 # EXTRA.yaml's lines are added to the workload config (e.g. thoth-bench/config/soak-no-reads.yaml).
+# KEEP_DATA=1 keeps OUT/data (out of the tarball), e.g. to reopen it; delete it afterwards.
 # CONFIG=path overrides the engine config (default thoth-bench/config/default.yaml; at 1M DOCS
 # use thoth-bench/config/soak-1m.yaml).
 # OUT must be on the disk to measure (not tmpfs). perf needs kernel.perf_event_paranoid <= 1.
@@ -118,7 +119,7 @@ for f in "$out"/perf-*.data; do
   [ -e "$f" ] && perf script -i "$f" 2>/dev/null | gzip >"${f%.data}.txt.gz"
 done
 gzip -f "$out"/states-*.txt 2>/dev/null
-rm -rf "$out/data"
-tar czf "$out.tgz" --exclude='*.data' -C "$(dirname "$out")" "$(basename "$out")"
+[ -n "${KEEP_DATA:-}" ] || rm -rf "$out/data"
+tar czf "$out.tgz" --exclude='*.data' --exclude="$(basename "$out")/data" -C "$(dirname "$out")" "$(basename "$out")"
 echo "$(date '+%F %T') exit=$status: $out.tgz"
 tail -2 "$out/soak.log"

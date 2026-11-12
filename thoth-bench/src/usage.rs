@@ -289,6 +289,9 @@ pub struct FsIo {
     syncs: [AtomicU64; GROUPS.len()],
     derived_read: [AtomicU64; KINDS.len()],
     derived_written: [AtomicU64; KINDS.len()],
+    /// `Fs::open`s of `.pack` and `.dir` files: misses of the `pack.max_open_packs` handle LRU,
+    /// plus the opens of seals' and compactions' readers.
+    pack_opens: AtomicU64,
 }
 
 thread_local! {
@@ -321,6 +324,10 @@ impl FsIo {
 
     pub fn syncs(&self) -> [u64; GROUPS.len()] {
         self.syncs.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    pub fn pack_opens(&self) -> u64 {
+        self.pack_opens.load(Ordering::Relaxed)
     }
 
     fn add(counters: &[AtomicU64; GROUPS.len()], n: usize) {
@@ -368,6 +375,12 @@ impl Fs for CountingFs {
         Ok(self.wrap(self.inner.create(path)?, path))
     }
     fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("pack" | "dir")
+        ) {
+            self.io.pack_opens.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(self.wrap(self.inner.open(path)?, path))
     }
     fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
