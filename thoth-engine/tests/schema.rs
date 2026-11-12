@@ -461,6 +461,10 @@ fn ingest_refuses_vectors_a_registered_vector_definition_would_skip() {
             "the second of two",
             vec![v(SPARSE, vec![1.0; 2]), v(DENSE, vec![1.0; 5])],
         ),
+        (
+            "the field twice, each fine alone",
+            vec![v(DENSE, vec![1.0; 4]), v(DENSE, vec![0.5; 4])],
+        ),
     ] {
         let r = append(&shard, what, vec![one("ok", vec![]), one("b", vectors)]);
         assert!(
