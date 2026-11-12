@@ -3,7 +3,8 @@
 //! submitted a Delete job not completed yet. Above `search.freshness_target`, or at or above
 //! `search.freshness_resume` with a backlog its capacity estimate would take longer than the
 //! target to clear, the Shard's client appends are rate limited to a cap, a fraction of its
-//! capacity estimate (the mean derive rate of the Engine's backlogged Shards), until the lag
+//! capacity estimate (the mean derive rate of the Engine's backlogged Shards; before any, a
+//! fifth of the rate its backlog was committed at), until the lag
 //! falls below `search.freshness_resume`; the cap then rises [`RAMP`]-fold a window, to at most
 //! [`CEILING`] times the capacity, until it no longer binds, and only then does the throttle
 //! turn off.
@@ -14,8 +15,8 @@ use std::sync::{Arc, Mutex};
 
 /// A throttle starts admitting this percentage of its capacity estimate...
 const START_PERCENT: u32 = 90;
-/// ...and steps down by this much each window, with the lag above the target, its backlog of
-/// Seqs did not shrink...
+/// ...and steps down by this much each window, with the lag above the target, the backlog of
+/// Seqs of the Engine's backlogged Shards did not shrink...
 const STEP_PERCENT: u32 = 10;
 /// ...to at most this floor.
 const FLOOR_PERCENT: u32 = 20;
@@ -35,9 +36,14 @@ const WINDOW_MS: u64 = 10_000;
 /// The derive rates of an Engine's backlogged Shards (lag at or above the resume), by Shard:
 /// they build on the Engine's indexing cores and index-build workers together, so a Shard's
 /// capacity is their mean, and one whose frontier has yet to advance engages on the others'
-/// (2nk: 4 Shards on 3 workers first advanced 22 s apart, two running free until then).
+/// (2nk: 4 Shards on 3 workers first advanced 22 s apart, two running free until then). And
+/// their summed backlog, which a Shard steps down on: one Shard's frontier can go a window
+/// without advancing while the Engine's backlog drains (22r).
 #[derive(Default)]
-pub(crate) struct Backlogged(Mutex<(u64, HashMap<u64, f64>)>);
+pub(crate) struct Backlogged(Mutex<(u64, HashMap<u64, RateAndBacklog>)>);
+
+/// Seqs per millisecond, Seqs.
+type RateAndBacklog = (f64, u64);
 
 impl Backlogged {
     fn join(&self) -> u64 {
@@ -46,15 +52,17 @@ impl Backlogged {
         b.0
     }
 
-    /// Records Shard `id`'s derive rate, or that it is not backlogged (`None`), and returns
-    /// the mean rate of the backlogged Shards: 0 if none.
-    fn share(&self, id: u64, rate: Option<f64>) -> f64 {
+    /// Records Shard `id`'s derive rate and backlog, or that it is not backlogged (`None`), and
+    /// returns the mean rate and the summed backlog of the backlogged Shards: 0 if none.
+    fn share(&self, id: u64, shard: Option<(f64, u64)>) -> (f64, u64) {
         let mut b = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        match rate {
-            Some(rate) => b.1.insert(id, rate),
+        match shard {
+            Some(shard) => b.1.insert(id, shard),
             None => b.1.remove(&id),
         };
-        b.1.values().sum::<f64>() / b.1.len().max(1) as f64
+        let rate: f64 = b.1.values().map(|&(rate, _)| rate).sum();
+        let backlog = b.1.values().map(|&(_, backlog)| backlog).sum();
+        (rate / b.1.len().max(1) as f64, backlog)
     }
 }
 
@@ -107,7 +115,7 @@ struct State {
     rising: bool,
     /// A client Batch found no tokens since the stage started: the cap binds.
     waited: bool,
-    /// When the current stage started, and the backlog of Seqs then.
+    /// When the current stage started, and the Engine's backlog of Seqs then.
     stage: (u64, u64),
     /// Throttled time is counted up to here.
     counted_at: u64,
@@ -293,10 +301,18 @@ impl Throttle {
     /// `derive_rate` is `None` with no Deriver attached.
     fn switch(&self, s: &mut State, now: u64, lag: u64, backlog: u64, derive_rate: Option<f64>) {
         let backlogged = lag >= self.resume_ms;
-        let share = (self.backlogged).share(self.id, derive_rate.filter(|_| backlogged));
+        let shard = derive_rate
+            .filter(|_| backlogged)
+            .map(|rate| (rate, backlog));
+        let (share, engine_backlog) = self.backlogged.share(self.id, shard);
         let mut on = self.on.load(Ordering::Acquire);
         if backlogged && share > 0.0 {
             s.capacity = share;
+        } else if backlogged && s.capacity == 0.0 {
+            // Nothing derived a resume after the oldest Seq: the floor of the rate the backlog
+            // was committed at, rather than running free until the first advance (b08: 28 s at
+            // ~50k docs/s on 4 Shards, a 167 s start-up lag).
+            s.capacity = backlog as f64 / lag as f64 * f64::from(FLOOR_PERCENT) / 100.0;
         }
         let window = now >= s.stage.0 + WINDOW_MS;
         if on {
@@ -313,11 +329,11 @@ impl Throttle {
                 s.rising = false;
                 let percent = (s.rate / s.capacity * 100.0).round() as u32;
                 s.percent = percent.saturating_sub(STEP_PERCENT).max(FLOOR_PERCENT);
-                s.stage = (now, backlog);
+                s.stage = (now, engine_backlog);
             } else if !s.rising && lag < self.resume_ms {
                 s.rising = true;
                 s.rate = (s.rate * RAMP).min(CEILING * s.capacity);
-                s.stage = (now, backlog);
+                s.stage = (now, engine_backlog);
                 s.waited = false;
             } else if s.rising && window {
                 if !s.waited {
@@ -329,16 +345,16 @@ impl Throttle {
                     s.rate = (s.rate * RAMP).min(CEILING * s.capacity);
                 }
                 // Between resume and target the cap holds.
-                s.stage = (now, backlog);
+                s.stage = (now, engine_backlog);
                 s.waited = false;
             } else if !s.rising && window {
                 // Backlog not shrinking: the derive rate dropped, or was overestimated. Only
                 // above the target: under it the bursty derive output alone leaves windows
                 // without progress, and stepping on them cost a quarter of ingest (q6s, 21c1d40).
-                if lag > self.target_ms && backlog >= s.stage.1 {
+                if lag > self.target_ms && engine_backlog >= s.stage.1 {
                     s.percent = (s.percent - STEP_PERCENT).max(FLOOR_PERCENT);
                 }
-                s.stage = (now, backlog);
+                s.stage = (now, engine_backlog);
             }
         } else if s.capacity > 0.0
             && (lag > self.target_ms
@@ -351,13 +367,16 @@ impl Throttle {
             on = true;
             s.rising = false;
             s.percent = START_PERCENT;
-            s.stage = (now, backlog);
+            s.stage = (now, engine_backlog);
             s.tokens = 0.0;
             s.refilled_at = now;
             s.counted_at = now;
         }
         if on && !s.rising {
             s.rate = s.capacity * f64::from(s.percent) / 100.0;
+        } else if on {
+            // The capacity is measured again whenever the lag is at or above the resume.
+            s.rate = s.rate.min(CEILING * s.capacity);
         }
         self.on.store(on, Ordering::Release);
         let [lag_seconds, throttled, factor, _, capacity] = &self.metrics;
