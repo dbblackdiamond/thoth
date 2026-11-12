@@ -168,8 +168,10 @@ impl TopK {
             heap: BinaryHeap::with_capacity(cap + 1),
         }
     }
+    /// Ties with the worst are admitted: `push` then drops the largest `(distance, Id)`, so the
+    /// heap holds the same hits in any order (h5s's byte distances tie often).
     pub fn admits(&self, d: f32) -> bool {
-        self.heap.len() < self.cap || self.heap.peek().is_some_and(|w| d < w.0)
+        self.heap.len() < self.cap || self.heap.peek().is_some_and(|w| d <= w.0)
     }
     pub fn push(&mut self, d: f32, id: Id) {
         self.heap.push(Hit(d, id));
