@@ -115,7 +115,7 @@ pub struct Criteria {
     pub max_slope_fraction: f64,
     /// The median per-tick `get` p99 over the last quarter of the docs ingested may be this
     /// many times that over the second quarter, both counted from the docs at which the data
-    /// dir first outgrew physical RAM (from 0 if it never did).
+    /// dir first outgrew 1.5x physical RAM (else RAM, else from 0).
     pub max_get_p99_growth: f64,
     /// A second-quarter `get` p99 below this many seconds counts as this much, so growth
     /// within sub-millisecond latencies does not fail the gate (thoth-ng-e5h).
@@ -540,12 +540,18 @@ impl Report {
             }
         }
         // Quarters of the docs ingested, not of the ticks: a throttled ingest spends more of
-        // its ticks at small N. Counted from where the data outgrew RAM: gets leaving the page
-        // cache for the disk is a step, not growth with N.
+        // its ticks at small N. Counted from where the data outgrew 1.5x RAM (else RAM, else 0):
+        // gets leaving the page cache for the disk is a ramp, not growth with N, that settles by
+        // then (thoth-ng-8dy: 4 Shards on plexsrv, ~0.07 ms at 1x RAM, ~1 ms at 1.3x, 2 at 1.75x).
         let n = self.samples.iter().map(|s| s.docs).max().unwrap_or(0);
-        let from = (self.samples.iter())
-            .find(|s| self.ram_bytes > 0 && s.data_bytes > self.ram_bytes)
-            .map_or(0, |s| s.docs);
+        let past = |ram: u64| {
+            (self.samples.iter())
+                .find(|s| ram > 0 && s.data_bytes > ram)
+                .map(|s| s.docs)
+        };
+        let from = past(self.ram_bytes * 3 / 2)
+            .or(past(self.ram_bytes))
+            .unwrap_or(0);
         let at = |q: u64| from + (n - from) * q / 4;
         let c = &self.criteria;
         let p99s = |lo: u64, hi: u64| -> Vec<f64> {

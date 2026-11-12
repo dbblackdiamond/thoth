@@ -135,9 +135,10 @@ and `ok`, `FAIL` or `not judged` (e.g. `soak gate: engine resident peak 1,033,27
   included) is at most `criteria.max_get_p99_growth` times that over the second quarter, or
   `criteria.get_p99_floor_s` if that is higher, so growth within sub-millisecond latencies
   passes. Quarters of documents, not of ticks, so a throttled ingest is judged at the same N,
-  counted from the documents at which the data dir first outgrew physical RAM (the CSV's
-  `data_bytes`; from 0 if it never did): gets moving from the page cache to the disk is a step,
-  not growth with N;
+  counted from the documents at which the data dir first outgrew 1.5x physical RAM (the CSV's
+  `data_bytes`; else from where it outgrew RAM, else from 0): gets moving from the page cache to
+  the disk is a ramp that settles by then, not growth with N (thoth-ng-8dy: at 4 Shards on
+  plexsrv get p99 is ~0.07 ms at 1x RAM, ~1 ms at 1.3x, ~2 ms at 1.75x);
 - the p99 of every text, vector and hybrid search over the last quarter of the documents
   ingested (settle ticks included, not counted from the RAM crossing) at most
   `criteria.max_search_{text,vector,hybrid}_p99_s`, whatever the hardware (thoth-ng-xh0);
