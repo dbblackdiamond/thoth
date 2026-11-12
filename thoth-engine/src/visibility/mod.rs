@@ -11,8 +11,9 @@
 //!   Revision is unindexed, nor shows twice once it is.
 //! - A `DeleteByFilter` becomes a pending job; its `DeleteDocKeys` chunks become the job's runs,
 //!   invisible until its `DeleteJobDone` moves them into `V.jobs` in one generation.
-//! - Once runs of a set reach `visibility.consolidate_at_runs`, they merge into its base,
-//!   ahead of the log, so ingest never lets them pile up.
+//! - Once runs of a set, or deferred runs, reach `visibility.consolidate_at_runs`, they merge
+//!   (into the set's base; deferred ones into one, killers kept), ahead of the log, so ingest
+//!   never lets them pile up.
 //! - Between apply steps, once its last job record is applied, it resolves a pending job: the
 //!   filter indexes answer for the Segments up to the job's snapshot cut S, and every Put's
 //!   payload above them (a lagging Deriver, or no filter index at all), so indexing never
@@ -573,6 +574,9 @@ impl VisibilityWorker {
                 return self.consolidate(shared, v, jobs);
             }
         }
+        if m.visibility.deferred.len() >= limit {
+            return self.consolidate_deferred(shared, &m.visibility, coverage);
+        }
         if committed > from {
             // Under steady ingest the log is never all consumed: a pending job resolves
             // between apply steps, else every job waits for ingest to stop (ADR-0007).
@@ -832,6 +836,54 @@ impl VisibilityWorker {
         }
         set.base = Some(run);
         set.runs.clear();
+        self.files.fs.crash_point("visibility.consolidated")?;
+        staging.commit()?;
+        shared.publish(ManifestDelta {
+            visibility: Some(v),
+            ..Default::default()
+        })?;
+        drop(staging);
+        Ok(VisibilityStep::Consolidated)
+    }
+
+    /// Merges the deferred runs into one, killers kept: the entries `coverage` reaches move
+    /// into `direct`, as an activation moves whole runs, and the rest stay deferred. Search
+    /// counts each entry by its own killer wherever it sits, so nothing it sees changes.
+    fn consolidate_deferred(
+        &mut self,
+        shared: &Shared,
+        base: &VisibilityState,
+        coverage: u64,
+    ) -> Result<VisibilityStep, VisibilityError> {
+        let mut v = base.clone();
+        v.generation += 1;
+        let runs = Runs {
+            fs: &*self.files.fs,
+            root: &self.files.root,
+            header: self.header,
+        };
+        // shortcut: held whole, about the upserts the Segments have not covered yet (the
+        // throttle bounds that lag); a k-way merge of entries if that ever grows large.
+        let mut entries = Vec::new();
+        for d in &v.deferred {
+            runs.entries(&d.run, d.run.first, d.run.last, |s, k| entries.push((s, k)))?;
+        }
+        // A Revision in two runs counts from its earliest killer, as a search sees it.
+        entries.sort_unstable();
+        entries.dedup_by_key(|e| e.0);
+        let (active, waiting): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|e| e.1 <= coverage);
+        let mut staging = self.staging(shared);
+        v.deferred.clear();
+        if !active.is_empty() {
+            let run = self.write_entries(&mut staging, active, true)?;
+            v.direct.runs.push(run);
+        }
+        if let Some(activate_at) = waiting.iter().map(|e| e.1).max() {
+            let run = self.write_entries(&mut staging, waiting, true)?;
+            v.deferred
+                .push(crate::manifest::DeferredRun { run, activate_at });
+        }
         self.files.fs.crash_point("visibility.consolidated")?;
         staging.commit()?;
         shared.publish(ManifestDelta {
