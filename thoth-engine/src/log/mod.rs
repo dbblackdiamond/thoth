@@ -128,7 +128,7 @@ pub enum AppendError {
     #[error("BatchStart and BatchCommit are framing written by the log, not mutations")]
     NotAMutation,
     /// An inline vector that a registered vector definition of its field refuses (ds2.9):
-    /// other dimensions, or a value that is not finite.
+    /// its field twice in one Put, other rows or dimensions, or a value that is not finite.
     #[error("vector of field {field_id} refused: {reason}")]
     InvalidVector { field_id: u16, reason: String },
     /// Every Batch needs an Op id, so a retry can be recognised.
@@ -547,13 +547,21 @@ fn prepare(
             validate_payload(&p.payload).map_err(AppendError::Refused)?;
         }
     }
-    // A vector the field's registered definitions would skip never commits.
+    // A vector the field's registered definitions would skip is refused (SC7).
     let mut refused = None;
     'puts: for m in mutations.iter().filter(|_| !vector_rules.is_empty()) {
         if let RecordBody::Put(p) = m {
             for v in &p.vectors {
                 for (_, dims, rows) in vector_rules.iter().filter(|(f, ..)| *f == v.field_id) {
-                    let reason = if !rows.contains(&(v.rows() as u32)) {
+                    let reason = if p
+                        .vectors
+                        .iter()
+                        .filter(|w| w.field_id == v.field_id)
+                        .count()
+                        > 1
+                    {
+                        "the field twice in one Put".into()
+                    } else if !rows.contains(&(v.rows() as u32)) {
                         format!("{} rows, not {}..={}", v.rows(), rows.start(), rows.end())
                     } else if v.dims() != *dims as usize {
                         format!("{} dimensions, not {dims}", v.dims())

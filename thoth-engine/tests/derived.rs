@@ -984,6 +984,51 @@ mod review {
         }
     }
 
+    /// Stale wherever it has no entry: rebuilt (backfilled) on every Segment built before it.
+    struct Late(Shared);
+
+    impl SegmentIndexBuilder for Late {
+        fn definition_id(&self) -> u64 {
+            self.0.definition_id()
+        }
+
+        fn begin(
+            &self,
+            segment: &thoth_engine::derived::SegmentBuild,
+        ) -> Result<
+            Box<dyn thoth_engine::derived::SegmentIndexBuild>,
+            thoth_engine::derived::IndexBuildError,
+        > {
+            self.0.begin(segment)
+        }
+
+        fn is_stale(&self, index: Option<&thoth_engine::manifest::SegmentIndex>) -> bool {
+            index.is_none()
+        }
+    }
+
+    #[test]
+    fn a_rebuild_gets_the_whole_build_share_however_many_definitions_are_live() {
+        let h = harness_with(derived_config(64));
+        let shard = h.open_real();
+        ingest(&h, &shard, &upserting_batches(10));
+        let others: Vec<Arc<dyn SegmentIndexBuilder>> = (1..=3)
+            .map(|id| Arc::new(Shared(RecordingBuilder::new(id))) as _)
+            .collect();
+        until_idle(&mut deriver(&h, &shard, others.clone()));
+        let late = RecordingBuilder::new(9);
+        let mut all = others;
+        all.push(Arc::new(Late(Shared(late.clone()))));
+        let steps = until_idle(&mut deriver(&h, &shard, all));
+        assert!(steps.iter().all(|s| matches!(s, Step::Refreshed { .. })));
+        let builds = late.builds.lock().unwrap();
+        assert!(!builds.is_empty());
+        // From the Packs, as a merge, but not split four ways.
+        let whole =
+            h.config.memory.index_build_worker_bytes - 27 * h.config.pack.block_target_max_bytes;
+        assert!(builds.iter().all(|x| x.memory_bytes == whole), "{builds:?}");
+    }
+
     #[test]
     fn derived_gauges_carry_the_shard_label_and_report_the_published_state() {
         let h = harness_with(derived_config(2));

@@ -601,6 +601,13 @@ impl Deriver {
         self.fed = (bytes, queue);
     }
 
+    /// The definitions it holds a builder it made for.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn made_definitions(&self) -> Vec<u64> {
+        self.made.keys().copied().collect()
+    }
+
     /// Merges rebuild every definition from the Packs, as a definition that cannot merge its
     /// files is rebuilt: for tests that a merge of files writes what a rebuild writes.
     #[cfg(any(test, feature = "test-util"))]
@@ -1174,8 +1181,8 @@ impl Deriver {
     /// The worker's reservation less its own buffers: the Rowset write buffer, one block's
     /// compressed and raw copies (oversized blocks aside) and the batches fed to builds on
     /// threads of their own (`feed`), plus, building from a Pack, the Projection chunk and its
-    /// encoding; split equally among the builders, which run together.
-    fn builder_memory(&self, projecting: bool) -> u64 {
+    /// encoding; split equally among the `builders` that run together.
+    fn builder_memory(&self, projecting: bool, builders: usize) -> u64 {
         let c = &self.config;
         let own = (3 + FED_BATCHES * FED_BATCH_BLOCKS) * c.pack.block_target_max_bytes
             + if projecting {
@@ -1187,7 +1194,7 @@ impl Deriver {
             .memory
             .index_build_worker_bytes
             .saturating_mul(self.build_shares);
-        shares.saturating_sub(own) / self.builders.len().max(1) as u64
+        shares.saturating_sub(own) / builders.max(1) as u64
     }
 
     fn take_id(&mut self) -> u64 {
@@ -1332,7 +1339,7 @@ impl Deriver {
             first_seq: first,
             last_seq: last,
             tier: 0,
-            memory_bytes: self.builder_memory(true),
+            memory_bytes: self.builder_memory(true, self.builders.len()),
         };
         let mut staging = self.staging(shared);
         let mut rowset = RowsetFile::create(
@@ -1449,7 +1456,7 @@ impl Deriver {
             first_seq: first,
             last_seq: last,
             tier: if cross_tier { top } else { top + 1 },
-            memory_bytes: self.builder_memory(false),
+            memory_bytes: self.builder_memory(false, self.builders.len()),
         };
         let mut staging = self.staging(shared);
         let mut rowset = RowsetFile::create(
@@ -1619,7 +1626,8 @@ impl Deriver {
             first_seq: s.first_seq,
             last_seq: s.last_seq,
             tier: s.tier,
-            memory_bytes: self.builder_memory(matches!(input, BuildInput::Field(_))),
+            // Its one builder runs alone.
+            memory_bytes: self.builder_memory(matches!(input, BuildInput::Field(_)), 1),
         };
         let definition_id = b.definition_id();
         let mut one = Build {
