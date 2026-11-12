@@ -32,7 +32,7 @@
 use crate::coarse::Coarse;
 use crate::codec::{check_crc, check_magic, Reader};
 use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS, MAX_VECTOR_ROWS};
-use crate::pq::{adc, Pq, TableRow, Term, PQ_CENTROIDS};
+use crate::pq::{Pq, QTable, Term, PQ_CENTROIDS};
 use crate::projection::behind_crc;
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
@@ -166,14 +166,14 @@ enum Codes {
 }
 
 /// A query prepared for one Codebook's codes ([`Codebook::prepare`]): the query itself for
-/// SQ8, its ADC table for PQ.
+/// SQ8, its ADC table in bytes for PQ ([`QTable`]).
 #[derive(Debug, Clone)]
 pub struct PreparedQuery(Prepared);
 
 #[derive(Debug, Clone)]
 enum Prepared {
     Sq8(Vec<f32>),
-    Pq(Vec<TableRow>),
+    Pq(QTable),
 }
 
 const CODEBOOK_FIXED: usize = 2 + 1 + 1 + 4 + 8 + 4 + 4;
@@ -426,28 +426,28 @@ impl Codebook {
     }
 
     /// A prepared query `q` (the definition's dims) made ready to score this Codebook's codes:
-    /// for PQ, its ADC table, built once per query (inner products for inner product and
-    /// cosine, squared L2 distances for L2).
+    /// for PQ, its ADC table in bytes ([`QTable`]), built once per query (inner products for
+    /// inner product and cosine, squared L2 distances for L2).
     pub fn prepare(&self, q: &[f32]) -> PreparedQuery {
         PreparedQuery(match &self.codes {
             Codes::Sq8 { .. } => Prepared::Sq8(q.to_vec()),
-            Codes::Pq(pq) => Prepared::Pq(pq.table(
+            Codes::Pq(pq) => Prepared::Pq(QTable::new(&pq.table(
                 q,
                 match self.metric {
                     Metric::L2 => Term::L2,
                     Metric::InnerProduct | Metric::Cosine => Term::Dot,
                 },
-            )),
+            ))),
         })
     }
 
     /// The metric's distance from the query `p` was prepared from (by this Codebook) to the
-    /// vector `code` stands for.
+    /// vector `code` stands for; for PQ, within [`QTable::max_error`] of the f32 ADC.
     pub fn prepared_distance(&self, p: &PreparedQuery, code: &[u8]) -> f32 {
         match (&p.0, self.metric) {
-            (Prepared::Pq(t), Metric::L2) => adc(t, code),
-            (Prepared::Pq(t), Metric::InnerProduct) => -adc(t, code) + 0.0,
-            (Prepared::Pq(t), Metric::Cosine) => 1.0 - adc(t, code),
+            (Prepared::Pq(t), Metric::L2) => t.distance(code),
+            (Prepared::Pq(t), Metric::InnerProduct) => -t.distance(code) + 0.0,
+            (Prepared::Pq(t), Metric::Cosine) => 1.0 - t.distance(code),
             (Prepared::Sq8(q), Metric::L2) => self.code_sum(q, code, |x, y| (x - y) * (x - y)),
             (Prepared::Sq8(q), Metric::InnerProduct) => -self.code_sum(q, code, |x, y| x * y) + 0.0,
             (Prepared::Sq8(q), Metric::Cosine) => 1.0 - self.code_sum(q, code, |x, y| x * y),

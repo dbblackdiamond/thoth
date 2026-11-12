@@ -53,7 +53,7 @@ pub use postings::{
     encode_postings, tail_len, tail_read_len, Posting, PostingsWriter, SkipEntry, Tier, MAX_TIERS,
     SKIP_ENTRY_LEN,
 };
-pub use pq::{adc, Pq, Term, PQ_CENTROIDS};
+pub use pq::{adc, Pq, QTable, Term, PQ_CENTROIDS};
 pub use projection::{
     FieldIndex, FieldProjection, FieldRow, Projected, ProjectedValue, TAG_F32_LE_ARRAY,
 };
