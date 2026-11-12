@@ -353,9 +353,18 @@ impl Shared {
     /// moves forward: a publisher that lost a race with a newer one (a seal, a Segment build)
     /// leaves the newer pin in place, so any thread may publish without racing a seal.
     pub(crate) fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
+        let new_generation = delta.visibility.is_some();
         let manifest = self.manifests.publish(delta)?;
         let pin = self.manifests.pin().expect("a manifest was just published");
         drop(self.advance_view(pin, None));
+        if new_generation {
+            // Drop the sets of runs the generation no longer lists (VG6, thoth-ng-cnny): views
+            // pinned before hold theirs by Arc, or read the still-pinned file again.
+            let live: std::collections::HashSet<u64> =
+                manifest.visibility.files().map(|r| r.run_id).collect();
+            let tag = self.cache_tag;
+            (self.engine.caches.exclusions).retain(|k| k.0 != tag || live.contains(&k.1));
+        }
         Ok(manifest)
     }
 
@@ -1030,6 +1039,20 @@ impl Shard {
 
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.shared
+    }
+
+    /// run_ids of this Shard's visibility runs the Engine's exclusion cache holds.
+    #[doc(hidden)]
+    pub fn cached_exclusion_runs(&self) -> Vec<u64> {
+        let (mut ids, tag) = (Vec::new(), self.shared.cache_tag);
+        // A visit through retain, keeping everything: the Lru exposes no key iterator.
+        (self.shared.engine.caches.exclusions).retain(|k| {
+            if k.0 == tag {
+                ids.push(k.1);
+            }
+            true
+        });
+        ids
     }
 
     /// Id of the manifest the readers' view pins.
