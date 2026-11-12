@@ -310,8 +310,10 @@ pub struct ProjectionConfig {
     /// How long a worker waits when the index-build pool has no room, or after a failure.
     #[serde(with = "humantime_serde")]
     pub backoff_interval: Duration,
-    /// A positioned row read fetches and checks whole granules of this many bytes: the cached
-    /// index of a Projection keeps one CRC32C per granule.
+    /// Granule of the field Projection files written from now on: each stores a CRC32C of
+    /// every this many bytes of its columns, and a positioned row read fetches and checks
+    /// whole granules. Readers use each file's own granule, so changing it never affects
+    /// files already written.
     pub read_granule_bytes: u32,
 }
 

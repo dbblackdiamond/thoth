@@ -1,6 +1,8 @@
-//! Positioned row reads of Projections (ds2.27): the first read of a file verifies it whole and
-//! caches its index in the Engine's budgeted Projection cache; later reads fetch only the
-//! granules holding the row, and a file changed on disk since is refused, never misread.
+//! Positioned row reads of Projections (ds2.27, ds2.40): the first read of a file reads its
+//! header and meta (fixed fields, presence bitmap, granule CRCs, under the meta's CRC) and
+//! caches the index in the Engine's budgeted Projection cache; every read fetches only the
+//! granules holding the row, each checked against its CRC, so a damaged file is refused, never
+//! misread.
 mod common;
 use ciborium::Value;
 use common::derived::*;
@@ -20,6 +22,23 @@ fn config() -> EngineConfig {
     c.projection.read_granule_bytes = GRANULE;
     c.validate().unwrap();
     c
+}
+
+/// Bytes a Projection's index is read from: the file header, the meta and its CRC.
+fn meta_len(bytes: &[u8]) -> u64 {
+    let word = |at: usize| {
+        u64::from(u32::from_le_bytes(
+            bytes[64 + at..68 + at].try_into().unwrap(),
+        ))
+    };
+    let columns = 5 * (word(20) + word(24)) + word(28);
+    104 + word(32) + 4 * columns.div_ceil(word(36)) + 4
+}
+
+/// Five column reads (kind, row ends, types, value ends, data), each at most one granule past
+/// what it needs on either side, for a row of `text` data bytes.
+fn row_bound(text: u64) -> u64 {
+    5 * 2 * u64::from(GRANULE) + text
 }
 
 /// `n` Puts, one per Batch: field 0 an integer, field 1 a long text, and a 4-dim vector.
@@ -81,20 +100,26 @@ fn a_cached_index_reads_each_row_without_reading_the_whole_file() {
     let before = read();
     let whole = files.field(&chunk, 1).unwrap().unwrap();
     assert_eq!(read() - before, len);
-    // The first row read verifies the whole file; each later one reads only its granules.
+    let meta = meta_len(&std::fs::read(&path).unwrap());
+    // The first row read (a cold miss) reads the header, the meta and the row's granules, not
+    // the whole file; each later one reads only its granules.
     let before = read();
-    files.field_row(&chunk, 1, seqs[0]).unwrap().unwrap();
-    assert!(read() - before >= len);
+    let row = files.field_row(&chunk, 1, seqs[0]).unwrap().unwrap();
+    let text = format!("{:?}", row.get()).len() as u64;
+    let cold = read() - before;
+    eprintln!("one cold miss: {cold} bytes of a {len}-byte file (meta {meta})");
+    assert!(
+        meta < cold && cold <= meta + row_bound(text),
+        "{cold} bytes"
+    );
+    assert!(cold < len / 2, "{cold} bytes of {len}");
     for &seq in &seqs[1..] {
         let before = read();
         let row = files.field_row(&chunk, 1, seq).unwrap().unwrap();
         assert_eq!(Some(row.get()), whole.get(seq));
         let text = format!("{:?}", row.get()).len() as u64;
-        // Five column reads (kind, row ends, types, value ends, data), each at most one
-        // granule past what it needs on either side.
-        let bound = 5 * 2 * u64::from(GRANULE) + text;
         assert!(
-            read() - before <= bound,
+            read() - before <= row_bound(text),
             "{} bytes for one row",
             read() - before
         );
@@ -153,9 +178,11 @@ fn a_projection_changed_on_disk_after_its_index_was_cached_fails_as_corrupt() {
         }
     }
     assert!(refused > 0, "the changed row was read");
-    // A refusal drops the index: the next read verifies the file again, which refuses it.
+    // A refusal drops the index: the next read loads the intact meta again, and the changed
+    // row's granule still fails its CRC.
+    let last = *seqs.last().unwrap();
     assert!(matches!(
-        files.field_row(&chunk, 1, seqs[0]),
+        files.field_row(&chunk, 1, last),
         Err(DerivedError::Corrupt { .. })
     ));
     // A file of another length than its cached index is refused.
@@ -240,7 +267,7 @@ fn a_failed_read_fails_the_row_and_keeps_the_index() {
 }
 
 #[test]
-fn a_corrupt_header_or_bitmap_on_disk_fails_the_first_read_and_caches_nothing() {
+fn damage_in_each_region_on_disk_fails_the_first_read_and_caches_nothing() {
     let h = harness_with(config());
     let telemetry = Telemetry::new();
     let shard = telemetry.in_scope(|| h.open_real());
@@ -258,16 +285,28 @@ fn a_corrupt_header_or_bitmap_on_disk_fails_the_first_read_and_caches_nothing() 
     };
     let path = h.root.join(chunk.field_path(1));
     let good = std::fs::read(&path).unwrap();
-    // The file header's magic, then the presence bitmap just past the fixed body fields.
-    for at in [0, thoth_format::FileHeader::LEN + 36 + 1] {
+    let present_len = u32::from_le_bytes(good[64 + 32..68 + 32].try_into().unwrap()) as usize;
+    let meta = meta_len(&good) as usize;
+    let last = *seqs.last().unwrap();
+    // A byte of each region: read by the index (the file header's magic, a fixed meta field,
+    // the presence bitmap, the granule CRC table, the meta CRC), or the last row's data, the
+    // file's last byte, in a column granule.
+    for (what, at, seq) in [
+        ("file header", 0, seqs[0]),
+        ("fixed meta", 64 + 4, seqs[0]),
+        ("presence bitmap", 104 + 1, seqs[0]),
+        ("granule CRCs", 104 + present_len + 1, seqs[0]),
+        ("meta CRC", meta - 1, seqs[0]),
+        ("a column granule", good.len() - 1, last),
+    ] {
         let mut bad = good.clone();
         bad[at] ^= 0x10;
         std::fs::write(&path, &bad).unwrap();
-        match files.field_row(&chunk, 1, seqs[0]) {
+        match files.field_row(&chunk, 1, seq) {
             Err(DerivedError::Corrupt { path: p, .. }) => assert_eq!(p, path),
-            other => panic!("byte {at}: {other:?}"),
+            other => panic!("{what}: {other:?}"),
         }
-        assert_eq!(cached(), 0, "byte {at}: a refused file was cached");
+        assert_eq!(cached(), 0, "{what}: a refused file was cached");
     }
     std::fs::write(&path, &good).unwrap();
     assert!(files.field_row(&chunk, 1, seqs[0]).unwrap().is_some());
@@ -291,7 +330,7 @@ fn an_index_over_the_whole_budget_is_served_but_never_cached_and_charges_only_it
         .unwrap();
     let whole = files.field(&chunk, 1).unwrap().unwrap();
     let path = h.root.join(chunk.field_path(1));
-    let len = std::fs::metadata(&path).unwrap().len();
+    let meta = meta_len(&std::fs::read(&path).unwrap());
     let pools = || {
         let snap = telemetry.snapshot();
         Pool::ALL.map(|p| snap.pool_bytes(p))
@@ -302,7 +341,7 @@ fn an_index_over_the_whole_budget_is_served_but_never_cached_and_charges_only_it
         let row = files.field_row(&chunk, 1, seq).unwrap().unwrap();
         assert_eq!(Some(row.get()), whole.get(seq));
         assert!(
-            fs.bytes_read(&path) - read >= len,
+            fs.bytes_read(&path) - read > meta,
             "served from a cache it does not fit"
         );
     }
@@ -393,8 +432,8 @@ fn a_row_read_racing_the_gc_of_its_chunk_returns_the_verified_row_or_fails_clean
     }
 }
 
-/// A cold miss reads and verifies the whole file (the format has one CRC over the whole body,
-/// so nothing less can be verified); concurrent misses of one file share that load.
+/// A cold miss reads the file header and meta, never the whole file; concurrent misses of one
+/// file share that load.
 #[test]
 fn concurrent_misses_of_one_projection_share_one_load() {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -449,12 +488,19 @@ fn concurrent_misses_of_one_projection_share_one_load() {
         "{readers} concurrent cold misses: {read} bytes of a {len}-byte file in {:?}",
         t.elapsed()
     );
-    // One load, then each reader's five column reads, each at most a granule past its row on
-    // either side (a text value spans up to 80 bytes here); a second load is `len` more.
-    let rows = readers as u64 * (5 * 2 * u64::from(GRANULE) + 128);
-    assert!(
-        read <= len + rows,
-        "{read} bytes: the misses loaded the file more than once"
+    // Exactly one load of the meta, then each reader's own row read.
+    slow.store(false, Relaxed);
+    let row = |seq| {
+        let before = fs.bytes_read(&p1);
+        files.field_row(&chunk, 1, seq).unwrap().unwrap();
+        fs.bytes_read(&p1) - before
+    };
+    let rows: u64 = (0..readers).map(|i| row(seqs[i % seqs.len()])).sum();
+    let meta = meta_len(&std::fs::read(&p1).unwrap());
+    assert_eq!(
+        read,
+        meta + rows,
+        "the misses loaded the meta more than once"
     );
 }
 
@@ -486,8 +532,9 @@ fn a_short_read_fails_the_row_and_the_shorter_file_is_refused_next() {
     let good = std::fs::read(&path).unwrap();
     let eof = |r: Result<_, DerivedError>| matches!(r, Err(DerivedError::Fs(FsError::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof);
     let corrupt = |r: Result<_, DerivedError>| matches!(r, Err(DerivedError::Corrupt { .. }));
-    // A miss: the file shrinks between its open and the whole-file read.
-    *truncate.lock().unwrap() = Some((path.clone(), good.len() as u64 / 2));
+    // A miss: the file shrinks between its open and the meta read.
+    let header = thoth_format::FileHeader::LEN as u64;
+    *truncate.lock().unwrap() = Some((path.clone(), header + 10));
     assert!(eof(files.field_row(&chunk, 1, seqs[0])));
     assert!(
         corrupt(files.field_row(&chunk, 1, seqs[0])),

@@ -941,6 +941,7 @@ impl Compactor {
                 continue;
             };
             live.last_seq = added.last_seq;
+            live.granule = self.config.projection.read_granule_bytes;
             let encoded = live.encode()?;
             drop(live);
             bytes_after += encoded.len() as u64;
