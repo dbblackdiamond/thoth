@@ -247,6 +247,21 @@ fn reservations_more_often_concurrent_pass_and_one_never_released_fails() {
 }
 
 #[test]
+fn builds_holding_every_share_mid_run_pass_and_a_rising_floor_fails() {
+    // t2rk (4 Shards, 7c4a8dd): idle at times early, both shares held through the middle,
+    // released by the end. The windows' floors rise 0 -> 1000 (517 bytes by their slope alone).
+    let r = index_builds(|t| match t {
+        0..=11 => [0, 500][t as usize % 2],
+        12..=37 => 1000,
+        _ => 0,
+    });
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // A leak under the sawtooth: the floor rises 100 bytes every 10 ticks and ends at 400.
+    let r = index_builds(|t| 100 * (t / 10) + [0, 500][t as usize % 2]);
+    fails_with(&r, "pool index_build grew 388 bytes");
+}
+
+#[test]
 fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
     let mut r = flat();
     for (i, s) in r.samples.iter_mut().enumerate() {
