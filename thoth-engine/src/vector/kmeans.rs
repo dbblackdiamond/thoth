@@ -143,8 +143,8 @@ pub const READ_ROWS: usize = 1024;
 
 /// Bytes training holds: the sample and a read of [`READ_ROWS`] f32 rows; k-means' centroids
 /// and their groups, per row its list, distance and place in the order by list, per list its
-/// start, and each thread's row; then, beside the coarse centroids, the PQ centroids and one
-/// subspace's rows of `sub_dims`.
+/// start, each thread's tile of rows and the update's row; then, beside the coarse
+/// centroids, the PQ centroids and one subspace's rows of `sub_dims`.
 pub fn training_bytes(
     rows: usize,
     dims: usize,
@@ -159,7 +159,8 @@ pub fn training_bytes(
             + 4 * PQ_CENTROIDS * dims
             + rows * 16
             + nlist * 8
-            + (threads + 1) * dims * 12) as u64
+            + threads * TILE_ROWS * dims * 4
+            + dims * 12) as u64
 }
 
 /// Lloyd's k-means over `sample` from `nlist` distinct sample rows, its assignment step on
@@ -178,6 +179,9 @@ pub fn kmeans(
 
 /// Rows each assigning thread places between two calls of a training's `stop`.
 const STOP_ROWS: usize = 1024;
+/// Rows an assigning thread decodes, then places together ([`Coarse::assign_batch`]'s tile;
+/// thoth-ng-opu). [`STOP_ROWS`] is a multiple of it.
+const TILE_ROWS: usize = 64;
 
 /// [`kmeans`], calling `stop` before each round and every [`STOP_ROWS`] rows each thread
 /// assigns: `None` once it returns true (thoth-ng-4lg). Until then the same centroids.
@@ -209,6 +213,7 @@ pub fn kmeans_until(
             return None;
         }
         let coarse = Coarse::new(centroids, dims);
+        coarse.group_on(threads);
         let moved = assign_rows(sample, &coarse, &mut assign, &mut dist, threads, stop);
         centroids = coarse.into_centroids();
         if !moved? {
@@ -332,24 +337,33 @@ fn assign_rows(
             .enumerate()
             .map(|(t, (assign, dist))| {
                 s.spawn(move || {
-                    let mut row = vec![0f32; sample.dims];
-                    let mut sums = vec![0f32; nlist];
+                    let dims = sample.dims;
+                    let mut tile = vec![0f32; TILE_ROWS * dims];
+                    let (mut sums, mut lists) = (vec![0f32; nlist], Vec::new());
                     let mut moved = false;
-                    for (j, (a, d)) in assign.iter_mut().zip(dist).enumerate() {
-                        if j % STOP_ROWS == STOP_ROWS - 1 && stop() {
+                    let tiles = assign.chunks_mut(TILE_ROWS).zip(dist.chunks_mut(TILE_ROWS));
+                    for (b, (assign, dist)) in tiles.enumerate() {
+                        if b > 0 && (b * TILE_ROWS).is_multiple_of(STOP_ROWS) && stop() {
                             return None;
                         }
-                        sample.row(t * chunk + j, &mut row);
-                        let (l, at) = match by_dim {
-                            Some(by_dim) => nearest_by_dim(by_dim, &row, &mut sums),
-                            None => {
-                                let l = coarse.assign(&row, true);
-                                (l, l2_squared(&row, coarse.centroid(l)))
-                            }
-                        };
-                        moved |= *a != l;
-                        *a = l;
-                        *d = at;
+                        let rows = &mut tile[..assign.len() * dims];
+                        for (j, row) in rows.chunks_exact_mut(dims).enumerate() {
+                            sample.row(t * chunk + b * TILE_ROWS + j, row);
+                        }
+                        if by_dim.is_none() {
+                            lists.clear();
+                            coarse.assign_batch(rows, true, &mut lists);
+                        }
+                        let each = assign.iter_mut().zip(dist).zip(rows.chunks_exact(dims));
+                        for (j, ((a, d), row)) in each.enumerate() {
+                            let (l, at) = match by_dim {
+                                Some(by_dim) => nearest_by_dim(by_dim, row, &mut sums),
+                                None => (lists[j], l2_squared(row, coarse.centroid(lists[j]))),
+                            };
+                            moved |= *a != l;
+                            *a = l;
+                            *d = at;
+                        }
                     }
                     Some(moved)
                 })
