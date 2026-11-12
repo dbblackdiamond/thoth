@@ -1188,3 +1188,58 @@ fn adc_sums_one_entry_per_subspace_at_every_length() {
         assert_eq!(adc(&table, &code), want, "m {m}");
     }
 }
+
+/// `score_codes` is `prepared_distance` per code, bit for bit (so search results do not move),
+/// at the specialized `m` and others, for runs of codes that do and do not fill its groups of
+/// four, and it appends to what `out` held.
+#[test]
+fn scoring_a_run_of_codes_is_each_codes_prepared_distance_bit_for_bit() {
+    let mut seed = 1u64;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let f = |x: u32| x as f32 / u32::MAX as f32 * 2.0 - 1.0;
+    let sq8 = sample_codebook();
+    for m in [1, 2, 3, 4, 5, 7, 8, 13, 16, 17, 32, 64, 128] {
+        let dims = m + m % 3;
+        let pq = Pq::new(dims, m, (0..256 * dims).map(|_| f(next())).collect()).unwrap();
+        let q: Vec<f32> = (0..dims).map(|_| f(next())).collect();
+        let codes: Vec<u8> = (0..9 * m).map(|_| next() as u8).collect();
+        for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+            let c = Codebook::new_pq(
+                collection_header(),
+                1,
+                1,
+                dims as u32,
+                vec![0.0; dims],
+                pq.clone(),
+            )
+            .unwrap()
+            .with_metric(metric);
+            let p = c.prepare(&metric.prepare(&q).unwrap());
+            for n in [0, 1, 3, 4, 5, 9] {
+                let mut out = vec![7.0];
+                c.score_codes(&p, codes[..n * m].chunks_exact(m), &mut out);
+                let want: Vec<u32> = std::iter::once(7f32.to_bits())
+                    .chain(
+                        codes[..n * m]
+                            .chunks_exact(m)
+                            .map(|code| c.prepared_distance(&p, code).to_bits()),
+                    )
+                    .collect();
+                let got: Vec<u32> = out.iter().map(|d| d.to_bits()).collect();
+                assert_eq!(got, want, "m {m} {metric:?} n {n}");
+            }
+        }
+        let p = sq8.prepare(&[f(next()), f(next())]);
+        let mut out = Vec::new();
+        sq8.score_codes(&p, codes.chunks_exact(2), &mut out);
+        let want: Vec<f32> = (codes.chunks_exact(2))
+            .map(|c| sq8.prepared_distance(&p, c))
+            .collect();
+        assert_eq!(out, want);
+    }
+}

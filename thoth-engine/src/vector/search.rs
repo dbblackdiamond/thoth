@@ -381,8 +381,10 @@ pub(super) fn search(
             });
         let n = cap.min(docs);
         let pending = allocated(PENDING_PER_CAP * n * size_of::<(f32, usize, u32)>());
+        // Each share's chunk of chosen entries and their distances.
+        let scored = allocated(SCORE_CHUNK * size_of::<usize>()) + allocated(SCORE_CHUNK * 4);
         let probe = (shares as u64 + 1) * allocated((n + 1).next_power_of_two() * size_of::<Hit>())
-            + shares as u64 * (allocated(list.max().unwrap_or(0)) + pending);
+            + shares as u64 * (allocated(list.max().unwrap_or(0)) + pending + scored);
         let reranked = allocated(n * size_of::<DocKey>())
             + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
             + shares as u64 * 2 * allocated(dims * 4);
@@ -847,41 +849,53 @@ fn scan_share(
         vis.offer(heap, Hit(dist, pr.rowset.doc_key(ordinal)?), None)
     };
     let mut buf = Vec::new();
+    // A chunk's entries that pass the filter, and their distances.
+    let (mut chosen, mut dists) = (Vec::new(), Vec::new());
     for &(i, l) in share {
         let pr = probed[i].as_ref().expect("dealt from a Segment with lists");
         let plan = &plans[pr.plan];
         let only = filter.map(|f| &f[i]);
         let multi = pr.lists.dir().footer.entry_shape == EntryShape::Multi;
         let list = pr.lists.list(l, &mut buf)?;
-        for (ordinal, _row, code) in list.entries() {
-            if let Some(f) = only {
-                if !f.contains(ordinal) {
+        for start in (0..list.len()).step_by(SCORE_CHUNK) {
+            chosen.clear();
+            for j in start..list.len().min(start + SCORE_CHUNK) {
+                if let Some(f) = only {
+                    let ordinal = list.entry(j).0;
+                    if !f.contains(ordinal) {
+                        continue;
+                    }
+                    match out.seen.iter_mut().find(|(s, _)| *s == i) {
+                        Some((_, bits)) => {
+                            bits.insert(ordinal);
+                        }
+                        None => out.seen.push((i, RoaringBitmap::from_iter([ordinal]))),
+                    }
+                }
+                chosen.push(j);
+            }
+            dists.clear();
+            let codes = chosen.iter().map(|&j| list.entry(j).2);
+            plan.cb.score_codes(&plan.query, codes, &mut dists);
+            for (&j, &dist) in chosen.iter().zip(&dists) {
+                let ordinal = list.entry(j).0;
+                if !out.heap.may_admit(dist) {
                     continue;
                 }
-                match out.seen.iter_mut().find(|(s, _)| *s == i) {
-                    Some((_, bits)) => {
-                        bits.insert(ordinal);
-                    }
-                    None => out.seen.push((i, RoaringBitmap::from_iter([ordinal]))),
+                if u64::from(ordinal) >= pr.doc_keys {
+                    return Err(corrupt(
+                        pr.lists.path.clone(),
+                        FormatError::Malformed("IVF ordinal beyond its Rowset"),
+                    ));
                 }
-            }
-            let dist = plan.cb.prepared_distance(&plan.query, code);
-            if !out.heap.may_admit(dist) {
-                continue;
-            }
-            if u64::from(ordinal) >= pr.doc_keys {
-                return Err(corrupt(
-                    pr.lists.path.clone(),
-                    FormatError::Malformed("IVF ordinal beyond its Rowset"),
-                ));
-            }
-            if multi {
-                rows[i].push((ordinal, dist));
-                continue;
-            }
-            pending.push((dist, i, ordinal));
-            if pending.len() >= PENDING_PER_CAP * cap {
-                offer_nearest(&mut pending, &mut out.heap, &mut resolve)?;
+                if multi {
+                    rows[i].push((ordinal, dist));
+                    continue;
+                }
+                pending.push((dist, i, ordinal));
+                if pending.len() >= PENDING_PER_CAP * cap {
+                    offer_nearest(&mut pending, &mut out.heap, &mut resolve)?;
+                }
             }
         }
     }
@@ -897,6 +911,10 @@ fn scan_share(
     out.excluded = vis.excluded;
     Ok(out)
 }
+
+/// Entries a scan scores per [`Codebook::score_codes`] call: a list is scored in chunks so the
+/// share's buffers stay small whatever the list's length.
+const SCORE_CHUNK: usize = 1024;
 
 /// A share's pending candidates (`(distance, Segment index, ordinal)`) at most this many times
 /// its heap's capacity before they are offered.

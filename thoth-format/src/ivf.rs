@@ -32,7 +32,7 @@
 use crate::coarse::Coarse;
 use crate::codec::{check_crc, check_magic, Reader};
 use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS, MAX_VECTOR_ROWS};
-use crate::pq::{adc, Pq, TableRow, Term, PQ_CENTROIDS};
+use crate::pq::{adc, adc_codes, Pq, TableRow, Term, PQ_CENTROIDS};
 use crate::projection::behind_crc;
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
@@ -454,6 +454,22 @@ impl Codebook {
         }
     }
 
+    /// [`Self::prepared_distance`] of each of `codes`, bit for bit, appended to `out`: a scan
+    /// scores a run of codes per call, so the dispatch is paid once and PQ codes interleave.
+    pub fn score_codes<'c>(
+        &self,
+        p: &PreparedQuery,
+        codes: impl Iterator<Item = &'c [u8]>,
+        out: &mut Vec<f32>,
+    ) {
+        match (&p.0, self.metric) {
+            (Prepared::Pq(t), Metric::L2) => adc_codes(t, codes, out, |d| d),
+            (Prepared::Pq(t), Metric::InnerProduct) => adc_codes(t, codes, out, |d| -d + 0.0),
+            (Prepared::Pq(t), Metric::Cosine) => adc_codes(t, codes, out, |d| 1.0 - d),
+            (Prepared::Sq8(_), _) => out.extend(codes.map(|c| self.prepared_distance(p, c))),
+        }
+    }
+
     /// The metric's distance from a prepared query `q` to the vector `code` stands for. Builds
     /// the query's table each call: a scan prepares once ([`Self::prepare`]).
     pub fn code_distance(&self, q: &[f32], code: &[u8]) -> f32 {
@@ -803,11 +819,15 @@ impl<'a> IvfList<'a> {
 
     /// `(ordinal, row, code)` in `(ordinal, row)` order; row 0 in a single-entry list.
     pub fn entries(&self) -> impl Iterator<Item = (u32, u16, &'a [u8])> + 'a {
-        let (shape, at) = (self.shape, self.shape.key_len());
-        self.bytes.chunks_exact(self.entry_len).map(move |e| {
-            let (ordinal, row) = shape.key(e);
-            (ordinal, row, &e[at..])
-        })
+        let list = *self;
+        (0..self.len()).map(move |i| list.entry(i))
+    }
+
+    /// Entry `i` (below [`Self::len`]) as [`Self::entries`] yields it.
+    pub fn entry(&self, i: usize) -> (u32, u16, &'a [u8]) {
+        let e = &self.bytes[i * self.entry_len..][..self.entry_len];
+        let (ordinal, row) = self.shape.key(e);
+        (ordinal, row, &e[self.shape.key_len()..])
     }
 }
 
