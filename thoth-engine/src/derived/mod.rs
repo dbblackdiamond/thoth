@@ -264,9 +264,11 @@ pub struct Deriver {
     rebuild_merges: bool,
     /// Over `segments.max_segments_per_shard` with no run under the Rowset limit: logged once.
     stuck_over_cap: bool,
-    /// The last step failed over a build's share: the next build asks for two (thoth-ng-3uv).
-    wide: bool,
-    /// Worker shares this step's builds split ([`Self::builder_memory`]): 2 on a wide retry.
+    /// Worker shares the next build, merge and refresh ask for (by [`Work::kind`]): one more
+    /// after one failed over its shares, up to the pool, and one again once one succeeds on
+    /// every share asked for (thoth-ng-3uv, thoth-ng-ue6; [`Self::widen`]).
+    wide: [u64; 3],
+    /// Worker shares this step's builds split ([`Self::builder_memory`]): more on a wide retry.
     build_shares: u64,
     /// Has the Shard track its indexing lag for the ingest throttle (ADR-0007).
     _attached: Arc<crate::log::throttle::Attached>,
@@ -283,6 +285,8 @@ struct Merging {
     refresh: bool,
     /// A merge's input tier: another merge starts beside it only below that tier.
     tier: u32,
+    /// Worker shares it holds ([`Deriver::widen`]).
+    shares: u64,
     thread: Option<JoinHandle<Result<Step, DerivedError>>>,
 }
 
@@ -447,7 +451,7 @@ impl Deriver {
             merging: Vec::new(),
             rebuild_merges: false,
             stuck_over_cap: false,
-            wide: false,
+            wide: [1; 3],
             build_shares: 1,
             _attached: Arc::new(shard.attach_deriver()),
         })
@@ -474,8 +478,9 @@ impl Deriver {
             fed: self.fed,
             rebuild_merges: self.rebuild_merges,
             stuck_over_cap: false,
-            wide: false,
-            build_shares: 1,
+            wide: [1; 3],
+            // As many as the step that starts it took (`widen`).
+            build_shares: self.build_shares,
             _attached: Arc::clone(&self._attached),
         }
     }
@@ -502,12 +507,13 @@ impl Deriver {
             segment_id: id,
             inputs: inputs.len(),
         };
+        let wide = self.widen(Work::MERGE, true);
         let merger = self.for_merge();
         let shared = Arc::clone(shared);
         let thread = std::thread::Builder::new()
             .name("thoth-derived".into())
             .spawn(move || {
-                let _held = held;
+                let _held = (held, wide);
                 let _own = shared.engine.indexing.try_take();
                 merger.merge(&shared, pin.manifest(), run, id)
             })
@@ -517,6 +523,7 @@ impl Deriver {
             definitions: self.builders.iter().map(|b| b.definition_id()).collect(),
             refresh: false,
             tier,
+            shares: self.build_shares,
             thread: Some(thread),
         });
         step
@@ -536,12 +543,13 @@ impl Deriver {
     ) -> Step {
         let segment_id = pin.manifest().segments[segment].segment_id;
         let definition_id = self.builders[builder].definition_id();
+        let wide = self.widen(Work::REFRESH, true);
         let refresher = self.for_merge();
         let shared = Arc::clone(shared);
         let thread = std::thread::Builder::new()
             .name("thoth-derived".into())
             .spawn(move || {
-                let _held = held;
+                let _held = (held, wide);
                 let _own = shared.engine.indexing.try_take();
                 refresher.refresh(&shared, pin.manifest(), segment, builder)
             })
@@ -551,6 +559,7 @@ impl Deriver {
             definitions: vec![definition_id],
             refresh: true,
             tier: 0,
+            shares: self.build_shares,
             thread: Some(thread),
         });
         Step::Refreshing {
@@ -570,6 +579,12 @@ impl Deriver {
             };
             match thread.join() {
                 Ok(done) => {
+                    let kind = if g.refresh {
+                        Work::REFRESH
+                    } else {
+                        Work::MERGE
+                    };
+                    self.ended(kind, g.shares, &done);
                     done?;
                     // Cleared only once it succeeds, as inline.
                     self.refresh_failed &= !g.refresh;
@@ -625,14 +640,6 @@ impl Deriver {
     fn step_with(&mut self, reservation: Option<Reservation>) -> Result<Step, DerivedError> {
         self.build_shares = 1;
         let step = self.step_inner(reservation);
-        // Deterministic: the share and the next range are the same, so the retry asks for more.
-        self.wide = match &step {
-            Ok(Step::BackedOff) => self.wide,
-            Err(DerivedError::IndexBuild { error, .. }) => {
-                matches!(error, IndexBuildError::OverBudget { .. })
-            }
-            _ => false,
-        };
         step.map_err(|e| match e {
             DerivedError::Log(LogError::Manifest(ManifestError::Closed))
             | DerivedError::Manifest(ManifestError::Closed) => DerivedError::Closed,
@@ -759,6 +766,7 @@ impl Deriver {
             Work::Refresh(..) => 0,
             _ => self.since_refresh.saturating_add(1),
         };
+        let kind = work.kind();
         let step = match work {
             Work::Build(first, last) => {
                 // Lagging: a thread per free indexing core and worker share, each building up
@@ -767,15 +775,11 @@ impl Deriver {
                 // whether or not a core is free; each other gives its core and share back
                 // between Packs once anyone queues on the pool (`build`).
                 let _own = shared.engine.indexing.try_take();
-                // After a build over its share: one build on a second share, taken as a further
-                // thread's is, only while it is free and nothing queues on the pool (3uv).
-                let wide = (self.wide && self.pool.waiting() == 0)
-                    .then(|| self.pool.try_reserve(worker_bytes))
-                    .flatten();
-                self.build_shares += u64::from(wide.is_some());
+                // After a build over its shares: one build on more (3uv).
+                let wide = self.widen(Work::BUILD, false);
                 let mut shares = Vec::new();
                 while let Some(core) = wide
-                    .is_none()
+                    .is_empty()
                     .then(|| shared.engine.indexing.try_take())
                     .flatten()
                 {
@@ -812,6 +816,7 @@ impl Deriver {
             }
             Work::Merge(run) => {
                 let id = self.take_id();
+                let _wide = self.widen(Work::MERGE, false);
                 self.merge(&shared, m, run, id)
             }
             // Missing lists inline, ahead of the builds and on their cores: beside, each waited
@@ -826,8 +831,10 @@ impl Deriver {
                 // Missing lists on a thread per free indexing core and worker share, as lagging
                 // builds: one at a time, each read its Packs on about one core (thoth-ng-ymv).
                 let _own = shared.engine.indexing.try_take();
+                // After a rebuild over its shares: one rebuild on more, as a build (3uv).
+                let wide = self.widen(Work::REFRESH, false);
                 let mut shares = Vec::new();
-                while lists && shares.len() + 1 < picked.len() {
+                while lists && wide.is_empty() && shares.len() + 1 < picked.len() {
                     let Some(core) = shared.engine.indexing.try_take() else {
                         break;
                     };
@@ -857,11 +864,17 @@ impl Deriver {
                         t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
                     }
                     Ok::<_, DerivedError>(step)
-                })?;
-                self.refresh_failed = false;
-                Ok(step)
+                });
+                drop(wide);
+                self.refresh_failed = step.is_err();
+                step
             }
-        }?;
+        };
+        // A merge or refresh beside the steps ends once it is reaped.
+        if !matches!(step, Ok(Step::Merging { .. } | Step::Refreshing { .. })) {
+            self.ended(kind, self.build_shares, &step);
+        }
+        let step = step?;
         // Report what this step published.
         if let Some(m) = shared.manifests.current() {
             self.metrics.report(&m);
@@ -1195,6 +1208,44 @@ impl Deriver {
             .index_build_worker_bytes
             .saturating_mul(self.build_shares);
         shares.saturating_sub(own) / builders.max(1) as u64
+    }
+
+    /// The further worker shares work of `kind` takes after one failed over its shares, up to
+    /// one fewer than it asks for ([`Self::wide`]): each only while it is free and nothing
+    /// queues on the pool, as a further build thread's, and `beside` the steps only while a
+    /// whole share stays free for them (R5). Its builds split them all ([`Self::build_shares`]).
+    fn widen(&mut self, kind: usize, beside: bool) -> Vec<Reservation> {
+        let share = self.config.memory.index_build_worker_bytes;
+        let mut held = Vec::new();
+        while (held.len() as u64) + 1 < self.wide[kind] && self.pool.waiting() == 0 {
+            let Some(r) = self.pool.try_reserve(share) else {
+                break;
+            };
+            if beside && self.pool.try_reserve(share).is_none() {
+                break;
+            }
+            held.push(r);
+        }
+        self.build_shares = 1 + held.len() as u64;
+        held
+    }
+
+    /// Records how work of `kind` on `shares` worker shares ended. Over its shares, it fails
+    /// the same way every retry (the shares and the work picked next are the same), so the next
+    /// asks for one more, up to the pool; once one succeeds on every share asked for, one again.
+    fn ended(&mut self, kind: usize, shares: u64, done: &Result<Step, DerivedError>) {
+        let wide = &mut self.wide[kind];
+        match done {
+            Err(DerivedError::IndexBuild {
+                error: IndexBuildError::OverBudget { .. },
+                ..
+            }) => {
+                let pool = u64::from(self.config.memory.index_build_workers);
+                *wide = (*wide).max(shares + 1).min(pool.max(1));
+            }
+            Ok(_) if shares >= *wide => *wide = 1,
+            _ => {}
+        }
     }
 
     fn take_id(&mut self) -> u64 {
@@ -1872,6 +1923,21 @@ enum Work {
     Refresh(usize, usize),
 }
 
+impl Work {
+    const BUILD: usize = 0;
+    const MERGE: usize = 1;
+    const REFRESH: usize = 2;
+
+    /// Its index in [`Deriver::wide`].
+    fn kind(&self) -> usize {
+        match self {
+            Work::Build(..) => Self::BUILD,
+            Work::Merge(_) => Self::MERGE,
+            Work::Refresh(..) => Self::REFRESH,
+        }
+    }
+}
+
 /// A Segment built from Packs, its files staged and not yet published.
 struct Built {
     staging: Staging,
@@ -2319,7 +2385,17 @@ impl DerivedWorker {
                             continue;
                         }
                     };
-                    if step.as_ref().is_ok_and(|s| *s != Step::BackedOff) && failures.succeeded() {
+                    // A merge or refresh beside has not succeeded until it is reaped: starting
+                    // one, or idling while one runs, leaves a run of its failures (ue6).
+                    let done = match &step {
+                        Ok(Step::BackedOff | Step::Merging { .. } | Step::Refreshing { .. }) => {
+                            false
+                        }
+                        Ok(Step::Idle) => deriver.merging.is_empty(),
+                        Ok(_) => true,
+                        Err(_) => false,
+                    };
+                    if done && failures.succeeded() {
                         deriver.metrics.stuck.set(0.0);
                         tracing::info!("derived steps succeed again");
                     }
