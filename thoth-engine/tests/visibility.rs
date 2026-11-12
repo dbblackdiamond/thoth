@@ -689,6 +689,46 @@ fn runs_consolidate_while_the_log_is_never_all_consumed() {
     assert_eq!(visible(&s.shard, all.iter().map(|(k, _)| *k)), live);
 }
 
+/// A generation that stops listing a run drops its set from the exclusion cache, so
+/// consolidations during ingest leave no dead sets behind (thoth-ng-cnny: superseded runs held
+/// ~1 GiB of the query pool at 10M), and a view pinned before reloads it if it needs it.
+#[test]
+fn superseded_runs_leave_the_exclusion_cache() {
+    let s = setup();
+    for i in 0..80 {
+        let pk = format!("pk-{}", i % 3);
+        append(&s.shard, &format!("op-{i}"), vec![doc(&pk, "red")]).unwrap();
+        if i == 39 {
+            s.index();
+        }
+    }
+    let mut w = s.worker();
+    let keys: Vec<DocKey> = puts(&s.shard).into_iter().map(|(k, _)| k).collect();
+    let (mut consolidated, mut old) = (0, None);
+    while s.shard.pin().manifest().derived_checkpoints.visibility_seq < s.shard.committed_seq() {
+        consolidated += usize::from(w.step(&s.shard).unwrap() == VisibilityStep::Consolidated);
+        // Each generation's views load its runs.
+        let answer = visible(&s.shard, keys.iter().copied());
+        if old.is_none() && s.shard.pin().manifest().visibility.files().count() > 1 {
+            old = Some((s.shard.search_view(), answer));
+        }
+        let listed: BTreeSet<u64> = (s.shard.pin().manifest().visibility.files())
+            .map(|r| r.run_id)
+            .collect();
+        let dead: Vec<u64> = (s.shard.cached_exclusion_runs().into_iter())
+            .filter(|id| !listed.contains(id))
+            .collect();
+        assert!(dead.is_empty(), "superseded runs {dead:?} still cached");
+    }
+    assert!(consolidated > 1);
+    // The old view's runs left the cache; it reads them again and answers as before.
+    let (view, answer) = old.unwrap();
+    let again: BTreeSet<DocKey> = (keys.iter().copied())
+        .filter(|k| view.is_current(*k).unwrap())
+        .collect();
+    assert_eq!(again, answer);
+}
+
 #[test]
 fn compaction_dropping_dead_puts_keeps_the_generation_and_search_correct() {
     let s = setup();
