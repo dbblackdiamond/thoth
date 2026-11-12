@@ -298,15 +298,15 @@ fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
         s.get_p99 = Some(if s.docs <= 20 { 0.001 } else { 0.003 });
     }
     assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
-    // A step where the data outgrows RAM (past 40 docs) is judged from there: flat after it
-    // passes, growth after it still fails.
+    // A step where the data outgrows RAM (past 40 docs), never 1.5x RAM, is judged from
+    // there: flat after it passes, growth after it still fails.
     for (after, fails) in [(0.003, false), (0.007, true)] {
         let mut r = Report {
             ram_bytes: 400,
             ..flat()
         };
         for s in &mut r.samples {
-            s.data_bytes = 10 * s.docs;
+            s.data_bytes = 3 * s.docs + 280;
             s.get_p99 = Some(if s.docs <= 40 {
                 0.0005
             } else if s.docs <= 70 {
@@ -326,6 +326,40 @@ fn a_get_p99_that_grows_with_n_fails_and_a_noisy_flat_one_passes() {
     let mut r = flat();
     r.samples.iter_mut().for_each(|s| s.get_p99 = None);
     assert!(r.gate_failures().is_empty());
+}
+
+/// A tick a doc up to 100 docs, the data 7 B a doc against 400 B of RAM (1x past 57 docs,
+/// 1.5x past 85, 1.75x at the end), the get p99 cached at 0.07 ms up to the RAM crossing, then
+/// rising on a ramp to 2.4 ms at the end (4 Shards on plexsrv, thoth-ng-8dy) times `extra`.
+fn leaving_the_page_cache(extra: impl Fn(u64) -> f64) -> Report {
+    let mut r = Report {
+        ram_bytes: 400,
+        ..flat()
+    };
+    r.samples = (1..=100)
+        .map(|docs| Sample {
+            docs,
+            data_bytes: 7 * docs,
+            get_p99: Some(
+                extra(docs) * (0.00007 + docs.saturating_sub(57) as f64 * (0.00233 / 43.0)),
+            ),
+            ..r.samples[0].clone()
+        })
+        .collect();
+    r
+}
+
+#[test]
+fn a_ramp_out_of_the_page_cache_passes_and_growth_once_out_of_it_fails() {
+    // Counted from the RAM crossing, the base quarter (~1 ms, floored) sat on the ramp and
+    // 2.1 ms at the end failed; from 1.5x RAM the base is ~2 ms.
+    let r = leaving_the_page_cache(|_| 1.0);
+    assert!(r.gate_failures().is_empty(), "{:?}", r.gate_failures());
+    // Past 1.5x RAM, a p99 that keeps doubling every 5 docs, or that steps up 3x, still fails.
+    let r = leaving_the_page_cache(|d| 2f64.powf(d.saturating_sub(85) as f64 / 5.0));
+    fails_with(&r, "get p99 grew");
+    let r = leaving_the_page_cache(|d| if d > 95 { 3.0 } else { 1.0 });
+    fails_with(&r, "get p99 grew");
 }
 
 #[test]
