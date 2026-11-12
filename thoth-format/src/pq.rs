@@ -145,3 +145,110 @@ pub fn adc(table: &[TableRow], code: &[u8]) -> f32 {
     }
     (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
 }
+
+/// [`adc`] of each of `codes` (each `table.len()` bytes), `post` applied, appended to `out`:
+/// the same sums bit for bit, but the dispatch is paid once per call rather than per code,
+/// common `m` get a loop of known length, and four codes run interleaved so their sixteen
+/// add chains overlap (a code alone has four, so one add per chain latency at best).
+pub fn adc_codes<'c>(
+    table: &[TableRow],
+    codes: impl Iterator<Item = &'c [u8]>,
+    out: &mut Vec<f32>,
+    post: impl Fn(f32) -> f32,
+) {
+    match table.len() {
+        16 => adc_groups(&table[..16], codes, out, post),
+        32 => adc_groups(&table[..32], codes, out, post),
+        64 => adc_groups(&table[..64], codes, out, post),
+        _ => adc_groups(table, codes, out, post),
+    }
+}
+
+#[inline(always)]
+fn adc_groups<'c>(
+    table: &[TableRow],
+    mut codes: impl Iterator<Item = &'c [u8]>,
+    out: &mut Vec<f32>,
+    post: impl Fn(f32) -> f32,
+) {
+    loop {
+        let mut group: [&[u8]; 4] = [&[]; 4];
+        for (k, slot) in group.iter_mut().enumerate() {
+            match codes.next() {
+                Some(c) => *slot = c,
+                None => {
+                    out.extend(group[..k].iter().map(|c| post(adc_lanes([*c], table)[0])));
+                    return;
+                }
+            }
+        }
+        out.extend(adc_lanes(group, table).map(&post));
+    }
+}
+
+/// [`adc`] of `N` codes of `table.len()` bytes at once, each summed in `adc`'s order (lane
+/// `l` takes rows `l`, `l + 4`, ...). Codes are read four bytes at a time and split in
+/// registers: a byte load per lookup made loads the x86 bound.
+#[inline(always)]
+fn adc_lanes<const N: usize>(codes: [&[u8]; N], table: &[TableRow]) -> [f32; N] {
+    let (t4, t_tail) = table.as_chunks::<4>();
+    let n = t4.len();
+    let c4 = codes.map(|c| &c.as_chunks::<4>().0[..n]);
+    let mut acc = [[0f32; 4]; N];
+    for (i, t) in t4.iter().enumerate() {
+        let t = opaque_ref(t);
+        for (a, c) in acc.iter_mut().zip(&c4) {
+            let w = u32::from_le_bytes(c[i]);
+            for (l, a) in a.iter_mut().enumerate() {
+                *a += t[l][(w >> (8 * l)) as u8 as usize];
+                opaque(a);
+            }
+        }
+    }
+    let mut out = [0f32; N];
+    for ((o, a), c) in out.iter_mut().zip(acc).zip(codes) {
+        let tail: f32 = (t_tail.iter().zip(&c[4 * n..]))
+            .map(|(t, &c)| t[c as usize])
+            .sum();
+        *o = (a[0] + a[1]) + (a[2] + a[3]) + tail;
+    }
+    out
+}
+
+/// Hides `x` from the optimizer at no cost (an empty asm block on its register), so LLVM's SLP
+/// vectorizer cannot pack the scalar add chains above into vectors built lane by lane from
+/// scalar loads, which took more instructions per lookup than the scalar adds.
+#[inline(always)]
+fn opaque(x: &mut f32) {
+    // SAFETY: an empty asm block reads and writes nothing but the register it is given.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!(
+            "/* {0} */",
+            inout(xmm_reg) * x,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!(
+            "/* {0:s} */",
+            inout(vreg) * x,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+/// `r`, which the optimizer must hold in one register: so the rows of a block are addressed
+/// from it plus a constant, rather than from a base and a separate induction offset, which
+/// cost x86 an add per lookup (no base + base + index × 4 + offset address exists).
+#[inline(always)]
+#[allow(clippy::pointers_in_nomem_asm_block)] // the block passes the pointer through, unread
+fn opaque_ref<T>(r: &T) -> &T {
+    let mut p = std::ptr::from_ref(r);
+    // SAFETY: an empty asm block returns the pointer it was given.
+    unsafe {
+        std::arch::asm!("/* {0} */", inout(reg) p, options(pure, nomem, nostack, preserves_flags));
+        &*p
+    }
+}
