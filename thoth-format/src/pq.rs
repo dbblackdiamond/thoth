@@ -6,9 +6,8 @@
 //! A query scores codes by asymmetric distance (ADC): [`Pq::table`] computes, once per query,
 //! the query's term against each of the 256 centroids of each subspace, and [`adc`] sums the
 //! `m` entries a code picks. With [`Term::L2`] the sum is the squared L2 distance from the
-//! query to the decoded vector; with [`Term::Dot`] it is their inner product. A scan scores
-//! with the table quantized to bytes ([`QTable`]). Nothing here knows about lists, so any index
-//! can hold PQ codes.
+//! query to the decoded vector; with [`Term::Dot`] it is their inner product. Nothing here
+//! knows about lists, so any index can hold PQ codes.
 //!
 //! Centroids are held dimension by dimension: the 256 centroids' values at dimension `d` are
 //! `centroids[256 d .. 256 (d + 1)]`, so a table (and encoding, which is a table and an
@@ -145,71 +144,4 @@ pub fn adc(table: &[TableRow], code: &[u8]) -> f32 {
         }
     }
     (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
-}
-
-/// A query's ADC table quantized to bytes, as faiss does: each row less its least entry, all
-/// rows at one scale, so a code's distance is `bias + scale × (sum of the bytes it picks)`.
-/// PQ64's f32 table is 64 KiB, more than an x86 L1D (32-48 KiB); this one is 16 KiB
-/// (thoth-ng-h5s). Each entry is off by at most `scale / 2`, so a distance by at most
-/// `m × scale / 2` ([`QTable::max_error`]); the scan only picks candidates for an exact rerank.
-/// Within a query the distance is a monotone function of the integer sum.
-#[derive(Debug, Clone)]
-pub struct QTable {
-    rows: Vec<[u8; PQ_CENTROIDS]>,
-    bias: f32,
-    scale: f32,
-}
-
-impl QTable {
-    pub fn new(table: &[TableRow]) -> Self {
-        let least = |r: &TableRow| r.iter().copied().fold(f32::INFINITY, f32::min);
-        let spread = (table.iter())
-            .map(|r| r.iter().copied().fold(f32::NEG_INFINITY, f32::max) - least(r))
-            .fold(0f32, f32::max);
-        // A table of equal (or non-finite) entries keeps scale 0: every code its bias.
-        let scale = if spread.is_finite() && spread > 0.0 {
-            spread / 255.0
-        } else {
-            0.0
-        };
-        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        let mut bias = 0f32;
-        let rows = (table.iter())
-            .map(|r| {
-                let lo = least(r);
-                bias += lo;
-                // Rounds half up (`round` is a libm call on baseline x86-64); `as` saturates,
-                // and NaN goes to 0.
-                r.map(|t| ((t - lo) * inv + 0.5) as u8)
-            })
-            .collect();
-        Self { rows, bias, scale }
-    }
-
-    /// The most a [`Self::distance`] is off the f32 [`adc`], f32 rounding aside.
-    pub fn max_error(&self) -> f32 {
-        self.rows.len() as f32 * self.scale / 2.0
-    }
-
-    /// [`adc`] of `code`, within [`Self::max_error`].
-    pub fn distance(&self, code: &[u8]) -> f32 {
-        self.bias + self.scale * self.sum(code) as f32
-    }
-
-    /// The sum of the bytes `code` picks. Codes are read 8 at a time, so the loads are nearly
-    /// all table bytes (a Skylake-class x86 issues 2 a cycle); same speed on Apple silicon.
-    fn sum(&self, code: &[u8]) -> u32 {
-        let mut acc = [0u32; 4];
-        let ((tc, t_rest), (cc, c_rest)) = (self.rows.as_chunks::<8>(), code.as_chunks::<8>());
-        let tail: u32 = (t_rest.iter().zip(c_rest))
-            .map(|(t, &c)| u32::from(t[c as usize]))
-            .sum();
-        for (t, c) in tc.iter().zip(cc) {
-            let c = u64::from_le_bytes(*c);
-            for l in 0..8 {
-                acc[l % 4] += u32::from(t[l][(c >> (8 * l)) as u8 as usize]);
-            }
-        }
-        (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
-    }
 }

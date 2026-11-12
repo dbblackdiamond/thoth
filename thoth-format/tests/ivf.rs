@@ -1143,7 +1143,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
     /// A code is the nearest centroid per subspace: no other code decodes nearer, a decoded
     /// code encodes back to itself, and under every metric the ADC distance is the metric's
-    /// distance to the decoded vector, within the byte table's bound ([`QTable::max_error`]).
+    /// distance to the decoded vector.
     #[test]
     fn pq_codes_are_nearest_round_trip_and_adc_equals_brute_force_for_every_metric(
         (pq, v, q) in pq_case(),
@@ -1161,21 +1161,19 @@ proptest! {
         let mut again = Vec::new();
         pq.encode(&back, &mut again);
         prop_assert_eq!(pq.decode(&again), back.clone());
-        let c = Codebook::new_pq(collection_header(), 1, 1, dims as u32, vec![0.0; dims], pq.clone())
+        let c = Codebook::new_pq(collection_header(), 1, 1, dims as u32, vec![0.0; dims], pq)
             .unwrap()
             .with_metric(metric);
         prop_assume!(metric.prepare(&q).is_some());
         let q = metric.prepare(&q).unwrap();
-        let term = if metric == Metric::L2 { Term::L2 } else { Term::Dot };
-        let bound = QTable::new(&pq.table(&q, term)).max_error();
         let exact = metric.distance(&q, &back);
         let prepared = c.prepare(&q);
         for code in [&code[..], &other[..m]] {
             let exact = metric.distance(&q, &c.dequantize(code));
             let got = c.prepared_distance(&prepared, code);
-            prop_assert!((got - exact).abs() <= bound + 1e-4 * (1.0 + exact.abs()), "{} vs {}", got, exact);
+            prop_assert!((got - exact).abs() <= 1e-4 * (1.0 + exact.abs()), "{} vs {}", got, exact);
         }
-        prop_assert!((c.code_distance(&q, &code) - exact).abs() <= bound + 1e-4 * (1.0 + exact.abs()));
+        prop_assert!((c.code_distance(&q, &code) - exact).abs() <= 1e-4 * (1.0 + exact.abs()));
     }
 }
 
@@ -1189,66 +1187,4 @@ fn adc_sums_one_entry_per_subspace_at_every_length() {
         let want: f32 = (0..m).map(|j| (j * 1000 + j * 37 % 256) as f32).sum();
         assert_eq!(adc(&table, &code), want, "m {m}");
     }
-}
-
-/// The byte table's distance is within [`QTable::max_error`] of the f32 ADC, so codes whose
-/// f32 distances differ by more than twice that keep their order, and the top 10 of 2,000
-/// codes are the f32 ADC's but for at most one: a seeded case shaped like PQ64 over 1024 dims.
-#[test]
-fn byte_table_distance_is_within_its_bound_and_keeps_the_f32_order() {
-    let mut x = 1u64;
-    let mut next = || {
-        x = x
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        x >> 33
-    };
-    let mut f = || next() as f32 / (1u64 << 31) as f32 - 0.5;
-    let (dims, m) = (1024, 64);
-    let pq = Pq::new(dims, m, (0..256 * dims).map(|_| f()).collect()).unwrap();
-    let q: Vec<f32> = (0..dims).map(|_| f()).collect();
-    let codes: Vec<Vec<u8>> = (0..2000)
-        .map(|_| (0..m).map(|_| next() as u8).collect())
-        .collect();
-    for term in [Term::L2, Term::Dot] {
-        let table = pq.table(&q, term);
-        let qt = QTable::new(&table);
-        let bound = qt.max_error();
-        let exact: Vec<f32> = codes.iter().map(|c| adc(&table, c)).collect();
-        let got: Vec<f32> = codes.iter().map(|c| qt.distance(c)).collect();
-        let spread = exact.iter().copied().fold(f32::MIN, f32::max)
-            - exact.iter().copied().fold(f32::MAX, f32::min);
-        assert!(
-            bound > 0.0 && bound < 0.05 * spread,
-            "{term:?}: {bound} {spread}"
-        );
-        let slack = |e: f32| bound * 1.0001 + 1e-5 * (1.0 + e.abs());
-        for (e, g) in exact.iter().zip(&got) {
-            assert!((e - g).abs() <= slack(*e), "{term:?}: {g} vs {e}");
-        }
-        for i in 0..codes.len() {
-            for j in 0..codes.len() {
-                if exact[i] + 2.0 * slack(exact[j]) < exact[j] {
-                    assert!(got[i] < got[j], "{term:?}: {i} {j}");
-                }
-            }
-        }
-        let top = |d: &[f32]| {
-            let mut ids: Vec<usize> = (0..d.len()).collect();
-            ids.sort_by(|&a, &b| d[a].total_cmp(&d[b]));
-            ids.truncate(10);
-            ids
-        };
-        let (want, have) = (top(&exact), top(&got));
-        let shared = want.iter().filter(|i| have.contains(i)).count();
-        assert!(shared >= 9, "{term:?}: top 10 shares {shared}");
-    }
-}
-
-#[test]
-fn byte_table_of_equal_entries_scores_every_code_its_bias() {
-    let qt = QTable::new(&[[2.5f32; 256], [-1.0; 256]]);
-    assert_eq!(qt.max_error(), 0.0);
-    assert_eq!(qt.distance(&[0, 255]), 1.5);
-    assert_eq!(qt.distance(&[7, 9]), 1.5);
 }
