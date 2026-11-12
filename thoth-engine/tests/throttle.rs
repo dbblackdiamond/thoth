@@ -379,6 +379,48 @@ fn a_backlog_that_shrinks_holds_the_factor_while_the_lag_still_rises() {
 }
 
 #[test]
+fn a_shard_whose_frontier_stands_still_holds_while_the_engines_backlog_shrinks() {
+    let mut m = multi(2);
+    let (a, b) = (0, 1);
+    m.warm_up(&[a, b]);
+    append(&m.rigs[a].shard, "lag", puts("lag", 10)).unwrap();
+    append(&m.rigs[b].shard, "lag", puts("lag", 100)).unwrap();
+    m.seal(31 * SECOND, &[a, b]);
+    for r in [a, b] {
+        eventually("throttled", || m.at(r, 0.9));
+    }
+    // A window in which nothing derives steps both down.
+    m.clock.advance(10 * SECOND);
+    for r in [a, b] {
+        eventually("a step down", || m.lag(r) == 41.0 && m.at(r, 0.8));
+    }
+
+    // B's Segments cover it all and visibility applies one step of it: the Engine's backlog
+    // shrinks, A's does not. A holds as B does: the Shards build on the Engine's workers
+    // together, and one's frontier can go a window without advancing while the Engine's
+    // drains (22r: 4 Shards on 3 workers all stepped to the floor).
+    let r = &mut m.rigs[b];
+    while !matches!(r.deriver.step().unwrap(), Step::Idle) {}
+    assert!(matches!(
+        r.visibility.step(&r.shard).unwrap(),
+        VisibilityStep::Applied { .. }
+    ));
+    // B's writer has seen it.
+    std::thread::sleep(Duration::from_millis(20));
+    m.clock.advance(10 * SECOND);
+    eventually("the window ends", || m.lag(a) == 51.0 && m.lag(b) == 51.0);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(m.at(a, 0.8), "{}: the Engine's backlog shrank", m.factor(a));
+    assert!(m.at(b, 0.8));
+
+    // Then a window without progress anywhere steps both down.
+    m.clock.advance(10 * SECOND);
+    for r in [a, b] {
+        eventually("a step down", || m.lag(r) == 61.0 && m.at(r, 0.7));
+    }
+}
+
+#[test]
 fn a_pending_delete_job_counts_in_the_lag_and_its_records_are_never_throttled() {
     let mut m = multi(1);
     m.warm_up(&[0]);
@@ -569,6 +611,13 @@ fn at_start_up_a_backlog_the_first_derive_rate_cannot_clear_within_the_target_en
     // first advance of its frontier, visibility applying part of the Batch.
     append(&m.rigs[0].shard, "burst", puts("burst", 1000)).unwrap();
     m.seal(10 * SECOND, &[0]);
+    // Nothing derived a resume after the first Seq: throttled already, on a fifth of the rate
+    // the backlog was committed at. Without a measurement it ran free until the first advance
+    // (b08: 28 s on 4 Shards).
+    eventually("throttled before any advance", || m.at(0, 0.9));
+    let committed = m.rigs[0].shard.committed_seq() as f64;
+    let guess = m.capacity(0);
+    assert!((guess - committed / 10.0 / 5.0).abs() < 1e-6, "{guess}");
     let r = &mut m.rigs[0];
     while !matches!(r.deriver.step().unwrap(), Step::Idle) {}
     while m.visibility_seq(0) < 100 {
@@ -579,9 +628,9 @@ fn at_start_up_a_backlog_the_first_derive_rate_cannot_clear_within_the_target_en
         ));
     }
 
-    // Throttled at the first advance, the lag still well under the 30 s target: the backlog
-    // would take the derive rate just measured longer than the target to clear. On the age
-    // alone it would run free until 30 s, piling up ingest / derive times that.
+    // Still throttled at the first advance, the lag still well under the 30 s target, now on
+    // the derive rate just measured: the backlog would take it longer than the target to clear.
+    // On the age alone it would run free until 30 s, piling up ingest / derive times that.
     eventually("throttled at the first advance", || m.at(0, 0.9));
     assert_eq!(m.lag(0), 10.0);
     // The Seqs applied over the 10 s since the open.
