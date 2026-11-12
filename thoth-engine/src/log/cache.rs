@@ -3,8 +3,8 @@
 //! as the allocator rounds them.
 use crate::config::Pool;
 use crate::telemetry::{
-    CACHE_HITS, CACHE_MISSES, QUERY_EVICTED, QUERY_HOLDS, QUERY_KIND_BYTES, QUERY_KIND_PEAK,
-    QUERY_OVERSHOOT, QUERY_OVERSHOOT_MAX, QUERY_OVER_BUDGET,
+    CACHE_HITS, CACHE_MISSES, CACHE_UNCACHED, QUERY_EVICTED, QUERY_HOLDS, QUERY_KIND_BYTES,
+    QUERY_KIND_PEAK, QUERY_OVERSHOOT, QUERY_OVERSHOOT_MAX, QUERY_OVER_BUDGET,
 };
 use metrics::{Counter, Gauge};
 use std::collections::{BTreeMap, HashMap};
@@ -135,8 +135,13 @@ pub struct Lru<K, V> {
     gauge: Gauge,
     hits: Counter,
     misses: Counter,
+    uncached: Counter,
     kinds: Option<KindMetrics>,
+    /// [`Lru::get_or_load_once`]'s loads in flight, each with the value it loaded once done.
+    loading: Mutex<HashMap<K, Flight<V>>>,
 }
+
+type Flight<V> = Arc<Mutex<Option<Arc<V>>>>;
 
 impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// Heap the cache spends per entry beyond the value's buffers: its `Arc`, its hash slot (at
@@ -175,7 +180,9 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
             gauge,
             hits: Counter::noop(),
             misses: Counter::noop(),
+            uncached: Counter::noop(),
             kinds: None,
+            loading: Mutex::new(HashMap::new()),
         }
     }
 
@@ -209,11 +216,13 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         self
     }
 
-    /// Counts `get`s, `get_or_load`'s included, in [`CACHE_HITS`] and [`CACHE_MISSES`] labelled
-    /// with `pool`. Call it in the telemetry scope that should receive them.
+    /// Counts `get`s, `get_or_load`'s included, in [`CACHE_HITS`] and [`CACHE_MISSES`], and
+    /// values served but charged over the budget in [`CACHE_UNCACHED`], labelled with `pool`.
+    /// Call it in the telemetry scope that should receive them.
     pub fn counted(mut self, pool: Pool) -> Self {
         self.hits = metrics::counter!(CACHE_HITS, "pool" => pool.name());
         self.misses = metrics::counter!(CACHE_MISSES, "pool" => pool.name());
+        self.uncached = metrics::counter!(CACHE_UNCACHED, "pool" => pool.name());
         self
     }
 
@@ -227,13 +236,44 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         if let Some(v) = self.get(key) {
             return Ok(v);
         }
-        let value = load()?;
-        let bytes = Self::charge(&value);
-        let value = Arc::new(value);
-        if bytes <= self.budget {
-            self.insert(key.clone(), Arc::clone(&value), bytes);
-        }
+        let value = Arc::new(load()?);
+        self.put(key.clone(), Arc::clone(&value));
         Ok(value)
+    }
+
+    /// [`Lru::get_or_load`], loading a key once at a time: a reader missing a key another is
+    /// loading waits for that load and shares its value, cached or not. If it fails, each
+    /// waiter loads in turn.
+    pub fn get_or_load_once<E>(
+        &self,
+        key: &K,
+        load: impl FnOnce() -> Result<V, E>,
+    ) -> Result<Arc<V>, E> {
+        if let Some(v) = self.get(key) {
+            return Ok(v);
+        }
+        let flight = {
+            let mut loading = self.loading.lock().unwrap_or_else(|p| p.into_inner());
+            // A load finishing since the miss cached its value before it left `loading`.
+            if let Some(e) = self.lock().map.get(key) {
+                return Ok(Arc::clone(&e.value));
+            }
+            Arc::clone(loading.entry(key.clone()).or_default())
+        };
+        let mut done = flight.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = &*done {
+            return Ok(Arc::clone(v));
+        }
+        let result = load().map(Arc::new);
+        if let Ok(v) = &result {
+            self.put(key.clone(), Arc::clone(v));
+            *done = Some(Arc::clone(v));
+        }
+        let mut loading = self.loading.lock().unwrap_or_else(|p| p.into_inner());
+        if loading.get(key).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+            loading.remove(key);
+        }
+        result
     }
 
     pub fn budget(&self) -> u64 {
@@ -270,6 +310,8 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         let bytes = Self::charge(&value);
         if bytes <= self.budget {
             self.insert(key, value, bytes);
+        } else {
+            self.uncached.increment(1);
         }
     }
 
@@ -360,6 +402,19 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         inner.bytes += bytes;
         self.settle(&mut inner);
         true
+    }
+
+    /// Drops `key`'s entry, after unlocking.
+    pub fn remove(&self, key: &K) {
+        let mut inner = self.lock();
+        let removed = inner.map.remove(key);
+        if let Some(e) = &removed {
+            inner.order.remove(&e.tick);
+            inner.bytes -= e.bytes;
+            self.settle(&mut inner);
+        }
+        drop(inner);
+        drop(removed);
     }
 
     /// Drops every entry whose key `keep` refuses, after unlocking. Readers holding a value
@@ -717,5 +772,50 @@ mod tests {
         let pool = [("pool", Pool::BlockCache.name())];
         assert_eq!(snap.counter(CACHE_HITS, &pool), Some(2));
         assert_eq!(snap.counter(CACHE_MISSES, &pool), Some(2));
+        // Served over the budget, never cached: every load counts.
+        for _ in 0..2 {
+            lru.get_or_load::<()>(&3, || Ok(vec![0; 2 << 20])).unwrap();
+        }
+        let snap = telemetry.snapshot();
+        assert_eq!(
+            snap.counter(crate::telemetry::CACHE_UNCACHED, &pool),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn concurrent_misses_of_a_key_share_one_load_and_a_failed_load_is_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let lru = Lru::<u8, Vec<u8>>::new(1 << 20, Gauge::noop());
+        let (loads, barrier) = (AtomicUsize::new(0), std::sync::Barrier::new(8));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    barrier.wait();
+                    let v = lru.get_or_load_once::<()>(&1, || {
+                        loads.fetch_add(1, Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(vec![1])
+                    });
+                    assert_eq!(*v.unwrap(), vec![1]);
+                });
+            }
+        });
+        assert_eq!(loads.load(Relaxed), 1);
+        assert!(lru.get_or_load_once::<()>(&2, || Err(())).is_err());
+        assert_eq!(
+            *lru.get_or_load_once::<()>(&2, || Ok(vec![2])).unwrap(),
+            vec![2]
+        );
+        assert!(
+            lru.loading.lock().unwrap().is_empty(),
+            "a finished load stays in flight"
+        );
+        let one = Lru::<u8, Vec<u8>>::charge(&vec![1]);
+        assert_eq!(lru.bytes(), 2 * one);
+        lru.remove(&1);
+        lru.remove(&9);
+        assert_eq!(lru.bytes(), one);
+        assert!(lru.get(&1).is_none() && lru.get(&2).is_some());
     }
 }

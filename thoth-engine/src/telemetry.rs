@@ -23,6 +23,9 @@ pub const POOL_BUDGET_BYTES: &str = "thoth_pool_budget_bytes";
 pub const CACHE_HITS: &str = "thoth_cache_hits_total";
 /// Lookups a pool's cache did not hold, labelled `pool` (counter).
 pub const CACHE_MISSES: &str = "thoth_cache_misses_total";
+/// Values a pool's cache loaded and served but never cached, charged over its whole budget,
+/// labelled `pool` (counter): each such read pays the whole load again.
+pub const CACHE_UNCACHED: &str = "thoth_cache_uncached_total";
 /// `memory.query_bytes` by `kind` (`log::cache::HoldKind::NAMES`): the cached exclusion sets
 /// (`entries`), then each kind of working memory held; they sum to the pool's [`POOL_BYTES`].
 pub const QUERY_KIND_BYTES: &str = "thoth_pool_query_bytes";
