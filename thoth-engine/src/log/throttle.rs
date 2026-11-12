@@ -7,7 +7,8 @@
 //! fifth of the rate its backlog was committed at), until the lag
 //! falls below `search.freshness_resume`; the cap then rises [`RAMP`]-fold a window, to at most
 //! [`CEILING`] times the capacity, until it no longer binds, and only then does the throttle
-//! turn off.
+//! turn off. A lag passing the target meanwhile steps it down again, a step below the current
+//! cap but to at most [`START_PERCENT`] of the capacity.
 use super::metrics::LogMetrics;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -296,8 +297,9 @@ impl Throttle {
     /// percentage of the capacity estimate; above the target steps down on `backlog`, which
     /// shrinks as soon as the admitted rate is below the derive rate, while the lag keeps
     /// rising until the Seqs committed at full speed are derived. Below the resume the
-    /// cap rises a window at a time, steps down again at once from where it is if the lag passes
-    /// the target meanwhile, and turns off after a window in which no Batch waited for it.
+    /// cap rises a window at a time, steps down again at once from where it is, to at most the
+    /// start percentage, if the lag passes the target meanwhile, and turns off after a window in
+    /// which no Batch waited for it.
     /// `derive_rate` is `None` with no Deriver attached.
     fn switch(&self, s: &mut State, now: u64, lag: u64, backlog: u64, derive_rate: Option<f64>) {
         let backlogged = lag >= self.resume_ms;
@@ -325,10 +327,14 @@ impl Throttle {
                 // No Deriver attached: nothing to limit to.
                 on = false;
             } else if s.rising && lag > self.target_ms {
-                // In points of the capacity measured just now, the lag being above the resume.
+                // In points of the capacity measured just now, the lag being above the resume;
+                // at most the start: a step from up to twice the estimate took ~10 windows to
+                // bring the cap under the derive rate, the lag climbing to 130-190 s (pwyw).
                 s.rising = false;
                 let percent = (s.rate / s.capacity * 100.0).round() as u32;
-                s.percent = percent.saturating_sub(STEP_PERCENT).max(FLOOR_PERCENT);
+                s.percent = percent
+                    .saturating_sub(STEP_PERCENT)
+                    .clamp(FLOOR_PERCENT, START_PERCENT);
                 s.stage = (now, engine_backlog);
             } else if !s.rising && lag < self.resume_ms {
                 s.rising = true;
