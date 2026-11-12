@@ -26,10 +26,11 @@ use thoth_format::{encode_payload, InlineVector, Metric, Put, RecordBody};
 const DIMS: usize = 1024;
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static READS: AtomicU64 = AtomicU64::new(0);
+static MAP_READS: AtomicU64 = AtomicU64::new(0);
 
-/// Counts `.pack` reads and sleeps `delay` in each.
+/// Counts `.pack` reads and sleeps `delay` in each; counts Rowset `.map` reads (thoth-ng-4vew).
 struct PackFs(Duration);
-struct PackFile(Box<dyn FsFile>, Duration);
+struct PackFile(Box<dyn FsFile>, Duration, bool);
 
 impl Fs for PackFs {
     fn create(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
@@ -37,10 +38,10 @@ impl Fs for PackFs {
     }
     fn open(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
         let f = RealFs.open(p)?;
-        Ok(if p.extension().is_some_and(|e| e == "pack") {
-            Box::new(PackFile(f, self.0))
-        } else {
-            f
+        Ok(match p.extension().and_then(|e| e.to_str()) {
+            Some("pack") => Box::new(PackFile(f, self.0, true)),
+            Some("map") => Box::new(PackFile(f, Duration::ZERO, false)),
+            _ => f,
         })
     }
     fn open_append(&self, p: &Path) -> Result<Box<dyn FsFile>, FsError> {
@@ -77,6 +78,10 @@ impl FsFile for PackFile {
             .name()
             .is_some_and(|n| n.starts_with("searcher") || n.starts_with("thoth-rerank"))
         {
+            return self.0.read_at(o, b);
+        }
+        if !self.2 {
+            MAP_READS.fetch_add(1, Relaxed);
             return self.0.read_at(o, b);
         }
         if !self.1.is_zero() {
@@ -189,7 +194,11 @@ fn search(dir: &Path, queries: usize, delay: Duration) {
     let run = &run;
     memory("opened");
     for pass in ["cold", "warm"] {
-        let (b0, r0) = (BYTES.load(Relaxed), READS.load(Relaxed));
+        let (b0, r0, m0) = (
+            BYTES.load(Relaxed),
+            READS.load(Relaxed),
+            MAP_READS.load(Relaxed),
+        );
         // Each searcher its own queries.
         let mut lat: Vec<f64> = std::thread::scope(|s| {
             let ts: Vec<_> = qs
@@ -208,11 +217,13 @@ fn search(dir: &Path, queries: usize, delay: Duration) {
         let at = |p: f64| lat[((lat.len() - 1) as f64 * p) as usize];
         let n = lat.len() as f64;
         println!(
-            "{pass}: p50 {:.2} ms, p99 {:.2} ms, {:.0} KiB and {:.0} reads of Packs per search",
+            "{pass}: p50 {:.2} ms, p99 {:.2} ms, {:.0} KiB and {:.0} reads of Packs, {:.0} Rowset \
+             reads per search",
             at(0.5),
             at(0.99),
             (BYTES.load(Relaxed) - b0) as f64 / n / 1024.0,
             (READS.load(Relaxed) - r0) as f64 / n,
+            (MAP_READS.load(Relaxed) - m0) as f64 / n,
         );
         memory(pass);
     }

@@ -365,8 +365,9 @@ pub(super) fn search(
             }
         }
         // `memory.query_bytes` (P6), held through the rerank: the merged heap, each share's
-        // heap and the largest list it may read from disk (resident lists are charged to their
-        // own pool), or the rerank's candidates, results and each reader's decoded vectors.
+        // heap and pending candidates and the largest list it may read from disk (resident
+        // lists are charged to their own pool), or the rerank's candidates, results and each
+        // reader's decoded vectors.
         let list = probed
             .iter()
             .flatten()
@@ -379,8 +380,9 @@ pub(super) fn search(
                 Source::Resident(_) => None,
             });
         let n = cap.min(docs);
+        let pending = allocated(PENDING_PER_CAP * n * size_of::<(f32, usize, u32)>());
         let probe = (shares as u64 + 1) * allocated((n + 1).next_power_of_two() * size_of::<Hit>())
-            + shares as u64 * allocated(list.max().unwrap_or(0));
+            + shares as u64 * (allocated(list.max().unwrap_or(0)) + pending);
         let reranked = allocated(n * size_of::<DocKey>())
             + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
             + shares as u64 * 2 * allocated(dims * 4);
@@ -819,10 +821,11 @@ struct Share {
     seen: Vec<(usize, RoaringBitmap)>,
 }
 
-/// Scores `share`'s `(Segment index, list)` pairs into a heap of `cap`, offering each admissible
-/// candidate through the view's liveness check (a multi-entry file's document once, at its best
-/// row of the share's lists). The caller merges the shares, so a candidate a share admits that
-/// the merged heap drops cost one check more than a serial probe would have spent.
+/// Scores `share`'s `(Segment index, list)` pairs into a heap of `cap`, offering admissible
+/// candidates through the view's liveness check in batches, nearest first (a multi-entry file's
+/// document once, at its best row of the share's lists). The caller merges the shares, so a
+/// candidate a share admits that the merged heap drops cost one check more than a serial probe
+/// would have spent.
 fn scan_share(
     view: &SearchView,
     probed: &[Option<Probed>],
@@ -838,6 +841,11 @@ fn scan_share(
     };
     let mut vis = Visibility::new(view);
     let mut rows: Vec<Vec<(u32, f32)>> = vec![Vec::new(); probed.len()];
+    let mut pending = Vec::new();
+    let mut resolve = |heap: &mut TopK, dist, i: usize, ordinal| {
+        let pr = probed[i].as_ref().expect("pending from probed Segments");
+        vis.offer(heap, Hit(dist, pr.rowset.doc_key(ordinal)?), None)
+    };
     let mut buf = Vec::new();
     for &(i, l) in share {
         let pr = probed[i].as_ref().expect("dealt from a Segment with lists");
@@ -871,17 +879,49 @@ fn scan_share(
                 rows[i].push((ordinal, dist));
                 continue;
             }
-            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?), None)?;
+            pending.push((dist, i, ordinal));
+            if pending.len() >= PENDING_PER_CAP * cap {
+                offer_nearest(&mut pending, &mut out.heap, &mut resolve)?;
+            }
         }
     }
     for (i, rows) in rows.into_iter().enumerate().filter(|(_, r)| !r.is_empty()) {
-        let pr = probed[i].as_ref().expect("rows come from probed Segments");
         for (ordinal, dist) in best_rows(rows) {
-            vis.offer(&mut out.heap, Hit(dist, pr.rowset.doc_key(ordinal)?), None)?;
+            pending.push((dist, i, ordinal));
+            if pending.len() >= PENDING_PER_CAP * cap {
+                offer_nearest(&mut pending, &mut out.heap, &mut resolve)?;
+            }
         }
     }
+    offer_nearest(&mut pending, &mut out.heap, &mut resolve)?;
     out.excluded = vis.excluded;
     Ok(out)
+}
+
+/// A share's pending candidates (`(distance, Segment index, ordinal)`) at most this many times
+/// its heap's capacity before they are offered.
+const PENDING_PER_CAP: usize = 4;
+
+/// Offers `pending` nearest first through `offer` (a Rowset read for the DocKey, then the
+/// liveness check) while the heap may still admit them. Offered in scan order, every candidate
+/// that beat the heap's worst so far paid both, most to be evicted later: 17% of search CPU
+/// on 4 Shards at 10M (thoth-ng-4vew). The heap keeps the smallest live hits whatever the
+/// order, so the result is the same; only `excluded` counts fewer of the dead.
+fn offer_nearest(
+    pending: &mut Vec<(f32, usize, u32)>,
+    heap: &mut TopK,
+    mut offer: impl FnMut(&mut TopK, f32, usize, u32) -> Result<(), VectorError>,
+) -> Result<(), VectorError> {
+    pending.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    for &(dist, i, ordinal) in pending.iter() {
+        // Sorted: nothing after the first the heap cannot admit could enter either.
+        if !heap.may_admit(dist) {
+            break;
+        }
+        offer(heap, dist, i, ordinal)?;
+    }
+    pending.clear();
+    Ok(())
 }
 
 /// The selectivity at which a filtered probe is as wide as an unfiltered one: at 20M, recall@10
@@ -951,6 +991,50 @@ mod tests {
         two.push(Hit(1.0, key(3)));
         two.push(Hit(1.0, key(3)));
         assert_eq!(two.heap.len(), 1);
+    }
+
+    #[test]
+    fn offering_in_nearest_first_batches_keeps_the_heap_a_scan_order_offer_keeps() {
+        // Few distinct distances (ties broken by DocKey), repeated ordinals and dead keys.
+        let mut x = 7u64;
+        let mut next = |m: u64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) % m
+        };
+        let stream: Vec<(f32, u32)> = (0..5000)
+            .map(|_| (next(400) as f32 / 4.0, next(3000) as u32))
+            .collect();
+        let live = |o: u32| !o.is_multiple_of(5);
+        let offer = |heap: &mut TopK, dist: f32, _: usize, o: u32| {
+            let hit = Hit(dist, key(u64::from(o)));
+            if heap.admits(hit) && live(o) {
+                heap.push(hit);
+            }
+            Ok(())
+        };
+        for cap in [1, 3, 32, 320] {
+            let mut scan = TopK::new(cap);
+            for &(dist, o) in &stream {
+                offer(&mut scan, dist, 0, o).unwrap();
+            }
+            let (mut batched, mut pending) = (TopK::new(cap), Vec::new());
+            for &(dist, o) in &stream {
+                if batched.may_admit(dist) {
+                    pending.push((dist, 0, o));
+                }
+                if pending.len() >= PENDING_PER_CAP * cap {
+                    offer_nearest(&mut pending, &mut batched, offer).unwrap();
+                }
+            }
+            offer_nearest(&mut pending, &mut batched, offer).unwrap();
+            assert_eq!(
+                batched.heap.into_sorted_vec(),
+                scan.heap.into_sorted_vec(),
+                "cap {cap}"
+            );
+        }
     }
 
     #[test]
