@@ -39,6 +39,10 @@ pub fn small_config() -> EngineConfig {
     // step builds one Pack on one thread.
     config.visibility.index_wait = Duration::ZERO;
     config.cpu.max_indexing_cores = 1;
+    // The ManualClock never refills a throttle's tokens, and a Shard engages before its first
+    // derive (b08): only tests/throttle.rs, which advances the clock, keeps the default lags.
+    config.search.freshness_target = Duration::from_secs(1_000_000);
+    config.search.freshness_resume = Duration::from_secs(500_000);
     config.validate().unwrap();
     config
 }
