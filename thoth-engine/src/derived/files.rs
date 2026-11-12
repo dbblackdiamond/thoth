@@ -78,17 +78,13 @@ impl DerivedFiles {
             chunk,
             field,
             &chunk.field_path(field),
-            |file, granule| {
-                let mut buf = vec![0u8; file.len() as usize];
-                file.read_at(0, &mut buf).map_err(RowError::Read)?;
-                Ok(FieldIndex::verify(&buf, granule)?)
-            },
+            |file| FieldIndex::read(file.len(), |at, buf| file.read_at(at, buf)),
             |index, read| index.row(put_seq, read),
         )
     }
 
     /// A row of the Projection at `rel`: the cached index (`load` reads it from the open file
-    /// and the read granule on a miss; concurrent misses of a key share one load), then a
+    /// on a miss: the header and meta only; concurrent misses of a key share one load), then a
     /// positioned read. A file whose length or checked bytes differ from the loaded one drops
     /// the index and fails the read as corrupt; the next read loads the index again.
     ///
@@ -99,14 +95,14 @@ impl DerivedFiles {
         chunk: &ProjectionChunk,
         field: u16,
         rel: &str,
-        load: impl Fn(&dyn FsFile, usize) -> Result<ProjectionIndex, RowError<FsError>>,
+        load: impl Fn(&dyn FsFile) -> Result<ProjectionIndex, RowError<FsError>>,
         read_row: impl FnOnce(
             &ProjectionIndex,
             &mut dyn FnMut(u64, &mut [u8]) -> Result<(), FsError>,
         ) -> Result<Option<T>, RowError<FsError>>,
     ) -> Result<Option<T>, DerivedError> {
         let shared = self.shared.upgrade().ok_or(DerivedError::Closed)?;
-        let (cache, tag, granule) = shared.projection_cache();
+        let (cache, tag) = shared.projection_cache();
         // A rebuild of the same Seqs is another file: its generation (a Segment id, far below
         // 2^47) shares the last word with the field.
         let key = (
@@ -117,7 +113,7 @@ impl DerivedFiles {
         let path = self.root.join(rel);
         let file = self.fs.open(&path)?;
         let load = || {
-            let index = load(&*file, granule).map_err(|e| match e {
+            let index = load(&*file).map_err(|e| match e {
                 RowError::Read(e) => DerivedError::from(e),
                 RowError::Format(e) => corrupt(&path, e),
             })?;
@@ -132,7 +128,7 @@ impl DerivedFiles {
             }
             Ok::<_, DerivedError>(Box::new(index))
         };
-        // One load per key at a time: a miss holds the whole file while it verifies.
+        // One load per key at a time.
         let mut index = cache.get_or_load_once(&key, load)?;
         // Keyed by first_seq alone to keep keys small: another chunk from the same Seq is
         // another file.

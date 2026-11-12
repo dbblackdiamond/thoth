@@ -1,11 +1,13 @@
 //! Field Projection: one field's values for the Puts of one seq range, columnar.
 //!
-//! Layout: `FileHeader(PDSF) | body | crc32c u32`, the CRC over the body. The body is
-//! `field_id u16 | reserved u16 | last_seq u64 | first_put_seq u64 | row_count u32 |
-//! value_count u32 | data_len u32 | present_len u32 | present | row_kinds | row_ends |
-//! value_types | value_ends | data`:
+//! Layout: `FileHeader(PDSF) | meta | crc32c u32 | columns`, the CRC over the meta. The meta
+//! is `field_id u16 | reserved u16 | last_seq u64 | first_put_seq u64 | row_count u32 |
+//! value_count u32 | data_len u32 | present_len u32 | granule u32 | present | granule_crcs`,
+//! the columns `row_kinds | row_ends | value_types | value_ends | data`:
 //! - `present`: Roaring bitmap (portable format) of `put_seq - first_put_seq` for every Put in
 //!   which the field occurs. A Put not in it does not have the field.
+//! - `granule_crcs`: a crc32c u32 of every `granule` bytes of the columns, the last granule
+//!   possibly short. A reader loads the meta alone and reads a row's granules in place.
 //! - `row_kinds` (u8 per row, in put_seq order): 1 single value, 2 multivalued (a CBOR array),
 //!   3 invalid (the reader must consult the canonical payload).
 //! - `row_ends` (u32 per row): cumulative value count, so row `r` owns values
@@ -13,8 +15,8 @@
 //! - `value_types` (u8 per value): 0 null, 1 int (i64), 2 float (f64), 3 bool (u8 0/1), 4 text
 //!   (UTF-8), 5 bytes, 6 f32 array (CBOR tag 85, little-endian), 7 any other CBOR value, raw.
 //! - `value_ends` (u32 per value): cumulative byte end of each value in `data`.
-use crate::codec::{check_crc, Reader};
-use crate::positioned::{rank, Granules, RowError};
+use crate::codec::Reader;
+use crate::positioned::{rank, Granules, ReadAt, RowError};
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
 use ciborium::Value;
@@ -22,7 +24,10 @@ use roaring::RoaringBitmap;
 
 /// CBOR tag of an RFC 8746 little-endian f32 array.
 pub const TAG_F32_LE_ARRAY: u64 = 85;
-const BODY_FIXED: usize = 36;
+/// The meta's fixed fields, `field_id` to `granule`.
+const META_FIXED: usize = 40;
+/// Bytes per granule of a new [`FieldProjection`] unless its writer sets another.
+const DEFAULT_GRANULE: u32 = 4096;
 /// Decoding a nested value from an untrusted file.
 const CBOR_DEPTH: usize = 64;
 
@@ -111,6 +116,8 @@ pub struct FieldProjection {
     pub field_id: u16,
     /// Row offsets are relative to it.
     pub first_put_seq: u64,
+    /// Bytes per checksummed granule of the columns; set before encoding.
+    pub granule: u32,
     present: RoaringBitmap,
     row_kinds: Vec<u8>,
     row_ends: Vec<u32>,
@@ -126,6 +133,7 @@ impl FieldProjection {
             header,
             field_id,
             first_put_seq,
+            granule: DEFAULT_GRANULE,
             present: RoaringBitmap::new(),
             row_kinds: Vec::new(),
             row_ends: Vec::new(),
@@ -251,26 +259,32 @@ impl FieldProjection {
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         check_derived_header(&self.header)?;
         // The decoder's checks: never write what it would refuse (F9).
+        if self.granule == 0 {
+            return Err(FormatError::Malformed("zero-byte projection granule"));
+        }
         self.check()?;
         let mut present = Vec::with_capacity(self.present.serialized_size());
         self.present
             .serialize_into(&mut present)
             .expect("writing to a Vec cannot fail");
-        let mut out = self.header.encode(FileKind::FieldProjection).to_vec();
-        let body = out.len();
+        let (rows, values) = (self.row_kinds.len(), self.value_types.len());
+        let columns = 5 * (rows + values) + self.data.len();
+        let granules = columns.div_ceil(self.granule as usize);
+        let at = FileHeader::LEN + META_FIXED + present.len() + 4 * granules + 4;
+        let mut out = Vec::with_capacity(at + columns);
+        out.extend_from_slice(&self.header.encode(FileKind::FieldProjection));
         out.extend_from_slice(&self.field_id.to_le_bytes());
         out.extend_from_slice(&[0, 0]);
         out.extend_from_slice(&self.last_seq.to_le_bytes());
         out.extend_from_slice(&self.first_put_seq.to_le_bytes());
-        for n in [
-            self.row_kinds.len(),
-            self.value_types.len(),
-            self.data.len(),
-            present.len(),
-        ] {
+        for n in [rows, values, self.data.len(), present.len()] {
             out.extend_from_slice(&(n as u32).to_le_bytes());
         }
+        out.extend_from_slice(&self.granule.to_le_bytes());
         out.extend_from_slice(&present);
+        // The granule CRCs and the meta CRC, filled once the columns are written.
+        let table = out.len();
+        out.resize(at, 0);
         out.extend_from_slice(&self.row_kinds);
         self.row_ends
             .iter()
@@ -280,42 +294,53 @@ impl FieldProjection {
             .iter()
             .for_each(|e| out.extend_from_slice(&e.to_le_bytes()));
         out.extend_from_slice(&self.data);
-        let crc = crc32c::crc32c(&out[body..]);
-        out.extend_from_slice(&crc.to_le_bytes());
+        let (meta, columns) = out.split_at_mut(at);
+        for (g, crc) in columns
+            .chunks(self.granule as usize)
+            .zip(meta[table..].chunks_exact_mut(4))
+        {
+            crc.copy_from_slice(&crc32c::crc32c(g).to_le_bytes());
+        }
+        let crc = crc32c::crc32c(&meta[FileHeader::LEN..at - 4]);
+        meta[at - 4..].copy_from_slice(&crc.to_le_bytes());
         Ok(out)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, FormatError> {
-        let header = FileHeader::decode(buf, FileKind::FieldProjection)?;
-        check_derived_header(&header)?;
-        Self::decode_body(header, body_under_crc(buf)?).map_err(behind_crc)
+        let mut read = |at: u64, out: &mut [u8]| {
+            let src = usize::try_from(at)
+                .ok()
+                .and_then(|at| buf.get(at..at.checked_add(out.len())?))
+                .ok_or(FormatError::Truncated {
+                    needed: out.len(),
+                    available: 0,
+                })?;
+            out.copy_from_slice(src);
+            Ok(())
+        };
+        let m = Meta::read(buf.len() as u64, &mut read).map_err(|e| match e {
+            RowError::Read(e) | RowError::Format(e) => e,
+        })?;
+        let columns = &buf[m.columns_at as usize..];
+        m.columns.check_all(columns)?;
+        Self::decode_columns(m, columns).map_err(behind_crc)
     }
 
-    fn decode_body(header: FileHeader, body: &[u8]) -> Result<Self, FormatError> {
-        let mut r = Reader::new(body);
-        let field_id = r.u16()?;
-        if r.u16()? != 0 {
-            return Err(FormatError::Malformed("reserved projection bits set"));
-        }
-        let last_seq = r.u64()?;
-        let first_put_seq = r.u64()?;
-        let rows = r.u32()? as usize;
-        let values = r.u32()? as usize;
-        let data_len = r.u32()? as usize;
-        let present_len = r.u32()? as usize;
-        let present = read_bitmap(&mut r, present_len)?;
-        let row_kinds = r.bytes(rows)?.to_vec();
-        let row_ends = read_u32s(&mut r, rows)?;
-        let value_types = r.bytes(values)?.to_vec();
-        let value_ends = read_u32s(&mut r, values)?;
-        let data = r.bytes(data_len)?.to_vec();
+    fn decode_columns(m: Meta, columns: &[u8]) -> Result<Self, FormatError> {
+        let mut r = Reader::new(columns);
+        let row_kinds = r.bytes(m.rows)?.to_vec();
+        let row_ends = read_u32s(&mut r, m.rows)?;
+        let value_types = r.bytes(m.values)?.to_vec();
+        let value_ends = read_u32s(&mut r, m.values)?;
+        let data = r.bytes(m.data_len)?.to_vec();
         r.finish()?;
         let p = Self {
-            header,
-            last_seq,
-            field_id,
-            first_put_seq,
-            present,
+            header: m.header,
+            last_seq: m.last_seq,
+            field_id: m.field_id,
+            first_put_seq: m.first_put_seq,
+            granule: m.granule,
+            present: m.present,
             row_kinds,
             row_ends,
             value_types,
@@ -386,33 +411,15 @@ impl FieldProjection {
             .then(|| self.row(self.present.rank(offset) as usize - 1))
     }
 
-    /// The put_seqs holding a row, read in place from a file of `file_len` bytes: the header,
-    /// the fixed body and the presence bitmap only. The body's CRC covers the whole body, so
-    /// these bytes are unverified: for counting rows, never for serving them.
+    /// The put_seqs holding a row, read in place from a file of `file_len` bytes: the meta
+    /// only, checked against its CRC, never the columns.
     pub fn put_seqs<E>(
         file_len: u64,
         mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
     ) -> Result<impl Iterator<Item = u64>, RowError<E>> {
-        let mut head = [0u8; FileHeader::LEN + BODY_FIXED];
-        if file_len < head.len() as u64 {
-            return Err(FormatError::Truncated {
-                needed: head.len(),
-                available: file_len as usize,
-            }
-            .into());
-        }
-        read(0, &mut head).map_err(RowError::Read)?;
-        check_derived_header(&FileHeader::decode(&head, FileKind::FieldProjection)?)?;
-        let mut r = Reader::new(&head[FileHeader::LEN + 12..]);
-        let first_put_seq = r.u64()?;
-        let present_len = u64::from(Reader::new(&head[head.len() - 4..]).u32()?);
-        if head.len() as u64 + present_len > file_len {
-            return Err(FormatError::Malformed("presence bitmap past the file's end").into());
-        }
-        let mut present = vec![0u8; present_len as usize];
-        read(head.len() as u64, &mut present).map_err(RowError::Read)?;
-        let present = read_bitmap(&mut Reader::new(&present), present.len())?;
-        Ok(present
+        let m = Meta::read(file_len, &mut read)?;
+        let first_put_seq = m.first_put_seq;
+        Ok(m.present
             .into_iter()
             .map(move |o| first_put_seq + u64::from(o)))
     }
@@ -426,8 +433,115 @@ impl FieldProjection {
     }
 }
 
-/// What a positioned reader keeps of a verified field Projection: its fixed fields, the row
-/// offsets and the body's granule CRCs. Rows are read in place ([`FieldIndex::row`]).
+/// A Projection's meta, checked against its CRC and the file's length.
+struct Meta {
+    header: FileHeader,
+    last_seq: u64,
+    field_id: u16,
+    first_put_seq: u64,
+    granule: u32,
+    rows: usize,
+    values: usize,
+    data_len: usize,
+    present: RoaringBitmap,
+    /// File offset of the columns.
+    columns_at: u64,
+    columns: Granules,
+}
+
+impl Meta {
+    /// Reads the file header and the meta of a file of `file_len` bytes, never the columns.
+    fn read<E>(file_len: u64, read: &mut impl ReadAt<E>) -> Result<Self, RowError<E>> {
+        const HEAD: usize = FileHeader::LEN + META_FIXED;
+        let short = |needed: u64| FormatError::Truncated {
+            needed: usize::try_from(needed).unwrap_or(usize::MAX),
+            available: usize::try_from(file_len).unwrap_or(usize::MAX),
+        };
+        if file_len < HEAD as u64 + 4 {
+            return Err(short(HEAD as u64 + 4).into());
+        }
+        let mut head = [0u8; HEAD];
+        read(0, &mut head).map_err(RowError::Read)?;
+        let header = FileHeader::decode(&head, FileKind::FieldProjection)?;
+        check_derived_header(&header)?;
+        let mut r = Reader::new(&head[FileHeader::LEN..]);
+        let (field_id, reserved) = (r.u16()?, r.u16()?);
+        let (last_seq, first_put_seq) = (r.u64()?, r.u64()?);
+        let (rows, values, data_len) = (r.u32()?, r.u32()?, r.u32()?);
+        let (present_len, granule) = (r.u32()?, r.u32()?);
+        // Unverified until the CRC: only sizes the meta, bounded by the file, before reading it.
+        let columns_len = 5 * (u64::from(rows) + u64::from(values)) + u64::from(data_len);
+        let crcs = match granule {
+            0 => 0,
+            g => columns_len.div_ceil(g.into()),
+        };
+        let columns_at = HEAD as u64 + u64::from(present_len) + 4 * crcs + 4;
+        if file_len < columns_at {
+            return Err(short(columns_at).into());
+        }
+        let mut rest = vec![0u8; (columns_at - HEAD as u64) as usize];
+        read(HEAD as u64, &mut rest).map_err(RowError::Read)?;
+        let (rest, stored) = rest.split_at(rest.len() - 4);
+        check_crc_parts(&head[FileHeader::LEN..], rest, stored)?;
+        let bad = |m| Err(RowError::Format(FormatError::Malformed(m)));
+        if reserved != 0 {
+            return bad("reserved projection bits set");
+        }
+        if granule == 0 {
+            return bad("zero-byte projection granule");
+        }
+        // The columns are not under the meta's CRC: a short file is a torn one.
+        let end = columns_at + columns_len;
+        if file_len < end {
+            return Err(short(end).into());
+        }
+        if file_len > end {
+            return bad("trailing bytes after the projection's columns");
+        }
+        let (present, crcs) = rest.split_at(present_len as usize);
+        let present = read_bitmap(&mut Reader::new(present), present.len())?;
+        if present.len() != u64::from(rows) {
+            return bad("projection row count disagrees with its presence bitmap");
+        }
+        if !rows_in_range(&header, first_put_seq, last_seq, present.max()) {
+            return bad("projection rows outside its seq range");
+        }
+        let crcs = crcs
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        Ok(Self {
+            header,
+            last_seq,
+            field_id,
+            first_put_seq,
+            granule,
+            rows: rows as usize,
+            values: values as usize,
+            data_len: data_len as usize,
+            present,
+            columns_at,
+            columns: Granules::new(columns_at, granule as usize, columns_len as usize, crcs),
+        })
+    }
+}
+
+/// Checks `a | b` against the little-endian CRC `stored`.
+fn check_crc_parts(a: &[u8], b: &[u8], stored: &[u8]) -> Result<(), FormatError> {
+    let stored = u32::from_le_bytes(stored.try_into().expect("four CRC bytes"));
+    let computed = crc32c::crc32c_append(crc32c::crc32c(a), b);
+    if computed == stored {
+        Ok(())
+    } else {
+        Err(FormatError::BadCrc { stored, computed })
+    }
+}
+
+/// What a positioned reader keeps of a field Projection: its meta's fixed fields, the row
+/// offsets and the columns' granule CRCs, read without the columns. Rows are read in place
+/// ([`FieldIndex::row`]).
 pub struct FieldIndex {
     pub header: FileHeader,
     pub last_seq: u64,
@@ -436,8 +550,9 @@ pub struct FieldIndex {
     file_len: u64,
     /// Row offsets (`put_seq - first_put_seq`), ascending: row `r` is `present[r]`.
     present: Vec<u32>,
-    /// Body offsets of the columns.
-    kinds_at: usize,
+    values: usize,
+    data_len: usize,
+    /// Offsets of the columns in the columns.
     row_ends_at: usize,
     types_at: usize,
     value_ends_at: usize,
@@ -446,33 +561,32 @@ pub struct FieldIndex {
 }
 
 impl FieldIndex {
-    /// Verifies the whole file exactly as [`FieldProjection::decode`] does, then keeps the
-    /// index, with a CRC per `granule` bytes of the body.
-    pub fn verify(buf: &[u8], granule: usize) -> Result<Self, FormatError> {
-        let p = FieldProjection::decode(buf)?;
-        let granules = Granules::new(&buf[FileHeader::LEN..buf.len() - 4], granule)?;
-        let (rows, values) = (p.row_kinds.len(), p.value_types.len());
-        let kinds_at = BODY_FIXED + p.present.serialized_size();
-        let row_ends_at = kinds_at + rows;
-        let types_at = row_ends_at + 4 * rows;
-        let value_ends_at = types_at + values;
+    /// Reads the index of a file of `file_len` bytes through `read` (file offset, buffer): the
+    /// header and the meta, refused as [`FieldProjection::decode`] refuses them.
+    pub fn read<E>(
+        file_len: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    ) -> Result<Self, RowError<E>> {
+        let m = Meta::read(file_len, &mut read)?;
+        let (rows, values) = (m.rows, m.values);
         Ok(Self {
-            header: p.header,
-            last_seq: p.last_seq,
-            field_id: p.field_id,
-            first_put_seq: p.first_put_seq,
-            file_len: buf.len() as u64,
-            present: p.present.iter().collect(),
-            kinds_at,
-            row_ends_at,
-            types_at,
-            value_ends_at,
-            data_at: value_ends_at + 4 * values,
-            granules,
+            header: m.header,
+            last_seq: m.last_seq,
+            field_id: m.field_id,
+            first_put_seq: m.first_put_seq,
+            file_len,
+            present: m.present.iter().collect(),
+            values,
+            data_len: m.data_len,
+            row_ends_at: rows,
+            types_at: 5 * rows,
+            value_ends_at: 5 * rows + values,
+            data_at: 5 * (rows + values),
+            granules: m.columns,
         })
     }
 
-    /// Length of the verified file: a file of another length at its path is another file.
+    /// Length of the file read: a file of another length at its path is another file.
     pub fn file_len(&self) -> u64 {
         self.file_len
     }
@@ -484,7 +598,8 @@ impl FieldIndex {
 
     /// The field in the Put at `put_seq`, read in place through `read` (file offset, buffer),
     /// `None` if that Put lacks it. Reads only the granules holding the row's column entries
-    /// and values, and refuses any whose bytes differ from the verified file.
+    /// and values, refuses any that fails its CRC, and checks the row as the whole-file
+    /// decoder checks it.
     pub fn row<E>(
         &self,
         put_seq: u64,
@@ -494,7 +609,7 @@ impl FieldIndex {
             return Ok(None);
         };
         let g = &self.granules;
-        let kind = g.read(self.kinds_at + r, self.kinds_at + r + 1, &mut read)?[0];
+        let kind = g.read(r, r + 1, &mut read)?[0];
         let ends = g.read_u32s(
             self.row_ends_at + 4 * r.saturating_sub(1),
             r.min(1) + 1,
@@ -505,7 +620,13 @@ impl FieldIndex {
             [start, end] => (start as usize, end as usize),
             _ => unreachable!("one or two row ends were read"),
         };
-        if a > b || !kind_fits(kind, b - a) {
+        if a > b || b > self.values {
+            return Err(FormatError::Malformed(
+                "projection offsets not ascending to their column's end",
+            )
+            .into());
+        }
+        if !kind_fits(kind, b - a) {
             return Err(
                 FormatError::Malformed("projection row kind disagrees with its values").into(),
             );
@@ -520,11 +641,16 @@ impl FieldIndex {
             0 => (0, &value_ends[..]),
             _ => (value_ends[0], &value_ends[1..]),
         };
-        // The granules match the verified file, so this holds; checked so a bug cannot panic.
-        if ends.first().is_some_and(|&e| e < start) || ends.windows(2).any(|w| w[0] > w[1]) {
-            return Err(FormatError::Malformed("projection offsets not ascending").into());
-        }
         let end = ends.last().copied().unwrap_or(start);
+        if ends.first().is_some_and(|&e| e < start)
+            || ends.windows(2).any(|w| w[0] > w[1])
+            || end as usize > self.data_len
+        {
+            return Err(FormatError::Malformed(
+                "projection offsets not ascending to their column's end",
+            )
+            .into());
+        }
         let rel: Vec<u32> = ends.iter().map(|&e| e - start).collect();
         let data = g.read(
             self.data_at + start as usize,
@@ -657,23 +783,6 @@ pub(crate) fn behind_crc(e: FormatError) -> FormatError {
         FormatError::TrailingBytes(_) => FormatError::Malformed("trailing bytes in body"),
         other => other,
     }
-}
-
-/// The bytes between the file header and the trailing CRC, once the CRC checks out.
-pub(crate) fn body_under_crc(buf: &[u8]) -> Result<&[u8], FormatError> {
-    let needed = FileHeader::LEN + BODY_FIXED + 4;
-    if buf.len() < needed {
-        return Err(FormatError::Truncated {
-            needed,
-            available: buf.len(),
-        });
-    }
-    let body = &buf[FileHeader::LEN..buf.len() - 4];
-    check_crc(
-        body,
-        u32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap()),
-    )?;
-    Ok(body)
 }
 
 pub(crate) fn read_bitmap(r: &mut Reader<'_>, len: usize) -> Result<RoaringBitmap, FormatError> {

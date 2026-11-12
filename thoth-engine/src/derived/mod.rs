@@ -2231,6 +2231,7 @@ impl Chunk {
         };
         for (f, mut p) in self.fields {
             p.last_seq = last_seq;
+            p.granule = d.config.projection.read_granule_bytes;
             staging.write_all(&entry.field_path(f), &p.encode()?)?;
         }
         d.files.fs.crash_point("projection.chunk_synced")?;

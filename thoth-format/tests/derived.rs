@@ -1,7 +1,7 @@
 //! Derived-file layouts: Rowset maps, field Projections, the field dictionary.
 //! Golden fixtures pin each layout byte for byte (F2); the rest are the decoders' refusals.
 mod common;
-use common::golden;
+use common::{golden, reseal_projection};
 use thoth_format::*;
 
 fn derived_header(kind_first_seq: u64) -> FileHeader {
@@ -134,6 +134,7 @@ fn sample_field_projection() -> FieldProjection {
     .unwrap();
     p.push_invalid(1005).unwrap();
     p.last_seq = 1009;
+    p.granule = 16;
     p
 }
 
@@ -269,25 +270,35 @@ fn forged(fixture: &str, patches: &[(usize, &[u8])]) -> Vec<u8> {
     b
 }
 
+/// Patches `field_projection.hex` and recomputes its granule and meta CRCs.
+fn forged_projection(patches: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut b = golden("field_projection.hex");
+    for (at, bytes) in patches {
+        b[*at..*at + bytes.len()].copy_from_slice(bytes);
+    }
+    assert!(reseal_projection(&mut b));
+    b
+}
+
 #[test]
 fn a_checksummed_field_projection_with_impossible_content_is_malformed() {
-    // Offsets in field_projection.hex: row_kinds 122, row_ends 125, value_types 137,
-    // value_ends 140, data 152.
+    // Offsets in field_projection.hex: row_kinds 142, row_ends 145, value_types 157,
+    // value_ends 160, data 172.
     let cases: &[(&str, Patches)] = &[
-        ("an invalid row owning a value", &[(122, &[3])]),
-        ("a single row without its value", &[(124, &[1])]),
-        ("an unknown row kind", &[(122, &[9])]),
-        ("an unknown value type", &[(137, &[9])]),
-        ("a bool eight bytes wide", &[(137, &[3])]),
-        ("text that is not UTF-8", &[(152 + 8, &[0xff])]),
-        ("value ends past the data", &[(148, &[0x0b])]),
-        ("row ends going backwards", &[(125, &[0x04])]),
+        ("an invalid row owning a value", &[(142, &[3])]),
+        ("a single row without its value", &[(144, &[1])]),
+        ("an unknown row kind", &[(142, &[9])]),
+        ("an unknown value type", &[(157, &[9])]),
+        ("a bool eight bytes wide", &[(157, &[3])]),
+        ("text that is not UTF-8", &[(172 + 8, &[0xff])]),
+        ("value ends past the data", &[(168, &[0x0b])]),
+        ("row ends going backwards", &[(145, &[0x04])]),
         ("a reserved field set", &[(66, &[1])]),
         ("a row past last_seq", &[(68, &[0xec])]),
         ("a non-zero pack_id", &[]),
     ];
     for (what, patches) in cases {
-        let mut b = forged("field_projection.hex", patches);
+        let mut b = forged_projection(patches);
         if patches.is_empty() {
             // Header field: re-encode the header with a pack_id.
             let mut h = FileHeader::decode(&b, FileKind::FieldProjection).unwrap();
@@ -387,6 +398,22 @@ fn a_field_dictionary_refuses_duplicate_empty_oversize_and_too_many_names() {
     }
 }
 
+/// A field Projection file around arbitrary meta fields and columns, with valid CRCs: `fixed`
+/// is the meta from `field_id` to `present_len`.
+fn sealed_projection(fixed: &[u8], present: &[u8], granule: u32, columns: &[u8]) -> Vec<u8> {
+    let mut b = derived_header(1).encode(FileKind::FieldProjection).to_vec();
+    b.extend_from_slice(fixed);
+    b.extend_from_slice(&granule.to_le_bytes());
+    b.extend_from_slice(present);
+    for g in columns.chunks(granule as usize) {
+        b.extend_from_slice(&crc32c::crc32c(g).to_le_bytes());
+    }
+    let crc = crc32c::crc32c(&b[FileHeader::LEN..]);
+    b.extend_from_slice(&crc.to_le_bytes());
+    b.extend_from_slice(columns);
+    b
+}
+
 mod forged_bodies {
     use super::*;
     use proptest::prelude::*;
@@ -398,20 +425,67 @@ mod forged_bodies {
         b
     }
 
+    /// A presence bitmap: arbitrary bytes, or a valid bitmap of a few small offsets.
+    fn present() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..48),
+            proptest::collection::vec(0u32..16, 0..8).prop_map(|xs| {
+                let b: roaring::RoaringBitmap = xs.into_iter().collect();
+                let mut v = Vec::new();
+                b.serialize_into(&mut v).unwrap();
+                v
+            }),
+        ]
+    }
+
     proptest! {
-        /// Behind a valid header and CRC every refusal is about content, and nothing panics.
+        /// Behind a valid header and CRCs every refusal is about content, and nothing panics:
+        /// not the whole-file decoder, nor the index read and its row reads.
         #[test]
         fn checksummed_garbage_bodies_are_malformed_and_never_panic(
             body in proptest::collection::vec(any::<u8>(), 0..512),
+            seqs in (any::<u16>(), any::<u64>(), any::<u64>()),
+            counts in (0u32..8, 0u32..8, 0u32..64),
+            present in present(),
+            granule in 1u32..32,
         ) {
             let content = |r: Result<(), FormatError>| match r {
                 Ok(()) | Err(FormatError::Malformed(_) | FormatError::BadHeaderLen(_)) => Ok(()),
                 Err(e) => Err(TestCaseError::fail(format!("{e:?}"))),
             };
-            let h = derived_header(1);
-            let b = with_body(FileKind::FieldProjection, h, &body);
-            if body.len() >= 36 {
+            let (field_id, last_seq, first_put_seq) = seqs;
+            // As many rows as the bitmap holds, when it decodes.
+            let (rows, values, data_len) = counts;
+            let rows = roaring::RoaringBitmap::deserialize_from(&present[..])
+                .map_or(rows, |b| b.len() as u32);
+            let mut fixed = field_id.to_le_bytes().to_vec();
+            fixed.extend_from_slice(&[0, 0]);
+            fixed.extend_from_slice(&last_seq.to_le_bytes());
+            fixed.extend_from_slice(&first_put_seq.to_le_bytes());
+            for n in [rows, values, data_len, present.len() as u32] {
+                fixed.extend_from_slice(&n.to_le_bytes());
+            }
+            let columns_len = (5 * (rows + values) + data_len) as usize;
+            let columns: Vec<u8> = body.iter().copied().cycle().take(columns_len).collect();
+            if columns.len() == columns_len {
+                let b = sealed_projection(&fixed, &present, granule, &columns);
                 content(FieldProjection::decode(&b).map(|_| ()))?;
+                let read = |at: u64, buf: &mut [u8]| -> Result<(), ()> {
+                    buf.copy_from_slice(&b[at as usize..at as usize + buf.len()]);
+                    Ok(())
+                };
+                match FieldIndex::read(b.len() as u64, read) {
+                    Ok(index) => {
+                        for seq in first_put_seq..first_put_seq.saturating_add(20) {
+                            match index.row(seq, read) {
+                                Ok(_) | Err(RowError::Format(FormatError::Malformed(_))) => {}
+                                Err(e) => prop_assert!(false, "{e:?}"),
+                            }
+                        }
+                    }
+                    Err(RowError::Format(e)) => content(Err(e))?,
+                    Err(e) => prop_assert!(false, "{e:?}"),
+                }
             }
             if body.len() >= 12 {
                 content(FieldDictionary::decode(&with_body(FileKind::FieldDictionary, dictionary_header(), &body)).map(|_| ()))?;
@@ -432,13 +506,6 @@ mod review_regressions {
         v
     }
 
-    fn file(kind: FileKind, header: FileHeader, body: &[u8]) -> Vec<u8> {
-        let mut b = header.encode(kind).to_vec();
-        b.extend_from_slice(body);
-        b.extend_from_slice(&crc32c::crc32c(body).to_le_bytes());
-        b
-    }
-
     fn malformed<T: std::fmt::Debug>(r: Result<T, FormatError>, what: &str) {
         match r {
             Err(FormatError::Malformed(_)) => {}
@@ -449,22 +516,28 @@ mod review_regressions {
     #[test]
     fn row_offsets_overflowing_put_seq_are_refused() {
         let p = bitmap(&[5]);
-        let mut body = 1u16.to_le_bytes().to_vec();
-        body.extend_from_slice(&[0, 0]);
-        body.extend_from_slice(&u64::MAX.to_le_bytes());
-        body.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+        let mut fixed = 1u16.to_le_bytes().to_vec();
+        fixed.extend_from_slice(&[0, 0]);
+        fixed.extend_from_slice(&u64::MAX.to_le_bytes());
+        fixed.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
         for n in [1u32, 1, 0, p.len() as u32] {
-            body.extend_from_slice(&n.to_le_bytes());
+            fixed.extend_from_slice(&n.to_le_bytes());
         }
-        body.extend_from_slice(&p);
-        body.push(1);
-        body.extend_from_slice(&1u32.to_le_bytes());
-        body.push(0);
-        body.extend_from_slice(&0u32.to_le_bytes());
-        malformed(
-            FieldProjection::decode(&file(FileKind::FieldProjection, derived_header(1), &body)),
-            "field rows past u64::MAX",
-        );
+        // One single row of one null: kind, row end, type, value end.
+        let mut columns = vec![1];
+        columns.extend_from_slice(&1u32.to_le_bytes());
+        columns.push(0);
+        columns.extend_from_slice(&0u32.to_le_bytes());
+        let b = sealed_projection(&fixed, &p, 16, &columns);
+        malformed(FieldProjection::decode(&b), "field rows past u64::MAX");
+        let read = |at: u64, buf: &mut [u8]| -> Result<(), ()> {
+            buf.copy_from_slice(&b[at as usize..at as usize + buf.len()]);
+            Ok(())
+        };
+        assert!(matches!(
+            FieldIndex::read(b.len() as u64, read),
+            Err(RowError::Format(FormatError::Malformed(_)))
+        ));
     }
 
     #[test]
@@ -568,23 +641,21 @@ mod review_regressions {
         p.push(1001, &Value::Map(vec![])).unwrap();
         p.last_seq = 1001;
         let mut b = p.encode().unwrap();
-        // data is the last byte before the CRC: the map 0xa0. Append a second item, fix lengths.
+        // data is the file's last byte: the map 0xa0. Append a second item, fix lengths.
         let n = b.len();
-        b.insert(n - 4, 0xa0);
+        b.push(0xa0);
         let at_data_len = FileHeader::LEN + 28;
         b[at_data_len..at_data_len + 4].copy_from_slice(&2u32.to_le_bytes());
-        // value_ends[0] sits before the one data byte and the CRC.
-        let ends = n - 4 - 1 - 4;
+        // value_ends[0] sits before the one data byte.
+        let ends = n - 1 - 4;
         b[ends..ends + 4].copy_from_slice(&2u32.to_le_bytes());
-        let body_end = b.len() - 4;
-        let crc = crc32c::crc32c(&b[FileHeader::LEN..body_end]);
-        b[body_end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(reseal_projection(&mut b));
         malformed(FieldProjection::decode(&b), "two CBOR items in one value");
     }
 }
 
 mod structured_forgeries {
-    //! Valid files from the encoders, then one byte of the body replaced and the CRC fixed, so
+    //! Valid files from the encoders, then one byte past the header replaced and the CRCs fixed, so
     //! decoding reaches every structural check. Unmutated cases decode; every accepted file is
     //! then read in full, which must never panic.
     use super::*;
@@ -615,16 +686,17 @@ mod structured_forgeries {
         proptest::option::weighted(0.75, (0.0..1.0f64, any::<u8>()))
     }
 
-    fn mutate(mut b: Vec<u8>, m: Option<(f64, u8)>) -> Vec<u8> {
-        if let Some((at, byte)) = m {
-            let body = FileHeader::LEN..b.len() - 4;
-            let i = body.start + ((body.len() as f64 * at) as usize).min(body.len() - 1);
-            b[i] = byte;
-            let crc = crc32c::crc32c(&b[body.clone()]);
-            let n = b.len();
-            b[n - 4..].copy_from_slice(&crc.to_le_bytes());
-        }
-        b
+    /// The mutated file, and whether its CRCs were recomputed (always, unless a forged count
+    /// no longer describes the file's length).
+    fn mutate(mut b: Vec<u8>, m: Option<(f64, u8)>) -> (Vec<u8>, bool) {
+        let Some((at, byte)) = m else {
+            return (b, true);
+        };
+        let body = FileHeader::LEN..b.len();
+        let i = body.start + ((body.len() as f64 * at) as usize).min(body.len() - 1);
+        b[i] = byte;
+        let sealed = reseal_projection(&mut b);
+        (b, sealed)
     }
 
     proptest! {
@@ -635,6 +707,7 @@ mod structured_forgeries {
             first_seq in prop_oneof![1u64..64, Just(u64::MAX - 70)],
             rows in proptest::collection::vec((1u64..4, prop_oneof![9 => value().prop_map(Some), 1 => Just(None)]), 0..6),
             tail in 0u64..3,
+            granule in 1u32..16,
             m in mutation(),
         ) {
             let mut p = FieldProjection::new(derived_header(first_seq), 1, first_seq);
@@ -647,7 +720,8 @@ mod structured_forgeries {
                 }
             }
             p.last_seq = seq + tail;
-            let bytes = mutate(p.encode().unwrap(), m);
+            p.granule = granule;
+            let (bytes, sealed) = mutate(p.encode().unwrap(), m);
             match FieldProjection::decode(&bytes) {
                 Ok(f) => {
                     if m.is_none() {
@@ -662,6 +736,8 @@ mod structured_forgeries {
                     prop_assert_eq!(f.encode().unwrap(), bytes);
                 }
                 Err(FormatError::Malformed(_) | FormatError::BadHeaderLen(_)) if m.is_some() => {}
+                // A forged count moved the layout, so the CRCs could not be recomputed.
+                Err(_) if !sealed => {}
                 Err(e) => prop_assert!(false, "{e:?} after {m:?}"),
             }
         }

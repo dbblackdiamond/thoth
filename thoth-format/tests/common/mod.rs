@@ -36,3 +36,35 @@ pub fn forge_frame(tag: u8, seq: u64, body: &[u8]) -> Vec<u8> {
     let crc = crc32c::crc32c(&inner);
     [&len[..], &len_crc.to_le_bytes(), &crc.to_le_bytes(), &inner].concat()
 }
+
+/// Recomputes a field Projection's granule CRCs and meta CRC from its own counts, so a forgery
+/// reaches the checks behind them. False, changing nothing, when the counts do not describe a
+/// file of exactly this length (the decoders then see a bad CRC or a short file).
+#[allow(dead_code)]
+pub fn reseal_projection(b: &mut [u8]) -> bool {
+    let word = |at: usize| u64::from(u32::from_le_bytes(b[64 + at..68 + at].try_into().unwrap()));
+    if b.len() < 108 {
+        return false;
+    }
+    let (rows, values, data, present, granule) = (word(20), word(24), word(28), word(32), word(36));
+    let columns = 5 * (rows + values) + data;
+    let table = 104 + present;
+    let Some(at) = columns
+        .checked_div(granule)
+        .map(|_| table + 4 * columns.div_ceil(granule) + 4)
+        .filter(|at| at + columns == b.len() as u64)
+    else {
+        return false;
+    };
+    let (table, at) = (table as usize, at as usize);
+    let (meta, cols) = b.split_at_mut(at);
+    for (g, crc) in cols
+        .chunks(granule as usize)
+        .zip(meta[table..].chunks_exact_mut(4))
+    {
+        crc.copy_from_slice(&crc32c::crc32c(g).to_le_bytes());
+    }
+    let crc = crc32c::crc32c(&meta[64..at - 4]);
+    meta[at - 4..].copy_from_slice(&crc.to_le_bytes());
+    true
+}
