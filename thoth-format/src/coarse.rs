@@ -7,7 +7,7 @@
 //! of them. That is about `2 sqrt(32 nlist)` distances instead of `nlist`, and approximate: a
 //! vector whose nearest centroid is in a group it does not visit takes the nearest it visits.
 //! Groups derive from the centroids alone (deterministic, never stored) and are built on the
-//! first `assign`.
+//! first `assign`, or by [`Coarse::group_on`] on several threads.
 use crate::ivf::{dot, l2_squared};
 use std::sync::OnceLock;
 
@@ -114,7 +114,7 @@ impl Coarse {
     pub fn assign(&self, v: &[f32], l2: bool) -> u32 {
         let mut best = NONE;
         let mut keep = |l: u32| keep_nearer(&mut best, self.distance(v, l, l2), l);
-        match self.groups.get_or_init(|| self.group()) {
+        match self.groups.get_or_init(|| self.group(1)) {
             None => (0..self.nlist() as u32).for_each(keep),
             Some(g) => {
                 for i in g.means.nearest(v, GROUPS_VISITED, l2) {
@@ -135,7 +135,7 @@ impl Coarse {
     /// (thoth-ng-a9z). The nearest is the least (distance, list) of the centroids compared,
     /// whatever order they are compared in.
     pub fn assign_batch(&self, vs: &[f32], l2: bool, out: &mut Vec<u32>) {
-        let groups = self.groups.get_or_init(|| self.group());
+        let groups = self.groups.get_or_init(|| self.group(1));
         let all: Vec<u32> = match groups {
             None => (0..self.nlist() as u32).collect(),
             Some(_) => Vec::new(),
@@ -200,11 +200,18 @@ impl Coarse {
         }
     }
 
+    /// Builds the groups the first [`Self::assign`] would, the same ones, on `threads` threads
+    /// rather than the calling one (k-means makes a new `Coarse` every round, thoth-ng-yfw).
+    pub fn group_on(&self, threads: usize) {
+        self.groups.get_or_init(|| self.group(threads));
+    }
+
     /// Groups the centroids by a short k-means seeded with evenly spaced ones (k-means leaves
     /// centroids in no particular order); `None` below [`GROUPED_LISTS`]. A list stays in the
     /// group the last round put it in, each group's mean that of its lists; empty groups are
-    /// dropped.
-    fn group(&self) -> Option<Box<Groups>> {
+    /// dropped. Each round assigns runs of lists on `threads` threads: the same groups whatever
+    /// the threads, as each list's group depends on that list alone.
+    fn group(&self, threads: usize) -> Option<Box<Groups>> {
         let (n, d) = (self.nlist(), self.dims);
         if n < GROUPED_LISTS {
             return None;
@@ -215,12 +222,21 @@ impl Coarse {
             .copied()
             .collect();
         let mut of = vec![0u32; n];
+        let chunk = n.div_ceil(threads.max(1));
         // Each round assigns lists to the means, then moves each mean to its lists' mean.
         for _ in 0..GROUP_ROUNDS {
             let m = Coarse::new(means, d);
-            for (l, g) in of.iter_mut().enumerate() {
-                *g = m.assign(self.centroid(l as u32), true);
-            }
+            std::thread::scope(|s| {
+                let runs = self.centroids.chunks(chunk * d).zip(of.chunks_mut(chunk));
+                for (lists, of) in runs {
+                    let m = &m;
+                    s.spawn(move || {
+                        let mut out = Vec::with_capacity(of.len());
+                        m.assign_batch(lists, true, &mut out);
+                        of.copy_from_slice(&out);
+                    });
+                }
+            });
             means = m.into_centroids();
             let mut sums = vec![0f64; k * d];
             let mut counts = vec![0u32; k];
@@ -290,4 +306,26 @@ fn nearest_of(mut by: Vec<(f32, u32)>, n: usize) -> Vec<u32> {
 /// `k + GROUPS_VISITED × n / k` centroids, least at `k = sqrt(GROUPS_VISITED × n)`.
 fn group_count(n: usize) -> usize {
     (((GROUPS_VISITED * n) as f64).sqrt().round() as usize).clamp(1, n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouping_on_threads_gives_the_groups_of_one_thread() {
+        // 1,100 lists over 7 threads: runs of 158, the last shorter.
+        let (n, d) = (1100, 8);
+        let mut x = 1u64;
+        let centroids: Vec<f32> = (0..n * d)
+            .map(|_| {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (x >> 40) as f32 / 1e4
+            })
+            .collect();
+        let c = Coarse::new(centroids, d);
+        let (one, seven) = (c.group(1).unwrap(), c.group(7).unwrap());
+        assert_eq!(one.means, seven.means);
+        assert_eq!((one.members, one.ends), (seven.members, seven.ends));
+    }
 }
