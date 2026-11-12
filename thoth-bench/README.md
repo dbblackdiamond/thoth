@@ -291,7 +291,9 @@ bytes go, as rates over the tick:
 
 - `heap_in_use_bytes`: what the allocator handed out and not freed (macOS
   `malloc_zone_statistics`, glibc `mallinfo2`). It counts zeroed allocations never touched, so
-  it can exceed resident memory.
+  it can exceed resident memory. Tick 0 holds it before the Shard opens: the harness's model
+  and the real set's line index (~450 MB at 20M real docs), to subtract before comparing the
+  heap with the pools.
 - `cpu_total_cores` (`getrusage`) and `cpu_<group>_cores` per thread group, by thread name:
   `log`, `seal`, `compaction`, `visibility`, `derived`, `fjall`, the harness's `writer`,
   `reader`, `searcher` and `trainer`, and `other`. A thread's time stays with its group when it

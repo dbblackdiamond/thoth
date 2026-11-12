@@ -120,6 +120,7 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
     // Tick 0 is the resident baseline before the Engine opened.
     assert_eq!(at(&rows[0], "tick"), "0");
     assert!(at(&rows[0], "resident_bytes").parse::<u64>().unwrap() > 0);
+    assert!(at(&rows[0], "heap_in_use_bytes").parse::<u64>().unwrap() > 0);
     let last = rows.last().unwrap();
     assert_eq!(at(last, "docs_acked"), "1200");
     assert_eq!(at(last, "delete_jobs"), report.delete_jobs.to_string());

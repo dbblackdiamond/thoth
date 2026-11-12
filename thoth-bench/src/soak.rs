@@ -214,7 +214,8 @@ pub struct Sample {
     pub docs: u64,
     /// Resident bytes less the tick-0 baseline and the harness's own growth.
     pub engine_resident: i64,
-    /// Heap in use less the harness's growth; `None` where the allocator reports none.
+    /// Heap in use less the tick-0 baseline and the harness's growth; `None` where the allocator
+    /// reports none.
     pub engine_heap: Option<i64>,
     /// Bytes per pool, in [`Pool::ALL`] order.
     pub pools: Vec<u64>,
@@ -1932,10 +1933,14 @@ pub fn run(
         .map(|r| RealSet::open(r, c.docs, c.vector_dims))
         .transpose()?;
     let baseline = resident_bytes().unwrap_or(0);
+    // The harness's heap too (the model, the real set's line index): ~450 MB at 20M real docs,
+    // which read as heap beyond the pools (thoth-ng-rtl).
+    let heap_baseline = usage().heap_in_use_bytes;
     let row0: Vec<String> = csv_header(c.shards)
         .split(',')
         .map(|col| match col {
             "resident_bytes" => baseline.to_string(),
+            "heap_in_use_bytes" => heap_baseline.to_string(),
             budget if budget.ends_with("_budget_bytes") => {
                 let pool = Pool::ALL
                     .iter()
@@ -2114,7 +2119,7 @@ pub fn run(
         report.samples.push(Sample {
             docs,
             engine_resident,
-            engine_heap: (heap > 0).then(|| heap as i64 - harness as i64),
+            engine_heap: (heap > 0).then(|| heap as i64 - heap_baseline as i64 - harness as i64),
             pools,
             get_p99,
             search_seconds: [text, vector, hybrid],
