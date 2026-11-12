@@ -451,6 +451,13 @@ impl Report {
             let low = || growth(&points.iter().map(|p| -p).collect::<Vec<_>>()).map(|g| -g);
             let g = match Pool::ALL[i] {
                 Pool::Memtable => growth(&points).zip(low()).map(|(u, l)| u.min(l)),
+                // Builds hold whole shares for long stretches (4 Shards), so where the windows'
+                // floors land is chance (t2rk). A share never released is still held at the last
+                // tick, taken quiet after settle, the final pass and recall: both must have grown.
+                Pool::IndexBuild => low().map(|l| {
+                    let lowest = points.iter().fold(f64::MAX, |m, &p| m.min(p));
+                    l.min(points[points.len() - 1] - lowest)
+                }),
                 // The rest are reservations against a fixed budget: peaks are reservations in
                 // flight, bounded by the budget cap above; one never released lifts the floor (7hk).
                 _ => low(),
