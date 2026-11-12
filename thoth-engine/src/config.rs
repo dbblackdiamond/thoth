@@ -98,7 +98,9 @@ pub struct PackConfig {
     /// zstd level, used when `block_codec` is zstd.
     pub zstd_level: i32,
     /// Pack read handles point reads keep open, over every Shard of the Engine: the read path's
-    /// file-descriptor budget. Cached blocks and `.dir`s need no handle.
+    /// file-descriptor budget. Cached blocks and `.dir`s need no handle. The read path holds up
+    /// to twice this many descriptors (index files have their own LRU of this size), so thoth
+    /// needs soft and hard open-file limits of at least 20,000 at the default (thoth-ng-7f43).
     pub max_open_packs: u32,
 }
 
@@ -138,7 +140,7 @@ impl Default for PackConfig {
             block_target_max_bytes: limits::BLOCK_TARGET_MAX_BYTES as u64,
             block_codec: BlockCodec::Lz4,
             zstd_level: 3,
-            max_open_packs: 64,
+            max_open_packs: 8192,
         }
     }
 }
