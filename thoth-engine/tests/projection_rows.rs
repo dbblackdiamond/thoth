@@ -10,7 +10,7 @@ use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::derived::{DerivedError, Deriver, IndexBuildPool, Step};
 use thoth_engine::log::Shard;
 use thoth_engine::manifest::ProjectionChunk;
-use thoth_engine::telemetry::Telemetry;
+use thoth_engine::telemetry::{Telemetry, CACHE_UNCACHED};
 use thoth_format::{encode_payload, InlineVector, PayloadEncoding, Put, RecordBody};
 
 const GRANULE: u32 = 64;
@@ -307,6 +307,13 @@ fn an_index_over_the_whole_budget_is_served_but_never_cached_and_charges_only_it
         );
     }
     assert_eq!(pools(), before, "row reads charged a pool");
+    let pool = [("pool", Pool::ProjectionCache.name())];
+    let uncached = telemetry.snapshot().counter(CACHE_UNCACHED, &pool);
+    assert_eq!(
+        uncached,
+        Some(seqs.len() as u64),
+        "each verify counted as uncached"
+    );
     assert_eq!(
         telemetry.snapshot().pool_bytes(Pool::ProjectionCache),
         Some(0)
@@ -384,4 +391,118 @@ fn a_row_read_racing_the_gc_of_its_chunk_returns_the_verified_row_or_fails_clean
         let row = files.field_row(&new, 1, seq).unwrap().unwrap();
         assert_eq!(Some(row.get()), whole.get(seq));
     }
+}
+
+/// A cold miss reads and verifies the whole file (the format has one CRC over the whole body,
+/// so nothing less can be verified); concurrent misses of one file share that load.
+#[test]
+fn concurrent_misses_of_one_projection_share_one_load() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let slow = Arc::new(AtomicBool::new(false));
+    let fs = Arc::new(ReadCountingFs::with_read_hook({
+        let slow = slow.clone();
+        Arc::new(move || {
+            if slow.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        })
+    }));
+    let h = harness_with(config());
+    let shard = h.open(fs.clone());
+    ingest(&h, &shard, 60);
+    let files = shard.derived_files();
+    let (chunk, seqs) = chunks(&shard)
+        .into_iter()
+        .max_by_key(|c| c.1.len())
+        .unwrap();
+    let [p0, p1] = [0, 1].map(|f| h.root.join(chunk.field_path(f)));
+    let len0 = std::fs::metadata(&p0).unwrap().len();
+    let before = fs.bytes_read(&p0);
+    let t = std::time::Instant::now();
+    files.field_row(&chunk, 0, seqs[0]).unwrap().unwrap();
+    eprintln!(
+        "one cold miss: {} bytes of a {len0}-byte file in {:?}",
+        fs.bytes_read(&p0) - before,
+        t.elapsed()
+    );
+    // Eight readers miss one cold file at once, each read slowed so their loads would overlap.
+    let len = std::fs::metadata(&p1).unwrap().len();
+    let whole = files.field(&chunk, 1).unwrap().unwrap();
+    let before = fs.bytes_read(&p1);
+    slow.store(true, Relaxed);
+    let readers = 8;
+    let barrier = std::sync::Barrier::new(readers);
+    let t = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for i in 0..readers {
+            let (files, chunk, barrier, whole) = (&files, &chunk, &barrier, &whole);
+            let seq = seqs[i % seqs.len()];
+            s.spawn(move || {
+                barrier.wait();
+                let row = files.field_row(chunk, 1, seq).unwrap().unwrap();
+                assert_eq!(Some(row.get()), whole.get(seq));
+            });
+        }
+    });
+    let read = fs.bytes_read(&p1) - before;
+    eprintln!(
+        "{readers} concurrent cold misses: {read} bytes of a {len}-byte file in {:?}",
+        t.elapsed()
+    );
+    // One load, then each reader's five column reads, each at most a granule past its row on
+    // either side (a text value spans up to 80 bytes here); a second load is `len` more.
+    let rows = readers as u64 * (5 * 2 * u64::from(GRANULE) + 128);
+    assert!(
+        read <= len + rows,
+        "{read} bytes: the misses loaded the file more than once"
+    );
+}
+
+/// A file shrinking under a read (`UnexpectedEof`) fails the row with the filesystem's error,
+/// never serves other content, and the next read refuses the shorter file.
+#[test]
+fn a_short_read_fails_the_row_and_the_shorter_file_is_refused_next() {
+    use std::path::PathBuf;
+    use thoth_engine::fs::FsError;
+    let truncate: Arc<std::sync::Mutex<Option<(PathBuf, u64)>>> = Default::default();
+    let fs = Arc::new(ReadCountingFs::with_read_hook({
+        let truncate = truncate.clone();
+        Arc::new(move || {
+            if let Some((path, len)) = truncate.lock().unwrap().take() {
+                let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                f.set_len(len).unwrap();
+            }
+        })
+    }));
+    let h = harness_with(config());
+    let shard = h.open(fs.clone());
+    ingest(&h, &shard, 60);
+    let files = shard.derived_files();
+    let (chunk, seqs) = chunks(&shard)
+        .into_iter()
+        .max_by_key(|c| c.1.len())
+        .unwrap();
+    let path = h.root.join(chunk.field_path(1));
+    let good = std::fs::read(&path).unwrap();
+    let eof = |r: Result<_, DerivedError>| matches!(r, Err(DerivedError::Fs(FsError::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof);
+    let corrupt = |r: Result<_, DerivedError>| matches!(r, Err(DerivedError::Corrupt { .. }));
+    // A miss: the file shrinks between its open and the whole-file read.
+    *truncate.lock().unwrap() = Some((path.clone(), good.len() as u64 / 2));
+    assert!(eof(files.field_row(&chunk, 1, seqs[0])));
+    assert!(
+        corrupt(files.field_row(&chunk, 1, seqs[0])),
+        "nothing was cached, so the shorter file is verified and refused"
+    );
+    std::fs::write(&path, &good).unwrap();
+    let last = *seqs.last().unwrap();
+    let expected = files.field_row(&chunk, 1, last).unwrap();
+    // A hit: the file shrinks to its header under the open handle, below the row's granules.
+    *truncate.lock().unwrap() = Some((path.clone(), thoth_format::FileHeader::LEN as u64));
+    assert!(eof(files.field_row(&chunk, 1, last)));
+    assert!(
+        corrupt(files.field_row(&chunk, 1, last)),
+        "a file of another length than its verified index is refused"
+    );
+    std::fs::write(&path, &good).unwrap();
+    assert_eq!(files.field_row(&chunk, 1, last).unwrap(), expected);
 }

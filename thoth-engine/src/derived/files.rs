@@ -88,9 +88,9 @@ impl DerivedFiles {
     }
 
     /// A row of the Projection at `rel`: the cached index (`load` reads it from the open file
-    /// and the read granule on a miss), then a positioned read. A file whose length or checked
-    /// bytes differ from the loaded one drops the index and fails the read as corrupt; the
-    /// next read loads the index again.
+    /// and the read granule on a miss; concurrent misses of a key share one load), then a
+    /// positioned read. A file whose length or checked bytes differ from the loaded one drops
+    /// the index and fails the read as corrupt; the next read loads the index again.
     ///
     /// shortcut: opens the file for every row; cache the handle like Pack handles if
     /// reranking shows the open.
@@ -132,12 +132,17 @@ impl DerivedFiles {
             }
             Ok::<_, DerivedError>(Box::new(index))
         };
-        let mut index = cache.get_or_load(&key, load)?;
+        // One load per key at a time: a miss holds the whole file while it verifies.
+        let mut index = cache.get_or_load_once(&key, load)?;
         // Keyed by first_seq alone to keep keys small: another chunk from the same Seq is
         // another file.
         if index.last_seq != chunk.last_seq {
-            cache.retain(|k| *k != key);
-            index = cache.get_or_load(&key, load)?;
+            cache.remove(&key);
+            index = cache.get_or_load_once(&key, load)?;
+            // A reader of the other chunk loaded its own meanwhile: load ours uncached.
+            if index.last_seq != chunk.last_seq {
+                index = Arc::new(load()?);
+            }
         }
         let result = if file.len() != index.file_len() {
             Err(RowError::Format(FormatError::Malformed(
@@ -150,7 +155,7 @@ impl DerivedFiles {
             Ok(row) => Ok(row),
             Err(RowError::Read(e)) => Err(e.into()),
             Err(RowError::Format(e)) => {
-                cache.retain(|k| *k != key);
+                cache.remove(&key);
                 Err(corrupt(&path, e))
             }
         }
