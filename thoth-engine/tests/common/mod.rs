@@ -427,9 +427,19 @@ pub struct ReadCountingFs {
     open: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     opens: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     unhinted: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
+    /// Called before every read.
+    on_read: Option<Hook>,
 }
 
 impl ReadCountingFs {
+    /// Calls `hook` before every read.
+    pub fn with_read_hook(hook: Hook) -> Self {
+        Self {
+            on_read: Some(hook),
+            ..Default::default()
+        }
+    }
+
     /// Bytes read from files with extension `ext` beyond the end of every hint their handle
     /// had been given.
     pub fn unhinted_bytes(&self, ext: &str) -> u64 {
@@ -498,6 +508,7 @@ struct CountedFile {
     unhinted: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     /// The furthest end of a hint on this handle.
     hinted_to: std::sync::atomic::AtomicU64,
+    on_read: Option<Hook>,
 }
 
 impl Drop for CountedFile {
@@ -523,6 +534,7 @@ impl Fs for ReadCountingFs {
             open: self.open.clone(),
             unhinted: self.unhinted.clone(),
             hinted_to: Default::default(),
+            on_read: self.on_read.clone(),
         }))
     }
     fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
@@ -553,6 +565,9 @@ impl FsFile for CountedFile {
         self.inner.append(buf)
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        if let Some(hook) = &self.on_read {
+            hook();
+        }
         *self
             .read
             .lock()
