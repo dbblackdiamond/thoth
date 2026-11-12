@@ -50,7 +50,7 @@ search:
   freshness_target: 30s               # a Shard lagging more has its ingest throttled (ADR-0007)...
   freshness_resume: 10s               # ...until its lag falls below this
 memory:                               # pools must sum to at most engine_budget_bytes
-  engine_budget_bytes: 1610612736     # 1.5 GiB (owner, 2026-11-09): the pools sum to ~1 GiB; the rest is headroom for what glibc keeps between trims
+  engine_budget_bytes: 1610612736     # 1.5 GiB (owner, 2026-11-09): the pools sum to 1368 MiB; the rest is headroom for what glibc keeps between trims
   ingest_bytes: 83886080              # 80 MiB: one maximal batch and the largest block
   memtable_bytes: 33554432            # 32 MiB each; x (1 + memtable_queue_depth)
   op_cache_bytes: 8388608
@@ -61,7 +61,7 @@ memory:                               # pools must sum to at most engine_budget_
   lexicon_cache_bytes: 67108864
   filter_cache_bytes: 16777216        # numeric filters' matches, only those that read more than 8 blocks
   ann_cache_bytes: 100663296           # 96 MiB: Codebooks (~9 MiB each at 2,048 lists x 1024 dims)
-  ann_resident_bytes: 33554432         # 32 MiB of resident IVF lists: ~490k entries at 68 B (ADR-0011)
+  ann_resident_bytes: 301989888        # 288 MiB of resident IVF lists: ~4.4M entries at 68 B (ADR-0011, thoth-ng-d9ev)
   index_build_worker_bytes: 83886080  # 80 MiB x index_build_workers; holds the largest block
   index_build_workers: 3                 # owner, 2026-11-09 (j6d): a rebuild or trainer holds one, two stay for builds
   delete_worker_bytes: 33554432
