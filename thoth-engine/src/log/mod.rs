@@ -299,19 +299,14 @@ impl Shared {
             .update(self.clock.now_ms(), committed_seq, frontier, settled);
     }
 
-    /// The Engine's Projection index cache, this Shard's tag in it, and the read granule.
+    /// The Engine's Projection index cache and this Shard's tag in it.
     pub(crate) fn projection_cache(
         &self,
     ) -> (
         &cache::Lru<read::ProjectionKey, Box<read::ProjectionIndex>>,
         u64,
-        usize,
     ) {
-        (
-            &self.engine.caches.projections,
-            self.cache_tag,
-            self.engine.config.projection.read_granule_bytes as usize,
-        )
+        (&self.engine.caches.projections, self.cache_tag)
     }
 
     /// The Engine's caches and this Shard's tag in them.
