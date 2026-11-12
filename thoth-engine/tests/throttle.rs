@@ -533,26 +533,45 @@ fn while_the_cap_binds_it_rises_a_quarter_a_window_to_twice_what_it_keeps_up_wit
     assert!(cap > 4.0 * capacity, "{cap}: still finds capacity");
 
     // The lag passes the target while the cap rises: the capacity is measured again, and the
-    // cap steps down one step at once from where it is, in points of that capacity, then one
-    // per window whose backlog did not shrink.
+    // cap steps down one step at once from where it is, in points of that capacity, but to at
+    // most a fresh 90%, then one per window whose backlog did not shrink. Stepping from ~190%
+    // left the cap above the derive rate for ~10 windows (pwyw).
+    let expected = |cap: f64, measured: f64| {
+        ((cap / measured * 100.0).round() - 10.0).clamp(20.0, 90.0) / 100.0
+    };
     m.quiet(0);
     m.seal(31 * SECOND, &[0]);
-    let expected = |measured: f64| ((cap / measured * 100.0).round() - 10.0).max(20.0) / 100.0;
     eventually("a step down", || {
-        m.lag(0) == 31.0 && (m.factor(0) - expected(m.capacity(0))).abs() < 1e-9
+        m.lag(0) == 31.0 && (m.factor(0) - expected(cap, m.capacity(0))).abs() < 1e-9
     });
     assert!(m.throttled(0));
-    let stepped = m.factor(0);
-    assert!(
-        stepped > 0.9,
-        "{stepped}: from the current cap, not a fresh 90%"
+    assert!(cap / m.capacity(0) > 1.0, "{cap}: above the start");
+    assert_eq!(
+        m.factor(0),
+        0.9,
+        "a fresh 90%, not a step from the current cap"
     );
+    for lag in [41.0, 51.0] {
+        let stepped = m.factor(0) - 0.1;
+        m.quiet(0);
+        m.seal(10 * SECOND, &[0]);
+        eventually("a step down a window", || {
+            m.lag(0) == lag && m.at(0, stepped)
+        });
+    }
+
+    // Caught up, the cap a quarter up from 70%; the lag passes the target again with the cap
+    // below the start: one step down from where it is.
+    m.catch_up(0);
+    eventually("the cap a quarter up", || m.at(0, 0.7 * 1.25));
+    let cap = m.cap(0);
     m.quiet(0);
-    m.seal(10 * SECOND, &[0]);
-    let stepped = stepped - 0.1;
-    eventually("a step down a window", || {
-        m.lag(0) == 41.0 && m.at(0, stepped)
+    m.seal(31 * SECOND, &[0]);
+    eventually("a step down from the current cap", || {
+        m.lag(0) == 31.0 && (m.factor(0) - expected(cap, m.capacity(0))).abs() < 1e-9
     });
+    assert!(cap / m.capacity(0) < 0.9, "{cap}: below the start");
+    let stepped = m.factor(0);
 
     // Caught up again: a quarter up at once from the current cap; the writer stops, but waited
     // in this window: a quarter up again; then a window in which nothing waited: off.
