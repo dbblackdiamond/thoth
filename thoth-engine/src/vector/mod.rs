@@ -19,7 +19,7 @@ pub mod kmeans;
 mod search;
 mod trainer;
 
-pub use search::{ResidentLists, VectorHits, RESIDENT_ENTRY_EXTRA};
+pub use search::{ResidentLists, VectorHits};
 pub(crate) use trainer::Trainer;
 pub use trainer::{Maintained, Reason, DRIFT};
 

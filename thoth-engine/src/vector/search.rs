@@ -623,21 +623,13 @@ const EXACT_CHUNK: u32 = 4096;
 pub struct ResidentLists {
     bytes: Vec<u8>,
     dir: IvfDirectory,
-    /// The heap of its key's path, charged here (the flat entry charge covers the `String`
-    /// itself).
+    /// The heap of its key's path, charged here (the entry charge covers the `String` itself).
     key_bytes: u64,
 }
 
-/// What a resident lists entry costs beyond [`Lru::ENTRY_BYTES`]: its `String`-keyed slot
-/// and directory are 962 B by `size_of` (the cache unit test recomputes it), charged here.
-pub const RESIDENT_ENTRY_EXTRA: u64 = 160;
-
 impl HeapBytes for ResidentLists {
     fn heap_bytes(&self) -> u64 {
-        allocated(self.bytes.capacity())
-            + allocated(self.dir.heap_bytes())
-            + self.key_bytes
-            + RESIDENT_ENTRY_EXTRA
+        allocated(self.bytes.capacity()) + allocated(self.dir.heap_bytes()) + self.key_bytes
     }
 }
 
@@ -675,7 +667,10 @@ impl Lists {
         let file = d.files.fs.open(&path)?;
         let len = file.len();
         let key_bytes = allocated(rel.len());
-        let about = len + 8 * u64::from(cb.nlist()) + key_bytes + Lru::<u8, Vec<u8>>::ENTRY_BYTES;
+        let about = len
+            + 8 * u64::from(cb.nlist())
+            + key_bytes
+            + Lru::<(u64, String), ResidentLists>::ENTRY_BYTES;
         if cache.has_room(about) {
             let mut bytes = vec![0u8; len as usize];
             file.read_at(0, &mut bytes)?;
