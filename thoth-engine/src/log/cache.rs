@@ -103,6 +103,11 @@ struct KindMetrics {
     evicted: Vec<Counter>,
 }
 
+/// std's `ArcInner<V>`, and the `BTreeMap<u64, K>` leaf and internal nodes (11 slots).
+type ArcInner<V> = (usize, usize, V);
+type BTreeLeaf<K> = (usize, u16, u16, [u64; 11], [K; 11]);
+type BTreeInternal<K> = (BTreeLeaf<K>, [usize; 12]);
+
 struct Entry<V> {
     value: Arc<V>,
     bytes: u64,
@@ -111,6 +116,8 @@ struct Entry<V> {
 
 struct Inner<K, V> {
     map: HashMap<K, Entry<V>>,
+    /// The most entries `map` held since its table last shrank.
+    peak: usize,
     /// Use order: oldest tick first.
     order: BTreeMap<u64, K>,
     tick: u64,
@@ -139,14 +146,18 @@ pub struct Lru<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
-    /// Heap the cache spends per entry beyond the value's buffers: its `Arc`, its hash slot (at
-    /// most 4 times oversized, see `insert`) and its use-order B-tree share. Sized from
-    /// `size_of` on std's node types for each cache's keys, which lead with a Shard's cache tag
-    /// (707 B for blocks, 665 B for `.dir`s, 585 B for Pack handles, 601 B for frame tables, 691 B for Projection
-    /// indexes, 819 B for Codebooks, 601 B for exclusion sets), with headroom. Lexicon entries
-    /// (1035 B) charge the rest in their [`HeapBytes`]. A unit test recomputes those, and `tests/cache_alloc.rs` checks
-    /// the charge against the allocator.
-    pub const ENTRY_BYTES: u64 = 832;
+    /// Heap the cache spends per entry beyond the value's buffers, by `size_of` on std's types
+    /// for this cache's key and value: its `Arc`; its hash slot and control byte 64/7 times
+    /// (hashbrown grows a table only while over 7/16 of its buckets hold entries, else it
+    /// clears its tombstones in place, so the table has under 32/7 buckets per entry at its
+    /// peak, and `settle` shrinks it once half the peak is gone); and its use-order B-tree share
+    /// (a non-root node holds at least 5 entries, so there are at most n/5 leaves and a fifth
+    /// as many internal nodes). Left to a fixed allowance per cache: the B-tree's root nodes
+    /// and the table's own allocator rounding, under 2 KiB plus one size class quantum.
+    /// `tests/cache_alloc.rs` checks the charge against the allocator.
+    pub const ENTRY_BYTES: u64 = allocated(size_of::<ArcInner<V>>())
+        + (size_of::<(K, Entry<V>)>() as u64 + 1) * 64 / 7
+        + (allocated(size_of::<BTreeLeaf<K>>()) + allocated(size_of::<BTreeInternal<K>>()) / 5) / 5;
 
     /// What `value` is charged once cached.
     pub fn charge(value: &V) -> u64 {
@@ -162,6 +173,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         Self {
             inner: Mutex::new(Inner {
                 map: HashMap::new(),
+                peak: 0,
                 order: BTreeMap::new(),
                 tick: 0,
                 bytes: 0,
@@ -285,6 +297,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
             inner.bytes -= old.bytes;
             removed.push(old);
         }
+        inner.peak = inner.peak.max(inner.map.len());
         inner.order.insert(tick, key);
         inner.bytes += bytes;
         self.evict(&mut inner, &mut removed);
@@ -356,6 +369,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         inner.tick += 1;
         let tick = inner.tick;
         inner.map.insert(key.clone(), Entry { value, bytes, tick });
+        inner.peak = inner.peak.max(inner.map.len());
         inner.order.insert(tick, key);
         inner.bytes += bytes;
         self.settle(&mut inner);
@@ -377,10 +391,12 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     }
 
     fn settle(&self, inner: &mut Inner<K, V>) {
-        // hashbrown never shrinks on remove; this keeps ENTRY_BYTES' slot share an upper bound.
-        if inner.map.capacity() > 4 * inner.map.len() {
-            let len = inner.map.len();
+        // hashbrown never shrinks on remove, and `capacity()` can't tell: tombstones hide its
+        // buckets. Halving the peak keeps ENTRY_BYTES' slot share an upper bound.
+        let len = inner.map.len();
+        if 2 * len < inner.peak {
             inner.map.shrink_to(len);
+            inner.peak = len;
         }
         self.gauge.set(inner.bytes as f64);
         if let Some(m) = &self.kinds {
@@ -573,63 +589,31 @@ mod tests {
         assert_eq!(cached, vec![1, 2]);
     }
 
-    /// std's `ArcInner<V>`, and the `BTreeMap<u64, K>` leaf and internal nodes (11 slots).
-    type ArcInner<V> = (usize, usize, V);
-    type BTreeLeaf<K> = (usize, u16, u16, [u64; 11], [K; 11]);
-    type BTreeInternal<K> = (BTreeLeaf<K>, [usize; 12]);
-
-    /// Per-entry heap from `size_of`: the `Arc`, a hash slot at 64/7 slots per entry (7/8 load,
-    /// a table shrunk once 4 times oversized, and its own rounding), and a leaf plus an internal
-    /// node shared by 5 entries, the least a B-tree node holds.
-    fn entry_bound<K, V>() -> u64 {
-        allocated(size_of::<ArcInner<V>>())
-            + (size_of::<(K, Entry<V>)>() as u64 + 1) * 64 / 7
-            + (allocated(size_of::<BTreeLeaf<K>>()) + allocated(size_of::<BTreeInternal<K>>())) / 5
-    }
-
+    /// P6 quotes these; the charge itself is checked against the allocator in
+    /// `tests/cache_alloc.rs`.
     #[test]
-    fn entry_bytes_covers_each_caches_size_of_bound() {
+    fn each_caches_entry_bytes_come_from_size_of() {
         use crate::fs::FsFile;
-        use crate::log::read::PackDirectory;
-        let bounds = [
-            ("blocks", entry_bound::<(u64, u64, u64), Vec<u8>>()),
-            (".dirs", entry_bound::<(u64, u64), PackDirectory>()),
-            ("handles", entry_bound::<(u64, u64), Box<dyn FsFile>>()),
-            ("frame tables", entry_bound::<(u64, u64), Vec<FrameSlot>>()),
-            (
-                "projections",
-                entry_bound::<(u64, u64, u64), Box<crate::log::read::ProjectionIndex>>(),
-            ),
-            (
-                "codebooks",
-                entry_bound::<(u64, u64, u64), thoth_format::Codebook>(),
-            ),
-            (
-                "exclusions",
-                entry_bound::<(u64, u64), crate::log::view::Excluded>(),
-            ),
+        use crate::log::read::{PackDirectory, ProjectionIndex};
+        let entry_bytes = [
+            Lru::<(u64, u64, u64), Vec<u8>>::ENTRY_BYTES,
+            Lru::<(u64, u64), PackDirectory>::ENTRY_BYTES,
+            Lru::<(u64, u64), Box<dyn FsFile>>::ENTRY_BYTES,
+            Lru::<(u64, u64), Vec<FrameSlot>>::ENTRY_BYTES,
+            Lru::<(u64, u64, u64), Box<ProjectionIndex>>::ENTRY_BYTES,
+            Lru::<(u64, u64, u64), thoth_format::Codebook>::ENTRY_BYTES,
+            Lru::<(u64, u64), crate::log::view::Excluded>::ENTRY_BYTES,
+            Lru::<(u64, String), crate::vector::ResidentLists>::ENTRY_BYTES,
+            Lru::<(u64, String, u32), crate::search::Cached>::ENTRY_BYTES,
+            Lru::<(u64, String), Box<dyn FsFile>>::ENTRY_BYTES,
         ];
-        for (cache, bound) in bounds {
-            assert!(
-                bound <= Lru::<u8, Vec<u8>>::ENTRY_BYTES,
-                "{cache}: {bound} B per entry"
-            );
-        }
+        // Blocks, .dirs, Pack handles, frame tables, Projection indexes, Codebooks, exclusion
+        // sets, resident lists, lexicon entries, index file handles.
         assert_eq!(
-            bounds.map(|b| b.1),
-            [707, 665, 585, 601, 691, 819, 601],
-            "update ENTRY_BYTES' doc"
+            entry_bytes,
+            [627, 598, 518, 534, 611, 739, 534, 867, 928, 707],
+            "update P6"
         );
-        let resident = entry_bound::<(u64, String), crate::vector::ResidentLists>();
-        assert_eq!(resident, 962, "update RESIDENT_ENTRY_EXTRA's doc");
-        assert!(resident <= Lru::<u8, Vec<u8>>::ENTRY_BYTES + crate::vector::RESIDENT_ENTRY_EXTRA);
-        let lexicons = entry_bound::<(u64, String, u32), crate::search::Cached>();
-        assert_eq!(lexicons, 1035, "update LEXICON_ENTRY_EXTRA's doc");
-        // Uncharged, like Pack handles: P6's per-handle cost, beside the path's own allocation.
-        let index_handles = entry_bound::<(u64, String), Box<dyn crate::fs::FsFile>>();
-        assert_eq!(index_handles, 802, "update P6's index handle cost");
-        let extra = crate::search::LEXICON_ENTRY_EXTRA;
-        assert!(lexicons <= Lru::<u8, Vec<u8>>::ENTRY_BYTES + extra);
     }
 
     /// Counts the drops that ran while its cache's mutex was free.
@@ -680,7 +664,7 @@ mod tests {
     fn retain_drops_refused_entries_and_their_bytes() {
         let telemetry = Telemetry::new();
         let one = Lru::<(u8, u8), Vec<u8>>::charge(&vec![0]);
-        let lru = telemetry.in_scope(|| Lru::new(4 * one, metrics::gauge!("lru")));
+        let lru = telemetry.in_scope(|| Lru::<(u8, u8), _>::new(4 * one, metrics::gauge!("lru")));
         for k in [(1, 0), (2, 0), (1, 1), (2, 1)] {
             lru.get_or_load::<()>(&k, || Ok(vec![k.1])).unwrap();
         }

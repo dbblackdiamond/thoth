@@ -27,9 +27,9 @@ mod codec;
 mod exec;
 mod read;
 
-pub(crate) use read::LexiconCache;
 #[cfg(test)]
-pub(crate) use read::{Cached, LEXICON_ENTRY_EXTRA};
+pub(crate) use read::Cached;
+pub(crate) use read::LexiconCache;
 
 pub use analyzer::{Analyzer, AnalyzerConfig, Language, ENGLISH_STOP_WORDS};
 pub use codec::{decode_filter, encode_filter};

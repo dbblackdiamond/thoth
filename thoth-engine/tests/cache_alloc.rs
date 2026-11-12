@@ -34,7 +34,8 @@ fn pin_glibc_mmap_threshold() {
     }
 }
 
-/// The bytes the system allocator holds for `ptr`, not the bytes asked for. Elsewhere only the
+/// The bytes the system allocator holds for `ptr`, not the bytes asked for: on glibc the whole
+/// chunk, its usable size plus a header of at most 16 B (8 on its heap). Elsewhere only the
 /// requested size is known, which makes the test weaker, not wrong.
 fn usable(ptr: *mut u8, layout: Layout) -> usize {
     #[cfg(target_os = "macos")]
@@ -47,7 +48,7 @@ fn usable(ptr: *mut u8, layout: Layout) -> usize {
     {
         let _ = layout;
         // SAFETY: `ptr` is a live allocation of the system allocator.
-        unsafe { malloc_usable_size(ptr) }
+        unsafe { malloc_usable_size(ptr) + 16 }
     }
     #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
     {
@@ -105,9 +106,15 @@ fn live() -> i64 {
     LIVE.with(Cell::get)
 }
 
-/// Per-cache heap the per-entry charge may miss: an underfilled B-tree root while the cache
-/// holds fewer than 5 entries. Measured on macOS, the charge never fell below the real bytes.
-const SLACK: i64 = 1024;
+/// Per-cache heap the per-entry charge leaves to a fixed allowance (`Lru::ENTRY_BYTES`): the
+/// B-tree's root nodes, under 2 KiB, and the hash table's allocator rounding, one size class
+/// quantum (32 KiB on macOS from 32 KiB to 8 MiB, a 4 KiB page on glibc from 128 KiB).
+const SLACK: i64 = 2048
+    + if cfg!(target_os = "macos") {
+        32 << 10
+    } else {
+        4 << 10
+    };
 
 struct Rng(u64);
 
@@ -122,8 +129,7 @@ impl Rng {
 
 /// Overcharge bounds hold on macOS and glibc. Blocks measured 1.01x on macOS; on glibc 2.41
 /// they ran 1.12x (`.dir`s 1.48x) while `allocated` rounded to macOS's 32 KiB medium quantum
-/// there too (thoth-ng-d9f). Tiny values pay the flat `ENTRY_BYTES` (about 3x; 2.67x on macOS
-/// with the Shard-tagged keys of ds2.21, not yet measured on glibc).
+/// there too (thoth-ng-d9f). Tiny values pay their cache's `ENTRY_BYTES`, a `size_of` bound.
 ///
 /// Runs `reads` random loads through `lru` and checks, after each, that the charge covers the
 /// heap the thread holds beyond `base`. Returns the largest charge per real byte seen once the
@@ -213,6 +219,32 @@ fn tiny_values_over_many_keys_are_charged_their_entry_overhead() {
         ((rng.below(2), rng.below(4), rng.below(1 << 16)), value)
     });
     assert!(ratio < 3.5, "charges {ratio:.2}x what the allocator holds");
+}
+
+#[test]
+fn small_entries_at_scale_are_charged_what_the_allocator_holds() {
+    // ~99k entries of 1-8 B values fill 64 MiB; values ramping to 1-2008 B leave ~40k. On the
+    // way the hash table keeps the slots of up to twice its entries before it shrinks, and
+    // random hits (keys over 2.6 times the most entries) drain B-tree nodes towards their
+    // 5-entry minimum.
+    let base = live();
+    let lru = Lru::<BlockKey, Vec<u8>>::new(64 << 20, metrics::gauge!("small"));
+    let mut rng = Rng(0x6a09_e667_f3bc_c908);
+    const PHASE: usize = 400_000;
+    let mut i = 0;
+    let ratio = check_charges(&lru, base, 4 * PHASE, || {
+        i += 1;
+        // Tiny, ramping up to ~2 KiB, ~2 KiB, ramping back down.
+        let top = match i / PHASE {
+            0 => 8,
+            1 => 8 + 2000 * (i % PHASE) / PHASE,
+            2 => 2008,
+            _ => 2008 - 2000 * (i % PHASE) / PHASE,
+        };
+        let value = vec![7; 1 + rng.below(top as u64) as usize];
+        ((rng.below(2), rng.below(4), rng.below(1 << 15)), value)
+    });
+    assert!(ratio < 2.5, "charges {ratio:.2}x what the allocator holds");
 }
 
 /// Request sizes where a size class may round up: every size to 64 KiB, then each multiple of

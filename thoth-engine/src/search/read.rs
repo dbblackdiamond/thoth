@@ -16,10 +16,6 @@ use thoth_format::{
 /// its filter cache, numeric filters' matches by `(cache tag, file and bounds, MATCHES)`.
 pub(crate) type LexiconCache = Lru<(u64, String, u32), Cached>;
 
-/// What a lexicon entry's wide key and value add to the cache's flat `ENTRY_BYTES`: 1035 B per
-/// entry by `size_of` (a unit test recomputes it) against 768.
-pub(crate) const LEXICON_ENTRY_EXTRA: u64 = 320;
-
 /// What the lexicon and filter caches hold, with the bytes of the `String` it is keyed by.
 pub(crate) struct Cached {
     part: Part,
@@ -40,11 +36,9 @@ enum Part {
 
 impl HeapBytes for Cached {
     /// Every allocation by [`allocated`] size: the key, the directory's vectors and each
-    /// first key, the page's keys, key ends and entries, or the matches' bytes; and
-    /// [`LEXICON_ENTRY_EXTRA`].
+    /// first key, the page's keys, key ends and entries, or the matches' bytes.
     fn heap_bytes(&self) -> u64 {
-        LEXICON_ENTRY_EXTRA
-            + self.key_bytes
+        self.key_bytes
             + match &self.part {
                 Part::Root {
                     lexicon, numeric, ..
