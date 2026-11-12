@@ -424,9 +424,16 @@ impl Definition {
 }
 
 impl Searcher {
-    /// Registers `definitions` in the Shard's schema ([`Shard::add_index`]) where it lacks them:
-    /// at most one text and one filter definition per field, and no vector or multi-vector
-    /// one. Metric handles bind to the recorder in scope here.
+    /// Registers `definitions` in the Shard's schema ([`Shard::add_index`]) where it lacks them
+    /// or retired them: at most one text and one filter definition per field, and no vector or
+    /// multi-vector one. Metric handles bind to the recorder in scope here.
+    ///
+    /// So constructing a Searcher can change the Shard: it publishes a manifest, a new
+    /// definition is backfilled, and a dropped one ([`Shard::drop_index`], or retired by
+    /// [`Shard::orphan_field`]) comes back, for instance when a restarted caller still lists it.
+    /// Drop a definition from the list passed here too: a Searcher reads every live definition
+    /// of the schema its view pins, so one built from an empty list registers nothing and
+    /// still searches them all.
     pub fn new(
         shard: &Shard,
         definitions: Vec<IndexDefinition>,
