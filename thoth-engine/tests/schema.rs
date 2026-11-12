@@ -321,6 +321,51 @@ fn a_replacement_serves_only_once_complete_and_the_old_definition_is_dropped() {
 }
 
 #[test]
+fn a_partial_search_reads_the_newest_incomplete_definition_and_a_replaced_builder_goes() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = Searcher::new(
+        &shard,
+        vec![IndexDefinition::text(BODY, AnalyzerConfig::default())],
+        &h.config,
+    )
+    .unwrap();
+    ingest_keys(&h, &shard, 0..3, 8);
+    let mut d = deriver_for(&h, &shard, &s);
+    derive_all(&mut d, &shard);
+    let stemmed = shard
+        .add_index(IndexDefinition::text(TITLE, AnalyzerConfig::default()))
+        .unwrap();
+    let step = d.step().unwrap();
+    assert!(
+        matches!(step, Step::Refreshed { definition_id, .. } if definition_id == stemmed),
+        "{step:?}"
+    );
+    let fox = || {
+        s.search_partial(&shard.search_view(), &title_query("fox"))
+            .unwrap()
+    };
+    assert!(!fox().hits.is_empty(), "stemming makes foxes match fox");
+    let unstemmed = shard
+        .add_index(IndexDefinition::text(
+            TITLE,
+            AnalyzerConfig {
+                stemmer: None,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    // Neither is complete: the newest answers, though it covers no Segment yet.
+    let r = fox();
+    assert!(r.hits.is_empty() && r.incomplete);
+    // Once it is complete the older one retires, and the builder made for it goes.
+    assert!(d.made_definitions().contains(&stemmed));
+    steps(&mut d);
+    assert_eq!(state(&shard, stemmed), IndexState::Retired);
+    assert_eq!(d.made_definitions(), vec![unstemmed]);
+}
+
+#[test]
 fn a_dropped_index_and_an_orphaned_field_stop_serving_at_once_and_can_come_back() {
     let h = harness_with(search_config(64));
     let shard = h.open_real();
@@ -338,6 +383,17 @@ fn a_dropped_index_and_an_orphaned_field_stop_serving_at_once_and_can_come_back(
         ..Default::default()
     };
     let before = keys(&s.search(&shard.search_view(), &red).unwrap());
+    let pinned = shard.search_view();
+    let files_of = |view: &SearchView| -> Vec<String> {
+        let pin = view.pin();
+        let segments = pin.manifest().segments.iter();
+        segments
+            .flat_map(|x| x.indexes.iter().filter(|i| i.definition_id == tag))
+            .flat_map(|i| i.files.clone())
+            .collect()
+    };
+    let old_files = files_of(&pinned);
+    assert!(!old_files.is_empty());
     shard.drop_index(tag).unwrap();
     assert!(matches!(
         s.search(&shard.search_view(), &red),
@@ -365,6 +421,15 @@ fn a_dropped_index_and_an_orphaned_field_stop_serving_at_once_and_can_come_back(
     steps(&mut d);
     assert_eq!(state(&shard, tag), IndexState::Active);
     assert_eq!(keys(&s.search(&shard.search_view(), &red).unwrap()), before);
+    // Its backfill never renamed over the files the view taken before still reads.
+    let new_files = files_of(&shard.search_view());
+    assert!(
+        new_files.iter().all(|f| !old_files.contains(f)),
+        "{new_files:?} over {old_files:?}"
+    );
+    shard.gc().unwrap();
+    assert_eq!(keys(&s.search(&pinned, &red).unwrap()), before);
+    drop(pinned);
 
     // Orphaning a field retires its definitions; its id stays its own.
     shard.orphan_field(BODY).unwrap();

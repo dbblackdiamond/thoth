@@ -601,6 +601,13 @@ impl Deriver {
         self.fed = (bytes, queue);
     }
 
+    /// The definitions it holds a builder it made for.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn made_definitions(&self) -> Vec<u64> {
+        self.made.keys().copied().collect()
+    }
+
     /// Merges rebuild every definition from the Packs, as a definition that cannot merge its
     /// files is rebuilt: for tests that a merge of files writes what a rebuild writes.
     #[cfg(any(test, feature = "test-util"))]
