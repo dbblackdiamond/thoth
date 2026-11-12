@@ -20,14 +20,13 @@ pub struct Units {
 }
 
 impl Units {
-    /// Times PQ64 ADC (the scan's byte table, [`thoth_format::QTable`]) and a full `dims`
-    /// distance on one thread, under whatever load is on: the median of 15 repetitions, so one
-    /// scheduling hiccup does not set the unit.
+    /// Times PQ64 ADC and a full `dims` distance on one thread, under whatever load is on:
+    /// the median of 15 repetitions, so one scheduling hiccup does not set the unit.
     pub fn measure(dims: usize, ms_per_round_trip: f64) -> Self {
         use std::hint::black_box;
         use std::time::Instant;
         let n = 200_000;
-        let table = thoth_format::QTable::new(&vec![[0.5f32; 256]; 64]);
+        let table = vec![[0.5f32; 256]; 64];
         let codes: Vec<u8> = (0..n * 64).map(|i| (i * 31 % 251) as u8).collect();
         let (a, b) = (vec![0.25f32; dims], vec![0.5f32; dims]);
         let median = |f: &dyn Fn() -> f64| {
@@ -39,7 +38,7 @@ impl Units {
             let t = Instant::now();
             black_box::<f32>(
                 (codes.as_chunks::<64>().0.iter())
-                    .map(|c| table.distance(black_box(c)))
+                    .map(|c| thoth_format::adc(&table, black_box(c)))
                     .sum(),
             );
             t.elapsed().as_nanos() as f64 / n as f64
