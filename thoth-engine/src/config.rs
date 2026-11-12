@@ -555,7 +555,7 @@ pub struct MemoryConfig {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
-            engine_budget_bytes: GIB + 512 * MIB, // 1.5 GiB (owner, 2026-11-09); the pools sum to ~1 GiB
+            engine_budget_bytes: GIB + 512 * MIB, // 1.5 GiB (owner, 2026-11-09); the pools sum to 1368 MiB
             ingest_bytes: 80 * MIB,
             memtable_bytes: 32 * MIB,
             op_cache_bytes: 8 * MIB,
@@ -566,7 +566,7 @@ impl Default for MemoryConfig {
             lexicon_cache_bytes: 64 * MIB,
             filter_cache_bytes: 16 * MIB,
             ann_cache_bytes: 96 * MIB,
-            ann_resident_bytes: 32 * MIB, // ~490k entries' lists at 68 B each
+            ann_resident_bytes: 288 * MIB, // ~4.4M entries' lists at 68 B each (thoth-ng-d9ev)
             index_build_worker_bytes: 80 * MIB,
             index_build_workers: 3, // owner, 2026-11-09 (j6d): a rebuild or trainer can hold one without halving the builds
             delete_worker_bytes: 32 * MIB,
