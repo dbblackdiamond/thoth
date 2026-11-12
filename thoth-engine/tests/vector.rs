@@ -2250,7 +2250,9 @@ fn ann_cache_bytes_sum_over_definitions_and_versions() {
         train_and_install(&h, &shard, &b);
     });
     // Each cached Codebook is charged its heap and the cache's entry overhead.
-    let entry = thoth_engine::log::cache::Lru::<u8, Vec<u8>>::ENTRY_BYTES as f64;
+    let entry =
+        thoth_engine::log::cache::Lru::<(u64, u64, u64), thoth_format::Codebook>::ENTRY_BYTES
+            as f64;
     let one = a.codebook().unwrap().unwrap().heap_bytes() as f64 + entry;
     let two = one + b.codebook().unwrap().unwrap().heap_bytes() as f64 + entry;
     let pool = |t: &Telemetry| t.snapshot().gauge(POOL_BYTES, &[("pool", "ann_cache")]);
