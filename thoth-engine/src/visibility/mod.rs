@@ -11,7 +11,8 @@
 //!   Revision is unindexed, nor shows twice once it is.
 //! - A `DeleteByFilter` becomes a pending job; its `DeleteDocKeys` chunks become the job's runs,
 //!   invisible until its `DeleteJobDone` moves them into `V.jobs` in one generation.
-//! - Once runs of a set reach `visibility.consolidate_at_runs`, they merge into its base.
+//! - Once runs of a set reach `visibility.consolidate_at_runs`, they merge into its base,
+//!   ahead of the log, so ingest never lets them pile up.
 //! - Between apply steps, once its last job record is applied, it resolves a pending job: the
 //!   filter indexes answer for the Segments up to the job's snapshot cut S, and every Put's
 //!   payload above them (a lagging Deriver, or no filter index at all), so indexing never
@@ -562,6 +563,16 @@ impl VisibilityWorker {
         let coverage = m.segment_coverage();
         let committed = shared.committed_seq();
         self.job_waited = false;
+        // Before any apply: under steady ingest the log is never all consumed, and the runs
+        // piled up, each walked by every search's liveness check (thoth-ng-fotu).
+        let limit = self.config.visibility.consolidate_at_runs as usize;
+        for jobs in [false, true] {
+            let v = &m.visibility;
+            let set = if jobs { &v.jobs } else { &v.direct };
+            if set.runs.len() >= limit {
+                return self.consolidate(shared, v, jobs);
+            }
+        }
         if committed > from {
             // Under steady ingest the log is never all consumed: a pending job resolves
             // between apply steps, else every job waits for ingest to stop (ADR-0007).
@@ -582,14 +593,6 @@ impl VisibilityWorker {
             .any(|d| d.activate_at <= coverage)
         {
             return self.activate(shared, &m.visibility, coverage);
-        }
-        let limit = self.config.visibility.consolidate_at_runs as usize;
-        for jobs in [false, true] {
-            let v = &m.visibility;
-            let set = if jobs { &v.jobs } else { &v.direct };
-            if set.runs.len() >= limit {
-                return self.consolidate(shared, v, jobs);
-            }
         }
         match m.visibility.pending_jobs.first() {
             Some(job) => {

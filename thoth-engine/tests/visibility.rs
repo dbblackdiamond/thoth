@@ -661,6 +661,28 @@ fn runs_consolidate_into_the_base_and_reads_see_the_same_exclusions() {
 }
 
 #[test]
+fn runs_consolidate_while_the_log_is_never_all_consumed() {
+    let s = setup();
+    for i in 0..40 {
+        let pk = format!("pk-{}", i % 3);
+        append(&s.shard, &format!("op-{i}"), vec![doc(&pk, "red")]).unwrap();
+    }
+    s.index();
+    let mut w = s.worker();
+    let (mut consolidated, limit) = (0, s.h.config.visibility.consolidate_at_runs as usize);
+    while s.shard.pin().manifest().derived_checkpoints.visibility_seq < s.shard.committed_seq() {
+        consolidated += usize::from(w.step(&s.shard).unwrap() == VisibilityStep::Consolidated);
+        let v = s.shard.pin().manifest().visibility.clone();
+        assert!(v.direct.runs.len() <= limit, "{} runs", v.direct.runs.len());
+    }
+    assert!(consolidated > 0);
+    run(&mut w, &s.shard);
+    let all = puts(&s.shard);
+    let live: BTreeSet<DocKey> = all.iter().filter(|(_, c)| *c).map(|(k, _)| *k).collect();
+    assert_eq!(visible(&s.shard, all.iter().map(|(k, _)| *k)), live);
+}
+
+#[test]
 fn compaction_dropping_dead_puts_keeps_the_generation_and_search_correct() {
     let s = setup();
     for round in 0..3 {
