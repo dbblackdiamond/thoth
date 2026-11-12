@@ -585,12 +585,25 @@ mod stuck {
     use thoth_engine::log::Shard;
     use thoth_engine::telemetry::Telemetry;
 
+    /// Which work a [`Needs`] builder's builds need its bytes for (thoth-ng-ue6).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Over {
+        /// Every build.
+        Builds,
+        /// Merges' (tier above 0) only; a merge of two Segments is pending.
+        Merges,
+        /// Every build, and it is stale wherever it has no entry: a Segment built without it
+        /// is pending a refresh.
+        Refreshes,
+    }
+
     /// Fails each build begun with less than `needs` bytes, as a build over its share does;
     /// else records it.
     struct Needs {
         needs: AtomicU64,
         refused: AtomicUsize,
         rec: Arc<RecordingBuilder>,
+        over: Over,
     }
 
     struct Of(Arc<Needs>);
@@ -603,7 +616,10 @@ mod stuck {
             &self,
             segment: &SegmentBuild,
         ) -> Result<Box<dyn SegmentIndexBuild>, IndexBuildError> {
-            let needed = self.0.needs.load(Ordering::SeqCst);
+            let needed = match self.0.over {
+                Over::Merges if segment.tier == 0 => 0,
+                _ => self.0.needs.load(Ordering::SeqCst),
+            };
             if segment.memory_bytes < needed {
                 self.0.refused.fetch_add(1, Ordering::SeqCst);
                 return Err(IndexBuildError::OverBudget {
@@ -613,19 +629,52 @@ mod stuck {
             }
             common::derived::Shared(self.0.rec.clone()).begin(segment)
         }
+        fn is_stale(&self, index: Option<&thoth_engine::manifest::SegmentIndex>) -> bool {
+            self.0.over == Over::Refreshes && index.is_none()
+        }
     }
 
     fn start(workers: u32, needs: u64) -> (Harness, Telemetry, Shard, Arc<Needs>, DerivedWorker) {
-        let mut config = derived_config(64);
+        start_over(workers, needs, Over::Builds)
+    }
+
+    fn start_over(
+        workers: u32,
+        needs: u64,
+        over: Over,
+    ) -> (Harness, Telemetry, Shard, Arc<Needs>, DerivedWorker) {
+        let mut config = derived_config(if over == Over::Merges { 2 } else { 64 });
         config.memory.index_build_workers = workers;
         config.validate().unwrap();
         let h = harness_with(config);
         let telemetry = Telemetry::new();
         let shard = telemetry.in_scope(|| h.open_real());
+        let seal = |pk: &str| {
+            let payload = encode_payload(&[(0, Value::Bool(true))]);
+            append(&shard, pk, vec![put(pk, &payload)]).unwrap();
+            seal_now(&h, &shard);
+        };
+        seal("a");
+        match over {
+            Over::Builds => {}
+            Over::Merges => seal("b"),
+            Over::Refreshes => {
+                // Built without it, so only its refresh is left.
+                let mut d = Deriver::new(
+                    &shard,
+                    IndexBuildPool::new(&h.config),
+                    vec![],
+                    h.config.clone(),
+                )
+                .unwrap();
+                while d.step().unwrap() != Step::Idle {}
+            }
+        }
         let needs = Arc::new(Needs {
             needs: AtomicU64::new(needs),
             refused: AtomicUsize::new(0),
             rec: RecordingBuilder::new(9),
+            over,
         });
         let d = telemetry.in_scope(|| {
             Deriver::new(
@@ -637,14 +686,17 @@ mod stuck {
             .unwrap()
         });
         let worker = DerivedWorker::start(d, &h.config);
-        append(
-            &shard,
-            "a",
-            vec![put("a", &encode_payload(&[(0, Value::Bool(true))]))],
-        )
-        .unwrap();
-        seal_now(&h, &shard);
         (h, telemetry, shard, needs, worker)
+    }
+
+    /// The builds `needs` recorded with `bytes` of memory or more.
+    fn built_on(needs: &Needs, bytes: u64) -> Vec<Built> {
+        let built = needs.rec.builds.lock().unwrap();
+        built
+            .iter()
+            .filter(|b| b.memory_bytes >= bytes)
+            .cloned()
+            .collect()
     }
 
     fn stuck(t: &Telemetry) -> Option<f64> {
@@ -699,5 +751,80 @@ mod stuck {
         assert_eq!(built.len(), 1);
         assert!(built[0].memory_bytes >= share);
         assert_ne!(stuck(&telemetry), Some(1.0));
+    }
+
+    /// thoth-ng-ue6: a range over two shares retries on three, one more each time.
+    #[test]
+    fn a_build_over_two_shares_escalates_to_three_and_builds_the_range() {
+        let share = derived_config(64).memory.index_build_worker_bytes;
+        let (_h, telemetry, shard, needs, worker) = start(3, 2 * share);
+        eventually("the range is built on three shares", || {
+            shard.pin().manifest().segment_coverage() == shard.committed_seq()
+        });
+        drop(worker);
+        assert!(
+            needs.refused.load(Ordering::SeqCst) >= 2,
+            "one and two refused"
+        );
+        assert_eq!(built_on(&needs, 2 * share).len(), 1);
+        assert_ne!(stuck(&telemetry), Some(1.0));
+    }
+
+    /// thoth-ng-ue6: a merge beside the steps over its share retries on two (the pool keeps a
+    /// third free for the steps) and merges.
+    #[test]
+    fn a_merge_over_its_share_retries_on_two_shares_and_merges() {
+        let share = derived_config(64).memory.index_build_worker_bytes;
+        let (_h, telemetry, shard, needs, worker) = start_over(3, share, Over::Merges);
+        eventually("the two Segments merge on two shares", || {
+            let m = shard.pin().manifest().clone();
+            m.segments.len() == 1 && m.segments[0].tier == 1
+        });
+        drop(worker);
+        assert!(
+            needs.refused.load(Ordering::SeqCst) >= 1,
+            "one share refused"
+        );
+        let merged = built_on(&needs, share);
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0].tier, 1);
+        assert_ne!(stuck(&telemetry), Some(1.0));
+    }
+
+    /// thoth-ng-ue6: a refresh beside the steps over its share retries on two and rebuilds.
+    #[test]
+    fn a_refresh_over_its_share_retries_on_two_shares_and_rebuilds_the_entry() {
+        let share = derived_config(64).memory.index_build_worker_bytes;
+        let (_h, telemetry, shard, needs, worker) = start_over(3, share, Over::Refreshes);
+        eventually("the entry is rebuilt on two shares", || {
+            let m = shard.pin().manifest().clone();
+            (m.segments.iter()).all(|s| s.indexes.iter().any(|i| i.definition_id == 9))
+        });
+        drop(worker);
+        assert!(
+            needs.refused.load(Ordering::SeqCst) >= 1,
+            "one share refused"
+        );
+        assert_eq!(built_on(&needs, share).len(), 1);
+        assert_ne!(stuck(&telemetry), Some(1.0));
+    }
+
+    /// thoth-ng-ue6: beside the steps a retry leaves them a whole share (R5), so with two in
+    /// the pool a merge over one never gets a second: it is flagged stuck, its inputs stay,
+    /// until it fits.
+    #[test]
+    fn a_merge_the_pool_cannot_widen_beside_the_steps_is_flagged_stuck_until_it_fits() {
+        let share = derived_config(64).memory.index_build_worker_bytes;
+        let (_h, telemetry, shard, needs, worker) = start_over(2, share, Over::Merges);
+        eventually("the Shard is flagged stuck", || {
+            stuck(&telemetry) == Some(1.0)
+        });
+        assert_eq!(shard.pin().manifest().segments.len(), 2);
+        assert!(built_on(&needs, share).is_empty(), "never on two shares");
+        needs.needs.store(0, Ordering::SeqCst);
+        eventually("the merge succeeds and the flag clears", || {
+            shard.pin().manifest().segments.len() == 1 && stuck(&telemetry) == Some(0.0)
+        });
+        drop(worker);
     }
 }
