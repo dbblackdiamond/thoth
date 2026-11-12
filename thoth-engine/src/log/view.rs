@@ -23,7 +23,8 @@ impl HeapBytes for Excluded {
     fn heap_bytes(&self) -> u64 {
         match self {
             Excluded::Set(s) => allocated(s.serialized_size()),
-            Excluded::Killed(e) => allocated(std::mem::size_of_val(&e[..])),
+            // The capacity, not the length: what the allocator holds.
+            Excluded::Killed(e) => allocated(e.capacity() * std::mem::size_of::<(u64, u64)>()),
             Excluded::TooLarge => 0,
         }
     }
@@ -142,7 +143,11 @@ impl Shared {
             })?;
             let set = match killed.is_empty() {
                 true => Excluded::Set(seqs),
-                false => Excluded::Killed(killed),
+                false => {
+                    // Pushed whole: up to half the capacity would be slack (thoth-ng-rtl).
+                    killed.shrink_to_fit();
+                    Excluded::Killed(killed)
+                }
             };
             let fits = cache::Lru::<(u64, u64), Excluded>::charge(&set) <= cache.budget();
             Ok::<_, LogError>(if fits { set } else { Excluded::TooLarge })
@@ -316,5 +321,17 @@ impl SearchView {
                 _ => f(key, None),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_killed_run_is_charged_its_capacity() {
+        let mut e = Vec::with_capacity(1000);
+        e.push((1u64, 2u64));
+        assert!(Excluded::Killed(e).heap_bytes() >= 1000 * 16);
     }
 }
