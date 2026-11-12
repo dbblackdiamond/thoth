@@ -101,6 +101,7 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         "fs_read_reader_bytes_per_s",
         "fs_write_log_bytes_per_s",
         "fs_syncs_log_per_s",
+        "fs_pack_opens_per_s",
         "fs_read_bytes_per_get",
         "log_syncs_per_s",
         "compaction_bytes_in_per_s",

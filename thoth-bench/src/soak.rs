@@ -1583,6 +1583,7 @@ fn csv_header(shards: u32) -> String {
     for g in GROUPS {
         cols.push(format!("fs_syncs_{g}_per_s"));
     }
+    cols.push("fs_pack_opens_per_s".into());
     for k in KINDS {
         cols.push(format!("derived_read_{k}_bytes_per_s"));
         cols.push(format!("derived_write_{k}_bytes_per_s"));
@@ -1783,6 +1784,7 @@ struct Totals {
     fs_read: [u64; GROUPS.len()],
     fs_written: [u64; GROUPS.len()],
     fs_syncs: [u64; GROUPS.len()],
+    pack_opens: u64,
     derived_read: [u64; KINDS.len()],
     derived_written: [u64; KINDS.len()],
     /// [`ENGINE_RATES`], then each [`CACHED`] pool's hits and misses.
@@ -1808,6 +1810,7 @@ impl Totals {
             fs_read: io.read_bytes(),
             fs_written: io.written_bytes(),
             fs_syncs: io.syncs(),
+            pack_opens: io.pack_opens(),
             derived_read: io.derived_read_bytes(),
             derived_written: io.derived_written_bytes(),
             counters,
@@ -1851,6 +1854,7 @@ impl Totals {
         for i in 0..GROUPS.len() {
             after.push(rate(self.fs_syncs[i], prev.fs_syncs[i]));
         }
+        after.push(rate(self.pack_opens, prev.pack_opens));
         for i in 0..KINDS.len() {
             after.push(rate(self.derived_read[i], prev.derived_read[i]));
             after.push(rate(self.derived_written[i], prev.derived_written[i]));
