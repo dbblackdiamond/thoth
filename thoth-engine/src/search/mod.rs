@@ -69,7 +69,7 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use thoth_format::limits::MAX_TERM_BYTES;
-use thoth_format::{decode_field, DocKey, FileHeader, FormatError, Put};
+use thoth_format::{field_items, DocKey, FileHeader, FormatError, Put};
 
 /// One indexable interpretation of one payload field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,18 +629,16 @@ impl Searcher {
     }
 }
 
-/// The values a Put holds in `field`: its value, or each element of a top-level array. A field
-/// twice in one payload, or a payload that is not a CBOR map, holds nothing (as Projections do).
-/// Only this field's values are built (thoth-ng-ds2.69).
-pub(crate) fn field_values(put: &Put, field: u16) -> Vec<Value> {
-    let Ok(mut found) = decode_field(&put.payload, field) else {
-        return Vec::new();
-    };
-    match (found.pop(), found.is_empty()) {
-        (Some(Value::Array(items)), true) => items,
-        (Some(v), true) => vec![v],
-        _ => Vec::new(),
-    }
+/// Payloads under this many bytes have their field decoded whole, in one pass: a few hundred
+/// KiB of `Value`s at most. A larger one is checked, then streamed (thoth-ng-ds2.71).
+const WHOLE_FIELD_BELOW: usize = 16 << 10;
+
+/// Calls `f` with each value a Put holds in `field`, until `f` returns false: its value, or each
+/// element of a top-level array. A field twice in one payload, or a payload that is not a CBOR
+/// map, holds nothing (as Projections do), decided before any value. Only this field's values
+/// are built (thoth-ng-ds2.69), and of a large payload one at a time (ds2.71).
+pub(crate) fn field_values(put: &Put, field: u16, mut f: impl FnMut(Value) -> bool) {
+    field_items(&put.payload, field, WHOLE_FIELD_BELOW, &mut f)
 }
 
 /// The equality-lexicon key of a text or bool value. Text that would not fit a lexicon key is
@@ -698,26 +696,26 @@ pub(crate) fn put_matches(f: &Filter, put: &Put) -> bool {
         };
         lo && hi
     }
-    let held = |field: u16| -> Vec<FilterValue> {
-        field_values(put, field)
-            .iter()
-            .filter_map(filter_value)
-            .collect()
+    // Whether any value the Put holds in `field` passes `pred`, read one at a time.
+    let any = |field: u16, pred: &dyn Fn(&FilterValue) -> bool| {
+        let mut found = false;
+        field_values(put, field, |v| {
+            found = filter_value(&v).is_some_and(|v| pred(&v));
+            !found
+        });
+        found
     };
     match f {
         Filter::And(fs) => fs.iter().all(|f| put_matches(f, put)),
         Filter::Or(fs) => fs.iter().any(|f| put_matches(f, put)),
         Filter::Not(f) => !put_matches(f, put),
-        Filter::Eq { field_id, value } => held(*field_id).iter().any(|v| equal(v, value)),
-        Filter::In { field_id, values } => {
-            let h = held(*field_id);
-            values.iter().any(|w| h.iter().any(|v| equal(v, w)))
-        }
+        Filter::Eq { field_id, value } => any(*field_id, &|v| equal(v, value)),
+        Filter::In { field_id, values } => any(*field_id, &|v| values.iter().any(|w| equal(v, w))),
         Filter::Range {
             field_id,
             lower,
             upper,
-        } => held(*field_id).iter().any(|v| match *v {
+        } => any(*field_id, &|v| match *v {
             FilterValue::Int(i) => inside(Number::Int(i), *lower, *upper),
             FilterValue::Float(x) => inside(Number::Float(x), *lower, *upper),
             _ => false,

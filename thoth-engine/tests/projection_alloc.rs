@@ -55,6 +55,17 @@ fn build(
     n: usize,
     definitions: Vec<IndexDefinition>,
 ) -> (usize, String) {
+    build_of(c, small, n, &[0x00], definitions)
+}
+
+/// [`build`], with each of the large Put's `n` array items the CBOR `item`.
+fn build_of(
+    c: &EngineConfig,
+    small: usize,
+    n: usize,
+    item: &[u8],
+    definitions: Vec<IndexDefinition>,
+) -> (usize, String) {
     // One build at a time: the counts are global.
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -72,7 +83,7 @@ fn build(
     }
     let mut payload = vec![0xa2, 0x00, 0x9a];
     payload.extend_from_slice(&(n as u32).to_be_bytes());
-    payload.resize(payload.len() + n, 0x00);
+    payload.extend(item.iter().cycle().take(n * item.len()));
     payload.extend_from_slice(&[0x01, 0x65]);
     payload.extend_from_slice(b"title");
     append(&shard, "op", vec![put(b"k".to_vec(), payload)]).unwrap();
@@ -155,4 +166,33 @@ fn indexing_a_short_field_beside_a_large_array_holds_at_most_the_worker_share() 
         report(&c, &format!("{what} index on the title"), extra, &row);
         assert!(extra <= share, "{what}: {} MiB held", extra >> 20);
     }
+}
+
+/// A filter index on a field of millions of small items takes them one at a time, spilling
+/// mid-Put whenever its memory is half full. Before ds2.71 it built every item as a `Value`
+/// (32 B each, uncharged), then pushed them all before spilling, one entry per push past half
+/// its share (quadratic), and failed over its share on every retry: the Shard's builds stalled.
+#[test]
+fn a_filter_index_on_millions_of_small_items_is_built_within_the_worker_share() {
+    let c = config();
+    let share = c.memory.index_build_worker_bytes as usize;
+    let n = 8 << 20;
+    let (extra, row) = build(&c, 0, n, vec![IndexDefinition::filter(0)]);
+    report(&c, &format!("filter index on {n} items"), extra, &row);
+    assert!(extra <= share, "{n} items: {} MiB held", extra >> 20);
+}
+
+/// A text index on a field of millions of short strings analyses them one at a time as they
+/// are decoded; their term counts are charged as they grow. Before ds2.71 each analysis built
+/// every string as a `Value` first (32 B each, uncharged, per analysis thread).
+#[test]
+fn a_text_index_on_millions_of_short_strings_is_built_within_the_worker_share() {
+    let c = config();
+    let share = c.memory.index_build_worker_bytes as usize;
+    // "fox": 4 bytes an item.
+    let n = 2 << 20;
+    let definitions = vec![IndexDefinition::text(0, AnalyzerConfig::default())];
+    let (extra, row) = build_of(&c, 0, n, b"\x63fox", definitions);
+    report(&c, &format!("text index on {n} strings"), extra, &row);
+    assert!(extra <= share, "{n} strings: {} MiB held", extra >> 20);
 }
