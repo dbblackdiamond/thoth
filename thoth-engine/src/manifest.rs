@@ -244,8 +244,9 @@ pub struct CodebookInfo {
     /// The Codebook file's body CRC, which its lists also record: names its content.
     #[serde(default)]
     pub crc32c: u32,
-    /// The file was lost (R8): builds and searches have no Codebook, but the entry stays so
-    /// its version remains the floor the next install must exceed (V1).
+    /// The file was lost (R8), or its definition left the schema (SC5): builds and searches
+    /// have no Codebook, but the entry stays so its version remains the floor the next install
+    /// must exceed (V1).
     #[serde(default)]
     pub lost: bool,
 }
@@ -514,8 +515,13 @@ pub struct ManifestDelta {
     pub lose_codebooks: Vec<(u64, u64)>,
     /// Schema edits, applied first, in order.
     pub schema: Vec<SchemaChange>,
-    /// Retired definitions whose entries leave every Segment.
+    /// Dropped definitions whose entries leave every Segment: retired ones, or ones a Deriver
+    /// purged; refused for a live one.
     pub remove_indexes: Vec<u64>,
+    /// Retired definitions that leave the schema, once no Segment carries them (after
+    /// `remove_indexes`); one registered again or still carried stays. Each one's newest
+    /// Codebook stays, marked lost, as its version floor (V1, SC5).
+    pub purge_definitions: Vec<u64>,
 }
 
 impl ManifestDelta {
@@ -660,11 +666,23 @@ impl ManifestDelta {
             }
         }
         for id in &self.remove_indexes {
-            if m.schema.index(*id).is_none_or(|i| !i.retired) {
+            if m.schema.index(*id).is_some_and(|i| !i.retired) {
                 return conflict(format!("definition {id} is not retired"));
             }
             for s in &mut m.segments {
                 s.indexes.retain(|i| i.definition_id != *id);
+            }
+        }
+        for id in &self.purge_definitions {
+            let carried =
+                (m.segments.iter().flat_map(|s| &s.indexes)).any(|i| i.definition_id == *id);
+            if carried || m.schema.index(*id).is_none_or(|i| !i.retired) {
+                continue;
+            }
+            m.schema.indexes.retain(|i| i.definition_id != *id);
+            // The keep rule below leaves only the newest, as the floor; GC removes the files.
+            for c in m.codebooks.iter_mut().filter(|c| c.definition_id == *id) {
+                c.lost = true;
             }
         }
         for c in &mut m.codebooks {
