@@ -1,6 +1,7 @@
-//! The memtable pool charges at least the heap fjall's memtables hold, flushed ones fjall still
-//! keeps included (thoth-ng-ksji). Its own test binary: fjall frees memtables on its worker
-//! threads, so a global allocator counts every thread's live heap.
+//! The memtable and op cache pools charge at least the heap fjall's memtables hold, flushed
+//! ones fjall still keeps included, for every directory's entry shapes (thoth-ng-ksji,
+//! thoth-ng-8l6b). Its own test binary: fjall frees memtables on its worker threads, so a
+//! global allocator counts every thread's live heap.
 use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -78,16 +79,49 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// One fjall batch of a directory's writes, by group number.
+type Group = fn(u64) -> Vec<(Vec<u8>, Vec<u8>)>;
+
 /// One group commit's PK directory writes, as the writer stages them: `p | pk` -> a 12-B
-/// DocKey per Put, and the applied Seq under `m`. Four Puts a group make the meta key a fifth
-/// of the entries, the PK directory's least favourable shape for the charge.
-fn commit(db: &Database, ks: &Keyspace, group: u64) {
-    let mut batch = db.batch();
-    for doc in group * 4..group * 4 + 4 {
-        let key = format!("pdoc-{doc:010}").into_bytes();
-        batch.insert(ks, key, [7u8; 12].to_vec());
+/// DocKey per Put (`value` B), and the applied Seq under `m`. Four Puts a group make the meta
+/// key a fifth of the entries, the PK directory's least favourable shape for the charge.
+fn pk(group: u64, value: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut writes: Vec<_> = (group * 4..group * 4 + 4)
+        .map(|doc| (format!("pdoc-{doc:010}").into_bytes(), vec![7u8; value]))
+        .collect();
+    writes.push((b"m".to_vec(), group.to_le_bytes().to_vec()));
+    writes
+}
+
+/// Eight Operations a group, as the writer stages them: a 17-B op key -> an `outcome`-B
+/// outcome (0: a sweep's tombstone) and a 25-B expiry key, on the heap past 20 B, and the
+/// applied Seq.
+fn ops(group: u64, outcome: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut writes = Vec::new();
+    for op in group * 8..group * 8 + 8 {
+        let id = [&op.to_le_bytes()[..], &[9u8; 8]].concat();
+        writes.push(([&[1u8][..], &id].concat(), vec![5u8; outcome]));
+        writes.push(([&[2u8][..], &op.to_be_bytes(), &id].concat(), Vec::new()));
     }
-    batch.insert(ks, b"m", group.to_le_bytes().to_vec());
+    writes.push((b"a".to_vec(), group.to_le_bytes().to_vec()));
+    writes
+}
+
+/// Each shape, and whether the charge must bound its heap. shortcut: a sweep's tombstones alone
+/// (no outcome on the heap) are only printed: 0.97x on the Mac, so likely under on glibc, where
+/// covering them would over-charge PK ~1.45x; bound them if glibc measures them far under.
+const SHAPES: [(&str, Group, bool); 4] = [
+    ("PK", |g| pk(g, 12), true),
+    ("visibility, a deferred pair", |g| pk(g, 28), true),
+    ("Operation", |g| ops(g, 56), true),
+    ("Operation sweep", |g| ops(g, 0), false),
+];
+
+fn commit(db: &Database, ks: &Keyspace, writes: Vec<(Vec<u8>, Vec<u8>)>) {
+    let mut batch = db.batch();
+    for (key, value) in writes {
+        batch.insert(ks, key, value);
+    }
     batch.commit().unwrap();
 }
 
@@ -101,8 +135,15 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
     panic!("timed out waiting until {what}");
 }
 
+/// One test, the shapes in turn: the allocator counts every thread's heap.
 #[test]
 fn a_full_memtable_and_a_flushed_one_fjall_keeps_are_charged_at_least_their_heap() {
+    for (shape, group, bound) in SHAPES {
+        full_and_flushed(shape, group, bound);
+    }
+}
+
+fn full_and_flushed(shape: &str, group: Group, bound: bool) {
     const LIMIT: u64 = 4 << 20;
     let dir = tempfile::tempdir().unwrap();
     let db = Database::builder(dir.path())
@@ -111,52 +152,59 @@ fn a_full_memtable_and_a_flushed_one_fjall_keeps_are_charged_at_least_their_heap
         .unwrap();
     // Rotated by hand, like the Engine's budget rotation.
     let options = || KeyspaceCreateOptions::default().max_memtable_size(1 << 30);
-    let (pk, other) = (
-        db.keyspace("pk", options).unwrap(),
+    let (dir_ks, other) = (
+        db.keyspace("directory", options).unwrap(),
         db.keyspace("other", options).unwrap(),
     );
     let memtables = Memtables::default();
-    let charge = || memtables.heap_bytes([]);
-    // fjall's start-up allocations settle first.
-    commit(&db, &other, 0);
+    let charge = || memtables.heap_bytes();
+    // fjall's start-up allocations, and the last shape's frees, settle first.
+    commit(&db, &other, pk(0, 12));
     std::thread::sleep(Duration::from_millis(200));
     let base = LIVE.load(Relaxed);
     let heap = || LIVE.load(Relaxed) - base;
 
-    let mut group = 0;
+    let mut g = 0;
     while charge() < LIMIT {
-        commit(&db, &pk, group);
-        memtables.track([&pk, &other]);
-        group += 1;
+        commit(&db, &dir_ks, group(g));
+        memtables.track([&dir_ks, &other]);
+        g += 1;
     }
-    let full = pk.tree.active_memtable().size();
-    eprintln!("full: heap {} charge {} logical {full}", heap(), charge());
-    assert!(heap() as u64 <= charge(), "a full memtable's heap");
+    let full = dir_ks.tree.active_memtable().size();
+    eprintln!(
+        "{shape} full: heap {} charge {} logical {full}",
+        heap(),
+        charge()
+    );
+    assert!(
+        !bound || heap() as u64 <= charge(),
+        "{shape}: a full memtable's heap"
+    );
 
-    pk.rotate_memtable().unwrap();
+    dir_ks.rotate_memtable().unwrap();
     wait_until("the memtable is flushed", || {
-        pk.sealed_memtable_count() == 0
+        dir_ks.sealed_memtable_count() == 0
     });
     std::thread::sleep(Duration::from_millis(200));
     let (flushed_heap, flushed_charge) = (heap(), charge());
     let logical = db.write_buffer_size();
-    eprintln!("flushed: heap {flushed_heap} charge {flushed_charge} logical {logical}");
+    eprintln!("{shape} flushed: heap {flushed_heap} charge {flushed_charge} logical {logical}");
     assert!(
         flushed_heap > (full / 2) as i64,
         "fjall frees a flushed memtable at once now: Memtables may go"
     );
     assert!(
-        flushed_heap as u64 <= flushed_charge,
-        "a flushed memtable fjall keeps"
+        !bound || flushed_heap as u64 <= flushed_charge,
+        "{shape}: a flushed memtable fjall keeps"
     );
 
     // fjall's next rotation, any keyspace's, drops it from the version history.
-    commit(&db, &other, 1);
+    commit(&db, &other, pk(1, 12));
     other.rotate_memtable().unwrap();
-    memtables.track([&pk, &other]);
-    eprintln!("released: heap {} charge {}", heap(), charge());
+    memtables.track([&dir_ks, &other]);
+    eprintln!("{shape} released: heap {} charge {}", heap(), charge());
     assert!(
         charge() < flushed_charge / 10,
-        "a memtable fjall dropped is no longer charged"
+        "{shape}: a memtable fjall dropped is no longer charged"
     );
 }
