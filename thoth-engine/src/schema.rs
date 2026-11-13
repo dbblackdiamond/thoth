@@ -10,8 +10,10 @@
 //! Segments, and backfills the Segments that lack one from their Projections. Segments trail
 //! the committed log by the seal window, so an Active definition covers as far as any
 //! definition does: through `committed_seq` minus that window. A retired definition's entries
-//! leave the Segments, and GC removes its files once no pin references them. Retired entries
-//! stay in the schema, so a builder of a dropped definition is never run again.
+//! leave the Segments and it leaves the schema, its newest Codebook kept as a lost version
+//! floor, and only its id stays, as a tombstone ([`Schema::dropped`]), so a builder or
+//! `VectorIndex` of it handed in, before or after a restart, never runs again (SC5). GC
+//! removes its files once no pin references them.
 //!
 //! Replacing: a new definition on a field and kind (text, filter or vector) that already has
 //! an Active one leaves the old one serving queries until the new one is Active; the manifest
@@ -35,8 +37,13 @@ use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_VECTOR_DIMS, MAX_VECTOR_ROWS};
 pub struct Schema {
     /// Active field ids, ascending.
     pub fields: Vec<u16>,
-    /// In registration order, retired ones included.
+    /// In registration order, retired ones included until a Deriver purges them (SC5).
     pub indexes: Vec<SchemaIndex>,
+    /// Ids of the definitions purged from `indexes`, ascending: dropped for good, so a builder
+    /// or `VectorIndex` of one handed in later, after a restart too, never runs (SC5).
+    /// Registering one again takes it out.
+    #[serde(default)]
+    pub dropped: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +172,7 @@ impl Schema {
                     }
                 }
                 self.activate(definition.field_id)?;
+                self.dropped.retain(|d| d != definition_id);
                 self.indexes.retain(|i| i.definition_id != *definition_id);
                 self.indexes.push(SchemaIndex {
                     definition_id: *definition_id,
@@ -176,6 +184,7 @@ impl Schema {
             SchemaChange::DropIndex(id) => {
                 match self.indexes.iter_mut().find(|i| i.definition_id == *id) {
                     Some(i) => i.retired = true,
+                    None if self.dropped.contains(id) => {}
                     None => return Err(format!("no definition {id}")),
                 }
                 Ok(())
@@ -191,6 +200,17 @@ impl Schema {
             self.fields.insert(at, field);
         }
         Ok(())
+    }
+
+    /// Takes retired definition `id` out of `indexes`, keeping its id as a tombstone; nothing
+    /// for any other.
+    pub(crate) fn purge(&mut self, id: u64) {
+        if self.index(id).is_some_and(|i| i.retired) {
+            self.indexes.retain(|i| i.definition_id != id);
+            if let Err(at) = self.dropped.binary_search(&id) {
+                self.dropped.insert(at, id);
+            }
+        }
     }
 
     /// The definitions not retired, in registration order.
@@ -215,6 +235,15 @@ impl Schema {
 }
 
 impl Manifest {
+    /// Whether the definition was dropped: retired, or purged (a tombstone). One the schema
+    /// never named is an unregistered definition, which handed builders build (SC4).
+    pub fn dropped(&self, definition_id: u64) -> bool {
+        match self.schema.index(definition_id) {
+            Some(i) => i.retired,
+            None => self.schema.dropped.binary_search(&definition_id).is_ok(),
+        }
+    }
+
     /// Whether every Segment carries an entry for the definition. A multi-vector one has no
     /// per-Segment files (ADR-0013), so it covers them all once registered.
     pub fn covers(&self, definition_id: u64) -> bool {
