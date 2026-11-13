@@ -107,14 +107,8 @@ fn live() -> i64 {
 }
 
 /// Per-cache heap the per-entry charge leaves to a fixed allowance (`Lru::ENTRY_BYTES`): the
-/// B-tree's root nodes, under 2 KiB, and the hash table's allocator rounding, one size class
-/// quantum (32 KiB on macOS from 32 KiB to 8 MiB, a 4 KiB page on glibc from 128 KiB).
-const SLACK: i64 = 2048
-    + if cfg!(target_os = "macos") {
-        32 << 10
-    } else {
-        4 << 10
-    };
+/// B-tree's root nodes, under 2 KiB. The hash table is charged its allocation.
+const SLACK: i64 = 2048;
 
 struct Rng(u64);
 
@@ -129,7 +123,8 @@ impl Rng {
 
 /// Overcharge bounds hold on macOS and glibc. Blocks measured 1.01x on macOS; on glibc 2.41
 /// they ran 1.12x (`.dir`s 1.48x) while `allocated` rounded to macOS's 32 KiB medium quantum
-/// there too (thoth-ng-d9f). Tiny values pay their cache's `ENTRY_BYTES`, a `size_of` bound.
+/// there too (thoth-ng-d9f). Tiny values pay their cache's `ENTRY_BYTES`, a `size_of` bound,
+/// and their share of the hash table's live allocation.
 ///
 /// Runs `reads` random loads through `lru` and checks, after each, that the charge covers the
 /// heap the thread holds beyond `base`. Returns the largest charge per real byte seen once the
@@ -245,6 +240,50 @@ fn small_entries_at_scale_are_charged_what_the_allocator_holds() {
         ((rng.below(2), rng.below(4), rng.below(1 << 15)), value)
     });
     assert!(ratio < 2.5, "charges {ratio:.2}x what the allocator holds");
+}
+
+#[test]
+fn the_table_is_charged_as_it_grows_shrinks_and_goes_with_put_if_room_holds_and_retain() {
+    // put_if_room admits up to each growth boundary under a budget that leaves no room to
+    // grow: it must refuse what the grown table would not fit, then holds and retain shrink
+    // and free the table.
+    pin_glibc_mmap_threshold();
+    let base = live();
+    let check = |lru: &Lru<BlockKey, Vec<u8>>, at: &str| {
+        let (real, charged) = (live() - base, lru.bytes() as i64);
+        assert!(
+            real <= charged + SLACK,
+            "{at}: allocator holds {real} B, cache charges {charged} B"
+        );
+        assert!(
+            charged as u64 <= lru.budget(),
+            "{at}: {charged} B over budget"
+        );
+    };
+    let one = Lru::<BlockKey, Vec<u8>>::charge(&vec![7]);
+    for n in [1usize, 3, 4, 7, 8, 14, 15, 28, 29, 3584, 3585] {
+        let budget = n as u64 * one + Lru::<BlockKey, Vec<u8>>::table_charge(n);
+        let lru = Lru::<BlockKey, Vec<u8>>::new(budget, metrics::gauge!("grow"));
+        let mut admitted = 0;
+        while lru.put_if_room((0, 0, admitted), std::sync::Arc::new(vec![7])) {
+            admitted += 1;
+            check(&lru, &format!("{n}: put_if_room {admitted}"));
+        }
+        assert!(admitted as usize <= n, "{n}: admitted {admitted}");
+        assert!(!lru.has_room(one), "{n}: has_room agrees with put_if_room");
+        // A hold evicts down to a third of the entries: the table shrinks.
+        let held = lru.hold(
+            thoth_engine::log::cache::HoldKind::FilterNode,
+            budget - budget / 3,
+        );
+        check(&lru, &format!("{n}: held"));
+        drop(held);
+        lru.retain(|k| k.2 % 2 == 0);
+        check(&lru, &format!("{n}: retained"));
+        lru.retain(|_| false);
+        check(&lru, &format!("{n}: emptied"));
+        assert_eq!(lru.bytes(), 0, "{n}: an empty cache frees its table");
+    }
 }
 
 /// Request sizes where a size class may round up: every size to 64 KiB, then each multiple of
