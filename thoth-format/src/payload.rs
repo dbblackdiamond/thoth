@@ -40,6 +40,69 @@ pub fn decode_payload(bytes: &[u8]) -> Result<Vec<(u16, Value)>, FormatError> {
         .collect()
 }
 
+/// The values [`decode_payload`] holds for `field`, each one keyed by it in order; every other
+/// value is checked as [`validate_payload`] checks it but never built, so this holds one
+/// field's values, not the whole payload's (thoth-ng-ds2.69: an index on a short field of a
+/// payload holding 64 Mi small ints built 3.2 GiB). It fails exactly when `decode_payload` does.
+pub fn decode_field(bytes: &[u8], field: u16) -> Result<Vec<Value>, FormatError> {
+    use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+    use std::cell::Cell;
+    // ciborium deserializes only owned types, with no seed: the field rides beside the call.
+    thread_local!(static FIELD: Cell<u16> = const { Cell::new(0) });
+    struct Values(Vec<Value>);
+    impl<'de> serde::Deserialize<'de> for Values {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Fields(FIELD.get()))
+        }
+    }
+    struct Fields(u16);
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Values;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map keyed by u16 field ids")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Values, A::Error> {
+            let mut out = Vec::new();
+            while let Some(Key(id)) = m.next_key()? {
+                match id == self.0 {
+                    true => out.push(m.next_value()?),
+                    false => m.next_value::<IgnoredAny>().map(drop)?,
+                }
+            }
+            Ok(Values(out))
+        }
+    }
+    struct Key(u16);
+    impl<'de> serde::Deserialize<'de> for Key {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Key(0))
+        }
+    }
+    impl<'de> Visitor<'de> for Key {
+        type Value = Key;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a u16 field id")
+        }
+        fn visit_u64<E: Error>(self, v: u64) -> Result<Key, E> {
+            self.visit_u128(v.into())
+        }
+        // A bignum key (tag 2) that fits, which `decode_payload` reads as an integer.
+        fn visit_u128<E: Error>(self, v: u128) -> Result<Key, E> {
+            u16::try_from(v)
+                .map(Key)
+                .map_err(|_| E::custom("field id beyond u16"))
+        }
+    }
+    FIELD.set(field);
+    let mut rest = bytes;
+    let Values(values) =
+        ciborium::from_reader(&mut rest).map_err(|e| FormatError::InvalidPayload(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(FormatError::TrailingBytes(rest.len()));
+    }
+    Ok(values)
+}
+
 /// Checks that `bytes` is what [`decode_payload`] accepts, without building any value: one map
 /// with `u16` integer keys and well-formed values, nothing after it. Memory stays bounded by
 /// ciborium's scratch buffer and its recursion limit, plus one string at a time, whatever the

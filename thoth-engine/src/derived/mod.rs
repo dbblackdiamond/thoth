@@ -1197,9 +1197,10 @@ impl Deriver {
     }
 
     /// The worker's reservation less its own buffers: the Rowset write buffer, one block's
-    /// compressed and raw copies (oversized blocks aside) and the batches fed to builds on
-    /// threads of their own (`feed`), plus, building from a Pack, the Projection chunk and its
-    /// encoding; split equally among the `builders` that run together.
+    /// compressed and raw copies (an oversized record is held once in their place, beside at
+    /// most the chunk, and is not charged here: J1, thoth-ng-ds2.70) and the batches fed to
+    /// builds on threads of their own (`feed`), plus, building from a Pack, the Projection chunk
+    /// and its encoding; split equally among the `builders` that run together.
     fn builder_memory(&self, projecting: bool, builders: usize) -> u64 {
         let c = &self.config;
         let own = (3 + FED_BATCHES * FED_BATCH_BLOCKS) * c.pack.block_target_max_bytes
@@ -1421,15 +1422,18 @@ impl Deriver {
                 let ordinal = rowset.push(key)?;
                 feed.add(ordinal, key, put)?;
                 // The chunk, the Put's decoding and its columns stay within `chunk_bytes`, so
-                // the chunk and its encoding within twice that (thoth-ng-ds2.29).
+                // the chunk and its encoding within twice that (thoth-ng-ds2.29). A Put too
+                // large to project adds invalid rows only and writes no chunk, so a large
+                // record is never held beside an encoding (thoth-ng-ds2.69).
                 let room = chunk_bytes.saturating_sub(chunk.bytes);
                 let cost = Chunk::cost(&put.payload, room);
-                if cost > room && chunk.first_put_seq.is_some() {
+                let project = cost <= chunk_bytes;
+                if project && cost > room && chunk.first_put_seq.is_some() {
                     let full = std::mem::replace(&mut chunk, Chunk::new(r.seq, id));
                     chunks.push(full.write(self, &mut staging, r.seq - 1)?);
                 }
-                chunk.add(self, m, r.seq, put, cost <= chunk_bytes)?;
-                if chunk.bytes >= chunk_bytes {
+                chunk.add(self, m, r.seq, put, project)?;
+                if project && chunk.bytes >= chunk_bytes {
                     let full = std::mem::replace(&mut chunk, Chunk::new(r.seq + 1, id));
                     chunks.push(full.write(self, &mut staging, r.seq)?);
                 }

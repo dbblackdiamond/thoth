@@ -492,6 +492,35 @@ impl LogRecord {
         let record = decode_body(frame).map_err(body_error)?;
         Ok((record, len))
     }
+
+    /// [`Self::decode`] of `buf` holding exactly one frame, with the same checks; a Put's
+    /// payload, the body's last field, takes `buf` over in place rather than being copied, so
+    /// an oversized record (F11) is held once (thoth-ng-ds2.69).
+    pub fn decode_owned(mut buf: Vec<u8>) -> Result<Self, FormatError> {
+        let (frame, len) = verified_frame(&buf)?;
+        if len != buf.len() {
+            return Err(FormatError::Malformed("bytes after the one frame"));
+        }
+        if frame.first() != Some(&tag::PUT) {
+            return decode_body(frame).map_err(body_error);
+        }
+        let mut r = Reader::new(&frame[1..]);
+        let (seq, p) = (|| {
+            let seq = r.u64()?;
+            let p = PutRef::read(&mut r)?;
+            r.finish()?;
+            Ok((seq, p))
+        })()
+        .map_err(body_error)?;
+        let payload_len = p.payload.len();
+        let mut put = owned_put(p, Vec::new());
+        buf.drain(..buf.len() - payload_len);
+        put.payload = buf;
+        Ok(LogRecord {
+            seq,
+            body: RecordBody::Put(put),
+        })
+    }
 }
 
 /// The `tag..body` bytes of the frame at the start of `buf`, both CRCs checked, and the bytes
@@ -745,6 +774,12 @@ fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
 
 fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {
     let p = PutRef::read(r)?;
+    let payload = p.payload.to_vec();
+    Ok(owned_put(p, payload))
+}
+
+/// `p` with its vectors widened and `payload` as its payload.
+fn owned_put(p: PutRef<'_>, payload: Vec<u8>) -> Put {
     let vectors = p.vectors().map(|v| {
         let mut values = Vec::new();
         v.widen_into(&mut values);
@@ -755,10 +790,10 @@ fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {
             values,
         }
     });
-    Ok(Put {
+    Put {
         pk: p.pk.to_vec(),
         vectors: vectors.collect(),
         payload_encoding: p.payload_encoding,
-        payload: p.payload.to_vec(),
-    })
+        payload,
+    }
 }
