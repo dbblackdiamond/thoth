@@ -515,6 +515,75 @@ fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by
     assert_eq!(count(&telemetry, CACHE_HITS), 0);
 }
 
+/// thoth-ng-8uiu: searches missing the same lists file at once read it once and share that
+/// copy, where each read the whole file before and the copies the pool refused stayed held,
+/// uncharged, until their searches ended.
+#[test]
+fn concurrent_searches_missing_a_lists_file_read_it_once_and_share_it() {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    const N: usize = 4;
+    let h = harness_with(vector_config(8, 8, 8));
+    let (shard, model) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    let files = assert_lists_of(&shard, 1);
+    let live = live(&shard, &model);
+    drop((index, d, shard));
+    // Opens and reads per lists file once armed. A read waits until all N searches have opened
+    // the file (bounded, so a regression fails the counts rather than hanging), so every search
+    // misses it before any load ends.
+    let counts: Arc<Mutex<HashMap<PathBuf, (usize, usize)>>> = Default::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook: OpenHook = {
+        let (counts, armed) = (counts.clone(), armed.clone());
+        Arc::new(move |p: &Path| {
+            if !armed.load(SeqCst) || p.extension()? != "lists" {
+                return None;
+            }
+            counts.lock().unwrap().entry(p.to_owned()).or_default().0 += 1;
+            let (counts, p) = (counts.clone(), p.to_owned());
+            Some(Arc::new(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while counts.lock().unwrap()[&p].0 < N && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                counts.lock().unwrap().get_mut(&p).unwrap().1 += 1;
+            }) as Hook)
+        })
+    };
+    let shard = h.open(Arc::new(HookedOpens(hook)));
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    armed.store(true, SeqCst);
+    let qs: Vec<&Vec<f32>> = (0..N)
+        .map(|i| &model[&format!("doc-{:04}", 7 * i)])
+        .collect();
+    std::thread::scope(|s| {
+        for q in &qs {
+            let (shard, index, live) = (&shard, &index, &live);
+            s.spawn(move || {
+                assert_eq!(search(shard, index, q, 5).hits, brute_force(live, q, 5));
+            });
+        }
+    });
+    let cold = counts.lock().unwrap().clone();
+    assert_eq!(cold.len(), files.len(), "{cold:?}");
+    for (path, n) in &cold {
+        assert_eq!(*n, (N, 1), "{path:?}: (opens, reads)");
+    }
+    // Resident now: the same answers with no further open.
+    for q in &qs {
+        assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
+    }
+    assert_eq!(*counts.lock().unwrap(), cold);
+}
+
 /// A search holds its candidate heaps and the lists it reads from disk from
 /// `memory.query_bytes` while it probes them and returns the pool to where it was; a pool with
 /// no room for them charges nothing and the search answers alike (P6, V4).
