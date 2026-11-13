@@ -194,6 +194,36 @@ fn a_soak_with_token_vectors_refuses_a_wrong_shape_and_reads_every_row_back() {
 }
 
 #[test]
+fn a_lingering_soak_searches_on_after_ingest_until_the_builds_go_quiet_unjudged() {
+    let (report, csv) = soak_with(1, "linger: 30s\nlinger_quiet: 300ms\n");
+    check(&report);
+    let mut lines = csv.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let rows: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+    let at = |row: &Vec<&str>, name: &str| -> f64 {
+        row[header.iter().position(|h| *h == name).unwrap()]
+            .parse()
+            .unwrap()
+    };
+    let ticks: Vec<f64> = rows.iter().map(|r| at(r, "tick")).collect();
+    assert!(ticks.windows(2).all(|w| w[1] == w[0] + 1.0), "{ticks:?}");
+    let linger: Vec<&Vec<&str>> = rows.iter().filter(|r| at(r, "lingering") == 1.0).collect();
+    assert!(linger.len() >= 10, "300 ms of 20 ms ticks at least");
+    assert!(linger.iter().all(|r| at(r, "docs_acked") == 1200.0));
+    let searches = |r: &Vec<&str>| at(r, "searches");
+    assert!(
+        searches(linger.last().unwrap()) > searches(linger[0]),
+        "searchers go on"
+    );
+    // Ended by the quiet builds, not the 30 s cap.
+    let last = linger.last().unwrap();
+    assert_eq!(at(last, "pool_index_build_bytes"), 0.0);
+    assert!(at(last, "elapsed_s") - at(linger[0], "elapsed_s") < 15.0);
+    // The criteria judge the other ticks only: the gate stays comparable with a run without.
+    assert_eq!(report.samples.len(), rows.len() - 1 - linger.len());
+}
+
+#[test]
 fn a_soak_config_rejects_unknown_fields_and_zero_sizes() {
     assert!(SoakConfig::from_yaml("dokcs: 5\n").is_err());
     assert!(SoakConfig::from_yaml("shards: 0\n").is_err());

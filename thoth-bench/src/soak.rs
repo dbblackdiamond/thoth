@@ -75,6 +75,14 @@ pub struct SoakConfig {
     /// How long Delete jobs, and then the indexes, may take to catch up after ingest.
     #[serde(with = "humantime_serde")]
     pub settle_timeout: Duration,
+    /// At most this long after ingest, the readers and searchers go on, one CSV row a tick
+    /// (`lingering` 1, judged by no criterion), until the index-build pool has held nothing for
+    /// `linger_quiet`: no build or merge runs, e.g. `linger_quiet` past a top-tier merge's
+    /// publish and the cold reads after it (thoth-ng-ja6o). 0 = not at all.
+    #[serde(with = "humantime_serde")]
+    pub linger: Duration,
+    #[serde(with = "humantime_serde")]
+    pub linger_quiet: Duration,
     pub criteria: Criteria,
     /// Real data instead of generated vectors (and text); `None` generates them.
     pub real: Option<RealConfig>,
@@ -168,6 +176,8 @@ impl Default for SoakConfig {
             seed: 42,
             tick_interval: Duration::from_secs(1),
             settle_timeout: Duration::from_secs(120),
+            linger: Duration::ZERO,
+            linger_quiet: Duration::from_secs(60),
             criteria: Criteria::default(),
             real: None,
             multi_vector: None,
@@ -1621,6 +1631,8 @@ fn csv_header(shards: u32) -> String {
         cols.push(format!("search_{k}_p50_s"));
     }
     cols.extend(HOST_COLUMNS.map(String::from));
+    // 1 on the ticks after ingest that `linger` adds; last, so the columns before keep their places.
+    cols.push("lingering".into());
     cols.join(",")
 }
 
@@ -2058,7 +2070,9 @@ pub fn run(
     let s = &soak;
     let mut last_snap = telemetry.snapshot();
     let mut totals = Totals::now(&last_snap, &io, 0, 0);
-    let mut kept = 0u64;
+    let (mut kept, mut tick) = (0u64, 0u64);
+    // Read by `sample`: whether the tick lingers, and the index-build pool's bytes it saw.
+    let (lingering, building) = (std::cell::Cell::new(false), std::cell::Cell::new(0u64));
     let mut sample = |report: &mut Report| -> Result<(), String> {
         let snap = telemetry.snapshot();
         let now = Totals::now(&snap, &io, load(&s.n.gets), load(&s.n.searches));
@@ -2083,10 +2097,14 @@ pub fn run(
             .iter()
             .map(|p| snap.pool_bytes(*p).unwrap_or(0))
             .collect();
+        building.set(snap.pool_bytes(Pool::IndexBuild).unwrap_or(0));
         let docs = load(&s.n.docs_acked);
         let committed: u64 = s.rigs.iter().map(|r| r.shard.committed_seq()).sum();
         let mut row = vec![
-            (report.samples.len() + 1).to_string(),
+            {
+                tick += 1;
+                tick.to_string()
+            },
             format!("{:.3}", started.elapsed().as_secs_f64()),
             docs.to_string(),
             load(&s.n.rewrites_acked).to_string(),
@@ -2138,22 +2156,26 @@ pub fn run(
         let per_shard: Vec<String> = shard_row(&snap, c.shards).collect();
         let by_kind: Vec<String> = query_row(&snap).collect();
         last_snap = snap;
-        // The latencies stay in the report until judged: the harness's own memory.
-        kept += 8 * (text.capacity() + vector.capacity() + hybrid.capacity()) as u64;
         row.push(report.recall_at_10.map_or(String::new(), |r| r.to_string()));
         row.extend(per_shard);
         row.extend(by_kind);
         row.extend(p50s.map(|p| p.to_string()));
         row.extend(host);
-        report.samples.push(Sample {
-            docs,
-            engine_resident,
-            engine_heap: (heap > 0).then(|| heap as i64 - heap_baseline as i64 - harness as i64),
-            pools,
-            get_p99,
-            search_seconds: [text, vector, hybrid],
-            data_bytes,
-        });
+        row.push(u8::from(lingering.get()).to_string());
+        if !lingering.get() {
+            // The latencies stay in the report until judged: the harness's own memory.
+            kept += 8 * (text.capacity() + vector.capacity() + hybrid.capacity()) as u64;
+            report.samples.push(Sample {
+                docs,
+                engine_resident,
+                engine_heap: (heap > 0)
+                    .then(|| heap as i64 - heap_baseline as i64 - harness as i64),
+                pools,
+                get_p99,
+                search_seconds: [text, vector, hybrid],
+                data_bytes,
+            });
+        }
         writeln!(csv, "{}", row.join(",")).map_err(w)
     };
     std::thread::scope(|scope| -> Result<(), String> {
@@ -2181,6 +2203,21 @@ pub fn run(
         report.jobs_seconds = started.elapsed().as_secs_f64();
         report.ingest_seconds = load(&s.n.appended_micros) as f64 * 1e-6;
         let wrote = writers.into_iter().try_for_each(|h| h.join().unwrap());
+        if !c.linger.is_zero() && ticked.is_ok() && wrote.is_ok() {
+            lingering.set(true);
+            let (start, mut quiet) = (Instant::now(), Instant::now());
+            while ticked.is_ok() && start.elapsed() < c.linger && quiet.elapsed() < c.linger_quiet {
+                std::thread::sleep(Duration::from_millis(5).min(c.tick_interval));
+                if last.elapsed() >= c.tick_interval {
+                    last = Instant::now();
+                    ticked = sample(&mut report);
+                    if building.get() > 0 {
+                        quiet = Instant::now();
+                    }
+                }
+            }
+            lingering.set(false);
+        }
         done.store(true, Ordering::Relaxed);
         let others = others.into_iter().try_for_each(|h| h.join().unwrap());
         ticked.and(wrote).and(others)
