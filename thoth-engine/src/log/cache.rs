@@ -149,7 +149,8 @@ pub struct Lru<K, V> {
     misses: Counter,
     uncached: Counter,
     kinds: Option<KindMetrics>,
-    /// [`Lru::get_or_load_once`]'s loads in flight, each with the value it loaded once done.
+    /// [`Lru::get_or_load_once`]'s and [`Lru::load_once_if_room`]'s loads in flight, each with
+    /// the value it loaded once done.
     loading: Mutex<HashMap<K, Flight<V>>>,
 }
 
@@ -274,6 +275,29 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         if let Some(v) = self.get(key) {
             return Ok(v);
         }
+        self.load_once(key, load, |k, v| self.put(k, v))
+    }
+
+    /// [`Lru::get_or_load_once`] for a caller whose `get` just missed, admitting the value
+    /// with [`Lru::put_if_room`], so it evicts nothing (P6): concurrent misses load the key
+    /// once and share that value, cached or refused.
+    pub fn load_once_if_room<E>(
+        &self,
+        key: &K,
+        load: impl FnOnce() -> Result<V, E>,
+    ) -> Result<Arc<V>, E> {
+        self.load_once(key, load, |k, v| {
+            self.put_if_room(k, v);
+        })
+    }
+
+    /// Loads `key` once at a time and `admit`s the value; see [`Lru::get_or_load_once`].
+    fn load_once<E>(
+        &self,
+        key: &K,
+        load: impl FnOnce() -> Result<V, E>,
+        admit: impl FnOnce(K, Arc<V>),
+    ) -> Result<Arc<V>, E> {
         let flight = {
             let mut loading = self.loading.lock().unwrap_or_else(|p| p.into_inner());
             // A load finishing since the miss cached its value before it left `loading`.
@@ -288,7 +312,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         }
         let result = load().map(Arc::new);
         if let Ok(v) = &result {
-            self.put(key.clone(), Arc::clone(v));
+            admit(key.clone(), Arc::clone(v));
             *done = Some(Arc::clone(v));
         }
         let mut loading = self.loading.lock().unwrap_or_else(|p| p.into_inner());
@@ -855,5 +879,51 @@ mod tests {
         lru.remove(&9);
         assert_eq!(lru.bytes(), one + t);
         assert!(lru.get(&1).is_none() && lru.get(&2).is_some());
+    }
+
+    #[test]
+    fn concurrent_misses_without_room_share_one_load_evict_nothing_and_retry_a_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
+        let lru = Lru::<u8, Vec<u8>>::new(one + Lru::<u8, Vec<u8>>::table_charge(1), Gauge::noop());
+        assert!(lru.put_if_room(0, Arc::new(vec![0])));
+        // The first load of each round fails when `fail` is set; the waiters retry in turn.
+        for fail in [false, true] {
+            let (loads, errs, barrier) = (
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                std::sync::Barrier::new(8),
+            );
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        barrier.wait();
+                        let v = lru.load_once_if_room::<()>(&1, || {
+                            let n = loads.fetch_add(1, Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            match fail && n == 0 {
+                                true => Err(()),
+                                false => Ok(vec![1]),
+                            }
+                        });
+                        match v {
+                            Ok(v) => assert_eq!(*v, vec![1]),
+                            Err(()) => _ = errs.fetch_add(1, Relaxed),
+                        }
+                    });
+                }
+            });
+            assert_eq!(loads.load(Relaxed), 1 + fail as usize, "fail {fail}");
+            assert_eq!(
+                errs.load(Relaxed),
+                fail as usize,
+                "only the failed load errs"
+            );
+            assert!(lru.loading.lock().unwrap().is_empty());
+            assert!(
+                lru.get(&0).is_some() && lru.get(&1).is_none(),
+                "nothing evicted"
+            );
+        }
     }
 }
