@@ -362,12 +362,12 @@ fn a_seal_age_at_the_resume_point_is_refused_with_the_reason() {
 #[test]
 fn the_pool_sum_counts_frozen_memtables_and_every_index_worker() {
     let mut c = EngineConfig::default();
-    // ingest 80 + memtable 32 x (1 active + 2 frozen + 1 flushed but kept) + op cache 4 (fjall
-    // cache) + 4 x (1 + 2 + 1) (Operation memtables) + block cache 192 + block dir 80 + frame
-    // tables 16 + projection 16 + lexicon 64 + filter 16 + ann 96 + ann resident 288 + index
-    // build 80 x 3 workers + delete 32 + query 64 + compaction 80
-    assert_eq!(c.pool_total_bytes(), 1412 * MIB);
-    c.memory.engine_budget_bytes = 1412 * MIB;
+    // ingest 80 + memtable 32 x (1 active + 2 frozen + 1 flushed but kept) + op cache 8 x 2
+    // (fjall cache, active + frozen + kept Operation memtables) + block cache 192 + block dir 80
+    // + frame tables 16 + projection 16 + lexicon 64 + filter 16 + ann 96 + ann resident 288 +
+    // index build 80 x 3 workers + delete 32 + query 64 + compaction 80
+    assert_eq!(c.pool_total_bytes(), 1408 * MIB);
+    c.memory.engine_budget_bytes = 1408 * MIB;
     c.validate().unwrap();
     c.pk_directory.memtable_queue_depth += 1;
     assert!(
