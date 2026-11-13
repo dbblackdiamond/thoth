@@ -6,7 +6,7 @@
 //! model; each tick appends one CSV row and one [`Sample`] the pass criteria judge. After the run,
 //! the ANN recall@10 is measured against exact neighbours.
 use crate::dataset::{splitmix, Dataset};
-use crate::usage::{usage, CountingFs, FsIo, Usage, GROUPS, KINDS};
+use crate::usage::{host, usage, CountingFs, FsIo, Host, Usage, GROUPS, KINDS};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -1620,8 +1620,19 @@ fn csv_header(shards: u32) -> String {
     for k in SEARCH_KINDS {
         cols.push(format!("search_{k}_p50_s"));
     }
+    cols.extend(HOST_COLUMNS.map(String::from));
     cols.join(",")
 }
+
+/// The host's clock (MHz over the online CPUs), its thermal throttle counters' growth over the
+/// tick, and the process's open fds ([`Host`]); empty where the platform does not report them,
+/// and at tick 0. Last, so the columns before keep their places.
+const HOST_COLUMNS: [&str; 4] = [
+    "cpu_mhz_mean",
+    "cpu_mhz_min",
+    "cpu_throttle_events",
+    "open_fds",
+];
 
 /// The Engine's trainer (ADR-0015): the drift gauge of the soak's vector definition, and the
 /// lowest and highest Codebook version the Shards' manifests name (0 for none): equal once
@@ -1798,6 +1809,7 @@ struct Totals {
     counters: Vec<u64>,
     gets: u64,
     searches: u64,
+    host: Host,
 }
 
 impl Totals {
@@ -1823,7 +1835,21 @@ impl Totals {
             counters,
             gets,
             searches,
+            host: host(),
         }
+    }
+
+    /// The [`HOST_COLUMNS`].
+    fn host_columns(&self, prev: &Totals) -> [String; HOST_COLUMNS.len()] {
+        let (h, p) = (&self.host, &prev.host);
+        let throttled = h.throttle_count.zip(p.throttle_count);
+        [
+            h.cpu_mhz.map(|m| m.0.to_string()),
+            h.cpu_mhz.map(|m| m.1.to_string()),
+            throttled.map(|(now, then)| now.saturating_sub(then).to_string()),
+            h.open_fds.map(|n| n.to_string()),
+        ]
+        .map(Option::unwrap_or_default)
     }
 
     /// The columns after the pools', then those [`csv_header`] puts before the pools, which
@@ -1941,6 +1967,7 @@ pub fn run(
         .map(|col| match col {
             "resident_bytes" => baseline.to_string(),
             "heap_in_use_bytes" => heap_baseline.to_string(),
+            host if HOST_COLUMNS.contains(&host) => String::new(),
             budget if budget.ends_with("_budget_bytes") => {
                 let pool = Pool::ALL
                     .iter()
@@ -2036,6 +2063,7 @@ pub fn run(
         let snap = telemetry.snapshot();
         let now = Totals::now(&snap, &io, load(&s.n.gets), load(&s.n.searches));
         let (before, after) = now.rates(&totals);
+        let host = now.host_columns(&totals);
         let heap = now.usage.heap_in_use_bytes;
         totals = now;
         let stall = snap
@@ -2116,6 +2144,7 @@ pub fn run(
         row.extend(per_shard);
         row.extend(by_kind);
         row.extend(p50s.map(|p| p.to_string()));
+        row.extend(host);
         report.samples.push(Sample {
             docs,
             engine_resident,
