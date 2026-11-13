@@ -3,7 +3,7 @@ memory:
   engine_budget_bytes: 4294967296     # 4 GiB
   ingest_bytes: 83886080
   memtable_bytes: 67108864            # x (2 + memtable_queue_depth)
-  op_cache_bytes: 16777216            # /2 x (3 + memtable_queue_depth): fjall cache + Operation memtables
+  op_cache_bytes: 16777216            # x 2: fjall cache, active, frozen and kept Operation memtables
   block_cache_bytes: 973078528
   block_dir_cache_bytes: 167772160     # ~1.5 B per Put: ~110M Puts' Packs
   frame_table_cache_bytes: 268435456   # ~22M Puts' tables at ~12 B/Put
