@@ -298,9 +298,9 @@ impl FieldProjection {
         let (meta, columns) = out.split_at_mut(at);
         for (g, crc) in columns
             .chunks(self.granule as usize)
-            .zip(meta[table..].chunks_exact_mut(4))
+            .zip(meta[table..].as_chunks_mut::<4>().0)
         {
-            crc.copy_from_slice(&crc32c::crc32c(g).to_le_bytes());
+            *crc = crc32c::crc32c(g).to_le_bytes();
         }
         let crc = crc32c::crc32c(&meta[FileHeader::LEN..at - 4]);
         meta[at - 4..].copy_from_slice(&crc.to_le_bytes());

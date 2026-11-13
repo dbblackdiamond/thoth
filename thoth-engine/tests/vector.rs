@@ -526,7 +526,10 @@ fn concurrent_searches_missing_a_lists_file_read_it_once_and_share_it() {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     const N: usize = 4;
-    let h = harness_with(vector_config(8, 8, 8));
+    let mut c = vector_config(8, 8, 8);
+    // All N searches must run at once: the default (30% of cores) is 3 below 14 cores.
+    c.cpu.max_searching_cores = N as _;
+    let h = harness_with(c);
     let (shard, model) = small_shard(&h, 400);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     let mut d = deriver(&h, &shard, &index);
