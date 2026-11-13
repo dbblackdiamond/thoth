@@ -406,7 +406,8 @@ impl Writer {
         Ok(acks)
     }
 
-    /// The memtable pool, stall and frozen peak are engine-wide: every writer reports the same.
+    /// The memtable and op cache pools, stall and frozen peak are engine-wide: every writer
+    /// reports the same.
     fn report_pk(&self, committed_seq: u64) {
         let (durable, engine) = (self.shared.pk.durable_seq(), &self.shared.engine);
         self.metrics.pk_seq.set(durable as f64);
@@ -417,6 +418,9 @@ impl Writer {
         self.metrics
             .memtable_pool
             .set(engine.memtable_bytes() as f64);
+        self.metrics
+            .op_cache_pool
+            .set(engine.op_cache_bytes() as f64);
         self.metrics.pk_stall_seconds.set(engine.stall_seconds());
         self.metrics.pk_frozen_peak.set(engine.frozen_peak() as f64);
     }

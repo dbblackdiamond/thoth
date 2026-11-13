@@ -112,6 +112,7 @@ pub(crate) struct LogMetrics {
     pub pk_stall_seconds: Gauge,
     pub pk_frozen_peak: Gauge,
     pub memtable_pool: Gauge,
+    pub op_cache_pool: Gauge,
     pub ops_sweep_batch: Histogram,
     /// [`names::INGEST_LAG_SECONDS`], [`names::INGEST_THROTTLED`],
     /// [`names::INGEST_THROTTLE_FACTOR`], [`names::INGEST_COVERAGE_LAG_SECONDS`] and
@@ -167,6 +168,7 @@ impl LogMetrics {
             pk_stall_seconds: metrics::gauge!(PK_STALL_SECONDS),
             pk_frozen_peak: metrics::gauge!(PK_FROZEN_MEMTABLES_PEAK),
             memtable_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::Memtable.name()),
+            op_cache_pool: metrics::gauge!(POOL_BYTES, "pool" => Pool::OpCache.name()),
             ops_sweep_batch: metrics::histogram!(OPS_SWEEP_BATCH_ENTRIES),
             throttle: [
                 metrics::gauge!(INGEST_LAG_SECONDS, "shard" => shard.clone()),
