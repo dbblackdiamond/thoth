@@ -4,7 +4,7 @@
 memory:
   engine_budget_bytes: 17179869184    # 16 GiB
   ingest_bytes: 83886080
-  memtable_bytes: 67108864            # x (1 + memtable_queue_depth)
+  memtable_bytes: 67108864            # x (2 + memtable_queue_depth)
   op_cache_bytes: 33554432
   block_cache_bytes: 2147483648       # 2 GiB
   block_dir_cache_bytes: 335544320    # 320 MiB: ~2.9 B per Put at 100M Puts (c2h's upper end)
