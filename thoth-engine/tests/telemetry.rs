@@ -101,6 +101,11 @@ fn pool_budgets_are_published_for_every_pool_and_sum_to_the_validated_total() {
         Some(4 * 32 * 1024 * 1024),
         "active, two frozen and the flushed ones fjall keeps"
     );
+    assert_eq!(
+        snap.pool_budget_bytes(Pool::OpCache),
+        Some(2 * 8 * 1024 * 1024),
+        "fjall's block cache and the active, a frozen and a kept Operation memtable"
+    );
 }
 
 #[test]

@@ -21,16 +21,22 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-/// Bytes a memtable entry holds beyond what lsm-tree counts for it (key + value + 64 B): its
-/// crossbeam-skiplist node is 72 B plus 8 B per tower level, two levels on average, which glibc
-/// rounds to about 103 B (macOS about 91 B). Keys and values of at most 20 B live in the node,
-/// so lsm-tree counts them twice, an over-charge; longer ones take an allocation of their own,
-/// about 16-31 B more than their length on glibc, which this leaves out (thoth-ng-ksji).
-pub const MEMTABLE_ENTRY_BYTES: u64 = 40;
+/// Bytes a memtable entry is charged beyond what lsm-tree counts for it (key + value + 64 B)
+/// and its key and value bytes counted again. Its crossbeam-skiplist node is 72 B plus 8 B per
+/// tower level, two levels on average, which glibc rounds to about 103 B (macOS about 91 B),
+/// holding keys and values of at most 20 B; a longer one takes an allocation of its own, about
+/// 16-31 B over its length on glibc. Measured on glibc, the charge bounds the heap of every
+/// directory's entries: PK 1.32x (1.15x with one Put a group), visibility with a deferred pair
+/// 1.11x, Operation 1.06x, a 37-B key 1.08x (thoth-ng-ksji, thoth-ng-8l6b).
+pub const MEMTABLE_ENTRY_BYTES: u64 = 16;
 
-/// The heap `m` holds, by [`MEMTABLE_ENTRY_BYTES`].
+/// The heap `m` holds: lsm-tree's size, its key and value bytes again, and
+/// [`MEMTABLE_ENTRY_BYTES`] per entry.
 fn memtable_heap(m: &lsm_tree::Memtable) -> u64 {
-    m.size() + m.len() as u64 * MEMTABLE_ENTRY_BYTES
+    let entries = m.len() as u64;
+    let lsm_entry = std::mem::size_of::<lsm_tree::InternalValue>() as u64;
+    let key_values = m.size().saturating_sub(entries * lsm_entry);
+    m.size() + key_values + entries * MEMTABLE_ENTRY_BYTES
 }
 
 /// Every memtable a [`Self::track`] saw active, for as long as fjall holds it. fjall stops
@@ -59,16 +65,11 @@ impl Memtables {
         }
     }
 
-    /// The heap of every tracked memtable fjall still holds, but `except`'s active ones.
-    pub fn heap_bytes<'a>(&self, except: impl IntoIterator<Item = &'a Keyspace>) -> u64 {
-        let except: Vec<_> = except
-            .into_iter()
-            .map(|k| k.tree.active_memtable())
-            .collect();
+    /// The heap of every tracked memtable fjall still holds.
+    pub fn heap_bytes(&self) -> u64 {
         let held = self.0.lock().unwrap_or_else(|p| p.into_inner());
         held.iter()
             .filter_map(Weak::upgrade)
-            .filter(|m| !except.iter().any(|e| Arc::ptr_eq(e, m)))
             .map(|m| memtable_heap(&m))
             .sum()
     }
@@ -123,8 +124,10 @@ pub(crate) struct EngineInner {
     rotating: Mutex<()>,
     /// Most frozen PK memtables seen engine-wide right after a batch.
     frozen_peak: AtomicUsize,
-    /// Every Shard's PK, visibility and Operation memtables fjall still holds.
+    /// Every Shard's PK and visibility memtables fjall still holds: the memtable pool's.
     memtables: Memtables,
+    /// Every Shard's Operation memtables fjall still holds: the op cache pool's.
+    ops_memtables: Memtables,
 }
 
 impl Engine {
@@ -177,6 +180,7 @@ impl Engine {
                 rotating: Mutex::default(),
                 frozen_peak: AtomicUsize::new(0),
                 memtables: Memtables::default(),
+                ops_memtables: Memtables::default(),
             }),
         })
     }
@@ -371,7 +375,8 @@ impl EngineInner {
     pub fn note_batch(&self) {
         let open = self.open_keyspaces();
         // Before rotating: a memtable fjall rotated after this batch held only its writes.
-        (self.memtables).track(open.iter().flat_map(|k| [&k.pk, &k.vis, &k.ops]));
+        (self.memtables).track(open.iter().flat_map(|k| [&k.pk, &k.vis]));
+        (self.ops_memtables).track(open.iter().map(|k| &k.ops));
         let pk: Vec<_> = open.iter().map(|k| &k.pk).collect();
         let ops: Vec<_> = open.iter().map(|k| &k.ops).collect();
         // The visibility copies are PK directories too: one budget for both.
@@ -393,11 +398,16 @@ impl EngineInner {
         *self.stalled.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The heap of every memtable fjall still holds, active, frozen or flushed but kept, but
-    /// the active Operation memtables (the op cache's).
+    /// The heap of every PK and visibility memtable fjall still holds, active, frozen or
+    /// flushed but kept.
     pub fn memtable_bytes(&self) -> u64 {
-        let open = self.open_keyspaces();
-        self.memtables.heap_bytes(open.iter().map(|k| &k.ops))
+        self.memtables.heap_bytes()
+    }
+
+    /// The op cache pool: fjall's block cache and the heap of every Operation memtable fjall
+    /// still holds, active, frozen or flushed but kept.
+    pub fn op_cache_bytes(&self) -> u64 {
+        self.db.cache_size() + self.ops_memtables.heap_bytes()
     }
 }
 
@@ -500,6 +510,61 @@ mod tests {
             let slot = engine.inner.register(identity(id)).unwrap();
             assert!(tags.insert(slot.cache_tag), "tag {} reused", slot.cache_tag);
         }
+    }
+
+    /// The op cache pool charges every Operation memtable, the active one and one flushed but
+    /// kept; before thoth-ng-8l6b its gauge was never set and the memtable pool left the active
+    /// one out.
+    #[test]
+    fn every_operation_memtable_is_charged_to_the_op_cache_pool() {
+        use crate::telemetry::Telemetry;
+        use thoth_format::{PayloadEncoding, Put, RecordBody};
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = Telemetry::new();
+        let engine = telemetry
+            .in_scope(|| Engine::open(&dir.path().join("dirs"), EngineConfig::default()))
+            .unwrap();
+        let clock = Arc::new(crate::clock::ManualClock::new(1_700_000_000_000));
+        let shard = telemetry
+            .in_scope(|| {
+                let fs = Arc::new(crate::fs::RealFs);
+                engine.open_shard(fs, &dir.path().join("s"), identity(1), clock)
+            })
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let append = |i: usize| {
+            let put = RecordBody::Put(Put {
+                pk: format!("k{i}").into_bytes(),
+                vectors: vec![],
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: thoth_format::encode_payload(&[]),
+            });
+            let op = format!("op-{i}-{}", "o".repeat(32)).into_bytes();
+            runtime.block_on(shard.append_batch(op, vec![put])).unwrap();
+        };
+        let op_cache = || telemetry.snapshot().pool_bytes(Pool::OpCache).unwrap_or(0);
+        for i in 0..200 {
+            append(i);
+        }
+        let ops = engine.inner.open_keyspaces()[0].ops.clone();
+        let full = ops.tree.active_memtable();
+        assert!(full.len() >= 200, "{} Operation entries", full.len());
+        assert!(op_cache() >= memtable_heap(&full), "the active one");
+
+        ops.rotate_memtable().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ops.sealed_memtable_count() > 0 {
+            assert!(Instant::now() < deadline, "no flush");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        append(200);
+        let active = memtable_heap(&ops.tree.active_memtable());
+        assert!(
+            op_cache() >= memtable_heap(&full) + active,
+            "the active one and the one flushed but kept"
+        );
     }
 
     #[test]
