@@ -624,6 +624,67 @@ fn probes_over_the_readers_answer_as_one_thread_does() {
     }
 }
 
+/// The shares of a probe offer into one heap and skip what its bound already beats
+/// (thoth-ng-kgbo): with distances tied in fours (each vector four times), dead revisions and
+/// every document listed twice (in lists dealt to different shares), nine shares under
+/// concurrent searches answer as two do, every time.
+#[test]
+fn shares_bounded_by_one_heap_answer_as_two_do_under_ties_deaths_and_multi_entries() {
+    let mut c = vector_config(64, 8, 3);
+    c.cpu.max_searching_cores = 1;
+    // A heap of k over hundreds of candidates: the bound drops most, and a tie it settles
+    // wrongly changes the answer.
+    c.vector.rerank_factor = 1;
+    let mut h = harness_with(c);
+    let shard = h.open_real();
+    // Copies 150 apart, so in other Segments, whose lists go to other shares.
+    let vectors = clustered(&mut Rng(11), 150, 8, 0.4);
+    let docs: Vec<(String, Vec<f32>)> = (0..4)
+        .flat_map(|_| vectors.iter().cloned())
+        .enumerate()
+        .map(|(i, v)| (format!("doc-{i:04}"), v))
+        .collect();
+    ingest(&h, &shard, &docs);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    // Two of each four copies dead, after the lists were built.
+    let kill = docs.iter().step_by(4).map(|(pk, _)| delete(pk)).collect();
+    append(&shard, "kill", kill).unwrap();
+    for s in &shard.pin().manifest().segments {
+        as_multi_entries(&h.root.join(&s.indexes[0].files[0]));
+    }
+    drop((index, d, shard));
+    let queries: Vec<Vec<f32>> = docs.iter().step_by(13).map(|(_, v)| v.clone()).collect();
+    let answers = |shard: &Shard, index: &VectorIndex| -> Vec<Vec<(DocKey, f32)>> {
+        queries
+            .iter()
+            .map(|q| search(shard, index, q, 5).hits)
+            .collect()
+    };
+    let shard = h.open_real();
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let two_shares = answers(&shard, &index);
+    assert!(two_shares.iter().all(|a| a.len() == 5));
+    let tied = |a: &Vec<(DocKey, f32)>| a.windows(2).any(|w| w[0].1 == w[1].1);
+    assert!(two_shares.iter().all(tied), "ties broken by DocKey");
+    drop((index, shard));
+    h.config.cpu.max_searching_cores = 8;
+    let shard = h.open_real();
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..10 {
+                    assert_eq!(answers(&shard, &index), two_shares);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn an_exact_scan_over_the_readers_answers_as_brute_force() {
     // One Segment without lists of more entries than a thread's chunk (thoth-ng-swv).
