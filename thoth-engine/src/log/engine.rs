@@ -18,8 +18,61 @@ use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+
+/// Bytes a memtable entry holds beyond what lsm-tree counts for it (key + value + 64 B): its
+/// crossbeam-skiplist node is 72 B plus 8 B per tower level, two levels on average, which glibc
+/// rounds to about 103 B (macOS about 91 B). Keys and values of at most 20 B live in the node,
+/// so lsm-tree counts them twice, an over-charge; longer ones take an allocation of their own,
+/// about 16-31 B more than their length on glibc, which this leaves out (thoth-ng-ksji).
+pub const MEMTABLE_ENTRY_BYTES: u64 = 40;
+
+/// The heap `m` holds, by [`MEMTABLE_ENTRY_BYTES`].
+fn memtable_heap(m: &lsm_tree::Memtable) -> u64 {
+    m.size() + m.len() as u64 * MEMTABLE_ENTRY_BYTES
+}
+
+/// Every memtable a [`Self::track`] saw active, for as long as fjall holds it. fjall stops
+/// counting a memtable in its write buffer once it is flushed, but keeps it in the keyspace's
+/// version history until its next rotation (or the last snapshot reading it closes): on the
+/// Mac, filling a memtable while the last flushed one waited held twice its bytes
+/// (thoth-ng-ksji).
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Memtables(Mutex<Vec<Weak<lsm_tree::Memtable>>>);
+
+impl Memtables {
+    /// Tracks the keyspaces' active memtables, and forgets those fjall dropped.
+    pub fn track<'a>(&self, keyspaces: impl IntoIterator<Item = &'a Keyspace>) {
+        let active: Vec<_> = keyspaces
+            .into_iter()
+            .map(|k| k.tree.active_memtable())
+            .collect();
+        let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        held.retain(|m| m.strong_count() > 0);
+        for m in active {
+            // A tracked memtable's address is not reused: the Weak keeps its allocation.
+            if !held.iter().any(|h| h.as_ptr() == Arc::as_ptr(&m)) {
+                held.push(Arc::downgrade(&m));
+            }
+        }
+    }
+
+    /// The heap of every tracked memtable fjall still holds, but `except`'s active ones.
+    pub fn heap_bytes<'a>(&self, except: impl IntoIterator<Item = &'a Keyspace>) -> u64 {
+        let except: Vec<_> = except
+            .into_iter()
+            .map(|k| k.tree.active_memtable())
+            .collect();
+        let held = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        held.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|m| !except.iter().any(|e| Arc::ptr_eq(e, m)))
+            .map(|m| memtable_heap(&m))
+            .sum()
+    }
+}
 
 /// Owns what every Shard opened through it shares. Shards keep it alive, so it may be dropped
 /// while they are open.
@@ -70,6 +123,8 @@ pub(crate) struct EngineInner {
     rotating: Mutex<()>,
     /// Most frozen PK memtables seen engine-wide right after a batch.
     frozen_peak: AtomicUsize,
+    /// Every Shard's PK, visibility and Operation memtables fjall still holds.
+    memtables: Memtables,
 }
 
 impl Engine {
@@ -121,6 +176,7 @@ impl Engine {
                 stalled: Mutex::new(0.0),
                 rotating: Mutex::default(),
                 frozen_peak: AtomicUsize::new(0),
+                memtables: Memtables::default(),
             }),
         })
     }
@@ -308,12 +364,14 @@ impl EngineInner {
         result
     }
 
-    /// After every fjall batch: keeps the active memtables, summed over every Shard, within
-    /// `memory.memtable_bytes` (PK) and half of `memory.op_cache_bytes` (Operation) by rotating
-    /// the largest, and records the frozen PK memtables. fjall rotates one keyspace at its own
-    /// budget, but its Database-wide write buffer cap is not enforced in 3.1.13.
+    /// After every fjall batch: keeps the active memtables' heap, summed over every Shard,
+    /// within `memory.memtable_bytes` (PK) and half of `memory.op_cache_bytes` (Operation) by
+    /// rotating the largest, and records the frozen PK memtables. fjall rotates one keyspace at
+    /// its own budget, but its Database-wide write buffer cap is not enforced in 3.1.13.
     pub fn note_batch(&self) {
         let open = self.open_keyspaces();
+        // Before rotating: a memtable fjall rotated after this batch held only its writes.
+        (self.memtables).track(open.iter().flat_map(|k| [&k.pk, &k.vis, &k.ops]));
         let pk: Vec<_> = open.iter().map(|k| &k.pk).collect();
         let ops: Vec<_> = open.iter().map(|k| &k.ops).collect();
         // The visibility copies are PK directories too: one budget for both.
@@ -335,20 +393,15 @@ impl EngineInner {
         *self.stalled.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// PK memtable bytes at their actual size, over every Shard: the Database's memtable bytes
-    /// less the active Operation memtables. fjall does not expose frozen memtables' sizes, only
-    /// this total, so frozen Operation memtables count too (an upper bound).
+    /// The heap of every memtable fjall still holds, active, frozen or flushed but kept, but
+    /// the active Operation memtables (the op cache's).
     pub fn memtable_bytes(&self) -> u64 {
-        let ops: u64 = self
-            .open_keyspaces()
-            .iter()
-            .map(|k| k.ops.tree.active_memtable().size())
-            .sum();
-        self.db.write_buffer_size().saturating_sub(ops)
+        let open = self.open_keyspaces();
+        self.memtables.heap_bytes(open.iter().map(|k| &k.ops))
     }
 }
 
-/// Rotates the largest active memtable until their sum fits `budget`.
+/// Rotates the largest active memtable until their heap fits `budget`.
 fn rotate_over_budget(keyspaces: &[&Keyspace], budget: u64) {
     // One reading per pass decides both "over budget" and "which": fjall also rotates a
     // keyspace at its own limit, so a second reading could find the largest already emptied
@@ -356,7 +409,7 @@ fn rotate_over_budget(keyspaces: &[&Keyspace], budget: u64) {
     loop {
         let sizes: Vec<u64> = keyspaces
             .iter()
-            .map(|k| k.tree.active_memtable().size())
+            .map(|k| memtable_heap(&k.tree.active_memtable()))
             .collect();
         if sizes.iter().sum::<u64>() <= budget {
             break;

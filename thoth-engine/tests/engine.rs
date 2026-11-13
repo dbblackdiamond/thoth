@@ -449,11 +449,14 @@ fn the_memtable_budget_holds_for_all_shards_together() {
             append(shard, &format!("op-{i}"), batch).unwrap();
         }
     }
+    // The active memtables, within one budget, and the last ones flushed, which fjall keeps
+    // until its next rotation (P4): about 1.5 budgets here. Unrotated, the three Shards' PK
+    // memtables alone would hold about 2.3 (some 200 KB each).
     eventually(
-        "frozen memtables flushed and the pool within one memtable budget",
+        "frozen memtables flushed and the pool within two memtable budgets",
         || {
             let held = telemetry.snapshot().pool_bytes(Pool::Memtable).unwrap();
-            held <= config.memory.memtable_bytes
+            held <= 2 * config.memory.memtable_bytes
         },
     );
     assert!(telemetry.snapshot().pool_bytes(Pool::Memtable).unwrap() > 0);
