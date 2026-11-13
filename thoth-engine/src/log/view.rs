@@ -133,7 +133,9 @@ impl Shared {
         run: &TombstoneRun,
     ) -> Result<Arc<Excluded>, LogError> {
         let cache = &self.engine.caches.exclusions;
-        cache.get_or_load(&(self.cache_tag, run.run_id), || {
+        // One load per run however many searches miss it at once: concurrent loads of a new
+        // run were the 20M vector tail (thoth-ng-nmx5).
+        cache.get_or_load_once(&(self.cache_tag, run.run_id), || {
             let (mut seqs, mut killed) = (RoaringTreemap::new(), Vec::new());
             runs.entries(run, run.first, run.last, |s, k| {
                 seqs.insert(s);
