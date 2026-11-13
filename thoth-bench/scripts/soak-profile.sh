@@ -54,17 +54,35 @@ iostat=$!
   --csv "$out/soak.csv" --plot "$out/soak.svg" 2>"$out/soak.log" &
 bench=$!
 
-# Profiles `name` for 30 s once the CSV's docs_acked column reaches `at`, 30 s later.
+# Profiles `name` for 30 s once the CSV's docs_acked column reaches `at`, 30 s later. perf record
+# -p now and then exits 255 at once with 0 samples (a thread exiting while perf attaches to each
+# one, thoth-ng-qqcm); an immediate retry fails too, one 2 s later works. So it retries every 2 s,
+# up to 10 times while the bench runs, restarting the states sampler to keep it on perf's window,
+# and logs each try, perf's exit code and its stderr to perf-NAME.log.
 profile() {
-  local name=$1 at=$2
+  local name=$1 at=$2 try st rc
   until tail -1 "$out/soak.csv" 2>/dev/null | awk -F, -v at="$at" '$3 + 0 >= at {f = 1} END {exit !f}'; do
     kill -0 "$bench" 2>/dev/null || return
     sleep 5
   done
   sleep 30
-  states >"$out/states-$name.txt" &
-  perf record -F 499 -g -p "$bench" -o "$out/perf-$name.data" -- sleep 30 >/dev/null 2>&1
-  wait $!
+  for try in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$try" -gt 1 ] && sleep 2
+    kill -0 "$bench" 2>/dev/null || return
+    states >"$out/states-$name.txt" &
+    st=$!
+    echo "$(date '+%F %T') try $try, docs_acked $(tail -1 "$out/soak.csv" 2>/dev/null | cut -d, -f3)" >>"$out/perf-$name.log"
+    perf record -F 499 -g -p "$bench" -o "$out/perf-$name.data" -- sleep 30 >>"$out/perf-$name.log" 2>&1
+    rc=$?
+    echo "$(date '+%F %T') perf exit $rc" >>"$out/perf-$name.log"
+    if [ -n "$(perf script -i "$out/perf-$name.data" -F comm 2>/dev/null | head -1)" ]; then
+      wait "$st"
+      return
+    fi
+    echo "$(date '+%F %T') 0 samples" >>"$out/perf-$name.log"
+    kill "$st" 2>/dev/null
+    wait "$st"
+  done
 }
 
 # Every 0.1 s for 30 s, each thread's `tid (name) state` (R runs, S sleeps, D waits on disk) and
