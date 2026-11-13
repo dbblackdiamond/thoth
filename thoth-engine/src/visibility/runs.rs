@@ -4,6 +4,7 @@ use crate::derived::{DerivedError, Staging};
 use crate::fs::{Fs, FsError, FsFile};
 use crate::log::LogError;
 use crate::manifest::{Manifest, TombstoneRun};
+use roaring::RoaringTreemap;
 use std::path::Path;
 use thoth_format::{
     decode_tombstone_entries, FileHeader, FileKind, FormatError, IndexFooter, TombstoneBlockRef,
@@ -155,6 +156,29 @@ impl Runs<'_> {
         Ok(())
     }
 
+    /// Every put_seq of `run`, and its entries that carry a killer (a deferred run's), in
+    /// put_seq order: what the exclusion cache holds.
+    pub fn load(&self, run: &TombstoneRun) -> Result<(RoaringTreemap, Vec<(u64, u64)>), LogError> {
+        let (mut seqs, mut killed) = (RoaringTreemap::new(), Vec::new());
+        if run.count == 0 {
+            return Ok((seqs, killed));
+        }
+        let file = self.open(run)?;
+        for b in &file.dir.blocks {
+            let entries = file.entries(b)?;
+            // Strictly increasing as decoded, so appended a block at a time: one insert per
+            // put_seq made a load 2-3x slower at 20M (thoth-ng-gfl3).
+            seqs.append(entries.iter().map(|e| e.0)).map_err(|_| {
+                corrupt(
+                    &file.path,
+                    FormatError::Malformed("tombstone put_seqs out of order"),
+                )
+            })?;
+            killed.extend(entries.into_iter().filter(|e| e.1 != 0));
+        }
+        Ok((seqs, killed))
+    }
+
     /// Every put_seq of `runs`, merged in order without duplicates: what a consolidation
     /// writes.
     pub fn merged(
@@ -272,6 +296,155 @@ impl Iterator for Merge {
             if self.last != Some(k) {
                 self.last = Some(k);
                 return Some(Ok(k));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn header() -> FileHeader {
+        FileHeader {
+            tenant_id: 1,
+            collection_id: 2,
+            origin_shard_id: 3,
+            pack_id: 0,
+            first_seq: 0,
+            block_codec: 0,
+        }
+    }
+
+    /// Writes `entries` as run `run_id` straight into `root` (no staging).
+    fn write_run(root: &Path, run_id: u64, entries: &[(u64, u64)], block: u32) -> TombstoneRun {
+        let deferred = entries[0].1 != 0;
+        let mut w = match deferred {
+            true => TombstoneWriter::deferred(header(), block).unwrap(),
+            false => TombstoneWriter::new(header(), block).unwrap(),
+        };
+        let mut buf = w.header_bytes().to_vec();
+        for &(s, k) in entries {
+            match deferred {
+                true => w.push_killed(s, k, &mut buf).unwrap(),
+                false => w.push(s, &mut buf).unwrap(),
+            }
+        }
+        let tail = w.finish(&mut buf).unwrap();
+        buf.extend_from_slice(&tail);
+        let run = TombstoneRun {
+            run_id,
+            count: entries.len() as u64,
+            first: entries[0].0,
+            last: entries[entries.len() - 1].0,
+        };
+        let path = root.join(run.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, buf).unwrap();
+        run
+    }
+
+    /// What `Shared::load_run` built before `Runs::load`: one insert per put_seq.
+    fn load_one_by_one(runs: &Runs, run: &TombstoneRun) -> (RoaringTreemap, Vec<(u64, u64)>) {
+        let (mut seqs, mut killed) = (RoaringTreemap::new(), Vec::new());
+        runs.entries(run, run.first, run.last, |s, k| {
+            seqs.insert(s);
+            if k != 0 {
+                killed.push((s, k));
+            }
+        })
+        .unwrap();
+        (seqs, killed)
+    }
+
+    fn xorshift(mut x: u64) -> impl FnMut() -> u64 {
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        }
+    }
+
+    /// Sorted distinct put_seqs from `first`: dense stretches and long gaps, some across
+    /// the 2^32 boundary of a treemap's bitmaps; with killers when `deferred`.
+    fn random_entries(rnd: &mut impl FnMut() -> u64, n: usize, deferred: bool) -> Vec<(u64, u64)> {
+        let mut s = 1 + rnd() % (1 << 33);
+        (0..n)
+            .map(|_| {
+                s += match rnd() % 4 {
+                    0 => 1 + rnd() % 200_000,
+                    _ => 1 + rnd() % 8,
+                };
+                (s, if deferred { s + 1 + rnd() % 1000 } else { 0 })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn load_matches_one_insert_per_put_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = crate::fs::RealFs;
+        let runs = Runs {
+            fs: &fs,
+            root: dir.path(),
+            header: header(),
+        };
+        let mut rnd = xorshift(0x9e37_79b9_7f4a_7c15);
+        for run_id in 0..60u64 {
+            let n = 1 + (rnd() % 20_000) as usize;
+            let entries = random_entries(&mut rnd, n, run_id % 3 == 0);
+            let run = write_run(dir.path(), run_id, &entries, 1 + (rnd() % 2000) as u32);
+            let (seqs, killed) = runs.load(&run).unwrap();
+            let (old_seqs, old_killed) = load_one_by_one(&runs, &run);
+            assert_eq!(seqs, old_seqs);
+            // The cache charge, and with it TooLarge, is the same.
+            assert_eq!(seqs.serialized_size(), old_seqs.serialized_size());
+            assert_eq!(killed, old_killed);
+            assert_eq!(seqs.len(), n as u64);
+        }
+        let empty = TombstoneRun {
+            run_id: 99,
+            count: 0,
+            first: 0,
+            last: 0,
+        };
+        let (seqs, killed) = runs.load(&empty).unwrap();
+        assert!(seqs.is_empty() && killed.is_empty());
+    }
+
+    /// `cargo test --release -p thoth-engine --lib time_load -- --ignored --nocapture`: a run
+    /// the size of the direct base at 17.5M docs of the default soak (~4M of ~22M put_seqs).
+    #[test]
+    #[ignore]
+    fn time_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = crate::fs::RealFs;
+        let runs = Runs {
+            fs: &fs,
+            root: dir.path(),
+            header: header(),
+        };
+        let mut rnd = xorshift(7);
+        for n in [4_400_000u64, 1_000_000, 100_000] {
+            let mut entries: Vec<(u64, u64)> =
+                (0..n).map(|_| (1 + rnd() % 22_000_000, 0)).collect();
+            entries.sort_unstable();
+            entries.dedup_by_key(|e| e.0);
+            let run = write_run(dir.path(), n, &entries, 1024);
+            for _ in 0..3 {
+                let t = Instant::now();
+                let old = load_one_by_one(&runs, &run);
+                let before = t.elapsed();
+                let t = Instant::now();
+                let new = runs.load(&run).unwrap();
+                let after = t.elapsed();
+                assert_eq!(old, new);
+                eprintln!(
+                    "{} entries: one by one {before:?}, load {after:?}",
+                    run.count
+                );
             }
         }
     }
