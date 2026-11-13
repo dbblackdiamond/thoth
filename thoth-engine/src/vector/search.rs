@@ -17,7 +17,9 @@
 //! filter matches at most `vector.exact_filter_max_docs` DocKeys, their raw vectors are
 //! compared exactly, which is complete; otherwise the filter is pushed into list probing, and
 //! while fewer than `k` hits come back the probe widens, doubling `nprobe` up to the caller's
-//! expansion times `nprobe`. A result still short with lists left unprobed is `incomplete`.
+//! expansion times `nprobe`. A result still short with lists left unprobed compares the
+//! matches no probed list held exactly when they fit the same threshold, dead ones dropped
+//! first; only when they do not is it `incomplete` (V7).
 //!
 //! The working memory a search holds (exact scans' chunks, probed lists read from disk, heaps,
 //! rerank) is charged to `memory.query_bytes` while it runs, estimated up front (P6, V4).
@@ -49,7 +51,9 @@ pub struct VectorHits {
     pub exact_segments: u32,
     /// Candidates dropped because they are not the current revision.
     pub excluded: u64,
-    /// Fewer than `k` hits, although some lists were not probed: the probe budget ran out.
+    /// Fewer than `k` hits with lists unprobed, so unseen matches may exist: unfiltered, any
+    /// such result; under a filter, only when the matches no probed list held (less the dead
+    /// ones found) were more than `vector.exact_filter_max_docs` to compare exactly (V7).
     pub incomplete: bool,
     /// The filter matched few enough DocKeys that all of them were compared exactly.
     pub filter_exact: bool,
@@ -349,6 +353,11 @@ pub(super) fn search(
             })
             .collect::<Result<Vec<_>, VectorError>>()?;
         if let Some(f) = filter {
+            for ((s, p), bits) in m.segments.iter().zip(&probed).zip(f) {
+                if let Some(p) = p {
+                    within(s, bits, p.doc_keys)?;
+                }
+            }
             // The nearest matches of a selective filter are spread over all the lists, so the
             // probe starts wider the fewer of the Segments' entries match (thoth-ng-5qk).
             let (matches, entries) = probed
@@ -436,7 +445,7 @@ pub(super) fn search(
                 Some(f) => {
                     // Matches no probed list held (unprobed lists, or no vector to index):
                     // compared exactly when they fit, else the answer may miss them.
-                    let unseen: Vec<(&SegmentInfo, RoaringBitmap)> = m
+                    let mut unseen: Vec<(&SegmentInfo, RoaringBitmap)> = m
                         .segments
                         .iter()
                         .enumerate()
@@ -444,6 +453,7 @@ pub(super) fn search(
                         .map(|(i, s)| (s, &f[i] - &seen[i]))
                         .filter(|(_, b)| !b.is_empty())
                         .collect();
+                    drop_dead(d, &mut vis, &mut unseen)?;
                     let unseen: Vec<(&SegmentInfo, &RoaringBitmap)> =
                         unseen.iter().map(|(s, b)| (*s, b)).collect();
                     match exact_plan(d, m, &unseen)? {
@@ -479,17 +489,57 @@ fn exact_plan(
             continue;
         }
         let (rowset, doc_keys) = d.rowset(m, s.rowset_id)?;
-        if bits.max().is_some_and(|o| u64::from(o) >= doc_keys) {
-            return Err(VectorError::BadQuery(format!(
-                "a filter ordinal beyond Segment {}'s {doc_keys} entries",
-                s.segment_id
-            )));
-        }
+        within(s, bits, doc_keys)?;
         for o in *bits {
             keys.push(rowset.doc_key(o)?);
         }
     }
     Ok(Some(keys))
+}
+
+/// Drops dead matches from `unseen` while they keep it over `vector.exact_filter_max_docs`:
+/// the filter indexes list deleted and superseded matches until a merge, and no list holds
+/// them, so they would make a result with every live match `incomplete`. Each is counted in
+/// `excluded`. At most twice the threshold are checked; past that, or once more than the
+/// threshold are live, it stops.
+fn drop_dead(
+    d: &Definition,
+    vis: &mut Visibility<'_>,
+    unseen: &mut [(&SegmentInfo, RoaringBitmap)],
+) -> Result<(), VectorError> {
+    let max = u64::from(d.config.vector.exact_filter_max_docs);
+    let mut total: u64 = unseen.iter().map(|(_, b)| b.len()).sum();
+    let (mut checks, mut live) = (2 * max, 0);
+    for (s, bits) in unseen {
+        let (rowset, _) = d.rowset(vis.view.manifest(), s.rowset_id)?;
+        let mut dead = RoaringBitmap::new();
+        for o in bits.iter() {
+            if total <= max || live > max || checks == 0 {
+                break;
+            }
+            checks -= 1;
+            if vis.view.is_current(rowset.doc_key(o)?)? {
+                live += 1;
+            } else {
+                dead.insert(o);
+                total -= 1;
+                vis.excluded += 1;
+            }
+        }
+        *bits -= dead;
+    }
+    Ok(())
+}
+
+/// V7: an ordinal beyond its Rowset is `BadQuery`.
+fn within(s: &SegmentInfo, bits: &RoaringBitmap, doc_keys: u64) -> Result<(), VectorError> {
+    if bits.max().is_some_and(|o| u64::from(o) >= doc_keys) {
+        return Err(VectorError::BadQuery(format!(
+            "a filter ordinal beyond Segment {}'s {doc_keys} entries",
+            s.segment_id
+        )));
+    }
+    Ok(())
 }
 
 /// `keys`, in DocKey order, compared exactly against their raw vectors.
@@ -574,12 +624,7 @@ fn exact_over(
             &all
         }
     };
-    if matches.max().is_some_and(|o| u64::from(o) >= doc_keys) {
-        return Err(VectorError::BadQuery(format!(
-            "a filter ordinal beyond Segment {}'s {doc_keys} entries",
-            s.segment_id
-        )));
-    }
+    within(s, matches, doc_keys)?;
     // Chunks of ordinals over this thread and the readers, as probes are: on one thread a
     // Segment without lists took seconds per search (thoth-ng-swv).
     let chunks: Vec<std::ops::Range<u32>> = (0..doc_keys as u32)
