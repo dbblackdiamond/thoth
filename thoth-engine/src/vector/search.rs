@@ -645,7 +645,8 @@ struct Lists {
 
 impl Lists {
     /// The resident copy if cached; else, if the whole file fits the pool's free room, read
-    /// and verified whole and cached if it still fits; else opened for per-list reads (the SSD
+    /// and verified whole by one search at a time, shared with the searches missing it
+    /// meanwhile, and cached if it still fits; else opened for per-list reads (the SSD
     /// path a Shard past the budget takes for the files it does not hold).
     fn open(
         d: &Definition,
@@ -671,16 +672,19 @@ impl Lists {
             + key_bytes
             + Lru::<(u64, String), ResidentLists>::ENTRY_BYTES;
         if cache.has_room(about) {
-            let mut bytes = vec![0u8; len as usize];
-            file.read_at(0, &mut bytes)?;
-            let dir = IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
-            check_lists(d, s, cb, doc_keys, &dir, &path)?;
-            let r = Arc::new(ResidentLists {
-                bytes,
-                dir,
-                key_bytes,
-            });
-            cache.put_if_room(key, Arc::clone(&r));
+            // Searches missing the file together share one copy (thoth-ng-8uiu).
+            let r = cache.load_once_if_room::<VectorError>(&key, || {
+                let mut bytes = vec![0u8; len as usize];
+                file.read_at(0, &mut bytes)?;
+                let dir =
+                    IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
+                check_lists(d, s, cb, doc_keys, &dir, &path)?;
+                Ok(ResidentLists {
+                    bytes,
+                    dir,
+                    key_bytes,
+                })
+            })?;
             return Ok(Self {
                 source: Source::Resident(r),
                 path,
