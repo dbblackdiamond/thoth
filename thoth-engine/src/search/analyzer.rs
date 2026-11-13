@@ -84,7 +84,7 @@ impl Analyzer {
     }
 
     /// Calls `f` with each of `text`'s terms in order, lowercasing into `buf`.
-    fn each_term(&self, text: &str, buf: &mut String, mut f: impl FnMut(&str)) {
+    pub(crate) fn each_term(&self, text: &str, buf: &mut String, mut f: impl FnMut(&str)) {
         for word in text.unicode_words() {
             let token = if !self.config.lowercase {
                 word
