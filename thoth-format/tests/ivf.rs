@@ -39,7 +39,8 @@ fn sample_codebook() -> Codebook {
     .unwrap()
 }
 
-/// The lists of `ivf_lists.hex`: list 0 holds ordinals 0 and 4, list 1 none, list 2 ordinal 2.
+/// The lists of `ivf_lists_presence.hex` (and of `ivf_lists.hex`, written before presences):
+/// list 0 holds ordinals 0 and 4, list 1 none, list 2 ordinal 2.
 fn sample_lists() -> Vec<u8> {
     let mut w = IvfListsWriter::new(
         segment_header(),
@@ -116,7 +117,7 @@ fn a_codebook_with_drift_baselines_round_trips_golden_bytes() {
 
 #[test]
 fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
-    let bytes = golden("ivf_lists.hex");
+    let bytes = golden("ivf_lists_presence.hex");
     assert_eq!(sample_lists(), bytes);
     assert_eq!(
         decode_lists(&bytes).unwrap(),
@@ -140,6 +141,7 @@ fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
             rowset_id: 9,
             nlist: 3,
             entry_count: 3,
+            presence: true,
         }
     );
     let tail = &bytes[bytes.len() - footer.directory_len() - IvfFooter::LEN..];
@@ -153,6 +155,84 @@ fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
     assert_eq!(
         list.entries().collect::<Vec<_>>(),
         vec![(2, 0, &[255u8, 0][..])]
+    );
+    // The presence follows the last list: read on its own, or with the whole file.
+    let present: roaring::RoaringBitmap = [0, 2, 4].into_iter().collect();
+    assert_eq!(
+        d.presence(),
+        None,
+        "a directory read alone holds no presence"
+    );
+    let (offset, len) = d.presence_span().unwrap();
+    assert_eq!((offset, len), (64 + 18, 22));
+    let read = d.decode_presence(&bytes[offset as usize..offset as usize + len]);
+    assert_eq!(read.unwrap(), present);
+    assert!(matches!(
+        d.decode_presence(&bytes[offset as usize - 1..offset as usize + len - 1]),
+        Err(FormatError::BadCrc { .. })
+    ));
+    let whole = IvfDirectory::decode_file(&bytes).unwrap();
+    assert_eq!(whole.presence(), Some(&present));
+}
+
+/// A file written before presences (flags 0, `ivf_lists.hex`) reads as it did: the same lists,
+/// no presence, so a search falls back to counting every match no probed list held.
+#[test]
+fn ivf_lists_written_before_presences_read_as_they_did() {
+    let old = golden("ivf_lists.hex");
+    assert_eq!(
+        decode_lists(&old).unwrap(),
+        decode_lists(&sample_lists()).unwrap()
+    );
+    let d = IvfDirectory::decode_file(&old).unwrap();
+    assert!(!d.footer.presence);
+    assert_eq!((d.presence(), d.presence_span()), (None, None));
+    malformed(d.decode_presence(&[]), "no presence to decode");
+    let new = IvfDirectory::decode_file(&sample_lists()).unwrap();
+    for l in 0..3 {
+        assert_eq!(d.list_span(l), new.list_span(l));
+    }
+}
+
+/// A presence must name exactly the ordinals the lists hold, in canonical form, under its CRC.
+#[test]
+fn a_presence_disagreeing_with_the_lists_is_malformed() {
+    let good = golden("ivf_lists_presence.hex");
+    let at = 64 + 18;
+    let with = |bitmap: &[u8]| {
+        let n = good.len();
+        let mut b = good[..at].to_vec();
+        b.extend_from_slice(bitmap);
+        b.extend_from_slice(&good[at + 22..n - IvfFooter::LEN - 8]);
+        b.extend_from_slice(&(bitmap.len() as u32).to_le_bytes());
+        b.extend_from_slice(&crc32c::crc32c(bitmap).to_le_bytes());
+        b.extend_from_slice(&good[n - IvfFooter::LEN..]);
+        let n = b.len();
+        let crc = crc32c::crc32c(&b[n - IvfFooter::LEN - 32..n - 8]);
+        b[n - 8..n - 4].copy_from_slice(&crc.to_le_bytes());
+        b
+    };
+    let bitmap = |ordinals: &[u32]| {
+        let mut out = Vec::new();
+        let b: roaring::RoaringBitmap = ordinals.iter().copied().collect();
+        b.serialize_into(&mut out).unwrap();
+        out
+    };
+    assert_eq!(with(&bitmap(&[0, 2, 4])), good, "the forgery helper");
+    malformed(
+        IvfDirectory::decode_file(&with(&bitmap(&[0, 4]))),
+        "an ordinal missing",
+    );
+    malformed(
+        IvfDirectory::decode_file(&with(&bitmap(&[0, 2, 3, 4]))),
+        "an ordinal added",
+    );
+    malformed(IvfDirectory::decode_file(&with(&[1, 2, 3])), "not a bitmap");
+    let mut trailing = bitmap(&[0, 2, 4]);
+    trailing.push(0);
+    malformed(
+        IvfDirectory::decode_file(&with(&trailing)),
+        "trailing bytes",
     );
 }
 
@@ -208,9 +288,14 @@ fn multi_entry_lists_round_trip_golden_bytes_and_keep_rows_apart() {
     )
     .unwrap();
     out.extend_from_slice(&w.finish());
+    // The fixture predates presences: the writer's output is the same lists, its presence the
+    // documents with a row.
+    let new = IvfDirectory::decode_file(&out).unwrap();
+    assert_eq!(new.presence(), Some(&[0, 2].into_iter().collect()));
     let bytes = golden("ivf_lists_multi.hex");
-    assert_eq!(out, bytes);
+    assert_eq!(out[..FileHeader::LEN + 32], bytes[..FileHeader::LEN + 32]);
     let d = IvfDirectory::decode_file(&bytes).unwrap();
+    assert_eq!(d.list_span(2), new.list_span(2));
     assert_eq!(
         (
             d.footer.entry_shape,
@@ -244,6 +329,7 @@ fn every_bit_flip_and_truncation_of_either_file_is_refused() {
         ("codebook.hex", "ivf_lists.hex"),
         ("codebook_pq.hex", "ivf_lists_pq.hex"),
         ("codebook.hex", "ivf_lists_multi.hex"),
+        ("codebook.hex", "ivf_lists_presence.hex"),
     ] {
         refuses_every_flip_and_truncation(golden(codebook), golden(lists));
     }
@@ -442,7 +528,7 @@ fn a_checksummed_ivf_file_with_impossible_content_is_malformed() {
         ),
         (
             "reserved footer bits set",
-            forged_lists(|b| b[footer + 7] = 1),
+            forged_lists(|b| b[footer + 7] = 2),
         ),
         (
             "a length the directory does not describe",
@@ -1074,8 +1160,9 @@ fn a_pq_codebook_and_its_lists_round_trip_golden_bytes() {
         .unwrap();
     w.push(2, &[2, 0, 0, 0, 255, 0], &mut out).unwrap();
     out.extend_from_slice(&w.finish());
+    // The fixture predates presences: the same lists, the presence aside.
     let lists = golden("ivf_lists_pq.hex");
-    assert_eq!(out, lists);
+    assert_eq!(decode_lists(&out).unwrap(), decode_lists(&lists).unwrap());
     assert_eq!(
         decode_lists(&lists).unwrap(),
         vec![

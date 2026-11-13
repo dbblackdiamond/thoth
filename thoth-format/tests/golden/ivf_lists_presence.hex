@@ -1,0 +1,39 @@
+# IVF lists of one Segment recording their presence (thoth-ng-ds2.68): file header, lists,
+# presence, directory, footer. The lists of ivf_lists.hex; flag bit 0 set.
+50 44 53 49                                        # magic "PDSI"
+01 00                                              # version u16 = 1
+40 00                                              # header_len u16 = 64
+11 00 00 00 00 00 00 00                            # tenant_id u64 = 0x11
+ff ee dd cc bb aa 99 88 77 66 55 44 33 22 11 00    # collection_id u128
+03 00 00 00                                        # origin_shard_id u32 = 3
+00 00 00 00 00 00 00 00                            # pack_id u64 = 0: a derived file is not a Pack
+e8 03 00 00 00 00 00 00                            # first_seq u64 = 1000
+00 00 00 00                                        # flags u32 = 0
+00 00 00 00                                        # reserved u32
+fb ee fd 3e                                        # header crc32c = 0x3efdeefb
+00 00 00 00 01 02                                  # list 0: ordinal 0, code [1, 2]
+04 00 00 00 03 04                                  # list 0: ordinal 4, code [3, 4]
+# list 1: empty
+02 00 00 00 ff 00                                  # list 2: ordinal 2, code [255, 0]
+3a 30 00 00                                        # presence: portable Roaring cookie 12346 (no run containers)
+01 00 00 00                                        # presence: 1 container
+00 00 02 00                                        # presence: container key 0, cardinality - 1 = 2
+10 00 00 00                                        # presence: container offset 16
+00 00 02 00 04 00                                  # presence: array container [0, 2, 4]
+02 00 00 00 1b 99 d2 f3                            # directory list 0: end 2, crc32c 0xf3d2991b
+02 00 00 00 00 00 00 00                            # directory list 1: end 2, crc32c 0x00000000
+03 00 00 00 ca f8 45 2f                            # directory list 2: end 3, crc32c 0x2f45f8ca
+16 00 00 00                                        # presence_len u32 = 22
+ea a4 13 74                                        # presence_crc32c u32 = 0x7413a4ea
+07 00                                              # field_id u16 = 7
+00 00                                              # subquantizers u16 = 0: SQ8 codes of dims bytes
+02 00                                              # dims u16 = 2
+00                                                 # entry_shape u8 = 0: single, ordinal u32
+01                                                 # flags u8 = 1: presence recorded
+03 00 00 00 00 00 00 00                            # codebook_version u64 = 3
+e5 89 c4 fe                                        # codebook_crc32c u32 = 0xfec489e5: the body CRC of codebook.hex
+03 00 00 00                                        # nlist u32 = 3
+09 00 00 00 00 00 00 00                            # rowset_id u64 = 9
+03 00 00 00                                        # entry_count u32 = 3
+bf 91 f8 79                                        # crc32c over the directory and footer bytes 0..36 = 0x79f891bf
+50 44 56 45                                        # footer magic "PDVE"

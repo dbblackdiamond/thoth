@@ -19,7 +19,8 @@ use thoth_engine::vector::{
     VectorDefinition, VectorError, VectorHits, VectorIndex, QUERY_SKIPPED, SKIPPED,
 };
 use thoth_format::{
-    encode_payload, DocKey, InlineVector, Metric, PayloadEncoding, Put, RecordBody,
+    encode_payload, DocKey, InlineVector, IvfDirectory, IvfFooter, Metric, PayloadEncoding, Put,
+    RecordBody,
 };
 
 const DEF: u64 = 91;
@@ -687,6 +688,70 @@ fn a_short_result_with_every_list_probed_is_complete() {
     let hits = f.filtered(&f.index, &tag("rare"), 10, 8);
     assert_eq!((hits.hits.len(), hits.probed_lists), (5, 8));
     assert!(!hits.incomplete && !hits.filter_exact, "{hits:?}");
+}
+
+/// thoth-ng-ds2.68: matches without a vector are in no list, and the lists file records which
+/// ordinals have one, so they are not unseen. Ten text-only matches beside three with a vector
+/// (two in the probed list, one in an unprobed one) leave one unseen match, under the
+/// threshold of four: it is compared exactly and the result is complete. From the resident
+/// lists and from the file alike. Lists written before presences fall back: every match no
+/// probed list held is unseen, so the result is incomplete.
+#[test]
+fn matches_without_a_vector_are_not_unseen_with_lists_unprobed() {
+    for (resident, old) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut c = config(1, 4, 1);
+        if !resident {
+            c.memory.ann_resident_bytes = 1;
+        }
+        let mut f = Fixture::new(c, Metric::L2, &[0, 8, 3]);
+        let mut docs: Vec<(u32, Vec<f32>, &str)> =
+            (900..910).map(|i| (i, vec![], "rare")).collect();
+        docs.push((910, near(16), "rare"));
+        f.write(&docs);
+        f.seal_and_derive();
+        if old {
+            for s in &f.shard.pin().manifest().segments {
+                for rel in s.indexes.iter().flat_map(|i| &i.files) {
+                    if rel.ends_with(".lists") {
+                        without_presence(&f.h.root.join(rel));
+                    }
+                }
+            }
+        }
+        let hits = f.filtered(&f.index, &tag("rare"), 10, 1);
+        let want = f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 10);
+        assert_eq!(want.len(), 4);
+        assert_eq!((hits.probed_lists, hits.filter_exact), (1, false));
+        let what = format!("resident {resident}, old {old}: {hits:?}");
+        if old {
+            assert_eq!(keys_of(&hits), want[..3], "{what}");
+            assert!(hits.incomplete, "{what}");
+        } else {
+            assert_eq!(keys_of(&hits), want, "{what}");
+            assert!(!hits.incomplete, "{what}");
+        }
+    }
+}
+
+/// Rewrites a lists file as written before presences: the presence, its length and CRC and
+/// the flag gone, the footer CRC recomputed.
+fn without_presence(path: &std::path::Path) {
+    let b = std::fs::read(path).unwrap();
+    let d = IvfDirectory::decode_file(&b).unwrap();
+    let (at, len) = d.presence_span().unwrap();
+    let (n, footer) = (b.len(), IvfFooter::LEN);
+    let mut out = b[..at as usize].to_vec();
+    out.extend_from_slice(&b[at as usize + len..n - footer - 8]);
+    out.extend_from_slice(&b[n - footer..]);
+    let n = out.len();
+    out[n - footer + 7] = 0;
+    let crc = crc32c::crc32c(&out[n - footer - d.footer.directory_len() + 8..n - 8]);
+    out[n - 8..n - 4].copy_from_slice(&crc.to_le_bytes());
+    assert!(IvfDirectory::decode_file(&out)
+        .unwrap()
+        .presence()
+        .is_none());
+    std::fs::write(path, out).unwrap();
 }
 
 /// Widening probes only the lists it adds: candidates are checked once, not once per round.

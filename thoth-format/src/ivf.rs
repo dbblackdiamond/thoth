@@ -22,20 +22,28 @@
 //! for multi (one per row of a document's vectors), keys strictly increasing in a list.
 //! The directory is `(end u32 | crc32c u32)` per list: `end` counts the
 //! entries through list `i`, the CRC covers list `i`'s bytes. The 44-byte footer is
-//! `field_id u16 | subquantizers u16 | dims u16 | entry_shape u8 | reserved u8 |
+//! `field_id u16 | subquantizers u16 | dims u16 | entry_shape u8 | flags u8 |
 //! codebook_version u64 | codebook_crc32c u32 | nlist u32 | rowset_id u64 | entry_count u32 |
 //! crc32c u32 | "PDVE"`, the CRC over the directory and footer bytes `0..36`. `dims u16 |
 //! entry_shape u8 | reserved u8` was `dims u32`: dims fit 16 bits, so a single-entry file
 //! (shape 0) reads as it did. `codebook_crc32c` is the body CRC of the Codebook the
 //! lists were built with, so lists are never read with another Codebook of the same version.
 //! A reader reads the footer and directory, then only the lists it probes.
+//!
+//! Flag bit 0 (thoth-ng-ds2.68) says the file records its presence: the ordinals with at least
+//! one entry, a portable Roaring bitmap in canonical form, between the last list and the
+//! directory, and the directory ends with `presence_len u32 | presence_crc32c u32` (so under
+//! the footer CRC). A filtered search drops matches without a vector from those it never saw
+//! with it. Every writer sets it; a file written before has flags 0 and reads as it did, with
+//! no presence. Other flag bits are reserved.
 use crate::coarse::Coarse;
 use crate::codec::{check_crc, check_magic, Reader};
 use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS, MAX_VECTOR_ROWS};
 use crate::pq::{adc, Pq, TableRow, Term, PQ_CENTROIDS};
-use crate::projection::behind_crc;
+use crate::projection::{behind_crc, read_bitmap};
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
+use roaring::RoaringBitmap;
 
 /// The distance a Codebook was trained for and its lists are probed with. Every distance is
 /// "smaller is nearer": squared L2, the negated inner product, or one minus the cosine.
@@ -616,6 +624,9 @@ pub struct IvfFooter {
     pub nlist: u32,
     pub rowset_id: u64,
     pub entry_count: u32,
+    /// Flag bit 0: the file records the ordinals with an entry ([`IvfDirectory::presence_span`]).
+    /// Every writer sets it; false only in a file written before it existed.
+    pub presence: bool,
 }
 
 /// What a lists file's entries key: a document, or one row of a document's vectors.
@@ -698,9 +709,9 @@ impl IvfFooter {
             }
     }
 
-    /// Bytes of the directory in front of the footer.
+    /// Bytes of the directory in front of the footer, the presence's length and CRC included.
     pub fn directory_len(&self) -> usize {
-        8 * self.nlist as usize
+        8 * self.nlist as usize + if self.presence { 8 } else { 0 }
     }
 
     fn check(&self) -> Result<(), FormatError> {
@@ -729,7 +740,7 @@ impl IvfFooter {
         out.extend_from_slice(&self.subquantizers.to_le_bytes());
         out.extend_from_slice(&(self.dims as u16).to_le_bytes());
         out.push(self.entry_shape.id());
-        out.push(0);
+        out.push(u8::from(self.presence));
         out.extend_from_slice(&self.codebook_version.to_le_bytes());
         out.extend_from_slice(&self.codebook_crc.to_le_bytes());
         out.extend_from_slice(&self.nlist.to_le_bytes());
@@ -748,7 +759,8 @@ impl IvfFooter {
         let Some(entry_shape) = EntryShape::from_id(r.u8()?) else {
             return malformed("unknown IVF entry shape");
         };
-        if r.u8()? != 0 {
+        let flags = r.u8()?;
+        if flags & !1 != 0 {
             return malformed("reserved IVF footer bits set");
         }
         let codebook_version = r.u64()?;
@@ -769,6 +781,7 @@ impl IvfFooter {
             nlist,
             rowset_id,
             entry_count,
+            presence: flags & 1 == 1,
         };
         f.check()?;
         Ok(f)
@@ -782,6 +795,10 @@ pub struct IvfDirectory {
     pub footer: IvfFooter,
     ends: Vec<u32>,
     crcs: Vec<u32>,
+    /// The presence's `(length, CRC)`, if the file records it.
+    presence: Option<(u32, u32)>,
+    /// The presence itself, decoded by [`Self::decode_file`] only.
+    present: Option<RoaringBitmap>,
 }
 
 /// One list's entries, checked: CRC, length and strictly increasing keys.
@@ -851,12 +868,17 @@ impl IvfDirectory {
             ends.push(end);
             crcs.push(r.u32()?);
         }
+        let presence = match footer.presence {
+            true => Some((r.u32()?, r.u32()?)),
+            false => None,
+        };
         if prev != footer.entry_count {
             return malformed("IVF list ends disagree with the entry count");
         }
         let expected = u64::from(footer.entry_count)
             .checked_mul(footer.entry_len() as u64)
-            .and_then(|n| n.checked_add((FileHeader::LEN + needed) as u64));
+            .and_then(|n| n.checked_add((FileHeader::LEN + needed) as u64))
+            .and_then(|n| n.checked_add(u64::from(presence.map_or(0, |p| p.0))));
         if expected != Some(file_len) {
             return malformed("IVF file length disagrees with its directory");
         }
@@ -865,7 +887,40 @@ impl IvfDirectory {
             footer,
             ends,
             crcs,
+            presence,
+            present: None,
         })
+    }
+
+    /// Byte offset and length of the presence in the file, if the file records it: right after
+    /// the last list.
+    pub fn presence_span(&self) -> Option<(u64, usize)> {
+        let (len, _) = self.presence?;
+        let lists = u64::from(self.footer.entry_count) * self.footer.entry_len() as u64;
+        Some((FileHeader::LEN as u64 + lists, len as usize))
+    }
+
+    /// Checks the presence's bytes, read from [`Self::presence_span`]: the ordinals with an
+    /// entry. Its CRC vouches for it against the lists; [`Self::decode_file`] compares them.
+    pub fn decode_presence(&self, bytes: &[u8]) -> Result<RoaringBitmap, FormatError> {
+        let Some((len, crc)) = self.presence else {
+            return malformed("IVF lists without a presence");
+        };
+        if bytes.len() != len as usize {
+            return Err(FormatError::Truncated {
+                needed: len as usize,
+                available: bytes.len(),
+            });
+        }
+        check_crc(bytes, crc)?;
+        let mut r = Reader::new(bytes);
+        read_bitmap(&mut r, bytes.len()).map_err(behind_crc)
+    }
+
+    /// The ordinals with an entry, when [`Self::decode_file`] read a file that records them;
+    /// `None` after [`Self::decode`], or for a file written before presences.
+    pub fn presence(&self) -> Option<&RoaringBitmap> {
+        self.present.as_ref()
     }
 
     /// Byte offset and length of list `list` in the file.
@@ -941,10 +996,21 @@ impl IvfDirectory {
                 needed: FileHeader::LEN + footer.directory_len() + IvfFooter::LEN,
                 available: buf.len(),
             })?;
-        let d = Self::decode(head, &buf[tail_at..], buf.len() as u64)?;
+        let mut d = Self::decode(head, &buf[tail_at..], buf.len() as u64)?;
+        let mut union = RoaringBitmap::new();
         for list in 0..d.footer.nlist {
             let (offset, len) = d.list_span(list);
-            d.decode_list(list, &buf[offset as usize..offset as usize + len])?;
+            let l = d.decode_list(list, &buf[offset as usize..offset as usize + len])?;
+            if d.presence.is_some() {
+                union.extend(l.entries().map(|(o, _, _)| o));
+            }
+        }
+        if let Some((offset, len)) = d.presence_span() {
+            let present = d.decode_presence(&buf[offset as usize..offset as usize + len])?;
+            if present != union {
+                return malformed("IVF presence disagrees with the lists");
+            }
+            d.present = Some(present);
         }
         Ok(d)
     }
@@ -977,6 +1043,8 @@ pub struct IvfListsWriter {
     list: u32,
     crc: u32,
     last: Option<(u32, u16)>,
+    /// The ordinals pushed so far: the file's presence.
+    present: RoaringBitmap,
 }
 
 impl IvfListsWriter {
@@ -1004,6 +1072,7 @@ impl IvfListsWriter {
             nlist,
             rowset_id,
             entry_count: 0,
+            presence: true,
         };
         footer.check()?;
         Ok(Self {
@@ -1014,6 +1083,7 @@ impl IvfListsWriter {
             list: 0,
             crc: 0,
             last: None,
+            present: RoaringBitmap::new(),
         })
     }
 
@@ -1063,20 +1133,30 @@ impl IvfListsWriter {
             self.last = Some(shape.key(&entries[entries.len() - entry_len..]));
         }
         self.footer.entry_count = count as u32;
+        (self.present).extend(entries.chunks_exact(entry_len).map(|e| shape.key(e).0));
         out.extend_from_slice(entries);
         Ok(())
     }
 
-    /// The directory and footer, closing every list not yet closed.
+    /// The presence, directory and footer, closing every list not yet closed.
     pub fn finish(mut self) -> Vec<u8> {
         self.close_lists_before(self.footer.nlist);
-        let mut out = Vec::with_capacity(self.footer.directory_len() + IvfFooter::LEN);
+        let mut out = Vec::with_capacity(
+            self.present.serialized_size() + self.footer.directory_len() + IvfFooter::LEN,
+        );
+        self.present
+            .serialize_into(&mut out)
+            .expect("writing to a Vec cannot fail");
+        let (len, crc) = (out.len() as u32, crc32c::crc32c(&out));
+        let at = out.len();
         for (end, crc) in self.ends.iter().zip(&self.crcs) {
             out.extend_from_slice(&end.to_le_bytes());
             out.extend_from_slice(&crc.to_le_bytes());
         }
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&self.footer.head());
-        let crc = crc32c::crc32c(&out);
+        let crc = crc32c::crc32c(&out[at..]);
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&FOOTER_MAGIC);
         out

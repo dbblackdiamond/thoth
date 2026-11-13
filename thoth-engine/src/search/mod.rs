@@ -310,7 +310,7 @@ pub struct Results {
     pub freshness: Freshness,
     /// Hits may be missing: the vector clause came back short of its window with lists left
     /// unprobed within `text_index.vector_candidate_expansion` and, under a filter, more
-    /// unseen matches than `vector.exact_filter_max_docs`
+    /// unseen matches with a vector than `vector.exact_filter_max_docs`
     /// ([`crate::vector::VectorHits::incomplete`]), even where BM25 filled `top_k` in a
     /// hybrid query; or a partial search skipped Segments a backfilling definition does not
     /// cover yet ([`Searcher::search_partial`]). Otherwise never set for BM25 and filters,

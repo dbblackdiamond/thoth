@@ -18,8 +18,9 @@
 //! compared exactly, which is complete; otherwise the filter is pushed into list probing, and
 //! while fewer than `k` hits come back the probe widens, doubling `nprobe` up to the caller's
 //! expansion times `nprobe`. A result still short with lists left unprobed compares the
-//! matches no probed list held exactly when they fit the same threshold, dead ones dropped
-//! first; only when they do not is it `incomplete` (V7).
+//! matches no probed list held exactly when they fit the same threshold, those without a
+//! vector (absent from the lists file's presence) and dead ones dropped first; only when they
+//! do not is it `incomplete` (V7).
 //!
 //! The working memory a search holds (exact scans' chunks, probed lists read from disk, heaps,
 //! rerank) is charged to `memory.query_bytes` while it runs, estimated up front (P6, V4).
@@ -52,8 +53,9 @@ pub struct VectorHits {
     /// Candidates dropped because they are not the current revision.
     pub excluded: u64,
     /// Fewer than `k` hits with lists unprobed, so unseen matches may exist: unfiltered, any
-    /// such result; under a filter, only when the matches no probed list held (less the dead
-    /// ones found) were more than `vector.exact_filter_max_docs` to compare exactly (V7).
+    /// such result; under a filter, only when the matches no probed list held (less those
+    /// without a vector and the dead ones found) were more than
+    /// `vector.exact_filter_max_docs` to compare exactly (V7).
     pub incomplete: bool,
     /// The filter matched few enough DocKeys that all of them were compared exactly.
     pub filter_exact: bool,
@@ -443,16 +445,20 @@ pub(super) fn search(
             out.incomplete = match filter {
                 None => true,
                 Some(f) => {
-                    // Matches no probed list held (unprobed lists, or no vector to index):
-                    // compared exactly when they fit, else the answer may miss them.
-                    let mut unseen: Vec<(&SegmentInfo, RoaringBitmap)> = m
-                        .segments
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| lists[*i].is_some())
-                        .map(|(i, s)| (s, &f[i] - &seen[i]))
-                        .filter(|(_, b)| !b.is_empty())
-                        .collect();
+                    // Matches no probed list held, less those its lists file records without
+                    // a vector (thoth-ng-ds2.68): compared exactly when they fit, else the
+                    // answer may miss them.
+                    let mut unseen: Vec<(&SegmentInfo, RoaringBitmap)> = Vec::new();
+                    for (i, s) in m.segments.iter().enumerate() {
+                        let Some(p) = &probed[i] else { continue };
+                        let mut bits = &f[i] - &seen[i];
+                        if !bits.is_empty() {
+                            p.lists.keep_present(d, &mut bits)?;
+                        }
+                        if !bits.is_empty() {
+                            unseen.push((s, bits));
+                        }
+                    }
                     drop_dead(d, &mut vis, &mut unseen)?;
                     let unseen: Vec<(&SegmentInfo, &RoaringBitmap)> =
                         unseen.iter().map(|(s, b)| (*s, b)).collect();
@@ -673,7 +679,10 @@ pub struct ResidentLists {
 
 impl HeapBytes for ResidentLists {
     fn heap_bytes(&self) -> u64 {
-        allocated(self.bytes.capacity()) + allocated(self.dir.heap_bytes()) + self.key_bytes
+        allocated(self.bytes.capacity())
+            + allocated(self.dir.heap_bytes())
+            + (self.dir.presence()).map_or(0, |p| allocated(p.serialized_size()))
+            + self.key_bytes
     }
 }
 
@@ -748,6 +757,31 @@ impl Lists {
             Source::Resident(r) => &r.dir,
             Source::File(_, dir) => dir,
         }
+    }
+
+    /// Keeps in `bits` only the ordinals with an entry in these lists: those with a vector. A
+    /// file written before presences keeps them all. From disk, the presence is read and
+    /// checked, charged to `memory.query_bytes` (P6) while it is.
+    fn keep_present(&self, d: &Definition, bits: &mut RoaringBitmap) -> Result<(), VectorError> {
+        match &self.source {
+            Source::Resident(r) => {
+                if let Some(p) = r.dir.presence() {
+                    *bits &= p;
+                }
+            }
+            Source::File(file, dir) => {
+                if let Some((offset, len)) = dir.presence_span() {
+                    // Its bytes and, decoded, about as many again.
+                    let _held =
+                        (d.caches.exclusions).hold(HoldKind::VectorProbe, 2 * allocated(len));
+                    let mut buf = vec![0u8; len];
+                    file.read_at(offset, &mut buf)?;
+                    *bits &=
+                        (dir.decode_presence(&buf)).map_err(|e| corrupt(self.path.clone(), e))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// List `l`'s entries: from the resident copy, or read into `buf` and checked.
