@@ -631,6 +631,13 @@ fn unseen_matches_are_compared_exactly_when_they_fit_and_make_the_result_incompl
         r.incomplete,
         "five unseen matches do not fit the exact threshold"
     );
+    // k 5: the probed lists fill the top k, so the unseen matches cannot change it.
+    let r = f.search(&f.query(&PROBE, Some(tag("rare")), 5));
+    assert_eq!(
+        keys(&r),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 5)
+    );
+    assert!(!r.incomplete, "a full top k is complete");
     // Exact threshold 9: the whole filter does not fit, the five unseen do.
     let f = Fixture::new(config(2, 9, 2), Metric::L2, &rare);
     let hits = f.filtered(&f.index, &tag("rare"), 10, 1);
@@ -669,10 +676,17 @@ fn a_filtered_search_over_segments_without_lists_returns_only_matches() {
 /// N1: short of k with every list probed is complete.
 #[test]
 fn a_short_result_with_every_list_probed_is_complete() {
-    let f = Fixture::new(config(1, 4, 8), Metric::L2, &[3, 12, 21, 30, 39]);
+    let mut f = Fixture::new(config(1, 4, 8), Metric::L2, &[3, 12, 21, 30, 39]);
     let hits = f.filtered(&f.index, &tag("rare"), 10, 8);
     assert_eq!((hits.hits.len(), hits.probed_lists), (5, 8));
     assert!(!hits.incomplete && !hits.filter_exact);
+    // More matches without a vector than the threshold, in no list: still complete.
+    let none: Vec<(u32, Vec<f32>, &str)> = (900..905).map(|i| (i, vec![], "rare")).collect();
+    f.write(&none);
+    f.seal_and_derive();
+    let hits = f.filtered(&f.index, &tag("rare"), 10, 8);
+    assert_eq!((hits.hits.len(), hits.probed_lists), (5, 8));
+    assert!(!hits.incomplete && !hits.filter_exact, "{hits:?}");
 }
 
 /// Widening probes only the lists it adds: candidates are checked once, not once per round.
@@ -733,4 +747,103 @@ fn matches_across_many_chunks_are_searched_exactly_and_over_the_cap_probe_with_t
         short.hits.len() < rare.len() && short.incomplete,
         "{short:?}"
     );
+}
+
+/// Dead matches stay in the filter bitmaps until a merge, in no list: they are dropped before
+/// the unseen matches meet the exact threshold, so a result holding every live match is
+/// complete. Twice the threshold are checked at most (ds2.41).
+#[test]
+fn dead_unseen_matches_are_dropped_before_the_threshold_within_a_bounded_walk() {
+    let rare = [0, 8, 3, 12, 21, 30, 39, 11, 19, 27];
+    let dead = [
+        "pk-3", "pk-12", "pk-21", "pk-30", "pk-39", "pk-11", "pk-19", "pk-27",
+    ];
+    // Threshold 4: eight dead unseen, four checked bring them to the threshold.
+    for (threshold, incomplete) in [(4, false), (2, true)] {
+        let f = Fixture::new(config(1, threshold, 1), Metric::L2, &rare);
+        let bits = f.bitmaps(&f.shard.search_view(), &tag("rare"));
+        append(&f.shard, "kill", dead.iter().map(|p| delete(p)).collect()).unwrap();
+        let hits = f
+            .index
+            .search_filtered(&f.shard.search_view_latest(), &PROBE, 10, &bits, 1)
+            .unwrap();
+        let want = f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 10);
+        assert_eq!(want.len(), 2);
+        assert_eq!(keys_of(&hits), want);
+        assert_eq!((hits.probed_lists, hits.filter_exact), (1, false));
+        // Threshold 2: four checks leave four, over it.
+        assert_eq!(
+            hits.incomplete, incomplete,
+            "threshold {threshold}: {hits:?}"
+        );
+        if !incomplete {
+            assert_eq!(hits.excluded, 8, "each dead match counted once");
+        }
+    }
+}
+
+/// A Codebook installed before any Segment has its lists: every Segment is compared exactly,
+/// so a result short of k is complete.
+#[test]
+fn an_unfiltered_search_of_segments_without_lists_yet_is_complete() {
+    let f = Fixture::untrained(config(1, 4, 1), Metric::L2, &[]);
+    let cb = f
+        .index
+        .train(&f.shard, &IndexBuildPool::new(&f.h.config))
+        .unwrap();
+    f.index.install(&f.shard, cb).unwrap();
+    let view = f.shard.search_view();
+    let hits = f.index.search(&view, &PROBE, 200).unwrap();
+    assert_eq!(hits.exact_segments as usize, view.manifest().segments.len());
+    assert_eq!(hits.hits.len(), 160);
+    assert!(!hits.incomplete, "{hits:?}");
+}
+
+/// V7: an ordinal beyond its Rowset is `BadQuery` on the probe path too, not only when the
+/// unseen matches are compared exactly.
+#[test]
+fn an_ordinal_beyond_its_rowset_is_refused_before_probing() {
+    let f = Fixture::new(config(1, 4, 1), Metric::L2, &[0, 8, 16, 24, 32]);
+    let view = f.shard.search_view();
+    let mut bits = f.bitmaps(&view, &tag("rare"));
+    bits[0].insert(u32::MAX - 1);
+    // k 3: the probed list holds three matches, so no unseen pass runs.
+    let r = f.index.search_filtered(&view, &PROBE, 3, &bits, 1);
+    assert!(matches!(r, Err(VectorError::BadQuery(_))), "{r:?}");
+}
+
+/// Widening stops at the first width whose lists yield k candidates: two matches sit in the
+/// probe's own list, so k 2 probes one list of eight.
+#[test]
+fn widening_stops_once_the_probed_lists_yield_k_candidates() {
+    let f = Fixture::new(config(1, 4, 8), Metric::L2, &[0, 8, 3, 12, 21]);
+    let hits = f.filtered(&f.index, &tag("rare"), 2, 8);
+    assert_eq!(
+        keys_of(&hits),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 2)
+    );
+    assert_eq!(hits.probed_lists, 1);
+    assert!(!hits.incomplete);
+}
+
+/// The unseen matches are those of Segments with lists: a Segment without lists had its
+/// matches compared exactly already, so they never count toward the threshold.
+#[test]
+fn matches_of_segments_without_lists_are_not_unseen() {
+    let mut f = Fixture::new(config(1, 4, 1), Metric::L2, &[0, 8, 3, 12, 21]);
+    // A Segment derived without the vector index: no lists, two matches beside the probe.
+    f.write(&[(1000, near(16), "rare"), (1001, near(24), "rare")]);
+    seal_now(&f.h, &f.shard);
+    let pool = IndexBuildPool::new(&f.h.config);
+    let mut d = Deriver::new(&f.shard, pool, f.searcher.builders(), f.h.config.clone()).unwrap();
+    derive_all(&mut d, &f.shard);
+    let hits = f.filtered(&f.index, &tag("rare"), 10, 1);
+    assert_eq!(hits.exact_segments, 1);
+    // Two in the probed list, two in the Segment without lists, three unseen: they fit.
+    assert_eq!(
+        keys_of(&hits),
+        f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 10)
+    );
+    assert_eq!(hits.hits.len(), 7);
+    assert!(!hits.incomplete && !hits.filter_exact, "{hits:?}");
 }
