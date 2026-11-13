@@ -1181,7 +1181,11 @@ fn register_and_drop_cycles_leave_the_manifest_as_it_was() {
         assert!(purged(&shard, id));
         ids.push(id);
     }
-    assert_eq!(unnumbered(), before);
+    // Only the purged definitions' ids stay, as tombstones.
+    let mut expected = before.clone();
+    expected.schema.dropped = ids.clone();
+    expected.schema.dropped.sort_unstable();
+    assert_eq!(unnumbered(), expected);
     // Past the previous manifest, a GC root.
     shard.publish(Default::default()).unwrap();
     shard.gc().unwrap();
@@ -1300,4 +1304,97 @@ fn a_dropped_vector_definition_leaves_the_manifest_and_its_codebook_versions_go_
         .search(&shard.search_view(), &[3.0, 1.0, 0.0, 0.0], 3)
         .unwrap();
     assert_eq!(hits.exact_segments, 0, "every Segment has lists");
+}
+
+#[test]
+fn a_purged_definition_handed_back_after_a_restart_is_never_built() {
+    use thoth_engine::vector::{Maintained, VectorDefinition, VectorError, VectorIndex};
+    let h = harness_with(derived_config(64));
+    let vectors = |shard: &Shard, r: u32| {
+        let batch = (0..6u32)
+            .map(|i| {
+                let values = vec![(r * 6 + i) as f32, 1.0, 0.0, 0.0];
+                put_doc(
+                    &format!("v-{r}-{i}"),
+                    &[],
+                    vec![InlineVector::f32(DENSE, values)],
+                )
+            })
+            .collect();
+        append(shard, &format!("op-{r}"), batch).unwrap();
+        seal_now(&h, shard);
+    };
+    let mut c = h.config.clone();
+    c.vector.ivf_list_count = 2;
+    c.vector.max_ivf_lists = 2;
+    c.vector.training_sample_vectors = 10;
+    let def = VectorDefinition::new(DENSE, 4, Metric::L2);
+    let handed = |shard: &Shard| {
+        let index = VectorIndex::open(shard, def, &c).unwrap();
+        let builders: Vec<Arc<dyn SegmentIndexBuilder>> = vec![Arc::new(index.clone())];
+        let d = Deriver::new(shard, shard.index_build_pool(), builders, c.clone()).unwrap();
+        (index, d)
+    };
+    let id;
+    {
+        let shard = h.open_real();
+        vectors(&shard, 0);
+        vectors(&shard, 1);
+        id = shard
+            .add_index(IndexDefinition::vector(DENSE, 4, Metric::L2))
+            .unwrap();
+        let (index, mut d) = handed(&shard);
+        let cb = index.train(&shard, &shard.index_build_pool()).unwrap();
+        index.install(&shard, cb).unwrap();
+        steps(&mut d);
+        assert_eq!(state(&shard, id), IndexState::Active);
+        shard.drop_index(id).unwrap();
+        assert_eq!(
+            steps(&mut d),
+            [Step::Dropped {
+                definitions: vec![id]
+            }]
+        );
+        assert!(purged(&shard, id));
+        // Purging is idempotent: a second drop changes nothing.
+        let before = shard.pin().manifest().schema.clone();
+        shard.drop_index(id).unwrap();
+        assert_eq!(shard.schema(), before);
+        assert!(steps(&mut d).is_empty());
+    }
+    let shard = h.open_real();
+    assert_eq!(
+        shard.schema().dropped,
+        [id],
+        "the tombstone survives a reopen"
+    );
+    // The same builder handed in again: nothing builds, trains or installs it.
+    let (index, mut d) = handed(&shard);
+    vectors(&shard, 2);
+    let built = steps(&mut d);
+    assert!(matches!(built[..], [Step::Built { .. }]), "{built:?}");
+    assert!(shard
+        .pin()
+        .manifest()
+        .segments
+        .iter()
+        .all(|s| s.indexes.iter().all(|i| i.definition_id != id)));
+    assert!(matches!(index.maintain(), Ok(Maintained::Idle)));
+    let cb = index.train(&shard, &shard.index_build_pool()).unwrap();
+    assert_eq!(cb.version(), 2, "above the floor");
+    assert!(matches!(
+        index.install(&shard, cb),
+        Err(VectorError::Refused(_))
+    ));
+    // Registered again, it leaves the tombstones and is built.
+    shard
+        .add_index(IndexDefinition::vector(DENSE, 4, Metric::L2))
+        .unwrap();
+    assert!(shard.schema().dropped.is_empty());
+    assert!(matches!(
+        index.maintain(),
+        Ok(Maintained::Trained { version: 2, .. })
+    ));
+    steps(&mut d);
+    assert_eq!(state(&shard, id), IndexState::Active);
 }

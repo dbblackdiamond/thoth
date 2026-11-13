@@ -14,13 +14,13 @@
 //! field.
 //!
 //! The builders are the ones it was handed, less those whose definition was dropped (retired,
-//! or purged from the schema since the Shard opened), and one it makes for every other
+//! or purged from the schema, its id kept as a tombstone), and one it makes for every other
 //! definition of the schema ([`crate::schema`]), so a definition added online is built
 //! without a restart. Each step reserves one index-build worker's share of the pool first and
-//! backs off when the pool has no room. Its files are staged, synced and renamed into place, then published in one
-//! [`ManifestDelta`] through [`Shard::publish`]. A crash at any point leaves the old or the
-//! new manifest, and the next Deriver removes leftover staging. [`DerivedWorker`] runs steps
-//! on a thread and can be paused.
+//! backs off when the pool has no room. Its files are staged, synced and renamed into place,
+//! then published in one [`ManifestDelta`] through [`Shard::publish`]. A crash at any point
+//! leaves the old or the new manifest, and the next Deriver removes leftover staging.
+//! [`DerivedWorker`] runs steps on a thread and can be paused.
 //!
 //! Validity depends only on Seq ranges and DocKeys, never on Pack ids: canonical compaction
 //! replaces Packs over the same Seqs and leaves every derived file valid.
@@ -678,16 +678,13 @@ impl Deriver {
         let merging = |id: &u64| (self.merging.iter()).any(|g| g.definitions.contains(id));
         let carried: BTreeSet<u64> = (m.segments.iter().flat_map(|s| &s.indexes))
             .map(|i| i.definition_id)
-            .filter(|id| !merging(id) && shared.dropped(m, *id))
+            .filter(|id| !merging(id) && m.dropped(*id))
             .collect();
         let purged: Vec<u64> = (m.schema.indexes.iter())
             .filter(|i| i.retired && !merging(&i.definition_id))
             .map(|i| i.definition_id)
             .collect();
         if !carried.is_empty() || !purged.is_empty() {
-            for &id in &purged {
-                shared.purging(id);
-            }
             shared.publish(ManifestDelta {
                 remove_indexes: carried.iter().copied().collect(),
                 purge_definitions: purged.clone(),
@@ -892,7 +889,7 @@ impl Deriver {
 
     /// This step's builders, in the schema's order after the given ones.
     fn schedule(&mut self, shared: &Arc<Shared>, m: &Manifest) {
-        let retired = |id: u64| shared.dropped(m, id);
+        let retired = |id: u64| m.dropped(id);
         let mut builders: Vec<Arc<dyn SegmentIndexBuilder>> = self
             .given
             .iter()

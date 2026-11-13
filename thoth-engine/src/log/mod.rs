@@ -236,9 +236,6 @@ pub(crate) struct Shared {
     /// One lock per vector Index definition, held across a Codebook install and the staging
     /// sweep at open, by every handle of this Shard.
     install_locks: Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
-    /// Definitions a Deriver of this Shard purged from the schema since it opened (SC5): a
-    /// builder or `VectorIndex` made before stays dropped though the schema no longer names it.
-    purged: Mutex<std::collections::BTreeSet<u64>>,
 }
 
 impl Drop for Shared {
@@ -341,27 +338,6 @@ impl Shared {
     pub(crate) fn install_lock(&self, definition_id: u64) -> Arc<Mutex<()>> {
         let mut locks = self.install_locks.lock().unwrap_or_else(|p| p.into_inner());
         Arc::clone(locks.entry(definition_id).or_default())
-    }
-
-    /// Whether definition `definition_id` is dropped in `m`: retired there, or purged from its
-    /// schema by this Shard since it opened. One `m` never names is otherwise an unregistered
-    /// definition, which handed builders build (SC4).
-    pub(crate) fn dropped(&self, m: &Manifest, definition_id: u64) -> bool {
-        match m.schema.index(definition_id) {
-            Some(i) => i.retired,
-            None => {
-                (self.purged.lock().unwrap_or_else(|p| p.into_inner())).contains(&definition_id)
-            }
-        }
-    }
-
-    /// Records `definition_id` purged, before the manifest that purges it is published. Under
-    /// its install lock: a Codebook install that found it live publishes first, so the purge
-    /// takes that version as its floor, and every later one finds it dropped.
-    pub(crate) fn purging(&self, definition_id: u64) {
-        let install = self.install_lock(definition_id);
-        let _serial = install.lock().unwrap_or_else(|p| p.into_inner());
-        (self.purged.lock().unwrap_or_else(|p| p.into_inner())).insert(definition_id);
     }
 
     fn view(&self) -> std::sync::RwLockReadGuard<'_, View> {
@@ -837,7 +813,6 @@ impl Shard {
             clock,
             engine: Arc::clone(&engine),
             install_locks: Mutex::default(),
-            purged: Mutex::default(),
         });
         ops::catch_up(
             &shared,
