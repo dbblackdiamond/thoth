@@ -5,7 +5,7 @@
 memory:
   engine_budget_bytes: 536870912     # 512 MiB
   ingest_bytes: 67108864             # 64 MiB: a client batch still arrives whole
-  memtable_bytes: 16777216            # x (1 + memtable_queue_depth)
+  memtable_bytes: 16777216            # x (2 + memtable_queue_depth)
   op_cache_bytes: 8388608
   block_cache_bytes: 33554432
   block_dir_cache_bytes: 8388608

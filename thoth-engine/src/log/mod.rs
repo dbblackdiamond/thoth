@@ -41,7 +41,7 @@ mod writer;
 #[doc(hidden)]
 pub use compaction::PoolHold;
 pub use compaction::{CompactionOutcome, CompactionReport};
-pub use engine::Engine;
+pub use engine::{Engine, Memtables, MEMTABLE_ENTRY_BYTES};
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;
 pub use read::Revision;

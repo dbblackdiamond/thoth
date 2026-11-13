@@ -1037,6 +1037,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "humantime-serde",
  "libc",
+ "lsm-tree",
  "lz4_flex",
  "metrics",
  "metrics-util",

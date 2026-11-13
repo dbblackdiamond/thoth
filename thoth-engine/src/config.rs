@@ -519,7 +519,8 @@ pub struct MemoryConfig {
     pub engine_budget_bytes: u64,
     /// Ingest and batch compression buffers, including the group-commit backlog.
     pub ingest_bytes: u64,
-    /// One PK directory memtable; frozen ones in the flush queue count again each.
+    /// One PK directory memtable's heap; frozen ones in the flush queue count again each, and
+    /// so do those fjall keeps after their flush until its next rotation: one more.
     pub memtable_bytes: u64,
     /// Operation directory lookup cache.
     pub op_cache_bytes: u64,
@@ -559,7 +560,7 @@ pub struct MemoryConfig {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
-            engine_budget_bytes: GIB + 512 * MIB, // 1.5 GiB (owner, 2026-11-09); the pools sum to 1368 MiB
+            engine_budget_bytes: GIB + 512 * MIB, // 1.5 GiB (owner, 2026-11-09); the pools sum to 1400 MiB
             ingest_bytes: 80 * MIB,
             memtable_bytes: 32 * MIB,
             op_cache_bytes: 8 * MIB,
@@ -640,14 +641,15 @@ impl Pool {
         }
     }
 
-    /// The pool's whole budget: frozen memtables and every index worker included.
+    /// The pool's whole budget: frozen and flushed-but-kept memtables and every index worker
+    /// included.
     pub fn budget_bytes(self, config: &EngineConfig) -> u64 {
         let m = &config.memory;
         match self {
             Pool::Ingest => m.ingest_bytes,
             Pool::Memtable => m
                 .memtable_bytes
-                .saturating_mul(1 + config.pk_directory.memtable_queue_depth as u64),
+                .saturating_mul(2 + config.pk_directory.memtable_queue_depth as u64),
             Pool::OpCache => m.op_cache_bytes,
             Pool::BlockCache => m.block_cache_bytes,
             Pool::BlockDirCache => m.block_dir_cache_bytes,
