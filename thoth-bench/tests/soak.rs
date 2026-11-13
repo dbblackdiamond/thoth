@@ -109,6 +109,10 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         "cache_lexicon_cache_misses_per_s",
         "query_skip_tables_peak_bytes",
         "query_vector_probe_over_budget",
+        "cpu_mhz_mean",
+        "cpu_mhz_min",
+        "cpu_throttle_events",
+        "open_fds",
     ] {
         assert!(header.contains(&col), "{col}: {header:?}");
     }
@@ -129,6 +133,11 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         report.recall_at_10.unwrap().to_string()
     );
     assert_eq!(at(&rows[1], "recall_at_10"), "", "only after the run");
+    assert_eq!(at(&rows[0], "open_fds"), "", "not sampled at tick 0");
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        // The Shard's log, Packs and fjall's files at least.
+        assert!(at(last, "open_fds").parse::<u64>().unwrap() > 3);
+    }
     // After the run no search holds anything: the kinds sum to the pool, all entries.
     let kinds = ["entries", "filter_matches", "skip_tables", "vector_probe"];
     let held: Vec<f64> = (kinds.iter())

@@ -329,6 +329,17 @@ bytes go, as rates over the tick:
 - Last, after `recall_at_10`, the throttle per Shard N (1-based, as opened):
   `ingest_lag_s_shardN`, `ingest_throttle_factor_shardN` (1 while unthrottled) and
   `ingest_capacity_seqs_per_s_shardN`, so a multi-Shard run shows which Shard starves.
+- Then `search_<kind>_p50_s`, each query kind's median over the tick.
+- Last, the host, empty where the platform does not report it (and at tick 0):
+  `cpu_mhz_mean` and `cpu_mhz_min`, the clock over the online CPUs when sampled (Linux
+  `/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq`, else `/proc/cpuinfo`'s `cpu MHz`;
+  empty on macOS); `cpu_throttle_events`, how much every online CPU's
+  `thermal_throttle/core_throttle_count` plus `package_throttle_count` grew over the tick (Linux
+  with those counters; a package's count repeats in each of its CPUs, so read it as "throttled
+  or not", not as a count); and `open_fds`, the process's open file descriptors (`/proc/self/fd`,
+  macOS `/dev/fd`). A laptop that clamps its clock under heat (thoth-ng-nmx5: ~0.8 GHz for ~40 s
+  at a time) shows as `cpu_mhz_mean` dropping with the latencies rising: leave those ticks out
+  of an A/B.
 
 `--plot` draws these against `docs_acked` into one SVG, a panel per kind, leaving out columns
 that stay zero (any workload's CSV plots).
