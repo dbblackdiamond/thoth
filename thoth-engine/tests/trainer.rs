@@ -676,8 +676,8 @@ fn closing_the_engine_stops_a_training_in_kmeans() {
         s.gauge(CORES_IN_USE, &[("work", "indexing")])
             .unwrap_or(0.0)
     };
+    // Close as soon as k-means holds its cores: a release build trains this in ~130 ms.
     eventually("k-means starts", || cores() > 0.0);
-    std::thread::sleep(Duration::from_millis(200));
     let closed = Instant::now();
     drop(w);
     println!("closed in {:?}", closed.elapsed());
