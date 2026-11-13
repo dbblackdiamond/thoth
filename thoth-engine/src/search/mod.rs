@@ -69,7 +69,7 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use thoth_format::limits::MAX_TERM_BYTES;
-use thoth_format::{decode_payload, DocKey, FileHeader, FormatError, Put};
+use thoth_format::{decode_field, DocKey, FileHeader, FormatError, Put};
 
 /// One indexable interpretation of one payload field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,14 +631,14 @@ impl Searcher {
 
 /// The values a Put holds in `field`: its value, or each element of a top-level array. A field
 /// twice in one payload, or a payload that is not a CBOR map, holds nothing (as Projections do).
+/// Only this field's values are built (thoth-ng-ds2.69).
 pub(crate) fn field_values(put: &Put, field: u16) -> Vec<Value> {
-    let Ok(entries) = decode_payload(&put.payload) else {
+    let Ok(mut found) = decode_field(&put.payload, field) else {
         return Vec::new();
     };
-    let mut found = entries.into_iter().filter(|(f, _)| *f == field);
-    match (found.next(), found.next()) {
-        (Some((_, Value::Array(items))), None) => items,
-        (Some((_, v)), None) => vec![v],
+    match (found.pop(), found.is_empty()) {
+        (Some(Value::Array(items)), true) => items,
+        (Some(v), true) => vec![v],
         _ => Vec::new(),
     }
 }

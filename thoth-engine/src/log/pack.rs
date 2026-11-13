@@ -508,6 +508,20 @@ pub(crate) fn read_pack_while(
         };
         let pos = blocks.pos;
         let raw = blocks.read(&block)?;
+        // An oversized block is one raw frame (F11): its Put takes the read buffer over, so the
+        // record is held once, not as the block and its decoding (thoth-ng-ds2.69).
+        if block.is_oversized() {
+            let Ok(record) = LogRecord::decode_owned(raw) else {
+                let error = FormatError::Malformed("invalid frame inside a verified block");
+                return Err(corrupt(path, pos, error));
+            };
+            records += 1;
+            more = more && visit(&record);
+            if !more {
+                return Ok(());
+            }
+            continue;
+        }
         // Any invalid frame fails the read, so no search after it (ds2.31).
         let mut at = 0;
         while at < raw.len() {

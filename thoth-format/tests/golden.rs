@@ -279,6 +279,14 @@ fn every_record_type_round_trips_golden_bytes() {
             LogRecord::decode(&bytes).unwrap_or_else(|e| panic!("{fixture}: {e}"));
         assert_eq!(decoded, record, "{fixture}");
         assert_eq!(consumed, bytes.len(), "{fixture}");
+        // An oversized block's frame, decoded taking its buffer over (thoth-ng-ds2.69).
+        assert_eq!(
+            LogRecord::decode_owned(bytes.clone()).unwrap(),
+            record,
+            "{fixture}"
+        );
+        let trailing = [&bytes[..], &[0]].concat();
+        assert!(LogRecord::decode_owned(trailing).is_err(), "{fixture}");
         let mut encoded = Vec::new();
         record.encode(&mut encoded).unwrap();
         assert_eq!(encoded, bytes, "{fixture}");

@@ -365,6 +365,16 @@ proptest! {
                 decode_payload(&candidate).is_ok(),
                 "{:02x?}", candidate
             );
+            // An index decodes one field: what the whole decoding holds for it, or the same
+            // failure.
+            let decoded = decode_payload(&candidate);
+            let ids = decoded.iter().flatten().map(|(f, _)| *f).chain([0, 1]);
+            for field in ids.collect::<std::collections::BTreeSet<u16>>() {
+                let whole = decoded.as_ref().ok().map(|fs| {
+                    fs.iter().filter(|(f, _)| *f == field).map(|(_, v)| v.clone()).collect::<Vec<_>>()
+                });
+                prop_assert_eq!(decode_field(&candidate, field).ok(), whole, "{:02x?}", candidate);
+            }
         }
         // The shape counts what decoding builds: the Projection builder sizes its work by it.
         if let Ok(fields) = decode_payload(&b) {
@@ -396,6 +406,32 @@ proptest! {
     fn payload_validation_agrees_with_decoding_on_arbitrary_bytes(garbage in bytes(64)) {
         prop_assert_eq!(validate_payload(&garbage).is_ok(), decode_payload(&garbage).is_ok());
     }
+}
+
+/// A key twice is the case random keys almost never draw: each occurrence comes back, for the
+/// caller to treat as invalid; a bignum key that fits is a field id.
+#[test]
+fn decode_field_returns_every_occurrence_of_its_field() {
+    use ciborium::Value as V;
+    let map = V::Map(vec![
+        (V::Integer(1.into()), V::Text("a".into())),
+        (V::Integer(2.into()), V::Array(vec![V::Integer(7.into())])),
+        (V::Integer(1.into()), V::Bool(true)),
+    ]);
+    let mut b = Vec::new();
+    ciborium::into_writer(&map, &mut b).unwrap();
+    assert_eq!(
+        decode_field(&b, 1).unwrap(),
+        [V::Text("a".into()), V::Bool(true)]
+    );
+    assert_eq!(decode_field(&b, 3).unwrap(), []);
+    // {2(h'0001'): 5}: a tag-2 bignum key.
+    let bignum = [0xa1, 0xc2, 0x42, 0x00, 0x01, 0x05];
+    assert_eq!(decode_field(&bignum, 1).unwrap(), [V::Integer(5.into())]);
+    assert_eq!(
+        decode_payload(&bignum).unwrap(),
+        [(1, V::Integer(5.into()))]
+    );
 }
 
 #[test]
