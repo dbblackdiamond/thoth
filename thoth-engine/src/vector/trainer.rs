@@ -184,13 +184,15 @@ impl Group {
     }
 
     /// The open Shards' handles, one per Shard (handles of one Shard share its manifest), in
-    /// Shard id order.
+    /// Shard id order, less those where the definition was dropped (SC5): a retired
+    /// `VectorIndex` a caller still holds trains no more.
     fn members(&self) -> Vec<Member> {
         let mut v: Vec<Member> = (lock(&self.members).iter())
             .filter_map(|w| {
                 let d = w.upgrade()?;
                 let shared = d.files.shared.upgrade()?;
-                (!d.store.is_closed()).then_some((d, shared))
+                let dropped = (d.store.current()).is_some_and(|m| m.dropped(d.def.definition_id));
+                (!d.store.is_closed() && !dropped).then_some((d, shared))
             })
             .collect();
         v.sort_by_key(|(d, _)| (d.shard_header.origin_shard_id, d.tag));

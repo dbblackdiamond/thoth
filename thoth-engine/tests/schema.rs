@@ -81,6 +81,11 @@ fn state(shard: &Shard, id: u64) -> IndexState {
     shard.pin().manifest().index_state(id).unwrap()
 }
 
+/// Retired, its entries gone from every Segment, then out of the schema (SC5).
+fn purged(shard: &Shard, id: u64) -> bool {
+    shard.pin().manifest().index_state(id).is_none()
+}
+
 fn title_query(text: &str) -> Query {
     Query {
         text: Some(TextQuery {
@@ -288,7 +293,7 @@ fn a_replacement_serves_only_once_complete_and_the_old_definition_is_dropped() {
         }),
         "{rest:?}"
     );
-    assert_eq!(state(&shard, stemmed), IndexState::Retired);
+    assert!(purged(&shard, stemmed));
     assert_eq!(state(&shard, unstemmed), IndexState::Active);
     assert!(shard
         .pin()
@@ -361,7 +366,7 @@ fn a_partial_search_reads_the_newest_incomplete_definition_and_a_replaced_builde
     // Once it is complete the older one retires, and the builder made for it goes.
     assert!(d.made_definitions().contains(&stemmed));
     steps(&mut d);
-    assert_eq!(state(&shard, stemmed), IndexState::Retired);
+    assert!(purged(&shard, stemmed));
     assert_eq!(d.made_definitions(), vec![unstemmed]);
 }
 
@@ -885,9 +890,12 @@ fn the_schema_survives_a_reopen_and_the_backfill_resumes() {
     let shard = h.open_real();
     let schema = shard.schema();
     assert!(schema.index(title).is_some_and(|i| !i.retired));
-    assert!(schema
-        .index(IndexDefinition::filter(NUM).definition_id())
-        .is_some_and(|i| i.retired));
+    assert!(
+        schema
+            .index(IndexDefinition::filter(NUM).definition_id())
+            .is_none(),
+        "dropped, then purged"
+    );
     assert_eq!(state(&shard, title), IndexState::Backfilling);
     // A Searcher registers only what it is made with: not the dropped filter.
     let s = Searcher::new(
@@ -899,12 +907,11 @@ fn the_schema_survives_a_reopen_and_the_backfill_resumes() {
     let mut d = deriver_for(&h, &shard, &s);
     steps(&mut d);
     assert_eq!(state(&shard, title), IndexState::Active);
-    assert_eq!(
-        state(
+    assert!(
+        purged(
             &shard,
             IndexDefinition::text(TITLE, AnalyzerConfig::default()).definition_id()
         ),
-        IndexState::Retired,
         "registered before the unstemmed one, which completed: replaced"
     );
     assert!(keys(&s.search(&shard.search_view(), &title_query("fox")).unwrap()).is_empty());
@@ -1136,4 +1143,258 @@ fn an_unbuildable_vector_definition_is_refused_or_skipped() {
     assert!(matches!(built[..], [Step::Built { .. }]), "{built:?}");
     let title = IndexDefinition::text(TITLE, AnalyzerConfig::default()).definition_id();
     assert_eq!(state(&shard, title), IndexState::Active);
+}
+
+#[test]
+fn register_and_drop_cycles_leave_the_manifest_as_it_was() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    ingest(&h, &shard, 0..2);
+    let mut d = deriver_for(&h, &shard, &s);
+    derive_all(&mut d, &shard);
+    let unnumbered = || {
+        let mut m = (**shard.pin().manifest()).clone();
+        m.manifest_id = 0;
+        m
+    };
+    let before = unnumbered();
+    let mut ids = Vec::new();
+    // Each another analyzer: another definition, which the schema would keep for good.
+    for i in 0..40 {
+        let analyzer = AnalyzerConfig {
+            stop_words: [format!("w{i}")].into(),
+            ..Default::default()
+        };
+        let id = shard
+            .add_index(IndexDefinition::text(TAG, analyzer))
+            .unwrap();
+        steps(&mut d);
+        assert_eq!(state(&shard, id), IndexState::Active);
+        shard.drop_index(id).unwrap();
+        assert_eq!(
+            steps(&mut d),
+            [Step::Dropped {
+                definitions: vec![id]
+            }]
+        );
+        assert!(purged(&shard, id));
+        ids.push(id);
+    }
+    // Only the purged definitions' ids stay, as tombstones.
+    let mut expected = before.clone();
+    expected.schema.dropped = ids.clone();
+    expected.schema.dropped.sort_unstable();
+    assert_eq!(unnumbered(), expected);
+    // Past the previous manifest, a GC root.
+    shard.publish(Default::default()).unwrap();
+    shard.gc().unwrap();
+    for id in ids {
+        assert_eq!(index_files_of(&h, id), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_dropped_vector_definition_leaves_the_manifest_and_its_codebook_versions_go_on() {
+    use thoth_engine::vector::{Maintained, VectorDefinition, VectorError, VectorIndex};
+    let h = harness_with(derived_config(64));
+    let shard = h.open_real();
+    let vectors = |r: u32| {
+        let batch = (0..6u32)
+            .map(|i| {
+                let x = (r * 6 + i) as f32;
+                let values = vec![x, 1.0, 0.0, 0.0];
+                put_doc(
+                    &format!("v-{r}-{i}"),
+                    &[],
+                    vec![InlineVector::f32(DENSE, values)],
+                )
+            })
+            .collect();
+        append(&shard, &format!("op-{r}"), batch).unwrap();
+        seal_now(&h, &shard);
+    };
+    vectors(0);
+    vectors(1);
+    let mut c = h.config.clone();
+    c.vector.ivf_list_count = 2;
+    c.vector.max_ivf_lists = 2;
+    c.vector.training_sample_vectors = 10;
+    let id = shard
+        .add_index(IndexDefinition::vector(DENSE, 4, Metric::L2))
+        .unwrap();
+    let def = VectorDefinition::new(DENSE, 4, Metric::L2);
+    let index = VectorIndex::open(&shard, def, &c).unwrap();
+    // Handed to the Deriver, as a caller does.
+    let builders: Vec<Arc<dyn SegmentIndexBuilder>> = vec![Arc::new(index.clone())];
+    let mut d = Deriver::new(&shard, shard.index_build_pool(), builders, c.clone()).unwrap();
+    let pool = shard.index_build_pool();
+    for _ in 0..2 {
+        let cb = index.train(&shard, &pool).unwrap();
+        index.install(&shard, cb).unwrap();
+        steps(&mut d);
+    }
+    assert_eq!(state(&shard, id), IndexState::Active);
+    assert_eq!(shard.pin().manifest().codebook(id).unwrap().version, 2);
+    assert!(!index_files_of(&h, id).is_empty());
+
+    shard.drop_index(id).unwrap();
+    // The index the caller holds trains and installs no more.
+    let refused = |cb| matches!(index.install(&shard, cb), Err(VectorError::Refused(_)));
+    assert!(matches!(index.maintain(), Ok(Maintained::Idle)));
+    let cb = index.train(&shard, &pool).unwrap();
+    assert_eq!(cb.version(), 3);
+    assert!(refused(cb.clone()));
+    assert_eq!(
+        steps(&mut d),
+        [Step::Dropped {
+            definitions: vec![id]
+        }]
+    );
+    let m = shard.pin().manifest().clone();
+    assert!(m.schema.index(id).is_none());
+    let floor: Vec<(u64, bool)> = (m.codebooks.iter())
+        .filter(|c| c.definition_id == id)
+        .map(|c| (c.version, c.lost))
+        .collect();
+    assert_eq!(floor, [(2, true)], "the newest stays, as the version floor");
+    assert!(matches!(index.maintain(), Ok(Maintained::Idle)));
+    assert!(refused(cb));
+    // Its handed builder builds it no more.
+    vectors(2);
+    let built = steps(&mut d);
+    assert!(matches!(built[..], [Step::Built { .. }]), "{built:?}");
+    let m = shard.pin().manifest().clone();
+    assert!(m
+        .segments
+        .iter()
+        .all(|s| s.indexes.iter().all(|i| i.definition_id != id)));
+    // GC removes its files, the Codebooks' included.
+    shard.publish(Default::default()).unwrap();
+    shard.gc().unwrap();
+    assert_eq!(index_files_of(&h, id), Vec::<String>::new());
+    let codebook = format!("cb-d{id:06}-");
+    let codebooks = std::fs::read_dir(h.root.join("indexes"))
+        .unwrap()
+        .filter(|e| {
+            let n = e.as_ref().unwrap().file_name();
+            n.to_str().unwrap().starts_with(&codebook)
+        })
+        .count();
+    assert_eq!(codebooks, 0);
+
+    // Registered again: versions go on above every one installed before.
+    shard
+        .add_index(IndexDefinition::vector(DENSE, 4, Metric::L2))
+        .unwrap();
+    let trained = index.maintain().unwrap();
+    assert!(
+        matches!(trained, Maintained::Trained { version: 3, .. }),
+        "{trained:?}"
+    );
+    steps(&mut d);
+    assert_eq!(state(&shard, id), IndexState::Active);
+    let m = shard.pin().manifest().clone();
+    let versions: Vec<u64> = (m.codebooks.iter())
+        .filter(|c| c.definition_id == id)
+        .map(|c| c.version)
+        .collect();
+    assert_eq!(versions, [3]);
+    let hits = index
+        .search(&shard.search_view(), &[3.0, 1.0, 0.0, 0.0], 3)
+        .unwrap();
+    assert_eq!(hits.exact_segments, 0, "every Segment has lists");
+}
+
+#[test]
+fn a_purged_definition_handed_back_after_a_restart_is_never_built() {
+    use thoth_engine::vector::{Maintained, VectorDefinition, VectorError, VectorIndex};
+    let h = harness_with(derived_config(64));
+    let vectors = |shard: &Shard, r: u32| {
+        let batch = (0..6u32)
+            .map(|i| {
+                let values = vec![(r * 6 + i) as f32, 1.0, 0.0, 0.0];
+                put_doc(
+                    &format!("v-{r}-{i}"),
+                    &[],
+                    vec![InlineVector::f32(DENSE, values)],
+                )
+            })
+            .collect();
+        append(shard, &format!("op-{r}"), batch).unwrap();
+        seal_now(&h, shard);
+    };
+    let mut c = h.config.clone();
+    c.vector.ivf_list_count = 2;
+    c.vector.max_ivf_lists = 2;
+    c.vector.training_sample_vectors = 10;
+    let def = VectorDefinition::new(DENSE, 4, Metric::L2);
+    let handed = |shard: &Shard| {
+        let index = VectorIndex::open(shard, def, &c).unwrap();
+        let builders: Vec<Arc<dyn SegmentIndexBuilder>> = vec![Arc::new(index.clone())];
+        let d = Deriver::new(shard, shard.index_build_pool(), builders, c.clone()).unwrap();
+        (index, d)
+    };
+    let id;
+    {
+        let shard = h.open_real();
+        vectors(&shard, 0);
+        vectors(&shard, 1);
+        id = shard
+            .add_index(IndexDefinition::vector(DENSE, 4, Metric::L2))
+            .unwrap();
+        let (index, mut d) = handed(&shard);
+        let cb = index.train(&shard, &shard.index_build_pool()).unwrap();
+        index.install(&shard, cb).unwrap();
+        steps(&mut d);
+        assert_eq!(state(&shard, id), IndexState::Active);
+        shard.drop_index(id).unwrap();
+        assert_eq!(
+            steps(&mut d),
+            [Step::Dropped {
+                definitions: vec![id]
+            }]
+        );
+        assert!(purged(&shard, id));
+        // Purging is idempotent: a second drop changes nothing.
+        let before = shard.pin().manifest().schema.clone();
+        shard.drop_index(id).unwrap();
+        assert_eq!(shard.schema(), before);
+        assert!(steps(&mut d).is_empty());
+    }
+    let shard = h.open_real();
+    assert_eq!(
+        shard.schema().dropped,
+        [id],
+        "the tombstone survives a reopen"
+    );
+    // The same builder handed in again: nothing builds, trains or installs it.
+    let (index, mut d) = handed(&shard);
+    vectors(&shard, 2);
+    let built = steps(&mut d);
+    assert!(matches!(built[..], [Step::Built { .. }]), "{built:?}");
+    assert!(shard
+        .pin()
+        .manifest()
+        .segments
+        .iter()
+        .all(|s| s.indexes.iter().all(|i| i.definition_id != id)));
+    assert!(matches!(index.maintain(), Ok(Maintained::Idle)));
+    let cb = index.train(&shard, &shard.index_build_pool()).unwrap();
+    assert_eq!(cb.version(), 2, "above the floor");
+    assert!(matches!(
+        index.install(&shard, cb),
+        Err(VectorError::Refused(_))
+    ));
+    // Registered again, it leaves the tombstones and is built.
+    shard
+        .add_index(IndexDefinition::vector(DENSE, 4, Metric::L2))
+        .unwrap();
+    assert!(shard.schema().dropped.is_empty());
+    assert!(matches!(
+        index.maintain(),
+        Ok(Maintained::Trained { version: 2, .. })
+    ));
+    steps(&mut d);
+    assert_eq!(state(&shard, id), IndexState::Active);
 }
