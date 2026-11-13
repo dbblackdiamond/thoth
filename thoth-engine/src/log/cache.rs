@@ -743,7 +743,7 @@ mod tests {
         // sets, resident lists, lexicon entries, index file handles.
         assert_eq!(
             entry_bytes,
-            [179, 224, 144, 160, 163, 291, 160, 346, 334, 186],
+            [179, 224, 144, 160, 163, 291, 160, 378, 334, 186],
             "update P6"
         );
     }

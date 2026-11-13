@@ -784,8 +784,8 @@ impl VectorIndex {
     /// `vector.exact_filter_max_docs` DocKeys is answered exactly over them; a wider one probes
     /// lists with the filter applied, doubling the lists probed up to `expansion` times
     /// `vector.nprobe` while fewer than `k` hits come back. Short of `k` with lists unprobed,
-    /// the matches no probed list held are compared exactly when they fit the same threshold,
-    /// else it reports `incomplete` (V7). Hybrid queries pass
+    /// the matches no probed list held, less those without a vector, are compared exactly
+    /// when they fit the same threshold, else it reports `incomplete` (V7). Hybrid queries pass
     /// `text_index.vector_candidate_expansion`.
     pub fn search_filtered(
         &self,
