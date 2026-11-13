@@ -549,9 +549,14 @@ impl Definition {
             lost: false,
         };
         let _serial = lock(&self.install);
-        let installed = self
-            .store
-            .current()
+        let current = self.store.current();
+        if (current.as_ref()).is_some_and(|m| shared.dropped(m, self.def.definition_id)) {
+            return Err(VectorError::Refused(format!(
+                "definition {} was dropped",
+                self.def.definition_id
+            )));
+        }
+        let installed = current
             .map(|m| m.codebook_version_floor(self.def.definition_id))
             .filter(|&v| v > 0);
         if installed.is_some_and(|v| v >= codebook.version()) {

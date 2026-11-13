@@ -3,21 +3,21 @@
 //! a Pack of more Puts than `segments.max_rowset_doc_keys`), merged size-tiered.
 //!
 //! A [`Deriver`] does one step at a time: drop retired definitions' entries from every
-//! Segment, or build the next sealed range not yet covered (its Projection chunks, Rowset and
-//! Segment, running every [`SegmentIndexBuilder`] over it), or merge `segments.merge_fan_in`
-//! adjacent Segments of one tier, or of any tiers over `segments.max_segments_per_shard`
-//! (dropping what the visibility generation excludes, and
-//! merging each definition's files where it can, else rebuilding it from the Packs), or
+//! Segment and the definitions from the schema, or build the next sealed range not yet
+//! covered (its Projection chunks, Rowset and Segment, running every [`SegmentIndexBuilder`]
+//! over it), or merge `segments.merge_fan_in` adjacent Segments of one tier, or of any tiers
+//! over `segments.max_segments_per_shard` (dropping what the visibility generation excludes,
+//! and merging each definition's files where it can, else rebuilding it from the Packs), or
 //! rebuild one definition a [`SegmentIndexBuilder::is_stale`] reports on one Segment, or
 //! report idle. A Segment that lacks a definition is stale for it: rebuilding it there is the
 //! definition's backfill, read from the Segment's Projections where the definition reads one
 //! field.
 //!
-//! The builders are the ones it was handed, less those whose definition the schema retired,
-//! and one it makes for every other definition of the schema ([`crate::schema`]), so a
-//! definition added online is built without a restart. Each step
-//! reserves one index-build worker's share of the pool first and backs off when the pool has
-//! no room. Its files are staged, synced and renamed into place, then published in one
+//! The builders are the ones it was handed, less those whose definition was dropped (retired,
+//! or purged from the schema since the Shard opened), and one it makes for every other
+//! definition of the schema ([`crate::schema`]), so a definition added online is built
+//! without a restart. Each step reserves one index-build worker's share of the pool first and
+//! backs off when the pool has no room. Its files are staged, synced and renamed into place, then published in one
 //! [`ManifestDelta`] through [`Shard::publish`]. A crash at any point leaves the old or the
 //! new manifest, and the next Deriver removes leftover staging. [`DerivedWorker`] runs steps
 //! on a thread and can be paused.
@@ -47,7 +47,7 @@ use crate::manifest::{
 };
 use crate::telemetry::POOL_BYTES;
 pub(crate) use files::Staging;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -196,7 +196,8 @@ pub enum Step {
     Refreshing { segment_id: u64, definition_id: u64 },
     /// Rebuilt one stale definition's entry on one Segment, or built a missing one there.
     Refreshed { segment_id: u64, definition_id: u64 },
-    /// Dropped the entries of these retired definitions from every Segment.
+    /// Dropped these definitions' entries from every Segment, and the retired ones from the
+    /// schema (SC5).
     Dropped { definitions: Vec<u64> },
     /// Nothing to build, merge or rebuild.
     Idle,
@@ -241,8 +242,8 @@ pub struct Deriver {
     build_metrics: Arc<crate::search::build::BuildMetrics>,
     /// Definitions whose builder could not be made, logged once each: skipped, so one bad
     /// definition never stops the others.
-    unbuildable: std::collections::BTreeSet<u64>,
-    /// This step's builders: given and made, for the definitions the schema has not retired.
+    unbuildable: BTreeSet<u64>,
+    /// This step's builders: given and made, for the definitions not dropped.
     builders: Vec<Arc<dyn SegmentIndexBuilder>>,
     pool: IndexBuildPool,
     /// Next Rowset (and Segment) id; above every id in the manifest or on disk.
@@ -672,26 +673,33 @@ impl Deriver {
             )));
         }
         self.schedule(&shared, m);
-        // Cheap and needs no worker's share: no file is written.
-        let retired: Vec<u64> = m
-            .schema
-            .indexes
-            .iter()
-            .filter(|i| i.retired && !m.segments.iter().all(|s| lacks(s, i.definition_id)))
+        // Cheap and needs no worker's share: no file is written. Not while a merge or refresh
+        // builds one: it would publish entries back, of a definition the schema may not name.
+        let merging = |id: &u64| (self.merging.iter()).any(|g| g.definitions.contains(id));
+        let carried: BTreeSet<u64> = (m.segments.iter().flat_map(|s| &s.indexes))
             .map(|i| i.definition_id)
-            .filter(|id| !(self.merging.iter()).any(|g| g.definitions.contains(id)))
+            .filter(|id| !merging(id) && shared.dropped(m, *id))
             .collect();
-        if !retired.is_empty() {
+        let purged: Vec<u64> = (m.schema.indexes.iter())
+            .filter(|i| i.retired && !merging(&i.definition_id))
+            .map(|i| i.definition_id)
+            .collect();
+        if !carried.is_empty() || !purged.is_empty() {
+            for &id in &purged {
+                shared.purging(id);
+            }
             shared.publish(ManifestDelta {
-                remove_indexes: retired.clone(),
+                remove_indexes: carried.iter().copied().collect(),
+                purge_definitions: purged.clone(),
                 ..Default::default()
             })?;
             self.metrics
                 .dropped_definitions
-                .increment(retired.len() as u64);
-            return Ok(Step::Dropped {
-                definitions: retired,
-            });
+                .increment(carried.len() as u64);
+            let mut definitions: Vec<u64> = carried.into_iter().chain(purged).collect();
+            definitions.sort_unstable();
+            definitions.dedup();
+            return Ok(Step::Dropped { definitions });
         }
         let (stale, picked) = self.plan_refresh(m);
         self.metrics.stale.set(stale.len() as f64);
@@ -884,7 +892,7 @@ impl Deriver {
 
     /// This step's builders, in the schema's order after the given ones.
     fn schedule(&mut self, shared: &Arc<Shared>, m: &Manifest) {
-        let retired = |id: u64| m.schema.index(id).is_some_and(|i| i.retired);
+        let retired = |id: u64| shared.dropped(m, id);
         let mut builders: Vec<Arc<dyn SegmentIndexBuilder>> = self
             .given
             .iter()
@@ -1851,10 +1859,6 @@ fn repair(m: &Manifest, exists: impl Fn(&str) -> bool) -> (Option<u64>, Vec<(u64
         .map(|s| s.first_seq - 1);
     let lost = lost.iter().map(|c| (c.definition_id, c.version)).collect();
     (rollback, lost)
-}
-
-fn lacks(s: &SegmentInfo, definition_id: u64) -> bool {
-    s.indexes.iter().all(|i| i.definition_id != definition_id)
 }
 
 /// A definition's file names on a Segment: `d{definition}-s{segment}`, then `-b{manifest}` for

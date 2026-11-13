@@ -10,8 +10,9 @@
 //! Segments, and backfills the Segments that lack one from their Projections. Segments trail
 //! the committed log by the seal window, so an Active definition covers as far as any
 //! definition does: through `committed_seq` minus that window. A retired definition's entries
-//! leave the Segments, and GC removes its files once no pin references them. Retired entries
-//! stay in the schema, so a builder of a dropped definition is never run again.
+//! leave the Segments and it leaves the schema, its newest Codebook kept as a lost version
+//! floor; GC removes its files once no pin references them. The Shard remembers it purged, so
+//! a builder or `VectorIndex` of it made before never runs again (SC5).
 //!
 //! Replacing: a new definition on a field and kind (text, filter or vector) that already has
 //! an Active one leaves the old one serving queries until the new one is Active; the manifest
@@ -35,7 +36,7 @@ use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_VECTOR_DIMS, MAX_VECTOR_ROWS};
 pub struct Schema {
     /// Active field ids, ascending.
     pub fields: Vec<u16>,
-    /// In registration order, retired ones included.
+    /// In registration order, retired ones included until a Deriver purges them (SC5).
     pub indexes: Vec<SchemaIndex>,
 }
 
