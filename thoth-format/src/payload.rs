@@ -45,57 +45,140 @@ pub fn decode_payload(bytes: &[u8]) -> Result<Vec<(u16, Value)>, FormatError> {
 /// ciborium's scratch buffer and its recursion limit, plus one string at a time, whatever the
 /// payload holds. A bignum key that fits is a field id here as in `decode_payload`.
 pub fn validate_payload(bytes: &[u8]) -> Result<(), FormatError> {
-    use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+    payload_shape(bytes).map(|_| ())
+}
+
+/// What [`payload_shape`] counts in a payload.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PayloadShape {
+    pub fields: std::collections::BTreeSet<u16>,
+    /// CBOR data items: the map, its keys and values and all they nest, a tag and its content
+    /// one each.
+    pub items: u64,
+    /// Bytes of its text and byte strings.
+    pub string_bytes: u64,
+}
+
+/// Checks `bytes` as [`validate_payload`] does, in the same memory plus a set of field ids, and
+/// counts what [`decode_payload`] would build from them.
+pub fn payload_shape(bytes: &[u8]) -> Result<PayloadShape, FormatError> {
+    use serde::de::{
+        DeserializeSeed, EnumAccess, Error, IgnoredAny, MapAccess, SeqAccess, VariantAccess,
+        Visitor,
+    };
     // `deserialize_any` everywhere a tag would matter: ciborium reports a tag as an enum, which
-    // these visitors refuse, as `decode_payload` refuses a tagged map or key.
-    struct Key;
-    impl<'de> serde::Deserialize<'de> for Key {
-        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct Id;
-            impl<'de> Visitor<'de> for Id {
-                type Value = Key;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("a u16 field id")
-                }
-                fn visit_u64<E: Error>(self, v: u64) -> Result<Key, E> {
-                    u16::try_from(v)
-                        .map(|_| Key)
-                        .map_err(|_| E::custom("field id beyond u16"))
-                }
-                // A bignum key (tag 2) that fits, which `decode_payload` reads as an integer.
-                fn visit_u128<E: Error>(self, v: u128) -> Result<Key, E> {
-                    u16::try_from(v)
-                        .map(|_| Key)
-                        .map_err(|_| E::custom("field id beyond u16"))
-                }
-            }
-            d.deserialize_any(Id)
+    // `Fields` and `Key` refuse, as `decode_payload` refuses a tagged map or key.
+    /// One item, counted, and visited by `V`.
+    struct Counted<'a, V>(&'a mut PayloadShape, fn(&'a mut PayloadShape) -> V);
+    impl<'de, 'a, V: Visitor<'de, Value = ()>> DeserializeSeed<'de> for Counted<'a, V> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            self.0.items += 1;
+            d.deserialize_any((self.1)(self.0))
         }
     }
-    struct Shape;
+    struct Fields<'a>(&'a mut PayloadShape);
+    impl<'de> Visitor<'de> for Fields<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map keyed by u16 field ids")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+            while m.next_key_seed(Counted(&mut *self.0, Key))?.is_some() {
+                m.next_value_seed(Counted(&mut *self.0, Item))?;
+            }
+            Ok(())
+        }
+    }
+    struct Key<'a>(&'a mut PayloadShape);
+    impl<'de> Visitor<'de> for Key<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a u16 field id")
+        }
+        fn visit_u64<E: Error>(self, v: u64) -> Result<(), E> {
+            self.visit_u128(v.into())
+        }
+        // A bignum key (tag 2) that fits, which `decode_payload` reads as an integer.
+        fn visit_u128<E: Error>(self, v: u128) -> Result<(), E> {
+            let id = u16::try_from(v).map_err(|_| E::custom("field id beyond u16"))?;
+            self.0.fields.insert(id);
+            Ok(())
+        }
+    }
+    /// Any item, as `IgnoredAny` takes one.
+    struct Item<'a>(&'a mut PayloadShape);
+    impl<'de> Visitor<'de> for Item<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a CBOR item")
+        }
+        fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i128<E: Error>(self, _: i128) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u128<E: Error>(self, _: u128) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: Error>(self, v: &str) -> Result<(), E> {
+            self.visit_bytes(v.as_bytes())
+        }
+        fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<(), E> {
+            self.0.string_bytes += v.len() as u64;
+            Ok(())
+        }
+        fn visit_none<E: Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<(), A::Error> {
+            while s.next_element_seed(Counted(&mut *self.0, Item))?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+            while m.next_key_seed(Counted(&mut *self.0, Item))?.is_some() {
+                m.next_value_seed(Counted(&mut *self.0, Item))?;
+            }
+            Ok(())
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, e: A) -> Result<(), A::Error> {
+            let (IgnoredAny, content) = e.variant()?;
+            content.newtype_variant_seed(Counted(self.0, Item))
+        }
+    }
+    // ciborium deserializes only owned values from a reader.
+    struct Shape(PayloadShape);
     impl<'de> serde::Deserialize<'de> for Shape {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct Fields;
-            impl<'de> Visitor<'de> for Fields {
-                type Value = Shape;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("a map keyed by u16 field ids")
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Shape, A::Error> {
-                    while m.next_key::<Key>()?.is_some() {
-                        m.next_value::<IgnoredAny>()?;
-                    }
-                    Ok(Shape)
-                }
-            }
-            d.deserialize_any(Fields)
+            let mut shape = PayloadShape::default();
+            Counted(&mut shape, Fields).deserialize(d)?;
+            Ok(Shape(shape))
         }
     }
     let mut rest = bytes;
-    ciborium::from_reader::<Shape, _>(&mut rest)
-        .map_err(|e| FormatError::InvalidPayload(e.to_string()))?;
+    let Shape(shape) =
+        ciborium::from_reader(&mut rest).map_err(|e| FormatError::InvalidPayload(e.to_string()))?;
     if !rest.is_empty() {
         return Err(FormatError::TrailingBytes(rest.len()));
     }
-    Ok(())
+    Ok(shape)
 }

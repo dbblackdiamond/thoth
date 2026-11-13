@@ -46,7 +46,7 @@ pub use ivf::{
 pub use pack::{
     BlockDirectory, BlockHeader, DirEntry, FrameSlot, SealFooter, FRAMES_LAYOUT, NO_PUT_SEQ,
 };
-pub use payload::{decode_payload, encode_payload, validate_payload};
+pub use payload::{decode_payload, encode_payload, payload_shape, validate_payload, PayloadShape};
 pub use positioned::RowError;
 pub use postings::{
     block_count, block_postings, decode_postings_block, decode_postings_block_into, decode_tiers,
