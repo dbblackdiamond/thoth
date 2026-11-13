@@ -120,6 +120,9 @@ struct State {
     stage: (u64, u64),
     /// Throttled time is counted up to here.
     counted_at: u64,
+    /// How many client Batches found no tokens, and the clock time the last one did.
+    #[cfg(any(test, feature = "test-util"))]
+    refused: (u64, u64),
 }
 
 impl State {
@@ -200,10 +203,20 @@ impl Throttle {
         s.refill(now);
         if s.tokens <= 0.0 {
             s.waited = true;
+            #[cfg(any(test, feature = "test-util"))]
+            {
+                s.refused = (s.refused.0 + 1, now);
+            }
             return false;
         }
         s.tokens -= seqs as f64;
         true
+    }
+
+    /// How many client Batches found no tokens, and the clock time the last one did.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn refused(&self) -> (u64, u64) {
+        self.state().refused
     }
 
     /// The writer's when it fails: it updates no more, and the Batches fail at the writer.

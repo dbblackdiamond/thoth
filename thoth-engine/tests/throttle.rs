@@ -8,7 +8,7 @@ use common::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use thoth_engine::clock::ManualClock;
+use thoth_engine::clock::{Clock, ManualClock};
 use thoth_engine::derived::{Deriver, Step};
 use thoth_engine::fs::RealFs;
 use thoth_engine::log::{metric_names, Engine, Shard, ShardIdentity};
@@ -148,16 +148,16 @@ impl Multi {
         windows
     }
 
-    /// Waits until `rig`'s throttled writer has spent its tokens: no commit for 30 ms.
+    /// Waits until `rig`'s throttled writer has spent its tokens: a Batch of it found none at
+    /// the current time, after this call began. A real-time quiet (no commit for 30 ms) let a
+    /// writer slowed by load carry its Seqs into the next clock step (23c5).
     fn quiet(&self, rig: usize) {
         let shard = &self.rigs[rig].shard;
-        loop {
-            let before = shard.committed_seq();
-            std::thread::sleep(Duration::from_millis(30));
-            if shard.committed_seq() == before {
-                return;
-            }
-        }
+        let (before, _) = shard.throttle_refused();
+        eventually("the writer waits for tokens", || {
+            let (refusals, at) = shard.throttle_refused();
+            refusals > before && at == self.clock.now_ms()
+        });
     }
 
     /// Advances the clock by `by` and waits for each of `rigs` to seal what it committed.
@@ -578,9 +578,11 @@ fn while_the_cap_binds_it_rises_a_quarter_a_window_to_twice_what_it_keeps_up_wit
     m.catch_up(0);
     let factor = stepped * 1.25;
     eventually("the cap a quarter up again", || m.at(0, factor));
-    std::thread::sleep(Duration::from_millis(20));
+    m.quiet(0);
     stop.store(true, Ordering::Relaxed);
     m.seal(m.clock_step(), &[0]);
+    // One step's tokens admit the Batch the writer waits with; a timeout, not a hang, if not.
+    eventually("the writer stops", || writer.is_finished());
     writer.join().unwrap();
     m.catch_up(0);
     let cap = m.cap(0);

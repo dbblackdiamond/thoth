@@ -964,6 +964,13 @@ impl Shard {
         self.shared.throttle.attach()
     }
 
+    /// How many client Batches found no throttle tokens, and the clock time the last one did:
+    /// one refused at the current time waits until the clock moves.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn throttle_refused(&self) -> (u64, u64) {
+        self.shared.throttle.refused()
+    }
+
     /// Last committed Seq.
     pub fn committed_seq(&self) -> u64 {
         self.shared.committed().seq
