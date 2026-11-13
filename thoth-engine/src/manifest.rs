@@ -515,12 +515,13 @@ pub struct ManifestDelta {
     pub lose_codebooks: Vec<(u64, u64)>,
     /// Schema edits, applied first, in order.
     pub schema: Vec<SchemaChange>,
-    /// Dropped definitions whose entries leave every Segment: retired ones, or ones a Deriver
-    /// purged; refused for a live one.
+    /// Dropped definitions whose entries leave every Segment: retired or purged ones
+    /// ([`Manifest::dropped`]); refused for any other.
     pub remove_indexes: Vec<u64>,
-    /// Retired definitions that leave the schema, once no Segment carries them (after
-    /// `remove_indexes`); one registered again or still carried stays. Each one's newest
-    /// Codebook stays, marked lost, as its version floor (V1, SC5).
+    /// Retired definitions that leave the schema, their ids kept as tombstones, once no Segment
+    /// carries them (after `remove_indexes`); one registered again, still carried or already
+    /// purged is left as it is. Each one's newest Codebook stays, marked lost, as its version
+    /// floor (V1, SC5).
     pub purge_definitions: Vec<u64>,
 }
 
@@ -666,8 +667,8 @@ impl ManifestDelta {
             }
         }
         for id in &self.remove_indexes {
-            if m.schema.index(*id).is_some_and(|i| !i.retired) {
-                return conflict(format!("definition {id} is not retired"));
+            if !m.dropped(*id) {
+                return conflict(format!("definition {id} is not dropped"));
             }
             for s in &mut m.segments {
                 s.indexes.retain(|i| i.definition_id != *id);
@@ -679,7 +680,7 @@ impl ManifestDelta {
             if carried || m.schema.index(*id).is_none_or(|i| !i.retired) {
                 continue;
             }
-            m.schema.indexes.retain(|i| i.definition_id != *id);
+            m.schema.purge(*id);
             // The keep rule below leaves only the newest, as the floor; GC removes the files.
             for c in m.codebooks.iter_mut().filter(|c| c.definition_id == *id) {
                 c.lost = true;
@@ -691,6 +692,10 @@ impl ManifestDelta {
             }
         }
         for c in &self.add_codebooks {
+            // An install that raced the drop: the purge would leave its entry behind.
+            if m.dropped(c.definition_id) {
+                return conflict(format!("definition {} was dropped", c.definition_id));
+            }
             let newest = m
                 .codebooks
                 .iter()

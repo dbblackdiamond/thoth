@@ -550,7 +550,7 @@ impl Definition {
         };
         let _serial = lock(&self.install);
         let current = self.store.current();
-        if (current.as_ref()).is_some_and(|m| shared.dropped(m, self.def.definition_id)) {
+        if (current.as_ref()).is_some_and(|m| m.dropped(self.def.definition_id)) {
             return Err(VectorError::Refused(format!(
                 "definition {} was dropped",
                 self.def.definition_id

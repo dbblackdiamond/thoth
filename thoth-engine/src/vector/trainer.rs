@@ -191,8 +191,7 @@ impl Group {
             .filter_map(|w| {
                 let d = w.upgrade()?;
                 let shared = d.files.shared.upgrade()?;
-                let dropped =
-                    (d.store.current()).is_some_and(|m| shared.dropped(&m, d.def.definition_id));
+                let dropped = (d.store.current()).is_some_and(|m| m.dropped(d.def.definition_id));
                 (!d.store.is_closed() && !dropped).then_some((d, shared))
             })
             .collect();
