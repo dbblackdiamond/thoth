@@ -278,6 +278,86 @@ fn sample(u: &mut Usage, threads: &mut Vec<(u64, usize, f64)>) {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn sample(_: &mut Usage, _: &mut Vec<(u64, usize, f64)>) {}
 
+/// The host's CPU clock and thermal throttling (nmx5: a laptop that clamps every core to its
+/// lowest clock for ~40 s at a time, which reads as a latency regression), and the process's
+/// open file descriptors. `None` where the platform does not report a figure.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Host {
+    /// Mean and lowest current clock over the online CPUs, in MHz.
+    pub cpu_mhz: Option<(f64, f64)>,
+    /// Every online CPU's `core_throttle_count` plus `package_throttle_count`, so far. A
+    /// package's count repeats in each of its CPUs, and a core's in each of its siblings: an
+    /// index that grows while throttled, not an event count.
+    pub throttle_count: Option<u64>,
+    pub open_fds: Option<u64>,
+}
+
+pub fn host() -> Host {
+    let (cpu_mhz, throttle_count) = cpu_at(Path::new("/"));
+    Host {
+        cpu_mhz,
+        throttle_count,
+        open_fds: open_fds(),
+    }
+}
+
+/// The clock and throttle count under `root`'s `sys/devices/system/cpu`, the clock from
+/// `proc/cpuinfo` if no CPU has cpufreq: Linux's layout; neither exists elsewhere.
+fn cpu_at(root: &Path) -> (Option<(f64, f64)>, Option<u64>) {
+    let read = |p: &Path| std::fs::read_to_string(p).ok();
+    let num = |p: &Path| read(p)?.trim().parse::<u64>().ok();
+    let mut mhz = Vec::new();
+    let mut throttle = None;
+    let cpus = std::fs::read_dir(root.join("sys/devices/system/cpu"));
+    for cpu in cpus.into_iter().flatten().flatten() {
+        let name = cpu.file_name();
+        let id = name.to_str().and_then(|n| n.strip_prefix("cpu"));
+        let path = cpu.path();
+        // cpu0 often has no `online` file: it cannot go offline.
+        if !id.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            || num(&path.join("online")) == Some(0)
+        {
+            continue;
+        }
+        mhz.extend(num(&path.join("cpufreq/scaling_cur_freq")).map(|khz| khz as f64 / 1000.0));
+        for f in ["core_throttle_count", "package_throttle_count"] {
+            if let Some(n) = num(&path.join("thermal_throttle").join(f)) {
+                *throttle.get_or_insert(0) += n;
+            }
+        }
+    }
+    if mhz.is_empty() {
+        let cpuinfo = read(&root.join("proc/cpuinfo")).unwrap_or_default();
+        mhz = (cpuinfo.lines())
+            .filter_map(|l| {
+                l.strip_prefix("cpu MHz")?
+                    .split_once(':')?
+                    .1
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .collect();
+    }
+    let clock = (!mhz.is_empty()).then(|| {
+        let mean = mhz.iter().sum::<f64>() / mhz.len() as f64;
+        (mean, mhz.iter().copied().fold(f64::INFINITY, f64::min))
+    });
+    (clock, throttle)
+}
+
+fn open_fds() -> Option<u64> {
+    let dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else if cfg!(target_os = "macos") {
+        "/dev/fd"
+    } else {
+        return None;
+    };
+    // Less the descriptor the listing holds on the directory itself.
+    Some((std::fs::read_dir(dir).ok()?.count() as u64).saturating_sub(1))
+}
+
 /// Bytes read and appended, and syncs (file and directory), through a [`CountingFs`], per
 /// thread group in [`GROUPS`] order, and the derived group's bytes per file kind in [`KINDS`]
 /// order. Logical bytes: page-cache hits count, and fjall's PK directory, which does its own
@@ -449,6 +529,34 @@ impl FsFile for CountingFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_and_throttle_count_are_read_from_sysfs_else_cpuinfo() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |p: &str, v: &str| {
+            let p = root.path().join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, v).unwrap();
+        };
+        assert_eq!(cpu_at(root.path()), (None, None), "neither exists");
+        write(
+            "proc/cpuinfo",
+            "processor\t: 0\ncpu MHz\t\t: 800.000\nprocessor\t: 1\ncpu MHz\t\t: 3200.5\n",
+        );
+        assert_eq!(cpu_at(root.path()), (Some((2000.25, 800.0)), None));
+        let cpu = |p: &str, v: &str| write(&format!("sys/devices/system/cpu/{p}"), v);
+        cpu("cpu0/cpufreq/scaling_cur_freq", "800000\n");
+        cpu("cpu0/thermal_throttle/core_throttle_count", "5\n");
+        cpu("cpu0/thermal_throttle/package_throttle_count", "100\n");
+        cpu("cpu1/online", "1\n");
+        cpu("cpu1/cpufreq/scaling_cur_freq", "3000000\n");
+        cpu("cpu1/thermal_throttle/core_throttle_count", "7\n");
+        // Offline, and not a CPU.
+        cpu("cpu2/online", "0\n");
+        cpu("cpu2/cpufreq/scaling_cur_freq", "100000\n");
+        cpu("cpufreq/scaling_cur_freq", "100000\n");
+        assert_eq!(cpu_at(root.path()), (Some((1900.0, 800.0)), Some(112)));
+    }
 
     #[test]
     fn files_are_classified_by_their_names() {
