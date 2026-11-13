@@ -1034,6 +1034,7 @@ dependencies = [
  "crc32c",
  "fjall",
  "foldhash",
+ "hashbrown 0.16.1",
  "humantime-serde",
  "libc",
  "lz4_flex",
