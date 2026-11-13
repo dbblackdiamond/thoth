@@ -98,8 +98,8 @@ fn pool_budgets_are_published_for_every_pool_and_sum_to_the_validated_total() {
     assert_eq!(sum, config.pool_total_bytes());
     assert_eq!(
         snap.pool_budget_bytes(Pool::Memtable),
-        Some(3 * 32 * 1024 * 1024),
-        "active plus two frozen"
+        Some(4 * 32 * 1024 * 1024),
+        "active, two frozen and the flushed ones fjall keeps"
     );
 }
 

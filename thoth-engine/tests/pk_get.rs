@@ -382,7 +382,12 @@ fn a_quiet_shard_flushes_its_pk_memtable_and_a_busy_one_does_not() {
     eventually("the quiet Shard's memtable flushes", || {
         shard.pk_directory_seq() == shard.committed_seq()
     });
-    eventually("its memtable pool bytes are released", || pool() == 0);
+    // fjall keeps the flushed memtable's heap until its next rotation of any keyspace, and the
+    // pool counts it (P4, thoth-ng-ksji); a quiet Database has none (thoth-ng-ua7t).
+    assert!(
+        pool() > 0,
+        "the flushed memtable is released now: assert pool() == 0"
+    );
 }
 
 #[test]

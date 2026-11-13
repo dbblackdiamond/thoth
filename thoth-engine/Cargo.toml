@@ -16,6 +16,7 @@ tracing.workspace = true
 metrics.workspace = true
 metrics-util.workspace = true
 fjall.workspace = true
+lsm-tree.workspace = true
 blake3.workspace = true
 crc32c.workspace = true
 ciborium.workspace = true
