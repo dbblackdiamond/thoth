@@ -808,6 +808,8 @@ fn a_closed_shards_cache_entries_are_released() {
     assert!(pools()[0] > b_only[0] && pools()[1] > b_only[1]);
     assert!(fs_a.open_handles("pack") > 0 && fs_b.open_handles("pack") > 0);
     drop(a);
+    // B holds as many entries as A did, so releasing A's halves the peak and the caches'
+    // hash tables shrink back to B's size.
     assert_eq!(pools(), b_only, "Shard 1's entries outlive it");
     assert_eq!(
         fs_a.open_handles("pack"),
@@ -855,7 +857,8 @@ fn compacting_one_shard_evicts_only_its_own_packs() {
         thoth_engine::log::CompactionOutcome::Compacted(_) => {}
         other => panic!("not compacted: {other:?}"),
     }
-    // A's inputs share B's pack ids: only A's entries go.
+    // A's inputs share B's pack ids: only A's entries go. They were as many as B's, so the
+    // caches' hash tables shrink back to B's size.
     assert_eq!(
         pools(),
         b_only,

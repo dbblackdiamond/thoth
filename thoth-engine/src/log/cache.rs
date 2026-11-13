@@ -1,6 +1,6 @@
 //! A byte-budgeted LRU cache: the canonical block cache and the block directory cache. Each
 //! entry is charged the heap its value owns plus the heap the cache spends on the entry, both
-//! as the allocator rounds them.
+//! as the allocator rounds them, and the cache its hash table's live allocation.
 use crate::config::Pool;
 use crate::telemetry::{
     CACHE_HITS, CACHE_MISSES, CACHE_UNCACHED, QUERY_EVICTED, QUERY_HOLDS, QUERY_KIND_BYTES,
@@ -8,7 +8,7 @@ use crate::telemetry::{
 };
 use metrics::{Counter, Gauge};
 use std::collections::{BTreeMap, HashMap};
-use std::hash::Hash;
+use std::hash::{Hash, RandomState};
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 use thoth_format::{BlockDirectory, DirEntry, FrameSlot};
@@ -114,14 +114,19 @@ struct Entry<V> {
     tick: u64,
 }
 
+/// hashbrown's map, for its `allocation_size`, under std's SipHash: lexicon keys are query terms.
+type Table<K, V> = hashbrown::HashMap<K, Entry<V>, RandomState>;
+
 struct Inner<K, V> {
-    map: HashMap<K, Entry<V>>,
+    map: Table<K, V>,
+    /// `map`'s allocation, by [`allocated`] size, charged in `bytes`.
+    table: u64,
     /// The most entries `map` held since its table last shrank.
     peak: usize,
     /// Use order: oldest tick first.
     order: BTreeMap<u64, K>,
     tick: u64,
-    /// Charged for the entries and for the [`Held`] working memory.
+    /// Charged for the entries, the hash table and the [`Held`] working memory.
     bytes: u64,
     /// Charged for the [`Held`] working memory, at most the budget.
     held: u64,
@@ -132,8 +137,8 @@ struct Inner<K, V> {
     overshoot_max: [u64; 7],
 }
 
-/// Holds at most `budget` bytes, each entry charged [`Lru::charge`]. A value charged more than
-/// the whole budget is returned but never cached.
+/// Holds at most `budget` bytes, each entry charged [`Lru::charge`] and the hash table its
+/// allocation. A value charged more than the whole budget is returned but never cached.
 pub struct Lru<K, V> {
     inner: Mutex<Inner<K, V>>,
     budget: u64,
@@ -151,18 +156,22 @@ pub struct Lru<K, V> {
 type Flight<V> = Arc<Mutex<Option<Arc<V>>>>;
 
 impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
-    /// Heap the cache spends per entry beyond the value's buffers, by `size_of` on std's types
-    /// for this cache's key and value: its `Arc`; its hash slot and control byte 64/7 times
-    /// (hashbrown grows a table only while over 7/16 of its buckets hold entries, else it
-    /// clears its tombstones in place, so the table has under 32/7 buckets per entry at its
-    /// peak, and `settle` shrinks it once half the peak is gone); and its use-order B-tree share
-    /// (a non-root node holds at least 5 entries, so there are at most n/5 leaves and a fifth
-    /// as many internal nodes). Left to a fixed allowance per cache: the B-tree's root nodes
-    /// and the table's own allocator rounding, under 2 KiB plus one size class quantum.
-    /// `tests/cache_alloc.rs` checks the charge against the allocator.
+    /// Heap the cache spends per entry beyond the value's buffers and the hash table (charged
+    /// whole, as allocated), by `size_of` on std's types for this cache's key and value: its
+    /// `Arc`, and its use-order B-tree share (a non-root node holds at least 5 entries, so there
+    /// are at most n/5 leaves and a fifth as many internal nodes). Left to a fixed allowance per
+    /// cache: the B-tree's root nodes, under 2 KiB. `tests/cache_alloc.rs` checks the charge
+    /// against the allocator.
     pub const ENTRY_BYTES: u64 = allocated(size_of::<ArcInner<V>>())
-        + (size_of::<(K, Entry<V>)>() as u64 + 1) * 64 / 7
         + (allocated(size_of::<BTreeLeaf<K>>()) + allocated(size_of::<BTreeInternal<K>>()) / 5) / 5;
+
+    /// What the hash table of `entries` inserted with none removed is charged; tests size
+    /// budgets with it.
+    pub fn table_charge(entries: usize) -> u64 {
+        allocated(
+            Table::<K, V>::with_capacity_and_hasher(entries, RandomState::new()).allocation_size(),
+        )
+    }
 
     /// What `value` is charged once cached.
     pub fn charge(value: &V) -> u64 {
@@ -177,7 +186,8 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         gauge.set(0.0);
         Self {
             inner: Mutex::new(Inner {
-                map: HashMap::new(),
+                map: Table::default(),
+                table: 0,
                 peak: 0,
                 order: BTreeMap::new(),
                 tick: 0,
@@ -292,7 +302,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         self.budget
     }
 
-    /// Bytes charged for the cached entries.
+    /// Bytes charged for the cached entries and their hash table.
     pub fn bytes(&self) -> u64 {
         self.lock().bytes
     }
@@ -342,14 +352,18 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         inner.peak = inner.peak.max(inner.map.len());
         inner.order.insert(tick, key);
         inner.bytes += bytes;
+        Self::retable(&mut inner);
         self.evict(&mut inner, &mut removed);
     }
 
     /// Evicts the least recently used entries until the cache is within its budget and cap.
-    /// Held bytes never exceed the budget, so the entries always cover what is over it.
+    /// Held bytes never exceed the budget, so the entries and the table cover what is over it:
+    /// once the entries are gone, `settle` frees the table.
     fn evict(&self, inner: &mut Inner<K, V>, removed: &mut Vec<Entry<V>>) {
         while inner.bytes > self.budget || inner.map.len() > self.max_entries {
-            let (_, k) = inner.order.pop_first().expect("bytes > held means entries");
+            let Some((_, k)) = inner.order.pop_first() else {
+                break;
+            };
             let e = inner.map.remove(&k).expect("order tracks every entry");
             inner.bytes -= e.bytes;
             removed.push(e);
@@ -395,8 +409,22 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
 
     /// Whether `bytes` more fit beside the cached entries, evicting nothing.
     pub fn has_room(&self, bytes: u64) -> bool {
-        let inner = self.lock();
-        inner.bytes + bytes <= self.budget && inner.map.len() < self.max_entries
+        self.room(&self.lock(), bytes)
+    }
+
+    /// Whether an entry charged `bytes` fits beside the cached ones, the table grown for it.
+    fn room(&self, inner: &Inner<K, V>, bytes: u64) -> bool {
+        let table = match (
+            inner.map.len() < inner.map.capacity(),
+            inner.map.allocation_size(),
+        ) {
+            (true, _) => inner.table,
+            (false, 0) => Self::table_charge(1),
+            // A full table grows to at most twice its buckets, so at most twice its allocation.
+            (false, size) => allocated(2 * size),
+        };
+        inner.bytes - inner.table + table + bytes <= self.budget
+            && inner.map.len() < self.max_entries
     }
 
     /// Caches `value` only if it fits beside the cached entries and `key` is not cached,
@@ -404,8 +432,7 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     pub fn put_if_room(&self, key: K, value: Arc<V>) -> bool {
         let bytes = Self::charge(&value);
         let mut inner = self.lock();
-        let fits = inner.bytes + bytes <= self.budget && inner.map.len() < self.max_entries;
-        if !fits || inner.map.contains_key(&key) {
+        if !self.room(&inner, bytes) || inner.map.contains_key(&key) {
             return false;
         }
         inner.tick += 1;
@@ -415,6 +442,10 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         inner.order.insert(tick, key);
         inner.bytes += bytes;
         self.settle(&mut inner);
+        debug_assert!(
+            inner.bytes <= self.budget,
+            "room() bounds the table's growth"
+        );
         true
     }
 
@@ -445,14 +476,22 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         drop(removed);
     }
 
+    /// Charges `map`'s allocation as it is now.
+    fn retable(inner: &mut Inner<K, V>) {
+        let table = allocated(inner.map.allocation_size());
+        inner.bytes = inner.bytes - inner.table + table;
+        inner.table = table;
+    }
+
     fn settle(&self, inner: &mut Inner<K, V>) {
-        // hashbrown never shrinks on remove, and `capacity()` can't tell: tombstones hide its
-        // buckets. Halving the peak keeps ENTRY_BYTES' slot share an upper bound.
+        // hashbrown never shrinks on remove: give back the table once half its peak is gone,
+        // and all of it once the map is empty.
         let len = inner.map.len();
-        if 2 * len < inner.peak {
+        if 2 * len <= inner.peak && len < inner.peak {
             inner.map.shrink_to(len);
             inner.peak = len;
         }
+        Self::retable(inner);
         self.gauge.set(inner.bytes as f64);
         if let Some(m) = &self.kinds {
             inner.by_kind[0] = inner.bytes - inner.held;
@@ -537,7 +576,9 @@ mod tests {
     #[test]
     fn the_least_recently_used_value_is_evicted_first() {
         let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
-        let lru = Lru::<u8, Vec<u8>>::new(3 * one, metrics::gauge!("lru"));
+        // The fourth entry grows the table to 4 entries' size.
+        let table = Lru::<u8, Vec<u8>>::table_charge(4);
+        let lru = Lru::<u8, Vec<u8>>::new(3 * one + table, metrics::gauge!("lru"));
         for k in 0..3 {
             lru.get_or_load::<()>(&k, || Ok(vec![k])).unwrap();
         }
@@ -550,7 +591,8 @@ mod tests {
     #[test]
     fn put_if_room_never_evicts() {
         let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
-        let lru = Lru::<u8, Vec<u8>>::new(2 * one, metrics::gauge!("lru"));
+        let table = Lru::<u8, Vec<u8>>::table_charge(2);
+        let lru = Lru::<u8, Vec<u8>>::new(2 * one + table, metrics::gauge!("lru"));
         assert!(lru.put_if_room(0, Arc::new(vec![0])));
         assert!(!lru.put_if_room(0, Arc::new(vec![9])), "already cached");
         assert!(lru.has_room(one) && !lru.has_room(2 * one));
@@ -568,28 +610,35 @@ mod tests {
     #[test]
     fn held_bytes_evict_entries_until_dropped_and_beyond_the_room_charge_nothing() {
         let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
-        let lru = Lru::<u8, Vec<u8>>::new(3 * one, metrics::gauge!("lru"));
+        let table = Lru::<u8, Vec<u8>>::table_charge(3);
+        let lru = Lru::<u8, Vec<u8>>::new(3 * one + table, metrics::gauge!("lru"));
         for k in 0..3 {
             lru.put(k, Arc::new(vec![k]));
         }
         let held = lru.hold(HoldKind::FilterNode, 2 * one);
-        assert_eq!(lru.bytes(), 3 * one);
+        assert_eq!(lru.bytes(), 3 * one + table);
         let cached: Vec<u8> = (0..3).filter(|k| lru.lock().map.contains_key(k)).collect();
         assert_eq!(cached, vec![2], "the least recently used made room");
         assert_eq!(
-            lru.hold(HoldKind::FilterNode, 2 * one).bytes,
+            lru.hold(HoldKind::FilterNode, 2 * one + table).bytes,
             0,
-            "only one entry's room is left to hold"
+            "only one entry's room and the table are left to hold"
         );
         lru.put(3, Arc::new(vec![3]));
         lru.put(4, Arc::new(vec![4]));
         assert_eq!(
             lru.bytes(),
-            3 * one,
+            3 * one + table,
             "entries take only what the hold leaves"
         );
         drop(held);
-        assert_eq!(lru.bytes(), one);
+        assert_eq!(lru.bytes(), one + table);
+        // Holds alone may evict every entry, and then the table goes too.
+        let all = lru.hold(HoldKind::FilterNode, 3 * one + table);
+        assert!(lru.lock().map.is_empty());
+        assert_eq!(lru.bytes(), 3 * one + table);
+        drop(all);
+        assert_eq!(lru.bytes(), 0);
     }
 
     #[test]
@@ -597,7 +646,8 @@ mod tests {
         use crate::telemetry::*;
         let telemetry = Telemetry::new();
         let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
-        let lru = telemetry.in_scope(|| Lru::new(4 * one, metrics::gauge!("pool")).by_kind());
+        let t = Lru::<u8, Vec<u8>>::table_charge(3);
+        let lru = telemetry.in_scope(|| Lru::new(4 * one + t, metrics::gauge!("pool")).by_kind());
         let check = |want: [u64; 7]| {
             let snap = telemetry.snapshot();
             let kind = |n, k| snap.gauge(n, &[("kind", k)]).unwrap() as u64;
@@ -611,27 +661,30 @@ mod tests {
         for k in 0..3 {
             lru.put(k, Arc::new(vec![k]));
         }
-        check([3 * one, 0, 0, 0, 0, 0, 0]);
+        check([3 * one + t, 0, 0, 0, 0, 0, 0]);
         let skips = lru.hold(HoldKind::SkipTables, 2 * one);
         let node = lru.hold(HoldKind::FilterNode, one);
-        check([one, 0, one, 0, 2 * one, 0, 0]);
+        check([one + t, 0, one, 0, 2 * one, 0, 0]);
         let over = lru.hold(HoldKind::VectorProbe, 3 * one);
         assert_eq!(over.bytes, 0, "beyond the room: charged nothing");
-        check([one, 0, one, 0, 2 * one, 0, 0]);
+        check([one + t, 0, one, 0, 2 * one, 0, 0]);
         drop((skips, node, over));
-        check([one, 0, 0, 0, 0, 0, 0]);
+        check([one + t, 0, 0, 0, 0, 0, 0]);
         let snap = telemetry.snapshot();
         let count = |n, k| snap.counter(n, &[("kind", k)]).unwrap();
         assert_eq!(count(QUERY_HOLDS, "vector_probe"), 1);
         assert_eq!(count(QUERY_OVER_BUDGET, "vector_probe"), 1);
         assert_eq!(count(QUERY_OVER_BUDGET, "skip_tables"), 0);
-        assert_eq!(count(QUERY_OVERSHOOT, "vector_probe"), 2 * one);
+        assert_eq!(count(QUERY_OVERSHOOT, "vector_probe"), 2 * one - t);
         // Each hold evicted one entry to fit beside the cached ones.
         assert_eq!(count(QUERY_EVICTED, "skip_tables"), one);
         assert_eq!(count(QUERY_EVICTED, "filter_node"), one);
         assert_eq!(count(QUERY_EVICTED, "vector_probe"), 0);
         let peak = |k| snap.gauge(QUERY_KIND_PEAK, &[("kind", k)]).unwrap() as u64;
-        assert_eq!([peak("entries"), peak("skip_tables")], [3 * one, 2 * one]);
+        assert_eq!(
+            [peak("entries"), peak("skip_tables")],
+            [3 * one + t, 2 * one]
+        );
     }
 
     #[test]
@@ -666,7 +719,7 @@ mod tests {
         // sets, resident lists, lexicon entries, index file handles.
         assert_eq!(
             entry_bytes,
-            [627, 598, 518, 534, 611, 739, 534, 867, 928, 707],
+            [179, 224, 144, 160, 163, 291, 160, 346, 334, 186],
             "update P6"
         );
     }
@@ -719,16 +772,16 @@ mod tests {
     fn retain_drops_refused_entries_and_their_bytes() {
         let telemetry = Telemetry::new();
         let one = Lru::<(u8, u8), Vec<u8>>::charge(&vec![0]);
-        let lru = telemetry.in_scope(|| Lru::<(u8, u8), _>::new(4 * one, metrics::gauge!("lru")));
+        let t = Lru::<(u8, u8), Vec<u8>>::table_charge(4);
+        let lru =
+            telemetry.in_scope(|| Lru::<(u8, u8), _>::new(4 * one + t, metrics::gauge!("lru")));
         for k in [(1, 0), (2, 0), (1, 1), (2, 1)] {
             lru.get_or_load::<()>(&k, || Ok(vec![k.1])).unwrap();
         }
         lru.retain(|k| k.0 != 1);
-        assert_eq!(lru.bytes(), 2 * one);
-        assert_eq!(
-            telemetry.snapshot().gauge("lru", &[]),
-            Some(2.0 * one as f64)
-        );
+        let half = 2 * one + Lru::<(u8, u8), Vec<u8>>::table_charge(2);
+        assert_eq!(lru.bytes(), half, "half the peak gone: the table shrinks");
+        assert_eq!(telemetry.snapshot().gauge("lru", &[]), Some(half as f64));
         // The use order forgot them too: two new entries fit without evicting the kept ones.
         for k in [(3, 0), (3, 1)] {
             lru.get_or_load::<()>(&k, || Ok(vec![k.1])).unwrap();
@@ -796,10 +849,11 @@ mod tests {
             "a finished load stays in flight"
         );
         let one = Lru::<u8, Vec<u8>>::charge(&vec![1]);
-        assert_eq!(lru.bytes(), 2 * one);
+        let t = Lru::<u8, Vec<u8>>::table_charge(2);
+        assert_eq!(lru.bytes(), 2 * one + t);
         lru.remove(&1);
         lru.remove(&9);
-        assert_eq!(lru.bytes(), one);
+        assert_eq!(lru.bytes(), one + t);
         assert!(lru.get(&1).is_none() && lru.get(&2).is_some());
     }
 }
