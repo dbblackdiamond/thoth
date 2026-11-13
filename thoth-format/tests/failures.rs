@@ -59,6 +59,7 @@ fn every_single_bit_flip_in_a_frame_is_rejected() {
                 assert!(error.is_some(), "{fixture} byte {i} bit {bit} decoded");
                 // A Put read in place (exact scans, thoth-ng-e6m) fails alike.
                 assert_eq!(PutRef::decode(&corrupt).err(), error);
+                assert_eq!(LogRecord::decode_owned(corrupt).err(), error);
             }
         }
     }
