@@ -522,7 +522,10 @@ pub struct MemoryConfig {
     /// One PK directory memtable's heap; frozen ones in the flush queue count again each, and
     /// so do those fjall keeps after their flush until its next rotation: one more.
     pub memtable_bytes: u64,
-    /// Operation directory lookup cache.
+    /// Operation directories: half for fjall's block cache, half for their active memtables'
+    /// heap, all Shards' together. The pool is twice this: one frozen Operation memtable and
+    /// one fjall keeps after its flush count that half again each (the valve does not count
+    /// them, so `memtable_queue_depth` does not size them).
     pub op_cache_bytes: u64,
     /// Canonical block cache, one per Engine.
     pub block_cache_bytes: u64,
@@ -560,7 +563,7 @@ pub struct MemoryConfig {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
-            engine_budget_bytes: GIB + 512 * MIB, // 1.5 GiB (owner, 2026-11-09); the pools sum to 1400 MiB
+            engine_budget_bytes: GIB + 512 * MIB, // 1.5 GiB (owner, 2026-11-09); the pools sum to 1408 MiB
             ingest_bytes: 80 * MIB,
             memtable_bytes: 32 * MIB,
             op_cache_bytes: 8 * MIB,
@@ -650,7 +653,7 @@ impl Pool {
             Pool::Memtable => m
                 .memtable_bytes
                 .saturating_mul(2 + config.pk_directory.memtable_queue_depth as u64),
-            Pool::OpCache => m.op_cache_bytes,
+            Pool::OpCache => m.op_cache_bytes.saturating_mul(2),
             Pool::BlockCache => m.block_cache_bytes,
             Pool::BlockDirCache => m.block_dir_cache_bytes,
             Pool::FrameTableCache => m.frame_table_cache_bytes,

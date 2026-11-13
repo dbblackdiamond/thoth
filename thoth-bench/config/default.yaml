@@ -50,10 +50,10 @@ search:
   freshness_target: 30s               # a Shard lagging more has its ingest throttled (ADR-0007)...
   freshness_resume: 10s               # ...until its lag falls below this
 memory:                               # pools must sum to at most engine_budget_bytes
-  engine_budget_bytes: 1610612736     # 1.5 GiB (owner, 2026-11-09): the pools sum to 1400 MiB; the rest is headroom for what glibc keeps between trims
+  engine_budget_bytes: 1610612736     # 1.5 GiB (owner, 2026-11-09): the pools sum to 1408 MiB; the rest is headroom for what glibc keeps between trims
   ingest_bytes: 83886080              # 80 MiB: one maximal batch and the largest block
   memtable_bytes: 33554432            # 32 MiB each; x (2 + memtable_queue_depth)
-  op_cache_bytes: 8388608
+  op_cache_bytes: 8388608             # x 2: fjall cache, active, frozen and kept Operation memtables
   block_cache_bytes: 201326592        # holds at least the largest block
   block_dir_cache_bytes: 83886080     # ~1.5 B per Put: ~55M Puts' Packs
   frame_table_cache_bytes: 16777216   # rerank's frame tables, per Pack: ~12 B/Put (~1.4M Puts)
