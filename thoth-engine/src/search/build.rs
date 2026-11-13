@@ -733,6 +733,63 @@ fn analysed_bytes((_, terms, _): &Analysed) -> u64 {
         as u64
 }
 
+/// Bytes a document's term counts hold per distinct term beside the term itself: its entry
+/// (32 B), the table's spare slots and control bytes, the term's allocation, and the old table
+/// beside the new one while it grows.
+const COUNT_OVERHEAD: u64 = 96;
+
+/// The bytes one document's term counts may hold, on an analysis thread or as one slice: a
+/// sixteenth of the share (up to four threads count at once), but at least 4 KiB, below which
+/// slicing would re-analyse documents for nothing.
+fn count_limit(memory_bytes: u64) -> u64 {
+    (memory_bytes / 16).max(4 << 10)
+}
+
+/// A document's distinct terms with their counts.
+type TermCounts = foldhash::HashMap<String, u32>;
+
+/// The terms of `put`'s `field`, analysed one string at a time as it is decoded (one held):
+/// the count of each term whose hash's low `bits` bits are `r`, and the field's length (every
+/// term's). `None` once the counts would hold more than `limit` bytes; `grew` is told of their
+/// growth string by string, to charge it. Also returns the bytes the counts hold.
+fn term_counts(
+    analyzer: &Analyzer,
+    put: &Put,
+    field: u16,
+    (bits, r): (u32, u64),
+    limit: u64,
+    grew: &mut dyn FnMut(u64),
+) -> (Option<(TermCounts, u32)>, u64) {
+    use std::hash::BuildHasher;
+    let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
+    let mask = (1u64 << bits) - 1;
+    let mut tf = TermCounts::default();
+    let (mut len, mut bytes, mut buf) = (0u32, 0u64, String::new());
+    field_values(put, field, |v| {
+        let Value::Text(text) = v else { return true };
+        let before = bytes;
+        analyzer.each_term(&text, &mut buf, |term| {
+            len += 1;
+            if bits > 0 && hasher.hash_one(term) & mask != r {
+                return;
+            }
+            // Only a term new to the document allocates.
+            match tf.get_mut(term) {
+                Some(n) => *n += 1,
+                None => {
+                    bytes += term.len() as u64 + COUNT_OVERHEAD;
+                    tf.insert(term.to_owned(), 1);
+                }
+            }
+        });
+        if bytes > before {
+            grew(bytes - before);
+        }
+        bytes <= limit
+    });
+    ((bytes <= limit).then_some((tf, len)), bytes)
+}
+
 /// One term's postings in a text build's memory, encoded as its run record holds them:
 /// `(ordinal gap | tf | len)` LEB128 `u32`s, the first gap from 0. About a quarter of three
 /// `u32`s, so a run covers more documents and repeats fewer keys.
@@ -887,28 +944,25 @@ impl TextBuild {
         let pending = std::mem::take(&mut self.pending);
         let chunks: Vec<&[(u32, Put)]> = pending.chunks(CHUNK_DOCS).collect();
         let (analyzer, field) = (Arc::clone(&self.analyzer), self.seg.common.field_id);
-        // Analysed chunks' bytes not yet added.
+        // Analyses' bytes not yet added, and term counts' as they grow.
         let held = AtomicU64::new(0);
-        let analyse = |chunk: &[(u32, Put)]| -> Vec<Analysed> {
-            let docs: Vec<Analysed> = chunk
-                .iter()
-                .map(|(ordinal, put)| {
-                    let mut values = Vec::new();
-                    field_values(put, field, |v| {
-                        values.push(v);
-                        true
-                    });
-                    let texts = values.iter().filter_map(|v| match v {
-                        Value::Text(t) => Some(t.as_str()),
-                        _ => None,
-                    });
-                    let (tf, len) = analyzer.term_frequencies(texts);
-                    (*ordinal, tf.into_iter().collect(), len)
-                })
-                .collect();
-            // Relaxed: a byte count; the channel orders the chunk itself.
-            held.fetch_add(docs.iter().map(analysed_bytes).sum(), Ordering::Relaxed);
-            docs
+        let limit = count_limit(self.seg.segment.memory_bytes);
+        // A document's analysis, or its ordinal once its counts outgrow `limit`.
+        let analyse = |chunk: &[(u32, Put)]| -> Vec<Result<Analysed, u32>> {
+            let doc = |&(ordinal, ref put): &(u32, Put)| {
+                // Relaxed: byte counts; the channel orders the chunk itself.
+                let mut grew = |b| {
+                    held.fetch_add(b, Ordering::Relaxed);
+                };
+                let (counts, bytes) = term_counts(&analyzer, put, field, (0, 0), limit, &mut grew);
+                let doc = counts
+                    .map(|(tf, len)| (ordinal, tf.into_iter().collect(), len))
+                    .ok_or(ordinal);
+                held.fetch_add(doc.as_ref().map_or(0, analysed_bytes), Ordering::Relaxed);
+                held.fetch_sub(bytes, Ordering::Relaxed);
+                doc
+            };
+            chunk.iter().map(doc).collect()
         };
         let workers = match &self.seg.common.cores {
             Some(c) => c.try_take_up_to(ANALYSIS_WORKERS.min(chunks.len().saturating_sub(1))),
@@ -948,10 +1002,15 @@ impl TextBuild {
                     };
                     ready.insert(i, docs);
                 };
-                for doc in docs {
+                for (doc, (_, put)) in docs.into_iter().zip(chunks[want]) {
                     self.seg.batch = self.pending_bytes + held.load(Ordering::Relaxed);
-                    held.fetch_sub(analysed_bytes(&doc), Ordering::Relaxed);
-                    self.add_terms(doc)?;
+                    match doc {
+                        Ok(doc) => {
+                            held.fetch_sub(analysed_bytes(&doc), Ordering::Relaxed);
+                            self.add_terms(doc)?;
+                        }
+                        Err(ordinal) => self.add_sliced(ordinal, put)?,
+                    }
                 }
             }
             Ok::<_, IndexBuildError>(())
@@ -967,6 +1026,20 @@ impl TextBuild {
         }
         self.doc_count += 1;
         self.sum_len += u64::from(len);
+        // Counted on an analysis thread: its postings are bounded with its counts.
+        self.add_postings(ordinal, len, tf, u64::MAX)
+    }
+
+    /// Adds a document's postings, spilling once memory is full after them, or mid-document
+    /// once they take it to `spill_at` bytes: a term has one posting per document, in one run,
+    /// and runs stay in ordinal order.
+    fn add_postings(
+        &mut self,
+        ordinal: u32,
+        len: u32,
+        tf: impl IntoIterator<Item = (String, u32)>,
+        spill_at: u64,
+    ) -> Result<(), IndexBuildError> {
         for (term, tf) in tf {
             let t = match self.postings.entry(term) {
                 HashEntry::Occupied(e) => e.into_mut(),
@@ -976,10 +1049,53 @@ impl TextBuild {
                 }
             };
             t.push(&mut self.seg, Posting { ordinal, tf, len });
+            if self.seg.held >= spill_at {
+                self.seg.track(self.seg.held)?;
+                self.spill()?;
+            }
         }
         self.seg.track(self.seg.held)?;
         if self.seg.full() {
             self.spill()?;
+        }
+        Ok(())
+    }
+
+    /// Adds a document whose term counts outgrew an analysis thread's [`count_limit`], on this
+    /// thread, a slice of its terms at a time: the halves by one bit of the term's hash, each
+    /// halved by one more bit while its counts outgrow the same limit. Its postings spill
+    /// mid-document past five-eighths of the share. Each slice re-analyses the document,
+    /// costing time but no memory, so a document of any number of distinct terms is added
+    /// within the share (thoth-ng-ds2.71); its postings are the ones one count of the whole
+    /// document gives.
+    fn add_sliced(&mut self, ordinal: u32, put: &Put) -> Result<(), IndexBuildError> {
+        let (analyzer, field) = (Arc::clone(&self.analyzer), self.seg.common.field_id);
+        let (batch, mut counted) = (self.seg.batch, false);
+        let mut slices = vec![(1, 1), (1, 0)];
+        while let Some((bits, r)) = slices.pop() {
+            // Past 63 bits a slice is one hash: taken whatever it holds.
+            let limit = match bits {
+                63.. => u64::MAX,
+                _ => count_limit(self.seg.segment.memory_bytes),
+            };
+            let (counts, bytes) = term_counts(&analyzer, put, field, (bits, r), limit, &mut |_| {});
+            let Some((tf, len)) = counts else {
+                slices.extend([(bits + 1, r), (bits + 1, r | 1 << bits)]);
+                continue;
+            };
+            if len == 0 {
+                return Ok(());
+            }
+            if !counted {
+                counted = true;
+                self.doc_count += 1;
+                self.sum_len += u64::from(len);
+            }
+            // The counts are held while they become postings.
+            self.seg.batch = batch + bytes;
+            // Five-eighths of the share: an eighth left for the spill's piece.
+            self.add_postings(ordinal, len, tf, self.seg.segment.memory_bytes / 8 * 5)?;
+            self.seg.batch = batch;
         }
         Ok(())
     }
@@ -2374,6 +2490,48 @@ mod tests {
         }
         assert!(!built[0].is_empty());
         assert_eq!(built[0], built[1], "spilling mid-Put changes no byte");
+    }
+
+    /// A document of more distinct terms than an analysis may count at once is added a slice
+    /// of its terms at a time, spilling mid-document, to the files one count writes. Before
+    /// ds2.71 its counts were held whole, uncharged, and its postings pushed before any spill:
+    /// over the share on every retry.
+    #[test]
+    fn a_document_of_too_many_distinct_terms_is_added_in_slices_to_the_same_files() {
+        let doc = |n: usize| {
+            (0..n)
+                .map(|i| format!("t{i}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let puts = || {
+            let small = (0..40).map(|i| put(Some(Value::Text(format!("t{i} w{i}")))));
+            let large = put(Some(Value::Array(vec![
+                Value::Text(doc(10_000)),
+                Value::Integer(7.into()),
+                Value::Text(doc(20_000)),
+            ])));
+            small.clone().chain([large]).chain(small)
+        };
+        let mut built = Vec::new();
+        for memory in [1 << 30, 2 << 20] {
+            let dir = tempfile::tempdir().unwrap();
+            let telemetry = crate::telemetry::Telemetry::new();
+            let common = telemetry.in_scope(|| small_writers(common(dir.path(), 16)));
+            let analyzer = Arc::new(Analyzer::new(&AnalyzerConfig::default()));
+            let build = TextBuilder { common, analyzer }.begin(&segment(memory));
+            run(dir.path(), build.unwrap(), puts()).unwrap();
+            let snap = telemetry.snapshot();
+            let runs = snap.counter(super::super::metric_names::INDEX_SPILL_RUNS, &[]);
+            assert_eq!(
+                runs.unwrap_or(0) > 2,
+                memory < 1 << 30,
+                "{memory} B: {runs:?}"
+            );
+            built.push(indexes(dir.path()));
+        }
+        assert!(!built[0].is_empty());
+        assert_eq!(built[0], built[1], "slices and spills change no byte");
     }
 
     #[test]

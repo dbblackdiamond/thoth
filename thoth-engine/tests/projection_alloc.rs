@@ -181,3 +181,18 @@ fn a_filter_index_on_millions_of_small_items_is_built_within_the_worker_share() 
     report(&c, &format!("filter index on {n} items"), extra, &row);
     assert!(extra <= share, "{n} items: {} MiB held", extra >> 20);
 }
+
+/// A text index on a field of millions of short strings analyses them one at a time as they
+/// are decoded; their term counts are charged as they grow. Before ds2.71 each analysis built
+/// every string as a `Value` first (32 B each, uncharged, per analysis thread).
+#[test]
+fn a_text_index_on_millions_of_short_strings_is_built_within_the_worker_share() {
+    let c = config();
+    let share = c.memory.index_build_worker_bytes as usize;
+    // "fox": 4 bytes an item.
+    let n = 2 << 20;
+    let definitions = vec![IndexDefinition::text(0, AnalyzerConfig::default())];
+    let (extra, row) = build_of(&c, 0, n, b"\x63fox", definitions);
+    report(&c, &format!("text index on {n} strings"), extra, &row);
+    assert!(extra <= share, "{n} strings: {} MiB held", extra >> 20);
+}
