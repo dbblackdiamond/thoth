@@ -53,8 +53,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use thoth_format::{
-    decode_payload, DocKey, FieldProjection, FileHeader, FileKind, FormatError, LogRecord,
-    PayloadEncoding, Put, RecordBody, RowsetWriter,
+    decode_payload, payload_shape, DocKey, FieldProjection, FileHeader, FileKind, FormatError,
+    LogRecord, PayloadEncoding, Projected, Put, RecordBody, RowsetWriter,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -1420,9 +1420,15 @@ impl Deriver {
                 };
                 let ordinal = rowset.push(key)?;
                 feed.add(ordinal, key, put)?;
-                chunk.add(self, m, r.seq, put)?;
-                // shortcut: checked after each Put, so one record's columns can overshoot the
-                // chunk (thoth-ng-ds2.29).
+                // The chunk, the Put's decoding and its columns stay within `chunk_bytes`, so
+                // the chunk and its encoding within twice that (thoth-ng-ds2.29).
+                let room = chunk_bytes.saturating_sub(chunk.bytes);
+                let cost = Chunk::cost(&put.payload, room);
+                if cost > room && chunk.first_put_seq.is_some() {
+                    let full = std::mem::replace(&mut chunk, Chunk::new(r.seq, id));
+                    chunks.push(full.write(self, &mut staging, r.seq - 1)?);
+                }
+                chunk.add(self, m, r.seq, put, cost <= chunk_bytes)?;
                 if chunk.bytes >= chunk_bytes {
                     let full = std::mem::replace(&mut chunk, Chunk::new(r.seq + 1, id));
                     chunks.push(full.write(self, &mut staging, r.seq)?);
@@ -1768,15 +1774,15 @@ impl Deriver {
 
 impl Deriver {
     /// Feeds every Rowset entry of `s` to `add`, with a Put that holds only the field `input`
-    /// reads, taken from the Segment's field Projections: a backfill never reads the Packs, so
-    /// canonical compaction changes nothing for it. A Revision compaction dropped is fed as
+    /// reads, taken from the Segment's field Projections. A Revision compaction dropped is fed as
     /// holding nothing, as the Pack path feeds it: it is looked for in the Packs only when the
     /// visibility generation excludes it, since compaction drops only what it excludes (a
     /// dropped one whose exclusion is still deferred is visible, and fed as projected). A
     /// compacted chunk (CC9) lacks only rows of Revisions the generation excludes, as a
     /// merge's Rowset does, so every live Seq still finds its row, and a dead one is fed as
-    /// holding nothing, which no search shows. An invalid field row (the key twice) holds nothing, as for every
-    /// definition.
+    /// holding nothing, which no search shows. An invalid field row (J2) is fed its Put's
+    /// payload whole, read from the Packs, as the Pack path feeds it: a key twice then holds
+    /// nothing for every definition.
     fn read_projected(
         &self,
         shared: &Shared,
@@ -1821,9 +1827,17 @@ impl Deriver {
                 add(o, key, &put)?;
                 continue;
             }
-            let row = fields.as_ref().and_then(|p| p.get(key.put_seq));
-            if let Some(v) = row.map(|r| r.to_cbor()).transpose()?.flatten() {
-                put.payload = thoth_format::encode_payload(&[(field, v)]);
+            match fields.as_ref().and_then(|p| p.get(key.put_seq)) {
+                Some(Projected::Invalid) => {
+                    if let Some(r) = shared.read_put_in(m, key)? {
+                        put.payload = r.payload;
+                    }
+                }
+                Some(row) => {
+                    let v = row.to_cbor()?.expect("a valid row");
+                    put.payload = thoth_format::encode_payload(&[(field, v)]);
+                }
+                None => {}
             }
             add(o, key, &put)?;
         }
@@ -2155,6 +2169,12 @@ impl RowsetFile {
     }
 }
 
+/// Heap bytes projecting one CBOR item may hold, at most: its decoded `Value` thrice (a growing
+/// array's old buffer and its new one, twice the size), and its columns, a type byte, a 4-byte
+/// end and 8 bytes of data or of a nested item's re-encoded head (at most 9). A text or byte
+/// string costs 3 bytes more per byte: a read buffer, the `Value`, the column.
+const ITEM_BYTES: usize = 3 * std::mem::size_of::<ciborium::Value>() + 14;
+
 /// The Projections of one seq range being built in memory, up to `projection.chunk_bytes`.
 struct Chunk {
     first_seq: u64,
@@ -2177,26 +2197,55 @@ impl Chunk {
         }
     }
 
+    /// Heap bytes projecting `payload` may hold at once, at most: [`ITEM_BYTES`] a payload byte
+    /// (each CBOR item takes one at least) while that fits `room`, else counted from its
+    /// shape. A payload that is not a field map counts nothing: it projects nothing.
+    fn cost(payload: &[u8], room: usize) -> usize {
+        let bound = payload.len().saturating_mul(ITEM_BYTES);
+        if bound <= room {
+            return bound;
+        }
+        payload_shape(payload).map_or(0, |s| {
+            (s.items as usize)
+                .saturating_mul(ITEM_BYTES)
+                .saturating_add(3 * s.string_bytes as usize)
+        })
+    }
+
+    /// Adds the Put's rows; with `project` false, every field's row is invalid (J2), its payload
+    /// too large to project within a chunk.
     fn add(
         &mut self,
         d: &Deriver,
         m: &Manifest,
         put_seq: u64,
         put: &Put,
+        project: bool,
     ) -> Result<(), DerivedError> {
         let base = *self.first_put_seq.get_or_insert(put_seq);
         let header = d.header(m, self.first_seq);
+        let mut by_field: BTreeMap<u16, Vec<ciborium::Value>> = BTreeMap::new();
+        if !project {
+            tracing::warn!(
+                put_seq,
+                bytes = put.payload.len(),
+                "a payload too large to project: its fields' rows send readers to the record"
+            );
+            for f in payload_shape(&put.payload)?.fields {
+                by_field.insert(f, Vec::new());
+            }
+        }
         // Ingest refuses a payload that is not one CBOR map keyed by field id (L9), but a Put
         // committed before it did (ds2.25) may hold one: it projects no field, and is counted.
-        let entries = match decode_payload(&put.payload) {
-            Ok(entries) => entries,
-            Err(error) => {
+        let entries = match project.then(|| decode_payload(&put.payload)) {
+            Some(Ok(entries)) => entries,
+            Some(Err(error)) => {
                 tracing::warn!(%error, put_seq, "a committed payload is not a CBOR map: no field projected");
                 d.metrics.invalid_payloads.increment(1);
                 Vec::new()
             }
+            None => Vec::new(),
         };
-        let mut by_field: BTreeMap<u16, Vec<ciborium::Value>> = BTreeMap::new();
         for (f, v) in entries {
             by_field.entry(f).or_default().push(v);
         }
@@ -2208,7 +2257,7 @@ impl Chunk {
             let before = p.heap_bytes();
             match &values[..] {
                 [v] => p.push(put_seq, v)?,
-                // A key twice in one map: no single value to project.
+                // A key twice in one map, or a payload not projected: no single value here.
                 _ => p.push_invalid(put_seq)?,
             }
             self.bytes = (self.bytes + p.heap_bytes()).saturating_sub(before);

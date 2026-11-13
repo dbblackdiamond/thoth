@@ -296,6 +296,111 @@ fn a_chunk_past_the_dead_fraction_trigger_keeps_only_live_rows_and_a_dead_one_is
     );
 }
 
+/// Field 0's payload as each Put reaches a backfill of a definition that reads only it.
+struct Field0(Arc<std::sync::Mutex<BTreeMap<u64, Vec<u8>>>>);
+
+impl SegmentIndexBuilder for Field0 {
+    fn definition_id(&self) -> u64 {
+        5
+    }
+    fn input(&self) -> thoth_engine::derived::BuildInput {
+        thoth_engine::derived::BuildInput::Field(0)
+    }
+    fn begin(
+        &self,
+        _: &thoth_engine::derived::SegmentBuild,
+    ) -> Result<
+        Box<dyn thoth_engine::derived::SegmentIndexBuild>,
+        thoth_engine::derived::IndexBuildError,
+    > {
+        Ok(Box::new(Field0(self.0.clone())))
+    }
+    fn is_stale(&self, index: Option<&thoth_engine::manifest::SegmentIndex>) -> bool {
+        index.is_none()
+    }
+}
+
+impl thoth_engine::derived::SegmentIndexBuild for Field0 {
+    fn add(
+        &mut self,
+        _: u32,
+        key: thoth_format::DocKey,
+        put: &Put,
+    ) -> Result<(), thoth_engine::derived::IndexBuildError> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(key.put_seq, put.payload.clone());
+        Ok(())
+    }
+    fn finish(
+        self: Box<Self>,
+        out: &mut thoth_engine::derived::IndexOutput<'_>,
+    ) -> Result<(), thoth_engine::derived::IndexBuildError> {
+        out.write("field0", &[])?;
+        Ok(())
+    }
+}
+
+/// J2 (thoth-ng-ds2.29): a payload whose decoding and columns would not fit a chunk gets an
+/// invalid row for every field, and a backfill reading the field is fed its record whole.
+#[test]
+fn a_payload_too_large_to_project_has_invalid_rows_and_a_backfill_reads_its_record() {
+    let mut c = derived_config(64);
+    c.projection.chunk_bytes = 2048;
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let int = |i: i64| Value::Integer(i.into());
+    let payloads = [
+        encode_payload(&[(0, int(1)), (1, Value::Text("a".into()))]),
+        // 200 one-byte items: bounded at 22 KiB decoded and projected, past the 2 KiB chunk.
+        encode_payload(&[
+            (0, Value::Array(vec![int(0); 200])),
+            (1, Value::Text("title".into())),
+        ]),
+        encode_payload(&[(0, int(3))]),
+    ];
+    let puts = (payloads.iter().enumerate())
+        .map(|(i, p)| {
+            RecordBody::Put(Put {
+                pk: format!("pk-{i}").into_bytes(),
+                vectors: vec![],
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: p.clone(),
+            })
+        })
+        .collect();
+    append(&shard, "op", puts).unwrap();
+    seal_now(&h, &shard);
+    until_idle(&mut deriver(&h, &shard, vec![]));
+    let seqs: Vec<u64> = puts_through(&shard, u64::MAX)
+        .iter()
+        .map(|(s, _)| *s)
+        .collect();
+    let (pin, files) = (shard.pin(), shard.derived_files());
+    let row = |f: u16, s: u64| {
+        let c = (pin.manifest().projections.iter())
+            .find(|c| (c.first_seq..=c.last_seq).contains(&s))
+            .unwrap();
+        format!("{:?}", files.field(c, f).unwrap().unwrap().get(s).unwrap())
+    };
+    assert_eq!(row(0, seqs[0]), "Single(Int(1))");
+    assert_eq!(row(0, seqs[1]), "Invalid");
+    assert_eq!(row(1, seqs[1]), "Invalid");
+    assert_eq!(row(0, seqs[2]), "Single(Int(3))");
+    let fed = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let steps = until_idle(&mut deriver(
+        &h,
+        &shard,
+        vec![Arc::new(Field0(fed.clone()))],
+    ));
+    assert!(steps.iter().all(|s| matches!(s, Step::Refreshed { .. })));
+    let fed = fed.lock().unwrap();
+    assert_eq!(fed[&seqs[0]], encode_payload(&[(0, int(1))]));
+    assert_eq!(fed[&seqs[1]], payloads[1], "the record, whole");
+    assert_eq!(fed[&seqs[2]], payloads[2]);
+}
+
 /// Every row of every chunk, by `(field, put_seq)`.
 fn projection_rows(shard: &Shard) -> BTreeMap<(u16, u64), String> {
     let pin = shard.pin();

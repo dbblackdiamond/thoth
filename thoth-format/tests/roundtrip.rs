@@ -366,6 +366,30 @@ proptest! {
                 "{:02x?}", candidate
             );
         }
+        // The shape counts what decoding builds: the Projection builder sizes its work by it.
+        if let Ok(fields) = decode_payload(&b) {
+            fn count(v: &ciborium::Value) -> (u64, u64) {
+                use ciborium::Value as V;
+                let sum = |vs: &mut dyn Iterator<Item = &V>| {
+                    vs.map(count).fold((1, 0), |a, c| (a.0 + c.0, a.1 + c.1))
+                };
+                match v {
+                    V::Text(t) => (1, t.len() as u64),
+                    V::Bytes(b) => (1, b.len() as u64),
+                    V::Array(vs) => sum(&mut vs.iter()),
+                    V::Map(kvs) => sum(&mut kvs.iter().flat_map(|(k, v)| [k, v])),
+                    V::Tag(_, v) => sum(&mut std::iter::once(&**v)),
+                    _ => (1, 0),
+                }
+            }
+            let (items, string_bytes) = fields.iter().map(|(_, v)| count(v)).fold(
+                (1 + fields.len() as u64, 0),
+                |a, c| (a.0 + c.0, a.1 + c.1),
+            );
+            let shape = payload_shape(&b).unwrap();
+            prop_assert_eq!(shape.fields, fields.iter().map(|(f, _)| *f).collect());
+            prop_assert_eq!((shape.items, shape.string_bytes), (items, string_bytes));
+        }
     }
 
     #[test]

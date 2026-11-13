@@ -69,7 +69,8 @@ pub enum Projected<'a> {
     Single(ProjectedValue<'a>),
     /// The field held a CBOR array: one value per element.
     Multi(Vec<ProjectedValue<'a>>),
-    /// The Projection could not represent the field (e.g. a duplicated key): read the payload.
+    /// The Projection could not represent the field (a duplicated key, or a payload too large to
+    /// project): read the payload.
     Invalid,
 }
 
