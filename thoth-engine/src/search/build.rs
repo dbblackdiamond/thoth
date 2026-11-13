@@ -893,7 +893,11 @@ impl TextBuild {
             let docs: Vec<Analysed> = chunk
                 .iter()
                 .map(|(ordinal, put)| {
-                    let values = field_values(put, field);
+                    let mut values = Vec::new();
+                    field_values(put, field, |v| {
+                        values.push(v);
+                        true
+                    });
                     let texts = values.iter().filter_map(|v| match v {
                         Value::Text(t) => Some(t.as_str()),
                         _ => None,
@@ -1159,6 +1163,46 @@ const NUMERIC_RECORD: usize = 13;
 type NumericEntry = ((u8, u64), u32);
 
 impl FilterBuild {
+    /// Adds one value: `Some(true)` an equality value, `Some(false)` a number, `None` one no
+    /// filter indexes.
+    fn add_value(&mut self, ordinal: u32, v: &Value) -> Result<Option<bool>, IndexBuildError> {
+        let Some(v) = filter_value(v) else {
+            return Ok(None);
+        };
+        let equality = match v {
+            FilterValue::Int(i) => {
+                self.seg
+                    .push(&mut self.numbers, (Number::Int(i).sort_key(), ordinal));
+                false
+            }
+            FilterValue::Float(f) => {
+                self.seg
+                    .push(&mut self.numbers, (Number::Float(f).sort_key(), ordinal));
+                false
+            }
+            ref other => {
+                let key = equality_key(other).expect("text and bools have keys");
+                let bitmap = match self.equality.entry(key) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        self.seg.held += e.key().len() as u64 + KEY_OVERHEAD;
+                        e.insert(Default::default())
+                    }
+                };
+                // A repeat of the value in this Put sets no new bit.
+                if bitmap.insert(ordinal) {
+                    self.seg.held += 4;
+                }
+                true
+            }
+        };
+        if self.seg.full() {
+            self.seg.track(self.seg.held)?;
+            self.spill()?;
+        }
+        Ok(Some(equality))
+    }
+
     fn spill(&mut self) -> Result<(), IndexBuildError> {
         let equality = std::mem::take(&mut self.equality);
         let mut numbers = std::mem::take(&mut self.numbers);
@@ -1688,41 +1732,29 @@ fn merge_numbers(
 }
 
 impl SegmentIndexBuild for FilterBuild {
+    /// Adds the Put's values one at a time as they are decoded, spilling whenever memory is
+    /// full, mid-Put too: runs merge a value's ordinals by bitmap union and numbers by
+    /// `(value, ordinal)` with repeats dropped, so a Put split across runs reads back whole
+    /// (thoth-ng-ds2.71). Each value adds at most one entry beyond half the share before the
+    /// spill, so a Put of any size makes progress within it.
     fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
         self.seg.see(ordinal)?;
-        let (mut eq, mut num) = (false, false);
-        for v in field_values(put, self.seg.common.field_id) {
-            let Some(v) = filter_value(&v) else { continue };
-            let n = match v {
-                FilterValue::Int(i) => Number::Int(i),
-                FilterValue::Float(f) => Number::Float(f),
-                ref other => {
-                    let key = equality_key(other).expect("text and bools have keys");
-                    let bitmap = match self.equality.entry(key) {
-                        Entry::Occupied(e) => {
-                            self.seg.held += 4;
-                            e.into_mut()
-                        }
-                        Entry::Vacant(e) => {
-                            self.seg.held += e.key().len() as u64 + KEY_OVERHEAD;
-                            e.insert(Default::default())
-                        }
-                    };
-                    bitmap.insert(ordinal);
-                    eq = true;
-                    continue;
-                }
-            };
-            self.seg.push(&mut self.numbers, (n.sort_key(), ordinal));
-            num = true;
+        let (mut eq, mut num, mut failed) = (false, false, None);
+        field_values(put, self.seg.common.field_id, |v| {
+            match self.add_value(ordinal, &v) {
+                Ok(Some(true)) => eq = true,
+                Ok(Some(false)) => num = true,
+                Ok(None) => {}
+                Err(e) => failed = Some(e),
+            }
+            failed.is_none()
+        });
+        if let Some(e) = failed {
+            return Err(e);
         }
         self.equality_docs += eq as u64;
         self.numeric_docs += num as u64;
-        self.seg.track(self.seg.held)?;
-        if self.seg.full() {
-            self.spill()?;
-        }
-        Ok(())
+        self.seg.track(self.seg.held)
     }
 
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
@@ -2302,6 +2334,46 @@ mod tests {
             assert!(!built[0].is_empty());
             assert_eq!(built[0], built[1], "{kind}: passes change no byte");
         }
+    }
+
+    /// A Put of more values than half the share holds spills mid-Put; its values, repeats
+    /// included, come back as one build holding it whole writes them (thoth-ng-ds2.71).
+    #[test]
+    fn a_put_split_across_spills_writes_the_files_one_run_writes() {
+        let large = || {
+            let values = (0..20_000i64).map(|i| match i % 3 {
+                0 => Value::Integer((i % 5000).into()),
+                1 => Value::Text(format!("v{}", i % 7000)),
+                _ => Value::Float((i % 4000) as f64 / 2.0),
+            });
+            put(Some(Value::Array(values.collect())))
+        };
+        // Small Puts on either side, one value of the large one among theirs.
+        let puts = || {
+            let small = |i: i64| put(Some(Value::Integer((i * 7).into())));
+            (0..50)
+                .map(small)
+                .chain([large()])
+                .chain((50..100).map(small))
+        };
+        let mut built = Vec::new();
+        for memory in [1 << 30, 64 << 10] {
+            let dir = tempfile::tempdir().unwrap();
+            let telemetry = crate::telemetry::Telemetry::new();
+            let common = telemetry.in_scope(|| small_writers(common(dir.path(), 16)));
+            let build = FilterBuilder(common).begin(&segment(memory)).unwrap();
+            run(dir.path(), build, puts()).unwrap();
+            let snap = telemetry.snapshot();
+            let runs = snap.counter(super::super::metric_names::INDEX_SPILL_RUNS, &[]);
+            assert_eq!(
+                runs.unwrap_or(0) > 4,
+                memory < 1 << 30,
+                "{memory} B: {runs:?}"
+            );
+            built.push(indexes(dir.path()));
+        }
+        assert!(!built[0].is_empty());
+        assert_eq!(built[0], built[1], "spilling mid-Put changes no byte");
     }
 
     #[test]

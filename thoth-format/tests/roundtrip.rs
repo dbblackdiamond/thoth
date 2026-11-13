@@ -373,7 +373,23 @@ proptest! {
                 let whole = decoded.as_ref().ok().map(|fs| {
                     fs.iter().filter(|(f, _)| *f == field).map(|(_, v)| v.clone()).collect::<Vec<_>>()
                 });
-                prop_assert_eq!(decode_field(&candidate, field).ok(), whole, "{:02x?}", candidate);
+                prop_assert_eq!(decode_field(&candidate, field).ok(), whole.clone(), "{:02x?}", candidate);
+                // What an index reads of it, the whole field decoded or streamed: the field's
+                // one value, or its elements if an array; none if it is twice or the payload
+                // fails.
+                let expected = match whole.as_deref() {
+                    Some([ciborium::Value::Array(items)]) => items.clone(),
+                    Some([v]) => vec![v.clone()],
+                    _ => vec![],
+                };
+                for whole_below in [0, usize::MAX] {
+                    let mut items = Vec::new();
+                    field_items(&candidate, field, whole_below, &mut |v| {
+                        items.push(v);
+                        true
+                    });
+                    prop_assert_eq!(&items, &expected, "{} {:02x?}", whole_below, candidate);
+                }
             }
         }
         // The shape counts what decoding builds: the Projection builder sizes its work by it.
@@ -398,6 +414,8 @@ proptest! {
             );
             let shape = payload_shape(&b).unwrap();
             prop_assert_eq!(shape.fields, fields.iter().map(|(f, _)| *f).collect());
+            let twice = fields.iter().filter(|(f, _)| fields.iter().filter(|(g, _)| g == f).count() > 1);
+            prop_assert_eq!(shape.duplicated, twice.map(|(f, _)| *f).collect());
             prop_assert_eq!((shape.items, shape.string_bytes), (items, string_bytes));
         }
     }
@@ -425,6 +443,19 @@ fn decode_field_returns_every_occurrence_of_its_field() {
         [V::Text("a".into()), V::Bool(true)]
     );
     assert_eq!(decode_field(&b, 3).unwrap(), []);
+    // An index reads none of a field twice, decided before any item, streamed or not; the
+    // field beside it is read.
+    assert_eq!(payload_shape(&b).unwrap().duplicated, [1].into());
+    for whole_below in [0, usize::MAX] {
+        let mut items = Vec::new();
+        for field in [1, 2] {
+            field_items(&b, field, whole_below, &mut |v| {
+                items.push(v);
+                true
+            });
+        }
+        assert_eq!(items, [V::Integer(7.into())]);
+    }
     // {2(h'0001'): 5}: a tag-2 bignum key.
     let bignum = [0xa1, 0xc2, 0x42, 0x00, 0x01, 0x05];
     assert_eq!(decode_field(&bignum, 1).unwrap(), [V::Integer(5.into())]);
@@ -465,4 +496,24 @@ fn peek_frame_head_reads_a_large_frame_from_its_first_bytes() {
     let mut short = frame.clone();
     short[..4].copy_from_slice(&20u32.to_le_bytes());
     assert!(peek_frame_head(&short).is_none());
+}
+
+/// A caller that stops gets no further item, and the stop is no failure.
+#[test]
+fn field_items_stop_when_the_caller_does() {
+    use ciborium::Value as V;
+    let map = V::Map(vec![(
+        V::Integer(0.into()),
+        V::Array((0..5).map(|i| V::Integer(i.into())).collect()),
+    )]);
+    let mut b = Vec::new();
+    ciborium::into_writer(&map, &mut b).unwrap();
+    for whole_below in [0, usize::MAX] {
+        let mut items = Vec::new();
+        field_items(&b, 0, whole_below, &mut |v| {
+            items.push(v);
+            items.len() < 2
+        });
+        assert_eq!(items, [V::Integer(0.into()), V::Integer(1.into())]);
+    }
 }

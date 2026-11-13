@@ -47,7 +47,8 @@ pub use pack::{
     BlockDirectory, BlockHeader, DirEntry, FrameSlot, SealFooter, FRAMES_LAYOUT, NO_PUT_SEQ,
 };
 pub use payload::{
-    decode_field, decode_payload, encode_payload, payload_shape, validate_payload, PayloadShape,
+    decode_field, decode_payload, encode_payload, field_items, payload_shape, validate_payload,
+    PayloadShape,
 };
 pub use positioned::RowError;
 pub use postings::{
