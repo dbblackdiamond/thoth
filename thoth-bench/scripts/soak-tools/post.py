@@ -1,14 +1,14 @@
 """python3 -I post.py RUN_DIR...: ja6o P1, the ticks around each tier-3 publish. Windows (tick = the
-interval since the previous row, as hm.py): gate (15M <= docs < end of ingest), linger-pre (lingering
+interval since the previous row, as hm.py): gate (.75 n <= docs < end of ingest, the soak's), linger-pre (lingering
 ticks before the first tier-3 publish), post60 (ticks overlapping [publish, publish + 60 s], lingering
 or not: hm.py's post-tier-3 60 s), linger-after (lingering ticks past publish + 60 s). Per window:
 per-tick p50/p99 medians t/v/h, hybrid p99 p90/max, % h>250/h>300, ticks any p99>500, a bound on the
 pooled hybrid p99 (per-tick p99 of ~10 searches is the tick's max, so the k-th largest tick max is a
-lower bound for the pooled p99's rank k; the max an upper bound), cold-read columns, 1 s iostat dm-0
+lower bound for the pooled p99's rank k; the max an upper bound), cold-read columns, 1 s iostat of DATA's disk (hm.disk)
 and sys1 PSI/vmstat. Then post60 tick by tick."""
 import bisect, csv, math, os, re, statistics as st, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.argv, _a = sys.argv[:1], sys.argv; from hm import op, iostat, utc, ANSI, f, pct; sys.argv = _a
+sys.argv, _a = sys.argv[:1], sys.argv; from hm import op, iostat, disk, utc, ANSI, f, pct; sys.argv = _a
 P99 = ("search_text_p99_s", "search_vector_p99_s", "search_hybrid_p99_s")
 P50 = ("search_text_p50_s", "search_vector_p50_s", "search_hybrid_p50_s")
 COLD = ("cache_block_cache_misses_per_s", "cache_block_dir_cache_misses_per_s", "cache_ann_cache_misses_per_s",
@@ -37,13 +37,13 @@ def report(d):
     # Not the row after the final pass (its tick spans minutes and holds no closed-loop searches).
     post = lambda t: t[1] - t[0] < 5 and any(t[1] >= p and t[0] <= p + 60 for p in t3)
     first = min(t3) if t3 else math.inf
-    wins = [("gate 15M-end", [t for t in searching if 15e6 <= float(t[2]["docs_acked"]) < n]),
-            ("ingest excl post60", [t for t in searching if 15e6 <= float(t[2]["docs_acked"]) < n and not post(t)]),
+    wins = [("gate %gM-end" % (.75 * n / 1e6), [t for t in searching if .75 * n <= float(t[2]["docs_acked"]) < n]),
+            ("ingest excl post60", [t for t in searching if .75 * n <= float(t[2]["docs_acked"]) < n and not post(t)]),
             ("linger-pre", [t for t in ling if t[1] < first]),
             ("post60", [t for t in searching if post(t)]),
             ("linger-after", [t for t in ling if t3 and t[0] > max(t3) + 60]),
             ("linger all", [t for t in ling if t in searching])]
-    io1 = iostat(op(os.path.join(d, "iostat1.log"))) if op(os.path.join(d, "iostat1.log")) else []
+    io1 = iostat(op(os.path.join(d, "iostat1.log")), disk(d)) if op(os.path.join(d, "iostat1.log")) else []
     io_t = [t for t, v in io1]
     sr = [r for r in csv.DictReader(op(os.path.join(d, "sys1.csv")))] if op(os.path.join(d, "sys1.csv")) else []
     sr = [r for r in sr if f(r, "epoch") and f(r, "psi_io_some_us") is not None]
@@ -63,8 +63,8 @@ def report(d):
         iv = [v for t, v in io1 if a <= t <= b + 1]
         if iv:
             m = lambda x: st.median(v[x] for v in iv)
-            print("      iostat1 dm-0 n %d: r/s med %.0f max %.0f, rMB/s med %.1f max %.1f, r_await med %.2f p90 %.2f max %.1f ms, w/s med %.0f, wMB/s med %.1f, w_await med %.2f max %.1f, aqu max %.1f, util med %.0f%% max %.0f%%" % (
-                len(iv), m("r/s"), max(v["r/s"] for v in iv), m("rMB/s"), max(v["rMB/s"] for v in iv), m("r_await"), pct([v["r_await"] for v in iv], .9), max(v["r_await"] for v in iv),
+            print("      iostat1 %s n %d: r/s med %.0f max %.0f, rMB/s med %.1f max %.1f, r_await med %.2f p90 %.2f max %.1f ms, w/s med %.0f, wMB/s med %.1f, w_await med %.2f max %.1f, aqu max %.1f, util med %.0f%% max %.0f%%" % (
+                disk(d), len(iv), m("r/s"), max(v["r/s"] for v in iv), m("rMB/s"), max(v["rMB/s"] for v in iv), m("r_await"), pct([v["r_await"] for v in iv], .9), max(v["r_await"] for v in iv),
                 m("w/s"), m("wMB/s"), m("w_await"), max(v["w_await"] for v in iv), max(v["aqu-sz"] for v in iv), m("%util"), max(v["%util"] for v in iv)))
         ss = [r for r in sr if a - 1 <= f(r, "epoch") <= b + 1]
         if len(ss) > 2:

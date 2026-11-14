@@ -1,12 +1,12 @@
 """python3 -I nmx5x.py BASE_DIRS(comma) RUN_DIRS(comma) ALL_DIRS...: exclusion cache (cache_query) misses/s and
-hit ratio per-tick median 15M-end per dir; then pooled RUN vs pooled BASE per-tick Mann-Whitney z (as a20.py)."""
+hit ratio per-tick median over the gate window (.75 n <= docs < end) per dir; then pooled RUN vs pooled BASE per-tick Mann-Whitney z (as a20.py)."""
 import csv, math, os, statistics as st, sys
 K = ["search_text_p50_s", "search_vector_p50_s", "search_hybrid_p50_s", "search_text_p99_s", "search_vector_p99_s",
      "search_hybrid_p99_s", "get_p99_s", "cpu_searcher_cores", "cache_query_misses_per_s"]
 def win(d):
     rows = list(csv.DictReader(open(os.path.join(d, "soak.csv"))))
     n = max(float(r["docs_acked"]) for r in rows)
-    return [r for r in rows if 15e6 <= float(r["docs_acked"]) < n]
+    return [r for r in rows if .75 * n <= float(r["docs_acked"]) < n]
 def vals(rs, k, pos=True):
     out = []
     for r in rs:

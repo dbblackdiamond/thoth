@@ -3,15 +3,16 @@
 # budget, one Shard, linger 15m, plus the samplers the plexsrv runs had: perf of the gate window
 # (30 s at 7/8 of the docs), open fds and threads every 10 s, and from the gate window's start
 # (3/4 of the docs) to the end iostat every 1 s (iostat1.log) and a 1 s /proc sampler (sys1.csv:
-# vmstat, PSI totals, meminfo). Records machine.txt, env.txt, ulimit.txt; leaves RESULTS.tgz;
+# vmstat, PSI totals, meminfo). Records machine.txt, env.txt, ulimit.txt, disk.txt (DATA's disk as
+# iostat names it, for soak-tools/); leaves RESULTS.tgz;
 # deletes DATA. Then prints gw.py and post.py (soak-tools/) on RESULTS, run read-only from /.
 #
 # Usage, from anywhere in a clone: thoth-bench/scripts/baseline.sh DOCS RESULTS DATA
 #   DOCS: 10M, 20M, 40M or a plain count. RESULTS: new dir for the results. DATA: the data dir,
 #   missing or empty, on the disk to measure (not tmpfs).
-# Refuses to run when the open-file limit is under 20,000 (the Engine does not raise it) or DATA's
-# disk has less than 8 KB free per doc. Run one at a time, e.g.:
-#   flock -x /tmp/thoth-bench.lock bash -lc 'ulimit -n "$(ulimit -Hn)"; thoth-bench/scripts/baseline.sh 40M ~/r/x /mnt/d/x'
+# Raises the soft open-file limit to the hard one (the Engine does not raise it) and refuses to run
+# when that is under 20,000 or DATA's disk has less than 8 KB free per doc. Run one at a time, e.g.:
+#   flock -x /tmp/thoth-bench.lock thoth-bench/scripts/baseline.sh 40M ~/r/x /mnt/d/x
 # Host setup (packages, Rust, perf permission): baseline-setup.sh.
 set -u
 docs=${1:?usage: baseline.sh DOCS RESULTS DATA}
@@ -19,9 +20,10 @@ case $docs in *M) docs=$((${docs%M} * 1000000)) ;; esac
 [[ $docs =~ ^[1-9][0-9]*$ ]] || { echo "DOCS must be a count or NM, got $1" >&2; exit 2; }
 out=${2:?usage: baseline.sh DOCS RESULTS DATA}
 data=${3:?usage: baseline.sh DOCS RESULTS DATA}
+ulimit -n "$(ulimit -Hn)"
 nofile=$(ulimit -n)
 if [ "$nofile" != unlimited ] && [ "$nofile" -lt 20000 ]; then
-  echo "open-file limit $nofile < 20000: raise it (ulimit -n) before running" >&2
+  echo "open-file hard limit $nofile < 20000: raise it (limits.conf / systemd LimitNOFILE) before running" >&2
   exit 2
 fi
 [ -e "$out" ] && { echo "RESULTS $out exists" >&2; exit 2; }
@@ -41,6 +43,9 @@ repo=$(pwd)
 
 config=thoth-bench/config/default.yaml
 echo "$nofile" >"$out/ulimit.txt"
+# The whole disk (iostat shows no partitions) or the dm device under DATA; soak-tools/hm.py disk().
+src=$(findmnt -no SOURCE --target "$data")
+lsblk -ndo TYPE,KNAME,PKNAME "${src%%[*}" | awk '{print ($1 == "part" ? $3 : $2)}' >"$out/disk.txt"
 env | grep '^THOTH_' >"$out/env.txt"
 cp "$config" "$out/engine-config.yaml"
 echo 'linger: 15m' >"$out/linger.yaml"

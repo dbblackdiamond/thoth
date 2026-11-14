@@ -13,7 +13,7 @@ for d in sys.argv[1:]:
     m = [((ts(x.group(1)) - t0).total_seconds() - float(x.group(2)), (ts(x.group(1)) - t0).total_seconds())
          for x in re.finditer(r"^(\S+) .*merged Segments .*tier=3.* seconds=([\d.]+)", log, re.M)]
     inm = lambda r: any(a <= float(r["elapsed_s"]) <= b for a, b in m)
-    w = [i for i, r in enumerate(rows) if 15e6 <= float(r["docs_acked"]) < n]
+    w = [i for i, r in enumerate(rows) if .75 * n <= float(r["docs_acked"]) < n]
     h = lambda i: float(rows[i]["search_hybrid_p99_s"] or 0)
     out = "%-22s window %d: near-drop %.0f%% in-tier3 %.0f%%" % (os.path.basename(d.rstrip("/"))[19:], len(w), 100 * sum(i in near for i in w) / len(w), 100 * sum(inm(rows[i]) for i in w) / len(w))
     for t in (.25, .3):

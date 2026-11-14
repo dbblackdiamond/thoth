@@ -1,5 +1,5 @@
 """python3 -I flt.py BASE_DIRS(comma) BASE2_DIRS(comma) RUN_DIR: ds2.68 check, filtered-search p99 per tick
-(search_filter_p99_s, 15M <= docs < end of ingest): medians and Mann-Whitney z of RUN vs each pooled base."""
+(search_filter_p99_s, .75 n <= docs < end of ingest, the soak's gate window): medians and Mann-Whitney z of RUN vs each pooled base."""
 import csv, math, os, statistics as st, sys
 def mw(a, b):
     allv = sorted([(v, 0) for v in a] + [(v, 1) for v in b]); rk, i = {}, 0
@@ -12,7 +12,7 @@ def mw(a, b):
     return (rb - n2 * (n2 + 1) / 2 - n1 * n2 / 2) / math.sqrt(n1 * n2 * (n1 + n2 + 1) / 12)
 def w(d):
     rows = list(csv.DictReader(open(os.path.join(d, "soak.csv")))); n = max(float(r["docs_acked"]) for r in rows)
-    v = [float(r["search_filter_p99_s"]) for r in rows if 15e6 <= float(r["docs_acked"]) < n and float(r["search_filter_p99_s"] or 0) > 0]
+    v = [float(r["search_filter_p99_s"]) for r in rows if .75 * n <= float(r["docs_acked"]) < n and float(r["search_filter_p99_s"] or 0) > 0]
     print("%-40s filter p99 per-tick med %.1f p90 %.1f max %.1f ms, n %d" % (os.path.basename(d.rstrip("/")), 1e3 * st.median(v), 1e3 * sorted(v)[int(.9 * len(v))], 1e3 * max(v), len(v)))
     return v
 B1 = [x for d in sys.argv[1].split(",") for x in w(d)]
