@@ -1,5 +1,5 @@
-"""python3 -I hm.py RUN_DIR...: hmyj write-burst report over the gate window (15M <= docs < end).
-Ticks: share hybrid p99 > 250/300 ms, any t/v/h p99 > 500 ms. Write bursts = dm-0 intervals with
+"""python3 -I hm.py RUN_DIR...: hmyj write-burst report over the soak's gate window (.75 n <= docs < end).
+Ticks: share hybrid p99 > 250/300 ms, any t/v/h p99 > 500 ms. Write bursts = DATA's disk (disk()) intervals with
 w_await > 10 ms, from iostat.log (5 s, every run) and iostat1.log(.gz) (1 s, hmyj runs): interval
 share, P(hybrid p99 > 300) for ticks overlapping a burst vs the rest, >500 ticks inside bursts, bursts
 within +-3 s of a merge end. sys1.csv(.gz): peak Dirty/Writeback, PSI %, allocstall/pgscan_direct in
@@ -13,8 +13,11 @@ def f(r, k):
     try: return float(r[k])
     except (KeyError, ValueError, TypeError): return None
 def utc(s): return dt.datetime.fromisoformat(s[:26]).replace(tzinfo=dt.timezone.utc).timestamp()
-def iostat(fh, dev="dm-0"):
-    out, t, hdr = [], None, None
+def disk(d):  # baseline.sh records the disk under DATA; older plexsrv runs: its LVM volume dm-0
+    p = os.path.join(d, "disk.txt")
+    return open(p).read().strip() if os.path.exists(p) else "dm-0"
+def iostat(fh, dev):
+    out, t, hdr = {}, None, None
     for line in fh:
         s = line.strip()
         if re.match(r"^\d\d/\d\d/\d{4} ", s):  # local time, plexsrv CST = UTC-6
@@ -22,9 +25,12 @@ def iostat(fh, dev="dm-0"):
         elif re.match(r"^\d{4}-\d\d-\d\dT", s):
             t = dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z").timestamp()
         elif s.startswith("Device"): hdr = s.split()
-        elif hdr and t and s.startswith(dev + " "):
-            out.append((t, dict(zip(hdr[1:], map(float, s.split()[1:])))))
-    return out[1:]  # first report is since boot
+        elif hdr and t and s:
+            out.setdefault(s.split()[0], []).append((t, dict(zip(hdr[1:], map(float, s.split()[1:])))))
+    if out and dev not in out:
+        busy = max(out, key=lambda k: sum(v["r/s"] + v["w/s"] for _, v in out[k]))
+        print("iostat: no %s rows, using the busiest device %s" % (dev, busy), file=sys.stderr); dev = busy
+    return out.get(dev, [])[1:]  # first report is since boot
 def pct(xs, q): xs = sorted(xs); return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else float("nan")
 def mean(xs): return sum(xs) / len(xs) if xs else float("nan")
 def report(d):
@@ -36,7 +42,7 @@ def report(d):
     ticks, prev = [], 0.0
     for r in rows:
         e = float(r["elapsed_s"])
-        if 15e6 <= float(r["docs_acked"]) < n:
+        if .75 * n <= float(r["docs_acked"]) < n:
             h = f(r, "search_hybrid_p99_s") or 0
             m = max(f(r, k) or 0 for k in ("search_text_p99_s", "search_vector_p99_s", "search_hybrid_p99_s"))
             ticks.append((t0 + prev, t0 + e, h, m))
@@ -46,7 +52,7 @@ def report(d):
     for m in re.finditer(r"^(\S+) .*merged Segments .*tier=(\d+).*doc_keys=(\d+).* seconds=([\d.]+)", log, re.M):
         merges.append((utc(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4))))
     ds = re.search(r"\((\d+) docs/s\)", log)
-    hg = re.search(r"search hybrid p99 ([\d.]+) s over docs 15000000", log)
+    hg = re.search(r"search hybrid p99 ([\d.]+) s over docs \d+-", log)
     gates = re.findall(r"^soak gate: (.*): (ok|FAIL)", log, re.M)
     print("== %s  docs/s %s  hybrid gate %s ms  gates FAIL: %s" % (name, ds.group(1) if ds else "-", "%.1f" % (float(hg.group(1)) * 1e3) if hg else "-",
           sorted({g.split(" over")[0] for g, s in gates if s == "FAIL"}) or "none"))
@@ -61,7 +67,7 @@ def report(d):
     for fn, iv in (("iostat.log", 5), ("iostat1.log", 1)):
         fh = op(os.path.join(d, fn))
         if not fh: continue
-        io_ = [(t, v) for t, v in iostat(fh) if w0 <= t <= w1 + iv]
+        io_ = [(t, v) for t, v in iostat(fh, disk(d)) if w0 <= t <= w1 + iv]
         if not io_: continue
         bur = [t for t, v in io_ if v["w_await"] > 10]
         bs = sorted(bur)

@@ -1,4 +1,4 @@
-"""Usage: python3 -I a20.py BASE_DIRS(comma) RUN_DIR...: 20M 1-Shard soak report. Gate window 15M <= docs < end
+"""Usage: python3 -I a20.py BASE_DIRS(comma) RUN_DIR...: 20M 1-Shard soak report. Gate window .75 n <= docs < end (as the soak)
 (ingest). Per run: docs/s, all gate lines, per-tick medians, heap beyond pools, fds, big merges and
 per-tick p50 inside/outside them; then pooled base vs each run with a Mann-Whitney z."""
 import csv, datetime, math, os, re, statistics as st, sys
@@ -27,7 +27,7 @@ def ts(line):
 def report(d):
     rows = list(csv.DictReader(open(os.path.join(d, "soak.csv"))))
     n = max(float(r["docs_acked"]) for r in rows)
-    w = [r for r in rows if 15e6 <= float(r["docs_acked"]) < n]
+    w = [r for r in rows if .75 * n <= float(r["docs_acked"]) < n]
     log = ANSI.sub("", open(os.path.join(d, "soak.log"), errors="replace").read())
     ds = re.search(r"\((\d+) docs/s\)", log)
     gates = re.findall(r"^soak gate: (.*): (ok|FAIL)", log, re.M)
@@ -38,7 +38,7 @@ def report(d):
         if any(x in g for x in ("search", "get p99", "engine resident", "unaccounted", "grew", "stall", "recall")):
             print("   gate: %s: %s" % (g, s))
     med = lambda k, s=1e3: st.median(vals(w, k)) * s if vals(w, k) else float("nan")
-    print("   per-tick med 15M-end p50 t/v/h %.2f/%.2f/%.2f  p99 t/v/h %.1f/%.1f/%.1f  get p99 %.3f ms | searcher cores %.2f | read/search %.1f MB | Pack opens/s mean(all) %.0f med(win) %.0f | ticks %d" % (
+    print("   per-tick med %gM-end p50 t/v/h %.2f/%.2f/%.2f  p99 t/v/h %.1f/%.1f/%.1f  get p99 %.3f ms | searcher cores %.2f | read/search %.1f MB | Pack opens/s mean(all) %.0f med(win) %.0f | ticks %d" % (.75 * n / 1e6,
         *(med(k) for k in K[:7]), med(K[7], 1), med(K[8], 1e-6),
         st.mean(vals(rows, K[9])) if vals(rows, K[9]) else float("nan"), med(K[9], 1), len(w)))
     for k in K[3:6]:
@@ -51,7 +51,7 @@ def report(d):
     pk = [k for k in rows[0] if k.startswith("pool_") and k.endswith("_bytes") and not k.endswith("_budget_bytes")]
     base = next((f(r, "heap_in_use_bytes") for r in rows if r["tick"] == "0"), None) or 0
     hb = [(f(r, "heap_in_use_bytes") - (f(r, "harness_bytes") or 0) - sum(f(r, k) or 0 for k in pk) - base, r) for r in rows[1:] if f(r, "heap_in_use_bytes")]
-    hw = [h for h, r in hb if 15e6 <= float(r["docs_acked"]) < n]
+    hw = [h for h, r in hb if .75 * n <= float(r["docs_acked"]) < n]
     if hb:
         mx = max(hb, key=lambda x: x[0])
         print("   heap beyond pools (tick-0 baseline %.0f MB subtracted): run max %.0f MB at %.1fM docs, window med %.0f max %.0f MB, last %.0f MB" % (
