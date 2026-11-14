@@ -3,7 +3,7 @@
 //! blocks needs one block read, not a maximal record (thoth-ng-ds2.13).
 mod common;
 use common::*;
-use thoth_engine::config::{EngineConfig, Pool, BLOCK_READ_BYTES};
+use thoth_engine::config::{EngineConfig, Pool, BLOCK_READ_BYTES, HELD_RECORD_BYTES};
 use thoth_engine::log::{metric_names, CompactionOutcome, CompactionReport, LogError, Shard};
 use thoth_engine::telemetry::{MetricsSnapshot, Telemetry};
 use thoth_format::limits::{BLOCK_TARGET_MAX_BYTES, MAX_BATCH_BYTES, MAX_RECORD_BYTES};
@@ -15,6 +15,8 @@ fn floor_config() -> EngineConfig {
     c.memory.ingest_bytes = MAX_BATCH_BYTES as u64;
     c.memory.block_cache_bytes = BLOCK_READ_BYTES;
     c.memory.index_build_worker_bytes = BLOCK_READ_BYTES;
+    // The pool holds a share beside an oversized record a build holds (ds2.70).
+    c.memory.index_build_workers = 1 + HELD_RECORD_BYTES.div_ceil(BLOCK_READ_BYTES) as u32;
     c.projection.chunk_bytes = BLOCK_READ_BYTES / 2;
     c.memory.compaction_bytes = c.compaction_floor_bytes();
     c.validate().unwrap();

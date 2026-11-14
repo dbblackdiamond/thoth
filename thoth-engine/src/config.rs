@@ -13,6 +13,11 @@ const GIB: u64 = 1024 * MIB;
 /// (F11). The floor of every pool that reads blocks.
 pub const BLOCK_READ_BYTES: u64 = 2 * limits::BLOCK_TARGET_MAX_BYTES as u64;
 
+/// Most bytes one oversized record's read holds: its block, one raw frame (F11), header
+/// included. A derived build reserves them from the index-build pool beside its worker share
+/// while it holds the record, so the pool must hold a share plus this (thoth-ng-ds2.70).
+pub const HELD_RECORD_BYTES: u64 = (limits::FRAME_HEADER_BYTES + limits::MAX_FRAME_BYTES) as u64;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("config does not parse: {0}")]
@@ -1023,6 +1028,21 @@ impl EngineConfig {
                 format!("must hold the Pack builder's buffers (if any) and one block read: {floor} bytes")
             })?;
         }
+        // A build waits for an oversized record's bytes with nothing held only beside its share
+        // (INVARIANTS B2): the pool must fit both, or that wait never ends.
+        require(
+            Pool::IndexBuild.budget_bytes(self)
+                >= mem
+                    .index_build_worker_bytes
+                    .saturating_add(HELD_RECORD_BYTES),
+            "memory.index_build_workers",
+            || {
+                format!(
+                    "the pool (memory.index_build_worker_bytes x memory.index_build_workers) \
+                     must hold a worker share plus one oversized record of {HELD_RECORD_BYTES} bytes"
+                )
+            },
+        )?;
         let proj = &self.projection;
         positive(proj.chunk_bytes, "projection.chunk_bytes")?;
         positive(
