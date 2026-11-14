@@ -27,6 +27,7 @@
 mod files;
 mod index;
 mod metrics;
+mod warm;
 
 pub use files::{DerivedFiles, RowsetReader};
 pub use index::{
@@ -1698,6 +1699,14 @@ impl Deriver {
             self.files.fs.crash_point("segment.indexes_synced")?;
         }
         staging.commit()?;
+        // Searches switch to the Segment at its publish: warm what they read first (g9mq).
+        let warming = std::time::Instant::now();
+        let rels: Vec<String> = std::iter::once(rowset_path(id))
+            .chain(indexes.iter().flat_map(|i| i.files.iter().cloned()))
+            .collect();
+        let until = warming + warm::WARM_LIMIT;
+        let warmed = warm::warm(&*self.files.fs, &self.files.root, &rels, until);
+        let warm_seconds = warming.elapsed().as_secs_f64();
         shared.publish(ManifestDelta {
             remove_segments: inputs.iter().map(|s| s.segment_id).collect(),
             add_rowsets: vec![RowsetInfo {
@@ -1727,6 +1736,9 @@ impl Deriver {
             doc_keys,
             dropped,
             seconds = started.elapsed().as_secs_f64(),
+            warm_bytes = warmed.bytes,
+            warm_seconds,
+            warm_done = warmed.done,
             "merged Segments"
         );
         Ok(Step::Merged {
