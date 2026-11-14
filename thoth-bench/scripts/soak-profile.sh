@@ -11,7 +11,8 @@
 # EXTRA.yaml's lines are added to the workload config (e.g. thoth-bench/config/soak-no-reads.yaml).
 # KEEP_DATA=1 keeps OUT/data (out of the tarball), e.g. to reopen it; delete it afterwards.
 # CONFIG=path overrides the engine config (default thoth-bench/config/default.yaml; at 1M DOCS
-# use thoth-bench/config/soak-1m.yaml).
+# use thoth-bench/config/soak-1m.yaml). DATA=path puts the data dir there instead of OUT/data; it
+# is emptied first and deleted at the end (unless KEEP_DATA=1).
 # OUT must be on the disk to measure (not tmpfs). perf needs kernel.perf_event_paranoid <= 1.
 set -uo pipefail
 out=${1:?usage: soak-profile.sh OUT [DOCS] [EXTRA.yaml]}
@@ -20,6 +21,7 @@ extra=${3:-}
 config=${CONFIG:-thoth-bench/config/default.yaml}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+data=${DATA:-$out/data}
 printf 'docs: %s\nsettle_timeout: 2h\n' "$docs" >"$out/soak.yaml"
 if [ -n "$extra" ]; then cat "$extra" >>"$out/soak.yaml" || exit 1; fi
 
@@ -46,11 +48,11 @@ rustflags="-C force-frame-pointers=yes"
 RUSTFLAGS=$rustflags CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
   cargo build --release -p thoth-bench || exit 1
 
-rm -rf "$out/data"
+rm -rf "$data"
 iostat -dxmt 5 >"$out/iostat.log" 2>&1 &
 iostat=$!
 ./target/release/thoth-bench --config "$config" --workload soak \
-  --workload-config "$out/soak.yaml" --data-dir "$out/data" \
+  --workload-config "$out/soak.yaml" --data-dir "$data" \
   --csv "$out/soak.csv" --plot "$out/soak.svg" 2>"$out/soak.log" &
 bench=$!
 
@@ -61,6 +63,7 @@ bench=$!
 # and logs each try, perf's exit code and its stderr to perf-NAME.log.
 profile() {
   local name=$1 at=$2 try st rc
+  command -v perf >/dev/null || return
   until tail -1 "$out/soak.csv" 2>/dev/null | awk -F, -v at="$at" '$3 + 0 >= at {f = 1} END {exit !f}'; do
     kill -0 "$bench" 2>/dev/null || return
     sleep 5
@@ -106,7 +109,7 @@ footprint() {
   echo "elapsed_s,docs_acked,kind,files,bytes,alloc_bytes"
   while kill -0 "$bench" 2>/dev/null; do
     at=$((SECONDS - t0)),$(tail -1 "$out/soak.csv" 2>/dev/null | cut -d, -f3)
-    find "$out/data" -type f -printf '%s %b %P\n' 2>/dev/null | awk -v at="${at:-,}" '
+    find "$data" -type f -printf '%s %b %P\n' 2>/dev/null | awk -v at="${at:-,}" '
       { p = $3; n = p; sub(/.*\//, "", n); s = n; sub(/\.tmp$/, "", s); e = s; sub(/.*[.-]/, "", e)
         if (n ~ /-ivf-spill\.tmp$/) k = "ivf_spill"; else if (n ~ /-spill\.tmp$/) k = "text_spill"
         else if (p ~ /^directories\//) k = n ~ /\.jnl$/ ? "fjall_journal" : p ~ /\/tables\// ? "fjall_tables" : "fjall_other"
@@ -137,7 +140,7 @@ for f in "$out"/perf-*.data; do
   [ -e "$f" ] && perf script -i "$f" 2>/dev/null | gzip >"${f%.data}.txt.gz"
 done
 gzip -f "$out"/states-*.txt 2>/dev/null
-[ -n "${KEEP_DATA:-}" ] || rm -rf "$out/data"
+[ -n "${KEEP_DATA:-}" ] || rm -rf "$data"
 tar czf "$out.tgz" --exclude='*.data' --exclude="$(basename "$out")/data" -C "$(dirname "$out")" "$(basename "$out")"
 echo "$(date '+%F %T') exit=$status: $out.tgz"
 tail -2 "$out/soak.log"
