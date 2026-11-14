@@ -491,6 +491,18 @@ pub(crate) fn read_pack_while(
     path: &Path,
     mut visit: impl FnMut(&LogRecord) -> bool,
 ) -> Result<(), LogError> {
+    read_pack_holding(fs, path, |_| Some(()), |r, _| visit(&r))
+}
+
+/// [`read_pack_while`], handing `visit` each record by value. Before an oversized block (F11)
+/// is read, `hold` is asked with the bytes its read takes, and what it returns goes to `visit`
+/// with the block's record; `None` stops the read there, the block unread.
+pub(crate) fn read_pack_holding<H>(
+    fs: &dyn Fs,
+    path: &Path,
+    mut hold: impl FnMut(u64) -> Option<H>,
+    mut visit: impl FnMut(LogRecord, Option<H>) -> bool,
+) -> Result<(), LogError> {
     let mut blocks = PackBlocks::open(fs, path)?;
     let mut more = true;
     let mut records = 0u64;
@@ -507,6 +519,14 @@ pub(crate) fn read_pack_while(
             break;
         };
         let pos = blocks.pos;
+        let held = if block.is_oversized() {
+            let Some(h) = hold(PackBlocks::read_bytes(&block)) else {
+                return Ok(());
+            };
+            Some(h)
+        } else {
+            None
+        };
         let raw = blocks.read(&block)?;
         // An oversized block is one raw frame (F11): its Put takes the read buffer over, so the
         // record is held once, not as the block and its decoding (thoth-ng-ds2.69).
@@ -516,7 +536,7 @@ pub(crate) fn read_pack_while(
                 return Err(corrupt(path, pos, error));
             };
             records += 1;
-            more = more && visit(&record);
+            more = more && visit(record, held);
             if !more {
                 return Ok(());
             }
@@ -533,7 +553,7 @@ pub(crate) fn read_pack_while(
                 ));
             };
             records += 1;
-            more = more && visit(&record);
+            more = more && visit(record, None);
             at += len;
         }
         if !more {

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::config::Pool;
 use thoth_engine::derived::{
-    metric_names, BuildInput, Deriver, IndexBuildError, IndexBuildPool, IndexOutput, SegmentBuild,
-    SegmentIndexBuild, SegmentIndexBuilder, Step,
+    metric_names, BuildInput, Deriver, IndexBuildError, IndexBuildPool, IndexOutput, Reservation,
+    SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder, Step,
 };
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{LogError, Shard};
@@ -2771,16 +2771,25 @@ fn a_lagging_step_gives_a_share_back_between_packs_to_a_queued_training() {
 /// A Shard whose one Segment holds 1,200 vectors and lists of v1, then a v2 installed, so the
 /// next step refreshes it in batches of about 255 vectors (an eighth of an 8 MiB share), on
 /// `cores` indexing cores and 4 worker shares, the Deriver on the Engine's pool. Its builder
-/// holds the refresh at each Put of `at` once armed ([`Held`]).
+/// holds the refresh at each Put of `at` once armed ([`Held`]). The pool has 10 shares, so it
+/// holds one beside an oversized record (ds2.70); the last item holds 6 of them.
 fn refresh_ready(
     cores: u32,
     at: &[u32],
-) -> (Harness, Telemetry, Shard, VectorIndex, Arc<Held>, Deriver) {
+) -> (
+    Harness,
+    Telemetry,
+    Shard,
+    VectorIndex,
+    Arc<Held>,
+    Deriver,
+    Reservation,
+) {
     let mut c = vector_config(64, 8, 8);
     c.log.seal_size_bytes = 8 << 20;
     c.compaction.small_pack_max_bytes = c.log.seal_size_bytes;
     c.memory.index_build_worker_bytes = 8 << 20;
-    c.memory.index_build_workers = 4;
+    c.memory.index_build_workers = 10;
     c.memory.engine_budget_bytes = 2 << 30;
     c.cpu.max_indexing_cores = cores;
     c.vector.training_sample_vectors = 256;
@@ -2789,6 +2798,7 @@ fn refresh_ready(
     let h = harness_with(c);
     let telemetry = Telemetry::new();
     let shard = telemetry.in_scope(|| h.open_real());
+    let spare = (shard.index_build_pool().try_reserve(6 * (8 << 20))).unwrap();
     let docs: Vec<(String, Vec<f32>)> = clustered(&mut Rng(7), 1200, 8, 0.4)
         .into_iter()
         .enumerate()
@@ -2807,7 +2817,7 @@ fn refresh_ready(
     assert_lists_of(&shard, 1);
     assert_eq!(train_and_install(&h, &shard, &index), 2);
     held.armed.store(true, std::sync::atomic::Ordering::Relaxed);
-    (h, telemetry, shard, index, held, d)
+    (h, telemetry, shard, index, held, d, spare)
 }
 
 /// The vector index's builder, whose builds tell `entered` and wait for `release` at each
@@ -2936,9 +2946,10 @@ fn index_bytes(h: &Harness, shard: &Shard) -> Vec<Vec<u8>> {
 /// builds' threads held, and rebuilt a 2.5M-key Segment on one thread in 240 s (thoth-ng-r10).
 #[test]
 fn a_refresh_places_on_held_cores_and_shares_and_gives_them_to_a_queued_training() {
-    let (h, telemetry, shard, index, held, mut d) = refresh_ready(4, &[300, 600]);
+    let (h, telemetry, shard, index, held, mut d, spare) = refresh_ready(4, &[300, 600]);
     let pool = shard.index_build_pool();
     let share = h.config.memory.index_build_worker_bytes;
+    let spare_bytes = 6 * share;
     std::thread::scope(|s| {
         let step = s.spawn(|| d.step());
         let _go = Go(&held);
@@ -2946,11 +2957,11 @@ fn a_refresh_places_on_held_cores_and_shares_and_gives_them_to_a_queued_training
         // with a core and what its run holds from the pool.
         held.entered();
         assert_eq!(indexing_cores(&telemetry), 3.0);
-        let held_bytes = telemetry.snapshot().pool_bytes(Pool::IndexBuild).unwrap();
+        let held_bytes = telemetry.snapshot().pool_bytes(Pool::IndexBuild).unwrap() - spare_bytes;
         assert!(held_bytes > share, "{held_bytes} B held");
         // Held so that a training fits only once the helpers' bytes are back.
         let helpers = held_bytes - share;
-        let budget = Pool::IndexBuild.budget_bytes(&h.config);
+        let budget = Pool::IndexBuild.budget_bytes(&h.config) - spare_bytes;
         let rest = (pool.try_reserve(budget - held_bytes - (share - helpers)))
             .expect("all but a share less the helpers' bytes is free");
         assert!(pool.try_reserve(share).is_none(), "no share is free");
@@ -2971,6 +2982,7 @@ fn a_refresh_places_on_held_cores_and_shares_and_gives_them_to_a_queued_training
         let refreshed = step.join().unwrap().unwrap();
         assert!(matches!(refreshed, Step::Refreshed { .. }), "{refreshed:?}");
     });
+    drop(spare);
     assert_eq!(indexing_cores(&telemetry), 0.0);
     assert_eq!(telemetry.snapshot().pool_bytes(Pool::IndexBuild), Some(0));
     assert_lists_of(&shard, 2);
@@ -2981,7 +2993,7 @@ fn a_refresh_places_on_held_cores_and_shares_and_gives_them_to_a_queued_training
 #[test]
 fn a_refresh_writes_the_same_lists_whatever_its_threads() {
     let refreshed = |cores| {
-        let (h, telemetry, shard, _index, held, mut d) = refresh_ready(cores, &[]);
+        let (h, telemetry, shard, _index, held, mut d, _spare) = refresh_ready(cores, &[]);
         held.release_all();
         let cb = shard.pin().manifest().codebook(DEF).unwrap().crc32c;
         let steps = until_idle(&mut d);
@@ -3002,7 +3014,7 @@ fn a_refresh_writes_the_same_lists_whatever_its_threads() {
 /// core and share back, and dropping it is as prompt.
 #[test]
 fn pausing_a_refresh_with_placing_threads_gives_back_every_core_and_share() {
-    let (h, telemetry, shard, _index, held, d) = refresh_ready(4, &[300]);
+    let (h, telemetry, shard, _index, held, d, spare) = refresh_ready(4, &[300]);
     let worker = Arc::new(thoth_engine::derived::DerivedWorker::start(d, &h.config));
     let go = Go(&held);
     held.entered();
@@ -3018,6 +3030,7 @@ fn pausing_a_refresh_with_placing_threads_gives_back_every_core_and_share() {
     drop(go);
     join_within(pause, "pause returns once the refresh ends");
     assert_lists_of(&shard, 2);
+    drop(spare);
     assert_eq!(indexing_cores(&telemetry), 0.0);
     assert_eq!(telemetry.snapshot().pool_bytes(Pool::IndexBuild), Some(0));
     let dropped = std::thread::spawn(move || drop(worker));
