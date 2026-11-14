@@ -262,6 +262,11 @@ impl PkDirectory {
         Ok(())
     }
 
+    /// Frozen memtables waiting for their flush to land.
+    pub fn frozen(&self) -> usize {
+        self.ks.tree.sealed_memtable_count()
+    }
+
     /// Seq covered by durable runs.
     pub fn durable_seq(&self) -> u64 {
         self.durable.load(Ordering::Acquire)
