@@ -69,6 +69,8 @@ pub(crate) struct Writer {
     /// The committed and visibility-applied Seqs at the last tick that saw them move, and when;
     /// `None` once the idle flush has run for them.
     quiet: ((u64, u64), Option<u64>),
+    /// The idle flush ran and its memtables' release waits for the flushes to land.
+    releasing: bool,
     failure: Option<Arc<LogError>>,
 }
 
@@ -114,6 +116,7 @@ impl Writer {
             last_gc: now,
             sweep_pending: false,
             quiet: ((0, 0), None),
+            releasing: false,
             failure: None,
         };
         // A log rotated before the crash whose Pack was not published: seal it again.
@@ -454,12 +457,24 @@ impl Writer {
         );
         if mark != self.quiet.0 {
             self.quiet = (mark, Some(now));
+            self.releasing = false;
         } else if (self.quiet.1)
             .is_some_and(|since| now.saturating_sub(since) >= log.seal_age.as_millis() as u64)
         {
             self.quiet.1 = None;
             self.shared.pk.rotate()?;
             self.shared.vis.rotate_memtable()?;
+            self.releasing = true;
+        }
+        // fjall keeps a flushed memtable's heap until its next rotation of any keyspace, which a
+        // quiet Database does not have (P4, thoth-ng-ua7t): once the flushes land, one rotation
+        // of the Operation memtable releases them. It moves neither Seq, so it runs once.
+        if self.releasing && self.shared.pk.frozen() + self.shared.vis.sealed_memtable_count() == 0
+        {
+            self.releasing = false;
+            if self.shared.engine.holds_inactive_memtables() {
+                self.shared.ops.rotate_to_release()?;
+            }
         }
         let gc_every = self.config.manifest.gc_interval.as_millis() as u64;
         if now.saturating_sub(self.last_gc) >= gc_every {

@@ -222,6 +222,18 @@ impl OpDirectory {
         Ok((swept, examined))
     }
 
+    /// Rewrites the applied Seq unchanged and rotates the Operation memtable. fjall drops a
+    /// flushed memtable from a keyspace's versions only at a rotation, under a watermark past
+    /// the version its flush registered: the write moves the watermark past every flush landed
+    /// so far, and makes the memtable non-empty, which a rotation needs (thoth-ng-ua7t).
+    pub fn rotate_to_release(&self) -> Result<(), fjall::Error> {
+        if let Some(applied) = self.ops.get(APPLIED)? {
+            self.ops.insert(APPLIED, applied)?;
+        }
+        self.ops.rotate_memtable()?;
+        Ok(())
+    }
+
     /// Makes the directory durable, so the next open replays only the active log. The journal
     /// is the Engine's, so this syncs every Shard's directory writes so far.
     pub fn persist(&self) -> Result<(), fjall::Error> {

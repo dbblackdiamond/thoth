@@ -449,17 +449,18 @@ fn the_memtable_budget_holds_for_all_shards_together() {
             append(shard, &format!("op-{i}"), batch).unwrap();
         }
     }
-    // The active memtables, within one budget, and the last ones flushed, which fjall keeps
-    // until its next rotation (P4): about 1.5 budgets here. Unrotated, the three Shards' PK
-    // memtables alone would hold about 2.3 (some 200 KB each).
-    eventually(
-        "frozen memtables flushed and the pool within two memtable budgets",
-        || {
-            let held = telemetry.snapshot().pool_bytes(Pool::Memtable).unwrap();
-            held <= 2 * config.memory.memtable_bytes
-        },
-    );
-    assert!(telemetry.snapshot().pool_bytes(Pool::Memtable).unwrap() > 0);
+    // While writes run: the active memtables, within one budget, and the frozen and flushed
+    // ones fjall keeps until its next rotation, at most the frozen set at the last one (P4).
+    let depth = u64::from(config.pk_directory.memtable_queue_depth);
+    let held = telemetry.snapshot().pool_bytes(Pool::Memtable).unwrap();
+    assert!(held > 0);
+    assert!(held <= (2 + depth) * config.memory.memtable_bytes, "{held}");
+    // At rest the quiet Shards flush and release them (thoth-ng-ua7t). Before that, what fjall
+    // kept depended on flush-vs-rotation timing: 3.02 budgets on glibc (thoth-ng-rte9).
+    m.clock.advance(config.log.seal_age);
+    eventually("the quiet Shards' memtables flushed and released", || {
+        telemetry.snapshot().pool_bytes(Pool::Memtable).unwrap() <= 2 * config.memory.memtable_bytes
+    });
 }
 
 #[test]
