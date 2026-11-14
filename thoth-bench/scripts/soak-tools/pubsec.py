@@ -7,7 +7,9 @@ sys.argv, _a = sys.argv[:1], sys.argv; from hm import op, iostat, disk, utc, ANS
 d = sys.argv[1]
 lo, hi = (float(sys.argv[2]), float(sys.argv[3])) if len(sys.argv) > 3 else (-10, 20)
 log = ANSI.sub("", op(os.path.join(d, "soak.log")).read())
-pub = [utc(m.group(1)) for m in re.finditer(r"^(\S+) .*merged Segments .*tier=3", log, re.M)][-1]
+pubs = [utc(m.group(1)) for m in re.finditer(r"^(\S+) .*merged Segments .*tier=3", log, re.M)]
+if not pubs: sys.exit(print("no tier-3 publish in this run") or 0)
+pub = pubs[-1]
 io = {round(t - pub): v for t, v in iostat(op(os.path.join(d, "iostat1.log")), disk(d)) if lo - 1 <= t - pub <= hi + 1}
 sr = [r for r in csv.DictReader(op(os.path.join(d, "sys1.csv"))) if f(r, "epoch") and f(r, "psi_io_some_us") is not None]
 ps = {}
