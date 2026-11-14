@@ -1121,6 +1121,24 @@ impl TextBuild {
 impl SegmentIndexBuild for TextBuild {
     fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
         self.seg.see(ordinal)?;
+        // An oversized record (F11) is analysed here, never copied: the Deriver charges it
+        // beside the share while anything holds it (thoth-ng-ds2.70).
+        if put.payload.len() > thoth_format::limits::BLOCK_TARGET_MAX_BYTES {
+            self.analyse()?;
+            let (analyzer, field) = (Arc::clone(&self.analyzer), self.seg.common.field_id);
+            let limit = count_limit(self.seg.segment.memory_bytes);
+            let (counts, _) = term_counts(&analyzer, put, field, (0, 0), limit, &mut |_| {});
+            return match counts {
+                Some((tf, len)) => {
+                    let doc = (ordinal, tf.into_iter().collect(), len);
+                    self.seg.batch = analysed_bytes(&doc);
+                    self.add_terms(doc)?;
+                    self.seg.batch = 0;
+                    Ok(())
+                }
+                None => self.add_sliced(ordinal, put),
+            };
+        }
         let put = Put {
             pk: Vec::new(),
             vectors: Vec::new(),

@@ -331,7 +331,8 @@ mod follow_review {
     fn a_busy_shard_does_not_starve_another_of_the_shared_pool() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = derived_config(64);
-        config.memory.index_build_workers = 1;
+        // One share free: the test holds the other (below).
+        config.memory.index_build_workers = 2;
         config.projection.backoff_interval = Duration::from_millis(100);
         config.validate().unwrap();
         let engine = Engine::open(&dir.path().join("directories"), config.clone()).unwrap();
@@ -350,6 +351,8 @@ mod follow_review {
                 .unwrap()
         };
         let (a, b) = (open(1), open(2));
+        let share = config.memory.index_build_worker_bytes;
+        let _held = a.index_build_pool().try_reserve(share).unwrap();
         for j in 0..240 {
             append(
                 &a,
@@ -708,8 +711,9 @@ mod stuck {
     /// redoing the build every interval; a later step that succeeds clears the flag.
     #[test]
     fn a_build_that_never_fits_its_share_flags_the_shard_stuck_until_a_step_succeeds() {
-        // One share: no larger reservation to retry with.
-        let (_h, telemetry, shard, needs, worker) = start(1, u64::MAX);
+        // Needs more than any reservation the pool has to retry with (one share was valid
+        // before ds2.70; the pool now holds two).
+        let (_h, telemetry, shard, needs, worker) = start(2, u64::MAX);
         eventually("the Shard is flagged stuck", || {
             stuck(&telemetry) == Some(1.0)
         });
