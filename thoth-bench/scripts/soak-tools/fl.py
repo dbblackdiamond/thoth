@@ -1,4 +1,4 @@
-"""python3 -I fl.py RUN_DIR...: gate window (15M <= docs < end) ticks split by whether the memtable pool fell
+"""python3 -I fl.py RUN_DIR...: the soak's gate window: .75 n <= docs < end ticks split by whether the memtable pool fell
 > 8 MB at this tick or the next (a flush landing / kept memtable released): per-tick medians of p50/p99 t/v/h,
 get p99, fjall cores, and the share of ticks near a drop."""
 import csv, os, statistics as st, sys
@@ -13,7 +13,7 @@ for d in sys.argv[1:]:
     near = set()
     for i in range(1, len(rows)):
         if mt[i - 1] - mt[i] > 8e6: near.update((i - 1, i))
-    w = [i for i, r in enumerate(rows) if 15e6 <= float(r["docs_acked"]) < n]
+    w = [i for i, r in enumerate(rows) if .75 * n <= float(r["docs_acked"]) < n]
     out = [os.path.basename(d.rstrip("/"))[:34]]
     for nm, ix in (("near drop", [i for i in w if i in near]), ("rest", [i for i in w if i not in near])):
         med = lambda k: st.median(v for v in (num(rows[i], k) for i in ix) if v is not None and (v > 0 or k == "cpu_fjall_cores"))

@@ -1,7 +1,7 @@
 """python3 -I mt.py BASE_DIRS(comma) RUN_DIRS(comma): ksji memtable side and pooled stats.
 Per dir: docs/s, memtable pool gate line, peak/budget, flush estimate (ticks where pool_memtable_bytes fell
 > 8 MB; base: a landed flush frees its write buffer, ksji: the kept memtable is released at the next rotation),
-fjall table files (footprint.csv), fjall write bytes / CPU over ingest. Gate window 15M <= docs < end (ingest).
+fjall table files (footprint.csv), fjall write bytes / CPU over ingest. Gate window .75 n <= docs < end (ingest), as the soak.
 Then pooled RUN vs pooled BASE gate windows, Mann-Whitney z (as a20.py): per-tick docs/s, per-30 s docs/s,
 p50/p99 t/v/h, get p99, searcher cores, fjall CPU and write bytes/s."""
 import csv, math, os, re, statistics as st, sys
@@ -30,7 +30,7 @@ def load(d):
         dw = num(r, "disk_write_bytes_per_s")
         r["unfs_write_bytes_per_s"] = None if dw is None else dw - sum(num(r, k) or 0 for k in fw)
     ing = [r for r in rows[1:] if float(r["docs_acked"]) < n]
-    w = [r for r in ing if float(r["docs_acked"]) >= 15e6]
+    w = [r for r in ing if float(r["docs_acked"]) >= .75 * n]
     return rows, ing, w, n
 def bins(rs, s=30):  # docs/s per s-second bin of contiguous ticks
     out, a = [], rs[0]
@@ -63,7 +63,7 @@ def report(d):
     for kind in ("fjall_tables", "fjall_journal"):
         f = [(int(r["files"]), int(r["bytes"]), r) for r in fp if r["kind"] == kind]
         fi = [x for x in f if x[2]["docs_acked"] and float(x[2]["docs_acked"]) < n]
-        fw = [x for x in fi if float(x[2]["docs_acked"]) >= 15e6]
+        fw = [x for x in fi if float(x[2]["docs_acked"]) >= .75 * n]
         end = next((x for x in f if x[2]["docs_acked"] and float(x[2]["docs_acked"]) >= n), f[-1])
         print("   %s files: max %d, ingest median %.0f, gate-window median %.0f max %d, at ingest end %d, last %d | bytes max %.0f MB, at ingest end %.0f MB" % (
             kind, max(x[0] for x in f), st.median(x[0] for x in fi), st.median(x[0] for x in fw), max(x[0] for x in fw), end[0], f[-1][0],
