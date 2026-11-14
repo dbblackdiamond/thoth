@@ -45,6 +45,8 @@ pub(super) struct IvfBuild {
     /// a batch at a time, on every indexing core free then ([`IvfBuild::place`]).
     pending: Vec<f32>,
     keys: Vec<(u32, u16)>,
+    /// The row a Put's f16 vector widens into before it is prepared, reused.
+    row: Vec<f32>,
     /// A new Segment's vectors' summed errors and count, reported to the drift estimate once
     /// the file is written; `None` for a refresh or merge (ADR 0015).
     measured: Option<([f64; 2], u64)>,
@@ -77,6 +79,7 @@ impl IvfBuild {
             spill: None,
             pending: Vec::new(),
             keys: Vec::new(),
+            row: Vec::new(),
             measured: fresh.then_some(([0.0; 2], 0)),
             helpers: Vec::new(),
         }
@@ -378,7 +381,7 @@ pub(super) fn merge(
 impl SegmentIndexBuild for IvfBuild {
     fn add(&mut self, ordinal: u32, _doc_key: DocKey, put: &Put) -> Result<(), IndexBuildError> {
         let def = &self.index.def;
-        for (row, v) in canonical_rows(&put.vectors, def, SKIPPED).enumerate() {
+        for (row, v) in canonical_rows(&put.vectors, def, SKIPPED, &mut self.row).enumerate() {
             self.pending.extend_from_slice(&v);
             self.keys.push((ordinal, row as u16));
         }

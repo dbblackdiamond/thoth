@@ -30,7 +30,7 @@ use crate::derived::{
 };
 use crate::fs::FsError;
 use crate::log::cache::HeapBytes;
-use crate::log::pack::{pack_path, read_pack};
+use crate::log::pack::{pack_path, read_pack_holding};
 use crate::log::read::Caches;
 use crate::log::{LogError, SearchView, Shard, Shared};
 use crate::manifest::{
@@ -147,19 +147,24 @@ impl VectorDefinition {
 
 /// `field_id`'s vector of `dims` finite values in `put`, `None` if it has none: absent, there
 /// twice (an invalid Projection row), not exactly one row, of other dims, or not finite. The
-/// last three are counted.
+/// last three are counted. Widened from f16 into `row` (ADR-0013).
 fn canonical_vector<'v>(
-    vectors: &'v [InlineVector],
+    vectors: &[InlineVector],
     def: &VectorDefinition,
     skipped: &'static str,
+    row: &'v mut Vec<f32>,
 ) -> Option<Cow<'v, [f32]>> {
     let mut of_field = vectors.iter().filter(|v| v.field_id == def.field_id);
     let (Some(v), None) = (of_field.next(), of_field.next()) else {
         return None;
     };
-    let prepared = (v.rows() == 1 && v.dims() == def.dims as usize)
-        .then(|| def.metric.prepare(v.row(0)))
-        .flatten();
+    let prepared = if v.rows() == 1 && v.dims() == def.dims as usize {
+        v.widen_row_into(0, row);
+        let row: &'v [f32] = row;
+        def.metric.prepare(row)
+    } else {
+        None
+    };
     if prepared.is_none() {
         metrics::counter!(skipped).increment(1);
     }
@@ -170,11 +175,12 @@ fn canonical_vector<'v>(
 /// definition's document is its one row ([`canonical_vector`]). A token-level index
 /// (thoth-ng-nre.9) gives a document's rows here, each its own `(ordinal, row)` entry.
 fn canonical_rows<'v>(
-    vectors: &'v [InlineVector],
+    vectors: &[InlineVector],
     def: &VectorDefinition,
     skipped: &'static str,
+    row: &'v mut Vec<f32>,
 ) -> impl Iterator<Item = Cow<'v, [f32]>> {
-    canonical_vector(vectors, def, skipped).into_iter()
+    canonical_vector(vectors, def, skipped, row).into_iter()
 }
 
 pub(crate) struct Definition {
@@ -376,10 +382,11 @@ impl Definition {
     /// after them, are what a sample without them gives. With no Segment yet, the first usable
     /// Puts of the sealed Packs in Seq order, so the first Codebook does not wait for the
     /// Deriver's first build, whose next step takes every share free and builds Segments
-    /// without lists meanwhile (thoth-ng-bfc).
+    /// without lists meanwhile (thoth-ng-bfc); an oversized one is read only once `pool`, the
+    /// one the training's share is from, holds its read too.
     fn sample_into(
         &self,
-        shared: &Shared,
+        (shared, pool): (&Shared, &IndexBuildPool),
         view: &SearchView,
         want: [usize; 2],
         rng: &mut kmeans::Rng,
@@ -396,21 +403,40 @@ impl Definition {
             rowsets.push((total, rowset));
         }
         let mut order = kmeans::Shuffle::new(total);
+        // The one row widened to join the sample: vectors are held as f16 until then.
+        let mut row = Vec::new();
         if total == 0 {
+            let wait = self.config.projection.backoff_interval;
             for p in &m.packs {
                 if sample.room(target).is_none() {
                     break;
                 }
                 let path = pack_path(&shared.paths.segments, p.pack_id);
-                read_pack(&*shared.fs, &path, |r| {
+                // An oversized record (F11) is read only once its bytes are reserved beside
+                // the training's share, as a build reserves one (thoth-ng-qqr9).
+                let mut no_room = false;
+                let hold = |bytes| {
+                    let held = (pool.try_reserve(bytes))
+                        .or_else(|| pool.reserve_within(bytes, wait, None));
+                    no_room = held.is_none();
+                    held
+                };
+                read_pack_holding(&*shared.fs, &path, hold, |r, held| {
                     if let RecordBody::Put(put) = &r.body {
                         if let Some(rows) = sample.room(target) {
-                            if let Some(v) = canonical_vector(&put.vectors, &self.def, SKIPPED) {
+                            let def = &self.def;
+                            if let Some(v) = canonical_vector(&put.vectors, def, SKIPPED, &mut row)
+                            {
                                 rows.push(&v);
                             }
                         }
                     }
+                    drop((r, held));
+                    true
                 })?;
+                if no_room {
+                    return Err(VectorError::BackedOff);
+                }
             }
         }
         let shard = u64::from(self.shard_header.origin_shard_id);
@@ -445,18 +471,23 @@ impl Definition {
                     if self.store.is_closed() {
                         return Err(VectorError::Log(LogError::Manifest(ManifestError::Closed)));
                     }
-                    let def = self.def;
+                    let field = self.def.field_id;
                     let read = view.read_samples(keys.to_vec(), move |key, put| {
-                        let v = put.and_then(|p| {
-                            canonical_vector(&p.vectors, &def, SKIPPED).map(Cow::into_owned)
-                        });
-                        (key, v)
+                        let mut of_field = (put.into_iter().flat_map(|p| p.vectors))
+                            .filter(|v| v.field_id == field);
+                        match (of_field.next(), of_field.next()) {
+                            (Some(v), None) => (key, Some(v)),
+                            _ => (key, None),
+                        }
                     });
                     let mut read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
                     read.sort_unstable_by_key(|(key, _)| *key);
-                    read.iter()
-                        .filter_map(|(_, v)| v.as_deref())
-                        .for_each(|v| rows.push(v));
+                    for v in read.iter().filter_map(|(_, v)| v.as_ref()) {
+                        let v = std::slice::from_ref(v);
+                        if let Some(v) = canonical_vector(v, &self.def, SKIPPED, &mut row) {
+                            rows.push(&v);
+                        }
+                    }
                 }
             }
         }
@@ -724,7 +755,7 @@ impl VectorIndex {
         let version = view.manifest().codebook_version_floor(d.def.definition_id) + 1;
         let mut rng = kmeans::Rng::new(d.def.definition_id ^ version.rotate_left(32));
         let mut sample = Sample::new(d.def.dims as usize);
-        d.sample_into(shard.shared(), &view, rows, &mut rng, &mut sample)?;
+        d.sample_into((shard.shared(), pool), &view, rows, &mut rng, &mut sample)?;
         // Its PK snapshot keeps every PK memtable flushed since in memory (fjall keeps each
         // version newer than the oldest snapshot): through k-means that was ~500 MB beyond
         // the 1 GiB cap at 20K docs/s (thoth-ng-j7v).
@@ -954,11 +985,14 @@ mod tests {
         let def = VectorDefinition::new(1, 2, Metric::L2);
         let single = [InlineVector::f32(1, vec![1.0, 2.0])];
         assert_eq!(
-            canonical_vector(&single, &def, "t").as_deref(),
+            canonical_vector(&single, &def, "t", &mut Vec::new()).as_deref(),
             Some(&[1.0, 2.0][..])
         );
         let two_rows = [InlineVector::f32_rows(1, 2, 2, vec![1.0, 2.0, 3.0, 4.0])];
-        assert_eq!(canonical_vector(&two_rows, &def, "t"), None);
+        assert_eq!(
+            canonical_vector(&two_rows, &def, "t", &mut Vec::new()),
+            None
+        );
     }
 
     #[test]

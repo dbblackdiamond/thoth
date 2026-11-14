@@ -151,7 +151,7 @@ fn live(shard: &Shard, docs: &BTreeMap<String, Vec<f32>>) -> Vec<(DocKey, Vec<f3
         .map(|(pk, v)| {
             (
                 shard.get(pk.as_bytes()).unwrap().unwrap().doc_key,
-                InlineVector::f32(VEC, v.clone()).row(0).to_vec(),
+                rounded(v),
             )
         })
         .collect()
@@ -258,6 +258,13 @@ fn measure(h: &Harness, vectors: &[Vec<f32>], queries: &[Vec<f32>]) -> Vec<f64> 
     );
     assert_lists_of(&shard, 1);
     recall_by_nprobe(h, &shard, &live, queries)
+}
+
+/// `v` as the engine holds it: rounded to f16, widened back.
+fn rounded(v: &[f32]) -> Vec<f32> {
+    let mut row = Vec::new();
+    InlineVector::f32(VEC, v.to_vec()).widen_row_into(0, &mut row);
+    row
 }
 
 /// 4,000 vectors around 64 centers with noise 1.8 per dimension, so clusters overlap; queries
@@ -1511,6 +1518,39 @@ fn training_respects_the_budgets_and_installs_refuse_what_does_not_advance_or_fi
     ));
 }
 
+/// With no Segment yet a training samples the Packs, and reads an oversized record (F11) only
+/// once its read is reserved from the pool beside the training's share (thoth-ng-qqr9).
+#[test]
+fn a_first_sample_reads_an_oversized_record_only_once_reserved() {
+    let h = harness_with(vector_config(8, 8, 2));
+    let shard = h.open_real();
+    let mut rng = Rng(7);
+    let mut puts: Vec<RecordBody> = clustered(&mut rng, 8, 8, 0.4)
+        .iter()
+        .enumerate()
+        .map(|(i, v)| doc(&format!("doc-{i}"), v))
+        .collect();
+    // The 8 lists need all 8 vectors, the oversized one's included.
+    if let RecordBody::Put(p) = &mut puts[0] {
+        p.payload = encode_payload(&[(0, Value::Bytes(vec![7; 300 << 10]))]);
+    }
+    append(&shard, "op", puts).unwrap();
+    seal_now(&h, &shard);
+    assert!(shard.pin().manifest().segments.is_empty());
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    // Every share but the training's held: no room for the record beside it.
+    let pool = IndexBuildPool::new(&h.config);
+    let share = h.config.memory.index_build_worker_bytes;
+    let rest = Pool::IndexBuild.budget_bytes(&h.config) - share;
+    let held = pool.try_reserve(rest).unwrap();
+    assert!(matches!(
+        index.train(&shard, &pool),
+        Err(VectorError::BackedOff)
+    ));
+    drop(held);
+    assert_eq!(index.train(&shard, &pool).unwrap().nlist(), 8);
+}
+
 #[test]
 fn a_corrupt_lists_file_or_codebook_fails_the_read_instead_of_answering() {
     let h = harness_with(vector_config(8, 8, 8));
@@ -2238,7 +2278,7 @@ fn an_ordinal_listed_twice_is_one_hit() {
         .keys()
         .find(|pk| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key == x)
         .unwrap();
-    let q = InlineVector::f32(VEC, model[pk].clone()).row(0).to_vec();
+    let q = rounded(&model[pk]);
     // Ordinal 3 also in a second list; one other entry leaves, so the count still fits.
     rewrite_lists(
         &h.root.join(&pin.manifest().segments[0].indexes[0].files[0]),
@@ -3570,6 +3610,17 @@ fn exact_scan_bench() {
     let decode = per(&|b| thoth_format::LogRecord::decode(b).unwrap().1);
     // Widened into a reused vector, as the scan does.
     let scratch = std::cell::RefCell::new(Vec::new());
+    // Then its row widened, as rerank and builds read a decoded Put (thoth-ng-qqr9).
+    let decode_row = per(
+        &|b| match thoth_format::LogRecord::decode(b).unwrap().0.body {
+            RecordBody::Put(p) => {
+                let mut v = scratch.borrow_mut();
+                p.vectors[0].widen_row_into(0, &mut v);
+                std::hint::black_box(&v).len()
+            }
+            _ => unreachable!(),
+        },
+    );
     let in_place = per(&|b| {
         let (_, put) = thoth_format::PutRef::decode(b).unwrap().unwrap();
         let mut v = scratch.borrow_mut();
@@ -3592,7 +3643,8 @@ fn exact_scan_bench() {
     let current = t.elapsed().as_nanos() as f64 / keys.len() as f64;
     println!(
         "{n} Puts, {segments} Segments: exact scan {scan:.0} ns per Put (2 threads); per frame \
-         alone: CRC {crc:.0} ns, LogRecord::decode {decode:.0} ns, PutRef::decode and widen \
-         {in_place:.0} ns; is_current {current:.0} ns a call"
+         alone: CRC {crc:.0} ns, LogRecord::decode {decode:.0} ns, and its row widened \
+         {decode_row:.0} ns, PutRef::decode and widen {in_place:.0} ns; is_current {current:.0} \
+         ns a call"
     );
 }
