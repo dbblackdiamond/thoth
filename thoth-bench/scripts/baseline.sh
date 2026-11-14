@@ -123,7 +123,8 @@ fd_sampler >"$out/fds.csv" &
 fs=$!
 sys_sampler &
 ss=$!
-DATA=$data CONFIG=$config thoth-bench/scripts/soak-profile.sh "$out" "$docs" "$out/linger.yaml"
+# ISO times carry the zone: soak-tools/hm.py reads other iostat times as plexsrv's CST.
+S_TIME_FORMAT=ISO DATA=$data CONFIG=$config thoth-bench/scripts/soak-profile.sh "$out" "$docs" "$out/linger.yaml"
 status=$(sed -n 's/^exit=//p' "$out/soak.log" | tail -1)
 touch "$out/.ended"
 wait "$gp" "$fs" "$ss"
