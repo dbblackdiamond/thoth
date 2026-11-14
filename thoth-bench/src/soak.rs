@@ -1114,7 +1114,7 @@ impl Soak<'_> {
     fn put(&self, doc: u64, version: u64) -> Result<RecordBody, String> {
         let vectors = self.vectors(doc, version);
         // The real files are untrusted: a NaN would poison every distance to it.
-        if vectors[0].row(0).iter().any(|x| !x.is_finite()) {
+        if !vectors[0].is_finite() {
             return Err(format!("base.fbin row {doc} is not finite"));
         }
         Ok(RecordBody::Put(Put {
