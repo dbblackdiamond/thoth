@@ -404,6 +404,16 @@ impl EngineInner {
         self.memtables.heap_bytes()
     }
 
+    /// Whether fjall holds a PK or visibility memtable that is no longer active: frozen, or
+    /// flushed and kept until its next rotation (P4).
+    pub fn holds_inactive_memtables(&self) -> bool {
+        let active: u64 = (self.open_keyspaces().iter())
+            .flat_map(|k| [&k.pk, &k.vis])
+            .map(|k| memtable_heap(&k.tree.active_memtable()))
+            .sum();
+        self.memtables.heap_bytes() > active
+    }
+
     /// The op cache pool: fjall's block cache and the heap of every Operation memtable fjall
     /// still holds, active, frozen or flushed but kept.
     pub fn op_cache_bytes(&self) -> u64 {
