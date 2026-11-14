@@ -35,11 +35,11 @@ pub use index::{
 };
 pub use metrics::names as metric_names;
 
-use crate::config::{EngineConfig, Pool};
+use crate::config::{EngineConfig, Pool, HELD_RECORD_BYTES};
 use crate::cores::Cores;
 use crate::fs::FsError;
 use crate::log::metrics::Budget;
-use crate::log::pack::{pack_path, read_pack};
+use crate::log::pack::{pack_path, read_pack_holding};
 use crate::log::{LogError, Shard, ShardIdentity, Shared};
 use crate::manifest::{
     rowset_path, CodebookInfo, Manifest, ManifestDelta, ManifestError, Pin, ProjectionChunk,
@@ -78,6 +78,11 @@ pub enum DerivedError {
     },
     #[error("derived state: {0}")]
     Inconsistent(String),
+    /// The index-build pool had no room for an oversized record's bytes beside the build's
+    /// share within `projection.backoff_interval`: the next step reserves them with its share
+    /// (INVARIANTS R5).
+    #[error("no room in the index-build pool for an oversized record of {bytes} bytes")]
+    NoRoomForRecord { bytes: u64 },
     /// The Shard was dropped.
     #[error("the Shard is closed")]
     Closed,
@@ -103,6 +108,7 @@ impl Drop for Beside {
 pub struct Reservation {
     permit: Option<OwnedSemaphorePermit>,
     pool: Budget,
+    bytes: u64,
 }
 
 impl Drop for Reservation {
@@ -164,6 +170,7 @@ impl IndexBuildPool {
         Some(Reservation {
             permit: Some(permit),
             pool: self.0.clone(),
+            bytes,
         })
     }
 
@@ -173,6 +180,7 @@ impl IndexBuildPool {
         Some(Reservation {
             permit: Some(permit),
             pool: self.0.clone(),
+            bytes,
         })
     }
 }
@@ -271,6 +279,12 @@ pub struct Deriver {
     wide: [u64; 3],
     /// Worker shares this step's builds split ([`Self::builder_memory`]): more on a wide retry.
     build_shares: u64,
+    /// The next step reserves `HELD_RECORD_BYTES` with its share: a build found no room for an
+    /// oversized record beside one ([`Self::hold_record`]).
+    prepay: bool,
+    /// This step's reservation holds `HELD_RECORD_BYTES` beside its share, which its one build
+    /// thread's oversized records use, one at a time ([`Feed::flush`]).
+    prepaid: bool,
     /// Has the Shard track its indexing lag for the ingest throttle (ADR-0007).
     _attached: Arc<crate::log::throttle::Attached>,
 }
@@ -454,6 +468,8 @@ impl Deriver {
             stuck_over_cap: false,
             wide: [1; 3],
             build_shares: 1,
+            prepay: false,
+            prepaid: false,
             _attached: Arc::new(shard.attach_deriver()),
         })
     }
@@ -482,6 +498,9 @@ impl Deriver {
             wide: [1; 3],
             // As many as the step that starts it took (`widen`).
             build_shares: self.build_shares,
+            prepay: false,
+            // It holds the step's reservation.
+            prepaid: self.prepaid,
             _attached: Arc::clone(&self._attached),
         }
     }
@@ -640,6 +659,7 @@ impl Deriver {
     /// A step on `reservation` if given, else on one taken without waiting.
     fn step_with(&mut self, reservation: Option<Reservation>) -> Result<Step, DerivedError> {
         self.build_shares = 1;
+        self.prepaid = false;
         let step = self.step_inner(reservation);
         step.map_err(|e| match e {
             DerivedError::Log(LogError::Manifest(ManifestError::Closed))
@@ -762,10 +782,14 @@ impl Deriver {
             Work::Build(..) => false,
         });
         let worker_bytes = self.config.memory.index_build_worker_bytes;
-        let Some(reservation) = reservation.or_else(|| self.pool.try_reserve(worker_bytes)) else {
+        let Some(reservation) = reservation.or_else(|| self.pool.try_reserve(self.step_bytes()))
+        else {
             self.metrics.backoffs.increment(1);
             return Ok(Step::BackedOff);
         };
+        // A worker's reservation may predate a `prepay` its reap set: it says what it holds.
+        self.prepaid = reservation.bytes >= worker_bytes + HELD_RECORD_BYTES;
+        self.prepay &= !self.prepaid;
         // Counted when chosen, so a refresh that keeps failing still leaves builds their turns.
         self.since_refresh = match work {
             Work::Refresh(..) => 0,
@@ -783,8 +807,8 @@ impl Deriver {
                 // After a build over its shares: one build on more (3uv).
                 let wide = self.widen(Work::BUILD, false);
                 let mut shares = Vec::new();
-                while let Some(core) = wide
-                    .is_empty()
+                // Prepaid, one thread holds oversized records, on the step's reservation.
+                while let Some(core) = (wide.is_empty() && !self.prepaid)
                     .then(|| shared.engine.indexing.try_take())
                     .flatten()
                 {
@@ -839,7 +863,7 @@ impl Deriver {
                 // After a rebuild over its shares: one rebuild on more, as a build (3uv).
                 let wide = self.widen(Work::REFRESH, false);
                 let mut shares = Vec::new();
-                while lists && wide.is_empty() && shares.len() + 1 < picked.len() {
+                while lists && wide.is_empty() && !self.prepaid && shares.len() + 1 < picked.len() {
                     let Some(core) = shared.engine.indexing.try_take() else {
                         break;
                     };
@@ -1110,26 +1134,36 @@ impl Deriver {
                 .any(|i| i.definition_id == id && m.codebook_of(i).is_some())
     }
 
-    /// Visits every record of the sealed Seqs `[first, last]` in Seq order.
+    /// Visits every record of the sealed Seqs `[first, last]` in Seq order, each oversized one
+    /// with the bytes it holds reserved from the pool ([`Self::hold_record`]): the visit keeps
+    /// them for as long as anything holds the record.
     fn read_range(
         &self,
         shared: &Shared,
         m: &Manifest,
         first: u64,
         last: u64,
-        mut visit: impl FnMut(&LogRecord) -> Result<(), DerivedError>,
+        mut visit: impl FnMut(LogRecord, Option<Reservation>) -> Result<(), DerivedError>,
     ) -> Result<(), DerivedError> {
-        let mut failed = None;
+        let failed = std::cell::RefCell::new(None);
         for p in m
             .packs
             .iter()
             .filter(|p| p.last_seq >= first && p.first_seq <= last)
         {
             let path = pack_path(&shared.paths.segments, p.pack_id);
-            read_pack(&*shared.fs, &path, |r| {
-                if failed.is_none() && (first..=last).contains(&r.seq) {
-                    failed = visit(r).err();
+            let hold = |bytes| match self.hold_record(bytes) {
+                Ok(held) => Some(held),
+                Err(e) => {
+                    *failed.borrow_mut() = Some(e);
+                    None
                 }
+            };
+            read_pack_holding(&*shared.fs, &path, hold, |r, held| {
+                if (first..=last).contains(&r.seq) {
+                    *failed.borrow_mut() = visit(r, held.flatten()).err();
+                }
+                failed.borrow().is_none()
             })?;
             if let Some(e) = failed.take() {
                 return Err(e);
@@ -1197,8 +1231,8 @@ impl Deriver {
     }
 
     /// The worker's reservation less its own buffers: the Rowset write buffer, one block's
-    /// compressed and raw copies (an oversized record is held once in their place, beside at
-    /// most the chunk, and is not charged here: J1, thoth-ng-ds2.70) and the batches fed to
+    /// compressed and raw copies (an oversized record is held once, reserved from the pool
+    /// beside the share: [`Self::hold_record`], thoth-ng-ds2.70) and the batches fed to
     /// builds on threads of their own (`feed`), plus, building from a Pack, the Projection chunk
     /// and its encoding; split equally among the `builders` that run together.
     fn builder_memory(&self, projecting: bool, builders: usize) -> u64 {
@@ -1252,6 +1286,33 @@ impl Deriver {
             Ok(_) if shares >= *wide => *wide = 1,
             _ => {}
         }
+        if let Err(DerivedError::NoRoomForRecord { .. }) = done {
+            self.prepay = true;
+        }
+    }
+
+    /// Bytes the next step reserves: a worker share, and `HELD_RECORD_BYTES` beside it after a
+    /// build found no room for an oversized record ([`Self::hold_record`]).
+    pub(crate) fn step_bytes(&self) -> u64 {
+        let held = if self.prepay { HELD_RECORD_BYTES } else { 0 };
+        self.config.memory.index_build_worker_bytes + held
+    }
+
+    /// Reserves an oversized record's `bytes` (F11) from the pool for as long as the build holds
+    /// the record, beside the build's share, before it is read: at once if free, else waiting up
+    /// to `projection.backoff_interval`. The wait holds the share, so it is bounded: past it, the
+    /// step fails, drops its shares and the next reserves `HELD_RECORD_BYTES` with its share,
+    /// waiting with nothing held (INVARIANTS R5). A prepaid step's record takes none: its
+    /// reservation holds one, and its build holds one at a time.
+    fn hold_record(&self, bytes: u64) -> Result<Option<Reservation>, DerivedError> {
+        if self.prepaid {
+            return Ok(None);
+        }
+        let backoff = self.config.projection.backoff_interval;
+        (self.pool.try_reserve(bytes))
+            .or_else(|| self.pool.reserve_within(bytes, backoff, None))
+            .map(Some)
+            .ok_or(DerivedError::NoRoomForRecord { bytes })
     }
 
     fn take_id(&mut self) -> u64 {
@@ -1366,7 +1427,7 @@ impl Deriver {
             return Ok(last);
         }
         let (mut puts, mut end) = (0u64, None);
-        self.read_range(shared, m, first, last, |r| {
+        self.read_range(shared, m, first, last, |r, _| {
             match r.body {
                 RecordBody::Put(_) => puts += 1,
                 RecordBody::BatchCommit(_) if puts <= cap || end.is_none() => end = Some(r.seq),
@@ -1411,8 +1472,8 @@ impl Deriver {
         let origin = m.shard_id;
         let chunk_bytes = self.config.projection.chunk_bytes as usize;
         let builds = Feed::run(&shared.engine.indexing, self.fed, builds, |feed| {
-            self.read_range(shared, m, first, last, |r| {
-                let RecordBody::Put(put) = &r.body else {
+            self.read_range(shared, m, first, last, |r, held| {
+                let RecordBody::Put(put) = r.body else {
                     return Ok(());
                 };
                 let key = DocKey {
@@ -1420,7 +1481,7 @@ impl Deriver {
                     put_seq: r.seq,
                 };
                 let ordinal = rowset.push(key)?;
-                feed.add(ordinal, key, put)?;
+                // Projected first: the Feed takes the Put over (thoth-ng-ds2.70).
                 // The chunk, the Put's decoding and its columns stay within `chunk_bytes`, so
                 // the chunk and its encoding within twice that (thoth-ng-ds2.29). A Put too
                 // large to project adds invalid rows only and writes no chunk, so a large
@@ -1432,12 +1493,12 @@ impl Deriver {
                     let full = std::mem::replace(&mut chunk, Chunk::new(r.seq, id));
                     chunks.push(full.write(self, &mut staging, r.seq - 1)?);
                 }
-                chunk.add(self, m, r.seq, put, project)?;
+                chunk.add(self, m, r.seq, &put, project)?;
                 if project && chunk.bytes >= chunk_bytes {
                     let full = std::mem::replace(&mut chunk, Chunk::new(r.seq + 1, id));
                     chunks.push(full.write(self, &mut staging, r.seq)?);
                 }
-                Ok(())
+                feed.add(ordinal, key, put, held)
             })
         })?;
         if chunk.first_seq <= last {
@@ -1607,18 +1668,21 @@ impl Deriver {
             };
             let builds = Feed::run(&shared.engine.indexing, self.fed, builds, |feed| {
                 let mut next = merged.next()?;
-                self.read_range(shared, m, first, last, |r| {
-                    let RecordBody::Put(put) = &r.body else {
+                self.read_range(shared, m, first, last, |r, held| {
+                    let RecordBody::Put(put) = r.body else {
                         return Ok(());
                     };
+                    let mut put = Some((put, held));
                     while let Some((o, key)) = next.filter(|(_, k)| k.put_seq <= r.seq) {
-                        feed.add(o, key, if key.put_seq == r.seq { put } else { &none })?;
+                        let given = (key.put_seq == r.seq).then(|| put.take()).flatten();
+                        let (p, held) = given.unwrap_or_else(|| (none.clone(), None));
+                        feed.add(o, key, p, held)?;
                         next = merged.next()?;
                     }
                     Ok(())
                 })?;
                 while let Some((o, key)) = next {
-                    feed.add(o, key, &none)?;
+                    feed.add(o, key, none.clone(), None)?;
                     next = merged.next()?;
                 }
                 Ok(())
@@ -1719,7 +1783,8 @@ impl Deriver {
                 payload: thoth_format::encode_payload(&[]),
             };
             let mut next = 0u32;
-            self.read_range(shared, m, s.first_seq, s.last_seq, |r| {
+            // The record's reservation is held until the visit ends: the build has added it.
+            self.read_range(shared, m, s.first_seq, s.last_seq, |r, _held| {
                 let RecordBody::Put(put) = &r.body else {
                     return Ok(());
                 };
@@ -1984,7 +2049,27 @@ impl Build {
 
 /// Puts batched for the builds on threads of their own, about `FED_BATCH_BLOCKS` blocks' worth
 /// each.
-type Batch = Arc<Vec<(u32, DocKey, Put)>>;
+type Batch = Arc<Fed>;
+
+/// A batch's Puts, moved in, never cloned (thoth-ng-ds2.70). One that ends with an oversized
+/// Put holds its reservation, and tells the reader once the last thread has dropped it.
+struct Fed {
+    puts: Vec<(u32, DocKey, Put)>,
+    held: Option<Reservation>,
+    done: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl Drop for Fed {
+    fn drop(&mut self) {
+        // The Puts and then their reservation go before the reader hears, so it never reads
+        // the next oversized record beside this one.
+        drop(std::mem::take(&mut self.puts));
+        drop(self.held.take());
+        if let Some(done) = self.done.take() {
+            let _ = done.send(());
+        }
+    }
+}
 
 /// A fed batch's size in blocks, and how many batches queue for each build thread: enough
 /// that the reading thread reads on through a text build's analysis pauses, and the build
@@ -2016,6 +2101,8 @@ struct Feed<'s, 'e> {
         std::thread::ScopedJoinHandle<'s, Result<Build, DerivedError>>,
     )>,
     batch: Vec<(u32, DocKey, Put)>,
+    /// The reservation of the oversized Put that ends `batch`, if one does.
+    held: Option<Reservation>,
     bytes: usize,
     /// A batch's bytes, and how many batches queue for each thread.
     fed: (usize, usize),
@@ -2046,6 +2133,7 @@ impl<'s, 'e> Feed<'s, 'e> {
                 threads: Vec::new(),
                 joins: Vec::new(),
                 batch: Vec::new(),
+                held: None,
                 bytes: 0,
                 fed,
             };
@@ -2087,7 +2175,7 @@ impl<'s, 'e> Feed<'s, 'e> {
                 .spawn_scoped(self.scope, move || {
                     let _core = core;
                     for batch in rx {
-                        for (ordinal, key, put) in batch.iter() {
+                        for (ordinal, key, put) in batch.puts.iter() {
                             b.add(*ordinal, *key, put)?;
                         }
                     }
@@ -2098,15 +2186,26 @@ impl<'s, 'e> Feed<'s, 'e> {
         }
     }
 
-    fn add(&mut self, ordinal: u32, key: DocKey, put: &Put) -> Result<(), DerivedError> {
+    /// Hands `put` to every build, `held` its oversized record's reservation: kept until no
+    /// build holds the Put, which goes to the threads in the batch it ends, and is waited for
+    /// before the next is read, so the builds hold one oversized record at a time.
+    fn add(
+        &mut self,
+        ordinal: u32,
+        key: DocKey,
+        put: Put,
+        held: Option<Reservation>,
+    ) -> Result<(), DerivedError> {
         for (_, b) in &mut self.inline {
-            b.add(ordinal, key, put)?;
+            b.add(ordinal, key, &put)?;
         }
-        self.bytes += put_bytes(put);
+        self.bytes += put_bytes(&put);
+        let oversized = held.is_some();
         if !self.threads.is_empty() {
-            self.batch.push((ordinal, key, put.clone()));
+            self.batch.push((ordinal, key, put));
+            self.held = held;
         }
-        if self.bytes >= self.fed.0 {
+        if oversized || self.bytes >= self.fed.0 {
             self.flush()?;
             self.take_cores();
         }
@@ -2118,10 +2217,27 @@ impl<'s, 'e> Feed<'s, 'e> {
         if self.batch.is_empty() {
             return Ok(());
         }
-        let batch = Arc::new(std::mem::take(&mut self.batch));
+        let held = self.held.take();
+        let (done, wait) = match held {
+            Some(_) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
+        let batch = Arc::new(Fed {
+            puts: std::mem::take(&mut self.batch),
+            held,
+            done,
+        });
         // A thread whose build failed has hung up; its error comes back when it is joined.
         self.threads
             .retain(|tx| tx.send(Arc::clone(&batch)).is_ok());
+        drop(batch);
+        if let Some(wait) = wait {
+            // Every thread drops the batch once built from, or once its build failed.
+            let _ = wait.recv();
+        }
         Ok(())
     }
 }
@@ -2380,7 +2496,6 @@ impl DerivedWorker {
                 // After a backoff the worker queues for its share instead of sleeping, so the
                 // pool goes round in arrival order across Shards.
                 let mut queue_for_share = false;
-                let share = deriver.config.memory.index_build_worker_bytes;
                 loop {
                     let mut s = lock(state);
                     if let Some(d) = wait.take() {
@@ -2397,6 +2512,9 @@ impl DerivedWorker {
                     s.busy = true;
                     drop(s);
                     let reservation = if !join_merge && std::mem::take(&mut queue_for_share) {
+                        // With an oversized record's bytes after a build found no room for them
+                        // beside its share: both at once, nothing held meanwhile (R5).
+                        let share = deriver.step_bytes();
                         match deriver.pool.reserve_within(share, backoff, Some(&w)) {
                             Some(r) => Some(r),
                             None => {
@@ -2610,7 +2728,7 @@ mod tests {
                 if o == 4 {
                     drop(held.take()); // the core comes back mid-build
                 }
-                feed.add(o, key, &put)?;
+                feed.add(o, key, put.clone(), None)?;
             }
             Ok(())
         })

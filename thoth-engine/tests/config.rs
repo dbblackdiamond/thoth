@@ -5,7 +5,7 @@ use thoth_engine::config::{ConfigError, EngineConfig};
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
-use thoth_engine::config::BLOCK_READ_BYTES;
+use thoth_engine::config::{BLOCK_READ_BYTES, HELD_RECORD_BYTES};
 
 #[test]
 fn defaults_match_the_spec_and_beads() {
@@ -53,14 +53,16 @@ fn pools_that_read_blocks_need_one_block_read_not_a_maximal_record() {
         "{}",
         c.compaction_floor_bytes()
     );
+    // The pool as a whole holds a share beside an oversized record a build holds (ds2.70).
+    assert!(c.validate().is_err());
+    c.memory.index_build_workers = 1 + HELD_RECORD_BYTES.div_ceil(BLOCK_READ_BYTES) as u32;
     c.validate().unwrap();
     // At three index workers these floors were about 386 MiB (each pool >= MAX_BLOCK_BYTES).
-    assert_eq!(c.memory.index_build_workers, 3);
     let floors = c.memory.ingest_bytes
         + c.memory.block_cache_bytes
-        + 3 * c.memory.index_build_worker_bytes
+        + u64::from(c.memory.index_build_workers) * c.memory.index_build_worker_bytes
         + c.memory.compaction_bytes;
-    assert!(floors < 68 * MIB, "the floors need {floors} bytes");
+    assert!(floors < 132 * MIB, "the floors need {floors} bytes");
     for codec in [
         thoth_engine::config::BlockCodec::None,
         thoth_engine::config::BlockCodec::Zstd,
@@ -310,6 +312,10 @@ fn validation_rejects_each_kind_of_nonsense() {
         }),
         ("memory.index_build_workers", |c| {
             c.memory.index_build_workers = 0
+        }),
+        // The pool holds a share plus an oversized record (ds2.70).
+        ("memory.index_build_workers", |c| {
+            c.memory.index_build_workers = 1
         }),
         ("memory.delete_worker_bytes", |c| {
             c.memory.delete_worker_bytes = 0

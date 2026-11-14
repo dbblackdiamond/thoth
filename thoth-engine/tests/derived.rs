@@ -677,6 +677,52 @@ fn an_exhausted_index_build_pool_backs_off_and_building_resumes_once_it_has_room
     );
 }
 
+/// A build that finds no room for an oversized record (F11) beside its share within
+/// `projection.backoff_interval` fails its step, which gives its share back; the next step
+/// reserves its share and a maximal record's bytes in one request, backing off until both fit,
+/// then builds on them without waiting while it holds anything (R5, thoth-ng-ds2.70).
+#[test]
+fn a_build_that_finds_no_room_for_an_oversized_record_retries_with_it_reserved() {
+    use thoth_engine::config::{Pool, HELD_RECORD_BYTES};
+    use thoth_engine::derived::DerivedError;
+    let h = harness_with(derived_config(64));
+    let telemetry = Telemetry::new();
+    let shard = telemetry.in_scope(|| h.open_real());
+    append(&shard, "big", vec![put("big", &vec![7u8; 1 << 20])]).unwrap();
+    seal_now(&h, &shard);
+    let pool = shard.index_build_pool();
+    let mut d = deriver(&h, &shard, vec![]);
+    let budget = Pool::IndexBuild.budget_bytes(&h.config);
+    let share = h.config.memory.index_build_worker_bytes;
+    let gauge = || telemetry.snapshot().pool_bytes(Pool::IndexBuild);
+    // Another holder leaves one share free, and nothing beside it.
+    let held = pool.try_reserve(budget - share).unwrap();
+    match d.step() {
+        Err(DerivedError::NoRoomForRecord { bytes }) => assert!(bytes > 1 << 20, "{bytes}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        gauge(),
+        Some(budget - share),
+        "the step gave its share back"
+    );
+    assert_eq!(
+        d.step().unwrap(),
+        Step::BackedOff,
+        "a share alone is not taken"
+    );
+    drop(held);
+    let other = pool
+        .try_reserve(budget - share - HELD_RECORD_BYTES)
+        .unwrap();
+    assert!(matches!(d.step().unwrap(), Step::Built { .. }));
+    assert_eq!(gauge(), Some(budget - share - HELD_RECORD_BYTES));
+    drop(other);
+    until_idle(&mut d);
+    assert_eq!(gauge(), Some(0));
+    check_rowsets(&shard, true);
+}
+
 #[test]
 fn coverage_lags_while_the_worker_is_paused_and_catches_up_afterwards() {
     let h = harness_with(derived_config(3));
@@ -1929,11 +1975,13 @@ mod review {
         // Under lag no merge ran while any entry was stale, so none ran through a retrain's
         // rebuilds (thoth-ng-5r2).
         let mut c = derived_config(2);
-        // One share: the merge holds it, so no build begins beside it.
-        c.memory.index_build_workers = 1;
+        // One share (the test holds the other): the merge holds it, so no build begins beside it.
+        c.memory.index_build_workers = 2;
         c.validate().unwrap();
         let h = harness_with(c);
         let shard = h.open_real();
+        let share = h.config.memory.index_build_worker_bytes;
+        let _held = shard.index_build_pool().try_reserve(share).unwrap();
         let b = Arc::new(StaleTiers::default());
         let mut no_merges = h.config.clone();
         no_merges.segments.merge_fan_in = 64;
@@ -2321,12 +2369,16 @@ fn a_failed_parallel_build_publishes_only_the_segments_before_it() {
 #[test]
 fn each_definition_builds_on_a_thread_of_its_own_while_cores_are_free() {
     let mut c = derived_config(4);
-    c.memory.index_build_workers = 1; // one Pack a step: the cores go to the definitions
-                                      // A build's own thread or a merge's two lookup threads, and one per definition.
+    // One share free (the test holds the other): one Pack a step, the cores go to the
+    // definitions.
+    c.memory.index_build_workers = 2;
+    // A build's own thread or a merge's two lookup threads, and one per definition.
     c.cpu.max_indexing_cores = 5;
     c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open_real();
+    let share = h.config.memory.index_build_worker_bytes;
+    let _held = shard.index_build_pool().try_reserve(share).unwrap();
     // 64 keys over 100 Puts, the last 36 rewriting keys 20..56: the merges keep live
     // Revisions from the start of their ranges on.
     let mut batches = upserting_batches(100);
@@ -2392,13 +2444,16 @@ fn each_definition_builds_on_a_thread_of_its_own_while_cores_are_free() {
 #[test]
 fn free_cores_go_to_the_highest_thread_rank_and_a_build_that_wants_none_is_fed_inline() {
     let mut c = derived_config(4);
-    c.memory.index_build_workers = 1;
+    // One share free: the test holds the other.
+    c.memory.index_build_workers = 2;
     // A Pack's build: the step's own thread, and one core for a definition. A merge, which
     // takes no core of its own here, leaves two.
     c.cpu.max_indexing_cores = 2;
     c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open_real();
+    let share = h.config.memory.index_build_worker_bytes;
+    let _held = shard.index_build_pool().try_reserve(share).unwrap();
     ingest(&h, &shard, &upserting_batches(20));
     let defs: Vec<_> = (1..=3).map(RecordingBuilder::new).collect();
     for (b, rank) in defs.iter().zip([0, 1, 2]) {
