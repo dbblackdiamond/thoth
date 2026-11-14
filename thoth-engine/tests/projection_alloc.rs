@@ -15,7 +15,9 @@ use thoth_engine::derived::{
 use thoth_engine::search::{AnalyzerConfig, IndexDefinition, Searcher};
 use thoth_engine::telemetry::Telemetry;
 use thoth_engine::vector::{VectorDefinition, VectorIndex};
-use thoth_format::{DocKey, InlineVector, Metric, PayloadEncoding, Projected, Put, RecordBody};
+use thoth_format::{
+    DocKey, InlineVector, LogRecord, Metric, PayloadEncoding, Projected, Put, RecordBody,
+};
 
 /// One build at a time: the counts are global.
 static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -356,4 +358,40 @@ fn a_build_on_a_thread_of_its_own_holds_no_second_copy_of_an_oversized_record() 
         extra >> 20
     );
     assert!(extra < 2 * n, "{extra} held at the peak: a second copy");
+}
+
+/// A decoded all-vector oversized record (F11) holds no more than its frame, the bytes a build
+/// reserves for it, beside its structs' few hundred bytes: its vectors are held as f16 and its
+/// read buffer freed (thoth-ng-qqr9). Before, decoding widened them to f32 beside the whole
+/// read buffer: three times the frame (a 64 MiB frame of 16 fields of 511 rows of 4,096 dims
+/// held 191 MiB, now 64 MiB, 127 MiB while it decodes).
+#[test]
+fn a_decoded_all_vector_record_is_held_within_its_frame() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // 16 fields of 64 rows of 1,024 dims: 2 MiB of f16 values, an oversized record.
+    let (rows, dims) = (64, 1024);
+    let vectors = (0..16)
+        .map(|f| InlineVector::f32_rows(f, rows, dims, vec![0.5; (rows * dims) as usize]))
+        .collect();
+    let mut frame = Vec::new();
+    LogRecord {
+        seq: 1,
+        body: RecordBody::Put(Put {
+            pk: b"k".to_vec(),
+            vectors,
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: vec![0xa0],
+        }),
+    }
+    .encode(&mut frame)
+    .unwrap();
+    frame.shrink_to_fit();
+    let len = frame.len();
+    let before = NOW.load(Relaxed) - len;
+    PEAK.store(NOW.load(Relaxed), Relaxed);
+    let record = LogRecord::decode_owned(frame).unwrap();
+    let (held, peak) = (NOW.load(Relaxed) - before, PEAK.load(Relaxed) - before);
+    eprintln!("all-vector frame of {len} bytes: decoded holds {held}, {peak} at the peak");
+    assert!(held <= len + 1024, "{held} held for a frame of {len}");
+    drop(record);
 }

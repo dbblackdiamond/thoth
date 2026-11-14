@@ -351,7 +351,9 @@ impl Vectors for Packs<'_> {
         let view = self.shard.search_view();
         let rows = view.read_frames(keys, |key, put| {
             let put = put.expect("every entry is in a Pack");
-            (key.put_seq, put.vectors[0].row(0).to_vec())
+            let mut row = Vec::new();
+            put.vectors[0].widen_row_into(0, &mut row);
+            (key.put_seq, row)
         });
         self.io.counting.store(false, Relaxed);
         let s = self.io.seen.lock().unwrap();
@@ -394,8 +396,9 @@ mod tests {
         let mut c = Counters::default();
         let got = p.read(&ids, &mut c);
         for (&i, row) in ids.iter().zip(&got) {
-            let want = InlineVector::f32(FIELD, m.get(i).into_owned());
-            assert_eq!(&**row, want.row(0), "id {i}");
+            let mut want = Vec::new();
+            InlineVector::f32(FIELD, m.get(i).into_owned()).widen_row_into(0, &mut want);
+            assert_eq!(**row, want, "id {i}");
             assert_eq!(p.get(i), m.get(i));
         }
         // Each candidate: at least its frame, walked to from its block's first frame; a cold

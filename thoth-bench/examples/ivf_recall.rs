@@ -97,8 +97,10 @@ fn main() {
     };
     if std::env::var_os("F16").is_some() {
         // Through the Put's own rounding, so this is what the engine stores and reads back.
+        let mut row = Vec::new();
         for r in v.chunks_mut(DIMS) {
-            r.copy_from_slice(InlineVector::f32(0, r.to_vec()).row(0));
+            InlineVector::f32(0, r.to_vec()).widen_row_into(0, &mut row);
+            r.copy_from_slice(&row);
         }
     }
     let row = |i: usize| &v[i * DIMS..(i + 1) * DIMS];

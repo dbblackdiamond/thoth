@@ -593,7 +593,8 @@ fn rerank(
     let (def, q) = (d.def, q.to_vec());
     let hits = view.read_rows(candidates, def.field_id, move |key, rows| {
         let rows = rows?;
-        let v = canonical_vector(std::slice::from_ref(&rows), &def, QUERY_SKIPPED)?;
+        let mut row = Vec::new();
+        let v = canonical_vector(std::slice::from_ref(&rows), &def, QUERY_SKIPPED, &mut row)?;
         Some(Hit(metric.distance(&q, &v), key))
     });
     for hit in hits {

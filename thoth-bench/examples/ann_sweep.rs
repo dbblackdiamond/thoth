@@ -160,8 +160,9 @@ fn main() -> Result<(), String> {
                                 let pk = format!("doc-{doc:010}").into_bytes();
                                 let r = shard.get(&pk).expect("get");
                                 let Some(r) = r else { return (doc, false) };
-                                let v = r.vectors[0].row(0);
-                                list_of[doc].store(u64::from(cb.assign(v)), Relaxed);
+                                let mut v = Vec::new();
+                                r.vectors[0].widen_row_into(0, &mut v);
+                                list_of[doc].store(u64::from(cb.assign(&v)), Relaxed);
                                 seqs.push((r.doc_key.put_seq, doc as u32));
                                 let row = base.row(doc);
                                 let n = row.iter().map(|x| x * x).sum::<f32>().sqrt();

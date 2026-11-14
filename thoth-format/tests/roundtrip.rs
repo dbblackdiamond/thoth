@@ -141,7 +141,9 @@ proptest! {
         values in prop::collection::vec(prop_oneof![-65_504f32..-6.2e-5, 6.2e-5f32..65_504.0], 1..64),
     ) {
         let v = InlineVector::f32(1, values.clone());
-        for (got, given) in v.row(0).iter().zip(&values) {
+        let mut row = Vec::new();
+        v.widen_row_into(0, &mut row);
+        for (got, given) in row.iter().zip(&values) {
             prop_assert!((got - given).abs() <= given.abs() / 2048.0, "{} -> {}", given, got);
         }
         let record = LogRecord { seq: 1, body: RecordBody::Put(Put {

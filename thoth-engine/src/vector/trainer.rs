@@ -377,7 +377,8 @@ impl Group {
                 continue;
             };
             let view = SearchView::of(shared, pin, false);
-            d.sample_into(shared, &view, want, &mut rng, &mut sample)?;
+            let pool = &shared.engine.index_build;
+            d.sample_into((shared, pool), &view, want, &mut rng, &mut sample)?;
         }
         // No Shard is held through k-means: an Engine closing meanwhile closes at once. Once
         // every Shard sampled closed, k-means stops within each thread's next 1,024 rows, and the pass

@@ -392,13 +392,15 @@ fn a_finite_value_past_f16s_range_is_refused_not_saturated() {
             "{x}"
         );
         assert_eq!(out, before);
+        assert!(!InlineVector::f32(3, vec![0.5, x]).is_finite(), "{x}");
     }
     // f16's largest finite value, a value rounding down to it, and infinities are kept.
     let edge = InlineVector::f32(3, vec![65_504.0, 65_519.0, f32::INFINITY, -f32::INFINITY]);
-    assert_eq!(
-        edge.row(0),
-        [65_504.0, 65_504.0, f32::INFINITY, -f32::INFINITY]
-    );
+    let mut row = Vec::new();
+    edge.widen_row_into(0, &mut row);
+    assert_eq!(row, [65_504.0, 65_504.0, f32::INFINITY, -f32::INFINITY]);
+    assert!(!edge.is_finite());
+    assert!(InlineVector::f32(3, vec![65_504.0, -65_519.0]).is_finite());
     assert!(encode(&put_with(b"k".to_vec(), vec![edge], vec![])).is_ok());
 }
 
