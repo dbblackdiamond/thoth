@@ -16,6 +16,7 @@ for d in sys.argv[1:]:
     w = [i for i, r in enumerate(rows) if .75 * n <= float(r["docs_acked"]) < n]
     out = [os.path.basename(d.rstrip("/"))[:34]]
     for nm, ix in (("near drop", [i for i in w if i in near]), ("rest", [i for i in w if i not in near])):
+        if not ix: out.append("%s 0: none" % nm); continue
         med = lambda k: st.median(v for v in (num(rows[i], k) for i in ix) if v is not None and (v > 0 or k == "cpu_fjall_cores"))
         out.append("%s %d: p50 t/v/h %.1f/%.1f/%.1f h99 %.1f get99 %.2f fjall %.3f" % (nm, len(ix), *(med(k) * 1e3 for k in K[:5]), st.mean(num(rows[i], K[5]) or 0 for i in ix)))
     print(" | ".join(out))
