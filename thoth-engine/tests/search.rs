@@ -2324,7 +2324,10 @@ fn read_rows_returns_each_candidates_rows_of_a_field_exactly() {
     let four = view.read_rows(vec![key("four")], TOKENS, |_, rows| rows);
     let four = four.into_iter().next().unwrap().unwrap().unwrap();
     assert_eq!((four.rows(), four.dims()), (4, 3));
-    assert_eq!(four.row(3), rows(2, 4).row(3));
+    let (mut got, mut want) = (Vec::new(), Vec::new());
+    four.widen_row_into(3, &mut got);
+    rows(2, 4).widen_row_into(3, &mut want);
+    assert_eq!(got, want);
 }
 
 /// Numbers over several Segments of 4-entry blocks: ints and floats (NaN and -0.0 among them),

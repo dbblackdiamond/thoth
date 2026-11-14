@@ -468,24 +468,13 @@ impl PackBlocks {
     }
 }
 
-/// Bytes of a Pack [`read_pack`] asks the OS for ahead of the block it reads
+/// Bytes of a Pack [`read_pack_while`] asks the OS for ahead of the block it reads
 /// ([`FsFile::will_need`]), so a build feeding on it seldom waits on a page read (thoth-ng-0q4).
 const READ_AHEAD_BYTES: u64 = 8 << 20;
 
 /// Visits every record of a Pack in order, verifying each block and the footer's counts, and
-/// reads ahead of the blocks it verifies.
-pub(crate) fn read_pack(
-    fs: &dyn Fs,
-    path: &Path,
-    mut visit: impl FnMut(&LogRecord),
-) -> Result<(), LogError> {
-    read_pack_while(fs, path, |r| {
-        visit(r);
-        true
-    })
-}
-
-/// [`read_pack`] until `visit` returns false; the rest of that block is read, not visited.
+/// reads ahead of the blocks it verifies, until `visit` returns false; the rest of that block
+/// is read, not visited.
 pub(crate) fn read_pack_while(
     fs: &dyn Fs,
     path: &Path,

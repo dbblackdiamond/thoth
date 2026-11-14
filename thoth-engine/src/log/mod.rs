@@ -569,7 +569,7 @@ fn prepare(
                         format!("{} rows, not {}..={}", v.rows(), rows.start(), rows.end())
                     } else if v.dims() != *dims as usize {
                         format!("{} dimensions, not {dims}", v.dims())
-                    } else if !(0..v.rows()).all(|r| v.row(r).iter().all(|x| x.is_finite())) {
+                    } else if !v.is_finite() {
                         "a value that is not finite".into()
                     } else {
                         continue;

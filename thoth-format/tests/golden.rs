@@ -297,10 +297,13 @@ fn every_record_type_round_trips_golden_bytes() {
 fn an_inline_vector_is_read_by_row_and_counts_every_rows_bytes() {
     let single = InlineVector::f32(2, vec![1.0, -0.5]);
     assert_eq!((single.rows(), single.dims()), (1, 2));
-    assert_eq!(single.row(0), [1.0, -0.5]);
+    let mut row = vec![9.0; 7];
+    single.widen_row_into(0, &mut row);
+    assert_eq!(row, [1.0, -0.5]);
     let multi = InlineVector::f32_rows(2, 2, 2, vec![1.0, -0.5, 0.25, 2.0]);
     assert_eq!((multi.rows(), multi.dims()), (2, 2));
-    assert_eq!(multi.row(1), [0.25, 2.0]);
+    multi.widen_row_into(1, &mut row);
+    assert_eq!(row, [0.25, 2.0]);
     let put = Put {
         pk: b"doc-1".to_vec(),
         vectors: vec![single, multi],

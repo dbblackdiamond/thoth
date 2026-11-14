@@ -52,60 +52,53 @@ pub struct Put {
 /// An inline vector: `field_id u16 | element u8 | rows u32 | dims u32 | rows × dims values`,
 /// row-major (ADR-0013). A single vector is one row; element 2 (f16) is the only one accepted.
 /// Kept outside the payload so a reader takes it from the record without decoding CBOR.
-/// Readers go through [`Self::rows`], [`Self::dims`] and [`Self::row`], so another element
-/// type changes only the decode. Values are given and read as f32, rounded to f16 on
-/// construction, so a Put in memory equals the Put decoded from its frame.
+/// Readers go through [`Self::rows`], [`Self::dims`] and [`Self::widen_row_into`], so another
+/// element type changes only the decode. Values are given as f32 and held as f16, rounded on
+/// construction, so a Put in memory equals the Put decoded from its frame; a reader widens one
+/// row at a time to compute (thoth-ng-qqr9).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InlineVector {
     pub field_id: u16,
     rows: u32,
     dims: u32,
-    values: Vec<f32>,
+    values: Vec<f16>,
+    /// A finite value was given past f16's range (held as an infinity): encoding refuses it.
+    out_of_range: bool,
 }
 
 /// The `element` byte of f16 values. 0 is never valid; 1 (f32) and 3 (int8) are reserved.
 pub const ELEMENT_F16: u8 = 2;
 const F16_BYTES: usize = 2;
 
-/// `x` rounded to the nearest f16. A finite value past f16's range is kept as it is, so
-/// encoding refuses it instead of storing an infinity.
-fn round_to_f16(x: f32) -> f32 {
-    let h = f16::from_f32(x).to_f32();
-    if h.is_infinite() && x.is_finite() {
-        x
-    } else {
-        h
-    }
-}
-
 impl InlineVector {
     /// A single vector of f32 values, rounded to f16: one row of `values.len()` dims.
-    pub fn f32(field_id: u16, mut values: Vec<f32>) -> Self {
-        values.iter_mut().for_each(|x| *x = round_to_f16(*x));
+    pub fn f32(field_id: u16, values: Vec<f32>) -> Self {
         // Over u32::MAX values is far past MAX_VECTOR_DIMS, so encoding refuses it.
         let dims = u32::try_from(values.len()).unwrap_or(u32::MAX);
-        Self {
-            field_id,
-            rows: 1,
-            dims,
-            values,
-        }
+        Self::rounded(field_id, 1, dims, &values)
     }
 
     /// `rows` rows of `dims` f32 values each, row-major, rounded to f16. Panics unless `values`
     /// holds exactly `rows × dims` values.
-    pub fn f32_rows(field_id: u16, rows: u32, dims: u32, mut values: Vec<f32>) -> Self {
+    pub fn f32_rows(field_id: u16, rows: u32, dims: u32, values: Vec<f32>) -> Self {
         assert_eq!(
             values.len() as u64,
             u64::from(rows) * u64::from(dims),
             "values must be rows × dims"
         );
-        values.iter_mut().for_each(|x| *x = round_to_f16(*x));
+        Self::rounded(field_id, rows, dims, &values)
+    }
+
+    fn rounded(field_id: u16, rows: u32, dims: u32, values: &[f32]) -> Self {
+        let held: Vec<f16> = values.iter().map(|&x| f16::from_f32(x)).collect();
+        let out_of_range =
+            (values.iter().zip(&held)).any(|(x, h)| h.is_infinite() && x.is_finite());
         Self {
             field_id,
             rows,
             dims,
-            values,
+            values: held,
+            out_of_range,
         }
     }
 
@@ -117,10 +110,19 @@ impl InlineVector {
         self.dims as usize
     }
 
-    /// Row `i`'s `dims()` values, widened from f16. Panics if `i >= rows()`.
-    pub fn row(&self, i: usize) -> &[f32] {
+    /// Row `i`'s `dims()` values widened from f16 into `out` (cleared first), as
+    /// [`VectorRef::widen_into`] widens. Panics if `i >= rows()`.
+    pub fn widen_row_into(&self, i: usize, out: &mut Vec<f32>) {
         assert!(i < self.rows(), "row {i} of {}", self.rows);
-        &self.values[i * self.dims()..(i + 1) * self.dims()]
+        let row = &self.values[i * self.dims()..][..self.dims()];
+        out.clear();
+        out.resize(row.len(), 0.0);
+        row.convert_to_f32_slice(out);
+    }
+
+    /// Whether every value is finite: none NaN, infinite or given past f16's range.
+    pub fn is_finite(&self) -> bool {
+        self.values.iter().all(|h| h.is_finite())
     }
 
     /// Bytes of its values: element width × rows × dims.
@@ -416,13 +418,12 @@ impl LogRecord {
                     out.push(ELEMENT_F16);
                     out.extend_from_slice(&v.rows.to_le_bytes());
                     out.extend_from_slice(&v.dims.to_le_bytes());
-                    for &x in &v.values {
-                        let h = f16::from_f32(x);
-                        if h.is_infinite() && x.is_finite() {
-                            return Err(FormatError::VectorValueOutOfRange {
-                                field_id: v.field_id,
-                            });
-                        }
+                    if v.out_of_range {
+                        return Err(FormatError::VectorValueOutOfRange {
+                            field_id: v.field_id,
+                        });
+                    }
+                    for h in &v.values {
                         out.extend_from_slice(&h.to_le_bytes());
                     }
                 }
@@ -494,8 +495,8 @@ impl LogRecord {
     }
 
     /// [`Self::decode`] of `buf` holding exactly one frame, with the same checks; a Put's
-    /// payload, the body's last field, takes `buf` over in place rather than being copied, so
-    /// an oversized record (F11) is held once (thoth-ng-ds2.69).
+    /// payload, the body's last field, takes `buf` over in place rather than being copied when
+    /// it outweighs the vectors, so an oversized record (F11) is held once (thoth-ng-ds2.69).
     pub fn decode_owned(mut buf: Vec<u8>) -> Result<Self, FormatError> {
         let (frame, len) = verified_frame(&buf)?;
         if len != buf.len() {
@@ -514,8 +515,15 @@ impl LogRecord {
         .map_err(body_error)?;
         let payload_len = p.payload.len();
         let mut put = owned_put(p, Vec::new());
-        buf.drain(..buf.len() - payload_len);
-        put.payload = buf;
+        // Its vectors are copied out as f16. A payload no larger is copied too and the frame
+        // freed, so an all-vector record holds its frame's bytes at most, what a build reserves
+        // for it (thoth-ng-qqr9); a larger payload takes the frame over, never held twice.
+        if payload_len <= put.record_bytes() {
+            put.payload = buf[buf.len() - payload_len..].to_vec();
+        } else {
+            buf.drain(..buf.len() - payload_len);
+            put.payload = buf;
+        }
         Ok(LogRecord {
             seq,
             body: RecordBody::Put(put),
@@ -582,8 +590,8 @@ pub struct VectorRef<'a> {
 }
 
 impl<'a> VectorRef<'a> {
-    /// Its `rows × dims` values, row-major, widened from f16 as [`InlineVector::row`] gives them,
-    /// into `out` (cleared first).
+    /// Its `rows × dims` values, row-major, widened from f16 as [`InlineVector::widen_row_into`]
+    /// widens a row, into `out` (cleared first).
     pub fn widen_into(&self, out: &mut Vec<f32>) {
         // Through an aligned buffer, so `half` widens 4 lanes at a time: one by one cost about
         // 0.3 ns a value, as much as the frame's CRC for 1024 dims (thoth-ng-e6m).
@@ -778,17 +786,17 @@ fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {
     Ok(owned_put(p, payload))
 }
 
-/// `p` with its vectors widened and `payload` as its payload.
+/// `p` with its vectors copied as f16 and `payload` as its payload.
 fn owned_put(p: PutRef<'_>, payload: Vec<u8>) -> Put {
-    let vectors = p.vectors().map(|v| {
-        let mut values = Vec::new();
-        v.widen_into(&mut values);
-        InlineVector {
-            field_id: v.field_id,
-            rows: v.rows,
-            dims: v.dims,
-            values,
-        }
+    let vectors = p.vectors().map(|v| InlineVector {
+        field_id: v.field_id,
+        rows: v.rows,
+        dims: v.dims,
+        values: (v.values.as_chunks::<F16_BYTES>().0)
+            .iter()
+            .map(|b| f16::from_le_bytes(*b))
+            .collect(),
+        out_of_range: false,
     });
     Put {
         pk: p.pk.to_vec(),

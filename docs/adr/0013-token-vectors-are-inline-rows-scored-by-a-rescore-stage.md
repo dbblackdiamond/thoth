@@ -21,8 +21,9 @@ This ADR fixes the shapes. Plumbing beads nre.2–nre.5 implement them and leave
    - A single vector is 1 row.
    - `element` 2 is f16 (IEEE 754 binary16), the only one accepted now, for single and token vectors alike. 1 (f32) stays reserved so its code never takes another meaning, and decoders refuse it. 3 (int8) is reserved for nre.8. 0 is never valid.
    - Ingest takes f32 vectors and stores them rounded to the nearest f16; a value outside f16's finite range is refused, not saturated. Readers widen rows to f32, so scoring, rerank, exact scans and training compute in f32 as today. Query vectors are never stored and stay f32.
+   - **In memory too (amended 2026-11-13, owner; thoth-ng-qqr9):** wherever a stored vector is held in memory (a decoded Put or Revision, the Puts a build's feed batches hand over, a rerank candidate, a training's sample read), it is held as f16 and widened to f32 one row at a time, into a reused buffer, only to compute. What is computed stays f32: prepared (cosine-normalized) rows, including an IVF build's pending rows awaiting their lists, centroids and query vectors. A decoded Put used to hold its vectors widened, so a 64 MiB all-vector record held 191 MiB once decoded; it now holds 64 MiB.
    - Each inline vector grows by 5 bytes, and its values halve: 4,102 → 2,059 B at 1024 dims.
-   - `InlineVector` exposes `rows()`, `dims()` and `row(i)` (widened to f32), and every reader goes through them, so a new element type changes one decode.
+   - `InlineVector` exposes `rows()`, `dims()` and `widen_row_into(i, buf)` (row `i` widened to f32 into `buf`), and every reader goes through them, so a new element type changes one decode.
 
    Residual codes are **not** an element type yet. Decoding them needs a trained Codebook, which is derived state that leaves once its Segments are rebuilt (ADR-0012, GLOSSARY). A Put that decodes only against a Codebook would make canonical data depend on derived data. nre.8 chooses one of two options, and the owner signs off:
    - derived per-Segment code files, with the raw rows staying in the Put;
@@ -73,7 +74,7 @@ This ADR fixes the shapes. Plumbing beads nre.2–nre.5 implement them and leave
 
 ## Considered options
 
-- **f32 storage** (the first draft of this ADR). Twice the bytes on disk, in Pack writes and in every rerank or rescore frame read, for precision embeddings do not need. **Amended 2026-11-07 (owner):** f16 for all stored vectors, single and token.
+- **f32 storage** (the first draft of this ADR). Twice the bytes on disk, in Pack writes and in every rerank or rescore frame read, for precision embeddings do not need. **Amended 2026-11-07 (owner):** f16 for all stored vectors, single and token. **Amended 2026-11-13 (owner):** f16 also wherever they are held in memory, widened per row to compute (item 2).
 
 - **Token vectors as N single-vector fields, or N Puts per document.** Rows would lose their document, and ordinals would multiply.
 - **Token vectors in the CBOR payload.** Every rescore read would decode CBOR, against ADR-0002's inline-vector rule.
