@@ -1,0 +1,7 @@
+# Balanced workload for baseline.sh PROFILE balanced (engine droplet-32g-balanced.yaml): the soak's
+# default mix, as on plexsrv, so droplet and desktop runs compare.
+ingest_threads: 8
+get_threads: 4
+search_threads: 2
+rewrite_every: 4
+delete_every: 50

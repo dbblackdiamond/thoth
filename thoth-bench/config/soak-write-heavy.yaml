@@ -1,0 +1,7 @@
+# Write-heavy workload for baseline.sh PROFILE write (engine droplet-32g-write.yaml): 12 writers,
+# twice the rewrites and Delete jobs of the default, and a light read load.
+ingest_threads: 12
+get_threads: 2
+search_threads: 1
+rewrite_every: 2
+delete_every: 25

@@ -1,0 +1,7 @@
+# Read-heavy workload for baseline.sh PROFILE read (engine droplet-32g-read.yaml): the default
+# ingest (owner 2026-11-15: keep ingest, add readers) with three times the gets and searches.
+ingest_threads: 8
+get_threads: 12
+search_threads: 6
+rewrite_every: 4
+delete_every: 50
