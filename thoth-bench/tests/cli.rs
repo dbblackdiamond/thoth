@@ -62,12 +62,32 @@ fn the_shipped_gate_budgets_load() {
         ("gate-4g.yaml", 4294967296),
         ("gate-16g.yaml", 17179869184),
         ("soak-1m.yaml", 1610612736), // no budget line: the 1.5 GiB default
+        ("droplet-32g-balanced.yaml", 34359738368),
+        ("droplet-32g-write.yaml", 34359738368),
+        ("droplet-32g-read.yaml", 34359738368),
     ] {
         let path = format!("{}/config/{file}", env!("CARGO_MANIFEST_DIR"));
         let config =
             thoth_engine::config::EngineConfig::from_yaml(&std::fs::read_to_string(&path).unwrap())
                 .unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(config.memory.engine_budget_bytes, budget, "{file}");
+    }
+}
+
+#[test]
+fn the_shipped_soak_workloads_load() {
+    for file in [
+        "soak-balanced.yaml",
+        "soak-write-heavy.yaml",
+        "soak-read-heavy.yaml",
+    ] {
+        let path = format!("{}/config/{file}", env!("CARGO_MANIFEST_DIR"));
+        // soak-profile.sh's lines come first, then the workload's.
+        let yaml = format!(
+            "docs: 1000\nlinger: 15m\n{}",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        thoth_bench::soak::SoakConfig::from_yaml(&yaml).unwrap_or_else(|e| panic!("{file}: {e}"));
     }
 }
 

@@ -7,9 +7,11 @@
 # iostat names it, for soak-tools/); leaves RESULTS.tgz;
 # deletes DATA. Then prints gw.py and post.py (soak-tools/) on RESULTS, run read-only from /.
 #
-# Usage, from anywhere in a clone: thoth-bench/scripts/baseline.sh DOCS RESULTS DATA
+# Usage, from anywhere in a clone: thoth-bench/scripts/baseline.sh DOCS RESULTS DATA [PROFILE]
 #   DOCS: 10M, 20M, 40M or a plain count. RESULTS: new dir for the results. DATA: the data dir,
-#   missing or empty, on the disk to measure (not tmpfs).
+#   missing or empty, on the disk to measure (not tmpfs). PROFILE: balanced, write or read, the 128 GiB
+#   droplet's 32 GiB engine (config/droplet-32g-PROFILE.yaml) and workload (config/soak-*.yaml);
+#   without it, default.yaml and the soak's default workload, as on plexsrv.
 # Raises the soft open-file limit to the hard one (the Engine does not raise it) and refuses to run
 # when that is under 20,000 or DATA's disk has less than 8 KB free per doc. Run one at a time, e.g.:
 #   flock -x /tmp/thoth-bench.lock thoth-bench/scripts/baseline.sh 40M ~/r/x /mnt/d/x
@@ -20,6 +22,8 @@ case $docs in *M) docs=$((${docs%M} * 1000000)) ;; esac
 [[ $docs =~ ^[1-9][0-9]*$ ]] || { echo "DOCS must be a count or NM, got $1" >&2; exit 2; }
 out=${2:?usage: baseline.sh DOCS RESULTS DATA}
 data=${3:?usage: baseline.sh DOCS RESULTS DATA}
+profile=${4:-}
+case $profile in '' | balanced | write | read) ;; *) echo "PROFILE must be balanced, write or read, got $profile" >&2; exit 2 ;; esac
 ulimit -n "$(ulimit -Hn)"
 nofile=$(ulimit -n)
 if [ "$nofile" != unlimited ] && [ "$nofile" -lt 20000 ]; then
@@ -42,13 +46,18 @@ cd "$(dirname "$0")/../.." || exit 1
 repo=$(pwd)
 
 config=thoth-bench/config/default.yaml
+workload=
+if [ -n "$profile" ]; then
+  config=thoth-bench/config/droplet-32g-$profile.yaml
+  workload=thoth-bench/config/soak-$([ "$profile" = balanced ] && echo balanced || echo "$profile-heavy").yaml
+fi
 echo "$nofile" >"$out/ulimit.txt"
 # The whole disk (iostat shows no partitions) or the dm device under DATA; soak-tools/hm.py disk().
 src=$(findmnt -no SOURCE --target "$data")
 lsblk -ndo TYPE,KNAME,PKNAME "${src%%[*}" | awk '{print ($1 == "part" ? $3 : $2)}' >"$out/disk.txt"
 env | grep '^THOTH_' >"$out/env.txt"
 cp "$config" "$out/engine-config.yaml"
-echo 'linger: 15m' >"$out/linger.yaml"
+{ echo 'linger: 15m'; [ -z "$workload" ] || cat "$workload"; } >"$out/extra.yaml" || exit 1
 {
   echo "baseline.sh $docs $out $data, $(date '+%F %T %Z')"
   echo "data disk: $((free_kb / 1048576)) GiB free, $((need_kb / 1048576)) GiB needed"
@@ -129,7 +138,7 @@ fs=$!
 sys_sampler &
 ss=$!
 # ISO times carry the zone: soak-tools/hm.py reads other iostat times as plexsrv's CST.
-S_TIME_FORMAT=ISO DATA=$data CONFIG=$config thoth-bench/scripts/soak-profile.sh "$out" "$docs" "$out/linger.yaml"
+S_TIME_FORMAT=ISO DATA=$data CONFIG=$config thoth-bench/scripts/soak-profile.sh "$out" "$docs" "$out/extra.yaml"
 status=$(sed -n 's/^exit=//p' "$out/soak.log" | tail -1)
 touch "$out/.ended"
 wait "$gp" "$fs" "$ss"
