@@ -11,7 +11,7 @@
 #   DOCS: 10M, 20M, 40M or a plain count. RESULTS: new dir for the results. DATA: the data dir,
 #   missing or empty, on the disk to measure (not tmpfs). PROFILE: balanced, write or read, the 128 GiB
 #   droplet's 32 GiB engine (config/droplet-32g-PROFILE.yaml) and workload (config/soak-*.yaml);
-#   without it, default.yaml and the soak's default workload, as on plexsrv.
+#   without it, $CONFIG (default.yaml if unset) and the soak's default workload, as on plexsrv.
 # Raises the soft open-file limit to the hard one (the Engine does not raise it) and refuses to run
 # when that is under 20,000 or DATA's disk has less than 8 KB free per doc. Run one at a time, e.g.:
 #   flock -x /tmp/thoth-bench.lock thoth-bench/scripts/baseline.sh 40M ~/r/x /mnt/d/x
@@ -45,7 +45,7 @@ mkdir -p "$out" && out=$(cd "$out" && pwd) || exit 1
 cd "$(dirname "$0")/../.." || exit 1
 repo=$(pwd)
 
-config=thoth-bench/config/default.yaml
+config=${CONFIG:-thoth-bench/config/default.yaml}
 workload=
 if [ -n "$profile" ]; then
   config=thoth-bench/config/droplet-32g-$profile.yaml

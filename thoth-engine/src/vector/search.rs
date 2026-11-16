@@ -729,11 +729,21 @@ impl Lists {
         if cache.has_room(about) {
             // Searches missing the file together share one copy (thoth-ng-8uiu).
             let r = cache.load_once_if_room::<VectorError>(&key, || {
+                let started = std::time::Instant::now();
                 let mut bytes = vec![0u8; len as usize];
                 file.read_at(0, &mut bytes)?;
                 let dir =
                     IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
                 check_lists(d, s, cb, doc_keys, &dir, &path)?;
+                let ms = started.elapsed().as_secs_f64() * 1e3;
+                if ms > 20.0 {
+                    tracing::info!(
+                        bytes = len,
+                        ms,
+                        file = rel,
+                        "resident lists loaded on search"
+                    );
+                }
                 Ok(ResidentLists {
                     bytes,
                     dir,
