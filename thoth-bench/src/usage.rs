@@ -98,9 +98,79 @@ pub struct Usage {
     /// Bytes the process read from and wrote to storage devices, page-cache hits excluded.
     pub disk_read_bytes: u64,
     pub disk_written_bytes: u64,
-    /// Bytes the allocator handed out and not freed, zeroed allocations whose pages were never
-    /// touched included: it can exceed resident memory.
+    /// Bytes the process allocated and has not freed ([`CountingAlloc`]), zeroed allocations
+    /// whose pages were never touched included: it can exceed resident memory.
     pub heap_in_use_bytes: u64,
+}
+
+/// The system allocator, counting the bytes allocated and not yet freed, so a tick reads the
+/// heap in use without the allocator's statistics: glibc's `mallinfo2` walks every free chunk
+/// holding each arena's lock, ~140 ms a tick on plexsrv with a 12 GiB block cache, and the
+/// threads blocked on an arena meanwhile held the block cache's lock: every second, every
+/// search stalled for 25-80 ms (thoth-ng-ybri). Requested sizes, not the allocator's chunks.
+pub struct CountingAlloc {
+    slots: [Slot; SLOTS],
+}
+
+/// Per-thread-ish counters, so threads do not contend on one cache line.
+const SLOTS: usize = 64;
+
+#[repr(align(128))]
+struct Slot(std::sync::atomic::AtomicI64);
+
+#[global_allocator]
+static HEAP: CountingAlloc = CountingAlloc {
+    slots: [const { Slot(std::sync::atomic::AtomicI64::new(0)) }; SLOTS],
+};
+
+impl CountingAlloc {
+    /// Bytes allocated and not freed, by every thread.
+    pub fn in_use(&self) -> u64 {
+        let sum: i64 = (self.slots.iter())
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum();
+        sum.max(0) as u64
+    }
+
+    fn add(&self, bytes: isize) {
+        thread_local!(static KEY: u8 = const { 0 });
+        // A const thread-local without Drop never allocates and outlives the thread's other
+        // allocations; its address spreads the threads over the slots.
+        let at = KEY.with(|k| k as *const u8 as usize);
+        let slot = ((at >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) % SLOTS;
+        self.slots[slot]
+            .0
+            .fetch_add(bytes as i64, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: every call goes to the system allocator unchanged; the counters only add up sizes.
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if !p.is_null() {
+            self.add(layout.size() as isize);
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            self.add(layout.size() as isize);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, layout) };
+        self.add(-(layout.size() as isize));
+    }
+    unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::System.realloc(p, layout, size) };
+        if !q.is_null() {
+            self.add(size as isize - layout.size() as isize);
+        }
+        q
+    }
 }
 
 pub fn usage() -> Usage {
@@ -114,6 +184,7 @@ pub fn usage() -> Usage {
             u.cpu_seconds = secs(r.ru_utime) + secs(r.ru_stime);
         }
     }
+    u.heap_in_use_bytes = HEAP.in_use();
     let mut threads = Vec::new();
     sample(&mut u, &mut threads);
     reconcile(&mut u, &threads);
@@ -215,10 +286,6 @@ fn sample(u: &mut Usage, threads: &mut Vec<(u64, usize, f64)>) {
         u.disk_read_bytes = ri.ri_diskio_bytesread;
         u.disk_written_bytes = ri.ri_diskio_byteswritten;
     }
-    // SAFETY: a null zone sums every zone's statistics into the struct.
-    let mut m: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
-    unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut m) };
-    u.heap_in_use_bytes = m.size_in_use as u64;
 }
 
 #[cfg(target_os = "linux")]
@@ -266,12 +333,6 @@ fn sample(u: &mut Usage, threads: &mut Vec<(u64, usize, f64)>) {
         } else if let Some(v) = line.strip_prefix("write_bytes:") {
             u.disk_written_bytes = value(v);
         }
-    }
-    #[cfg(target_env = "gnu")]
-    {
-        // SAFETY: mallinfo2 only reads glibc's arena statistics.
-        let m = unsafe { libc::mallinfo2() };
-        u.heap_in_use_bytes = (m.uordblks + m.hblkhd) as u64;
     }
 }
 

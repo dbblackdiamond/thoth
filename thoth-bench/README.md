@@ -289,9 +289,11 @@ ingest and while the indexes catch up): progress,
 reservations not yet touched), and every pool's bytes and budget. Then where the time and the
 bytes go, as rates over the tick:
 
-- `heap_in_use_bytes`: what the allocator handed out and not freed (macOS
-  `malloc_zone_statistics`, glibc `mallinfo2`). It counts zeroed allocations never touched, so
-  it can exceed resident memory. Tick 0 holds it before the Shard opens: the harness's model
+- `heap_in_use_bytes`: the bytes the process allocated and has not freed, as requested, counted
+  by the bench's global allocator (`usage::CountingAlloc`; until thoth-ng-ybri glibc's
+  `mallinfo2`, whose walk of every free chunk under the arena locks stalled searches each tick
+  once the heap was large, and macOS's `malloc_zone_statistics`). It counts zeroed allocations
+  never touched, so it can exceed resident memory. Tick 0 holds it before the Shard opens: the harness's model
   and the real set's line index (~450 MB at 20M real docs), to subtract before comparing the
   heap with the pools.
 - `cpu_total_cores` (`getrusage`) and `cpu_<group>_cores` per thread group, by thread name:
