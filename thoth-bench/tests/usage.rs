@@ -51,6 +51,21 @@ fn a_busy_thread_s_cpu_is_charged_to_its_group_and_to_the_process() {
     assert!(during.heap_in_use_bytes > 0, "{during:?}");
 }
 
+/// thoth-ng-ybri: the heap in use comes from the bench's counting allocator, not an allocator
+/// walk that holds the arenas' locks: it follows an allocation and its free.
+#[test]
+fn the_heap_in_use_follows_an_allocation_and_its_free() {
+    const BIG: u64 = 256 << 20;
+    let before = usage().heap_in_use_bytes;
+    let v = std::hint::black_box(vec![1u8; BIG as usize]);
+    let during = usage().heap_in_use_bytes;
+    drop(v);
+    let after = usage().heap_in_use_bytes;
+    // Other tests' threads allocate meanwhile: far less than BIG.
+    assert!(during >= before + BIG / 2, "{before} -> {during}");
+    assert!(after + BIG / 2 <= during, "{during} -> {after}");
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_short_lived_thread_s_cpu_stays_with_its_group_after_it_exits() {
