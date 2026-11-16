@@ -82,10 +82,15 @@ fn setup(h: &Harness, fs: Arc<dyn Fs>, empty_active: bool) -> (Shard, Vec<PackIn
 /// the inputs. Any step may hit the armed fault.
 fn compact(shard: &Shard, inputs: &[PackInfo]) {
     let ids: Vec<u64> = inputs.iter().map(|p| p.pack_id).collect();
-    if shard.compact_packs(&ids).is_ok() && shard.publish(ManifestDelta::default()).is_ok() {
+    // The id reservation's rotation is sealed in the background, inside the window too. It is
+    // settled before the last GC: a seal publishing after that GC's listing leaves one manifest
+    // fewer to remove, and the armed run then misses a crash point the dry run hit (4pyh).
+    if shard.compact_packs(&ids).is_ok()
+        && shard.settle_seals().is_ok()
+        && shard.publish(ManifestDelta::default()).is_ok()
+    {
         let _ = shard.gc();
     }
-    // The id reservation's rotation is sealed in the background: inside the window too.
     let _ = shard.settle_seals();
 }
 
