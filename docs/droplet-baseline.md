@@ -33,6 +33,9 @@ git clone -b feat/ds2-storage-engine /root/thoth.bundle /root/thoth-ng
 bash /root/baseline-setup.sh > /root/setup.log 2>&1; echo setup=$?
 ```
 
+On a fresh droplet, first-boot apt may still hold its lock (setup exits 100, "Could not get
+lock"): wait for it (`while pgrep -x apt-get >/dev/null; do sleep 5; done`) and rerun.
+
 `baseline-setup.sh` installs build-essential, pkg-config, git, sysstat (iostat), python3, perf for
 the running kernel, and Rust (rustup). It also sets `kernel.perf_event_paranoid=1`, persisted in
 `/etc/sysctl.d/99-perf.conf`.
