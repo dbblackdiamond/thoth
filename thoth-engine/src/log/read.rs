@@ -708,6 +708,7 @@ fn read_block(
     let codec = match layout {
         Layout::Frames => {
             let n = frames_read_len(file, pack, offset, until)?;
+            crate::readers::count_pack_bytes(n);
             return read_frames(file, pack, offset, n);
         }
         Layout::Blocks(codec) => codec,
@@ -717,6 +718,7 @@ fn read_block(
     let block = BlockHeader::decode(&head).map_err(|e| corrupt(pack, offset, e))?;
     let mut stored = vec![0u8; block.compressed_len as usize];
     file.read_at(offset + BlockHeader::LEN as u64, &mut stored)?;
+    crate::readers::count_pack_bytes((BlockHeader::LEN + stored.len()) as u64);
     block
         .verify(&stored)
         .map_err(|e| corrupt(pack, offset, e))?;
@@ -804,6 +806,7 @@ fn table_frame(
     }
     let mut frame = vec![0u8; len as usize];
     pack.read_at(entry.offset + off, &mut frame)?;
+    crate::readers::count_pack_bytes(len);
     // `len u32 | len_crc u32 | crc u32 | tag u8 | seq u64` (F6).
     let ok = whole_frames(&frame) == Ok(frame.len())
         && frame.get(13..21) == Some(&seq.to_le_bytes()[..]);

@@ -64,6 +64,21 @@ pub struct VectorHits {
     pub probed_lists: u32,
 }
 
+/// What one search's probe and rerank did, for the search counters (`search::metric_names`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VectorWork {
+    /// `(Segment, list)` pairs scanned.
+    pub lists_probed: u64,
+    /// PQ codes scored (entries a filter skips are not).
+    pub codes_scored: u64,
+    pub rerank_candidates: u64,
+    /// Pack bytes read for the rerank: frames, or blocks where a frame cannot be read alone.
+    pub rerank_bytes: u64,
+    /// Probe shares the searching thread scored, and those the rerank readers did.
+    pub caller_shares: u64,
+    pub reader_shares: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Hit(f32, DocKey);
 
@@ -214,6 +229,7 @@ pub(super) fn search(
     query: &[f32],
     k: usize,
     filter: Option<(&[RoaringBitmap], u32)>,
+    work: &mut VectorWork,
 ) -> Result<VectorHits, VectorError> {
     let (filter, expansion) = match filter {
         Some((f, e)) => (Some(f), e.max(1)),
@@ -417,11 +433,22 @@ pub(super) fn search(
                 }
             }
             items.retain(|share| !share.is_empty());
+            work.lists_probed += dealt as u64;
+            let caller = std::thread::current().id();
             let outs = view.readers().map(items, |share| {
-                scan_share(view, &probed, &plans, share, filter, &approx)
+                let on_caller = std::thread::current().id() == caller;
+                (
+                    scan_share(view, &probed, &plans, share, filter, &approx),
+                    on_caller,
+                )
             });
-            for out in outs {
+            for (out, on_caller) in outs {
+                match on_caller {
+                    true => work.caller_shares += 1,
+                    false => work.reader_shares += 1,
+                }
                 let out = out?;
+                work.codes_scored += out.codes;
                 vis.excluded += out.excluded;
                 for (i, bits) in out.seen {
                     seen[i] |= bits;
@@ -440,7 +467,10 @@ pub(super) fn search(
         }
         out.probed_lists = plans.iter().map(|p| p.done as u32).max().unwrap_or(0);
         let approx = approx.heap.into_inner().unwrap_or_else(|p| p.into_inner());
+        work.rerank_candidates = approx.heap.len() as u64;
+        let read = crate::readers::pack_bytes();
         rerank(d, view, approx, &q, metric, &mut exact)?;
+        work.rerank_bytes = crate::readers::pack_bytes() - read;
         if exact.heap.len() < k && plans.iter().any(|p| (p.done as u32) < p.cb.nlist()) {
             out.incomplete = match filter {
                 None => true,
@@ -940,6 +970,8 @@ struct Probed {
 /// What one thread's share of a round's probed lists found besides its hits.
 struct Share {
     excluded: u64,
+    /// Codes it scored.
+    codes: u64,
     /// Under a filter, the matches its lists held, per Segment index.
     seen: Vec<(usize, RoaringBitmap)>,
 }
@@ -1019,6 +1051,7 @@ fn scan_share(
 ) -> Result<Share, VectorError> {
     let mut out = Share {
         excluded: 0,
+        codes: 0,
         seen: Vec::new(),
     };
     let cap = super::lock(&merged.heap).cap;
@@ -1054,6 +1087,7 @@ fn scan_share(
                 }
             }
             let dist = plan.cb.prepared_distance(&plan.query, code);
+            out.codes += 1;
             if order_key(dist) > bound {
                 continue;
             }

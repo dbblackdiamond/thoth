@@ -170,8 +170,31 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
         "search_hybrid_p99_s",
         "search_filter_p99_s",
         "search_vector_p50_s",
+        // Per search clause (thoth-ng-o1qu).
+        "text_clauses_per_s",
+        "text_clause_wall_ms",
+        "text_blocks_decoded_per_clause",
+        "vector_clauses_per_s",
+        "vector_clause_wall_ms",
+        "vector_lists_probed_per_clause",
+        "vector_codes_scored_per_clause",
+        "vector_rerank_candidates_per_clause",
+        "vector_rerank_pack_bytes_per_clause",
+        "vector_caller_shares_per_clause",
     ] {
         assert!(busy(col), "{col} never above zero");
+    }
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(busy("text_clause_cpu_ms") && busy("vector_clause_cpu_ms"));
+    }
+    // The clause columns are last, after `lingering`, and every one is in the header.
+    let lingering = header.iter().position(|h| *h == "lingering").unwrap();
+    assert_eq!(header.len(), lingering + 15, "{header:?}");
+    for col in [
+        "text_blocks_skipped_per_clause",
+        "vector_reader_shares_per_clause",
+    ] {
+        assert!(header.contains(&col), "{col}");
     }
 }
 
