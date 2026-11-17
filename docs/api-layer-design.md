@@ -1,6 +1,6 @@
 # Thoth API layer: design
 
-Status: **draft 0.3**, 2026-11-16. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.4**, 2026-11-16. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
 The API layer is the process that hosts one Engine and exposes it to network clients. This document plans its surface and its implementation. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it would add.
 
@@ -34,6 +34,14 @@ Not in v1, named so nobody assumes them: gRPC, the clustering layer itself (sect
 | 2026-11-16 | Delete by filter is exposed, as an occasional operation and not a frequent one. The API keeps the engine's asynchronous Delete job as it is and does not optimise for volume. |
 | 2026-11-16 | v1 authentication is one configured Tenant and a static key. The final version supports per-Tenant keys, so nothing in v1 may assume one Tenant. |
 | 2026-11-16 | A clustering layer comes later. The v1 design must leave room for it. |
+| 2026-11-16 | Search uses the engine's default view (`search_view()`). A Revision killed by a mutation the visibility worker has not consumed yet can still be returned. No per-request option. |
+| 2026-11-16 | When a Shard fails, the server turns unready and exits; its supervisor restarts it. Thoth runs mostly in Kubernetes, which restarts the pod. |
+| 2026-11-16 | A Delete job id that no Shard's manifest knows is reported `pending`. |
+| 2026-11-16 | Histograms are exported with `_sum`, as Prometheus expects; the engine's histogram gains a sum. |
+| 2026-11-16 | TLS is terminated by a reverse proxy. The server speaks plain HTTP. |
+| 2026-11-16 | The Shard host is written in `thoth-server`; the bench keeps its own copy. |
+| 2026-11-16 | Collections per Tenant: 1 by default. The ceiling on Shards per Collection is set from benchmark results. |
+| 2026-11-16 | Two listeners. `/metrics` is served on an admin port, which will also carry cluster operations. |
 
 ## 3. What sits between the calls and the engine
 
@@ -52,7 +60,8 @@ A new workspace crate, `thoth-server`: a library and one binary. `thoth-engine` 
 
 ```text
 client ── HTTP/JSON ──▶ thoth-server
-                          http         routes, JSON, limits, error mapping, /metrics
+Prometheus, kubelet ──▶   admin        /metrics, liveness and readiness probes (its own port)
+                          http         routes, JSON, limits, error mapping
                           coordinator  authenticate, look up the Collection, encode, route,
                                        fan out, merge
                           shard ops    one function per Shard-local operation
@@ -68,13 +77,29 @@ Two seams matter, and neither is a trait:
 
 **Engine changes this needs.** Three, all additive:
 
-1. A Prometheus text rendering of `MetricsSnapshot` in `telemetry.rs`, because the histogram buckets are private there (section 13).
+1. A Prometheus text rendering of `MetricsSnapshot` in `telemetry.rs`, because the histogram buckets are private there, and a running sum in `BoundedHistogram` for `_sum` (section 13).
 2. A search entry point that returns each ranked clause's list with its native score (BM25 score, vector distance) before fusion. Today `Searcher::search` fuses inside the Shard and a hit carries only its RRF score, which cannot be merged across Shards without losing results (section 9.3). The lists already exist at `search/exec.rs`, just before the `rrf` call.
 3. Removing a closed Shard's `ops`, `pk` and `vis` keyspaces from the Engine's fjall Database, for dropping a Collection (section 6.8). fjall has `Database::delete_keyspace`; the Engine does not expose it.
 
 Everything else is already public: `append_batch`, `get`, `submit_delete_job`, `search_view`, `read_frames`, the pinned manifest's `visibility` and `schema`, `Shard::add_index` and `drop_index`, `FieldDictionaryStore`, `hybrid::rrf`.
 
+The host is written in `thoth-server` from the bench's `ShardRig`; the bench keeps its copy, so this work does not touch code the benchmarking uses.
+
 **New dependencies.** An HTTP server (proposed: `axum`, on the tokio the engine already uses), tokio's `rt-multi-thread`, `net` and `signal` features, and `serde_json` (already pinned). All pinned exactly, as the workspace does.
+
+### 4.1 Listeners and lifecycle
+
+Two listeners, each with its own bind address:
+
+- **The API port** serves every call of section 6 except metrics. It requires the API key (section 14) and sits behind the reverse proxy that terminates TLS.
+- **The admin port** serves `GET /metrics`, a liveness probe and a readiness probe. It is for the cluster's own network: Prometheus and the kubelet reach it, clients do not. In v1 everything on it is read-only and it takes no key. Cluster operations will be added to this port later, and they will need authentication of their own before they are.
+
+Lifecycle, written for Kubernetes but not dependent on it:
+
+- **Start.** Open the Engine, load the catalog, reconcile every Collection (section 7). The readiness probe fails until that is done; the liveness probe passes as soon as the process is up, so a long recovery is not killed.
+- **A failed Shard.** `AppendError::Failed` or a stopped writer means the Shard must be reopened. The server does not reopen in place: it fails readiness, logs the cause, and exits non-zero. The supervisor restarts it and the engine's open path does the recovery it is tested for. One failed Shard therefore restarts every Collection in the process.
+- **Stop.** On SIGTERM: fail readiness, stop accepting requests, let requests in flight finish up to a deadline, then drop the hosts so each Shard's writer drains its queue.
+- **Data.** One process owns one data directory, on a persistent volume. Two processes on one directory are refused by the engine's own open checks, not by this layer.
 
 ## 5. The contract
 
@@ -172,7 +197,7 @@ The job id is 64 bits, derived from the Op id (`BLAKE3(op_id)`, first 8 bytes), 
 Two properties the API must respect:
 
 - Jobs on a Shard run FIFO and each costs manifest publications. `VisibilityState.completed_jobs` keeps every job id that ever ran and is never pruned. That fits the decided use, occasional bulk deletes. It does not fit a per-request primitive such as "delete this document's chunks before re-ingesting it"; a client with that need deletes by Primary key. The server caps the jobs pending per Collection, as a guard and not as a throughput feature.
-- A job the visibility worker has not consumed yet is in none of the manifest's lists (open question Q3).
+- A job the visibility worker has not consumed yet is in none of the manifest's lists. So a job id that no Shard knows is reported `pending`, and the status call never answers not found: a mistyped id reads as a job that stays pending.
 
 ### 6.7 Search
 
@@ -234,7 +259,8 @@ POST /v1/collections
       "fields": { "title": { "text": {...}, "index_state": "active" }, ... } }
 ```
 
-- `shards` defaults to 1 and is at most a configured ceiling. Each Shard runs its own log, seal, compaction, visibility and derived-worker threads, so the ceiling is a real resource limit. The count is fixed for the Collection's life in v1.
+- `shards` defaults to 1 and is at most a configured ceiling. Each Shard runs its own log, seal, compaction, visibility and derived-worker threads, so the ceiling is a real resource limit. Its value comes from a benchmark of what a Shard costs, which is not run yet; until then the ceiling ships as 1 and tests raise it. The count is fixed for the Collection's life in v1.
+- A Tenant may hold a configured number of Collections, 1 by default. Creating one more is refused with `collection_limit`. A Collection that is dropping still counts.
 - A field may carry a text definition, a filter definition, both, a vector definition, a multi-vector definition, or none (stored, not indexed). These are the engine's `IndexDefinition` kinds; a `text` object is the engine's `AnalyzerConfig`, and `{}` is its English default.
 - Creating a name that exists with the same declaration returns the existing Collection; with another declaration it is refused as already existing.
 
@@ -272,7 +298,7 @@ Asynchronous. The call commits the Collection's state as `dropping` in the catal
 ### 6.9 Metrics
 
 ```text
-GET /metrics
+GET /metrics          (admin port)
 200 text/plain; version=0.0.4
 ```
 
@@ -359,7 +385,7 @@ One job per Shard, all with the same job id. The Collection-level state is `abor
 | Batch | Each Shard's part is all-or-nothing. Success means every part committed. After an error, retry with the same Op id. |
 | Get | Reflects every acknowledged write of that Primary key. |
 | Search | Trails writes by each Shard's Indexing lag. The Ingest throttle holds that lag near `search.freshness_target` (30 s by default) by slowing appends (ADR-0007). `freshness` says exactly what a response covered. |
-| Search after a delete or upsert | With the default view, a Revision killed by a mutation the visibility worker has not consumed can still appear (Q1). |
+| Search after a delete or upsert | A Revision killed by a mutation the visibility worker has not consumed can still appear, with its old content. `visibility_seq` in `freshness` says how far that worker has got. |
 | Delete by filter | Asynchronous. Per Shard: exactly the matches live at its Snapshot cut, all-or-nothing visibility. Not atomic across Shards. |
 | Create, alter | Committed when the call returns. A new definition serves once its `index_state` is `active`. |
 | Drop | Asynchronous and irreversible. The Collection is unreachable when the call returns; its space is freed later. |
@@ -377,9 +403,9 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | `AppendError::Refused`, `InvalidVector`, `ReservedOpId` | 400 | `refused` |
 | `SearchError::NotIndexed` | 400 | `not_indexed` |
 | Missing or wrong key | 401 | `unauthenticated` |
-| Unknown or dropping Collection, missing document, unknown job | 404 | `not_found` |
+| Unknown or dropping Collection, missing document | 404 | `not_found` |
 | `AppendError::OpIdConflict` | 409 | `op_id_conflict` |
-| Collection name taken with another declaration; name still dropping | 409 | `collection_exists`, `collection_dropping` |
+| Collection name taken with another declaration; name still dropping; the Tenant's Collection limit reached | 409 | `collection_exists`, `collection_dropping`, `collection_limit` |
 | `BatchBytesTooLarge`, body over the configured limit | 413 | `too_large` |
 | Request memory budget, search cap or pending-job cap not obtained | 429 + `Retry-After` | `overloaded` |
 | `SearchError::Unsupported` | 501 | `unsupported` |
@@ -388,7 +414,7 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | Deadline passed waiting on the Ingest throttle or an engine budget | 504 | `deadline` |
 | Corruption, filesystem errors | 500 | `internal` |
 
-`AppendError::Failed` means the Shard's writer is gone and the Shard must be reopened. Proposed: the server does not try to reopen in place. It turns unready, logs, and exits non-zero; its supervisor restarts it and the engine's open path does the recovery it is tested for (Q2).
+A `shard_unavailable` answer is the last thing a failing server sends: section 4.1 says how it then exits and is restarted.
 
 ## 12. Backpressure, limits and concurrency
 
@@ -400,23 +426,24 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 
 ## 13. Metrics
 
-`GET /metrics` renders `Telemetry::snapshot()` in the Prometheus text format. The server installs the engine's `Telemetry` as the global recorder at start, as the bench does, so every existing `thoth_*` series is exported with no change at its call site.
+`GET /metrics`, on the admin port, renders `Telemetry::snapshot()` in the Prometheus text format. The server installs the engine's `Telemetry` as the global recorder at start, as the bench does, so every existing `thoth_*` series is exported with no change at its call site.
 
 The server adds its own through the same `metrics` facade, so they land in the same registry: `thoth_api_requests_total{route,status}`, `thoth_api_request_seconds{route}`, `thoth_api_request_bytes` (the request budget in use), `thoth_api_searches_in_flight`, `thoth_catalog_version`, `thoth_collections_dropping`.
 
 Rendering lives in `thoth-engine/src/telemetry.rs` because the bucket layout is private there:
 
 - Counters and gauges render directly; the series key already holds sorted labels.
-- A histogram has 1,024 log-linear buckets (64 powers of two, 16 steps each). Exported at one `le` per power of two, between its lowest and highest non-empty bucket, plus `+Inf` and `_count`: at most 65 series, usually under 20. Quantiles from `histogram_quantile` are then within a factor of two, coarser than the bench's 1/16.
-- `_sum` does not exist today: `BoundedHistogram` keeps counts and a max. Either add a sum to it or export without one (Q4).
+- A histogram has 1,024 log-linear buckets (64 powers of two, 16 steps each). Exported at one `le` per power of two, between its lowest and highest non-empty bucket, plus `+Inf`, `_count` and `_sum`: at most 66 series, usually under 20. Quantiles from `histogram_quantile` are then within a factor of two, coarser than the bench's 1/16.
+- `_sum` does not exist today: `BoundedHistogram` keeps counts and a max. It gains a running sum, updated on each `record`. That adds one atomic update to every histogram sample in the engine, so the slice measures it on the hottest histogram before it merges.
 
 ## 14. Security
 
 This is the first trust boundary the project has.
 
-- Listen on loopback by default. Exposing it further is an explicit configuration change.
-- A static API key, compared in constant time, required on every route including `/metrics`. Only a liveness probe is open.
-- TLS: proposed to be left to a reverse proxy in v1, with the server speaking plain HTTP behind it (Q5).
+- Both listeners bind to loopback by default. Exposing either further is an explicit configuration change.
+- A static API key, compared in constant time, required on every route of the API port.
+- The admin port takes no key in v1 and serves only metrics and probes (section 4.1). Metrics name Tenants, Collections and Shards by id in their labels, so the port must not be reachable from outside the cluster's network.
+- TLS is terminated by a reverse proxy; the server speaks plain HTTP behind it. The key therefore travels in clear between the proxy and the server, which must share a trusted network.
 - **One Tenant in v1, but no code path knows that.** A request's Tenant is whatever its credential resolves to. In v1 the resolver has one entry, the configured key and Tenant. The catalog is keyed by `(tenant, name)`, Shard identities carry the Tenant id as they already do, and the Tenant never appears in a path or a body. Per-Tenant keys then replace the resolver's one entry with a table, and no client-visible name changes.
 
 Everything a client sends is validated before the engine sees it, and the engine validates again (L9).
@@ -430,6 +457,7 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 - **Coordinator and shard ops are separate** (section 4). In a cluster any node can coordinate; a shard op becomes an RPC to the node holding the Shard.
 - **The catalog is versioned and every change is one record** (section 7), including a Collection's `dropping` state. A cluster replicates that sequence by consensus instead of writing it to one disk. Shard placement and leadership become new fields of a Shard's catalog entry beside its hash range.
 - **Long operations are catalog states finished by reconcile**, not work held in one process's memory: a drop, and a schema change's Backfill. Any node, or the same node after a restart, can see what remains.
+- **There is an admin port** (section 4.1), apart from the client API, where cluster operations will live.
 - **Routing is by hash range** (section 9.1), so Shards can split and move.
 - **Search is query then fetch** (section 9.3), the shape a distributed search needs.
 - **The client contract already describes a distributed system.** Acknowledgements name a Shard. Freshness is per Shard. A batch is atomic per Shard. A Delete job is not atomic across Shards. "Durable under the configured commit policy" covers a replica quorum as well as a local sync. None of these has to be weakened later.
@@ -455,28 +483,28 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 
 Each becomes a child issue of the epic once this document is agreed.
 
-1. Crate skeleton, configuration, one Engine. Catalog store. Create, get and list Collections; the host opens their Shards; reconcile at start. Liveness probe.
+1. Crate skeleton, configuration, one Engine, both listeners. Catalog store. Create, get and list Collections; the host opens their Shards; reconcile at start. Liveness and readiness probes.
 2. Codec. Put, get, delete by Primary key, routed by hash range, with Op ids and the error mapping. The OpenAPI file starts here.
 3. Batch: split by Shard, up-front validation, per-Shard outcomes, the request memory budget.
 4. Engine: unfused clause lists. Search: fan-out, merge, fuse, fetch, the in-flight cap.
 5. Delete jobs: fan-out and state.
 6. Alter Collection, with definition states.
 7. Engine: remove a closed Shard's keyspaces. Drop Collection.
-8. Engine: Prometheus rendering. `/metrics` and request metrics.
-9. API key and the Tenant resolver, deadlines, graceful shutdown.
+8. Engine: Prometheus rendering and the histogram sum. `/metrics` and request metrics.
+9. API key and the Tenant resolver, deadlines, failed-Shard exit, graceful shutdown.
+10. Benchmark what a Shard costs in threads and memory, and set the Shards-per-Collection ceiling from it.
 
 Slices 4, 7 and 8 touch `thoth-engine`; all three are additive and can be timed around the benchmarking branch.
 
-## 18. Open questions
+## 18. Open points
 
-- **Q1. Search view.** `search_view()` by default (proposed): cheap, and what the benchmarks measure, but a just-deleted document can still be returned until the visibility worker catches up. `search_view_latest()` closes that at one directory lookup per candidate. Default, or a per-request option.
-- **Q2. A failed Shard.** Exit and let the supervisor restart (proposed), or reopen in place. With many Collections in one process, one failed Shard then restarts all of them.
-- **Q3. Job state before the visibility worker has consumed the command.** Report `pending` for any id not found in the manifest (cannot tell a typo from a queued job), or add an engine accessor on the Operation directory.
-- **Q4. Histogram `_sum`.** Add a sum to `BoundedHistogram`, or export without.
-- **Q5. TLS.** Terminated by a reverse proxy (proposed), or in the server.
-- **Q6. The host's home.** `thoth-server` first, the bench keeps its copy (proposed), or lift it into `thoth-engine` and move the bench onto it now.
-- **Q7. Ceilings.** Shards per Collection and Collections per Tenant: what defaults.
-- **Q8. One listener or two.** `/metrics` on the API listener (proposed), or a separate admin address.
+The questions of earlier drafts are answered and recorded in section 2. What is left is to confirm or to measure, and none of it blocks starting:
+
+- **Drop keeps the name taken, and cannot be cancelled** (section 6.8). Chosen in this draft, not yet confirmed.
+- **The admin port takes no key in v1** (section 4.1), relying on the network to keep it private. Chosen in this draft, not yet confirmed.
+- **The Shards-per-Collection ceiling** has no value until slice 10 measures one; it ships as 1.
+- **The same Primary key twice in one batch**: what the engine does is not checked; slice 3 pins it with a test.
+- **A name for the process** (section 19).
 
 ## 19. Glossary additions this would make
 
