@@ -1,7 +1,9 @@
 //! The Analyzer: UAX #29 words, lowercased, stop words dropped, then stemmed. Its configuration
 //! is part of the text Index definition's identity, so changing it is a new definition.
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thoth_format::limits::MAX_TERM_BYTES;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -65,6 +67,28 @@ impl AnalyzerConfig {
 pub struct Analyzer {
     config: AnalyzerConfig,
     stemmer: Option<rust_stemmers::Stemmer>,
+    /// Unique per Analyzer, so a thread's [`Memo`] never answers for another configuration.
+    id: u64,
+}
+
+/// Tokens a thread's [`Memo`] holds at most, each of at most [`MEMO_TOKEN_BYTES`]: under 2 MiB
+/// per analysing thread, outside the index-build pool. On the soak's text (Zipf over 50k
+/// words) 4k, 8k and 16k tokens analysed 2.0, 2.3 and 2.9 times as fast as none (weod).
+const MEMO_TOKENS: usize = 16384;
+const MEMO_TOKEN_BYTES: usize = 24;
+
+/// A thread's terms by lowercased token (`None`: a stop word or no term) for the Analyzer it
+/// last ran. Snowball stemming and the stop-word lookup were three quarters of a text build's
+/// analysis CPU, and a text's tokens repeat (thoth-ng-weod). The first tokens seen stay: on
+/// Zipf-like text they are mostly the frequent ones.
+#[derive(Default)]
+struct Memo {
+    analyzer: u64,
+    terms: foldhash::HashMap<Box<str>, Option<Box<str>>>,
+}
+
+thread_local! {
+    static MEMO: RefCell<Memo> = RefCell::default();
 }
 
 impl Analyzer {
@@ -72,9 +96,11 @@ impl Analyzer {
         let stemmer = config.stemmer.map(|l| match l {
             Language::English => rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English),
         });
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         Self {
             config: config.clone(),
             stemmer,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -84,7 +110,33 @@ impl Analyzer {
     }
 
     /// Calls `f` with each of `text`'s terms in order, lowercasing into `buf`.
-    pub(crate) fn each_term(&self, text: &str, buf: &mut String, mut f: impl FnMut(&str)) {
+    pub(crate) fn each_term(&self, text: &str, buf: &mut String, f: impl FnMut(&str)) {
+        self.walk(text, buf, None, f)
+    }
+
+    /// [`Self::each_term`] through this thread's [`Memo`]: the same terms, for an index build's
+    /// analysis.
+    pub(crate) fn each_term_memo(&self, text: &str, buf: &mut String, f: impl FnMut(&str)) {
+        MEMO.with(|memo| match memo.try_borrow_mut() {
+            Ok(mut memo) => {
+                if memo.analyzer != self.id {
+                    memo.terms.clear();
+                    memo.analyzer = self.id;
+                }
+                self.walk(text, buf, Some(&mut memo.terms), f)
+            }
+            // Called from within `f`: the outer call holds it.
+            Err(_) => self.walk(text, buf, None, f),
+        })
+    }
+
+    fn walk(
+        &self,
+        text: &str,
+        buf: &mut String,
+        mut memo: Option<&mut foldhash::HashMap<Box<str>, Option<Box<str>>>>,
+        mut f: impl FnMut(&str),
+    ) {
         for word in text.unicode_words() {
             let token = if !self.config.lowercase {
                 word
@@ -98,21 +150,34 @@ impl Analyzer {
                 *buf = word.to_lowercase();
                 buf.as_str()
             };
-            if self.config.stop_words.contains(token) {
+            if let Some(hit) = memo.as_ref().and_then(|m| m.get(token)) {
+                if let Some(term) = hit {
+                    f(term);
+                }
                 continue;
             }
-            let stemmed;
-            let term = match &self.stemmer {
-                Some(s) => {
-                    stemmed = s.stem(token);
-                    &*stemmed
+            let term = self.term(token);
+            if let Some(m) = memo.as_mut() {
+                if m.len() < MEMO_TOKENS && token.len() <= MEMO_TOKEN_BYTES {
+                    m.insert(token.into(), term.as_deref().map(Box::from));
                 }
-                None => token,
-            };
-            if !term.is_empty() && term.len() <= MAX_TERM_BYTES {
-                f(term);
+            }
+            if let Some(term) = term {
+                f(&term);
             }
         }
+    }
+
+    /// `token`'s term, lowercased already: none for a stop word, an empty or overlong one.
+    fn term<'t>(&self, token: &'t str) -> Option<std::borrow::Cow<'t, str>> {
+        if self.config.stop_words.contains(token) {
+            return None;
+        }
+        let term = match &self.stemmer {
+            Some(s) => s.stem(token),
+            None => token.into(),
+        };
+        (!term.is_empty() && term.len() <= MAX_TERM_BYTES).then_some(term)
     }
 
     /// Each distinct term of `texts` with its count, and the total count (the field length).
@@ -208,6 +273,50 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(terms(&custom, "The Runners ran"), ["the", "ran"]);
+    }
+
+    /// The memo gives the terms the Analyzer gives, per Analyzer on one thread, past its
+    /// capacity, for tokens too long to be held, and when called from within its own callback.
+    #[test]
+    fn the_memo_gives_the_same_terms_per_analyzer() {
+        let plain = Analyzer::new(&AnalyzerConfig {
+            stop_words: ["runners".to_string()].into(),
+            stemmer: None,
+            ..Default::default()
+        });
+        let english = Analyzer::new(&AnalyzerConfig::default());
+        let long = format!("{}ing", "x".repeat(MEMO_TOKEN_BYTES));
+        let many: String = (0..MEMO_TOKENS + 10).map(|i| format!("w{i}ing ")).collect();
+        let texts = [
+            "The Runners were RUNNING into the Connections",
+            "the runners ran, Straße naïve flies",
+            long.as_str(),
+            many.as_str(),
+            "The Runners were RUNNING again",
+        ];
+        let memo = |a: &Analyzer, t: &str| {
+            let mut out = Vec::new();
+            a.each_term_memo(t, &mut String::new(), |term| out.push(term.to_owned()));
+            out
+        };
+        let direct = |a: &Analyzer, t: &str| {
+            let mut out = Vec::new();
+            a.analyze(t, &mut out);
+            out
+        };
+        // Each Analyzer's second pass reads its terms from the memo.
+        for a in [&english, &plain] {
+            for t in texts.iter().chain(&texts) {
+                assert_eq!(memo(a, t), direct(a, t), "{t}");
+            }
+        }
+        memo(&english, &many);
+        assert_eq!(MEMO.with_borrow(|m| m.terms.len()), MEMO_TOKENS, "bounded");
+        let mut nested = Vec::new();
+        english.each_term_memo("runners running", &mut String::new(), |term| {
+            nested.extend(memo(&plain, term));
+        });
+        assert_eq!(nested, ["runner", "run"]);
     }
 
     #[test]
