@@ -1,6 +1,6 @@
 # Thoth API layer: design
 
-Status: **draft 0.4**, 2026-11-16. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.5**, 2026-11-16. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
 The API layer is the process that hosts one Engine and exposes it to network clients. This document plans its surface and its implementation. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it would add.
 
@@ -36,7 +36,9 @@ Not in v1, named so nobody assumes them: gRPC, the clustering layer itself (sect
 | 2026-11-16 | A clustering layer comes later. The v1 design must leave room for it. |
 | 2026-11-16 | Search uses the engine's default view (`search_view()`). A Revision killed by a mutation the visibility worker has not consumed yet can still be returned. No per-request option. |
 | 2026-11-16 | When a Shard fails, the server turns unready and exits; its supervisor restarts it. Thoth runs mostly in Kubernetes, which restarts the pod. |
-| 2026-11-16 | A Delete job id that no Shard's manifest knows is reported `pending`. |
+| 2026-11-16 | An unknown Delete job id is reported not found. Only a job in progress reads `pending`. This replaces an earlier answer that reported any unknown id as `pending`, and costs a fourth engine change (section 6.6). |
+| 2026-11-16 | The admin port takes no key in v1. |
+| 2026-11-16 | A dropping Collection keeps its name taken until the drop finishes, but does not count against the Tenant's Collection limit. A drop cannot be cancelled. |
 | 2026-11-16 | Histograms are exported with `_sum`, as Prometheus expects; the engine's histogram gains a sum. |
 | 2026-11-16 | TLS is terminated by a reverse proxy. The server speaks plain HTTP. |
 | 2026-11-16 | The Shard host is written in `thoth-server`; the bench keeps its own copy. |
@@ -75,11 +77,12 @@ Two seams matter, and neither is a trait:
 - **HTTP handlers are thin.** Each call is a plain async function of the coordinator that takes and returns plain structs. The handler only parses, calls it and maps the result. A gRPC transport added later calls the same functions.
 - **The coordinator never touches a `Shard`.** It calls shard ops: `append`, `get`, `submit_delete_job`, `delete_job_state`, `search_clauses`, `fetch`. A shard op takes a Shard and plain data and returns plain data, with no in-process handle in either. In v1 a shard op is a function call; in a cluster it becomes an internal RPC to the node that holds the Shard, and the coordinator does not change (section 15).
 
-**Engine changes this needs.** Three, all additive:
+**Engine changes this needs.** Four, all additive:
 
 1. A Prometheus text rendering of `MetricsSnapshot` in `telemetry.rs`, because the histogram buckets are private there, and a running sum in `BoundedHistogram` for `_sum` (section 13).
 2. A search entry point that returns each ranked clause's list with its native score (BM25 score, vector distance) before fusion. Today `Searcher::search` fuses inside the Shard and a hit carries only its RRF score, which cannot be merged across Shards without losing results (section 9.3). The lists already exist at `search/exec.rs`, just before the `rrf` call.
 3. Removing a closed Shard's `ops`, `pk` and `vis` keyspaces from the Engine's fjall Database, for dropping a Collection (section 6.8). fjall has `Database::delete_keyspace`; the Engine does not expose it.
+4. A read-only lookup of whether a Shard's Operation directory holds a Delete job's Op id, for telling a queued job from an unknown one (section 6.6). The directory has the lookup internally (`OpDirectory::lookup`); it is not public.
 
 Everything else is already public: `append_batch`, `get`, `submit_delete_job`, `search_view`, `read_frames`, the pinned manifest's `visibility` and `schema`, `Shard::add_index` and `drop_index`, `FieldDictionaryStore`, `hybrid::rrf`.
 
@@ -186,6 +189,7 @@ POST /v1/collections/{collection}/delete-jobs
 
 GET /v1/collections/{collection}/delete-jobs/{job_id}
 200 { "job_id": "9f3c2a1e5b7d4c80", "state": "pending" | "completed" | "aborted", "resolved": 1200 }
+404
 ```
 
 Asynchronous by the engine's design (ADR-0006, INVARIANTS VG5): the call appends a `DeleteByFilter` command to every Shard of the Collection and returns; each Shard's visibility worker resolves it. On each Shard it deletes the Revisions that match and were live at that Shard's Snapshot cut, the Seq just before the command. A document put after the cut is never touched. Within a Shard no partial job is ever visible; across Shards the job completes Shard by Shard (section 9.4).
@@ -197,7 +201,8 @@ The job id is 64 bits, derived from the Op id (`BLAKE3(op_id)`, first 8 bytes), 
 Two properties the API must respect:
 
 - Jobs on a Shard run FIFO and each costs manifest publications. `VisibilityState.completed_jobs` keeps every job id that ever ran and is never pruned. That fits the decided use, occasional bulk deletes. It does not fit a per-request primitive such as "delete this document's chunks before re-ingesting it"; a client with that need deletes by Primary key. The server caps the jobs pending per Collection, as a guard and not as a throughput feature.
-- A job the visibility worker has not consumed yet is in none of the manifest's lists. So a job id that no Shard knows is reported `pending`, and the status call never answers not found: a mistyped id reads as a job that stays pending.
+- An unknown job id is not found; only a job in progress reads `pending`. The manifest alone cannot tell them apart: a job the visibility worker has not consumed yet is in none of its lists. So a Shard's job state is read in two places. The manifest first: `completed_jobs`, `aborted_jobs`, `pending_jobs`. If the job is in none, the Shard's Operation directory: the job's command was appended under an Op id the engine derives from the job id, and the directory remembers it for the dedupe retention window. Found there, the job is queued and reads `pending`. Found in neither, the Shard does not know it. This lookup is engine change 4.
+- One edge remains: a job whose command is still unconsumed when its Op id passes the retention window would read not found until the worker reaches it. The window is 24 hours by default (`log.op_id_retention`), so this needs a visibility worker stalled for that long.
 
 ### 6.7 Search
 
@@ -260,7 +265,7 @@ POST /v1/collections
 ```
 
 - `shards` defaults to 1 and is at most a configured ceiling. Each Shard runs its own log, seal, compaction, visibility and derived-worker threads, so the ceiling is a real resource limit. Its value comes from a benchmark of what a Shard costs, which is not run yet; until then the ceiling ships as 1 and tests raise it. The count is fixed for the Collection's life in v1.
-- A Tenant may hold a configured number of Collections, 1 by default. Creating one more is refused with `collection_limit`. A Collection that is dropping still counts.
+- A Tenant may hold a configured number of Collections, 1 by default. Creating one more is refused with `collection_limit`. A Collection that is dropping does not count.
 - A field may carry a text definition, a filter definition, both, a vector definition, a multi-vector definition, or none (stored, not indexed). These are the engine's `IndexDefinition` kinds; a `text` object is the engine's `AnalyzerConfig`, and `{}` is its English default.
 - Creating a name that exists with the same declaration returns the existing Collection; with another declaration it is refused as already existing.
 
@@ -291,7 +296,7 @@ DELETE /v1/collections/articles
 Asynchronous. The call commits the Collection's state as `dropping` in the catalog and returns. From that commit every document, search and alter call on it is refused as not found. A background task then does the work, which is long on a large Collection: stop each Shard's host and close the Shard once requests in flight have finished, remove its keyspaces from the Engine's fjall Database (engine change 3), delete its files and the Collection's field dictionary, and finally commit a catalog version without the Collection.
 
 - `GET /v1/collections/articles` returns `"state": "dropping"` until that last commit, then 404. That is how a client waits for a drop.
-- The name stays taken while dropping; creating it is refused with `collection_dropping`. A Collection created afterwards under the same name has a new id and shares nothing with the old one.
+- The name stays taken while dropping; creating it is refused with `collection_dropping`. Any other name can be created at once: a dropping Collection does not count against the Tenant's limit. So a Tenant can briefly hold more data than its limit suggests, the old Collection's not yet freed and the new one's. A Collection created later under the same name has a new id and shares nothing with the old one.
 - The task is idempotent and driven by the catalog state, so a crash or a restart at any step is finished by the reconcile at the next start (section 7).
 - A drop cannot be cancelled. Once `dropping` is committed the data is unreachable, and the first deleted file makes it unrecoverable.
 
@@ -375,7 +380,7 @@ In v1 the coordinator holds each Shard's `SearchView` from step 1 to step 4, so 
 
 ### 9.4 Delete jobs
 
-One job per Shard, all with the same job id. The Collection-level state is `aborted` if any Shard aborted, `completed` when all completed, otherwise `pending`; `resolved` is the sum. Each Shard's cut is its own, and Shards complete at different times: a search between two completions sees the job applied on some Shards and not others. The storage design accepts this ("do not claim cluster-wide atomicity by default").
+One job per Shard, all with the same job id. The Collection-level state is not found if no Shard knows the job (section 6.6), `aborted` if any Shard aborted, `completed` when all completed, otherwise `pending`; `resolved` is the sum. A job that only some Shards know, after a submit that failed part-way, is `pending`: the client's retry with the same Op id reaches the rest. Each Shard's cut is its own, and Shards complete at different times: a search between two completions sees the job applied on some Shards and not others. The storage design accepts this ("do not claim cluster-wide atomicity by default").
 
 ## 10. What clients may rely on
 
@@ -403,7 +408,7 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | `AppendError::Refused`, `InvalidVector`, `ReservedOpId` | 400 | `refused` |
 | `SearchError::NotIndexed` | 400 | `not_indexed` |
 | Missing or wrong key | 401 | `unauthenticated` |
-| Unknown or dropping Collection, missing document | 404 | `not_found` |
+| Unknown or dropping Collection, missing document, unknown Delete job | 404 | `not_found` |
 | `AppendError::OpIdConflict` | 409 | `op_id_conflict` |
 | Collection name taken with another declaration; name still dropping; the Tenant's Collection limit reached | 409 | `collection_exists`, `collection_dropping`, `collection_limit` |
 | `BatchBytesTooLarge`, body over the configured limit | 413 | `too_large` |
@@ -487,21 +492,19 @@ Each becomes a child issue of the epic once this document is agreed.
 2. Codec. Put, get, delete by Primary key, routed by hash range, with Op ids and the error mapping. The OpenAPI file starts here.
 3. Batch: split by Shard, up-front validation, per-Shard outcomes, the request memory budget.
 4. Engine: unfused clause lists. Search: fan-out, merge, fuse, fetch, the in-flight cap.
-5. Delete jobs: fan-out and state.
+5. Engine: the Operation directory lookup. Delete jobs: fan-out and state.
 6. Alter Collection, with definition states.
 7. Engine: remove a closed Shard's keyspaces. Drop Collection.
 8. Engine: Prometheus rendering and the histogram sum. `/metrics` and request metrics.
 9. API key and the Tenant resolver, deadlines, failed-Shard exit, graceful shutdown.
 10. Benchmark what a Shard costs in threads and memory, and set the Shards-per-Collection ceiling from it.
 
-Slices 4, 7 and 8 touch `thoth-engine`; all three are additive and can be timed around the benchmarking branch.
+Slices 4, 5, 7 and 8 touch `thoth-engine`; all four are additive and can be timed around the benchmarking branch.
 
 ## 18. Open points
 
-The questions of earlier drafts are answered and recorded in section 2. What is left is to confirm or to measure, and none of it blocks starting:
+The questions of earlier drafts are answered and recorded in section 2. What is left is to measure or to name, and none of it blocks starting:
 
-- **Drop keeps the name taken, and cannot be cancelled** (section 6.8). Chosen in this draft, not yet confirmed.
-- **The admin port takes no key in v1** (section 4.1), relying on the network to keep it private. Chosen in this draft, not yet confirmed.
 - **The Shards-per-Collection ceiling** has no value until slice 10 measures one; it ships as 1.
 - **The same Primary key twice in one batch**: what the engine does is not checked; slice 3 pins it with a test.
 - **A name for the process** (section 19).
