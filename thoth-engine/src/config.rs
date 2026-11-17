@@ -272,7 +272,8 @@ pub struct CpuConfig {
     pub max_indexing_cores: u32,
     /// Searches the Engine runs at once; more wait their turn. Zero is 30% of `cores`, at least
     /// one. The Engine also starts this many rerank readers, threads every vector search shares
-    /// its candidates' reads and its probed lists' scoring with. They take no turn, so the 20%
+    /// its candidates' reads and its probed lists' scoring with, and a hybrid search one of its
+    /// two clauses. They take no turn, so the 20%
     /// left is their room, beside the Shards' own threads, not a bound.
     pub max_searching_cores: u32,
 }

@@ -447,9 +447,10 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
 }
 
 /// ADR-0011's C: a Segment's whole lists file is kept in `memory.ann_resident_bytes` once a
-/// search loads it, admitted into free room only; later probes of it read no list from disk
-/// and answer as the per-list reads do; files the manifest no longer names leave with the GC
-/// that removes them, and a pool too small for any file is never used.
+/// search has missed it and its background load is done, admitted into free room only; later
+/// probes of it read no list from disk and answer as the per-list reads do; files the manifest
+/// no longer names leave with the GC that removes them, and a pool too small for any file is
+/// never used.
 #[test]
 fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by_gc() {
     let pool = |t: &Telemetry| t.snapshot().pool_bytes(Pool::AnnResident).unwrap_or(0);
@@ -469,36 +470,42 @@ fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by
     let v1 = assert_lists_of(&shard, 1);
     let live1 = live(&shard, &model);
     let q = &model["doc-0003"];
+    let bytes_of = |files: &[String]| -> u64 {
+        files
+            .iter()
+            .map(|f| std::fs::metadata(h.root.join(f)).unwrap().len())
+            .sum()
+    };
     assert_eq!(pool(&telemetry), 0, "nothing is loaded before a search");
-    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+    // Searches answer from the files until one misses none; every Segment's file is then
+    // charged at least its bytes.
+    let all_hit = || {
+        let misses = count(&telemetry, CACHE_MISSES);
+        assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+        count(&telemetry, CACHE_MISSES) == misses
+    };
+    until_loaded(all_hit);
     let resident = pool(&telemetry);
-    assert!(resident > 0 && resident <= h.config.memory.ann_resident_bytes);
-    assert_eq!(count(&telemetry, CACHE_MISSES), v1.len() as u64);
-    assert_eq!(count(&telemetry, CACHE_HITS), 0);
-    // Every Segment's file is charged at least its bytes.
-    let bytes: u64 = v1
-        .iter()
-        .map(|f| std::fs::metadata(h.root.join(f)).unwrap().len())
-        .sum();
-    assert!(
-        resident >= bytes,
-        "{resident} charged for {bytes} bytes of lists"
+    assert!(resident >= bytes_of(&v1) && resident <= h.config.memory.ann_resident_bytes);
+    // Served from memory now: the same answer, every file a hit, no further load.
+    let (hits, misses) = (
+        count(&telemetry, CACHE_HITS),
+        count(&telemetry, CACHE_MISSES),
     );
-    // Served from memory now: the same answer, no further load.
     assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
-    assert_eq!(count(&telemetry, CACHE_MISSES), v1.len() as u64);
-    assert_eq!(count(&telemetry, CACHE_HITS), v1.len() as u64);
+    assert_eq!(count(&telemetry, CACHE_MISSES), misses);
+    assert_eq!(count(&telemetry, CACHE_HITS), hits + v1.len() as u64);
     assert_eq!(pool(&telemetry), resident);
     // A retrain rebuilds every Segment's lists under new names; GC removes the old files and
-    // frees their room, and the new files are loaded by the next search.
+    // frees their room, and the new files are loaded once searches miss them.
     train_and_install(&h, &shard, &index);
     until_idle(&mut d);
     shard.publish(ManifestDelta::default()).unwrap();
     shard.publish(ManifestDelta::default()).unwrap();
     shard.gc().unwrap();
     assert_eq!(pool(&telemetry), 0, "v1's lists leave with their files");
-    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
-    assert!(pool(&telemetry) > 0);
+    until_loaded(all_hit);
+    assert!(pool(&telemetry) >= bytes_of(&assert_lists_of(&shard, 2)));
     drop((index, d));
     drop(shard);
     assert_eq!(pool(&telemetry), 0, "a closed Shard releases its lists");
@@ -522,21 +529,27 @@ fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by
     assert_eq!(count(&telemetry, CACHE_HITS), 0);
 }
 
-/// thoth-ng-8uiu: searches missing the same lists file at once read it once and share that
-/// copy, where each read the whole file before and the copies the pool refused stayed held,
-/// uncharged, until their searches ended.
+/// Runs `step` until it returns true, as resident lists load in the background: at most 10 s.
+fn until_loaded(mut step: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !step() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "resident lists never loaded"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// thoth-ng-ybri: a search that misses a lists file reads its lists from the file and leaves
+/// the whole file's load to a background thread, one at a time per Engine; it never waits for
+/// the load (on the search path, every search missing a new Segment's file waited for one to
+/// read it whole: ~100 ms for a 118 MB file on the 10M soak).
 #[test]
-fn concurrent_searches_missing_a_lists_file_read_it_once_and_share_it() {
-    use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    use std::sync::Mutex;
+fn searches_answer_from_the_files_while_their_whole_loads_run_in_the_background() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::time::{Duration, Instant};
-    const N: usize = 4;
-    let mut c = vector_config(8, 8, 8);
-    // All N searches must run at once: the default (30% of cores) is 3 below 14 cores.
-    c.cpu.max_searching_cores = N as _;
-    let h = harness_with(c);
+    let h = harness_with(vector_config(8, 8, 8));
     let (shard, model) = small_shard(&h, 400);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     let mut d = deriver(&h, &shard, &index);
@@ -544,54 +557,79 @@ fn concurrent_searches_missing_a_lists_file_read_it_once_and_share_it() {
     train_and_install(&h, &shard, &index);
     until_idle(&mut d);
     let files = assert_lists_of(&shard, 1);
+    assert!(files.len() > 1, "{files:?}");
     let live = live(&shard, &model);
     drop((index, d, shard));
-    // Opens and reads per lists file once armed. A read waits until all N searches have opened
-    // the file (bounded, so a regression fails the counts rather than hanging), so every search
-    // misses it before any load ends.
-    let counts: Arc<Mutex<HashMap<PathBuf, (usize, usize)>>> = Default::default();
-    let armed = Arc::new(AtomicBool::new(false));
+    // Each read of a lists file on a loading thread is held while `held`, at most 10 s, so a
+    // search that waited for the load would take that long.
+    let (held, holding) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicUsize::new(0)),
+    );
     let hook: OpenHook = {
-        let (counts, armed) = (counts.clone(), armed.clone());
-        Arc::new(move |p: &Path| {
-            if !armed.load(SeqCst) || p.extension()? != "lists" {
+        let (held, holding) = (held.clone(), holding.clone());
+        Arc::new(move |p: &std::path::Path| {
+            if p.extension()? != "lists" {
                 return None;
             }
-            counts.lock().unwrap().entry(p.to_owned()).or_default().0 += 1;
-            let (counts, p) = (counts.clone(), p.to_owned());
+            let (held, holding) = (held.clone(), holding.clone());
             Some(Arc::new(move || {
+                if std::thread::current().name() != Some("resident-lists") {
+                    return;
+                }
+                holding.fetch_add(1, SeqCst);
                 let deadline = Instant::now() + Duration::from_secs(10);
-                while counts.lock().unwrap()[&p].0 < N && Instant::now() < deadline {
+                while held.load(SeqCst) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                counts.lock().unwrap().get_mut(&p).unwrap().1 += 1;
             }) as Hook)
         })
     };
-    let shard = h.open(Arc::new(HookedOpens(hook)));
+    let telemetry = Telemetry::new();
+    let pool = || {
+        telemetry
+            .snapshot()
+            .pool_bytes(Pool::AnnResident)
+            .unwrap_or(0)
+    };
+    let shard = telemetry.in_scope(|| h.open(Arc::new(HookedOpens(hook))));
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
-    armed.store(true, SeqCst);
-    let qs: Vec<&Vec<f32>> = (0..N)
+    let qs: Vec<&Vec<f32>> = (0..8)
         .map(|i| &model[&format!("doc-{:04}", 7 * i)])
         .collect();
-    std::thread::scope(|s| {
-        for q in &qs {
-            let (shard, index, live) = (&shard, &index, &live);
-            s.spawn(move || {
-                assert_eq!(search(shard, index, q, 5).hits, brute_force(live, q, 5));
-            });
-        }
-    });
-    let cold = counts.lock().unwrap().clone();
-    assert_eq!(cold.len(), files.len(), "{cold:?}");
-    for (path, n) in &cold {
-        assert_eq!(*n, (N, 1), "{path:?}: (opens, reads)");
-    }
-    // Resident now: the same answers with no further open.
+    let started = Instant::now();
     for q in &qs {
         assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
     }
-    assert_eq!(*counts.lock().unwrap(), cold);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a search waited for a load"
+    );
+    until_loaded(|| holding.load(SeqCst) > 0);
+    assert_eq!(holding.load(SeqCst), 1, "one load at a time");
+    assert_eq!(pool(), 0, "nothing resident while the load is held");
+    // Released, the loads run one after another as searches miss the files, until every file
+    // is served from memory.
+    held.store(false, SeqCst);
+    let misses = || {
+        (telemetry.snapshot())
+            .counter(CACHE_MISSES, &[("pool", "ann_resident")])
+            .unwrap_or(0)
+    };
+    until_loaded(|| {
+        let before = misses();
+        assert_eq!(
+            search(&shard, &index, qs[0], 5).hits,
+            brute_force(&live, qs[0], 5)
+        );
+        misses() == before
+    });
+    let bytes: u64 = files
+        .iter()
+        .map(|f| std::fs::metadata(h.root.join(f)).unwrap().len())
+        .sum();
+    assert!(pool() >= bytes);
+    assert!(holding.load(SeqCst) >= files.len(), "each file loaded");
 }
 
 /// A search holds its candidate heaps and the lists it reads from disk from
