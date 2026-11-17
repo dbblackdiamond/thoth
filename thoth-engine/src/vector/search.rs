@@ -64,6 +64,21 @@ pub struct VectorHits {
     pub probed_lists: u32,
 }
 
+/// What one search's probe and rerank did, for the search counters (`search::metric_names`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VectorWork {
+    /// `(Segment, list)` pairs scanned.
+    pub lists_probed: u64,
+    /// PQ codes scored (entries a filter skips are not).
+    pub codes_scored: u64,
+    pub rerank_candidates: u64,
+    /// Pack bytes read for the rerank: frames, or blocks where a frame cannot be read alone.
+    pub rerank_bytes: u64,
+    /// Probe shares the searching thread scored, and those the rerank readers did.
+    pub caller_shares: u64,
+    pub reader_shares: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Hit(f32, DocKey);
 
@@ -209,11 +224,12 @@ struct Plan {
 /// `filter` (one bitmap of ordinals per Segment of the view's manifest, in its order) if
 /// given. Hybrid callers pass the same view to every retrieval they fuse.
 pub(super) fn search(
-    d: &Definition,
+    d: &Arc<Definition>,
     view: &SearchView,
     query: &[f32],
     k: usize,
     filter: Option<(&[RoaringBitmap], u32)>,
+    work: &mut VectorWork,
 ) -> Result<VectorHits, VectorError> {
     let (filter, expansion) = match filter {
         Some((f, e)) => (Some(f), e.max(1)),
@@ -417,11 +433,22 @@ pub(super) fn search(
                 }
             }
             items.retain(|share| !share.is_empty());
+            work.lists_probed += dealt as u64;
+            let caller = std::thread::current().id();
             let outs = view.readers().map(items, |share| {
-                scan_share(view, &probed, &plans, share, filter, &approx)
+                let on_caller = std::thread::current().id() == caller;
+                (
+                    scan_share(view, &probed, &plans, share, filter, &approx),
+                    on_caller,
+                )
             });
-            for out in outs {
+            for (out, on_caller) in outs {
+                match on_caller {
+                    true => work.caller_shares += 1,
+                    false => work.reader_shares += 1,
+                }
                 let out = out?;
+                work.codes_scored += out.codes;
                 vis.excluded += out.excluded;
                 for (i, bits) in out.seen {
                     seen[i] |= bits;
@@ -440,7 +467,10 @@ pub(super) fn search(
         }
         out.probed_lists = plans.iter().map(|p| p.done as u32).max().unwrap_or(0);
         let approx = approx.heap.into_inner().unwrap_or_else(|p| p.into_inner());
+        work.rerank_candidates = approx.heap.len() as u64;
+        let read = crate::readers::pack_bytes();
         rerank(d, view, approx, &q, metric, &mut exact)?;
+        work.rerank_bytes = crate::readers::pack_bytes() - read;
         if exact.heap.len() < k && plans.iter().any(|p| (p.done as u32) < p.cb.nlist()) {
             out.incomplete = match filter {
                 None => true,
@@ -699,64 +729,28 @@ struct Lists {
 }
 
 impl Lists {
-    /// The resident copy if cached; else, if the whole file fits the pool's free room, read
-    /// and verified whole by one search at a time, shared with the searches missing it
-    /// meanwhile, and cached if it still fits; else opened for per-list reads (the SSD
-    /// path a Shard past the budget takes for the files it does not hold).
+    /// The resident copy if cached; else opened for per-list reads (the SSD path a Shard past
+    /// the budget takes for the files it does not hold), and loaded whole in the background
+    /// for later searches if it fits the pool's free room ([`load_resident`]).
     fn open(
-        d: &Definition,
+        d: &Arc<Definition>,
         s: &SegmentInfo,
         rel: &str,
-        cb: &Codebook,
+        cb: &Arc<Codebook>,
         doc_keys: u64,
     ) -> Result<Self, VectorError> {
-        let cache = &d.caches.resident_lists;
         let key = (d.tag, rel.to_owned());
         let path = d.files.root.join(rel);
-        if let Some(r) = cache.get(&key) {
+        if let Some(r) = d.caches.resident_lists.get(&key) {
             return Ok(Self {
                 source: Source::Resident(r),
                 path,
             });
         }
         let file = d.files.fs.open(&path)?;
-        let len = file.len();
-        let key_bytes = allocated(rel.len());
-        let about = len
-            + 8 * u64::from(cb.nlist())
-            + key_bytes
-            + Lru::<(u64, String), ResidentLists>::ENTRY_BYTES;
-        if cache.has_room(about) {
-            // Searches missing the file together share one copy (thoth-ng-8uiu).
-            let r = cache.load_once_if_room::<VectorError>(&key, || {
-                let started = std::time::Instant::now();
-                let mut bytes = vec![0u8; len as usize];
-                file.read_at(0, &mut bytes)?;
-                let dir =
-                    IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
-                check_lists(d, s, cb, doc_keys, &dir, &path)?;
-                let ms = started.elapsed().as_secs_f64() * 1e3;
-                if ms > 20.0 {
-                    tracing::info!(
-                        bytes = len,
-                        ms,
-                        file = rel,
-                        "resident lists loaded on search"
-                    );
-                }
-                Ok(ResidentLists {
-                    bytes,
-                    dir,
-                    key_bytes,
-                })
-            })?;
-            return Ok(Self {
-                source: Source::Resident(r),
-                path,
-            });
-        }
         let dir = read_directory(&*file, &path)?;
         check_lists(d, s, cb, doc_keys, &dir, &path)?;
+        load_resident(d, s, cb, doc_keys, key, &path, file.len());
         Ok(Self {
             source: Source::File(file, dir),
             path,
@@ -808,6 +802,78 @@ impl Lists {
             }
         }
     }
+}
+
+/// If one Segment's whole lists file fits `memory.ann_resident_bytes`' free room (P6: admitted
+/// into free room, never evicted for) and no other load runs on this Engine, reads and verifies
+/// it on a new thread and caches it if it still fits. No search waits for it: read on the
+/// search path, a new Segment's file stalled every search missing it for the read (plexsrv
+/// 10M, 8 GiB pool: 20-25 ms per ~25 MB, ~100 ms per ~118 MB; thoth-ng-ybri). A hint: if the
+/// thread or the file cannot be had, the file stays on per-list reads.
+fn load_resident(
+    d: &Arc<Definition>,
+    s: &SegmentInfo,
+    cb: &Arc<Codebook>,
+    doc_keys: u64,
+    key: (u64, String),
+    path: &std::path::Path,
+    len: u64,
+) {
+    /// The Engine's load, ended when the thread ends, or if none starts.
+    struct Loading(Arc<Definition>);
+    impl Drop for Loading {
+        fn drop(&mut self) {
+            (self.0.caches.resident_loading).store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let key_bytes = allocated(key.1.len());
+    let about = len
+        + 8 * u64::from(cb.nlist())
+        + key_bytes
+        + Lru::<(u64, String), ResidentLists>::ENTRY_BYTES;
+    // Held until the entry is in: a Shard closing meanwhile releases it once the load ends.
+    let Some(shared) = d.files.shared.upgrade() else {
+        return;
+    };
+    if !d.caches.resident_lists.has_room(about)
+        || (d.caches.resident_loading).swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let loading = Loading(Arc::clone(d));
+    // Opened here, where the search's pin keeps the file.
+    let Ok(file) = d.files.fs.open(path) else {
+        return;
+    };
+    let (s, cb, path) = (s.clone(), Arc::clone(cb), path.to_owned());
+    let load = move || {
+        let (d, _shared) = (&loading.0, shared);
+        let started = std::time::Instant::now();
+        let loaded = (|| {
+            let mut bytes = vec![0u8; len as usize];
+            file.read_at(0, &mut bytes)?;
+            let dir = IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
+            check_lists(d, &s, &cb, doc_keys, &dir, &path)?;
+            Ok::<_, VectorError>(ResidentLists {
+                bytes,
+                dir,
+                key_bytes,
+            })
+        })();
+        match loaded {
+            Ok(r) => {
+                let cached = d.caches.resident_lists.put_if_room(key, Arc::new(r));
+                let ms = started.elapsed().as_secs_f64() * 1e3;
+                if ms > 20.0 {
+                    tracing::info!(bytes = len, ms, cached, path = %path.display(), "resident lists loaded");
+                }
+            }
+            Err(e) => tracing::warn!(path = %path.display(), "resident lists not loaded: {e}"),
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("resident-lists".into())
+        .spawn(load);
 }
 
 /// Reads one Segment's lists directory, checked against the Segment and the Codebook, for a
@@ -904,6 +970,8 @@ struct Probed {
 /// What one thread's share of a round's probed lists found besides its hits.
 struct Share {
     excluded: u64,
+    /// Codes it scored.
+    codes: u64,
     /// Under a filter, the matches its lists held, per Segment index.
     seen: Vec<(usize, RoaringBitmap)>,
 }
@@ -983,6 +1051,7 @@ fn scan_share(
 ) -> Result<Share, VectorError> {
     let mut out = Share {
         excluded: 0,
+        codes: 0,
         seen: Vec::new(),
     };
     let cap = super::lock(&merged.heap).cap;
@@ -1018,6 +1087,7 @@ fn scan_share(
                 }
             }
             let dist = plan.cb.prepared_distance(&plan.query, code);
+            out.codes += 1;
             if order_key(dist) > bound {
                 continue;
             }

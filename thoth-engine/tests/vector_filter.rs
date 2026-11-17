@@ -912,3 +912,121 @@ fn matches_of_segments_without_lists_are_not_unseen() {
     assert_eq!(hits.hits.len(), 7);
     assert!(!hits.incomplete && !hits.filter_exact, "{hits:?}");
 }
+
+/// thoth-ng-o1qu: a hybrid search runs its two clauses at once, the vector clause probing
+/// lists over the rerank readers too, yet its hits are RRF over the lists the clauses give
+/// alone, filtered or not, whatever the turns and readers: one turn and one reader (where a
+/// clause on the reader taking a turn of its own would wait forever) or four, from several
+/// threads at once.
+#[test]
+fn hybrid_clauses_at_once_fuse_the_lists_the_clauses_give_alone() {
+    for cores in [1, 4] {
+        let mut c = config(2, 4, 2);
+        c.cpu.max_searching_cores = cores;
+        let f = Fixture::new(c, Metric::L2, &[0, 8, 3, 13, 21]);
+        let view = f.shard.search_view();
+        for filter in [None, Some(tag("rare"))] {
+            let text = Query {
+                text: Some(TextQuery {
+                    text: "fox 3".into(),
+                    fields: vec![FieldBoost {
+                        field_id: BODY,
+                        boost: 1.0,
+                    }],
+                }),
+                filter: filter.clone(),
+                top_k: 6,
+                ..Default::default()
+            };
+            let vector = f.query(&PROBE, filter.clone(), 6);
+            let bm25 = keys(&f.searcher.search(&view, &text).unwrap());
+            let nearest = keys(&f.searcher.search(&view, &vector).unwrap());
+            assert!(!bm25.is_empty() && !nearest.is_empty());
+            let want = thoth_engine::hybrid::rrf(&[&bm25, &nearest], f.h.config.search.rrf_k, 6);
+            let hybrid = Query {
+                text: text.text.clone(),
+                ..vector
+            };
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        for _ in 0..10 {
+                            let got = f.searcher.search(&view, &hybrid).unwrap();
+                            let got: Vec<(DocKey, f64)> =
+                                got.hits.iter().map(|h| (h.doc_key, h.score)).collect();
+                            assert_eq!(got, want, "cores {cores}, filter {filter:?}");
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// thoth-ng-o1qu: each clause run counts its wall and CPU time and its work, on the searching
+/// thread's recorder even where a hybrid clause ran on a reader; the first rerank reads its
+/// candidates' frames from the Packs.
+#[test]
+fn clause_counters_report_each_clauses_time_and_work() {
+    use thoth_engine::search::metric_names::*;
+    let f = Fixture::new(config(2, 4, 2), Metric::L2, &[]);
+    let view = f.shard.search_view();
+    let segments = view.manifest().segments.len() as u64;
+    let text = Some(TextQuery {
+        text: "fox 3".into(),
+        fields: vec![FieldBoost {
+            field_id: BODY,
+            boost: 1.0,
+        }],
+    });
+    let k = 5;
+    let queries = [
+        Query {
+            text: text.clone(),
+            top_k: k,
+            ..Default::default()
+        },
+        f.query(&PROBE, None, k),
+        Query {
+            text,
+            ..f.query(&PROBE, None, k)
+        },
+    ];
+    let t = Telemetry::new();
+    t.in_scope(|| {
+        for q in &queries {
+            f.searcher.search(&view, q).unwrap();
+        }
+    });
+    let snap = t.snapshot();
+    let c = |name, labels: &[(&str, &str)]| snap.counter(name, labels).unwrap_or(0);
+    let (text, vector) = ([("clause", "text")], [("clause", "vector")]);
+    assert_eq!((c(CLAUSES, &text), c(CLAUSES, &vector)), (2, 2));
+    for clause in [&text, &vector] {
+        let (wall, cpu) = (c(CLAUSE_WALL_MICROS, clause), c(CLAUSE_CPU_MICROS, clause));
+        assert!(wall > 0, "{clause:?}");
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            // The readers that helped ran beside the clause's thread: at most all of them.
+            let threads = 1 + u64::from(f.h.config.cpu.searching_cores());
+            assert!(
+                cpu > 0 && cpu <= threads * wall + 1000,
+                "{clause:?}: {cpu} {wall}"
+            );
+        }
+    }
+    let (blocks, decoded) = (c(TEXT_BLOCKS, &[]), c(TEXT_BLOCKS_DECODED, &[]));
+    assert!(decoded > 0 && decoded <= blocks, "{decoded} {blocks}");
+    // nprobe 2 in every Segment, twice; each code scored at most once per clause.
+    assert_eq!(c(VECTOR_LISTS_PROBED, &[]), 2 * 2 * segments);
+    let codes = c(VECTOR_CODES_SCORED, &[]);
+    assert!(codes > 0 && codes <= 2 * 160, "{codes}");
+    let candidates = c(VECTOR_RERANK_CANDIDATES, &[]);
+    let cap = (k * f.h.config.vector.rerank_factor as usize) as u64;
+    assert!(candidates > 0 && candidates <= 2 * cap, "{candidates}");
+    // A frame, or a block where the frame cannot be read alone, per candidate at most.
+    let bytes = c(VECTOR_RERANK_BYTES, &[]);
+    let block = f.h.config.pack.block_target_max_bytes as u64;
+    assert!(bytes > 0 && bytes <= candidates * block, "{bytes}");
+    let shares = c(VECTOR_SHARES, &[("by", "caller")]) + c(VECTOR_SHARES, &[("by", "reader")]);
+    assert!((2..=2 * 2 * segments).contains(&shares), "{shares}");
+}
