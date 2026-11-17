@@ -59,6 +59,20 @@ impl Drop for Turn {
     }
 }
 
+/// Runs `f` on this thread as part of a search whose turn another thread holds (a hybrid
+/// clause on a rerank reader): a search inside takes no turn of its own, so one hybrid search
+/// holds one turn, and a reader never waits for a turn its caller holds.
+pub(crate) fn in_turn<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SEARCHING.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SEARCHING.with(|s| s.replace(true)));
+    f()
+}
+
 impl Cores {
     pub fn new(total: u32, work: &'static str) -> Self {
         let gauge = metrics::gauge!(CORES_IN_USE, "work" => work);
@@ -128,6 +142,23 @@ mod tests {
         );
         drop(outer);
         assert_eq!(cores.try_take_up_to(3).len(), 1);
+    }
+
+    #[test]
+    fn a_thread_in_another_threads_turn_takes_none_even_after_a_panic() {
+        let cores = Cores::new(1, "test");
+        let _outer = cores.turn();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // Would wait forever for the core the outer turn holds.
+                let inner = in_turn(|| cores.turn());
+                assert!(inner.0.is_none());
+                drop(inner);
+                let caught = std::panic::catch_unwind(|| in_turn(|| panic!("clause")));
+                assert!(caught.is_err());
+                assert!(!SEARCHING.with(|s| s.get()), "restored after the panic");
+            });
+        });
     }
 
     #[test]

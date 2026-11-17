@@ -19,6 +19,7 @@ pub mod kmeans;
 mod search;
 mod trainer;
 
+pub(crate) use search::VectorWork;
 pub use search::{ResidentLists, VectorHits};
 pub(crate) use trainer::Trainer;
 pub use trainer::{Maintained, Reason, DRIFT};
@@ -806,7 +807,7 @@ impl VectorIndex {
         query: &[f32],
         k: usize,
     ) -> Result<VectorHits, VectorError> {
-        search::search(&self.0, view, query, k, None)
+        search::search(&self.0, view, query, k, None, &mut VectorWork::default())
     }
 
     /// The `k` nearest live Revisions to `query` among a filter's matches: `filter` holds one
@@ -826,7 +827,27 @@ impl VectorIndex {
         filter: &[roaring::RoaringBitmap],
         expansion: u32,
     ) -> Result<VectorHits, VectorError> {
-        search::search(&self.0, view, query, k, Some((filter, expansion)))
+        search::search(
+            &self.0,
+            view,
+            query,
+            k,
+            Some((filter, expansion)),
+            &mut VectorWork::default(),
+        )
+    }
+
+    /// [`Self::search`], or [`Self::search_filtered`] given `(filter, expansion)`, adding what
+    /// it did to `work`.
+    pub(crate) fn search_counted(
+        &self,
+        view: &SearchView,
+        query: &[f32],
+        k: usize,
+        filter: Option<(&[roaring::RoaringBitmap], u32)>,
+        work: &mut VectorWork,
+    ) -> Result<VectorHits, VectorError> {
+        search::search(&self.0, view, query, k, filter, work)
     }
 }
 

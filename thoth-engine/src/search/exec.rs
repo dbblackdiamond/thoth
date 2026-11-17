@@ -11,11 +11,13 @@ use crate::derived::{DerivedError, RowsetReader};
 use crate::log::cache::{allocated, HoldKind};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
+use crate::vector::VectorWork;
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ops::Bound;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
     block_count, block_postings, decode_bitmap, decode_numeric_block, decode_postings_block_into,
@@ -130,41 +132,62 @@ impl Searcher {
                 ),
                 None => None,
             };
-            let mut top = TopK::new(window);
+            let filters = filters.as_deref();
+            let text = |t: &TextQuery| {
+                let mut top = TopK::new(window);
+                let (work, cost) =
+                    cost(|| self.text(view, &segments, t, filters, prune, &mut top, &defs));
+                work.map(|w| (top.into_hits(), w, cost))
+            };
+            let vector = |v: &super::VectorQuery| {
+                let mut work = VectorWork::default();
+                let expansion = self.config.vector_candidate_expansion;
+                let (found, cost) =
+                    cost(|| nearest(view, v, filters, window, expansion, &mut work));
+                found.map(|f| (f, work, cost))
+            };
             hits = match (&query.text, &query.vector) {
                 (Some(t), None) => {
-                    self.text(
-                        view,
-                        &segments,
-                        t,
-                        filters.as_deref(),
-                        prune,
-                        &mut top,
-                        &defs,
-                    )?;
-                    top.into_hits()
+                    let (hits, work, cost) = text(t)?;
+                    record_text(&work, cost);
+                    hits
                 }
                 (None, None) => {
-                    filter_only(view, &segments, filters.as_deref(), &mut top)?;
+                    let mut top = TopK::new(window);
+                    filter_only(view, &segments, filters, &mut top)?;
                     top.into_hits()
                 }
-                (text, Some(v)) => {
+                (t, Some(v)) => {
+                    let (texts, found) = match t {
+                        None => (None, vector(v)),
+                        // The two clauses at once, on this thread and a rerank reader if one
+                        // is free (else one after the other here), under this search's one
+                        // turn. The vector clause first, so this thread mostly keeps it and the
+                        // reader fan-out it starts.
+                        Some(t) => {
+                            let outs = view.readers().map(vec![false, true], |&is_text| {
+                                crate::cores::in_turn(|| match is_text {
+                                    true => (Some(text(t)), None),
+                                    false => (None, Some(vector(v))),
+                                })
+                            });
+                            let (mut texts, mut found) = (None, None);
+                            for (t, v) in outs {
+                                (texts, found) = (texts.or(t), found.or(v));
+                            }
+                            (texts, found.expect("the vector clause ran"))
+                        }
+                    };
                     // Each clause ranks its own window through the same view; RRF fuses them.
+                    // A failed text clause fails the search first, as when it ran first.
                     let mut lists = Vec::with_capacity(2);
-                    if let Some(t) = text {
-                        self.text(
-                            view,
-                            &segments,
-                            t,
-                            filters.as_deref(),
-                            prune,
-                            &mut top,
-                            &defs,
-                        )?;
-                        lists.push(top.into_hits().into_iter().map(|h| h.doc_key).collect());
+                    if let Some(texts) = texts {
+                        let (hits, work, cost) = texts?;
+                        record_text(&work, cost);
+                        lists.push(hits.into_iter().map(|h| h.doc_key).collect());
                     }
-                    let expansion = self.config.vector_candidate_expansion;
-                    let found = nearest(view, v, filters.as_deref(), window, expansion)?;
+                    let (found, work, cost) = found?;
+                    record_vector(&work, cost);
                     incomplete |= found.incomplete;
                     lists.push(found.hits.into_iter().map(|(key, _)| key).collect());
                     let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
@@ -590,7 +613,7 @@ impl Searcher {
         prune: bool,
         top: &mut TopK,
         defs: &Defs,
-    ) -> Result<(), SearchError> {
+    ) -> Result<TextWork, SearchError> {
         // One clause per distinct (field, term), weighted by the term's count in the query.
         let mut fields = Vec::with_capacity(q.fields.len());
         let mut clauses: Vec<(usize, String, u32)> = Vec::new();
@@ -610,7 +633,7 @@ impl Searcher {
             fields.push((def, fb.boost));
         }
         if clauses.is_empty() {
-            return Ok(());
+            return Ok(TextWork::default());
         }
         // Pass 1: every Segment's files and term entries, summed into collection statistics.
         let (mut docs, mut lens) = (vec![0u64; fields.len()], vec![0u64; fields.len()]);
@@ -708,12 +731,68 @@ impl Searcher {
                 decoded += c.decoded;
             }
         }
-        use super::metric_names::{TEXT_BLOCKS, TEXT_BLOCKS_DECODED, TEXT_DOCS_SCORED};
-        metrics::counter!(TEXT_BLOCKS).increment(blocks);
-        metrics::counter!(TEXT_BLOCKS_DECODED).increment(decoded);
-        metrics::counter!(TEXT_DOCS_SCORED).increment(scored);
-        Ok(())
+        Ok(TextWork {
+            blocks,
+            decoded,
+            scored,
+        })
     }
+}
+
+/// What one BM25 clause read and scored.
+#[derive(Default)]
+struct TextWork {
+    blocks: u64,
+    decoded: u64,
+    scored: u64,
+}
+
+/// A clause's wall time and CPU time ([`crate::readers::cpu_ns`]: its thread's and that of the
+/// readers that helped it).
+#[derive(Clone, Copy)]
+struct Cost {
+    wall: Duration,
+    cpu_ns: u64,
+}
+
+fn cost<R>(f: impl FnOnce() -> R) -> (R, Cost) {
+    let (wall, cpu) = (Instant::now(), crate::readers::cpu_ns());
+    let r = f();
+    let cpu_ns = crate::readers::cpu_ns().saturating_sub(cpu);
+    let wall = wall.elapsed();
+    (r, Cost { wall, cpu_ns })
+}
+
+/// Counts one run of `clause` and its cost, on this thread's recorder: the searching thread's,
+/// wherever the clause ran.
+fn record_clause(clause: &'static str, cost: Cost) {
+    use super::metric_names::{CLAUSES, CLAUSE_CPU_MICROS, CLAUSE_WALL_MICROS};
+    metrics::counter!(CLAUSES, "clause" => clause).increment(1);
+    let wall = cost.wall.as_micros() as u64;
+    metrics::counter!(CLAUSE_WALL_MICROS, "clause" => clause).increment(wall);
+    metrics::counter!(CLAUSE_CPU_MICROS, "clause" => clause).increment(cost.cpu_ns / 1000);
+}
+
+fn record_text(w: &TextWork, cost: Cost) {
+    use super::metric_names::{TEXT_BLOCKS, TEXT_BLOCKS_DECODED, TEXT_DOCS_SCORED};
+    record_clause("text", cost);
+    metrics::counter!(TEXT_BLOCKS).increment(w.blocks);
+    metrics::counter!(TEXT_BLOCKS_DECODED).increment(w.decoded);
+    metrics::counter!(TEXT_DOCS_SCORED).increment(w.scored);
+}
+
+fn record_vector(w: &VectorWork, cost: Cost) {
+    use super::metric_names::{
+        VECTOR_CODES_SCORED, VECTOR_LISTS_PROBED, VECTOR_RERANK_BYTES, VECTOR_RERANK_CANDIDATES,
+        VECTOR_SHARES,
+    };
+    record_clause("vector", cost);
+    metrics::counter!(VECTOR_LISTS_PROBED).increment(w.lists_probed);
+    metrics::counter!(VECTOR_CODES_SCORED).increment(w.codes_scored);
+    metrics::counter!(VECTOR_RERANK_CANDIDATES).increment(w.rerank_candidates);
+    metrics::counter!(VECTOR_RERANK_BYTES).increment(w.rerank_bytes);
+    metrics::counter!(VECTOR_SHARES, "by" => "caller").increment(w.caller_shares);
+    metrics::counter!(VECTOR_SHARES, "by" => "reader").increment(w.reader_shares);
 }
 
 /// A Range's bounds; an equality's are an inclusive point.
@@ -791,11 +870,10 @@ fn nearest(
     filters: Option<&[RoaringBitmap]>,
     k: usize,
     expansion: u32,
+    work: &mut VectorWork,
 ) -> Result<crate::vector::VectorHits, SearchError> {
-    Ok(match filters {
-        Some(f) => v.index.search_filtered(view, &v.vector, k, f, expansion)?,
-        None => v.index.search(view, &v.vector, k)?,
-    })
+    let filter = filters.map(|f| (f, expansion));
+    Ok(v.index.search_counted(view, &v.vector, k, filter, work)?)
 }
 
 /// The rescore stage: the fused candidates rescored, best first. MaxSim reads each
