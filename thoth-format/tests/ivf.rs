@@ -154,7 +154,7 @@ fn ivf_lists_round_trip_golden_bytes_and_read_one_list_at_a_time() {
         .unwrap();
     assert_eq!(
         list.entries().collect::<Vec<_>>(),
-        vec![(2, 0, &[255u8, 0][..])]
+        vec![(2, 0, vec![255u8, 0])]
     );
     // The presence follows the last list: read on its own, or with the whole file.
     let present: roaring::RoaringBitmap = [0, 2, 4].into_iter().collect();
@@ -673,14 +673,22 @@ proptest! {
     #[test]
     fn ivf_writer_output_always_decodes_to_what_was_pushed(
         dims in 1u32..4,
+        pq in any::<bool>(),
         nlist in 1u32..6,
-        entries in proptest::collection::btree_map(0u32..1000, (0u32..6, any::<u8>()), 0..40),
+        entries in proptest::collection::btree_map(0u32..1000, (0u32..6, any::<u8>()), 0..120),
     ) {
+        // SQ8 codes of `dims` bytes, or PQ codes of `dims` nibbles in blocks of 32.
+        let m = if pq { dims as u16 } else { 0 };
+        let len = if pq { code_len(dims as usize) } else { dims as usize };
         let mut lists = vec![Vec::new(); nlist as usize];
         for (o, (l, b)) in &entries {
-            lists[(*l % nlist) as usize].push((*o, vec![*b; dims as usize]));
+            let mut code = vec![*b; len];
+            if pq && dims % 2 == 1 {
+                code[len - 1] &= 15;
+            }
+            lists[(*l % nlist) as usize].push((*o, code));
         }
-        let mut w = IvfListsWriter::new(segment_header(), 1, dims, 0, EntryShape::Single, 1, 0, 1, nlist).unwrap();
+        let mut w = IvfListsWriter::new(segment_header(), 1, dims, m, EntryShape::Single, 1, 0, 1, nlist).unwrap();
         let mut out = w.header_bytes().to_vec();
         for (l, list) in lists.iter().enumerate() {
             // In pieces of up to two entries.
@@ -1114,7 +1122,7 @@ fn a_batch_of_vectors_gets_the_lists_assign_gives_each() {
 fn sample_pq_codebook() -> Codebook {
     let scale = [1.0f32, -1.0, 0.5];
     let pq: Vec<f32> = (0..3)
-        .flat_map(|d| (0..256).map(move |c| c as f32 * scale[d]))
+        .flat_map(|d| (0..16).map(move |c| c as f32 * scale[d]))
         .collect();
     let pq = Pq::new(3, 2, pq).unwrap();
     Codebook::new_pq(
@@ -1136,12 +1144,12 @@ fn a_pq_codebook_and_its_lists_round_trip_golden_bytes() {
     assert_eq!(Codebook::decode(&bytes).unwrap(), c);
     assert_eq!(
         (c.subquantizers(), c.code_len(), c.crc()),
-        (2, 2, 0x7d3c_f76c)
+        (2, 1, 0x602b_e532)
     );
-    // Dimension 0 is centroid 3's; dimensions 1, 2 are (-5, 2.5), centroid 5's.
+    // Dimension 0 is centroid 3's; dimensions 1, 2 are (-5, 2.5), centroid 5's: two nibbles.
     let mut code = Vec::new();
     c.quantize(&[3.2, -5.1, 2.4], &mut code);
-    assert_eq!(code, vec![3, 5]);
+    assert_eq!(code, vec![0x53]);
     assert_eq!(c.dequantize(&code), vec![3.0, -5.0, 2.5]);
     let mut w = IvfListsWriter::new(
         segment_header(),
@@ -1156,26 +1164,48 @@ fn a_pq_codebook_and_its_lists_round_trip_golden_bytes() {
     )
     .unwrap();
     let mut out = w.header_bytes().to_vec();
-    w.push(0, &[0, 0, 0, 0, 1, 2, 4, 0, 0, 0, 3, 5], &mut out)
-        .unwrap();
-    w.push(2, &[2, 0, 0, 0, 255, 0], &mut out).unwrap();
+    // List 0 in two pieces: the writer holds a PQ list until the next one starts.
+    w.push(0, &[0, 0, 0, 0, 0x21], &mut out).unwrap();
+    w.push(0, &[4, 0, 0, 0, 0x53], &mut out).unwrap();
+    assert_eq!(out.len(), FileHeader::LEN, "list 0 is still held");
+    w.push(2, &[2, 0, 0, 0, 0x0f], &mut out).unwrap();
     out.extend_from_slice(&w.finish());
-    // The fixture predates presences: the same lists, the presence aside.
     let lists = golden("ivf_lists_pq.hex");
-    assert_eq!(decode_lists(&out).unwrap(), decode_lists(&lists).unwrap());
+    assert_eq!(out, lists);
     assert_eq!(
         decode_lists(&lists).unwrap(),
         vec![
-            vec![(0, vec![1, 2]), (4, vec![3, 5])],
+            vec![(0, vec![0x21]), (4, vec![0x53])],
             vec![],
-            vec![(2, vec![255, 0])],
+            vec![(2, vec![0x0f])]
         ]
     );
     let f = IvfFooter::decode(&lists[lists.len() - IvfFooter::LEN..]).unwrap();
     assert_eq!(
-        (f.subquantizers, f.entry_len(), f.codebook_crc),
-        (2, 6, c.crc())
+        (
+            f.subquantizers,
+            f.entry_len(),
+            f.list_len(2),
+            f.codebook_crc
+        ),
+        (2, 5, 4 * 2 + 32, c.crc())
     );
+    // An 8-bit PQ file from before o1qu.4 (flag bit 1 clear) is refused, not misread.
+    let mut old = lists.clone();
+    let flags = old.len() - IvfFooter::LEN + 7;
+    old[flags] &= !2;
+    let (at, end) = (old.len() - IvfFooter::LEN - 8 * 3 - 8, old.len() - 8);
+    let crc = crc32c::crc32c(&old[at..end]);
+    old[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+    let e = IvfDirectory::decode_file(&old).unwrap_err();
+    assert!(e.to_string().contains("8-bit PQ"), "{e}");
+    let mut old = golden("codebook_pq.hex");
+    old[FileHeader::LEN + 3] &= !2;
+    let crc_at = old.len() - 4;
+    let crc = crc32c::crc32c(&old[FileHeader::LEN..crc_at]);
+    old[crc_at..].copy_from_slice(&crc.to_le_bytes());
+    let e = Codebook::decode(&old).unwrap_err();
+    assert!(e.to_string().contains("8-bit PQ"), "{e}");
     // The SQ8 layout keeps decoding beside it: subquantizers 0.
     assert_eq!(
         Codebook::decode(&golden("codebook.hex"))
@@ -1185,13 +1215,77 @@ fn a_pq_codebook_and_its_lists_round_trip_golden_bytes() {
     );
 }
 
+/// A blocked list's distances, 32 codes at a time, are each code's own distance, under every
+/// metric, for a list spanning a partial block.
+#[test]
+fn list_distances_are_each_codes_prepared_distance() {
+    let (dims, m, n) = (8usize, 5usize, 70u32);
+    let mut x = 9u64;
+    let mut next = move || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let pq = Pq::new(dims, m, (0..16 * dims).map(|_| next()).collect()).unwrap();
+    let vectors: Vec<Vec<f32>> = (0..n)
+        .map(|_| (0..dims).map(|_| next()).collect())
+        .collect();
+    let q: Vec<f32> = (0..dims).map(|_| next()).collect();
+    for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+        let c = Codebook::new_pq(
+            collection_header(),
+            1,
+            1,
+            dims as u32,
+            vec![0.0; dims],
+            pq.clone(),
+        )
+        .unwrap()
+        .with_metric(metric);
+        let mut entries = Vec::new();
+        for (o, v) in vectors.iter().enumerate() {
+            entries.extend_from_slice(&(o as u32).to_le_bytes());
+            c.quantize(v, &mut entries);
+        }
+        let mut w = IvfListsWriter::new(
+            segment_header(),
+            1,
+            dims as u32,
+            m as u16,
+            EntryShape::Single,
+            1,
+            c.crc(),
+            1,
+            1,
+        )
+        .unwrap();
+        let mut file = w.header_bytes().to_vec();
+        w.push(0, &entries, &mut file).unwrap();
+        file.extend_from_slice(&w.finish());
+        let d = IvfDirectory::decode_file(&file).unwrap();
+        let (offset, len) = d.list_span(0);
+        let list = d
+            .decode_list(0, &file[offset as usize..offset as usize + len])
+            .unwrap();
+        let p = c.prepare(&q);
+        let mut got = Vec::new();
+        c.list_distances(&p, &list, &mut got);
+        let want: Vec<f32> = list
+            .entries()
+            .map(|(_, _, code)| c.prepared_distance(&p, &code))
+            .collect();
+        assert_eq!((got.len(), &got), (n as usize, &want), "{metric:?}");
+    }
+}
+
 #[test]
 fn a_pq_codebook_refuses_what_the_decoder_refuses() {
-    let pq = |dims, m, v: f32| Pq::new(dims, m, vec![v; 256 * dims]);
+    let pq = |dims, m, v: f32| Pq::new(dims, m, vec![v; 16 * dims]);
     assert!(pq(3, 0, 0.0).is_none(), "no subspace");
     assert!(pq(3, 4, 0.0).is_none(), "more subspaces than dims");
     assert!(
-        Pq::new(3, 2, vec![0.0; 255 * 3]).is_none(),
+        Pq::new(3, 2, vec![0.0; 15 * 3]).is_none(),
         "short centroids"
     );
     let h = collection_header();
@@ -1218,7 +1312,7 @@ fn pq_case() -> impl Strategy<Value = (Pq, Vec<f32>, Vec<f32>)> {
         .prop_flat_map(|dims| (Just(dims), 1..=dims))
         .prop_flat_map(|(dims, m)| {
             (
-                proptest::collection::vec(-1.0f32..1.0, 256 * dims)
+                proptest::collection::vec(-1.0f32..1.0, 16 * dims)
                     .prop_map(move |c| Pq::new(dims, m, c).unwrap()),
                 proptest::collection::vec(-1.0f32..1.0, dims),
                 proptest::collection::vec(-1.0f32..1.0, dims),
@@ -1230,7 +1324,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
     /// A code is the nearest centroid per subspace: no other code decodes nearer, a decoded
     /// code encodes back to itself, and under every metric the ADC distance is the metric's
-    /// distance to the decoded vector.
+    /// distance to the decoded vector, within the byte table's rounding.
     #[test]
     fn pq_codes_are_nearest_round_trip_and_adc_equals_brute_force_for_every_metric(
         (pq, v, q) in pq_case(),
@@ -1240,38 +1334,33 @@ proptest! {
         let (dims, m) = (pq.dims(), pq.m());
         let mut code = Vec::new();
         pq.encode(&v, &mut code);
-        prop_assert_eq!(code.len(), m);
+        prop_assert_eq!(code.len(), pq.code_len());
         let back = pq.decode(&code);
         prop_assert_eq!(back.len(), dims);
-        let alt = pq.decode(&other[..m]);
+        let alt = pq.decode(&other[..pq.code_len()]);
         prop_assert!(l2_squared(&v, &back) <= l2_squared(&v, &alt) + 1e-5);
         let mut again = Vec::new();
         pq.encode(&back, &mut again);
         prop_assert_eq!(pq.decode(&again), back.clone());
-        let c = Codebook::new_pq(collection_header(), 1, 1, dims as u32, vec![0.0; dims], pq)
+        let c = Codebook::new_pq(collection_header(), 1, 1, dims as u32, vec![0.0; dims], pq.clone())
             .unwrap()
             .with_metric(metric);
         prop_assume!(metric.prepare(&q).is_some());
         let q = metric.prepare(&q).unwrap();
+        // The byte table's rounding (`Lut`): half a step per subspace, a step being the widest
+        // row's span over 255.
+        let term = if metric == Metric::L2 { Term::L2 } else { Term::Dot };
+        let span = |r: &[f32; 16]| r.iter().fold(f32::MIN, |a, &b| a.max(b))
+            - r.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let step = pq.table(&q, term).iter().map(span).fold(0.0, f32::max) / 255.0;
+        let tolerance = |exact: f32| m as f32 * step / 2.0 + 1e-4 * (1.0 + exact.abs());
         let exact = metric.distance(&q, &back);
         let prepared = c.prepare(&q);
-        for code in [&code[..], &other[..m]] {
+        for code in [&code[..], &other[..pq.code_len()]] {
             let exact = metric.distance(&q, &c.dequantize(code));
             let got = c.prepared_distance(&prepared, code);
-            prop_assert!((got - exact).abs() <= 1e-4 * (1.0 + exact.abs()), "{} vs {}", got, exact);
+            prop_assert!((got - exact).abs() <= tolerance(exact), "{} vs {}", got, exact);
         }
-        prop_assert!((c.code_distance(&q, &code) - exact).abs() <= 1e-4 * (1.0 + exact.abs()));
-    }
-}
-
-#[test]
-fn adc_sums_one_entry_per_subspace_at_every_length() {
-    for m in 0..10 {
-        let table: Vec<[f32; 256]> = (0..m)
-            .map(|j| std::array::from_fn(|c| (j * 1000 + c) as f32))
-            .collect();
-        let code: Vec<u8> = (0..m).map(|j| (j * 37 % 256) as u8).collect();
-        let want: f32 = (0..m).map(|j| (j * 1000 + j * 37 % 256) as f32).sum();
-        assert_eq!(adc(&table, &code), want, "m {m}");
+        prop_assert!((c.code_distance(&q, &code) - exact).abs() <= tolerance(exact));
     }
 }

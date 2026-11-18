@@ -744,7 +744,7 @@ fn without_presence(path: &std::path::Path) {
     out.extend_from_slice(&b[at as usize + len..n - footer - 8]);
     out.extend_from_slice(&b[n - footer..]);
     let n = out.len();
-    out[n - footer + 7] = 0;
+    out[n - footer + 7] &= !1;
     let crc = crc32c::crc32c(&out[n - footer - d.footer.directory_len() + 8..n - 8]);
     out[n - 8..n - 4].copy_from_slice(&crc.to_le_bytes());
     assert!(IvfDirectory::decode_file(&out)
