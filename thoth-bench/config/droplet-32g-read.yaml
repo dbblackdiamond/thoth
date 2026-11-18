@@ -3,7 +3,7 @@
 # droplet's 16 vCPUs (default 30%: 4), paid for from the block cache. Omitted fields take
 # default.yaml's. Pools sum to 30,592 MiB.
 cpu:
-  max_searching_cores: 8              # searches at once and rerank reader threads
+  max_searching_cores: 8              # searches at once
 memory:
   engine_budget_bytes: 34359738368    # 32 GiB
   ingest_bytes: 83886080

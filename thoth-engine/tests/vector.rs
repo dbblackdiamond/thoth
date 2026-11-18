@@ -710,7 +710,7 @@ fn a_search_holds_its_heaps_and_probed_lists_from_the_query_pool_while_it_reads(
 #[test]
 fn probes_over_the_readers_answer_as_one_thread_does() {
     let mut c = vector_config(8, 8, 2);
-    c.cpu.max_searching_cores = 1;
+    c.cpu.rerank_readers = 1;
     let mut h = harness_with(c);
     let (shard, model) = small_shard(&h, 400);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -729,8 +729,8 @@ fn probes_over_the_readers_answer_as_one_thread_does() {
     let two_shares = few(&shard, &index);
     drop((index, d));
     drop(shard);
-    // Reopened with eight readers: nine shares deal the same lists differently.
-    h.config.cpu.max_searching_cores = 8;
+    // Reopened with eight readers: more shares deal the same lists differently.
+    h.config.cpu.rerank_readers = 8;
     let shard = h.open_real();
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     assert_eq!(few(&shard, &index), two_shares);
@@ -746,12 +746,12 @@ fn probes_over_the_readers_answer_as_one_thread_does() {
 
 /// The shares of a probe offer into one heap and skip what its bound already beats
 /// (thoth-ng-kgbo): with distances tied in fours (each vector four times), dead revisions and
-/// every document listed twice (in lists dealt to different shares), nine shares under
-/// concurrent searches answer as two do, every time.
+/// every document listed twice (in lists dealt to different shares), the shares of eight
+/// readers under concurrent searches answer as one reader's do, every time.
 #[test]
 fn shares_bounded_by_one_heap_answer_as_two_do_under_ties_deaths_and_multi_entries() {
     let mut c = vector_config(64, 8, 3);
-    c.cpu.max_searching_cores = 1;
+    c.cpu.rerank_readers = 1;
     // A heap of k over hundreds of candidates: the bound drops most, and a tie it settles
     // wrongly changes the answer.
     c.vector.rerank_factor = 1;
@@ -791,7 +791,7 @@ fn shares_bounded_by_one_heap_answer_as_two_do_under_ties_deaths_and_multi_entri
     let tied = |a: &Vec<(DocKey, f32)>| a.windows(2).any(|w| w[0].1 == w[1].1);
     assert!(two_shares.iter().all(tied), "ties broken by DocKey");
     drop((index, shard));
-    h.config.cpu.max_searching_cores = 8;
+    h.config.cpu.rerank_readers = 8;
     let shard = h.open_real();
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     std::thread::scope(|s| {
@@ -810,7 +810,7 @@ fn an_exact_scan_over_the_readers_answers_as_brute_force() {
     // One Segment without lists of more entries than a thread's chunk (thoth-ng-swv).
     let mut c = vector_config(64, 8, 8);
     c.log.seal_size_bytes = 64 << 20;
-    c.cpu.max_searching_cores = 4;
+    c.cpu.rerank_readers = 4;
     let h = harness_with(c);
     let (shard, model) = small_shard(&h, 9_000);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -840,7 +840,7 @@ fn an_exact_scan_over_the_readers_answers_as_brute_force() {
 fn an_exact_scan_checks_no_candidate_the_live_hits_so_far_beat() {
     let mut c = vector_config(64, 8, 8);
     c.log.seal_size_bytes = 64 << 20;
-    c.cpu.max_searching_cores = 4;
+    c.cpu.rerank_readers = 4;
     let h = harness_with(c);
     let (shard, model) = small_shard(&h, 4_500);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -874,7 +874,7 @@ fn an_exact_scan_checks_no_candidate_the_live_hits_so_far_beat() {
 fn an_exact_scan_of_large_multi_field_puts_answers_as_brute_force_and_checks_them() {
     let mut c = vector_config(64, 8, 8);
     c.log.seal_size_bytes = 64 << 20;
-    c.cpu.max_searching_cores = 2;
+    c.cpu.rerank_readers = 2;
     let h = harness_with(c);
     let shard = h.open_real();
     let docs: BTreeMap<String, Vec<f32>> = clustered(&mut Rng(5), 5_000, 8, 0.4)
@@ -3175,7 +3175,7 @@ fn missing_lists_are_rebuilt_before_lists_of_an_older_codebook() {
 }
 
 /// Rerank reads each candidate's frame alone where its block is not cached, on the caller and
-/// the Engine's rerank readers (one per searching core), and answers exactly as block reads do:
+/// the Engine's rerank readers (`cpu.rerank_readers`), and answers exactly as block reads do:
 /// from a cold cache, from the frames it cached, from blocks a block read cached, and with the first
 /// Pack compacted into a blocked one (read whole, as before), at 1, 3 and 16 readers. A cold
 /// search reads about a frame per candidate: the 120 candidates' blocks would be every Pack's
@@ -3211,7 +3211,7 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
             assert_ne!(shard.packs()[0].pack_id, first);
         }
         for readers in [1, 3, 16] {
-            h.config.cpu.max_searching_cores = readers;
+            h.config.cpu.rerank_readers = readers;
             let at = format!("{readers} readers, compacted {compacted}");
             let run = |shard: &Shard, queries: &[Vec<f32>]| {
                 let index = VectorIndex::open(shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -3269,7 +3269,11 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
 /// same Codebook.
 #[test]
 fn a_training_sample_is_read_without_caching_its_frames() {
-    let h = harness_with(vector_config(8, 8, 2));
+    let mut c = vector_config(8, 8, 2);
+    // Each reader missing a frame table at once reads it too, inflating the first pass (by
+    // ~12 KB a reader here), not the frames reread.
+    c.cpu.rerank_readers = 3;
+    let h = harness_with(c);
     let (shard, _) = small_shard(&h, 400);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     let mut d = deriver(&h, &shard, &index);
@@ -3595,7 +3599,7 @@ fn exact_scan_bench() {
     c.pack.block_target_min_bytes = 64 << 10;
     c.pack.block_target_max_bytes = 256 << 10;
     c.memory.block_cache_bytes = 2 << 30;
-    c.cpu.max_searching_cores = 1;
+    c.cpu.rerank_readers = 1;
     let h = harness_with(c);
     let shard = h.open_real();
     let mut rng = Rng(7);

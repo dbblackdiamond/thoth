@@ -272,7 +272,7 @@ pub(super) fn search(
         return Ok(out);
     }
     let v = &d.config.vector;
-    let (shares, dims) = (view.readers().threads() + 1, d.def.dims as usize);
+    let (threads, dims) = (view.readers().threads() + 1, d.def.dims as usize);
     // A heap takes each document once: it never outgrows the Segments' Puts.
     let docs: usize = m
         .segments
@@ -329,12 +329,12 @@ pub(super) fn search(
                 .map(|f| (p, f)),
         );
     }
-    // `memory.query_bytes` (P6): each share's chunk of DocKeys, heap and widened vector.
+    // `memory.query_bytes` (P6): each thread's chunk of DocKeys, heap and widened vector.
     let held = lists.contains(&None).then(|| {
         let chunk = allocated(EXACT_CHUNK as usize * size_of::<DocKey>())
             + allocated((k.min(docs) + 1).next_power_of_two() * size_of::<Hit>())
             + allocated(dims * 4);
-        (d.caches.exclusions).hold(HoldKind::VectorExact, shares as u64 * chunk)
+        (d.caches.exclusions).hold(HoldKind::VectorExact, threads as u64 * chunk)
     });
     for (i, s) in m.segments.iter().enumerate() {
         if lists[i].is_some() {
@@ -393,8 +393,8 @@ pub(super) fn search(
                 }
             }
         }
-        // `memory.query_bytes` (P6), held through the rerank: the merged heap, each share's
-        // pending candidates and the largest list it may read from disk (resident
+        // `memory.query_bytes` (P6), held through the rerank: the merged heap, the pending
+        // candidates of each thread's share and the largest list it may read from disk (resident
         // lists are charged to their own pool), or the rerank's candidates, results and each
         // reader's decoded vectors.
         let list = probed
@@ -411,30 +411,30 @@ pub(super) fn search(
         let n = cap.min(docs);
         let pending = allocated(PENDING_PER_CAP * n * size_of::<(f32, usize, u32)>());
         let probe = allocated((n + 1).next_power_of_two() * size_of::<Hit>())
-            + shares as u64 * (allocated(list.max().unwrap_or(0)) + pending);
+            + threads as u64 * (allocated(list.max().unwrap_or(0)) + pending);
         let reranked = allocated(n * size_of::<DocKey>())
             + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
-            + shares as u64 * 2 * allocated(dims * 4);
+            + threads as u64 * 2 * allocated(dims * 4);
         let _held = (d.caches.exclusions).hold(HoldKind::VectorProbe, probe.max(reranked));
         loop {
             // Each round probes only the lists it adds: the `(Segment, list)` pairs, nearest
-            // first, dealt round-robin to this thread and the readers, each scoring its share
-            // into the one merged heap with the liveness check at admission.
+            // first, dealt by size into shares this thread and the readers take one at a time,
+            // each scoring its share into the one merged heap with the liveness check at
+            // admission.
             let rounds = plans.iter().map(|p| p.nprobe as usize - p.done).max();
-            let mut items: Vec<Vec<(usize, u32)>> = vec![Vec::new(); shares];
-            let mut dealt = 0;
+            let mut pairs = Vec::new();
             for r in 0..rounds.unwrap_or(0) {
                 for (i, pr) in probed.iter().enumerate() {
                     let Some(pr) = pr else { continue };
                     let p = &plans[pr.plan];
                     if p.done + r < p.nprobe as usize {
-                        items[dealt % shares].push((i, p.order[p.done + r]));
-                        dealt += 1;
+                        let l = p.order[p.done + r];
+                        pairs.push(((i, l), pr.lists.dir().list_span(l).1));
                     }
                 }
             }
-            items.retain(|share| !share.is_empty());
-            work.lists_probed += dealt as u64;
+            work.lists_probed += pairs.len() as u64;
+            let items = deal(&pairs, SHARES_PER_THREAD * threads);
             let caller = std::thread::current().id();
             let outs = view.readers().map(items, |share| {
                 let on_caller = std::thread::current().id() == caller;
@@ -1128,6 +1128,37 @@ fn scan_share(
 /// the heap's capacity before they are offered.
 const PENDING_PER_CAP: usize = 4;
 
+/// Probe shares per thread that may take them: smaller than a thread's part, so the threads
+/// that are free take the rest of a busy one's (thoth-ng-o1qu.2).
+const SHARES_PER_THREAD: usize = 4;
+
+/// Deals `pairs` (`(Segment index, list)`, nearest first, each with its list's bytes) into at
+/// most `n` shares of about equal bytes: the largest list first, each to the share with the
+/// fewest bytes so far; a share keeps its pairs nearest first. Dealt round-robin by count, a
+/// share took the same Segments every round whenever their count shared a factor with the
+/// shares', and Segments differ in size by tiers, so a round waited for the shares a large
+/// Segment's lists piled onto.
+fn deal(pairs: &[((usize, u32), usize)], n: usize) -> Vec<Vec<(usize, u32)>> {
+    let mut largest: Vec<usize> = (0..pairs.len()).collect();
+    largest.sort_by_key(|&j| std::cmp::Reverse(pairs[j].1));
+    let mut lightest: BinaryHeap<std::cmp::Reverse<(usize, usize)>> = (0..n.min(pairs.len()))
+        .map(|s| std::cmp::Reverse((0, s)))
+        .collect();
+    let mut shares = vec![Vec::new(); lightest.len()];
+    for j in largest {
+        let std::cmp::Reverse((bytes, s)) = lightest.pop().expect("at least one share");
+        shares[s].push(j);
+        lightest.push(std::cmp::Reverse((bytes + pairs[j].1, s)));
+    }
+    shares
+        .into_iter()
+        .map(|mut share| {
+            share.sort_unstable();
+            share.into_iter().map(|j| pairs[j].0).collect()
+        })
+        .collect()
+}
+
 /// Offers `pending` nearest first through `offer` (a Rowset read for the DocKey, then the
 /// liveness check) while `merged` may still admit them. Offered in scan order, every candidate
 /// that beat the heap's worst so far paid both, most to be evicted later: 17% of search CPU
@@ -1275,6 +1306,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_probe_deals_its_lists_into_shares_of_about_equal_bytes_each_nearest_first() {
+        // Nine Segments probed 16 deep, the first's lists 64 times the others': dealt round-robin
+        // by count over nine shares, one share took all of the first's (89% of the bytes).
+        let pairs: Vec<((usize, u32), usize)> = (0..16u32)
+            .flat_map(|r| (0..9).map(move |i| ((i, r), if i == 0 { 6400 } else { 100 })))
+            .collect();
+        let pos = |x| pairs.iter().position(|p| p.0 == x).unwrap();
+        let bytes = |s: &Vec<(usize, u32)>| s.iter().map(|&x| pairs[pos(x)].1).sum::<usize>();
+        let total: usize = pairs.iter().map(|p| p.1).sum();
+        for n in [1, 2, 9, 36, 500] {
+            let shares = deal(&pairs, n);
+            assert_eq!(shares.len(), n.min(pairs.len()));
+            let mut all = shares.concat();
+            all.sort_unstable();
+            let mut want: Vec<_> = pairs.iter().map(|p| p.0).collect();
+            want.sort_unstable();
+            assert_eq!(all, want, "every pair once");
+            for share in &shares {
+                assert!(
+                    share.windows(2).all(|w| pos(w[0]) < pos(w[1])),
+                    "nearest first"
+                );
+            }
+            let heaviest = shares.iter().map(bytes).max().unwrap();
+            assert!(
+                heaviest <= total.div_ceil(shares.len()) + 6400,
+                "{n} shares: {heaviest} of {total}"
+            );
+        }
+        let nine: Vec<usize> = deal(&pairs, 9).iter().map(bytes).collect();
+        assert_eq!(nine, vec![total / 9; 9], "here evenly");
+        assert!(deal(&[], 4).is_empty());
     }
 
     #[test]
