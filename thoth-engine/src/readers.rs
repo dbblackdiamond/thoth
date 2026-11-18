@@ -90,7 +90,7 @@ impl Readers {
         }
     }
 
-    /// The reader threads: one per searching core (C6).
+    /// The reader threads (`cpu.rerank_readers`, C6).
     pub fn threads(&self) -> usize {
         self.threads
     }

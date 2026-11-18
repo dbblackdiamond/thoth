@@ -110,7 +110,7 @@ pub(crate) struct EngineInner {
     pub indexing: Cores,
     /// Cores searches run on together (`cpu.max_searching_cores`).
     pub searching: Cores,
-    /// The threads every search shares its rerank reads with, one per searching core.
+    /// The threads every search shares its rerank reads with (`cpu.rerank_readers`).
     pub readers: Readers,
     /// Every Collection's vector definitions on this Engine's Shards: their shared Codebook
     /// versions, drift estimates and background trainer (ADR 0015).
@@ -170,7 +170,7 @@ impl Engine {
                 )),
                 indexing: Cores::new(config.cpu.indexing_cores(), "indexing"),
                 searching: Cores::new(config.cpu.searching_cores(), "searching"),
-                readers: Readers::new(config.cpu.searching_cores()),
+                readers: Readers::new(config.cpu.rerank_readers()),
                 trainer: crate::vector::Trainer::default(),
                 backlogged: Arc::default(),
                 config,

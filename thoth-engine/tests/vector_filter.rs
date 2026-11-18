@@ -923,6 +923,7 @@ fn hybrid_clauses_at_once_fuse_the_lists_the_clauses_give_alone() {
     for cores in [1, 4] {
         let mut c = config(2, 4, 2);
         c.cpu.max_searching_cores = cores;
+        c.cpu.rerank_readers = cores;
         let f = Fixture::new(c, Metric::L2, &[0, 8, 3, 13, 21]);
         let view = f.shard.search_view();
         for filter in [None, Some(tag("rare"))] {
@@ -1007,7 +1008,7 @@ fn clause_counters_report_each_clauses_time_and_work() {
         assert!(wall > 0, "{clause:?}");
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             // The readers that helped ran beside the clause's thread: at most all of them.
-            let threads = 1 + u64::from(f.h.config.cpu.searching_cores());
+            let threads = 1 + u64::from(f.h.config.cpu.rerank_readers());
             assert!(
                 cpu > 0 && cpu <= threads * wall + 1000,
                 "{clause:?}: {cpu} {wall}"
