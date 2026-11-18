@@ -639,7 +639,8 @@ fn the_first_codebook_samples_shards_without_segments_too() {
 }
 
 /// A training no stop interrupts trains the bytes it did before k-means could stop: same
-/// sample, same seed, same Codebook (pinned from the trainer before thoth-ng-4lg).
+/// sample, same seed, same Codebook (pinned from the trainer before thoth-ng-4lg; re-pinned
+/// for 4-bit PQ, thoth-ng-o1qu.4).
 #[test]
 fn an_unstopped_training_trains_the_same_codebook_bytes() {
     let mut w = World::new(config(), 2);
@@ -649,7 +650,7 @@ fn an_unstopped_training_trains_the_same_codebook_bytes() {
     }
     w.rigs[0].index.maintain().unwrap();
     let crc = w.rigs[0].index.codebook().unwrap().unwrap().crc();
-    assert_eq!(crc, 0x0351_bff3, "{crc:#010x}");
+    assert_eq!(crc, 0x8051_06f0, "{crc:#010x}");
 }
 
 /// Closing the Engine (its Shards, then itself) while a training is in k-means stops it
