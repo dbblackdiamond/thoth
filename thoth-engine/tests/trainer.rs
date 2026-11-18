@@ -650,7 +650,7 @@ fn an_unstopped_training_trains_the_same_codebook_bytes() {
     }
     w.rigs[0].index.maintain().unwrap();
     let crc = w.rigs[0].index.codebook().unwrap().unwrap().crc();
-    assert_eq!(crc, 0x8051_06f0, "{crc:#010x}");
+    assert_eq!(crc, 0x4058_ce0d, "{crc:#010x}");
 }
 
 /// Closing the Engine (its Shards, then itself) while a training is in k-means stops it

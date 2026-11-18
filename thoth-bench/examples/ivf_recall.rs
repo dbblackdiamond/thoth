@@ -37,7 +37,8 @@ use thoth_bench::soak::exact_nearest;
 use thoth_bench::vectors::{read_ibin, Fbin};
 use thoth_engine::vector::kmeans::{self, kmeans, sq8_range, Rng, Rows};
 use thoth_format::{
-    l2_squared, pack_block, Coarse, Codebook, FileHeader, InlineVector, Lut, Pq, Term, PQ_BLOCK,
+    block_len, l2_squared, pack_block, Coarse, Codebook, FileHeader, InlineVector, Lut, Pq, Term,
+    PQ_BLOCK,
 };
 
 const DIMS: usize = 1024;
@@ -466,6 +467,16 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
                 sink += out[fast - 1];
             }
             let block_ns = t.elapsed().as_nanos() as f64 / (fast * 10) as f64;
+            // A list's worth (4,096 codes) in cache, scored again and again: the kernel's own
+            // cost, where the line above may be the memory's bandwidth.
+            let hot = 4_096.min(fast) / PQ_BLOCK;
+            let t = Instant::now();
+            for _ in 0..1_000 {
+                out.clear();
+                tables[0].scan(&blocks[..hot * block_len(m)], hot * PQ_BLOCK, &mut out);
+                sink += out[0];
+            }
+            let hot_ns = t.elapsed().as_nanos() as f64 / (hot * PQ_BLOCK * 1_000) as f64;
             let t = Instant::now();
             for q in r.queries {
                 sink += Lut::new(&pq.table(q, Term::L2)).sum(&codes[..cl]);
@@ -480,7 +491,7 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
             let one_us = t.elapsed().as_secs_f64() * 1e6 / 2_000.min(n) as f64;
             eprintln!(
                 "{name}: train {trained:?}; encode {encode_us:.1} us/vector/core all cores, \
-                 {one_us:.1} us on one; {ns:.1} ns per code, {block_ns:.2} in blocks; table {table_us:.0} us ({sink})"
+                 {one_us:.1} us on one; {ns:.1} ns per code, {block_ns:.2} in blocks, {hot_ns:.2} in cached blocks; table {table_us:.0} us ({sink})"
             );
         }
     }

@@ -69,7 +69,8 @@ pub struct VectorHits {
 pub(crate) struct VectorWork {
     /// `(Segment, list)` pairs scanned.
     pub lists_probed: u64,
-    /// PQ codes scored (entries a filter skips are not).
+    /// PQ codes scored: every entry of each probed list, a filter's non-matches included
+    /// (scored 32 at a time, then dropped; o1qu.4).
     pub codes_scored: u64,
     pub rerank_candidates: u64,
     /// Pack bytes read for the rerank: frames, or blocks where a frame cannot be read alone.
