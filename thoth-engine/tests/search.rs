@@ -2084,6 +2084,107 @@ fn windows_keep_long_questions_exact() {
     }
 }
 
+/// The text clause's shares (its Segments, and ordinal ranges of the large ones, scored on the
+/// caller and the free rerank readers against one shared threshold) give the hits one thread
+/// gives, bit for bit, ties by DocKey: many Segments, one split into ranges, filtered and not,
+/// with 1, 4 and 16 searching cores, equal to exhaustive search and brute-force BM25, and
+/// counting each Segment's blocks once.
+#[test]
+fn text_shares_over_the_readers_keep_searches_exact() {
+    use thoth_engine::search::metric_names::TEXT_BLOCKS;
+    let mut h = harness_with(search_config(64));
+    // Few lengths and term frequencies: many documents tie.
+    let doc = |i: usize| {
+        let mut words = vec!["fox"; 1 + i % 3];
+        words.extend(std::iter::repeat_n("quick", (i % 7) / 3));
+        if i.is_multiple_of(5) {
+            words.push("zebra");
+        }
+        words.extend(std::iter::repeat_n("w", i % 4));
+        let tag = Value::Text(["red", "blue"][(i / 3) % 2].into());
+        put_doc(
+            &format!("pk-{i}"),
+            &[(BODY, Value::Text(words.join(" "))), (TAG, tag)],
+        )
+    };
+    {
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        // One Segment of 9,000 documents, split into ranges at any core count, then 12 small.
+        append(&shard, "op-big", (0..9000).map(doc).collect()).unwrap();
+        seal_now(&h, &shard);
+        for b in 0..12 {
+            let from = 9000 + b * 60;
+            append(
+                &shard,
+                &format!("op-{b}"),
+                (from..from + 60).map(doc).collect(),
+            )
+            .unwrap();
+            seal_now(&h, &shard);
+        }
+        derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+        assert!(shard.pin().manifest().segments.len() >= 13);
+    }
+    let mut first: Option<(Vec<Vec<thoth_engine::search::Hit>>, u64)> = None;
+    for cores in [1, 4, 16] {
+        h.config.cpu.max_searching_cores = cores;
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        let view = shard.search_view();
+        let mut all = Vec::new();
+        for (text, k, filter) in [
+            ("fox", 1, false),
+            ("fox", 25, false),
+            ("fox", 25, true),
+            ("fox quick", 10, false),
+            ("fox quick zebra w", 50, false),
+            ("fox quick zebra w", 50, true),
+            ("zebra quick", 200, true),
+        ] {
+            let tq = text_query(text, &[(BODY, 1.0)]);
+            let f = filter.then(|| Filter::Eq {
+                field_id: TAG,
+                value: FilterValue::Text("red".into()),
+            });
+            let q = Query {
+                text: Some(tq.clone()),
+                filter: f.clone(),
+                top_k: k,
+                ..Default::default()
+            };
+            let at = format!("{cores} cores {q:?}");
+            let pruned = s.search(&view, &q).unwrap();
+            assert_eq!(pruned, s.search_exhaustive(&view, &q).unwrap(), "{at}");
+            assert!(
+                pruned.hits.windows(2).all(|w| w[0].score > w[1].score
+                    || (w[0].score == w[1].score && w[0].doc_key < w[1].doc_key)),
+                "{at}: ties by DocKey"
+            );
+            let mut want = bm25_reference(&shard, &h.config, &tq);
+            if let Some(f) = &f {
+                let allowed = filter_reference(&shard, Some(f));
+                want.retain(|(k, _)| allowed.contains(k));
+            }
+            want.truncate(k);
+            assert_matches_reference(&pruned.hits, &want, &at);
+            all.push(pruned.hits);
+        }
+        let t = Telemetry::new();
+        let q = Query {
+            text: Some(text_query("fox", &[(BODY, 1.0)])),
+            top_k: 5,
+            ..Default::default()
+        };
+        t.in_scope(|| s.search(&view, &q)).unwrap();
+        let blocks = t.snapshot().counter(TEXT_BLOCKS, &[]).unwrap();
+        match &first {
+            None => first = Some((all, blocks)),
+            Some(f) => assert_eq!(*f, (all, blocks), "{cores} cores vs 1"),
+        }
+    }
+}
+
 /// One Shard of 40 documents with text, a tag and a 4-dim vector, every Segment searched
 /// exactly (no Codebook), and its four query shapes: BM25, filter alone, vector alone, and
 /// hybrid under a filter.
