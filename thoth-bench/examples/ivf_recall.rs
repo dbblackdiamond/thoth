@@ -16,7 +16,7 @@
 //! With `PQ=<m,..>` (thoth-ng-r46, ADR 0012) it instead compares SQ8 codes against PQ codes of
 //! each `m` (the engine's `kmeans::pq`, `Pq`, `adc`), of raw vectors and, for reference only,
 //! of residuals to the list centroid: recall@10 at each nprobe of `NPROBE` (default 16,24,32)
-//! and rerank factor 4, 8, 12, 16 (`pq,` rows), then reconstruction error, encoding cost, ns
+//! and rerank factor 4, 8, 12, 16, 32 (`pq,` rows), then reconstruction error, encoding cost, ns
 //! per scored code and table cost on stderr. Each `pq,` row also has the codes scored per query
 //! and per-search latency p50/p99 in ms (in memory, no I/O: choosing lists and scanning them,
 //! then that plus reranking 12 and 16 x k raw vectors), with a search on every core at once,
@@ -234,7 +234,8 @@ struct PqRun<'a> {
     train_threads: usize,
 }
 
-const RERANKS: [usize; 4] = [4, 8, 12, 16];
+// 32 is the engine's default `vector.rerank_factor`.
+const RERANKS: [usize; 5] = [4, 8, 12, 16, 32];
 
 /// Prints recall@10 per nprobe and rerank factor: `prep(query, list)` prepares a probed
 /// list's scoring, `score(prepared, position)` is the distance of the code at that position of
@@ -261,7 +262,7 @@ fn recall<S>(
             let q = &r.queries[qi];
             let probe = r.cb.nearest_lists(q, nprobe);
             // A running top-k, as the engine keeps, not every scored code.
-            let mut heap = TopK::new(K * RERANKS[3]);
+            let mut heap = TopK::new(K * RERANKS[4]);
             let mut codes = 0;
             for &l in &probe {
                 let s = prep(qi, l);
@@ -340,7 +341,7 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
     // Code arrays are laid out list after list: position p holds row `order[p]`'s code.
     let order: Vec<u32> = lists.iter().flatten().copied().collect();
     println!(
-        "pq,N,nlist,codes,nprobe,recall10_rerank4,rerank8,rerank12,rerank16,codes_per_query,\
+        "pq,N,nlist,codes,nprobe,recall10_rerank4,rerank8,rerank12,rerank16,rerank32,codes_per_query,\
          scan_p50_ms,scan_p99_ms,rerank12_p50_ms,rerank12_p99_ms,rerank16_p50_ms,rerank16_p99_ms"
     );
     let scored = 100_000.min(n);
