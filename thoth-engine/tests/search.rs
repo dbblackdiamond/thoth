@@ -2129,6 +2129,7 @@ fn text_shares_over_the_readers_keep_searches_exact() {
     let mut first: Option<(Vec<Vec<thoth_engine::search::Hit>>, u64)> = None;
     for cores in [1, 4, 16] {
         h.config.cpu.max_searching_cores = cores;
+        h.config.cpu.rerank_readers = cores;
         let shard = h.open_real();
         let s = searcher(&h, &shard);
         let view = shard.search_view();

@@ -271,11 +271,15 @@ pub struct CpuConfig {
     /// `cores`, at least one. A Shard's worker always builds on its own thread.
     pub max_indexing_cores: u32,
     /// Searches the Engine runs at once; more wait their turn. Zero is 30% of `cores`, at least
-    /// one. The Engine also starts this many rerank readers, threads every vector search shares
-    /// its candidates' reads and its probed lists' scoring with, and a hybrid search one of its
-    /// two clauses. They take no turn, so the 20%
-    /// left is their room, beside the Shards' own threads, not a bound.
+    /// one. The 20% left is room, beside the Shards' own threads, not a bound.
     pub max_searching_cores: u32,
+    /// Rerank readers the Engine starts: threads every search shares its vector candidates'
+    /// reads, its probed lists' scoring and its text clause's shares with, and a hybrid search
+    /// one of its two clauses. They take no turn and sleep when idle, so more cost only
+    /// oversubscription beside ingest. Zero is 70% of `cores`, at least one: 8 on 12 threads,
+    /// where 8 readers instead of 3 cut vector p50 17-27% at 10M and 28% at 20M under ingest
+    /// at the same CPU per search and no measurable ingest cost (thoth-ng-1n3k, thoth-ng-o1qu).
+    pub rerank_readers: u32,
 }
 
 impl CpuConfig {
@@ -292,6 +296,10 @@ impl CpuConfig {
 
     pub fn searching_cores(&self) -> u32 {
         self.or_share(self.max_searching_cores, 3)
+    }
+
+    pub fn rerank_readers(&self) -> u32 {
+        self.or_share(self.rerank_readers, 7)
     }
 
     /// `cap`, or `tenths` of the cores when it is zero (thoth-ng-i2l: 50/30 from the 3M A/B).
@@ -1082,19 +1090,26 @@ mod tests {
     use super::CpuConfig;
 
     #[test]
-    fn the_core_caps_default_to_half_and_three_tenths_of_the_cores_unless_set() {
-        let caps = |cores, indexing, searching| {
+    fn the_core_caps_default_to_half_three_tenths_and_seven_tenths_of_the_cores_unless_set() {
+        let caps = |cores, indexing, searching, readers| {
             let c = CpuConfig {
                 cores,
                 max_indexing_cores: indexing,
                 max_searching_cores: searching,
+                rerank_readers: readers,
             };
-            (c.indexing_cores(), c.searching_cores())
+            (c.indexing_cores(), c.searching_cores(), c.rerank_readers())
         };
-        assert_eq!(caps(12, 0, 0), (6, 3));
-        assert_eq!(caps(32, 0, 0), (16, 9));
-        assert_eq!(caps(1, 0, 0), (1, 1));
-        assert_eq!(caps(12, 3, 9), (3, 9));
+        assert_eq!(caps(12, 0, 0, 0), (6, 3, 8));
+        assert_eq!(caps(16, 0, 0, 0), (8, 4, 11));
+        assert_eq!(caps(32, 0, 0, 0), (16, 9, 22));
+        assert_eq!(caps(1, 0, 0, 0), (1, 1, 1));
+        assert_eq!(
+            caps(12, 3, 9, 0),
+            (3, 9, 8),
+            "readers apart from the searching cores"
+        );
+        assert_eq!(caps(12, 0, 0, 2), (6, 3, 2));
         let machine = CpuConfig::default();
         assert_eq!(
             machine.cores(),

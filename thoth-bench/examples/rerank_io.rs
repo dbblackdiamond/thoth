@@ -3,7 +3,7 @@
 //! reopens it (cold block cache) and runs fresh queries twice (cold, then the same again), with
 //! `DELAY_US` of sleep added to every Pack read to stand in for a device miss:
 //! `cargo run --release -p thoth-bench --example rerank_io -- search /tmp/r 200 100`
-//! (`SEARCHING_CORES` overrides `cpu.max_searching_cores`, the Engine's rerank readers;
+//! (`READERS` overrides `cpu.rerank_readers`, the Engine's rerank readers;
 //! `SEARCHERS` runs that many searching
 //! threads at once, each over every query, as the soak's searchers do). Each pass also prints
 //! resident memory and the allocator's heap in use, and on glibc its free bytes and arenas
@@ -104,8 +104,8 @@ impl FsFile for PackFile {
 
 fn open(dir: &Path, delay: Duration) -> (Engine, Shard, VectorIndex, Arc<ManualClock>) {
     let mut config = EngineConfig::default();
-    if let Ok(t) = std::env::var("SEARCHING_CORES") {
-        config.cpu.max_searching_cores = t.parse().unwrap();
+    if let Ok(t) = std::env::var("READERS") {
+        config.cpu.rerank_readers = t.parse().unwrap();
     }
     let clock = Arc::new(ManualClock::new(0));
     let engine = Engine::open(&dir.join("db"), config.clone()).unwrap();
