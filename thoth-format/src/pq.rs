@@ -4,10 +4,11 @@
 //! centroids by squared L2, the lowest on a tie. A code is `m` bytes.
 //!
 //! A query scores codes by asymmetric distance (ADC): [`Pq::table`] computes, once per query,
-//! the query's term against each of the 256 centroids of each subspace, and [`adc`] sums the
-//! `m` entries a code picks. With [`Term::L2`] the sum is the squared L2 distance from the
-//! query to the decoded vector; with [`Term::Dot`] it is their inner product. Nothing here
-//! knows about lists, so any index can hold PQ codes.
+//! the query's term against each of the 256 centroids of each subspace, [`Lut`] rounds that
+//! table to bytes, and [`Lut::sum`] adds the `m` entries a code picks. With [`Term::L2`] the
+//! sum is the squared L2 distance from the query to the decoded vector; with [`Term::Dot`] it
+//! is their inner product; either within [`Lut`]'s rounding. Nothing here knows about lists,
+//! so any index can hold PQ codes.
 //!
 //! Centroids are held dimension by dimension: the 256 centroids' values at dimension `d` are
 //! `centroids[256 d .. 256 (d + 1)]`, so a table (and encoding, which is a table and an
@@ -130,18 +131,130 @@ impl Pq {
     }
 }
 
-/// The sum of the table entries `code` picks, one per subspace. Four running sums break the
-/// add chain; the lookups are scalar loads, since neither NEON nor baseline x86-64 gathers.
-pub fn adc(table: &[TableRow], code: &[u8]) -> f32 {
-    let mut acc = [0f32; 4];
-    let ((tc, t_rest), (cc, c_rest)) = (table.as_chunks::<4>(), code.as_chunks::<4>());
-    let tail: f32 = (t_rest.iter().zip(c_rest))
-        .map(|(t, &c)| t[c as usize])
-        .sum();
-    for (t, c) in tc.iter().zip(cc) {
-        for l in 0..4 {
-            acc[l] += t[l][c[l] as usize];
+/// A query's ADC table rounded to bytes (thoth-ng-o1qu.4): a quarter of the f32 table, so
+/// PQ64's 16 KiB stays in a 32 KiB L1 while codes stream past (the f32 table's 64 KiB did
+/// not: ~60 ns a code on the 40M droplet profile), and the sum adds integers. The lookups stay
+/// scalar loads, since neither NEON nor baseline x86-64 gathers.
+#[derive(Debug, Clone)]
+pub struct Lut {
+    rows: Vec<[u8; PQ_CENTROIDS]>,
+    /// What one unit of a byte sum is worth.
+    step: f32,
+    /// The rows' minima summed: what a byte sum of 0 is worth.
+    base: f32,
+}
+
+impl Lut {
+    /// Row `j`'s entry `e` becomes `round((e - min_j) / step)`, with one `step` for every row,
+    /// the widest row's span over 255: per-row minima spend each row's bytes on its own range,
+    /// a shared step keeps the byte sum linear in the f32 sum (per-row steps would weigh rows
+    /// differently and reorder codes), and nothing saturates. A sum is off by at most
+    /// `m × step / 2`. A table with a non-finite entry loses its order (every entry 0).
+    pub fn new(table: &[TableRow]) -> Self {
+        let min = |r: &TableRow| r.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = |r: &TableRow| r.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let span = table.iter().map(|r| max(r) - min(r)).fold(0.0, f32::max);
+        let step = span / 255.0;
+        let scale = if step > 0.0 && step.is_finite() {
+            step.recip()
+        } else {
+            0.0
+        };
+        let rows = (table.iter())
+            .map(|r| {
+                let m = min(r);
+                // `as` saturates, and NaN goes to 0.
+                r.map(|e| ((e - m) * scale).round() as u8)
+            })
+            .collect();
+        Self {
+            rows,
+            step,
+            base: table.iter().map(min).sum(),
         }
     }
-    (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
+
+    /// The table's sum of the entries `code` picks, one per subspace, within `m × step / 2`.
+    /// The byte sum is exact: at most 255 per row, so a u32 holds 16M rows.
+    pub fn sum(&self, code: &[u8]) -> f32 {
+        let units: u32 = (self.rows.iter().zip(code))
+            .map(|(r, &c)| u32::from(r[c as usize]))
+            .sum();
+        self.base + self.step * units as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rng(seed: &mut u64) -> f32 {
+        *seed = (seed.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        (*seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    }
+
+    /// The byte table ranks codes as the f32 table does, within its rounding bound: every sum
+    /// is within `m × step / 2` of the f32 sum, so two codes whose f32 sums differ by more than
+    /// twice that keep their order. PQ64 over 1024 dims, both terms.
+    #[test]
+    fn byte_sums_rank_codes_as_the_f32_table_within_the_rounding_bound() {
+        let (dims, m, mut seed) = (1024, 64, 7u64);
+        let centroids = (0..dims * PQ_CENTROIDS).map(|_| rng(&mut seed)).collect();
+        let pq = Pq::new(dims, m, centroids).unwrap();
+        let q: Vec<f32> = (0..dims).map(|_| rng(&mut seed)).collect();
+        let codes: Vec<Vec<u8>> = (0..2_000)
+            .map(|_| {
+                (0..m)
+                    .map(|_| (rng(&mut seed) * 128.0 + 128.0) as u8)
+                    .collect()
+            })
+            .collect();
+        for term in [Term::L2, Term::Dot] {
+            let table = pq.table(&q, term);
+            let lut = Lut::new(&table);
+            assert!(lut.step > 0.0);
+            let bound = f64::from(m as f32 * lut.step / 2.0);
+            let exact = |c: &[u8]| -> f64 {
+                (table.iter().zip(c))
+                    .map(|(t, &c)| f64::from(t[c as usize]))
+                    .sum()
+            };
+            let got: Vec<(f64, f32)> = codes.iter().map(|c| (exact(c), lut.sum(c))).collect();
+            for &(e, g) in &got {
+                // f32 rounding of the base and the product adds a few ulps.
+                let slack = 1e-5 * (1.0 + e.abs());
+                assert!(
+                    (f64::from(g) - e).abs() <= bound + slack,
+                    "{term:?}: {g} vs {e}"
+                );
+            }
+            for a in &got {
+                for b in got.iter().filter(|b| a.0 + 2.0 * bound + 1e-3 < b.0) {
+                    assert!(a.1 < b.1, "{term:?}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn byte_sums_are_exact_when_every_row_spans_255_steps() {
+        for m in 0..10 {
+            let table: Vec<TableRow> = (0..m)
+                .map(|j| std::array::from_fn(|c| (j * 1000 + c) as f32))
+                .collect();
+            let code: Vec<u8> = (0..m).map(|j| (j * 37 % 256) as u8).collect();
+            let want: f32 = (0..m).map(|j| (j * 1000 + j * 37 % 256) as f32).sum();
+            assert_eq!(Lut::new(&table).sum(&code), want, "m {m}");
+        }
+    }
+
+    #[test]
+    fn a_flat_or_non_finite_table_sums_without_panicking() {
+        assert_eq!(Lut::new(&[[2.0; 256]; 3]).sum(&[0, 9, 255]), 6.0);
+        let mut t = [[0.0; 256]; 2];
+        t[1][4] = f32::INFINITY;
+        let _ = Lut::new(&t).sum(&[1, 4]);
+        t[0][0] = f32::NAN;
+        let _ = Lut::new(&t).sum(&[0, 4]);
+    }
 }

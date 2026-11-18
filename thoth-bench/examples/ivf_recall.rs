@@ -14,7 +14,7 @@
 //! `flat` or `grouped`), unless `NO_RECALL` is set.
 //!
 //! With `PQ=<m,..>` (thoth-ng-r46, ADR 0012) it instead compares SQ8 codes against PQ codes of
-//! each `m` (the engine's `kmeans::pq`, `Pq`, `adc`), of raw vectors and, for reference only,
+//! each `m` (the engine's `kmeans::pq`, `Pq`, `Lut`), of raw vectors and, for reference only,
 //! of residuals to the list centroid: recall@10 at each nprobe of `NPROBE` (default 16,24,32)
 //! and rerank factor 4, 8, 12, 16, 32 (`pq,` rows), then reconstruction error, encoding cost, ns
 //! per scored code and table cost on stderr. Each `pq,` row also has the codes scored per query
@@ -36,7 +36,7 @@ use thoth_bench::dataset::{splitmix, Dataset};
 use thoth_bench::soak::exact_nearest;
 use thoth_bench::vectors::{read_ibin, Fbin};
 use thoth_engine::vector::kmeans::{self, kmeans, sq8_range, Rng, Rows};
-use thoth_format::{adc, l2_squared, Coarse, Codebook, FileHeader, InlineVector, Pq, Term};
+use thoth_format::{l2_squared, Coarse, Codebook, FileHeader, InlineVector, Lut, Pq, Term};
 
 const DIMS: usize = 1024;
 const K: usize = 10;
@@ -426,30 +426,32 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
                 / 10_000.min(n) as f64;
             eprintln!("m {m} residual {residual}: reconstruction mse {mse:.2}");
             let name = format!("pq{m}{}", if residual { "-residual" } else { "" });
-            let tables: Vec<_> = r.queries.iter().map(|q| pq.table(q, Term::L2)).collect();
+            let tables: Vec<_> = (r.queries.iter())
+                .map(|q| Lut::new(&pq.table(q, Term::L2)))
+                .collect();
             let code = |p: u32| &codes[p as usize * m..][..m];
             if residual {
                 let prep = |qi: usize, l: u32| {
                     let x: Vec<f32> = (r.queries[qi].iter().zip(cb.centroid(l)))
                         .map(|(q, c)| q - c)
                         .collect();
-                    pq.table(&x, Term::L2)
+                    Lut::new(&pq.table(&x, Term::L2))
                 };
-                recall(r, &lists, &nprobes, &name, prep, |t, i| adc(t, code(i)));
+                recall(r, &lists, &nprobes, &name, prep, |t, i| t.sum(code(i)));
             } else {
                 let prep = |qi: usize, _| &tables[qi];
-                recall(r, &lists, &nprobes, &name, prep, |t, i| adc(t, code(i)));
+                recall(r, &lists, &nprobes, &name, prep, |t, i| t.sum(code(i)));
             }
             let t = Instant::now();
             let mut sink = 0f32;
             for i in 0..scored * 10 {
                 let i = i % n;
-                sink += adc(&tables[0], &codes[i * m..][..m]);
+                sink += tables[0].sum(&codes[i * m..][..m]);
             }
             let ns = t.elapsed().as_nanos() as f64 / (scored * 10) as f64;
             let t = Instant::now();
             for q in r.queries {
-                sink += pq.table(q, Term::L2)[0][0];
+                sink += Lut::new(&pq.table(q, Term::L2)).sum(&[0]);
             }
             let table_us = t.elapsed().as_secs_f64() * 1e6 / r.queries.len() as f64;
             let t = Instant::now();

@@ -1230,7 +1230,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
     /// A code is the nearest centroid per subspace: no other code decodes nearer, a decoded
     /// code encodes back to itself, and under every metric the ADC distance is the metric's
-    /// distance to the decoded vector.
+    /// distance to the decoded vector, within the byte table's rounding.
     #[test]
     fn pq_codes_are_nearest_round_trip_and_adc_equals_brute_force_for_every_metric(
         (pq, v, q) in pq_case(),
@@ -1248,30 +1248,25 @@ proptest! {
         let mut again = Vec::new();
         pq.encode(&back, &mut again);
         prop_assert_eq!(pq.decode(&again), back.clone());
-        let c = Codebook::new_pq(collection_header(), 1, 1, dims as u32, vec![0.0; dims], pq)
+        let c = Codebook::new_pq(collection_header(), 1, 1, dims as u32, vec![0.0; dims], pq.clone())
             .unwrap()
             .with_metric(metric);
         prop_assume!(metric.prepare(&q).is_some());
         let q = metric.prepare(&q).unwrap();
+        // The byte table's rounding (`Lut`): half a step per subspace, a step being the widest
+        // row's span over 255.
+        let term = if metric == Metric::L2 { Term::L2 } else { Term::Dot };
+        let span = |r: &[f32; 256]| r.iter().fold(f32::MIN, |a, &b| a.max(b))
+            - r.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let step = pq.table(&q, term).iter().map(span).fold(0.0, f32::max) / 255.0;
+        let tolerance = |exact: f32| m as f32 * step / 2.0 + 1e-4 * (1.0 + exact.abs());
         let exact = metric.distance(&q, &back);
         let prepared = c.prepare(&q);
         for code in [&code[..], &other[..m]] {
             let exact = metric.distance(&q, &c.dequantize(code));
             let got = c.prepared_distance(&prepared, code);
-            prop_assert!((got - exact).abs() <= 1e-4 * (1.0 + exact.abs()), "{} vs {}", got, exact);
+            prop_assert!((got - exact).abs() <= tolerance(exact), "{} vs {}", got, exact);
         }
-        prop_assert!((c.code_distance(&q, &code) - exact).abs() <= 1e-4 * (1.0 + exact.abs()));
-    }
-}
-
-#[test]
-fn adc_sums_one_entry_per_subspace_at_every_length() {
-    for m in 0..10 {
-        let table: Vec<[f32; 256]> = (0..m)
-            .map(|j| std::array::from_fn(|c| (j * 1000 + c) as f32))
-            .collect();
-        let code: Vec<u8> = (0..m).map(|j| (j * 37 % 256) as u8).collect();
-        let want: f32 = (0..m).map(|j| (j * 1000 + j * 37 % 256) as f32).sum();
-        assert_eq!(adc(&table, &code), want, "m {m}");
+        prop_assert!((c.code_distance(&q, &code) - exact).abs() <= tolerance(exact));
     }
 }
