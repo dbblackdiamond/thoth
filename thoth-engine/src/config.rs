@@ -552,8 +552,9 @@ pub struct MemoryConfig {
     pub ann_cache_bytes: u64,
     /// Resident IVF lists (PQ codes and ordinals of whole Segments' lists files), one cache per
     /// Engine, admitted only into free room (nothing is evicted for them): a probe of a resident
-    /// Segment reads no list from disk. About 68 B per entry, dead revisions included, so
-    /// about 7.2 GiB per 100M documents holds every list (ADR-0011).
+    /// Segment reads no list from disk. About 84 B per entry with 1024-dim vectors (a 4-byte
+    /// ordinal and 160 4-bit PQ codes, thoth-ng-o1qu.4; 68 B with the 8-bit codes before), dead
+    /// revisions included, so about 7.9 GiB per 100M documents holds every list (ADR-0011).
     pub ann_resident_bytes: u64,
     /// Working memory of one index builder or backfill worker.
     pub index_build_worker_bytes: u64,
@@ -580,7 +581,7 @@ impl Default for MemoryConfig {
             lexicon_cache_bytes: 64 * MIB,
             filter_cache_bytes: 16 * MIB,
             ann_cache_bytes: 96 * MIB,
-            ann_resident_bytes: 288 * MIB, // ~4.4M entries' lists at 68 B each (thoth-ng-d9ev)
+            ann_resident_bytes: 288 * MIB, // ~3.6M entries' lists at 84 B each (thoth-ng-d9ev, o1qu.4)
             index_build_worker_bytes: 80 * MIB,
             index_build_workers: 3, // owner, 2026-11-09 (j6d): a rebuild or trainer can hold one without halving the builds
             delete_worker_bytes: 32 * MIB,

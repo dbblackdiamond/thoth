@@ -36,7 +36,9 @@ use thoth_bench::dataset::{splitmix, Dataset};
 use thoth_bench::soak::exact_nearest;
 use thoth_bench::vectors::{read_ibin, Fbin};
 use thoth_engine::vector::kmeans::{self, kmeans, sq8_range, Rng, Rows};
-use thoth_format::{l2_squared, Coarse, Codebook, FileHeader, InlineVector, Lut, Pq, Term};
+use thoth_format::{
+    l2_squared, pack_block, Coarse, Codebook, FileHeader, InlineVector, Lut, Pq, Term, PQ_BLOCK,
+};
 
 const DIMS: usize = 1024;
 const K: usize = 10;
@@ -391,6 +393,7 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
             let sample = if residual { &residuals } else { r.sample };
             let c = kmeans::pq(sample, m, 10, &mut rng, r.train_threads);
             let pq = Pq::new(DIMS, m, c).unwrap();
+            let cl = pq.code_len();
             let trained = t.elapsed();
             let t = Instant::now();
             let codes: Vec<u8> = par(n, |p| {
@@ -415,7 +418,7 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
             let mse: f64 = (0..10_000.min(n))
                 .map(|p| {
                     let i = order[p] as usize;
-                    let mut back = pq.decode(&codes[p * m..][..m]);
+                    let mut back = pq.decode(&codes[p * cl..][..cl]);
                     if residual {
                         let c = cb.centroid(r.assigned[i]);
                         back.iter_mut().zip(c).for_each(|(b, c)| *b += c);
@@ -429,7 +432,7 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
             let tables: Vec<_> = (r.queries.iter())
                 .map(|q| Lut::new(&pq.table(q, Term::L2)))
                 .collect();
-            let code = |p: u32| &codes[p as usize * m..][..m];
+            let code = |p: u32| &codes[p as usize * cl..][..cl];
             if residual {
                 let prep = |qi: usize, l: u32| {
                     let x: Vec<f32> = (r.queries[qi].iter().zip(cb.centroid(l)))
@@ -446,12 +449,26 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
             let mut sink = 0f32;
             for i in 0..scored * 10 {
                 let i = i % n;
-                sink += tables[0].sum(&codes[i * m..][..m]);
+                sink += tables[0].sum(&codes[i * cl..][..cl]);
             }
             let ns = t.elapsed().as_nanos() as f64 / (scored * 10) as f64;
+            // The same codes in blocks of 32, as the engine's lists hold them (o1qu.4).
+            let fast = (scored * 10).min(n);
+            let mut blocks = Vec::new();
+            for b in codes[..fast * cl].chunks(PQ_BLOCK * cl) {
+                pack_block(m, b, &mut blocks);
+            }
+            let mut out = Vec::with_capacity(fast);
+            let t = Instant::now();
+            for _ in 0..10 {
+                out.clear();
+                tables[0].scan(&blocks, fast, &mut out);
+                sink += out[fast - 1];
+            }
+            let block_ns = t.elapsed().as_nanos() as f64 / (fast * 10) as f64;
             let t = Instant::now();
             for q in r.queries {
-                sink += Lut::new(&pq.table(q, Term::L2)).sum(&[0]);
+                sink += Lut::new(&pq.table(q, Term::L2)).sum(&codes[..cl]);
             }
             let table_us = t.elapsed().as_secs_f64() * 1e6 / r.queries.len() as f64;
             let t = Instant::now();
@@ -463,7 +480,7 @@ fn pq_rows(r: &PqRun<'_>, ms: &[usize]) {
             let one_us = t.elapsed().as_secs_f64() * 1e6 / 2_000.min(n) as f64;
             eprintln!(
                 "{name}: train {trained:?}; encode {encode_us:.1} us/vector/core all cores, \
-                 {one_us:.1} us on one; {ns:.1} ns per code; table {table_us:.0} us ({sink})"
+                 {one_us:.1} us on one; {ns:.1} ns per code, {block_ns:.2} in blocks; table {table_us:.0} us ({sink})"
             );
         }
     }

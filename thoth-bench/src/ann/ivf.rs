@@ -78,7 +78,7 @@ pub struct FlatIvf {
     pub rerank: usize,
     /// A filtered probe widens up to this many times `nprobe` (`vector_candidate_expansion`).
     pub expansion: usize,
-    /// PQ subquantizers: code bytes.
+    /// PQ subquantizers: code nibbles.
     pub m: usize,
     /// Training rows per list (the engine's `training_sample_vectors` / nlist).
     pub rows_per_list: usize,
@@ -110,14 +110,15 @@ fn header() -> FileHeader {
 }
 
 impl FlatIvf {
-    /// ADR-0012's configuration: 256 lists, nprobe 24, rerank 12, PQ 64, 32 rows per list.
+    /// ADR-0012's configuration: 256 lists, nprobe 24, rerank 12, 32 rows per list, with the
+    /// engine's 4-bit PQ (160 subspaces since thoth-ng-o1qu.4; 64 8-bit ones before).
     pub fn today() -> Self {
         Self {
             nlist: 256,
             nprobe: 24,
             rerank: 12,
             expansion: 4,
-            m: 64,
+            m: thoth_engine::vector::PQ_SUBQUANTIZERS,
             rows_per_list: 32,
             iterations: 10,
             schedule: None,
@@ -143,7 +144,7 @@ impl FlatIvf {
     }
 
     fn entry_bytes(&self) -> u64 {
-        self.m as u64 + 4
+        thoth_format::code_len(self.m) as u64 + 4
     }
 
     fn codebook_bytes(&self) -> u64 {
@@ -171,7 +172,11 @@ impl FlatIvf {
     /// Lists `ids` with their `codes` (`m` bytes each, row by row) under `cb`.
     fn fill(&mut self, cb: Codebook, ids: &[Id], assigned: &[u32], codes: &[u8]) {
         self.lists = (0..cb.nlist()).map(|_| List::new()).collect();
-        for ((&id, &l), code) in ids.iter().zip(assigned).zip(codes.chunks_exact(self.m)) {
+        for ((&id, &l), code) in ids
+            .iter()
+            .zip(assigned)
+            .zip(codes.chunks_exact(thoth_format::code_len(self.m)))
+        {
             let list = &mut self.lists[l as usize];
             list.ids.push(id);
             list.codes.extend_from_slice(code);
@@ -220,7 +225,7 @@ impl FlatIvf {
         if l.spilled == 0 {
             return Cow::Borrowed(&l.codes);
         }
-        let mut buf = vec![0u8; l.spilled * self.m];
+        let mut buf = vec![0u8; l.spilled * thoth_format::code_len(self.m)];
         let f = self.spill.as_ref().expect("spilled");
         c.ssd_bytes += read_cold(f, l.at, &mut buf).expect("spill read");
         c.ssd_reads += 1;
@@ -236,7 +241,7 @@ impl FlatIvf {
         let old = self.cb.as_ref().expect("built");
         let pq = old.pq().expect("PQ codes").clone();
         let mut ids = Vec::with_capacity(self.entries as usize);
-        let mut codes = Vec::with_capacity(self.entries as usize * self.m);
+        let mut codes = Vec::with_capacity(self.entries as usize * thoth_format::code_len(self.m));
         for l in &self.lists {
             ids.extend_from_slice(&l.ids);
             codes.extend_from_slice(&self.codes(l, c));
@@ -252,7 +257,9 @@ impl FlatIvf {
         )
         .unwrap();
         let n = ids.len();
-        let code = |i: usize| &codes[i * self.m..][..self.m];
+        let code = |i: usize| {
+            &codes[i * thoth_format::code_len(self.m)..][..thoth_format::code_len(self.m)]
+        };
         let raw = |i: usize| cb.assign(&v.get(ids[i]));
         let (assigned, mut unmeasured) = if self.relist_from_codes {
             let pq = cb.pq().unwrap();
@@ -273,7 +280,7 @@ impl FlatIvf {
         } else {
             // From the Packs: assign and re-encode each raw vector (f16 frames, ADR-0013).
             let coded = par(n, |i| {
-                let mut out = Vec::with_capacity(self.m);
+                let mut out = Vec::with_capacity(thoth_format::code_len(self.m));
                 cb.quantize(&v.get(ids[i]), &mut out);
                 (raw(i), out)
             });
@@ -307,7 +314,11 @@ impl FlatIvf {
         for l in lists {
             let list = &self.lists[l as usize];
             let codes = self.codes(list, c);
-            for (&id, code) in list.ids.iter().zip(codes.chunks_exact(self.m)) {
+            for (&id, code) in list
+                .ids
+                .iter()
+                .zip(codes.chunks_exact(thoth_format::code_len(self.m)))
+            {
                 if filter.is_some_and(|f| !f(id)) {
                     continue;
                 }
@@ -480,13 +491,14 @@ mod tests {
         let ids: Vec<Id> = (0..4_000).collect();
         let small = || {
             let mut x = FlatIvf::today();
-            (x.nlist, x.m, x.nprobe) = (16, 8, 6);
+            // 16 4-bit subspaces: 8 code bytes.
+            (x.nlist, x.m, x.nprobe) = (16, 16, 6);
             x
         };
         let mut serial = small();
         let mut parallel = FlatIvf {
             searchers: 4,
-            resident_budget: Some(60_000),
+            resident_budget: Some(30_000),
             ..small()
         };
         let mut c = Counters::default();

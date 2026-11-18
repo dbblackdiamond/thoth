@@ -270,13 +270,16 @@ fn rounded(v: &[f32]) -> Vec<f32> {
 /// 4,000 vectors around 64 centers with noise 1.8 per dimension, so clusters overlap; queries
 /// are fresh draws around the centers, not data points. Within a cluster neighbours differ by
 /// isotropic 1024-dim noise, which PQ codes cannot rank (at the default rerank factor recall
-/// was 0.91, 0.92, 0.91, flat in nprobe), so this test reranks 500 candidates, every vector
-/// 4 of 32 lists hold, and measures the lists: 0.9025, 0.9325, 0.9625 at nprobe 1, 2, 4
-/// (seeded, so exact) with SQ8 codes at rerank 4. PQ's own recall is the next test's.
+/// was 0.91, 0.92, 0.91, flat in nprobe), so this test reranks 4,000 candidates, every vector
+/// the probed lists of every Segment hold, and measures the lists: 0.9025, 0.9325, 0.9625 at
+/// nprobe 1, 2, 4 (seeded, so exact) with SQ8 codes at rerank 4. PQ's own recall is the next
+/// test's. 500 candidates (rerank 50), about what 4 of 32 lists hold in one Segment, are not
+/// all of them over several Segments, so PQ ranked the rest: 0.79, 0.9, 0.9575 with 8-bit
+/// codes, 0.79, 0.9025, 0.9475 with 4-bit ones (thoth-ng-o1qu.4); every one: 0.79, 0.9025, 0.96.
 #[test]
 fn recall_at_10_on_clustered_data_grows_with_nprobe_and_reaches_0_95_at_4_of_32() {
     let mut c = vector_config(4, 32, 4);
-    c.vector.rerank_factor = 50;
+    c.vector.rerank_factor = 400;
     let h = harness_with(c);
     let mut rng = Rng(42);
     let centers: Vec<Vec<f32>> = (0..64)
@@ -2293,10 +2296,10 @@ fn an_ordinal_beyond_the_rowset_or_more_entries_than_it_holds_are_corrupt() {
     // One entry more than the Rowset holds, far from every query, in the last list.
     std::fs::write(&path, &good).unwrap();
     rewrite_lists(&path, |lists| {
-        lists
-            .last_mut()
-            .unwrap()
-            .push((doc_keys + 7, vec![255; PQ_SUBQUANTIZERS]));
+        lists.last_mut().unwrap().push((
+            doc_keys + 7,
+            vec![255; thoth_format::code_len(PQ_SUBQUANTIZERS)],
+        ));
     });
     assert!(matches!(
         index.search(&shard.search_view_latest(), &q, 1),
@@ -2413,10 +2416,16 @@ fn a_multi_entry_lists_file_gives_each_document_once() {
         let d = IvfDirectory::decode_file(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(d.footer.entry_shape, EntryShape::Multi);
         assert_eq!(d.footer.entry_count, 2 * entries);
-        // Twice the entries, each 2 bytes of row longer.
-        let code = u64::from(d.footer.subquantizers);
+        // Twice the keys, each 2 bytes of row longer, and twice the codes (decode_file also
+        // checked the length against the directory, blocks' padding included).
+        let code = thoth_format::code_len(d.footer.subquantizers.into()) as u64;
         let grown = u64::from(entries) * (2 * (6 + code) - (4 + code));
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), single + grown);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let pad = 16 * u64::from(d.footer.subquantizers) * u64::from(d.footer.nlist);
+        assert!(
+            len.abs_diff(single + grown) <= pad,
+            "{len} vs {single} + {grown}"
+        );
     }
     for (q, before) in queries.iter().zip(&before) {
         let after = search(&shard, &index, q, 10).hits;

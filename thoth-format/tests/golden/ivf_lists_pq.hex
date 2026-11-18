@@ -1,4 +1,4 @@
-# PQ IVF lists of one Segment: file header, lists, directory, footer (lists of codebook_pq.hex)
+# PQ IVF lists of one Segment (4-bit codes in blocks of 32): file header, lists, presence, directory, footer (lists of codebook_pq.hex)
 50 44 53 49                                        # magic "PDSI"
 01 00                                              # version u16 = 1
 40 00                                              # header_len u16 = 64
@@ -10,22 +10,33 @@ e8 03 00 00 00 00 00 00                            # first_seq u64 = 1000
 00 00 00 00                                        # flags u32 = 0
 00 00 00 00                                        # reserved u32
 fb ee fd 3e                                        # header crc32c = 0x3efdeefb
-00 00 00 00 01 02                                  # list 0: ordinal 0, code [1, 2]
-04 00 00 00 03 05                                  # list 0: ordinal 4, code [3, 5]
+00 00 00 00                                        # list 0 key: ordinal 0 (code [1, 2])
+04 00 00 00                                        # list 0 key: ordinal 4 (code [3, 5])
+01 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # list 0 block, subspace 0: byte i holds code i's nibble (low) and code i+16's (high)
+02 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # list 0 block, subspace 1
 # list 1: empty
-02 00 00 00 ff 00                                  # list 2: ordinal 2, code [255, 0]
-02 00 00 00 18 1a b9 01                            # directory list 0: end 2, crc32c 0x01b91a18
+02 00 00 00                                        # list 2 key: ordinal 2 (code [15, 0])
+0f 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # list 2 block, subspace 0
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # list 2 block, subspace 1
+3a 30 00 00                                        # presence: portable Roaring cookie 12346 (no run containers)
+01 00 00 00                                        # presence: 1 container
+00 00 02 00                                        # presence: container key 0, cardinality - 1 = 2
+10 00 00 00                                        # presence: container offset 16
+00 00 02 00 04 00                                  # presence: array container [0, 2, 4]
+02 00 00 00 88 3a 8f 3f                            # directory list 0: end 2, crc32c 0x3f8f3a88
 02 00 00 00 00 00 00 00                            # directory list 1: end 2, crc32c 0x00000000
-03 00 00 00 ca f8 45 2f                            # directory list 2: end 3, crc32c 0x2f45f8ca
+03 00 00 00 72 93 15 c5                            # directory list 2: end 3, crc32c 0xc5159372
+16 00 00 00                                        # presence_len u32 = 22
+ea a4 13 74                                        # presence_crc32c u32 = 0x7413a4ea
 07 00                                              # field_id u16 = 7
-02 00                                              # subquantizers u16 = 2: entries are 4 + 2 bytes
+02 00                                              # subquantizers u16 = 2: 4-bit codes, blocks of 16 x 2 bytes
 03 00                                              # dims u16 = 3
 00                                                 # entry_shape u8 = 0: single, ordinal u32
-00                                                 # reserved u8
+03                                                 # flags u8 = 3: presence recorded, PQ codes blocked (thoth-ng-o1qu.4)
 04 00 00 00 00 00 00 00                            # codebook_version u64 = 4
-6c f7 3c 7d                                        # codebook_crc32c u32 = 0x7d3cf76c: the body CRC of codebook_pq.hex
+32 e5 2b 60                                        # codebook_crc32c u32 = 0x602be532: the body CRC of codebook_pq.hex
 03 00 00 00                                        # nlist u32 = 3
 09 00 00 00 00 00 00 00                            # rowset_id u64 = 9
 03 00 00 00                                        # entry_count u32 = 3
-41 65 45 b3                                        # crc32c over the directory and footer bytes 0..36 = 0xb3456541
+44 71 93 e9                                        # crc32c over the directory and footer bytes 0..36 = 0xe9937144
 50 44 56 45                                        # footer magic "PDVE"

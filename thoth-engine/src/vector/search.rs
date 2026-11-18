@@ -720,7 +720,7 @@ impl HeapBytes for ResidentLists {
 /// Where a probe reads a Segment's lists from: the resident copy, or the file list by list.
 enum Source {
     Resident(Arc<ResidentLists>),
-    File(Box<dyn crate::fs::FsFile>, IvfDirectory),
+    File(Box<dyn crate::fs::FsFile>, Box<IvfDirectory>),
 }
 
 struct Lists {
@@ -752,7 +752,7 @@ impl Lists {
         check_lists(d, s, cb, doc_keys, &dir, &path)?;
         load_resident(d, s, cb, doc_keys, key, &path, file.len());
         Ok(Self {
-            source: Source::File(file, dir),
+            source: Source::File(file, Box::new(dir)),
             path,
         })
     }
@@ -1065,16 +1065,20 @@ fn scan_share(
         excluded += u64::from(!live);
         Ok(())
     };
-    let mut buf = Vec::new();
+    let (mut buf, mut dists) = (Vec::new(), Vec::new());
     for &(i, l) in share {
         let pr = probed[i].as_ref().expect("dealt from a Segment with lists");
         let plan = &plans[pr.plan];
         let only = filter.map(|f| &f[i]);
         let multi = pr.lists.dir().footer.entry_shape == EntryShape::Multi;
         let list = pr.lists.list(l, &mut buf)?;
+        // Every code at once, 32 to a table pass (o1qu.4); a filter drops entries after.
+        dists.clear();
+        plan.cb.list_distances(&plan.query, &list, &mut dists);
+        out.codes += dists.len() as u64;
         // The bound once per list and batch, not per entry: other shares keep moving it.
         let mut bound = merged.bound.load(Relaxed);
-        for (ordinal, _row, code) in list.entries() {
+        for ((ordinal, _row), &dist) in list.keys().zip(&dists) {
             if let Some(f) = only {
                 if !f.contains(ordinal) {
                     continue;
@@ -1086,8 +1090,6 @@ fn scan_share(
                     None => out.seen.push((i, RoaringBitmap::from_iter([ordinal]))),
                 }
             }
-            let dist = plan.cb.prepared_distance(&plan.query, code);
-            out.codes += 1;
             if order_key(dist) > bound {
                 continue;
             }

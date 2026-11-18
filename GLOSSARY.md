@@ -142,11 +142,11 @@ The versioned, collection-level quantization parameters a vector index is built 
 _Avoid_: Centroids (that is one part), model
 
 **PQ code**:
-A vector's product-quantization code in an IVF list: the vector cut into `m` runs of dimensions (64 by default), each coded as the nearest of its 256 centroids, one byte each. Always of the raw vector, never of its residual to a list centroid, so codes do not depend on a list (ADR 0012).
+A vector's product-quantization code in an IVF list: the vector cut into `m` runs of dimensions (160 by default), each coded as the nearest of its 16 centroids, one nibble each (256 centroids and a byte each before thoth-ng-o1qu.4). A list holds its codes in blocks of 32 for fast scan. Always of the raw vector, never of its residual to a list centroid, so codes do not depend on a list (ADR 0012).
 _Avoid_: Residual code, SQ8 (the one-byte-per-dimension code it replaced)
 
 **ADC table**:
-A query's asymmetric-distance table for one Codebook: per subspace, the query's term (squared L2, or inner product for inner product and cosine) against each of the 256 centroids. Built once per query; a PQ code's distance is the sum of the `m` entries it picks.
+A query's asymmetric-distance table for one Codebook: per subspace, the query's term (squared L2, or inner product for inner product and cosine) against each of the 16 centroids, rounded to bytes (one bias per subspace, one step for all). Built once per query; a PQ code's distance is the sum of the `m` entries it picks, 32 codes at a time with byte shuffles.
 _Avoid_: Lookup table, distance cache
 
 **List-count schedule**:
