@@ -255,8 +255,8 @@ impl Lut {
 /// lowers its levels past that, so no lane overflows.
 type BlockSums = fn(&[[u8; PQ_CENTROIDS]], &[u8], &mut [u16; PQ_BLOCK]);
 
-/// The fastest [`BlockSums`] this CPU runs: NEON on aarch64 (always there), SSSE3's byte
-/// shuffle on x86-64 when present (any x86-64 since 2006), else scalar.
+/// The fastest [`BlockSums`] this CPU runs: NEON on aarch64 (always there), AVX2 on x86-64
+/// when present (since 2013), else scalar.
 fn block_sums() -> BlockSums {
     #[cfg(target_arch = "aarch64")]
     return |rows, block, s| {
@@ -264,10 +264,10 @@ fn block_sums() -> BlockSums {
         unsafe { sums_neon(rows, block, s) }
     };
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("ssse3") {
+    if std::arch::is_x86_feature_detected!("avx2") {
         return |rows, block, s| {
-            // SAFETY: chosen only once SSSE3 is detected.
-            unsafe { sums_ssse3(rows, block, s) }
+            // SAFETY: chosen only once AVX2 is detected.
+            unsafe { sums_avx2(rows, block, s) }
         };
     }
     #[allow(unreachable_code)]
@@ -307,31 +307,65 @@ unsafe fn sums_neon(rows: &[[u8; PQ_CENTROIDS]], block: &[u8], s: &mut [u16; PQ_
     }
 }
 
-/// `block` is `rows.len()` runs of 16 bytes ([`block_len`]).
+/// `block` is `rows.len()` runs of 16 bytes ([`block_len`]). Two subspaces to a register:
+/// row `j` and its codes in the low lane, `j + 1`'s in the high one, as `vpshufb` looks up
+/// within lanes. Bytes widen to u16 in place, the even ones by a mask and the odd ones by a
+/// shift: unpacks would compete with the shuffles for their one port. The even and odd codes'
+/// sums are interleaved back once, at the end.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-unsafe fn sums_ssse3(rows: &[[u8; PQ_CENTROIDS]], block: &[u8], s: &mut [u16; PQ_BLOCK]) {
+#[target_feature(enable = "avx2")]
+unsafe fn sums_avx2(rows: &[[u8; PQ_CENTROIDS]], block: &[u8], s: &mut [u16; PQ_BLOCK]) {
     use std::arch::x86_64::*;
-    let (low, zero) = (_mm_set1_epi8(15), _mm_setzero_si128());
-    let mut a = [zero; 4];
-    for (t, c) in rows.iter().zip(block.as_chunks::<16>().0) {
-        // SAFETY: both are 16 bytes; unaligned loads.
+    let (low, even) = (_mm256_set1_epi8(15), _mm256_set1_epi16(0xff));
+    let mut a = [_mm256_setzero_si256(); 4];
+    for j in 0..rows.len() / 2 {
+        // SAFETY: rows `2j, 2j + 1` are 32 contiguous bytes, and so are their codes.
         let (t, c) = unsafe {
             (
-                _mm_loadu_si128(t.as_ptr().cast()),
-                _mm_loadu_si128(c.as_ptr().cast()),
+                _mm256_loadu_si256(rows.as_ptr().add(2 * j).cast()),
+                _mm256_loadu_si256(block.as_ptr().add(32 * j).cast()),
             )
         };
+        let lo = _mm256_shuffle_epi8(t, _mm256_and_si256(c, low));
+        let hi = _mm256_shuffle_epi8(t, _mm256_and_si256(_mm256_srli_epi16::<4>(c), low));
+        a[0] = _mm256_add_epi16(a[0], _mm256_and_si256(lo, even));
+        a[1] = _mm256_add_epi16(a[1], _mm256_srli_epi16::<8>(lo));
+        a[2] = _mm256_add_epi16(a[2], _mm256_and_si256(hi, even));
+        a[3] = _mm256_add_epi16(a[3], _mm256_srli_epi16::<8>(hi));
+    }
+    let mut b = [_mm_setzero_si128(); 4];
+    for k in 0..4 {
+        b[k] = _mm_add_epi16(
+            _mm256_castsi256_si128(a[k]),
+            _mm256_extracti128_si256::<1>(a[k]),
+        );
+    }
+    if rows.len() % 2 == 1 {
+        let j = rows.len() - 1;
+        // SAFETY: the last row and its codes, 16 bytes each.
+        let (t, c) = unsafe {
+            (
+                _mm_loadu_si128(rows[j].as_ptr().cast()),
+                _mm_loadu_si128(block[16 * j..].as_ptr().cast()),
+            )
+        };
+        let (low, even) = (_mm_set1_epi8(15), _mm_set1_epi16(0xff));
         let lo = _mm_shuffle_epi8(t, _mm_and_si128(c, low));
         let hi = _mm_shuffle_epi8(t, _mm_and_si128(_mm_srli_epi16::<4>(c), low));
-        a[0] = _mm_add_epi16(a[0], _mm_unpacklo_epi8(lo, zero));
-        a[1] = _mm_add_epi16(a[1], _mm_unpackhi_epi8(lo, zero));
-        a[2] = _mm_add_epi16(a[2], _mm_unpacklo_epi8(hi, zero));
-        a[3] = _mm_add_epi16(a[3], _mm_unpackhi_epi8(hi, zero));
+        b[0] = _mm_add_epi16(b[0], _mm_and_si128(lo, even));
+        b[1] = _mm_add_epi16(b[1], _mm_srli_epi16::<8>(lo));
+        b[2] = _mm_add_epi16(b[2], _mm_and_si128(hi, even));
+        b[3] = _mm_add_epi16(b[3], _mm_srli_epi16::<8>(hi));
     }
-    for (k, a) in a.into_iter().enumerate() {
+    let out = [
+        _mm_unpacklo_epi16(b[0], b[1]),
+        _mm_unpackhi_epi16(b[0], b[1]),
+        _mm_unpacklo_epi16(b[2], b[3]),
+        _mm_unpackhi_epi16(b[2], b[3]),
+    ];
+    for (k, o) in out.into_iter().enumerate() {
         // SAFETY: lanes 8k..8k + 8 of 32; unaligned store.
-        unsafe { _mm_storeu_si128(s[8 * k..].as_mut_ptr().cast(), a) };
+        unsafe { _mm_storeu_si128(s[8 * k..].as_mut_ptr().cast(), o) };
     }
 }
 
