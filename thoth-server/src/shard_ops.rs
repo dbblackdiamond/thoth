@@ -18,7 +18,7 @@ pub async fn append(
 /// The Current revision of `pk`. Reads files: blocking.
 pub fn get(shard: &ShardHost, pk: &[u8]) -> Result<Option<Revision>, ApiError> {
     shard.shard.get(pk).map_err(|e| match e {
-        LogError::WriterStopped(_) => ApiError::ShardUnavailable,
+        LogError::WriterStopped(_) => ApiError::ShardFailed(e.to_string()),
         e => ApiError::Internal(e.to_string()),
     })
 }
@@ -31,10 +31,8 @@ fn append_error(e: AppendError) -> ApiError {
         | AppendError::EmptyOpId => ApiError::Refused(e.to_string()),
         AppendError::BatchBytesTooLarge { .. } => ApiError::TooLarge(e.to_string()),
         AppendError::OpIdConflict => ApiError::OpIdConflict,
-        AppendError::Failed(cause) => {
-            tracing::error!(%cause, "the Shard's canonical log failed");
-            ApiError::ShardUnavailable
-        }
+        // The coordinator logs the cause, fails readiness and stops the Server.
+        AppendError::Failed(_) => ApiError::ShardFailed(e.to_string()),
         // The coordinator builds Puts and DeleteByIds only.
         AppendError::NotAMutation | AppendError::EngineRecord => ApiError::Internal(e.to_string()),
     }

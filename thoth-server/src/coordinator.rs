@@ -18,6 +18,7 @@ use thoth_engine::fs::Fs;
 use thoth_engine::log::{Engine, LogError, ShardIdentity};
 use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES, MAX_VECTOR_DIMS};
 use thoth_format::RecordBody;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
@@ -76,6 +77,24 @@ pub struct NotOpen {
     pub cause: String,
 }
 
+/// Which calls a key is accepted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyClass {
+    /// Accepted on every call; required to create, alter or drop a Collection.
+    Management,
+    /// Accepted on every call except creating, altering and dropping a Collection.
+    Document,
+}
+
+/// Why the Server stops serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// SIGTERM: a clean stop.
+    Terminated,
+    /// A Shard failed at run time and must be reopened, which the Server does not do in place.
+    ShardFailed,
+}
+
 /// A call's refusal; the HTTP layer maps each to its status and code.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ApiError {
@@ -96,6 +115,17 @@ pub enum ApiError {
     TooLarge(String),
     #[error("a Shard is not open or has failed")]
     ShardUnavailable,
+    /// A Shard failed at run time; the cause is logged, not sent.
+    #[error("a Shard is not open or has failed")]
+    ShardFailed(String),
+    #[error("no valid key: send `Authorization: Bearer <key>`")]
+    Unauthenticated,
+    #[error("creating, altering and dropping a Collection need a management key")]
+    Forbidden,
+    #[error(
+        "the request deadline passed; a write's outcome is unknown: retry it with the same Op id"
+    )]
+    Deadline,
     /// The cause is logged, not sent.
     #[error("internal error")]
     Internal(String),
@@ -107,6 +137,8 @@ pub enum StartError {
     Engine(#[from] LogError),
     #[error("loading the catalog: {0}")]
     Catalog(#[from] CatalogError),
+    #[error("reading the keys: {0}")]
+    Keys(String),
 }
 
 pub struct Coordinator {
@@ -119,6 +151,26 @@ pub struct Coordinator {
     not_open: Mutex<Vec<NotOpen>>,
     /// Held across a catalog change and its reconcile.
     changes: Mutex<()>,
+    /// Each configured key's hash, with its class.
+    keys: Vec<(blake3::Hash, KeyClass)>,
+    /// Set once the Server stops serving; readiness fails from then on.
+    stop: watch::Sender<Option<Stop>>,
+}
+
+/// The keys of both files, one per line; blank lines are skipped. A key in both files is a
+/// management key.
+fn read_keys(s: &ServerConfig) -> Result<Vec<(blake3::Hash, KeyClass)>, StartError> {
+    let mut keys = Vec::new();
+    for (path, class) in [
+        (&s.document_key_file, KeyClass::Document),
+        (&s.management_key_file, KeyClass::Management),
+    ] {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| StartError::Keys(format!("{}: {e}", path.display())))?;
+        let lines = text.lines().map(str::trim).filter(|k| !k.is_empty());
+        keys.extend(lines.map(|k| (blake3::hash(k.as_bytes()), class)));
+    }
+    Ok(keys)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -167,6 +219,7 @@ impl Coordinator {
     /// Collection is served. Blocking.
     pub fn open(fs: Arc<dyn Fs>, config: &Config) -> Result<Self, StartError> {
         thoth_engine::telemetry::record_pool_budgets(&config.engine);
+        let keys = read_keys(&config.server)?;
         let dir = &config.server.data_dir;
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
         let catalog = CatalogStore::open(Arc::clone(&fs), dir)?;
@@ -179,6 +232,8 @@ impl Coordinator {
             hosts: Mutex::default(),
             not_open: Mutex::default(),
             changes: Mutex::default(),
+            keys,
+            stop: watch::Sender::new(None),
         };
         for collection in &coordinator.catalog.snapshot().collections {
             coordinator.reconcile(collection);
@@ -194,6 +249,80 @@ impl Coordinator {
 
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.snapshot()
+    }
+
+    /// The class of the key sent as `authorization`, an `Authorization: Bearer <key>` header.
+    /// Hashes compare in constant time, and every configured key is compared.
+    pub fn authenticate(&self, authorization: Option<&[u8]>) -> Result<KeyClass, ApiError> {
+        let key = authorization
+            .and_then(|a| std::str::from_utf8(a).ok())
+            .and_then(|a| a.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, key)| blake3::hash(key.trim().as_bytes()))
+            .ok_or(ApiError::Unauthenticated)?;
+        let mut class = None;
+        for (hash, c) in &self.keys {
+            if *hash == key {
+                class = Some(*c);
+            }
+        }
+        class.ok_or(ApiError::Unauthenticated)
+    }
+
+    /// The Tenant resolver: whether `key` may act for the Tenant named `tenant`. v1: every
+    /// configured key may act for the one configured Tenant.
+    pub fn may_act_for(&self, _key: KeyClass, tenant: &str) -> bool {
+        tenant == self.server.tenant.name
+    }
+
+    /// Stops serving: readiness fails from now on and [`Coordinator::stopped`] resolves.
+    pub fn stop(&self, why: Stop) {
+        // A failure outranks a clean stop: the exit status must say a Shard failed.
+        self.stop.send_modify(|stop| {
+            if *stop != Some(Stop::ShardFailed) {
+                *stop = Some(why);
+            }
+        });
+    }
+
+    /// Why the Server stops, once it does.
+    pub fn stopping(&self) -> Option<Stop> {
+        *self.stop.borrow()
+    }
+
+    /// Resolves once [`Coordinator::stop`] is called.
+    pub async fn stopped(&self) {
+        let mut stop = self.stop.subscribe();
+        let _ = stop.wait_for(Option::is_some).await;
+    }
+
+    /// Drops every host, so each Shard's writer drains its queue. A call still in flight keeps
+    /// its host until it ends. Blocking.
+    pub fn close(&self) {
+        let hosts = std::mem::take(&mut *lock(&self.hosts));
+        drop(hosts);
+    }
+
+    /// A shard op's error, passed through. A Shard that failed must be reopened, which the
+    /// Server does not do in place: it fails readiness, logs the cause and stops, and exits
+    /// non-zero so that its supervisor restarts it.
+    fn failed(&self, c: &Collection, at: usize, e: ApiError) -> ApiError {
+        if let ApiError::ShardFailed(cause) = &e {
+            let shard = c.shards[at].shard_id;
+            tracing::error!(collection = %c.name, collection_id = %c.id, shard, cause, "the Shard failed: the Server stops");
+            let mut not_open = lock(&self.not_open);
+            if !(not_open.iter()).any(|n| n.collection_id == c.id && n.shard == shard) {
+                not_open.push(NotOpen {
+                    collection: c.name.clone(),
+                    collection_id: c.id,
+                    shard,
+                    cause: cause.clone(),
+                });
+            }
+            drop(not_open);
+            self.stop(Stop::ShardFailed);
+        }
+        e
     }
 
     /// The `server:` settings, for the limits the HTTP layer applies.
@@ -417,7 +546,9 @@ impl Coordinator {
         let mutation = mutation(&host.codec)?;
         // Without an Op id from the client a retry is a new Batch.
         let op_id = op_id.unwrap_or_else(|| Uuid::now_v7().as_bytes().to_vec());
-        let ack = shard_ops::append(shard, op_id, vec![mutation]).await?;
+        let ack = shard_ops::append(shard, op_id, vec![mutation])
+            .await
+            .map_err(|e| self.failed(collection, at, e))?;
         Ok(Written {
             shard: collection.shards[at].shard_id,
             seq: ack.first_seq + 1,
@@ -468,7 +599,8 @@ impl Coordinator {
         });
         let document = read
             .await
-            .map_err(|e| ApiError::Internal(e.to_string()))??;
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .map_err(|e| self.failed(collection, at, e))?;
         document.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")))
     }
 }

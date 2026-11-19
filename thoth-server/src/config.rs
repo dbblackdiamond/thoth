@@ -12,11 +12,15 @@
 //!   max_collections_per_tenant: 1
 //!   max_shards_per_collection: 1
 //!   max_document_bytes: 16777216
+//!   management_key_file: /etc/thoth/management.keys
+//!   document_key_file: /etc/thoth/document.keys
+//!   request_deadline: 30s
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 use thoth_engine::config::{ConfigError, EngineConfig};
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -40,6 +44,15 @@ pub struct ServerConfig {
     pub max_shards_per_collection: u32,
     /// The largest body of a single-document request.
     pub max_document_bytes: usize,
+    /// The management keys, one per line, read at start. Required. A management key is
+    /// required to create, alter or drop a Collection and is accepted on every call.
+    pub management_key_file: PathBuf,
+    /// The document-and-search keys, one per line, read at start. Required, and may be empty.
+    /// Accepted on every call except creating, altering and dropping a Collection.
+    pub document_key_file: PathBuf,
+    /// A call still running past it is answered 504; a write's outcome is then unknown.
+    #[serde(with = "humantime_serde")]
+    pub request_deadline: Duration,
 }
 
 /// The one Tenant v1 serves.
@@ -60,6 +73,9 @@ impl Default for ServerConfig {
             max_collections_per_tenant: 1,
             max_shards_per_collection: 1,
             max_document_bytes: 16 << 20,
+            management_key_file: PathBuf::new(),
+            document_key_file: PathBuf::new(),
+            request_deadline: Duration::from_secs(30),
         }
     }
 }
@@ -92,6 +108,18 @@ impl Config {
         if s.data_dir.as_os_str().is_empty() {
             return Err(invalid("server.data_dir", "is required"));
         }
+        if s.management_key_file.as_os_str().is_empty() {
+            return Err(invalid("server.management_key_file", "is required"));
+        }
+        if s.document_key_file.as_os_str().is_empty() {
+            return Err(invalid("server.document_key_file", "is required"));
+        }
+        if s.request_deadline.is_zero() {
+            return Err(invalid(
+                "server.request_deadline",
+                "must be greater than zero",
+            ));
+        }
         if !valid_name(&s.tenant.name) {
             return Err(invalid(
                 "server.tenant.name",
@@ -112,9 +140,11 @@ impl Config {
 mod tests {
     use super::*;
 
+    const KEYS: &str = "  management_key_file: m\n  document_key_file: d\n";
+
     #[test]
     fn defaults_are_loopback_and_the_default_tenant() {
-        let c = Config::from_yaml("server:\n  data_dir: /tmp/thoth\n").unwrap();
+        let c = Config::from_yaml(&format!("server:\n  data_dir: /tmp/thoth\n{KEYS}")).unwrap();
         assert!(c.server.api_bind.ip().is_loopback());
         assert!(c.server.admin_bind.ip().is_loopback());
         assert_ne!(c.server.api_bind, c.server.admin_bind);
@@ -125,14 +155,15 @@ mod tests {
         assert_eq!(c.server.max_collections_per_tenant, 1);
         assert_eq!(c.server.max_shards_per_collection, 1);
         assert_eq!(c.server.max_document_bytes, 16 << 20);
+        assert_eq!(c.server.request_deadline, Duration::from_secs(30));
         assert_eq!(c.engine, EngineConfig::default());
     }
 
     #[test]
     fn both_sections_are_read_and_checked() {
-        let c = Config::from_yaml(
-            "engine:\n  search:\n    rrf_k: 7\nserver:\n  data_dir: d\n  api_bind: 0.0.0.0:9000\n  tenant: { name: acme, id: 42 }\n",
-        )
+        let c = Config::from_yaml(&format!(
+            "engine:\n  search:\n    rrf_k: 7\nserver:\n  data_dir: d\n  api_bind: 0.0.0.0:9000\n  tenant: {{ name: acme, id: 42 }}\n  request_deadline: 1m 30s\n{KEYS}",
+        ))
         .unwrap();
         assert_eq!(c.engine.search.rrf_k, 7);
         assert_eq!(c.server.api_bind.port(), 9000);
@@ -140,14 +171,25 @@ mod tests {
             (c.server.tenant.name.as_str(), c.server.tenant.id),
             ("acme", 42)
         );
+        assert_eq!(c.server.request_deadline, Duration::from_secs(90));
+        assert_eq!(c.server.management_key_file, PathBuf::from("m"));
         for bad in [
             "{}",                                                         // no data_dir
             "server:\n  data_dir: d\n  nope: 1\n",                        // unknown key
-            "server:\n  data_dir: d\nengine:\n  search:\n    rrf_k: 0\n", // the engine's own check
+            "engine:\n  search:\n    rrf_k: 0\nserver:\n  data_dir: d\n", // the engine's own check
             "server:\n  data_dir: d\n  tenant: { name: Acme }\n",
             "server:\n  data_dir: d\n  max_shards_per_collection: 0\n",
+            "server:\n  data_dir: d\n  request_deadline: 0s\n",
         ] {
-            assert!(Config::from_yaml(bad).is_err(), "{bad}");
+            assert!(Config::from_yaml(&format!("{bad}{KEYS}")).is_err(), "{bad}");
+        }
+        for key_file in ["management_key_file", "document_key_file"] {
+            let one = KEYS.lines().filter(|l| !l.contains(key_file));
+            let yaml = format!(
+                "server:\n  data_dir: d\n{}\n",
+                one.collect::<Vec<_>>().join("\n")
+            );
+            assert!(Config::from_yaml(&yaml).is_err(), "{key_file} is required");
         }
     }
 }
