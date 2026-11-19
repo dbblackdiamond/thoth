@@ -60,6 +60,18 @@ impl Exclusions {
         }
     }
 
+    /// Takes every run's set the cache holds now. A generation's publish drops the sets of the
+    /// runs it no longer lists (VG6), so a view pinned just before a consolidation's publish
+    /// otherwise loaded the whole old base on its first key (thoth-ng-o1qu.6).
+    fn take_cached(&self, shared: &Shared) {
+        let cache = &shared.engine.caches.exclusions;
+        for (run, held) in &self.runs {
+            if let Some(set) = cache.get_ahead(&(shared.cache_tag, run.run_id)) {
+                let _ = held.set(set);
+            }
+        }
+    }
+
     /// Whether the generation excludes `put_seq`, reading `shared`'s run files.
     pub(crate) fn contains(&self, shared: &Shared, put_seq: u64) -> Result<bool, LogError> {
         let runs = crate::visibility::Runs {
@@ -209,6 +221,7 @@ impl SearchView {
     pub(crate) fn of(shared: &Arc<Shared>, pin: Pin, latest: bool) -> Self {
         let (m, v) = (pin.manifest(), &pin.manifest().visibility);
         let exclusions = Exclusions::new(m, &[&v.direct, &v.jobs], &v.deferred);
+        exclusions.take_cached(shared);
         SearchView {
             pk: shared.engine.db.snapshot(),
             shared: Arc::clone(shared),
