@@ -770,6 +770,48 @@ fn a_consolidated_base_is_cached_before_any_search_reads_it() {
     assert_eq!(visible(&s.shard, all.iter().map(|(k, _)| *k)), live);
 }
 
+/// A view pinned before a consolidation's publish keeps the sets it took when created, so it
+/// loads none of the superseded runs the publish drops from the cache: else a search running
+/// across the publish loaded the whole old base (thoth-ng-o1qu.6).
+#[test]
+fn a_view_pinned_before_a_consolidation_loads_no_superseded_run() {
+    let s = setup();
+    for i in 0..80 {
+        let pk = format!("pk-{}", i % 3);
+        append(&s.shard, &format!("op-{i}"), vec![doc(&pk, "red")]).unwrap();
+        if i == 39 {
+            s.index();
+        }
+    }
+    let mut w = s.worker();
+    let keys: Vec<DocKey> = puts(&s.shard).into_iter().map(|(k, _)| k).collect();
+    let mut consolidated = 0;
+    while s.shard.pin().manifest().derived_checkpoints.visibility_seq < s.shard.committed_seq() {
+        // This generation's runs are cached, and the view is pinned to it.
+        let answer = visible(&s.shard, keys.iter().copied());
+        let view = s.shard.search_view();
+        if w.step(&s.shard).unwrap() != VisibilityStep::Consolidated {
+            continue;
+        }
+        consolidated += 1;
+        let again: BTreeSet<DocKey> = (keys.iter().copied())
+            .filter(|k| view.is_current(*k).unwrap())
+            .collect();
+        assert_eq!(again, answer);
+        let listed: BTreeSet<u64> = (s.shard.pin().manifest().visibility.files())
+            .map(|r| r.run_id)
+            .collect();
+        let dead: Vec<u64> = (s.shard.cached_exclusion_runs().into_iter())
+            .filter(|id| !listed.contains(id))
+            .collect();
+        assert!(
+            dead.is_empty(),
+            "the old view loaded superseded runs {dead:?}"
+        );
+    }
+    assert!(consolidated > 1);
+}
+
 #[test]
 fn compaction_dropping_dead_puts_keeps_the_generation_and_search_correct() {
     let s = setup();

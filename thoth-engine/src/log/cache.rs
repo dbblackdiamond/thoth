@@ -322,11 +322,23 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     }
 
     pub fn get(&self, key: &K) -> Option<Arc<V>> {
+        self.lookup(key, true)
+    }
+
+    /// As [`Lru::get`], but a miss is not counted: a reader taking ahead what it may never
+    /// need, which counts its miss if it then loads the key.
+    pub fn get_ahead(&self, key: &K) -> Option<Arc<V>> {
+        self.lookup(key, false)
+    }
+
+    fn lookup(&self, key: &K, count_miss: bool) -> Option<Arc<V>> {
         let mut inner = self.lock();
         inner.tick += 1;
         let tick = inner.tick;
         let Some(entry) = inner.map.get_mut(key) else {
-            self.misses.increment(1);
+            if count_miss {
+                self.misses.increment(1);
+            }
             return None;
         };
         self.hits.increment(1);
