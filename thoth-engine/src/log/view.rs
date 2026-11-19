@@ -74,7 +74,10 @@ impl Exclusions {
             let set = match held.get() {
                 Some(set) => set,
                 None => {
-                    let loaded = shared.load_run(&runs, run)?;
+                    let since = std::time::Instant::now();
+                    let loaded = shared.load_run(&runs, run);
+                    crate::readers::count_exclusion_ns(since.elapsed().as_nanos() as u64);
+                    let loaded = loaded?;
                     held.get_or_init(|| loaded)
                 }
             };
@@ -132,22 +135,61 @@ impl Shared {
         runs: &crate::visibility::Runs,
         run: &TombstoneRun,
     ) -> Result<Arc<Excluded>, LogError> {
-        let cache = &self.engine.caches.exclusions;
-        // One load per run however many searches miss it at once: concurrent loads of a new
-        // run were the 20M vector tail (thoth-ng-nmx5).
-        cache.get_or_load_once(&(self.cache_tag, run.run_id), || {
+        self.cache_run(run, || {
             let (seqs, mut killed) = runs.load(run)?;
-            let set = match killed.is_empty() {
+            Ok(match killed.is_empty() {
                 true => Excluded::Set(seqs),
                 false => {
                     // Pushed whole: up to half the capacity would be slack (thoth-ng-rtl).
                     killed.shrink_to_fit();
                     Excluded::Killed(killed)
                 }
-            };
-            let fits = cache::Lru::<(u64, u64), Excluded>::charge(&set) <= cache.budget();
-            Ok::<_, LogError>(if fits { set } else { Excluded::TooLarge })
+            })
         })
+    }
+
+    /// `run`'s entry in the exclusion cache, else `load`'s set, cached while it fits
+    /// `memory.query_bytes`.
+    fn cache_run(
+        &self,
+        run: &TombstoneRun,
+        load: impl FnOnce() -> Result<Excluded, LogError>,
+    ) -> Result<Arc<Excluded>, LogError> {
+        let cache = &self.engine.caches.exclusions;
+        // One load per run however many searches miss it at once: concurrent loads of a new
+        // run were the 20M vector tail (thoth-ng-nmx5).
+        cache.get_or_load_once(&(self.cache_tag, run.run_id), || {
+            let set = load()?;
+            let fits = cache::Lru::<(u64, u64), Excluded>::charge(&set) <= cache.budget();
+            Ok(if fits { set } else { Excluded::TooLarge })
+        })
+    }
+
+    /// Caches `run`, the consolidation of `inputs`, as the union of their sets, before it is
+    /// published: else the first search after each consolidation loaded the whole new base,
+    /// 270-540 ms at 40M on the write profile (thoth-ng-o1qu.6). An input not cached yet is
+    /// loaded here; with one too large to cache, `run` is left to the searches, as before.
+    pub(crate) fn cache_consolidated(
+        &self,
+        runs: &crate::visibility::Runs,
+        run: &TombstoneRun,
+        inputs: &[TombstoneRun],
+    ) -> Result<(), LogError> {
+        let mut seqs = RoaringTreemap::new();
+        for input in inputs.iter().filter(|r| r.count > 0) {
+            match &*self.load_run(runs, input)? {
+                Excluded::Set(s) => seqs |= s,
+                // A deferred run's entries all carry a killer, so these are all its put_seqs.
+                Excluded::Killed(e) => seqs.extend(e.iter().map(|e| e.0)),
+                Excluded::TooLarge => return Ok(()),
+            }
+        }
+        self.cache_run(run, || Ok(Excluded::Set(seqs))).map(drop)
+    }
+
+    /// Drops `run_id`'s cached set: a consolidation whose publish failed.
+    pub(crate) fn forget_run(&self, run_id: u64) {
+        (self.engine.caches.exclusions).remove(&(self.cache_tag, run_id));
     }
 }
 
