@@ -1,6 +1,6 @@
 # Thoth API layer: design
 
-Status: **draft 0.6**, 2026-11-19. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.7**, 2026-11-19. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
 The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document plans its surface and its implementation. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it would add.
 
@@ -62,7 +62,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-19 | A search with no clause and no filter returns a random set of documents. This costs a sixth engine change. |
 | 2026-11-19 | Search paginates with `page_size` and `pagination_token`, up to `top_k`. Without `page_size`, all `top_k` hits come back at once. The token holds no server state: each page reruns the ranking. |
 | 2026-11-19 | Search returns vectors for the vector fields a request names, none by default. |
-| 2026-11-19 | Delete jobs can be listed. A completed job reports its final count; this costs a fifth engine change. |
+| 2026-11-19 | Delete jobs can be listed, most recently finished first. A finished job reports when it finished, and a completed one its final count; this costs a fifth engine change. |
 | 2026-11-19 | Creating a Collection is synchronous. |
 | 2026-11-19 | A Shard that cannot open at start leaves the Server alive and never ready, reporting the cause on the admin port. |
 | 2026-11-19 | Two classes of key: creating, altering and dropping a Collection need a management key, which is also accepted everywhere else. Keys are sent as `Authorization: Bearer` and read at start from files. |
@@ -109,7 +109,7 @@ Two seams matter, and neither is a trait:
 2. A search entry point that returns each ranked clause's list with its native score (BM25 score, vector distance) before fusion. Today `Searcher::search` fuses inside the Shard and a hit carries only its RRF score, which cannot be merged across Shards without losing results (section 9.3). The lists already exist at `search/exec.rs`, just before the `rrf` call.
 3. Removing a closed Shard's `ops`, `pk` and `vis` keyspaces from the Engine's fjall Database, for dropping a Collection (section 6.8). fjall has `Database::delete_keyspace`; the Engine does not expose it.
 4. A read-only lookup of whether a Shard's Operation directory holds a Delete job's Op id, for telling a queued job from an unknown one (section 6.6). The directory has the lookup internally (`OpDirectory::lookup`); it is not public.
-5. The final count of each completed Delete job, kept in the manifest (section 6.6). Today `VisibilityState.completed_jobs` holds ids only; the count is written to the log in `DeleteJobDone` and not kept. The manifest is CBOR with defaulted fields, so a new field is additive: an older manifest reads as "no count".
+5. The final count and the finish time of each finished Delete job, kept in the manifest (section 6.6). Today `VisibilityState.completed_jobs` holds ids only. The count is written to the log in `DeleteJobDone` and not kept; the finish time is the `committed_at_ms` of the Batch that holds that record. The manifest is CBOR with defaulted fields, so a new field is additive: an older manifest reads as "no count, no time".
 6. A random set of a Shard's live Revisions, for the empty search (section 6.7). Today a search with no clause and no filter returns the oldest live Revisions, the same on every call (`filter_only` in `search/exec.rs`). The change picks random rows across the Shard's Segments and keeps the live ones, from a seed the caller passes. It is not designed yet.
 
 Everything else is already public: `append_batch`, `get`, `submit_delete_job`, `search_view`, `read_frames`, the pinned manifest's `visibility` and `schema`, `Shard::add_index` and `drop_index`, `FieldDictionaryStore`, `hybrid::rrf`.
@@ -242,16 +242,18 @@ POST /v1/collections/{collection}/delete-jobs
 202 { "job_id": "9f3c2a1e5b7d4c80", "state": "pending" }
 
 GET /v1/collections/{collection}/delete-jobs/{job_id}
-200 { "job_id": "9f3c2a1e5b7d4c80", "state": "pending" | "completed" | "aborted", "resolved": 1200 }
+200 { "job_id": "9f3c2a1e5b7d4c80", "state": "pending" | "completed" | "aborted", "resolved": 1200,
+      "finished_at": "2026-11-19T17:43:05Z" }
 404
 
 GET /v1/collections/{collection}/delete-jobs
 200 { "jobs": [ { "job_id": "9f3c2a1e5b7d4c80", "state": "pending", "resolved": 300, "filter": {...} },
-                { "job_id": "41c07be2a9d35f16", "state": "completed", "resolved": 1200 },
-                { "job_id": "0d8e6f1b2c4a7935", "state": "aborted" } ] }
+                { "job_id": "41c07be2a9d35f16", "state": "completed", "resolved": 1200,
+                  "finished_at": "2026-11-19T17:43:05Z" },
+                { "job_id": "0d8e6f1b2c4a7935", "state": "aborted", "finished_at": "2026-11-12T08:02:11Z" } ] }
 ```
 
-`resolved` is the number of Revisions the job has deleted: so far while `pending`, final once `completed`. An aborted job deleted nothing and reports none.
+`resolved` is the number of Revisions the job has deleted: so far while `pending`, final once `completed`. An aborted job deleted nothing and reports none. `finished_at` is present once a job is `completed` or `aborted`, in UTC.
 
 Asynchronous by the engine's design (ADR-0006, INVARIANTS VG5): the call appends a `DeleteByFilter` command to every Shard of the Collection and returns; each Shard's visibility worker resolves it. On each Shard it deletes the Revisions that match and were live at that Shard's Snapshot cut, the Seq just before the command. A document put after the cut is never touched. Within a Shard no partial job is ever visible; across Shards the job completes Shard by Shard (section 9.4).
 
@@ -265,12 +267,11 @@ Two properties the API must respect:
 - An unknown job id is not found; only a job in progress reads `pending`. The manifest alone cannot tell them apart: a job the visibility worker has not consumed yet is in none of its lists. So a Shard's job state is read in two places. The manifest first: `completed_jobs`, `aborted_jobs`, `pending_jobs`. If the job is in none, the Shard's Operation directory: the job's command was appended under an Op id the engine derives from the job id, and the directory remembers it for the dedupe retention window. Found there, the job is queued and reads `pending`. Found in neither, the Shard does not know it. This lookup is engine change 4.
 - One edge remains: a job whose command is still unconsumed when its Op id passes the retention window would read not found until the worker reaches it. The window is 24 hours by default (`log.op_id_retention`), so this needs a visibility worker stalled for that long.
 
-**The final count** of a completed job is engine change 5. The manifest keeps a completed job's id and nothing else; the count exists only in the log's `DeleteJobDone` record. With the change the manifest keeps it beside the id. A completed job's filter and finish time are still not kept.
+**The final count and the finish time** of a finished job are engine change 5. The manifest keeps a finished job's id and nothing else. With the change it keeps two more values beside the id: the count from the log's `DeleteJobDone` record, and the commit time of the Batch that holds that record. That time is the Shard writer's wall clock, in the log, so a recovery replays the same value; like every wall clock it can step. A finished job's filter is still not kept.
 
-**The list** returns the pending jobs in full, with the filter decoded from the manifest's stored predicate, and the 100 most recently finished with id, state and count. Two limits follow from where it reads:
+**The list** returns the pending jobs first, in full, with the filter decoded from the manifest's stored predicate. After them come the 100 most recently finished, from the most recent to the least recent by `finished_at`, each with id, state, finish time and count.
 
-- It reads the manifests only. A job submitted a moment ago, whose command the visibility worker has not consumed, is missing from the list although its status call reads `pending`.
-- The manifest keeps finished jobs in completion order with no time. How the list orders finished jobs across several Shards is left to the slice that builds it.
+One limit follows from where the list reads. It reads the manifests only, so a job submitted a moment ago, whose command the visibility worker has not consumed, is missing from the list although its status call reads `pending`.
 
 ### 6.7 Search
 
@@ -481,7 +482,7 @@ In v1 the coordinator holds each Shard's `SearchView` from step 1 to step 4, so 
 
 ### 9.4 Delete jobs
 
-One job per Shard, all with the same job id. The Collection-level state is not found if no Shard knows the job (section 6.6), `aborted` if any Shard aborted, `completed` when all completed, otherwise `pending`; `resolved` is the sum. The list (section 6.6) is the union of what the Shards report, each job with that same Collection-level state. A job that only some Shards know, after a submit that failed part-way, is `pending`: the client's retry with the same Op id reaches the rest. Each Shard's cut is its own, and Shards complete at different times: a search between two completions sees the job applied on some Shards and not others. The storage design accepts this ("do not claim cluster-wide atomicity by default").
+One job per Shard, all with the same job id. The Collection-level state is not found if no Shard knows the job (section 6.6), `aborted` if any Shard aborted, `completed` when all completed, otherwise `pending`; `resolved` is the sum, and `finished_at` is the latest of the Shards' finish times. The list (section 6.6) is the union of what the Shards report, each job with that same Collection-level state. A job that only some Shards know, after a submit that failed part-way, is `pending`: the client's retry with the same Op id reaches the rest. Each Shard's cut is its own, and Shards complete at different times: a search between two completions sees the job applied on some Shards and not others. The storage design accepts this ("do not claim cluster-wide atomicity by default").
 
 ## 10. What clients may rely on
 
@@ -616,7 +617,7 @@ Each becomes a child issue of the epic once this document is agreed.
 2. Codec, with the value checks and both vector forms. Put, get, delete by Primary key, routed by hash range, with Op ids and the error mapping. The OpenAPI file starts here.
 3. Batch: split by Shard, up-front validation including repeated Primary keys, per-Shard outcomes, the request memory budget.
 4. Engine: unfused clause lists. Search: fan-out, merge, fuse, fetch with fields and vectors, pagination, the in-flight cap.
-5. Engine: the Operation directory lookup, and the final count of completed Delete jobs. Delete jobs: submit, state and list.
+5. Engine: the Operation directory lookup, and the final count and finish time of finished Delete jobs. Delete jobs: submit, state and list.
 6. Alter Collection, with definition states and the three rules of section 6.8.
 7. Engine: remove a closed Shard's keyspaces. Drop Collection.
 8. Engine: Prometheus rendering and the histogram sum. `/metrics` and request metrics.
@@ -634,12 +635,11 @@ The questions of earlier drafts are answered and recorded in section 2. What is 
 - **The cost of a page.** Each page reruns the ranking for `top_k`. What that costs at `top_k` 10,000 is not measured; slice 4 measures it.
 - **The random set** (engine change 6) is not designed: how rows are drawn across Segments of different sizes, and what it costs on a Shard with many Dead revisions.
 - **A filter definition added over stored values that do not fit.** Backfill is known to skip them for a text definition; for a filter definition it is not checked, and slice 6 pins it with a test.
-- **The order of finished Delete jobs** in the list across several Shards (section 6.6).
 
 Ideal states that v1 does not reach, recorded so they are not lost:
 
 - Declaring a dropped field's name again, through an engine change that gives the name a fresh field id.
-- A completed Delete job's filter and finish time, kept the way its count will be.
+- A finished Delete job's filter, kept the way its count and finish time will be.
 - A true snapshot across the pages of a search.
 - Vectors returned as base64, as a request option, for bulk export.
 - An exactly uniform random set across Shards of unequal size.
