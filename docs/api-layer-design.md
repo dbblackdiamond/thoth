@@ -1,6 +1,6 @@
 # Thoth API layer: design
 
-Status: **draft 0.9**, 2026-11-19. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.10**, 2026-11-19. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
 The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document plans its surface and its implementation. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it would add.
 
@@ -73,7 +73,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-19 | Storing one document stays `PUT`: it creates or replaces at a key the client chose. Storing a batch is `POST` on the same `documents` path. |
 | 2026-11-19 | In a search request, the fields and vectors to return are `return_fields` and `return_vectors`, so they are not confused with `text.fields`, the fields searched. |
 | 2026-11-19 | A write held by the engine's backpressure longer than a short wait is refused with 429 and `Retry-After`. This costs a seventh engine change. |
-| 2026-11-19 | Deleting every document of a Collection is a Delete job with the filter `{"all": true}`, not a `DELETE .../documents` call. Proposed in answer to the owner's question; not confirmed yet. |
+| 2026-11-19 | Deleting every document of a Collection is a Delete job that matches everything. It can be started with the filter `{"all": true}` or with `DELETE .../documents`. |
 | 2026-11-19 | Engine changes are made on `feat/api-layer` as separate commits. `feat/ds2-storage-engine` is merged into it regularly; merging back waits for the owner's word. |
 
 ## 3. What sits between the calls and the engine
@@ -270,7 +270,18 @@ Asynchronous by the engine's design (ADR-0006, INVARIANTS VG5): the call appends
 
 A **filter** only, never a ranked query: a text or vector clause has no "all matches" to delete. The filter grammar is the search filter's.
 
-**Deleting every document** of a Collection, keeping the Collection, is a Delete job whose filter is `{"all": true}`. It is accepted only here, not in a search. There is no `DELETE .../documents` call: it would be a second way to start the same job, and one request with no body that empties a Collection is too easy to send by mistake. What to expect of it:
+**Deleting every document** of a Collection, keeping the Collection, is a Delete job that matches everything. It can be started in two ways, which do the same thing and answer the same way, 202 with a job id:
+
+```text
+POST   /v1/tenants/{tenant}/collections/{collection}/delete-jobs     { "filter": { "all": true } }
+DELETE /v1/tenants/{tenant}/collections/{collection}/documents
+
+202 { "job_id": "9f3c2a1e5b7d4c80", "state": "pending" }
+```
+
+The `all` filter is accepted only in a Delete job, not in a search. The `DELETE` call takes no body and the same optional `Op-Id` header. One guard against sending it by mistake: a path that ends in `documents/`, as a client produces when it deletes a document with an empty Primary key, is not this call and is answered not found.
+
+What to expect of the job:
 
 - It is the same asynchronous job as any other, with the same status call and the same cut: documents put after it are kept.
 - It maps to an empty `and`, which the engine's Delete job evaluation matches against every document (`put_matches` in `search/mod.rs`).
@@ -645,7 +656,7 @@ Each becomes a child issue of the epic once this document is agreed.
 2. Codec, with the value checks and both vector forms. Put, get, delete by Primary key, routed by hash range, with Op ids and the error mapping. The OpenAPI file starts here.
 3. Engine: the append that gives up before the writer, and 429 on writes. Batch: split by Shard, up-front validation including repeated Primary keys, per-Shard outcomes, the request memory budget.
 4. Engine: unfused clause lists. Search: fan-out, merge, fuse, fetch with fields and vectors, pagination, the in-flight cap.
-5. Engine: the Operation directory lookup, and the final count and finish time of finished Delete jobs. Delete jobs: submit, state and list.
+5. Engine: the Operation directory lookup, and the final count and finish time of finished Delete jobs. Delete jobs: submit, state and list, with the delete-everything filter and `DELETE .../documents`.
 6. Alter Collection, with definition states and the three rules of section 6.8.
 7. Engine: remove a closed Shard's keyspaces. Drop Collection.
 8. Engine: Prometheus rendering and the histogram sum. `/metrics` and request metrics.
