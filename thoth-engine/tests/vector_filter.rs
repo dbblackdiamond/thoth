@@ -1026,7 +1026,7 @@ fn clause_counters_report_each_clauses_time_and_work() {
     assert!(candidates > 0 && candidates <= 2 * cap, "{candidates}");
     // A frame, or a block where the frame cannot be read alone, per candidate at most.
     let bytes = c(VECTOR_RERANK_BYTES, &[]);
-    let block = f.h.config.pack.block_target_max_bytes as u64;
+    let block = f.h.config.pack.block_target_max_bytes;
     assert!(bytes > 0 && bytes <= candidates * block, "{bytes}");
     let shares = c(VECTOR_SHARES, &[("by", "caller")]) + c(VECTOR_SHARES, &[("by", "reader")]);
     assert!((2..=2 * 2 * segments).contains(&shares), "{shares}");
