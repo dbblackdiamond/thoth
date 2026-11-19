@@ -56,7 +56,7 @@ fn meter() -> [u64; 3] {
     [cpu_ns(), pack_bytes(), exclusion_ns()]
 }
 
-fn thread_cpu_ns() -> u64 {
+pub(crate) fn thread_cpu_ns() -> u64 {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let mut t = libc::timespec {

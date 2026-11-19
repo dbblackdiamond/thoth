@@ -251,11 +251,42 @@ fn start_malloc_trimmer() {
             .name("thoth-trim".into())
             .spawn(|| loop {
                 std::thread::sleep(MALLOC_TRIM_EVERY);
+                let (wall, cpu, resident) = (
+                    Instant::now(),
+                    crate::readers::thread_cpu_ns(),
+                    resident_bytes(),
+                );
                 // SAFETY: malloc_trim only releases free pages of glibc's arenas.
                 unsafe { libc::malloc_trim(0) };
+                let took = wall.elapsed();
+                ::metrics::counter!(names::MALLOC_TRIM_MICROS).increment(took.as_micros() as u64);
+                // A trim locks each arena while it walks it (thoth-ng-hgf0): a slow one may
+                // stall every thread allocating meanwhile.
+                if took >= SLOW_MALLOC_TRIM {
+                    tracing::warn!(
+                        wall_ms = took.as_millis() as u64,
+                        cpu_ms = crate::readers::thread_cpu_ns().saturating_sub(cpu) / 1_000_000,
+                        resident_drop_mb = (resident - resident_bytes()) >> 20,
+                        "slow malloc_trim"
+                    );
+                }
             })
             .expect("spawn the malloc trimmer");
     });
+}
+
+/// A `malloc_trim` this slow or slower is logged.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const SLOW_MALLOC_TRIM: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The process's resident bytes (`/proc/self/statm`, no mmap lock taken), 0 if unreadable.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn resident_bytes() -> i64 {
+    let pages = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<i64>().ok());
+    // SAFETY: sysconf only reads a system constant.
+    pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) }
 }
 
 /// Registers an open Shard's keyspaces with its Engine; dropping it unregisters them.
