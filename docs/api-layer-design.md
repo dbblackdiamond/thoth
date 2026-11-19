@@ -73,6 +73,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-19 | Storing one document stays `PUT`: it creates or replaces at a key the client chose. Storing a batch is `POST` on the same `documents` path. |
 | 2026-11-19 | In a search request, the fields and vectors to return are `return_fields` and `return_vectors`, so they are not confused with `text.fields`, the fields searched. |
 | 2026-11-19 | A write held by the engine's backpressure longer than a short wait is refused with 429 and `Retry-After`. This costs a seventh engine change. |
+| 2026-11-19 | Deleting every document of a Collection is a Delete job with the filter `{"all": true}`, not a `DELETE .../documents` call. Proposed in answer to the owner's question; not confirmed yet. |
 | 2026-11-19 | Engine changes are made on `feat/api-layer` as separate commits. `feat/ds2-storage-engine` is merged into it regularly; merging back waits for the owner's word. |
 
 ## 3. What sits between the calls and the engine
@@ -268,6 +269,12 @@ GET /v1/tenants/{tenant}/collections/{collection}/delete-jobs
 Asynchronous by the engine's design (ADR-0006, INVARIANTS VG5): the call appends a `DeleteByFilter` command to every Shard of the Collection and returns; each Shard's visibility worker resolves it. On each Shard it deletes the Revisions that match and were live at that Shard's Snapshot cut, the Seq just before the command. A document put after the cut is never touched. Within a Shard no partial job is ever visible; across Shards the job completes Shard by Shard (section 9.4).
 
 A **filter** only, never a ranked query: a text or vector clause has no "all matches" to delete. The filter grammar is the search filter's.
+
+**Deleting every document** of a Collection, keeping the Collection, is a Delete job whose filter is `{"all": true}`. It is accepted only here, not in a search. There is no `DELETE .../documents` call: it would be a second way to start the same job, and one request with no body that empties a Collection is too easy to send by mistake. What to expect of it:
+
+- It is the same asynchronous job as any other, with the same status call and the same cut: documents put after it are kept.
+- It maps to an empty `and`, which the engine's Delete job evaluation matches against every document (`put_matches` in `search/mod.rs`).
+- It writes a Tombstone for every document, and the space comes back only as compaction runs. On a large Collection, dropping it and creating it again is much cheaper and frees the space at once; the price is a new Collection id, and the name is taken until the drop finishes.
 
 The job id is 64 bits, derived from the Op id (`BLAKE3(op_id)`, first 8 bytes), so a retry with the same Op id names the same job on every Shard and the engine deduplicates it.
 
@@ -655,6 +662,7 @@ The questions of earlier drafts are answered and recorded in section 2. What is 
 - **The Shards-per-Collection ceiling** has no value until slice 11 measures one; it ships as 1.
 - **The cost of a page.** Each page reruns the ranking for `top_k`. What that costs at `top_k` 10,000 is not measured; slice 4 measures it.
 - **The bounded append** (engine change 7) is not designed: in particular, what delay the throttle can estimate for `Retry-After`, and whether 1 s is the right ingest wait, which the ingest benchmark over the network should say.
+- **The delete-everything filter.** The engine's evaluation matches an empty `and` against every document, but whether its filter encoding and its limits accept an empty `and` is not checked; slice 5 pins it with a test.
 - **The random set** (engine change 6) is not designed: how rows are drawn across Segments of different sizes, and what it costs on a Shard with many Dead revisions.
 - **A filter definition added over stored values that do not fit.** Backfill is known to skip them for a text definition; for a filter definition it is not checked, and slice 6 pins it with a test.
 
