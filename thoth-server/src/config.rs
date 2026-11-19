@@ -1,0 +1,148 @@
+//! The Server's configuration: one YAML file named on the command line, with two sections.
+//! `engine:` is the engine's `EngineConfig`; `server:` holds this layer's settings. No
+//! environment variable overrides a value.
+//!
+//! ```yaml
+//! engine: {}
+//! server:
+//!   data_dir: /var/lib/thoth
+//!   api_bind: 127.0.0.1:8080
+//!   admin_bind: 127.0.0.1:8081
+//!   tenant: { name: default, id: 1 }
+//!   max_collections_per_tenant: 1
+//!   max_shards_per_collection: 1
+//! ```
+use crate::catalog::valid_name;
+use serde::Deserialize;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use thoth_engine::config::{ConfigError, EngineConfig};
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    pub engine: EngineConfig,
+    pub server: ServerConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerConfig {
+    /// The one data directory this process owns. Required.
+    pub data_dir: PathBuf,
+    /// Loopback by default: exposing either listener further is an explicit change.
+    pub api_bind: SocketAddr,
+    pub admin_bind: SocketAddr,
+    pub tenant: TenantConfig,
+    pub max_collections_per_tenant: u32,
+    /// shortcut: 1 until the benchmark of what a Shard costs sets a ceiling (thoth-ng-mzk2.11).
+    pub max_shards_per_collection: u32,
+}
+
+/// The one Tenant v1 serves.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TenantConfig {
+    pub name: String,
+    pub id: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::new(),
+            api_bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            admin_bind: SocketAddr::from(([127, 0, 0, 1], 8081)),
+            tenant: TenantConfig::default(),
+            max_collections_per_tenant: 1,
+            max_shards_per_collection: 1,
+        }
+    }
+}
+
+impl Default for TenantConfig {
+    fn default() -> Self {
+        Self {
+            name: "default".into(),
+            id: 1,
+        }
+    }
+}
+
+impl Config {
+    /// Parses YAML (missing fields take defaults, unknown fields are errors) and validates.
+    pub fn from_yaml(yaml: &str) -> Result<Self, ConfigError> {
+        let config: Self =
+            serde_yaml_ng::from_str(yaml).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.engine.validate()?;
+        let invalid = |field, reason: &str| ConfigError::Invalid {
+            field,
+            reason: reason.into(),
+        };
+        let s = &self.server;
+        if s.data_dir.as_os_str().is_empty() {
+            return Err(invalid("server.data_dir", "is required"));
+        }
+        if !valid_name(&s.tenant.name) {
+            return Err(invalid(
+                "server.tenant.name",
+                "must be 1 to 63 lowercase letters, digits, `-` or `_`",
+            ));
+        }
+        if s.max_shards_per_collection == 0 {
+            return Err(invalid(
+                "server.max_shards_per_collection",
+                "must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_loopback_and_the_default_tenant() {
+        let c = Config::from_yaml("server:\n  data_dir: /tmp/thoth\n").unwrap();
+        assert!(c.server.api_bind.ip().is_loopback());
+        assert!(c.server.admin_bind.ip().is_loopback());
+        assert_ne!(c.server.api_bind, c.server.admin_bind);
+        assert_eq!(
+            (c.server.tenant.name.as_str(), c.server.tenant.id),
+            ("default", 1)
+        );
+        assert_eq!(c.server.max_collections_per_tenant, 1);
+        assert_eq!(c.server.max_shards_per_collection, 1);
+        assert_eq!(c.engine, EngineConfig::default());
+    }
+
+    #[test]
+    fn both_sections_are_read_and_checked() {
+        let c = Config::from_yaml(
+            "engine:\n  search:\n    rrf_k: 7\nserver:\n  data_dir: d\n  api_bind: 0.0.0.0:9000\n  tenant: { name: acme, id: 42 }\n",
+        )
+        .unwrap();
+        assert_eq!(c.engine.search.rrf_k, 7);
+        assert_eq!(c.server.api_bind.port(), 9000);
+        assert_eq!(
+            (c.server.tenant.name.as_str(), c.server.tenant.id),
+            ("acme", 42)
+        );
+        for bad in [
+            "{}",                                                         // no data_dir
+            "server:\n  data_dir: d\n  nope: 1\n",                        // unknown key
+            "server:\n  data_dir: d\nengine:\n  search:\n    rrf_k: 0\n", // the engine's own check
+            "server:\n  data_dir: d\n  tenant: { name: Acme }\n",
+            "server:\n  data_dir: d\n  max_shards_per_collection: 0\n",
+        ] {
+            assert!(Config::from_yaml(bad).is_err(), "{bad}");
+        }
+    }
+}

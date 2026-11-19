@@ -1,0 +1,414 @@
+//! The catalog: the versioned record of which Collections exist, with their ids, state, Shards
+//! and hash ranges, declared fields and Index definitions.
+//!
+//! On disk it is `catalog-{version:06}` files in the data directory, each a complete immutable
+//! version, written the way the field dictionary writes its versions: to a `.tmp`, synced,
+//! renamed into place, directory synced, all through the engine's [`Fs`]. The newest readable
+//! version is the catalog; the previous one is kept. Requests read an in-memory snapshot; a
+//! change builds the next version, makes it durable, then swaps the snapshot.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use thoth_engine::fs::{Fs, FsError};
+use thoth_engine::search::{AnalyzerConfig, IndexDefinition};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalog {
+    pub version: u64,
+    pub collections: Vec<Collection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Collection {
+    pub tenant_id: u64,
+    /// Unique per Tenant.
+    pub name: String,
+    /// A UUIDv7, never reused.
+    pub id: Uuid,
+    pub state: CollectionState,
+    pub shards: Vec<ShardRange>,
+    pub fields: BTreeMap<String, FieldDecl>,
+    /// The catalog version that last changed it.
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CollectionState {
+    Active,
+    Dropping,
+}
+
+/// The contiguous range of the 64-bit hash space a Shard owns, both ends included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardRange {
+    pub shard_id: u32,
+    pub hash_start: u64,
+    pub hash_end: u64,
+}
+
+/// A declared field: a text definition, a filter definition, both, a vector definition, or
+/// none (stored, not indexed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FieldDecl {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<AnalyzerConfig>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub filter: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<VectorDecl>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorDecl {
+    pub dims: u32,
+    pub metric: Metric,
+}
+
+/// `thoth_format::Metric` by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Metric {
+    L2,
+    InnerProduct,
+    Cosine,
+}
+
+impl FieldDecl {
+    /// The field's Index definitions once the field dictionary gave it `field_id`.
+    pub fn definitions(&self, field_id: u16) -> Vec<IndexDefinition> {
+        let mut defs = Vec::new();
+        if let Some(analyzer) = &self.text {
+            defs.push(IndexDefinition::text(field_id, analyzer.clone()));
+        }
+        if self.filter {
+            defs.push(IndexDefinition::filter(field_id));
+        }
+        if let Some(v) = self.vector {
+            let metric = match v.metric {
+                Metric::L2 => thoth_format::Metric::L2,
+                Metric::InnerProduct => thoth_format::Metric::InnerProduct,
+                Metric::Cosine => thoth_format::Metric::Cosine,
+            };
+            defs.push(IndexDefinition::vector(field_id, v.dims, metric));
+        }
+        defs
+    }
+}
+
+impl Catalog {
+    pub fn collection(&self, tenant_id: u64, name: &str) -> Option<&Collection> {
+        self.collections
+            .iter()
+            .find(|c| c.tenant_id == tenant_id && c.name == name)
+    }
+}
+
+/// The rule for a Collection's name and a Tenant's: lowercase letters, digits, `-` and `_`, at
+/// most 63 characters.
+pub fn valid_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// `n` equal ranges covering the hash space, for Shards 1 to `n`. Ranges, not `hash mod n`: a
+/// range can later be split without moving any other Shard's documents.
+pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
+    let start = |i: u32| ((u128::from(i) << 64) / u128::from(n)) as u64;
+    (0..n)
+        .map(|i| ShardRange {
+            shard_id: i + 1,
+            hash_start: start(i),
+            hash_end: if i + 1 == n {
+                u64::MAX
+            } else {
+                start(i + 1) - 1
+            },
+        })
+        .collect()
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CatalogError {
+    #[error(transparent)]
+    Fs(#[from] FsError),
+    #[error("{path}: {reason}")]
+    Corrupt { path: PathBuf, reason: String },
+    /// An earlier commit failed (a failed sync is final): restart the Server.
+    #[error("the catalog failed earlier: {0}")]
+    Failed(String),
+}
+
+fn file_name(version: u64) -> String {
+    format!("catalog-{version:06}")
+}
+
+fn parse_name(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("catalog-")?;
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| digits.parse().ok())?
+}
+
+/// A line holding the CRC-32C of the rest in hex, then the catalog as JSON.
+fn encode(catalog: &Catalog) -> Vec<u8> {
+    let json = serde_json::to_vec(catalog).expect("a Catalog always serializes");
+    let mut bytes = format!("{:08x}\n", crc32c::crc32c(&json)).into_bytes();
+    bytes.extend_from_slice(&json);
+    bytes
+}
+
+fn decode(bytes: &[u8], version: u64) -> Result<Catalog, String> {
+    let (crc, json) = bytes
+        .split_at_checked(9)
+        .ok_or("shorter than its checksum line")?;
+    if crc != format!("{:08x}\n", crc32c::crc32c(json)).as_bytes() {
+        return Err("checksum mismatch".into());
+    }
+    let catalog: Catalog = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    if catalog.version != version {
+        return Err(format!("holds version {}", catalog.version));
+    }
+    Ok(catalog)
+}
+
+pub struct CatalogStore {
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+    current: Mutex<Arc<Catalog>>,
+    /// Held across a commit, so commits are serial and readers never wait on a sync.
+    failed: Mutex<Option<String>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl CatalogStore {
+    /// Loads the newest readable version in `dir`; none at all is the empty catalog, version 0.
+    /// Versions that exist and none of which reads refuse to open: starting empty over existing
+    /// Collections would hide them.
+    pub fn open(fs: Arc<dyn Fs>, dir: &Path) -> Result<Self, CatalogError> {
+        fs.create_dir_all(dir)?;
+        let names = fs.list(dir)?;
+        let staged: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with("catalog-") && n.ends_with(".tmp"))
+            .collect();
+        for n in &staged {
+            fs.remove(&dir.join(n))?;
+        }
+        if !staged.is_empty() {
+            fs.sync_dir(dir)?;
+        }
+        let mut versions: Vec<u64> = names.iter().filter_map(|n| parse_name(n)).collect();
+        versions.sort_unstable_by(|a, b| b.cmp(a));
+        let mut current = None;
+        let mut unreadable = None;
+        for version in versions {
+            let path = dir.join(file_name(version));
+            let file = fs.open(&path)?;
+            let mut buf = vec![0u8; file.len() as usize];
+            file.read_at(0, &mut buf)?;
+            match decode(&buf, version) {
+                Ok(catalog) => {
+                    current = Some(catalog);
+                    break;
+                }
+                Err(reason) => {
+                    tracing::error!(path = %path.display(), reason, "catalog version unreadable, falling back to the one before");
+                    unreadable.get_or_insert(CatalogError::Corrupt { path, reason });
+                }
+            }
+        }
+        let current = match (current, unreadable) {
+            (Some(catalog), _) => catalog,
+            (None, Some(e)) => return Err(e),
+            (None, None) => Catalog::default(),
+        };
+        Ok(Self {
+            fs,
+            dir: dir.to_owned(),
+            current: Mutex::new(Arc::new(current)),
+            failed: Mutex::new(None),
+        })
+    }
+
+    pub fn snapshot(&self) -> Arc<Catalog> {
+        Arc::clone(&lock(&self.current))
+    }
+
+    /// Makes `next`, the version after the current one, durable, then swaps the snapshot. The
+    /// change is committed when this returns; a failed call leaves the snapshot as it was.
+    pub fn commit(&self, next: Catalog) -> Result<(), CatalogError> {
+        let mut failed = lock(&self.failed);
+        if let Some(e) = &*failed {
+            return Err(CatalogError::Failed(e.clone()));
+        }
+        debug_assert_eq!(next.version, self.snapshot().version + 1);
+        if let Err(e) = self.write(&next) {
+            *failed = Some(e.to_string());
+            return Err(e);
+        }
+        *lock(&self.current) = Arc::new(next);
+        Ok(())
+    }
+
+    fn write(&self, catalog: &Catalog) -> Result<(), CatalogError> {
+        let fs = &*self.fs;
+        let path = self.dir.join(file_name(catalog.version));
+        let tmp = self.dir.join(format!("{}.tmp", file_name(catalog.version)));
+        let mut file = fs.create(&tmp)?;
+        file.append(&encode(catalog))?;
+        file.sync_data()?;
+        drop(file);
+        fs.crash_point("catalog.synced")?;
+        fs.rename(&tmp, &path)?;
+        fs.crash_point("catalog.renamed")?;
+        fs.sync_dir(&self.dir)?;
+        fs.crash_point("catalog.dir_synced")?;
+        // Not needed for correctness: open reads the newest. Keep the previous version. The new
+        // one is durable here, so a failure only leaves old files behind and must not fail the
+        // commit.
+        let names = match fs.list(&self.dir) {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::warn!(%error, "listing old catalog versions failed");
+                Vec::new()
+            }
+        };
+        for name in names {
+            if parse_name(&name).is_some_and(|v| v + 1 < catalog.version) {
+                if let Err(error) = fs.remove(&self.dir.join(&name)) {
+                    tracing::warn!(%error, name, "removing an old catalog version failed");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thoth_engine::fs::{FaultFs, OpKind, RealFs};
+
+    fn collection(name: &str, version: u64) -> Collection {
+        Collection {
+            tenant_id: 1,
+            name: name.into(),
+            id: Uuid::now_v7(),
+            state: CollectionState::Active,
+            shards: shard_ranges(3),
+            fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
+            version,
+        }
+    }
+
+    fn next(store: &CatalogStore, name: &str) -> Catalog {
+        let mut next = Catalog::clone(&store.snapshot());
+        next.version += 1;
+        next.collections.push(collection(name, next.version));
+        next
+    }
+
+    #[test]
+    fn ranges_are_equal_contiguous_and_cover_the_hash_space() {
+        for n in [1u32, 2, 3, 4, 7, 64, 1000] {
+            let r = shard_ranges(n);
+            assert_eq!(r.len(), n as usize);
+            assert_eq!((r[0].hash_start, r[n as usize - 1].hash_end), (0, u64::MAX));
+            for (i, w) in r.windows(2).enumerate() {
+                assert_eq!(w[0].shard_id, i as u32 + 1);
+                assert_eq!(w[0].hash_end + 1, w[1].hash_start, "{n} shards");
+            }
+            let sizes: Vec<u64> = r.iter().map(|s| s.hash_end - s.hash_start).collect();
+            let (min, max) = (sizes.iter().min().unwrap(), sizes.iter().max().unwrap());
+            assert!(max - min <= 1, "{n} shards: {min}..{max}");
+        }
+    }
+
+    #[test]
+    fn names_follow_the_rule() {
+        for ok in ["a", "articles", "a-b_c9", &"x".repeat(63)] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        for bad in ["", "Articles", "a b", "a.b", "é", &"x".repeat(64)] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn versions_survive_reopen_and_only_the_previous_one_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
+        assert_eq!(*store.snapshot(), Catalog::default());
+        for name in ["a", "b", "c"] {
+            store.commit(next(&store, name)).unwrap();
+        }
+        let committed = store.snapshot();
+        assert_eq!(committed.version, 3);
+        drop(store);
+        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
+        assert_eq!(store.snapshot(), committed);
+        assert_eq!(
+            RealFs.list(dir.path()).unwrap(),
+            ["catalog-000002", "catalog-000003"]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_newest_version_falls_back_and_none_readable_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
+        store.commit(next(&store, "a")).unwrap();
+        let first = store.snapshot();
+        store.commit(next(&store, "b")).unwrap();
+        drop(store);
+        let newest = dir.path().join("catalog-000002");
+        let mut bytes = std::fs::read(&newest).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&newest, &bytes).unwrap();
+        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
+        assert_eq!(store.snapshot(), first);
+        // The next commit takes the unreadable version's place.
+        store.commit(next(&store, "c")).unwrap();
+        drop(store);
+        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
+        assert_eq!(store.snapshot().collections[1].name, "c");
+        drop(store);
+        for name in ["catalog-000001", "catalog-000002"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        assert!(matches!(
+            CatalogStore::open(Arc::new(RealFs), dir.path()),
+            Err(CatalogError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn a_failed_sync_fails_the_store_until_it_is_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let store = CatalogStore::open(fault.clone(), dir.path()).unwrap();
+        fault.fail_at(OpKind::SyncData, fault.op_count(OpKind::SyncData) + 1);
+        assert!(matches!(
+            store.commit(next(&store, "a")),
+            Err(CatalogError::Fs(_))
+        ));
+        assert!(matches!(
+            store.commit(next(&store, "a")),
+            Err(CatalogError::Failed(_))
+        ));
+        assert_eq!(store.snapshot().version, 0, "the snapshot did not move");
+        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
+        store.commit(next(&store, "a")).unwrap();
+    }
+}
