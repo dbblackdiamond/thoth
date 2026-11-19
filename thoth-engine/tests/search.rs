@@ -2084,6 +2084,116 @@ fn windows_keep_long_questions_exact() {
     }
 }
 
+/// The text clause's shares (its Segments, and ordinal ranges of the large ones, scored on the
+/// caller and the free rerank readers against one shared threshold) give the hits one thread
+/// gives, bit for bit, ties by DocKey: many Segments, two split into ranges, with deletes,
+/// filtered and not, with 1, 4 and 16 searching cores, equal to exhaustive search and
+/// brute-force BM25, and counting each Segment's blocks once.
+#[test]
+fn text_shares_over_the_readers_keep_searches_exact() {
+    use thoth_engine::search::metric_names::TEXT_BLOCKS;
+    let mut h = harness_with(search_config(64));
+    // Few lengths and term frequencies: many documents tie.
+    let doc = |i: usize| {
+        let mut words = vec!["fox"; 1 + i % 3];
+        words.extend(std::iter::repeat_n("quick", (i % 7) / 3));
+        if i.is_multiple_of(5) {
+            words.push("zebra");
+        }
+        words.extend(std::iter::repeat_n("w", i % 4));
+        let tag = Value::Text(["red", "blue"][(i / 3) % 2].into());
+        put_doc(
+            &format!("pk-{i}"),
+            &[(BODY, Value::Text(words.join(" "))), (TAG, tag)],
+        )
+    };
+    {
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        // Segments of 9,000 and 7,000 documents, split into ranges at any core count (each
+        // range shares its Segment's skip tables, thoth-ng-o1qu.5), 12 small between them, then
+        // a third of the large ones deleted.
+        append(&shard, "op-big", (0..9000).map(doc).collect()).unwrap();
+        seal_now(&h, &shard);
+        for b in 0..12 {
+            let from = 9000 + b * 60;
+            append(
+                &shard,
+                &format!("op-{b}"),
+                (from..from + 60).map(doc).collect(),
+            )
+            .unwrap();
+            seal_now(&h, &shard);
+        }
+        append(&shard, "op-big-2", (9720..16720).map(doc).collect()).unwrap();
+        seal_now(&h, &shard);
+        let gone = (0..9000).chain(9720..16720).filter(|i| i % 3 == 1);
+        let gone = gone.map(|i| delete(&format!("pk-{i}"))).collect();
+        append(&shard, "op-deletes", gone).unwrap();
+        seal_now(&h, &shard);
+        derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+        assert!(shard.pin().manifest().segments.len() >= 14);
+    }
+    let mut first: Option<(Vec<Vec<thoth_engine::search::Hit>>, u64)> = None;
+    for cores in [1, 4, 16] {
+        h.config.cpu.max_searching_cores = cores;
+        h.config.cpu.rerank_readers = cores;
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        let view = shard.search_view();
+        let mut all = Vec::new();
+        for (text, k, filter) in [
+            ("fox", 1, false),
+            ("fox", 25, false),
+            ("fox", 25, true),
+            ("fox quick", 10, false),
+            ("fox quick zebra w", 50, false),
+            ("fox quick zebra w", 50, true),
+            ("zebra quick", 200, true),
+        ] {
+            let tq = text_query(text, &[(BODY, 1.0)]);
+            let f = filter.then(|| Filter::Eq {
+                field_id: TAG,
+                value: FilterValue::Text("red".into()),
+            });
+            let q = Query {
+                text: Some(tq.clone()),
+                filter: f.clone(),
+                top_k: k,
+                ..Default::default()
+            };
+            let at = format!("{cores} cores {q:?}");
+            let pruned = s.search(&view, &q).unwrap();
+            assert_eq!(pruned, s.search_exhaustive(&view, &q).unwrap(), "{at}");
+            assert!(
+                pruned.hits.windows(2).all(|w| w[0].score > w[1].score
+                    || (w[0].score == w[1].score && w[0].doc_key < w[1].doc_key)),
+                "{at}: ties by DocKey"
+            );
+            let mut want = bm25_reference(&shard, &h.config, &tq);
+            if let Some(f) = &f {
+                let allowed = filter_reference(&shard, Some(f));
+                want.retain(|(k, _)| allowed.contains(k));
+            }
+            want.truncate(k);
+            assert_matches_reference(&pruned.hits, &want, &at);
+            all.push(pruned.hits);
+        }
+        let t = Telemetry::new();
+        let q = Query {
+            text: Some(text_query("fox", &[(BODY, 1.0)])),
+            top_k: 5,
+            ..Default::default()
+        };
+        t.in_scope(|| s.search(&view, &q)).unwrap();
+        let blocks = t.snapshot().counter(TEXT_BLOCKS, &[]).unwrap();
+        match &first {
+            None => first = Some((all, blocks)),
+            Some(f) => assert_eq!(*f, (all, blocks), "{cores} cores vs 1"),
+        }
+    }
+}
+
 /// One Shard of 40 documents with text, a tag and a 4-dim vector, every Segment searched
 /// exactly (no Codebook), and its four query shapes: BM25, filter alone, vector alone, and
 /// hybrid under a filter.
@@ -2915,4 +3025,110 @@ fn a_slow_rowset_open_does_not_block_a_search_over_open_segments() {
         assert_eq!(got, want);
         assert!(slow.join().unwrap().hits.len() > want.len());
     });
+}
+
+/// Text clause CPU per search over large Segments that the clause splits into several ordinal
+/// ranges (thoth-ng-o1qu.5). `cargo test --release -p thoth-engine --test search -- --ignored
+/// --nocapture text_clause_cpu_bench`; `BENCH_DOCS` (400,000) documents in two Segments,
+/// `BENCH_BLOCK` (128) postings per block, `BENCH_CORES` (12) searching cores, `BENCH_ROUNDS` (7) rounds.
+#[test]
+#[ignore]
+fn text_clause_cpu_bench() {
+    use thoth_engine::search::metric_names::{CLAUSES, CLAUSE_CPU_MICROS, CLAUSE_WALL_MICROS};
+    let env = |k: &str, default: usize| std::env::var(k).map_or(default, |v| v.parse().unwrap());
+    let (n, block, cores) = (
+        env("BENCH_DOCS", 400_000),
+        env("BENCH_BLOCK", 128),
+        env("BENCH_CORES", 12),
+    );
+    let mut c = small_config();
+    c.text_index.postings_block_docs = block as u32;
+    c.log.seal_size_bytes = 1 << 30;
+    c.compaction.small_pack_max_bytes = 1 << 30;
+    c.cpu.max_searching_cores = cores as u32;
+    c.cpu.rerank_readers = cores as u32 - 1;
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    // Terms in about 1/1, 1/2, 1/4, 1/16 and 1/64 of the documents, tf 1 to 3, lengths varied.
+    let doc = |i: usize| {
+        let x = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+        let mut words = vec!["alpha"; 1 + (x % 3) as usize];
+        for (w, every) in [("bravo", 2), ("charlie", 4), ("delta", 16), ("echo", 64)] {
+            if (x >> 3).is_multiple_of(every) {
+                words.push(w);
+            }
+        }
+        words.extend(std::iter::repeat_n("filler", (x % 11) as usize));
+        put_doc(&format!("pk-{i}"), &[(BODY, Value::Text(words.join(" ")))])
+    };
+    for half in 0..2 {
+        let end = (half + 1) * n / 2;
+        for from in (half * n / 2..end).step_by(2000) {
+            let batch = (from..(from + 2000).min(end)).map(doc).collect();
+            append(&shard, &format!("op-{from}"), batch).unwrap();
+        }
+        seal_now(&h, &shard);
+    }
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    let view = shard.search_view();
+    let segments: Vec<u64> = (view.manifest().segments.iter())
+        .map(|s| s.last_seq + 1 - s.first_seq)
+        .collect();
+    let queries: Vec<Query> = [
+        "alpha bravo",
+        "alpha charlie delta",
+        "bravo charlie",
+        "bravo delta echo",
+        "alpha bravo charlie delta echo",
+        "charlie echo",
+        "alpha",
+        "delta",
+    ]
+    .iter()
+    .map(|t| Query {
+        text: Some(text_query(t, &[(BODY, 1.0)])),
+        top_k: 10,
+        ..Default::default()
+    })
+    .collect();
+    // The hits, to compare builds bit for bit.
+    let hits: Vec<_> = queries
+        .iter()
+        .map(|q| s.search(&view, q).unwrap().hits)
+        .collect();
+    let digest = {
+        use std::hash::{Hash, Hasher};
+        let mut d = std::collections::hash_map::DefaultHasher::new();
+        format!("{hits:?}").hash(&mut d);
+        d.finish()
+    };
+    let mut rounds: Vec<(f64, f64)> = (0..env("BENCH_ROUNDS", 7))
+        .map(|_| {
+            let t = Telemetry::new();
+            t.in_scope(|| {
+                for _ in 0..4 {
+                    for q in &queries {
+                        s.search(&view, q).unwrap();
+                    }
+                }
+            });
+            let snap = t.snapshot();
+            let c = |name| snap.counter(name, &[("clause", "text")]).unwrap() as f64;
+            let clauses = c(CLAUSES);
+            (
+                c(CLAUSE_CPU_MICROS) / clauses / 1000.0,
+                c(CLAUSE_WALL_MICROS) / clauses / 1000.0,
+            )
+        })
+        .collect();
+    rounds.sort_by(|a, b| a.0.total_cmp(&b.0));
+    println!(
+        "{n} docs, Segments of {segments:?} seqs, block {block}, {cores} cores: text clause CPU \
+         ms min {:.3} median {:.3}, wall ms median {:.3}; hits digest {digest:016x}",
+        rounds[0].0,
+        rounds[rounds.len() / 2].0,
+        rounds[rounds.len() / 2].1
+    );
 }

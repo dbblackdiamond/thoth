@@ -149,8 +149,7 @@ pub struct Lru<K, V> {
     misses: Counter,
     uncached: Counter,
     kinds: Option<KindMetrics>,
-    /// [`Lru::get_or_load_once`]'s and [`Lru::load_once_if_room`]'s loads in flight, each with
-    /// the value it loaded once done.
+    /// [`Lru::get_or_load_once`]'s loads in flight, each with the value it loaded once done.
     loading: Mutex<HashMap<K, Flight<V>>>,
 }
 
@@ -278,19 +277,6 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         self.load_once(key, load, |k, v| self.put(k, v))
     }
 
-    /// [`Lru::get_or_load_once`] for a caller whose `get` just missed, admitting the value
-    /// with [`Lru::put_if_room`], so it evicts nothing (P6): concurrent misses load the key
-    /// once and share that value, cached or refused.
-    pub fn load_once_if_room<E>(
-        &self,
-        key: &K,
-        load: impl FnOnce() -> Result<V, E>,
-    ) -> Result<Arc<V>, E> {
-        self.load_once(key, load, |k, v| {
-            self.put_if_room(k, v);
-        })
-    }
-
     /// Loads `key` once at a time and `admit`s the value; see [`Lru::get_or_load_once`].
     fn load_once<E>(
         &self,
@@ -336,11 +322,23 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     }
 
     pub fn get(&self, key: &K) -> Option<Arc<V>> {
+        self.lookup(key, true)
+    }
+
+    /// As [`Lru::get`], but a miss is not counted: a reader taking ahead what it may never
+    /// need, which counts its miss if it then loads the key.
+    pub fn get_ahead(&self, key: &K) -> Option<Arc<V>> {
+        self.lookup(key, false)
+    }
+
+    fn lookup(&self, key: &K, count_miss: bool) -> Option<Arc<V>> {
         let mut inner = self.lock();
         inner.tick += 1;
         let tick = inner.tick;
         let Some(entry) = inner.map.get_mut(key) else {
-            self.misses.increment(1);
+            if count_miss {
+                self.misses.increment(1);
+            }
             return None;
         };
         self.hits.increment(1);
@@ -427,8 +425,26 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         Held {
             lru: self,
             bytes,
-            kind,
+            kind: Some(kind),
         }
+    }
+
+    /// Charges `bytes` beside the cached entries until the guard drops if they fit the free
+    /// room, evicting nothing ([`Lru::has_room`]); else `None`. For a value built to be
+    /// [`Lru::put_reserved`], so the pool covers it from before its buffers are allocated.
+    pub fn reserve(&self, bytes: u64) -> Option<Held<'_, K, V>> {
+        let mut inner = self.lock();
+        if !self.room(&inner, bytes) {
+            return None;
+        }
+        inner.held += bytes;
+        inner.bytes += bytes;
+        self.settle(&mut inner);
+        Some(Held {
+            lru: self,
+            bytes,
+            kind: None,
+        })
     }
 
     /// Whether `bytes` more fit beside the cached entries, evicting nothing.
@@ -454,11 +470,31 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     /// Caches `value` only if it fits beside the cached entries and `key` is not cached,
     /// evicting nothing; whether it did.
     pub fn put_if_room(&self, key: K, value: Arc<V>) -> bool {
+        self.put_in(0, key, value)
+    }
+
+    /// [`Lru::put_if_room`] into the room `reserved` holds: under one lock its charge passes to
+    /// the entry, so the pool never counts the value twice nor not at all. If it does not fit,
+    /// `value` drops (if not shared) while `reserved` still charges for it.
+    pub fn put_reserved(&self, reserved: &mut Held<'_, K, V>, key: K, value: Arc<V>) -> bool {
+        debug_assert!(std::ptr::eq(reserved.lru, self), "reserved from this cache");
+        let done = self.put_in(reserved.bytes, key, value);
+        if done {
+            reserved.bytes = 0;
+        }
+        done
+    }
+
+    /// [`Lru::put_if_room`], the room counting `reserved` held bytes, released if it fits.
+    fn put_in(&self, reserved: u64, key: K, value: Arc<V>) -> bool {
         let bytes = Self::charge(&value);
         let mut inner = self.lock();
+        inner.bytes -= reserved;
         if !self.room(&inner, bytes) || inner.map.contains_key(&key) {
+            inner.bytes += reserved;
             return false;
         }
+        inner.held -= reserved;
         inner.tick += 1;
         let tick = inner.tick;
         inner.map.insert(key.clone(), Entry { value, bytes, tick });
@@ -534,7 +570,8 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
 pub struct Held<'a, K: Hash + Eq + Clone, V: HeapBytes> {
     lru: &'a Lru<K, V>,
     bytes: u64,
-    kind: HoldKind,
+    /// `None` for a [`Lru::reserve`].
+    kind: Option<HoldKind>,
 }
 
 impl<K: Hash + Eq + Clone, V: HeapBytes> Drop for Held<'_, K, V> {
@@ -542,7 +579,9 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Drop for Held<'_, K, V> {
         let mut inner = self.lru.lock();
         inner.held -= self.bytes;
         inner.bytes -= self.bytes;
-        inner.by_kind[self.kind as usize] -= self.bytes;
+        if let Some(k) = self.kind {
+            inner.by_kind[k as usize] -= self.bytes;
+        }
         self.lru.settle(&mut inner);
     }
 }
@@ -629,6 +668,44 @@ mod tests {
         let cached: Vec<u8> = (0..3).filter(|k| lru.lock().map.contains_key(k)).collect();
         assert_eq!(cached, vec![0, 1]);
         assert_eq!(*lru.get(&0).unwrap(), vec![0]);
+    }
+
+    /// thoth-ng-o1qu.8: a reservation is taken from the free room only, and its charge passes
+    /// to the entry with no double count; one whose value does not fit, or is abandoned,
+    /// charges until dropped and leaves nothing behind.
+    #[test]
+    fn a_reservation_charges_from_the_free_room_until_its_value_is_cached_or_dropped() {
+        type Cache = Lru<u8, Vec<u8>>;
+        let one = Cache::charge(&vec![0]);
+        let table = Cache::table_charge(2);
+        let lru = Cache::new(2 * one + table, metrics::gauge!("lru"));
+        assert!(lru.put_if_room(0, Arc::new(vec![0])));
+        let cached = lru.bytes();
+        assert!(lru.reserve(2 * one).is_none(), "evicts nothing for room");
+        assert_eq!(lru.bytes(), cached);
+        // Abandoned (a failed load): released on drop.
+        drop(lru.reserve(one).unwrap());
+        assert_eq!(lru.bytes(), cached);
+        // Cached: the entry takes the charge over.
+        let mut reserved = lru.reserve(one).unwrap();
+        assert_eq!(lru.bytes(), cached + one);
+        assert!(!lru.has_room(1), "the reservation holds the room");
+        assert!(lru.put_reserved(&mut reserved, 1, Arc::new(vec![1])));
+        assert_eq!(lru.bytes(), 2 * one + table, "charged once, as the entry");
+        drop(reserved);
+        assert_eq!(lru.bytes(), 2 * one + table);
+        // Not fitting: charged until dropped, value first, then nothing is left.
+        lru.remove(&1);
+        let before = lru.bytes();
+        let mut reserved = lru.reserve(one).unwrap();
+        let value = Arc::new(vec![2; 1 << 10]);
+        let weak = Arc::downgrade(&value);
+        assert!(!lru.put_reserved(&mut reserved, 2, value));
+        assert!(weak.upgrade().is_none(), "the value is dropped");
+        assert_eq!(lru.bytes(), before + one, "still reserved");
+        drop(reserved);
+        assert_eq!(lru.bytes(), before);
+        assert!(!lru.lock().map.contains_key(&2));
     }
 
     #[test]
@@ -743,7 +820,7 @@ mod tests {
         // sets, resident lists, lexicon entries, index file handles.
         assert_eq!(
             entry_bytes,
-            [179, 224, 144, 160, 163, 291, 160, 378, 334, 186],
+            [179, 224, 144, 160, 163, 291, 160, 410, 334, 186],
             "update P6"
         );
     }
@@ -879,51 +956,5 @@ mod tests {
         lru.remove(&9);
         assert_eq!(lru.bytes(), one + t);
         assert!(lru.get(&1).is_none() && lru.get(&2).is_some());
-    }
-
-    #[test]
-    fn concurrent_misses_without_room_share_one_load_evict_nothing_and_retry_a_failure() {
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
-        let lru = Lru::<u8, Vec<u8>>::new(one + Lru::<u8, Vec<u8>>::table_charge(1), Gauge::noop());
-        assert!(lru.put_if_room(0, Arc::new(vec![0])));
-        // The first load of each round fails when `fail` is set; the waiters retry in turn.
-        for fail in [false, true] {
-            let (loads, errs, barrier) = (
-                AtomicUsize::new(0),
-                AtomicUsize::new(0),
-                std::sync::Barrier::new(8),
-            );
-            std::thread::scope(|s| {
-                for _ in 0..8 {
-                    s.spawn(|| {
-                        barrier.wait();
-                        let v = lru.load_once_if_room::<()>(&1, || {
-                            let n = loads.fetch_add(1, Relaxed);
-                            std::thread::sleep(std::time::Duration::from_millis(20));
-                            match fail && n == 0 {
-                                true => Err(()),
-                                false => Ok(vec![1]),
-                            }
-                        });
-                        match v {
-                            Ok(v) => assert_eq!(*v, vec![1]),
-                            Err(()) => _ = errs.fetch_add(1, Relaxed),
-                        }
-                    });
-                }
-            });
-            assert_eq!(loads.load(Relaxed), 1 + fail as usize, "fail {fail}");
-            assert_eq!(
-                errs.load(Relaxed),
-                fail as usize,
-                "only the failed load errs"
-            );
-            assert!(lru.loading.lock().unwrap().is_empty());
-            assert!(
-                lru.get(&0).is_some() && lru.get(&1).is_none(),
-                "nothing evicted"
-            );
-        }
     }
 }

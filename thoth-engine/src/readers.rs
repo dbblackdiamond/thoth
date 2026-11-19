@@ -6,12 +6,70 @@
 //! it. Threads spawned per search spread the frames they read, and cache, over dozens of arenas,
 //! which held hundreds of MiB more than the heap in use on the 10M soak.
 use std::any::Any;
+use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 type Job = Box<dyn FnOnce() + Send>;
+
+thread_local! {
+    /// CPU time, ns, Pack bytes read and exclusion run wall ns that readers spent on this
+    /// thread's [`Readers::map`] items, theirs included: what [`cpu_ns`], [`pack_bytes`] and
+    /// [`exclusion_ns`] add to this thread's own.
+    static HELPED: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+    /// Pack bytes this thread read ([`count_pack_bytes`]).
+    static PACK_BYTES: Cell<u64> = const { Cell::new(0) };
+    /// Wall ns this thread spent taking exclusion runs ([`count_exclusion_ns`]).
+    static EXCLUSION_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// CPU time spent for this thread, ns: its own (0 where the platform has no per-thread
+/// clock) and the readers' on its `map` items. A clause's cost is the difference over it.
+pub(crate) fn cpu_ns() -> u64 {
+    thread_cpu_ns() + HELPED.with(|h| h.get()[0])
+}
+
+/// Pack bytes read for this thread, by it and by the readers on its `map` items.
+pub(crate) fn pack_bytes() -> u64 {
+    PACK_BYTES.with(Cell::get) + HELPED.with(|h| h.get()[1])
+}
+
+/// Counts `n` Pack bytes read on this thread (a frame or block read from the file).
+pub(crate) fn count_pack_bytes(n: u64) {
+    PACK_BYTES.with(|b| b.set(b.get() + n));
+}
+
+/// Wall ns spent taking exclusion runs for this thread (a cache hit, or loading a run or
+/// waiting for another thread's load), by it and by the readers on its `map` items.
+pub(crate) fn exclusion_ns() -> u64 {
+    EXCLUSION_NS.with(Cell::get) + HELPED.with(|h| h.get()[2])
+}
+
+/// Counts `n` wall ns spent taking an exclusion run on this thread.
+pub(crate) fn count_exclusion_ns(n: u64) {
+    EXCLUSION_NS.with(|e| e.set(e.get() + n));
+}
+
+fn meter() -> [u64; 3] {
+    [cpu_ns(), pack_bytes(), exclusion_ns()]
+}
+
+fn thread_cpu_ns() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid timespec for the call to fill.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0 {
+            return t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
+        }
+    }
+    0
+}
 
 pub(crate) struct Readers {
     jobs: Sender<Job>,
@@ -46,7 +104,7 @@ impl Readers {
         }
     }
 
-    /// The reader threads: one per searching core (C6).
+    /// The reader threads (`cpu.rerank_readers`, C6).
     pub fn threads(&self) -> usize {
         self.threads
     }
@@ -67,6 +125,7 @@ impl Readers {
             n: items.len(),
             work: RwLock::new(Some((items, f))),
             next: AtomicUsize::new(0),
+            helped: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             done: Mutex::new(Done {
                 count: 0,
                 results: Vec::new(),
@@ -76,7 +135,7 @@ impl Readers {
         });
         for _ in 0..self.threads.min(fan.n.saturating_sub(1)) {
             let fan = Arc::clone(&fan);
-            let job: Box<dyn FnOnce() + Send + 'a> = Box::new(move || fan.work());
+            let job: Box<dyn FnOnce() + Send + 'a> = Box::new(move || fan.work(true));
             // SAFETY: the job reaches `'a` data only through `fan.work`, under its read lock.
             // Before returning, this call takes the write lock (so every running `work` has
             // finished calling `f`) and takes `items` and `f` out, so a reader starting later
@@ -89,7 +148,7 @@ impl Readers {
             // The readers outlive every search of their Engine, so the send cannot fail.
             let _ = self.jobs.send(job);
         }
-        fan.work();
+        fan.work(false);
         let mut done = fan.done.lock().unwrap_or_else(PoisonError::into_inner);
         while done.count < fan.n {
             done = fan
@@ -97,6 +156,13 @@ impl Readers {
                 .wait(done)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+        // Added before each reader counted its items, so all in under the lock.
+        let helped = fan.helped.each_ref().map(|h| h.load(Ordering::Relaxed));
+        HELPED.with(|h| {
+            let mut sum = h.get();
+            sum.iter_mut().zip(helped).for_each(|(s, n)| *s += n);
+            h.set(sum);
+        });
         let (results, panic) = (std::mem::take(&mut done.results), done.panic.take());
         drop(done);
         // Readers that start late find nothing, and none keeps `f` alive past this call.
@@ -128,6 +194,8 @@ struct Fan<T, R, F> {
     /// Taken by the caller once every item is done.
     work: RwLock<Option<(Vec<T>, F)>>,
     next: AtomicUsize,
+    /// What the readers spent on the items ([`meter`]), for the caller's thread to add.
+    helped: [AtomicU64; 3],
     done: Mutex<Done<R>>,
     all_done: Condvar,
 }
@@ -139,11 +207,14 @@ struct Done<R> {
 }
 
 impl<T, R, F: Fn(&T) -> R> Fan<T, R, F> {
-    fn work(&self) {
+    /// Maps items until none is left; `reader` on a reader thread, whose cost it adds to
+    /// `helped`.
+    fn work(&self, reader: bool) {
         let work = self.work.read().unwrap_or_else(PoisonError::into_inner);
         let Some((items, f)) = &*work else {
             return;
         };
+        let before = reader.then(meter);
         let (mut results, mut panic) = (Vec::new(), None);
         let mut count = 0;
         loop {
@@ -159,6 +230,11 @@ impl<T, R, F: Fn(&T) -> R> Fan<T, R, F> {
         }
         if count == 0 {
             return;
+        }
+        if let Some(before) = before {
+            for ((h, now), then) in self.helped.iter().zip(meter()).zip(before) {
+                h.fetch_add(now.saturating_sub(then), Ordering::Relaxed);
+            }
         }
         let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
         done.count += count;

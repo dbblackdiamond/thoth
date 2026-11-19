@@ -26,7 +26,7 @@ impl Units {
         use std::hint::black_box;
         use std::time::Instant;
         let n = 200_000;
-        let table = vec![[0.5f32; 256]; 64];
+        let table = thoth_format::Lut::new(&[std::array::from_fn(|c| c as f32); 64]);
         let codes: Vec<u8> = (0..n * 64).map(|i| (i * 31 % 251) as u8).collect();
         let (a, b) = (vec![0.25f32; dims], vec![0.5f32; dims]);
         let median = |f: &dyn Fn() -> f64| {
@@ -38,7 +38,7 @@ impl Units {
             let t = Instant::now();
             black_box::<f32>(
                 (codes.as_chunks::<64>().0.iter())
-                    .map(|c| thoth_format::adc(&table, black_box(c)))
+                    .map(|c| table.sum(black_box(c)))
                     .sum(),
             );
             t.elapsed().as_nanos() as f64 / n as f64

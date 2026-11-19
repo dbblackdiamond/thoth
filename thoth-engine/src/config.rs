@@ -271,10 +271,15 @@ pub struct CpuConfig {
     /// `cores`, at least one. A Shard's worker always builds on its own thread.
     pub max_indexing_cores: u32,
     /// Searches the Engine runs at once; more wait their turn. Zero is 30% of `cores`, at least
-    /// one. The Engine also starts this many rerank readers, threads every vector search shares
-    /// its candidates' reads and its probed lists' scoring with. They take no turn, so the 20%
-    /// left is their room, beside the Shards' own threads, not a bound.
+    /// one. The 20% left is room, beside the Shards' own threads, not a bound.
     pub max_searching_cores: u32,
+    /// Rerank readers the Engine starts: threads every search shares its vector candidates'
+    /// reads, its probed lists' scoring and its text clause's shares with, and a hybrid search
+    /// one of its two clauses. They take no turn and sleep when idle, so more cost only
+    /// oversubscription beside ingest. Zero is 70% of `cores`, at least one: 8 on 12 threads,
+    /// where 8 readers instead of 3 cut vector p50 17-27% at 10M and 28% at 20M under ingest
+    /// at the same CPU per search and no measurable ingest cost (thoth-ng-1n3k, thoth-ng-o1qu).
+    pub rerank_readers: u32,
 }
 
 impl CpuConfig {
@@ -291,6 +296,10 @@ impl CpuConfig {
 
     pub fn searching_cores(&self) -> u32 {
         self.or_share(self.max_searching_cores, 3)
+    }
+
+    pub fn rerank_readers(&self) -> u32 {
+        self.or_share(self.rerank_readers, 7)
     }
 
     /// `cap`, or `tenths` of the cores when it is zero (thoth-ng-i2l: 50/30 from the 3M A/B).
@@ -551,8 +560,9 @@ pub struct MemoryConfig {
     pub ann_cache_bytes: u64,
     /// Resident IVF lists (PQ codes and ordinals of whole Segments' lists files), one cache per
     /// Engine, admitted only into free room (nothing is evicted for them): a probe of a resident
-    /// Segment reads no list from disk. About 68 B per entry, dead revisions included, so
-    /// about 7.2 GiB per 100M documents holds every list (ADR-0011).
+    /// Segment reads no list from disk. About 84 B per entry with 1024-dim vectors (a 4-byte
+    /// ordinal and 160 4-bit PQ codes, thoth-ng-o1qu.4; 68 B with the 8-bit codes before), dead
+    /// revisions included, so about 7.9 GiB per 100M documents holds every list (ADR-0011).
     pub ann_resident_bytes: u64,
     /// Working memory of one index builder or backfill worker.
     pub index_build_worker_bytes: u64,
@@ -579,7 +589,7 @@ impl Default for MemoryConfig {
             lexicon_cache_bytes: 64 * MIB,
             filter_cache_bytes: 16 * MIB,
             ann_cache_bytes: 96 * MIB,
-            ann_resident_bytes: 288 * MIB, // ~4.4M entries' lists at 68 B each (thoth-ng-d9ev)
+            ann_resident_bytes: 288 * MIB, // ~3.6M entries' lists at 84 B each (thoth-ng-d9ev, o1qu.4)
             index_build_worker_bytes: 80 * MIB,
             index_build_workers: 3, // owner, 2026-11-09 (j6d): a rebuild or trainer can hold one without halving the builds
             delete_worker_bytes: 32 * MIB,
@@ -1080,19 +1090,26 @@ mod tests {
     use super::CpuConfig;
 
     #[test]
-    fn the_core_caps_default_to_half_and_three_tenths_of_the_cores_unless_set() {
-        let caps = |cores, indexing, searching| {
+    fn the_core_caps_default_to_half_three_tenths_and_seven_tenths_of_the_cores_unless_set() {
+        let caps = |cores, indexing, searching, readers| {
             let c = CpuConfig {
                 cores,
                 max_indexing_cores: indexing,
                 max_searching_cores: searching,
+                rerank_readers: readers,
             };
-            (c.indexing_cores(), c.searching_cores())
+            (c.indexing_cores(), c.searching_cores(), c.rerank_readers())
         };
-        assert_eq!(caps(12, 0, 0), (6, 3));
-        assert_eq!(caps(32, 0, 0), (16, 9));
-        assert_eq!(caps(1, 0, 0), (1, 1));
-        assert_eq!(caps(12, 3, 9), (3, 9));
+        assert_eq!(caps(12, 0, 0, 0), (6, 3, 8));
+        assert_eq!(caps(16, 0, 0, 0), (8, 4, 11));
+        assert_eq!(caps(32, 0, 0, 0), (16, 9, 22));
+        assert_eq!(caps(1, 0, 0, 0), (1, 1, 1));
+        assert_eq!(
+            caps(12, 3, 9, 0),
+            (3, 9, 8),
+            "readers apart from the searching cores"
+        );
+        assert_eq!(caps(12, 0, 0, 2), (6, 3, 2));
         let machine = CpuConfig::default();
         assert_eq!(
             machine.cores(),

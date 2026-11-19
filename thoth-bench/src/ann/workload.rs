@@ -472,7 +472,7 @@ mod tests {
     #[test]
     fn flat_ivf_runs_through_the_seam_under_churn_and_filters() {
         let mut idx = crate::ann::ivf::FlatIvf::today();
-        (idx.nlist, idx.m, idx.nprobe) = (16, 8, 4);
+        (idx.nlist, idx.m, idx.nprobe) = (16, 16, 4);
         let p = Params {
             docs: 4_000,
             queries: 50,

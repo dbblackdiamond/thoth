@@ -32,7 +32,7 @@ use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
@@ -62,6 +62,23 @@ pub struct VectorHits {
     /// Lists probed per Segment with lists, after any widening (0 without lists); the most of
     /// any Codebook's when Segments' lists are of several.
     pub probed_lists: u32,
+}
+
+/// What one search's probe and rerank did, for the search counters (`search::metric_names`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VectorWork {
+    /// `(Segment, list)` pairs scanned.
+    pub lists_probed: u64,
+    /// PQ codes scored: every entry of each probed list, a filter's non-matches included
+    /// (scored 32 at a time, then dropped; o1qu.4).
+    pub codes_scored: u64,
+    pub rerank_candidates: u64,
+    /// Pack bytes read for the rerank: frames, or blocks where a frame cannot be read alone.
+    pub rerank_bytes: u64,
+    /// Probe shares that scored a list, one per thread and round: the searching thread's, and
+    /// the rerank readers' that helped.
+    pub caller_shares: u64,
+    pub reader_shares: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -209,11 +226,12 @@ struct Plan {
 /// `filter` (one bitmap of ordinals per Segment of the view's manifest, in its order) if
 /// given. Hybrid callers pass the same view to every retrieval they fuse.
 pub(super) fn search(
-    d: &Definition,
+    d: &Arc<Definition>,
     view: &SearchView,
     query: &[f32],
     k: usize,
     filter: Option<(&[RoaringBitmap], u32)>,
+    work: &mut VectorWork,
 ) -> Result<VectorHits, VectorError> {
     let (filter, expansion) = match filter {
         Some((f, e)) => (Some(f), e.max(1)),
@@ -255,7 +273,7 @@ pub(super) fn search(
         return Ok(out);
     }
     let v = &d.config.vector;
-    let (shares, dims) = (view.readers().threads() + 1, d.def.dims as usize);
+    let (threads, dims) = (view.readers().threads() + 1, d.def.dims as usize);
     // A heap takes each document once: it never outgrows the Segments' Puts.
     let docs: usize = m
         .segments
@@ -312,12 +330,12 @@ pub(super) fn search(
                 .map(|f| (p, f)),
         );
     }
-    // `memory.query_bytes` (P6): each share's chunk of DocKeys, heap and widened vector.
+    // `memory.query_bytes` (P6): each thread's chunk of DocKeys, heap and widened vector.
     let held = lists.contains(&None).then(|| {
         let chunk = allocated(EXACT_CHUNK as usize * size_of::<DocKey>())
             + allocated((k.min(docs) + 1).next_power_of_two() * size_of::<Hit>())
             + allocated(dims * 4);
-        (d.caches.exclusions).hold(HoldKind::VectorExact, shares as u64 * chunk)
+        (d.caches.exclusions).hold(HoldKind::VectorExact, threads as u64 * chunk)
     });
     for (i, s) in m.segments.iter().enumerate() {
         if lists[i].is_some() {
@@ -376,8 +394,8 @@ pub(super) fn search(
                 }
             }
         }
-        // `memory.query_bytes` (P6), held through the rerank: the merged heap, each share's
-        // pending candidates and the largest list it may read from disk (resident
+        // `memory.query_bytes` (P6), held through the rerank: the merged heap, the pending
+        // candidates of each thread's share and the largest list it may read from disk (resident
         // lists are charged to their own pool), or the rerank's candidates, results and each
         // reader's decoded vectors.
         let list = probed
@@ -394,34 +412,45 @@ pub(super) fn search(
         let n = cap.min(docs);
         let pending = allocated(PENDING_PER_CAP * n * size_of::<(f32, usize, u32)>());
         let probe = allocated((n + 1).next_power_of_two() * size_of::<Hit>())
-            + shares as u64 * (allocated(list.max().unwrap_or(0)) + pending);
+            + threads as u64 * (allocated(list.max().unwrap_or(0)) + pending);
         let reranked = allocated(n * size_of::<DocKey>())
             + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
-            + shares as u64 * 2 * allocated(dims * 4);
+            + threads as u64 * 2 * allocated(dims * 4);
         let _held = (d.caches.exclusions).hold(HoldKind::VectorProbe, probe.max(reranked));
         loop {
             // Each round probes only the lists it adds: the `(Segment, list)` pairs, nearest
-            // first, dealt round-robin to this thread and the readers, each scoring its share
-            // into the one merged heap with the liveness check at admission.
+            // first, a share per thread, each share taking the next pair none has taken and
+            // scoring it into the one merged heap with the liveness check at admission.
             let rounds = plans.iter().map(|p| p.nprobe as usize - p.done).max();
-            let mut items: Vec<Vec<(usize, u32)>> = vec![Vec::new(); shares];
-            let mut dealt = 0;
+            let mut pairs = Vec::new();
             for r in 0..rounds.unwrap_or(0) {
                 for (i, pr) in probed.iter().enumerate() {
                     let Some(pr) = pr else { continue };
                     let p = &plans[pr.plan];
                     if p.done + r < p.nprobe as usize {
-                        items[dealt % shares].push((i, p.order[p.done + r]));
-                        dealt += 1;
+                        pairs.push((i, p.order[p.done + r]));
                     }
                 }
             }
-            items.retain(|share| !share.is_empty());
-            let outs = view.readers().map(items, |share| {
-                scan_share(view, &probed, &plans, share, filter, &approx)
+            work.lists_probed += pairs.len() as u64;
+            let (next, caller) = (AtomicUsize::new(0), std::thread::current().id());
+            let shares = vec![(); threads.min(pairs.len())];
+            let outs = view.readers().map(shares, |()| {
+                let on_caller = std::thread::current().id() == caller;
+                let share = next_pairs(&pairs, &next);
+                (
+                    scan_share(view, &probed, &plans, share, filter, &approx),
+                    on_caller,
+                )
             });
-            for out in outs {
+            for (out, on_caller) in outs {
                 let out = out?;
+                match (out.lists > 0, on_caller) {
+                    (false, _) => {}
+                    (true, true) => work.caller_shares += 1,
+                    (true, false) => work.reader_shares += 1,
+                }
+                work.codes_scored += out.codes;
                 vis.excluded += out.excluded;
                 for (i, bits) in out.seen {
                     seen[i] |= bits;
@@ -440,7 +469,10 @@ pub(super) fn search(
         }
         out.probed_lists = plans.iter().map(|p| p.done as u32).max().unwrap_or(0);
         let approx = approx.heap.into_inner().unwrap_or_else(|p| p.into_inner());
+        work.rerank_candidates = approx.heap.len() as u64;
+        let read = crate::readers::pack_bytes();
         rerank(d, view, approx, &q, metric, &mut exact)?;
+        work.rerank_bytes = crate::readers::pack_bytes() - read;
         if exact.heap.len() < k && plans.iter().any(|p| (p.done as u32) < p.cb.nlist()) {
             out.incomplete = match filter {
                 None => true,
@@ -690,7 +722,7 @@ impl HeapBytes for ResidentLists {
 /// Where a probe reads a Segment's lists from: the resident copy, or the file list by list.
 enum Source {
     Resident(Arc<ResidentLists>),
-    File(Box<dyn crate::fs::FsFile>, IvfDirectory),
+    File(Box<dyn crate::fs::FsFile>, Box<IvfDirectory>),
 }
 
 struct Lists {
@@ -699,66 +731,30 @@ struct Lists {
 }
 
 impl Lists {
-    /// The resident copy if cached; else, if the whole file fits the pool's free room, read
-    /// and verified whole by one search at a time, shared with the searches missing it
-    /// meanwhile, and cached if it still fits; else opened for per-list reads (the SSD
-    /// path a Shard past the budget takes for the files it does not hold).
+    /// The resident copy if cached; else opened for per-list reads (the SSD path a Shard past
+    /// the budget takes for the files it does not hold), and loaded whole in the background
+    /// for later searches if it fits the pool's free room ([`load_resident`]).
     fn open(
-        d: &Definition,
+        d: &Arc<Definition>,
         s: &SegmentInfo,
         rel: &str,
-        cb: &Codebook,
+        cb: &Arc<Codebook>,
         doc_keys: u64,
     ) -> Result<Self, VectorError> {
-        let cache = &d.caches.resident_lists;
         let key = (d.tag, rel.to_owned());
         let path = d.files.root.join(rel);
-        if let Some(r) = cache.get(&key) {
+        if let Some(r) = d.caches.resident_lists.get(&key) {
             return Ok(Self {
                 source: Source::Resident(r),
                 path,
             });
         }
         let file = d.files.fs.open(&path)?;
-        let len = file.len();
-        let key_bytes = allocated(rel.len());
-        let about = len
-            + 8 * u64::from(cb.nlist())
-            + key_bytes
-            + Lru::<(u64, String), ResidentLists>::ENTRY_BYTES;
-        if cache.has_room(about) {
-            // Searches missing the file together share one copy (thoth-ng-8uiu).
-            let r = cache.load_once_if_room::<VectorError>(&key, || {
-                let started = std::time::Instant::now();
-                let mut bytes = vec![0u8; len as usize];
-                file.read_at(0, &mut bytes)?;
-                let dir =
-                    IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
-                check_lists(d, s, cb, doc_keys, &dir, &path)?;
-                let ms = started.elapsed().as_secs_f64() * 1e3;
-                if ms > 20.0 {
-                    tracing::info!(
-                        bytes = len,
-                        ms,
-                        file = rel,
-                        "resident lists loaded on search"
-                    );
-                }
-                Ok(ResidentLists {
-                    bytes,
-                    dir,
-                    key_bytes,
-                })
-            })?;
-            return Ok(Self {
-                source: Source::Resident(r),
-                path,
-            });
-        }
         let dir = read_directory(&*file, &path)?;
         check_lists(d, s, cb, doc_keys, &dir, &path)?;
+        load_resident(d, s, cb, doc_keys, key, &path, file.len());
         Ok(Self {
-            source: Source::File(file, dir),
+            source: Source::File(file, Box::new(dir)),
             path,
         })
     }
@@ -808,6 +804,86 @@ impl Lists {
             }
         }
     }
+}
+
+/// If one Segment's whole lists file fits `memory.ann_resident_bytes`' free room (P6: admitted
+/// into free room, never evicted for) and no other load runs on this Engine, reads and verifies
+/// it on a new thread and caches it if it still fits. The pool is charged for it from before
+/// the read allocates until the entry takes the charge over or the bytes drop (uncharged, a
+/// 1.14 GB load held ~14% of an 8 GiB Engine off the books for ~2 s; thoth-ng-o1qu.8). No
+/// search waits for it: read on the search path, a new Segment's file stalled every search
+/// missing it for the read (plexsrv 10M, 8 GiB pool: 20-25 ms per ~25 MB, ~100 ms per ~118 MB;
+/// thoth-ng-ybri). A hint: if the thread or the file cannot be had, the file stays on per-list
+/// reads.
+fn load_resident(
+    d: &Arc<Definition>,
+    s: &SegmentInfo,
+    cb: &Arc<Codebook>,
+    doc_keys: u64,
+    key: (u64, String),
+    path: &std::path::Path,
+    len: u64,
+) {
+    /// The Engine's load, ended when the thread ends, or if none starts.
+    struct Loading(Arc<Definition>);
+    impl Drop for Loading {
+        fn drop(&mut self) {
+            (self.0.caches.resident_loading).store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let key_bytes = allocated(key.1.len());
+    let about = allocated(len as usize)
+        + 8 * u64::from(cb.nlist())
+        + key_bytes
+        + Lru::<(u64, String), ResidentLists>::ENTRY_BYTES;
+    // Held until the entry is in: a Shard closing meanwhile releases it once the load ends.
+    let Some(shared) = d.files.shared.upgrade() else {
+        return;
+    };
+    if !d.caches.resident_lists.has_room(about)
+        || (d.caches.resident_loading).swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let loading = Loading(Arc::clone(d));
+    // Opened here, where the search's pin keeps the file.
+    let Ok(file) = d.files.fs.open(path) else {
+        return;
+    };
+    let (s, cb, path) = (s.clone(), Arc::clone(cb), path.to_owned());
+    let load = move || {
+        let (d, _shared) = (&loading.0, shared);
+        // `has_room` above only spares a thread: the room is taken here, or the load is skipped.
+        let Some(mut reserved) = d.caches.resident_lists.reserve(about) else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let loaded = (|| {
+            let mut bytes = vec![0u8; len as usize];
+            file.read_at(0, &mut bytes)?;
+            let dir = IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
+            check_lists(d, &s, &cb, doc_keys, &dir, &path)?;
+            Ok::<_, VectorError>(ResidentLists {
+                bytes,
+                dir,
+                key_bytes,
+            })
+        })();
+        match loaded {
+            Ok(r) => {
+                let cached =
+                    (d.caches.resident_lists).put_reserved(&mut reserved, key, Arc::new(r));
+                let ms = started.elapsed().as_secs_f64() * 1e3;
+                if ms > 20.0 {
+                    tracing::info!(bytes = len, ms, cached, path = %path.display(), "resident lists loaded");
+                }
+            }
+            Err(e) => tracing::warn!(path = %path.display(), "resident lists not loaded: {e}"),
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("resident-lists".into())
+        .spawn(load);
 }
 
 /// Reads one Segment's lists directory, checked against the Segment and the Codebook, for a
@@ -904,6 +980,10 @@ struct Probed {
 /// What one thread's share of a round's probed lists found besides its hits.
 struct Share {
     excluded: u64,
+    /// Lists it scored.
+    lists: u64,
+    /// Codes it scored.
+    codes: u64,
     /// Under a filter, the matches its lists held, per Segment index.
     seen: Vec<(usize, RoaringBitmap)>,
 }
@@ -977,12 +1057,14 @@ fn scan_share(
     view: &SearchView,
     probed: &[Option<Probed>],
     plans: &[Plan],
-    share: &[(usize, u32)],
+    share: impl Iterator<Item = (usize, u32)>,
     filter: Option<&[RoaringBitmap]>,
     merged: &Merged,
 ) -> Result<Share, VectorError> {
     let mut out = Share {
         excluded: 0,
+        lists: 0,
+        codes: 0,
         seen: Vec::new(),
     };
     let cap = super::lock(&merged.heap).cap;
@@ -996,16 +1078,21 @@ fn scan_share(
         excluded += u64::from(!live);
         Ok(())
     };
-    let mut buf = Vec::new();
-    for &(i, l) in share {
+    let (mut buf, mut dists) = (Vec::new(), Vec::new());
+    for (i, l) in share {
+        out.lists += 1;
         let pr = probed[i].as_ref().expect("dealt from a Segment with lists");
         let plan = &plans[pr.plan];
         let only = filter.map(|f| &f[i]);
         let multi = pr.lists.dir().footer.entry_shape == EntryShape::Multi;
         let list = pr.lists.list(l, &mut buf)?;
+        // Every code at once, 32 to a table pass (o1qu.4); a filter drops entries after.
+        dists.clear();
+        plan.cb.list_distances(&plan.query, &list, &mut dists);
+        out.codes += dists.len() as u64;
         // The bound once per list and batch, not per entry: other shares keep moving it.
         let mut bound = merged.bound.load(Relaxed);
-        for (ordinal, _row, code) in list.entries() {
+        for ((ordinal, _row), &dist) in list.keys().zip(&dists) {
             if let Some(f) = only {
                 if !f.contains(ordinal) {
                     continue;
@@ -1017,7 +1104,6 @@ fn scan_share(
                     None => out.seen.push((i, RoaringBitmap::from_iter([ordinal]))),
                 }
             }
-            let dist = plan.cb.prepared_distance(&plan.query, code);
             if order_key(dist) > bound {
                 continue;
             }
@@ -1054,6 +1140,20 @@ fn scan_share(
 /// A share's pending candidates (`(distance, Segment index, ordinal)`) at most this many times
 /// the heap's capacity before they are offered.
 const PENDING_PER_CAP: usize = 4;
+
+/// The pairs a share scores: the next of `pairs` none has taken, while any is left. Dealt
+/// round-robin by count up front, a share took the same Segments every round whenever their
+/// count shared a factor with the shares', Segments differ in size by tiers, and a share a busy
+/// reader took late was its alone, so a round waited for the slowest share. Taken one at a time,
+/// threads end at most a list apart. More shares than threads balanced too, but each share's
+/// last pending batch offered more candidates to the liveness check: 4 per thread cost 15-20%
+/// more CPU per vector clause on the 1M soak (thoth-ng-o1qu.2).
+fn next_pairs<'a>(
+    pairs: &'a [(usize, u32)],
+    next: &'a AtomicUsize,
+) -> impl Iterator<Item = (usize, u32)> + 'a {
+    std::iter::from_fn(|| pairs.get(next.fetch_add(1, Relaxed)).copied())
+}
 
 /// Offers `pending` nearest first through `offer` (a Rowset read for the DocKey, then the
 /// liveness check) while `merged` may still admit them. Offered in scan order, every candidate
@@ -1200,6 +1300,55 @@ mod tests {
                     let heap = merged.heap.into_inner().unwrap().heap;
                     assert_eq!(heap.into_sorted_vec(), scan, "cap {cap}, {shares} shares");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn shares_take_each_pair_once_nearest_first_and_a_slow_share_leaves_the_rest_to_others() {
+        // Nine Segments probed 16 deep, nearest first. Dealt round-robin by count over nine
+        // shares, the first Segment's 16 lists all went to one share, however large.
+        let pairs: Vec<(usize, u32)> = (0..16u32)
+            .flat_map(|r| (0..9).map(move |i| (i, r)))
+            .collect();
+        let pos = |x| pairs.iter().position(|&p| p == x).unwrap();
+        for threads in [1, 2, 9] {
+            let next = AtomicUsize::new(0);
+            // The first share is slow: a busy reader, or a large Segment's lists.
+            let shares: Vec<Vec<(usize, u32)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let (pairs, next) = (&pairs, &next);
+                        s.spawn(move || {
+                            let mut took = Vec::new();
+                            for pair in next_pairs(pairs, next) {
+                                took.push(pair);
+                                if t == 0 && threads > 1 {
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                            }
+                            took
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut all = shares.concat();
+            all.sort_unstable();
+            let mut want = pairs.clone();
+            want.sort_unstable();
+            assert_eq!(all, want, "{threads} threads: every pair once");
+            for share in &shares {
+                assert!(
+                    share.windows(2).all(|w| pos(w[0]) < pos(w[1])),
+                    "nearest first"
+                );
+            }
+            if threads > 1 {
+                assert!(
+                    shares[0].len() <= 2,
+                    "the others took the slow one's: {shares:?}"
+                );
             }
         }
     }

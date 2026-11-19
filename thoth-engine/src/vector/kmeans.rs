@@ -315,7 +315,10 @@ fn assign_rows(
     threads: usize,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<bool> {
-    let chunk = assign.len().div_ceil(threads.max(1)).max(1);
+    // Each thread a run of at least `STOP_ROWS`: a 4-bit PQ subspace's k-means runs all its
+    // rounds (16 centroids; 256 matched a small sample's rows and stopped after one), and a
+    // thread per core per round made a 200-row training take 1.5 s on a loaded 12-thread host.
+    let chunk = assign.len().div_ceil(threads.max(1)).max(STOP_ROWS);
     let nlist = coarse.nlist();
     // PQ's subspaces (16 dims at 1024): every centroid at once, dimension by dimension, so the
     // sums vectorize across centroids instead of each ending in a 16-lane reduction. PQ

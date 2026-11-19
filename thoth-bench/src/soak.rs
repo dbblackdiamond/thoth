@@ -25,7 +25,7 @@ use thoth_engine::log::{metric_names, Ack, AppendError, Engine, Revision, Shard,
 use thoth_engine::search::metric_names as search_names;
 use thoth_engine::search::{
     AnalyzerConfig, FieldBoost, Filter, FilterValue, Freshness, Hit, IndexDefinition, Query,
-    SearchError, Searcher, TextQuery, VectorQuery,
+    SearchError, SearchTimings, Searcher, TextQuery, VectorQuery,
 };
 use thoth_engine::telemetry::{
     record_pool_budgets, MetricsSnapshot, Telemetry, CACHE_HITS, CACHE_MISSES, QUERY_EVICTED,
@@ -67,6 +67,9 @@ pub struct SoakConfig {
     /// Delete job. 0 = never.
     pub delete_every: u64,
     pub search_top_k: usize,
+    /// A search slower than this many seconds logs where its time went (`soak slow search:`
+    /// lines in the log, a summary at the end; thoth-ng-o1qu.6). 0 = none.
+    pub slow_search_s: f64,
     /// Filter checks after the run, on Batches drawn at random.
     pub final_search_checks: u64,
     pub seed: u64,
@@ -172,6 +175,7 @@ impl Default for SoakConfig {
             rewrite_every: 4,
             delete_every: 50,
             search_top_k: 10,
+            slow_search_s: 0.2,
             final_search_checks: 1000,
             seed: 42,
             tick_interval: Duration::from_secs(1),
@@ -968,7 +972,24 @@ struct Counters {
     delete_jobs: AtomicU64,
     /// Microseconds from the start to the last writer's last append.
     appended_micros: AtomicU64,
+    slow_searches: AtomicU64,
+    /// Their [`SLOW_PHASES`], µs summed.
+    slow_micros: [AtomicU64; SLOW_PHASES.len()],
 }
+
+/// Where a slow search's time went: all of it as the searcher saw it, taking the view, then
+/// the engine's [`SearchTimings`] (clauses overlap in a hybrid search; `engine` is the whole
+/// engine call, turn wait included).
+const SLOW_PHASES: [&str; 8] = [
+    "total",
+    "view",
+    "turn",
+    "filter",
+    "text",
+    "vector",
+    "exclusion_runs",
+    "engine",
+];
 
 fn add(c: &AtomicU64, n: u64) {
     c.fetch_add(n, Ordering::Relaxed);
@@ -1201,6 +1222,7 @@ impl Soak<'_> {
 
     /// One query of kind `kind % 4` ([`SEARCH_KINDS`]) from state `x`.
     fn search(&self, kind: u64, x: &mut u64, settled_run: bool) -> Result<(), String> {
+        let since = Instant::now();
         *x = splitmix(*x);
         let started = self.next_batch.load(Ordering::Relaxed).min(self.batches());
         if started == 0 {
@@ -1248,13 +1270,17 @@ impl Soak<'_> {
                 q.top_k = self.c.batch_docs as usize;
             }
         }
-        let results = match rig.searcher.search(&rig.shard.search_view(), &q) {
+        let (viewing, view) = (Instant::now(), rig.shard.search_view());
+        let viewed = viewing.elapsed();
+        let results = match rig.searcher.search(&view, &q) {
             Ok(r) => r,
             Err(SearchError::IndexNotReady { .. }) => return Ok(()),
             Err(e) => return Err(format!("search {q:?}: {e}")),
         };
+        drop(view);
         add(&self.n.searches, 1);
         let hits = self.check_hits(rig, &results.hits, &results.freshness, settled_run);
+        self.note_slow(kind, since.elapsed(), viewed, &results.timings);
         if q.filter.is_none() {
             return Ok(());
         }
@@ -1271,6 +1297,33 @@ impl Soak<'_> {
             }
         }
         Ok(())
+    }
+
+    fn note_slow(&self, kind: u64, total: Duration, view: Duration, t: &SearchTimings) {
+        if self.c.slow_search_s <= 0.0 || total.as_secs_f64() < self.c.slow_search_s {
+            return;
+        }
+        let phases = [
+            total,
+            view,
+            t.turn_wait,
+            t.filter,
+            t.text,
+            t.vector,
+            t.exclusion_runs,
+            t.total,
+        ];
+        add(&self.n.slow_searches, 1);
+        let mut line = format!(
+            "soak slow search: at_s={:.3} kind={}",
+            self.started.elapsed().as_secs_f64(),
+            SEARCH_KINDS[(kind % 4) as usize]
+        );
+        for ((name, d), sum) in SLOW_PHASES.iter().zip(phases).zip(&self.n.slow_micros) {
+            add(sum, d.as_micros() as u64);
+            line += &format!(" {name}_ms={:.1}", d.as_secs_f64() * 1e3);
+        }
+        eprintln!("{line}");
     }
 
     fn append(
@@ -1631,9 +1684,58 @@ fn csv_header(shards: u32) -> String {
         cols.push(format!("search_{k}_p50_s"));
     }
     cols.extend(HOST_COLUMNS.map(String::from));
-    // 1 on the ticks after ingest that `linger` adds; last, so the columns before keep their places.
+    // 1 on the ticks after ingest that `linger` adds.
     cols.push("lingering".into());
+    cols.extend(CLAUSE_COLUMNS.map(String::from));
     cols.join(",")
+}
+
+/// The search clauses over the tick (a hybrid search runs one of each; thoth-ng-o1qu), last so
+/// the columns before keep their places: each kind's runs per second, then per run its mean
+/// wall and CPU time (its thread's and the rerank readers' that helped it; 0 where the
+/// platform has no thread clock) and work.
+const CLAUSE_COLUMNS: [&str; 15] = [
+    "text_clauses_per_s",
+    "text_clause_wall_ms",
+    "text_clause_cpu_ms",
+    "text_blocks_decoded_per_clause",
+    "text_blocks_skipped_per_clause",
+    "vector_clauses_per_s",
+    "vector_clause_wall_ms",
+    "vector_clause_cpu_ms",
+    "vector_lists_probed_per_clause",
+    "vector_codes_scored_per_clause",
+    "vector_rerank_candidates_per_clause",
+    "vector_rerank_pack_bytes_per_clause",
+    "vector_caller_shares_per_clause",
+    "vector_reader_shares_per_clause",
+    // Wall ms per second the searches spent taking exclusion runs (thoth-ng-o1qu.6).
+    "search_exclusion_run_ms_per_s",
+];
+
+/// The counters behind [`CLAUSE_COLUMNS`]: the text clauses' runs, wall and CPU µs, blocks
+/// decoded and blocks held, then the vector clauses' runs, wall and CPU µs and work.
+fn clause_counters(snap: &MetricsSnapshot) -> [u64; 15] {
+    use search_names::*;
+    let c = |name: &str, labels: &[(&str, &str)]| snap.counter(name, labels).unwrap_or(0);
+    let (t, v) = ([("clause", "text")], [("clause", "vector")]);
+    [
+        c(CLAUSES, &t),
+        c(CLAUSE_WALL_MICROS, &t),
+        c(CLAUSE_CPU_MICROS, &t),
+        c(TEXT_BLOCKS_DECODED, &[]),
+        c(TEXT_BLOCKS, &[]),
+        c(CLAUSES, &v),
+        c(CLAUSE_WALL_MICROS, &v),
+        c(CLAUSE_CPU_MICROS, &v),
+        c(VECTOR_LISTS_PROBED, &[]),
+        c(VECTOR_CODES_SCORED, &[]),
+        c(VECTOR_RERANK_CANDIDATES, &[]),
+        c(VECTOR_RERANK_BYTES, &[]),
+        c(VECTOR_SHARES, &[("by", "caller")]),
+        c(VECTOR_SHARES, &[("by", "reader")]),
+        c(EXCLUSION_RUN_MICROS, &[]),
+    ]
 }
 
 /// The host's clock (MHz over the online CPUs), its thermal throttle counters' growth over the
@@ -1819,6 +1921,7 @@ struct Totals {
     derived_written: [u64; KINDS.len()],
     /// [`ENGINE_RATES`], then each [`CACHED`] pool's hits and misses.
     counters: Vec<u64>,
+    clauses: [u64; CLAUSE_COLUMNS.len()],
     gets: u64,
     searches: u64,
     host: Host,
@@ -1845,10 +1948,39 @@ impl Totals {
             derived_read: io.derived_read_bytes(),
             derived_written: io.derived_written_bytes(),
             counters,
+            clauses: clause_counters(snap),
             gets,
             searches,
             host: host(),
         }
+    }
+
+    /// The [`CLAUSE_COLUMNS`].
+    fn clause_columns(&self, prev: &Totals) -> [String; CLAUSE_COLUMNS.len()] {
+        let secs = self.at.duration_since(prev.at).as_secs_f64().max(1e-9);
+        let d: Vec<f64> = (self.clauses.iter().zip(&prev.clauses))
+            .map(|(a, b)| a.saturating_sub(*b) as f64)
+            .collect();
+        let per = |runs: f64, x: f64| if runs == 0.0 { 0.0 } else { x / runs };
+        let (text, vector) = (d[0], d[5]);
+        [
+            text / secs,
+            per(text, d[1]) / 1e3,
+            per(text, d[2]) / 1e3,
+            per(text, d[3]),
+            per(text, d[4] - d[3]),
+            vector / secs,
+            per(vector, d[6]) / 1e3,
+            per(vector, d[7]) / 1e3,
+            per(vector, d[8]),
+            per(vector, d[9]),
+            per(vector, d[10]),
+            per(vector, d[11]),
+            per(vector, d[12]),
+            per(vector, d[13]),
+            d[14] / secs / 1e3,
+        ]
+        .map(|x| x.to_string())
     }
 
     /// The [`HOST_COLUMNS`].
@@ -2078,6 +2210,7 @@ pub fn run(
         let now = Totals::now(&snap, &io, load(&s.n.gets), load(&s.n.searches));
         let (before, after) = now.rates(&totals);
         let host = now.host_columns(&totals);
+        let clauses = now.clause_columns(&totals);
         let heap = now.usage.heap_in_use_bytes;
         totals = now;
         let stall = snap
@@ -2162,6 +2295,7 @@ pub fn run(
         row.extend(p50s.map(|p| p.to_string()));
         row.extend(host);
         row.push(u8::from(lingering.get()).to_string());
+        row.extend(clauses);
         if !lingering.get() {
             // The latencies stay in the report until judged: the harness's own memory.
             kept += 8 * (text.capacity() + vector.capacity() + hybrid.capacity()) as u64;
@@ -2186,8 +2320,10 @@ pub fn run(
         let others: Vec<_> = (0..c.get_threads)
             .map(|t| spawn_named(scope, format!("soak-reader-{t}"), move || s.reader(t, done)))
             .chain((0..c.search_threads).map(|t| {
+                // The search counters count on the searching thread's recorder: this run's,
+                // installed globally or not.
                 spawn_named(scope, format!("soak-searcher-{t}"), move || {
-                    s.searcher(t, done)
+                    telemetry.in_scope(|| s.searcher(t, done))
                 })
             }))
             .collect();
@@ -2251,6 +2387,18 @@ pub fn run(
     report.recall_truth_seconds = truth_seconds;
     sample(&mut report)?;
     let n = &soak.n;
+    let slow = load(&n.slow_searches);
+    let mut line = format!(
+        "soak slow searches: {slow} over {} s, mean",
+        c.slow_search_s
+    );
+    for (name, sum) in SLOW_PHASES.iter().zip(&n.slow_micros) {
+        line += &format!(
+            " {name}_ms={:.1}",
+            load(sum) as f64 / 1e3 / slow.max(1) as f64
+        );
+    }
+    eprintln!("{line}");
     Ok(Report {
         docs_acked: load(&n.docs_acked),
         rewrites_acked: load(&n.rewrites_acked),
