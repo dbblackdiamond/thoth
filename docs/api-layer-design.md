@@ -2,7 +2,7 @@
 
 Status: **draft 0.10**, 2026-11-19. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
-The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document plans its surface and its implementation. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it would add.
+The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document plans its surface and its implementation. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it added.
 
 ## 1. Goal and scope
 
@@ -687,7 +687,9 @@ Ideal states that v1 does not reach, recorded so they are not lost:
 - Vectors returned as base64, as a request option, for bulk export.
 - An exactly uniform random set across Shards of unequal size.
 
-## 19. Glossary additions this would make
+## 19. Glossary additions
+
+Added to `GLOSSARY.md` on 2026-11-19, under "Serving":
 
 - **Server**: the process that hosts one Engine and listens for clients. The glossary reserves **Engine** for the in-process host and lists "server", "node" and "instance" as words to avoid for it; the Server is a different thing, the process around it. "Node" stays unused until the clustering layer, where it will name a member of a cluster.
 - **Catalog**: the versioned record of which Collections exist, their ids, state, Shards and hash ranges, fields and Index definitions. Already referred to in code comments and the storage design.
