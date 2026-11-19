@@ -142,6 +142,9 @@ pub(crate) struct Caches {
     /// into free room only and released when GC drops the file or the Shard closes:
     /// `memory.ann_resident_bytes` (ADR-0011).
     pub resident_lists: Lru<(u64, String), crate::vector::ResidentLists>,
+    /// Whether a background thread is loading a lists file into `resident_lists`: one at a
+    /// time per Engine, its file charged to the pool while it reads ([`Lru::reserve`]).
+    pub resident_loading: std::sync::atomic::AtomicBool,
     /// Each visibility run file's put_seqs, keyed by `(cache tag, run id)`:
     /// `memory.query_bytes`, beside what filters, text cursors and vector searches [`Lru::hold`] while
     /// they run.
@@ -211,6 +214,7 @@ impl Caches {
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::AnnResident.name()),
             )
             .counted(Pool::AnnResident),
+            resident_loading: std::sync::atomic::AtomicBool::new(false),
             exclusions: Lru::new(
                 config.memory.query_bytes,
                 ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Query.name()),
@@ -704,6 +708,7 @@ fn read_block(
     let codec = match layout {
         Layout::Frames => {
             let n = frames_read_len(file, pack, offset, until)?;
+            crate::readers::count_pack_bytes(n);
             return read_frames(file, pack, offset, n);
         }
         Layout::Blocks(codec) => codec,
@@ -713,6 +718,7 @@ fn read_block(
     let block = BlockHeader::decode(&head).map_err(|e| corrupt(pack, offset, e))?;
     let mut stored = vec![0u8; block.compressed_len as usize];
     file.read_at(offset + BlockHeader::LEN as u64, &mut stored)?;
+    crate::readers::count_pack_bytes((BlockHeader::LEN + stored.len()) as u64);
     block
         .verify(&stored)
         .map_err(|e| corrupt(pack, offset, e))?;
@@ -800,6 +806,7 @@ fn table_frame(
     }
     let mut frame = vec![0u8; len as usize];
     pack.read_at(entry.offset + off, &mut frame)?;
+    crate::readers::count_pack_bytes(len);
     // `len u32 | len_crc u32 | crc u32 | tag u8 | seq u64` (F6).
     let ok = whole_frames(&frame) == Ok(frame.len())
         && frame.get(13..21) == Some(&seq.to_le_bytes()[..]);

@@ -194,6 +194,11 @@ impl IndexFile {
     /// [`Self::read`] into `buf`, resized to `len`.
     pub fn read_into(&self, offset: u64, len: u64, buf: &mut Vec<u8>) -> Result<(), SearchError> {
         buf.resize(len as usize, 0);
+        self.read_slice(offset, buf)
+    }
+
+    /// The bytes from `offset` into all of `buf`.
+    pub fn read_slice(&self, offset: u64, buf: &mut [u8]) -> Result<(), SearchError> {
         self.file
             .read_at(offset, buf)
             .map_err(|e| short(&self.path, e))

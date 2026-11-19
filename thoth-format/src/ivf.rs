@@ -4,20 +4,26 @@
 //! `origin_shard_id` is 0 and `first_seq` 0: a Codebook belongs to the Collection. The body is
 //! `field_id u16 | metric u8 | flags u8 | dims u32 | version u64 | nlist u32 |
 //! subquantizers u32 | centroids (nlist × dims f32) | codes | baselines?`, little-endian, where `codes` is
-//! the PQ centroids (`dims × 256` f32, [`Pq`]) when `subquantizers` (`m`) is 1 or more, and
+//! the PQ centroids (`dims × 16` f32, [`Pq`]) when `subquantizers` (`m`) is 1 or more, and
 //! the SQ8 parameters `sq_min (dims f32) | sq_step (dims f32)` when it is 0: the layout before
 //! PQ (thoth-ng-r46, ADR 0012), still read and still used while such a Codebook is installed.
 //! Metric 1 is squared L2, 2 inner product, 3 cosine ([`Metric`]). SQ8 maps `x` of dimension `d` to
 //! `clamp(round((x - sq_min[d]) / sq_step[d]), 0, 255)` (0 where the step is 0) and a code `c`
-//! back to `sq_min[d] + c × sq_step[d]`. A PQ code is `m` bytes ([`crate::pq`]). Flag bit 0
+//! back to `sq_min[d] + c × sq_step[d]`. A PQ code is `m` nibbles ([`crate::pq`]). Flag bit 0
 //! says `baselines` follow: `coarse f32 | code f32`, the mean squared L2 error of held-out
 //! training vectors to their list's centroid and to their decoded code, which builds compare
-//! new vectors' errors against (drift, ADR 0015). Other flag bits are reserved; a Codebook
-//! written before baselines existed has flags 0 and reads as it did.
+//! new vectors' errors against (drift, ADR 0015). Flag bit 1 (thoth-ng-o1qu.4, ADR 0012) says
+//! the PQ codes are 4-bit, 16 centroids per subspace: set exactly when `m` is 1 or more, so a
+//! Codebook of the 8-bit PQ before it (256 centroids) is refused, never misread. Other flag
+//! bits are reserved; a Codebook written before baselines existed has flags 0 and reads as it
+//! did.
 //!
 //! IVF lists: `FileHeader(PDSI) | list* | directory | footer`, the header naming the Segment's
-//! origin Shard and first Seq. List `i` is its entries, each a key then a code of
-//! `subquantizers` bytes (PQ) or, when that is 0, `dims` (SQ8). The key is the footer's
+//! origin Shard and first Seq. With SQ8 codes (`subquantizers` 0), list `i` is its entries,
+//! each a key then a code of `dims` bytes. With PQ, it is its `n` keys, then its codes in
+//! `⌈n / 32⌉` blocks of `16 × subquantizers` bytes ([`crate::pq::pack_block`], the last block
+//! padded with zero codes), so a probe scores 32 codes per table lookup pass ("fast scan",
+//! thoth-ng-o1qu.4). The key is the footer's
 //! [`EntryShape`]: `ordinal u32` for single (one entry per document), `ordinal u32 | row u16`
 //! for multi (one per row of a document's vectors), keys strictly increasing in a list.
 //! The directory is `(end u32 | crc32c u32)` per list: `end` counts the
@@ -35,11 +41,13 @@
 //! directory, and the directory ends with `presence_len u32 | presence_crc32c u32` (so under
 //! the footer CRC). A filtered search drops matches without a vector from those it never saw
 //! with it. Every writer sets it; a file written before has flags 0 and reads as it did, with
-//! no presence. Other flag bits are reserved.
+//! no presence. Flag bit 1 (thoth-ng-o1qu.4) says PQ codes are blocked: set exactly when
+//! `subquantizers` is 1 or more, so lists of 8-bit PQ codes entry by entry, written before
+//! it, are refused. Other flag bits are reserved.
 use crate::coarse::Coarse;
 use crate::codec::{check_crc, check_magic, Reader};
 use crate::limits::{MAX_IVF_LISTS, MAX_ROWSET_DOC_KEYS, MAX_VECTOR_DIMS, MAX_VECTOR_ROWS};
-use crate::pq::{adc, Pq, TableRow, Term, PQ_CENTROIDS};
+use crate::pq::{block_len, code_len, Lut, Pq, Term, PQ_BLOCK, PQ_CENTROIDS};
 use crate::projection::{behind_crc, read_bitmap};
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
@@ -174,14 +182,14 @@ enum Codes {
 }
 
 /// A query prepared for one Codebook's codes ([`Codebook::prepare`]): the query itself for
-/// SQ8, its ADC table for PQ.
+/// SQ8, its ADC table in bytes for PQ.
 #[derive(Debug, Clone)]
 pub struct PreparedQuery(Prepared);
 
 #[derive(Debug, Clone)]
 enum Prepared {
     Sq8(Vec<f32>),
-    Pq(Vec<TableRow>),
+    Pq(Lut),
 }
 
 const CODEBOOK_FIXED: usize = 2 + 1 + 1 + 4 + 8 + 4 + 4;
@@ -364,7 +372,7 @@ impl Codebook {
     pub fn code_len(&self) -> usize {
         match &self.codes {
             Codes::Sq8 { .. } => self.dims as usize,
-            Codes::Pq(pq) => pq.m(),
+            Codes::Pq(pq) => pq.code_len(),
         }
     }
 
@@ -434,31 +442,46 @@ impl Codebook {
     }
 
     /// A prepared query `q` (the definition's dims) made ready to score this Codebook's codes:
-    /// for PQ, its ADC table, built once per query (inner products for inner product and
-    /// cosine, squared L2 distances for L2).
+    /// for PQ, its ADC table in bytes ([`Lut`]), built once per query (inner products for
+    /// inner product and cosine, squared L2 distances for L2).
     pub fn prepare(&self, q: &[f32]) -> PreparedQuery {
         PreparedQuery(match &self.codes {
             Codes::Sq8 { .. } => Prepared::Sq8(q.to_vec()),
-            Codes::Pq(pq) => Prepared::Pq(pq.table(
+            Codes::Pq(pq) => Prepared::Pq(Lut::new(&pq.table(
                 q,
                 match self.metric {
                     Metric::L2 => Term::L2,
                     Metric::InnerProduct | Metric::Cosine => Term::Dot,
                 },
-            )),
+            ))),
         })
     }
 
     /// The metric's distance from the query `p` was prepared from (by this Codebook) to the
-    /// vector `code` stands for.
+    /// vector `code` stands for; for PQ within [`Lut`]'s rounding.
     pub fn prepared_distance(&self, p: &PreparedQuery, code: &[u8]) -> f32 {
         match (&p.0, self.metric) {
-            (Prepared::Pq(t), Metric::L2) => adc(t, code),
-            (Prepared::Pq(t), Metric::InnerProduct) => -adc(t, code) + 0.0,
-            (Prepared::Pq(t), Metric::Cosine) => 1.0 - adc(t, code),
+            (Prepared::Pq(t), Metric::L2) => t.sum(code),
+            (Prepared::Pq(t), Metric::InnerProduct) => -t.sum(code) + 0.0,
+            (Prepared::Pq(t), Metric::Cosine) => 1.0 - t.sum(code),
             (Prepared::Sq8(q), Metric::L2) => self.code_sum(q, code, |x, y| (x - y) * (x - y)),
             (Prepared::Sq8(q), Metric::InnerProduct) => -self.code_sum(q, code, |x, y| x * y) + 0.0,
             (Prepared::Sq8(q), Metric::Cosine) => 1.0 - self.code_sum(q, code, |x, y| x * y),
+        }
+    }
+
+    /// Appends [`Self::prepared_distance`] of each of `list`'s codes (lists built with this
+    /// Codebook) to `out`, in entry order: PQ blocks 32 codes at a time ([`Lut::scan`]).
+    pub fn list_distances(&self, p: &PreparedQuery, list: &IvfList<'_>, out: &mut Vec<f32>) {
+        let (Prepared::Pq(t), Some(blocks)) = (&p.0, list.blocks()) else {
+            return out.extend(list.sq8_codes().map(|c| self.prepared_distance(p, c)));
+        };
+        let at = out.len();
+        t.scan(blocks, list.len(), out);
+        match self.metric {
+            Metric::L2 => {}
+            Metric::InnerProduct => out[at..].iter_mut().for_each(|d| *d = -*d + 0.0),
+            Metric::Cosine => out[at..].iter_mut().for_each(|d| *d = 1.0 - *d),
         }
     }
 
@@ -513,7 +536,7 @@ impl Codebook {
         let mut out = Vec::with_capacity(CODEBOOK_FIXED + 4 * floats);
         out.extend_from_slice(&self.field_id.to_le_bytes());
         out.push(self.metric.id());
-        out.push(u8::from(self.baselines.is_some()));
+        out.push(u8::from(self.baselines.is_some()) | u8::from(self.pq().is_some()) << 1);
         out.extend_from_slice(&self.dims.to_le_bytes());
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.nlist().to_le_bytes());
@@ -554,13 +577,19 @@ impl Codebook {
             return malformed("unknown vector metric");
         };
         let flags = r.u8()?;
-        if flags & !1 != 0 {
+        if flags & !3 != 0 {
             return malformed("reserved Codebook bits set");
         }
         let dims = r.u32()?;
         let version = r.u64()?;
         let nlist = r.u32()?;
         let m = r.u32()?;
+        if (m > 0) != (flags & 2 == 2) {
+            return malformed(
+                "a Codebook of 8-bit PQ codes, from before thoth-ng-o1qu.4: delete the data \
+                 directory and reindex",
+            );
+        }
         if dims as usize > MAX_VECTOR_DIMS || nlist as usize > MAX_IVF_LISTS || m > dims {
             return malformed("Codebook dims, list count or subquantizers over the limit");
         }
@@ -700,13 +729,25 @@ const HEAD: usize = 36;
 impl IvfFooter {
     pub const LEN: usize = 44;
 
-    /// Bytes of one entry: key and code.
+    /// Bytes of one entry as [`IvfListsWriter::push`] takes it: key and code.
     pub fn entry_len(&self) -> usize {
         self.entry_shape.key_len()
             + match self.subquantizers {
                 0 => self.dims as usize,
-                m => m as usize,
+                m => code_len(m as usize),
             }
+    }
+
+    /// Bytes of a list of `n` entries in the file: its entries (SQ8), or its keys and blocks
+    /// of codes (PQ).
+    pub fn list_len(&self, n: u64) -> u64 {
+        match self.subquantizers {
+            0 => n * self.entry_len() as u64,
+            m => {
+                let blocks = n.div_ceil(PQ_BLOCK as u64) * block_len(m as usize) as u64;
+                n * self.entry_shape.key_len() as u64 + blocks
+            }
+        }
     }
 
     /// Bytes of the directory in front of the footer, the presence's length and CRC included.
@@ -740,7 +781,7 @@ impl IvfFooter {
         out.extend_from_slice(&self.subquantizers.to_le_bytes());
         out.extend_from_slice(&(self.dims as u16).to_le_bytes());
         out.push(self.entry_shape.id());
-        out.push(u8::from(self.presence));
+        out.push(u8::from(self.presence) | u8::from(self.subquantizers > 0) << 1);
         out.extend_from_slice(&self.codebook_version.to_le_bytes());
         out.extend_from_slice(&self.codebook_crc.to_le_bytes());
         out.extend_from_slice(&self.nlist.to_le_bytes());
@@ -760,8 +801,14 @@ impl IvfFooter {
             return malformed("unknown IVF entry shape");
         };
         let flags = r.u8()?;
-        if flags & !1 != 0 {
+        if flags & !3 != 0 {
             return malformed("reserved IVF footer bits set");
+        }
+        if (subquantizers > 0) != (flags & 2 == 2) {
+            return malformed(
+                "IVF lists of 8-bit PQ codes, from before thoth-ng-o1qu.4: delete the data \
+                 directory and reindex",
+            );
         }
         let codebook_version = r.u64()?;
         let codebook_crc = r.u32()?;
@@ -795,6 +842,9 @@ pub struct IvfDirectory {
     pub footer: IvfFooter,
     ends: Vec<u32>,
     crcs: Vec<u32>,
+    /// Each list's first byte after the header, then the lists' end: list `i` is
+    /// `starts[i]..starts[i + 1]`.
+    starts: Vec<u64>,
     /// The presence's `(length, CRC)`, if the file records it.
     presence: Option<(u32, u32)>,
     /// The presence itself, decoded by [`Self::decode_file`] only.
@@ -805,25 +855,74 @@ pub struct IvfDirectory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IvfList<'a> {
     bytes: &'a [u8],
-    entry_len: usize,
+    n: usize,
     shape: EntryShape,
+    /// PQ subspaces; 0 for SQ8 entries.
+    m: usize,
+    entry_len: usize,
 }
 
 impl<'a> IvfList<'a> {
+    fn of(footer: &IvfFooter, bytes: &'a [u8], n: usize) -> Self {
+        Self {
+            bytes,
+            n,
+            shape: footer.entry_shape,
+            m: footer.subquantizers as usize,
+            entry_len: footer.entry_len(),
+        }
+    }
+
     pub fn len(&self) -> usize {
-        self.bytes.len() / self.entry_len
+        self.n
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.n == 0
     }
 
-    /// `(ordinal, row, code)` in `(ordinal, row)` order; row 0 in a single-entry list.
-    pub fn entries(&self) -> impl Iterator<Item = (u32, u16, &'a [u8])> + 'a {
-        let (shape, at) = (self.shape, self.shape.key_len());
-        self.bytes.chunks_exact(self.entry_len).map(move |e| {
-            let (ordinal, row) = shape.key(e);
-            (ordinal, row, &e[at..])
+    /// `(ordinal, row)` of each entry, in that order; row 0 in a single-entry list.
+    pub fn keys(&self) -> impl Iterator<Item = (u32, u16)> + 'a {
+        let shape = self.shape;
+        let step = if self.m == 0 {
+            self.entry_len
+        } else {
+            shape.key_len()
+        };
+        self.bytes[..self.n * step]
+            .chunks_exact(step)
+            .map(move |e| shape.key(e))
+    }
+
+    /// A PQ list's blocks of codes ([`crate::pq::pack_block`]); `None` for SQ8.
+    pub fn blocks(&self) -> Option<&'a [u8]> {
+        (self.m > 0).then(|| &self.bytes[self.n * self.shape.key_len()..])
+    }
+
+    /// An SQ8 list's codes, in entry order; none for PQ.
+    fn sq8_codes(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
+        let at = self.shape.key_len();
+        let sq8: &'a [u8] = if self.m == 0 { self.bytes } else { &[] };
+        sq8.chunks_exact(self.entry_len).map(move |e| &e[at..])
+    }
+
+    /// `(ordinal, row, code)` in `(ordinal, row)` order, each code as
+    /// [`IvfListsWriter::push`] takes it; row 0 in a single-entry list.
+    pub fn entries(&self) -> impl Iterator<Item = (u32, u16, Vec<u8>)> + 'a {
+        let list = *self;
+        let len = list.entry_len - list.shape.key_len();
+        self.keys().enumerate().map(move |(i, (o, r))| {
+            let mut code = Vec::with_capacity(len);
+            match list.blocks() {
+                Some(b) => {
+                    let block = &b[i / PQ_BLOCK * block_len(list.m)..];
+                    crate::pq::unpack_code(list.m, block, i % PQ_BLOCK, &mut code);
+                }
+                None => code.extend_from_slice(
+                    &list.bytes[i * list.entry_len + list.shape.key_len()..][..len],
+                ),
+            }
+            (o, r, code)
         })
     }
 }
@@ -875,11 +974,17 @@ impl IvfDirectory {
         if prev != footer.entry_count {
             return malformed("IVF list ends disagree with the entry count");
         }
-        let expected = u64::from(footer.entry_count)
-            .checked_mul(footer.entry_len() as u64)
-            .and_then(|n| n.checked_add((FileHeader::LEN + needed) as u64))
-            .and_then(|n| n.checked_add(u64::from(presence.map_or(0, |p| p.0))));
-        if expected != Some(file_len) {
+        // At most 2^32 entries of at most 16 KiB of code each: no overflow.
+        let mut starts = Vec::with_capacity(ends.len() + 1);
+        starts.push(0);
+        for (i, &end) in ends.iter().enumerate() {
+            let n = end - if i == 0 { 0 } else { ends[i - 1] };
+            starts.push(starts[i] + footer.list_len(u64::from(n)));
+        }
+        let expected = starts[ends.len()]
+            + (FileHeader::LEN + needed) as u64
+            + u64::from(presence.map_or(0, |p| p.0));
+        if expected != file_len {
             return malformed("IVF file length disagrees with its directory");
         }
         Ok(Self {
@@ -887,6 +992,7 @@ impl IvfDirectory {
             footer,
             ends,
             crcs,
+            starts,
             presence,
             present: None,
         })
@@ -896,7 +1002,7 @@ impl IvfDirectory {
     /// the last list.
     pub fn presence_span(&self) -> Option<(u64, usize)> {
         let (len, _) = self.presence?;
-        let lists = u64::from(self.footer.entry_count) * self.footer.entry_len() as u64;
+        let lists = self.starts[self.ends.len()];
         Some((FileHeader::LEN as u64 + lists, len as usize))
     }
 
@@ -926,10 +1032,8 @@ impl IvfDirectory {
     /// Byte offset and length of list `list` in the file.
     pub fn list_span(&self, list: u32) -> (u64, usize) {
         let i = list as usize;
-        let start = if i == 0 { 0 } else { self.ends[i - 1] };
-        let len = (self.ends[i] - start) as usize * self.footer.entry_len();
-        let offset = FileHeader::LEN as u64 + u64::from(start) * self.footer.entry_len() as u64;
-        (offset, len)
+        let len = (self.starts[i + 1] - self.starts[i]) as usize;
+        (FileHeader::LEN as u64 + self.starts[i], len)
     }
 
     /// List `list`'s CRC, for a reader that checks the list piece by piece.
@@ -937,20 +1041,23 @@ impl IvfDirectory {
         self.crcs[list as usize]
     }
 
-    /// Heap the directory owns: each list's end and CRC.
+    /// Heap the directory owns: each list's end, CRC and start.
     pub fn heap_bytes(&self) -> usize {
-        4 * (self.ends.capacity() + self.crcs.capacity())
+        4 * (self.ends.capacity() + self.crcs.capacity()) + 8 * self.starts.capacity()
+    }
+
+    /// Entries of list `list`.
+    fn count(&self, list: u32) -> usize {
+        let i = list as usize;
+        (self.ends[i] - if i == 0 { 0 } else { self.ends[i - 1] }) as usize
     }
 
     /// List `list`'s entries from `file`, a whole file [`Self::decode_file`] verified: no CRC
     /// or key check again, for lists kept resident after that verification.
     pub fn verified_list<'a>(&self, list: u32, file: &'a [u8]) -> IvfList<'a> {
         let (offset, len) = self.list_span(list);
-        IvfList {
-            bytes: &file[offset as usize..offset as usize + len],
-            entry_len: self.footer.entry_len(),
-            shape: self.footer.entry_shape,
-        }
+        let bytes = &file[offset as usize..offset as usize + len];
+        IvfList::of(&self.footer, bytes, self.count(list))
     }
 
     /// Checks list `list`'s bytes, read from [`Self::list_span`].
@@ -966,12 +1073,8 @@ impl IvfDirectory {
             });
         }
         check_crc(bytes, self.crcs[list as usize])?;
-        let l = IvfList {
-            bytes,
-            entry_len: self.footer.entry_len(),
-            shape: self.footer.entry_shape,
-        };
-        check_increasing(l.entries().map(|(o, r, _)| (o, r)))?;
+        let l = IvfList::of(&self.footer, bytes, self.count(list));
+        check_increasing(l.keys())?;
         Ok(l)
     }
 
@@ -1002,7 +1105,7 @@ impl IvfDirectory {
             let (offset, len) = d.list_span(list);
             let l = d.decode_list(list, &buf[offset as usize..offset as usize + len])?;
             if d.presence.is_some() {
-                union.extend(l.entries().map(|(o, _, _)| o));
+                union.extend(l.keys().map(|(o, _)| o));
             }
         }
         if let Some((offset, len)) = d.presence_span() {
@@ -1032,7 +1135,8 @@ fn check_increasing(keys: impl Iterator<Item = (u32, u16)>) -> Result<(), Format
 }
 
 /// Streams an IVF lists file: the header, then each list's entries in list order (a list may
-/// arrive in several pieces), then the directory and footer.
+/// arrive in several pieces), then the directory and footer. PQ lists are held whole until
+/// the next list starts, since their keys go before their blocks of codes.
 #[derive(Debug)]
 pub struct IvfListsWriter {
     header: FileHeader,
@@ -1043,6 +1147,8 @@ pub struct IvfListsWriter {
     list: u32,
     crc: u32,
     last: Option<(u32, u16)>,
+    /// The PQ list being written: its entries as pushed.
+    held: Vec<u8>,
     /// The ordinals pushed so far: the file's presence.
     present: RoaringBitmap,
 }
@@ -1083,6 +1189,7 @@ impl IvfListsWriter {
             list: 0,
             crc: 0,
             last: None,
+            held: Vec::new(),
             present: RoaringBitmap::new(),
         })
     }
@@ -1091,7 +1198,29 @@ impl IvfListsWriter {
         self.header.encode(FileKind::IvfLists)
     }
 
-    fn close_lists_before(&mut self, list: u32) {
+    /// Appends the held PQ list to `out`, keys then blocks, and takes its CRC.
+    fn write_held(&mut self, out: &mut Vec<u8>) {
+        let (m, key) = (
+            self.footer.subquantizers as usize,
+            self.footer.entry_shape.key_len(),
+        );
+        let entry_len = self.footer.entry_len();
+        let at = out.len();
+        out.extend(self.held.chunks_exact(entry_len).flat_map(|e| &e[..key]));
+        let mut codes = Vec::with_capacity(PQ_BLOCK * code_len(m));
+        for block in self.held.chunks(PQ_BLOCK * entry_len) {
+            codes.clear();
+            codes.extend(block.chunks_exact(entry_len).flat_map(|e| &e[key..]));
+            crate::pq::pack_block(m, &codes, out);
+        }
+        self.crc = crc32c::crc32c(&out[at..]);
+        self.held.clear();
+    }
+
+    fn close_lists_before(&mut self, list: u32, out: &mut Vec<u8>) {
+        if self.list < list && !self.held.is_empty() {
+            self.write_held(out);
+        }
         while self.list < list {
             self.ends.push(self.footer.entry_count);
             self.crcs.push(self.crc);
@@ -1127,27 +1256,33 @@ impl IvfListsWriter {
             last.into_iter()
                 .chain(entries.chunks_exact(entry_len).map(|e| shape.key(e))),
         )?;
-        self.close_lists_before(list);
-        self.crc = crc32c::crc32c_append(self.crc, entries);
+        self.close_lists_before(list, out);
         if n > 0 {
             self.last = Some(shape.key(&entries[entries.len() - entry_len..]));
         }
         self.footer.entry_count = count as u32;
         (self.present).extend(entries.chunks_exact(entry_len).map(|e| shape.key(e).0));
-        out.extend_from_slice(entries);
+        if self.footer.subquantizers > 0 {
+            self.held.extend_from_slice(entries);
+        } else {
+            self.crc = crc32c::crc32c_append(self.crc, entries);
+            out.extend_from_slice(entries);
+        }
         Ok(())
     }
 
-    /// The presence, directory and footer, closing every list not yet closed.
+    /// The held PQ list, the presence, directory and footer, closing every list not yet
+    /// closed.
     pub fn finish(mut self) -> Vec<u8> {
-        self.close_lists_before(self.footer.nlist);
         let mut out = Vec::with_capacity(
             self.present.serialized_size() + self.footer.directory_len() + IvfFooter::LEN,
         );
+        self.close_lists_before(self.footer.nlist, &mut out);
+        let start = out.len();
         self.present
             .serialize_into(&mut out)
             .expect("writing to a Vec cannot fail");
-        let (len, crc) = (out.len() as u32, crc32c::crc32c(&out));
+        let (len, crc) = ((out.len() - start) as u32, crc32c::crc32c(&out[start..]));
         let at = out.len();
         for (end, crc) in self.ends.iter().zip(&self.crcs) {
             out.extend_from_slice(&end.to_le_bytes());

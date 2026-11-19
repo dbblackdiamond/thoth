@@ -46,7 +46,8 @@ cd "$(dirname "$0")/../.." || exit 1
 repo=$(pwd)
 
 config=${CONFIG:-thoth-bench/config/default.yaml}
-workload=
+# WORKLOAD=path adds a workload to $CONFIG without a PROFILE (a profile's workload on a smaller host).
+workload=${WORKLOAD:-}
 if [ -n "$profile" ]; then
   config=thoth-bench/config/droplet-32g-$profile.yaml
   workload=thoth-bench/config/soak-$([ "$profile" = balanced ] && echo balanced || echo "$profile-heavy").yaml

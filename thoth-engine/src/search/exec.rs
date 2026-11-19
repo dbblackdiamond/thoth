@@ -1,21 +1,26 @@
 //! Query execution over the Segments of one pinned manifest: filters to per-Segment ordinal
-//! bitmaps, then the BM25 clause by MaxScore over the terms' impact tiers (ADR-0014), Segment
-//! by Segment in DocKey order into one top-k heap.
+//! bitmaps, then the BM25 clause by MaxScore over the terms' impact tiers (ADR-0014), its
+//! Segments and ordinal ranges of the large ones on this thread and the free rerank readers,
+//! into one top-k heap.
 use super::build::{EQUALITY_FILE, NUMERIC_FILE, TEXT_FILE};
 use super::read::{self, corrupt, Expected, IndexFile};
 use super::{
     equality_key, Definition, Filter, FilterValue, Freshness, Hit, IndexKind, Query, Rescore,
-    Results, ScoreKind, SearchError, Searcher, TextQuery,
+    Results, ScoreKind, SearchError, SearchTimings, Searcher, TextQuery,
 };
 use crate::derived::{DerivedError, RowsetReader};
 use crate::log::cache::{allocated, HoldKind};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
+use crate::vector::VectorWork;
 use roaring::RoaringBitmap;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::ops::Bound;
-use std::sync::Arc;
+use std::ops::{Bound, Range};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
     block_count, block_postings, decode_bitmap, decode_numeric_block, decode_postings_block_into,
@@ -28,6 +33,13 @@ const DONE: u32 = u32::MAX;
 /// Tier and block bounds are inflated by this factor so float rounding never prunes a document
 /// whose exact score reaches the threshold.
 const BOUND_SLACK: f64 = 1.0 + 1e-9;
+/// The threshold the text clause's shares prune against sits this far (relative) below the
+/// heap's worst score, so that no bound's rounding prunes a document tying it: shares offer out
+/// of DocKey order, and a tie with a lower DocKey enters.
+const TIE_SLACK: f64 = 1e-12;
+/// Ordinals a share of the text clause scores at least: Segments larger than the clause's
+/// ordinals over the shares are split into ranges of about that many.
+const MIN_RANGE: u64 = 4096;
 /// Ordinals [`maxscore`] scores the essential lists over at a time, at most (a multiple of 64)
 /// and at first after each change of the essential lists, doubling from there.
 const WINDOW: u32 = 4096;
@@ -85,7 +97,12 @@ impl Searcher {
         partial: bool,
     ) -> Result<Results, SearchError> {
         let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
+        let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
         let _turn = view.turn();
+        let mut timings = SearchTimings {
+            turn_wait: started.elapsed(),
+            ..SearchTimings::default()
+        };
         let m = view.manifest();
         let defs = self.check(m, query, partial)?;
         if !view.is_of(&shared.manifests) {
@@ -111,6 +128,7 @@ impl Searcher {
         // there is, unless Segments were skipped.
         let mut incomplete = false;
         if query.top_k > 0 {
+            let filtering = Instant::now();
             let segments = self.segments(m)?;
             incomplete = segments.iter().any(|s| !defs.covered(s.info));
             // `memory.query_bytes` (P6): each Segment's matches, kept until the query ends.
@@ -130,41 +148,66 @@ impl Searcher {
                 ),
                 None => None,
             };
-            let mut top = TopK::new(window);
+            let filters = filters.as_deref();
+            timings.filter = filtering.elapsed();
+            let text = |t: &TextQuery| {
+                let top = SharedTop::new(window);
+                let (work, cost) =
+                    cost(|| self.text(view, &segments, t, filters, prune, &top, &defs));
+                work.map(|w| (top.into_hits(), w, cost))
+            };
+            let vector = |v: &super::VectorQuery| {
+                let mut work = VectorWork::default();
+                let expansion = self.config.vector_candidate_expansion;
+                let (found, cost) =
+                    cost(|| nearest(view, v, filters, window, expansion, &mut work));
+                found.map(|f| (f, work, cost))
+            };
             hits = match (&query.text, &query.vector) {
                 (Some(t), None) => {
-                    self.text(
-                        view,
-                        &segments,
-                        t,
-                        filters.as_deref(),
-                        prune,
-                        &mut top,
-                        &defs,
-                    )?;
-                    top.into_hits()
+                    let (hits, work, cost) = text(t)?;
+                    record_text(&work, cost);
+                    timings.text = cost.wall;
+                    hits
                 }
                 (None, None) => {
-                    filter_only(view, &segments, filters.as_deref(), &mut top)?;
+                    let mut top = TopK::new(window);
+                    filter_only(view, &segments, filters, &mut top)?;
                     top.into_hits()
                 }
-                (text, Some(v)) => {
+                (t, Some(v)) => {
+                    let (texts, found) = match t {
+                        None => (None, vector(v)),
+                        // The two clauses at once, on this thread and a rerank reader if one
+                        // is free (else one after the other here), under this search's one
+                        // turn. The vector clause first, so this thread mostly keeps it and the
+                        // reader fan-out it starts.
+                        Some(t) => {
+                            let outs = view.readers().map(vec![false, true], |&is_text| {
+                                crate::cores::in_turn(|| match is_text {
+                                    true => (Some(text(t)), None),
+                                    false => (None, Some(vector(v))),
+                                })
+                            });
+                            let (mut texts, mut found) = (None, None);
+                            for (t, v) in outs {
+                                (texts, found) = (texts.or(t), found.or(v));
+                            }
+                            (texts, found.expect("the vector clause ran"))
+                        }
+                    };
                     // Each clause ranks its own window through the same view; RRF fuses them.
+                    // A failed text clause fails the search first, as when it ran first.
                     let mut lists = Vec::with_capacity(2);
-                    if let Some(t) = text {
-                        self.text(
-                            view,
-                            &segments,
-                            t,
-                            filters.as_deref(),
-                            prune,
-                            &mut top,
-                            &defs,
-                        )?;
-                        lists.push(top.into_hits().into_iter().map(|h| h.doc_key).collect());
+                    if let Some(texts) = texts {
+                        let (hits, work, cost) = texts?;
+                        record_text(&work, cost);
+                        timings.text = cost.wall;
+                        lists.push(hits.into_iter().map(|h| h.doc_key).collect());
                     }
-                    let expansion = self.config.vector_candidate_expansion;
-                    let found = nearest(view, v, filters.as_deref(), window, expansion)?;
+                    let (found, work, cost) = found?;
+                    record_vector(&work, cost);
+                    timings.vector = cost.wall;
                     incomplete |= found.incomplete;
                     lists.push(found.hits.into_iter().map(|(key, _)| key).collect());
                     let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
@@ -183,10 +226,15 @@ impl Searcher {
             hits = rescore(view, r, hits)?;
         }
         hits.truncate(query.top_k);
+        timings.total = started.elapsed();
+        let excluding = crate::readers::exclusion_ns().saturating_sub(excluding);
+        timings.exclusion_runs = Duration::from_nanos(excluding);
+        metrics::counter!(super::metric_names::EXCLUSION_RUN_MICROS).increment(excluding / 1000);
         Ok(Results {
             hits,
             freshness,
             incomplete,
+            timings,
         })
     }
 
@@ -342,7 +390,8 @@ impl Searcher {
                 })
             })
             .collect::<Result<Vec<_>, SearchError>>()?;
-        // Ties rank by DocKey only because Segments come in DocKey order (B4).
+        // A filter alone takes the first matches in DocKey order only because Segments come in
+        // DocKey order (B4).
         if cfg!(debug_assertions) {
             let mut last = None;
             for c in segments.iter().filter(|c| c.len > 0) {
@@ -588,9 +637,9 @@ impl Searcher {
         q: &TextQuery,
         filters: Option<&[RoaringBitmap]>,
         prune: bool,
-        top: &mut TopK,
+        top: &SharedTop,
         defs: &Defs,
-    ) -> Result<(), SearchError> {
+    ) -> Result<TextWork, SearchError> {
         // One clause per distinct (field, term), weighted by the term's count in the query.
         let mut fields = Vec::with_capacity(q.fields.len());
         let mut clauses: Vec<(usize, String, u32)> = Vec::new();
@@ -610,7 +659,7 @@ impl Searcher {
             fields.push((def, fb.boost));
         }
         if clauses.is_empty() {
-            return Ok(());
+            return Ok(TextWork::default());
         }
         // Pass 1: every Segment's files and term entries, summed into collection statistics.
         let (mut docs, mut lens) = (vec![0u64; fields.len()], vec![0u64; fields.len()]);
@@ -659,61 +708,187 @@ impl Searcher {
                 fields[*fi].1 * f64::from(*qtf) * idf
             })
             .collect();
-        // Pass 2: MaxScore Segment by Segment, in DocKey order, into one heap.
-        let (mut blocks, mut decoded, mut scored) = (0u64, 0u64, 0u64);
+        // Pass 2: MaxScore over the Segments, the large ones split into ordinal ranges, dealt
+        // to this thread and the free rerank readers, largest first, all into `top` and pruning
+        // against its threshold.
+        let shares = view.readers().threads() as u64 + 1;
+        let total: u64 = segments
+            .iter()
+            .zip(&opened)
+            .filter(|(_, o)| o.is_some())
+            .map(|(s, _)| s.len)
+            .sum();
+        let span = total.div_ceil(shares).max(MIN_RANGE);
+        let mut items: Vec<(usize, Range<u32>)> = Vec::new();
         for (si, (seg, opened)) in segments.iter().zip(&opened).enumerate() {
-            let Some((files, entries)) = opened else {
-                continue;
-            };
-            // `memory.query_bytes` (P6): the cursors' skip tables, read whole, and one term's
-            // tail as it decodes.
-            let (mut skips, mut tail) = (0, 0);
-            for (c, e) in entries.iter().enumerate() {
-                if let Some(e) = e {
-                    let block_size = files[clauses[c].0].footer().block_size;
-                    let (held, read) = skip_bytes(e, block_size);
-                    (skips, tail) = (skips + held, tail.max(read));
+            if opened.is_some() && seg.len > 0 {
+                let step = seg.len.div_ceil(seg.len.div_ceil(span));
+                for lo in (0..seg.len).step_by(step as usize) {
+                    items.push((si, lo as u32..(lo + step).min(seg.len) as u32));
                 }
-            }
-            let _held = self
-                .caches
-                .exclusions
-                .hold(HoldKind::SkipTables, skips + tail);
-            let mut cursors = Vec::new();
-            for (c, e) in entries.iter().enumerate() {
-                if let Some(e) = e {
-                    let fi = clauses[c].0;
-                    for tier in tiers(&files[fi], e, seg.len)? {
-                        let (w, b) = (weights[c], bm25[fi]);
-                        let file = &files[fi];
-                        cursors.push(Cursor::new(file, c, e.offset, tier, w, b, &norms[fi]));
-                    }
-                }
-            }
-            let filter = filters.map(|f| &f[si]);
-            let n = clauses.len();
-            scored += maxscore(&mut cursors, n, filter, prune, top, |o, score, top| {
-                let key = seg.rowset.doc_key(o)?;
-                if view.is_current(key)? {
-                    top.push(Hit {
-                        doc_key: key,
-                        score,
-                        kind: ScoreKind::Bm25,
-                    });
-                }
-                Ok(())
-            })?;
-            for c in &cursors {
-                blocks += c.skips.len() as u64;
-                decoded += c.decoded;
             }
         }
-        use super::metric_names::{TEXT_BLOCKS, TEXT_BLOCKS_DECODED, TEXT_DOCS_SCORED};
-        metrics::counter!(TEXT_BLOCKS).increment(blocks);
-        metrics::counter!(TEXT_BLOCKS_DECODED).increment(decoded);
-        metrics::counter!(TEXT_DOCS_SCORED).increment(scored);
-        Ok(())
+        items.sort_by_key(|(_, r)| std::cmp::Reverse(r.len()));
+        // Each Segment's skip tables, decoded by the first of its ranges to need them while
+        // the others wait, shared by all, and dropped with the last: the ranges left, and the
+        // tables with their `memory.query_bytes` hold (thoth-ng-o1qu.5).
+        let mut left = vec![0usize; segments.len()];
+        for (si, _) in &items {
+            left[*si] += 1;
+        }
+        let shared: Vec<Mutex<(usize, Option<Arc<_>>)>> =
+            left.into_iter().map(|n| Mutex::new((n, None))).collect();
+        let outs = view.readers().map(items, |(si, range)| {
+            let (seg, Some((files, entries))) = (&segments[*si], &opened[*si]) else {
+                unreachable!("only opened Segments are dealt");
+            };
+            let lock = || shared[*si].lock().unwrap_or_else(PoisonError::into_inner);
+            let tables = {
+                let mut slot = lock();
+                match &slot.1 {
+                    Some(t) => Arc::clone(t),
+                    None => {
+                        let scoring = (&weights[..], &bm25[..]);
+                        let t = self.skip_tables(seg, files, entries, &clauses, scoring)?;
+                        let t = Arc::new(t);
+                        slot.1 = Some(Arc::clone(&t));
+                        t
+                    }
+                }
+            };
+            let filter = filters.map(|f| &f[*si]);
+            let n = clauses.len();
+            let range = range.clone();
+            let mut cursors: Vec<Cursor<'_>> = (tables.0.iter())
+                .map(|t| {
+                    let fi = clauses[t.clause].0;
+                    Cursor::new(&files[fi], t, bm25[fi], &norms[fi], range.start)
+                })
+                .collect();
+            // A Segment's blocks count once, in its first range.
+            let first = range.start == 0;
+            let scored = maxscore(&mut cursors, n, filter, prune, range, top, |o, score| {
+                let key = seg.rowset.doc_key(o)?;
+                let hit = Hit {
+                    doc_key: key,
+                    score,
+                    kind: ScoreKind::Bm25,
+                };
+                top.offer(hit, || Ok(view.is_current(key)?))
+            })?;
+            let mut work = TextWork {
+                scored,
+                ..TextWork::default()
+            };
+            for c in &cursors {
+                work.blocks += if first { c.skips.len() as u64 } else { 0 };
+                work.decoded += c.decoded;
+            }
+            let mut slot = lock();
+            slot.0 -= 1;
+            if slot.0 == 0 {
+                slot.1 = None;
+            }
+            Ok::<_, SearchError>(work)
+        });
+        let mut work = TextWork::default();
+        for out in outs {
+            let w = out?;
+            work.blocks += w.blocks;
+            work.decoded += w.decoded;
+            work.scored += w.scored;
+        }
+        Ok(work)
     }
+
+    /// One Segment's skip tables for a text clause: every tier of each clause's term in
+    /// `entries`, its bounds by `scoring` (each clause's weight, each field's BM25), and their
+    /// `memory.query_bytes` hold (P6), charged with one term's tail as it decodes.
+    fn skip_tables(
+        &self,
+        seg: &SegmentCtx<'_>,
+        files: &[IndexFile],
+        entries: &[Option<TermEntry>],
+        clauses: &[(usize, String, u32)],
+        (weights, bm25): (&[f64], &[Bm25]),
+    ) -> Result<(Vec<TierTable>, impl Sized + '_), SearchError> {
+        let (mut skips, mut tail) = (0, 0);
+        for (c, e) in entries.iter().enumerate() {
+            if let Some(e) = e {
+                let block_size = files[clauses[c].0].footer().block_size;
+                let (held, read) = skip_bytes(e, block_size);
+                (skips, tail) = (skips + held, tail.max(read));
+            }
+        }
+        let held = self.caches.exclusions.hold(HoldKind::SkipTables, skips);
+        let _tail = self.caches.exclusions.hold(HoldKind::SkipTables, tail);
+        let mut tables = Vec::new();
+        for (c, e) in entries.iter().enumerate() {
+            if let Some(e) = e {
+                let fi = clauses[c].0;
+                for tier in tiers(&files[fi], e, seg.len)? {
+                    tables.push(TierTable::new(c, e.offset, tier, weights[c], bm25[fi]));
+                }
+            }
+        }
+        Ok((tables, held))
+    }
+}
+
+/// What one BM25 clause read and scored.
+#[derive(Default)]
+struct TextWork {
+    blocks: u64,
+    decoded: u64,
+    scored: u64,
+}
+
+/// A clause's wall time and CPU time ([`crate::readers::cpu_ns`]: its thread's and that of the
+/// readers that helped it).
+#[derive(Clone, Copy)]
+struct Cost {
+    wall: Duration,
+    cpu_ns: u64,
+}
+
+fn cost<R>(f: impl FnOnce() -> R) -> (R, Cost) {
+    let (wall, cpu) = (Instant::now(), crate::readers::cpu_ns());
+    let r = f();
+    let cpu_ns = crate::readers::cpu_ns().saturating_sub(cpu);
+    let wall = wall.elapsed();
+    (r, Cost { wall, cpu_ns })
+}
+
+/// Counts one run of `clause` and its cost, on this thread's recorder: the searching thread's,
+/// wherever the clause ran.
+fn record_clause(clause: &'static str, cost: Cost) {
+    use super::metric_names::{CLAUSES, CLAUSE_CPU_MICROS, CLAUSE_WALL_MICROS};
+    metrics::counter!(CLAUSES, "clause" => clause).increment(1);
+    let wall = cost.wall.as_micros() as u64;
+    metrics::counter!(CLAUSE_WALL_MICROS, "clause" => clause).increment(wall);
+    metrics::counter!(CLAUSE_CPU_MICROS, "clause" => clause).increment(cost.cpu_ns / 1000);
+}
+
+fn record_text(w: &TextWork, cost: Cost) {
+    use super::metric_names::{TEXT_BLOCKS, TEXT_BLOCKS_DECODED, TEXT_DOCS_SCORED};
+    record_clause("text", cost);
+    metrics::counter!(TEXT_BLOCKS).increment(w.blocks);
+    metrics::counter!(TEXT_BLOCKS_DECODED).increment(w.decoded);
+    metrics::counter!(TEXT_DOCS_SCORED).increment(w.scored);
+}
+
+fn record_vector(w: &VectorWork, cost: Cost) {
+    use super::metric_names::{
+        VECTOR_CODES_SCORED, VECTOR_LISTS_PROBED, VECTOR_RERANK_BYTES, VECTOR_RERANK_CANDIDATES,
+        VECTOR_SHARES,
+    };
+    record_clause("vector", cost);
+    metrics::counter!(VECTOR_LISTS_PROBED).increment(w.lists_probed);
+    metrics::counter!(VECTOR_CODES_SCORED).increment(w.codes_scored);
+    metrics::counter!(VECTOR_RERANK_CANDIDATES).increment(w.rerank_candidates);
+    metrics::counter!(VECTOR_RERANK_BYTES).increment(w.rerank_bytes);
+    metrics::counter!(VECTOR_SHARES, "by" => "caller").increment(w.caller_shares);
+    metrics::counter!(VECTOR_SHARES, "by" => "reader").increment(w.reader_shares);
 }
 
 /// A Range's bounds; an equality's are an inclusive point.
@@ -791,11 +966,10 @@ fn nearest(
     filters: Option<&[RoaringBitmap]>,
     k: usize,
     expansion: u32,
+    work: &mut VectorWork,
 ) -> Result<crate::vector::VectorHits, SearchError> {
-    Ok(match filters {
-        Some(f) => v.index.search_filtered(view, &v.vector, k, f, expansion)?,
-        None => v.index.search(view, &v.vector, k)?,
-    })
+    let filter = filters.map(|f| (f, expansion));
+    Ok(v.index.search_counted(view, &v.vector, k, filter, work)?)
 }
 
 /// The rescore stage: the fused candidates rescored, best first. MaxSim reads each
@@ -865,8 +1039,7 @@ impl Ord for Worst {
     }
 }
 
-/// The best `k` hits. Documents arrive in DocKey order, so a later one tying the worst score
-/// ranks below it and is never wanted.
+/// The best `k` hits: highest score first, then lowest DocKey.
 pub(super) struct TopK {
     k: usize,
     heap: BinaryHeap<Worst>,
@@ -892,8 +1065,15 @@ impl TopK {
         }
     }
 
-    fn wants(&self, score: f64) -> bool {
-        !self.full() || score > self.threshold()
+    /// Whether `hit` ranks above the worst, in whatever order hits arrive.
+    fn admits(&self, hit: &Hit) -> bool {
+        match self.heap.peek() {
+            Some(w) if self.full() => match hit.score.total_cmp(&w.0.score) {
+                Ordering::Equal => hit.doc_key < w.0.doc_key,
+                o => o == Ordering::Greater,
+            },
+            _ => !self.full(),
+        }
     }
 
     fn push(&mut self, hit: Hit) {
@@ -909,6 +1089,62 @@ impl TopK {
             .into_iter()
             .map(|w| w.0)
             .collect()
+    }
+}
+
+/// The text clause's best `k` hits, shared by the shares scoring it, with its threshold read
+/// without the lock (as the vector probe's `Merged`). Shares offer out of DocKey order, so a hit
+/// tying the worst enters if its DocKey is lower ([`TopK::admits`]).
+pub(super) struct SharedTop {
+    heap: Mutex<TopK>,
+    floor: AtomicU64,
+}
+
+impl SharedTop {
+    fn new(k: usize) -> Self {
+        Self {
+            heap: Mutex::new(TopK::new(k)),
+            floor: AtomicU64::new(f64::NEG_INFINITY.to_bits()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TopK> {
+        self.heap.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Scores at or below it cannot enter: the heap's worst once full, less [`TIE_SLACK`].
+    /// Relaxed: a stale one is only lower, and nothing else is read through it.
+    fn floor(&self) -> f64 {
+        f64::from_bits(self.floor.load(Relaxed))
+    }
+
+    /// Offers `hit` through `live`, the liveness check, which runs without the lock.
+    fn offer(
+        &self,
+        hit: Hit,
+        live: impl FnOnce() -> Result<bool, SearchError>,
+    ) -> Result<(), SearchError> {
+        if !self.lock().admits(&hit) || !live()? {
+            return Ok(());
+        }
+        let mut top = self.lock();
+        if top.admits(&hit) {
+            top.push(hit);
+            if top.full() {
+                // Under the lock, so stores follow the heap: its worst only ever rises.
+                let worst = top.threshold();
+                let floor = worst - worst.abs() * TIE_SLACK;
+                self.floor.store(floor.to_bits(), Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn into_hits(self) -> Vec<Hit> {
+        self.heap
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .into_hits()
     }
 }
 
@@ -941,18 +1177,78 @@ impl Bm25 {
     }
 }
 
+thread_local! {
+    /// The buffer [`tiers`] reads tails into, kept for this thread's next: a fresh one over
+    /// glibc's mmap threshold (pinned at 1 MiB) is zero-filled, faulted in page by page and
+    /// unmapped on every read (thoth-ng-o1qu.5).
+    // shortcut: holds the largest tail this thread read (21 B per block of a term), outside
+    // `memory.query_bytes`; cap or release it if reader threads' resident memory shows it.
+    static TAIL: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A term's tiers on one Segment, from the tail of its postings.
 fn tiers(file: &IndexFile, entry: &TermEntry, rowset_len: u64) -> Result<Vec<Tier>, SearchError> {
     let block_size = file.footer().block_size;
     let end = entry.offset + u64::from(entry.len);
-    let guess = tail_read_len(entry, block_size) as u64;
-    let mut tail = file.read(end - guess, guess)?;
-    let n = tail_len(&tail, entry).map_err(|e| corrupt(file.path(), e))?;
-    if n > tail.len() {
-        tail = file.read(end - n as u64, n as u64)?;
+    // The payload's last `len` bytes into the front of `buf`: grown, never shrunk, so a read
+    // is not zero-filled again.
+    let read = |len: usize, buf: &mut Vec<u8>| {
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        file.read_slice(end - len as u64, &mut buf[..len])
+    };
+    TAIL.with_borrow_mut(|buf| {
+        let mut len = tail_read_len(entry, block_size);
+        read(len, buf)?;
+        let n = tail_len(&buf[..len], entry).map_err(|e| corrupt(file.path(), e))?;
+        if n > len {
+            len = n;
+            read(len, buf)?;
+        }
+        decode_tiers(&buf[len - n..len], entry, block_size, rowset_len)
+            .map_err(|e| corrupt(file.path(), e))
+    })
+}
+
+/// One tier of one clause's term on one Segment as its [`Cursor`]s read it: decoded once per
+/// clause and shared by the Segment's ranges.
+struct TierTable {
+    clause: usize,
+    /// The term's payload's file offset.
+    offset: u64,
+    count: u32,
+    weight: f64,
+    max_score: f64,
+    skips: Vec<SkipEntry>,
+    /// Each block's offset in the payload.
+    starts: Vec<u64>,
+    /// Each block's bound: its `bm25(max_tf, min_len)`, at most the tier's.
+    maxes: Vec<f64>,
+}
+
+impl TierTable {
+    fn new(clause: usize, offset: u64, tier: Tier, weight: f64, bm25: Bm25) -> Self {
+        // The tier's largest tf part, at a point of its frontier.
+        let top = tier
+            .frontier
+            .iter()
+            .map(|&(tf, len)| bm25.tf_part(tf, len))
+            .fold(0.0, f64::max);
+        let maxes = (tier.skips.iter())
+            .map(|s| weight * bm25.tf_part(s.max_tf, s.min_len).min(top) * BOUND_SLACK)
+            .collect();
+        Self {
+            clause,
+            offset,
+            count: tier.count,
+            weight,
+            max_score: weight * top * BOUND_SLACK,
+            skips: tier.skips,
+            starts: tier.starts,
+            maxes,
+        }
     }
-    decode_tiers(&tail[tail.len() - n..], entry, block_size, rowset_len)
-        .map_err(|e| corrupt(file.path(), e))
 }
 
 /// One tier of one term on one Segment, read block by block; no block is read before the
@@ -965,9 +1261,9 @@ struct Cursor<'f> {
     offset: u64,
     count: u32,
     block_size: u32,
-    skips: Vec<SkipEntry>,
+    skips: &'f [SkipEntry],
     /// Each block's offset in the payload.
-    starts: Vec<u64>,
+    starts: &'f [u64],
     /// The open block, `usize::MAX` before the first.
     block: usize,
     /// Payload bytes from offset `span` read, holding the open block, and the block decoded.
@@ -981,62 +1277,41 @@ struct Cursor<'f> {
     bm25: Bm25,
     /// Its field's [`Bm25::norms`].
     norms: &'f [f64],
-    /// The tier's largest tf part, at a point of its frontier.
-    top: f64,
     max_score: f64,
     /// Each block's bound, and the first block whose last ordinal [`Self::block_max`] was not
     /// yet past.
-    maxes: Vec<f64>,
+    maxes: &'f [f64],
     shallow: usize,
     /// Blocks [`Self::load`] decoded.
     decoded: u64,
 }
 
 impl<'f> Cursor<'f> {
-    fn new(
-        file: &'f IndexFile,
-        clause: usize,
-        offset: u64,
-        tier: Tier,
-        weight: f64,
-        bm25: Bm25,
-        norms: &'f [f64],
-    ) -> Self {
-        let top = tier
-            .frontier
-            .iter()
-            .map(|&(tf, len)| bm25.tf_part(tf, len))
-            .fold(0.0, f64::max);
-        let mut c = Self {
+    /// A cursor over `t` for the ordinals from `from` on.
+    fn new(file: &'f IndexFile, t: &'f TierTable, bm25: Bm25, norms: &'f [f64], from: u32) -> Self {
+        Self {
             file,
-            clause,
-            offset,
-            count: tier.count,
+            clause: t.clause,
+            offset: t.offset,
+            count: t.count,
             block_size: file.footer().block_size,
-            skips: tier.skips,
-            starts: tier.starts,
+            skips: &t.skips,
+            starts: &t.starts,
             block: usize::MAX,
             bytes: Vec::new(),
             span: 0,
             postings: Vec::new(),
             pos: 0,
             doc: 0,
-            weight,
+            weight: t.weight,
             bm25,
             norms,
-            top,
-            max_score: weight * top * BOUND_SLACK,
-            maxes: Vec::new(),
-            shallow: 0,
+            max_score: t.max_score,
+            maxes: &t.maxes,
+            // Every `d` it is asked about is at least `from`: the blocks before end before it.
+            shallow: t.skips.partition_point(|s| s.last_ordinal < from),
             decoded: 0,
-        };
-        c.maxes = c.skips.iter().map(|s| c.bound(s)).collect();
-        c
-    }
-
-    /// A block's bound: its `bm25(max_tf, min_len)`, at most the tier's.
-    fn bound(&self, s: &SkipEntry) -> f64 {
-        self.weight * self.bm25.tf_part(s.max_tf, s.min_len).min(self.top) * BOUND_SLACK
+        }
     }
 
     fn load(&mut self, b: usize) -> Result<(), SearchError> {
@@ -1155,16 +1430,18 @@ impl<'f> Cursor<'f> {
 /// block's bound allows it too. A hit replaces its clause's bound by its score, a miss by the
 /// strongest of the clause's lists not yet probed.
 ///
-/// `offer` is called for each fully scored document above the heap's threshold with its score
-/// summed in clause order (`clauses` of them), so pruned and exhaustive runs agree to the bit.
-/// With `prune` off every matching document is scored. Returns the documents scored.
+/// Only the ordinals in `range` are candidates. `offer` is called for each fully scored
+/// document above `top`'s floor with its score summed in clause order (`clauses` of them), so
+/// pruned and exhaustive runs agree to the bit. With `prune` off every matching document is
+/// scored. Returns the documents scored.
 fn maxscore(
     cursors: &mut [Cursor<'_>],
     clauses: usize,
     filter: Option<&RoaringBitmap>,
     prune: bool,
-    top: &mut TopK,
-    mut offer: impl FnMut(u32, f64, &mut TopK) -> Result<(), SearchError>,
+    range: Range<u32>,
+    top: &SharedTop,
+    mut offer: impl FnMut(u32, f64) -> Result<(), SearchError>,
 ) -> Result<u64, SearchError> {
     let n = cursors.len();
     let mut order: Vec<usize> = (0..n).collect();
@@ -1202,7 +1479,7 @@ fn maxscore(
     let (mut scored, mut size) = (0, WINDOW);
     loop {
         let theta = if prune {
-            top.threshold()
+            top.floor()
         } else {
             f64::NEG_INFINITY
         };
@@ -1231,16 +1508,16 @@ fn maxscore(
         // BM25 shows up slow.
         let mut start = DONE;
         for &i in &order[ne..] {
-            cursors[i].advance(0)?;
+            cursors[i].advance(range.start)?;
             start = start.min(cursors[i].doc);
         }
-        if let (Some(f), true) = (filter, start != DONE) {
+        if let (Some(f), true) = (filter, start < range.end) {
             start = f.range(start..).next().unwrap_or(DONE);
         }
-        if start == DONE {
+        if start >= range.end {
             return Ok(scored);
         }
-        let end = start.saturating_add(size);
+        let end = start.saturating_add(size).min(range.end);
         size = (size * 2).min(WINDOW);
         // Term at a time: the essential lists' postings in the window into `acc`.
         for &i in &order[ne..] {
@@ -1261,11 +1538,8 @@ fn maxscore(
                 let off = word * 64 + docs.trailing_zeros() as usize;
                 *docs &= *docs - 1;
                 let d = start + off as u32;
-                let theta = if prune {
-                    top.threshold()
-                } else {
-                    f64::NEG_INFINITY
-                };
+                let floor = top.floor();
+                let theta = if prune { floor } else { f64::NEG_INFINITY };
                 // The essential lists' scores at d plus what the other clauses' tiers can add.
                 scores.fill(None);
                 let mut bound = ne.checked_sub(1).map_or(0.0, |j| cost[j]);
@@ -1330,8 +1604,8 @@ fn maxscore(
                 if !beaten {
                     let score: f64 = scores.iter().flatten().sum();
                     scored += 1;
-                    if top.wants(score) {
-                        offer(d, score, top)?;
+                    if score > floor {
+                        offer(d, score)?;
                     }
                 }
             }

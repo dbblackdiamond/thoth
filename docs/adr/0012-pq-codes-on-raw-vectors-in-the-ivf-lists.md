@@ -32,12 +32,33 @@ So m 64 and rerank factor 12: within 0.003 of SQ8 at every measured nprobe and N
 
 *Amended 2026-11-08 (thoth-ng-26c):* the default rerank factor is 16. On the real Cohere set recall@10 plateaus near 0.972 at 12 whatever the nprobe, while 16 reaches 0.97 at nprobe 96 to 128 for a third more frame reads (ADR-0011, thoth-ng-2o5).
 
+*Amended 2026-11-17 (thoth-ng-o1qu.4, format change approved by the owner; nothing deployed):* codes are 4-bit, 160 subspaces at 1024 dims (`PQ_SUBQUANTIZERS`, capped at dims), scored by fast scan. At 20M on plexsrv the vector clause was the slowest of a hybrid search (p50/p99 50/79 ms, ~93 ms CPU, ~1.5M codes scored per clause), and ADC was about 55% of its CPU at 40M on the droplet: a scalar lookup per subspace from a 64 KiB f32 table, ~56–62 ns a code there.
+
+- **Tables in bytes.** A query's f32 table is rounded to bytes (`pq::Lut`): each row keeps its own minimum as a bias and every row shares one step, the widest row's span over 255 levels (fewer past 257 subspaces, so `m` entries sum within a u16). One step keeps the byte sum linear in the f32 sum, so codes from several Codebooks still compare in one heap; a sum is off by at most `m × step / 2`. Rerank against raw vectors is unchanged, so only which candidates reach it can change. Alone, with the 8-bit codes (commit 5a1dfd2), it changed recall@10 by at most 0.001 and cut a code's scoring only 14% on the i7-10750H (36.2–37.8 to 31.1–32.0 ns, 32 KiB L1) and not at all on the M3 Max (128 KiB L1): the scalar lookups, not the table's cache misses, set the cost.
+- **4-bit codes, blocks of 32.** Each subspace has 16 centroids, a code is `m` nibbles. A PQ list is its keys, then its codes in blocks of 32 (`pq::pack_block`): per subspace 16 bytes, code `i`'s nibble in the low half of byte `i` and code `i + 16`'s in the high half. A table row of 16 bytes is one register, so one load, two byte shuffles and four widening adds score a subspace for 32 codes into u16 lanes (`Lut::scan`): `vqtbl1q_u8` on aarch64; on x86-64 with AVX2 (detected at run time; a scalar loop otherwise) `vpshufb` looks up two subspaces at once and bytes widen by mask and shift into even and odd lanes, since unpacks would share the one shuffle port with the lookups. On the i7-10750H (1M Cohere, m 160, two rounds back to back) an SSSE3 kernel with unpacks scored 9.1–10.7 ns a code from cache and 10.9–12.3 streaming from memory, the AVX2 one 5.4–5.5 and 7.8, against 31–32 ns for the 8-bit scalar sum (step 1) and 36–38 for the f32 one before.
+- **m 160.** 16 centroids need more subspaces than 256 did. 10M Cohere, 2,048 lists, serial, recall@10 at rerank 12 / 16 / 32 (`ivf_recall` with `PQ=`; nprobe 64, then 128):
+
+| codes | bytes | nprobe 64 | nprobe 128 | ns per code (M3 Max) |
+|---|---|---|---|---|
+| 8-bit, m 64, f32 table (before) | 64 | 0.948 / 0.957 / 0.971 | 0.963 / 0.972 / 0.986 | 13.3 scalar |
+| 8-bit, m 64, byte table | 64 | 0.948 / 0.958 / 0.970 | 0.962 / 0.972 / 0.986 | 14.3 scalar |
+| 4-bit, m 64 | 32 | 0.808 / 0.840 / 0.896 | 0.815 / 0.849 / 0.907 | 1.18 in blocks |
+| 4-bit, m 128 | 64 | 0.942 / 0.953 / 0.968 | 0.957 / 0.968 / 0.983 | 2.80 in blocks |
+| **4-bit, m 160** | **80** | 0.957 / 0.962 / 0.972 | 0.971 / 0.977 / 0.987 | 3.27 in blocks |
+| 4-bit, m 192 | 96 | 0.965 / 0.969 / 0.973 | 0.980 / 0.984 / 0.989 | 4.09 in blocks |
+
+  m 160 is the fewest measured that recalls at least what the 8-bit codes did at every rerank depth and nprobe, at ~4x less scoring time per code; m 128 keeps the bytes but loses 0.003–0.006. An entry grows from 68 to 84 bytes (ordinal and code), plus at most a padded block per list (2.5 KiB at m 160); a query's table builds in ~3 µs instead of ~20.
+- **Format.** Codebook flag bit 1 says 4-bit PQ (`dims × 16` centroid floats) and is set exactly when `subquantizers` is 1 or more; lists footer flag bit 1 says blocked PQ lists, likewise. A Codebook or lists file of the 8-bit codes has the bit clear and is refused (`Malformed`, naming the change): no migration, data directories from before are deleted and reindexed. SQ8 Codebooks and lists (`subquantizers` 0) keep their layout and still read. `FORMAT_VERSION` is not bumped, for the reason above; `codebook_pq.hex` and `ivf_lists_pq.hex` were regenerated, their CRCs computed independently.
+- **Rerank factor stays 32.** On top of m 160, rerank 16 recalls 0.977 against 0.987 at nprobe 128 and 0.962 against 0.972 at 64 (10M Cohere, above): 0.010 lower, ten times the largest change the byte tables made (0.001), so not within noise. It halves the rerank's reads (1M soak on everest, lingering: 160 against 320 candidates, 466 against 931 KB of Pack frames per clause, vector clause CPU 10.5 against 12.9 ms); the soak's own recall@10 is 1.000 at both, saturated on its low-rank vectors. Left at 32 (thoth-ng-o1qu.4).
+- **Measured in the engine.** 1M soak on everest (i7-10750H, default config), lingering after ingest, step 1 against m 160 (both rerank 32): vector clause CPU 22.6 to 12.9 ms, wall 12.6 to 6.0 ms, vector p50 10.5 to 5.7 ms; over docs 750k-1M under ingest 29.7 to 14.2 ms CPU, p50 16.0 to 8.9 ms; resident lists peak 81 to 99 MB (+22%).
+- **Not done.** The coarse step (each query against every list centroid in f32, ~2M multiply-adds at 2,048 lists) stays as it is: it is a few percent of a clause. A filtered probe now scores a list's every code before dropping non-matches, which costs nothing for PQ blocks and is accepted for the SQ8 lists that remain. A merge reads each input list whole (~0.8 MB at most per list at 20M), since codes are no longer contiguous per entry.
+
 ## Considered options
 
 - m 128 at rerank 4: matches SQ8, but twice the bytes and scoring CPU of m 64, and encoding was twice as slow before the table kernel was blocked. Rerank 12 costs 80 more Put reads per query than 4, small next to 1 GB fewer list bytes.
 - m 32: 0.02–0.03 below SQ8 even at rerank 16.
 - Residual PQ: excluded by ADR 0011, and worse here.
-- Fast-scan PQ (4-bit codes, SIMD shuffles over 16-entry tables): faster again, but a different code and table layout. Not needed for the gate.
+- Fast-scan PQ (4-bit codes, SIMD shuffles over 16-entry tables): faster again, but a different code and table layout. Not needed for the gate. (Adopted 2026-11-17, amendment above.)
 - A config knob for m: not needed. The Codebook stores its `m`, so a later trainer can choose another without a format change.
 
 ## Format and old data

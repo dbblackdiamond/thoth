@@ -270,13 +270,16 @@ fn rounded(v: &[f32]) -> Vec<f32> {
 /// 4,000 vectors around 64 centers with noise 1.8 per dimension, so clusters overlap; queries
 /// are fresh draws around the centers, not data points. Within a cluster neighbours differ by
 /// isotropic 1024-dim noise, which PQ codes cannot rank (at the default rerank factor recall
-/// was 0.91, 0.92, 0.91, flat in nprobe), so this test reranks 500 candidates, every vector
-/// 4 of 32 lists hold, and measures the lists: 0.9025, 0.9325, 0.9625 at nprobe 1, 2, 4
-/// (seeded, so exact) with SQ8 codes at rerank 4. PQ's own recall is the next test's.
+/// was 0.91, 0.92, 0.91, flat in nprobe), so this test reranks 4,000 candidates, every vector
+/// the probed lists of every Segment hold, and measures the lists: 0.9025, 0.9325, 0.9625 at
+/// nprobe 1, 2, 4 (seeded, so exact) with SQ8 codes at rerank 4. PQ's own recall is the next
+/// test's. 500 candidates (rerank 50), about what 4 of 32 lists hold in one Segment, are not
+/// all of them over several Segments, so PQ ranked the rest: 0.79, 0.9, 0.9575 with 8-bit
+/// codes, 0.79, 0.9025, 0.9475 with 4-bit ones (thoth-ng-o1qu.4); every one: 0.79, 0.9025, 0.96.
 #[test]
 fn recall_at_10_on_clustered_data_grows_with_nprobe_and_reaches_0_95_at_4_of_32() {
     let mut c = vector_config(4, 32, 4);
-    c.vector.rerank_factor = 50;
+    c.vector.rerank_factor = 400;
     let h = harness_with(c);
     let mut rng = Rng(42);
     let centers: Vec<Vec<f32>> = (0..64)
@@ -447,9 +450,10 @@ fn a_codebook_version_change_rebuilds_every_segments_lists_and_gc_drops_the_old_
 }
 
 /// ADR-0011's C: a Segment's whole lists file is kept in `memory.ann_resident_bytes` once a
-/// search loads it, admitted into free room only; later probes of it read no list from disk
-/// and answer as the per-list reads do; files the manifest no longer names leave with the GC
-/// that removes them, and a pool too small for any file is never used.
+/// search has missed it and its background load is done, admitted into free room only; later
+/// probes of it read no list from disk and answer as the per-list reads do; files the manifest
+/// no longer names leave with the GC that removes them, and a pool too small for any file is
+/// never used.
 #[test]
 fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by_gc() {
     let pool = |t: &Telemetry| t.snapshot().pool_bytes(Pool::AnnResident).unwrap_or(0);
@@ -469,36 +473,42 @@ fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by
     let v1 = assert_lists_of(&shard, 1);
     let live1 = live(&shard, &model);
     let q = &model["doc-0003"];
+    let bytes_of = |files: &[String]| -> u64 {
+        files
+            .iter()
+            .map(|f| std::fs::metadata(h.root.join(f)).unwrap().len())
+            .sum()
+    };
     assert_eq!(pool(&telemetry), 0, "nothing is loaded before a search");
-    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+    // Searches answer from the files until one misses none; every Segment's file is then
+    // charged at least its bytes.
+    let all_hit = || {
+        let misses = count(&telemetry, CACHE_MISSES);
+        assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
+        count(&telemetry, CACHE_MISSES) == misses
+    };
+    until_loaded(all_hit);
     let resident = pool(&telemetry);
-    assert!(resident > 0 && resident <= h.config.memory.ann_resident_bytes);
-    assert_eq!(count(&telemetry, CACHE_MISSES), v1.len() as u64);
-    assert_eq!(count(&telemetry, CACHE_HITS), 0);
-    // Every Segment's file is charged at least its bytes.
-    let bytes: u64 = v1
-        .iter()
-        .map(|f| std::fs::metadata(h.root.join(f)).unwrap().len())
-        .sum();
-    assert!(
-        resident >= bytes,
-        "{resident} charged for {bytes} bytes of lists"
+    assert!(resident >= bytes_of(&v1) && resident <= h.config.memory.ann_resident_bytes);
+    // Served from memory now: the same answer, every file a hit, no further load.
+    let (hits, misses) = (
+        count(&telemetry, CACHE_HITS),
+        count(&telemetry, CACHE_MISSES),
     );
-    // Served from memory now: the same answer, no further load.
     assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
-    assert_eq!(count(&telemetry, CACHE_MISSES), v1.len() as u64);
-    assert_eq!(count(&telemetry, CACHE_HITS), v1.len() as u64);
+    assert_eq!(count(&telemetry, CACHE_MISSES), misses);
+    assert_eq!(count(&telemetry, CACHE_HITS), hits + v1.len() as u64);
     assert_eq!(pool(&telemetry), resident);
     // A retrain rebuilds every Segment's lists under new names; GC removes the old files and
-    // frees their room, and the new files are loaded by the next search.
+    // frees their room, and the new files are loaded once searches miss them.
     train_and_install(&h, &shard, &index);
     until_idle(&mut d);
     shard.publish(ManifestDelta::default()).unwrap();
     shard.publish(ManifestDelta::default()).unwrap();
     shard.gc().unwrap();
     assert_eq!(pool(&telemetry), 0, "v1's lists leave with their files");
-    assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live1, q, 5));
-    assert!(pool(&telemetry) > 0);
+    until_loaded(all_hit);
+    assert!(pool(&telemetry) >= bytes_of(&assert_lists_of(&shard, 2)));
     drop((index, d));
     drop(shard);
     assert_eq!(pool(&telemetry), 0, "a closed Shard releases its lists");
@@ -522,21 +532,28 @@ fn resident_lists_are_admitted_into_free_room_served_from_memory_and_released_by
     assert_eq!(count(&telemetry, CACHE_HITS), 0);
 }
 
-/// thoth-ng-8uiu: searches missing the same lists file at once read it once and share that
-/// copy, where each read the whole file before and the copies the pool refused stayed held,
-/// uncharged, until their searches ended.
+/// Runs `step` until it returns true, as resident lists load in the background: at most 10 s.
+fn until_loaded(mut step: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !step() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "resident lists never loaded"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// thoth-ng-ybri: a search that misses a lists file reads its lists from the file and leaves
+/// the whole file's load to a background thread, one at a time per Engine; it never waits for
+/// the load (on the search path, every search missing a new Segment's file waited for one to
+/// read it whole: ~100 ms for a 118 MB file on the 10M soak). The load in flight is charged
+/// to the pool for its file (thoth-ng-o1qu.8: a 1.14 GB load went uncharged for ~2 s).
 #[test]
-fn concurrent_searches_missing_a_lists_file_read_it_once_and_share_it() {
-    use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    use std::sync::Mutex;
+fn searches_answer_from_the_files_while_their_whole_loads_run_in_the_background() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
     use std::time::{Duration, Instant};
-    const N: usize = 4;
-    let mut c = vector_config(8, 8, 8);
-    // All N searches must run at once: the default (30% of cores) is 3 below 14 cores.
-    c.cpu.max_searching_cores = N as _;
-    let h = harness_with(c);
+    let h = harness_with(vector_config(8, 8, 8));
     let (shard, model) = small_shard(&h, 400);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     let mut d = deriver(&h, &shard, &index);
@@ -544,54 +561,87 @@ fn concurrent_searches_missing_a_lists_file_read_it_once_and_share_it() {
     train_and_install(&h, &shard, &index);
     until_idle(&mut d);
     let files = assert_lists_of(&shard, 1);
+    assert!(files.len() > 1, "{files:?}");
     let live = live(&shard, &model);
     drop((index, d, shard));
-    // Opens and reads per lists file once armed. A read waits until all N searches have opened
-    // the file (bounded, so a regression fails the counts rather than hanging), so every search
-    // misses it before any load ends.
-    let counts: Arc<Mutex<HashMap<PathBuf, (usize, usize)>>> = Default::default();
-    let armed = Arc::new(AtomicBool::new(false));
+    // Each read of a lists file on a loading thread is held while `held`, at most 10 s, so a
+    // search that waited for the load would take that long.
+    let (held, holding, held_len) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
     let hook: OpenHook = {
-        let (counts, armed) = (counts.clone(), armed.clone());
-        Arc::new(move |p: &Path| {
-            if !armed.load(SeqCst) || p.extension()? != "lists" {
+        let (held, holding, held_len) = (held.clone(), holding.clone(), held_len.clone());
+        Arc::new(move |p: &std::path::Path| {
+            if p.extension()? != "lists" {
                 return None;
             }
-            counts.lock().unwrap().entry(p.to_owned()).or_default().0 += 1;
-            let (counts, p) = (counts.clone(), p.to_owned());
+            let len = std::fs::metadata(p).ok()?.len();
+            let (held, holding, held_len) = (held.clone(), holding.clone(), held_len.clone());
             Some(Arc::new(move || {
+                if std::thread::current().name() != Some("resident-lists") {
+                    return;
+                }
+                held_len.store(len, SeqCst);
+                holding.fetch_add(1, SeqCst);
                 let deadline = Instant::now() + Duration::from_secs(10);
-                while counts.lock().unwrap()[&p].0 < N && Instant::now() < deadline {
+                while held.load(SeqCst) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                counts.lock().unwrap().get_mut(&p).unwrap().1 += 1;
             }) as Hook)
         })
     };
-    let shard = h.open(Arc::new(HookedOpens(hook)));
+    let telemetry = Telemetry::new();
+    let pool = || {
+        telemetry
+            .snapshot()
+            .pool_bytes(Pool::AnnResident)
+            .unwrap_or(0)
+    };
+    let shard = telemetry.in_scope(|| h.open(Arc::new(HookedOpens(hook))));
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
-    armed.store(true, SeqCst);
-    let qs: Vec<&Vec<f32>> = (0..N)
+    let qs: Vec<&Vec<f32>> = (0..8)
         .map(|i| &model[&format!("doc-{:04}", 7 * i)])
         .collect();
-    std::thread::scope(|s| {
-        for q in &qs {
-            let (shard, index, live) = (&shard, &index, &live);
-            s.spawn(move || {
-                assert_eq!(search(shard, index, q, 5).hits, brute_force(live, q, 5));
-            });
-        }
-    });
-    let cold = counts.lock().unwrap().clone();
-    assert_eq!(cold.len(), files.len(), "{cold:?}");
-    for (path, n) in &cold {
-        assert_eq!(*n, (N, 1), "{path:?}: (opens, reads)");
-    }
-    // Resident now: the same answers with no further open.
+    let started = Instant::now();
     for q in &qs {
         assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
     }
-    assert_eq!(*counts.lock().unwrap(), cold);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a search waited for a load"
+    );
+    until_loaded(|| holding.load(SeqCst) > 0);
+    assert_eq!(holding.load(SeqCst), 1, "one load at a time");
+    let len = held_len.load(SeqCst);
+    assert!(
+        pool() >= len,
+        "the held load's {len}-byte file is charged: pool {}",
+        pool()
+    );
+    // Released, the loads run one after another as searches miss the files, until every file
+    // is served from memory.
+    held.store(false, SeqCst);
+    let misses = || {
+        (telemetry.snapshot())
+            .counter(CACHE_MISSES, &[("pool", "ann_resident")])
+            .unwrap_or(0)
+    };
+    until_loaded(|| {
+        let before = misses();
+        assert_eq!(
+            search(&shard, &index, qs[0], 5).hits,
+            brute_force(&live, qs[0], 5)
+        );
+        misses() == before
+    });
+    let bytes: u64 = files
+        .iter()
+        .map(|f| std::fs::metadata(h.root.join(f)).unwrap().len())
+        .sum();
+    assert!(pool() >= bytes);
+    assert!(holding.load(SeqCst) >= files.len(), "each file loaded");
 }
 
 /// A search holds its candidate heaps and the lists it reads from disk from
@@ -669,7 +719,7 @@ fn a_search_holds_its_heaps_and_probed_lists_from_the_query_pool_while_it_reads(
 #[test]
 fn probes_over_the_readers_answer_as_one_thread_does() {
     let mut c = vector_config(8, 8, 2);
-    c.cpu.max_searching_cores = 1;
+    c.cpu.rerank_readers = 1;
     let mut h = harness_with(c);
     let (shard, model) = small_shard(&h, 400);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -688,8 +738,8 @@ fn probes_over_the_readers_answer_as_one_thread_does() {
     let two_shares = few(&shard, &index);
     drop((index, d));
     drop(shard);
-    // Reopened with eight readers: nine shares deal the same lists differently.
-    h.config.cpu.max_searching_cores = 8;
+    // Reopened with eight readers: more shares deal the same lists differently.
+    h.config.cpu.rerank_readers = 8;
     let shard = h.open_real();
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     assert_eq!(few(&shard, &index), two_shares);
@@ -705,12 +755,12 @@ fn probes_over_the_readers_answer_as_one_thread_does() {
 
 /// The shares of a probe offer into one heap and skip what its bound already beats
 /// (thoth-ng-kgbo): with distances tied in fours (each vector four times), dead revisions and
-/// every document listed twice (in lists dealt to different shares), nine shares under
-/// concurrent searches answer as two do, every time.
+/// every document listed twice (in lists dealt to different shares), the shares of eight
+/// readers under concurrent searches answer as one reader's do, every time.
 #[test]
 fn shares_bounded_by_one_heap_answer_as_two_do_under_ties_deaths_and_multi_entries() {
     let mut c = vector_config(64, 8, 3);
-    c.cpu.max_searching_cores = 1;
+    c.cpu.rerank_readers = 1;
     // A heap of k over hundreds of candidates: the bound drops most, and a tie it settles
     // wrongly changes the answer.
     c.vector.rerank_factor = 1;
@@ -750,7 +800,7 @@ fn shares_bounded_by_one_heap_answer_as_two_do_under_ties_deaths_and_multi_entri
     let tied = |a: &Vec<(DocKey, f32)>| a.windows(2).any(|w| w[0].1 == w[1].1);
     assert!(two_shares.iter().all(tied), "ties broken by DocKey");
     drop((index, shard));
-    h.config.cpu.max_searching_cores = 8;
+    h.config.cpu.rerank_readers = 8;
     let shard = h.open_real();
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     std::thread::scope(|s| {
@@ -769,7 +819,7 @@ fn an_exact_scan_over_the_readers_answers_as_brute_force() {
     // One Segment without lists of more entries than a thread's chunk (thoth-ng-swv).
     let mut c = vector_config(64, 8, 8);
     c.log.seal_size_bytes = 64 << 20;
-    c.cpu.max_searching_cores = 4;
+    c.cpu.rerank_readers = 4;
     let h = harness_with(c);
     let (shard, model) = small_shard(&h, 9_000);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -799,7 +849,7 @@ fn an_exact_scan_over_the_readers_answers_as_brute_force() {
 fn an_exact_scan_checks_no_candidate_the_live_hits_so_far_beat() {
     let mut c = vector_config(64, 8, 8);
     c.log.seal_size_bytes = 64 << 20;
-    c.cpu.max_searching_cores = 4;
+    c.cpu.rerank_readers = 4;
     let h = harness_with(c);
     let (shard, model) = small_shard(&h, 4_500);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -833,7 +883,7 @@ fn an_exact_scan_checks_no_candidate_the_live_hits_so_far_beat() {
 fn an_exact_scan_of_large_multi_field_puts_answers_as_brute_force_and_checks_them() {
     let mut c = vector_config(64, 8, 8);
     c.log.seal_size_bytes = 64 << 20;
-    c.cpu.max_searching_cores = 2;
+    c.cpu.rerank_readers = 2;
     let h = harness_with(c);
     let shard = h.open_real();
     let docs: BTreeMap<String, Vec<f32>> = clustered(&mut Rng(5), 5_000, 8, 0.4)
@@ -2255,10 +2305,10 @@ fn an_ordinal_beyond_the_rowset_or_more_entries_than_it_holds_are_corrupt() {
     // One entry more than the Rowset holds, far from every query, in the last list.
     std::fs::write(&path, &good).unwrap();
     rewrite_lists(&path, |lists| {
-        lists
-            .last_mut()
-            .unwrap()
-            .push((doc_keys + 7, vec![255; PQ_SUBQUANTIZERS]));
+        lists.last_mut().unwrap().push((
+            doc_keys + 7,
+            vec![255; thoth_format::code_len(PQ_SUBQUANTIZERS)],
+        ));
     });
     assert!(matches!(
         index.search(&shard.search_view_latest(), &q, 1),
@@ -2375,10 +2425,16 @@ fn a_multi_entry_lists_file_gives_each_document_once() {
         let d = IvfDirectory::decode_file(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(d.footer.entry_shape, EntryShape::Multi);
         assert_eq!(d.footer.entry_count, 2 * entries);
-        // Twice the entries, each 2 bytes of row longer.
-        let code = u64::from(d.footer.subquantizers);
+        // Twice the keys, each 2 bytes of row longer, and twice the codes (decode_file also
+        // checked the length against the directory, blocks' padding included).
+        let code = thoth_format::code_len(d.footer.subquantizers.into()) as u64;
         let grown = u64::from(entries) * (2 * (6 + code) - (4 + code));
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), single + grown);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let pad = 16 * u64::from(d.footer.subquantizers) * u64::from(d.footer.nlist);
+        assert!(
+            len.abs_diff(single + grown) <= pad,
+            "{len} vs {single} + {grown}"
+        );
     }
     for (q, before) in queries.iter().zip(&before) {
         let after = search(&shard, &index, q, 10).hits;
@@ -3128,7 +3184,7 @@ fn missing_lists_are_rebuilt_before_lists_of_an_older_codebook() {
 }
 
 /// Rerank reads each candidate's frame alone where its block is not cached, on the caller and
-/// the Engine's rerank readers (one per searching core), and answers exactly as block reads do:
+/// the Engine's rerank readers (`cpu.rerank_readers`), and answers exactly as block reads do:
 /// from a cold cache, from the frames it cached, from blocks a block read cached, and with the first
 /// Pack compacted into a blocked one (read whole, as before), at 1, 3 and 16 readers. A cold
 /// search reads about a frame per candidate: the 120 candidates' blocks would be every Pack's
@@ -3164,7 +3220,7 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
             assert_ne!(shard.packs()[0].pack_id, first);
         }
         for readers in [1, 3, 16] {
-            h.config.cpu.max_searching_cores = readers;
+            h.config.cpu.rerank_readers = readers;
             let at = format!("{readers} readers, compacted {compacted}");
             let run = |shard: &Shard, queries: &[Vec<f32>]| {
                 let index = VectorIndex::open(shard, vdef(DEF, VEC), &h.config).unwrap();
@@ -3222,7 +3278,11 @@ fn rerank_reads_only_each_candidates_frame_in_parallel_and_answers_as_block_read
 /// same Codebook.
 #[test]
 fn a_training_sample_is_read_without_caching_its_frames() {
-    let h = harness_with(vector_config(8, 8, 2));
+    let mut c = vector_config(8, 8, 2);
+    // Each reader missing a frame table at once reads it too, inflating the first pass (by
+    // ~12 KB a reader here), not the frames reread.
+    c.cpu.rerank_readers = 3;
+    let h = harness_with(c);
     let (shard, _) = small_shard(&h, 400);
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
     let mut d = deriver(&h, &shard, &index);
@@ -3548,7 +3608,7 @@ fn exact_scan_bench() {
     c.pack.block_target_min_bytes = 64 << 10;
     c.pack.block_target_max_bytes = 256 << 10;
     c.memory.block_cache_bytes = 2 << 30;
-    c.cpu.max_searching_cores = 1;
+    c.cpu.rerank_readers = 1;
     let h = harness_with(c);
     let shard = h.open_real();
     let mut rng = Rng(7);

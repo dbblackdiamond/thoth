@@ -19,6 +19,7 @@ pub mod kmeans;
 mod search;
 mod trainer;
 
+pub(crate) use search::VectorWork;
 pub use search::{ResidentLists, VectorHits};
 pub(crate) use trainer::Trainer;
 pub use trainer::{Maintained, Reason, DRIFT};
@@ -100,11 +101,13 @@ fn corrupt(path: PathBuf, error: FormatError) -> VectorError {
     VectorError::Corrupt { path, error }
 }
 
-/// PQ subspaces of a trained Codebook (capped at its dims): 64-byte codes for 1024 dims, 16
-/// dimensions per subspace. On the soak's vectors 64 holds recall@10 within 0.003 of SQ8 at
-/// rerank factor 12 and scores a code ~30x faster from ~15x fewer bytes; 32 lost 0.02, 128
-/// matched SQ8 at rerank 4 but costs twice the bytes and encoding CPU (ADR 0012).
-pub const PQ_SUBQUANTIZERS: usize = 64;
+/// PQ subspaces of a trained Codebook (capped at its dims): 4-bit codes, so 80 bytes for 1024
+/// dims, 6-7 dimensions per subspace (ADR 0012 as amended by thoth-ng-o1qu.4). On 10M Cohere
+/// (2,048 lists, nprobe 128, rerank 12/16/32) 160 recall@10 0.971/0.977/0.987 against
+/// 0.963/0.972/0.986 for the 64 8-bit subspaces before, and score ~4x faster in blocks of 32;
+/// 128 (64 bytes, as before) fell to 0.957/0.968/0.983, 64 to 0.815/0.849/0.907, and 192
+/// (96 bytes) reached 0.980/0.984/0.989.
+pub const PQ_SUBQUANTIZERS: usize = 160;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -525,7 +528,7 @@ impl Definition {
         let pq = kmeans::pq_until(rows, subq, iterations, rng, threads, stop)
             .ok_or(VectorError::Stopped)?;
         drop(held);
-        let pq = thoth_format::Pq::new(dims, subq, pq).expect("1 <= m <= dims, 256 × dims");
+        let pq = thoth_format::Pq::new(dims, subq, pq).expect("1 <= m <= dims, 16 × dims");
         let header = FileHeader {
             origin_shard_id: 0,
             ..self.shard_header
@@ -806,7 +809,7 @@ impl VectorIndex {
         query: &[f32],
         k: usize,
     ) -> Result<VectorHits, VectorError> {
-        search::search(&self.0, view, query, k, None)
+        search::search(&self.0, view, query, k, None, &mut VectorWork::default())
     }
 
     /// The `k` nearest live Revisions to `query` among a filter's matches: `filter` holds one
@@ -826,7 +829,27 @@ impl VectorIndex {
         filter: &[roaring::RoaringBitmap],
         expansion: u32,
     ) -> Result<VectorHits, VectorError> {
-        search::search(&self.0, view, query, k, Some((filter, expansion)))
+        search::search(
+            &self.0,
+            view,
+            query,
+            k,
+            Some((filter, expansion)),
+            &mut VectorWork::default(),
+        )
+    }
+
+    /// [`Self::search`], or [`Self::search_filtered`] given `(filter, expansion)`, adding what
+    /// it did to `work`.
+    pub(crate) fn search_counted(
+        &self,
+        view: &SearchView,
+        query: &[f32],
+        k: usize,
+        filter: Option<(&[roaring::RoaringBitmap], u32)>,
+        work: &mut VectorWork,
+    ) -> Result<VectorHits, VectorError> {
+        search::search(&self.0, view, query, k, filter, work)
     }
 }
 

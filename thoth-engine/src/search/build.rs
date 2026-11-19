@@ -768,7 +768,7 @@ fn term_counts(
     field_values(put, field, |v| {
         let Value::Text(text) = v else { return true };
         let before = bytes;
-        analyzer.each_term(&text, &mut buf, |term| {
+        analyzer.each_term_memo(&text, &mut buf, |term| {
             len += 1;
             if bits > 0 && hasher.hash_one(term) & mask != r {
                 return;

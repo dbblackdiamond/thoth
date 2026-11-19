@@ -51,6 +51,31 @@ pub mod metric_names {
     pub const TEXT_BLOCKS_DECODED: &str = "thoth_text_postings_blocks_decoded_total";
     /// Documents the BM25 clauses scored in full (counter).
     pub const TEXT_DOCS_SCORED: &str = "thoth_text_docs_scored_total";
+    /// Search clauses run, labelled `clause` (`text` or `vector`; a hybrid search runs one of
+    /// each) (counter). The clause counters count once per clause run, on the searching
+    /// thread's recorder, wherever the clause ran.
+    pub const CLAUSES: &str = "thoth_search_clauses_total";
+    /// Their wall time, µs by `clause` (counter).
+    pub const CLAUSE_WALL_MICROS: &str = "thoth_search_clause_wall_micros_total";
+    /// Their CPU time, µs by `clause` (counter): of the thread that ran the clause and the
+    /// rerank readers that helped it, from each thread's CPU clock (0 where the platform has
+    /// none).
+    pub const CLAUSE_CPU_MICROS: &str = "thoth_search_clause_cpu_micros_total";
+    /// `(Segment, list)` pairs the vector clauses probed (counter).
+    pub const VECTOR_LISTS_PROBED: &str = "thoth_vector_lists_probed_total";
+    /// PQ codes the vector clauses scored (counter).
+    pub const VECTOR_CODES_SCORED: &str = "thoth_vector_codes_scored_total";
+    /// Approximate candidates the vector clauses reranked (counter).
+    pub const VECTOR_RERANK_CANDIDATES: &str = "thoth_vector_rerank_candidates_total";
+    /// Pack bytes the reranks read from files: frames, or blocks where a frame cannot be read
+    /// alone; block cache hits read none (counter).
+    pub const VECTOR_RERANK_BYTES: &str = "thoth_vector_rerank_pack_bytes_total";
+    /// Probe shares scored, labelled `by` `caller` (the searching thread) or `reader` (counter).
+    pub const VECTOR_SHARES: &str = "thoth_vector_probe_shares_total";
+    /// Wall µs the searches spent taking exclusion runs, loads and waits for another thread's
+    /// load included, summed over the threads that worked for them (counter;
+    /// [`super::SearchTimings::exclusion_runs`]).
+    pub const EXCLUSION_RUN_MICROS: &str = "thoth_search_exclusion_run_micros_total";
 }
 pub use thoth_format::Number;
 
@@ -316,6 +341,29 @@ pub struct Results {
     /// cover yet ([`Searcher::search_partial`]). Otherwise never set for BM25 and filters,
     /// which visit every candidate.
     pub incomplete: bool,
+    pub timings: SearchTimings,
+}
+
+/// Where one search's time went (thoth-ng-o1qu.6). In a hybrid search the clauses overlap.
+/// Any two compare equal, so two searches' [`Results`] compare by their answers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchTimings {
+    /// The search's whole run in the engine, its turn wait included.
+    pub total: std::time::Duration,
+    pub turn_wait: std::time::Duration,
+    /// Opening the pinned Segments' Rowsets and evaluating the filter.
+    pub filter: std::time::Duration,
+    pub text: std::time::Duration,
+    pub vector: std::time::Duration,
+    /// Taking the visibility generation's exclusion runs, a load (or a wait for another
+    /// thread's) on a cache miss, summed over the threads that worked for the search.
+    pub exclusion_runs: std::time::Duration,
+}
+
+impl PartialEq for SearchTimings {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -92,7 +92,7 @@ impl IvfBuild {
     /// one thread in 240 s (thoth-ng-r10). They go back, all of them, once anything is queued
     /// on the pool (a training, or another Shard's worker), as a lagging step's build threads
     /// do between Packs; one is taken only while a whole worker share stays free for the
-    /// steps. Not a whole share each: a run's lists and codes are ~70 bytes a vector, and a
+    /// steps. Not a whole share each: a run's lists and codes are ~85 bytes a vector, and a
     /// share held per helper through a settle-time refresh lifted the pool's floor past the
     /// soak's growth gate. A new Segment's build takes none: its step's threads hold the shares.
     fn helpers(&mut self, want: usize) {
@@ -332,46 +332,36 @@ pub(super) fn merge(
     .map_err(failed)?;
     let (_, mut file) = out.create(&lists_suffix(codebook.version())[1..])?;
     file.append(&writer.header_bytes())?;
-    let entry_len = shape.key_len() + codebook.code_len();
-    let piece = piece_bytes(segment, entry_len);
+    // shortcut: an input list is read whole (a PQ list's codes are blocked, o1qu.4): ~84 B an
+    // entry, ~0.8 MB for a 20M-entry Segment of 2,048 lists; read in pieces if lists grow.
     let (mut read, mut kept, mut written) = (Vec::new(), Vec::new(), Vec::new());
     for list in 0..codebook.nlist() {
         for (f, dir, path, remap) in &opened {
-            let (mut offset, mut left) = dir.list_span(list);
-            let mut crc = 0;
-            while left > 0 {
-                let n = left.min(piece);
-                read.resize(n, 0);
-                f.read_at(offset, &mut read)?;
-                crc = crc32c::crc32c_append(crc, &read);
-                for e in read.chunks_exact(entry_len) {
-                    let o = u32::from_le_bytes(e[..4].try_into().expect("4 bytes"));
-                    match remap.get(o) {
-                        Some(merged) => {
-                            kept.extend_from_slice(&merged.to_le_bytes());
-                            kept.extend_from_slice(&e[4..]);
-                        }
-                        None if o < remap.len() => {}
-                        None => {
-                            return Err(failed(format!(
-                                "{}: ordinal {o} beyond its Rowset",
-                                path.display()
-                            )))
-                        }
+            let (offset, len) = dir.list_span(list);
+            read.resize(len, 0);
+            f.read_at(offset, &mut read)?;
+            let entries = dir
+                .decode_list(list, &read)
+                .map_err(|e| failed(format!("{}: IVF list {list}: {e}", path.display())))?;
+            for (o, row, code) in entries.entries() {
+                match remap.get(o) {
+                    Some(merged) => {
+                        shape.push_key(&mut kept, merged, row);
+                        kept.extend_from_slice(&code);
+                    }
+                    None if o < remap.len() => {}
+                    None => {
+                        return Err(failed(format!(
+                            "{}: ordinal {o} beyond its Rowset",
+                            path.display()
+                        )))
                     }
                 }
-                writer.push(list, &kept, &mut written).map_err(failed)?;
-                file.append(&written)?;
-                kept.clear();
-                written.clear();
-                (offset, left) = (offset + n as u64, left - n);
             }
-            if crc != dir.list_crc(list) {
-                return Err(failed(format!(
-                    "{}: IVF list {list} fails its CRC",
-                    path.display()
-                )));
-            }
+            writer.push(list, &kept, &mut written).map_err(failed)?;
+            file.append(&written)?;
+            kept.clear();
+            written.clear();
         }
     }
     file.append(&writer.finish())?;
@@ -648,7 +638,7 @@ mod tests {
             (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
         };
         let centroids: Vec<f32> = (0..nlist * dims).map(|_| next()).collect();
-        let pq = thoth_format::Pq::new(dims, 4, (0..256 * dims).map(|_| next()).collect());
+        let pq = thoth_format::Pq::new(dims, 4, (0..16 * dims).map(|_| next()).collect());
         // 1,024 lists: assignment goes through groups too.
         let cb = Codebook::new_pq(header, 9, 1, dims as u32, centroids, pq.unwrap()).unwrap();
         let pending: Vec<f32> = (0..1001 * dims).map(|_| next()).collect();
@@ -659,7 +649,7 @@ mod tests {
             (placed.len(), lists, codes)
         };
         let (runs, lists, codes) = flat(1);
-        assert_eq!((runs, lists.len(), codes.len()), (1, 1001, 1001 * 4));
+        assert_eq!((runs, lists.len(), codes.len()), (1, 1001, 1001 * 2));
         for threads in [2, 3, 7] {
             let (runs, l, c) = flat(threads);
             assert_eq!(runs, threads);
