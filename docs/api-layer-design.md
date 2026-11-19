@@ -216,6 +216,8 @@ At most 10,000 documents and 16 MiB per request by default (section 12); the eng
 
 The Server decodes the `documents` array one element at a time, encoding each document as it goes, so it never builds a JSON tree of the whole request (section 12).
 
+`POST`, not `PUT`. A `PUT` replaces the resource its path names with the body. On `.../documents` that would mean "make the Collection hold exactly these documents", removing every other one. A batch adds or replaces the documents it lists and leaves the rest alone, which is what `POST` on a collection means. It is still safe to retry, through the Op id.
+
 Puts only in v1. The engine's Batch also carries `DeleteById`; a `deletes` member can be added to the request without breaking this shape.
 
 The same Primary key twice in one request is refused, before anything is appended. The engine itself would append both and let the later one win (`log/writer.rs`).
