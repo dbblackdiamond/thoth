@@ -20,6 +20,9 @@ use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES, MAX_VECTOR_D
 use thoth_format::RecordBody;
 use uuid::Uuid;
 
+mod alter;
+pub use alter::CollectionAlter;
+
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
 pub const SHARD_OPEN: &str = "thoth_api_shard_open";
 
@@ -87,6 +90,12 @@ pub enum ApiError {
     CollectionExists(String),
     #[error("the Tenant holds its limit of {0} Collections")]
     CollectionLimit(u32),
+    #[error("field `{0}` was dropped, and a dropped field's name cannot be declared again")]
+    FieldDropped(String),
+    #[error(
+        "field `{0}`: a vector definition cannot be added, changed or removed; declare a new field"
+    )]
+    VectorFixed(String),
     /// The engine refused the Batch.
     #[error("{0}")]
     Refused(String),
@@ -136,10 +145,16 @@ impl CollectionDecl {
         if !(1..=max_shards).contains(&self.shards) {
             return refuse(format!("`shards` must be 1 to {max_shards}"));
         }
-        if self.fields.len() > MAX_ACTIVE_FIELDS {
+        Self::validate_fields(&self.fields)
+    }
+
+    /// The rules for a Collection's declared fields, at creation and after an alter.
+    fn validate_fields(fields: &BTreeMap<String, FieldDecl>) -> Result<(), ApiError> {
+        let refuse = |why: String| Err(ApiError::InvalidRequest(why));
+        if fields.len() > MAX_ACTIVE_FIELDS {
             return refuse(format!("more than {MAX_ACTIVE_FIELDS} fields"));
         }
-        for (name, decl) in &self.fields {
+        for (name, decl) in fields {
             if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES || name.starts_with('_') {
                 return refuse(format!(
                     "field `{name}`: a field name is 1 to {MAX_FIELD_NAME_BYTES} bytes and does not start with `_`"
@@ -203,13 +218,18 @@ impl Coordinator {
 
     /// Brings one Collection into line with its catalog entry: opens its field dictionary and
     /// resolves the declared names to field ids, then opens and hosts each Shard, which
-    /// registers the declared definitions its Schema lacks. Idempotent; runs for every
-    /// Collection at start and after each catalog change.
+    /// registers the declared definitions its Schema lacks, drops the ones no longer declared
+    /// and orphans the dropped fields. Idempotent; runs for every Collection at start and
+    /// after each catalog change.
     fn reconcile(&self, c: &Collection) {
-        // shortcut: a `dropping` Collection is left alone and nothing is dropped or orphaned;
-        // add them with the calls that can cause them (thoth-ng-mzk2.6, thoth-ng-mzk2.7).
-        if c.state != CollectionState::Active || lock(&self.hosts).contains_key(&c.id) {
+        // shortcut: a `dropping` Collection is left alone; drop it with the call that can
+        // cause it (thoth-ng-mzk2.7).
+        if c.state != CollectionState::Active {
             return;
+        }
+        let hosted = lock(&self.hosts).get(&c.id).cloned();
+        if let Some(host) = hosted {
+            return self.realign(c, &host);
         }
         let dir = self
             .server
@@ -239,9 +259,7 @@ impl Coordinator {
                     Arc::clone(&self.fs),
                     &dir.join(format!("shard-{}", range.shard_id)),
                     identity,
-                    (c.fields.values().zip(ids))
-                        .flat_map(|(decl, id)| decl.definitions(*id))
-                        .collect(),
+                    (ids, c.definitions(ids)),
                 ),
             };
             let gauge = metrics::gauge!(
@@ -252,7 +270,7 @@ impl Coordinator {
             match opened {
                 Ok(host) => {
                     gauge.set(1.0);
-                    shards.push(host);
+                    shards.push(Arc::new(host));
                 }
                 Err(cause) => {
                     gauge.set(0.0);
@@ -269,7 +287,7 @@ impl Coordinator {
         if let Ok((fields, ids)) = fields {
             let codec = Codec::new(&c.fields, &ids);
             let host = CollectionHost {
-                fields,
+                fields: Arc::new(fields),
                 codec,
                 shards,
             };
@@ -353,6 +371,7 @@ impl Coordinator {
             state: CollectionState::Active,
             shards: shard_ranges(decl.shards),
             fields: decl.fields,
+            dropped_fields: Default::default(),
             version: next.version,
         };
         next.collections.push(collection.clone());

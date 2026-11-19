@@ -21,6 +21,7 @@ fn collection(i: usize) -> Collection {
         state: CollectionState::Active,
         shards: shard_ranges(2),
         fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
+        dropped_fields: Default::default(),
         version: i as u64 + 1,
     }
 }

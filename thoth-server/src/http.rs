@@ -2,7 +2,7 @@
 //! handler only parses, calls the coordinator and maps the result. `openapi.yaml` beside this
 //! crate's manifest is the contract; the HTTP tests check every response against it.
 use crate::codec::Document;
-use crate::coordinator::{ApiError, CollectionInfo, Coordinator, Written};
+use crate::coordinator::{ApiError, CollectionAlter, CollectionInfo, Coordinator, Written};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, RawQuery, Request, State};
@@ -28,7 +28,7 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
         .route("/v1/tenants/{tenant}/collections", post(create).get(list))
         .route(
             "/v1/tenants/{tenant}/collections/{collection}",
-            get(get_one),
+            get(get_one).patch(alter),
         )
         .route(
             "/v1/tenants/{tenant}/collections/{collection}/documents/{pk}",
@@ -62,6 +62,8 @@ impl IntoResponse for ApiError {
             ApiError::OpIdConflict => (StatusCode::CONFLICT, "op_id_conflict"),
             ApiError::CollectionExists(_) => (StatusCode::CONFLICT, "collection_exists"),
             ApiError::CollectionLimit(_) => (StatusCode::CONFLICT, "collection_limit"),
+            ApiError::FieldDropped(_) => (StatusCode::CONFLICT, "field_dropped"),
+            ApiError::VectorFixed(_) => (StatusCode::CONFLICT, "vector_fixed"),
             ApiError::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
             ApiError::ShardUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable"),
             ApiError::Internal(cause) => {
@@ -118,6 +120,16 @@ async fn get_one(
     ApiPath((tenant, name)): ApiPath<(String, String)>,
 ) -> Result<Json<CollectionInfo>, ApiError> {
     Ok(Json(coordinator.get_collection(&tenant, &name).await?))
+}
+
+async fn alter(
+    State(coordinator): State<Arc<Coordinator>>,
+    ApiPath((tenant, name)): ApiPath<(String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<CollectionInfo>, ApiError> {
+    let alter: CollectionAlter = parse(body)?;
+    let altered = coordinator.alter_collection(&tenant, &name, alter);
+    Ok(Json(altered.await?))
 }
 
 async fn list(

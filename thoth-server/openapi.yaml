@@ -71,6 +71,37 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
+    patch:
+      summary: Alter a Collection
+      description: >
+        Declares fields, declares fields anew and drops fields. A field put gains the
+        definitions its new declaration adds and loses the ones it leaves out. A new
+        definition is built by Backfill while the Collection keeps serving, and `index_state`
+        reports it; one that replaces an active definition of the same field and kind leaves
+        the old one serving until the new one is active. A dropped field's definitions retire,
+        get and search stop returning it at once, and its name cannot be declared again
+        (`field_dropped`). A vector definition cannot be added to a field, changed or removed
+        (`vector_fixed`): a new embedding goes in a new field. Documents already stored are
+        not checked against the new declaration; the values that do not fit a new definition
+        are not indexed by it. An alter that changes nothing returns the Collection as it is.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionAlter'
+      responses:
+        '200':
+          description: The Collection, altered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
   /v1/tenants/{tenant}/collections/{collection}/documents/{pk}:
     parameters:
       - $ref: '#/components/parameters/tenant'
@@ -195,6 +226,8 @@ components:
                 - op_id_conflict      # 409: the Op id was used for other content
                 - collection_exists   # 409
                 - collection_limit    # 409
+                - field_dropped       # 409: a dropped field's name declared again
+                - vector_fixed        # 409: a vector definition added, changed or removed
                 - too_large           # 413
                 - shard_unavailable   # 503
                 - internal            # 500
@@ -215,6 +248,21 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/FieldDecl'
+    CollectionAlter:
+      type: object
+      additionalProperties: false
+      properties:
+        put_fields:
+          type: object
+          description: Fields to declare, or to declare anew, by name.
+          additionalProperties:
+            $ref: '#/components/schemas/FieldDecl'
+        drop_fields:
+          type: array
+          description: >
+            Names of fields to drop. Dropping a field that was dropped already changes nothing.
+          items:
+            type: string
     FieldDecl:
       type: object
       description: >
