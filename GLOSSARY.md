@@ -200,3 +200,21 @@ _Avoid_: Backlog (that is a count of Batches), freshness (that is the target)
 **Ingest throttle**:
 A Shard's rate limit on client appends while its Indexing lag is above `search.freshness_target`, set to a fraction of its recent derive rate, until the lag falls below `search.freshness_resume` (ADR-0007).
 _Avoid_: Write stall (the PK directory's last-resort valve, ADR-0004), backpressure (the hard ingest budgets)
+
+### Serving
+
+**Server**:
+The process that hosts one Engine and exposes it to network clients through the API. One Server owns one data directory.
+_Avoid_: Node (kept for a member of a cluster), instance, daemon
+
+**Catalog**:
+The Server's versioned record of which Collections exist: each one's Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions. Every change is one new immutable version.
+_Avoid_: Metadata store, registry, Schema (that is one Shard's)
+
+**Field**:
+A named top-level member of a document that the Collection's declaration lists, with the Index definitions it carries. A document member the Collection does not declare is refused.
+_Avoid_: Column, attribute, property
+
+**Coordinator**:
+The part of the Server's handling of a request that is not local to one Shard: authenticate, look up the Collection, encode, route, fan out, merge.
+_Avoid_: Router, gateway, broker
