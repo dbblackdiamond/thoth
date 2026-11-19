@@ -14,6 +14,7 @@ use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use crate::vector::VectorWork;
 use roaring::RoaringBitmap;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ops::{Bound, Range};
@@ -728,38 +729,42 @@ impl Searcher {
             }
         }
         items.sort_by_key(|(_, r)| std::cmp::Reverse(r.len()));
+        // Each Segment's skip tables, decoded by the first of its ranges to need them while
+        // the others wait, shared by all, and dropped with the last: the ranges left, and the
+        // tables with their `memory.query_bytes` hold (thoth-ng-o1qu.5).
+        let mut left = vec![0usize; segments.len()];
+        for (si, _) in &items {
+            left[*si] += 1;
+        }
+        let shared: Vec<Mutex<(usize, Option<Arc<_>>)>> =
+            left.into_iter().map(|n| Mutex::new((n, None))).collect();
         let outs = view.readers().map(items, |(si, range)| {
             let (seg, Some((files, entries))) = (&segments[*si], &opened[*si]) else {
                 unreachable!("only opened Segments are dealt");
             };
-            // `memory.query_bytes` (P6): the cursors' skip tables, read whole, and one term's
-            // tail as it decodes.
-            let (mut skips, mut tail) = (0, 0);
-            for (c, e) in entries.iter().enumerate() {
-                if let Some(e) = e {
-                    let block_size = files[clauses[c].0].footer().block_size;
-                    let (held, read) = skip_bytes(e, block_size);
-                    (skips, tail) = (skips + held, tail.max(read));
-                }
-            }
-            let _held = self
-                .caches
-                .exclusions
-                .hold(HoldKind::SkipTables, skips + tail);
-            let mut cursors = Vec::new();
-            for (c, e) in entries.iter().enumerate() {
-                if let Some(e) = e {
-                    let fi = clauses[c].0;
-                    for tier in tiers(&files[fi], e, seg.len)? {
-                        let (w, b) = (weights[c], bm25[fi]);
-                        let file = &files[fi];
-                        cursors.push(Cursor::new(file, c, e.offset, tier, w, b, &norms[fi]));
+            let lock = || shared[*si].lock().unwrap_or_else(PoisonError::into_inner);
+            let tables = {
+                let mut slot = lock();
+                match &slot.1 {
+                    Some(t) => Arc::clone(t),
+                    None => {
+                        let scoring = (&weights[..], &bm25[..]);
+                        let t = self.skip_tables(seg, files, entries, &clauses, scoring)?;
+                        let t = Arc::new(t);
+                        slot.1 = Some(Arc::clone(&t));
+                        t
                     }
                 }
-            }
+            };
             let filter = filters.map(|f| &f[*si]);
             let n = clauses.len();
             let range = range.clone();
+            let mut cursors: Vec<Cursor<'_>> = (tables.0.iter())
+                .map(|t| {
+                    let fi = clauses[t.clause].0;
+                    Cursor::new(&files[fi], t, bm25[fi], &norms[fi], range.start)
+                })
+                .collect();
             // A Segment's blocks count once, in its first range.
             let first = range.start == 0;
             let scored = maxscore(&mut cursors, n, filter, prune, range, top, |o, score| {
@@ -779,6 +784,11 @@ impl Searcher {
                 work.blocks += if first { c.skips.len() as u64 } else { 0 };
                 work.decoded += c.decoded;
             }
+            let mut slot = lock();
+            slot.0 -= 1;
+            if slot.0 == 0 {
+                slot.1 = None;
+            }
             Ok::<_, SearchError>(work)
         });
         let mut work = TextWork::default();
@@ -789,6 +799,39 @@ impl Searcher {
             work.scored += w.scored;
         }
         Ok(work)
+    }
+
+    /// One Segment's skip tables for a text clause: every tier of each clause's term in
+    /// `entries`, its bounds by `scoring` (each clause's weight, each field's BM25), and their
+    /// `memory.query_bytes` hold (P6), charged with one term's tail as it decodes.
+    fn skip_tables(
+        &self,
+        seg: &SegmentCtx<'_>,
+        files: &[IndexFile],
+        entries: &[Option<TermEntry>],
+        clauses: &[(usize, String, u32)],
+        (weights, bm25): (&[f64], &[Bm25]),
+    ) -> Result<(Vec<TierTable>, impl Sized + '_), SearchError> {
+        let (mut skips, mut tail) = (0, 0);
+        for (c, e) in entries.iter().enumerate() {
+            if let Some(e) = e {
+                let block_size = files[clauses[c].0].footer().block_size;
+                let (held, read) = skip_bytes(e, block_size);
+                (skips, tail) = (skips + held, tail.max(read));
+            }
+        }
+        let held = self.caches.exclusions.hold(HoldKind::SkipTables, skips);
+        let _tail = self.caches.exclusions.hold(HoldKind::SkipTables, tail);
+        let mut tables = Vec::new();
+        for (c, e) in entries.iter().enumerate() {
+            if let Some(e) = e {
+                let fi = clauses[c].0;
+                for tier in tiers(&files[fi], e, seg.len)? {
+                    tables.push(TierTable::new(c, e.offset, tier, weights[c], bm25[fi]));
+                }
+            }
+        }
+        Ok((tables, held))
     }
 }
 
@@ -1134,18 +1177,78 @@ impl Bm25 {
     }
 }
 
+thread_local! {
+    /// The buffer [`tiers`] reads tails into, kept for this thread's next: a fresh one over
+    /// glibc's mmap threshold (pinned at 1 MiB) is zero-filled, faulted in page by page and
+    /// unmapped on every read (thoth-ng-o1qu.5).
+    // shortcut: holds the largest tail this thread read (21 B per block of a term), outside
+    // `memory.query_bytes`; cap or release it if reader threads' resident memory shows it.
+    static TAIL: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A term's tiers on one Segment, from the tail of its postings.
 fn tiers(file: &IndexFile, entry: &TermEntry, rowset_len: u64) -> Result<Vec<Tier>, SearchError> {
     let block_size = file.footer().block_size;
     let end = entry.offset + u64::from(entry.len);
-    let guess = tail_read_len(entry, block_size) as u64;
-    let mut tail = file.read(end - guess, guess)?;
-    let n = tail_len(&tail, entry).map_err(|e| corrupt(file.path(), e))?;
-    if n > tail.len() {
-        tail = file.read(end - n as u64, n as u64)?;
+    // The payload's last `len` bytes into the front of `buf`: grown, never shrunk, so a read
+    // is not zero-filled again.
+    let read = |len: usize, buf: &mut Vec<u8>| {
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        file.read_slice(end - len as u64, &mut buf[..len])
+    };
+    TAIL.with_borrow_mut(|buf| {
+        let mut len = tail_read_len(entry, block_size);
+        read(len, buf)?;
+        let n = tail_len(&buf[..len], entry).map_err(|e| corrupt(file.path(), e))?;
+        if n > len {
+            len = n;
+            read(len, buf)?;
+        }
+        decode_tiers(&buf[len - n..len], entry, block_size, rowset_len)
+            .map_err(|e| corrupt(file.path(), e))
+    })
+}
+
+/// One tier of one clause's term on one Segment as its [`Cursor`]s read it: decoded once per
+/// clause and shared by the Segment's ranges.
+struct TierTable {
+    clause: usize,
+    /// The term's payload's file offset.
+    offset: u64,
+    count: u32,
+    weight: f64,
+    max_score: f64,
+    skips: Vec<SkipEntry>,
+    /// Each block's offset in the payload.
+    starts: Vec<u64>,
+    /// Each block's bound: its `bm25(max_tf, min_len)`, at most the tier's.
+    maxes: Vec<f64>,
+}
+
+impl TierTable {
+    fn new(clause: usize, offset: u64, tier: Tier, weight: f64, bm25: Bm25) -> Self {
+        // The tier's largest tf part, at a point of its frontier.
+        let top = tier
+            .frontier
+            .iter()
+            .map(|&(tf, len)| bm25.tf_part(tf, len))
+            .fold(0.0, f64::max);
+        let maxes = (tier.skips.iter())
+            .map(|s| weight * bm25.tf_part(s.max_tf, s.min_len).min(top) * BOUND_SLACK)
+            .collect();
+        Self {
+            clause,
+            offset,
+            count: tier.count,
+            weight,
+            max_score: weight * top * BOUND_SLACK,
+            skips: tier.skips,
+            starts: tier.starts,
+            maxes,
+        }
     }
-    decode_tiers(&tail[tail.len() - n..], entry, block_size, rowset_len)
-        .map_err(|e| corrupt(file.path(), e))
 }
 
 /// One tier of one term on one Segment, read block by block; no block is read before the
@@ -1158,9 +1261,9 @@ struct Cursor<'f> {
     offset: u64,
     count: u32,
     block_size: u32,
-    skips: Vec<SkipEntry>,
+    skips: &'f [SkipEntry],
     /// Each block's offset in the payload.
-    starts: Vec<u64>,
+    starts: &'f [u64],
     /// The open block, `usize::MAX` before the first.
     block: usize,
     /// Payload bytes from offset `span` read, holding the open block, and the block decoded.
@@ -1174,62 +1277,41 @@ struct Cursor<'f> {
     bm25: Bm25,
     /// Its field's [`Bm25::norms`].
     norms: &'f [f64],
-    /// The tier's largest tf part, at a point of its frontier.
-    top: f64,
     max_score: f64,
     /// Each block's bound, and the first block whose last ordinal [`Self::block_max`] was not
     /// yet past.
-    maxes: Vec<f64>,
+    maxes: &'f [f64],
     shallow: usize,
     /// Blocks [`Self::load`] decoded.
     decoded: u64,
 }
 
 impl<'f> Cursor<'f> {
-    fn new(
-        file: &'f IndexFile,
-        clause: usize,
-        offset: u64,
-        tier: Tier,
-        weight: f64,
-        bm25: Bm25,
-        norms: &'f [f64],
-    ) -> Self {
-        let top = tier
-            .frontier
-            .iter()
-            .map(|&(tf, len)| bm25.tf_part(tf, len))
-            .fold(0.0, f64::max);
-        let mut c = Self {
+    /// A cursor over `t` for the ordinals from `from` on.
+    fn new(file: &'f IndexFile, t: &'f TierTable, bm25: Bm25, norms: &'f [f64], from: u32) -> Self {
+        Self {
             file,
-            clause,
-            offset,
-            count: tier.count,
+            clause: t.clause,
+            offset: t.offset,
+            count: t.count,
             block_size: file.footer().block_size,
-            skips: tier.skips,
-            starts: tier.starts,
+            skips: &t.skips,
+            starts: &t.starts,
             block: usize::MAX,
             bytes: Vec::new(),
             span: 0,
             postings: Vec::new(),
             pos: 0,
             doc: 0,
-            weight,
+            weight: t.weight,
             bm25,
             norms,
-            top,
-            max_score: weight * top * BOUND_SLACK,
-            maxes: Vec::new(),
-            shallow: 0,
+            max_score: t.max_score,
+            maxes: &t.maxes,
+            // Every `d` it is asked about is at least `from`: the blocks before end before it.
+            shallow: t.skips.partition_point(|s| s.last_ordinal < from),
             decoded: 0,
-        };
-        c.maxes = c.skips.iter().map(|s| c.bound(s)).collect();
-        c
-    }
-
-    /// A block's bound: its `bm25(max_tf, min_len)`, at most the tier's.
-    fn bound(&self, s: &SkipEntry) -> f64 {
-        self.weight * self.bm25.tf_part(s.max_tf, s.min_len).min(self.top) * BOUND_SLACK
+        }
     }
 
     fn load(&mut self, b: usize) -> Result<(), SearchError> {
