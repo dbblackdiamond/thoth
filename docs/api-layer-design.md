@@ -1,6 +1,6 @@
 # Thoth API layer: design
 
-Status: **draft 0.8**, 2026-11-19. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.9**, 2026-11-19. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
 The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document plans its surface and its implementation. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it would add.
 
@@ -69,7 +69,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-19 | One YAML configuration file, no environment overrides. JSON logs to stdout. No distributed tracing. |
 | 2026-11-19 | The OpenAPI file is written by hand and checked by tests. |
 | 2026-11-19 | The process is the **Server**; the crate and binary are `thoth-server`. "Node" is kept for a member of a cluster. |
-| 2026-11-19 | Every path names the Tenant: `/v1/tenants/{tenant}/collections/...`. This replaces the earlier choice of taking the Tenant from the key alone: adding the segment after clients exist would change every path. |
+| 2026-11-19 | Every path names the Tenant: `/v1/tenants/{tenant}/collections/...`. This replaces the earlier choice of taking the Tenant from the key alone: adding the segment after clients exist would change every path. When the configuration names no Tenant, it is `default`. |
 | 2026-11-19 | Storing one document stays `PUT`: it creates or replaces at a key the client chose. Storing a batch is `POST` on the same `documents` path. |
 | 2026-11-19 | In a search request, the fields and vectors to return are `return_fields` and `return_vectors`, so they are not confused with `text.fields`, the fields searched. |
 | 2026-11-19 | A write held by the engine's backpressure longer than a short wait is refused with 429 and `Retry-After`. This costs a seventh engine change. |
@@ -151,7 +151,7 @@ HTTP/1.1, JSON request and response bodies, paths versioned under `/v1`. Section
 Conventions that hold for every call:
 
 - **Op id.** Every mutating call takes an optional `Op-Id` header (at most 128 bytes, `MAX_OP_ID_BYTES`): the Op id. A retry with the same Op id and the same content returns the first outcome without appending; the same Op id with other content is a conflict. Without the header the Server generates one, and a retry is then a new Batch. Op ids starting with the engine's reserved prefix are refused.
-- **Tenant.** Every path starts with the Tenant: `/v1/tenants/{tenant}/...`. `{tenant}` is the Tenant's name, under the same rules as a Collection name (section 6.8). v1 serves one Tenant, whose name and id are set in the configuration. A Tenant that does not exist and a Tenant the key may not act for get the same answer, not found, so a key cannot be used to probe for Tenants.
+- **Tenant.** Every path starts with the Tenant: `/v1/tenants/{tenant}/...`. `{tenant}` is the Tenant's name, under the same rules as a Collection name (section 6.8). v1 serves one Tenant, whose name and id are set in the configuration. When the configuration names no Tenant, the Tenant is `default`, with id 1. A Tenant that does not exist and a Tenant the key may not act for get the same answer, not found, so a key cannot be used to probe for Tenants.
 - **Primary key.** A UTF-8 string of at most 512 bytes (`MAX_PK_BYTES`), percent-encoded in paths.
 - **Numbers.** JSON integers within the signed 64-bit range are stored and returned as integers, exactly. Other numbers are 64-bit floats.
 - **Errors.** One body shape (section 11).
