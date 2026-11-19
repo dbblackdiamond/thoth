@@ -133,8 +133,8 @@ Two listeners, each with its own bind address:
 
 Lifecycle, written for Kubernetes but not dependent on it:
 
-- **Start.** Open the Engine, load the catalog, reconcile every Collection (section 7). The readiness probe fails until that is done; the liveness probe passes as soon as the process is up, so a long recovery is not killed.
-- **A Shard that cannot open at start.** The Server stays alive and never becomes ready: exiting would only make the supervisor restart it into the same failure. The readiness probe answers 503 with a JSON body that names each Collection and Shard that is not open and why, and a gauge per Shard says the same (section 13). No Collection is served, including the healthy ones.
+- **Start.** Open the Engine, load the catalog, reconcile every Collection (section 7). The readiness probe (`GET /readyz`) fails until that is done; the liveness probe (`GET /livez`) passes as soon as the process is up, so a long recovery is not killed. If the Engine or the catalog itself cannot be opened, the process exits non-zero: there is nothing to report on.
+- **A Shard that cannot open at start.** The Server stays alive and never becomes ready: exiting would only make the supervisor restart it into the same failure. The readiness probe answers 503 with a JSON body that names each Collection and Shard that is not open and why, and a gauge per Shard says the same (section 13). No Collection is served, including the healthy ones: every API call answers 503 `shard_unavailable`. The same holds when a Shard fails to open during a create.
 - **A failed Shard.** `AppendError::Failed` or a stopped writer means the Shard must be reopened. The Server does not reopen in place: it fails readiness, logs the cause, and exits non-zero. The supervisor restarts it and the engine's open path does the recovery it is tested for. One failed Shard therefore restarts every Collection in the process.
 - **Stop.** On SIGTERM: fail readiness, stop accepting requests, let requests in flight finish up to a deadline, then drop the hosts so each Shard's writer drains its queue.
 - **Data.** One process owns one data directory, on a persistent volume. Two processes on one directory are refused by the engine's own open checks, not by this layer.
@@ -142,6 +142,8 @@ Lifecycle, written for Kubernetes but not dependent on it:
 ### 4.2 Configuration and logs
 
 One YAML file, named on the command line, with two sections: `engine:` is the engine's `EngineConfig`, and `server:` holds this layer's settings (bind addresses, the Tenant's name and id, key files, limits). No environment variable overrides a value.
+
+Settings under `server:` as built in slice 1: `data_dir` (required; the engine's configuration has no data directory of its own), `api_bind` (default `127.0.0.1:8080`), `admin_bind` (default `127.0.0.1:8081`), `tenant: {name, id}`, `max_collections_per_tenant` and `max_shards_per_collection` (both 1).
 
 Logs are structured JSON lines on stdout, each carrying the id of the request it belongs to. No distributed tracing in v1.
 
@@ -382,7 +384,7 @@ POST /v1/tenants/{tenant}/collections
       "fields": { "title": { "text": {...}, "index_state": "active" }, ... } }
 ```
 
-- Synchronous: the call returns once the catalog change is committed and the Collection's Shards are open and hosted. Creating a Shard is opening an empty directory, so this is short.
+- Synchronous: the call returns once the catalog change is committed and the Collection's Shards are open and hosted. Creating a Shard measured 0.1 to 2 s on a loaded machine, because the Engine's fjall Database syncs three new keyspaces for it. A Collection of many Shards therefore takes several seconds to create.
 - Creating, altering and dropping need a management key; get and list accept either key (section 14).
 - A Collection name is lowercase letters, digits, `-` and `_`, at most 63 characters. A field name is at most 256 bytes (`MAX_FIELD_NAME_BYTES`) and does not start with `_`.
 - `shards` defaults to 1 and is at most a configured ceiling. Each Shard runs its own log, seal, compaction, visibility and derived-worker threads, so the ceiling is a real resource limit. Its value comes from a benchmark of what a Shard costs, which is not run yet; until then the ceiling ships as 1 and tests raise it. The count is fixed for the Collection's life in v1.
