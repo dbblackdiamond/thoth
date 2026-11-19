@@ -1694,7 +1694,7 @@ fn csv_header(shards: u32) -> String {
 /// the columns before keep their places: each kind's runs per second, then per run its mean
 /// wall and CPU time (its thread's and the rerank readers' that helped it; 0 where the
 /// platform has no thread clock) and work.
-const CLAUSE_COLUMNS: [&str; 15] = [
+const CLAUSE_COLUMNS: [&str; 16] = [
     "text_clauses_per_s",
     "text_clause_wall_ms",
     "text_clause_cpu_ms",
@@ -1711,11 +1711,13 @@ const CLAUSE_COLUMNS: [&str; 15] = [
     "vector_reader_shares_per_clause",
     // Wall ms per second the searches spent taking exclusion runs (thoth-ng-o1qu.6).
     "search_exclusion_run_ms_per_s",
+    // Wall ms per second in thoth-trim's malloc_trim (Linux glibc; thoth-ng-hgf0).
+    "malloc_trim_ms_per_s",
 ];
 
 /// The counters behind [`CLAUSE_COLUMNS`]: the text clauses' runs, wall and CPU µs, blocks
 /// decoded and blocks held, then the vector clauses' runs, wall and CPU µs and work.
-fn clause_counters(snap: &MetricsSnapshot) -> [u64; 15] {
+fn clause_counters(snap: &MetricsSnapshot) -> [u64; CLAUSE_COLUMNS.len()] {
     use search_names::*;
     let c = |name: &str, labels: &[(&str, &str)]| snap.counter(name, labels).unwrap_or(0);
     let (t, v) = ([("clause", "text")], [("clause", "vector")]);
@@ -1735,6 +1737,7 @@ fn clause_counters(snap: &MetricsSnapshot) -> [u64; 15] {
         c(VECTOR_SHARES, &[("by", "caller")]),
         c(VECTOR_SHARES, &[("by", "reader")]),
         c(EXCLUSION_RUN_MICROS, &[]),
+        c(metric_names::MALLOC_TRIM_MICROS, &[]),
     ]
 }
 
@@ -1979,6 +1982,7 @@ impl Totals {
             per(vector, d[12]),
             per(vector, d[13]),
             d[14] / secs / 1e3,
+            d[15] / secs / 1e3,
         ]
         .map(|x| x.to_string())
     }
@@ -2074,6 +2078,62 @@ where
         .expect("spawn a soak thread")
 }
 
+/// A thread due every [`STALL_TICK`] that logs `soak stall: at_s= late_ms=` when it wakes
+/// [`STALL_LATE`] or more after it was due (`at_s` when it was due, on the CSV's clock), so a
+/// stall of the whole process shows in the log without a profile (thoth-ng-hgf0). It neither
+/// allocates nor faults while it ticks, so a lock only the busy threads take does not delay it.
+/// Stops when dropped.
+struct StallWatch {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+const STALL_TICK: Duration = Duration::from_millis(10);
+const STALL_LATE: Duration = Duration::from_millis(100);
+
+impl StallWatch {
+    fn start(started: Instant) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("soak-stall".into())
+            .spawn(move || {
+                let mut due = Instant::now() + STALL_TICK;
+                while !stopped.load(Ordering::Relaxed) {
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let woke = Instant::now();
+                    if let Some(late) = late_by(due, woke, STALL_LATE) {
+                        eprintln!(
+                            "soak stall: at_s={:.3} late_ms={:.0}",
+                            due.duration_since(started).as_secs_f64(),
+                            late.as_secs_f64() * 1e3
+                        );
+                    }
+                    due = woke + STALL_TICK;
+                }
+            })
+            .expect("spawn the stall watch");
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for StallWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// How late a tick due at `due` woke at `woke`, if by `threshold` or more.
+fn late_by(due: Instant, woke: Instant, threshold: Duration) -> Option<Duration> {
+    Some(woke.saturating_duration_since(due)).filter(|late| *late >= threshold)
+}
+
 /// Runs the workload against new Shards under `dir`, writing CSV rows to `csv`.
 pub fn run(
     fs: Arc<dyn Fs>,
@@ -2084,6 +2144,7 @@ pub fn run(
     csv: &mut dyn Write,
 ) -> Result<Report, String> {
     let started = Instant::now();
+    let _stalls = StallWatch::start(started);
     let fs = CountingFs::new(fs);
     let io = fs.io();
     let fs: Arc<dyn Fs> = Arc::new(fs);
@@ -2448,5 +2509,20 @@ fn refuses_a_wrong_shape(shard: &Shard, m: MultiVectorConfig) -> Result<(), Stri
             "a Put of {} dims on the token field: {r:?}",
             m.dims + 1
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tick_is_a_stall_only_when_it_wakes_the_threshold_or_more_after_it_was_due() {
+        let (due, ms) = (Instant::now(), Duration::from_millis);
+        assert_eq!(late_by(due, due + ms(99), ms(100)), None);
+        assert_eq!(late_by(due, due + ms(100), ms(100)), Some(ms(100)));
+        assert_eq!(late_by(due, due + ms(1500), ms(100)), Some(ms(1500)));
+        // Woken before it was due: not late at all.
+        assert_eq!(late_by(due + ms(5), due, ms(100)), None);
     }
 }
