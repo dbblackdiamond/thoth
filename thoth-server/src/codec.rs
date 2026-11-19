@@ -1,0 +1,575 @@
+//! The document codec: between a document on the wire (JSON, field names) and the engine's
+//! `Put` (one CBOR map keyed by field id, vectors beside it as inline vectors).
+//!
+//! To a `Put`: every name must be declared, a value must fit what its field declares, and
+//! numbers follow one rule: a JSON integer within the signed 64-bit range is stored as an
+//! integer, any other number as a 64-bit float. A `Revision` back to a document is the
+//! inverse, leaving out what the Collection does not declare.
+use crate::catalog::FieldDecl;
+use crate::coordinator::ApiError;
+use ciborium::Value;
+use serde::{Deserialize, Serialize, Serializer};
+use std::collections::{BTreeMap, HashMap};
+use thoth_engine::log::Revision;
+use thoth_format::{decode_payload, encode_payload, InlineVector, PayloadEncoding, Put};
+
+/// A document as a client writes it. Its Primary key travels beside it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentIn {
+    /// The payload, under declared top-level names. Read straight into CBOR values: no JSON
+    /// tree is built on the way.
+    #[serde(default)]
+    pub fields: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub vectors: BTreeMap<String, Option<VectorIn>>,
+}
+
+/// A vector on the wire: a JSON array of numbers, or base64 of little-endian 16-bit floats.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum VectorIn {
+    Values(Vec<f32>),
+    Base64(String),
+}
+
+/// A document as a get returns it.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Document {
+    pub pk: String,
+    pub shard: u32,
+    pub seq: u64,
+    #[serde(serialize_with = "stored_fields")]
+    pub fields: BTreeMap<String, Value>,
+    /// The stored 16-bit values, when asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vectors: Option<BTreeMap<String, Vec<f32>>>,
+}
+
+/// A payload value as JSON. Not through ciborium's own `Serialize`: it writes a float that
+/// fits 32 bits as one, which JSON prints with the digits of a 32-bit float: another number.
+struct Stored<'a>(&'a Value);
+
+impl Serialize for Stored<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Float(x) => s.serialize_f64(*x),
+            Value::Array(items) => s.collect_seq(items.iter().map(Stored)),
+            Value::Map(entries) => {
+                s.collect_map(entries.iter().map(|(k, v)| (Stored(k), Stored(v))))
+            }
+            other => other.serialize(s),
+        }
+    }
+}
+
+fn stored_fields<S: Serializer>(fields: &BTreeMap<String, Value>, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_map(fields.iter().map(|(name, value)| (name, Stored(value))))
+}
+
+/// A Collection's declared fields and their field ids.
+pub struct Codec {
+    by_name: HashMap<String, (u16, FieldDecl)>,
+    by_id: HashMap<u16, String>,
+}
+
+fn refuse<T>(why: String) -> Result<T, ApiError> {
+    Err(ApiError::InvalidRequest(why))
+}
+
+/// The number rule: an integer outside the signed 64-bit range becomes a 64-bit float.
+fn normalize(value: &mut Value) {
+    match value {
+        Value::Integer(i) if i64::try_from(*i).is_err() => {
+            *value = Value::Float(i128::from(*i) as f64);
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize),
+        Value::Map(entries) => entries.iter_mut().for_each(|(_, v)| normalize(v)),
+        _ => {}
+    }
+}
+
+/// Whether `value` fits what its field declares (the table of section 6.1).
+fn fits(decl: &FieldDecl, value: &Value) -> bool {
+    let text = |v: &Value| v.is_text();
+    let scalar = |v: &Value| v.is_text() || v.is_bool() || v.is_integer() || v.is_float();
+    let one_or_many = |ok: &dyn Fn(&Value) -> bool| {
+        ok(value) || value.as_array().is_some_and(|items| items.iter().all(ok))
+    };
+    value.is_null()
+        || match (decl.text.is_some(), decl.filter) {
+            (true, _) => one_or_many(&text),
+            (false, true) => one_or_many(&scalar),
+            (false, false) => true,
+        }
+}
+
+/// Standard base64, with or without padding.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    if text.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in text.bytes() {
+        let six = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | u32::from(six);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+impl Codec {
+    /// `ids` are the field dictionary's ids of `fields`, in the map's order.
+    pub fn new(fields: &BTreeMap<String, FieldDecl>, ids: &[u16]) -> Self {
+        let declared = || fields.iter().zip(ids);
+        Self {
+            by_name: declared()
+                .map(|((name, decl), id)| (name.clone(), (*id, decl.clone())))
+                .collect(),
+            by_id: declared()
+                .map(|((name, _), id)| (*id, name.clone()))
+                .collect(),
+        }
+    }
+
+    fn declared(&self, name: &str) -> Result<(u16, &FieldDecl), ApiError> {
+        match self.by_name.get(name) {
+            Some((id, decl)) => Ok((*id, decl)),
+            None => refuse(format!("field `{name}` is not declared")),
+        }
+    }
+
+    /// The `Put` of `document` under `pk`, or why it is refused. Nothing is appended yet; the
+    /// engine checks the vectors and the payload again.
+    pub fn put(&self, pk: &str, document: DocumentIn) -> Result<Put, ApiError> {
+        let mut payload = Vec::with_capacity(document.fields.len());
+        for (name, mut value) in document.fields {
+            let (id, decl) = self.declared(&name)?;
+            if decl.vector.is_some() {
+                return refuse(format!("field `{name}` is a vector: send it in `vectors`"));
+            }
+            normalize(&mut value);
+            if !fits(decl, &value) {
+                return refuse(format!(
+                    "field `{name}`: the value does not fit what the field declares"
+                ));
+            }
+            payload.push((id, value));
+        }
+        let mut vectors = Vec::new();
+        for (name, vector) in document.vectors {
+            let (id, decl) = self.declared(&name)?;
+            let Some(declared) = decl.vector else {
+                return refuse(format!(
+                    "field `{name}` is not a vector: send it in `fields`"
+                ));
+            };
+            let values = match vector {
+                None => continue,
+                Some(VectorIn::Values(values)) => values,
+                Some(VectorIn::Base64(text)) => {
+                    let bytes = base64(&text).filter(|b| b.len() % 2 == 0);
+                    let Some(bytes) = bytes else {
+                        return refuse(format!(
+                            "vector `{name}`: not base64 of little-endian 16-bit floats"
+                        ));
+                    };
+                    // The engine's constructor takes 32-bit values and rounds them back to
+                    // the same 16-bit ones.
+                    (bytes.chunks_exact(2))
+                        .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+                        .collect()
+                }
+            };
+            if values.len() != declared.dims as usize {
+                return refuse(format!(
+                    "vector `{name}`: {} dimensions, the field declares {}",
+                    values.len(),
+                    declared.dims
+                ));
+            }
+            let vector = InlineVector::f32(id, values);
+            if !vector.is_finite() {
+                return refuse(format!(
+                    "vector `{name}`: a value is not finite or is past the 16-bit float range"
+                ));
+            }
+            vectors.push(vector);
+        }
+        Ok(Put {
+            pk: pk.as_bytes().to_vec(),
+            vectors,
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: encode_payload(&payload),
+        })
+    }
+
+    /// The document of `revision`, without the fields the Collection no longer declares.
+    pub fn document(&self, revision: &Revision, vectors: bool) -> Result<Document, ApiError> {
+        let payload = decode_payload(&revision.payload)
+            .map_err(|e| ApiError::Internal(format!("a stored payload does not decode: {e}")))?;
+        let name = |id: u16| self.by_id.get(&id).cloned();
+        let widened = |v: &InlineVector| {
+            let mut values = Vec::new();
+            v.widen_row_into(0, &mut values);
+            Some((name(v.field_id)?, values))
+        };
+        Ok(Document {
+            pk: String::from_utf8_lossy(&revision.pk).into_owned(),
+            shard: revision.doc_key.origin_shard_id,
+            seq: revision.doc_key.put_seq,
+            fields: (payload.into_iter())
+                .filter_map(|(id, value)| Some((name(id)?, value)))
+                .collect(),
+            vectors: vectors.then(|| revision.vectors.iter().filter_map(widened).collect()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Metric, VectorDecl};
+    use proptest::prelude::*;
+    use serde_json::json;
+    use thoth_engine::search::AnalyzerConfig;
+    use thoth_format::DocKey;
+
+    /// One field per row of the table of section 6.1.
+    fn codec() -> Codec {
+        let text = Some(AnalyzerConfig::default());
+        let vector = Some(VectorDecl {
+            dims: 4,
+            metric: Metric::Cosine,
+        });
+        let fields = BTreeMap::from([
+            (
+                "text".to_string(),
+                FieldDecl {
+                    text: text.clone(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "filter".to_string(),
+                FieldDecl {
+                    filter: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "both".to_string(),
+                FieldDecl {
+                    text,
+                    filter: true,
+                    ..Default::default()
+                },
+            ),
+            ("stored".to_string(), FieldDecl::default()),
+            (
+                "embedding".to_string(),
+                FieldDecl {
+                    vector,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // In the names' order (both, embedding, filter, stored, text): ids that do not follow
+        // it, as after an alter.
+        Codec::new(&fields, &[7, 4, 3, 9, 0])
+    }
+
+    fn put(document: serde_json::Value) -> Result<Put, ApiError> {
+        let document = serde_json::from_str(&document.to_string()).expect("a document");
+        codec().put("pk-1", document)
+    }
+
+    /// The document a get returns for what `put` stored, as JSON.
+    fn stored(put: Put) -> serde_json::Value {
+        let revision = Revision {
+            doc_key: DocKey {
+                origin_shard_id: 2,
+                put_seq: 41,
+            },
+            pk: put.pk,
+            payload_encoding: put.payload_encoding,
+            payload: put.payload,
+            vectors: put.vectors,
+        };
+        let document = codec().document(&revision, true).unwrap();
+        serde_json::from_str(&serde_json::to_string(&document).unwrap()).unwrap()
+    }
+
+    fn accepts(field: &str, values: &[serde_json::Value]) {
+        for value in values.iter().chain([&json!(null)]) {
+            let document = json!({ "fields": { field: value } });
+            let back = stored(put(document).unwrap_or_else(|e| panic!("{field}: {value}: {e}")));
+            assert_eq!(&back["fields"][field], value, "{field}");
+        }
+    }
+
+    fn refuses(field: &str, values: &[serde_json::Value]) {
+        for value in values {
+            let refused = put(json!({ "fields": { field: value } }));
+            assert!(
+                matches!(refused, Err(ApiError::InvalidRequest(_))),
+                "{field}: {value}: {refused:?}"
+            );
+        }
+    }
+
+    fn others() -> Vec<serde_json::Value> {
+        vec![
+            json!({ "a": 1 }),
+            json!([["nested"]]),
+            json!([{}]),
+            json!(["a", null]),
+        ]
+    }
+
+    #[test]
+    fn a_text_field_takes_a_string_or_an_array_of_strings() {
+        accepts("text", &[json!("disk first"), json!(["a", "b"]), json!([])]);
+        refuses(
+            "text",
+            &[json!(1), json!(true), json!(1.5), json!(["a", 1])],
+        );
+        refuses("text", &others());
+    }
+
+    #[test]
+    fn a_filter_field_takes_a_bool_a_number_or_a_string_or_an_array_of_those() {
+        let scalars = [json!(true), json!(2024), json!(-1.5), json!("en")];
+        accepts("filter", &scalars);
+        accepts("filter", &[json!(scalars), json!([])]);
+        refuses("filter", &others());
+    }
+
+    #[test]
+    fn a_field_with_both_takes_what_both_accept() {
+        accepts("both", &[json!("en"), json!(["en", "fr"])]);
+        refuses("both", &[json!(1), json!(false), json!(["en", 1])]);
+        refuses("both", &others());
+    }
+
+    #[test]
+    fn a_stored_only_field_takes_any_json() {
+        accepts(
+            "stored",
+            &[json!(1), json!("s"), json!(false), json!([1, "a", null])],
+        );
+        accepts("stored", &others());
+        accepts(
+            "stored",
+            &[json!({ "deep": [{ "k": { "n": [1.5, null, "x"] } }] })],
+        );
+    }
+
+    #[test]
+    fn a_vector_field_takes_a_vector_of_the_declared_dimensions_in_vectors() {
+        let document = json!({ "vectors": { "embedding": [0.5, -1, 0.25, 2] } });
+        let back = stored(put(document).unwrap());
+        assert_eq!(
+            back["vectors"],
+            json!({ "embedding": [0.5, -1.0, 0.25, 2.0] })
+        );
+        assert_eq!(back["fields"], json!({}));
+        // null is accepted for any field: no vector is stored.
+        let none = put(json!({ "vectors": { "embedding": null } })).unwrap();
+        assert!(none.vectors.is_empty());
+        for refused in [
+            json!({ "vectors": { "embedding": [1, 2, 3] } }),
+            json!({ "vectors": { "embedding": [1, 2, 3, 4, 5] } }),
+            json!({ "vectors": { "embedding": [1, 2, 3, 1e30] } }),
+            json!({ "vectors": { "embedding": "AAAA" } }),
+            json!({ "vectors": { "embedding": "not base64!" } }),
+            json!({ "vectors": { "embedding": "AAAAAAAAAA" } }),
+            json!({ "vectors": { "embedding": "AAAAAAAAAAAAA" } }),
+            json!({ "vectors": { "stored": [1, 2, 3, 4] } }),
+            json!({ "vectors": { "unknown": [1, 2, 3, 4] } }),
+            json!({ "fields": { "embedding": [1, 2, 3, 4] } }),
+        ] {
+            let outcome = put(refused.clone());
+            assert!(
+                matches!(outcome, Err(ApiError::InvalidRequest(_))),
+                "{refused}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_undeclared_field_and_an_unknown_member_are_refused() {
+        refuses("unknown", &[json!(1)]);
+        let unknown: Result<DocumentIn, _> = serde_json::from_str(r#"{"pk":"a","fields":{}}"#);
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn a_document_is_stored_under_field_ids_and_read_back_without_undeclared_ones() {
+        let put = put(json!({ "fields": { "stored": 1, "filter": "a" } })).unwrap();
+        let mut ids: Vec<u16> = (decode_payload(&put.payload).unwrap().iter())
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [3, 9]);
+        // A payload entry under an id the Collection does not declare is left out.
+        let revision = Revision {
+            doc_key: DocKey {
+                origin_shard_id: 1,
+                put_seq: 5,
+            },
+            pk: b"pk-1".to_vec(),
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: encode_payload(&[(9, Value::Bool(true)), (500, Value::Bool(false))]),
+            vectors: vec![
+                InlineVector::f32(4, vec![1.0; 4]),
+                InlineVector::f32(600, vec![1.0]),
+            ],
+        };
+        let document = codec().document(&revision, true).unwrap();
+        assert_eq!(
+            serde_json::to_value(&document).unwrap(),
+            json!({ "pk": "pk-1", "shard": 1, "seq": 5, "fields": { "stored": true },
+                    "vectors": { "embedding": [1.0, 1.0, 1.0, 1.0] } })
+        );
+        let without = codec().document(&revision, false).unwrap();
+        assert_eq!(serde_json::to_value(&without).unwrap().get("vectors"), None);
+    }
+
+    #[test]
+    fn integers_within_the_signed_64_bit_range_are_exact_and_other_numbers_are_floats() {
+        let round_trip = |number: &str| {
+            let text = format!(r#"{{"fields":{{"stored":[{number}],"filter":{number}}}}}"#);
+            let back = stored(
+                codec()
+                    .put("pk", serde_json::from_str(&text).unwrap())
+                    .unwrap(),
+            );
+            assert_eq!(back["fields"]["filter"], back["fields"]["stored"][0]);
+            back["fields"]["filter"].clone()
+        };
+        for exact in [
+            "0",
+            "-1",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9007199254740993",
+        ] {
+            assert_eq!(round_trip(exact).to_string(), exact);
+        }
+        // 1 and 1.0 are different documents: a float comes back written as one.
+        for (sent, float) in [
+            ("9223372036854775808", 9223372036854775808.0),
+            ("18446744073709551615", 18446744073709551615.0),
+            ("-9223372036854775809", -9223372036854775809.0),
+            ("123456789012345678901234567890", 1.2345678901234568e29),
+            ("1.0", 1.0),
+            ("1e2", 100.0),
+            ("-0.5", -0.5),
+            ("0.1", 0.1),
+            ("1.3853403403396224e72", 1.3853403403396224e72),
+        ] {
+            let back = round_trip(sent);
+            assert!(back.is_f64(), "{sent}: {back}");
+            assert_eq!(back.as_f64(), Some(float), "{sent}");
+        }
+    }
+
+    fn base64_of(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n =
+                chunk.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - chunk.len()));
+            for i in 0..=chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            }
+            out.push_str(&"=".repeat(3 - chunk.len()));
+        }
+        out
+    }
+
+    #[test]
+    fn base64_decodes_the_standard_alphabet_with_or_without_padding() {
+        for bytes in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            &[0xfb, 0xff, 0xfe, 0x3e],
+        ] {
+            let text = base64_of(bytes);
+            assert_eq!(base64(&text).as_deref(), Some(bytes), "{text}");
+            assert_eq!(base64(text.trim_end_matches('=')).as_deref(), Some(bytes));
+        }
+        assert_eq!(base64_of(b"foob"), "Zm9vYg==");
+        assert_eq!(base64("Zm9v Yg"), None);
+    }
+
+    /// JSON as a client may send it: integers of the signed 64-bit range and finite floats.
+    fn any_json() -> impl Strategy<Value = serde_json::Value> {
+        let leaf = prop_oneof![
+            Just(json!(null)),
+            any::<bool>().prop_map(|b| json!(b)),
+            any::<i64>().prop_map(|i| json!(i)),
+            any::<f64>()
+                .prop_filter("finite", |f| f.is_finite())
+                .prop_map(|f| json!(f)),
+            ".{0,12}".prop_map(|s| json!(s)),
+        ];
+        leaf.prop_recursive(4, 32, 6, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..6).prop_map(|v| json!(v)),
+                prop::collection::btree_map(".{0,6}", inner, 0..6).prop_map(|m| json!(m)),
+            ]
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn a_document_round_trips_through_the_payload(
+            value in any_json(),
+            text in prop::collection::vec(".{0,12}", 0..4),
+            vector in prop::collection::vec(-60000.0f32..60000.0, 4),
+        ) {
+            let document = json!({
+                "fields": { "stored": value, "text": text, "both": "x", "filter": [1, "a", true] },
+                "vectors": { "embedding": vector },
+            });
+            let back = stored(put(document.clone()).unwrap());
+            prop_assert_eq!(&back["fields"], &document["fields"]);
+            // The stored vector is the sent one rounded to 16 bits, and reads back exactly.
+            let rounded: Vec<f32> = vector.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect();
+            prop_assert_eq!(&back["vectors"]["embedding"], &json!(rounded));
+            let again = stored(put(json!({ "vectors": back["vectors"] })).unwrap());
+            prop_assert_eq!(&again["vectors"], &back["vectors"]);
+        }
+
+        #[test]
+        fn a_vector_sent_as_base64_and_as_an_array_store_the_same(
+            vector in prop::collection::vec(-60000.0f32..60000.0, 4),
+        ) {
+            let bytes: Vec<u8> = (vector.iter())
+                .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+                .collect();
+            let array = put(json!({ "vectors": { "embedding": vector } })).unwrap();
+            let encoded = put(json!({ "vectors": { "embedding": base64_of(&bytes) } })).unwrap();
+            prop_assert_eq!(array, encoded);
+        }
+    }
+}

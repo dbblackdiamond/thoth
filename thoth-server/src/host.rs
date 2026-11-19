@@ -1,6 +1,7 @@
 //! The Shard host: what a serving Shard needs around it. Written from the bench's `ShardRig`
 //! (`thoth-bench/src/soak.rs`), which keeps its own copy.
 use crate::catalog::FieldDecl;
+use crate::codec::Codec;
 use std::path::Path;
 use std::sync::Arc;
 use thoth_engine::clock::SystemClock;
@@ -80,6 +81,7 @@ impl ShardHost {
 /// A Collection's field dictionary and the Shards of it that are open.
 pub struct CollectionHost {
     pub fields: FieldDictionaryStore,
+    pub codec: Codec,
     pub shards: Vec<ShardHost>,
 }
 
