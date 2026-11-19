@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["thoth-format", "thoth-engine", "thoth-bench"]
+members = ["thoth-format", "thoth-engine", "thoth-bench", "thoth-server"]
 
 [workspace.package]
 edition = "2021"
@@ -38,3 +38,6 @@ lz4_flex = "=0.13.1"
 zstd = "=0.14.3"
 tokio = { version = "=1.54.1", default-features = false }
 libc = "=0.2.191"
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+tower = { version = "=0.5.3", features = ["util"] }
+uuid = { version = "=1.29.3", features = ["v7", "serde"] }

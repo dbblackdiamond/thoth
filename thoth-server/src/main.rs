@@ -1,0 +1,45 @@
+use std::process::ExitCode;
+use std::sync::Arc;
+use thoth_engine::fs::RealFs;
+use thoth_engine::telemetry::Telemetry;
+use thoth_server::config::Config;
+use thoth_server::Server;
+use tracing_subscriber::util::SubscriberInitExt;
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let (Some(path), None) = (args.next(), args.next()) else {
+        eprintln!("usage: thoth-server <config.yaml>");
+        return ExitCode::from(2);
+    };
+    let config = std::fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|yaml| Config::from_yaml(&yaml).map_err(|e| e.to_string()));
+    let config = match config {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("thoth-server: {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    thoth_server::json_logs(std::io::stdout).init();
+    // Every `thoth_*` series lands in this registry, the engine's and the Server's.
+    Telemetry::new()
+        .install_global()
+        .expect("no recorder is installed before this one");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the tokio runtime builds");
+    let served = runtime.block_on(async {
+        let server = Server::bind(config, Arc::new(RealFs)).await?;
+        server.serve().await
+    });
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "the Server stopped");
+            ExitCode::FAILURE
+        }
+    }
+}

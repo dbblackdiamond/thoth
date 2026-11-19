@@ -1,0 +1,364 @@
+//! The coordinator: the part of a request's handling that is not local to one Shard. Each call
+//! is a plain async function that takes and returns plain structs, so the HTTP handlers stay
+//! thin and another transport can call the same functions.
+use crate::catalog::{
+    shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Collection, CollectionState,
+    FieldDecl,
+};
+use crate::config::{Config, ServerConfig};
+use crate::host::{CollectionHost, ShardHost};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use thoth_engine::config::EngineConfig;
+use thoth_engine::fields::FieldDictionaryStore;
+use thoth_engine::fs::Fs;
+use thoth_engine::log::{Engine, LogError, ShardIdentity};
+use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES, MAX_VECTOR_DIMS};
+use uuid::Uuid;
+
+/// 1 for a Shard that is open and hosted, 0 for one that is not.
+pub const SHARD_OPEN: &str = "thoth_api_shard_open";
+
+/// A create Collection request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionDecl {
+    pub name: String,
+    #[serde(default = "one")]
+    pub shards: u32,
+    #[serde(default)]
+    pub fields: BTreeMap<String, FieldDecl>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// A Collection as the API returns it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CollectionInfo {
+    pub name: String,
+    pub id: Uuid,
+    pub state: CollectionState,
+    pub shards: u32,
+    /// The catalog version that last changed it.
+    pub version: u64,
+    pub fields: BTreeMap<String, FieldInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FieldInfo {
+    #[serde(flatten)]
+    pub decl: FieldDecl,
+    /// The least advanced state of the field's definitions among the Shards; absent for a
+    /// field that is stored, not indexed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_state: Option<&'static str>,
+}
+
+/// A Shard that is not open, and why.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NotOpen {
+    pub collection: String,
+    pub collection_id: Uuid,
+    pub shard: u32,
+    pub cause: String,
+}
+
+/// A call's refusal; the HTTP layer maps each to its status and code.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ApiError {
+    #[error("{0}")]
+    InvalidRequest(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("Collection `{0}` exists with another declaration")]
+    CollectionExists(String),
+    #[error("the Tenant holds its limit of {0} Collections")]
+    CollectionLimit(u32),
+    #[error("{0}")]
+    TooLarge(String),
+    #[error("a Shard is not open; the readiness probe says which")]
+    ShardUnavailable,
+    /// The cause is logged, not sent.
+    #[error("internal error")]
+    Internal(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("opening the Engine: {0}")]
+    Engine(#[from] LogError),
+    #[error("loading the catalog: {0}")]
+    Catalog(#[from] CatalogError),
+}
+
+pub struct Coordinator {
+    server: ServerConfig,
+    engine_config: EngineConfig,
+    fs: Arc<dyn Fs>,
+    engine: Engine,
+    catalog: CatalogStore,
+    hosts: Mutex<HashMap<Uuid, Arc<CollectionHost>>>,
+    not_open: Mutex<Vec<NotOpen>>,
+    /// Held across a catalog change and its reconcile.
+    changes: Mutex<()>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl CollectionDecl {
+    fn validate(&self, max_shards: u32) -> Result<(), ApiError> {
+        let refuse = |why: String| Err(ApiError::InvalidRequest(why));
+        if !valid_name(&self.name) {
+            return refuse(
+                "a Collection name is 1 to 63 lowercase letters, digits, `-` or `_`".into(),
+            );
+        }
+        if !(1..=max_shards).contains(&self.shards) {
+            return refuse(format!("`shards` must be 1 to {max_shards}"));
+        }
+        if self.fields.len() > MAX_ACTIVE_FIELDS {
+            return refuse(format!("more than {MAX_ACTIVE_FIELDS} fields"));
+        }
+        for (name, decl) in &self.fields {
+            if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES || name.starts_with('_') {
+                return refuse(format!(
+                    "field `{name}`: a field name is 1 to {MAX_FIELD_NAME_BYTES} bytes and does not start with `_`"
+                ));
+            }
+            let Some(vector) = decl.vector else { continue };
+            if decl.text.is_some() || decl.filter {
+                return refuse(format!(
+                    "field `{name}`: a vector field carries no text or filter definition"
+                ));
+            }
+            if vector.dims == 0 || vector.dims as usize > MAX_VECTOR_DIMS {
+                return refuse(format!(
+                    "field `{name}`: `dims` must be 1 to {MAX_VECTOR_DIMS}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Coordinator {
+    /// Start: opens the Engine, loads the catalog and reconciles every Collection. A Shard that
+    /// cannot open does not fail the start: it is reported by [`Coordinator::not_open`] and no
+    /// Collection is served. Blocking.
+    pub fn open(fs: Arc<dyn Fs>, config: &Config) -> Result<Self, StartError> {
+        thoth_engine::telemetry::record_pool_budgets(&config.engine);
+        let dir = &config.server.data_dir;
+        let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
+        let catalog = CatalogStore::open(Arc::clone(&fs), dir)?;
+        let coordinator = Self {
+            server: config.server.clone(),
+            engine_config: config.engine.clone(),
+            fs,
+            engine,
+            catalog,
+            hosts: Mutex::default(),
+            not_open: Mutex::default(),
+            changes: Mutex::default(),
+        };
+        for collection in &coordinator.catalog.snapshot().collections {
+            coordinator.reconcile(collection);
+        }
+        Ok(coordinator)
+    }
+
+    /// The Shards that are not open. While there is one the Server is not ready and every call
+    /// is refused.
+    pub fn not_open(&self) -> Vec<NotOpen> {
+        lock(&self.not_open).clone()
+    }
+
+    pub fn catalog(&self) -> Arc<Catalog> {
+        self.catalog.snapshot()
+    }
+
+    /// Brings one Collection into line with its catalog entry: opens its field dictionary and
+    /// resolves the declared names to field ids, then opens and hosts each Shard, which
+    /// registers the declared definitions its Schema lacks. Idempotent; runs for every
+    /// Collection at start and after each catalog change.
+    fn reconcile(&self, c: &Collection) {
+        // shortcut: a `dropping` Collection is left alone and nothing is dropped or orphaned;
+        // add them with the calls that can cause them (thoth-ng-mzk2.6, thoth-ng-mzk2.7).
+        if c.state != CollectionState::Active || lock(&self.hosts).contains_key(&c.id) {
+            return;
+        }
+        let dir = self
+            .server
+            .data_dir
+            .join("collections")
+            .join(c.id.to_string());
+        let names: Vec<&str> = c.fields.keys().map(String::as_str).collect();
+        let fields = FieldDictionaryStore::open(
+            Arc::clone(&self.fs),
+            &dir.join("fields"),
+            c.tenant_id,
+            c.id.as_u128(),
+        )
+        .and_then(|fields| fields.resolve(&names).map(|ids| (fields, ids)));
+        let mut shards = Vec::new();
+        for range in &c.shards {
+            let identity = ShardIdentity {
+                tenant_id: c.tenant_id,
+                collection_id: c.id.as_u128(),
+                shard_id: range.shard_id,
+            };
+            let opened = match &fields {
+                Err(e) => Err(format!("field dictionary: {e}")),
+                Ok((_, ids)) => ShardHost::open(
+                    &self.engine,
+                    &self.engine_config,
+                    Arc::clone(&self.fs),
+                    &dir.join(format!("shard-{}", range.shard_id)),
+                    identity,
+                    (c.fields.values().zip(ids))
+                        .flat_map(|(decl, id)| decl.definitions(*id))
+                        .collect(),
+                ),
+            };
+            let gauge = metrics::gauge!(
+                SHARD_OPEN,
+                "collection" => c.id.to_string(),
+                "shard" => identity.label()
+            );
+            match opened {
+                Ok(host) => {
+                    gauge.set(1.0);
+                    shards.push(host);
+                }
+                Err(cause) => {
+                    gauge.set(0.0);
+                    tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard did not open");
+                    lock(&self.not_open).push(NotOpen {
+                        collection: c.name.clone(),
+                        collection_id: c.id,
+                        shard: range.shard_id,
+                        cause,
+                    });
+                }
+            }
+        }
+        if let Ok((fields, _)) = fields {
+            lock(&self.hosts).insert(c.id, Arc::new(CollectionHost { fields, shards }));
+        }
+    }
+
+    /// The Tenant's id, once the Server serves and `tenant` is the Tenant it serves.
+    fn serving(&self, tenant: &str) -> Result<u64, ApiError> {
+        if !lock(&self.not_open).is_empty() {
+            return Err(ApiError::ShardUnavailable);
+        }
+        if tenant != self.server.tenant.name {
+            return Err(ApiError::NotFound(format!("no Tenant `{tenant}`")));
+        }
+        Ok(self.server.tenant.id)
+    }
+
+    fn info(&self, c: &Collection) -> CollectionInfo {
+        let host = lock(&self.hosts).get(&c.id).cloned();
+        let field = |(name, decl): (&String, &FieldDecl)| {
+            let index_state = host.as_ref().and_then(|h| h.index_state(name, decl));
+            let decl = decl.clone();
+            (name.clone(), FieldInfo { decl, index_state })
+        };
+        CollectionInfo {
+            name: c.name.clone(),
+            id: c.id,
+            state: c.state,
+            shards: c.shards.len() as u32,
+            version: c.version,
+            fields: c.fields.iter().map(field).collect(),
+        }
+    }
+
+    /// Creates a Collection and returns once the catalog change is committed and its Shards
+    /// are open and hosted. A name that exists with the same declaration returns the existing
+    /// Collection.
+    pub async fn create_collection(
+        self: &Arc<Self>,
+        tenant: &str,
+        decl: CollectionDecl,
+    ) -> Result<CollectionInfo, ApiError> {
+        let (this, tenant, span) = (
+            Arc::clone(self),
+            tenant.to_owned(),
+            tracing::Span::current(),
+        );
+        // Syncs the catalog and opens Shards: blocking file work.
+        tokio::task::spawn_blocking(move || span.in_scope(|| this.create(&tenant, decl)))
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+    }
+
+    fn create(&self, tenant: &str, decl: CollectionDecl) -> Result<CollectionInfo, ApiError> {
+        let tenant_id = self.serving(tenant)?;
+        decl.validate(self.server.max_shards_per_collection)?;
+        let _change = lock(&self.changes);
+        let catalog = self.catalog.snapshot();
+        if let Some(existing) = catalog.collection(tenant_id, &decl.name) {
+            let same =
+                existing.shards.len() == decl.shards as usize && existing.fields == decl.fields;
+            return match same {
+                true => Ok(self.info(existing)),
+                false => Err(ApiError::CollectionExists(decl.name)),
+            };
+        }
+        let limit = self.server.max_collections_per_tenant;
+        let held = (catalog.collections.iter())
+            .filter(|c| c.tenant_id == tenant_id && c.state == CollectionState::Active)
+            .count();
+        if held >= limit as usize {
+            return Err(ApiError::CollectionLimit(limit));
+        }
+        let mut next = Catalog::clone(&catalog);
+        next.version += 1;
+        let collection = Collection {
+            tenant_id,
+            name: decl.name,
+            id: Uuid::now_v7(),
+            state: CollectionState::Active,
+            shards: shard_ranges(decl.shards),
+            fields: decl.fields,
+            version: next.version,
+        };
+        next.collections.push(collection.clone());
+        // The change is committed by this write; the reconcile after it is finished at the
+        // next start if the process stops first.
+        self.catalog
+            .commit(next)
+            .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))?;
+        self.reconcile(&collection);
+        self.serving(tenant)?;
+        tracing::info!(collection = %collection.name, collection_id = %collection.id, shards = decl.shards, version = collection.version, "Collection created");
+        Ok(self.info(&collection))
+    }
+
+    pub async fn get_collection(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<CollectionInfo, ApiError> {
+        let tenant_id = self.serving(tenant)?;
+        match self.catalog.snapshot().collection(tenant_id, name) {
+            Some(c) => Ok(self.info(c)),
+            None => Err(ApiError::NotFound(format!("no Collection `{name}`"))),
+        }
+    }
+
+    pub async fn list_collections(&self, tenant: &str) -> Result<Vec<CollectionInfo>, ApiError> {
+        let tenant_id = self.serving(tenant)?;
+        let catalog = self.catalog.snapshot();
+        Ok((catalog.collections.iter())
+            .filter(|c| c.tenant_id == tenant_id)
+            .map(|c| self.info(c))
+            .collect())
+    }
+}

@@ -1,0 +1,158 @@
+//! Create, get and list Collections through the API router, against a real Engine.
+mod common;
+use axum::http::StatusCode;
+use axum::Router;
+use common::*;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::Arc;
+use thoth_engine::fs::RealFs;
+use thoth_server::catalog::shard_ranges;
+use thoth_server::coordinator::Coordinator;
+use thoth_server::http;
+
+const COLLECTIONS: &str = "/v1/tenants/default/collections";
+
+fn open(dir: &Path) -> (Arc<Coordinator>, Router) {
+    let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), &config(dir)).unwrap());
+    let router = http::router(Arc::clone(&coordinator));
+    (coordinator, router)
+}
+
+#[test]
+fn a_collection_of_several_shards_is_created_read_back_listed_and_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime();
+    let (coordinator, router) = open(dir.path());
+    let created = rt.block_on(async {
+        let (status, created) = call(&router, "POST", COLLECTIONS, &articles(3).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["name"], "articles");
+        assert_eq!(created["state"], "active");
+        assert_eq!(created["shards"], 3);
+        assert_eq!(created["version"], 1);
+        let id: uuid::Uuid = created["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(id.get_version_num(), 7);
+        let fields = &created["fields"];
+        // `{}` is the Analyzer's English default; every definition is on every Shard.
+        assert_eq!(fields["title"]["text"]["stemmer"], "english");
+        assert_eq!(fields["body"]["text"]["stemmer"], Value::Null);
+        assert_eq!(
+            fields["lang"],
+            json!({ "filter": true, "index_state": "active" })
+        );
+        assert_eq!(
+            fields["embedding"],
+            json!({ "vector": { "dims": 8, "metric": "cosine" }, "index_state": "active" })
+        );
+        for indexed in ["title", "body", "year"] {
+            assert_eq!(fields[indexed]["index_state"], "active", "{indexed}");
+        }
+        assert_eq!(fields["author"], json!({}), "stored, not indexed");
+
+        let (status, got) = call(&router, "GET", &format!("{COLLECTIONS}/articles"), "").await;
+        assert_eq!((status, &got), (StatusCode::OK, &created));
+        let (status, notes) = call(&router, "POST", COLLECTIONS, r#"{"name":"notes"}"#).await;
+        assert_eq!(status, StatusCode::CREATED, "{notes}");
+        assert_eq!(
+            (&notes["shards"], &notes["version"]),
+            (&json!(1), &json!(2))
+        );
+        let (status, listed) = call(&router, "GET", COLLECTIONS, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed, json!({ "collections": [created, notes] }));
+        created
+    });
+    // The hash range of each Shard is recorded at creation.
+    let catalog = coordinator.catalog();
+    assert_eq!(catalog.collections[0].shards, shard_ranges(3));
+    let root = (dir.path().join("collections")).join(created["id"].as_str().unwrap());
+    for shard in ["shard-1", "shard-2", "shard-3"] {
+        assert!(root.join(shard).is_dir(), "{shard}");
+    }
+    drop((coordinator, router));
+
+    let (coordinator, router) = open(dir.path());
+    assert_eq!(coordinator.not_open(), []);
+    assert_eq!(coordinator.catalog(), catalog);
+    rt.block_on(async {
+        let (status, got) = call(&router, "GET", &format!("{COLLECTIONS}/articles"), "").await;
+        assert_eq!((status, &got), (StatusCode::OK, &created));
+        let (_, listed) = call(&router, "GET", COLLECTIONS, "").await;
+        assert_eq!(listed["collections"].as_array().unwrap().len(), 2);
+        // The same declaration again is the existing Collection, after a restart too.
+        let (status, again) = call(&router, "POST", COLLECTIONS, &articles(3).to_string()).await;
+        assert_eq!((status, &again), (StatusCode::CREATED, &created));
+    });
+}
+
+#[test]
+fn create_get_and_list_refuse_with_the_one_error_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime();
+    let (_coordinator, router) = open(dir.path());
+    rt.block_on(async {
+        let refused = |method: &'static str, path: String, body: String| {
+            let router = router.clone();
+            async move {
+                let (status, body) = call(&router, method, &path, &body).await;
+                let error = &body["error"];
+                assert!(error["message"].is_string(), "{path}: {body}");
+                (status.as_u16(), error["code"].as_str().unwrap().to_owned())
+            }
+        };
+        let create = |body: Value| refused("POST", COLLECTIONS.into(), body.to_string());
+        let invalid = (400, "invalid_request".to_string());
+        for bad in [
+            json!({ "name": "Articles" }),
+            json!({ "name": "x".repeat(64) }),
+            json!({ "name": "a", "shards": 0 }),
+            json!({ "name": "a", "shards": 5 }),
+            json!({ "name": "a", "replicas": 2 }),
+            json!({ "name": "a", "fields": { "_id": {} } }),
+            json!({ "name": "a", "fields": { "": {} } }),
+            json!({ "name": "a", "fields": { "x".repeat(257): {} } }),
+            json!({ "name": "a", "fields": { "f": { "keyword": true } } }),
+            json!({ "name": "a", "fields": { "f": { "text": { "stemmer": "klingon" } } } }),
+            json!({ "name": "a", "fields": { "v": { "vector": { "dims": 0, "metric": "l2" } } } }),
+            json!({ "name": "a", "fields": { "v": { "vector": { "dims": 4, "metric": "hamming" } } } }),
+            json!({ "name": "a", "fields": { "v": { "filter": true, "vector": { "dims": 4, "metric": "l2" } } } }),
+        ] {
+            assert_eq!(create(bad.clone()).await, invalid, "{bad}");
+        }
+        assert_eq!(refused("POST", COLLECTIONS.into(), "{not json".into()).await, invalid);
+        let huge = json!({ "name": "a", "fields": { "f": { "text": { "stop_words": ["x".repeat(3 << 20)] } } } });
+        assert_eq!(create(huge).await, (413, "too_large".into()));
+        let (_, listed) = call(&router, "GET", COLLECTIONS, "").await;
+        assert_eq!(listed, json!({ "collections": [] }), "a refused create changes nothing");
+
+        let not_found = (404, "not_found".to_string());
+        let elsewhere = "/v1/tenants/acme/collections";
+        assert_eq!(refused("POST", elsewhere.into(), r#"{"name":"a"}"#.into()).await, not_found);
+        assert_eq!(refused("GET", elsewhere.into(), String::new()).await, not_found);
+        assert_eq!(refused("GET", format!("{elsewhere}/a"), String::new()).await, not_found);
+        assert_eq!(refused("GET", format!("{COLLECTIONS}/a"), String::new()).await, not_found);
+        assert_eq!(refused("GET", "/v2/nothing".into(), String::new()).await, not_found);
+
+        // A name that exists: the same declaration, however it is spelled, is the existing
+        // Collection; another declaration is refused.
+        let (status, first) = call(&router, "POST", COLLECTIONS, &articles(2).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let mut spelled = articles(2);
+        spelled["fields"]["title"]["text"] = json!({ "lowercase": true, "stemmer": "english" });
+        spelled["fields"]["author"] = json!({ "filter": false });
+        let (status, same) = call(&router, "POST", COLLECTIONS, &spelled.to_string()).await;
+        assert_eq!((status, &same), (StatusCode::CREATED, &first));
+        let exists = (409, "collection_exists".to_string());
+        assert_eq!(create(articles(3)).await, exists);
+        let mut other = articles(2);
+        other["fields"]["author"] = json!({ "filter": true });
+        assert_eq!(create(other).await, exists);
+
+        // The Tenant's limit, 2 in these tests.
+        assert_eq!(call(&router, "POST", COLLECTIONS, r#"{"name":"b"}"#).await.0, StatusCode::CREATED);
+        assert_eq!(create(json!({ "name": "c" })).await, (409, "collection_limit".into()));
+        let (status, _) = call(&router, "POST", COLLECTIONS, &articles(2).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED, "an existing Collection is still returned at the limit");
+    });
+}
