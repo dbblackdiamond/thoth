@@ -15,11 +15,14 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 type Job = Box<dyn FnOnce() + Send>;
 
 thread_local! {
-    /// CPU time, ns, and Pack bytes read that readers spent on this thread's [`Readers::map`]
-    /// items, theirs included: what [`cpu_ns`] and [`pack_bytes`] add to this thread's own.
-    static HELPED: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+    /// CPU time, ns, Pack bytes read and exclusion run wall ns that readers spent on this
+    /// thread's [`Readers::map`] items, theirs included: what [`cpu_ns`], [`pack_bytes`] and
+    /// [`exclusion_ns`] add to this thread's own.
+    static HELPED: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
     /// Pack bytes this thread read ([`count_pack_bytes`]).
     static PACK_BYTES: Cell<u64> = const { Cell::new(0) };
+    /// Wall ns this thread spent taking exclusion runs ([`count_exclusion_ns`]).
+    static EXCLUSION_NS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// CPU time spent for this thread, ns: its own (0 where the platform has no per-thread
@@ -38,8 +41,19 @@ pub(crate) fn count_pack_bytes(n: u64) {
     PACK_BYTES.with(|b| b.set(b.get() + n));
 }
 
-fn meter() -> [u64; 2] {
-    [cpu_ns(), pack_bytes()]
+/// Wall ns spent taking exclusion runs for this thread (a cache hit, or loading a run or
+/// waiting for another thread's load), by it and by the readers on its `map` items.
+pub(crate) fn exclusion_ns() -> u64 {
+    EXCLUSION_NS.with(Cell::get) + HELPED.with(|h| h.get()[2])
+}
+
+/// Counts `n` wall ns spent taking an exclusion run on this thread.
+pub(crate) fn count_exclusion_ns(n: u64) {
+    EXCLUSION_NS.with(|e| e.set(e.get() + n));
+}
+
+fn meter() -> [u64; 3] {
+    [cpu_ns(), pack_bytes(), exclusion_ns()]
 }
 
 fn thread_cpu_ns() -> u64 {
@@ -111,7 +125,7 @@ impl Readers {
             n: items.len(),
             work: RwLock::new(Some((items, f))),
             next: AtomicUsize::new(0),
-            helped: [AtomicU64::new(0), AtomicU64::new(0)],
+            helped: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             done: Mutex::new(Done {
                 count: 0,
                 results: Vec::new(),
@@ -145,8 +159,9 @@ impl Readers {
         // Added before each reader counted its items, so all in under the lock.
         let helped = fan.helped.each_ref().map(|h| h.load(Ordering::Relaxed));
         HELPED.with(|h| {
-            let [cpu, bytes] = h.get();
-            h.set([cpu + helped[0], bytes + helped[1]]);
+            let mut sum = h.get();
+            sum.iter_mut().zip(helped).for_each(|(s, n)| *s += n);
+            h.set(sum);
         });
         let (results, panic) = (std::mem::take(&mut done.results), done.panic.take());
         drop(done);
@@ -180,7 +195,7 @@ struct Fan<T, R, F> {
     work: RwLock<Option<(Vec<T>, F)>>,
     next: AtomicUsize,
     /// What the readers spent on the items ([`meter`]), for the caller's thread to add.
-    helped: [AtomicU64; 2],
+    helped: [AtomicU64; 3],
     done: Mutex<Done<R>>,
     all_done: Condvar,
 }

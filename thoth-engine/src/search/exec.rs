@@ -6,7 +6,7 @@ use super::build::{EQUALITY_FILE, NUMERIC_FILE, TEXT_FILE};
 use super::read::{self, corrupt, Expected, IndexFile};
 use super::{
     equality_key, Definition, Filter, FilterValue, Freshness, Hit, IndexKind, Query, Rescore,
-    Results, ScoreKind, SearchError, Searcher, TextQuery,
+    Results, ScoreKind, SearchError, SearchTimings, Searcher, TextQuery,
 };
 use crate::derived::{DerivedError, RowsetReader};
 use crate::log::cache::{allocated, HoldKind};
@@ -96,7 +96,12 @@ impl Searcher {
         partial: bool,
     ) -> Result<Results, SearchError> {
         let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
+        let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
         let _turn = view.turn();
+        let mut timings = SearchTimings {
+            turn_wait: started.elapsed(),
+            ..SearchTimings::default()
+        };
         let m = view.manifest();
         let defs = self.check(m, query, partial)?;
         if !view.is_of(&shared.manifests) {
@@ -122,6 +127,7 @@ impl Searcher {
         // there is, unless Segments were skipped.
         let mut incomplete = false;
         if query.top_k > 0 {
+            let filtering = Instant::now();
             let segments = self.segments(m)?;
             incomplete = segments.iter().any(|s| !defs.covered(s.info));
             // `memory.query_bytes` (P6): each Segment's matches, kept until the query ends.
@@ -142,6 +148,7 @@ impl Searcher {
                 None => None,
             };
             let filters = filters.as_deref();
+            timings.filter = filtering.elapsed();
             let text = |t: &TextQuery| {
                 let top = SharedTop::new(window);
                 let (work, cost) =
@@ -159,6 +166,7 @@ impl Searcher {
                 (Some(t), None) => {
                     let (hits, work, cost) = text(t)?;
                     record_text(&work, cost);
+                    timings.text = cost.wall;
                     hits
                 }
                 (None, None) => {
@@ -193,10 +201,12 @@ impl Searcher {
                     if let Some(texts) = texts {
                         let (hits, work, cost) = texts?;
                         record_text(&work, cost);
+                        timings.text = cost.wall;
                         lists.push(hits.into_iter().map(|h| h.doc_key).collect());
                     }
                     let (found, work, cost) = found?;
                     record_vector(&work, cost);
+                    timings.vector = cost.wall;
                     incomplete |= found.incomplete;
                     lists.push(found.hits.into_iter().map(|(key, _)| key).collect());
                     let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
@@ -215,10 +225,15 @@ impl Searcher {
             hits = rescore(view, r, hits)?;
         }
         hits.truncate(query.top_k);
+        timings.total = started.elapsed();
+        let excluding = crate::readers::exclusion_ns().saturating_sub(excluding);
+        timings.exclusion_runs = Duration::from_nanos(excluding);
+        metrics::counter!(super::metric_names::EXCLUSION_RUN_MICROS).increment(excluding / 1000);
         Ok(Results {
             hits,
             freshness,
             incomplete,
+            timings,
         })
     }
 
