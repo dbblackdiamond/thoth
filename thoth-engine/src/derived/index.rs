@@ -76,6 +76,14 @@ pub trait SegmentIndexBuilder: Send + Sync {
         let _ = (segment, inputs, out);
         Ok(false)
     }
+    /// Just before merged Segment `segment` (its Rowset `doc_keys` long) is published: loads
+    /// into memory what searches read of its entry, if the definition keeps such a copy and
+    /// it fits; whether it did, so the warm-up's second read before the publish leaves its
+    /// files out. A hint; the default loads nothing.
+    fn preload(&self, segment: &SegmentInfo, doc_keys: u64) -> bool {
+        let _ = (segment, doc_keys);
+        false
+    }
 }
 
 /// One input Segment of a merge, as a definition's [`SegmentIndexBuilder::merge`] sees it.

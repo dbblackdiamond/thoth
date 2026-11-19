@@ -1705,8 +1705,30 @@ impl Deriver {
             .chain(indexes.iter().flat_map(|i| i.files.iter().cloned()))
             .collect();
         let until = warming + warm::WARM_LIMIT;
-        let warmed = warm::warm(&*self.files.fs, &self.files.root, &rels, until);
+        let warmed = warm::warm(&*self.files.fs, &self.files.root, &rels, until, true);
         let warm_seconds = warming.elapsed().as_secs_f64();
+        let info = SegmentInfo {
+            segment_id: id,
+            rowset_id: id,
+            first_seq: first,
+            last_seq: last,
+            tier: segment.tier,
+            indexes,
+        };
+        // Then what fits in memory is loaded (the IVF lists), and the first reads of the rest
+        // read again last, so the first searches find them cached (thoth-ng-o1qu.7).
+        let loaded: Vec<&String> = (info.indexes.iter())
+            .filter(|i| {
+                (self.builders.iter())
+                    .any(|b| b.definition_id() == i.definition_id && b.preload(&info, doc_keys))
+            })
+            .flat_map(|i| &i.files)
+            .collect();
+        let cold: Vec<String> = rels.into_iter().filter(|r| !loaded.contains(&r)).collect();
+        let retouching = std::time::Instant::now();
+        let until = retouching + warm::RETOUCH_LIMIT;
+        let retouched = warm::warm(&*self.files.fs, &self.files.root, &cold, until, false);
+        let retouch_seconds = retouching.elapsed().as_secs_f64();
         shared.publish(ManifestDelta {
             remove_segments: inputs.iter().map(|s| s.segment_id).collect(),
             add_rowsets: vec![RowsetInfo {
@@ -1715,14 +1737,7 @@ impl Deriver {
                 last_seq: last,
                 doc_keys,
             }],
-            add_segments: vec![SegmentInfo {
-                segment_id: id,
-                rowset_id: id,
-                first_seq: first,
-                last_seq: last,
-                tier: segment.tier,
-                indexes,
-            }],
+            add_segments: vec![info],
             ..Default::default()
         })?;
         drop(staging);
@@ -1739,6 +1754,8 @@ impl Deriver {
             warm_bytes = warmed.bytes,
             warm_seconds,
             warm_done = warmed.done,
+            retouch_seconds,
+            retouch_done = retouched.done,
             "merged Segments"
         );
         Ok(Step::Merged {

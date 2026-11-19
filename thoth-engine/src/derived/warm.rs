@@ -10,6 +10,12 @@
 //! (Rowset, filter indexes, IVF lists: a vector search probes 1/16 of them); then the rest of
 //! those terms' postings, most documents first, until the deadline. A term with a smaller tail
 //! costs a cold search one small read, as warming it would.
+//!
+//! A big warm-up evicts its own first reads on a host short of memory (plexsrv 20M, 8 GiB
+//! Engine: 8.7 GB in 15 s, the first searches after the tier-3 publish read the Rowset and
+//! filter indexes cold, 289-310 ms; thoth-ng-o1qu.7), so the merge reads the part before the
+//! postings again right before its publish (`rest` false), bounded by [`RETOUCH_LIMIT`]: what
+//! is still cached reads at memory speed, and a second read keeps it the longer.
 use crate::fs::{Fs, FsFile};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,6 +23,10 @@ use thoth_format::{tail_read_len, FileKind, IndexFooter, Lexicon};
 
 /// How long a merge warms its Segment at most before publishing it anyway.
 pub(super) const WARM_LIMIT: Duration = Duration::from_secs(15);
+/// How long the read again of the first reads takes at most. Cold, tier-3's ~1.5 GB of them
+/// (with its IVF lists) take ~3 s at the ~580 MB/s plexsrv's warm-ups read; cached, well under
+/// one.
+pub(super) const RETOUCH_LIMIT: Duration = Duration::from_secs(5);
 /// Bytes per read: the buffer a warm-up holds, besides one directory or lexicon page.
 const CHUNK: u64 = 1 << 20;
 /// Tails up to a page are not warmed.
@@ -37,8 +47,15 @@ struct Span {
     len: u64,
 }
 
-/// Reads the files `rels` under `root` as the module docs order them, until `until`.
-pub(super) fn warm(fs: &dyn Fs, root: &Path, rels: &[String], until: Instant) -> Warmed {
+/// Reads the files `rels` under `root` as the module docs order them, until `until`; the long
+/// terms' postings beyond their tails only if `rest`.
+pub(super) fn warm(
+    fs: &dyn Fs,
+    root: &Path,
+    rels: &[String],
+    until: Instant,
+    rest: bool,
+) -> Warmed {
     let mut r = Reads {
         buf: Vec::new(),
         bytes: 0,
@@ -49,7 +66,7 @@ pub(super) fn warm(fs: &dyn Fs, root: &Path, rels: &[String], until: Instant) ->
         .map(|rel| fs.open(&root.join(rel)).ok())
         .collect();
     let done = files.is_some_and(|files| {
-        r.plan(&files).is_some_and(|plan| {
+        r.plan(&files, rest).is_some_and(|plan| {
             plan.iter()
                 .all(|s| r.touch(&*files[s.file], s.offset, s.len).is_some())
         })
@@ -67,9 +84,9 @@ struct Reads {
 }
 
 impl Reads {
-    /// Reads the text indexes' lexicons and returns the rest to read, in order. `None` past
-    /// the deadline, or on an error.
-    fn plan(&mut self, files: &[Box<dyn FsFile>]) -> Option<Vec<Span>> {
+    /// Reads the text indexes' lexicons and returns the rest to read, in order, the long terms'
+    /// postings beyond their tails only if `rest`. `None` past the deadline, or on an error.
+    fn plan(&mut self, files: &[Box<dyn FsFile>], rest: bool) -> Option<Vec<Span>> {
         // (documents, the term's tail, the rest of its postings)
         let mut terms: Vec<(u32, Span, Span)> = Vec::new();
         let mut whole = Vec::new();
@@ -115,12 +132,8 @@ impl Reads {
         terms.sort_by_key(|t| std::cmp::Reverse(t.0));
         whole.sort_by_key(|s| s.len);
         let tails = terms.iter().map(|t| t.1);
-        Some(
-            tails
-                .chain(whole)
-                .chain(terms.iter().map(|t| t.2))
-                .collect(),
-        )
+        let rest = terms.iter().filter(|_| rest).map(|t| t.2);
+        Some(tails.chain(whole).chain(rest).collect())
     }
 
     /// Reads `len` bytes from `offset` a chunk at a time, advising the next chunk while it waits
@@ -211,7 +224,7 @@ mod tests {
             bytes: 0,
             until: Instant::now() + Duration::from_secs(60),
         };
-        let plan = r.plan(&files).unwrap();
+        let plan = r.plan(&files, true).unwrap();
         let start = FileHeader::LEN as u64;
         let tail = tail_read_len(
             &thoth_format::TermEntry {
@@ -242,9 +255,11 @@ mod tests {
         // The magic of each file, then the page, directory and footer.
         let lexicon = 8 + text.len() as u64 - footer.pages_offset;
         assert_eq!(r.bytes, lexicon);
+        // Without the rest: the tail and the plain file.
+        assert_eq!(r.plan(&files, false).unwrap(), plan[..2]);
 
         let later = Instant::now() + Duration::from_secs(60);
-        let warmed = warm(&RealFs, dir.path(), &rels, later);
+        let warmed = warm(&RealFs, dir.path(), &rels, later, true);
         assert_eq!(
             warmed,
             Warmed {
@@ -252,7 +267,15 @@ mod tests {
                 done: true
             }
         );
-        let warmed = warm(&RealFs, dir.path(), &rels, Instant::now());
+        let first = warm(&RealFs, dir.path(), &rels, later, false);
+        assert_eq!(
+            first,
+            Warmed {
+                bytes: lexicon + tail + 5000,
+                done: true
+            }
+        );
+        let warmed = warm(&RealFs, dir.path(), &rels, Instant::now(), true);
         assert_eq!(
             warmed,
             Warmed {
