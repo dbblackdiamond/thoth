@@ -729,6 +729,47 @@ fn superseded_runs_leave_the_exclusion_cache() {
     assert_eq!(again, answer);
 }
 
+/// A consolidation caches its new base before publishing it, the union of its inputs' sets,
+/// so no search loads it (thoth-ng-o1qu.6), and searches answer as from the file.
+#[test]
+fn a_consolidated_base_is_cached_before_any_search_reads_it() {
+    let s = setup();
+    for i in 0..80 {
+        let pk = format!("pk-{}", i % 3);
+        append(&s.shard, &format!("op-{i}"), vec![doc(&pk, "red")]).unwrap();
+        if i == 39 {
+            s.index();
+        }
+    }
+    let mut w = s.worker();
+    let keys: Vec<DocKey> = puts(&s.shard).into_iter().map(|(k, _)| k).collect();
+    let mut consolidated = 0;
+    while s.shard.pin().manifest().derived_checkpoints.visibility_seq < s.shard.committed_seq() {
+        if w.step(&s.shard).unwrap() == VisibilityStep::Consolidated {
+            let base = s
+                .shard
+                .pin()
+                .manifest()
+                .visibility
+                .direct
+                .base
+                .clone()
+                .unwrap();
+            assert!(s.shard.cached_exclusion_runs().contains(&base.run_id));
+            consolidated += 1;
+        }
+        // Each generation's views load its runs: the next consolidation's inputs.
+        visible(&s.shard, keys.iter().copied());
+    }
+    assert!(consolidated > 1);
+    run(&mut w, &s.shard);
+    s.index();
+    run(&mut w, &s.shard);
+    let all = puts(&s.shard);
+    let live: BTreeSet<DocKey> = all.iter().filter(|(_, c)| *c).map(|(k, _)| *k).collect();
+    assert_eq!(visible(&s.shard, all.iter().map(|(k, _)| *k)), live);
+}
+
 #[test]
 fn compaction_dropping_dead_puts_keeps_the_generation_and_search_correct() {
     let s = setup();
