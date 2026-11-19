@@ -822,9 +822,10 @@ impl VisibilityWorker {
         let refs: Vec<&TombstoneRun> = inputs.iter().collect();
         let mut staging = self.staging(shared);
         let mut failed = None;
+        let (fs, root) = (Arc::clone(&self.files.fs), self.files.root.clone());
         let runs = Runs {
-            fs: &*self.files.fs,
-            root: &self.files.root,
+            fs: &*fs,
+            root: &root,
             header: self.header,
         };
         let merged = runs
@@ -834,14 +835,20 @@ impl VisibilityWorker {
         if let Some(e) = failed {
             return Err(e.into());
         }
-        set.base = Some(run);
+        let run_id = run.run_id;
+        set.base = Some(run.clone());
         set.runs.clear();
         self.files.fs.crash_point("visibility.consolidated")?;
         staging.commit()?;
-        shared.publish(ManifestDelta {
+        shared.cache_consolidated(&runs, &run, &inputs)?;
+        let published = shared.publish(ManifestDelta {
             visibility: Some(v),
             ..Default::default()
-        })?;
+        });
+        if published.is_err() {
+            shared.forget_run(run_id);
+        }
+        published?;
         drop(staging);
         Ok(VisibilityStep::Consolidated)
     }
