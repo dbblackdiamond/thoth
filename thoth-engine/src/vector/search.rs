@@ -808,10 +808,13 @@ impl Lists {
 
 /// If one Segment's whole lists file fits `memory.ann_resident_bytes`' free room (P6: admitted
 /// into free room, never evicted for) and no other load runs on this Engine, reads and verifies
-/// it on a new thread and caches it if it still fits. No search waits for it: read on the
-/// search path, a new Segment's file stalled every search missing it for the read (plexsrv
-/// 10M, 8 GiB pool: 20-25 ms per ~25 MB, ~100 ms per ~118 MB; thoth-ng-ybri). A hint: if the
-/// thread or the file cannot be had, the file stays on per-list reads.
+/// it on a new thread and caches it if it still fits. The pool is charged for it from before
+/// the read allocates until the entry takes the charge over or the bytes drop (uncharged, a
+/// 1.14 GB load held ~14% of an 8 GiB Engine off the books for ~2 s; thoth-ng-o1qu.8). No
+/// search waits for it: read on the search path, a new Segment's file stalled every search
+/// missing it for the read (plexsrv 10M, 8 GiB pool: 20-25 ms per ~25 MB, ~100 ms per ~118 MB;
+/// thoth-ng-ybri). A hint: if the thread or the file cannot be had, the file stays on per-list
+/// reads.
 fn load_resident(
     d: &Arc<Definition>,
     s: &SegmentInfo,
@@ -829,7 +832,7 @@ fn load_resident(
         }
     }
     let key_bytes = allocated(key.1.len());
-    let about = len
+    let about = allocated(len as usize)
         + 8 * u64::from(cb.nlist())
         + key_bytes
         + Lru::<(u64, String), ResidentLists>::ENTRY_BYTES;
@@ -850,6 +853,10 @@ fn load_resident(
     let (s, cb, path) = (s.clone(), Arc::clone(cb), path.to_owned());
     let load = move || {
         let (d, _shared) = (&loading.0, shared);
+        // `has_room` above only spares a thread: the room is taken here, or the load is skipped.
+        let Some(mut reserved) = d.caches.resident_lists.reserve(about) else {
+            return;
+        };
         let started = std::time::Instant::now();
         let loaded = (|| {
             let mut bytes = vec![0u8; len as usize];
@@ -864,7 +871,8 @@ fn load_resident(
         })();
         match loaded {
             Ok(r) => {
-                let cached = d.caches.resident_lists.put_if_room(key, Arc::new(r));
+                let cached =
+                    (d.caches.resident_lists).put_reserved(&mut reserved, key, Arc::new(r));
                 let ms = started.elapsed().as_secs_f64() * 1e3;
                 if ms > 20.0 {
                     tracing::info!(bytes = len, ms, cached, path = %path.display(), "resident lists loaded");

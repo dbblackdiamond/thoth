@@ -143,7 +143,7 @@ pub(crate) struct Caches {
     /// `memory.ann_resident_bytes` (ADR-0011).
     pub resident_lists: Lru<(u64, String), crate::vector::ResidentLists>,
     /// Whether a background thread is loading a lists file into `resident_lists`: one at a
-    /// time per Engine, so the loads in flight hold at most one file uncharged.
+    /// time per Engine, its file charged to the pool while it reads ([`Lru::reserve`]).
     pub resident_loading: std::sync::atomic::AtomicBool,
     /// Each visibility run file's put_seqs, keyed by `(cache tag, run id)`:
     /// `memory.query_bytes`, beside what filters, text cursors and vector searches [`Lru::hold`] while

@@ -547,10 +547,11 @@ fn until_loaded(mut step: impl FnMut() -> bool) {
 /// thoth-ng-ybri: a search that misses a lists file reads its lists from the file and leaves
 /// the whole file's load to a background thread, one at a time per Engine; it never waits for
 /// the load (on the search path, every search missing a new Segment's file waited for one to
-/// read it whole: ~100 ms for a 118 MB file on the 10M soak).
+/// read it whole: ~100 ms for a 118 MB file on the 10M soak). The load in flight is charged
+/// to the pool for its file (thoth-ng-o1qu.8: a 1.14 GB load went uncharged for ~2 s).
 #[test]
 fn searches_answer_from_the_files_while_their_whole_loads_run_in_the_background() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
     use std::time::{Duration, Instant};
     let h = harness_with(vector_config(8, 8, 8));
     let (shard, model) = small_shard(&h, 400);
@@ -565,21 +566,24 @@ fn searches_answer_from_the_files_while_their_whole_loads_run_in_the_background(
     drop((index, d, shard));
     // Each read of a lists file on a loading thread is held while `held`, at most 10 s, so a
     // search that waited for the load would take that long.
-    let (held, holding) = (
+    let (held, holding, held_len) = (
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
     );
     let hook: OpenHook = {
-        let (held, holding) = (held.clone(), holding.clone());
+        let (held, holding, held_len) = (held.clone(), holding.clone(), held_len.clone());
         Arc::new(move |p: &std::path::Path| {
             if p.extension()? != "lists" {
                 return None;
             }
-            let (held, holding) = (held.clone(), holding.clone());
+            let len = std::fs::metadata(p).ok()?.len();
+            let (held, holding, held_len) = (held.clone(), holding.clone(), held_len.clone());
             Some(Arc::new(move || {
                 if std::thread::current().name() != Some("resident-lists") {
                     return;
                 }
+                held_len.store(len, SeqCst);
                 holding.fetch_add(1, SeqCst);
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while held.load(SeqCst) && Instant::now() < deadline {
@@ -610,7 +614,12 @@ fn searches_answer_from_the_files_while_their_whole_loads_run_in_the_background(
     );
     until_loaded(|| holding.load(SeqCst) > 0);
     assert_eq!(holding.load(SeqCst), 1, "one load at a time");
-    assert_eq!(pool(), 0, "nothing resident while the load is held");
+    let len = held_len.load(SeqCst);
+    assert!(
+        pool() >= len,
+        "the held load's {len}-byte file is charged: pool {}",
+        pool()
+    );
     // Released, the loads run one after another as searches miss the files, until every file
     // is served from memory.
     held.store(false, SeqCst);
