@@ -74,7 +74,10 @@ impl Exclusions {
             let set = match held.get() {
                 Some(set) => set,
                 None => {
-                    let loaded = shared.load_run(&runs, run)?;
+                    let since = std::time::Instant::now();
+                    let loaded = shared.load_run(&runs, run);
+                    crate::readers::count_exclusion_ns(since.elapsed().as_nanos() as u64);
+                    let loaded = loaded?;
                     held.get_or_init(|| loaded)
                 }
             };
