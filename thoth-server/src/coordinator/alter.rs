@@ -160,6 +160,14 @@ mod tests {
         config.server.data_dir = dir.to_owned();
         config.engine.log.seal_age = Duration::from_millis(100);
         config.engine.log.maintenance_interval = Duration::from_millis(50);
+        // The test calls the coordinator directly, so no key is ever presented.
+        for (file, name) in [
+            (&mut config.server.management_key_file, "management.keys"),
+            (&mut config.server.document_key_file, "document.keys"),
+        ] {
+            *file = dir.join(name);
+            std::fs::write(&*file, "").unwrap();
+        }
         config.validate().unwrap();
         Arc::new(Coordinator::open(Arc::new(RealFs), &config).unwrap())
     }

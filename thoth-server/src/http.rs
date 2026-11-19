@@ -2,13 +2,16 @@
 //! handler only parses, calls the coordinator and maps the result. `openapi.yaml` beside this
 //! crate's manifest is the contract; the HTTP tests check every response against it.
 use crate::codec::Document;
-use crate::coordinator::{ApiError, CollectionAlter, CollectionInfo, Coordinator, Written};
+use crate::coordinator::{
+    ApiError, CollectionAlter, CollectionInfo, Coordinator, KeyClass, Written,
+};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, RawQuery, Request, State};
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::Next;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -35,6 +38,11 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
             document,
         )
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
+        .layer(from_fn_with_state(
+            Arc::clone(&coordinator),
+            within_deadline,
+        ))
+        .layer(from_fn_with_state(Arc::clone(&coordinator), authorize))
         .layer(axum::middleware::from_fn(in_request_span))
         .with_state(coordinator)
 }
@@ -65,14 +73,77 @@ impl IntoResponse for ApiError {
             ApiError::FieldDropped(_) => (StatusCode::CONFLICT, "field_dropped"),
             ApiError::VectorFixed(_) => (StatusCode::CONFLICT, "vector_fixed"),
             ApiError::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
-            ApiError::ShardUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable"),
+            ApiError::ShardUnavailable | ApiError::ShardFailed(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
+            }
+            ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
+            ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            ApiError::Deadline => (StatusCode::GATEWAY_TIMEOUT, "deadline"),
             ApiError::Internal(cause) => {
                 tracing::error!(cause, "internal error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
             }
         };
         let body = json!({ "error": { "code": code, "message": self.to_string() } });
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            let bearer = HeaderValue::from_static("Bearer");
+            response.headers_mut().insert(WWW_AUTHENTICATE, bearer);
+        }
+        response
+    }
+}
+
+/// Every call needs a key, and creating, altering or dropping a Collection a management key.
+/// Then the key must act for the path's Tenant: one it may not act for is not found, as one
+/// that does not exist is.
+async fn authorize(
+    State(coordinator): State<Arc<Coordinator>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let authorization = request.headers().get(AUTHORIZATION).map(|v| v.as_bytes());
+    let key = match coordinator.authenticate(authorization) {
+        Ok(key) => key,
+        Err(e) => return e.into_response(),
+    };
+    let path = request.uri().path();
+    if needs_management_key(request.method(), path) && key != KeyClass::Management {
+        return ApiError::Forbidden.into_response();
+    }
+    // shortcut: the raw segment, so a percent-encoded Tenant name is not found; decode it if
+    // a client ever needs that (a Tenant name never needs encoding).
+    if let ["", "v1", "tenants", tenant, ..] = path.split('/').collect::<Vec<_>>()[..] {
+        if !coordinator.may_act_for(key, tenant) {
+            return ApiError::NotFound(format!("no Tenant `{tenant}`")).into_response();
+        }
+    }
+    next.run(request).await
+}
+
+/// Creating (`POST .../collections`), altering (`PATCH`) and dropping (`DELETE
+/// .../collections/{collection}`) a Collection.
+fn needs_management_key(method: &Method, path: &str) -> bool {
+    match path.split('/').collect::<Vec<_>>()[..] {
+        ["", "v1", "tenants", _, "collections"] => method == Method::POST,
+        ["", "v1", "tenants", _, "collections", _] => {
+            method == Method::PATCH || method == Method::DELETE
+        }
+        _ => false,
+    }
+}
+
+/// A call still running at the request deadline is answered 504 and dropped. A write's Batch
+/// may still commit: its outcome is unknown.
+async fn within_deadline(
+    State(coordinator): State<Arc<Coordinator>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let deadline = coordinator.settings().request_deadline;
+    match tokio::time::timeout(deadline, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => ApiError::Deadline.into_response(),
     }
 }
 
@@ -182,4 +253,36 @@ async fn delete_document(
     let at = (&*tenant, &*collection, &*pk);
     let written = coordinator.delete_document(at, op_id(&headers));
     Ok(Json(written.await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_alter_and_drop_need_a_management_key_by_method_and_path() {
+        let collections = "/v1/tenants/default/collections";
+        let articles = "/v1/tenants/default/collections/articles";
+        let document = "/v1/tenants/default/collections/articles/documents/doc-1";
+        for (method, path, needs) in [
+            (Method::POST, collections, true),
+            (Method::PATCH, articles, true),
+            (Method::DELETE, articles, true),
+            (Method::GET, collections, false),
+            (Method::GET, articles, false),
+            (Method::PUT, document, false),
+            (Method::DELETE, document, false),
+            (
+                Method::DELETE,
+                "/v1/tenants/default/collections/articles/documents",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                needs_management_key(&method, path),
+                needs,
+                "{method} {path}"
+            );
+        }
+    }
 }

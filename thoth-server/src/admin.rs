@@ -19,14 +19,14 @@ pub fn router(started: Started) -> Router {
         .with_state(started)
 }
 
-/// 200 once start is done and every Shard is open; otherwise 503, naming each Collection and
-/// Shard that is not open and why.
+/// 200 once start is done and every Shard is open, until the Server stops; otherwise 503,
+/// naming each Collection and Shard that is not open and why.
 async fn ready(State(started): State<Started>) -> (StatusCode, Json<Value>) {
-    let (starting, not_open) = match started.get() {
-        None => (true, Vec::new()),
-        Some(coordinator) => (false, coordinator.not_open()),
+    let (starting, not_open, stopping) = match started.get() {
+        None => (true, Vec::new(), false),
+        Some(c) => (false, c.not_open(), c.stopping().is_some()),
     };
-    let ready = !starting && not_open.is_empty();
+    let ready = !starting && not_open.is_empty() && !stopping;
     let status = match ready {
         true => StatusCode::OK,
         false => StatusCode::SERVICE_UNAVAILABLE,

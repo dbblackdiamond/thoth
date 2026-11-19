@@ -19,7 +19,7 @@ pub mod http;
 pub mod shard_ops;
 
 use config::Config;
-use coordinator::{Coordinator, StartError};
+use coordinator::{Coordinator, StartError, Stop};
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
@@ -46,6 +46,10 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Start(#[from] StartError),
+    /// The process exits non-zero so that its supervisor restarts it, and the engine's open
+    /// path recovers the Shard.
+    #[error("a Shard failed: the Server stopped")]
+    ShardFailed,
 }
 
 /// Both listeners, bound and not yet serving.
@@ -78,7 +82,11 @@ impl Server {
     }
 
     /// Serves the probes at once, then starts (opens the Engine, loads the catalog, reconciles
-    /// every Collection), then serves the API. Returns only on a failure.
+    /// every Collection), then serves the API until it stops: on SIGTERM, returning `Ok`, or
+    /// when a Shard fails, returning [`ServerError::ShardFailed`].
+    ///
+    /// Stopping fails readiness, stops accepting requests, lets requests in flight finish up
+    /// to the request deadline, then drops the hosts so each Shard's writer drains its queue.
     pub async fn serve(self) -> Result<(), ServerError> {
         let started = admin::Started::new(OnceLock::new());
         let admin = axum::serve(self.admin, admin::router(Arc::clone(&started)));
@@ -94,9 +102,38 @@ impl Server {
             shards_not_open = coordinator.not_open().len(),
             "the Server started"
         );
-        tokio::select! {
-            served = axum::serve(self.api, http::router(coordinator)) => Ok(served?),
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let stopped = {
+            let c = Arc::clone(&coordinator);
+            async move { c.stopped().await }
+        };
+        let api = axum::serve(self.api, http::router(Arc::clone(&coordinator)))
+            .with_graceful_shutdown(stopped);
+        let deadline = coordinator.settings().request_deadline;
+        let served = tokio::select! {
+            served = api.into_future() => served.map_err(ServerError::from),
             served = admin => Ok(served.map_err(std::io::Error::other)??),
+            () = async {
+                tokio::select! {
+                    _ = sigterm.recv() => coordinator.stop(Stop::Terminated),
+                    () = coordinator.stopped() => {}
+                }
+                let stop = coordinator.stopping();
+                tracing::info!(?stop, "the Server stops: requests in flight may finish");
+                tokio::time::sleep(deadline).await;
+            } => {
+                tracing::warn!("requests still in flight at the deadline are dropped");
+                Ok(())
+            }
+        };
+        let closing = Arc::clone(&coordinator);
+        tokio::task::spawn_blocking(move || closing.close())
+            .await
+            .map_err(std::io::Error::other)?;
+        match coordinator.stopping() {
+            Some(Stop::ShardFailed) => Err(ServerError::ShardFailed),
+            _ => served,
         }
     }
 }
