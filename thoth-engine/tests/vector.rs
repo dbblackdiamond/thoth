@@ -644,6 +644,82 @@ fn searches_answer_from_the_files_while_their_whole_loads_run_in_the_background(
     assert!(holding.load(SeqCst) >= files.len(), "each file loaded");
 }
 
+/// thoth-ng-o1qu.7: a merge loads its Segment's lists resident before the publish when they
+/// fit the pool beside its inputs' (charged, P6), so the first search after the publish misses
+/// no file; when they do not, the publish goes ahead and searches load them as before once the
+/// GC has freed the inputs' room.
+#[test]
+fn a_merged_segments_lists_are_resident_at_its_publish_when_they_fit_beside_its_inputs() {
+    let pool = |t: &Telemetry| t.snapshot().pool_bytes(Pool::AnnResident).unwrap_or(0);
+    let misses = |t: &Telemetry| {
+        (t.snapshot())
+            .counter(CACHE_MISSES, &[("pool", "ann_resident")])
+            .unwrap_or(0)
+    };
+    for tight in [false, true] {
+        // Segments with lists and no merge yet, every file resident: `all` bytes charged.
+        let mut h = harness_with(vector_config(64, 8, 8));
+        let (shard, model) = small_shard(&h, 400);
+        let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+        let mut d = deriver(&h, &shard, &index);
+        until_idle(&mut d);
+        train_and_install(&h, &shard, &index);
+        until_idle(&mut d);
+        let segments = assert_lists_of(&shard, 1).len() as u32;
+        assert!(segments >= 2, "{segments} Segments");
+        let live = live(&shard, &model);
+        let q = &model["doc-0003"];
+        drop((d, index, shard));
+        // One merge of them all; tight, the pool holds the inputs' lists but not the output's
+        // beside them.
+        h.config.segments.merge_fan_in = segments;
+        let telemetry = Telemetry::new();
+        let shard = telemetry.in_scope(|| h.open_real());
+        let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+        let all_hit = |shard: &Shard, index: &VectorIndex| {
+            let before = misses(&telemetry);
+            assert_eq!(search(shard, index, q, 5).hits, brute_force(&live, q, 5));
+            misses(&telemetry) == before
+        };
+        until_loaded(|| all_hit(&shard, &index));
+        let inputs = pool(&telemetry);
+        drop((index, shard));
+        if tight {
+            h.config.memory.ann_resident_bytes = inputs + inputs / 8;
+        }
+        let shard = telemetry.in_scope(|| h.open_real());
+        let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+        until_loaded(|| all_hit(&shard, &index));
+        let steps = until_idle(&mut deriver(&h, &shard, &index));
+        assert!(
+            matches!(&steps[..], [Step::Merged { inputs, .. }] if *inputs == segments as usize),
+            "{steps:?}"
+        );
+        let merged = assert_lists_of(&shard, 1);
+        assert_eq!(merged.len(), 1);
+        assert!(pool(&telemetry) <= h.config.memory.ann_resident_bytes);
+        let before = misses(&telemetry);
+        assert_eq!(search(&shard, &index, q, 5).hits, brute_force(&live, q, 5));
+        if !tight {
+            assert_eq!(
+                misses(&telemetry),
+                before,
+                "the first search missed {merged:?}"
+            );
+            let len = std::fs::metadata(h.root.join(&merged[0])).unwrap().len();
+            assert!(
+                pool(&telemetry) >= inputs + len,
+                "charged beside the inputs'"
+            );
+            continue;
+        }
+        assert_eq!(misses(&telemetry), before + 1, "no room beside the inputs'");
+        shard.gc().unwrap();
+        until_loaded(|| all_hit(&shard, &index));
+        assert!(pool(&telemetry) <= h.config.memory.ann_resident_bytes);
+    }
+}
+
 /// A search holds its candidate heaps and the lists it reads from disk from
 /// `memory.query_bytes` while it probes them and returns the pool to where it was; a pool with
 /// no room for them charges nothing and the search answers alike (P6, V4).

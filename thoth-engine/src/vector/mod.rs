@@ -35,7 +35,8 @@ use crate::log::pack::{pack_path, read_pack_holding};
 use crate::log::read::Caches;
 use crate::log::{LogError, SearchView, Shard, Shared};
 use crate::manifest::{
-    CodebookInfo, Manifest, ManifestDelta, ManifestError, ManifestStore, SegmentIndex, INDEXES_DIR,
+    CodebookInfo, Manifest, ManifestDelta, ManifestError, ManifestStore, SegmentIndex, SegmentInfo,
+    INDEXES_DIR,
 };
 use crate::search::IndexDefinition;
 use std::borrow::Cow;
@@ -937,6 +938,11 @@ impl SegmentIndexBuilder for VectorIndex {
             .collect();
         build::merge(&self.0, &cb, segment, &lists, out)?;
         Ok(true)
+    }
+
+    /// The merged Segment's lists, resident if they fit beside its inputs' (thoth-ng-o1qu.7).
+    fn preload(&self, segment: &SegmentInfo, doc_keys: u64) -> bool {
+        search::preload(&self.0, segment, doc_keys)
     }
 
     /// Stale unless the entry's one file holds lists of the latest manifest's Codebook version.
