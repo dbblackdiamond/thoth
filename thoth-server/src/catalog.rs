@@ -134,6 +134,20 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
         .collect()
 }
 
+impl Collection {
+    /// The position in `shards` of the Shard that owns `pk`: the one whose range holds the
+    /// first 8 bytes (big-endian) of `BLAKE3(collection id ‖ pk)`. Permanent once data exists.
+    pub fn shard_of(&self, pk: &[u8]) -> usize {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.id.as_bytes()).update(pk);
+        let digest = hasher.finalize();
+        let hash = u64::from_be_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"));
+        (self.shards.iter())
+            .position(|r| (r.hash_start..=r.hash_end).contains(&hash))
+            .expect("the ranges cover the hash space")
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
     #[error(transparent)]
@@ -333,6 +347,28 @@ mod tests {
             let (min, max) = (sizes.iter().min().unwrap(), sizes.iter().max().unwrap());
             assert!(max - min <= 1, "{n} shards: {min}..{max}");
         }
+    }
+
+    #[test]
+    fn a_primary_key_routes_to_the_same_shard_for_ever() {
+        let collection = |shards| Collection {
+            tenant_id: 1,
+            name: "c".into(),
+            id: Uuid::from_u128(7),
+            state: CollectionState::Active,
+            shards: shard_ranges(shards),
+            fields: BTreeMap::new(),
+            version: 1,
+        };
+        let keys = ["", "a", "doc-1", "doc-2", "é", "another key", "k7", "k8"];
+        let at = |shards| -> Vec<usize> {
+            let c = collection(shards);
+            keys.iter().map(|k| c.shard_of(k.as_bytes())).collect()
+        };
+        // Pinned: another hash, input or byte order would look for stored documents on the
+        // wrong Shard.
+        assert_eq!(at(4), [1, 3, 2, 3, 2, 1, 3, 0]);
+        assert_eq!(at(1), [0; 8]);
     }
 
     #[test]

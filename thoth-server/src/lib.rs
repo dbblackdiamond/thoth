@@ -3,16 +3,20 @@
 //! ```text
 //! admin        liveness and readiness probes (its own port)
 //! http         routes, JSON, error mapping
-//! coordinator  look up the Collection; one plain async function per call
+//! coordinator  look up the Collection, encode, route; one plain async function per call
+//! codec        a document on the wire <-> the engine's Put
+//! shard_ops    one function per Shard-local operation
 //! host         per Shard: Shard + Searcher + VectorIndex(es) + DerivedWorker
 //! catalog      Collections: name -> ids, Shards, fields, Index definitions
 //! ```
 pub mod admin;
 pub mod catalog;
+pub mod codec;
 pub mod config;
 pub mod coordinator;
 pub mod host;
 pub mod http;
+pub mod shard_ops;
 
 use config::Config;
 use coordinator::{Coordinator, StartError};

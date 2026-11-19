@@ -5,8 +5,10 @@ use crate::catalog::{
     shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Collection, CollectionState,
     FieldDecl,
 };
+use crate::codec::{Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
 use crate::host::{CollectionHost, ShardHost};
+use crate::shard_ops;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -15,6 +17,7 @@ use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Engine, LogError, ShardIdentity};
 use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES, MAX_VECTOR_DIMS};
+use thoth_format::RecordBody;
 use uuid::Uuid;
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
@@ -57,6 +60,13 @@ pub struct FieldInfo {
     pub index_state: Option<&'static str>,
 }
 
+/// Where a put or a delete landed: its Shard, and its Seq there. A put's is its DocKey.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Written {
+    pub shard: u32,
+    pub seq: u64,
+}
+
 /// A Shard that is not open, and why.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NotOpen {
@@ -77,9 +87,14 @@ pub enum ApiError {
     CollectionExists(String),
     #[error("the Tenant holds its limit of {0} Collections")]
     CollectionLimit(u32),
+    /// The engine refused the Batch.
+    #[error("{0}")]
+    Refused(String),
+    #[error("the Op id was already used for other content")]
+    OpIdConflict,
     #[error("{0}")]
     TooLarge(String),
-    #[error("a Shard is not open; the readiness probe says which")]
+    #[error("a Shard is not open or has failed")]
     ShardUnavailable,
     /// The cause is logged, not sent.
     #[error("internal error")]
@@ -181,6 +196,11 @@ impl Coordinator {
         self.catalog.snapshot()
     }
 
+    /// The `server:` settings, for the limits the HTTP layer applies.
+    pub fn settings(&self) -> &ServerConfig {
+        &self.server
+    }
+
     /// Brings one Collection into line with its catalog entry: opens its field dictionary and
     /// resolves the declared names to field ids, then opens and hosts each Shard, which
     /// registers the declared definitions its Schema lacks. Idempotent; runs for every
@@ -246,8 +266,14 @@ impl Coordinator {
                 }
             }
         }
-        if let Ok((fields, _)) = fields {
-            lock(&self.hosts).insert(c.id, Arc::new(CollectionHost { fields, shards }));
+        if let Ok((fields, ids)) = fields {
+            let codec = Codec::new(&c.fields, &ids);
+            let host = CollectionHost {
+                fields,
+                codec,
+                shards,
+            };
+            lock(&self.hosts).insert(c.id, Arc::new(host));
         }
     }
 
@@ -360,5 +386,89 @@ impl Coordinator {
             .filter(|c| c.tenant_id == tenant_id)
             .map(|c| self.info(c))
             .collect())
+    }
+
+    /// The Collection `name` of `tenant` in `catalog` and its host, when it is served.
+    fn hosted<'a>(
+        &self,
+        catalog: &'a Catalog,
+        tenant: &str,
+        name: &str,
+    ) -> Result<(&'a Collection, Arc<CollectionHost>), ApiError> {
+        let tenant_id = self.serving(tenant)?;
+        let collection = (catalog.collection(tenant_id, name))
+            .filter(|c| c.state == CollectionState::Active)
+            .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?;
+        let host = lock(&self.hosts).get(&collection.id).cloned();
+        Ok((collection, host.ok_or(ApiError::ShardUnavailable)?))
+    }
+
+    /// Appends one mutation of `pk` as its own Batch, on the Shard that owns the key.
+    async fn write(
+        &self,
+        (tenant, collection, pk): (&str, &str, &str),
+        op_id: Option<Vec<u8>>,
+        mutation: impl FnOnce(&Codec) -> Result<RecordBody, ApiError>,
+    ) -> Result<Written, ApiError> {
+        let catalog = self.catalog.snapshot();
+        let (collection, host) = self.hosted(&catalog, tenant, collection)?;
+        let at = collection.shard_of(pk.as_bytes());
+        let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
+        let mutation = mutation(&host.codec)?;
+        // Without an Op id from the client a retry is a new Batch.
+        let op_id = op_id.unwrap_or_else(|| Uuid::now_v7().as_bytes().to_vec());
+        let ack = shard_ops::append(shard, op_id, vec![mutation]).await?;
+        Ok(Written {
+            shard: collection.shards[at].shard_id,
+            seq: ack.first_seq + 1,
+        })
+    }
+
+    /// Stores `document` under `pk`: a new Revision that supersedes the Current revision.
+    /// Returns once it is in the Committed prefix.
+    pub async fn put_document(
+        &self,
+        at: (&str, &str, &str),
+        op_id: Option<Vec<u8>>,
+        document: DocumentIn,
+    ) -> Result<Written, ApiError> {
+        let put = |codec: &Codec| Ok(RecordBody::Put(codec.put(at.2, document)?));
+        self.write(at, op_id, put).await
+    }
+
+    /// Deletes the document of `pk`. Succeeds whether or not the key existed.
+    pub async fn delete_document(
+        &self,
+        at: (&str, &str, &str),
+        op_id: Option<Vec<u8>>,
+    ) -> Result<Written, ApiError> {
+        let pk = at.2.as_bytes().to_vec();
+        self.write(at, op_id, |_| Ok(RecordBody::DeleteById { pk }))
+            .await
+    }
+
+    /// The Current revision of `pk`, with its vectors when asked. Reflects every acknowledged
+    /// write of the key.
+    pub async fn get_document(
+        &self,
+        (tenant, collection, pk): (&str, &str, &str),
+        vectors: bool,
+    ) -> Result<Document, ApiError> {
+        let catalog = self.catalog.snapshot();
+        let (collection, host) = self.hosted(&catalog, tenant, collection)?;
+        let at = collection.shard_of(pk.as_bytes());
+        let key = pk.as_bytes().to_vec();
+        // Reads files and decodes a payload: blocking.
+        let read = tokio::task::spawn_blocking(move || {
+            let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
+            let revision = shard_ops::get(shard, &key)?;
+            revision
+                .map(|r| host.codec.document(&r, vectors))
+                .transpose()
+        });
+        let document = read
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))??;
+        document.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")))
     }
 }

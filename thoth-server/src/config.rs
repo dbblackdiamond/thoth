@@ -11,6 +11,7 @@
 //!   tenant: { name: default, id: 1 }
 //!   max_collections_per_tenant: 1
 //!   max_shards_per_collection: 1
+//!   max_document_bytes: 16777216
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -37,6 +38,8 @@ pub struct ServerConfig {
     pub max_collections_per_tenant: u32,
     /// shortcut: 1 until the benchmark of what a Shard costs sets a ceiling (thoth-ng-mzk2.11).
     pub max_shards_per_collection: u32,
+    /// The largest body of a single-document request.
+    pub max_document_bytes: usize,
 }
 
 /// The one Tenant v1 serves.
@@ -56,6 +59,7 @@ impl Default for ServerConfig {
             tenant: TenantConfig::default(),
             max_collections_per_tenant: 1,
             max_shards_per_collection: 1,
+            max_document_bytes: 16 << 20,
         }
     }
 }
@@ -120,6 +124,7 @@ mod tests {
         );
         assert_eq!(c.server.max_collections_per_tenant, 1);
         assert_eq!(c.server.max_shards_per_collection, 1);
+        assert_eq!(c.server.max_document_bytes, 16 << 20);
         assert_eq!(c.engine, EngineConfig::default());
     }
 

@@ -4,7 +4,7 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_server::config::Config;
 use tower::ServiceExt;
@@ -45,22 +45,123 @@ pub fn articles(shards: u32) -> Value {
     })
 }
 
-/// One request through the router, without a socket.
+/// One request through the router, without a socket. The response is checked against the
+/// contract.
 pub async fn call(router: &Router, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
-    let request = Request::builder()
-        .method(method)
-        .uri(path)
-        .body(Body::from(body.to_owned()))
-        .unwrap();
+    call_with(router, method, path, &[], body).await
+}
+
+/// [`call`] with request headers.
+pub async fn call_with(
+    router: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::from(body.to_owned())).unwrap();
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    check_contract(method, path, status, &body);
+    (status, body)
+}
+
+/// Checks a response against `openapi.yaml`: its operation and status are declared there and
+/// its body fits the declared schema. A path under `/v1` that the contract does not hold must
+/// be not found. The admin port's paths are not part of the contract.
+fn check_contract(method: &str, path: &str, status: StatusCode, body: &Value) {
+    if !path.starts_with("/v1/") {
+        return;
+    }
+    static SPEC: OnceLock<Value> = OnceLock::new();
+    let spec = SPEC.get_or_init(|| {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi.yaml");
+        serde_yaml_ng::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+    });
+    let what = format!("{method} {path} -> {status}: {body}");
+    let segments: Vec<&str> = path.split('?').next().unwrap().split('/').collect();
+    let declared = spec["paths"].as_object().unwrap().iter().find(|(t, _)| {
+        let template: Vec<&str> = t.split('/').collect();
+        template.len() == segments.len()
+            && (template.iter().zip(&segments)).all(|(t, s)| t.starts_with('{') || t == s)
+    });
+    let Some((_, operations)) = declared else {
+        assert_eq!(status, StatusCode::NOT_FOUND, "not in the contract: {what}");
+        return fits(spec, &spec["components"]["schemas"]["Error"], body, &what);
+    };
+    let response = &operations[method.to_lowercase()]["responses"][status.as_str()];
+    let response = resolve(spec, response);
+    assert!(response.is_object(), "not in the contract: {what}");
+    fits(
+        spec,
+        &response["content"]["application/json"]["schema"],
+        body,
+        &what,
+    );
+}
+
+/// Follows a `$ref` into the same file.
+fn resolve<'a>(spec: &'a Value, node: &'a Value) -> &'a Value {
+    match node["$ref"].as_str() {
+        Some(reference) => resolve(spec, spec.pointer(&reference[1..]).expect(reference)),
+        None => node,
+    }
+}
+
+/// Whether `value` fits `schema`, for the keywords `openapi.yaml` uses on a response: `$ref`,
+/// `type`, `nullable`, `enum`, `required`, `properties`, `additionalProperties` and `items`.
+fn fits(spec: &Value, schema: &Value, value: &Value, what: &str) {
+    let schema = resolve(spec, schema);
+    if value.is_null() && schema["nullable"] == true {
+        return;
+    }
+    let typed = match schema["type"].as_str() {
+        None => true,
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("string") => value.is_string(),
+        Some("boolean") => value.is_boolean(),
+        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("number") => value.is_number(),
+        Some(other) => panic!("schema type `{other}` is not checked"),
+    };
+    assert!(typed, "{value} is not of the type of {schema} in {what}");
+    if let Some(allowed) = schema["enum"].as_array() {
+        assert!(
+            allowed.contains(value),
+            "{value} is not one of {schema} in {what}"
+        );
+    }
+    for name in schema["required"].as_array().into_iter().flatten() {
+        assert!(
+            value.get(name.as_str().unwrap()).is_some(),
+            "no {name} in {value} in {what}"
+        );
+    }
+    for (name, member) in value.as_object().into_iter().flatten() {
+        match (
+            schema["properties"].get(name),
+            &schema["additionalProperties"],
+        ) {
+            (Some(property), _) => fits(spec, property, member, what),
+            (None, Value::Bool(false)) => panic!("`{name}` is not declared by {schema} in {what}"),
+            (None, Value::Null | Value::Bool(true)) => {}
+            (None, additional) => fits(spec, additional, member, what),
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        for item in value.as_array().into_iter().flatten() {
+            fits(spec, items, item, what);
+        }
+    }
 }
 
 /// The real filesystem without real syncs: for under a `FaultFs`, which models durability

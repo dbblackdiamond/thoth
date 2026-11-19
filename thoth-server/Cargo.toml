@@ -12,7 +12,8 @@ thoth-format.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }
 serde.workspace = true
-serde_json.workspace = true
+# A float a client sends is stored as the nearest 64-bit float, not one a unit away.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_yaml_ng.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -20,7 +21,11 @@ tracing-subscriber = { workspace = true, features = ["json"] }
 metrics.workspace = true
 crc32c.workspace = true
 uuid.workspace = true
+ciborium.workspace = true
+blake3.workspace = true
+half.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 tower.workspace = true
+proptest.workspace = true

@@ -1,0 +1,346 @@
+# The thoth Server's API contract, written by hand (docs/api-layer-design.md, section 5).
+# The HTTP tests check every response against this file (tests/common/mod.rs): the operation
+# and the status must be declared here and the body must fit the declared schema.
+openapi: 3.0.3
+info:
+  title: thoth
+  version: v1
+  description: >
+    A disk-first hybrid BM25 and vector search engine. Every path starts with the Tenant.
+    Every error has one body shape. A mutating call takes an optional `Op-Id` header: a retry
+    with the same Op id and the same content returns the first outcome without appending.
+paths:
+  /v1/tenants/{tenant}/collections:
+    parameters:
+      - $ref: '#/components/parameters/tenant'
+    post:
+      summary: Create a Collection
+      description: >
+        Returns once the Collection is committed and its Shards are open. A name that exists
+        with the same declaration returns the existing Collection.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionDecl'
+      responses:
+        '201':
+          description: The Collection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+    get:
+      summary: List the Tenant's Collections
+      responses:
+        '200':
+          description: Every Collection of the Tenant.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [collections]
+                additionalProperties: false
+                properties:
+                  collections:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Collection'
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/tenants/{tenant}/collections/{collection}:
+    parameters:
+      - $ref: '#/components/parameters/tenant'
+      - $ref: '#/components/parameters/collection'
+    get:
+      summary: Get a Collection
+      responses:
+        '200':
+          description: The Collection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/tenants/{tenant}/collections/{collection}/documents/{pk}:
+    parameters:
+      - $ref: '#/components/parameters/tenant'
+      - $ref: '#/components/parameters/collection'
+      - name: pk
+        in: path
+        required: true
+        description: The Primary key, percent-encoded. UTF-8, at most 512 bytes.
+        schema:
+          type: string
+    put:
+      summary: Store a document
+      description: >
+        Creates the document or replaces it: a new Revision that supersedes the Current
+        revision. The response is sent once the Revision is in the Committed prefix.
+      parameters:
+        - $ref: '#/components/parameters/opId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentIn'
+      responses:
+        '200':
+          description: The new Revision's DocKey.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Written'
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+    get:
+      summary: Get a document
+      description: >
+        The Current revision, or not found if the key was never written or is deleted.
+        Reflects every acknowledged write of the key.
+      parameters:
+        - name: vectors
+          in: query
+          description: Whether to return the document's vectors.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: The document.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete a document
+      description: Succeeds whether or not the key existed.
+      parameters:
+        - $ref: '#/components/parameters/opId'
+      responses:
+        '200':
+          description: The delete's Shard and Seq.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Written'
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+components:
+  parameters:
+    tenant:
+      name: tenant
+      in: path
+      required: true
+      description: The Tenant's name.
+      schema:
+        type: string
+    collection:
+      name: collection
+      in: path
+      required: true
+      description: The Collection's name.
+      schema:
+        type: string
+    opId:
+      name: Op-Id
+      in: header
+      description: >
+        The Op id, at most 128 bytes. Without it the Server generates one, and a retry is then
+        a new Batch.
+      schema:
+        type: string
+  responses:
+    Error:
+      description: The call was refused or failed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          additionalProperties: false
+          properties:
+            code:
+              type: string
+              enum:
+                - invalid_request     # 400
+                - refused             # 400: the engine refused the Batch
+                - not_found           # 404
+                - op_id_conflict      # 409: the Op id was used for other content
+                - collection_exists   # 409
+                - collection_limit    # 409
+                - too_large           # 413
+                - shard_unavailable   # 503
+                - internal            # 500
+            message:
+              type: string
+    CollectionDecl:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          description: 1 to 63 lowercase letters, digits, `-` or `_`.
+        shards:
+          type: integer
+          default: 1
+        fields:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/FieldDecl'
+    FieldDecl:
+      type: object
+      description: >
+        A text definition, a filter definition, both, a vector definition, or none (stored,
+        not indexed).
+      additionalProperties: false
+      properties:
+        text:
+          $ref: '#/components/schemas/Analyzer'
+        filter:
+          type: boolean
+        vector:
+          $ref: '#/components/schemas/VectorDecl'
+    Analyzer:
+      type: object
+      additionalProperties: false
+      properties:
+        lowercase:
+          type: boolean
+        stop_words:
+          type: array
+          items:
+            type: string
+        stemmer:
+          type: string
+          nullable: true
+          enum: [english, null]
+    VectorDecl:
+      type: object
+      required: [dims, metric]
+      additionalProperties: false
+      properties:
+        dims:
+          type: integer
+        metric:
+          type: string
+          enum: [l2, inner_product, cosine]
+    Collection:
+      type: object
+      required: [name, id, state, shards, version, fields]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+        id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum: [active, dropping]
+        shards:
+          type: integer
+        version:
+          type: integer
+          description: The catalog version that last changed the Collection.
+        fields:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/Field'
+    Field:
+      type: object
+      additionalProperties: false
+      properties:
+        text:
+          $ref: '#/components/schemas/Analyzer'
+        filter:
+          type: boolean
+        vector:
+          $ref: '#/components/schemas/VectorDecl'
+        index_state:
+          type: string
+          description: >
+            The least advanced state of the field's definitions among the Shards; absent for
+            a field that is stored, not indexed.
+          enum: [registered, backfilling, active]
+    DocumentIn:
+      type: object
+      additionalProperties: false
+      properties:
+        fields:
+          type: object
+          description: >
+            The payload, under declared top-level names. A value must fit what its field
+            declares; `null` is accepted for any field. A JSON integer within the signed
+            64-bit range is stored exactly; any other number is a 64-bit float.
+          additionalProperties: {}
+        vectors:
+          type: object
+          description: >
+            The document's vectors by field name. Each is a JSON array of numbers or a base64
+            string of little-endian 16-bit floats, of the field's declared dimensions.
+          additionalProperties:
+            nullable: true
+            oneOf:
+              - type: array
+                items:
+                  type: number
+              - type: string
+                format: byte
+    Written:
+      type: object
+      required: [shard, seq]
+      additionalProperties: false
+      properties:
+        shard:
+          type: integer
+        seq:
+          type: integer
+    Document:
+      type: object
+      required: [pk, shard, seq, fields]
+      additionalProperties: false
+      properties:
+        pk:
+          type: string
+        shard:
+          type: integer
+        seq:
+          type: integer
+        fields:
+          type: object
+          additionalProperties: {}
+        vectors:
+          type: object
+          description: The stored 16-bit values. Present when the request asked for vectors.
+          additionalProperties:
+            type: array
+            items:
+              type: number
