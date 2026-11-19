@@ -650,7 +650,7 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 
 ## 17. Implementation slices
 
-Each becomes a child issue of the epic once this document is agreed.
+Each is a child issue of the epic, filed on 2026-11-19: slice `n` is `thoth-ng-mzk2.n`. Slice 1 blocks slices 2, 7, 8 and 11; slice 2 blocks slices 3, 4, 5, 6 and 9; slice 4 blocks slice 10.
 
 1. Crate skeleton, the YAML configuration, JSON logs, one Engine, both listeners. Catalog store. Create, get and list Collections; the host opens their Shards; reconcile at start. Liveness and readiness probes, with the readiness body and the per-Shard gauge for a Shard that cannot open.
 2. Codec, with the value checks and both vector forms. Put, get, delete by Primary key, routed by hash range, with Op ids and the error mapping. The OpenAPI file starts here.
