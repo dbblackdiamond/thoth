@@ -3093,9 +3093,17 @@ fn text_clause_cpu_bench() {
         ..Default::default()
     })
     .collect();
-    for q in &queries {
-        s.search(&view, q).unwrap();
-    }
+    // The hits, to compare builds bit for bit.
+    let hits: Vec<_> = queries
+        .iter()
+        .map(|q| s.search(&view, q).unwrap().hits)
+        .collect();
+    let digest = {
+        use std::hash::{Hash, Hasher};
+        let mut d = std::collections::hash_map::DefaultHasher::new();
+        format!("{hits:?}").hash(&mut d);
+        d.finish()
+    };
     let mut rounds: Vec<(f64, f64)> = (0..env("BENCH_ROUNDS", 7))
         .map(|_| {
             let t = Telemetry::new();
@@ -3118,7 +3126,7 @@ fn text_clause_cpu_bench() {
     rounds.sort_by(|a, b| a.0.total_cmp(&b.0));
     println!(
         "{n} docs, Segments of {segments:?} seqs, block {block}, {cores} cores: text clause CPU \
-         ms min {:.3} median {:.3}, wall ms median {:.3}",
+         ms min {:.3} median {:.3}, wall ms median {:.3}; hits digest {digest:016x}",
         rounds[0].0,
         rounds[rounds.len() / 2].0,
         rounds[rounds.len() / 2].1
