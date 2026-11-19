@@ -10,11 +10,12 @@ publish.workspace = true
 thoth-engine.workspace = true
 thoth-format.workspace = true
 axum.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
 serde.workspace = true
 # A float a client sends is stored as the nearest 64-bit float, not one a unit away.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_yaml_ng.workspace = true
+humantime-serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["json"] }
