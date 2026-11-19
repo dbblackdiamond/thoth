@@ -831,11 +831,7 @@ fn load_resident(
             (self.0.caches.resident_loading).store(false, std::sync::atomic::Ordering::Release);
         }
     }
-    let key_bytes = allocated(key.1.len());
-    let about = allocated(len as usize)
-        + 8 * u64::from(cb.nlist())
-        + key_bytes
-        + Lru::<(u64, String), ResidentLists>::ENTRY_BYTES;
+    let about = resident_charge(cb, &key, len);
     // Held until the entry is in: a Shard closing meanwhile releases it once the load ends.
     let Some(shared) = d.files.shared.upgrade() else {
         return;
@@ -854,36 +850,95 @@ fn load_resident(
     let load = move || {
         let (d, _shared) = (&loading.0, shared);
         // `has_room` above only spares a thread: the room is taken here, or the load is skipped.
-        let Some(mut reserved) = d.caches.resident_lists.reserve(about) else {
-            return;
-        };
-        let started = std::time::Instant::now();
-        let loaded = (|| {
-            let mut bytes = vec![0u8; len as usize];
-            file.read_at(0, &mut bytes)?;
-            let dir = IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.clone(), e))?;
-            check_lists(d, &s, &cb, doc_keys, &dir, &path)?;
-            Ok::<_, VectorError>(ResidentLists {
-                bytes,
-                dir,
-                key_bytes,
-            })
-        })();
-        match loaded {
-            Ok(r) => {
-                let cached =
-                    (d.caches.resident_lists).put_reserved(&mut reserved, key, Arc::new(r));
-                let ms = started.elapsed().as_secs_f64() * 1e3;
-                if ms > 20.0 {
-                    tracing::info!(bytes = len, ms, cached, path = %path.display(), "resident lists loaded");
-                }
-            }
-            Err(e) => tracing::warn!(path = %path.display(), "resident lists not loaded: {e}"),
+        if let Some(mut reserved) = d.caches.resident_lists.reserve(about) {
+            load_reserved(d, &s, &cb, doc_keys, key, &*file, &path, &mut reserved);
         }
     };
     let _ = std::thread::Builder::new()
         .name("resident-lists".into())
         .spawn(load);
+}
+
+/// Loads merged Segment `s`'s lists file whole on the merge's thread before its publish, if it
+/// fits the pool's free room beside its inputs' lists (P6), so no search after the publish
+/// probes it from a cold file (thoth-ng-o1qu.7: a 1.15 GB file loaded 3-8 s after a tier-3
+/// publish, vector 282-332 ms meanwhile); whether it is cached. If not, the first searches
+/// after the publish load it as any Segment's ([`load_resident`]) once the GC frees the inputs'
+/// room. Not one of [`load_resident`]'s one-at-a-time loads: it starts no thread, and its
+/// reservation bounds its memory as theirs do.
+pub(super) fn preload(d: &Definition, s: &SegmentInfo, doc_keys: u64) -> bool {
+    let m = d.store.current();
+    let found = (|| {
+        let i = (s.indexes.iter()).find(|i| i.definition_id == d.def.definition_id)?;
+        let info = m.as_ref()?.codebook_of(i)?;
+        let suffix = super::lists_suffix(info.version);
+        let rel = i.files.iter().find(|f| f.ends_with(&suffix))?;
+        Some((rel.clone(), d.codebook_for(info).ok()?))
+    })();
+    let Some((rel, cb)) = found else {
+        return false;
+    };
+    let path = d.files.root.join(&rel);
+    let Ok(file) = d.files.fs.open(&path) else {
+        return false;
+    };
+    let key = (d.tag, rel);
+    let about = resident_charge(&cb, &key, file.len());
+    let Some(mut reserved) = d.caches.resident_lists.reserve(about) else {
+        return false;
+    };
+    load_reserved(d, s, &cb, doc_keys, key, &*file, &path, &mut reserved)
+}
+
+/// What a lists file `len` bytes long under `key` is charged resident, about: its bytes, its
+/// directory, its key and its entry.
+fn resident_charge(cb: &Codebook, key: &(u64, String), len: u64) -> u64 {
+    allocated(len as usize)
+        + 8 * u64::from(cb.nlist())
+        + allocated(key.1.len())
+        + Lru::<(u64, String), ResidentLists>::ENTRY_BYTES
+}
+
+/// Reads and verifies `file` whole and caches it under `key` in the room `reserved` holds;
+/// whether it is cached.
+#[allow(clippy::too_many_arguments)]
+fn load_reserved(
+    d: &Definition,
+    s: &SegmentInfo,
+    cb: &Codebook,
+    doc_keys: u64,
+    key: (u64, String),
+    file: &dyn crate::fs::FsFile,
+    path: &std::path::Path,
+    reserved: &mut crate::log::cache::Held<'_, (u64, String), ResidentLists>,
+) -> bool {
+    let (started, len) = (std::time::Instant::now(), file.len());
+    let key_bytes = allocated(key.1.len());
+    let loaded = (|| {
+        let mut bytes = vec![0u8; len as usize];
+        file.read_at(0, &mut bytes)?;
+        let dir = IvfDirectory::decode_file(&bytes).map_err(|e| corrupt(path.to_owned(), e))?;
+        check_lists(d, s, cb, doc_keys, &dir, path)?;
+        Ok::<_, VectorError>(ResidentLists {
+            bytes,
+            dir,
+            key_bytes,
+        })
+    })();
+    match loaded {
+        Ok(r) => {
+            let cached = (d.caches.resident_lists).put_reserved(reserved, key, Arc::new(r));
+            let ms = started.elapsed().as_secs_f64() * 1e3;
+            if ms > 20.0 {
+                tracing::info!(bytes = len, ms, cached, path = %path.display(), "resident lists loaded");
+            }
+            cached
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), "resident lists not loaded: {e}");
+            false
+        }
+    }
 }
 
 /// Reads one Segment's lists directory, checked against the Segment and the Codebook, for a
