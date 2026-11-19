@@ -10,7 +10,7 @@ use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
-use thoth_engine::schema::{IndexState, SchemaChange};
+use thoth_engine::schema::{IndexState, Schema, SchemaChange};
 use thoth_engine::search::{IndexDefinition, IndexKind, Searcher};
 use thoth_engine::vector::{VectorDefinition, VectorIndex};
 
@@ -20,42 +20,74 @@ pub struct ShardHost {
     _worker: DerivedWorker,
     pub shard: Shard,
     pub searcher: Searcher,
+    /// shortcut: the vector fields declared when the Shard was opened. One added by an alter
+    /// is built by the Deriver and gets its handle here at the next start; open it in the
+    /// reconcile when search reads this (thoth-ng-mzk2.4).
     pub vectors: Vec<VectorIndex>,
 }
 
+/// The changes that bring `schema` into line with what the Collection declares: `fields` are
+/// its active fields and `definitions` its definitions. Fields no longer declared are
+/// orphaned and definitions no longer declared dropped, then what is missing is added, in
+/// that order so a full schema has room. A definition that a newer declared one of its field
+/// and kind replaces is left: the engine retires it once the new one is Active, and it
+/// serves until then.
+fn changes(schema: &Schema, fields: &[u16], definitions: &[IndexDefinition]) -> Vec<SchemaChange> {
+    let live = |d: &IndexDefinition| {
+        let id = d.definition_id();
+        (schema.indexes.iter()).position(|i| i.definition_id == id && !i.retired)
+    };
+    let replaces = |d: &IndexDefinition, old: &IndexDefinition, at: usize| {
+        d.field_id == old.field_id
+            && std::mem::discriminant(&d.kind) == std::mem::discriminant(&old.kind)
+            && live(d).is_none_or(|registered| registered > at)
+    };
+    let orphaned = schema.fields.iter().filter(|f| !fields.contains(f));
+    let dropped = (schema.indexes.iter().enumerate())
+        .filter(|(_, i)| !i.retired && !definitions.contains(&i.definition))
+        .filter(|(at, i)| !definitions.iter().any(|d| replaces(d, &i.definition, *at)));
+    let added = fields.iter().filter(|f| !schema.fields.contains(f));
+    let registered = definitions.iter().filter(|d| live(d).is_none());
+    (orphaned.map(|f| SchemaChange::OrphanField(*f)))
+        .chain(dropped.map(|(_, i)| SchemaChange::DropIndex(i.definition_id)))
+        .chain(added.map(|f| SchemaChange::AddField(*f)))
+        .chain(registered.map(|d| SchemaChange::AddIndex {
+            definition_id: d.definition_id(),
+            definition: d.clone(),
+        }))
+        .collect()
+}
+
+/// Applies [`changes`] to the Shard in one manifest publish. Idempotent. The error is the
+/// cause.
+pub fn align(shard: &Shard, fields: &[u16], definitions: &[IndexDefinition]) -> Result<(), String> {
+    let changes = changes(&shard.schema(), fields, definitions);
+    if changes.is_empty() {
+        return Ok(());
+    }
+    shard.change_schema(changes).map_err(|e| e.to_string())
+}
+
 impl ShardHost {
-    /// Opens the Shard at `root` (an empty root creates it), registers the `definitions` its
-    /// Schema lacks and starts its derived worker. The error is the cause, for the readiness
-    /// probe.
+    /// Opens the Shard at `root` (an empty root creates it), brings its Schema into line with
+    /// the declared `fields` and `definitions` ([`align`]) and starts its derived worker. The
+    /// error is the cause, for the readiness probe.
     pub fn open(
         engine: &Engine,
         config: &EngineConfig,
         fs: Arc<dyn Fs>,
         root: &Path,
         identity: ShardIdentity,
-        definitions: Vec<IndexDefinition>,
+        (fields, definitions): (&[u16], Vec<IndexDefinition>),
     ) -> Result<Self, String> {
         let shard = engine
             .open_shard(fs, root, identity, Arc::new(SystemClock))
             .map_err(|e| e.to_string())?;
+        align(&shard, fields, &definitions)?;
         let (vector, text): (Vec<_>, Vec<_>) = definitions
             .into_iter()
             .partition(|d| matches!(d.kind, IndexKind::Vector { .. }));
-        // Registers the text and filter definitions.
         let searcher = Searcher::new(&shard, text, config).map_err(|e| e.to_string())?;
-        // A registered vector definition also bounds what ingest accepts.
-        let schema = shard.schema();
-        let missing: Vec<SchemaChange> = vector
-            .iter()
-            .filter(|d| schema.index(d.definition_id()).is_none_or(|i| i.retired))
-            .map(|d| SchemaChange::AddIndex {
-                definition_id: d.definition_id(),
-                definition: d.clone(),
-            })
-            .collect();
-        if !missing.is_empty() {
-            shard.change_schema(missing).map_err(|e| e.to_string())?;
-        }
         let mut builders = searcher.builders();
         let mut vectors = Vec::new();
         for d in &vector {
@@ -78,11 +110,12 @@ impl ShardHost {
     }
 }
 
-/// A Collection's field dictionary and the Shards of it that are open.
+/// A Collection's field dictionary and the Shards of it that are open, with the codec of the
+/// fields it declares. An alter puts a new host in its place, over the same Shards.
 pub struct CollectionHost {
-    pub fields: FieldDictionaryStore,
+    pub fields: Arc<FieldDictionaryStore>,
     pub codec: Codec,
-    pub shards: Vec<ShardHost>,
+    pub shards: Vec<Arc<ShardHost>>,
 }
 
 impl CollectionHost {
@@ -104,5 +137,101 @@ impl CollectionHost {
             })
             .min()
             .map(|rank| ["registered", "backfilling", "active"][rank])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thoth_engine::schema::SchemaIndex;
+    use thoth_engine::search::AnalyzerConfig;
+
+    fn text(field_id: u16, lowercase: bool) -> IndexDefinition {
+        let analyzer = AnalyzerConfig {
+            lowercase,
+            ..Default::default()
+        };
+        IndexDefinition::text(field_id, analyzer)
+    }
+
+    /// A schema of `fields` and `indexes` in registration order, each retired or not.
+    fn schema(fields: &[u16], indexes: &[(&IndexDefinition, bool)]) -> Schema {
+        let index = |(definition, retired): &(&IndexDefinition, bool)| SchemaIndex {
+            definition_id: definition.definition_id(),
+            definition: (*definition).clone(),
+            retired: *retired,
+        };
+        Schema {
+            fields: fields.to_vec(),
+            indexes: indexes.iter().map(index).collect(),
+            dropped: Vec::new(),
+        }
+    }
+
+    fn add(d: &IndexDefinition) -> SchemaChange {
+        SchemaChange::AddIndex {
+            definition_id: d.definition_id(),
+            definition: d.clone(),
+        }
+    }
+
+    #[test]
+    fn a_schema_is_brought_into_line_with_the_declared_fields_and_definitions() {
+        let (old, filter) = (text(1, true), IndexDefinition::filter(2));
+        let drop = |d: &IndexDefinition| SchemaChange::DropIndex(d.definition_id());
+        // Everything is missing from an empty schema; then nothing is.
+        let empty = Schema::default();
+        let declared = [old.clone(), filter.clone()];
+        assert_eq!(
+            changes(&empty, &[1, 2, 3], &declared),
+            [
+                SchemaChange::AddField(1),
+                SchemaChange::AddField(2),
+                SchemaChange::AddField(3),
+                add(&old),
+                add(&filter)
+            ]
+        );
+        let both = schema(&[1, 2, 3], &[(&old, false), (&filter, false)]);
+        assert_eq!(changes(&both, &[1, 2, 3], &declared), []);
+        // A field that lost its definition, a field no longer declared, and a retired
+        // definition declared again.
+        let only_filter = std::slice::from_ref(&filter);
+        assert_eq!(changes(&both, &[1, 2, 3], only_filter), [drop(&old)]);
+        assert_eq!(
+            changes(&both, &[1, 3], std::slice::from_ref(&old)),
+            [SchemaChange::OrphanField(2), drop(&filter)]
+        );
+        let retired = schema(&[1], &[(&old, true)]);
+        assert_eq!(
+            changes(&retired, &[1], std::slice::from_ref(&old)),
+            [add(&old)]
+        );
+    }
+
+    #[test]
+    fn a_replaced_definition_is_left_to_the_engine_and_a_reverted_replacement_is_dropped() {
+        let (old, new) = (text(1, true), text(1, false));
+        let drop = |d: &IndexDefinition| SchemaChange::DropIndex(d.definition_id());
+        // The replacement is registered and the old definition keeps serving.
+        let before = schema(&[1], &[(&old, false)]);
+        assert_eq!(
+            changes(&before, &[1], std::slice::from_ref(&new)),
+            [add(&new)]
+        );
+        let replacing = schema(&[1], &[(&old, false), (&new, false)]);
+        assert_eq!(changes(&replacing, &[1], std::slice::from_ref(&new)), []);
+        // Declared back before the replacement was Active: the newer one goes, or it would
+        // retire the declared one.
+        assert_eq!(
+            changes(&replacing, &[1], std::slice::from_ref(&old)),
+            [drop(&new)]
+        );
+        // A definition of the same field and another kind replaces nothing.
+        let filter = IndexDefinition::filter(1);
+        assert_eq!(
+            changes(&before, &[1], std::slice::from_ref(&filter)),
+            [drop(&old), add(&filter)]
+        );
     }
 }

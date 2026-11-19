@@ -7,7 +7,7 @@
 //! version is the catalog; the previous one is kept. Requests read an in-memory snapshot; a
 //! change builds the next version, makes it durable, then swaps the snapshot.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thoth_engine::fs::{Fs, FsError};
@@ -30,6 +30,10 @@ pub struct Collection {
     pub state: CollectionState,
     pub shards: Vec<ShardRange>,
     pub fields: BTreeMap<String, FieldDecl>,
+    /// The names of the fields dropped from it. None can be declared again: the field
+    /// dictionary would give it its old id, and the stored documents' bytes with it.
+    #[serde(default)]
+    pub dropped_fields: BTreeSet<String>,
     /// The catalog version that last changed it.
     pub version: u64,
 }
@@ -135,6 +139,14 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
 }
 
 impl Collection {
+    /// Every declared Index definition, once the field dictionary gave the declared fields
+    /// `ids`, in the order of `fields`.
+    pub fn definitions(&self, ids: &[u16]) -> Vec<IndexDefinition> {
+        (self.fields.values().zip(ids))
+            .flat_map(|(decl, id)| decl.definitions(*id))
+            .collect()
+    }
+
     /// The position in `shards` of the Shard that owns `pk`: the one whose range holds the
     /// first 8 bytes (big-endian) of `BLAKE3(collection id ‖ pk)`. Permanent once data exists.
     pub fn shard_of(&self, pk: &[u8]) -> usize {
@@ -322,6 +334,7 @@ mod tests {
             state: CollectionState::Active,
             shards: shard_ranges(3),
             fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
+            dropped_fields: BTreeSet::from(["subtitle".to_string()]),
             version,
         }
     }
@@ -358,6 +371,7 @@ mod tests {
             state: CollectionState::Active,
             shards: shard_ranges(shards),
             fields: BTreeMap::new(),
+            dropped_fields: BTreeSet::new(),
             version: 1,
         };
         let keys = ["", "a", "doc-1", "doc-2", "é", "another key", "k7", "k8"];
@@ -379,6 +393,19 @@ mod tests {
         for bad in ["", "Articles", "a b", "a.b", "é", &"x".repeat(64)] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_version_written_before_dropped_fields_were_recorded_still_reads() {
+        let catalog = Catalog {
+            version: 1,
+            collections: vec![collection("a", 1)],
+        };
+        let mut json = serde_json::to_value(&catalog).unwrap();
+        let written = json["collections"][0].as_object_mut().unwrap();
+        assert!(written.remove("dropped_fields").is_some());
+        let read: Catalog = serde_json::from_value(json).unwrap();
+        assert!(read.collections[0].dropped_fields.is_empty());
     }
 
     #[test]
