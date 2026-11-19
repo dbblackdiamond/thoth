@@ -1,4 +1,4 @@
-//! The admin port's probes, and both listeners over real sockets.
+//! The admin port's probes, both listeners over real sockets, and how the Server stops.
 mod common;
 use axum::http::StatusCode;
 use common::*;
@@ -7,11 +7,11 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use thoth_engine::fs::RealFs;
+use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::telemetry::Telemetry;
-use thoth_server::coordinator::{Coordinator, SHARD_OPEN};
-use thoth_server::{admin, http, Server};
+use thoth_server::coordinator::{Coordinator, Stop, SHARD_OPEN};
+use thoth_server::{admin, http, Server, ServerError};
 
 #[test]
 fn a_shard_that_cannot_open_at_start_leaves_the_server_alive_and_never_ready() {
@@ -93,7 +93,7 @@ fn a_shard_that_cannot_open_at_start_leaves_the_server_alive_and_never_ready() {
 fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr).unwrap();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: thoth\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: thoth\r\nConnection: close\r\nAuthorization: Bearer {MANAGEMENT_KEY}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     stream
@@ -122,11 +122,7 @@ fn both_listeners_serve_on_loopback_and_the_server_becomes_ready() {
     let serving = rt.spawn(server.serve());
 
     assert_eq!(request(admin, "GET", "/livez", "").0, 200);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while request(admin, "GET", "/readyz", "").0 != 200 {
-        assert!(Instant::now() < deadline, "the Server did not become ready");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_ready(admin);
     assert_eq!(
         request(admin, "GET", "/readyz", "").1,
         json!({ "ready": true, "starting": false, "not_open": [] })
@@ -140,4 +136,130 @@ fn both_listeners_serve_on_loopback_and_the_server_becomes_ready() {
     assert_eq!(request(api, "GET", "/readyz", "").0, 404);
     assert_eq!(request(admin, "GET", collections, "").0, 404);
     assert!(!serving.is_finished());
+}
+
+/// Waits until the admin port at `admin` listens and the Server is ready.
+fn wait_ready(admin: SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while TcpStream::connect(admin).is_err() || request(admin, "GET", "/readyz", "").0 != 200 {
+        assert!(Instant::now() < deadline, "the Server did not become ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_shard_that_fails_at_run_time_fails_readiness_and_the_server_stops_with_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let fs = Arc::clone(&fault) as Arc<dyn Fs>;
+    let server = rt.block_on(Server::bind(config(dir.path()), fs)).unwrap();
+    let (api, admin) = (server.api_addr().unwrap(), server.admin_addr().unwrap());
+    let serving = rt.spawn(server.serve());
+    wait_ready(admin);
+    let collections = "/v1/tenants/default/collections";
+    assert_eq!(
+        request(api, "POST", collections, r#"{"name":"notes"}"#).0,
+        201
+    );
+    let document = format!("{collections}/notes/documents/doc-1");
+    assert_eq!(request(api, "PUT", &document, "{}").0, 200);
+
+    // The power is cut at the next append: the Shard's writer fails.
+    fault.crash_at(OpKind::Append, fault.op_count(OpKind::Append) + 1);
+    let (status, body) = request(api, "PUT", &document, "{}");
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (503, &json!("shard_unavailable"))
+    );
+    let served = rt.block_on(serving).unwrap();
+    assert!(
+        matches!(served, Err(ServerError::ShardFailed)),
+        "{served:?}"
+    );
+    // Readiness failed first, naming the Shard and the cause.
+    let (status, ready) = request(admin, "GET", "/readyz", "");
+    assert_eq!((status, &ready["ready"]), (503, &json!(false)));
+    let not_open = ready["not_open"].as_array().unwrap();
+    assert_eq!(
+        (not_open.len(), &not_open[0]["shard"]),
+        (1, &json!(1)),
+        "{ready}"
+    );
+    let cause = not_open[0]["cause"].as_str().unwrap();
+    assert!(cause.contains("canonical log failed"), "{cause}");
+}
+
+#[test]
+fn a_stopping_server_is_not_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime();
+    let coordinator = Coordinator::open(unsynced_fs(), &config(dir.path())).unwrap();
+    let started = admin::Started::new(OnceLock::from(Arc::new(coordinator)));
+    let admin = admin::router(Arc::clone(&started));
+    rt.block_on(async {
+        assert_eq!(call(&admin, "GET", "/readyz", "").await.0, StatusCode::OK);
+        started.get().unwrap().stop(Stop::Terminated);
+        let (status, body) = call(&admin, "GET", "/readyz", "").await;
+        assert_eq!(
+            (status, &body["ready"]),
+            (StatusCode::SERVICE_UNAVAILABLE, &json!(false))
+        );
+    });
+}
+
+#[test]
+fn on_sigterm_the_server_process_exits_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    // Two free ports for the process to bind.
+    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (api, admin) = (free(), free());
+    let addrs = (api.local_addr().unwrap(), admin.local_addr().unwrap());
+    drop((api, admin));
+    let (api, admin) = addrs;
+    let s = &config.server;
+    let yaml = format!(
+        "server:\n  data_dir: {}\n  api_bind: {api}\n  admin_bind: {admin}\n  management_key_file: {}\n  document_key_file: {}\n",
+        s.data_dir.display(),
+        s.management_key_file.display(),
+        s.document_key_file.display(),
+    );
+    let file = dir.path().join("thoth.yaml");
+    std::fs::write(&file, yaml).unwrap();
+    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_thoth-server"))
+        .arg(&file)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_ready(admin);
+    assert_eq!(
+        request(
+            api,
+            "POST",
+            "/v1/tenants/default/collections",
+            r#"{"name":"notes"}"#
+        )
+        .0,
+        201
+    );
+
+    let pid = server.id().to_string();
+    let kill = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status();
+    assert!(kill.unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let exit = loop {
+        if let Some(exit) = server.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline, "the Server did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(exit.success(), "{exit}");
 }

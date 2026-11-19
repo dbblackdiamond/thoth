@@ -9,11 +9,21 @@ use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_server::config::Config;
 use tower::ServiceExt;
 
+/// The key [`config`] writes to its management key file, and [`call`] sends.
+pub const MANAGEMENT_KEY: &str = "management-key-for-tests";
+/// The key [`config`] writes to its document-and-search key file.
+pub const DOCUMENT_KEY: &str = "document-key-for-tests";
+
 /// A configuration over `dir` that lets tests create several Collections of several Shards,
-/// with both listeners on a free loopback port.
+/// with both listeners on a free loopback port, and one key of each class in key files in
+/// `dir`.
 pub fn config(dir: &Path) -> Config {
     let mut config = Config::default();
     config.server.data_dir = dir.to_owned();
+    config.server.management_key_file = dir.join("management.keys");
+    config.server.document_key_file = dir.join("document.keys");
+    std::fs::write(&config.server.management_key_file, MANAGEMENT_KEY).unwrap();
+    std::fs::write(&config.server.document_key_file, DOCUMENT_KEY).unwrap();
     config.server.api_bind.set_port(0);
     config.server.admin_bind.set_port(0);
     config.server.max_collections_per_tenant = 2;
@@ -45,8 +55,8 @@ pub fn articles(shards: u32) -> Value {
     })
 }
 
-/// One request through the router, without a socket. The response is checked against the
-/// contract.
+/// One request through the router with the management key, without a socket. The response is
+/// checked against the contract.
 pub async fn call(router: &Router, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
     call_with(router, method, path, &[], body).await
 }
@@ -59,7 +69,22 @@ pub async fn call_with(
     headers: &[(&str, &str)],
     body: &str,
 ) -> (StatusCode, Value) {
+    call_as(router, Some(MANAGEMENT_KEY), method, path, headers, body).await
+}
+
+/// [`call_with`] sending `key` as `Authorization: Bearer <key>`, or no key.
+pub async fn call_as(
+    router: &Router,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, Value) {
     let mut request = Request::builder().method(method).uri(path);
+    if let Some(key) = key {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
