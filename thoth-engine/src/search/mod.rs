@@ -344,6 +344,28 @@ pub struct Results {
     pub timings: SearchTimings,
 }
 
+/// Each clause's list before fusion ([`Searcher::search_clauses`]), with its native score, so
+/// lists of several Shards can be merged by score and fused once with [`crate::hybrid::rrf`].
+/// A list holds at most the clause window: `top_k`, or a rescore's window (the rescore is the
+/// caller's to apply, after fusion).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClauseLists {
+    /// With a text clause: `(DocKey, BM25 score)`, higher is better; best first, ties by
+    /// DocKey. Alone, it is what [`Searcher::search`] returns.
+    pub text: Option<Vec<(DocKey, f64)>>,
+    /// With a vector clause: `(DocKey, distance)` by the definition's metric, lower is better;
+    /// nearest first, ties by DocKey ([`crate::vector::VectorHits::hits`]): the list fusion
+    /// reads, after rerank.
+    pub vector: Option<Vec<(DocKey, f32)>>,
+    /// Without a ranked clause: the filter's first live matches (every live document without
+    /// a filter), in DocKey order, unscored.
+    pub unscored: Option<Vec<DocKey>>,
+    pub freshness: Freshness,
+    /// As [`Results::incomplete`].
+    pub incomplete: bool,
+    pub timings: SearchTimings,
+}
+
 /// Where one search's time went (thoth-ng-o1qu.6). In a hybrid search the clauses overlap.
 /// Any two compare equal, so two searches' [`Results`] compare by their answers.
 #[derive(Debug, Clone, Copy, Default)]
@@ -656,6 +678,18 @@ impl Searcher {
     /// still backfilling fails it with `IndexNotReady`.
     pub fn search(&self, view: &SearchView, query: &Query) -> Result<Results, SearchError> {
         self.run(view, query, true, false)
+    }
+
+    /// [`Self::search`] stopped before fusion: each clause's window with its native score.
+    /// Fusing them with [`crate::hybrid::rrf`] at `search.rrf_k` is what `search` returns
+    /// (a text clause alone is returned as it is). Hits are read back through the same `view`
+    /// ([`SearchView::read_frames`]).
+    pub fn search_clauses(
+        &self,
+        view: &SearchView,
+        query: &Query,
+    ) -> Result<ClauseLists, SearchError> {
+        self.run_clauses(view, query)
     }
 
     /// [`Self::search`], reading a backfilling definition on the Segments it covers and
