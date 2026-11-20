@@ -160,6 +160,10 @@ pub struct DeleteDocKeys {
     /// the job completes; empty when the Put was already gone (compacted: dead). As many as
     /// `doc_keys`, or the record does not encode.
     pub pks: Vec<Vec<u8>>,
+    /// How many of `doc_keys` the job deletes: each the Revision live at the cut of a document
+    /// no earlier job deleted, so a document counts once. A trailing `u32`, absent (`None`)
+    /// from chunks written before it, which count every key.
+    pub live_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,6 +457,9 @@ impl LogRecord {
                     check_pk(pk.len())?;
                     out.extend_from_slice(&k.encode());
                     put_short_bytes(out, pk);
+                }
+                if let Some(n) = d.live_count {
+                    out.extend_from_slice(&n.to_le_bytes());
                 }
             }
             RecordBody::DeleteJobDone(d) => {
@@ -753,6 +760,7 @@ fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
                 chunk_id,
                 doc_keys,
                 pks,
+                live_count: (r.remaining() > 0).then(|| r.u32()).transpose()?,
             })
         }
         tag::DELETE_JOB_DONE => RecordBody::DeleteJobDone(DeleteJobDone {

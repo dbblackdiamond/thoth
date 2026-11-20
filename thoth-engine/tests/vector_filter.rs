@@ -964,6 +964,73 @@ fn hybrid_clauses_at_once_fuse_the_lists_the_clauses_give_alone() {
     }
 }
 
+/// thoth-ng-mzk2.4: the clause lists before fusion, fused, are what `search` returns; each list
+/// is in its native order (BM25 descending, distance ascending).
+#[test]
+fn clause_lists_fused_with_rrf_are_the_search_results() {
+    let f = Fixture::new(config(2, 4, 2), Metric::L2, &[0, 8, 3, 13, 21]);
+    let view = f.shard.search_view();
+    let k = f.h.config.search.rrf_k;
+    for filter in [None, Some(tag("rare"))] {
+        let text = Some(TextQuery {
+            text: "fox 3".into(),
+            fields: vec![FieldBoost {
+                field_id: BODY,
+                boost: 1.0,
+            }],
+        });
+        let vector = f.query(&PROBE, filter.clone(), 6);
+        let shapes = [
+            Query {
+                text: text.clone(),
+                filter: filter.clone(),
+                top_k: 6,
+                ..Default::default()
+            },
+            vector.clone(),
+            Query { text, ..vector },
+            Query {
+                filter: filter.clone(),
+                top_k: 6,
+                ..Default::default()
+            },
+        ];
+        for q in &shapes {
+            let got = f.searcher.search(&view, q).unwrap();
+            let c = f.searcher.search_clauses(&view, q).unwrap();
+            assert_eq!((c.freshness, c.incomplete), (got.freshness, got.incomplete));
+            let pairs: Vec<(DocKey, f64)> = got.hits.iter().map(|h| (h.doc_key, h.score)).collect();
+            if let Some(t) = &c.text {
+                assert!(!t.is_empty());
+                assert!(t.windows(2).all(|w| w[0].1 >= w[1].1), "{t:?}");
+            }
+            if let Some(v) = &c.vector {
+                assert!(!v.is_empty());
+                assert!(v.windows(2).all(|w| w[0].1 <= w[1].1), "{v:?}");
+            }
+            let want = match (&c.text, &c.vector) {
+                (Some(t), None) => t.clone(),
+                (t, Some(v)) => {
+                    let mut lists: Vec<Vec<DocKey>> = Vec::new();
+                    lists.extend(t.iter().map(|t| t.iter().map(|h| h.0).collect()));
+                    lists.push(v.iter().map(|h| h.0).collect());
+                    let refs: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
+                    thoth_engine::hybrid::rrf(&refs, k, 6)
+                }
+                (None, None) => {
+                    let u = c.unscored.clone().unwrap();
+                    assert_eq!(
+                        u,
+                        filter_reference(&f.shard, filter.as_ref())[..6.min(u.len())]
+                    );
+                    u.into_iter().map(|key| (key, 0.0)).collect()
+                }
+            };
+            assert_eq!(pairs, want, "filter {filter:?}, query {q:?}");
+        }
+    }
+}
+
 /// thoth-ng-o1qu: each clause run counts its wall and CPU time and its work, on the searching
 /// thread's recorder even where a hybrid clause ran on a reader; the first rerank reads its
 /// candidates' frames from the Packs.
@@ -1026,7 +1093,7 @@ fn clause_counters_report_each_clauses_time_and_work() {
     assert!(candidates > 0 && candidates <= 2 * cap, "{candidates}");
     // A frame, or a block where the frame cannot be read alone, per candidate at most.
     let bytes = c(VECTOR_RERANK_BYTES, &[]);
-    let block = f.h.config.pack.block_target_max_bytes as u64;
+    let block = f.h.config.pack.block_target_max_bytes;
     assert!(bytes > 0 && bytes <= candidates * block, "{bytes}");
     let shares = c(VECTOR_SHARES, &[("by", "caller")]) + c(VECTOR_SHARES, &[("by", "reader")]);
     assert!((2..=2 * 2 * segments).contains(&shares), "{shares}");

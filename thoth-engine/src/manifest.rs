@@ -154,6 +154,58 @@ pub struct VisibilityState {
     /// The completed jobs that aborted, deleting nothing.
     #[serde(default)]
     pub aborted_jobs: Vec<u64>,
+    /// Each completed job's final count and finish time, in completion order; a job completed
+    /// under a manifest written before they were kept has none.
+    #[serde(default)]
+    pub finished_jobs: Vec<FinishedJob>,
+}
+
+/// A completed Delete job's outcome, from its `DeleteJobDone`. Encoded as a CBOR array, at
+/// most 28 bytes, as every manifest carries every one (VG1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "(u64, u64, u64)", into = "(u64, u64, u64)")]
+pub struct FinishedJob {
+    pub job_id: u64,
+    /// Its `resolved_count`, 0 if it aborted: the documents it deleted, each once, those
+    /// whose Revision live at its cut matched (VG5).
+    pub resolved: u64,
+    /// `committed_at_ms` of the Batch holding its `DeleteJobDone`: the Shard writer's wall
+    /// clock, read from the log, so a replay finds the same value. Not monotonic.
+    pub finished_at_ms: u64,
+}
+
+impl From<(u64, u64, u64)> for FinishedJob {
+    fn from((job_id, resolved, finished_at_ms): (u64, u64, u64)) -> Self {
+        Self {
+            job_id,
+            resolved,
+            finished_at_ms,
+        }
+    }
+}
+
+impl From<FinishedJob> for (u64, u64, u64) {
+    fn from(j: FinishedJob) -> Self {
+        (j.job_id, j.resolved, j.finished_at_ms)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteJobState {
+    Pending,
+    Completed,
+    Aborted,
+}
+
+/// What a manifest knows of one Delete job ([`VisibilityState::delete_job`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteJobStatus {
+    pub state: DeleteJobState,
+    /// Documents deleted ([`FinishedJob::resolved`]): so far while pending, final once
+    /// completed. `None` when aborted, or completed before manifests kept the count.
+    pub resolved: Option<u64>,
+    /// Once completed or aborted, unless that was before manifests kept the time.
+    pub finished_at_ms: Option<u64>,
 }
 
 impl VisibilityState {
@@ -162,6 +214,32 @@ impl VisibilityState {
     pub fn deferred_horizon(&self, coverage: u64) -> u64 {
         let latest = self.deferred.iter().map(|d| d.activate_at).max();
         latest.map_or(0, |l| l.min(coverage))
+    }
+
+    /// Delete job `job_id`'s state, or `None` if the manifest does not know it: a job the
+    /// visibility worker has not consumed yet is in no list
+    /// ([`crate::visibility::delete_job_submitted`] finds it).
+    pub fn delete_job(&self, job_id: u64) -> Option<DeleteJobStatus> {
+        if let Some(j) = self.pending_jobs.iter().find(|j| j.job_id == job_id) {
+            return Some(DeleteJobStatus {
+                state: DeleteJobState::Pending,
+                resolved: Some(j.resolved),
+                finished_at_ms: None,
+            });
+        }
+        if !self.completed_jobs.contains(&job_id) {
+            return None;
+        }
+        let finished = self.finished_jobs.iter().find(|j| j.job_id == job_id);
+        let aborted = self.aborted_jobs.contains(&job_id);
+        Some(DeleteJobStatus {
+            state: match aborted {
+                true => DeleteJobState::Aborted,
+                false => DeleteJobState::Completed,
+            },
+            resolved: finished.filter(|_| !aborted).map(|j| j.resolved),
+            finished_at_ms: finished.map(|j| j.finished_at_ms),
+        })
     }
 
     /// Every run file the generation references, pending jobs' included.

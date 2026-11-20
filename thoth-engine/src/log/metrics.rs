@@ -19,6 +19,9 @@ pub mod names {
     pub const SYNCS: &str = "thoth_log_syncs_total";
     /// Total time in active-log syncs, microseconds (counter).
     pub const SYNC_MICROS: &str = "thoth_log_sync_micros_total";
+    /// Wall time in `thoth-trim`'s `malloc_trim` calls, microseconds (counter; Linux glibc,
+    /// on the global recorder only: the thread outlives any scope).
+    pub const MALLOC_TRIM_MICROS: &str = "thoth_malloc_trim_micros_total";
     /// Batches admitted and not yet resolved (gauge).
     pub const BACKLOG_BATCHES: &str = "thoth_log_backlog_batches";
     /// Bytes of the active log, header included (gauge, per `shard`).

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # One baseline soak (thoth-ng-cw3p), the same on any Linux host: soak-profile.sh on the default
 # budget, one Shard, linger 15m, plus the samplers the plexsrv runs had: perf of the gate window
-# (30 s at 7/8 of the docs), open fds and threads every 10 s, and from the gate window's start
-# (3/4 of the docs) to the end iostat every 1 s (iostat1.log) and a 1 s /proc sampler (sys1.csv:
-# vmstat, PSI totals, meminfo). Records machine.txt, env.txt, ulimit.txt, disk.txt (DATA's disk as
+# (30 s at 7/8 of the docs), open fds and threads every 10 s, and from the first doc acked to
+# the end iostat every 1 s (iostat1.log) and a 1 s /proc sampler (sys1.csv: vmstat, PSI totals,
+# meminfo; whole run since thoth-ng-hgf0, so a stall anywhere has its second). Records machine.txt, env.txt, ulimit.txt, disk.txt (DATA's disk as
 # iostat names it, for soak-tools/); leaves RESULTS.tgz;
 # deletes DATA. Then prints gw.py and post.py (soak-tools/) on RESULTS, run read-only from /.
 #
@@ -115,7 +115,7 @@ fd_sampler() {
 # Each 1 s line: epoch, soak.csv's last elapsed_s and docs_acked, /proc/vmstat counters
 # (allocstall = sum of allocstall_*), PSI totals (us) and meminfo (kB).
 sys_sampler() {
-  at_docs $((docs / 4 * 3)) || return
+  at_docs 1 || return
   S_TIME_FORMAT=ISO iostat -dxmt 1 >"$out/iostat1.log" 2>&1 &
   local io=$!
   echo "epoch,elapsed_s,docs_acked,allocstall,pgscan_direct,pgsteal_direct,pgscan_kswapd,nr_dirty,nr_writeback,pgmajfault,pswpin,pswpout,workingset_refault_file,compact_stall,psi_mem_some_us,psi_mem_full_us,psi_io_some_us,psi_io_full_us,dirty_kb,writeback_kb,memfree_kb,swapfree_kb" >"$out/sys1.csv"
