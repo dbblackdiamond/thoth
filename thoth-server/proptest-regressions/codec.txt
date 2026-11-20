@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc c17a5483187db2d1fd21a8b0798263ba28f5e918706d10c4f9314a1d8ad263d2 # shrinks to value = Object {"": Number(1.3853403403396224e+72)}, text = [], vector = [0.0, 0.0, 0.0, 0.0]
+cc c0214960a6fddcd0887e683d31492cc245e55e37ff9012fb5483dc4285a8df35 # shrinks to value = Null, text = [], vector = [0.0, 0.0, -1.6203549, 0.0]
