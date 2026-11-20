@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{AppendError, CompactionOutcome, LogError, Shard, RESERVED_OP_ID_PREFIX};
-use thoth_engine::search::{Filter, FilterValue, Query, Searcher};
+use thoth_engine::manifest::{DeleteJobState, DeleteJobStatus, FinishedJob};
+use thoth_engine::search::{decode_filter, encode_filter, Filter, FilterValue, Query, Searcher};
 use thoth_engine::visibility::{
     delete_job_submitted, submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
 };
@@ -1519,6 +1520,23 @@ fn each_completed_job_costs_the_manifest_at_most_nine_bytes() {
     };
     // Plus the array's own length prefix, which grows by up to 8 bytes.
     assert!(size(10_000) - size(0) <= 9 * 10_000 + 8);
+    // And its count and finish time, at most 28 bytes with its id.
+    let finished = |n: u64| {
+        let v = thoth_engine::manifest::VisibilityState {
+            finished_jobs: (0..n)
+                .map(|i| FinishedJob {
+                    job_id: u64::MAX - i,
+                    resolved: u64::MAX,
+                    finished_at_ms: u64::MAX,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        ciborium::into_writer(&v, &mut out).unwrap();
+        out.len()
+    };
+    assert!(finished(10_000) - finished(0) <= 28 * 10_000 + 8);
 }
 
 /// Review M2: the cut is the Seq just before the command, so a retry after other commits is
@@ -1556,6 +1574,132 @@ fn a_submitted_job_not_yet_consumed_is_found_in_the_operation_directory() {
     assert!(!delete_job_submitted(&t.shard, 7).unwrap());
 }
 
+/// A finished job keeps its count and the commit time of its `DeleteJobDone`'s Batch, read from
+/// the log: a reopened Shard that consumes it later, at another clock, records the same time.
+/// One record a step, so the step taking the `DeleteJobDone` ends before its BatchCommit.
+#[test]
+fn a_finished_job_keeps_its_count_and_the_logged_finish_time_across_reopens() {
+    let mut config = config();
+    config.visibility.step_records = 1;
+    config.validate().unwrap();
+    let open = |h: Harness| {
+        let shard = h.open_real();
+        let searcher = Arc::new(searcher(&h, &shard));
+        Setup { h, shard, searcher }
+    };
+    let t = open(harness_with(config));
+    let docs = ["red", "red", "blue", "red"].iter().enumerate();
+    let docs = docs.map(|(i, c)| doc(&format!("pk-{i}"), c)).collect();
+    append(&t.shard, "a", docs).unwrap();
+    t.submit(7, &red());
+    let finished_at = 1_700_000_005_000;
+    t.h.clock.set(finished_at);
+    let mut w = t.worker();
+    while !matches!(w.step(&t.shard).unwrap(), VisibilityStep::Resolving { .. }) {}
+    let status = |t: &Setup| t.shard.pin().manifest().visibility.delete_job(7);
+    assert_eq!(status(&t).unwrap().state, DeleteJobState::Pending);
+    drop(w);
+    let Setup { h, shard, .. } = t;
+    drop(shard);
+    h.clock.set(finished_at + 60_000);
+    let t = open(h);
+    t.finish(&mut t.worker());
+    let done = DeleteJobStatus {
+        state: DeleteJobState::Completed,
+        resolved: Some(3),
+        finished_at_ms: Some(finished_at),
+    };
+    assert_eq!(status(&t), Some(done));
+    let v = t.shard.pin().manifest().visibility.clone();
+    let finished = FinishedJob {
+        job_id: 7,
+        resolved: 3,
+        finished_at_ms: finished_at,
+    };
+    assert_eq!(v.finished_jobs, [finished]);
+    let t = rebuilt(t);
+    assert_eq!(status(&t), Some(done));
+    assert_eq!(t.shard.pin().manifest().visibility.delete_job(8), None);
+}
+
+/// A manifest written before finished jobs kept a count and a time still opens: its jobs read
+/// completed with neither.
+#[test]
+fn a_manifest_without_finished_jobs_reads_completed_jobs_without_count_or_time() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    t.submit(7, &red());
+    t.finish(&mut t.worker());
+    let Setup { h, shard, .. } = t;
+    drop(shard);
+    let current = std::fs::read_to_string(h.root.join("CURRENT")).unwrap();
+    let path = h.root.join(current.trim());
+    let file = std::fs::read(&path).unwrap();
+    let mut body: Value = ciborium::from_reader(&file[16..]).unwrap();
+    let visibility = body
+        .as_map_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|(k, _)| k.as_text() == Some("visibility"))
+        .unwrap()
+        .1
+        .as_map_mut()
+        .unwrap();
+    let before = visibility.len();
+    visibility.retain(|(k, _)| k.as_text() != Some("finished_jobs"));
+    assert_eq!(visibility.len(), before - 1);
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&body, &mut encoded).unwrap();
+    let len = (encoded.len() as u32).to_le_bytes();
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&len), &encoded);
+    let mut out = file[..8].to_vec();
+    out.extend_from_slice(&len);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&encoded);
+    std::fs::write(&path, out).unwrap();
+    let shard = h.open_real();
+    let v = shard.pin().manifest().visibility.clone();
+    assert!(v.finished_jobs.is_empty());
+    let old = DeleteJobStatus {
+        state: DeleteJobState::Completed,
+        resolved: None,
+        finished_at_ms: None,
+    };
+    assert_eq!(v.delete_job(7), Some(old));
+}
+
+/// The delete-everything filter is an empty `and`: the codec takes it under the tightest
+/// limits, and a job with it deletes every Revision live at its cut, indexed or not, and none
+/// put after.
+#[test]
+fn a_delete_job_with_an_empty_and_deletes_every_live_document_and_keeps_later_ones() {
+    let t = setup();
+    let all = Filter::And(vec![]);
+    assert_eq!(decode_filter(&encode_filter(&all), 1, 0), Ok(all.clone()));
+    let docs = (0..6).map(|i| doc(&format!("pk-{i}"), ["red", "blue"][i % 2]));
+    append(&t.shard, "a", docs.collect()).unwrap();
+    append(&t.shard, "b", vec![doc("pk-1", "green"), delete("pk-2")]).unwrap();
+    t.index();
+    // An unindexed tail, resolved from the payloads.
+    append(&t.shard, "c", vec![doc("pk-6", "red"), doc("pk-7", "")]).unwrap();
+    t.submit(9, &all);
+    append(&t.shard, "d", vec![doc("pk-8", "red"), doc("pk-0", "blue")]).unwrap();
+    t.finish(&mut t.worker());
+    let v = t.shard.pin().manifest().visibility.clone();
+    // The count is `resolved_count`: every Put at or below the cut that matches, the 7 live
+    // ones and pk-1's superseded and pk-2's deleted Revisions too.
+    assert_eq!(v.delete_job(9).unwrap().resolved, Some(9));
+    for i in 1..8 {
+        let pk = format!("pk-{i}");
+        assert!(t.shard.get(pk.as_bytes()).unwrap().is_none(), "{pk}");
+    }
+    let mut kept = t.search_all();
+    kept.sort();
+    let mut later = vec![t.key("pk-8"), t.key("pk-0")];
+    later.sort();
+    assert_eq!(kept, later);
+}
+
 /// Review M4: a job whose predicate the worker can no longer read is aborted, never resolved
 /// and never blocking: the jobs after it run.
 #[test]
@@ -1577,6 +1721,12 @@ fn a_job_whose_predicate_no_longer_decodes_aborts_and_the_next_job_runs() {
     );
     assert_eq!(t.search_all(), [t.key("pk-b")], "job 1 deleted nothing");
     let v = t.shard.pin().manifest().visibility.clone();
+    let aborted = v.delete_job(1).unwrap();
+    assert_eq!(
+        (aborted.state, aborted.resolved),
+        (DeleteJobState::Aborted, None)
+    );
+    assert!(aborted.finished_at_ms.is_some());
     assert_eq!((v.completed_jobs, v.aborted_jobs), (vec![1, 2], vec![1]));
 }
 
