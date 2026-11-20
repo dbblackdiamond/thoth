@@ -25,7 +25,8 @@ paths:
       summary: Create a Collection
       description: >
         Returns once the Collection is committed and its Shards are open. A name that exists
-        with the same declaration returns the existing Collection. Needs a management key.
+        with the same declaration returns the existing Collection; a name still dropping is
+        refused (`collection_dropping`). Needs a management key.
       requestBody:
         required: true
         content:
@@ -118,6 +119,28 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Drop a Collection
+      description: >
+        Asynchronous and irreversible. Returns once the state `dropping` is committed; from
+        then on every call on the Collection but get and list is not found. A background task
+        then frees its Shards and files and removes it from the catalog: a get returns it as
+        `dropping` until then, and not found after. Its name stays taken until the drop
+        finishes (`collection_dropping`), but it does not count against the Tenant's
+        Collection limit. Needs a management key.
+      responses:
+        '202':
+          description: The Collection, dropping.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
         '504': { $ref: '#/components/responses/Error' }
   /v1/tenants/{tenant}/collections/{collection}/documents:
@@ -337,6 +360,7 @@ components:
             - not_found           # 404
             - op_id_conflict      # 409: the Op id was used for other content
             - collection_exists   # 409
+            - collection_dropping # 409: the name's Collection is still dropping
             - collection_limit    # 409
             - field_dropped       # 409: a dropped field's name declared again
             - vector_fixed        # 409: a vector definition added, changed or removed
