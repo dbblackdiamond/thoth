@@ -1389,6 +1389,7 @@ fn client_batches_may_not_append_delete_job_records() {
                 chunk_id: 0,
                 doc_keys: vec![a],
                 pks: vec![b"pk-a".to_vec()],
+                live_count: None,
             }),
         ),
         (
@@ -1419,6 +1420,7 @@ fn chunk(job_id: u64, chunk_id: u32, key: DocKey, pk: &str) -> RecordBody {
         chunk_id,
         doc_keys: vec![key],
         pks: vec![pk.as_bytes().to_vec()],
+        live_count: None,
     })
 }
 
@@ -1686,9 +1688,9 @@ fn a_delete_job_with_an_empty_and_deletes_every_live_document_and_keeps_later_on
     append(&t.shard, "d", vec![doc("pk-8", "red"), doc("pk-0", "blue")]).unwrap();
     t.finish(&mut t.worker());
     let v = t.shard.pin().manifest().visibility.clone();
-    // The count is `resolved_count`: every Put at or below the cut that matches, the 7 live
-    // ones and pk-1's superseded and pk-2's deleted Revisions too.
-    assert_eq!(v.delete_job(9).unwrap().resolved, Some(9));
+    // The documents live at the cut, pk-0 (superseded after it) included; not pk-1's
+    // superseded nor pk-2's deleted Revision, which the job excludes too.
+    assert_eq!(v.delete_job(9).unwrap().resolved, Some(7));
     for i in 1..8 {
         let pk = format!("pk-{i}");
         assert!(t.shard.get(pk.as_bytes()).unwrap().is_none(), "{pk}");
@@ -1698,6 +1700,91 @@ fn a_delete_job_with_an_empty_and_deletes_every_live_document_and_keeps_later_on
     let mut later = vec![t.key("pk-8"), t.key("pk-0")];
     later.sort();
     assert_eq!(kept, later);
+}
+
+/// A job counts the documents it deletes: those whose Revision live at its cut matches, each
+/// once however many of its Revisions match; not one deleted by id or by an earlier job, nor
+/// one whose matching Revision a non-matching one superseded, before the cut; one superseded or
+/// deleted after the cut, yes. So far as at the end: across chunks, a `vis` apply lost after
+/// its publish (the replay notes the kills past the cut) and a reopen mid-job.
+#[test]
+fn a_delete_jobs_count_is_the_documents_live_and_matching_at_its_cut() {
+    use thoth_engine::fs::FaultFs;
+    let mut config = config();
+    // One apply step takes the job's command and every mutation after its cut.
+    config.visibility.step_records = 64;
+    config.validate().unwrap();
+    let h = harness_with(config);
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let shard = h.open(fault.clone());
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    append(&t.shard, "a", vec![doc("pk-x", "red"), doc("pk-y", "red")]).unwrap();
+    let x = t.key("pk-x");
+    t.submit(1, &red());
+    t.finish(&mut t.worker());
+    let reds = ["pk-a", "pk-b", "pk-c", "pk-d", "pk-f", "pk-g"];
+    let docs = reds.iter().map(|pk| doc(pk, "red"));
+    append(&t.shard, "b", docs.chain([doc("pk-e", "blue")]).collect()).unwrap();
+    let docs = vec![doc("pk-a", "red"), delete("pk-b"), doc("pk-c", "blue")];
+    append(&t.shard, "c", docs).unwrap();
+    t.index();
+    // An unindexed tail, resolved from the payloads.
+    append(&t.shard, "d", vec![doc("pk-a", "red"), doc("pk-h", "red")]).unwrap();
+    let live = ["pk-a", "pk-d", "pk-f", "pk-g", "pk-h"].map(|pk| t.key(pk));
+    t.submit(2, &red());
+    // After the cut: pk-x's job-deleted Revision is killed again, by a re-put.
+    let docs = vec![doc("pk-d", "blue"), delete("pk-f"), doc("pk-x", "red")];
+    append(&t.shard, "e", docs).unwrap();
+    let point = "visibility.published";
+    fault.fail_crash_point_at(point, fault.crash_point_hits(point) + 1);
+    let mut w = t.worker();
+    assert!((0..8).any(|_| w.step(&t.shard).is_err()));
+    let job = |t: &Setup| t.shard.pin().manifest().visibility.pending_jobs[0].clone();
+    while job(&t).chunks < 2 {
+        w.step(&t.shard).unwrap();
+    }
+    let so_far = |t: &Setup| {
+        let job = job(t);
+        let n = live.iter().filter(|k| Some(k.put_seq) <= job.last_put_seq);
+        (job.resolved, n.count() as u64)
+    };
+    let (resolved, expected) = so_far(&t);
+    assert_eq!(resolved, expected);
+    assert!(0 < resolved && resolved < 5, "{resolved}");
+    let status = |t: &Setup| t.shard.pin().manifest().visibility.delete_job(2).unwrap();
+    assert_eq!(status(&t).resolved, Some(resolved));
+    drop(w);
+    let Setup { h, shard, .. } = t;
+    drop(shard);
+    let shard = h.open_real();
+    let searcher = Arc::new(common::search::searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    assert_eq!(so_far(&t), (resolved, expected));
+    t.finish(&mut t.worker());
+    assert_eq!(status(&t).resolved, Some(5));
+    let v = t.shard.pin().manifest().visibility.clone();
+    assert_eq!(v.delete_job(1).unwrap().resolved, Some(2));
+    // The chunks still name every match at or below the cut, dead ones included.
+    let chunks: Vec<DeleteDocKeys> = committed(&t.shard)
+        .into_iter()
+        .flat_map(|b| b.mutations)
+        .filter_map(|r| match r {
+            RecordBody::DeleteDocKeys(c) if c.job_id == 2 => Some(c),
+            _ => None,
+        })
+        .collect();
+    let keys: Vec<DocKey> = chunks.iter().flat_map(|c| c.doc_keys.clone()).collect();
+    assert_eq!(keys.len(), 11, "{keys:?}");
+    assert!(keys.contains(&x) && live.iter().all(|k| keys.contains(k)));
+    let counts = chunks.iter().map(|c| u64::from(c.live_count.unwrap()));
+    assert_eq!(counts.sum::<u64>(), 5);
+    for pk in ["pk-a", "pk-g", "pk-h", "pk-f"] {
+        assert!(t.shard.get(pk.as_bytes()).unwrap().is_none(), "{pk}");
+    }
+    for pk in ["pk-c", "pk-d", "pk-e", "pk-x"] {
+        assert!(t.shard.get(pk.as_bytes()).unwrap().is_some(), "{pk}");
+    }
 }
 
 /// Review M4: a job whose predicate the worker can no longer read is aborted, never resolved
