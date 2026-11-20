@@ -19,6 +19,7 @@
 //!   max_batch_documents: 10000
 //!   ingest_wait: 1s
 //!   request_bytes: 268435456
+//!   max_pending_delete_jobs: 8
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -68,6 +69,8 @@ pub struct ServerConfig {
     /// The budget for the bodies of document writes being read, encoded and appended. Beside
     /// the engine's `memory.engine_budget_bytes`, not inside it.
     pub request_bytes: usize,
+    /// Delete jobs pending per Collection: a guard, past which a submit is answered 429.
+    pub max_pending_delete_jobs: usize,
 }
 
 /// The one Tenant v1 serves.
@@ -95,6 +98,7 @@ impl Default for ServerConfig {
             max_batch_documents: MAX_BATCH_RECORDS,
             ingest_wait: Duration::from_secs(1),
             request_bytes: 256 << 20,
+            max_pending_delete_jobs: 8,
         }
     }
 }
