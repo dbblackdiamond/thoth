@@ -13,7 +13,7 @@ use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{AppendError, CompactionOutcome, LogError, Shard, RESERVED_OP_ID_PREFIX};
 use thoth_engine::search::{Filter, FilterValue, Query, Searcher};
 use thoth_engine::visibility::{
-    submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
+    delete_job_submitted, submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
 };
 use thoth_format::{
     encode_payload, DeleteByFilter, DeleteDocKeys, DeleteJobDone, DocKey, PayloadEncoding, Put,
@@ -1539,6 +1539,21 @@ fn a_delete_job_retried_after_other_commits_returns_its_first_ack() {
         [t.key("pk-b")],
         "pk-b came after the command"
     );
+}
+
+/// A job the worker has not consumed is in no manifest list, but the Operation directory knows
+/// it until its Op id passes retention; an unknown job id is in neither.
+#[test]
+fn a_submitted_job_not_yet_consumed_is_found_in_the_operation_directory() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    t.submit(7, &red());
+    let v = t.shard.pin().manifest().visibility.clone();
+    assert!(v.pending_jobs.is_empty() && v.completed_jobs.is_empty());
+    assert!(delete_job_submitted(&t.shard, 7).unwrap());
+    assert!(!delete_job_submitted(&t.shard, 8).unwrap());
+    t.h.clock.advance(t.h.config.log.op_id_retention);
+    assert!(!delete_job_submitted(&t.shard, 7).unwrap());
 }
 
 /// Review M4: a job whose predicate the worker can no longer read is aborted, never resolved
