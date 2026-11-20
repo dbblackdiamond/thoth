@@ -89,7 +89,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-20 | The code `unsupported` (501) is not part of the contract. Only a rescore is unsupported in the engine, and a search sends none. |
 | 2026-11-20 | The requests in flight at a stop get the request deadline to finish. There is no separate setting. |
 | 2026-11-20 | The `route` label of the request metrics is the method and the route template, never the raw path. |
-| 2026-11-20 | A document-and-search key may delete every document of a Collection, by `DELETE .../documents` or by a Delete job with `{"all": true}`. A management key would protect nothing there: a document-and-search key can match every document with an ordinary filter (an empty `and`, or an `or` of an `eq` and its `not`), and can overwrite every document's content. The line is between keys, not calls: a document-and-search key changes and removes documents, a management key changes the Collection itself. A leaked key is for scoped or read-only keys to contain, later. |
+| 2026-11-20 | A document-and-search key is enough to delete every document, by `DELETE .../documents` and by a Delete job with `{"all": true}`. Requiring a management key would protect nothing: a document-and-search key can already match every document with an ordinary filter, such as `{"and": []}` or an `or` of an `eq` and its `not`, and can already destroy every document's content by overwriting it. The line between the keys is what they change: a document-and-search key changes and removes documents; a management key changes the Collection itself (create, alter, drop). Protecting against a leaked key is a job for scoped or read-only keys later, not for gating calls. |
 
 ## 3. What sits between the calls and the engine
 
