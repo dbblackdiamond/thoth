@@ -15,6 +15,7 @@
 //!   management_key_file: /etc/thoth/management.keys
 //!   document_key_file: /etc/thoth/document.keys
 //!   request_deadline: 30s
+//!   max_searches_in_flight: 0     # 4 times the Engine's searching cores
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -53,6 +54,9 @@ pub struct ServerConfig {
     /// A call still running past it is answered 504; a write's outcome is then unknown.
     #[serde(with = "humantime_serde")]
     pub request_deadline: Duration,
+    /// Searches in flight; one more is refused with 429. Zero is 4 times the Engine's
+    /// searching cores.
+    pub max_searches_in_flight: u32,
 }
 
 /// The one Tenant v1 serves.
@@ -76,6 +80,7 @@ impl Default for ServerConfig {
             management_key_file: PathBuf::new(),
             document_key_file: PathBuf::new(),
             request_deadline: Duration::from_secs(30),
+            max_searches_in_flight: 0,
         }
     }
 }
