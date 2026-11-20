@@ -872,14 +872,13 @@ components:
       additionalProperties: false
       properties:
         filter:
-          $ref: '#/components/schemas/Filter'
-    Filter:
+          $ref: '#/components/schemas/DeleteFilter'
+    DeleteFilter:
       type: object
       description: >
-        One JSON object per node: `{"and": [f, ...]}`, `{"or": [f, ...]}`, `{"not": f}`,
-        `{"eq": {"field", "value"}}`, `{"in": {"field", "values"}}`, `{"range": {"field",
-        "gt" | "gte", "lt" | "lte"}}`, naming declared fields. Bounded in depth and leaves. A
-        Delete job also takes `{"all": true}` as its whole filter: every document.
+        A Delete job's filter: the grammar of `Filter`, naming any declared field, filter
+        definition or not. Bounded in depth and leaves as `Filter` is. A Delete job also takes
+        `{"all": true}` as its whole filter: every document.
     DeleteJob:
       type: object
       required: [job_id, state]
@@ -902,4 +901,4 @@ components:
           format: date-time
           description: Once completed or aborted, in UTC; the latest of the Shards'.
         filter:
-          $ref: '#/components/schemas/Filter'
+          $ref: '#/components/schemas/DeleteFilter'
