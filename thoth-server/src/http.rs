@@ -5,10 +5,10 @@ use crate::codec::Document;
 use crate::coordinator::{
     ApiError, CollectionAlter, CollectionInfo, Coordinator, KeyClass, Written,
 };
-use axum::body::Bytes;
+use axum::body::{Bytes, HttpBody};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, RawQuery, Request, State};
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
@@ -18,20 +18,38 @@ use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tracing::Instrument;
 
 pub fn router(coordinator: Arc<Coordinator>) -> Router {
+    let settings = coordinator.settings();
+    // The request memory budget: no engine pool counts a body being read and encoded.
+    let budget = Arc::new(Semaphore::new(
+        settings.request_bytes.min(Semaphore::MAX_PERMITS),
+    ));
+    let bounded = |limit: usize| {
+        let budget = Arc::clone(&budget);
+        let held =
+            move |request, next| within_request_bytes(Arc::clone(&budget), limit, request, next);
+        (
+            DefaultBodyLimit::max(limit),
+            axum::middleware::from_fn(held),
+        )
+    };
     let document = put(put_document)
         .get(get_document)
         .delete(delete_document)
-        .layer(DefaultBodyLimit::max(
-            coordinator.settings().max_document_bytes,
-        ));
+        .layer(bounded(settings.max_document_bytes));
+    let documents = post(put_documents).layer(bounded(settings.max_batch_bytes));
     Router::new()
         .route("/v1/tenants/{tenant}/collections", post(create).get(list))
         .route(
             "/v1/tenants/{tenant}/collections/{collection}",
             get(get_one).patch(alter),
+        )
+        .route(
+            "/v1/tenants/{tenant}/collections/{collection}/documents",
+            documents,
         )
         .route(
             "/v1/tenants/{tenant}/collections/{collection}/documents/{pk}",
@@ -61,36 +79,89 @@ async fn in_request_span(request: Request, next: Next) -> Response {
     .await
 }
 
+/// Holds the size of the request's body in the request memory budget, from before the body
+/// is read until the call has answered. A body of undeclared length counts as `limit`, the
+/// most its route reads.
+///
+/// shortcut: held until the answer, not released when the Batches are handed to the engine:
+/// the engine does not say when that is. A request's bytes are then counted here and in
+/// `memory.ingest_bytes` while its Batches commit.
+async fn within_request_bytes(
+    budget: Arc<Semaphore>,
+    limit: usize,
+    request: Request,
+    next: Next,
+) -> Response {
+    let declared = request.body().size_hint().upper();
+    let bytes = declared.map_or(limit, |n| limit.min(n as usize));
+    let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+    match budget.try_acquire_many_owned(bytes) {
+        Ok(_held) => next.run(request).await,
+        Err(_) => ApiError::Overloaded.into_response(),
+    }
+}
+
+/// The status and code of each refusal.
+fn status(error: &ApiError) -> (StatusCode, &'static str) {
+    match error {
+        ApiError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        ApiError::Refused(_) => (StatusCode::BAD_REQUEST, "refused"),
+        ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        ApiError::OpIdConflict => (StatusCode::CONFLICT, "op_id_conflict"),
+        ApiError::CollectionExists(_) => (StatusCode::CONFLICT, "collection_exists"),
+        ApiError::CollectionLimit(_) => (StatusCode::CONFLICT, "collection_limit"),
+        ApiError::FieldDropped(_) => (StatusCode::CONFLICT, "field_dropped"),
+        ApiError::VectorFixed(_) => (StatusCode::CONFLICT, "vector_fixed"),
+        ApiError::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+        ApiError::Backpressure { .. } => (StatusCode::TOO_MANY_REQUESTS, "backpressure"),
+        ApiError::Overloaded => (StatusCode::TOO_MANY_REQUESTS, "overloaded"),
+        ApiError::ShardUnavailable | ApiError::ShardFailed(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
+        }
+        ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
+        ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+        ApiError::Deadline => (StatusCode::GATEWAY_TIMEOUT, "deadline"),
+        ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
+}
+
+/// How long a client should wait before it retries, in seconds, for the refusals that say.
+fn retry_after(error: &ApiError) -> Option<u64> {
+    match error {
+        ApiError::Backpressure { retry_after_secs } => Some(*retry_after_secs),
+        ApiError::Overloaded => Some(1),
+        _ => None,
+    }
+}
+
+/// `{ "code", "message" }`.
+fn error_body(error: &ApiError) -> serde_json::Value {
+    if let ApiError::Internal(cause) = error {
+        tracing::error!(cause, "internal error");
+    }
+    json!({ "code": status(error).1, "message": error.to_string() })
+}
+
+/// The answer to a refused call; a failed batch adds each Shard's outcome, `shards`.
+fn refusal(error: &ApiError, shards: Option<serde_json::Value>) -> Response {
+    let mut body = json!({ "error": error_body(error) });
+    if let Some(shards) = shards {
+        body["shards"] = shards;
+    }
+    let mut response = (status(error).0, Json(body)).into_response();
+    if let Some(seconds) = retry_after(error) {
+        (response.headers_mut()).insert(RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    if *error == ApiError::Unauthenticated {
+        let bearer = HeaderValue::from_static("Bearer");
+        response.headers_mut().insert(WWW_AUTHENTICATE, bearer);
+    }
+    response
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code) = match &self {
-            ApiError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-            ApiError::Refused(_) => (StatusCode::BAD_REQUEST, "refused"),
-            ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-            ApiError::OpIdConflict => (StatusCode::CONFLICT, "op_id_conflict"),
-            ApiError::CollectionExists(_) => (StatusCode::CONFLICT, "collection_exists"),
-            ApiError::CollectionLimit(_) => (StatusCode::CONFLICT, "collection_limit"),
-            ApiError::FieldDropped(_) => (StatusCode::CONFLICT, "field_dropped"),
-            ApiError::VectorFixed(_) => (StatusCode::CONFLICT, "vector_fixed"),
-            ApiError::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
-            ApiError::ShardUnavailable | ApiError::ShardFailed(_) => {
-                (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
-            }
-            ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
-            ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
-            ApiError::Deadline => (StatusCode::GATEWAY_TIMEOUT, "deadline"),
-            ApiError::Internal(cause) => {
-                tracing::error!(cause, "internal error");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-            }
-        };
-        let body = json!({ "error": { "code": code, "message": self.to_string() } });
-        let mut response = (status, Json(body)).into_response();
-        if status == StatusCode::UNAUTHORIZED {
-            let bearer = HeaderValue::from_static("Bearer");
-            response.headers_mut().insert(WWW_AUTHENTICATE, bearer);
-        }
-        response
+        refusal(&self, None)
     }
 }
 
@@ -165,14 +236,18 @@ impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for ApiPath
 /// The body as JSON. Read as bytes, not through `Json`, so a wrong content type or bad JSON
 /// gets the one error shape. The route's body limit bounds it (axum's default is 2 MiB).
 fn parse<T: DeserializeOwned>(body: Result<Bytes, BytesRejection>) -> Result<T, ApiError> {
-    let body = body.map_err(|e| match e.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => ApiError::TooLarge(e.body_text()),
-        _ => ApiError::InvalidRequest(e.body_text()),
-    })?;
-    serde_json::from_slice(&body).map_err(|e| ApiError::InvalidRequest(e.to_string()))
+    serde_json::from_slice(&read(body)?).map_err(|e| ApiError::InvalidRequest(e.to_string()))
 }
 
-/// The Op id a client sent, if any. The engine checks it.
+/// The body, or why it could not be read: over its route's limit, or cut short.
+fn read(body: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
+    body.map_err(|e| match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => ApiError::TooLarge(e.body_text()),
+        _ => ApiError::InvalidRequest(e.body_text()),
+    })
+}
+
+/// The Op id a client sent, if any.
 fn op_id(headers: &HeaderMap) -> Option<Vec<u8>> {
     headers.get("op-id").map(|v| v.as_bytes().to_vec())
 }
@@ -255,6 +330,41 @@ async fn delete_document(
     Ok(Json(written.await?))
 }
 
+async fn put_documents(
+    State(coordinator): State<Arc<Coordinator>>,
+    ApiPath((tenant, collection)): ApiPath<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let (at, body) = ((&*tenant, &*collection), read(body)?);
+    let parts = coordinator.put_documents(at, op_id(&headers), &body);
+    let parts = parts.await?;
+    let shards: Vec<_> = (parts.iter())
+        .map(|part| match &part.outcome {
+            Ok(ack) => json!({
+                "shard": part.shard,
+                "first_seq": ack.first_seq,
+                "last_seq": ack.last_seq,
+                "documents": part.documents,
+            }),
+            Err(error) => json!({
+                "shard": part.shard,
+                "documents": part.documents,
+                "error": error_body(error),
+            }),
+        })
+        .collect();
+    // Success only if every part committed. Otherwise the gravest failure answers for the
+    // request, the longest wait among equals, and the body lists each Shard's outcome.
+    let failed = parts.iter().filter_map(|part| part.outcome.as_ref().err());
+    Ok(
+        match failed.max_by_key(|e| (status(e).0.as_u16(), retry_after(e))) {
+            None => Json(json!({ "shards": shards })).into_response(),
+            Some(gravest) => refusal(gravest, Some(json!(shards))),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +382,11 @@ mod tests {
             (Method::GET, articles, false),
             (Method::PUT, document, false),
             (Method::DELETE, document, false),
+            (
+                Method::POST,
+                "/v1/tenants/default/collections/articles/documents",
+                false,
+            ),
             (
                 Method::DELETE,
                 "/v1/tenants/default/collections/articles/documents",

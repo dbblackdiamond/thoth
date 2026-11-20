@@ -1,12 +1,14 @@
 #![allow(dead_code)]
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_server::config::Config;
+use thoth_server::coordinator::Coordinator;
+use thoth_server::http;
 use tower::ServiceExt;
 
 /// The key [`config`] writes to its management key file, and [`call`] sends.
@@ -55,6 +57,54 @@ pub fn articles(shards: u32) -> Value {
     })
 }
 
+pub const COLLECTIONS: &str = "/v1/tenants/default/collections";
+
+/// A Coordinator on the real filesystem and its API router.
+pub fn open(config: &Config) -> (Arc<Coordinator>, Router) {
+    let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), config).unwrap());
+    let router = http::router(Arc::clone(&coordinator));
+    (coordinator, router)
+}
+
+/// The path of the document `pk` (already percent-encoded) of `articles`.
+pub fn document(pk: &str) -> String {
+    format!("{COLLECTIONS}/articles/documents/{pk}")
+}
+
+/// A document of [`articles`], different for each `i`. Its vector's values are 16-bit floats,
+/// so they read back as sent.
+pub fn article(i: u64) -> Value {
+    json!({
+        "fields": {
+            "title": format!("Disk-first search {i}"),
+            "body": ["one paragraph", "another"],
+            "lang": ["en", "fr"],
+            "year": 2000 + i,
+            "author": { "name": "A. Writer", "born": 1970.5, "tags": [i, null, true] }
+        },
+        "vectors": { "embedding": [0.5, -1.0, 0.25, 2.0, 0.0, 1.5, -0.125, i as f64] }
+    })
+}
+
+/// [`article`] as a batch holds it, under the Primary key `doc-{i}`.
+pub fn batch_article(i: u64) -> Value {
+    let mut document = article(i);
+    document["pk"] = json!(format!("doc-{i}"));
+    document
+}
+
+/// [`call`], which must answer 200. A null `body` sends none.
+pub async fn ok(router: &Router, method: &str, path: &str, body: &Value) -> Value {
+    let body = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    let (status, answer) = call(router, method, path, &body).await;
+    assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
+    answer
+}
+
 /// One request through the router with the management key, without a socket. The response is
 /// checked against the contract.
 pub async fn call(router: &Router, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
@@ -69,7 +119,8 @@ pub async fn call_with(
     headers: &[(&str, &str)],
     body: &str,
 ) -> (StatusCode, Value) {
-    call_as(router, Some(MANAGEMENT_KEY), method, path, headers, body).await
+    let (status, _, body) = send(router, method, path, headers, body).await;
+    (status, body)
 }
 
 /// [`call_with`] sending `key` as `Authorization: Bearer <key>`, or no key.
@@ -81,6 +132,30 @@ pub async fn call_as(
     headers: &[(&str, &str)],
     body: &str,
 ) -> (StatusCode, Value) {
+    let (status, _, body) = send_as(router, key, method, path, headers, body).await;
+    (status, body)
+}
+
+/// [`call_with`], also returning the response's headers.
+pub async fn send(
+    router: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, HeaderMap, Value) {
+    send_as(router, Some(MANAGEMENT_KEY), method, path, headers, body).await
+}
+
+/// [`send`] sending `key`, or no key.
+pub async fn send_as(
+    router: &Router,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, HeaderMap, Value) {
     let mut request = Request::builder().method(method).uri(path);
     if let Some(key) = key {
         request = request.header("authorization", format!("Bearer {key}"));
@@ -90,13 +165,13 @@ pub async fn call_as(
     }
     let request = request.body(Body::from(body.to_owned())).unwrap();
     let response = router.clone().oneshot(request).await.unwrap();
-    let status = response.status();
+    let (status, headers) = (response.status(), response.headers().clone());
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     check_contract(method, path, status, &body);
-    (status, body)
+    (status, headers, body)
 }
 
 /// Checks a response against `openapi.yaml`: its operation and status are declared there and
@@ -192,21 +267,54 @@ fn fits(spec: &Value, schema: &Value, value: &Value, what: &str) {
 /// The real filesystem without real syncs: for under a `FaultFs`, which models durability
 /// itself, so crash tests do not pay for `F_FULLFSYNC`.
 pub fn unsynced_fs() -> Arc<dyn Fs> {
-    Arc::new(Unsynced)
+    gated_fs().0
 }
 
-struct Unsynced;
-struct UnsyncedFile(Box<dyn FsFile>);
+/// [`unsynced_fs`] whose file syncs wait while the gate is closed: a test holds a group commit
+/// in flight with it, and with it the Batches behind.
+pub fn gated_fs() -> (Arc<dyn Fs>, Arc<Gate>) {
+    let gate = Arc::new(Gate::default());
+    (Arc::new(Unsynced(Arc::clone(&gate))), gate)
+}
+
+/// Open at first.
+#[derive(Default)]
+pub struct Gate {
+    closed: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Gate {
+    pub fn close(&self) {
+        *self.closed.lock().unwrap() = true;
+    }
+
+    pub fn open(&self) {
+        *self.closed.lock().unwrap() = false;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let closed = self.closed.lock().unwrap();
+        drop(self.changed.wait_while(closed, |closed| *closed).unwrap());
+    }
+}
+
+struct Unsynced(Arc<Gate>);
+struct UnsyncedFile(Box<dyn FsFile>, Arc<Gate>);
 
 impl Fs for Unsynced {
     fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        Ok(Box::new(UnsyncedFile(RealFs.create(path)?)))
+        Ok(Box::new(UnsyncedFile(RealFs.create(path)?, self.0.clone())))
     }
     fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
         RealFs.open(path)
     }
     fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        Ok(Box::new(UnsyncedFile(RealFs.open_append(path)?)))
+        Ok(Box::new(UnsyncedFile(
+            RealFs.open_append(path)?,
+            self.0.clone(),
+        )))
     }
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
         RealFs.rename(from, to)
@@ -239,9 +347,11 @@ impl FsFile for UnsyncedFile {
         self.0.set_len(len)
     }
     fn sync_data(&self) -> Result<(), FsError> {
+        self.1.pass();
         Ok(())
     }
     fn sync_all(&self) -> Result<(), FsError> {
+        self.1.pass();
         Ok(())
     }
 }
