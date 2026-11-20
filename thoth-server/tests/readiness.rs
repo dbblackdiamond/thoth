@@ -8,7 +8,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
-use thoth_engine::log::ShardIdentity;
+use thoth_engine::log::{Engine, ShardIdentity};
 use thoth_engine::telemetry::Telemetry;
 use thoth_server::coordinator::{Coordinator, Stop, SHARD_OPEN};
 use thoth_server::{admin, http, Server, ServerError};
@@ -87,6 +87,39 @@ fn a_shard_that_cannot_open_at_start_leaves_the_server_alive_and_never_ready() {
             assert_eq!(body["error"]["code"], "shard_unavailable");
         }
     });
+}
+
+#[test]
+fn a_shard_the_engine_dropped_under_an_active_collection_is_not_hosted() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let coordinator = Arc::new(Coordinator::open(unsynced_fs(), &config).unwrap());
+    let decl = serde_json::from_value(articles(2)).unwrap();
+    let created = runtime()
+        .block_on(coordinator.create_collection("default", decl))
+        .unwrap();
+    drop(coordinator);
+    // The Engine drops Shard 2 while the catalog still says the Collection is active.
+    let engine = Engine::open(&dir.path().join("directories"), config.engine.clone()).unwrap();
+    let identity = ShardIdentity {
+        tenant_id: 1,
+        collection_id: created.id.as_u128(),
+        shard_id: 2,
+    };
+    engine.remove_shard_keyspaces(identity).unwrap();
+    drop(engine);
+
+    let coordinator = Coordinator::open(unsynced_fs(), &config).expect("the Server stays alive");
+    let not_open = coordinator.not_open();
+    assert_eq!(not_open.len(), 1, "{not_open:?}");
+    assert_eq!(not_open[0].shard, 2);
+    assert!(
+        not_open[0]
+            .cause
+            .contains("the catalog and the Engine disagree"),
+        "{}",
+        not_open[0].cause
+    );
 }
 
 /// One HTTP/1.1 request over a socket; the status and the JSON body, if any.

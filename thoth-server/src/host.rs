@@ -9,7 +9,7 @@ use thoth_engine::config::EngineConfig;
 use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
-use thoth_engine::log::{Engine, Shard, ShardIdentity};
+use thoth_engine::log::{Engine, LogError, Shard, ShardIdentity};
 use thoth_engine::schema::{IndexState, Schema, SchemaChange};
 use thoth_engine::search::{IndexDefinition, IndexKind, Searcher};
 use thoth_engine::vector::{VectorDefinition, VectorIndex};
@@ -80,9 +80,17 @@ impl ShardHost {
         identity: ShardIdentity,
         (fields, definitions): (&[u16], Vec<IndexDefinition>),
     ) -> Result<Self, String> {
-        let shard = engine
-            .open_shard(fs, root, identity, Arc::new(SystemClock))
-            .map_err(|e| e.to_string())?;
+        let shard = match engine.open_shard(fs, root, identity, Arc::new(SystemClock)) {
+            Ok(shard) => shard,
+            // Only an active Collection's Shards are opened, so the catalog and the Engine
+            // disagree. The mark is for good: the Shard is not hosted and never retried.
+            Err(e @ LogError::Dropped(_)) => {
+                return Err(format!(
+                    "{e}, yet the catalog says its Collection is active: the catalog and the Engine disagree"
+                ))
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         align(&shard, fields, &definitions)?;
         let (vector, text): (Vec<_>, Vec<_>) = definitions
             .into_iter()
