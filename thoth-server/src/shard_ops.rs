@@ -60,6 +60,26 @@ pub fn search_clauses(
     Ok((view, lists))
 }
 
+/// The empty search: up to `top_k` random live documents drawn from `seed`, in their drawn
+/// order, as the unscored list of [`search_clauses`]. Blocking.
+pub fn search_random(
+    shard: &ShardHost,
+    seed: u64,
+    top_k: usize,
+) -> Result<(SearchView, ClauseLists), ApiError> {
+    let view = shard.shard.search_view();
+    let found = (shard.searcher.search_random(&view, seed, top_k)).map_err(search_error)?;
+    let lists = ClauseLists {
+        text: None,
+        vector: None,
+        unscored: Some(found.hits.iter().map(|h| h.doc_key).collect()),
+        freshness: found.freshness,
+        incomplete: found.incomplete,
+        timings: found.timings,
+    };
+    Ok((view, lists))
+}
+
 /// The Revision at each of `keys` through `view`'s pin, `None` where no pinned Pack holds it.
 /// Blocking.
 pub fn fetch(

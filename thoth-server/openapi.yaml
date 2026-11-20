@@ -209,7 +209,10 @@ paths:
         `text`, `vector` and `filter` are each optional. Text alone scores BM25 (`bm25`); a
         vector clause, alone or with text, scores by reciprocal rank fusion (`rrf`) of the
         clauses ranked across every Shard; a filter alone returns its first matches in each
-        Shard's write order, an equal share of each Shard, unscored (`unscored`). Without
+        Shard's write order, an equal share of each Shard, unscored (`unscored`). With none of
+        the three, the empty search returns a random set of up to `top_k` live documents, an
+        equal share of each Shard, unscored and different on each call; its pages slice one
+        set while the Shards' Segments are unchanged. Without
         `page_size` the response holds all `top_k` hits and no token. With it, it holds the
         next `page_size` hits and a `pagination_token` while hits remain: send the same request
         with that token for the next page. Each page reruns the ranking for `top_k`, so pages

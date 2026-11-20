@@ -307,3 +307,77 @@ fn a_hit_carries_the_fields_and_vectors_asked_for_and_bad_searches_are_refused()
         }
     });
 }
+
+#[test]
+fn an_empty_search_returns_random_live_documents_and_its_pages_repeat_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime();
+    let (_coordinator, router) = open(dir.path());
+    rt.block_on(async {
+        let (status, _) = call(&router, "POST", COLLECTIONS, &articles(3).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document = |i: u64| format!("{COLLECTIONS}/articles/documents/doc-{i}");
+        for i in 0..DOCUMENTS {
+            ok(&router, "PUT", &document(i), &article(i)).await;
+        }
+        let deleted: Vec<String> = (0..DOCUMENTS)
+            .step_by(4)
+            .map(|i| format!("doc-{i}"))
+            .collect();
+        for i in (0..DOCUMENTS).step_by(4) {
+            ok(&router, "DELETE", &document(i), &Value::Null).await;
+        }
+        // Until the Segments cover the documents and the deletes are applied.
+        let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 1000 });
+        let live = DOCUMENTS as usize - deleted.len();
+        let started = Instant::now();
+        while pks(&search(&router, "articles", &every).await).len() != live {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "waiting for the deletes"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Live documents, none twice, an equal share of each Shard, unscored.
+        let empty = json!({ "top_k": 12 });
+        let first = search(&router, "articles", &empty).await;
+        assert_eq!(first["score_kind"], "unscored");
+        let mut of_shard = [0; 3];
+        for hit in first["hits"].as_array().unwrap() {
+            assert_eq!(hit["score"], 0.0);
+            of_shard[hit["shard"].as_u64().unwrap() as usize - 1] += 1;
+        }
+        assert_eq!(of_shard, [4, 4, 4]);
+        let sets: Vec<Vec<String>> = {
+            let mut sets = vec![pks(&first)];
+            for _ in 0..4 {
+                sets.push(pks(&search(&router, "articles", &empty).await));
+            }
+            sets
+        };
+        for set in &sets {
+            let mut distinct = set.clone();
+            distinct.sort();
+            distinct.dedup();
+            assert_eq!(distinct.len(), 12, "{set:?}");
+            assert!(set.iter().all(|pk| !deleted.contains(pk)), "{set:?}");
+        }
+        // Two empty searches return different sets (five equal ones: 1 in 10^40 or so).
+        let mut sorted: Vec<Vec<String>> = (sets.iter().cloned())
+            .map(|mut s| {
+                s.sort();
+                s
+            })
+            .collect();
+        sorted.dedup();
+        assert!(sorted.len() > 1, "{sets:?}");
+
+        // The pages of one empty search, joined, hold every live document once.
+        let joined = paged(&router, "articles", &json!({ "top_k": 1000 }), 7).await;
+        let mut pks: Vec<&str> = joined.iter().map(|h| h["pk"].as_str().unwrap()).collect();
+        pks.sort_unstable();
+        pks.dedup();
+        assert_eq!((joined.len(), pks.len()), (live, live));
+    });
+}

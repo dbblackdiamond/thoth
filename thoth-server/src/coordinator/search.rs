@@ -1,7 +1,8 @@
 //! Search, query then fetch (design section 9.3): each Shard's clause lists through one view
 //! per Shard, merged per clause by native score, fused once, then only the page's hits fetched
 //! through the same views. Pages are stateless: each reruns the ranking for `top_k` and its
-//! token holds the position reached and a fingerprint of the request.
+//! token holds the position reached and a fingerprint of the request. The empty search (no
+//! clause, no filter) draws a random set from each Shard instead, from a seed the token keeps.
 use super::{ApiError, Coordinator};
 use crate::codec::{values, Codec, Document, VectorIn};
 use crate::filter::FilterIn;
@@ -13,6 +14,7 @@ use thoth_engine::config::TextIndexConfig;
 use thoth_engine::hybrid::rrf;
 use thoth_engine::search::{ClauseLists, FieldBoost, TextQuery};
 use thoth_format::DocKey;
+use uuid::Uuid;
 
 /// A search request.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -267,10 +269,11 @@ impl Coordinator {
         }
         let fingerprint = fingerprint(collection, &request);
         let token = match &request.pagination_token {
+            // The low 62 bits of a UUIDv7 are random.
             None => Token {
                 fingerprint,
                 position: 0,
-                seed: 0,
+                seed: Uuid::now_v7().as_u128() as u64,
             },
             Some(text) => Token::decode(text)
                 .filter(|t| t.fingerprint == fingerprint && t.position as usize <= request.top_k)
@@ -287,11 +290,17 @@ impl Coordinator {
             .try_acquire()
             .map_err(|_| ApiError::Overloaded)?;
         let internal = |e: tokio::task::JoinError| ApiError::Internal(e.to_string());
-        // 1. Each Shard's clause lists, through one view per Shard, at once.
-        let tasks: Vec<_> = (host.shards.iter())
-            .map(|shard| {
+        // 1. Each Shard's clause lists, through one view per Shard, at once. The empty search
+        // draws each Shard's random set from the token's seed, so its pages slice one ranking.
+        let empty = clauses.text.is_none() && clauses.vector.is_none() && clauses.filter.is_none();
+        let tasks: Vec<_> = (host.shards.iter().enumerate())
+            .map(|(at, shard)| {
                 let (shard, clauses) = (Arc::clone(shard), clauses.clone());
-                tokio::task::spawn_blocking(move || shard_ops::search_clauses(&shard, clauses))
+                let seed = token.seed.wrapping_add(at as u64);
+                tokio::task::spawn_blocking(move || match empty {
+                    true => shard_ops::search_random(&shard, seed, clauses.top_k),
+                    false => shard_ops::search_clauses(&shard, clauses),
+                })
             })
             .collect();
         let (mut views, mut lists) = (Vec::new(), Vec::new());
