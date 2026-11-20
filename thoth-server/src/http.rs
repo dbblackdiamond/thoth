@@ -53,7 +53,7 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
         .route("/v1/tenants/{tenant}/collections", post(create).get(list))
         .route(
             "/v1/tenants/{tenant}/collections/{collection}",
-            get(get_one).patch(alter),
+            get(get_one).patch(alter).delete(drop_one),
         )
         .route(
             "/v1/tenants/{tenant}/collections/{collection}/documents",
@@ -127,6 +127,7 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
         ApiError::OpIdConflict => (StatusCode::CONFLICT, "op_id_conflict"),
         ApiError::CollectionExists(_) => (StatusCode::CONFLICT, "collection_exists"),
+        ApiError::CollectionDropping(_) => (StatusCode::CONFLICT, "collection_dropping"),
         ApiError::CollectionLimit(_) => (StatusCode::CONFLICT, "collection_limit"),
         ApiError::FieldDropped(_) => (StatusCode::CONFLICT, "field_dropped"),
         ApiError::VectorFixed(_) => (StatusCode::CONFLICT, "vector_fixed"),
@@ -312,6 +313,15 @@ async fn alter(
     let alter: CollectionAlter = parse(body)?;
     let altered = coordinator.alter_collection(&tenant, &name, alter);
     Ok(Json(altered.await?))
+}
+
+/// 202: the drop is committed and runs in the background.
+async fn drop_one(
+    State(coordinator): State<Arc<Coordinator>>,
+    ApiPath((tenant, name)): ApiPath<(String, String)>,
+) -> Result<(StatusCode, Json<CollectionInfo>), ApiError> {
+    let dropping = coordinator.drop_collection(&tenant, &name).await?;
+    Ok((StatusCode::ACCEPTED, Json(dropping)))
 }
 
 async fn list(

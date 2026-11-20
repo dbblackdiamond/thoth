@@ -1323,6 +1323,7 @@ dependencies = [
  "blake3",
  "ciborium",
  "crc32c",
+ "fjall",
  "half",
  "humantime-serde",
  "metrics",
