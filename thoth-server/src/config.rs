@@ -15,6 +15,7 @@
 //!   management_key_file: /etc/thoth/management.keys
 //!   document_key_file: /etc/thoth/document.keys
 //!   request_deadline: 30s
+//!   max_pending_delete_jobs: 8
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -53,6 +54,8 @@ pub struct ServerConfig {
     /// A call still running past it is answered 504; a write's outcome is then unknown.
     #[serde(with = "humantime_serde")]
     pub request_deadline: Duration,
+    /// Delete jobs pending per Collection: a guard, past which a submit is answered 429.
+    pub max_pending_delete_jobs: usize,
 }
 
 /// The one Tenant v1 serves.
@@ -76,6 +79,7 @@ impl Default for ServerConfig {
             management_key_file: PathBuf::new(),
             document_key_file: PathBuf::new(),
             request_deadline: Duration::from_secs(30),
+            max_pending_delete_jobs: 8,
         }
     }
 }

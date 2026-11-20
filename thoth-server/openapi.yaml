@@ -199,6 +199,121 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
         '504': { $ref: '#/components/responses/Error' }
+  /v1/tenants/{tenant}/collections/{collection}/documents:
+    parameters:
+      - $ref: '#/components/parameters/tenant'
+      - $ref: '#/components/parameters/collection'
+    delete:
+      summary: Delete every document
+      description: >
+        Starts a Delete job that matches every document, the same as `{"filter": {"all":
+        true}}`, and keeps the Collection. Documents put after the job's cut are kept. Takes no
+        body. A path ending in `documents/` is not this call and is not found.
+      parameters:
+        - $ref: '#/components/parameters/opId'
+      responses:
+        '202':
+          description: The job, pending.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteJob'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
+  /v1/tenants/{tenant}/collections/{collection}/delete-jobs:
+    parameters:
+      - $ref: '#/components/parameters/tenant'
+      - $ref: '#/components/parameters/collection'
+    post:
+      summary: Delete by filter
+      description: >
+        Starts a Delete job on every Shard of the Collection and returns once each Shard holds
+        its command. Each Shard deletes the documents that match and were live at its cut, the
+        Seq just before the command; a document put after it is kept. Not atomic across
+        Shards. The job id is derived from the Op id, so a retry with the same Op id names the
+        same job; the same Op id with another filter is a conflict. At most 8 jobs pending per
+        Collection by default: past it the answer is 429 `overloaded`.
+      parameters:
+        - $ref: '#/components/parameters/opId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteJobIn'
+      responses:
+        '202':
+          description: The job, pending.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteJob'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
+    get:
+      summary: List Delete jobs
+      description: >
+        The pending jobs first, each with its filter, then the 100 most recently finished, the
+        most recent first. Read from the Shards' manifests: a job submitted a moment ago, whose
+        command no Shard has started on, is not listed yet though its state reads pending.
+      responses:
+        '200':
+          description: The jobs.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jobs]
+                additionalProperties: false
+                properties:
+                  jobs:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DeleteJob'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
+  /v1/tenants/{tenant}/collections/{collection}/delete-jobs/{job_id}:
+    parameters:
+      - $ref: '#/components/parameters/tenant'
+      - $ref: '#/components/parameters/collection'
+      - name: job_id
+        in: path
+        required: true
+        description: The job id, 16 hex digits.
+        schema:
+          type: string
+    get:
+      summary: Get a Delete job
+      description: >
+        The job's state across the Collection's Shards: aborted if any Shard aborted it,
+        completed when every Shard completed it, otherwise pending. Not found if no Shard knows
+        it.
+      responses:
+        '200':
+          description: The job.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteJob'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     key:
@@ -262,6 +377,7 @@ components:
                 - field_dropped       # 409: a dropped field's name declared again
                 - vector_fixed        # 409: a vector definition added, changed or removed
                 - too_large           # 413
+                - overloaded          # 429: the pending Delete job cap; with Retry-After
                 - shard_unavailable   # 503
                 - deadline            # 504: a write's outcome is unknown
                 - internal            # 500
@@ -426,3 +542,40 @@ components:
             type: array
             items:
               type: number
+    DeleteJobIn:
+      type: object
+      required: [filter]
+      additionalProperties: false
+      properties:
+        filter:
+          $ref: '#/components/schemas/Filter'
+    Filter:
+      type: object
+      description: >
+        One JSON object per node: `{"and": [f, ...]}`, `{"or": [f, ...]}`, `{"not": f}`,
+        `{"eq": {"field", "value"}}`, `{"in": {"field", "values"}}`, `{"range": {"field",
+        "gt" | "gte", "lt" | "lte"}}`, naming declared fields. Bounded in depth and leaves. A
+        Delete job also takes `{"all": true}` as its whole filter: every document.
+    DeleteJob:
+      type: object
+      required: [job_id, state]
+      additionalProperties: false
+      properties:
+        job_id:
+          type: string
+          description: 16 hex digits.
+        state:
+          type: string
+          enum: [pending, completed, aborted]
+        resolved:
+          type: integer
+          description: >
+            The documents the job has deleted, each whose Current revision at the job's cut
+            matched, counted once: so far while pending, final once completed. Absent once
+            aborted, and on submit.
+        finished_at:
+          type: string
+          format: date-time
+          description: Once completed or aborted, in UTC; the latest of the Shards'.
+        filter:
+          $ref: '#/components/schemas/Filter'
