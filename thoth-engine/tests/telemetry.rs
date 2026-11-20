@@ -229,3 +229,175 @@ fn labels_distinguish_histograms_and_snapshots_do_not_reset_them() {
         .to_string()
         .starts_with("histogram thoth_test_h{op=get} count=1 "));
 }
+
+/// Parses the Prometheus text format 0.0.4 strictly, as this renderer writes it (no `# HELP`,
+/// no timestamps), and checks each histogram's buckets. Returns each sample by its line's
+/// `name{labels}` as written.
+fn parse_exposition(text: &str) -> std::collections::BTreeMap<String, f64> {
+    use std::collections::{BTreeMap, BTreeSet};
+    fn name(s: &str, colon: bool) -> usize {
+        let ok = |i: usize, c: char| {
+            c.is_ascii_alphabetic()
+                || c == '_'
+                || (colon && c == ':')
+                || (i > 0 && c.is_ascii_digit())
+        };
+        let n = s.char_indices().take_while(|&(i, c)| ok(i, c)).count();
+        assert!(n > 0, "no name at {s:?}");
+        n
+    }
+    fn value(s: &str) -> f64 {
+        match s {
+            "+Inf" => f64::INFINITY,
+            "-Inf" => f64::NEG_INFINITY,
+            "NaN" => f64::NAN,
+            _ => s.parse().unwrap_or_else(|_| panic!("bad value {s:?}")),
+        }
+    }
+    assert!(text.is_empty() || text.ends_with('\n'));
+    let mut samples = BTreeMap::new();
+    let mut families = BTreeSet::new();
+    let mut family: Option<(String, String)> = None;
+    // Per histogram series (labels without `le`): the last cumulative bucket and the `+Inf` one.
+    let mut buckets: BTreeMap<String, (f64, Option<f64>)> = BTreeMap::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let (n, kind) = rest.split_once(' ').unwrap();
+            assert_eq!(name(n, true), n.len(), "{line}");
+            assert!(["counter", "gauge", "histogram"].contains(&kind), "{line}");
+            assert!(families.insert(n.to_owned()), "second TYPE for {n}");
+            family = Some((n.to_owned(), kind.to_owned()));
+            continue;
+        }
+        assert!(!line.starts_with('#'), "unexpected comment {line:?}");
+        let n = name(line, true);
+        let metric = &line[..n];
+        let (fam, kind) = family.as_ref().expect("a sample before any TYPE");
+        let suffix = metric.strip_prefix(fam.as_str()).expect(line);
+        let ok = match kind.as_str() {
+            "histogram" => ["_bucket", "_sum", "_count"].contains(&suffix),
+            _ => suffix.is_empty(),
+        };
+        assert!(ok, "{metric} is not in family {fam} ({kind})");
+        let mut rest = &line[n..];
+        let mut labels = vec![];
+        if let Some(r) = rest.strip_prefix('{') {
+            rest = r;
+            loop {
+                let k = name(rest, false);
+                let key = &rest[..k];
+                rest = rest[k..].strip_prefix("=\"").expect(line);
+                let mut v = String::new();
+                let mut chars = rest.char_indices();
+                let end = loop {
+                    match chars.next().expect(line) {
+                        (i, '"') => break i,
+                        (_, '\\') => match chars.next().expect(line).1 {
+                            '\\' => v.push('\\'),
+                            '"' => v.push('"'),
+                            'n' => v.push('\n'),
+                            c => panic!("bad escape \\{c} in {line}"),
+                        },
+                        (_, c) => v.push(c),
+                    }
+                };
+                labels.push((key.to_owned(), v));
+                rest = &rest[end + 1..];
+                match rest.strip_prefix(',') {
+                    Some(r) => rest = r,
+                    None => {
+                        rest = rest.strip_prefix('}').expect(line);
+                        break;
+                    }
+                }
+            }
+        }
+        let v = value(rest.strip_prefix(' ').expect(line));
+        let id = line[..line.len() - rest.len()].to_owned();
+        assert!(samples.insert(id, v).is_none(), "duplicate {line}");
+        if kind == "histogram" {
+            let le = labels.iter().position(|(k, _)| k == "le");
+            let other: Vec<_> = labels.iter().filter(|(k, _)| k != "le").collect();
+            let entry = buckets.entry(format!("{fam}{other:?}")).or_default();
+            match suffix {
+                "_bucket" => {
+                    let le = value(&labels[le.expect(line)].1);
+                    assert!(v >= entry.0, "buckets not cumulative at {line}");
+                    entry.0 = v;
+                    if le == f64::INFINITY {
+                        entry.1 = Some(v);
+                    }
+                }
+                "_count" => assert_eq!(entry.1, Some(v), "+Inf bucket != _count at {line}"),
+                _ => assert!(le.is_none(), "{line}"),
+            }
+        }
+    }
+    samples
+}
+
+#[test]
+fn a_snapshot_renders_as_the_prometheus_text_format_with_exact_counters_and_histograms() {
+    let telemetry = Telemetry::new();
+    telemetry.in_scope(|| {
+        metrics::counter!("thoth_test_ops_total", "op" => "a\"b\\c\nd", "kind" => "x").increment(3);
+        metrics::counter!("thoth.test-dots_total", "bad-key" => "v").increment(1);
+        record_pool_bytes(Pool::Query, 2);
+        let h = metrics::histogram!("thoth_test_seconds", "op" => "get");
+        for v in [0.25, 1.0, 2.0, 3.0] {
+            h.record(v);
+        }
+        metrics::histogram!("thoth_test_seconds", "op" => "put").record(1e6);
+        drop(metrics::histogram!("thoth_test_empty"));
+    });
+    let text = telemetry.snapshot().prometheus();
+    let s = parse_exposition(&text);
+    let at = |k: &str| *s.get(k).unwrap_or_else(|| panic!("no {k} in\n{text}"));
+    assert_eq!(at(r#"thoth_test_ops_total{kind="x",op="a\"b\\c\nd"}"#), 3.0);
+    assert_eq!(at(r#"thoth_test_dots_total{bad_key="v"}"#), 1.0);
+    assert_eq!(at(r#"thoth_pool_bytes{pool="query"}"#), 2.0);
+    // One `le` per power of two from 0.25 to 4; a power-of-two sample counts at its own `le`.
+    let get = |le: &str| {
+        at(&format!(
+            r#"thoth_test_seconds_bucket{{op="get",le="{le}"}}"#
+        ))
+    };
+    let cumulative = ["0.25", "0.5", "1", "2", "4", "+Inf"].map(get);
+    assert_eq!(cumulative, [1.0, 1.0, 2.0, 3.0, 4.0, 4.0]);
+    assert_eq!(at(r#"thoth_test_seconds_sum{op="get"}"#), 6.25);
+    assert_eq!(at(r#"thoth_test_seconds_count{op="get"}"#), 4.0);
+    let get_buckets = s.keys().filter(|k| k.contains(r#"{op="get",le="#)).count();
+    assert_eq!(get_buckets, 6, "{text}");
+    assert_eq!(
+        at(r#"thoth_test_seconds_bucket{op="put",le="1048576"}"#),
+        1.0
+    );
+    assert_eq!(at(r#"thoth_test_seconds_sum{op="put"}"#), 1e6);
+    // A registered, empty histogram is only `+Inf`, `_sum` and `_count`.
+    assert_eq!(at(r#"thoth_test_empty_bucket{le="+Inf"}"#), 0.0);
+    assert_eq!(at("thoth_test_empty_sum"), 0.0);
+    assert_eq!(at("thoth_test_empty_count"), 0.0);
+    let empty = s.keys().filter(|k| k.starts_with("thoth_test_empty"));
+    assert_eq!(empty.count(), 3);
+    assert_eq!(
+        text.matches("# TYPE thoth_test_seconds histogram\n")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_histogram_sum_adds_up_every_thread() {
+    let telemetry = Telemetry::new();
+    let h = telemetry.in_scope(|| metrics::histogram!("thoth_test_h"));
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let h = h.clone();
+            s.spawn(move || (0..1000).for_each(|_| h.record(0.5)));
+        }
+    });
+    let s = parse_exposition(&telemetry.snapshot().prometheus());
+    assert_eq!(s["thoth_test_h_sum"], 4000.0);
+    assert_eq!(s["thoth_test_h_count"], 8000.0);
+    assert_eq!(s[r#"thoth_test_h_bucket{le="0.5"}"#], 8000.0);
+}
