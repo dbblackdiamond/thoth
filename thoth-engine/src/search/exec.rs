@@ -5,8 +5,8 @@
 use super::build::{EQUALITY_FILE, NUMERIC_FILE, TEXT_FILE};
 use super::read::{self, corrupt, Expected, IndexFile};
 use super::{
-    equality_key, Definition, Filter, FilterValue, Freshness, Hit, IndexKind, Query, Rescore,
-    Results, ScoreKind, SearchError, SearchTimings, Searcher, TextQuery,
+    equality_key, ClauseLists, Definition, Filter, FilterValue, Freshness, Hit, IndexKind, Query,
+    Rescore, Results, ScoreKind, SearchError, SearchTimings, Searcher, TextQuery,
 };
 use crate::derived::{DerivedError, RowsetReader};
 use crate::log::cache::{allocated, HoldKind};
@@ -16,7 +16,7 @@ use crate::vector::VectorWork;
 use roaring::RoaringBitmap;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -95,11 +95,86 @@ impl Searcher {
         query: &Query,
         prune: bool,
         partial: bool,
+        seed: Option<u64>,
     ) -> Result<Results, SearchError> {
-        let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
         let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
         let _turn = view.turn();
-        let mut timings = SearchTimings {
+        let c = self.clauses(view, query, prune, partial, seed, started)?;
+        let mut hits: Vec<Hit> = match (&c.text, &c.vector) {
+            (_, Some(vector)) => {
+                // Each clause ranked its own window through the same view; RRF fuses them.
+                let mut lists: Vec<Vec<DocKey>> = Vec::with_capacity(2);
+                lists.extend(c.text.iter().map(|t| t.iter().map(|h| h.0).collect()));
+                lists.push(vector.iter().map(|h| h.0).collect());
+                let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
+                crate::hybrid::rrf(&lists, self.rrf_k, window(query))
+                    .into_iter()
+                    .map(|(doc_key, score)| Hit {
+                        doc_key,
+                        score,
+                        kind: ScoreKind::Rrf,
+                    })
+                    .collect()
+            }
+            (Some(text), None) => text
+                .iter()
+                .map(|&(doc_key, score)| Hit {
+                    doc_key,
+                    score,
+                    kind: ScoreKind::Bm25,
+                })
+                .collect(),
+            (None, None) => c
+                .unscored
+                .iter()
+                .flatten()
+                .map(|&doc_key| Hit {
+                    doc_key,
+                    score: 0.0,
+                    kind: ScoreKind::Unscored,
+                })
+                .collect(),
+        };
+        if let Some(r) = &query.rescore {
+            hits = rescore(view, r, hits)?;
+        }
+        hits.truncate(query.top_k);
+        let mut timings = c.timings;
+        finish(&mut timings, started, excluding);
+        Ok(Results {
+            hits,
+            freshness: c.freshness,
+            incomplete: c.incomplete,
+            timings,
+        })
+    }
+
+    pub(super) fn run_clauses(
+        &self,
+        view: &SearchView,
+        query: &Query,
+    ) -> Result<ClauseLists, SearchError> {
+        let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
+        let _turn = view.turn();
+        let mut c = self.clauses(view, query, true, false, None, started)?;
+        finish(&mut c.timings, started, excluding);
+        Ok(c)
+    }
+
+    /// Each clause's window through `view`, before fusion, under the caller's turn. Without a
+    /// ranked clause, `seed` draws a random set of live documents instead of the filter's
+    /// first matches.
+    fn clauses(
+        &self,
+        view: &SearchView,
+        query: &Query,
+        prune: bool,
+        partial: bool,
+        seed: Option<u64>,
+        started: Instant,
+    ) -> Result<ClauseLists, SearchError> {
+        let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
+        let timings = SearchTimings {
             turn_wait: started.elapsed(),
             ..SearchTimings::default()
         };
@@ -117,125 +192,102 @@ impl Searcher {
             visibility_seq: m.derived_checkpoints.visibility_seq,
         };
         // Clauses -> fused candidates (the window) -> optional rescore -> top_k (ADR-0013).
-        let window = match &query.rescore {
-            Some(Rescore::MaxSim { window, .. }) => *window,
-            None => query.top_k,
+        let window = window(query);
+        let ranked = query.text.is_some() || query.vector.is_some();
+        let mut lists = ClauseLists {
+            text: query.text.as_ref().map(|_| Vec::new()),
+            vector: query.vector.as_ref().map(|_| Vec::new()),
+            unscored: (!ranked).then(Vec::new),
+            freshness,
+            incomplete: false,
+            timings,
         };
-        let mut hits = Vec::new();
+        if query.top_k == 0 {
+            return Ok(lists);
+        }
         // Only a partial search reads a definition some Segment lacks: such a Segment matches
         // no filter and no text. Segments stay in place, as the vector clause reads filters by
         // position. BM25 and filters visit every candidate: fewer than the window is all
         // there is, unless Segments were skipped.
-        let mut incomplete = false;
-        if query.top_k > 0 {
-            let filtering = Instant::now();
-            let segments = self.segments(m)?;
-            incomplete = segments.iter().any(|s| !defs.covered(s.info));
-            // `memory.query_bytes` (P6): each Segment's matches, kept until the query ends.
-            let _matches = query.filter.as_ref().map(|_| {
-                let bytes = segments.iter().map(|s| bitmap_bytes(s.len)).sum();
-                self.caches.exclusions.hold(HoldKind::FilterMatches, bytes)
-            });
-            let filters = match &query.filter {
-                Some(f) => Some(
-                    segments
-                        .iter()
-                        .map(|s| match defs.covered(s.info) {
-                            true => self.eval(f, s, &defs),
-                            false => Ok(RoaringBitmap::new()),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                ),
-                None => None,
-            };
-            let filters = filters.as_deref();
-            timings.filter = filtering.elapsed();
-            let text = |t: &TextQuery| {
-                let top = SharedTop::new(window);
-                let (work, cost) =
-                    cost(|| self.text(view, &segments, t, filters, prune, &top, &defs));
-                work.map(|w| (top.into_hits(), w, cost))
-            };
-            let vector = |v: &super::VectorQuery| {
-                let mut work = VectorWork::default();
-                let expansion = self.config.vector_candidate_expansion;
-                let (found, cost) =
-                    cost(|| nearest(view, v, filters, window, expansion, &mut work));
-                found.map(|f| (f, work, cost))
-            };
-            hits = match (&query.text, &query.vector) {
-                (Some(t), None) => {
-                    let (hits, work, cost) = text(t)?;
-                    record_text(&work, cost);
-                    timings.text = cost.wall;
-                    hits
-                }
-                (None, None) => {
-                    let mut top = TopK::new(window);
-                    filter_only(view, &segments, filters, &mut top)?;
-                    top.into_hits()
-                }
-                (t, Some(v)) => {
-                    let (texts, found) = match t {
-                        None => (None, vector(v)),
-                        // The two clauses at once, on this thread and a rerank reader if one
-                        // is free (else one after the other here), under this search's one
-                        // turn. The vector clause first, so this thread mostly keeps it and the
-                        // reader fan-out it starts.
-                        Some(t) => {
-                            let outs = view.readers().map(vec![false, true], |&is_text| {
-                                crate::cores::in_turn(|| match is_text {
-                                    true => (Some(text(t)), None),
-                                    false => (None, Some(vector(v))),
-                                })
-                            });
-                            let (mut texts, mut found) = (None, None);
-                            for (t, v) in outs {
-                                (texts, found) = (texts.or(t), found.or(v));
-                            }
-                            (texts, found.expect("the vector clause ran"))
-                        }
-                    };
-                    // Each clause ranks its own window through the same view; RRF fuses them.
-                    // A failed text clause fails the search first, as when it ran first.
-                    let mut lists = Vec::with_capacity(2);
-                    if let Some(texts) = texts {
-                        let (hits, work, cost) = texts?;
-                        record_text(&work, cost);
-                        timings.text = cost.wall;
-                        lists.push(hits.into_iter().map(|h| h.doc_key).collect());
+        let filtering = Instant::now();
+        let segments = self.segments(m)?;
+        lists.incomplete = segments.iter().any(|s| !defs.covered(s.info));
+        // `memory.query_bytes` (P6): each Segment's matches, kept until the query ends.
+        let _matches = query.filter.as_ref().map(|_| {
+            let bytes = segments.iter().map(|s| bitmap_bytes(s.len)).sum();
+            self.caches.exclusions.hold(HoldKind::FilterMatches, bytes)
+        });
+        let filters = match &query.filter {
+            Some(f) => Some(
+                segments
+                    .iter()
+                    .map(|s| match defs.covered(s.info) {
+                        true => self.eval(f, s, &defs),
+                        false => Ok(RoaringBitmap::new()),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
+        };
+        let filters = filters.as_deref();
+        lists.timings.filter = filtering.elapsed();
+        let text = |t: &TextQuery| {
+            let top = SharedTop::new(window);
+            let (work, cost) = cost(|| self.text(view, &segments, t, filters, prune, &top, &defs));
+            work.map(|w| (top.into_hits(), w, cost))
+        };
+        let vector = |v: &super::VectorQuery| {
+            let mut work = VectorWork::default();
+            let expansion = self.config.vector_candidate_expansion;
+            let (found, cost) = cost(|| nearest(view, v, filters, window, expansion, &mut work));
+            found.map(|f| (f, work, cost))
+        };
+        let (texts, found) = match (&query.text, &query.vector) {
+            (None, None) => {
+                lists.unscored = Some(match seed {
+                    Some(seed) => random_live(view, &segments, seed, window)?,
+                    None => {
+                        let mut top = TopK::new(window);
+                        filter_only(view, &segments, filters, &mut top)?;
+                        top.into_hits().into_iter().map(|h| h.doc_key).collect()
                     }
-                    let (found, work, cost) = found?;
-                    record_vector(&work, cost);
-                    timings.vector = cost.wall;
-                    incomplete |= found.incomplete;
-                    lists.push(found.hits.into_iter().map(|(key, _)| key).collect());
-                    let lists: Vec<&[DocKey]> = lists.iter().map(Vec::as_slice).collect();
-                    crate::hybrid::rrf(&lists, self.rrf_k, window)
-                        .into_iter()
-                        .map(|(doc_key, score)| Hit {
-                            doc_key,
-                            score,
-                            kind: ScoreKind::Rrf,
-                        })
-                        .collect()
+                });
+                return Ok(lists);
+            }
+            (Some(t), None) => (Some(text(t)), None),
+            (None, Some(v)) => (None, Some(vector(v))),
+            // The two clauses at once, on this thread and a rerank reader if one is free (else
+            // one after the other here), under this search's one turn. The vector clause
+            // first, so this thread mostly keeps it and the reader fan-out it starts.
+            (Some(t), Some(v)) => {
+                let outs = view.readers().map(vec![false, true], |&is_text| {
+                    crate::cores::in_turn(|| match is_text {
+                        true => (Some(text(t)), None),
+                        false => (None, Some(vector(v))),
+                    })
+                });
+                let (mut texts, mut found) = (None, None);
+                for (t, v) in outs {
+                    (texts, found) = (texts.or(t), found.or(v));
                 }
-            };
+                (texts, Some(found.expect("the vector clause ran")))
+            }
+        };
+        // A failed text clause fails the search first, as when it ran first.
+        if let Some(texts) = texts {
+            let (hits, work, cost) = texts?;
+            record_text(&work, cost);
+            lists.timings.text = cost.wall;
+            lists.text = Some(hits.into_iter().map(|h| (h.doc_key, h.score)).collect());
         }
-        if let Some(r) = &query.rescore {
-            hits = rescore(view, r, hits)?;
+        if let Some(found) = found {
+            let (found, work, cost) = found?;
+            record_vector(&work, cost);
+            lists.timings.vector = cost.wall;
+            lists.incomplete |= found.incomplete;
+            lists.vector = Some(found.hits);
         }
-        hits.truncate(query.top_k);
-        timings.total = started.elapsed();
-        let excluding = crate::readers::exclusion_ns().saturating_sub(excluding);
-        timings.exclusion_runs = Duration::from_nanos(excluding);
-        metrics::counter!(super::metric_names::EXCLUSION_RUN_MICROS).increment(excluding / 1000);
-        Ok(Results {
-            hits,
-            freshness,
-            incomplete,
-            timings,
-        })
+        Ok(lists)
     }
 
     /// Checks the query and resolves the definitions it reads in `m`.
@@ -956,6 +1008,22 @@ fn below(upper: Bound<Number>, v: Number) -> bool {
     }
 }
 
+/// The candidates each clause ranks: `top_k`, or the rescore's window.
+fn window(query: &Query) -> usize {
+    match &query.rescore {
+        Some(Rescore::MaxSim { window, .. }) => *window,
+        None => query.top_k,
+    }
+}
+
+/// Fills a search's `total` and exclusion-run time, and counts the latter.
+fn finish(timings: &mut SearchTimings, started: Instant, excluding: u64) {
+    timings.total = started.elapsed();
+    let excluding = crate::readers::exclusion_ns().saturating_sub(excluding);
+    timings.exclusion_runs = Duration::from_nanos(excluding);
+    metrics::counter!(super::metric_names::EXCLUSION_RUN_MICROS).increment(excluding / 1000);
+}
+
 /// The vector clause's nearest `k` through `view` among the filter's matches. The filter goes
 /// into the vector search, which answers few matches exactly and otherwise probes with the
 /// filter applied, widening up to `expansion` times its lists, so a selective filter never
@@ -1013,6 +1081,64 @@ fn filter_only(
         }
     }
     Ok(())
+}
+
+/// Draws per document asked that [`random_live`] makes before it scans instead.
+const RANDOM_DRAWS_PER_HIT: u64 = 16;
+
+/// Up to `k` live documents of `segments` in a random order from `seed`: their rows drawn
+/// without replacement (a lazy Fisher-Yates shuffle of all rows), each row equally likely, so
+/// each Segment in proportion to its rows and every live document alike. A dead row is drawn
+/// and skipped. After `RANDOM_DRAWS_PER_HIT` × `k` draws (a live share under about 1/16), the
+/// rows not drawn are scanned in order from a seeded one, as [`filter_only`] scans: so the
+/// cost is at most that many random reads, then at worst one pass over the rest, and a Shard
+/// of mostly dead rows still returns its live ones, though no longer uniformly. The same seed
+/// over the same Segments and view gives the same sequence.
+fn random_live(
+    view: &SearchView,
+    segments: &[SegmentCtx<'_>],
+    seed: u64,
+    k: usize,
+) -> Result<Vec<DocKey>, SearchError> {
+    let ends: Vec<u64> = segments
+        .iter()
+        .scan(0, |end, s| {
+            *end += s.len;
+            Some(*end)
+        })
+        .collect();
+    let n = ends.last().copied().unwrap_or(0);
+    let live = |row: u64| -> Result<Option<DocKey>, SearchError> {
+        let i = ends.partition_point(|&end| end <= row);
+        let start = if i == 0 { 0 } else { ends[i - 1] };
+        let key = segments[i].rowset.doc_key((row - start) as u32)?;
+        Ok(view.is_current(key)?.then_some(key))
+    };
+    let mut out = Vec::with_capacity(k.min(n as usize));
+    let mut rng = crate::vector::kmeans::Rng::new(seed);
+    // The shuffle's positions whose row moved; a position is never read once drawn.
+    let mut moved: HashMap<u64, u64> = HashMap::new();
+    let row_at = |moved: &HashMap<u64, u64>, p: u64| moved.get(&p).map_or(p, |r| *r);
+    let draws = (k as u64).saturating_mul(RANDOM_DRAWS_PER_HIT).min(n);
+    let mut p = 0;
+    while p < draws && out.len() < k {
+        let j = p + rng.below(n - p);
+        let row = row_at(&moved, j);
+        moved.insert(j, row_at(&moved, p));
+        moved.remove(&p);
+        out.extend(live(row)?);
+        p += 1;
+    }
+    if out.len() < k && p < n {
+        let from = p + rng.below(n - p);
+        for q in (from..n).chain(p..from) {
+            if out.len() >= k {
+                break;
+            }
+            out.extend(live(row_at(&moved, q))?);
+        }
+    }
+    Ok(out)
 }
 
 /// A heap entry ordered worst first: lower score, then higher DocKey.
