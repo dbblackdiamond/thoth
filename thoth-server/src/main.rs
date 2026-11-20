@@ -24,7 +24,8 @@ fn main() -> ExitCode {
     };
     thoth_server::json_logs(std::io::stdout).init();
     // Every `thoth_*` series lands in this registry, the engine's and the Server's.
-    Telemetry::new()
+    let telemetry = Telemetry::new();
+    telemetry
         .install_global()
         .expect("no recorder is installed before this one");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -32,7 +33,7 @@ fn main() -> ExitCode {
         .build()
         .expect("the tokio runtime builds");
     let served = runtime.block_on(async {
-        let server = Server::bind(config, Arc::new(RealFs)).await?;
+        let server = Server::bind(config, Arc::new(RealFs), telemetry).await?;
         server.serve().await
     });
     match served {
