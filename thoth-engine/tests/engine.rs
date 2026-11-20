@@ -8,7 +8,7 @@ use std::sync::Arc;
 use thoth_engine::clock::ManualClock;
 use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::fs::{Fs, RealFs};
-use thoth_engine::log::{Engine, Shard, ShardIdentity};
+use thoth_engine::log::{Engine, LogError, Shard, ShardIdentity};
 use thoth_engine::search::{AnalyzerConfig, IndexDefinition, Searcher};
 use thoth_engine::telemetry::Telemetry;
 use thoth_engine::vector::{VectorDefinition, VectorIndex};
@@ -194,7 +194,7 @@ fn a_shard_identity_opens_once_per_engine() {
     let engine = m.engine();
     let first = m.shard(&engine, Arc::new(RealFs), 1);
     match engine.open_shard(Arc::new(RealFs), &m.root(1), identity(1), m.clock.clone()) {
-        Err(thoth_engine::log::LogError::AlreadyOpen(id)) => assert_eq!(id, identity(1)),
+        Err(LogError::AlreadyOpen(id)) => assert_eq!(id, identity(1)),
         Err(e) => panic!("wrong error: {e}"),
         Ok(_) => panic!("opened a Shard twice"),
     }
@@ -202,22 +202,43 @@ fn a_shard_identity_opens_once_per_engine() {
     drop(m.shard(&engine, Arc::new(RealFs), 1));
 }
 
+/// `identity(shard_id)`'s open error, panicking if it opens.
+fn open_error(m: &Multi, engine: &Engine, shard_id: u32) -> LogError {
+    let opened = engine.open_shard(
+        Arc::new(RealFs),
+        &m.root(shard_id),
+        identity(shard_id),
+        m.clock.clone(),
+    );
+    opened.err().expect("the Shard opened")
+}
+
 #[test]
-fn a_closed_shards_keyspaces_are_removed_once_or_twice_and_an_open_ones_are_refused() {
+fn a_closed_shards_keyspaces_are_removed_once_or_twice_and_it_never_opens_again() {
     let m = multi(small_config());
     let engine = m.engine();
     let shard = m.shard(&engine, Arc::new(RealFs), 1);
     append(&shard, "a", vec![put("k", b"v")]).unwrap();
     match engine.remove_shard_keyspaces(identity(1)) {
-        Err(thoth_engine::log::LogError::AlreadyOpen(id)) => assert_eq!(id, identity(1)),
+        Err(LogError::AlreadyOpen(id)) => assert_eq!(id, identity(1)),
         other => panic!("removed an open Shard's keyspaces: {other:?}"),
     }
     drop(shard);
+    // The refusal marked nothing: the Shard opens again with its document.
+    let shard = m.shard(&engine, Arc::new(RealFs), 1);
+    assert!(shard.get(b"k").unwrap().is_some());
+    drop(shard);
     engine.remove_shard_keyspaces(identity(1)).unwrap();
     engine.remove_shard_keyspaces(identity(1)).unwrap();
+    assert!(matches!(open_error(&m, &engine, 1), LogError::Dropped(id) if id == identity(1)));
     let other = m.shard(&engine, Arc::new(RealFs), 2);
     append(&other, "a", vec![put("k", b"w")]).unwrap();
     drop(other);
+    drop(engine);
+    let engine = m.engine();
+    assert!(matches!(open_error(&m, &engine, 1), LogError::Dropped(_)));
+    engine.remove_shard_keyspaces(identity(1)).unwrap();
+    drop(m.shard(&engine, Arc::new(RealFs), 2));
     drop(engine);
     let db = fjall::Database::builder(m.base.join("directories"))
         .open()
@@ -225,6 +246,39 @@ fn a_closed_shards_keyspaces_are_removed_once_or_twice_and_an_open_ones_are_refu
     for directory in ["ops", "pk", "vis"] {
         assert!(!db.keyspace_exists(&identity(1).keyspace_name(directory)));
         assert!(db.keyspace_exists(&identity(2).keyspace_name(directory)));
+    }
+}
+
+#[test]
+fn an_open_racing_a_removal_either_holds_its_keyspaces_or_is_refused() {
+    let m = multi(small_config());
+    let engine = m.engine();
+    for shard_id in 0..100 {
+        let both = std::sync::Barrier::new(2);
+        let (opened, removed) = std::thread::scope(|scope| {
+            let opener = scope.spawn(|| {
+                both.wait();
+                let shard = (engine.open_shard(
+                    unsynced_fs(),
+                    &m.root(shard_id),
+                    identity(shard_id),
+                    m.clock.clone(),
+                ))
+                .map(|shard| append(&shard, "a", vec![put("k", b"v")]).map(|_| shard));
+                // Held open until the removal has returned.
+                both.wait();
+                shard.map(|appended| appended.is_ok())
+            });
+            both.wait();
+            let removed = engine.remove_shard_keyspaces(identity(shard_id));
+            both.wait();
+            (opener.join().unwrap(), removed)
+        });
+        match (opened, removed) {
+            (Ok(appended), Err(LogError::AlreadyOpen(_))) => assert!(appended),
+            (Err(LogError::Dropped(_)), Ok(())) => {}
+            (opened, removed) => panic!("open {opened:?}, removal {removed:?}"),
+        }
     }
 }
 

@@ -118,6 +118,8 @@ pub(crate) struct EngineInner {
     /// Every Shard's ingest throttle shares its capacity estimate through it (ADR-0007).
     pub backlogged: Arc<super::throttle::Backlogged>,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
+    /// Identities whose keyspaces were removed, keyed by [`dropped_key`]: never opened again.
+    dropped: Keyspace,
     stalled: Mutex<f64>,
     /// Held across a budget rotation: two writers over budget at once would both pick the
     /// largest, and the second, finding it emptied, would flush a small memtable instead.
@@ -147,6 +149,7 @@ impl Engine {
             .manual_journal_persist(true)
             .worker_threads(config.log.op_directory_worker_threads as usize)
             .open()?;
+        let dropped = db.keyspace("dropped", KeyspaceCreateOptions::default)?;
         Ok(Self {
             inner: Arc::new(EngineInner {
                 path: directories.to_owned(),
@@ -176,6 +179,7 @@ impl Engine {
                 config,
                 db,
                 open: Mutex::default(),
+                dropped,
                 stalled: Mutex::new(0.0),
                 rotating: Mutex::default(),
                 frozen_peak: AtomicUsize::new(0),
@@ -198,9 +202,11 @@ impl Engine {
     }
 
     /// Removes a closed Shard's `ops`, `pk` and `vis` keyspaces from the Database, for
-    /// dropping it; its files are the caller's. Keyspaces already gone are skipped, so a drop
-    /// interrupted at any step can call it again. Refused with [`LogError::AlreadyOpen`] while
-    /// the identity is open in this Engine; the caller must not open it meanwhile either.
+    /// dropping it; its files are the caller's. It first marks the identity dropped, durably and
+    /// for good: opening it again, in this Engine or after a restart, fails with
+    /// [`LogError::Dropped`]. Keyspaces already gone are skipped, so a drop interrupted at any
+    /// step can call it again. Refused with [`LogError::AlreadyOpen`] while the identity is open
+    /// in this Engine, and then nothing is marked.
     pub fn remove_shard_keyspaces(&self, identity: ShardIdentity) -> Result<(), LogError> {
         let inner = &self.inner;
         // Held throughout, so a `register` cannot claim the identity between check and removal.
@@ -208,6 +214,12 @@ impl Engine {
         if open.contains_key(&identity) {
             return Err(LogError::AlreadyOpen(identity));
         }
+        inner.dropped.insert(dropped_key(identity), [])?;
+        // The journal is persisted by hand (`manual_journal_persist`): the mark must be on disk
+        // before any keyspace goes, or a crash between could let the identity open empty.
+        inner.db.persist(PersistMode::SyncAll)?;
+        // Flushed to a table, so its memtable does not pin old journals.
+        let _ = inner.dropped.rotate_memtable();
         for directory in ["ops", "pk", "vis"] {
             let name = identity.keyspace_name(directory);
             if inner.db.keyspace_exists(&name) {
@@ -230,6 +242,21 @@ impl Engine {
     pub fn backlog_queued(&self) -> u64 {
         self.inner.backlog.queued()
     }
+}
+
+/// `identity`'s key in the Engine's `dropped` keyspace: 28 bytes, big-endian.
+fn dropped_key(identity: ShardIdentity) -> Vec<u8> {
+    let ShardIdentity {
+        tenant_id,
+        collection_id,
+        shard_id,
+    } = identity;
+    [
+        &tenant_id.to_be_bytes()[..],
+        &collection_id.to_be_bytes(),
+        &shard_id.to_be_bytes(),
+    ]
+    .concat()
 }
 
 /// How often the process's free glibc heap is handed back to the kernel (INVARIANTS P6).
@@ -341,6 +368,15 @@ impl EngineInner {
 
     /// Creates or opens `identity`'s keyspaces and claims them for one Shard.
     pub fn register(self: &Arc<Self>, identity: ShardIdentity) -> Result<Slot, LogError> {
+        // Taken before the keyspaces are opened: `remove_shard_keyspaces` holds it too, so an
+        // open racing a drop either fails or claims the keyspaces before they can be removed.
+        let mut open = self.lock_open();
+        if self.dropped.contains_key(dropped_key(identity))? {
+            return Err(LogError::Dropped(identity));
+        }
+        if open.contains_key(&identity) {
+            return Err(LogError::AlreadyOpen(identity));
+        }
         let ops_memtable = self.config.memory.op_cache_bytes / 2;
         let pk_memtable = self.config.memory.memtable_bytes;
         // Point gets on present keys (rewrites, merges) would otherwise load a table's whole
@@ -363,10 +399,6 @@ impl EngineInner {
                 .db
                 .keyspace(&identity.keyspace_name("vis"), point_gets)?,
         };
-        let mut open = self.lock_open();
-        if open.contains_key(&identity) {
-            return Err(LogError::AlreadyOpen(identity));
-        }
         open.insert(identity, keyspaces.clone());
         Ok(Slot {
             engine: Arc::clone(self),
