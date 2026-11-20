@@ -242,6 +242,8 @@ fn sample_records() -> Vec<(&'static str, LogRecord)> {
                         },
                     ],
                     pks: vec![b"doc-0".to_vec(), Vec::new()],
+                    // Written before the trailing count: an old log's chunk still reads.
+                    live_count: None,
                 }),
             },
         ),

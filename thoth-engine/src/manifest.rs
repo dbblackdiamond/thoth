@@ -166,8 +166,8 @@ pub struct VisibilityState {
 #[serde(from = "(u64, u64, u64)", into = "(u64, u64, u64)")]
 pub struct FinishedJob {
     pub job_id: u64,
-    /// Its `resolved_count`, 0 if it aborted: the matching Puts at or below its cut, those
-    /// already superseded or deleted then included.
+    /// Its `resolved_count`, 0 if it aborted: the documents it deleted, each once, those
+    /// whose Revision live at its cut matched (VG5).
     pub resolved: u64,
     /// `committed_at_ms` of the Batch holding its `DeleteJobDone`: the Shard writer's wall
     /// clock, read from the log, so a replay finds the same value. Not monotonic.
@@ -201,7 +201,7 @@ pub enum DeleteJobState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeleteJobStatus {
     pub state: DeleteJobState,
-    /// Matching Puts resolved ([`FinishedJob::resolved`]): so far while pending, final once
+    /// Documents deleted ([`FinishedJob::resolved`]): so far while pending, final once
     /// completed. `None` when aborted, or completed before manifests kept the count.
     pub resolved: Option<u64>,
     /// Once completed or aborted, unless that was before manifests kept the time.
