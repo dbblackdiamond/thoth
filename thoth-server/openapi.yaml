@@ -120,6 +120,57 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
         '504': { $ref: '#/components/responses/Error' }
+  /v1/tenants/{tenant}/collections/{collection}/documents:
+    parameters:
+      - $ref: '#/components/parameters/tenant'
+      - $ref: '#/components/parameters/collection'
+    post:
+      summary: Store a batch of documents
+      description: >
+        Adds or replaces the documents it lists: at most 10,000 documents and 16 MiB by
+        default. The request becomes one Batch per Shard it touches, each atomic, all under
+        the request's Op id. A request that can be refused from its content alone (an
+        undeclared field, a value that does not fit, a Primary key that comes twice, a limit)
+        appends nothing anywhere. After that the request succeeded only if every Shard's part
+        committed; otherwise the error lists each Shard's outcome, and a retry with the same
+        Op id appends the parts that did not commit.
+      parameters:
+        - $ref: '#/components/parameters/opId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [documents]
+              additionalProperties: false
+              properties:
+                documents:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/BatchDocument'
+      responses:
+        '200':
+          description: Every part committed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [shards]
+                additionalProperties: false
+                properties:
+                  shards:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ShardCommitted'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Backpressure' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
   /v1/tenants/{tenant}/collections/{collection}/documents/{pk}:
     parameters:
       - $ref: '#/components/parameters/tenant'
@@ -155,6 +206,7 @@ paths:
         '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Backpressure' }
         '503': { $ref: '#/components/responses/Error' }
         '504': { $ref: '#/components/responses/Error' }
     get:
@@ -197,6 +249,7 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Backpressure' }
         '503': { $ref: '#/components/responses/Error' }
         '504': { $ref: '#/components/responses/Error' }
 components:
@@ -237,6 +290,23 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    Backpressure:
+      description: >
+        `backpressure`: the write waited on the Ingest throttle or an ingest budget for the
+        whole ingest wait (1 s by default). The refused put, delete or Shard's part of a
+        batch appended nothing. `overloaded`: the Server's budget of request bytes is held by
+        other requests. Retry after the `Retry-After` delay, with the same Op id.
+      headers:
+        Retry-After:
+          description: >
+            Seconds to wait before a retry: the Ingest throttle's estimate when it held the
+            write, otherwise 1.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
   schemas:
     Error:
       type: object
@@ -244,29 +314,86 @@ components:
       additionalProperties: false
       properties:
         error:
+          $ref: '#/components/schemas/ErrorDetail'
+        shards:
+          type: array
+          description: >
+            Only for a batch of which a Shard's part failed: each Shard's outcome. `error` is
+            then the gravest of the parts' errors.
+          items:
+            $ref: '#/components/schemas/ShardOutcome'
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          enum:
+            - invalid_request     # 400
+            - refused             # 400: what the engine refuses in a Batch
+            - unauthenticated     # 401: no key, or not a configured one
+            - forbidden           # 403: a document-and-search key on a management call
+            - not_found           # 404
+            - op_id_conflict      # 409: the Op id was used for other content
+            - collection_exists   # 409
+            - collection_limit    # 409
+            - field_dropped       # 409: a dropped field's name declared again
+            - vector_fixed        # 409: a vector definition added, changed or removed
+            - too_large           # 413
+            - backpressure        # 429
+            - overloaded          # 429
+            - shard_unavailable   # 503
+            - deadline            # 504: a write's outcome is unknown
+            - internal            # 500
+        message:
+          type: string
+    ShardCommitted:
+      type: object
+      description: >
+        A Shard's part of a batch, committed: the Seqs of its Batch, from its BatchStart to
+        its BatchCommit. Its documents have the Seqs between, in the request's order.
+      required: [shard, first_seq, last_seq, documents]
+      additionalProperties: false
+      properties:
+        shard:
+          type: integer
+        first_seq:
+          type: integer
+        last_seq:
+          type: integer
+        documents:
+          type: integer
+    ShardOutcome:
+      type: object
+      description: A Shard's part of a batch, committed (`first_seq`, `last_seq`) or failed (`error`).
+      required: [shard, documents]
+      additionalProperties: false
+      properties:
+        shard:
+          type: integer
+        documents:
+          type: integer
+        first_seq:
+          type: integer
+        last_seq:
+          type: integer
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
+    BatchDocument:
+      type: object
+      description: A document of a batch, as `DocumentIn`, with its Primary key.
+      required: [pk]
+      additionalProperties: false
+      properties:
+        pk:
+          type: string
+        fields:
           type: object
-          required: [code, message]
-          additionalProperties: false
-          properties:
-            code:
-              type: string
-              enum:
-                - invalid_request     # 400
-                - refused             # 400: the engine refused the Batch
-                - unauthenticated     # 401: no key, or not a configured one
-                - forbidden           # 403: a document-and-search key on a management call
-                - not_found           # 404
-                - op_id_conflict      # 409: the Op id was used for other content
-                - collection_exists   # 409
-                - collection_limit    # 409
-                - field_dropped       # 409: a dropped field's name declared again
-                - vector_fixed        # 409: a vector definition added, changed or removed
-                - too_large           # 413
-                - shard_unavailable   # 503
-                - deadline            # 504: a write's outcome is unknown
-                - internal            # 500
-            message:
-              type: string
+          additionalProperties: {}
+        vectors:
+          type: object
+          additionalProperties: {}
     CollectionDecl:
       type: object
       required: [name]

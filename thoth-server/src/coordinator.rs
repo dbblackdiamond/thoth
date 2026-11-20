@@ -5,7 +5,7 @@ use crate::catalog::{
     shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Collection, CollectionState,
     FieldDecl,
 };
-use crate::codec::{Codec, Document, DocumentIn};
+use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
@@ -15,10 +15,13 @@ use std::sync::{Arc, Mutex};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
-use thoth_engine::log::{Engine, LogError, ShardIdentity};
-use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES, MAX_VECTOR_DIMS};
+use thoth_engine::log::{Ack, Engine, LogError, ShardIdentity, RESERVED_OP_ID_PREFIX};
+use thoth_format::limits::{
+    MAX_ACTIVE_FIELDS, MAX_BATCH_BYTES, MAX_FIELD_NAME_BYTES, MAX_OP_ID_BYTES, MAX_VECTOR_DIMS,
+};
 use thoth_format::RecordBody;
 use tokio::sync::watch;
+use tracing::Instrument;
 use uuid::Uuid;
 
 mod alter;
@@ -69,6 +72,29 @@ pub struct FieldInfo {
 pub struct Written {
     pub shard: u32,
     pub seq: u64,
+}
+
+/// One Shard's part of a batch: how many documents it holds and what its Batch came to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShardPart {
+    pub shard: u32,
+    pub documents: usize,
+    pub outcome: Result<Ack, ApiError>,
+}
+
+/// The Op id of a write: the client's, or a new one, with which a retry is a new Batch. One
+/// the engine would refuse is refused here, before any Shard is touched.
+fn client_op_id(op_id: Option<Vec<u8>>) -> Result<Vec<u8>, ApiError> {
+    let Some(op_id) = op_id else {
+        return Ok(Uuid::now_v7().as_bytes().to_vec());
+    };
+    if op_id.is_empty() || op_id.len() > MAX_OP_ID_BYTES || op_id.starts_with(RESERVED_OP_ID_PREFIX)
+    {
+        return Err(ApiError::Refused(format!(
+            "an Op id is 1 to {MAX_OP_ID_BYTES} bytes and does not start with the engine's prefix"
+        )));
+    }
+    Ok(op_id)
 }
 
 /// A Shard that is not open, and why.
@@ -122,6 +148,12 @@ pub enum ApiError {
     OpIdConflict,
     #[error("{0}")]
     TooLarge(String),
+    /// A write waited on the Ingest throttle or an ingest budget for the whole ingest wait.
+    /// Nothing was appended.
+    #[error("ingest is held back; retry in {retry_after_secs} s with the same Op id")]
+    Backpressure { retry_after_secs: u64 },
+    #[error("the Server holds its budget of request bytes; retry shortly")]
+    Overloaded,
     #[error("a Shard is not open or has failed")]
     ShardUnavailable,
     /// A Shard failed at run time; the cause is logged, not sent.
@@ -563,9 +595,8 @@ impl Coordinator {
         let at = collection.shard_of(pk.as_bytes());
         let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
         let mutation = mutation(&host.codec)?;
-        // Without an Op id from the client a retry is a new Batch.
-        let op_id = op_id.unwrap_or_else(|| Uuid::now_v7().as_bytes().to_vec());
-        let ack = shard_ops::append(shard, op_id, vec![mutation])
+        let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
+        let ack = shard_ops::append(shard, op_id, vec![mutation], wait)
             .await
             .map_err(|e| self.failed(collection, at, e))?;
         Ok(Written {
@@ -592,9 +623,70 @@ impl Coordinator {
         at: (&str, &str, &str),
         op_id: Option<Vec<u8>>,
     ) -> Result<Written, ApiError> {
-        let pk = at.2.as_bytes().to_vec();
-        self.write(at, op_id, |_| Ok(RecordBody::DeleteById { pk }))
-            .await
+        let delete = |_: &Codec| {
+            check_pk(at.2)?;
+            let pk = at.2.as_bytes().to_vec();
+            Ok(RecordBody::DeleteById { pk })
+        };
+        self.write(at, op_id, delete).await
+    }
+
+    /// Stores the documents of a batch request's JSON `body`
+    /// (`{"documents": [{"pk", "fields", "vectors"}]}`): one Batch per Shard the request
+    /// touches, each atomic, all under the request's Op id. Everything that can be refused
+    /// from the request alone is refused here, before any Shard is touched. After that the
+    /// answer is each part's outcome, in Shard order: the request succeeded only if every
+    /// part committed, and a retry with the same Op id appends the parts that did not.
+    ///
+    /// shortcut: the body is decoded on the caller's worker thread, tens of milliseconds at
+    /// 16 MiB; move it under `spawn_blocking` if ingest measurements show it starves others.
+    pub async fn put_documents(
+        &self,
+        (tenant, collection): (&str, &str),
+        op_id: Option<Vec<u8>>,
+        body: &[u8],
+    ) -> Result<Vec<ShardPart>, ApiError> {
+        let catalog = self.catalog.snapshot();
+        let (collection, host) = self.hosted(&catalog, tenant, collection)?;
+        if host.shards.len() < collection.shards.len() {
+            return Err(ApiError::ShardUnavailable);
+        }
+        let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
+        let puts = host.codec.batch(body, self.server.max_batch_documents)?;
+        // Split by Shard, keeping the request's order within each.
+        let mut parts = vec![(0, Vec::new()); collection.shards.len()];
+        for put in puts {
+            let (bytes, part) = &mut parts[collection.shard_of(&put.pk)];
+            *bytes += put.record_bytes();
+            part.push(RecordBody::Put(put));
+        }
+        if let Some((bytes, _)) = parts.iter().find(|(bytes, _)| *bytes > MAX_BATCH_BYTES) {
+            return Err(ApiError::TooLarge(format!(
+                "{bytes} encoded bytes for one Shard, over the limit of {MAX_BATCH_BYTES}"
+            )));
+        }
+        // The parts are appended together; one that is with its writer commits even if the
+        // client has gone.
+        let appends: Vec<_> = (parts.into_iter().enumerate())
+            .filter(|(_, (_, part))| !part.is_empty())
+            .map(|(at, (_, part))| {
+                let (host, op_id, documents) = (Arc::clone(&host), op_id.clone(), part.len());
+                let append =
+                    async move { shard_ops::append(&host.shards[at], op_id, part, wait).await };
+                (at, documents, tokio::spawn(append.in_current_span()))
+            })
+            .collect();
+        let mut outcomes = Vec::with_capacity(appends.len());
+        for (at, documents, append) in appends {
+            let outcome = append.await;
+            let outcome = outcome.unwrap_or_else(|e| Err(ApiError::Internal(e.to_string())));
+            outcomes.push(ShardPart {
+                shard: collection.shards[at].shard_id,
+                documents,
+                outcome: outcome.map_err(|e| self.failed(collection, at, e)),
+            });
+        }
+        Ok(outcomes)
     }
 
     /// The Current revision of `pk`, with its vectors when asked. Reflects every acknowledged

@@ -2,54 +2,9 @@
 //! Engine.
 mod common;
 use axum::http::StatusCode;
-use axum::Router;
 use common::*;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use thoth_engine::fs::RealFs;
-use thoth_server::config::Config;
-use thoth_server::coordinator::Coordinator;
-use thoth_server::http;
-
-const COLLECTIONS: &str = "/v1/tenants/default/collections";
-
-fn open(config: &Config) -> (Arc<Coordinator>, Router) {
-    let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), config).unwrap());
-    let router = http::router(Arc::clone(&coordinator));
-    (coordinator, router)
-}
-
-/// The path of the document `pk` (already percent-encoded) of `articles`.
-fn document(pk: &str) -> String {
-    format!("{COLLECTIONS}/articles/documents/{pk}")
-}
-
-/// A document of `articles` (`common::articles`), different for each `i`. Its vector's values
-/// are 16-bit floats, so they read back as sent.
-fn article(i: u64) -> Value {
-    json!({
-        "fields": {
-            "title": format!("Disk-first search {i}"),
-            "body": ["one paragraph", "another"],
-            "lang": ["en", "fr"],
-            "year": 2000 + i,
-            "author": { "name": "A. Writer", "born": 1970.5, "tags": [i, null, true] }
-        },
-        "vectors": { "embedding": [0.5, -1.0, 0.25, 2.0, 0.0, 1.5, -0.125, i as f64] }
-    })
-}
-
-async fn ok(router: &Router, method: &str, path: &str, body: &Value) -> Value {
-    let body = if body.is_null() {
-        String::new()
-    } else {
-        body.to_string()
-    };
-    let (status, answer) = call(router, method, path, &body).await;
-    assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
-    answer
-}
 
 fn put_get_and_delete(shards: u32) {
     let dir = tempfile::tempdir().unwrap();

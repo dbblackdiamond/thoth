@@ -15,6 +15,10 @@
 //!   management_key_file: /etc/thoth/management.keys
 //!   document_key_file: /etc/thoth/document.keys
 //!   request_deadline: 30s
+//!   max_batch_bytes: 16777216
+//!   max_batch_documents: 10000
+//!   ingest_wait: 1s
+//!   request_bytes: 268435456
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -22,6 +26,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 use thoth_engine::config::{ConfigError, EngineConfig};
+use thoth_format::limits::MAX_BATCH_RECORDS;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -53,6 +58,16 @@ pub struct ServerConfig {
     /// A call still running past it is answered 504; a write's outcome is then unknown.
     #[serde(with = "humantime_serde")]
     pub request_deadline: Duration,
+    /// The largest body of a batch request, and the most documents it may hold.
+    pub max_batch_bytes: usize,
+    pub max_batch_documents: usize,
+    /// How long a write may wait on the Ingest throttle and the ingest budgets before it is
+    /// refused with 429. Zero refuses it the moment one of them holds it.
+    #[serde(with = "humantime_serde")]
+    pub ingest_wait: Duration,
+    /// The budget for the bodies of document writes being read, encoded and appended. Beside
+    /// the engine's `memory.engine_budget_bytes`, not inside it.
+    pub request_bytes: usize,
 }
 
 /// The one Tenant v1 serves.
@@ -76,6 +91,10 @@ impl Default for ServerConfig {
             management_key_file: PathBuf::new(),
             document_key_file: PathBuf::new(),
             request_deadline: Duration::from_secs(30),
+            max_batch_bytes: 16 << 20,
+            max_batch_documents: MAX_BATCH_RECORDS,
+            ingest_wait: Duration::from_secs(1),
+            request_bytes: 256 << 20,
         }
     }
 }
@@ -132,6 +151,19 @@ impl Config {
                 "must be greater than zero",
             ));
         }
+        // The engine's own limit is the ceiling: one Shard may get the whole batch.
+        if s.max_batch_documents > MAX_BATCH_RECORDS {
+            return Err(invalid(
+                "server.max_batch_documents",
+                "must be at most 10000, the engine's limit of a Batch",
+            ));
+        }
+        if s.request_bytes < s.max_document_bytes.max(s.max_batch_bytes) {
+            return Err(invalid(
+                "server.request_bytes",
+                "must hold the largest request: max_document_bytes and max_batch_bytes",
+            ));
+        }
         Ok(())
     }
 }
@@ -156,6 +188,10 @@ mod tests {
         assert_eq!(c.server.max_shards_per_collection, 1);
         assert_eq!(c.server.max_document_bytes, 16 << 20);
         assert_eq!(c.server.request_deadline, Duration::from_secs(30));
+        assert_eq!(c.server.max_batch_bytes, 16 << 20);
+        assert_eq!(c.server.max_batch_documents, 10_000);
+        assert_eq!(c.server.ingest_wait, Duration::from_secs(1));
+        assert_eq!(c.server.request_bytes, 256 << 20);
         assert_eq!(c.engine, EngineConfig::default());
     }
 
@@ -180,6 +216,9 @@ mod tests {
             "server:\n  data_dir: d\n  tenant: { name: Acme }\n",
             "server:\n  data_dir: d\n  max_shards_per_collection: 0\n",
             "server:\n  data_dir: d\n  request_deadline: 0s\n",
+            "server:\n  data_dir: d\n  max_batch_documents: 10001\n",
+            "server:\n  data_dir: d\n  request_bytes: 1024\n",
+            "server:\n  data_dir: d\n  ingest_wait: 1\n", // a duration needs its unit
         ] {
             assert!(Config::from_yaml(&format!("{bad}{KEYS}")).is_err(), "{bad}");
         }
@@ -191,5 +230,10 @@ mod tests {
             );
             assert!(Config::from_yaml(&yaml).is_err(), "{key_file} is required");
         }
+        let c = Config::from_yaml(&format!(
+            "server:\n  data_dir: d\n  ingest_wait: 0s\n{KEYS}"
+        ))
+        .unwrap();
+        assert_eq!(c.server.ingest_wait, Duration::ZERO);
     }
 }

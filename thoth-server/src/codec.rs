@@ -8,9 +8,11 @@
 use crate::catalog::FieldDecl;
 use crate::coordinator::ApiError;
 use ciborium::Value;
+use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use thoth_engine::log::Revision;
+use thoth_format::limits::{MAX_PK_BYTES, MAX_RECORD_BYTES, MAX_VECTOR_FIELDS_PER_RECORD};
 use thoth_format::{decode_payload, encode_payload, InlineVector, PayloadEncoding, Put};
 
 /// A document as a client writes it. Its Primary key travels beside it.
@@ -131,6 +133,107 @@ fn base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Refuses a Primary key the engine would refuse.
+pub fn check_pk(pk: &str) -> Result<(), ApiError> {
+    if pk.len() > MAX_PK_BYTES {
+        return Err(ApiError::Refused(format!(
+            "a Primary key of {} bytes is over the limit of {MAX_PK_BYTES}",
+            pk.len()
+        )));
+    }
+    Ok(())
+}
+
+/// One document of a batch request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchDocument {
+    pk: String,
+    #[serde(default)]
+    fields: BTreeMap<String, Value>,
+    #[serde(default)]
+    vectors: BTreeMap<String, Option<VectorIn>>,
+}
+
+/// A batch request being decoded: visits the body, then its `documents` array.
+struct Batch<'a> {
+    codec: &'a Codec,
+    max_documents: usize,
+    puts: Vec<Put>,
+    keys: HashSet<Vec<u8>>,
+    /// Why the request is refused, when it is not for its JSON.
+    refused: Option<ApiError>,
+}
+
+impl Batch<'_> {
+    fn add(&mut self, document: BatchDocument) -> Result<(), ApiError> {
+        if self.puts.len() == self.max_documents {
+            let why = format!("more than {} documents in one request", self.max_documents);
+            return Err(ApiError::TooLarge(why));
+        }
+        let BatchDocument {
+            pk,
+            fields,
+            vectors,
+        } = document;
+        let at = |why: String| format!("document `{pk}`: {why}");
+        let put = (self.codec.put(&pk, DocumentIn { fields, vectors })).map_err(|e| match e {
+            ApiError::InvalidRequest(why) => ApiError::InvalidRequest(at(why)),
+            ApiError::Refused(why) => ApiError::Refused(at(why)),
+            other => other,
+        })?;
+        if !self.keys.insert(put.pk.clone()) {
+            return refuse(format!("Primary key `{pk}` comes twice in one request"));
+        }
+        self.puts.push(put);
+        Ok(())
+    }
+}
+
+impl<'de> Visitor<'de> for &mut Batch<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an object with a `documents` array")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut body: A) -> Result<(), A::Error> {
+        let mut seen = false;
+        while let Some(member) = body.next_key::<String>()? {
+            if member != "documents" || seen {
+                let why = format!("member `{member}`: only `documents` is known, once");
+                return Err(A::Error::custom(why));
+            }
+            seen = true;
+            body.next_value_seed(&mut *self)?;
+        }
+        match seen {
+            true => Ok(()),
+            false => Err(A::Error::missing_field("documents")),
+        }
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut documents: A) -> Result<(), A::Error> {
+        while let Some(document) = documents.next_element()? {
+            if let Err(refused) = self.add(document) {
+                let why = A::Error::custom(&refused);
+                self.refused = Some(refused);
+                return Err(why);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &mut Batch<'_> {
+    type Value = ();
+
+    /// The `documents` member.
+    fn deserialize<D: serde::Deserializer<'de>>(self, documents: D) -> Result<(), D::Error> {
+        documents.deserialize_seq(self)
+    }
+}
+
 impl Codec {
     /// `ids` are the field dictionary's ids of `fields`, in the map's order.
     pub fn new(fields: &BTreeMap<String, FieldDecl>, ids: &[u16]) -> Self {
@@ -209,12 +312,51 @@ impl Codec {
             }
             vectors.push(vector);
         }
-        Ok(Put {
+        check_pk(pk)?;
+        let put = Put {
             pk: pk.as_bytes().to_vec(),
             vectors,
             payload_encoding: PayloadEncoding::Cbor,
             payload: encode_payload(&payload),
-        })
+        };
+        // What the engine would refuse, refused here: a batch must fail before any Shard is
+        // touched, not on the one Shard that gets this document.
+        if put.vectors.len() > MAX_VECTOR_FIELDS_PER_RECORD {
+            return Err(ApiError::Refused(format!(
+                "{} vectors in one document, over the limit of {MAX_VECTOR_FIELDS_PER_RECORD}",
+                put.vectors.len()
+            )));
+        }
+        if put.record_bytes() > MAX_RECORD_BYTES {
+            return Err(ApiError::Refused(format!(
+                "a document of {} encoded bytes is over the limit of {MAX_RECORD_BYTES}",
+                put.record_bytes()
+            )));
+        }
+        Ok(put)
+    }
+
+    /// The `Put`s of a batch request's body, `{"documents": [{"pk", "fields", "vectors"}]}`,
+    /// in the request's order. The array is decoded one element at a time and each document is
+    /// encoded as it is read, so no tree of the whole request is built. Refused as a whole: on
+    /// a document that [`Codec::put`] refuses, a Primary key that comes twice, or more than
+    /// `max_documents` documents.
+    pub fn batch(&self, body: &[u8], max_documents: usize) -> Result<Vec<Put>, ApiError> {
+        let mut batch = Batch {
+            codec: self,
+            max_documents,
+            puts: Vec::new(),
+            keys: HashSet::new(),
+            refused: None,
+        };
+        let mut json = serde_json::Deserializer::from_slice(body);
+        let read =
+            serde::Deserializer::deserialize_map(&mut json, &mut batch).and_then(|()| json.end());
+        match (batch.refused, read) {
+            (Some(refused), _) => Err(refused),
+            (None, Err(e)) => refuse(e.to_string()),
+            (None, Ok(())) => Ok(batch.puts),
+        }
     }
 
     /// The document of `revision`, without the fields the Collection no longer declares.
@@ -570,6 +712,90 @@ mod tests {
             let array = put(json!({ "vectors": { "embedding": vector } })).unwrap();
             let encoded = put(json!({ "vectors": { "embedding": base64_of(&bytes) } })).unwrap();
             prop_assert_eq!(array, encoded);
+        }
+    }
+
+    #[test]
+    fn a_batch_is_the_puts_of_its_documents_in_the_requests_order() {
+        let documents = [
+            json!({ "pk": "b", "fields": { "stored": [1, 2.5, null] }, "vectors": { "embedding": [1, 2, 3, 4] } }),
+            json!({ "pk": "a", "fields": { "text": "x", "filter": 7 } }),
+            json!({ "pk": "c" }),
+        ];
+        let body = json!({ "documents": documents }).to_string();
+        let puts = codec().batch(body.as_bytes(), 3).unwrap();
+        let alone: Vec<Put> = (documents.iter().cloned())
+            .map(|mut document| {
+                let pk = document["pk"].as_str().unwrap().to_owned();
+                document.as_object_mut().unwrap().remove("pk");
+                codec()
+                    .put(&pk, serde_json::from_value(document).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(puts, alone);
+        assert_eq!(codec().batch(br#"{"documents":[]}"#, 0).unwrap(), []);
+    }
+
+    #[test]
+    fn a_batch_is_refused_as_a_whole() {
+        let refused =
+            |body: serde_json::Value, max| codec().batch(body.to_string().as_bytes(), max);
+        let good = json!({ "pk": "a", "fields": { "stored": 1 } });
+        for (body, why) in [
+            (
+                json!({ "documents": [good, { "pk": "b", "fields": { "nope": 1 } }] }),
+                "document `b`: field `nope`",
+            ),
+            (
+                json!({ "documents": [good, { "pk": "b", "fields": { "text": 1 } }] }),
+                "document `b`: field `text`",
+            ),
+            (
+                json!({ "documents": [good, { "pk": "b" }, { "pk": "a" }] }),
+                "Primary key `a` comes twice",
+            ),
+            (
+                json!({ "documents": [good, { "fields": {} }] }),
+                "missing field `pk`",
+            ),
+            (
+                json!({ "documents": [good, { "pk": "b", "more": 1 }] }),
+                "unknown field `more`",
+            ),
+            (
+                json!({ "documents": [good], "deletes": [] }),
+                "member `deletes`",
+            ),
+            (json!({ "documents": { "a": good } }), "invalid type"),
+            (json!({}), "missing field `documents`"),
+            (json!([good]), "invalid type"),
+        ] {
+            match refused(body.clone(), 10) {
+                Err(ApiError::InvalidRequest(message)) => {
+                    assert!(message.contains(why), "{body}: {message}")
+                }
+                other => panic!("{body}: {other:?}"),
+            }
+        }
+        let long = json!({ "documents": [good, { "pk": "k".repeat(513) }] });
+        assert!(matches!(refused(long, 10), Err(ApiError::Refused(_))));
+        // The limit is on the documents read so far: the rest is not decoded.
+        let three = json!({ "documents": [good, { "pk": "b" }, { "pk": "c" }] });
+        assert!(matches!(
+            refused(three.clone(), 2),
+            Err(ApiError::TooLarge(_))
+        ));
+        assert_eq!(refused(three, 3).unwrap().len(), 3);
+        for body in [
+            r#"{"documents":[]} {}"#,
+            r#"{"documents":[],"documents":[]}"#,
+        ] {
+            let refused = codec().batch(body.as_bytes(), 10);
+            assert!(
+                matches!(refused, Err(ApiError::InvalidRequest(_))),
+                "{body}: {refused:?}"
+            );
         }
     }
 }
