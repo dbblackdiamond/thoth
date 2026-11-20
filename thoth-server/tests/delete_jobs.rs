@@ -319,3 +319,76 @@ fn past_the_pending_job_cap_a_new_job_is_refused() {
         assert_eq!(submit(&router, "POST", &jobs(), "fr", &fr).await, job);
     });
 }
+
+/// Submits `filter` with `config`'s visibility worker stopped, so no worker consumes it, closes
+/// the Server, and reopens it with `reopened`. Returns the router and the job id.
+fn submit_then_restart(
+    dir: &std::path::Path,
+    filter: &str,
+    reopened: Config,
+) -> (Arc<Coordinator>, Router, String) {
+    let mut stopped = config(dir);
+    stopped.engine.visibility.interval = Duration::ZERO;
+    stopped.engine.text_index.max_filter_depth = reopened.engine.text_index.max_filter_depth.max(8);
+    let job = {
+        let (_coordinator, router) = open(&stopped);
+        runtime().block_on(async {
+            let decl = json!({
+                "name": "articles",
+                "shards": 2,
+                "fields": { "lang": { "filter": true }, "year": { "filter": true } }
+            });
+            let (status, _) = call(&router, "POST", COLLECTIONS, &decl.to_string()).await;
+            assert_eq!(status, StatusCode::CREATED);
+            for i in 0..6 {
+                put(&router, i, ["en", "fr"][i as usize % 2]).await;
+            }
+            let body = format!(r#"{{"filter":{filter}}}"#);
+            submit(&router, "POST", &jobs(), "across-a-restart", &body).await
+        })
+    };
+    let (coordinator, router) = open(&reopened);
+    (coordinator, router, job)
+}
+
+#[test]
+fn a_job_pending_at_a_restart_runs_after_it_and_keeps_its_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let fr = r#"{"eq":{"field":"lang","value":"fr"}}"#;
+    let (_coordinator, router, job) = submit_then_restart(dir.path(), fr, config(dir.path()));
+    runtime().block_on(async {
+        let done = finished(&router, &job).await;
+        assert_eq!(
+            (&done["state"], &done["resolved"]),
+            (&json!("completed"), &json!(3))
+        );
+        assert!(done["finished_at"].is_string(), "{done}");
+        for i in 0..6 {
+            assert_eq!(exists(&router, i).await, i % 2 == 0, "doc-{i}");
+        }
+        let (_, list) = call(&router, "GET", &jobs(), "").await;
+        assert_eq!(list["jobs"][0]["job_id"], json!(job), "{list}");
+    });
+}
+
+/// A job whose filter the Shards can no longer decode, here under a lower depth limit after a
+/// restart, aborts on every Shard: it deletes nothing and reports no count.
+#[test]
+fn a_job_the_shards_cannot_decode_aborts_and_deletes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = r#"{"not":{"not":{"not":{"not":{"eq":{"field":"lang","value":"fr"}}}}}}"#;
+    let mut lower = config(dir.path());
+    lower.engine.text_index.max_filter_depth = 2;
+    let (_coordinator, router, job) = submit_then_restart(dir.path(), deep, lower);
+    runtime().block_on(async {
+        let done = finished(&router, &job).await;
+        assert_eq!(done["state"], "aborted", "{done}");
+        assert!(done.get("resolved").is_none(), "{done}");
+        assert!(done["finished_at"].is_string(), "{done}");
+        for i in 0..6 {
+            assert!(exists(&router, i).await, "doc-{i}");
+        }
+        let (_, list) = call(&router, "GET", &jobs(), "").await;
+        assert_eq!(list["jobs"][0]["state"], "aborted", "{list}");
+    });
+}
