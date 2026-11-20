@@ -3027,6 +3027,92 @@ fn a_slow_rowset_open_does_not_block_a_search_over_open_segments() {
     });
 }
 
+/// Segments of 20, 60 and 120 documents (pk-0 ..), indexed; the `Seq`s of each.
+fn random_corpus() -> (Harness, Shard, Searcher, Vec<std::ops::RangeInclusive<u64>>) {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let mut d = deriver_for(&h, &shard, &s);
+    let (mut next, mut ranges) = (0, Vec::new());
+    for size in [20, 60, 120] {
+        let batch: Vec<RecordBody> = (next..next + size)
+            .map(|i| put_doc(&format!("pk-{i}"), &body("fox")))
+            .collect();
+        let ack = append(&shard, &format!("op-{next}"), batch).unwrap();
+        ranges.push(ack.first_seq + 1..=ack.first_seq + size);
+        next += size;
+        seal_now(&h, &shard);
+        derive_all(&mut d, &shard);
+    }
+    assert_eq!(shard.search_view().manifest().segments.len(), 3);
+    (h, shard, s, ranges)
+}
+
+/// A random set's keys, checked live, unscored, without a repeat and as many as asked or live.
+fn random_set(s: &Searcher, shard: &Shard, seed: u64, k: usize) -> Vec<DocKey> {
+    let r = s
+        .search_random(&shard.search_view_latest(), seed, k)
+        .unwrap();
+    let live = filter_reference(shard, None);
+    let got = keys(&r.hits);
+    let unscored = thoth_engine::search::ScoreKind::Unscored;
+    assert!(r.hits.iter().all(|h| h.score == 0.0 && h.kind == unscored));
+    assert!(got.iter().all(|k| live.contains(k)), "{got:?}");
+    let distinct: std::collections::BTreeSet<_> = got.iter().collect();
+    assert_eq!(distinct.len(), got.len(), "a repeat in {got:?}");
+    assert_eq!(got.len(), k.min(live.len()));
+    got
+}
+
+/// thoth-ng-mzk2.10: the empty search's random set.
+#[test]
+fn random_sets_are_live_distinct_seeded_and_spread_by_segment_size() {
+    let (_h, shard, s, ranges) = random_corpus();
+    let a = random_set(&s, &shard, 1, 30);
+    let b = random_set(&s, &shard, 2, 30);
+    let set = |v: &[DocKey]| v.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    assert_ne!(set(&a), set(&b));
+    assert_eq!(random_set(&s, &shard, 1, 30), a, "one seed, one sequence");
+    assert_eq!(random_set(&s, &shard, 1, 10), a[..10], "a prefix of it");
+    let mut all = random_set(&s, &shard, 3, 1000);
+    all.sort();
+    assert_eq!(all, filter_reference(&shard, None));
+    // Each Segment's share of the draws follows its rows: 10%, 30%, 60%.
+    let mut per = [0usize; 3];
+    for seed in 0..200 {
+        for k in random_set(&s, &shard, seed, 10) {
+            per[ranges.iter().position(|r| r.contains(&k.put_seq)).unwrap()] += 1;
+        }
+    }
+    for (got, want) in per.iter().zip([0.1, 0.3, 0.6]) {
+        let share = *got as f64 / 2000.0;
+        assert!((share - want).abs() < 0.05, "{per:?}");
+    }
+}
+
+#[test]
+fn random_sets_over_mostly_dead_rows_return_live_ones_only() {
+    let (_h, shard, s, _) = random_corpus();
+    // 190 of 200 dead: a small top_k's draws often find none and the scan finds the rest.
+    let kills: Vec<RecordBody> = (10..200).map(|i| delete(&format!("pk-{i}"))).collect();
+    append(&shard, "kills", kills).unwrap();
+    assert_eq!(filter_reference(&shard, None).len(), 10);
+    for seed in 0..20 {
+        for k in [1, 2, 5, 50] {
+            random_set(&s, &shard, seed, k);
+        }
+    }
+    // Once the visibility generation excludes them, the plain view agrees.
+    settle(&shard);
+    let r = s.search_random(&shard.search_view(), 7, 50).unwrap();
+    assert_eq!(r.hits.len(), 10);
+    // A document past the Segments is not searched, as for any search.
+    append(&shard, "tail", vec![put_doc("pk-new", &body("fox"))]).unwrap();
+    let r = s.search_random(&shard.search_view_latest(), 7, 50).unwrap();
+    assert_eq!(r.hits.len(), 10);
+    assert!(r.freshness.indexed_seq < r.freshness.committed_seq);
+}
+
 /// Text clause CPU per search over large Segments that the clause splits into several ordinal
 /// ranges (thoth-ng-o1qu.5). `cargo test --release -p thoth-engine --test search -- --ignored
 /// --nocapture text_clause_cpu_bench`; `BENCH_DOCS` (400,000) documents in two Segments,

@@ -16,7 +16,7 @@ use crate::vector::VectorWork;
 use roaring::RoaringBitmap;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -95,10 +95,11 @@ impl Searcher {
         query: &Query,
         prune: bool,
         partial: bool,
+        seed: Option<u64>,
     ) -> Result<Results, SearchError> {
         let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
         let _turn = view.turn();
-        let c = self.clauses(view, query, prune, partial, started)?;
+        let c = self.clauses(view, query, prune, partial, seed, started)?;
         let mut hits: Vec<Hit> = match (&c.text, &c.vector) {
             (_, Some(vector)) => {
                 // Each clause ranked its own window through the same view; RRF fuses them.
@@ -155,18 +156,21 @@ impl Searcher {
     ) -> Result<ClauseLists, SearchError> {
         let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
         let _turn = view.turn();
-        let mut c = self.clauses(view, query, true, false, started)?;
+        let mut c = self.clauses(view, query, true, false, None, started)?;
         finish(&mut c.timings, started, excluding);
         Ok(c)
     }
 
-    /// Each clause's window through `view`, before fusion, under the caller's turn.
+    /// Each clause's window through `view`, before fusion, under the caller's turn. Without a
+    /// ranked clause, `seed` draws a random set of live documents instead of the filter's
+    /// first matches.
     fn clauses(
         &self,
         view: &SearchView,
         query: &Query,
         prune: bool,
         partial: bool,
+        seed: Option<u64>,
         started: Instant,
     ) -> Result<ClauseLists, SearchError> {
         let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
@@ -240,9 +244,14 @@ impl Searcher {
         };
         let (texts, found) = match (&query.text, &query.vector) {
             (None, None) => {
-                let mut top = TopK::new(window);
-                filter_only(view, &segments, filters, &mut top)?;
-                lists.unscored = Some(top.into_hits().into_iter().map(|h| h.doc_key).collect());
+                lists.unscored = Some(match seed {
+                    Some(seed) => random_live(view, &segments, seed, window)?,
+                    None => {
+                        let mut top = TopK::new(window);
+                        filter_only(view, &segments, filters, &mut top)?;
+                        top.into_hits().into_iter().map(|h| h.doc_key).collect()
+                    }
+                });
                 return Ok(lists);
             }
             (Some(t), None) => (Some(text(t)), None),
@@ -1072,6 +1081,64 @@ fn filter_only(
         }
     }
     Ok(())
+}
+
+/// Draws per document asked that [`random_live`] makes before it scans instead.
+const RANDOM_DRAWS_PER_HIT: u64 = 16;
+
+/// Up to `k` live documents of `segments` in a random order from `seed`: their rows drawn
+/// without replacement (a lazy Fisher-Yates shuffle of all rows), each row equally likely, so
+/// each Segment in proportion to its rows and every live document alike. A dead row is drawn
+/// and skipped. After `RANDOM_DRAWS_PER_HIT` × `k` draws (a live share under about 1/16), the
+/// rows not drawn are scanned in order from a seeded one, as [`filter_only`] scans: so the
+/// cost is at most that many random reads, then at worst one pass over the rest, and a Shard
+/// of mostly dead rows still returns its live ones, though no longer uniformly. The same seed
+/// over the same Segments and view gives the same sequence.
+fn random_live(
+    view: &SearchView,
+    segments: &[SegmentCtx<'_>],
+    seed: u64,
+    k: usize,
+) -> Result<Vec<DocKey>, SearchError> {
+    let ends: Vec<u64> = segments
+        .iter()
+        .scan(0, |end, s| {
+            *end += s.len;
+            Some(*end)
+        })
+        .collect();
+    let n = ends.last().copied().unwrap_or(0);
+    let live = |row: u64| -> Result<Option<DocKey>, SearchError> {
+        let i = ends.partition_point(|&end| end <= row);
+        let start = if i == 0 { 0 } else { ends[i - 1] };
+        let key = segments[i].rowset.doc_key((row - start) as u32)?;
+        Ok(view.is_current(key)?.then_some(key))
+    };
+    let mut out = Vec::with_capacity(k.min(n as usize));
+    let mut rng = crate::vector::kmeans::Rng::new(seed);
+    // The shuffle's positions whose row moved; a position is never read once drawn.
+    let mut moved: HashMap<u64, u64> = HashMap::new();
+    let row_at = |moved: &HashMap<u64, u64>, p: u64| moved.get(&p).map_or(p, |r| *r);
+    let draws = (k as u64).saturating_mul(RANDOM_DRAWS_PER_HIT).min(n);
+    let mut p = 0;
+    while p < draws && out.len() < k {
+        let j = p + rng.below(n - p);
+        let row = row_at(&moved, j);
+        moved.insert(j, row_at(&moved, p));
+        moved.remove(&p);
+        out.extend(live(row)?);
+        p += 1;
+    }
+    if out.len() < k && p < n {
+        let from = p + rng.below(n - p);
+        for q in (from..n).chain(p..from) {
+            if out.len() >= k {
+                break;
+            }
+            out.extend(live(row_at(&moved, q))?);
+        }
+    }
+    Ok(out)
 }
 
 /// A heap entry ordered worst first: lower score, then higher DocKey.
