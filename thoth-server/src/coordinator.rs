@@ -34,6 +34,25 @@ pub use search::{SearchRequest, SearchResults};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
 pub const SHARD_OPEN: &str = "thoth_api_shard_open";
+/// Searches in flight (gauge).
+pub const SEARCHES_IN_FLIGHT: &str = "thoth_api_searches_in_flight";
+
+/// Adds `amount` to a gauge for as long as it lives, so a call the deadline cancels gives it
+/// back too.
+pub(crate) struct Held(metrics::Gauge, f64);
+
+impl Held {
+    pub(crate) fn new(gauge: metrics::Gauge, amount: f64) -> Self {
+        gauge.increment(amount);
+        Self(gauge, amount)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.decrement(self.1);
+    }
+}
 
 /// A create Collection request.
 #[derive(Debug, Clone, Deserialize)]

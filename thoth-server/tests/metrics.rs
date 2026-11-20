@@ -36,6 +36,8 @@ fn requests_are_counted_and_timed_by_route_template_and_status_and_metrics_rende
                 assert_eq!(call(&api, "GET", &document(pk), "").await.0, 404);
             }
             assert_eq!(call(&api, "PUT", &document("doc-1"), "{}").await.0, 200);
+            let search = format!("{collections}/notes/search");
+            assert_eq!(call(&api, "POST", &search, r#"{"top_k":1}"#).await.0, 200);
             assert_eq!(call(&api, "GET", "/v1/nowhere/1", "").await.0, 404);
             let anonymous = call_as(&api, None, "GET", collections, &[], "").await;
             assert_eq!(anonymous.0, StatusCode::UNAUTHORIZED);
@@ -97,4 +99,12 @@ fn requests_are_counted_and_timed_by_route_template_and_status_and_metrics_rende
     // The catalog version the coordinator opened, before the create changed it on a blocking
     // thread, which the scoped recorder does not see.
     assert_eq!(sample(&text, "thoth_catalog_version"), Some(0.0));
+    assert_eq!(sample(&text, "thoth_collections_dropping"), Some(0.0));
+    // The put held request bytes and the search a slot; both gave them back.
+    assert_eq!(
+        sample(&text, "thoth_api_request_bytes"),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(sample(&text, "thoth_api_searches_in_flight"), Some(0.0));
 }

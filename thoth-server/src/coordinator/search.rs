@@ -3,7 +3,7 @@
 //! through the same views. Pages are stateless: each reruns the ranking for `top_k` and its
 //! token holds the position reached and a fingerprint of the request. The empty search (no
 //! clause, no filter) draws a random set from each Shard instead, from a seed the token keeps.
-use super::{ApiError, Coordinator};
+use super::{ApiError, Coordinator, Held, SEARCHES_IN_FLIGHT};
 use crate::codec::{values, Codec, Document, VectorIn};
 use crate::filter::FilterIn;
 use crate::shard_ops::{self, Clauses};
@@ -289,6 +289,7 @@ impl Coordinator {
             .searches
             .try_acquire()
             .map_err(|_| ApiError::TooManySearches)?;
+        let _in_flight = Held::new(metrics::gauge!(SEARCHES_IN_FLIGHT), 1.0);
         let internal = |e: tokio::task::JoinError| ApiError::Internal(e.to_string());
         // 1. Each Shard's clause lists, through one view per Shard, at once. The empty search
         // draws each Shard's random set from the token's seed, so its pages slice one ranking.
