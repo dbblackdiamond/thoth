@@ -7,7 +7,9 @@ use crate::coordinator::{
 };
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, RawQuery, Request, State};
+use axum::extract::{
+    DefaultBodyLimit, FromRequestParts, MatchedPath, Path, RawQuery, Request, State,
+};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -18,7 +20,13 @@ use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::Instrument;
+
+/// Requests served, labelled `route` and `status` (counter).
+pub const REQUESTS: &str = "thoth_api_requests_total";
+/// How long a request took to serve, seconds, labelled `route` (histogram).
+pub const REQUEST_SECONDS: &str = "thoth_api_request_seconds";
 
 pub fn router(coordinator: Arc<Coordinator>) -> Router {
     let document = put(put_document)
@@ -48,17 +56,45 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
 }
 
 /// Runs the request in a span holding a new request id, so every line logged while it is
-/// served carries it.
+/// served carries it, and counts and times it by route.
 async fn in_request_span(request: Request, next: Next) -> Response {
     let span = tracing::info_span!("request", request_id = %uuid::Uuid::now_v7());
     let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+    let route = route(&request);
+    let start = Instant::now();
     async move {
         let response = next.run(request).await;
-        tracing::info!(%method, path, status = response.status().as_u16(), "request served");
+        let status = response.status();
+        tracing::info!(%method, path, status = status.as_u16(), "request served");
+        let labels = [
+            ("route", route.clone()),
+            ("status", status.as_str().to_owned()),
+        ];
+        metrics::counter!(REQUESTS, &labels).increment(1);
+        metrics::histogram!(REQUEST_SECONDS, "route" => route)
+            .record(start.elapsed().as_secs_f64());
         response
     }
     .instrument(span)
     .await
+}
+
+/// The `route` label: the method and the route template the request matched, or `unmatched`.
+/// Never the raw path nor a method a client invents, so the series stay few.
+fn route(request: &Request) -> String {
+    let Some(template) = request.extensions().get::<MatchedPath>() else {
+        return "unmatched".into();
+    };
+    let method = match *request.method() {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE => request.method().as_str(),
+        _ => "OTHER",
+    };
+    format!("{method} {}", template.as_str())
 }
 
 impl IntoResponse for ApiError {

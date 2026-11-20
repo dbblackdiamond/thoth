@@ -1,7 +1,7 @@
 //! The thoth Server: the process that hosts one Engine and listens for clients.
 //!
 //! ```text
-//! admin        liveness and readiness probes (its own port)
+//! admin        /metrics, liveness and readiness probes (its own port)
 //! http         routes, JSON, error mapping
 //! coordinator  look up the Collection, encode, route; one plain async function per call
 //! codec        a document on the wire <-> the engine's Put
@@ -24,6 +24,7 @@ use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use thoth_engine::fs::Fs;
+use thoth_engine::telemetry::Telemetry;
 use tokio::net::TcpListener;
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -56,18 +57,25 @@ pub enum ServerError {
 pub struct Server {
     config: Config,
     fs: Arc<dyn Fs>,
+    telemetry: Telemetry,
     api: TcpListener,
     admin: TcpListener,
 }
 
 impl Server {
-    /// Binds both listeners, so a bad address fails before anything is opened.
-    pub async fn bind(config: Config, fs: Arc<dyn Fs>) -> std::io::Result<Self> {
+    /// Binds both listeners, so a bad address fails before anything is opened. `GET /metrics`
+    /// renders `telemetry`: the binary installs it as the global recorder first.
+    pub async fn bind(
+        config: Config,
+        fs: Arc<dyn Fs>,
+        telemetry: Telemetry,
+    ) -> std::io::Result<Self> {
         let api = TcpListener::bind(config.server.api_bind).await?;
         let admin = TcpListener::bind(config.server.admin_bind).await?;
         Ok(Self {
             config,
             fs,
+            telemetry,
             api,
             admin,
         })
@@ -89,7 +97,10 @@ impl Server {
     /// to the request deadline, then drops the hosts so each Shard's writer drains its queue.
     pub async fn serve(self) -> Result<(), ServerError> {
         let started = admin::Started::new(OnceLock::new());
-        let admin = axum::serve(self.admin, admin::router(Arc::clone(&started)));
+        let admin = axum::serve(
+            self.admin,
+            admin::router(Arc::clone(&started), self.telemetry),
+        );
         let admin = tokio::spawn(admin.into_future());
         let (fs, config) = (self.fs, self.config);
         let coordinator = tokio::task::spawn_blocking(move || Coordinator::open(fs, &config))

@@ -14,6 +14,9 @@ use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::search::{AnalyzerConfig, IndexDefinition};
 use uuid::Uuid;
 
+/// The version of the catalog the Server serves (gauge).
+pub const CATALOG_VERSION: &str = "thoth_catalog_version";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub version: u64,
@@ -259,6 +262,7 @@ impl CatalogStore {
             (None, Some(e)) => return Err(e),
             (None, None) => Catalog::default(),
         };
+        metrics::gauge!(CATALOG_VERSION).set(current.version as f64);
         Ok(Self {
             fs,
             dir: dir.to_owned(),
@@ -283,6 +287,7 @@ impl CatalogStore {
             *failed = Some(e.to_string());
             return Err(e);
         }
+        metrics::gauge!(CATALOG_VERSION).set(next.version as f64);
         *lock(&self.current) = Arc::new(next);
         Ok(())
     }
