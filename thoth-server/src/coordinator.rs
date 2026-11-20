@@ -25,8 +25,10 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 mod alter;
+mod delete_jobs;
 mod dropping;
 pub use alter::CollectionAlter;
+pub use delete_jobs::{DeleteJob, DeleteJobIn};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
 pub const SHARD_OPEN: &str = "thoth_api_shard_open";
@@ -157,6 +159,8 @@ pub enum ApiError {
     Backpressure { retry_after_secs: u64 },
     #[error("the Server holds its budget of request bytes; retry shortly")]
     Overloaded,
+    #[error("the Collection holds its limit of {0} pending Delete jobs; retry once one finishes")]
+    PendingJobs(usize),
     #[error("a Shard is not open or has failed")]
     ShardUnavailable,
     /// A Shard failed at run time; the cause is logged, not sent.
