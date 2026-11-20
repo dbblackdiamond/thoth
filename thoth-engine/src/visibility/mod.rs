@@ -19,6 +19,8 @@
 //!   payload above them (a lagging Deriver, or no filter index at all), so indexing never
 //!   stalls a job. It keeps each match at or below S that is not dead now (ADR-0006) and
 //!   appends the next `DeleteDocKeys` chunk, or its last one with `DeleteJobDone` in one Batch.
+//!   Each chunk counts the keys the job deletes: the Revisions live at S (the `vis` keyspace
+//!   names it now, or holds it as killed after S) that no earlier job deleted.
 //!   Dropping the Shard interrupts a resolve before it appends anything; the reopened Shard
 //!   resumes the job from its applied chunks.
 //!
@@ -38,8 +40,8 @@ use crate::derived::{DerivedError, DerivedFiles, Staging};
 use crate::fs::FsError;
 use crate::log::{Ack, AppendError, LogError, Shard, ShardHandle, Shared};
 use crate::manifest::{
-    ManifestDelta, ManifestError, PendingJob, TombstoneRun, TombstoneSet, VisibilityState,
-    VISIBILITY_DIR,
+    FinishedJob, ManifestDelta, ManifestError, PendingJob, TombstoneRun, TombstoneSet,
+    VisibilityState, VISIBILITY_DIR,
 };
 use crate::search::{decode_filter, encode_filter, put_matches, Filter, SearchError, Searcher};
 use std::collections::HashMap;
@@ -133,11 +135,70 @@ pub enum VisibilityStep {
 /// The `resolved_count` of a `DeleteJobDone` that aborts its job.
 pub(crate) const ABORTED: u64 = u64::MAX;
 
+/// A finished job's `finished_at_ms` until its BatchCommit is read.
+const UNFINISHED: u64 = u64::MAX;
+
+/// Gives the jobs `done` holds without a finish time that of the BatchCommit just read: the
+/// one closing their `DeleteJobDone`'s Batch.
+fn finish(done: &mut [(FinishedJob, bool)], committed_at_ms: u64) {
+    for (j, _) in done
+        .iter_mut()
+        .filter(|(j, _)| j.finished_at_ms == UNFINISHED)
+    {
+        j.finished_at_ms = committed_at_ms;
+    }
+}
+
 const ENTRY: u8 = b'p';
 const APPLIED: &[u8] = b"m";
+/// `k | job_id (BE) | put_seq (BE)`: a pending job's Revision live at its cut and killed (put
+/// over or deleted by id) after it, so the job still counts it. Gone with the job.
+const CUT_KILL: u8 = b'k';
 
 fn entry_key(pk: &[u8]) -> Vec<u8> {
     [&[ENTRY][..], pk].concat()
+}
+
+fn cut_kill_prefix(job_id: u64) -> Vec<u8> {
+    [&[CUT_KILL][..], &job_id.to_be_bytes()].concat()
+}
+
+fn cut_kill_key(job_id: u64, put_seq: u64) -> Vec<u8> {
+    [cut_kill_prefix(job_id), put_seq.to_be_bytes().to_vec()].concat()
+}
+
+/// Notes `(job_id, prev)` for each pending job whose cut the Revision `prev`, killed by the
+/// record at `seq`, was live at: the record is the first of its key past that cut.
+fn note_cut_kills(jobs: &[PendingJob], prev: Option<u64>, seq: u64, out: &mut Vec<(u64, u64)>) {
+    let Some(prev) = prev else { return };
+    let live = jobs
+        .iter()
+        .filter(|j| prev <= j.snapshot_cut && j.snapshot_cut < seq);
+    out.extend(live.map(|j| (j.job_id, prev)));
+}
+
+/// How many of `keys`, `job_id`'s matches at or below its cut, the job deletes: the Revision
+/// live at the cut of a document no earlier job deleted. Live at the cut is one `vis` names
+/// now, or one killed after the cut (`CUT_KILL`); a key whose Put compaction dropped is
+/// deleted, so only the latter. Jobs complete in order, so every earlier one is in `jobs`.
+fn live_at_cut(
+    shared: &Shared,
+    m: &crate::manifest::Manifest,
+    job_id: u64,
+    keys: &[(DocKey, Vec<u8>)],
+) -> Result<u32, LogError> {
+    let earlier = crate::log::view::Exclusions::new(m, &[&m.visibility.jobs], &[]);
+    let mut n = 0;
+    for (key, pk) in keys {
+        if earlier.contains(shared, key.put_seq)? {
+            continue;
+        }
+        let current = !pk.is_empty() && vis_get(shared, pk)?.is_some_and(|c| c.key == *key);
+        if current || shared.vis.contains_key(cut_kill_key(job_id, key.put_seq))? {
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// A Primary key's Revision as of `visibility_seq`, and its predecessors that only deferred
@@ -254,10 +315,13 @@ pub(crate) fn applied_at_open(vis: &fjall::Keyspace) -> Result<u64, LogError> {
     }
 }
 
-/// Writes `overlay` and the applied Seq to the `vis` keyspace in one batch, journaled unsynced.
+/// Writes `overlay`, the `cut_kills` of jobs not in `done`, the removal of the `done` jobs'
+/// ones and the applied Seq to the `vis` keyspace in one batch, journaled unsynced.
 fn vis_apply(
     shared: &Shared,
     overlay: &HashMap<Vec<u8>, Option<Current>>,
+    cut_kills: &[(u64, u64)],
+    done: &[u64],
     applied: u64,
 ) -> Result<(), LogError> {
     let mut batch = shared.engine.db.batch();
@@ -265,6 +329,14 @@ fn vis_apply(
         match current {
             Some(c) => batch.insert(&shared.vis, entry_key(pk), c.encode()),
             None => batch.remove(&shared.vis, entry_key(pk)),
+        }
+    }
+    for &(job_id, put_seq) in cut_kills.iter().filter(|k| !done.contains(&k.0)) {
+        batch.insert(&shared.vis, cut_kill_key(job_id, put_seq), Vec::new());
+    }
+    for &job_id in done {
+        for kv in shared.vis.prefix(cut_kill_prefix(job_id)) {
+            batch.remove(&shared.vis, kv.key()?.to_vec());
         }
     }
     batch.insert(&shared.vis, APPLIED, applied.to_le_bytes().to_vec());
@@ -302,7 +374,10 @@ fn absorb(job: &mut PendingJob, chunk: &DeleteDocKeys) -> bool {
     }
     job.digest = h.finalize().as_bytes().to_vec();
     job.chunks += 1;
-    job.resolved += chunk.doc_keys.len() as u64;
+    // A chunk from before `live_count` counts every key.
+    job.resolved += chunk
+        .live_count
+        .map_or(chunk.doc_keys.len() as u64, u64::from);
     let max = chunk.doc_keys.iter().map(|k| k.put_seq).max();
     job.last_put_seq = job.last_put_seq.max(max);
     true
@@ -356,8 +431,21 @@ pub async fn submit_delete_job(
         predicate,
     });
     Ok(shard
-        .append_engine_batch(&format!("delete-job-{job_id}"), vec![command])
+        .append_engine_batch(&job_op_name(job_id), vec![command])
         .await?)
+}
+
+/// The engine Batch name [`submit_delete_job`] appends `job_id`'s command under.
+fn job_op_name(job_id: u64) -> String {
+    format!("delete-job-{job_id}")
+}
+
+/// Whether `shard`'s Operation directory holds the command [`submit_delete_job`] appended for
+/// `job_id`: the job was submitted, though the visibility worker may not have consumed it yet,
+/// so it may be in none of the manifest's job lists. The directory forgets it once
+/// `log.op_id_retention` passes after the commit (Shard clock).
+pub fn delete_job_submitted(shard: &Shard, job_id: u64) -> Result<bool, LogError> {
+    shard.engine_batch_recorded(&job_op_name(job_id))
 }
 
 /// Builds the Shard's visibility generations and resolves its Delete jobs, one step at a time.
@@ -450,15 +538,22 @@ impl VisibilityWorker {
             appended: h.shared.committed_seq(),
             job_waited: false,
         };
-        w.recover(&h.shared, m.derived_checkpoints.visibility_seq)?;
+        w.recover(&h.shared, m)?;
         Ok(w)
     }
 
     /// Brings the `vis` keyspace to `visibility_seq` without producing exclusions. Every Put
     /// replayed keeps its predecessor in the chain, as if no Segment covered it: a later
     /// direct kill then excludes it again at worst. Compaction keeps every Put past the
-    /// durable applied Seq (`Shared::vis_durable`), so the replay reads them all.
-    fn recover(&self, shared: &Shared, visibility_seq: u64) -> Result<(), VisibilityError> {
+    /// durable applied Seq (`Shared::vis_durable`), so the replay reads them all. It notes the
+    /// cut kills of the jobs `m` lists pending, and drops those of the jobs completed.
+    fn recover(
+        &self,
+        shared: &Shared,
+        m: &crate::manifest::Manifest,
+    ) -> Result<(), VisibilityError> {
+        let visibility_seq = m.derived_checkpoints.visibility_seq;
+        let pending = &m.visibility.pending_jobs;
         let mut applied = vis_applied(shared)?;
         if applied > visibility_seq {
             // `vis` is applied only after its generation is durable: the manifest went back.
@@ -477,6 +572,7 @@ impl VisibilityWorker {
             let mut overlay: HashMap<Vec<u8>, Option<Current>> = HashMap::new();
             let mut failed = None;
             let (mut killed, mut deferred) = (Vec::new(), Vec::new());
+            let (mut cut_kills, mut done) = (Vec::new(), Vec::new());
             shared.replay(
                 applied + 1,
                 through,
@@ -488,6 +584,11 @@ impl VisibilityWorker {
                     let (pk, next) = match &r.body {
                         RecordBody::Put(p) => (&p.pk, Some(self.key(r.seq))),
                         RecordBody::DeleteById { pk } => (pk, None),
+                        RecordBody::DeleteJobDone(d)
+                            if !pending.iter().any(|j| j.job_id == d.job_id) =>
+                        {
+                            return done.push(d.job_id);
+                        }
                         _ => return,
                     };
                     let prev = match overlay.remove(pk) {
@@ -500,6 +601,8 @@ impl VisibilityWorker {
                             }
                         },
                     };
+                    let prev_seq = prev.as_ref().map(|c| c.key.put_seq);
+                    note_cut_kills(pending, prev_seq, r.seq, &mut cut_kills);
                     let now = supersede(prev, next, 0, &mut killed, &mut deferred);
                     overlay.insert(pk.clone(), now);
                 },
@@ -507,7 +610,7 @@ impl VisibilityWorker {
             if let Some(e) = failed {
                 return Err(e.into());
             }
-            vis_apply(shared, &overlay, through)?;
+            vis_apply(shared, &overlay, &cut_kills, &done, through)?;
             applied = through;
         }
         Ok(())
@@ -560,7 +663,7 @@ impl VisibilityWorker {
         let from = m.derived_checkpoints.visibility_seq;
         // A failed `vis` apply, this worker's or another's, left it behind the generation:
         // stepping on would look predecessors up in stale state.
-        self.recover(shared, from)?;
+        self.recover(shared, m)?;
         let coverage = m.segment_coverage();
         let committed = shared.committed_seq();
         self.job_waited = false;
@@ -676,8 +779,9 @@ impl VisibilityWorker {
         let mut killed: Vec<u64> = Vec::new();
         let mut deferred: Vec<(u64, u64)> = Vec::new();
         let mut job_keys: HashMap<u64, Vec<u64>> = HashMap::new();
-        // Completed jobs, and whether each aborted.
-        let mut done: Vec<(u64, bool)> = Vec::new();
+        let mut cut_kills: Vec<(u64, u64)> = Vec::new();
+        // Completed jobs, whether each aborted, and its finish time once its BatchCommit is read.
+        let mut done: Vec<(FinishedJob, bool)> = Vec::new();
         let mut failed: Option<LogError> = None;
         shared.replay(
             from + 1,
@@ -687,6 +791,7 @@ impl VisibilityWorker {
                 if r.seq > through || failed.is_some() {
                     return;
                 }
+                // The put_seq of the Revision it kills.
                 let mut kill = |pk: &[u8], next: Option<DocKey>| {
                     let prev = match overlay.remove(pk) {
                         Some(c) => c,
@@ -694,16 +799,22 @@ impl VisibilityWorker {
                             Ok(c) => c,
                             Err(e) => {
                                 failed = Some(e);
-                                return;
+                                return None;
                             }
                         },
                     };
+                    let prev_seq = prev.as_ref().map(|c| c.key.put_seq);
                     let now = supersede(prev, next, coverage, &mut killed, &mut deferred);
                     overlay.insert(pk.to_vec(), now);
+                    prev_seq
                 };
-                match &r.body {
+                let prev = match &r.body {
                     RecordBody::Put(p) => kill(&p.pk, Some(self.key(r.seq))),
                     RecordBody::DeleteById { pk } => kill(pk, None),
+                    _ => None,
+                };
+                note_cut_kills(&v.pending_jobs, prev, r.seq, &mut cut_kills);
+                match &r.body {
                     RecordBody::DeleteByFilter(c) => {
                         let known = v.completed_jobs.contains(&c.job_id)
                             || v.pending_jobs.iter().any(|j| j.job_id == c.job_id);
@@ -730,7 +841,7 @@ impl VisibilityWorker {
                         else {
                             return;
                         };
-                        if done.iter().any(|d| d.0 == c.job_id) || !absorb(job, c) {
+                        if done.iter().any(|d| d.0.job_id == c.job_id) || !absorb(job, c) {
                             return;
                         }
                         job_keys
@@ -740,10 +851,17 @@ impl VisibilityWorker {
                     }
                     RecordBody::DeleteJobDone(d)
                         if v.pending_jobs.iter().any(|j| j.job_id == d.job_id)
-                            && !done.iter().any(|e| e.0 == d.job_id) =>
+                            && !done.iter().any(|e| e.0.job_id == d.job_id) =>
                     {
-                        done.push((d.job_id, d.resolved_count == ABORTED));
+                        let aborted = d.resolved_count == ABORTED;
+                        let job = FinishedJob {
+                            job_id: d.job_id,
+                            resolved: if aborted { 0 } else { d.resolved_count },
+                            finished_at_ms: UNFINISHED,
+                        };
+                        done.push((job, aborted));
                     }
+                    RecordBody::BatchCommit(c) => finish(&mut done, c.committed_at_ms),
                     _ => {}
                 }
             },
@@ -751,6 +869,22 @@ impl VisibilityWorker {
         if let Some(e) = failed {
             return Err(e.into());
         }
+        // A step may end inside a Batch: its BatchCommit, committed already, is past `through`.
+        if done.iter().any(|(j, _)| j.finished_at_ms == UNFINISHED) {
+            shared.replay_while(
+                through + 1,
+                u64::MAX,
+                |_| false,
+                |r| match &r.body {
+                    RecordBody::BatchCommit(c) => {
+                        finish(&mut done, c.committed_at_ms);
+                        false
+                    }
+                    _ => true,
+                },
+            )?;
+        }
+        let done_ids: Vec<u64> = done.iter().map(|(j, _)| j.job_id).collect();
         let mut staging = self.staging(shared);
         killed.sort_unstable();
         killed.dedup();
@@ -781,7 +915,8 @@ impl VisibilityWorker {
                 .expect("chunks only of pending jobs");
             job.runs.push(run);
         }
-        for (id, aborted) in done {
+        for (finished, aborted) in done {
+            let id = finished.job_id;
             let i = v
                 .pending_jobs
                 .iter()
@@ -793,6 +928,7 @@ impl VisibilityWorker {
                 false => v.jobs.runs.extend(job.runs),
             }
             v.completed_jobs.push(id);
+            v.finished_jobs.push(finished);
         }
         self.files.fs.crash_point("visibility.runs_synced")?;
         staging.commit()?;
@@ -803,7 +939,7 @@ impl VisibilityWorker {
         })?;
         drop(staging);
         self.files.fs.crash_point("visibility.published")?;
-        vis_apply(shared, &overlay, through)?;
+        vis_apply(shared, &overlay, &cut_kills, &done_ids, through)?;
         self.files.fs.crash_point("visibility.directory_applied")?;
         Ok(VisibilityStep::Applied { through })
     }
@@ -1045,12 +1181,14 @@ impl VisibilityWorker {
         let mut op = format!("delete-job-{}-done", job.job_id);
         if n > 0 {
             op = format!("delete-job-{}-chunk-{}", job.job_id, job.chunks);
+            let live_count = Some(live_at_cut(shared, m, job.job_id, &keys)?);
             let (doc_keys, pks) = keys.into_iter().unzip();
             let chunk = DeleteDocKeys {
                 job_id: job.job_id,
                 chunk_id: job.chunks,
                 doc_keys,
                 pks,
+                live_count,
             };
             absorb(&mut end, &chunk);
             records.push(RecordBody::DeleteDocKeys(chunk));

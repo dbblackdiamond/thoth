@@ -11,9 +11,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{AppendError, CompactionOutcome, LogError, Shard, RESERVED_OP_ID_PREFIX};
-use thoth_engine::search::{Filter, FilterValue, Query, Searcher};
+use thoth_engine::manifest::{DeleteJobState, DeleteJobStatus, FinishedJob};
+use thoth_engine::search::{decode_filter, encode_filter, Filter, FilterValue, Query, Searcher};
 use thoth_engine::visibility::{
-    submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
+    delete_job_submitted, submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
 };
 use thoth_format::{
     encode_payload, DeleteByFilter, DeleteDocKeys, DeleteJobDone, DocKey, PayloadEncoding, Put,
@@ -1388,6 +1389,7 @@ fn client_batches_may_not_append_delete_job_records() {
                 chunk_id: 0,
                 doc_keys: vec![a],
                 pks: vec![b"pk-a".to_vec()],
+                live_count: None,
             }),
         ),
         (
@@ -1418,6 +1420,7 @@ fn chunk(job_id: u64, chunk_id: u32, key: DocKey, pk: &str) -> RecordBody {
         chunk_id,
         doc_keys: vec![key],
         pks: vec![pk.as_bytes().to_vec()],
+        live_count: None,
     })
 }
 
@@ -1519,6 +1522,23 @@ fn each_completed_job_costs_the_manifest_at_most_nine_bytes() {
     };
     // Plus the array's own length prefix, which grows by up to 8 bytes.
     assert!(size(10_000) - size(0) <= 9 * 10_000 + 8);
+    // And its count and finish time, at most 28 bytes with its id.
+    let finished = |n: u64| {
+        let v = thoth_engine::manifest::VisibilityState {
+            finished_jobs: (0..n)
+                .map(|i| FinishedJob {
+                    job_id: u64::MAX - i,
+                    resolved: u64::MAX,
+                    finished_at_ms: u64::MAX,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        ciborium::into_writer(&v, &mut out).unwrap();
+        out.len()
+    };
+    assert!(finished(10_000) - finished(0) <= 28 * 10_000 + 8);
 }
 
 /// Review M2: the cut is the Seq just before the command, so a retry after other commits is
@@ -1539,6 +1559,232 @@ fn a_delete_job_retried_after_other_commits_returns_its_first_ack() {
         [t.key("pk-b")],
         "pk-b came after the command"
     );
+}
+
+/// A job the worker has not consumed is in no manifest list, but the Operation directory knows
+/// it until its Op id passes retention; an unknown job id is in neither.
+#[test]
+fn a_submitted_job_not_yet_consumed_is_found_in_the_operation_directory() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    t.submit(7, &red());
+    let v = t.shard.pin().manifest().visibility.clone();
+    assert!(v.pending_jobs.is_empty() && v.completed_jobs.is_empty());
+    assert!(delete_job_submitted(&t.shard, 7).unwrap());
+    assert!(!delete_job_submitted(&t.shard, 8).unwrap());
+    t.h.clock.advance(t.h.config.log.op_id_retention);
+    assert!(!delete_job_submitted(&t.shard, 7).unwrap());
+}
+
+/// A finished job keeps its count and the commit time of its `DeleteJobDone`'s Batch, read from
+/// the log: a reopened Shard that consumes it later, at another clock, records the same time.
+/// One record a step, so the step taking the `DeleteJobDone` ends before its BatchCommit.
+#[test]
+fn a_finished_job_keeps_its_count_and_the_logged_finish_time_across_reopens() {
+    let mut config = config();
+    config.visibility.step_records = 1;
+    config.validate().unwrap();
+    let open = |h: Harness| {
+        let shard = h.open_real();
+        let searcher = Arc::new(searcher(&h, &shard));
+        Setup { h, shard, searcher }
+    };
+    let t = open(harness_with(config));
+    let docs = ["red", "red", "blue", "red"].iter().enumerate();
+    let docs = docs.map(|(i, c)| doc(&format!("pk-{i}"), c)).collect();
+    append(&t.shard, "a", docs).unwrap();
+    t.submit(7, &red());
+    let finished_at = 1_700_000_005_000;
+    t.h.clock.set(finished_at);
+    let mut w = t.worker();
+    while !matches!(w.step(&t.shard).unwrap(), VisibilityStep::Resolving { .. }) {}
+    let status = |t: &Setup| t.shard.pin().manifest().visibility.delete_job(7);
+    assert_eq!(status(&t).unwrap().state, DeleteJobState::Pending);
+    drop(w);
+    let Setup { h, shard, .. } = t;
+    drop(shard);
+    h.clock.set(finished_at + 60_000);
+    let t = open(h);
+    t.finish(&mut t.worker());
+    let done = DeleteJobStatus {
+        state: DeleteJobState::Completed,
+        resolved: Some(3),
+        finished_at_ms: Some(finished_at),
+    };
+    assert_eq!(status(&t), Some(done));
+    let v = t.shard.pin().manifest().visibility.clone();
+    let finished = FinishedJob {
+        job_id: 7,
+        resolved: 3,
+        finished_at_ms: finished_at,
+    };
+    assert_eq!(v.finished_jobs, [finished]);
+    let t = rebuilt(t);
+    assert_eq!(status(&t), Some(done));
+    assert_eq!(t.shard.pin().manifest().visibility.delete_job(8), None);
+}
+
+/// A manifest written before finished jobs kept a count and a time still opens: its jobs read
+/// completed with neither.
+#[test]
+fn a_manifest_without_finished_jobs_reads_completed_jobs_without_count_or_time() {
+    let t = setup();
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    t.submit(7, &red());
+    t.finish(&mut t.worker());
+    let Setup { h, shard, .. } = t;
+    drop(shard);
+    let current = std::fs::read_to_string(h.root.join("CURRENT")).unwrap();
+    let path = h.root.join(current.trim());
+    let file = std::fs::read(&path).unwrap();
+    let mut body: Value = ciborium::from_reader(&file[16..]).unwrap();
+    let visibility = body
+        .as_map_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|(k, _)| k.as_text() == Some("visibility"))
+        .unwrap()
+        .1
+        .as_map_mut()
+        .unwrap();
+    let before = visibility.len();
+    visibility.retain(|(k, _)| k.as_text() != Some("finished_jobs"));
+    assert_eq!(visibility.len(), before - 1);
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&body, &mut encoded).unwrap();
+    let len = (encoded.len() as u32).to_le_bytes();
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&len), &encoded);
+    let mut out = file[..8].to_vec();
+    out.extend_from_slice(&len);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&encoded);
+    std::fs::write(&path, out).unwrap();
+    let shard = h.open_real();
+    let v = shard.pin().manifest().visibility.clone();
+    assert!(v.finished_jobs.is_empty());
+    let old = DeleteJobStatus {
+        state: DeleteJobState::Completed,
+        resolved: None,
+        finished_at_ms: None,
+    };
+    assert_eq!(v.delete_job(7), Some(old));
+}
+
+/// The delete-everything filter is an empty `and`: the codec takes it under the tightest
+/// limits, and a job with it deletes every Revision live at its cut, indexed or not, and none
+/// put after.
+#[test]
+fn a_delete_job_with_an_empty_and_deletes_every_live_document_and_keeps_later_ones() {
+    let t = setup();
+    let all = Filter::And(vec![]);
+    assert_eq!(decode_filter(&encode_filter(&all), 1, 0), Ok(all.clone()));
+    let docs = (0..6).map(|i| doc(&format!("pk-{i}"), ["red", "blue"][i % 2]));
+    append(&t.shard, "a", docs.collect()).unwrap();
+    append(&t.shard, "b", vec![doc("pk-1", "green"), delete("pk-2")]).unwrap();
+    t.index();
+    // An unindexed tail, resolved from the payloads.
+    append(&t.shard, "c", vec![doc("pk-6", "red"), doc("pk-7", "")]).unwrap();
+    t.submit(9, &all);
+    append(&t.shard, "d", vec![doc("pk-8", "red"), doc("pk-0", "blue")]).unwrap();
+    t.finish(&mut t.worker());
+    let v = t.shard.pin().manifest().visibility.clone();
+    // The documents live at the cut, pk-0 (superseded after it) included; not pk-1's
+    // superseded nor pk-2's deleted Revision, which the job excludes too.
+    assert_eq!(v.delete_job(9).unwrap().resolved, Some(7));
+    for i in 1..8 {
+        let pk = format!("pk-{i}");
+        assert!(t.shard.get(pk.as_bytes()).unwrap().is_none(), "{pk}");
+    }
+    let mut kept = t.search_all();
+    kept.sort();
+    let mut later = vec![t.key("pk-8"), t.key("pk-0")];
+    later.sort();
+    assert_eq!(kept, later);
+}
+
+/// A job counts the documents it deletes: those whose Revision live at its cut matches, each
+/// once however many of its Revisions match; not one deleted by id or by an earlier job, nor
+/// one whose matching Revision a non-matching one superseded, before the cut; one superseded or
+/// deleted after the cut, yes. So far as at the end: across chunks, a `vis` apply lost after
+/// its publish (the replay notes the kills past the cut) and a reopen mid-job.
+#[test]
+fn a_delete_jobs_count_is_the_documents_live_and_matching_at_its_cut() {
+    use thoth_engine::fs::FaultFs;
+    let mut config = config();
+    // One apply step takes the job's command and every mutation after its cut.
+    config.visibility.step_records = 64;
+    config.validate().unwrap();
+    let h = harness_with(config);
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let shard = h.open(fault.clone());
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    append(&t.shard, "a", vec![doc("pk-x", "red"), doc("pk-y", "red")]).unwrap();
+    let x = t.key("pk-x");
+    t.submit(1, &red());
+    t.finish(&mut t.worker());
+    let reds = ["pk-a", "pk-b", "pk-c", "pk-d", "pk-f", "pk-g"];
+    let docs = reds.iter().map(|pk| doc(pk, "red"));
+    append(&t.shard, "b", docs.chain([doc("pk-e", "blue")]).collect()).unwrap();
+    let docs = vec![doc("pk-a", "red"), delete("pk-b"), doc("pk-c", "blue")];
+    append(&t.shard, "c", docs).unwrap();
+    t.index();
+    // An unindexed tail, resolved from the payloads.
+    append(&t.shard, "d", vec![doc("pk-a", "red"), doc("pk-h", "red")]).unwrap();
+    let live = ["pk-a", "pk-d", "pk-f", "pk-g", "pk-h"].map(|pk| t.key(pk));
+    t.submit(2, &red());
+    // After the cut: pk-x's job-deleted Revision is killed again, by a re-put.
+    let docs = vec![doc("pk-d", "blue"), delete("pk-f"), doc("pk-x", "red")];
+    append(&t.shard, "e", docs).unwrap();
+    let point = "visibility.published";
+    fault.fail_crash_point_at(point, fault.crash_point_hits(point) + 1);
+    let mut w = t.worker();
+    assert!((0..8).any(|_| w.step(&t.shard).is_err()));
+    let job = |t: &Setup| t.shard.pin().manifest().visibility.pending_jobs[0].clone();
+    while job(&t).chunks < 2 {
+        w.step(&t.shard).unwrap();
+    }
+    let so_far = |t: &Setup| {
+        let job = job(t);
+        let n = live.iter().filter(|k| Some(k.put_seq) <= job.last_put_seq);
+        (job.resolved, n.count() as u64)
+    };
+    let (resolved, expected) = so_far(&t);
+    assert_eq!(resolved, expected);
+    assert!(0 < resolved && resolved < 5, "{resolved}");
+    let status = |t: &Setup| t.shard.pin().manifest().visibility.delete_job(2).unwrap();
+    assert_eq!(status(&t).resolved, Some(resolved));
+    drop(w);
+    let Setup { h, shard, .. } = t;
+    drop(shard);
+    let shard = h.open_real();
+    let searcher = Arc::new(common::search::searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    assert_eq!(so_far(&t), (resolved, expected));
+    t.finish(&mut t.worker());
+    assert_eq!(status(&t).resolved, Some(5));
+    let v = t.shard.pin().manifest().visibility.clone();
+    assert_eq!(v.delete_job(1).unwrap().resolved, Some(2));
+    // The chunks still name every match at or below the cut, dead ones included.
+    let chunks: Vec<DeleteDocKeys> = committed(&t.shard)
+        .into_iter()
+        .flat_map(|b| b.mutations)
+        .filter_map(|r| match r {
+            RecordBody::DeleteDocKeys(c) if c.job_id == 2 => Some(c),
+            _ => None,
+        })
+        .collect();
+    let keys: Vec<DocKey> = chunks.iter().flat_map(|c| c.doc_keys.clone()).collect();
+    assert_eq!(keys.len(), 11, "{keys:?}");
+    assert!(keys.contains(&x) && live.iter().all(|k| keys.contains(k)));
+    let counts = chunks.iter().map(|c| u64::from(c.live_count.unwrap()));
+    assert_eq!(counts.sum::<u64>(), 5);
+    for pk in ["pk-a", "pk-g", "pk-h", "pk-f"] {
+        assert!(t.shard.get(pk.as_bytes()).unwrap().is_none(), "{pk}");
+    }
+    for pk in ["pk-c", "pk-d", "pk-e", "pk-x"] {
+        assert!(t.shard.get(pk.as_bytes()).unwrap().is_some(), "{pk}");
+    }
 }
 
 /// Review M4: a job whose predicate the worker can no longer read is aborted, never resolved
@@ -1562,6 +1808,12 @@ fn a_job_whose_predicate_no_longer_decodes_aborts_and_the_next_job_runs() {
     );
     assert_eq!(t.search_all(), [t.key("pk-b")], "job 1 deleted nothing");
     let v = t.shard.pin().manifest().visibility.clone();
+    let aborted = v.delete_job(1).unwrap();
+    assert_eq!(
+        (aborted.state, aborted.resolved),
+        (DeleteJobState::Aborted, None)
+    );
+    assert!(aborted.finished_at_ms.is_some());
     assert_eq!((v.completed_jobs, v.aborted_jobs), (vec![1, 2], vec![1]));
 }
 

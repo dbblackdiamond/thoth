@@ -5,8 +5,8 @@ use crate::config::{EngineConfig, Pool};
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
 use metrics_util::registry::{Registry, Storage};
 use std::collections::BTreeMap;
-use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fmt::{self, Write};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Bytes currently held by a pool, labelled `pool`.
@@ -103,13 +103,29 @@ const MAX_EXP: u64 = 1023 + 34;
 const BUCKETS: usize = ((MAX_EXP - MIN_EXP) << SUB_BITS) as usize;
 const SHIFT: u32 = 52 - SUB_BITS;
 
-/// Fixed-memory log-linear histogram: the bucket is the f64 exponent plus its top mantissa bits.
+/// Fixed-memory log-linear histogram: the bucket is the f64 exponent plus its top mantissa bits,
+/// taken from the bits less one so a bucket includes its upper edge, as Prometheus `le` does.
 /// Non-positive and NaN samples land in the first bucket. Samples above 2^34 (also infinity)
-/// clamp to 2^34 in both the buckets and `max`.
+/// clamp to 2^34 in the buckets, `max` and `sum`.
 struct BoundedHistogram {
     buckets: [AtomicU64; BUCKETS],
     /// Bits of the largest positive sample, clamped; positive f64 bits order like the values.
     max_bits: AtomicU64,
+    /// The sum of the positive samples, clamped, as f64 bits split over stripes: one shared
+    /// f64 sum is a compare-and-swap loop every recording thread contends on (4x slower at 8
+    /// threads); a thread updates its own stripe and a snapshot adds them up.
+    sums: [SumStripe; SUM_STRIPES],
+}
+
+const SUM_STRIPES: usize = 16;
+
+/// 128 bytes: a cache line on Apple silicon, a prefetched pair of them on x86.
+#[repr(align(128))]
+struct SumStripe(AtomicU64);
+
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % SUM_STRIPES;
 }
 
 impl BoundedHistogram {
@@ -117,6 +133,7 @@ impl BoundedHistogram {
         Self {
             buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             max_bits: AtomicU64::new(0),
+            sums: std::array::from_fn(|_| SumStripe(AtomicU64::new(0))),
         }
     }
 
@@ -129,15 +146,21 @@ impl BoundedHistogram {
                 .map(|b| b.load(Ordering::Relaxed))
                 .collect(),
             max: f64::from_bits(self.max_bits.load(Ordering::Relaxed)),
+            sum: self
+                .sums
+                .iter()
+                .map(|s| f64::from_bits(s.0.load(Ordering::Relaxed)))
+                .sum(),
         }
     }
 }
 
-/// A histogram's bucket counts and largest sample, as a snapshot read them.
+/// A histogram's bucket counts, largest sample and sum, as a snapshot read them.
 #[derive(Debug, Clone, PartialEq)]
 struct Buckets {
     counts: Vec<u64>,
     max: f64,
+    sum: f64,
 }
 
 /// Upper edge of bucket `i`.
@@ -181,7 +204,11 @@ impl Buckets {
             .iter()
             .rposition(|&c| c > 0)
             .map_or(0.0, |i| edge(i).min(self.max));
-        Buckets { counts, max }
+        Buckets {
+            counts,
+            max,
+            sum: self.sum - earlier.sum,
+        }
     }
 }
 
@@ -190,7 +217,7 @@ const _: () = assert!(std::mem::size_of::<BoundedHistogram>() <= 16 * 1024);
 impl metrics::HistogramFn for BoundedHistogram {
     fn record(&self, value: f64) {
         let idx = if value > 0.0 {
-            ((value.to_bits() >> SHIFT).clamp(MIN_EXP << SUB_BITS, (MAX_EXP << SUB_BITS) - 1)
+            (((value.to_bits() - 1) >> SHIFT).clamp(MIN_EXP << SUB_BITS, (MAX_EXP << SUB_BITS) - 1)
                 - (MIN_EXP << SUB_BITS)) as usize
         } else {
             0
@@ -198,7 +225,16 @@ impl metrics::HistogramFn for BoundedHistogram {
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         if value > 0.0 {
             let clamped = value.to_bits().min(MAX_EXP << 52);
-            self.max_bits.fetch_max(clamped, Ordering::Relaxed);
+            // Read first: a new max is rare, and the read keeps the line shared between cores.
+            if clamped > self.max_bits.load(Ordering::Relaxed) {
+                self.max_bits.fetch_max(clamped, Ordering::Relaxed);
+            }
+            let add = f64::from_bits(clamped);
+            // A thread recording from a thread-local destructor has lost its stripe: share 0.
+            let stripe = &self.sums[STRIPE.try_with(|&i| i).unwrap_or(0)].0;
+            let _ = stripe.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+                Some((f64::from_bits(s) + add).to_bits())
+            });
         }
     }
 }
@@ -241,26 +277,22 @@ impl Telemetry {
 
     pub fn snapshot(&self) -> MetricsSnapshot {
         let mut snap = MetricsSnapshot::default();
+        let mut key_of = |key: &Key| {
+            let s = series(key.name(), key.labels().map(|l| (l.key(), l.value())));
+            snap.exposition.insert(s.clone(), exposition(key));
+            s
+        };
         // Relaxed: each value is read on its own and orders nothing else; a snapshot is not atomic
         // across series, only each series is.
         self.recorder.registry.visit_counters(|key, c| {
-            snap.counters.insert(
-                series(key.name(), key.labels().map(|l| (l.key(), l.value()))),
-                c.load(Ordering::Relaxed),
-            );
+            snap.counters.insert(key_of(key), c.load(Ordering::Relaxed));
         });
         self.recorder.registry.visit_gauges(|key, g| {
             let value = f64::from_bits(g.load(Ordering::Relaxed));
-            snap.gauges.insert(
-                series(key.name(), key.labels().map(|l| (l.key(), l.value()))),
-                value,
-            );
+            snap.gauges.insert(key_of(key), value);
         });
         self.recorder.registry.visit_histograms(|key, h| {
-            snap.histograms.insert(
-                series(key.name(), key.labels().map(|l| (l.key(), l.value()))),
-                h.buckets(),
-            );
+            snap.histograms.insert(key_of(key), h.buckets());
         });
         snap
     }
@@ -275,6 +307,45 @@ fn series<'a>(name: &str, labels: impl Iterator<Item = (&'a str, &'a str)>) -> S
     labels.sort();
     let body: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
     format!("{name}{{{}}}", body.join(","))
+}
+
+/// The Prometheus metric name and `k="v",...` label pairs (sorted, escaped) of `key`. A name or
+/// label name gets each character Prometheus does not allow replaced by `_`.
+fn exposition(key: &Key) -> (String, String) {
+    fn valid(s: &str, colon: bool) -> String {
+        let s: String = s
+            .chars()
+            .map(|c| match c {
+                'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => c,
+                ':' if colon => c,
+                _ => '_',
+            })
+            .collect();
+        if s.is_empty() || s.starts_with(|c: char| c.is_ascii_digit()) {
+            format!("_{s}")
+        } else {
+            s
+        }
+    }
+    let mut labels: Vec<_> = key
+        .labels()
+        .map(|l| {
+            let v = l.value().replace('\\', r"\\").replace('"', r#"\""#);
+            format!(r#"{}="{}""#, valid(l.key(), false), v.replace('\n', r"\n"))
+        })
+        .collect();
+    labels.sort();
+    (valid(key.name(), true), labels.join(","))
+}
+
+/// A sample value as Prometheus writes it: `+Inf`, `-Inf` and `NaN` by those names.
+fn sample(v: f64) -> String {
+    match v {
+        f64::INFINITY => "+Inf".into(),
+        f64::NEG_INFINITY => "-Inf".into(),
+        _ if v.is_nan() => "NaN".into(),
+        _ => v.to_string(),
+    }
 }
 
 /// Sample count, median, 99th percentile and maximum of one histogram. Quantiles are bucket upper
@@ -293,6 +364,8 @@ pub struct MetricsSnapshot {
     counters: BTreeMap<String, u64>,
     gauges: BTreeMap<String, f64>,
     histograms: BTreeMap<String, Buckets>,
+    /// Each series' Prometheus name and label pairs: the series key does not quote labels.
+    exposition: BTreeMap<String, (String, String)>,
 }
 
 impl MetricsSnapshot {
@@ -342,6 +415,83 @@ impl MetricsSnapshot {
 
     pub fn is_empty(&self) -> bool {
         self.counters.is_empty() && self.gauges.is_empty() && self.histograms.is_empty()
+    }
+
+    /// Every series in the Prometheus text exposition format, version 0.0.4, with one `# TYPE`
+    /// line per metric. Values are in the unit they were recorded in: the engine records its
+    /// `_seconds` histograms in seconds. A histogram has one cumulative `le` bucket per power of
+    /// two from its lowest to its highest non-empty one, then `+Inf`, `_sum` and `_count`.
+    pub fn prometheus(&self) -> String {
+        enum Value<'a> {
+            Counter(u64),
+            Gauge(f64),
+            Histogram(&'a Buckets),
+        }
+        let values = (self.counters.iter().map(|(k, v)| (k, Value::Counter(*v))))
+            .chain(self.gauges.iter().map(|(k, v)| (k, Value::Gauge(*v))))
+            .chain(
+                self.histograms
+                    .iter()
+                    .map(|(k, v)| (k, Value::Histogram(v))),
+            );
+        let mut rows: Vec<_> = values
+            .map(|(k, v)| (&self.exposition[k].0, &self.exposition[k].1, v))
+            .collect();
+        // A metric's series must be adjacent: sort by name, not by series key.
+        rows.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut out = String::new();
+        let mut last = None;
+        for (name, labels, value) in rows {
+            if last != Some(name) {
+                let kind = match value {
+                    Value::Counter(_) => "counter",
+                    Value::Gauge(_) => "gauge",
+                    Value::Histogram(_) => "histogram",
+                };
+                let _ = writeln!(out, "# TYPE {name} {kind}");
+                last = Some(name);
+            }
+            let mut line = |suffix: &str, labels: &str, v: &str| {
+                let _ = match labels.is_empty() {
+                    true => writeln!(out, "{name}{suffix} {v}"),
+                    false => writeln!(out, "{name}{suffix}{{{labels}}} {v}"),
+                };
+            };
+            let h = match value {
+                Value::Counter(v) => {
+                    line("", labels, &v.to_string());
+                    continue;
+                }
+                Value::Gauge(v) => {
+                    line("", labels, &sample(v));
+                    continue;
+                }
+                Value::Histogram(h) => h,
+            };
+            let le = |le: &str| match labels.is_empty() {
+                true => format!(r#"le="{le}""#),
+                false => format!(r#"{labels},le="{le}""#),
+            };
+            let per_power = 1 << SUB_BITS;
+            let lowest = h.counts.iter().position(|&c| c > 0);
+            let highest = h.counts.iter().rposition(|&c| c > 0);
+            let mut seen = 0;
+            if let (Some(lowest), Some(highest)) = (lowest, highest) {
+                // Buckets include their upper edge, so a power of two is an exact `le`. The top
+                // one, 2^34, also holds the samples clamped down to it.
+                for power in lowest / per_power..=highest / per_power {
+                    let group = &h.counts[power * per_power..][..per_power];
+                    seen += group.iter().sum::<u64>();
+                    let upper = sample(edge(power * per_power + per_power - 1));
+                    line("_bucket", &le(&upper), &seen.to_string());
+                }
+            }
+            let count: u64 = h.counts.iter().sum();
+            line("_bucket", &le("+Inf"), &count.to_string());
+            line("_sum", labels, &sample(h.sum));
+            line("_count", labels, &count.to_string());
+        }
+        out
     }
 }
 

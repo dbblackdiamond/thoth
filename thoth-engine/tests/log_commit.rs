@@ -703,3 +703,61 @@ fn a_failed_read_while_checking_forged_claims_fails_open_and_modifies_nothing() 
     // Well past the few reads the scan itself needs for 8 KiB: the checkpoint and block reads.
     assert!(failures > 40, "only {failures} reads");
 }
+
+#[test]
+fn a_bounded_append_gives_up_at_a_full_budget_with_nothing_appended_and_nothing_held() {
+    let mut config = small_config();
+    config.log.group_commit_max_backlog_batches = 2;
+    let h = harness_with(config);
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open(gate_fs.clone())));
+    let within = |op: &str, wait_ms: u64| {
+        let (batch, wait) = (
+            vec![put(op, op.as_bytes())],
+            std::time::Duration::from_millis(wait_ms),
+        );
+        block_on(shard.append_batch_within(op.as_bytes().to_vec(), batch, wait))
+    };
+    let backlog = || {
+        let snap = telemetry.snapshot();
+        snap.gauge(metric_names::BACKLOG_BATCHES, &[])
+    };
+    let ingest_bytes = || {
+        let snap = telemetry.snapshot();
+        snap.pool_bytes(thoth_engine::config::Pool::Ingest)
+    };
+    // With nothing in its way it is `append_batch`, whatever the bound.
+    let ack = within("op-free", 0).unwrap();
+    assert_eq!((ack.first_seq, ack.last_seq), (1, 3));
+    assert_eq!(within("op-free", 0).unwrap(), ack, "a retry is recognised");
+
+    // Two Batches behind a held sync fill the backlog.
+    gate.close();
+    let first = spawn_append(&shard, "op-0".into());
+    gate.wait_for_blocked(1);
+    let second = spawn_append(&shard, "op-1".into());
+    eventually("the backlog is full", || backlog() == Some(2.0));
+    let held = ingest_bytes();
+    for wait_ms in [0, 30] {
+        let refused = within("op-2", wait_ms);
+        assert!(
+            matches!(
+                refused,
+                Err(AppendError::Backpressure { retry_after: None })
+            ),
+            "{refused:?}"
+        );
+    }
+    // It held its bytes while it waited for the backlog, and gave them back.
+    assert_eq!((backlog(), ingest_bytes()), (Some(2.0), held));
+    gate.open(false);
+    for t in [first, second] {
+        t.join().unwrap().unwrap();
+    }
+    // Nothing of it was appended and its Op id is not remembered.
+    assert_eq!(shard.committed_seq(), 9);
+    let ack = within("op-2", 0).unwrap();
+    assert_eq!((ack.first_seq, ack.last_seq), (10, 12));
+    assert_eq!((backlog(), ingest_bytes()), (Some(0.0), Some(0)));
+}
