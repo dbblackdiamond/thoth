@@ -3,7 +3,7 @@
 //! crate's manifest is the contract; the HTTP tests check every response against it.
 use crate::codec::Document;
 use crate::coordinator::{
-    ApiError, CollectionAlter, CollectionInfo, Coordinator, DeleteJob, DeleteJobIn, KeyClass,
+    ApiError, CollectionAlter, CollectionInfo, Coordinator, DeleteJob, DeleteJobIn, Held, KeyClass,
     SearchResults, Written,
 };
 use crate::filter::FilterIn;
@@ -30,6 +30,8 @@ use tracing::Instrument;
 pub const REQUESTS: &str = "thoth_api_requests_total";
 /// How long a request took to serve, seconds, labelled `route` (histogram).
 pub const REQUEST_SECONDS: &str = "thoth_api_request_seconds";
+/// The request memory budget in use, bytes (gauge).
+pub const REQUEST_BYTES: &str = "thoth_api_request_bytes";
 
 pub fn router(coordinator: Arc<Coordinator>) -> Router {
     let settings = coordinator.settings();
@@ -132,7 +134,10 @@ async fn within_request_bytes(
     let bytes = declared.map_or(limit, |n| limit.min(n as usize));
     let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
     match budget.try_acquire_many_owned(bytes) {
-        Ok(_held) => next.run(request).await,
+        Ok(_held) => {
+            let _in_use = Held::new(metrics::gauge!(REQUEST_BYTES), f64::from(bytes));
+            next.run(request).await
+        }
         Err(_) => ApiError::Overloaded.into_response(),
     }
 }

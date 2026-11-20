@@ -16,6 +16,15 @@ use uuid::Uuid;
 
 /// The version of the catalog the Server serves (gauge).
 pub const CATALOG_VERSION: &str = "thoth_catalog_version";
+/// Collections in the state `dropping` (gauge).
+pub const COLLECTIONS_DROPPING: &str = "thoth_collections_dropping";
+
+/// Sets the gauges read from the catalog the Server serves.
+fn publish(catalog: &Catalog) {
+    metrics::gauge!(CATALOG_VERSION).set(catalog.version as f64);
+    let dropping = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Dropping);
+    metrics::gauge!(COLLECTIONS_DROPPING).set(dropping.count() as f64);
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
@@ -262,7 +271,7 @@ impl CatalogStore {
             (None, Some(e)) => return Err(e),
             (None, None) => Catalog::default(),
         };
-        metrics::gauge!(CATALOG_VERSION).set(current.version as f64);
+        publish(&current);
         Ok(Self {
             fs,
             dir: dir.to_owned(),
@@ -287,7 +296,7 @@ impl CatalogStore {
             *failed = Some(e.to_string());
             return Err(e);
         }
-        metrics::gauge!(CATALOG_VERSION).set(next.version as f64);
+        publish(&next);
         *lock(&self.current) = Arc::new(next);
         Ok(())
     }
