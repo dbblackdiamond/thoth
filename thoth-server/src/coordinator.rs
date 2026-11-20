@@ -22,6 +22,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 mod alter;
+mod dropping;
 pub use alter::CollectionAlter;
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
@@ -107,6 +108,8 @@ pub enum ApiError {
     NotFound(String),
     #[error("Collection `{0}` exists with another declaration")]
     CollectionExists(String),
+    #[error("Collection `{0}` is being dropped; its name is free once the drop finishes")]
+    CollectionDropping(String),
     #[error("the Tenant holds its limit of {0} Collections")]
     CollectionLimit(u32),
     #[error("field `{0}` was dropped, and a dropped field's name cannot be declared again")]
@@ -348,13 +351,14 @@ impl Coordinator {
     /// Brings one Collection into line with its catalog entry: opens its field dictionary and
     /// resolves the declared names to field ids, then opens and hosts each Shard, which
     /// registers the declared definitions its Schema lacks, drops the ones no longer declared
-    /// and orphans the dropped fields. Idempotent; runs for every Collection at start and
-    /// after each catalog change.
+    /// and orphans the dropped fields. A `dropping` Collection's Shards are not opened: the
+    /// drop task runs from wherever it stopped. Idempotent; runs for every Collection at start
+    /// and after each catalog change.
     fn reconcile(&self, c: &Collection) {
-        // shortcut: a `dropping` Collection is left alone; drop it with the call that can
-        // cause it (thoth-ng-mzk2.7).
-        if c.state != CollectionState::Active {
-            return;
+        // shortcut: at start a drop left unfinished runs before the Server serves; move it to
+        // a background task if a large one delays starts.
+        if c.state == CollectionState::Dropping {
+            return self.finish_drop(c);
         }
         let hosted = lock(&self.hosts).get(&c.id).cloned();
         if let Some(host) = hosted {
@@ -477,6 +481,9 @@ impl Coordinator {
         let _change = lock(&self.changes);
         let catalog = self.catalog.snapshot();
         if let Some(existing) = catalog.collection(tenant_id, &decl.name) {
+            if existing.state == CollectionState::Dropping {
+                return Err(ApiError::CollectionDropping(decl.name));
+            }
             let same =
                 existing.shards.len() == decl.shards as usize && existing.fields == decl.fields;
             return match same {

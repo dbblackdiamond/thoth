@@ -28,5 +28,7 @@ half.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# To check that a drop left none of its keyspaces in the Engine's Database.
+fjall.workspace = true
 tower.workspace = true
 proptest.workspace = true
