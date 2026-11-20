@@ -20,6 +20,7 @@
 //!   ingest_wait: 1s
 //!   request_bytes: 268435456
 //!   max_pending_delete_jobs: 8
+//!   max_searches_in_flight: 0     # 4 times the Engine's searching cores
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -71,6 +72,9 @@ pub struct ServerConfig {
     pub request_bytes: usize,
     /// Delete jobs pending per Collection: a guard, past which a submit is answered 429.
     pub max_pending_delete_jobs: usize,
+    /// Searches in flight; one more is refused with 429. Zero is 4 times the Engine's
+    /// searching cores.
+    pub max_searches_in_flight: u32,
 }
 
 /// The one Tenant v1 serves.
@@ -99,6 +103,7 @@ impl Default for ServerConfig {
             ingest_wait: Duration::from_secs(1),
             request_bytes: 256 << 20,
             max_pending_delete_jobs: 8,
+            max_searches_in_flight: 0,
         }
     }
 }

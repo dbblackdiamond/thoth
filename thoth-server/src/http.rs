@@ -4,7 +4,7 @@
 use crate::codec::Document;
 use crate::coordinator::{
     ApiError, CollectionAlter, CollectionInfo, Coordinator, DeleteJob, DeleteJobIn, KeyClass,
-    Written,
+    SearchResults, Written,
 };
 use crate::filter::FilterIn;
 use axum::body::{Bytes, HttpBody};
@@ -77,6 +77,10 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
             "/v1/tenants/{tenant}/collections/{collection}/delete-jobs/{job_id}",
             get(delete_job),
         )
+        .route(
+            "/v1/tenants/{tenant}/collections/{collection}/search",
+            post(search),
+        )
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
         .layer(from_fn_with_state(
             Arc::clone(&coordinator),
@@ -147,9 +151,11 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         ApiError::VectorFixed(_) => (StatusCode::CONFLICT, "vector_fixed"),
         ApiError::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
         ApiError::Backpressure { .. } => (StatusCode::TOO_MANY_REQUESTS, "backpressure"),
-        ApiError::Overloaded | ApiError::PendingJobs(_) => {
+        ApiError::Overloaded | ApiError::PendingJobs(_) | ApiError::TooManySearches => {
             (StatusCode::TOO_MANY_REQUESTS, "overloaded")
         }
+        ApiError::NotIndexed(_) => (StatusCode::BAD_REQUEST, "not_indexed"),
+        ApiError::IndexNotReady(_) => (StatusCode::SERVICE_UNAVAILABLE, "index_not_ready"),
         ApiError::ShardUnavailable | ApiError::ShardFailed(_) => {
             (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
         }
@@ -164,7 +170,10 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
 fn retry_after(error: &ApiError) -> Option<u64> {
     match error {
         ApiError::Backpressure { retry_after_secs } => Some(*retry_after_secs),
-        ApiError::Overloaded | ApiError::PendingJobs(_) => Some(1),
+        ApiError::Overloaded
+        | ApiError::PendingJobs(_)
+        | ApiError::TooManySearches
+        | ApiError::IndexNotReady(_) => Some(1),
         _ => None,
     }
 }
@@ -467,6 +476,15 @@ async fn delete_jobs(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let jobs = coordinator.delete_jobs((&tenant, &collection)).await?;
     Ok(Json(json!({ "jobs": jobs })))
+}
+
+async fn search(
+    State(coordinator): State<Arc<Coordinator>>,
+    ApiPath((tenant, collection)): ApiPath<(String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<SearchResults>, ApiError> {
+    let found = coordinator.search((&tenant, &collection), parse(body)?);
+    Ok(Json(found.await?))
 }
 
 #[cfg(test)]

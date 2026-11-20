@@ -116,7 +116,11 @@ impl Coordinator {
         let mut aligned = ids.is_ok();
         for (range, shard) in c.shards.iter().zip(&host.shards) {
             let applied = match &ids {
-                Ok(ids) => align(&shard.shard, ids, &c.definitions(ids)),
+                Ok(ids) => {
+                    let definitions = c.definitions(ids);
+                    align(&shard.shard, ids, &definitions)
+                        .and_then(|()| shard.add_vectors(&definitions, &self.engine_config))
+                }
                 Err(cause) => Err(cause.clone()),
             };
             let Err(cause) = applied else { continue };

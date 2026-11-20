@@ -5,7 +5,7 @@
 //! numbers follow one rule: a JSON integer within the signed 64-bit range is stored as an
 //! integer, any other number as a 64-bit float. A `Revision` back to a document is the
 //! inverse, leaving out what the Collection does not declare.
-use crate::catalog::FieldDecl;
+use crate::catalog::{FieldDecl, VectorDecl};
 use crate::coordinator::ApiError;
 use ciborium::Value;
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
@@ -28,7 +28,7 @@ pub struct DocumentIn {
 }
 
 /// A vector on the wire: a JSON array of numbers, or base64 of little-endian 16-bit floats.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum VectorIn {
     Values(Vec<f32>),
@@ -234,6 +234,34 @@ impl<'de> DeserializeSeed<'de> for &mut Batch<'_> {
     }
 }
 
+/// A vector's values, of the dimensions `declared`.
+pub fn values(name: &str, declared: VectorDecl, vector: VectorIn) -> Result<Vec<f32>, ApiError> {
+    let values = match vector {
+        VectorIn::Values(values) => values,
+        VectorIn::Base64(text) => {
+            let bytes = base64(&text).filter(|b| b.len() % 2 == 0);
+            let Some(bytes) = bytes else {
+                return refuse(format!(
+                    "vector `{name}`: not base64 of little-endian 16-bit floats"
+                ));
+            };
+            // The engine's constructor takes 32-bit values and rounds them back to the same
+            // 16-bit ones.
+            (bytes.chunks_exact(2))
+                .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+                .collect()
+        }
+    };
+    if values.len() != declared.dims as usize {
+        return refuse(format!(
+            "vector `{name}`: {} dimensions, the field declares {}",
+            values.len(),
+            declared.dims
+        ));
+    }
+    Ok(values)
+}
+
 impl Codec {
     /// `ids` are the field dictionary's ids of `fields`, in the map's order.
     pub fn new(fields: &BTreeMap<String, FieldDecl>, ids: &[u16]) -> Self {
@@ -248,11 +276,23 @@ impl Codec {
         }
     }
 
-    fn declared(&self, name: &str) -> Result<(u16, &FieldDecl), ApiError> {
+    /// The id and the declaration of the field `name`, or why it is refused.
+    pub fn declared(&self, name: &str) -> Result<(u16, &FieldDecl), ApiError> {
         match self.by_name.get(name) {
             Some((id, decl)) => Ok((*id, decl)),
             None => refuse(format!("field `{name}` is not declared")),
         }
+    }
+
+    /// The ids of the fields with a text definition, ascending.
+    pub fn text_fields(&self) -> Vec<u16> {
+        let text = self
+            .by_name
+            .values()
+            .filter(|(_, decl)| decl.text.is_some());
+        let mut ids: Vec<u16> = text.map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// The `Put` of `document` under `pk`, or why it is refused. Nothing is appended yet; the
@@ -280,31 +320,8 @@ impl Codec {
                     "field `{name}` is not a vector: send it in `fields`"
                 ));
             };
-            let values = match vector {
-                None => continue,
-                Some(VectorIn::Values(values)) => values,
-                Some(VectorIn::Base64(text)) => {
-                    let bytes = base64(&text).filter(|b| b.len() % 2 == 0);
-                    let Some(bytes) = bytes else {
-                        return refuse(format!(
-                            "vector `{name}`: not base64 of little-endian 16-bit floats"
-                        ));
-                    };
-                    // The engine's constructor takes 32-bit values and rounds them back to
-                    // the same 16-bit ones.
-                    (bytes.chunks_exact(2))
-                        .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
-                        .collect()
-                }
-            };
-            if values.len() != declared.dims as usize {
-                return refuse(format!(
-                    "vector `{name}`: {} dimensions, the field declares {}",
-                    values.len(),
-                    declared.dims
-                ));
-            }
-            let vector = InlineVector::f32(id, values);
+            let Some(vector) = vector else { continue };
+            let vector = InlineVector::f32(id, values(&name, declared, vector)?);
             if !vector.is_finite() {
                 return refuse(format!(
                     "vector `{name}`: a value is not finite or is past the 16-bit float range"
@@ -384,7 +401,7 @@ impl Codec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{Metric, VectorDecl};
+    use crate::catalog::Metric;
     use proptest::prelude::*;
     use serde_json::json;
     use thoth_engine::search::AnalyzerConfig;
