@@ -89,6 +89,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-20 | The code `unsupported` (501) is not part of the contract. Only a rescore is unsupported in the engine, and a search sends none. |
 | 2026-11-20 | The requests in flight at a stop get the request deadline to finish. There is no separate setting. |
 | 2026-11-20 | The `route` label of the request metrics is the method and the route template, never the raw path. |
+| 2026-11-20 | A document-and-search key may delete every document of a Collection, by `DELETE .../documents` or by a Delete job with `{"all": true}`. A management key would protect nothing there: a document-and-search key can match every document with an ordinary filter (an empty `and`, or an `or` of an `eq` and its `not`), and can overwrite every document's content. The line is between keys, not calls: a document-and-search key changes and removes documents, a management key changes the Collection itself. A leaked key is for scoped or read-only keys to contain, later. |
 
 ## 3. What sits between the calls and the engine
 
@@ -335,7 +336,7 @@ DELETE /v1/tenants/{tenant}/collections/{collection}/documents
 
 The `all` filter is accepted only as the whole filter of a Delete job. It is refused in a search, and inside an `and`, an `or` or a `not`. Only `true` is accepted: `{"all": false}` is refused. The `DELETE` call takes no body and the same optional `Op-Id` header. One guard against sending it by mistake: a path that ends in `documents/`, as a client produces when it deletes a document with an empty Primary key, is not this call and is answered not found.
 
-Both ways accept a document-and-search key today, as every Delete job does. Whether deleting every document should need a management key is not decided (section 18).
+Both ways accept a document-and-search key, as every Delete job does. A management key is not required: it would protect nothing, since an ordinary filter such as `{"and": []}` already matches every document (section 14).
 
 What to expect of the job:
 
@@ -726,7 +727,7 @@ This is the first trust boundary the project has.
 - Both listeners bind to loopback by default. Exposing either further is an explicit configuration change.
 - A static key, sent as `Authorization: Bearer <key>`, required on every route of the API port. The Server keeps a BLAKE3 hash of each configured key, hashes the key a request sends and compares it with every configured hash in constant time. A request with no key or a wrong one is answered 401 with `WWW-Authenticate: Bearer`.
 - Two classes of key. A **management key** is required to create, alter or drop a Collection and is accepted on every other call. A **document-and-search key** is accepted on every call except those three, where it is answered 403. The three are told by method and path: `POST .../collections`, and `PATCH` and `DELETE` on `.../collections/{collection}`.
-- So a document-and-search key may start a Delete job, the one that deletes every document included (section 6.6). That is what is built; whether it stays is open (section 18).
+- The line between the two is what a key changes. A document-and-search key changes and removes documents; a management key changes the Collection itself. So a document-and-search key may start a Delete job, the one that deletes every document included (section 6.6). Gating that call would protect nothing: the same key can match every document with an ordinary filter, and can destroy every document's content by overwriting it. Protecting against a leaked key is a job for scoped or read-only keys later, not for gating calls.
 - Keys live in two files named in the configuration, `server.management_key_file` and `server.document_key_file`, one key per line. Both settings are required; the document file may be empty. Blank lines are skipped and the space around a key is dropped. A key in both files is a management key. Several keys per file are accepted, so a key can be rotated: add the new one, move the clients, remove the old one. The files are read at start, so each step takes a restart, and a file that cannot be read stops the start.
 - The admin port takes no key in v1 and serves only metrics and probes (section 4.1). Metrics name Tenants, Collections and Shards by id in their labels, so the port must not be reachable from outside the cluster's network.
 - TLS is terminated by a reverse proxy; the Server speaks plain HTTP behind it. The key therefore travels in clear between the proxy and the Server, which must share a trusted network.
@@ -807,6 +808,7 @@ The questions of earlier drafts are answered and recorded in section 2. The poin
 
 - **The bounded append** (engine change 7) is designed and built, with the delay the throttle estimates for `Retry-After` (sections 4 and 12).
 - **The delete-everything filter.** The engine's filter encoding and its limits accept an empty `and`; a test pins it (section 6.6).
+- **Who may delete every document.** A document-and-search key, as for any Delete job (section 2, 2026-11-20).
 - **The random set** (engine change 6) is designed and built: how rows are drawn across Segments of different sizes, and what it costs on a Shard with many Dead revisions (section 9.3).
 - **A filter definition added over stored values that do not fit.** Backfill skips them, as for a text definition; a test pins it (section 6.8).
 - **The cost of a page** at `top_k` 10,000 is known from the code (section 6.7). It is not measured.
@@ -814,7 +816,6 @@ The questions of earlier drafts are answered and recorded in section 2. The poin
 What is left:
 
 - **The Shards-per-Collection ceiling** has no value until slice 11 measures one; it ships as 1. Submitting a Delete job to one Shard after the other is a shortcut tied to the same slice: it holds while Collections have few Shards.
-- **Who may delete every document.** `DELETE .../documents` and a Delete job with `{"all": true}` accept a document-and-search key today. Whether they should need a management key is the owner's to decide.
 - **The ingest wait.** Whether 1 s is the right default is for the ingest benchmark over the network to say. The configuration does not yet refuse an ingest wait at or over the request deadline (section 12).
 - **A page's cost, measured.** No cap limits how many pages a client walks at a large `top_k`. A measurement should say whether one is needed.
 
@@ -835,6 +836,7 @@ Ideal states that v1 does not reach, recorded so they are not lost:
 - A true snapshot across the pages of a search.
 - Vectors returned as base64, as a request option, for bulk export.
 - An exactly uniform random set across Shards of unequal size.
+- Scoped or read-only keys, as the protection against a leaked key (section 14).
 - A 405 in the one error shape (section 11).
 - The Shard gauge following a Shard that fails or is dropped while the Server runs (section 13).
 
