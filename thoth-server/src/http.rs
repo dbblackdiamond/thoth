@@ -3,12 +3,14 @@
 //! crate's manifest is the contract; the HTTP tests check every response against it.
 use crate::codec::Document;
 use crate::coordinator::{
-    ApiError, CollectionAlter, CollectionInfo, Coordinator, KeyClass, Written,
+    ApiError, CollectionAlter, CollectionInfo, Coordinator, DeleteJob, DeleteJobIn, KeyClass,
+    Written,
 };
+use crate::filter::FilterIn;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, RawQuery, Request, State};
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
@@ -36,6 +38,19 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
         .route(
             "/v1/tenants/{tenant}/collections/{collection}/documents/{pk}",
             document,
+        )
+        // `documents/`, with an empty Primary key, matches neither route: not found.
+        .route(
+            "/v1/tenants/{tenant}/collections/{collection}/documents",
+            axum::routing::delete(delete_all),
+        )
+        .route(
+            "/v1/tenants/{tenant}/collections/{collection}/delete-jobs",
+            post(submit_delete_job).get(delete_jobs),
+        )
+        .route(
+            "/v1/tenants/{tenant}/collections/{collection}/delete-jobs/{job_id}",
+            get(delete_job),
         )
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
         .layer(from_fn_with_state(
@@ -73,6 +88,7 @@ impl IntoResponse for ApiError {
             ApiError::FieldDropped(_) => (StatusCode::CONFLICT, "field_dropped"),
             ApiError::VectorFixed(_) => (StatusCode::CONFLICT, "vector_fixed"),
             ApiError::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            ApiError::PendingJobs(_) => (StatusCode::TOO_MANY_REQUESTS, "overloaded"),
             ApiError::ShardUnavailable | ApiError::ShardFailed(_) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
             }
@@ -89,6 +105,9 @@ impl IntoResponse for ApiError {
         if status == StatusCode::UNAUTHORIZED {
             let bearer = HeaderValue::from_static("Bearer");
             response.headers_mut().insert(WWW_AUTHENTICATE, bearer);
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            (response.headers_mut()).insert(RETRY_AFTER, HeaderValue::from_static("1"));
         }
         response
     }
@@ -253,6 +272,48 @@ async fn delete_document(
     let at = (&*tenant, &*collection, &*pk);
     let written = coordinator.delete_document(at, op_id(&headers));
     Ok(Json(written.await?))
+}
+
+/// Tenant and Collection.
+type CollectionPath = ApiPath<(String, String)>;
+
+async fn submit_delete_job(
+    State(coordinator): State<Arc<Coordinator>>,
+    ApiPath((tenant, collection)): CollectionPath,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<DeleteJob>), ApiError> {
+    let DeleteJobIn { filter } = parse(body)?;
+    let at = (&*tenant, &*collection);
+    let job = coordinator.submit_delete_job(at, op_id(&headers), filter);
+    Ok((StatusCode::ACCEPTED, Json(job.await?)))
+}
+
+/// Deletes every document: the same Delete job as `{"all": true}`.
+async fn delete_all(
+    State(coordinator): State<Arc<Coordinator>>,
+    ApiPath((tenant, collection)): CollectionPath,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<DeleteJob>), ApiError> {
+    let at = (&*tenant, &*collection);
+    let job = coordinator.submit_delete_job(at, op_id(&headers), FilterIn::All(true));
+    Ok((StatusCode::ACCEPTED, Json(job.await?)))
+}
+
+async fn delete_job(
+    State(coordinator): State<Arc<Coordinator>>,
+    ApiPath((tenant, collection, job_id)): ApiPath<(String, String, String)>,
+) -> Result<Json<DeleteJob>, ApiError> {
+    let at = (&*tenant, &*collection);
+    Ok(Json(coordinator.delete_job(at, &job_id).await?))
+}
+
+async fn delete_jobs(
+    State(coordinator): State<Arc<Coordinator>>,
+    ApiPath((tenant, collection)): CollectionPath,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let jobs = coordinator.delete_jobs((&tenant, &collection)).await?;
+    Ok(Json(json!({ "jobs": jobs })))
 }
 
 #[cfg(test)]

@@ -42,6 +42,9 @@ pub enum FilterIn {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lte: Option<NumberIn>,
     },
+    /// `{"all": true}`, every document: accepted only as the whole filter of a Delete job,
+    /// which reads it before [`FilterIn::to_filter`] would refuse it.
+    All(bool),
 }
 
 /// A value an `eq` or an `in` compares.
@@ -171,6 +174,9 @@ impl FilterIn {
                 lower: bound(field, (*gte, *gt))?,
                 upper: bound(field, (*lte, *lt))?,
             },
+            Self::All(_) => {
+                return refuse("`all` is accepted only as the whole filter of a Delete job".into())
+            }
         };
         *leaves += 1;
         if *leaves > limits.max_filter_leaves {

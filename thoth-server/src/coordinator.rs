@@ -15,14 +15,18 @@ use std::sync::{Arc, Mutex};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
-use thoth_engine::log::{Engine, LogError, ShardIdentity};
-use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES, MAX_VECTOR_DIMS};
+use thoth_engine::log::{Engine, LogError, ShardIdentity, RESERVED_OP_ID_PREFIX};
+use thoth_format::limits::{
+    MAX_ACTIVE_FIELDS, MAX_FIELD_NAME_BYTES, MAX_OP_ID_BYTES, MAX_VECTOR_DIMS,
+};
 use thoth_format::RecordBody;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 mod alter;
+mod delete_jobs;
 pub use alter::CollectionAlter;
+pub use delete_jobs::{DeleteJob, DeleteJobIn};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
 pub const SHARD_OPEN: &str = "thoth_api_shard_open";
@@ -69,6 +73,21 @@ pub struct FieldInfo {
 pub struct Written {
     pub shard: u32,
     pub seq: u64,
+}
+
+/// The Op id of a write: the client's, or a new one, with which a retry is a new Batch. One
+/// the engine would refuse is refused here, before any Shard is touched.
+fn client_op_id(op_id: Option<Vec<u8>>) -> Result<Vec<u8>, ApiError> {
+    let Some(op_id) = op_id else {
+        return Ok(Uuid::now_v7().as_bytes().to_vec());
+    };
+    if op_id.is_empty() || op_id.len() > MAX_OP_ID_BYTES || op_id.starts_with(RESERVED_OP_ID_PREFIX)
+    {
+        return Err(ApiError::Refused(format!(
+            "an Op id is 1 to {MAX_OP_ID_BYTES} bytes and does not start with the engine's prefix"
+        )));
+    }
+    Ok(op_id)
 }
 
 /// A Shard that is not open, and why.
@@ -122,6 +141,8 @@ pub enum ApiError {
     OpIdConflict,
     #[error("{0}")]
     TooLarge(String),
+    #[error("the Collection holds its limit of {0} pending Delete jobs; retry once one finishes")]
+    PendingJobs(usize),
     #[error("a Shard is not open or has failed")]
     ShardUnavailable,
     /// A Shard failed at run time; the cause is logged, not sent.
