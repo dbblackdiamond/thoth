@@ -266,7 +266,7 @@ GET /v1/tenants/{tenant}/collections/{collection}/delete-jobs
                 { "job_id": "0d8e6f1b2c4a7935", "state": "aborted", "finished_at": "2026-11-12T08:02:11Z" } ] }
 ```
 
-`resolved` is the number of Revisions the job has deleted: so far while `pending`, final once `completed`. An aborted job deleted nothing and reports none. `finished_at` is present once a job is `completed` or `aborted`, in UTC.
+`resolved` is the number of documents the job has deleted: each document whose Current revision at the job's cut matched and that no earlier job had deleted, counted once. It is so far while `pending`, final once `completed`. An aborted job deleted nothing and reports none. `finished_at` is present once a job is `completed` or `aborted`, in UTC.
 
 Asynchronous by the engine's design (ADR-0006, INVARIANTS VG5): the call appends a `DeleteByFilter` command to every Shard of the Collection and returns; each Shard's visibility worker resolves it. On each Shard it deletes the Revisions that match and were live at that Shard's Snapshot cut, the Seq just before the command. A document put after the cut is never touched. Within a Shard no partial job is ever visible; across Shards the job completes Shard by Shard (section 9.4).
 

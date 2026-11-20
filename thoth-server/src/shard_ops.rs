@@ -35,5 +35,7 @@ fn append_error(e: AppendError) -> ApiError {
         AppendError::Failed(_) => ApiError::ShardFailed(e.to_string()),
         // The coordinator builds Puts and DeleteByIds only.
         AppendError::NotAMutation | AppendError::EngineRecord => ApiError::Internal(e.to_string()),
+        // Only append_batch_within returns it; slice 3 moves writes there and answers 429.
+        AppendError::Backpressure { .. } => ApiError::Internal(e.to_string()),
     }
 }
