@@ -3,12 +3,12 @@
 //! crate's manifest is the contract; the HTTP tests check every response against it.
 use crate::codec::Document;
 use crate::coordinator::{
-    ApiError, CollectionAlter, CollectionInfo, Coordinator, KeyClass, Written,
+    ApiError, CollectionAlter, CollectionInfo, Coordinator, KeyClass, SearchResults, Written,
 };
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, RawQuery, Request, State};
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
@@ -36,6 +36,10 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
         .route(
             "/v1/tenants/{tenant}/collections/{collection}/documents/{pk}",
             document,
+        )
+        .route(
+            "/v1/tenants/{tenant}/collections/{collection}/search",
+            post(search),
         )
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
         .layer(from_fn_with_state(
@@ -73,6 +77,9 @@ impl IntoResponse for ApiError {
             ApiError::FieldDropped(_) => (StatusCode::CONFLICT, "field_dropped"),
             ApiError::VectorFixed(_) => (StatusCode::CONFLICT, "vector_fixed"),
             ApiError::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            ApiError::NotIndexed(_) => (StatusCode::BAD_REQUEST, "not_indexed"),
+            ApiError::IndexNotReady(_) => (StatusCode::SERVICE_UNAVAILABLE, "index_not_ready"),
+            ApiError::Overloaded => (StatusCode::TOO_MANY_REQUESTS, "overloaded"),
             ApiError::ShardUnavailable | ApiError::ShardFailed(_) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
             }
@@ -89,6 +96,10 @@ impl IntoResponse for ApiError {
         if status == StatusCode::UNAUTHORIZED {
             let bearer = HeaderValue::from_static("Bearer");
             response.headers_mut().insert(WWW_AUTHENTICATE, bearer);
+        }
+        if matches!(self, ApiError::IndexNotReady(_) | ApiError::Overloaded) {
+            let one = HeaderValue::from_static("1");
+            response.headers_mut().insert(RETRY_AFTER, one);
         }
         response
     }
@@ -253,6 +264,15 @@ async fn delete_document(
     let at = (&*tenant, &*collection, &*pk);
     let written = coordinator.delete_document(at, op_id(&headers));
     Ok(Json(written.await?))
+}
+
+async fn search(
+    State(coordinator): State<Arc<Coordinator>>,
+    ApiPath((tenant, collection)): ApiPath<(String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<SearchResults>, ApiError> {
+    let found = coordinator.search((&tenant, &collection), parse(body)?);
+    Ok(Json(found.await?))
 }
 
 #[cfg(test)]

@@ -199,6 +199,45 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
         '504': { $ref: '#/components/responses/Error' }
+  /v1/tenants/{tenant}/collections/{collection}/search:
+    parameters:
+      - $ref: '#/components/parameters/tenant'
+      - $ref: '#/components/parameters/collection'
+    post:
+      summary: Search a Collection
+      description: >
+        `text`, `vector` and `filter` are each optional. Text alone scores BM25 (`bm25`); a
+        vector clause, alone or with text, scores by reciprocal rank fusion (`rrf`) of the
+        clauses ranked across every Shard; a filter alone returns its first matches in each
+        Shard's write order, an equal share of each Shard, unscored (`unscored`). Without
+        `page_size` the response holds all `top_k` hits and no token. With it, it holds the
+        next `page_size` hits and a `pagination_token` while hits remain: send the same request
+        with that token for the next page. Each page reruns the ranking for `top_k`, so pages
+        are slices of one ranking but not a snapshot: a change between pages can repeat or
+        skip a document. A token sent with other parameters is refused. A search reads what
+        each Shard's Segments index (`freshness`). A definition some Shard is still building
+        is refused as not ready (503 `index_not_ready`, with `Retry-After`); too many searches
+        in flight are refused with 429 `overloaded` and `Retry-After`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchRequest'
+      responses:
+        '200':
+          description: The hits, or one page of them.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResults'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     key:
@@ -261,7 +300,10 @@ components:
                 - collection_limit    # 409
                 - field_dropped       # 409: a dropped field's name declared again
                 - vector_fixed        # 409: a vector definition added, changed or removed
+                - not_indexed         # 400: a search names a field without the definition
                 - too_large           # 413
+                - overloaded          # 429: too many searches in flight; see Retry-After
+                - index_not_ready     # 503: a definition is still building; see Retry-After
                 - shard_unavailable   # 503
                 - deadline            # 504: a write's outcome is unknown
                 - internal            # 500
@@ -405,6 +447,140 @@ components:
           type: integer
         seq:
           type: integer
+    SearchRequest:
+      type: object
+      required: [top_k]
+      additionalProperties: false
+      properties:
+        text:
+          type: object
+          required: [query]
+          additionalProperties: false
+          properties:
+            query:
+              type: string
+            fields:
+              type: array
+              description: >
+                The text-indexed fields the query is searched in, each with an optional boost
+                (finite, positive, 1 by default). Every text-indexed field at boost 1 when
+                omitted.
+              items:
+                type: object
+                required: [field]
+                additionalProperties: false
+                properties:
+                  field:
+                    type: string
+                  boost:
+                    type: number
+                    default: 1
+        vector:
+          type: object
+          required: [field, values]
+          additionalProperties: false
+          properties:
+            field:
+              type: string
+            values:
+              description: >
+                A JSON array of numbers or a base64 string of little-endian 16-bit floats, of
+                the field's declared dimensions.
+              oneOf:
+                - type: array
+                  items:
+                    type: number
+                - type: string
+                  format: byte
+        filter:
+          $ref: '#/components/schemas/Filter'
+        top_k:
+          type: integer
+          description: At most `text_index.max_top_k` (10,000 by default).
+        page_size:
+          type: integer
+          description: At least 1.
+        pagination_token:
+          type: string
+          description: The token of the previous page, for the same request.
+        return_fields:
+          type: array
+          description: The payload fields each hit carries; all when omitted.
+          items:
+            type: string
+        return_vectors:
+          type: array
+          description: The vector fields each hit carries; none when omitted.
+          items:
+            type: string
+    Filter:
+      type: object
+      description: >
+        One node: `{"and": [Filter, ...]}`, `{"or": [Filter, ...]}`, `{"not": Filter}`,
+        `{"eq": {"field", "value"}}`, `{"in": {"field", "values": [...]}}` or `{"range":
+        {"field", "gt" | "gte", "lt" | "lte"}}`. A value is a bool, a number or a string; a
+        bound is a number. Every field named must have a filter definition. At most
+        `text_index.max_filter_depth` deep (64) and `max_filter_leaves` leaves (1,024).
+    SearchResults:
+      type: object
+      required: [hits, score_kind, incomplete, freshness]
+      additionalProperties: false
+      properties:
+        hits:
+          type: array
+          description: Best first.
+          items:
+            $ref: '#/components/schemas/SearchHit'
+        pagination_token:
+          type: string
+          description: Present while hits remain before `top_k`.
+        score_kind:
+          type: string
+          enum: [bm25, rrf, unscored]
+        incomplete:
+          type: boolean
+          description: A Shard's vector clause may have missed hits.
+        freshness:
+          type: array
+          description: >
+            What each Shard's part covered: Seqs through `indexed_seq` of the `committed_seq`
+            committed; kills through `visibility_seq` are excluded.
+          items:
+            type: object
+            required: [shard, indexed_seq, committed_seq, visibility_seq]
+            additionalProperties: false
+            properties:
+              shard:
+                type: integer
+              indexed_seq:
+                type: integer
+              committed_seq:
+                type: integer
+              visibility_seq:
+                type: integer
+    SearchHit:
+      type: object
+      required: [pk, shard, seq, score, fields]
+      additionalProperties: false
+      properties:
+        pk:
+          type: string
+        shard:
+          type: integer
+        seq:
+          type: integer
+        score:
+          type: number
+        fields:
+          type: object
+          additionalProperties: {}
+        vectors:
+          type: object
+          description: The stored 16-bit values. Present when the request named `return_vectors`.
+          additionalProperties:
+            type: array
+            items:
+              type: number
     Document:
       type: object
       required: [pk, shard, seq, fields]
