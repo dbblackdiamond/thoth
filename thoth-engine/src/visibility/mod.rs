@@ -38,8 +38,8 @@ use crate::derived::{DerivedError, DerivedFiles, Staging};
 use crate::fs::FsError;
 use crate::log::{Ack, AppendError, LogError, Shard, ShardHandle, Shared};
 use crate::manifest::{
-    ManifestDelta, ManifestError, PendingJob, TombstoneRun, TombstoneSet, VisibilityState,
-    VISIBILITY_DIR,
+    FinishedJob, ManifestDelta, ManifestError, PendingJob, TombstoneRun, TombstoneSet,
+    VisibilityState, VISIBILITY_DIR,
 };
 use crate::search::{decode_filter, encode_filter, put_matches, Filter, SearchError, Searcher};
 use std::collections::HashMap;
@@ -132,6 +132,20 @@ pub enum VisibilityStep {
 
 /// The `resolved_count` of a `DeleteJobDone` that aborts its job.
 pub(crate) const ABORTED: u64 = u64::MAX;
+
+/// A finished job's `finished_at_ms` until its BatchCommit is read.
+const UNFINISHED: u64 = u64::MAX;
+
+/// Gives the jobs `done` holds without a finish time that of the BatchCommit just read: the
+/// one closing their `DeleteJobDone`'s Batch.
+fn finish(done: &mut [(FinishedJob, bool)], committed_at_ms: u64) {
+    for (j, _) in done
+        .iter_mut()
+        .filter(|(j, _)| j.finished_at_ms == UNFINISHED)
+    {
+        j.finished_at_ms = committed_at_ms;
+    }
+}
 
 const ENTRY: u8 = b'p';
 const APPLIED: &[u8] = b"m";
@@ -689,8 +703,8 @@ impl VisibilityWorker {
         let mut killed: Vec<u64> = Vec::new();
         let mut deferred: Vec<(u64, u64)> = Vec::new();
         let mut job_keys: HashMap<u64, Vec<u64>> = HashMap::new();
-        // Completed jobs, and whether each aborted.
-        let mut done: Vec<(u64, bool)> = Vec::new();
+        // Completed jobs, whether each aborted, and its finish time once its BatchCommit is read.
+        let mut done: Vec<(FinishedJob, bool)> = Vec::new();
         let mut failed: Option<LogError> = None;
         shared.replay(
             from + 1,
@@ -743,7 +757,7 @@ impl VisibilityWorker {
                         else {
                             return;
                         };
-                        if done.iter().any(|d| d.0 == c.job_id) || !absorb(job, c) {
+                        if done.iter().any(|d| d.0.job_id == c.job_id) || !absorb(job, c) {
                             return;
                         }
                         job_keys
@@ -753,16 +767,38 @@ impl VisibilityWorker {
                     }
                     RecordBody::DeleteJobDone(d)
                         if v.pending_jobs.iter().any(|j| j.job_id == d.job_id)
-                            && !done.iter().any(|e| e.0 == d.job_id) =>
+                            && !done.iter().any(|e| e.0.job_id == d.job_id) =>
                     {
-                        done.push((d.job_id, d.resolved_count == ABORTED));
+                        let aborted = d.resolved_count == ABORTED;
+                        let job = FinishedJob {
+                            job_id: d.job_id,
+                            resolved: if aborted { 0 } else { d.resolved_count },
+                            finished_at_ms: UNFINISHED,
+                        };
+                        done.push((job, aborted));
                     }
+                    RecordBody::BatchCommit(c) => finish(&mut done, c.committed_at_ms),
                     _ => {}
                 }
             },
         )?;
         if let Some(e) = failed {
             return Err(e.into());
+        }
+        // A step may end inside a Batch: its BatchCommit, committed already, is past `through`.
+        if done.iter().any(|(j, _)| j.finished_at_ms == UNFINISHED) {
+            shared.replay_while(
+                through + 1,
+                u64::MAX,
+                |_| false,
+                |r| match &r.body {
+                    RecordBody::BatchCommit(c) => {
+                        finish(&mut done, c.committed_at_ms);
+                        false
+                    }
+                    _ => true,
+                },
+            )?;
         }
         let mut staging = self.staging(shared);
         killed.sort_unstable();
@@ -794,7 +830,8 @@ impl VisibilityWorker {
                 .expect("chunks only of pending jobs");
             job.runs.push(run);
         }
-        for (id, aborted) in done {
+        for (finished, aborted) in done {
+            let id = finished.job_id;
             let i = v
                 .pending_jobs
                 .iter()
@@ -806,6 +843,7 @@ impl VisibilityWorker {
                 false => v.jobs.runs.extend(job.runs),
             }
             v.completed_jobs.push(id);
+            v.finished_jobs.push(finished);
         }
         self.files.fs.crash_point("visibility.runs_synced")?;
         staging.commit()?;
