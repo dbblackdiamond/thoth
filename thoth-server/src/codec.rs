@@ -386,7 +386,10 @@ impl Codec {
         let widened = |v: &InlineVector| {
             let mut values = Vec::new();
             v.widen_row_into(0, &mut values);
-            Some((name(v.field_id)?, values.into_iter().map(f64::from).collect()))
+            Some((
+                name(v.field_id)?,
+                values.into_iter().map(f64::from).collect(),
+            ))
         };
         Ok(Document {
             pk: String::from_utf8_lossy(&revision.pk).into_owned(),

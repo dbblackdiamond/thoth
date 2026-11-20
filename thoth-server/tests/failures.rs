@@ -1,0 +1,201 @@
+//! Failure paths through the API router: a filesystem that fails one operation under a batch,
+//! a read and a drop, and the refusals at the engine's limits.
+mod common;
+use axum::http::StatusCode;
+use common::*;
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use thoth_engine::fs::{FaultFs, Fs, OpKind};
+use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_VECTOR_FIELDS_PER_RECORD};
+use thoth_server::coordinator::{Coordinator, Stop};
+use thoth_server::http;
+
+/// A Coordinator over `fs` and its API router.
+fn open_on(fs: Arc<dyn Fs>, dir: &std::path::Path) -> (Arc<Coordinator>, axum::Router) {
+    let coordinator = Arc::new(Coordinator::open(fs, &config(dir)).unwrap());
+    let router = http::router(Arc::clone(&coordinator));
+    (coordinator, router)
+}
+
+#[test]
+fn a_batch_part_whose_shard_fails_reports_each_shards_outcome_and_the_server_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let (coordinator, router) = open_on(fault.clone(), dir.path());
+    let rt = runtime();
+    rt.block_on(async {
+        let (status, _) = call(&router, "POST", COLLECTIONS, &articles(2).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        // Enough documents that both Shards get a part.
+        let documents: Vec<Value> = (0..16).map(batch_article).collect();
+        let body = json!({ "documents": documents }).to_string();
+        // The next append fails: the first part to reach its log fails its Shard.
+        fault.fail_at(OpKind::Append, fault.op_count(OpKind::Append) + 1);
+        let batch = format!("{COLLECTIONS}/articles/documents");
+        let (status, answer) = call(&router, "POST", &batch, &body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(answer["error"]["code"], "shard_unavailable");
+        let shards = answer["shards"].as_array().unwrap();
+        assert_eq!(shards.len(), 2, "{answer}");
+        let failed: Vec<&Value> = shards.iter().filter(|s| s.get("error").is_some()).collect();
+        assert_eq!(failed.len(), 1, "{answer}");
+        assert_eq!(failed[0]["error"]["code"], "shard_unavailable");
+        let committed = shards.iter().find(|s| s.get("error").is_none()).unwrap();
+        assert!(committed["first_seq"].as_u64().is_some(), "{answer}");
+        let parts: u64 = shards
+            .iter()
+            .map(|s| s["documents"].as_u64().unwrap())
+            .sum();
+        assert_eq!(parts, 16);
+
+        // The failed Shard takes the Server out of readiness and stops it.
+        assert_eq!(coordinator.stopping(), Some(Stop::ShardFailed));
+        let not_open = coordinator.not_open();
+        assert_eq!(not_open.len(), 1, "{not_open:?}");
+        assert_eq!(
+            not_open[0].shard,
+            failed[0]["shard"].as_u64().unwrap() as u32
+        );
+        let (status, _) = call(&router, "GET", &document("doc-0"), "").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    });
+}
+
+#[test]
+fn a_read_the_filesystem_fails_is_answered_500_internal_in_the_one_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (_coordinator, router) = open_on(unsynced_fs(), dir.path());
+        runtime().block_on(async {
+            let (status, _) = call(&router, "POST", COLLECTIONS, &articles(1).to_string()).await;
+            assert_eq!(status, StatusCode::CREATED);
+            ok(&router, "PUT", &document("doc-1"), &article(1)).await;
+        });
+    }
+    // Reopened, the document is read from its file, and every read fails.
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let (coordinator, router) = open_on(fault.clone(), dir.path());
+    let reads = fault.op_count(OpKind::ReadAt);
+    for nth in reads + 1..=reads + 64 {
+        fault.fail_at(OpKind::ReadAt, nth);
+    }
+    let (status, answer) = runtime().block_on(call(&router, "GET", &document("doc-1"), ""));
+    assert_eq!(
+        (status, &answer["error"]["code"]),
+        (StatusCode::INTERNAL_SERVER_ERROR, &json!("internal")),
+        "{answer}"
+    );
+    // The cause is logged, not sent.
+    assert_eq!(answer["error"]["message"], "internal error");
+    // A read error does not fail the Shard.
+    assert_eq!(coordinator.stopping(), None);
+    assert_eq!(coordinator.not_open(), []);
+}
+
+#[test]
+fn a_drop_step_that_fails_leaves_the_collection_dropping_and_the_next_start_finishes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let id = {
+        let rt = runtime();
+        let (coordinator, router) = open_on(fault.clone(), dir.path());
+        let id = rt.block_on(async {
+            let (status, created) =
+                call(&router, "POST", COLLECTIONS, &articles(2).to_string()).await;
+            assert_eq!(status, StatusCode::CREATED);
+            ok(&router, "PUT", &document("doc-1"), &article(1)).await;
+            // Deleting the Collection's files fails at its first removal.
+            let removals = fault.op_count(OpKind::Remove);
+            fault.fail_at(OpKind::Remove, removals + 1);
+            let articles_path = format!("{COLLECTIONS}/articles");
+            let (status, _) = call(&router, "DELETE", &articles_path, "").await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let started = Instant::now();
+            while fault.op_count(OpKind::Remove) <= removals {
+                assert!(started.elapsed() < Duration::from_secs(60), "the drop runs");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The drop gives up: the Collection stays dropping and its name taken, and the
+            // Server stays ready.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (status, got) = call(&router, "GET", &articles_path, "").await;
+            assert_eq!(
+                (status, &got["state"]),
+                (StatusCode::OK, &json!("dropping"))
+            );
+            let (status, refused) =
+                call(&router, "POST", COLLECTIONS, &articles(1).to_string()).await;
+            assert_eq!(
+                (status, &refused["error"]["code"]),
+                (StatusCode::CONFLICT, &json!("collection_dropping"))
+            );
+            assert_eq!(coordinator.not_open(), []);
+            assert_eq!(coordinator.stopping(), None);
+            created["id"].as_str().unwrap().to_owned()
+        });
+        // The drop task holds the Engine until it returns; dropping the runtime waits for it.
+        drop((coordinator, router, rt));
+        id
+    };
+    // The next start finishes the drop before it serves.
+    let (_coordinator, router) = open_on(unsynced_fs(), dir.path());
+    assert!(!dir.path().join("collections").join(&id).exists());
+    runtime().block_on(async {
+        let (status, _) = call(&router, "GET", &format!("{COLLECTIONS}/articles"), "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, again) = call(&router, "POST", COLLECTIONS, &articles(1).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED, "{again}");
+        assert_ne!(again["id"], json!(id));
+    });
+}
+
+#[test]
+fn the_engines_limits_on_fields_and_vectors_are_refused_before_any_shard_is_touched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coordinator, router) = open(&config(dir.path()));
+    runtime().block_on(async {
+        // More fields than the engine's Schema holds.
+        let fields: Map<String, Value> = (0..=MAX_ACTIVE_FIELDS)
+            .map(|i| (format!("f{i}"), json!({})))
+            .collect();
+        let decl = json!({ "name": "wide", "fields": fields }).to_string();
+        let (status, refused) = call(&router, "POST", COLLECTIONS, &decl).await;
+        assert_eq!(
+            (status, &refused["error"]["code"]),
+            (StatusCode::BAD_REQUEST, &json!("invalid_request")),
+            "{refused}"
+        );
+
+        // More vectors in one document than a record holds. One field is inner product, the
+        // metric no other test declares.
+        let n = MAX_VECTOR_FIELDS_PER_RECORD + 1;
+        let mut fields: Map<String, Value> = (0..n)
+            .map(|i| {
+                (
+                    format!("v{i}"),
+                    json!({ "vector": { "dims": 1, "metric": "l2" } }),
+                )
+            })
+            .collect();
+        fields.insert(
+            "v0".into(),
+            json!({ "vector": { "dims": 1, "metric": "inner_product" } }),
+        );
+        let decl = json!({ "name": "vectors", "fields": fields }).to_string();
+        let (status, created) = call(&router, "POST", COLLECTIONS, &decl).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["fields"]["v0"]["vector"]["metric"], "inner_product");
+        let vectors: Map<String, Value> = (0..n).map(|i| (format!("v{i}"), json!([1.0]))).collect();
+        let put = json!({ "vectors": vectors }).to_string();
+        let path = format!("{COLLECTIONS}/vectors/documents/doc-1");
+        let (status, refused) = call(&router, "PUT", &path, &put).await;
+        assert_eq!(
+            (status, &refused["error"]["code"]),
+            (StatusCode::BAD_REQUEST, &json!("refused")),
+            "{refused}"
+        );
+        let (status, _) = call(&router, "GET", &path, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "nothing was stored");
+    });
+}

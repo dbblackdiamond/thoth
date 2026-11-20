@@ -772,14 +772,16 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 - **Keys and lifecycle:** every call needs a key and the three management calls a management key; a call past the request deadline is answered 504; a Shard that cannot open leaves the Server alive and not ready; a failed Shard ends the Server non-zero.
 - **HTTP:** the error rows of section 11 through the router, without a socket, with every response checked against the OpenAPI file.
 - **Metrics:** the rendered text parses, and a known counter and histogram come out with the right values; the real binary serves `/metrics`.
+- **Failures** (`tests/failures.rs`): a batch of which one Shard's append fails answers 503 with each Shard's outcome and stops the Server; a read the filesystem fails answers 500 `internal`, logging the cause, without failing the Shard; a drop step that fails leaves the Collection `dropping`, its name answering 409 `collection_dropping`, the Server ready, and the next start finishes it; more fields than a Schema holds and more vectors than a record holds are refused. A Delete job pending at a restart runs after it; one the Shards can no longer decode aborts and deletes nothing. The binary exits 2 on bad arguments or configuration.
+- **Coverage** is measured with `cargo llvm-cov -p thoth-server`: 98% of lines on 2026-11-20.
 
 Not covered by a test, each for a stated reason:
 
 - A 429 from the Ingest throttle over HTTP. The Server tests reach 429 through the group-commit backlog; the throttle's own path is covered by the engine's tests and by a unit test of the mapping.
 - `index_not_ready` and the search cap's 429 over HTTP: both need a race or concurrency that a test cannot hold still.
-- A batch of which one part meets a failed Shard.
-- An aborted Delete job: the API has no way to force one. How a job known to only some Shards reads is unit-tested, not driven end to end.
-- `internal`: nothing provokes it through the router.
+- How a Delete job known to only some Shards reads is unit-tested, not driven end to end.
+- A stop while a drop waits for a call in flight, and the requests a graceful stop drops at the deadline: both need a call held still at the right moment.
+- The refusals the Server's own checks come first to: the engine's `NotIndexed` and Batch refusals, a record over 64 MiB, a Shard's part of a batch over the Batch limit (the request limits are 16 MiB), and an alter past 65,536 field names.
 - The removal of an empty directory at the end of a drop. The engine's `Fs` seam removes files, not directories, so that one step goes around it and the crash-injection filesystem cannot cut there.
 
 ## 17. Implementation slices

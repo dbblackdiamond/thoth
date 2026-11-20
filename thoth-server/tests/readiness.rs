@@ -319,3 +319,27 @@ fn the_server_process_serves_its_metrics_and_on_sigterm_exits_cleanly() {
     };
     assert!(exit.success(), "{exit}");
 }
+
+#[test]
+fn the_server_binary_refuses_bad_arguments_and_configurations_with_status_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let invalid = dir.path().join("invalid.yaml");
+    std::fs::write(&invalid, "server: [not, a, map]\n").unwrap();
+    let missing = dir.path().join("missing.yaml");
+    let (invalid, missing) = (invalid.to_str().unwrap(), missing.to_str().unwrap());
+    let usage = "usage: thoth-server <config.yaml>";
+    for (args, says) in [
+        (vec![], usage),
+        (vec!["one.yaml", "two.yaml"], usage),
+        (vec![missing], missing),
+        (vec![invalid], invalid),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_thoth-server"))
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(says), "{args:?}: {stderr}");
+    }
+}

@@ -82,6 +82,22 @@ fn every_call_needs_a_key_and_creating_a_collection_a_management_key() {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
 
+        // Nor alter or drop one; the Collection is left as it was.
+        let articles = "/v1/tenants/default/collections/articles";
+        let alter = r#"{"put_fields":{"extra":{}}}"#;
+        for (method, body) in [("PATCH", alter), ("DELETE", "")] {
+            let (status, answer) =
+                call_as(&router, Some(DOCUMENT_KEY), method, articles, &[], body).await;
+            assert_eq!(
+                (status, &answer["error"]["code"]),
+                (StatusCode::FORBIDDEN, &json!("forbidden")),
+                "{method}"
+            );
+        }
+        let (_, unchanged) = call(&router, "GET", articles, "").await;
+        assert_eq!(unchanged["state"], "active");
+        assert!(unchanged["fields"].get("extra").is_none(), "{unchanged}");
+
         // Either class on every other call.
         let put = r#"{"fields":{"title":"Disk-first search"}}"#;
         for key in [MANAGEMENT_KEY, DOCUMENT_KEY, "second-document-key"] {
