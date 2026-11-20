@@ -1,8 +1,8 @@
 # Thoth API layer: design
 
-Status: **draft 0.10**, 2026-11-19. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.11**, 2026-11-20. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
-The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document plans its surface and its implementation. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it added.
+The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document describes its surface and its implementation, crate `thoth-server`, as built by slices 1 to 10 of section 17. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it added.
 
 ## 1. Goal and scope
 
@@ -15,8 +15,8 @@ Seven calls on documents, and the Collection calls they depend on:
 | 3 | Get a document | `Shard::get(pk)` |
 | 4 | Delete a document | `Shard::append_batch` with one `DeleteById` |
 | 5 | Delete by filter | `visibility::submit_delete_job`, one Delete job per Shard |
-| 6 | Search | `Searcher` over each Shard's `search_view()`, merged |
-| 7 | Metrics for Prometheus | `Telemetry::snapshot()` |
+| 6 | Search | `Searcher::search_clauses` over each Shard's `search_view()`, merged; `search_random` for the empty search |
+| 7 | Metrics for Prometheus | `Telemetry::snapshot()`, rendered by `MetricsSnapshot::prometheus()` |
 | 8 | Create, get, list, alter and drop a Collection | none: the catalog is new (section 7) |
 
 Not in v1, named so nobody assumes them:
@@ -75,13 +75,27 @@ Not in v1, named so nobody assumes them:
 | 2026-11-19 | A write held by the engine's backpressure longer than a short wait is refused with 429 and `Retry-After`. This costs a seventh engine change. |
 | 2026-11-19 | Deleting every document of a Collection is a Delete job that matches everything. It can be started with the filter `{"all": true}` or with `DELETE .../documents`. |
 | 2026-11-19 | Engine changes are made on `feat/api-layer` as separate commits. `feat/ds2-storage-engine` is merged into it regularly; merging back waits for the owner's word. |
+| 2026-11-20 | Engine changes are made on `feat/ds2-storage-engine`, each as its own commit, and reach `feat/api-layer` by merging that branch. This replaces the decision of 2026-11-19 just above. |
+| 2026-11-20 | A Delete job's `resolved` counts documents, not Revisions: each document whose Current revision at the job's cut matched and that no earlier job had deleted, counted once. The engine's count was changed to say so. |
+| 2026-11-20 | A Shard whose keyspaces the Engine removed never opens again: the Engine keeps a durable mark and refuses the open (`LogError::Dropped`). Under a Collection the catalog says is active, such a Shard is not hosted and never retried, and readiness lists it. |
+| 2026-11-20 | Dropping a Collection that is already dropping is not found. A drop left unfinished is finished at start, before the Server serves. A drop step that fails leaves the Collection `dropping` until the next start and does not fail readiness. |
+| 2026-11-20 | The request memory budget is `server.request_bytes`, not `api.request_bytes`. A request holds its share until the call answers, not until its Batches reach the engine, and a request the budget cannot hold is refused at once with 429. |
+| 2026-11-20 | A search past the cap of searches in flight is refused at once with 429. It does not wait for a turn. |
+| 2026-11-20 | A filter-only search takes an equal share of its hits from each Shard, as the empty search does. In every search each Shard is asked for the full `top_k`. |
+| 2026-11-20 | A pagination token is refused when any parameter differs from the request it was issued for, `page_size` included. |
+| 2026-11-20 | A search filter may name only fields that carry a filter definition. A Delete job's filter may name any declared field. `{"all": true}` is accepted only as a Delete job's whole filter. |
+| 2026-11-20 | A vector definition cannot be added to an existing field or removed from one, as well as not changed. A vector field is declared with its definition and keeps it. |
+| 2026-11-20 | An alter returns once every Shard's Schema is changed, not only once the catalog is written. An alter that changes nothing writes no catalog version. |
+| 2026-11-20 | The code `unsupported` (501) is not part of the contract. Only a rescore is unsupported in the engine, and a search sends none. |
+| 2026-11-20 | The requests in flight at a stop get the request deadline to finish. There is no separate setting. |
+| 2026-11-20 | The `route` label of the request metrics is the method and the route template, never the raw path. |
 
 ## 3. What sits between the calls and the engine
 
-The engine's public surface is per Shard and speaks ids and bytes. The calls speak names and JSON. Six things are missing between them, and they are most of this layer's work:
+The engine's public surface is per Shard and speaks ids and bytes. The calls speak names and JSON. Six things were missing between them, and they are most of this layer's work:
 
-1. **A catalog.** Nothing maps a Collection name to `(tenant_id, collection_id)`, its Shards, its fields or its Index definitions. `schema.rs` and `vector/trainer.rs` both carry a `shortcut:` waiting for one.
-2. **A Shard host.** A serving Shard is a `Shard` plus a `Searcher` (text and filter definitions), one `VectorIndex` per vector field, and a `Deriver` on a `DerivedWorker` fed with all their builders. That wiring exists only in the bench today (`ShardRig`, `thoth-bench/src/soak.rs`).
+1. **A catalog.** Nothing in the engine maps a Collection name to `(tenant_id, collection_id)`, its Shards, its fields or its Index definitions. `schema.rs` and `vector/trainer.rs` both carry a `shortcut:` waiting for one.
+2. **A Shard host.** A serving Shard is a `Shard` plus a `Searcher` (text and filter definitions), one `VectorIndex` per vector field, and a `Deriver` on a `DerivedWorker` fed with all their builders. That wiring existed only in the bench (`ShardRig`, `thoth-bench/src/soak.rs`).
 3. **A document codec.** A payload is one CBOR map keyed by `u16` field id (ADR-0002), and vectors travel beside it as inline vectors. Clients send JSON with field names. The Collection's field dictionary (`FieldDictionaryStore`) does the name-to-id part.
 4. **Hit hydration.** `Results.hits` are `(DocKey, score)`. A client wants its Primary key and fields back. `SearchView::read_frames` reads the Puts through the same pin.
 5. **Routing.** Primary key to Shard for calls 1 to 4, fan-out and merge for 5 and 6 (section 9).
@@ -89,14 +103,15 @@ The engine's public surface is per Shard and speaks ids and bytes. The calls spe
 
 ## 4. Shape of the layer
 
-A new workspace crate, `thoth-server`: a library and one binary. `thoth-engine` stays a library with no network code.
+A workspace crate, `thoth-server`: a library and one binary, `thoth-server <config.yaml>`. `thoth-engine` stays a library with no network code.
 
 ```text
 client ── HTTP/JSON ──▶ thoth-server
 Prometheus, kubelet ──▶   admin        /metrics, liveness and readiness probes (its own port)
-                          http         routes, JSON, limits, error mapping
-                          coordinator  authenticate, look up the Collection, encode, route,
-                                       fan out, merge
+                          http         routes, JSON, keys, limits, deadline, error mapping
+                          coordinator  look up the Collection, encode, route, fan out, merge
+                          codec        a document on the wire <-> the engine's Put
+                          filter       the filter grammar <-> the engine's Filter
                           shard ops    one function per Shard-local operation
                           host         per Shard: Shard + Searcher + VectorIndex(es) + DerivedWorker
                           catalog      Collections: name -> ids, Shards, fields, Index definitions
@@ -106,23 +121,30 @@ Prometheus, kubelet ──▶   admin        /metrics, liveness and readiness pr
 Two seams matter, and neither is a trait:
 
 - **HTTP handlers are thin.** Each call is a plain async function of the coordinator that takes and returns plain structs. The handler only parses, calls it and maps the result. A gRPC transport added later calls the same functions.
-- **The coordinator never touches a `Shard`.** It calls shard ops: `append`, `get`, `submit_delete_job`, `delete_job_state`, `delete_jobs`, `search_clauses`, `fetch`. A shard op takes a Shard and plain data and returns plain data, with no in-process handle in either. In v1 a shard op is a function call; in a cluster it becomes an internal RPC to the node that holds the Shard, and the coordinator does not change (section 15).
+- **The coordinator never touches a `Shard`.** It calls shard ops: `append`, `get`, `submit_delete_job`, `delete_job_state`, `delete_jobs`, `search_clauses`, `search_random`, `fetch`. A shard op takes a Shard and plain data and returns plain data. In v1 a shard op is a function call; in a cluster it becomes an internal RPC to the node that holds the Shard, and the coordinator does not change (section 15).
 
-**Engine changes this needs.** Seven, all additive:
+The second seam is not yet clean in three places, each of which a cluster must close. `search_clauses` and `search_random` return the Shard's `SearchView`, an in-process handle, so that the fetch reads through the same pin (section 9.3). The pending-job cap of section 6.6 reads each Shard's manifest in the coordinator. A definition's `index_state` (section 6.8) is read from each Shard's manifest by the host.
 
-1. A Prometheus text rendering of `MetricsSnapshot` in `telemetry.rs`, because the histogram buckets are private there, and a running sum in `BoundedHistogram` for `_sum` (section 13).
-2. A search entry point that returns each ranked clause's list with its native score (BM25 score, vector distance) before fusion. Today `Searcher::search` fuses inside the Shard and a hit carries only its RRF score, which cannot be merged across Shards without losing results (section 9.3). The lists already exist at `search/exec.rs`, just before the `rrf` call.
-3. Removing a closed Shard's `ops`, `pk` and `vis` keyspaces from the Engine's fjall Database, for dropping a Collection (section 6.8). fjall has `Database::delete_keyspace`; the Engine does not expose it.
-4. A read-only lookup of whether a Shard's Operation directory holds a Delete job's Op id, for telling a queued job from an unknown one (section 6.6). The directory has the lookup internally (`OpDirectory::lookup`); it is not public.
-5. The final count and the finish time of each finished Delete job, kept in the manifest (section 6.6). Today `VisibilityState.completed_jobs` holds ids only. The count is written to the log in `DeleteJobDone` and not kept; the finish time is the `committed_at_ms` of the Batch that holds that record. The manifest is CBOR with defaulted fields, so a new field is additive: an older manifest reads as "no count, no time".
-6. A random set of a Shard's live Revisions, for the empty search (section 6.7). Today a search with no clause and no filter returns the oldest live Revisions, the same on every call (`filter_only` in `search/exec.rs`). The change picks random rows across the Shard's Segments and keeps the live ones, from a seed the caller passes. It is not designed yet.
-7. An append that gives up before the writer, for answering 429 under backpressure (section 12). Today `append_batch` waits without bound on the Ingest throttle and the two ingest budgets, and a caller cannot tell a Batch still waiting for admission from one already handed to the writer. The new entry point takes a bound on that wait. When the bound passes it returns a backpressure error with nothing appended, carrying the throttle's estimate of the delay. Once the Batch is handed to the writer it behaves as today. It is not designed yet.
+**Engine changes this needed.** Seven, all additive, and two follow-ups the slices found:
 
-Everything else is already public: `append_batch`, `get`, `submit_delete_job`, `search_view`, `read_frames`, the pinned manifest's `visibility` and `schema`, `Shard::add_index` and `drop_index`, `FieldDictionaryStore`, `hybrid::rrf`.
+1. A Prometheus text rendering of `MetricsSnapshot`, `MetricsSnapshot::prometheus()` in `telemetry.rs`, because the histogram buckets are private there, and a running sum in `BoundedHistogram` for `_sum` (section 13).
+2. `Searcher::search_clauses`: a search entry point that returns each ranked clause's list with its native score (BM25 score, vector distance) before fusion, as `ClauseLists`. `Searcher::search` fuses inside the Shard and a hit carries only its RRF score, which cannot be merged across Shards without losing results (section 9.3). `search` now runs the same clause stage and then fuses, so there is one code path. Without a ranked clause the lists hold the filter's first live matches in DocKey order, unscored.
+3. `Engine::remove_shard_keyspaces`: removes a closed Shard's `ops`, `pk` and `vis` keyspaces from the Engine's fjall Database, for dropping a Collection (section 6.8). It refuses a Shard that is open, and calling it twice is fine.
+4. `visibility::delete_job_submitted`: a read-only lookup of whether a Shard's Operation directory holds a Delete job's command, for telling a queued job from an unknown one (section 6.6). It honours `log.op_id_retention`.
+5. The final count and the finish time of each finished Delete job, kept in the manifest as `VisibilityState.finished_jobs` (section 6.6). The count is the `DeleteJobDone` record's; the finish time is the `committed_at_ms` of the Batch that holds that record. The manifest is CBOR with defaulted fields, so the new field is additive: an older manifest reads as "no count, no time".
+6. `Searcher::search_random`: a random set of a Shard's live Revisions from a seed the caller passes, for the empty search (section 6.7). `search` with no clause and no filter returns the oldest live Revisions, the same on every call. Section 9.3 says how the set is drawn.
+7. `Shard::append_batch_within`: an append that gives up before the writer, for answering 429 under backpressure (section 12). `append_batch` waits without bound on the Ingest throttle, the ingest bytes budget and the group-commit backlog. The new entry point takes a bound on that wait, in all. When the bound passes it returns `AppendError::Backpressure` with nothing appended and the Op id not remembered, carrying the throttle's estimate of the delay when the throttle held the Batch. Once the Batch is handed to the writer it behaves as `append_batch`.
+
+The two follow-ups:
+
+- **The count of a Delete job counts documents.** `DeleteJobDone`'s count was every matching Put at or below the cut, superseded ones included. It is now the documents the job deletes (section 6.6). A chunk of deleted DocKeys gains an optional count of the live ones; an older chunk reads as before.
+- **A dropped Shard never opens again.** `remove_shard_keyspaces` first writes the Shard's identity to a durable `dropped` keyspace of the Engine, and opening a marked identity is refused with `LogError::Dropped`. The mark is permanent. Opening and removing take the same lock, so an open racing a removal either holds its keyspaces, and the removal is refused, or is refused itself.
+
+Everything else was already public: `append_batch`, `get`, `submit_delete_job`, `search_view`, `read_frames`, the pinned manifest's `visibility` and `schema`, `Shard::change_schema`, `FieldDictionaryStore`, `hybrid::rrf`.
 
 The host is written in `thoth-server` from the bench's `ShardRig`; the bench keeps its copy, so this work does not touch code the benchmarking uses.
 
-**New dependencies.** An HTTP server (proposed: `axum`, on the tokio the engine already uses), tokio's `rt-multi-thread`, `net` and `signal` features, and `serde_json` (already pinned). All pinned exactly, as the workspace does.
+**New dependencies.** `axum` as the HTTP server, on the tokio the engine already uses, with tokio's `rt-multi-thread`, `net`, `signal` and `time` features. `serde_json` with `float_roundtrip`, so a float a client sends is stored as the nearest 64-bit float. `serde_yaml_ng` and `humantime-serde` for the configuration, `tracing-subscriber` for the JSON logs, `uuid`, `blake3`, `crc32c`, `ciborium` and `half`. All pinned exactly, as the workspace does.
 
 ### 4.1 Listeners and lifecycle
 
@@ -133,30 +155,56 @@ Two listeners, each with its own bind address:
 
 Lifecycle, written for Kubernetes but not dependent on it:
 
-- **Start.** Open the Engine, load the catalog, reconcile every Collection (section 7). The readiness probe (`GET /readyz`) fails until that is done; the liveness probe (`GET /livez`) passes as soon as the process is up, so a long recovery is not killed. If the Engine or the catalog itself cannot be opened, the process exits non-zero: there is nothing to report on.
-- **A Shard that cannot open at start.** The Server stays alive and never becomes ready: exiting would only make the supervisor restart it into the same failure. The readiness probe answers 503 with a JSON body that names each Collection and Shard that is not open and why, and a gauge per Shard says the same (section 13). No Collection is served, including the healthy ones: every API call answers 503 `shard_unavailable`. The same holds when a Shard fails to open during a create.
-- **A failed Shard.** `AppendError::Failed` or a stopped writer means the Shard must be reopened. The Server does not reopen in place: it fails readiness, logs the cause, and exits non-zero. The supervisor restarts it and the engine's open path does the recovery it is tested for. One failed Shard therefore restarts every Collection in the process.
-- **Stop.** On SIGTERM: fail readiness, stop accepting requests, let requests in flight finish up to a deadline, then drop the hosts so each Shard's writer drains its queue.
-- **Data.** One process owns one data directory, on a persistent volume. Two processes on one directory are refused by the engine's own open checks, not by this layer.
+- **Start.** Bind both listeners, so a bad address fails before anything is opened, and serve the probes at once. Then read the key files, open the Engine, load the catalog and reconcile every Collection (section 7), which also finishes any drop left unfinished (section 6.8). Only then does the API port serve. The readiness probe (`GET /readyz`) fails until that is done; the liveness probe (`GET /livez`) passes as soon as the process is up, so a long recovery is not killed. If the configuration is invalid, the process says why on stderr and exits with status 2. If a key file cannot be read, or the Engine or the catalog itself cannot be opened, the process exits non-zero: there is nothing to report on.
+- **The readiness answer.** `GET /readyz` answers 200 or 503 with the same body: `{ "ready": false, "starting": false, "not_open": [ { "collection": "articles", "collection_id": "0192f0c1-...", "shard": 2, "cause": "..." } ] }`. `starting` is true until start is done. `not_open` names each Shard that is not open, and why.
+- **A Shard that cannot open at start.** The Server stays alive and never becomes ready: exiting would only make the supervisor restart it into the same failure. The readiness probe answers 503 and names the Shard, and a gauge per Shard says the same (section 13). No Collection is served, including the healthy ones: every API call answers 503 `shard_unavailable`. The same holds when a Shard fails to open during a create, and when an alter cannot bring a Shard's Schema into line with the catalog (section 6.8): the Shard is listed as not open until the next start.
+- **A Shard the Engine dropped.** A Shard whose keyspaces were removed is marked dropped in the Engine for good (section 4, the second follow-up). Only the Shards of an active Collection are opened, so meeting the mark means the catalog and the Engine disagree. The Shard is not hosted, not created again and never retried, and the readiness probe lists it with that cause. It needs an operator.
+- **A failed Shard.** `AppendError::Failed` or a stopped writer means the Shard must be reopened. The Server does not reopen in place. The call that met the failure answers 503 `shard_unavailable`. The Server then logs the cause, lists the Shard in the readiness answer, stops as on SIGTERM and exits non-zero. The supervisor restarts it and the engine's open path does the recovery it is tested for. One failed Shard therefore restarts every Collection in the process.
+- **Stop.** On SIGTERM: fail readiness, stop accepting requests, let requests in flight finish for up to the request deadline (section 12), drop the ones still running then, and drop the hosts so each Shard's writer drains its queue. The process exits 0.
+- **Data.** One process owns one data directory, on a persistent volume. Two processes on one directory are refused by the engine's own open checks, not by this layer. Section 7 says what the directory holds.
 
 ### 4.2 Configuration and logs
 
-One YAML file, named on the command line, with two sections: `engine:` is the engine's `EngineConfig`, and `server:` holds this layer's settings (bind addresses, the Tenant's name and id, key files, limits). No environment variable overrides a value.
+One YAML file, named on the command line, with two sections: `engine:` is the engine's `EngineConfig`, and `server:` holds this layer's settings. No environment variable overrides a value. A missing setting takes its default; an unknown one is an error.
 
-Settings under `server:` as built in slice 1: `data_dir` (required; the engine's configuration has no data directory of its own), `api_bind` (default `127.0.0.1:8080`), `admin_bind` (default `127.0.0.1:8081`), `tenant: {name, id}`, `max_collections_per_tenant` and `max_shards_per_collection` (both 1).
+Settings under `server:`:
 
-Logs are structured JSON lines on stdout, each carrying the id of the request it belongs to. No distributed tracing in v1.
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `data_dir` | required | The one data directory the process owns. The engine's configuration has no data directory of its own. |
+| `api_bind` | `127.0.0.1:8080` | The API port's address. |
+| `admin_bind` | `127.0.0.1:8081` | The admin port's address. |
+| `tenant: {name, id}` | `default`, 1 | The one Tenant v1 serves. The name follows the rule of a Collection name. |
+| `management_key_file` | required | The management keys, one per line (section 14). |
+| `document_key_file` | required | The document-and-search keys, one per line. The file may be empty. |
+| `max_collections_per_tenant` | 1 | Section 6.8. |
+| `max_shards_per_collection` | 1 | At least 1. Section 6.8. |
+| `max_document_bytes` | 16 MiB | The largest body of a single-document request. |
+| `max_batch_bytes` | 16 MiB | The largest body of a batch request. |
+| `max_batch_documents` | 10,000 | The most documents in a batch request. At most 10,000, the engine's limit of a Batch. |
+| `request_bytes` | 256 MiB | The request memory budget (section 12). At least the larger of `max_document_bytes` and `max_batch_bytes`. |
+| `ingest_wait` | `1s` | How long a write may wait on the engine's backpressure before a 429. `0s` refuses it the moment it is held. |
+| `request_deadline` | `30s` | A call still running past it is answered 504. Greater than zero. |
+| `max_pending_delete_jobs` | 8 | Delete jobs pending per Collection (section 6.6). |
+| `max_searches_in_flight` | 0 | Searches in flight. 0 means 4 times the Engine's searching cores. |
+
+A duration is written with its unit, as `30s` or `1m 30s`. Sizes are in bytes.
+
+Logs are structured JSON lines on stdout. The Server gives each request an id, a UUIDv7, and every line logged while the request is served carries it as `span.request_id`. Each request logs one line when it is served, with its method, path and status. No distributed tracing in v1.
 
 ## 5. The contract
 
-HTTP/1.1, JSON request and response bodies, paths versioned under `/v1`. Section 6 is the contract until the first endpoints exist. From then on it is an OpenAPI file checked into the repository, written by hand, and the HTTP tests check the Server's responses against it.
+HTTP/1.1, JSON request and response bodies, paths versioned under `/v1`. The contract is `thoth-server/openapi.yaml`, an OpenAPI file written by hand. The HTTP tests check every response against it: the operation and the status must be declared there, and the body must fit the declared schema. Section 6 describes the same calls in prose.
 
 Conventions that hold for every call:
 
-- **Op id.** Every mutating call takes an optional `Op-Id` header (at most 128 bytes, `MAX_OP_ID_BYTES`): the Op id. A retry with the same Op id and the same content returns the first outcome without appending; the same Op id with other content is a conflict. Without the header the Server generates one, and a retry is then a new Batch. Op ids starting with the engine's reserved prefix are refused.
-- **Tenant.** Every path starts with the Tenant: `/v1/tenants/{tenant}/...`. `{tenant}` is the Tenant's name, under the same rules as a Collection name (section 6.8). v1 serves one Tenant, whose name and id are set in the configuration. When the configuration names no Tenant, the Tenant is `default`, with id 1. A Tenant that does not exist and a Tenant the key may not act for get the same answer, not found, so a key cannot be used to probe for Tenants.
+- **Op id.** Every mutating call takes an optional `Op-Id` header (1 to 128 bytes, `MAX_OP_ID_BYTES`): the Op id. A retry with the same Op id and the same content returns the first outcome without appending; the same Op id with other content is a conflict. Without the header the Server generates one, a UUIDv7, and a retry is then a new Batch. An Op id that is empty, too long or starts with the engine's reserved prefix is refused before any Shard is touched.
+- **Tenant.** Every path starts with the Tenant: `/v1/tenants/{tenant}/...`. `{tenant}` is the Tenant's name, under the same rules as a Collection name (section 6.8). v1 serves one Tenant, whose name and id are set in the configuration. When the configuration names no Tenant, the Tenant is `default`, with id 1. A Tenant that does not exist and a Tenant the key may not act for get the same answer, not found, so a key cannot be used to probe for Tenants. The name is compared with the path segment as sent, so a percent-encoded Tenant name is not found. A Tenant name never needs encoding.
 - **Primary key.** A UTF-8 string of at most 512 bytes (`MAX_PK_BYTES`), percent-encoded in paths.
 - **Numbers.** JSON integers within the signed 64-bit range are stored and returned as integers, exactly. Other numbers are 64-bit floats.
+- **Unknown members.** A request body member the call does not know is refused, not ignored. The one call that reads a query string, the get of a document, refuses a parameter it does not know; the other calls do not read theirs.
+- **Keys.** Every call needs a key, sent as `Authorization: Bearer <key>` (section 14).
+- **Deadline.** A call still running at the request deadline is answered 504 (section 12).
 - **Errors.** One body shape (section 11).
 
 Keeping gRPC possible costs two rules now: every request and response is a plain struct that a protobuf message could mirror, and a header carries nothing but the Op id and the credential, which map to gRPC metadata. How arbitrary field values would travel in protobuf is a question for that day, not this one.
@@ -183,12 +231,12 @@ A value must fit what its field declares (section 6.8), or the document is refus
 | neither (stored only) | any JSON |
 | a vector definition | a vector of the declared dimensions, in `vectors` |
 
-`null` is accepted for any field.
+`null` is accepted for any field, and a `null` vector is no vector. Both members are optional. A document holds at most 16 vectors (`MAX_VECTOR_FIELDS_PER_RECORD`).
 
 A vector is written in one of two forms:
 
 - a JSON array of numbers;
-- a base64 string of little-endian 16-bit floats, the precision the engine stores. It is several times smaller than the array and needs no number parsing, which matters for bulk loads.
+- a base64 string of little-endian 16-bit floats, the precision the engine stores, in the standard alphabet with or without padding. It is several times smaller than the array and needs no number parsing, which matters for bulk loads.
 
 Responses always return vectors as JSON arrays. A 16-bit value written as a JSON number reads back exactly.
 
@@ -203,7 +251,7 @@ PUT /v1/tenants/{tenant}/collections/{collection}/documents/{pk}
 
 `PUT`, not `POST`. The call creates the document or replaces it, at a key the client chose, and repeating it gives the same result. That is HTTP's definition of `PUT`, and it lets clients and proxies retry the call on their own. `POST` is kept for calls with no single resource to replace: a batch, a search, a Delete job. `PATCH` stays free for a partial update later. Vespa's document API assigns the verbs the other way, `POST` to store and `PUT` to update in part; this API follows HTTP's definitions.
 
-An upsert: it creates a new Revision and supersedes the Current revision. `(shard, seq)` is the new Revision's DocKey. The response is sent once the Batch is in the Committed prefix.
+An upsert: it creates a new Revision and supersedes the Current revision. `(shard, seq)` is the new Revision's DocKey. The response is sent once the Batch is in the Committed prefix. Shards are numbered from 1.
 
 ### 6.3 Store a batch of documents
 
@@ -215,7 +263,9 @@ POST /v1/tenants/{tenant}/collections/{collection}/documents
                   { "shard": 3, "first_seq": 880,  "last_seq": 882,  "documents": 1 } ] }
 ```
 
-At most 10,000 documents and 16 MiB per request by default (section 12); the engine's own ceilings are 10,000 and 64 MiB encoded (`MAX_BATCH_RECORDS`, `MAX_BATCH_BYTES`). The request becomes one engine Batch per Shard it touches, each atomic. Section 9.2 says what that means for the request as a whole.
+At most 10,000 documents and 16 MiB per request by default (section 12); the engine's own ceilings are 10,000 and 64 MiB encoded (`MAX_BATCH_RECORDS`, `MAX_BATCH_BYTES`). The request becomes one engine Batch per Shard it touches, each atomic. Section 9.2 says what that means for the request as a whole, and what the answer is when a part fails.
+
+Each entry of `shards` is one Shard's Batch. `first_seq` and `last_seq` are the Seqs of the Batch's start and commit records; its documents have the Seqs between, in the request's order. In the example, Shard 1's two documents are at Seqs 2001 and 2002.
 
 The Server decodes the `documents` array one element at a time, encoding each document as it goes, so it never builds a JSON tree of the whole request (section 12).
 
@@ -234,7 +284,7 @@ GET /v1/tenants/{tenant}/collections/{collection}/documents/{pk}[?vectors=true]
 404
 ```
 
-The Current revision, or not found if the key was never written or is deleted. Reads its own writes: the PK directory applies a Batch before it is acknowledged. Vectors are left out unless asked for, and come back as JSON arrays of the stored 16-bit values: not bit-identical to an array that was sent in higher precision.
+The Current revision, or not found if the key was never written or is deleted. Reads its own writes: the PK directory applies a Batch before it is acknowledged. Vectors are left out unless asked for with `vectors=true`, and come back as JSON arrays of the stored 16-bit values: not bit-identical to an array that was sent in higher precision. A field the Collection no longer declares is left out.
 
 ### 6.5 Delete a document
 
@@ -266,11 +316,13 @@ GET /v1/tenants/{tenant}/collections/{collection}/delete-jobs
                 { "job_id": "0d8e6f1b2c4a7935", "state": "aborted", "finished_at": "2026-11-12T08:02:11Z" } ] }
 ```
 
-`resolved` is the number of documents the job has deleted: each document whose Current revision at the job's cut matched and that no earlier job had deleted, counted once. It is so far while `pending`, final once `completed`. An aborted job deleted nothing and reports none. `finished_at` is present once a job is `completed` or `aborted`, in UTC.
+`resolved` is the number of documents the job has deleted: each document whose Current revision at the job's cut matched and that no earlier job had deleted, counted once. A document deleted at or before the cut is not counted, nor is one whose matching Revision was superseded by then by a Revision that does not match. One deleted or superseded after the cut is counted. It is so far while `pending`, final once `completed`. It is absent from the answer to the submit. An aborted job deleted nothing and reports none. `finished_at` is present once a job is `completed` or `aborted`, in UTC, to the second.
 
-Asynchronous by the engine's design (ADR-0006, INVARIANTS VG5): the call appends a `DeleteByFilter` command to every Shard of the Collection and returns; each Shard's visibility worker resolves it. On each Shard it deletes the Revisions that match and were live at that Shard's Snapshot cut, the Seq just before the command. A document put after the cut is never touched. Within a Shard no partial job is ever visible; across Shards the job completes Shard by Shard (section 9.4).
+Asynchronous by the engine's design (ADR-0006, INVARIANTS VG5): the call appends a `DeleteByFilter` command to every Shard of the Collection, and returns once each Shard's command is in its Committed prefix; each Shard's visibility worker resolves it. On each Shard it deletes the Revisions that match and were live at that Shard's Snapshot cut, the Seq just before the command. A document put after the cut is never touched. Within a Shard no partial job is ever visible; across Shards the job completes Shard by Shard (section 9.4).
 
-A **filter** only, never a ranked query: a text or vector clause has no "all matches" to delete. The filter grammar is the search filter's.
+The command is appended to one Shard after the other, each waiting for its commit, so a submit takes one commit wait per Shard. That is a known shortcut while Collections have few Shards. The command is the engine's own Batch and is not bounded by the ingest wait: under backpressure a submit waits, up to the request deadline, and is not answered 429 `backpressure`.
+
+A **filter** only, never a ranked query: a text or vector clause has no "all matches" to delete. The filter grammar is the search filter's (section 6.7), with one difference in what it may name. A Delete job's filter may name any declared field, indexed or not: the engine evaluates it on a field without a filter definition from the stored payloads. A search filter may name only fields with a filter definition.
 
 **Deleting every document** of a Collection, keeping the Collection, is a Delete job that matches everything. It can be started in two ways, which do the same thing and answer the same way, 202 with a job id:
 
@@ -281,25 +333,27 @@ DELETE /v1/tenants/{tenant}/collections/{collection}/documents
 202 { "job_id": "9f3c2a1e5b7d4c80", "state": "pending" }
 ```
 
-The `all` filter is accepted only in a Delete job, not in a search. The `DELETE` call takes no body and the same optional `Op-Id` header. One guard against sending it by mistake: a path that ends in `documents/`, as a client produces when it deletes a document with an empty Primary key, is not this call and is answered not found.
+The `all` filter is accepted only as the whole filter of a Delete job. It is refused in a search, and inside an `and`, an `or` or a `not`. Only `true` is accepted: `{"all": false}` is refused. The `DELETE` call takes no body and the same optional `Op-Id` header. One guard against sending it by mistake: a path that ends in `documents/`, as a client produces when it deletes a document with an empty Primary key, is not this call and is answered not found.
+
+Both ways accept a document-and-search key today, as every Delete job does. Whether deleting every document should need a management key is not decided (section 18).
 
 What to expect of the job:
 
 - It is the same asynchronous job as any other, with the same status call and the same cut: documents put after it are kept.
-- It maps to an empty `and`, which the engine's Delete job evaluation matches against every document (`put_matches` in `search/mod.rs`).
+- It maps to an empty `and`, which the engine's Delete job evaluation matches against every document (`put_matches` in `search/mod.rs`). The engine's filter encoding and its limits accept an empty `and`: a test pins it. The list shows such a job's filter as `{"and": []}`, not as `{"all": true}`.
 - It writes a Tombstone for every document, and the space comes back only as compaction runs. On a large Collection, dropping it and creating it again is much cheaper and frees the space at once; the price is a new Collection id, and the name is taken until the drop finishes.
 
-The job id is 64 bits, derived from the Op id (`BLAKE3(op_id)`, first 8 bytes), so a retry with the same Op id names the same job on every Shard and the engine deduplicates it.
+The job id is 64 bits, derived from the Op id (`BLAKE3(op_id)`, first 8 bytes), so a retry with the same Op id names the same job on every Shard and the engine deduplicates it. On the wire it is those 8 bytes as 16 hex digits. A `job_id` that is not 16 hex digits names no job and is answered not found. The same Op id with another filter is an Op id conflict. Without an `Op-Id` header the Server generates one, so each such submit is a new job.
 
 Two properties the API must respect:
 
-- Jobs on a Shard run FIFO and each costs manifest publications. `VisibilityState.completed_jobs` keeps every job id that ever ran and is never pruned. That fits the decided use, occasional bulk deletes. It does not fit a per-request primitive such as "delete this document's chunks before re-ingesting it"; a client with that need deletes by Primary key. The Server caps the jobs pending per Collection, 8 by default, as a guard and not as a throughput feature.
-- An unknown job id is not found; only a job in progress reads `pending`. The manifest alone cannot tell them apart: a job the visibility worker has not consumed yet is in none of its lists. So a Shard's job state is read in two places. The manifest first: `completed_jobs`, `aborted_jobs`, `pending_jobs`. If the job is in none, the Shard's Operation directory: the job's command was appended under an Op id the engine derives from the job id, and the directory remembers it for the dedupe retention window. Found there, the job is queued and reads `pending`. Found in neither, the Shard does not know it. This lookup is engine change 4.
+- Jobs on a Shard run FIFO and each costs manifest publications. `VisibilityState.completed_jobs` keeps every job id that ever ran and is never pruned. That fits the decided use, occasional bulk deletes. It does not fit a per-request primitive such as "delete this document's chunks before re-ingesting it"; a client with that need deletes by Primary key. The Server caps the jobs pending per Collection, `server.max_pending_delete_jobs`, 8 by default, as a guard and not as a throughput feature. A submit past the cap is refused with 429 `overloaded` and `Retry-After: 1`; a retry of a job that is already pending is not. The cap counts the distinct jobs the Shards' manifests hold as pending. A job whose command no visibility worker has consumed is not counted yet, so a burst of submits faster than the workers can pass the cap.
+- An unknown job id is not found; only a job in progress reads `pending`. The manifest alone cannot tell them apart: a job the visibility worker has not consumed yet is in none of its lists. So a Shard's job state is read in two places. The manifest first: `completed_jobs`, `aborted_jobs`, `pending_jobs`. If the job is in none, the Shard's Operation directory: the job's command was appended under an Op id the engine derives from the job id, and the directory remembers it for the dedupe retention window. Found there, the job is queued and reads `pending`, with `resolved` 0. Found in neither, the Shard does not know it. This lookup is engine change 4.
 - One edge remains: a job whose command is still unconsumed when its Op id passes the retention window would read not found until the worker reaches it. The window is 24 hours by default (`log.op_id_retention`), so this needs a visibility worker stalled for that long.
 
-**The final count and the finish time** of a finished job are engine change 5. The manifest keeps a finished job's id and nothing else. With the change it keeps two more values beside the id: the count from the log's `DeleteJobDone` record, and the commit time of the Batch that holds that record. That time is the Shard writer's wall clock, in the log, so a recovery replays the same value; like every wall clock it can step. A finished job's filter is still not kept.
+**The final count and the finish time** of a finished job are engine change 5. Beside a finished job's id the manifest keeps two more values: the count from the log's `DeleteJobDone` record, and the commit time of the Batch that holds that record. That time is the Shard writer's wall clock, in the log, so a recovery replays the same value; like every wall clock it can step. A finished job's filter is still not kept.
 
-**The list** returns the pending jobs first, in full, with the filter decoded from the manifest's stored predicate. After them come the 100 most recently finished, from the most recent to the least recent by `finished_at`, each with id, state, finish time and count.
+**The list** returns the pending jobs first, in full, with the filter decoded from the manifest's stored predicate. After them come the 100 most recently finished, from the most recent to the least recent by `finished_at`, each with id, state, finish time and count. A pending filter that names a field dropped since shows the field's name, read from the field dictionary.
 
 One limit follows from where the list reads. It reads the manifests only, so a job submitted a moment ago, whose command the visibility worker has not consumed, is missing from the list although its status call reads `pending`.
 
@@ -329,27 +383,35 @@ POST /v1/tenants/{tenant}/collections/{collection}/search
 }
 ```
 
-`text`, `vector` and `filter` are each optional. Text alone scores BM25 (`"bm25"`); a vector clause, alone or with text, scores by reciprocal rank fusion (`"rrf"`); a filter alone returns its matches unscored (`"unscored"`). `text.fields` defaults to every text-indexed field at boost 1. `top_k` is required and at most `text_index.max_top_k`.
+`text`, `vector` and `filter` are each optional. Text alone scores BM25 (`"bm25"`); a vector clause, alone or with text, scores by reciprocal rank fusion (`"rrf"`); a filter alone returns its matches unscored (`"unscored"`), each with score 0. `text.fields` defaults to every text-indexed field at boost 1. `top_k` is required and at most `text_index.max_top_k`; 0 is accepted and returns no hits.
 
 `vector.values` takes either form of section 6.1.
 
-Two members name fields, for two different purposes. `text.fields` is where the text query is searched: the text-indexed fields it is matched against, each with an optional boost. `return_fields` is what comes back: which payload fields each hit carries, all of them when omitted, none for `[]`, otherwise the names listed. `return_vectors` names the vector fields to return with each hit: none when omitted. A hit's vectors are read with its document, so they cost the Server little, but a 768-dimension vector per hit is large on the wire.
+Two members name fields, for two different purposes. `text.fields` is where the text query is searched: the text-indexed fields it is matched against, each with an optional boost. `return_fields` is what comes back: which payload fields each hit carries, all of them when omitted, none for `[]`, otherwise the names listed. `return_vectors` names the vector fields to return with each hit: none when omitted. A hit's vectors are read with its document, so they cost the Server little, but a 768-dimension vector per hit is large on the wire. A name in `return_fields` must be a declared field that is not a vector, and a name in `return_vectors` a declared vector field; anything else is refused.
 
-**An empty search**, with no `text`, no `vector` and no `filter`, returns a random set of up to `top_k` live documents, unscored and different on each call. It is the way to look at what a Collection holds. It needs engine change 6: without it the engine returns the oldest documents, the same ones every time. Across Shards the set is close to uniform, not exactly so: each Shard contributes an equal share, and hash routing keeps Shards alike in size. A filter alone is not random: it returns its first matches in write order.
+A clause may read only a field that carries the definition it needs: a text definition for `text.fields`, a vector definition for `vector.field`, a filter definition for every field the filter names. A declared field without it is refused with `not_indexed`; a field that is not declared is refused with `invalid_request`. A definition some Shard is still building is refused with 503 `index_not_ready` and `Retry-After: 1`: the search is not answered from part of the Collection (section 7).
 
-**Pagination.** `page_size` is optional.
+**A filter alone** is not ranked. Each Shard returns its first `top_k` live matches in write order, and the coordinator takes an equal share from each Shard: the first match of each, then the second of each, and so on up to `top_k`. A Shard with fewer matches leaves its share to the others.
+
+**An empty search**, with no `text`, no `vector` and no `filter`, returns a random set of up to `top_k` live documents, unscored and different on each call. It is the way to look at what a Collection holds. It is engine change 6: the engine's own search without a clause returns the oldest documents, the same ones every time. Across Shards the set is close to uniform, not exactly so: each Shard contributes an equal share, taken as for a filter alone, and hash routing keeps Shards alike in size. Like every search it reads what the Segments index, so a document just written is not in the set yet. On a Shard that is mostly Dead revisions the set is still filled with live documents, but its tail is no longer uniform (section 9.3).
+
+**Pagination.** `page_size` is optional, and at least 1.
 
 - Without it, the response holds all `top_k` hits and no token. That can be up to 10,000 full documents in one response.
 - With it, the response holds the next `page_size` hits, and a `pagination_token` while hits remain before `top_k`. The client sends the same request again with that token to get the next page. The last page carries no token.
 
-The token is opaque and holds the position reached, a fingerprint of the request and, for an empty search, the random seed. The Server keeps nothing between pages, so a token never expires, survives a restart and will work on any member of a cluster. What follows from that:
+The token is opaque. It is 40 hex digits: a fingerprint of the request (8 bytes), the position reached (4 bytes) and the random seed (8 bytes), which only an empty search reads. The fingerprint is the first 8 bytes of BLAKE3 over the Collection's name and the request as the Server parsed it, without its token. The Server keeps nothing between pages, so a token never expires, survives a restart and will work on any member of a cluster. What follows from that:
 
 - Each page reruns the ranking for `top_k` on every Shard, and reads only that page's documents.
 - Because `top_k` is the same on every page, a hybrid search fuses the same window each time: pages are slices of one ranking.
 - Pages are not a frozen snapshot. A write, or newly indexed data, between two pages can move a document across a page boundary, so it is seen twice or missed. For an empty search, the same seed picks the same documents only while the Shard's Segments are unchanged.
-- A token sent with parameters other than the ones it was issued for is refused.
+- A token sent with parameters other than the ones it was issued for is refused. `page_size` is one of them: it cannot change between pages. A vector written in the other form of section 6.1 is another parameter too.
 
-`incomplete` is true if any Shard's result was (`Results.incomplete`). `freshness` is each Shard's `Freshness`. A client whose write was acknowledged as `(shard, seq)` knows it is searchable when that Shard's `indexed_seq` has reached `seq`.
+**What a page costs.** Each page is a full search for `top_k`, whatever `page_size` is. At `top_k` 10,000 that is, on every Shard, a vector clause that reranks up to 32 times `top_k` candidates against the stored vectors (`vector.rerank_factor`), 320,000 of them, and a text clause whose heap of 10,000 keeps its pruning threshold low, so its scoring is close to exhaustive. The merge and the fusion in the coordinator are small beside that. Walking 10,000 hits by pages of 100 therefore costs 100 such searches. Pagination is for walking a small `top_k`; a client that wants all of a large `top_k` sends no `page_size`. The Server sets no cap on this. These figures are read from the code, not measured.
+
+`incomplete` is true if any Shard's result was (`Results.incomplete`): a Shard's vector clause may have missed hits. `freshness` is each Shard's `Freshness`. A client whose write was acknowledged as `(shard, seq)` knows it is searchable when that Shard's `indexed_seq` has reached `seq`.
+
+A search past the cap of searches in flight is refused at once with 429 `overloaded` (section 12).
 
 Filter grammar, one JSON object per node of the `Filter` AST:
 
@@ -360,7 +422,7 @@ Filter grammar, one JSON object per node of the `Filter` AST:
 {"range": {"field": name, "gt" | "gte": number, "lt" | "lte": number}}
 ```
 
-Bounded by `text_index.max_filter_depth` and `max_filter_leaves`, checked before the query runs.
+Bounded by `text_index.max_filter_depth` and `max_filter_leaves`, 64 and 1,024 by default, checked before the query runs. Numbers follow the rule of section 5. A `range` takes at most one lower and one upper bound; with none it is accepted. A Delete job also takes `{"all": true}` as its whole filter (section 6.6).
 
 ### 6.8 Collections
 
@@ -389,10 +451,10 @@ POST /v1/tenants/{tenant}/collections
 - A Collection name is lowercase letters, digits, `-` and `_`, at most 63 characters. A field name is at most 256 bytes (`MAX_FIELD_NAME_BYTES`) and does not start with `_`.
 - `shards` defaults to 1 and is at most a configured ceiling. Each Shard runs its own log, seal, compaction, visibility and derived-worker threads, so the ceiling is a real resource limit. Its value comes from a benchmark of what a Shard costs, which is not run yet; until then the ceiling ships as 1 and tests raise it. The count is fixed for the Collection's life in v1.
 - A Tenant may hold a configured number of Collections, 1 by default. Creating one more is refused with `collection_limit`. A Collection that is dropping does not count.
-- A field may carry a text definition, a filter definition, both, a vector definition, or none (stored, not indexed). These are the engine's `IndexDefinition` kinds, without multi-vector, which the v1 API leaves out; a `text` object is the engine's `AnalyzerConfig`, and `{}` is its English default.
-- Creating a name that exists with the same declaration returns the existing Collection; with another declaration it is refused as already existing.
+- A field may carry a text definition, a filter definition, both, a vector definition, or none (stored, not indexed). These are the engine's `IndexDefinition` kinds, without multi-vector, which the v1 API leaves out; a `text` object is the engine's `AnalyzerConfig`, and `{}` is its English default. A vector field carries no text or filter definition. Its `dims` is 1 to 16,384 (`MAX_VECTOR_DIMS`) and its `metric` is `l2`, `inner_product` or `cosine`. A Collection declares at most 4,096 fields (`MAX_ACTIVE_FIELDS`).
+- Creating a name that exists with the same declaration, the same Shard count and the same fields, returns the existing Collection; with another declaration it is refused as already existing.
 
-**Get and list.** `GET /v1/tenants/{tenant}/collections/{name}` returns the shape above; `GET /v1/tenants/{tenant}/collections` returns all of the Tenant's. Each definition's `index_state` is the least advanced `IndexState` among the Shards: `registered`, `backfilling` or `active`.
+**Get and list.** `GET /v1/tenants/{tenant}/collections/{name}` returns the shape above; `GET /v1/tenants/{tenant}/collections` returns all of the Tenant's as `{ "collections": [...] }`, the dropping ones included. `version` is the catalog version that last changed the Collection. A field's `index_state` is the least advanced `IndexState` of its definitions among the Shards: `registered`, `backfilling` or `active`. A field that is stored and not indexed has none.
 
 **Alter.**
 
@@ -404,13 +466,20 @@ PATCH /v1/tenants/{tenant}/collections/articles
 200 { ...the Collection... }
 ```
 
-Setting a field registers the definitions it gains and drops the ones it loses. A new definition is built by Backfill while the Collection keeps serving, and one that replaces an Active definition of the same field and kind leaves the old one serving until the new one is Active (the engine's replacement rule). The call returns once the change is committed to the catalog; `index_state` reports the Backfill. Dropping a field orphans it: its definitions retire and its id is never reused. Documents already stored keep the dropped field's bytes until the client rewrites or deletes them: compaction moves Revisions and never rewrites a payload. Get and search stop returning the field at once.
+`put_fields` declares a field, or declares it anew: the new declaration replaces the old one whole. Setting a field registers the definitions it gains and drops the ones it loses. A new definition is built by Backfill while the Collection keeps serving, and one that replaces an Active definition of the same field and kind leaves the old one serving until the new one is Active (the engine's replacement rule). The call returns once the change is committed to the catalog and every Shard's Schema is changed; `index_state` reports the Backfill. Dropping a field orphans it: its definitions retire and its id is never reused. Documents already stored keep the dropped field's bytes until the client rewrites or deletes them: compaction moves Revisions and never rewrites a payload. Get and search stop returning the field at once.
 
 Three rules on what an alter may do:
 
-- **A dropped field's name cannot be declared again.** The field dictionary gives a name the same id every time, so declaring it again would bring the old documents' bytes back under the new declaration, whatever its type. The call is refused with `field_dropped`. The ideal is an engine change that gives the name a fresh id; it is noted in section 18.
-- **A vector field's dimensions and metric cannot be changed.** A new embedding goes in a new field under a new name.
-- **Existing documents are not checked.** Section 6.1's check applies to documents written after the alter. When a text definition is added to a field whose stored documents hold other values, Backfill skips those values (`search/build.rs`) and the alter succeeds. Checking first would mean reading the whole Collection before every alter.
+- **A dropped field's name cannot be declared again.** The field dictionary gives a name the same id every time, so declaring it again would bring the old documents' bytes back under the new declaration, whatever its type. The catalog remembers the names dropped from each Collection, and the call is refused with `field_dropped`. The ideal is an engine change that gives the name a fresh id; it is noted in section 18.
+- **A vector definition is fixed.** It cannot be changed, added to a field that exists or removed from one: the call is refused with `vector_fixed`. A stored document holds a vector beside its payload and any other value inside it, so a field cannot move between the two. A new embedding goes in a new field under a new name.
+- **Existing documents are not checked.** Section 6.1's check applies to documents written after the alter. When a text or a filter definition is added to a field whose stored documents hold values that do not fit it, Backfill skips those values (`search/build.rs`) and the alter succeeds. A test pins both. Checking first would mean reading the whole Collection before every alter.
+
+What else an alter answers:
+
+- An alter that changes nothing returns the Collection as it is and writes no catalog version, so the same alter sent twice is safe.
+- Dropping a field that was dropped already changes nothing. Dropping a name that was never declared is refused, as is a name both put and dropped in one request.
+- Every name ever declared holds a field id for good. A Collection may use 65,536 names in its life (`MAX_FIELD_IDS`), the dropped ones included; an alter past that is refused.
+- If a Shard's Schema cannot be brought into line with the committed change, the Shard is reported as not open and the Server stops serving until it is restarted (section 4.1). The reconcile at the next start finishes the change.
 
 Not alterable: the name, the id, the Shard count.
 
@@ -419,14 +488,23 @@ Not alterable: the name, the id, the Shard count.
 ```text
 DELETE /v1/tenants/{tenant}/collections/articles
 
-202 { "name": "articles", "id": "0192f0c1-...", "state": "dropping" }
+202 { "name": "articles", "id": "0192f0c1-...", "state": "dropping", ...the rest of the Collection... }
 ```
 
-Asynchronous. The call commits the Collection's state as `dropping` in the catalog and returns. From that commit every document, search and alter call on it is refused as not found. A background task then does the work, which is long on a large Collection: stop each Shard's host and close the Shard once requests in flight have finished, remove its keyspaces from the Engine's fjall Database (engine change 3), delete its files and the Collection's field dictionary, and finally commit a catalog version without the Collection.
+Asynchronous. The call commits the Collection's state as `dropping` in the catalog and returns. From that commit every document, search, Delete job and alter call on it is refused as not found, and so is a second drop. Only get and list still return it. A background task then does the work, which is long on a large Collection:
 
-- `GET /v1/tenants/{tenant}/collections/articles` returns `"state": "dropping"` until that last commit, then 404. That is how a client waits for a drop.
+1. Take the Collection's host away, and close each Shard once no request in flight holds it.
+2. Remove each Shard's keyspaces from the Engine's fjall Database (engine change 3). The Engine first marks the Shard dropped, for good.
+3. Delete the Collection's directory: its Shards' files and its field dictionary.
+4. Commit a catalog version without the Collection.
+
+What a client and an operator can rely on:
+
+- `GET /v1/tenants/{tenant}/collections/articles` returns `"state": "dropping"` until that last commit, then 404. That is how a client waits for a drop. `thoth_collections_dropping` counts the Collections in that state.
 - The name stays taken while dropping; creating it is refused with `collection_dropping`. Any other name can be created at once: a dropping Collection does not count against the Tenant's limit. So a Tenant can briefly hold more data than its limit suggests, the old Collection's not yet freed and the new one's. A Collection created later under the same name has a new id and shares nothing with the old one.
-- The task is idempotent and driven by the catalog state, so a crash or a restart at any step is finished by the reconcile at the next start (section 7).
+- The task is idempotent and driven by the catalog state, so a crash or a restart at any step is finished by the reconcile at the next start (section 7). A `dropping` Collection's Shards are never opened again.
+- A step that fails is logged and leaves the Collection `dropping`. Nothing retries it while the Server runs: the next start does. It is not reported as a Shard that is not open, so readiness does not fail and the other Collections keep serving. The same holds for a drop still waiting for a request in flight when the Server stops.
+- At start, a drop left unfinished runs to its end before the Server serves. A large one therefore delays the start: liveness passes and readiness fails meanwhile. Moving it to a background task is a known shortcut to lift if that delay matters.
 - A drop cannot be cancelled. Once `dropping` is committed the data is unreachable, and the first deleted file makes it unrecoverable.
 
 ### 6.9 Metrics
@@ -442,22 +520,27 @@ Section 13.
 
 The catalog is the record of which Collections exist. It is the only mutable metadata the layer owns, and the piece a clustering layer will later replicate, so it is built as a sequence of immutable versions from the start.
 
-**Content.** Per Collection: its Tenant, name, `collection_id` (a UUIDv7, never reused), its state (`active` or `dropping`), its Shards with the hash range each owns (section 9.1), its declared fields with their definitions, and the catalog version that last changed it. Names are unique per Tenant.
+**Content.** Per Collection: its Tenant, name, `collection_id` (a UUIDv7, never reused), its state (`active` or `dropping`), its Shards with the hash range each owns (section 9.1), its declared fields with their definitions, the names of the fields dropped from it (section 6.8), and the catalog version that last changed it. Names are unique per Tenant.
 
-**Storage.** `catalog-{version:06}` files in the data directory, each a complete version, written the way the field dictionary writes its versions: to a temporary file, synced, renamed into place, directory synced, all through the engine's `Fs` seam so the crash-injection filesystem can test it. The newest readable version is the catalog; the previous one is kept.
+**Storage.** `catalog-{version:06}` files in the data directory, each a complete version: the catalog as JSON behind a line that holds its CRC-32C. A version is written the way the field dictionary writes its versions: to a temporary file, synced, renamed into place, directory synced, all through the engine's `Fs` seam so the crash-injection filesystem can test it. The newest readable version is the catalog; the previous one is kept, and older ones are removed. If the newest does not read, the one before it is the catalog. If versions exist and none reads, the Server refuses to start: starting empty over existing Collections would hide them. With no version at all the catalog is empty, at version 0.
 
-**Reading.** Requests read an immutable in-memory snapshot of the current version. A change builds the next version, makes it durable, then swaps the snapshot.
+A catalog write that fails is final for the process: a failed sync cannot be trusted afterwards. Every later change is refused with `internal` until the Server is restarted. Reads keep working.
+
+The data directory holds the catalog files, `directories/` (the Engine's fjall Database) and `collections/{collection_id}/`, with the Collection's field dictionary in `fields/` and each Shard in `shard-{n}/`.
+
+**Reading.** Requests read an immutable in-memory snapshot of the current version. A change builds the next version, makes it durable, then swaps the snapshot. Changes are made one at a time.
 
 **A change is committed by its catalog write.** Everything else is brought into line afterwards by a reconcile step that is idempotent and also runs for every Collection at start:
 
 1. For an `active` Collection: open its field dictionary and resolve the declared names to field ids (`FieldDictionaryStore::resolve` returns the same ids for the same names).
-2. Open each Shard (opening an empty root creates it) and start its host.
-3. Register the declared definitions the Shard's Schema lacks, drop the ones no longer declared, orphan dropped fields. `Shard::add_index` of a known definition changes nothing.
-4. For a `dropping` Collection: run the drop task of section 6.8 from wherever it stopped.
+2. Open each Shard (opening an empty root creates it) and start its host. A Shard the Engine has marked dropped is not hosted (section 4.1).
+3. Bring the Shard's Schema into line with the declaration, in one manifest publication: orphan the fields no longer declared, drop the definitions no longer declared, add the fields and register the definitions the Schema lacks. A Schema already in line is not touched.
+4. For a Collection that is hosted already, after an alter: do step 3 on each Shard, open a handle for each vector definition the host lacks, then put a host with the new codec in place over the same Shards.
+5. For a `dropping` Collection: run the drop task of section 6.8 from wherever it stopped. Its Shards are not opened.
 
 A crash between a catalog write and the end of reconcile is finished by the reconcile at the next start. A crash before the catalog write leaves at most an unused field dictionary directory.
 
-The engine applies a schema change per Shard, and its own `shortcut:` notes that a Collection-wide change needs an activation epoch across Shards. The catalog version is that epoch's natural home. Until then, a search that reads a definition some Shard has not finished building is refused as not ready rather than answered from part of the Collection.
+The engine applies a schema change per Shard, and its own `shortcut:` notes that a Collection-wide change needs an activation epoch across Shards. The catalog version is that epoch's natural home. Until then, a search that reads a definition some Shard has not finished building is refused as not ready (`index_not_ready`) rather than answered from part of the Collection.
 
 **Fields are declared.** A document field the Collection does not declare is refused. Field ids are therefore assigned only when the catalog changes, never while documents are written. That bounds what a client can consume (65,536 field ids, 4,096 active fields per Collection), keeps a synced file write off the ingest path, and means that in a cluster no document write ever needs a catalog round.
 
@@ -476,7 +559,7 @@ A `Revision` back to a document is the inverse, through `FieldDictionaryStore::n
 
 ### 9.1 Primary key to Shard
 
-Each Shard owns a contiguous range of a 64-bit hash space, recorded in the catalog. A document belongs to the Shard whose range holds `BLAKE3(collection_id ‖ pk)`, first 8 bytes. A Collection created with `n` Shards gets `n` equal ranges.
+Each Shard owns a contiguous range of a 64-bit hash space, recorded in the catalog. A document belongs to the Shard whose range holds `BLAKE3(collection_id ‖ pk)`, first 8 bytes read big-endian, hashed over the id's 16 bytes and then the key's. A Collection created with `n` Shards gets `n` equal ranges, for Shards 1 to `n`.
 
 Ranges, not `hash mod n`: a range can later be split in two without moving any other Shard's documents, which is how the storage design describes Shard splits (child Shards, Origin shard lineage). BLAKE3 because the function is permanent once data exists and must not change with a dependency or a platform; it is already in the workspace.
 
@@ -486,10 +569,11 @@ A single put or delete goes to one Shard and keeps the engine's guarantees uncha
 
 A batch is split by Shard, keeping the request's order within each. Then:
 
-- Everything that can be refused deterministically is checked for the whole request before any Shard is touched: undeclared fields, values that do not fit their field, a repeated Primary key, limits, vector shapes, the Op id. A request that fails these appends nothing anywhere.
-- Each Shard's part is appended as its own Batch under the request's Op id. Each is atomic. The request as a whole is not: after an infrastructure failure (a Shard unavailable, a deadline) some Shards may hold their part and others not.
-- The response is success only if every part committed. Otherwise it is an error that lists each Shard's outcome.
-- A Shard under backpressure refuses its part and appends nothing. The response is then 429 and lists each Shard's outcome, so the client sees which parts committed.
+- Everything that can be refused deterministically is checked for the whole request before any Shard is touched: undeclared fields, values that do not fit their field, a repeated Primary key, limits, vector shapes, the Op id, and a Shard's part over the engine's 64 MiB of encoded Batch. A request that fails these appends nothing anywhere.
+- Each Shard's part is appended as its own Batch under the request's Op id. The parts are appended at the same time. Each is atomic. The request as a whole is not: after an infrastructure failure (a Shard unavailable, a deadline) some Shards may hold their part and others not. A part that is with its writer commits even if the client has gone.
+- The response is success only if every part committed. Otherwise it is an error whose body adds `shards`, each Shard's outcome: its `shard`, its `documents`, and either its `first_seq` and `last_seq` or its own `error`, with a code and a message.
+- When several parts fail, the gravest failure answers for the request: the highest status, and among equals the longest `Retry-After`. So a part refused under backpressure and another on a failed Shard answer 503, not 429.
+- A Shard under backpressure refuses its part and appends nothing. If nothing graver happened the response is 429, and its `shards` show which parts committed.
 - A retry with the same Op id converges: Shards that committed return their first acknowledgement, the others append. Routing is deterministic, so each Shard sees the same content again.
 
 With one Shard this is exactly the engine's all-or-nothing Batch.
@@ -498,12 +582,16 @@ With one Shard this is exactly the engine's all-or-nothing Batch.
 
 The coordinator asks every Shard for the query's clauses, merges, fuses once, then fetches only the winners:
 
-1. `search_clauses` on each Shard, through one `SearchView` per Shard: for each ranked clause, its best `top_k` as `(DocKey, native score)`, plus that Shard's `Freshness`. This is engine change 2.
-2. Merge each clause across Shards by native score: BM25 descending, vector distance ascending. DocKeys of different Shards never collide, since a DocKey names its Origin shard.
-3. One clause: its merged list is the result. Two: `hybrid::rrf` over the two merged lists, which is already a pure function of ranked lists.
+1. `search_clauses` on each Shard, all at once, through one `SearchView` per Shard: for each ranked clause, its best `top_k` as `(DocKey, native score)`, plus that Shard's `Freshness`. This is engine change 2. Each Shard is asked for the full `top_k`, not a share of it: the best `top_k` overall may all sit on one Shard.
+2. Merge each clause across Shards by native score: BM25 descending, vector distance ascending, ties by DocKey, cut at `top_k`. DocKeys of different Shards never collide, since a DocKey names its Origin shard.
+3. Text alone: its merged list is the result. With a vector clause: `hybrid::rrf` over the merged lists, at `search.rrf_k`, which is already a pure function of ranked lists. A vector clause alone is fused too, as a single list, so its score is an RRF score.
 4. `fetch` the hits to return from their Shards: Primary key, the requested fields and the requested vectors. That is the final `top_k`, or one page of it when the request sets `page_size` (section 6.7).
 
-An empty search skips steps 2 and 3: each Shard returns a random set of its live Revisions for the request's seed (engine change 6), and the coordinator takes an equal share from each.
+A filter alone has no score to merge by. Steps 2 and 3 become an interleave: the first match of each Shard, then the second of each, up to `top_k`. Each Shard is still asked for `top_k`, so a Shard with few matches does not shorten the answer.
+
+An empty search does the same with a random set in place of the matches: `search_random` on each Shard (engine change 6), then the interleave. The request's seed is random on the first page and travels in the pagination token; Shard `i` draws from the seed plus `i`. The cost is `top_k` draws on each Shard.
+
+How a Shard draws its set. The rows of its pinned Segments are numbered as one sequence, and rows are drawn from it without replacement, so every row is equally likely and each Segment is drawn in proportion to its size. A drawn row is kept if its Revision is live. After 16 times `top_k` draws, if the set is still short, the rows not yet drawn are scanned in order from a seeded position. That bounds the cost on a Shard that is mostly Dead revisions to one pass over its rows, what a filter alone costs there, and it means the tail of such a set is clustered, not uniform. The same seed gives the same set while the Segments and what is live are unchanged; a compaction or a merge of Segments changes it.
 
 Why not let each Shard fuse and merge the fused scores: an RRF score is a function of rank alone, so every Shard's first hit ties with every other Shard's first hit. A vector search over three Shards would return roughly the best three or four of each Shard instead of the ten nearest overall.
 
@@ -513,7 +601,7 @@ In v1 the coordinator holds each Shard's `SearchView` from step 1 to step 4, so 
 
 ### 9.4 Delete jobs
 
-One job per Shard, all with the same job id. The Collection-level state is not found if no Shard knows the job (section 6.6), `aborted` if any Shard aborted, `completed` when all completed, otherwise `pending`; `resolved` is the sum, and `finished_at` is the latest of the Shards' finish times. The list (section 6.6) is the union of what the Shards report, each job with that same Collection-level state. A job that only some Shards know, after a submit that failed part-way, is `pending`: the client's retry with the same Op id reaches the rest. Each Shard's cut is its own, and Shards complete at different times: a search between two completions sees the job applied on some Shards and not others. The storage design accepts this ("do not claim cluster-wide atomicity by default").
+One job per Shard, all with the same job id. The Collection-level state is not found if no Shard knows the job (section 6.6), `aborted` if any Shard aborted, `completed` when all completed, otherwise `pending`; `resolved` is the sum over the Shards that know the job, and none once aborted; `finished_at` is the latest of the Shards' finish times, for an aborted job too. The list (section 6.6) is the union of what the Shards report, each job with that same Collection-level state. A job that only some Shards know, after a submit that failed part-way, is `pending`: the client's retry with the same Op id reaches the rest. Each Shard's cut is its own, and Shards complete at different times: a search between two completions sees the job applied on some Shards and not others. The storage design accepts this ("do not claim cluster-wide atomicity by default").
 
 ## 10. What clients may rely on
 
@@ -525,89 +613,121 @@ One job per Shard, all with the same job id. The Collection-level state is not f
 | Search | Trails writes by each Shard's Indexing lag. The Ingest throttle holds that lag near `search.freshness_target` (30 s by default) by slowing appends (ADR-0007). `freshness` says exactly what a response covered. |
 | Search after a delete or upsert | A Revision killed by a mutation the visibility worker has not consumed can still appear, with its old content. `visibility_seq` in `freshness` says how far that worker has got. |
 | Paginated search | Pages are slices of one ranking of `top_k`, recomputed for each page. Not a snapshot: a change between pages can repeat or skip a document. |
-| Empty search | A random set of live documents, close to uniform across the Collection. Not repeatable between calls. |
+| Filter-only search | The first matches of each Shard in write order, an equal share from each Shard. Unscored. |
+| Empty search | A random set of live documents, close to uniform across the Collection. Not repeatable between calls; its pages slice one set while the Shards' Segments are unchanged. |
 | Delete by filter | Asynchronous. Per Shard: exactly the matches live at its Snapshot cut, all-or-nothing visibility. Not atomic across Shards. |
 | Create, alter | Committed when the call returns. A new definition serves once its `index_state` is `active`. |
 | Drop | Asynchronous and irreversible. The Collection is unreachable when the call returns; its space is freed later. |
 | A 429 on a write | The refused put, delete or Shard's part of a batch appended nothing. Retry after the `Retry-After` delay, with the same Op id. |
+| A 429 on a search or on a Delete job submit | Nothing was started. Retry after the `Retry-After` delay. |
 | Retry with the same Op id | Same outcome, nothing appended twice, inside the dedupe retention window. |
 
-A request that times out while its Batch is queued may still commit. That is why a client that cares retries with the same Op id.
+A request that times out while its Batch is queued may still commit. That is why a client that cares retries with the same Op id. The same holds for a create, an alter or a drop answered 504: the change may still commit, and a get of the Collection says whether it did.
 
 ## 11. Errors
 
-One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A failed batch adds the per-Shard outcomes.
+One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A failed batch adds `shards`, the per-Shard outcomes (section 9.2). The codes are the contract; the messages are for people and may change.
 
 | Outcome | Status | Code |
 |---------|--------|------|
-| Body is not valid JSON, undeclared field, a value that does not fit its field, a Primary key repeated in a batch, bad filter, a pagination token used with other parameters, a body sent with `Content-Encoding`, `SearchError::InvalidQuery` | 400 | `invalid_request` |
-| `AppendError::Refused`, `InvalidVector`, `ReservedOpId` | 400 | `refused` |
-| `SearchError::NotIndexed` | 400 | `not_indexed` |
-| Missing or wrong key | 401 | `unauthenticated` |
+| Body is not valid JSON, an unknown member or query parameter, an invalid name or declaration, an undeclared field, a value that does not fit its field, a field sent in `fields` that is a vector or the reverse, a vector of the wrong shape or not finite, a Primary key repeated in a batch, a path parameter that is not UTF-8, a bad filter, `top_k` over its limit, a `page_size` of 0, a pagination token that was not issued for the request, `SearchError::InvalidQuery` | 400 | `invalid_request` |
+| What the engine refuses in a Batch, refused before it is appended where the Server can tell: an Op id that is empty, over 128 bytes or reserved, a Primary key over 512 bytes, more than 16 vectors in a document, a document over the engine's record limit; and `AppendError::Refused`, `InvalidVector`, `ReservedOpId`, `EmptyOpId` | 400 | `refused` |
+| A search clause that names a declared field without the definition it reads; `SearchError::NotIndexed` | 400 | `not_indexed` |
+| Missing or wrong key. The answer carries `WWW-Authenticate: Bearer` | 401 | `unauthenticated` |
 | A document-and-search key on a call that needs a management key | 403 | `forbidden` |
-| Unknown Tenant, or one the key may not act for; unknown or dropping Collection; missing document; unknown Delete job | 404 | `not_found` |
-| `AppendError::OpIdConflict` | 409 | `op_id_conflict` |
+| Unknown Tenant, or one the key may not act for; unknown or dropping Collection; missing document; unknown or malformed Delete job id; a path that is no route | 404 | `not_found` |
+| `AppendError::OpIdConflict`, a Delete job's Op id used with another filter | 409 | `op_id_conflict` |
 | Collection name taken with another declaration; name still dropping; the Tenant's Collection limit reached | 409 | `collection_exists`, `collection_dropping`, `collection_limit` |
-| An alter that declares a dropped field's name again, or changes a vector field's dimensions or metric | 409 | `field_dropped`, `vector_fixed` |
-| `BatchBytesTooLarge`, body over the configured limit | 413 | `too_large` |
-| A write held by the Ingest throttle or an ingest budget longer than the ingest wait | 429 + `Retry-After` | `backpressure` |
+| An alter that declares a dropped field's name again; one that adds, changes or removes a vector definition | 409 | `field_dropped`, `vector_fixed` |
+| A body over its route's limit, more documents in a batch than `max_batch_documents`, a Shard's part of a batch over 64 MiB encoded, `BatchBytesTooLarge` | 413 | `too_large` |
+| A write held by the Ingest throttle or an ingest budget for the whole ingest wait | 429 + `Retry-After` | `backpressure` |
 | Request memory budget, search cap or pending-job cap not obtained | 429 + `Retry-After` | `overloaded` |
-| `SearchError::Unsupported` | 501 | `unsupported` |
-| `SearchError::IndexNotReady` (a definition is backfilling) | 503 + `Retry-After` | `index_not_ready` |
-| `AppendError::Failed`, `LogError::WriterStopped`, `SearchError::Closed` | 503 | `shard_unavailable` |
-| Deadline passed: a Batch handed to the writer with no outcome yet, or a read or search still running | 504 | `deadline` |
-| Corruption, filesystem errors | 500 | `internal` |
+| `SearchError::IndexNotReady` (a definition some Shard is still building) | 503 + `Retry-After` | `index_not_ready` |
+| A Shard that is not open, `AppendError::Failed`, `LogError::WriterStopped`, `SearchError::Closed` | 503 | `shard_unavailable` |
+| The request deadline passed: a Batch handed to the writer with no outcome yet, or any other call still running | 504 | `deadline` |
+| Corruption, filesystem errors, a catalog write that failed. The cause is logged, not sent | 500 | `internal` |
 
-A `shard_unavailable` answer is the last thing a failing Server sends: section 4.1 says how it then exits and is restarted.
+`Retry-After` is in whole seconds. For `backpressure` it is the Ingest throttle's estimate of the delay, rounded up and at least 1, when the throttle held the write, and 1 when an ingest budget did. For `overloaded` and `index_not_ready` it is 1.
+
+There is no `unsupported` code. The engine reports `Unsupported` only for a rescore, and a search sends none; if it ever did, the answer would be `internal`.
+
+The checks run in this order: the key (401), the class of key (403), the Tenant (404), then the call. So a document-and-search key on a management call is answered 403 whatever Tenant the path names.
+
+One answer is outside the one shape: a method a path does not serve is answered 405 with an empty body, by the HTTP library.
+
+A `shard_unavailable` answer for a failed Shard is the last thing a failing Server sends: section 4.1 says how it then exits and is restarted.
 
 ## 12. Backpressure, limits and concurrency
 
-- **Runtime.** A tokio multi-thread runtime. `append_batch` and `submit_delete_job` are async and awaited directly. `get`, search and fetch do blocking file reads and run under `spawn_blocking`.
+- **Runtime.** A tokio multi-thread runtime. `append_batch_within` and `submit_delete_job` are async and awaited directly. `get`, search, fetch and the read of a Delete job's state do blocking file reads and run under `spawn_blocking`, as do the catalog write and the reconcile of a create, an alter and a drop. One piece of work stays on a worker thread: a batch's body is decoded there, tens of milliseconds at 16 MiB. That is a known shortcut, to move under `spawn_blocking` if ingest measurements show it starves other requests.
 - **Ingest.** The engine already backpressures: a Batch waits on the Ingest throttle, then on the ingest bytes budget, then on the group-commit backlog (L10, L12). The Server turns a long wait into an explicit answer:
-  - A write may wait on these for the ingest wait, 1 s by default, so a brief pause costs the client nothing.
-  - A write still waiting after that is refused with 429 and a `Retry-After` header giving the delay in seconds: the throttle's own estimate when the throttle held it, otherwise 1. Nothing was appended.
+  - A write may wait on these for the ingest wait in all, `server.ingest_wait`, 1 s by default, so a brief pause costs the client nothing.
+  - A write still waiting after that is refused with 429 `backpressure` and a `Retry-After` header giving the delay in whole seconds: the throttle's own estimate when the throttle held it, otherwise 1. The estimate is the time the throttle needs to admit the Batch at its current rate: a lower bound, not a promise. Nothing was appended, and the Op id is not remembered.
   - Once a Batch is handed to the Shard's writer, the Server waits for its outcome up to the request deadline. Past the deadline the answer is 504 and the outcome is unknown (section 10).
   - The write is not refused the moment the throttle engages. The throttle is a rate limit and most Batches pass at once while it is on; refusing them all would turn a slowdown into a storm of retries. An ingest wait of 0 gives that behaviour to whoever wants it.
-  - This needs engine change 7.
-- **Search.** A search waits for one of the Engine's searching cores (`cpu.max_searching_cores`). Without a cap in front, a burst parks one blocking thread per waiting search per Shard. The Server holds a semaphore of in-flight searches, a small multiple of the searching cores.
-- **Request memory.** No engine pool counts a request being read and encoded. The Server gets its own budget, `api.request_bytes`, taken for a body's size before it is read and released when its Batches are handed to the engine, where `memory.ingest_bytes` takes over. A batch is decoded one document at a time, so a request holds its body and its encoded Puts and no JSON tree. The budget sits beside `memory.engine_budget_bytes`, not inside it (INVARIANTS C2 is about the engine's pools).
+  - This is engine change 7. It covers a put, a delete by Primary key and each Shard's part of a batch. A Delete job's command is not bounded by it (section 6.6).
+  - The configuration does not compare the two waits. With an ingest wait at or over the request deadline, a held write is answered 504 before it can be answered 429.
+- **Request deadline.** `server.request_deadline`, 30 s by default, bounds every call on the API port. A call still running then is answered 504 `deadline` and dropped. What it had started may still finish: a Batch with its writer commits, and a catalog change being written commits (section 10). A search dropped this way gives its place in the search cap back at once, while its blocking reads run to their end on their threads.
+- **Search.** A search waits for one of the Engine's searching cores (`cpu.max_searching_cores`). Without a cap in front, a burst parks one blocking thread per waiting search per Shard. The Server caps the searches in flight at `server.max_searches_in_flight`, by default 4 times the Engine's searching cores. A search past the cap is refused at once with 429 `overloaded` and `Retry-After: 1`; it does not queue. A request that is refused for its content is refused before it counts.
+- **Request memory.** No engine pool counts a request being read and encoded. The Server has its own budget, `server.request_bytes`, 256 MiB by default, for the bodies of document writes: a put and a batch. A request takes its body's declared length before the body is read, or its route's limit when it declares none. A request the budget cannot hold is refused at once with 429 `overloaded` and `Retry-After: 1`. A batch is decoded one document at a time, so a request holds its body and its encoded Puts and no JSON tree. The budget sits beside `memory.engine_budget_bytes`, not inside it (INVARIANTS C2 is about the engine's pools).
+  - The request holds its share until the call has answered, not until its Batches are handed to the engine: the engine does not say when that is. While its Batches commit, its bytes are therefore counted twice, here and in `memory.ingest_bytes`. That is a known shortcut. An operator sizing memory adds the two.
+  - The budget must hold the largest request, so the configuration refuses a `request_bytes` under `max_document_bytes` or `max_batch_bytes`.
+  - The other calls' bodies are not counted. Each is at most 2 MiB.
 - **Limits at the door.** Body size, Primary key and Op id length, document count, `top_k`, filter depth and leaves, Shards per Collection, Collections per Tenant, with the engine's own limits as the ceiling.
-- **No compression.** The Server does not decompress request bodies or compress responses. Decompressing a body needs its own guard against a small request that expands into a huge one; ingest over the network is measured first.
+- **No compression.** The Server does not decompress request bodies or compress responses. Decompressing a body needs its own guard against a small request that expands into a huge one; ingest over the network is measured first. The Server does not read `Content-Encoding`: a compressed body is refused as a body that is not valid JSON.
 
-Defaults, each a setting under `server:`:
+Defaults. Each is a setting under `server:` (section 4.2) unless the table says otherwise:
 
-| Limit | Default |
-|-------|---------|
-| Batch request | 16 MiB and 10,000 documents |
-| Single document request | 16 MiB |
-| Ingest wait before a 429 | 1 s |
-| Request deadline | 30 s |
-| Searches in flight | 4 times the Engine's searching cores |
-| Delete jobs pending per Collection | 8 |
-| `top_k` | 10,000 (`text_index.max_top_k`) |
-| Collections per Tenant | 1 |
-| Shards per Collection | 1, until slice 11 measures a ceiling |
+| Limit | Default | Setting |
+|-------|---------|---------|
+| Batch request | 16 MiB and 10,000 documents | `max_batch_bytes`, `max_batch_documents` |
+| Single document request | 16 MiB | `max_document_bytes` |
+| Any other request body | 2 MiB | none: the HTTP library's default |
+| Request memory budget | 256 MiB | `request_bytes` |
+| Ingest wait before a 429 | 1 s | `ingest_wait` |
+| Request deadline | 30 s | `request_deadline` |
+| Searches in flight | 4 times the Engine's searching cores | `max_searches_in_flight` |
+| Delete jobs pending per Collection | 8 | `max_pending_delete_jobs` |
+| `top_k` | 10,000 | the engine's `text_index.max_top_k` |
+| Collections per Tenant | 1 | `max_collections_per_tenant` |
+| Shards per Collection | 1, until slice 11 measures a ceiling | `max_shards_per_collection` |
 
 ## 13. Metrics
 
-`GET /metrics`, on the admin port, renders `Telemetry::snapshot()` in the Prometheus text format. The Server installs the engine's `Telemetry` as the global recorder at start, as the bench does, so every existing `thoth_*` series is exported with no change at its call site.
+`GET /metrics`, on the admin port, renders `Telemetry::snapshot()` in the Prometheus text format, version 0.0.4. The binary installs the engine's `Telemetry` as the global recorder at start, as the bench does, so every existing `thoth_*` series is exported with no change at its call site.
 
-The Server adds its own through the same `metrics` facade, so they land in the same registry: `thoth_api_requests_total{route,status}`, `thoth_api_request_seconds{route}`, `thoth_api_request_bytes` (the request budget in use), `thoth_api_searches_in_flight`, `thoth_catalog_version`, `thoth_collections_dropping`, and `thoth_api_shard_open{collection,shard}`, 1 for a Shard that is open and hosted and 0 for one that is not (section 4.1).
+The Server adds its own through the same `metrics` facade, so they land in the same registry. All are built:
 
-Rendering lives in `thoth-engine/src/telemetry.rs` because the bucket layout is private there:
+| Series | Kind | Meaning |
+|--------|------|---------|
+| `thoth_api_requests_total{route,status}` | counter | Requests served on the API port. `status` is the numeric code. |
+| `thoth_api_request_seconds{route}` | histogram | How long a request took to serve. |
+| `thoth_api_request_bytes` | gauge | The request memory budget in use, in bytes (section 12). |
+| `thoth_api_searches_in_flight` | gauge | Searches holding a place in the search cap. |
+| `thoth_catalog_version` | gauge | The version of the catalog the Server serves. |
+| `thoth_collections_dropping` | gauge | Collections in the state `dropping`. |
+| `thoth_api_shard_open{collection,shard}` | gauge | 1 for a Shard that is open and hosted, 0 for one that did not open (section 4.1). `collection` is the Collection's id; `shard` is the engine's Shard label, Tenant id, Collection id and Shard id. |
 
-- Counters and gauges render directly; the series key already holds sorted labels.
-- A histogram has 1,024 log-linear buckets (64 powers of two, 16 steps each). Exported at one `le` per power of two, between its lowest and highest non-empty bucket, plus `+Inf`, `_count` and `_sum`: at most 66 series, usually under 20. Quantiles from `histogram_quantile` are then within a factor of two, coarser than the bench's 1/16.
-- `_sum` does not exist today: `BoundedHistogram` keeps counts and a max. It gains a running sum, updated on each `record`. That adds one atomic update to every histogram sample in the engine, so the slice measures it on the hottest histogram before it merges.
+The `route` label is the method and the route template the request matched, as `GET /v1/tenants/{tenant}/collections/{collection}/documents/{pk}`: never the raw path, so the series stay few. A request that matches no route is `unmatched`. A method outside GET, HEAD, POST, PUT, PATCH and DELETE is written `OTHER`, so a client cannot grow the series by inventing methods. A request refused for its key is counted like any other.
+
+Two limits of the Shard gauge. It is set when a Shard is opened, so a Shard that fails at run time keeps 1 until the Server exits. And the series of a dropped Collection's Shards stay at their last value until the Server restarts.
+
+Rendering lives in `thoth-engine/src/telemetry.rs`, as `MetricsSnapshot::prometheus()`, because the bucket layout is private there:
+
+- Counters and gauges render directly; the series key already holds sorted labels. Label values are escaped, and a character a metric or label name may not hold becomes `_`.
+- A histogram has 1,024 log-linear buckets (64 powers of two, 16 steps each). Exported at one `le` per power of two, between its lowest and highest non-empty bucket, plus `+Inf`, `_count` and `_sum`: at most 66 series, usually under 20. Quantiles from `histogram_quantile` are then within a factor of two, coarser than the bench's 1/16. A bucket includes its upper edge, so a power-of-two `le` is exact.
+- `_sum` is a running sum that `BoundedHistogram` keeps beside its counts and its max. It is striped over 16 cells, one picked per thread, and added up at the snapshot, so recording stays cheap under contention. Measured on the pattern of the hottest histogram, `thoth_get_seconds`, a record costs no more than before the sum on one thread and less on several, 396 ns down to 225 ns on 8 threads, because the same change stopped writing the max on every sample. One shared sum would have cost several times more.
+- Known limits of the rendering: the highest `le` includes samples clamped down to it; a negative sample is counted but not added to `_sum`; the engine's `*_micros_total` and `*_millis_total` counters are not in base units.
 
 ## 14. Security
 
 This is the first trust boundary the project has.
 
 - Both listeners bind to loopback by default. Exposing either further is an explicit configuration change.
-- A static key, sent as `Authorization: Bearer <key>` and compared in constant time, required on every route of the API port.
-- Two classes of key. A **management key** is required to create, alter or drop a Collection and is accepted on every other call. A **document-and-search key** is accepted on every call except those three.
-- Keys live in two files named in the configuration, one per class, one key per line. Several keys per file are accepted, so a key can be rotated: add the new one, move the clients, remove the old one. The files are read at start, so each step takes a restart.
+- A static key, sent as `Authorization: Bearer <key>`, required on every route of the API port. The Server keeps a BLAKE3 hash of each configured key, hashes the key a request sends and compares it with every configured hash in constant time. A request with no key or a wrong one is answered 401 with `WWW-Authenticate: Bearer`.
+- Two classes of key. A **management key** is required to create, alter or drop a Collection and is accepted on every other call. A **document-and-search key** is accepted on every call except those three, where it is answered 403. The three are told by method and path: `POST .../collections`, and `PATCH` and `DELETE` on `.../collections/{collection}`.
+- So a document-and-search key may start a Delete job, the one that deletes every document included (section 6.6). That is what is built; whether it stays is open (section 18).
+- Keys live in two files named in the configuration, `server.management_key_file` and `server.document_key_file`, one key per line. Both settings are required; the document file may be empty. Blank lines are skipped and the space around a key is dropped. A key in both files is a management key. Several keys per file are accepted, so a key can be rotated: add the new one, move the clients, remove the old one. The files are read at start, so each step takes a restart, and a file that cannot be read stops the start.
 - The admin port takes no key in v1 and serves only metrics and probes (section 4.1). Metrics name Tenants, Collections and Shards by id in their labels, so the port must not be reachable from outside the cluster's network.
 - TLS is terminated by a reverse proxy; the Server speaks plain HTTP behind it. The key therefore travels in clear between the proxy and the Server, which must share a trusted network.
 - **One Tenant in v1, but no code path knows that.** Every path names its Tenant (section 5), and a key resolves to the Tenants it may act for. In v1 every configured key may act for the one configured Tenant. The catalog is keyed by `(tenant, name)`, and Shard identities carry the Tenant id as they already do. Per-Tenant keys then narrow what each key may act for, and no path changes. A key that acts for several Tenants, such as an operator's or that of an application serving many Tenants, needs nothing new either.
@@ -628,31 +748,44 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 - **Routing is by hash range** (section 9.1), so Shards can split and move.
 - **Search is query then fetch** (section 9.3), the shape a distributed search needs.
 - **The client contract already describes a distributed system.** Acknowledgements name a Shard. Freshness is per Shard. A batch is atomic per Shard. A Delete job is not atomic across Shards. "Durable under the configured commit policy" covers a replica quorum as well as a local sync. None of these has to be weakened later.
-- **Ids are derived, not counted.** Collection ids are UUIDv7. Job ids come from the Op id. A server-generated Op id is random. No request depends on a counter held by one process.
+- **Ids are derived, not counted.** Collection ids are UUIDv7. Job ids come from the Op id. A server-generated Op id is a UUIDv7. A pagination token holds its own position and seed. No request depends on a counter held by one process.
 - **Field ids change only with the catalog** (section 7), so document writes never wait on cluster metadata.
 
 **What v1 deliberately avoids:** `hash mod n` routing; assigning field ids while documents are written; any response that promises atomicity across Shards; sessions or other per-connection server state.
 
 **What the engine already provides for it:** `ShardIdentity` and the Origin shard in every DocKey; per-Shard Op id deduplication; the Canonical log as the replication stream (storage design); Codebook versions agreed across a Collection's Shards, with a noted seam for the catalog.
 
-**Known work for the clustering layer itself**, recorded so it is not mistaken for done: catalog consensus, placement and leader fencing, log replication, an internal shard service and its protocol, moving the field dictionary under the catalog, the activation epoch for schema changes, and cross-Shard BM25 statistics.
+**Known work for the clustering layer itself**, recorded so it is not mistaken for done: catalog consensus, placement and leader fencing, log replication, an internal shard service and its protocol, closing the three places where the shard ops seam is not clean (section 4), moving the field dictionary under the catalog, the activation epoch for schema changes, and cross-Shard BM25 statistics.
 
 ## 16. Testing
 
 - **Codec:** property tests that a document round-trips through payload and back, the number rule at the 64-bit edges, that a vector sent as base64 and as an array store the same, one test per row of section 6.1's table, and that the filter grammar round-trips through `encode_filter`.
-- **Catalog:** create, alter, drop, reopen; a crash at every write point through the crash-injection filesystem, each followed by a reconcile that reaches the committed state. A drop interrupted at each step leaves nothing behind once reconciled.
-- **Calls:** each against a real Engine in a temp directory through the coordinator functions, on Collections of one and of several Shards: put then get, a batch across Shards, a retry after a partial batch, delete then get, a Delete job to completion on all Shards, search after the Derivers catch up.
-- **Backpressure:** a write held by the throttle past the ingest wait gets 429 with `Retry-After` and appends nothing; one that clears within the wait succeeds.
+- **Catalog:** create, alter, drop, reopen; a crash at every write point through the crash-injection filesystem, each followed by a reconcile that reaches the committed state. A drop interrupted at each step leaves nothing behind once reconciled: no file, and no keyspace in the Engine's Database.
+- **Calls:** each against a real Engine in a temp directory, through the router or the coordinator functions, on Collections of one and of several Shards: put then get, a batch across Shards, a retry after a partial batch, delete then get, a Delete job to completion on all Shards, search after the Derivers catch up.
+- **Backpressure:** a write held past the ingest wait gets 429 with `Retry-After` and appends nothing; one that clears within the wait succeeds; an ingest wait of 0 refuses at once; a request the request memory budget cannot hold gets 429.
 - **Search merge:** over the same documents, a Collection of several Shards returns the same vector hits as a Collection of one.
-- **Pagination:** on an unchanging Collection, the pages of a search joined together equal the same search without `page_size`, for text, vector, hybrid and empty searches; a token sent with other parameters is refused.
+- **Pagination:** on an unchanging Collection, the pages of a search joined together equal the same search without `page_size`, for text, vector and hybrid searches, and the pages of an empty search hold no document twice; a token sent with other parameters is refused.
 - **Empty search:** two calls return different sets, every returned document is live, and none is returned twice in one set.
-- **Alter:** a text definition added over documents holding other values reaches `active`, and those documents are not matched by it.
-- **HTTP:** one test per error row of section 11 through the router, without a socket, and the responses checked against the OpenAPI file.
-- **Metrics:** the rendered text parses, and a known counter and histogram come out with the right values.
+- **Delete jobs:** the count is the documents live and matching at the cut; both ways of deleting every document empty a Collection and keep the documents put afterwards; a job no worker has consumed reads `pending` and is not listed; a submit past the pending cap is refused.
+- **Alter:** a text and a filter definition added over documents holding other values reach `active`, and those documents are not matched by them.
+- **Keys and lifecycle:** every call needs a key and the three management calls a management key; a call past the request deadline is answered 504; a Shard that cannot open leaves the Server alive and not ready; a failed Shard ends the Server non-zero.
+- **HTTP:** the error rows of section 11 through the router, without a socket, with every response checked against the OpenAPI file.
+- **Metrics:** the rendered text parses, and a known counter and histogram come out with the right values; the real binary serves `/metrics`.
+
+Not covered by a test, each for a stated reason:
+
+- A 429 from the Ingest throttle over HTTP. The Server tests reach 429 through the group-commit backlog; the throttle's own path is covered by the engine's tests and by a unit test of the mapping.
+- `index_not_ready` and the search cap's 429 over HTTP: both need a race or concurrency that a test cannot hold still.
+- A batch of which one part meets a failed Shard.
+- An aborted Delete job: the API has no way to force one. How a job known to only some Shards reads is unit-tested, not driven end to end.
+- `internal`: nothing provokes it through the router.
+- The removal of an empty directory at the end of a drop. The engine's `Fs` seam removes files, not directories, so that one step goes around it and the crash-injection filesystem cannot cut there.
 
 ## 17. Implementation slices
 
 Each is a child issue of the epic, filed on 2026-11-19: slice `n` is `thoth-ng-mzk2.n`. Slice 1 blocks slices 2, 7, 8 and 11; slice 2 blocks slices 3, 4, 5, 6 and 9; slice 4 blocks slice 10.
+
+Slices 1 to 10 are built and merged into `feat/api-layer` as of 2026-11-20. Slice 11 is open. Each issue's notes record what its slice chose where this document was silent.
 
 1. Crate skeleton, the YAML configuration, JSON logs, one Engine, both listeners. Catalog store. Create, get and list Collections; the host opens their Shards; reconcile at start. Liveness and readiness probes, with the readiness body and the per-Shard gauge for a Shard that cannot open.
 2. Codec, with the value checks and both vector forms. Put, get, delete by Primary key, routed by hash range, with Op ids and the error mapping. The OpenAPI file starts here.
@@ -664,28 +797,46 @@ Each is a child issue of the epic, filed on 2026-11-19: slice `n` is `thoth-ng-m
 8. Engine: Prometheus rendering and the histogram sum. `/metrics` and request metrics.
 9. The two classes of key and the Tenant resolver, deadlines, failed-Shard exit, graceful shutdown.
 10. Engine: a random set of live Revisions. The empty search.
-11. Benchmark what a Shard costs in threads and memory, and set the Shards-per-Collection ceiling from it.
+11. Benchmark what a Shard costs in threads and memory, and set the Shards-per-Collection ceiling from it. Open.
 
-Slices 3, 4, 5, 7, 8 and 10 touch `thoth-engine`. Each engine change is additive and is made on `feat/api-layer` as its own commit, with `feat/ds2-storage-engine` merged in regularly so the two branches do not drift.
+Slices 3, 4, 5, 7, 8 and 10 touched `thoth-engine`. Each engine change is additive and was made on `feat/ds2-storage-engine` as its own commit, and reached `feat/api-layer` by merging that branch.
 
 ## 18. Open points
 
-The questions of earlier drafts are answered and recorded in section 2. What is left is to measure or to design inside a slice, and none of it blocks starting:
+The questions of earlier drafts are answered and recorded in section 2. The points that draft 0.10 left to the slices are settled, and each is now described where it belongs:
 
-- **The Shards-per-Collection ceiling** has no value until slice 11 measures one; it ships as 1.
-- **The cost of a page.** Each page reruns the ranking for `top_k`. What that costs at `top_k` 10,000 is not measured; slice 4 measures it.
-- **The bounded append** (engine change 7) is not designed: in particular, what delay the throttle can estimate for `Retry-After`, and whether 1 s is the right ingest wait, which the ingest benchmark over the network should say.
-- **The delete-everything filter.** The engine's evaluation matches an empty `and` against every document, but whether its filter encoding and its limits accept an empty `and` is not checked; slice 5 pins it with a test.
-- **The random set** (engine change 6) is not designed: how rows are drawn across Segments of different sizes, and what it costs on a Shard with many Dead revisions.
-- **A filter definition added over stored values that do not fit.** Backfill is known to skip them for a text definition; for a filter definition it is not checked, and slice 6 pins it with a test.
+- **The bounded append** (engine change 7) is designed and built, with the delay the throttle estimates for `Retry-After` (sections 4 and 12).
+- **The delete-everything filter.** The engine's filter encoding and its limits accept an empty `and`; a test pins it (section 6.6).
+- **The random set** (engine change 6) is designed and built: how rows are drawn across Segments of different sizes, and what it costs on a Shard with many Dead revisions (section 9.3).
+- **A filter definition added over stored values that do not fit.** Backfill skips them, as for a text definition; a test pins it (section 6.8).
+- **The cost of a page** at `top_k` 10,000 is known from the code (section 6.7). It is not measured.
+
+What is left:
+
+- **The Shards-per-Collection ceiling** has no value until slice 11 measures one; it ships as 1. Submitting a Delete job to one Shard after the other is a shortcut tied to the same slice: it holds while Collections have few Shards.
+- **Who may delete every document.** `DELETE .../documents` and a Delete job with `{"all": true}` accept a document-and-search key today. Whether they should need a management key is the owner's to decide.
+- **The ingest wait.** Whether 1 s is the right default is for the ingest benchmark over the network to say. The configuration does not yet refuse an ingest wait at or over the request deadline (section 12).
+- **A page's cost, measured.** No cap limits how many pages a client walks at a large `top_k`. A measurement should say whether one is needed.
+
+Known shortcuts in the code, each marked `shortcut:` where it lives and described in the section named:
+
+- The request memory budget is held until the call answers (section 12).
+- A batch's body is decoded on a worker thread (section 12).
+- The pending-job cap counts only the jobs the manifests hold, and a Delete job is submitted to one Shard after the other (section 6.6).
+- A drop left unfinished runs at start before the Server serves (section 6.8).
+- A percent-encoded Tenant name is not found (section 5).
+- The search's view is an in-process handle (sections 4 and 9.3).
+- The last step of a drop, removing an empty directory, goes around the `Fs` seam (section 16).
 
 Ideal states that v1 does not reach, recorded so they are not lost:
 
 - Declaring a dropped field's name again, through an engine change that gives the name a fresh field id.
-- A finished Delete job's filter, kept the way its count and finish time will be.
+- A finished Delete job's filter, kept the way its count and finish time are.
 - A true snapshot across the pages of a search.
 - Vectors returned as base64, as a request option, for bulk export.
 - An exactly uniform random set across Shards of unequal size.
+- A 405 in the one error shape (section 11).
+- The Shard gauge following a Shard that fails or is dropped while the Server runs (section 13).
 
 ## 19. Glossary additions
 
