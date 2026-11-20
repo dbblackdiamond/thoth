@@ -17,9 +17,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, MAX_RECORD_BYTES};
 use thoth_format::{validate_payload, FileHeader, FormatError, LogRecord, RecordBody};
+use tokio::sync::OwnedSemaphorePermit;
 
 mod active;
 #[doc(hidden)]
@@ -148,6 +149,12 @@ pub enum AppendError {
     /// may or may not be durable: reopen the Shard and retry with the same Op id.
     #[error("canonical log failed: {0}")]
     Failed(Arc<LogError>),
+    /// Only from [`Shard::append_batch_within`]: the Batch was still waiting for the Ingest
+    /// throttle or an ingest budget when its bound passed. Nothing was appended.
+    /// `retry_after` is the throttle's estimate of when it admits a Batch again, a lower
+    /// bound, when the throttle held the Batch; `None` when a budget did.
+    #[error("held by ingest backpressure past the bound")]
+    Backpressure { retry_after: Option<Duration> },
 }
 
 pub(crate) struct Paths {
@@ -958,6 +965,57 @@ impl Shard {
         append_prepared(&self.shared, tx, prepared).await
     }
 
+    /// [`Shard::append_batch`] that gives up before the writer: the Batch waits at most `wait`
+    /// in all on the Ingest throttle, the ingest bytes budget and the group-commit backlog, in
+    /// that order. Still waiting then, it returns [`AppendError::Backpressure`]: nothing was
+    /// appended, the Op id is not remembered, and no tokens or budget units stay held. With a
+    /// `wait` of zero it is refused unless all three admit it at once. Once the Batch is
+    /// handed to the writer this is `append_batch`: the bound no longer applies.
+    ///
+    /// Needs a tokio runtime with a timer, which `append_batch` does not.
+    pub async fn append_batch_within(
+        &self,
+        op_id: Vec<u8>,
+        mutations: Vec<RecordBody>,
+        wait: Duration,
+    ) -> Result<Ack, AppendError> {
+        use tokio::time::timeout_at;
+        // As `append_batch` prepares it.
+        if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
+            return Err(AppendError::ReservedOpId);
+        }
+        let rules = (self.shared.manifests.current())
+            .map(|m| m.schema.vector_rules())
+            .unwrap_or_default();
+        let prepared = prepare(op_id, mutations, true, &rules)?;
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        let (shared, engine) = (&*self.shared, &self.shared.engine);
+        let (seqs, bytes) = (
+            prepared.frame_lens.len() as u64 + 2,
+            prepared.frames.len() as u64,
+        );
+        // A wait that is ready when first polled is not cut short, whatever the deadline.
+        let deadline = tokio::time::Instant::now() + wait;
+        let admitted = shared.throttle.admit_taking(seqs, &*shared.clock);
+        let Ok(took) = timeout_at(deadline, admitted).await else {
+            let retry_after = shared.throttle.retry_after(shared.clock.now_ms());
+            return Err(AppendError::Backpressure { retry_after });
+        };
+        let budgets = async {
+            let bytes = engine.ingest.acquire(bytes).await;
+            (engine.backlog.acquire(1).await, bytes)
+        };
+        let Ok(permits) = timeout_at(deadline, budgets).await else {
+            // The dropped wait gave back the bytes it held, if any.
+            engine.ingest.report();
+            if took {
+                shared.throttle.give_back(seqs);
+            }
+            return Err(AppendError::Backpressure { retry_after: None });
+        };
+        submit(shared, tx, prepared, permits).await
+    }
+
     /// Counts a Deriver attached to this Shard while held: the throttle tracks the indexing
     /// lag only then (ADR-0007).
     pub(crate) fn attach_deriver(&self) -> throttle::Attached {
@@ -1135,6 +1193,17 @@ async fn append_prepared(
     let engine = &shared.engine;
     let bytes = engine.ingest.acquire(prepared.frames.len() as u64).await;
     let permits = (engine.backlog.acquire(1).await, bytes);
+    submit(shared, tx, prepared, permits).await
+}
+
+/// [`append_prepared`] from where `prepared` holds its units of both budgets, `permits`.
+async fn submit(
+    shared: &Shared,
+    tx: &mpsc::Sender<writer::Message>,
+    prepared: Prepared,
+    permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+) -> Result<Ack, AppendError> {
+    let engine = &shared.engine;
     let now = shared.clock.now_ms();
     let rx = match shared
         .ops

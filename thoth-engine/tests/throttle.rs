@@ -754,3 +754,101 @@ fn at_start_up_shards_sharing_the_engine_engage_at_its_first_advance_on_the_mean
         });
     }
 }
+
+/// `append` with a bound on the wait for admission (engine change 7 of the API layer).
+fn append_within(
+    shard: &Shard,
+    op_id: &str,
+    mutations: Vec<thoth_format::RecordBody>,
+    wait: Duration,
+) -> Result<thoth_engine::log::Ack, thoth_engine::log::AppendError> {
+    block_on(shard.append_batch_within(op_id.as_bytes().to_vec(), mutations, wait))
+}
+
+/// One Shard throttled at 90% of its derive rate, with no tokens until the clock moves.
+fn throttled_shard() -> (Multi, Arc<Shard>) {
+    let mut m = multi(1);
+    m.warm_up(&[0]);
+    append(&m.rigs[0].shard, "lag", puts("lag", 10)).unwrap();
+    m.seal(31 * SECOND, &[0]);
+    eventually("throttled", || m.at(0, 0.9));
+    let shard = Arc::clone(&m.rigs[0].shard);
+    (m, shard)
+}
+
+#[test]
+fn a_bounded_append_the_throttle_holds_past_its_bound_is_refused_with_an_estimate_and_appends_nothing(
+) {
+    use thoth_engine::log::AppendError::Backpressure;
+    let (m, shard) = throttled_shard();
+    let committed = shard.committed_seq();
+    // No tokens while the clock stands still: refused at once with a bound of zero, after the
+    // bound otherwise. The tokens admit a Batch as soon as the clock moves: an estimate of 0.
+    for wait in [Duration::ZERO, Duration::from_millis(30)] {
+        let started = std::time::Instant::now();
+        let refused = append_within(&shard, "held", puts("held", 10), wait);
+        assert!(
+            matches!(
+                refused,
+                Err(Backpressure {
+                    retry_after: Some(Duration::ZERO)
+                })
+            ),
+            "{refused:?}"
+        );
+        assert!(started.elapsed() >= wait);
+    }
+    assert_eq!(shard.committed_seq(), committed, "nothing appended");
+
+    // A second of the clock admits a Batch larger than the tokens it brought. The next one is
+    // refused with the time the cap takes to pay the rest back.
+    m.clock.advance(SECOND);
+    let cap = m.cap(0);
+    let large = append_within(&shard, "large", puts("large", 500), Duration::ZERO).unwrap();
+    assert_eq!(large.last_seq - large.first_seq + 1, 502);
+    let refused = append_within(&shard, "held", puts("held", 10), Duration::from_millis(30));
+    let Err(Backpressure {
+        retry_after: Some(estimate),
+    }) = refused
+    else {
+        panic!("{refused:?}")
+    };
+    let owed = 502.0 - cap;
+    assert!(
+        (estimate.as_secs_f64() - owed / cap).abs() < 1e-6,
+        "{estimate:?} for {owed} Seqs at {cap} a second"
+    );
+    assert_eq!(shard.committed_seq(), large.last_seq, "nothing appended");
+
+    // The refused Batches took no tokens and their Op id is not remembered: just before the
+    // estimate nothing is admitted, just after it the same Op id is, with other content.
+    m.clock.advance(estimate - Duration::from_millis(2));
+    let early = append_within(&shard, "held", puts("held", 10), Duration::ZERO);
+    assert!(matches!(early, Err(Backpressure { .. })), "{early:?}");
+    m.clock.advance(Duration::from_millis(3));
+    let ack = append_within(&shard, "held", puts("other", 5), Duration::ZERO).unwrap();
+    assert_eq!(
+        (ack.first_seq, ack.last_seq),
+        (large.last_seq + 1, large.last_seq + 7)
+    );
+}
+
+#[test]
+fn a_bounded_append_the_throttle_admits_within_its_bound_succeeds() {
+    let (m, shard) = throttled_shard();
+    let committed = shard.committed_seq();
+    let waiter = {
+        let shard = Arc::clone(&shard);
+        std::thread::spawn(move || append_within(&shard, "waits", puts("waits", 10), 60 * SECOND))
+    };
+    m.quiet(0);
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!waiter.is_finished(), "held while the clock stands still");
+    assert_eq!(shard.committed_seq(), committed);
+    m.clock.advance(SECOND);
+    let ack = waiter.join().unwrap().unwrap();
+    assert_eq!(
+        (ack.first_seq, ack.last_seq),
+        (committed + 1, committed + 12)
+    );
+}
