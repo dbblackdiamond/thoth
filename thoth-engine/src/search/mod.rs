@@ -677,7 +677,7 @@ impl Searcher {
     /// clause of one query shares one view (`Shard::search_view`). A field whose definition is
     /// still backfilling fails it with `IndexNotReady`.
     pub fn search(&self, view: &SearchView, query: &Query) -> Result<Results, SearchError> {
-        self.run(view, query, true, false)
+        self.run(view, query, true, false, None)
     }
 
     /// [`Self::search`] stopped before fusion: each clause's window with its native score.
@@ -692,11 +692,30 @@ impl Searcher {
         self.run_clauses(view, query)
     }
 
+    /// The empty search: up to `top_k` random live documents of the Segments `view` pins
+    /// (Seqs past `Freshness::indexed_seq` are not searched, as for any search), unscored,
+    /// in an order drawn from `seed` rather than by DocKey. Every live document is equally
+    /// likely, whatever its Segment; none comes twice. The same seed over the same Segments
+    /// gives the same sequence, so one `top_k` can be paged by slicing it; another seed
+    /// gives another. A Shard whose drawn rows are mostly dead falls back to a scan.
+    pub fn search_random(
+        &self,
+        view: &SearchView,
+        seed: u64,
+        top_k: usize,
+    ) -> Result<Results, SearchError> {
+        let query = Query {
+            top_k,
+            ..Query::default()
+        };
+        self.run(view, &query, true, false, Some(seed))
+    }
+
     /// [`Self::search`], reading a backfilling definition on the Segments it covers and
     /// skipping the Segments that lack one the query reads; the results are then marked
     /// incomplete.
     pub fn search_partial(&self, view: &SearchView, query: &Query) -> Result<Results, SearchError> {
-        self.run(view, query, true, true)
+        self.run(view, query, true, true, None)
     }
 
     /// The same search without WAND's pruning: every matching document is scored. For tests
@@ -707,7 +726,7 @@ impl Searcher {
         view: &SearchView,
         query: &Query,
     ) -> Result<Results, SearchError> {
-        self.run(view, query, false, false)
+        self.run(view, query, false, false, None)
     }
 }
 
