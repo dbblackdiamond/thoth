@@ -100,6 +100,11 @@ impl OpDirectory {
         Ok((!self.expired(record.committed_at, now_ms)).then_some(record))
     }
 
+    /// Whether `op_id` is committed and inside the retention window at `now_ms`.
+    pub fn recorded(&self, op_id: &[u8], now_ms: u64) -> Result<bool, fjall::Error> {
+        Ok(self.lookup(op_id, now_ms)?.is_some())
+    }
+
     /// Whether an entry committed at `committed_at` is past retention at `now_ms`.
     pub(crate) fn expired(&self, committed_at: u64, now_ms: u64) -> bool {
         now_ms >= committed_at.saturating_add(self.retention_ms)

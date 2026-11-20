@@ -356,8 +356,21 @@ pub async fn submit_delete_job(
         predicate,
     });
     Ok(shard
-        .append_engine_batch(&format!("delete-job-{job_id}"), vec![command])
+        .append_engine_batch(&job_op_name(job_id), vec![command])
         .await?)
+}
+
+/// The engine Batch name [`submit_delete_job`] appends `job_id`'s command under.
+fn job_op_name(job_id: u64) -> String {
+    format!("delete-job-{job_id}")
+}
+
+/// Whether `shard`'s Operation directory holds the command [`submit_delete_job`] appended for
+/// `job_id`: the job was submitted, though the visibility worker may not have consumed it yet,
+/// so it may be in none of the manifest's job lists. The directory forgets it once
+/// `log.op_id_retention` passes after the commit (Shard clock).
+pub fn delete_job_submitted(shard: &Shard, job_id: u64) -> Result<bool, LogError> {
+    shard.engine_batch_recorded(&job_op_name(job_id))
 }
 
 /// Builds the Shard's visibility generations and resolves its Delete jobs, one step at a time.
