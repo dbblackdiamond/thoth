@@ -203,6 +203,32 @@ fn a_shard_identity_opens_once_per_engine() {
 }
 
 #[test]
+fn a_closed_shards_keyspaces_are_removed_once_or_twice_and_an_open_ones_are_refused() {
+    let m = multi(small_config());
+    let engine = m.engine();
+    let shard = m.shard(&engine, Arc::new(RealFs), 1);
+    append(&shard, "a", vec![put("k", b"v")]).unwrap();
+    match engine.remove_shard_keyspaces(identity(1)) {
+        Err(thoth_engine::log::LogError::AlreadyOpen(id)) => assert_eq!(id, identity(1)),
+        other => panic!("removed an open Shard's keyspaces: {other:?}"),
+    }
+    drop(shard);
+    engine.remove_shard_keyspaces(identity(1)).unwrap();
+    engine.remove_shard_keyspaces(identity(1)).unwrap();
+    let other = m.shard(&engine, Arc::new(RealFs), 2);
+    append(&other, "a", vec![put("k", b"w")]).unwrap();
+    drop(other);
+    drop(engine);
+    let db = fjall::Database::builder(m.base.join("directories"))
+        .open()
+        .unwrap();
+    for directory in ["ops", "pk", "vis"] {
+        assert!(!db.keyspace_exists(&identity(1).keyspace_name(directory)));
+        assert!(db.keyspace_exists(&identity(2).keyspace_name(directory)));
+    }
+}
+
+#[test]
 fn keyspace_names_are_the_persisted_ones() {
     // The manifest's pk_root and ops_root, and every existing Database, hold these names.
     assert_eq!(IDENTITY.keyspace_name("pk"), "pk.7.c011.3");
