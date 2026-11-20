@@ -934,6 +934,16 @@ impl Shard {
         self.handle().append_engine_batch(name, mutations).await
     }
 
+    /// Whether the Operation directory remembers the engine's own Batch `name` (as
+    /// [`Self::append_engine_batch`] names it) as committed and inside the retention window.
+    pub(crate) fn engine_batch_recorded(&self, name: &str) -> Result<bool, LogError> {
+        let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
+        Ok(self
+            .shared
+            .ops
+            .recorded(&op_id, self.shared.clock.now_ms())?)
+    }
+
     /// The state and writer the visibility worker steps on.
     pub(crate) fn handle(&self) -> ShardHandle {
         ShardHandle {

@@ -197,6 +197,27 @@ impl Engine {
         Shard::open_in(Arc::clone(&self.inner), fs, root, identity, clock)
     }
 
+    /// Removes a closed Shard's `ops`, `pk` and `vis` keyspaces from the Database, for
+    /// dropping it; its files are the caller's. Keyspaces already gone are skipped, so a drop
+    /// interrupted at any step can call it again. Refused with [`LogError::AlreadyOpen`] while
+    /// the identity is open in this Engine; the caller must not open it meanwhile either.
+    pub fn remove_shard_keyspaces(&self, identity: ShardIdentity) -> Result<(), LogError> {
+        let inner = &self.inner;
+        // Held throughout, so a `register` cannot claim the identity between check and removal.
+        let open = inner.lock_open();
+        if open.contains_key(&identity) {
+            return Err(LogError::AlreadyOpen(identity));
+        }
+        for directory in ["ops", "pk", "vis"] {
+            let name = identity.keyspace_name(directory);
+            if inner.db.keyspace_exists(&name) {
+                let handle = inner.db.keyspace(&name, KeyspaceCreateOptions::default)?;
+                inner.db.delete_keyspace(handle)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Bytes of every memtable in the Database, active and frozen, open Shards' or not.
     #[doc(hidden)]
     pub fn write_buffer_bytes(&self) -> u64 {
