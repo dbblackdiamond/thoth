@@ -409,3 +409,138 @@ impl Throttle {
         capacity.set(s.capacity * 1000.0);
     }
 }
+
+/// For an append that may give up before the writer (`Shard::append_batch_within`).
+impl Throttle {
+    /// [`Self::admit`] for a Batch that may not be appended after all. Dropping the future
+    /// while it waits takes nothing. Returns whether the Batch took tokens, which
+    /// [`Self::give_back`] then returns if it is not appended.
+    pub async fn admit_taking(&self, seqs: u64, clock: &dyn crate::clock::Clock) -> bool {
+        while self.on.load(Ordering::Acquire) {
+            let notified = self.wake.notified();
+            let mut notified = std::pin::pin!(notified);
+            // Registered before the check, so a wake between the check and the await counts.
+            notified.as_mut().enable();
+            if self.take(seqs, clock.now_ms()) {
+                // Also when the throttle turned off just now and nothing was taken: giving
+                // back then credits a Batch only if it engaged again meanwhile.
+                return true;
+            }
+            notified.await;
+        }
+        false
+    }
+
+    /// Returns the tokens of a Batch that [`Self::admit_taking`] admitted and that was not
+    /// appended.
+    pub fn give_back(&self, seqs: u64) {
+        let mut s = self.state();
+        if self.on.load(Ordering::Acquire) {
+            s.tokens += seqs as f64;
+            drop(s);
+            self.wake.notify_waiters();
+        }
+    }
+
+    /// While throttled: how long until the tokens admit a Batch at the current cap, 0 if they
+    /// do now. A lower bound: Batches already waiting are admitted too, a waiter is woken at
+    /// the writer's next update, and the cap moves each window. `None` when not throttled.
+    pub fn retry_after(&self, now: u64) -> Option<std::time::Duration> {
+        let s = self.state();
+        if !self.on.load(Ordering::Acquire) {
+            return None;
+        }
+        let tokens = s.tokens + s.rate * now.saturating_sub(s.refilled_at) as f64;
+        // No estimate at a cap of 0.
+        std::time::Duration::try_from_secs_f64((-tokens).max(0.0) / s.rate / 1000.0).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::{Clock, ManualClock};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    /// A throttle engaged at 90% of a derive rate of 100 Seqs per second, with no tokens, at
+    /// the clock's time.
+    fn engaged() -> (Throttle, Attached, ManualClock) {
+        let mut config = crate::config::EngineConfig::default();
+        config.search.freshness_target = Duration::from_secs(30);
+        config.search.freshness_resume = Duration::from_secs(10);
+        let identity = crate::log::ShardIdentity {
+            tenant_id: 1,
+            collection_id: 1,
+            shard_id: 1,
+        };
+        let throttle = Throttle::new(&config, &LogMetrics::new(&identity), &Arc::default());
+        let attached = throttle.attach();
+        // 1,000 Seqs derived over 10 s, then 1,000 more committed and left for 31 s.
+        throttle.note_commit(1, 0);
+        throttle.update(0, 1000, 0, 0);
+        throttle.note_commit(1001, 10_000);
+        throttle.update(10_000, 2000, 1000, 1000);
+        throttle.update(41_000, 2000, 1000, 1000);
+        assert!(throttle.on.load(Ordering::Acquire));
+        assert_eq!(throttle.state().rate, 0.09);
+        (throttle, attached, ManualClock::new(41_000))
+    }
+
+    fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn the_estimate_is_the_time_the_tokens_take_to_admit_a_batch_at_the_cap() {
+        let (throttle, _attached, clock) = engaged();
+        assert_eq!(throttle.retry_after(clock.now_ms()), Some(Duration::ZERO));
+        // 90 tokens after a second: a Batch of 540 Seqs is admitted and leaves 450 owed,
+        // which the cap of 90 Seqs per second pays back in 5 s.
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            poll_once(std::pin::pin!(throttle.admit_taking(540, &clock))),
+            Poll::Ready(true)
+        );
+        assert_eq!(
+            throttle.retry_after(clock.now_ms()),
+            Some(Duration::from_secs(5))
+        );
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(
+            throttle.retry_after(clock.now_ms()),
+            Some(Duration::from_secs(3))
+        );
+        clock.advance(Duration::from_secs(4));
+        assert_eq!(throttle.retry_after(clock.now_ms()), Some(Duration::ZERO));
+        // Not throttled: no estimate, and nothing is taken.
+        throttle.release();
+        assert_eq!(throttle.retry_after(clock.now_ms()), None);
+        assert_eq!(
+            poll_once(std::pin::pin!(throttle.admit_taking(540, &clock))),
+            Poll::Ready(false)
+        );
+    }
+
+    #[test]
+    fn a_batch_that_gives_up_leaves_the_tokens_as_they_were() {
+        let (throttle, _attached, clock) = engaged();
+        // Waiting, then dropped: it took nothing.
+        {
+            let mut waiting = std::pin::pin!(throttle.admit_taking(10, &clock));
+            assert_eq!(poll_once(waiting.as_mut()), Poll::Pending);
+        }
+        assert_eq!(throttle.state().tokens, 0.0);
+        // Admitted, then not appended: it gives back what it took.
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            poll_once(std::pin::pin!(throttle.admit_taking(540, &clock))),
+            Poll::Ready(true)
+        );
+        assert_eq!(throttle.state().tokens, -450.0);
+        throttle.give_back(540);
+        assert_eq!(throttle.state().tokens, 90.0);
+        assert_eq!(throttle.retry_after(clock.now_ms()), Some(Duration::ZERO));
+    }
+}
