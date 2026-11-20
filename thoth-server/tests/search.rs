@@ -327,11 +327,19 @@ fn an_empty_search_returns_random_live_documents_and_its_pages_repeat_none() {
         for i in (0..DOCUMENTS).step_by(4) {
             ok(&router, "DELETE", &document(i), &Value::Null).await;
         }
-        // Until the Segments cover the documents and the deletes are applied.
+        // Until the Segments cover the documents and the deletes are applied. The set, not its
+        // size: while both catch up, unindexed live documents and unapplied deletes can match
+        // in number.
         let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 1000 });
-        let live = DOCUMENTS as usize - deleted.len();
+        let mut live: Vec<String> = (0..DOCUMENTS).map(|i| format!("doc-{i}")).collect();
+        live.retain(|pk| !deleted.contains(pk));
+        live.sort();
+        let sorted = |mut pks: Vec<String>| {
+            pks.sort();
+            pks
+        };
         let started = Instant::now();
-        while pks(&search(&router, "articles", &every).await).len() != live {
+        while sorted(pks(&search(&router, "articles", &every).await)) != live {
             assert!(
                 started.elapsed() < Duration::from_secs(60),
                 "waiting for the deletes"
@@ -378,6 +386,7 @@ fn an_empty_search_returns_random_live_documents_and_its_pages_repeat_none() {
         let mut pks: Vec<&str> = joined.iter().map(|h| h["pk"].as_str().unwrap()).collect();
         pks.sort_unstable();
         pks.dedup();
-        assert_eq!((joined.len(), pks.len()), (live, live));
+        assert_eq!(joined.len(), live.len());
+        assert_eq!(pks, live);
     });
 }

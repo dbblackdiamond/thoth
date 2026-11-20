@@ -43,9 +43,11 @@ pub struct Document {
     pub seq: u64,
     #[serde(serialize_with = "stored_fields")]
     pub fields: BTreeMap<String, Value>,
-    /// The stored 16-bit values, when asked for.
+    /// The stored 16-bit values, when asked for. As 64-bit floats: JSON prints a 32-bit float
+    /// with the fewest digits that read back as that float, which a 64-bit reader takes for
+    /// another number.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub vectors: Option<BTreeMap<String, Vec<f32>>>,
+    pub vectors: Option<BTreeMap<String, Vec<f64>>>,
 }
 
 /// A payload value as JSON. Not through ciborium's own `Serialize`: it writes a float that
@@ -384,7 +386,7 @@ impl Codec {
         let widened = |v: &InlineVector| {
             let mut values = Vec::new();
             v.widen_row_into(0, &mut values);
-            Some((name(v.field_id)?, values))
+            Some((name(v.field_id)?, values.into_iter().map(f64::from).collect()))
         };
         Ok(Document {
             pk: String::from_utf8_lossy(&revision.pk).into_owned(),
