@@ -1,4 +1,4 @@
-//! The admin port's probes, both listeners over real sockets, and how the Server stops.
+//! The admin port's probes and metrics, both listeners over real sockets, and how the Server stops.
 mod common;
 use axum::http::StatusCode;
 use common::*;
@@ -48,7 +48,7 @@ fn a_shard_that_cannot_open_at_start_leaves_the_server_alive_and_never_ready() {
     assert_eq!((gauge(1), gauge(2)), (Some(1.0), Some(0.0)));
 
     let started = admin::Started::new(OnceLock::new());
-    let admin = admin::router(Arc::clone(&started));
+    let admin = admin::router(Arc::clone(&started), Telemetry::new());
     let api = http::router(Arc::clone(&coordinator));
     rt.block_on(async {
         // Alive at once, not ready while starting.
@@ -124,6 +124,14 @@ fn a_shard_the_engine_dropped_under_an_active_collection_is_not_hosted() {
 
 /// One HTTP/1.1 request over a socket; the status and the JSON body, if any.
 fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
+    let response = raw_request(addr, method, path, body);
+    let status = response.split(' ').nth(1).unwrap().parse().unwrap();
+    let body = response.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+/// One HTTP/1.1 request over a socket; the whole response.
+fn raw_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(addr).unwrap();
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: thoth\r\nConnection: close\r\nAuthorization: Bearer {MANAGEMENT_KEY}\r\nContent-Length: {}\r\n\r\n",
@@ -134,9 +142,7 @@ fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Valu
         .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
-    let status = response.split(' ').nth(1).unwrap().parse().unwrap();
-    let body = response.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    response
 }
 
 #[test]
@@ -148,7 +154,11 @@ fn both_listeners_serve_on_loopback_and_the_server_becomes_ready() {
         .build()
         .unwrap();
     let server = rt
-        .block_on(Server::bind(config(dir.path()), Arc::new(RealFs)))
+        .block_on(Server::bind(
+            config(dir.path()),
+            Arc::new(RealFs),
+            Telemetry::new(),
+        ))
         .unwrap();
     let (api, admin) = (server.api_addr().unwrap(), server.admin_addr().unwrap());
     assert!(api.ip().is_loopback() && admin.ip().is_loopback() && api != admin);
@@ -190,7 +200,9 @@ fn a_shard_that_fails_at_run_time_fails_readiness_and_the_server_stops_with_an_e
         .unwrap();
     let fault = Arc::new(FaultFs::new(unsynced_fs()));
     let fs = Arc::clone(&fault) as Arc<dyn Fs>;
-    let server = rt.block_on(Server::bind(config(dir.path()), fs)).unwrap();
+    let server = rt
+        .block_on(Server::bind(config(dir.path()), fs, Telemetry::new()))
+        .unwrap();
     let (api, admin) = (server.api_addr().unwrap(), server.admin_addr().unwrap());
     let serving = rt.spawn(server.serve());
     wait_ready(admin);
@@ -233,7 +245,7 @@ fn a_stopping_server_is_not_ready() {
     let rt = runtime();
     let coordinator = Coordinator::open(unsynced_fs(), &config(dir.path())).unwrap();
     let started = admin::Started::new(OnceLock::from(Arc::new(coordinator)));
-    let admin = admin::router(Arc::clone(&started));
+    let admin = admin::router(Arc::clone(&started), Telemetry::new());
     rt.block_on(async {
         assert_eq!(call(&admin, "GET", "/readyz", "").await.0, StatusCode::OK);
         started.get().unwrap().stop(Stop::Terminated);
@@ -246,7 +258,7 @@ fn a_stopping_server_is_not_ready() {
 }
 
 #[test]
-fn on_sigterm_the_server_process_exits_cleanly() {
+fn the_server_process_serves_its_metrics_and_on_sigterm_exits_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
     // Two free ports for the process to bind.
@@ -280,6 +292,17 @@ fn on_sigterm_the_server_process_exits_cleanly() {
         .0,
         201
     );
+    // The process's global recorder: the Server's series and the engine's.
+    let metrics = raw_request(admin, "GET", "/metrics", "");
+    assert!(metrics.contains("text/plain; version=0.0.4"), "{metrics}");
+    for line in [
+        r#"thoth_api_requests_total{route="POST /v1/tenants/{tenant}/collections",status="201"} 1"#,
+        "thoth_catalog_version 1",
+        "# TYPE thoth_api_shard_open gauge",
+        "# TYPE thoth_pool_budget_bytes gauge",
+    ] {
+        assert!(metrics.lines().any(|l| l == line), "{line} in {metrics}");
+    }
 
     let pid = server.id().to_string();
     let kill = std::process::Command::new("kill")
