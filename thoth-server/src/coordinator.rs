@@ -27,8 +27,10 @@ use uuid::Uuid;
 mod alter;
 mod delete_jobs;
 mod dropping;
+mod search;
 pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
+pub use search::{SearchRequest, SearchResults};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
 pub const SHARD_OPEN: &str = "thoth_api_shard_open";
@@ -161,6 +163,14 @@ pub enum ApiError {
     Overloaded,
     #[error("the Collection holds its limit of {0} pending Delete jobs; retry once one finishes")]
     PendingJobs(usize),
+    /// A search names a field without the definition its clause reads.
+    #[error("{0}")]
+    NotIndexed(String),
+    /// A search reads a definition some Shard is still building.
+    #[error("{0}")]
+    IndexNotReady(String),
+    #[error("too many searches in flight")]
+    TooManySearches,
     #[error("a Shard is not open or has failed")]
     ShardUnavailable,
     /// A Shard failed at run time; the cause is logged, not sent.
@@ -203,6 +213,9 @@ pub struct Coordinator {
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
     stop: watch::Sender<Option<Stop>>,
+    /// The searches in flight: without a cap a burst parks a blocking thread per waiting
+    /// search and Shard.
+    searches: tokio::sync::Semaphore,
 }
 
 /// The keys of both files, one per line; blank lines are skipped. A key in both files is a
@@ -277,7 +290,12 @@ impl Coordinator {
         let dir = &config.server.data_dir;
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
         let catalog = CatalogStore::open(Arc::clone(&fs), dir)?;
+        let searches = match config.server.max_searches_in_flight {
+            0 => 4 * config.engine.cpu.searching_cores(),
+            n => n,
+        };
         let coordinator = Self {
+            searches: tokio::sync::Semaphore::new(searches as usize),
             server: config.server.clone(),
             engine_config: config.engine.clone(),
             fs,

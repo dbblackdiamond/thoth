@@ -3,7 +3,7 @@
 use crate::catalog::FieldDecl;
 use crate::codec::Codec;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use thoth_engine::clock::SystemClock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
@@ -20,10 +20,8 @@ pub struct ShardHost {
     _worker: DerivedWorker,
     pub shard: Shard,
     pub searcher: Searcher,
-    /// shortcut: the vector fields declared when the Shard was opened. One added by an alter
-    /// is built by the Deriver and gets its handle here at the next start; open it in the
-    /// reconcile when search reads this (thoth-ng-mzk2.4).
-    pub vectors: Vec<VectorIndex>,
+    /// One per vector definition declared; the reconcile adds the ones an alter declares.
+    vectors: Mutex<Vec<VectorIndex>>,
 }
 
 /// The changes that bring `schema` into line with what the Collection declares: `fields` are
@@ -98,14 +96,9 @@ impl ShardHost {
         let searcher = Searcher::new(&shard, text, config).map_err(|e| e.to_string())?;
         let mut builders = searcher.builders();
         let mut vectors = Vec::new();
-        for d in &vector {
-            let IndexKind::Vector { dims, metric } = d.kind else {
-                unreachable!("partitioned above")
-            };
-            let def = VectorDefinition::new(d.field_id, dims, metric);
-            let index = VectorIndex::open(&shard, def, config).map_err(|e| e.to_string())?;
+        open_vectors(&shard, &vector, config, &mut vectors)?;
+        for index in &vectors {
             builders.push(Arc::new(index.clone()) as Arc<dyn SegmentIndexBuilder>);
-            vectors.push(index);
         }
         let deriver = Deriver::new(&shard, shard.index_build_pool(), builders, config.clone())
             .map_err(|e| e.to_string())?;
@@ -113,9 +106,47 @@ impl ShardHost {
             _worker: DerivedWorker::start(deriver, config),
             shard,
             searcher,
-            vectors,
+            vectors: Mutex::new(vectors),
         })
     }
+
+    /// Opens a handle for each vector definition of `definitions` the host lacks: one an alter
+    /// declared. The Deriver builds it without the handle; search needs it.
+    pub fn add_vectors(
+        &self,
+        definitions: &[IndexDefinition],
+        config: &EngineConfig,
+    ) -> Result<(), String> {
+        let mut vectors = self.vectors.lock().unwrap_or_else(|p| p.into_inner());
+        open_vectors(&self.shard, definitions, config, &mut vectors)
+    }
+
+    /// The handle of `field_id`'s vector definition.
+    pub fn vector(&self, field_id: u16) -> Option<VectorIndex> {
+        let vectors = self.vectors.lock().unwrap_or_else(|p| p.into_inner());
+        let found = vectors.iter().find(|v| v.definition().field_id == field_id);
+        found.cloned()
+    }
+}
+
+/// Opens a handle for each vector definition of `definitions` that `vectors` lacks.
+fn open_vectors(
+    shard: &Shard,
+    definitions: &[IndexDefinition],
+    config: &EngineConfig,
+    vectors: &mut Vec<VectorIndex>,
+) -> Result<(), String> {
+    for d in definitions {
+        let IndexKind::Vector { dims, metric } = d.kind else {
+            continue;
+        };
+        let def = VectorDefinition::new(d.field_id, dims, metric);
+        if vectors.iter().any(|v| v.definition() == def) {
+            continue;
+        }
+        vectors.push(VectorIndex::open(shard, def, config).map_err(|e| e.to_string())?);
+    }
+    Ok(())
 }
 
 /// A Collection's field dictionary and the Shards of it that are open, with the codec of the
