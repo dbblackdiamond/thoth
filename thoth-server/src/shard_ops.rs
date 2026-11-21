@@ -118,14 +118,17 @@ fn search_error(e: SearchError) -> ApiError {
 }
 
 /// Appends Delete job `job_id`'s command and returns once it is in the Committed prefix. The
-/// Shard's visibility worker runs the job.
+/// Shard's visibility worker runs the job. A command still waiting on an ingest budget after
+/// `wait` is refused, with nothing appended.
 pub async fn submit_delete_job(
     shard: &ShardHost,
     config: &EngineConfig,
     job_id: u64,
     filter: &Filter,
+    wait: Duration,
 ) -> Result<(), ApiError> {
-    let submitted = visibility::submit_delete_job(&shard.shard, config, job_id, filter).await;
+    let submitted =
+        visibility::submit_delete_job_within(&shard.shard, config, job_id, filter, wait).await;
     submitted.map(drop).map_err(|e| match e {
         VisibilityError::Append(e) => append_error(e),
         VisibilityError::Log(e) => read_error(e),

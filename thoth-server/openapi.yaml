@@ -321,7 +321,9 @@ paths:
         Seq just before the command; a document put after it is kept. Not atomic across
         Shards. The job id is derived from the Op id, so a retry with the same Op id names the
         same job; the same Op id with another filter is a conflict. At most 8 jobs pending per
-        Collection by default: past it the answer is 429 `overloaded`.
+        Collection by default: past it the answer is 429 `overloaded`. A submit held by the
+        engine's ingest budgets for the ingest wait is answered 429 `backpressure`; Shards
+        before the one that refused may hold the job, and a retry with the same Op id converges.
       parameters:
         - $ref: '#/components/parameters/opId'
       requestBody:
