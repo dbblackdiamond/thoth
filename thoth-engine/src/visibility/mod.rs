@@ -151,40 +151,72 @@ fn finish(done: &mut [(FinishedJob, bool)], committed_at_ms: u64) {
 
 const ENTRY: u8 = b'p';
 const APPLIED: &[u8] = b"m";
-/// `k | job_id (BE) | put_seq (BE)`: a pending job's Revision live at its cut and killed (put
-/// over or deleted by id) after it, so the job still counts it. Gone with the job.
-const CUT_KILL: u8 = b'k';
+/// `c | put_seq (BE) -> kill_seq (LE)`: a Revision live at some pending job's cut and killed
+/// (put over or deleted by id) after it, by the record at `kill_seq`. A Revision is killed
+/// once, so one entry serves every job: those with a cut in `[put_seq, kill_seq)` count it.
+const CUT_KILL: u8 = b'c';
+/// `o | kill_seq (BE) | put_seq (BE)`: the `CUT_KILL` entries in kill order, so those no
+/// pending job needs any more (killed at or before every pending cut) go in a walk over them.
+const KILL_ORDER: u8 = b'o';
+/// c506918's `k | job_id | put_seq`, one per pending job per kill (thoth-ng-knfu): removed at
+/// open.
+const OLD_CUT_KILL: u8 = b'k';
 
 fn entry_key(pk: &[u8]) -> Vec<u8> {
     [&[ENTRY][..], pk].concat()
 }
 
-fn cut_kill_prefix(job_id: u64) -> Vec<u8> {
-    [&[CUT_KILL][..], &job_id.to_be_bytes()].concat()
+fn cut_kill_key(put_seq: u64) -> Vec<u8> {
+    [&[CUT_KILL][..], &put_seq.to_be_bytes()].concat()
 }
 
-fn cut_kill_key(job_id: u64, put_seq: u64) -> Vec<u8> {
-    [cut_kill_prefix(job_id), put_seq.to_be_bytes().to_vec()].concat()
+fn kill_order_key(kill_seq: u64, put_seq: u64) -> Vec<u8> {
+    [
+        &[KILL_ORDER][..],
+        &kill_seq.to_be_bytes(),
+        &put_seq.to_be_bytes(),
+    ]
+    .concat()
 }
 
-/// Notes `(job_id, prev)` for each pending job whose cut the Revision `prev`, killed by the
-/// record at `seq`, was live at: the record is the first of its key past that cut.
+/// Notes `(prev, seq)` if a pending job's cut lies in `[prev, seq)`: the Revision `prev`,
+/// killed by the record at `seq`, was live at that cut.
 fn note_cut_kills(jobs: &[PendingJob], prev: Option<u64>, seq: u64, out: &mut Vec<(u64, u64)>) {
     let Some(prev) = prev else { return };
-    let live = jobs
+    if jobs
         .iter()
-        .filter(|j| prev <= j.snapshot_cut && j.snapshot_cut < seq);
-    out.extend(live.map(|j| (j.job_id, prev)));
+        .any(|j| prev <= j.snapshot_cut && j.snapshot_cut < seq)
+    {
+        out.push((prev, seq));
+    }
 }
 
-/// How many of `keys`, `job_id`'s matches at or below its cut, the job deletes: the Revision
+/// The Seq of the record that killed the Revision `put_seq`, if `vis` notes it (`CUT_KILL`).
+fn cut_kill(shared: &Shared, put_seq: u64) -> Result<Option<u64>, LogError> {
+    let Some(v) = shared.vis.get(cut_kill_key(put_seq))? else {
+        return Ok(None);
+    };
+    <[u8; 8]>::try_from(&v[..])
+        .map(|b| Some(u64::from_le_bytes(b)))
+        .map_err(|_| LogError::Inconsistent {
+            path: shared.paths.root.clone(),
+            reason: "visibility directory cut kill is not 8 bytes".into(),
+        })
+}
+
+/// The lowest pending cut: no `CUT_KILL` killed at or before it counts for any pending job.
+fn oldest_cut(jobs: &[PendingJob]) -> Option<u64> {
+    jobs.iter().map(|j| j.snapshot_cut).min()
+}
+
+/// How many of `keys`, the matches at or below `cut` of a job, the job deletes: the Revision
 /// live at the cut of a document no earlier job deleted. Live at the cut is one `vis` names
 /// now, or one killed after the cut (`CUT_KILL`); a key whose Put compaction dropped is
 /// deleted, so only the latter. Jobs complete in order, so every earlier one is in `jobs`.
 fn live_at_cut(
     shared: &Shared,
     m: &crate::manifest::Manifest,
-    job_id: u64,
+    cut: u64,
     keys: &[(DocKey, Vec<u8>)],
 ) -> Result<u32, LogError> {
     let earlier = crate::log::view::Exclusions::new(m, &[&m.visibility.jobs], &[]);
@@ -194,7 +226,7 @@ fn live_at_cut(
             continue;
         }
         let current = !pk.is_empty() && vis_get(shared, pk)?.is_some_and(|c| c.key == *key);
-        if current || shared.vis.contains_key(cut_kill_key(job_id, key.put_seq))? {
+        if current || cut_kill(shared, key.put_seq)?.is_some_and(|kill| kill > cut) {
             n += 1;
         }
     }
@@ -315,13 +347,14 @@ pub(crate) fn applied_at_open(vis: &fjall::Keyspace) -> Result<u64, LogError> {
     }
 }
 
-/// Writes `overlay`, the `cut_kills` of jobs not in `done`, the removal of the `done` jobs'
-/// ones and the applied Seq to the `vis` keyspace in one batch, journaled unsynced.
+/// Writes `overlay`, the `cut_kills` `(put_seq, kill_seq)`, the removal of the cut kills
+/// killed in `unneeded` (inclusive: no pending job needs them) and the applied Seq to the `vis`
+/// keyspace in one batch, journaled unsynced.
 fn vis_apply(
     shared: &Shared,
     overlay: &HashMap<Vec<u8>, Option<Current>>,
     cut_kills: &[(u64, u64)],
-    done: &[u64],
+    unneeded: Option<(u64, u64)>,
     applied: u64,
 ) -> Result<(), LogError> {
     let mut batch = shared.engine.db.batch();
@@ -331,12 +364,26 @@ fn vis_apply(
             None => batch.remove(&shared.vis, entry_key(pk)),
         }
     }
-    for &(job_id, put_seq) in cut_kills.iter().filter(|k| !done.contains(&k.0)) {
-        batch.insert(&shared.vis, cut_kill_key(job_id, put_seq), Vec::new());
+    let kept = |kill: u64| unneeded.is_none_or(|(_, last)| kill > last);
+    for &(put_seq, kill) in cut_kills.iter().filter(|k| kept(k.1)) {
+        batch.insert(
+            &shared.vis,
+            cut_kill_key(put_seq),
+            kill.to_le_bytes().to_vec(),
+        );
+        batch.insert(&shared.vis, kill_order_key(kill, put_seq), Vec::new());
     }
-    for &job_id in done {
-        for kv in shared.vis.prefix(cut_kill_prefix(job_id)) {
-            batch.remove(&shared.vis, kv.key()?.to_vec());
+    if let Some((first, last)) = unneeded.filter(|(first, last)| first <= last) {
+        let range = kill_order_key(first, 0)..=kill_order_key(last, u64::MAX);
+        for kv in shared.vis.range(range) {
+            let key = kv.key()?;
+            let put_seq = key[9..].try_into().map(u64::from_be_bytes);
+            let put_seq = put_seq.map_err(|_| LogError::Inconsistent {
+                path: shared.paths.root.clone(),
+                reason: "visibility directory kill order key is not 17 bytes".into(),
+            })?;
+            batch.remove(&shared.vis, key.to_vec());
+            batch.remove(&shared.vis, cut_kill_key(put_seq));
         }
     }
     batch.insert(&shared.vis, APPLIED, applied.to_le_bytes().to_vec());
@@ -400,6 +447,19 @@ fn block_on<F: Future>(f: F) -> F::Output {
         }
         std::thread::park();
     }
+}
+
+/// How many `vis` entries the Shard holds for its Delete jobs' counts. For tests.
+#[doc(hidden)]
+pub fn cut_kill_entries(shard: &Shard) -> Result<usize, LogError> {
+    let mut n = 0;
+    for prefix in [CUT_KILL, KILL_ORDER] {
+        for kv in shard.shared().vis.prefix([prefix]) {
+            kv.key()?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// The filter interpretation a `DeleteByFilter` carries: the Filter codec, version 1. Equality
@@ -538,6 +598,17 @@ impl VisibilityWorker {
             appended: h.shared.committed_seq(),
             job_waited: false,
         };
+        // shortcut: c506918's entries are dropped, not converted: a job pending across the
+        // upgrade undercounts the Revisions killed after its cut; fine while only dev Shards
+        // hold them.
+        let mut batch = h.shared.engine.db.batch();
+        for kv in h.shared.vis.prefix([OLD_CUT_KILL]) {
+            batch.remove(&h.shared.vis, kv.key().map_err(LogError::from)?.to_vec());
+        }
+        if !batch.is_empty() {
+            batch.commit().map_err(LogError::from)?;
+            h.shared.engine.note_batch();
+        }
         w.recover(&h.shared, m)?;
         Ok(w)
     }
@@ -546,7 +617,7 @@ impl VisibilityWorker {
     /// replayed keeps its predecessor in the chain, as if no Segment covered it: a later
     /// direct kill then excludes it again at worst. Compaction keeps every Put past the
     /// durable applied Seq (`Shared::vis_durable`), so the replay reads them all. It notes the
-    /// cut kills of the jobs `m` lists pending, and drops those of the jobs completed.
+    /// cut kills the jobs `m` lists pending need, and drops those none needs once a job completes.
     fn recover(
         &self,
         shared: &Shared,
@@ -610,7 +681,9 @@ impl VisibilityWorker {
             if let Some(e) = failed {
                 return Err(e.into());
             }
-            vis_apply(shared, &overlay, &cut_kills, &done, through)?;
+            // Not knowing the jobs pending at `applied`, it walks every kill up to the cuts.
+            let unneeded = (!done.is_empty()).then(|| (0, oldest_cut(pending).unwrap_or(u64::MAX)));
+            vis_apply(shared, &overlay, &cut_kills, unneeded, through)?;
             applied = through;
         }
         Ok(())
@@ -930,6 +1003,12 @@ impl VisibilityWorker {
             v.completed_jobs.push(id);
             v.finished_jobs.push(finished);
         }
+        // Only a finished job moves the oldest cut up. Every cut kill left was killed after
+        // the oldest cut pending at `from`, so the walk starts past it.
+        let unneeded = (!done_ids.is_empty()).then(|| {
+            let first = oldest_cut(&base.pending_jobs).map_or(from, |c| c + 1);
+            (first, oldest_cut(&v.pending_jobs).unwrap_or(u64::MAX))
+        });
         self.files.fs.crash_point("visibility.runs_synced")?;
         staging.commit()?;
         shared.publish(ManifestDelta {
@@ -939,7 +1018,7 @@ impl VisibilityWorker {
         })?;
         drop(staging);
         self.files.fs.crash_point("visibility.published")?;
-        vis_apply(shared, &overlay, &cut_kills, &done_ids, through)?;
+        vis_apply(shared, &overlay, &cut_kills, unneeded, through)?;
         self.files.fs.crash_point("visibility.directory_applied")?;
         Ok(VisibilityStep::Applied { through })
     }
@@ -1181,7 +1260,7 @@ impl VisibilityWorker {
         let mut op = format!("delete-job-{}-done", job.job_id);
         if n > 0 {
             op = format!("delete-job-{}-chunk-{}", job.job_id, job.chunks);
-            let live_count = Some(live_at_cut(shared, m, job.job_id, &keys)?);
+            let live_count = Some(live_at_cut(shared, m, cut, &keys)?);
             let (doc_keys, pks) = keys.into_iter().unzip();
             let chunk = DeleteDocKeys {
                 job_id: job.job_id,
