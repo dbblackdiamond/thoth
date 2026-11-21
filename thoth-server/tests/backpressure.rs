@@ -111,6 +111,56 @@ fn a_write_held_past_the_ingest_wait_gets_429_with_retry_after_and_appends_nothi
 }
 
 #[test]
+fn a_delete_job_held_past_the_ingest_wait_gets_429_and_submits_nothing() {
+    let (_dir, gate, router) = gated(2, |c| c.server.ingest_wait = Duration::from_millis(30));
+    let jobs = format!("{COLLECTIONS}/articles/delete-jobs");
+    let job_id = {
+        let hash = blake3::hash(b"job-1");
+        format!(
+            "{:016x}",
+            u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap())
+        )
+    };
+    runtime().block_on(async {
+        // One Batch with the writer, its sync held, takes the Engine's whole backlog.
+        gate.close();
+        let first = start(&router, "PUT", document("held"), "op-0", article(0)).await;
+        let all = json!({ "filter": { "all": true } });
+        for (method, path, body) in [("POST", &jobs, all), ("DELETE", &documents(), Value::Null)] {
+            let started = std::time::Instant::now();
+            let sent = start(&router, method, path.clone(), "job-1", body).await;
+            let (status, headers, answer) = sent.await.unwrap();
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{method}: {answer}");
+            assert_eq!(answer["error"]["code"], "backpressure");
+            assert_eq!(headers["retry-after"], "1");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "not the deadline"
+            );
+        }
+        assert!(
+            !first.is_finished(),
+            "the first write is still with its writer"
+        );
+        gate.open();
+        assert_eq!(first.await.unwrap().0, StatusCode::OK);
+        // No Shard holds the command, and the Op id is not remembered: a retry submits it.
+        let (status, _) = call(&router, "GET", &format!("{jobs}/{job_id}"), "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, submitted) = call_with(
+            &router,
+            "POST",
+            &jobs,
+            &[("Op-Id", "job-1")],
+            r#"{"filter":{"all":true}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
+        assert_eq!(submitted["job_id"], job_id.as_str());
+    });
+}
+
+#[test]
 fn an_ingest_wait_of_zero_refuses_a_held_write_at_once() {
     let (_dir, gate, router) = gated(1, |c| c.server.ingest_wait = Duration::ZERO);
     runtime().block_on(async {

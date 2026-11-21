@@ -8,7 +8,7 @@ use humantime_serde::re::humantime::format_rfc3339_seconds;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use thoth_engine::manifest::{DeleteJobState, DeleteJobStatus};
 use thoth_engine::search::{decode_filter, Filter};
 
@@ -144,11 +144,15 @@ impl Coordinator {
         if !pending.contains(&job_id) && pending.len() >= max {
             return Err(ApiError::PendingJobs(max));
         }
+        // The ingest wait bounds the whole submit, not each Shard's. A Shard that refuses
+        // leaves the job on the Shards before it; a retry with the same Op id converges.
+        let deadline = Instant::now() + self.server.ingest_wait;
         // shortcut: one Shard after the other, a commit wait each; submit them together once
         // Collections have more than a few Shards (thoth-ng-mzk2.11).
         for (at, shard) in host.shards.iter().enumerate() {
+            let wait = deadline.saturating_duration_since(Instant::now());
             let submitted =
-                shard_ops::submit_delete_job(shard, &self.engine_config, job_id, &filter);
+                shard_ops::submit_delete_job(shard, &self.engine_config, job_id, &filter, wait);
             submitted.await.map_err(|e| self.failed(c, at, e))?;
         }
         let pending = DeleteJobStatus {
