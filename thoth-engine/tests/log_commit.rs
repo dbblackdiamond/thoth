@@ -761,3 +761,70 @@ fn a_bounded_append_gives_up_at_a_full_budget_with_nothing_appended_and_nothing_
     assert_eq!((ack.first_seq, ack.last_seq), (10, 12));
     assert_eq!((backlog(), ingest_bytes()), (Some(0.0), Some(0)));
 }
+
+#[test]
+fn a_bounded_delete_job_submit_gives_up_at_a_full_budget_with_nothing_appended_or_remembered() {
+    use thoth_engine::search::{Filter, FilterValue};
+    use thoth_engine::visibility::VisibilityError;
+    use thoth_engine::visibility::{delete_job_submitted, submit_delete_job_within};
+    let mut config = small_config();
+    config.log.group_commit_max_backlog_batches = 2;
+    let h = harness_with(config);
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open(gate_fs.clone())));
+    let filter = Filter::Eq {
+        field_id: 1,
+        value: FilterValue::Int(7),
+    };
+    let submit = |job_id: u64, wait_ms: u64| {
+        let wait = std::time::Duration::from_millis(wait_ms);
+        block_on(submit_delete_job_within(
+            &shard, &h.config, job_id, &filter, wait,
+        ))
+    };
+    let pools = || {
+        let snap = telemetry.snapshot();
+        (
+            snap.gauge(metric_names::BACKLOG_BATCHES, &[]),
+            snap.pool_bytes(thoth_engine::config::Pool::Ingest),
+        )
+    };
+    // With nothing in its way it is `submit_delete_job`, whatever the bound.
+    let ack = submit(1, 0).unwrap();
+    assert_eq!((ack.first_seq, ack.last_seq), (1, 3));
+    assert_eq!(submit(1, 0).unwrap(), ack, "a retry is recognised");
+
+    // Two Batches behind a held sync fill the backlog.
+    gate.close();
+    let first = spawn_append(&shard, "op-0".into());
+    gate.wait_for_blocked(1);
+    let second = spawn_append(&shard, "op-1".into());
+    eventually("the backlog is full", || pools().0 == Some(2.0));
+    let held = pools();
+    for wait_ms in [0, 30] {
+        let refused = submit(2, wait_ms);
+        assert!(
+            matches!(
+                refused,
+                Err(VisibilityError::Append(AppendError::Backpressure {
+                    retry_after: None
+                }))
+            ),
+            "{refused:?}"
+        );
+    }
+    // It gave back the bytes it held while it waited for the backlog.
+    assert_eq!(pools(), held);
+    gate.open(false);
+    for t in [first, second] {
+        t.join().unwrap().unwrap();
+    }
+    // Nothing of it was appended and its Op id is not remembered.
+    assert_eq!(shard.committed_seq(), 9);
+    assert!(!delete_job_submitted(&shard, 2).unwrap());
+    let ack = submit(2, 0).unwrap();
+    assert_eq!((ack.first_seq, ack.last_seq), (10, 12));
+    assert!(delete_job_submitted(&shard, 2).unwrap());
+    assert_eq!(pools(), (Some(0.0), Some(0)));
+}
