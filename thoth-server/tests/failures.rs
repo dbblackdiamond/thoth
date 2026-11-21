@@ -21,12 +21,16 @@ fn open_on(fs: Arc<dyn Fs>, dir: &std::path::Path) -> (Arc<Coordinator>, axum::R
 #[test]
 fn a_batch_part_whose_shard_fails_reports_each_shards_outcome_and_the_server_stops() {
     let dir = tempfile::tempdir().unwrap();
+    let telemetry = global_telemetry();
     let fault = Arc::new(FaultFs::new(unsynced_fs()));
     let (coordinator, router) = open_on(fault.clone(), dir.path());
     let rt = runtime();
     rt.block_on(async {
-        let (status, _) = call(&router, "POST", COLLECTIONS, &articles(2).to_string()).await;
+        let (status, created) = call(&router, "POST", COLLECTIONS, &articles(2).to_string()).await;
         assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap();
+        let open = |shard_id| shard_open(telemetry, id, shard_id);
+        assert_eq!((open(1), open(2)), (Some(1.0), Some(1.0)));
         // Enough documents that both Shards get a part.
         let documents: Vec<Value> = (0..16).map(batch_article).collect();
         let body = json!({ "documents": documents }).to_string();
@@ -53,10 +57,10 @@ fn a_batch_part_whose_shard_fails_reports_each_shards_outcome_and_the_server_sto
         assert_eq!(coordinator.stopping(), Some(Stop::ShardFailed));
         let not_open = coordinator.not_open();
         assert_eq!(not_open.len(), 1, "{not_open:?}");
-        assert_eq!(
-            not_open[0].shard,
-            failed[0]["shard"].as_u64().unwrap() as u32
-        );
+        let failed_shard = failed[0]["shard"].as_u64().unwrap() as u32;
+        assert_eq!(not_open[0].shard, failed_shard);
+        assert_eq!(open(failed_shard), Some(0.0));
+        assert_eq!(open(3 - failed_shard), Some(1.0), "the other Shard serves");
         let (status, _) = call(&router, "GET", &document("doc-0"), "").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     });

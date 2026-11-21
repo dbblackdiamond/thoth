@@ -2,6 +2,7 @@
 //! (`thoth-bench/src/soak.rs`), which keeps its own copy.
 use crate::catalog::FieldDecl;
 use crate::codec::Codec;
+use crate::coordinator::SHARD_OPEN;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use thoth_engine::clock::SystemClock;
@@ -22,6 +23,15 @@ pub struct ShardHost {
     pub searcher: Searcher,
     /// One per vector definition declared; the reconcile adds the ones an alter declares.
     vectors: Mutex<Vec<VectorIndex>>,
+    /// Its `thoth_api_shard_open` series: 1 while hosted and serving, 0 from a failure or the
+    /// close on.
+    open: metrics::Gauge,
+}
+
+/// The `thoth_api_shard_open` series of the Shard `identity`.
+pub(crate) fn shard_open_gauge(identity: ShardIdentity) -> metrics::Gauge {
+    let collection = uuid::Uuid::from_u128(identity.collection_id).to_string();
+    metrics::gauge!(SHARD_OPEN, "collection" => collection, "shard" => identity.label())
 }
 
 /// The changes that bring `schema` into line with what the Collection declares: `fields` are
@@ -102,12 +112,20 @@ impl ShardHost {
         }
         let deriver = Deriver::new(&shard, shard.index_build_pool(), builders, config.clone())
             .map_err(|e| e.to_string())?;
+        let open = shard_open_gauge(identity);
+        open.set(1.0);
         Ok(Self {
             _worker: DerivedWorker::start(deriver, config),
             shard,
             searcher,
             vectors: Mutex::new(vectors),
+            open,
         })
+    }
+
+    /// The Shard failed, or its Schema is not in line with the catalog: it no longer serves.
+    pub(crate) fn not_open(&self) {
+        self.open.set(0.0);
     }
 
     /// Opens a handle for each vector definition of `definitions` the host lacks: one an alter
@@ -151,6 +169,13 @@ fn open_vectors(
 
 /// A Collection's field dictionary and the Shards of it that are open, with the codec of the
 /// fields it declares. An alter puts a new host in its place, over the same Shards.
+impl Drop for ShardHost {
+    /// Closed: by a drop, or as the Server stops.
+    fn drop(&mut self) {
+        self.open.set(0.0);
+    }
+}
+
 pub struct CollectionHost {
     pub fields: Arc<FieldDictionaryStore>,
     pub codec: Codec,

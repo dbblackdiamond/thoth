@@ -43,12 +43,16 @@ fn nothing_left(dir: &Path, id: Uuid, shards: u32, what: &str) {
 fn a_dropped_collection_answers_dropping_then_not_found_and_its_name_is_created_anew() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime();
+    let telemetry = global_telemetry();
     let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), &config(dir.path())).unwrap());
     let router = http::router(Arc::clone(&coordinator));
     let id = rt.block_on(async {
         let collections = "/v1/tenants/default/collections";
         let (status, created) = call(&router, "POST", collections, &articles(2).to_string()).await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
+        let created_id = created["id"].as_str().unwrap();
+        let open = |shard_id| shard_open(telemetry, created_id, shard_id);
+        assert_eq!((open(1), open(2)), (Some(1.0), Some(1.0)));
         let document = json!({ "fields": { "title": "a title" } }).to_string();
         let doc = format!("{ARTICLES}/documents/doc-1");
         assert_eq!(
@@ -75,6 +79,8 @@ fn a_dropped_collection_answers_dropping_then_not_found_and_its_name_is_created_
             assert!(started.elapsed() < Duration::from_secs(60), "the drop ends");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // The series stay until the Server restarts, at 0: the Shards are closed.
+        assert_eq!((open(1), open(2)), (Some(0.0), Some(0.0)));
         let (status, _) = call(&router, "DELETE", ARTICLES, "").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, again) = call(&router, "POST", collections, &articles(2).to_string()).await;

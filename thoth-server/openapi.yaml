@@ -14,7 +14,9 @@ info:
     document-and-search key is accepted on every other call. A Tenant the key may not act
     for is not found, as one that does not exist is. A call still running at the request
     deadline (30 s by default) is answered 504; a write's outcome is then unknown, and a
-    retry with the same Op id converges.
+    retry with the same Op id converges. A method a path does not serve is answered 405 in
+    the one error shape, with an `Allow` header. A body is read as sent: a request with a
+    `Content-Encoding` other than `identity` is answered 400 `invalid_request`.
 security:
   - key: []
 paths:
@@ -525,6 +527,7 @@ components:
             - unauthenticated     # 401: no key, or not a configured one
             - forbidden           # 403: a document-and-search key on a management call
             - not_found           # 404
+            - method_not_allowed  # 405: a method a path does not serve
             - op_id_conflict      # 409: the Op id was used for other content
             - collection_exists   # 409
             - collection_dropping # 409: the name's Collection is still dropping

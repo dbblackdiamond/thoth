@@ -13,6 +13,47 @@ use thoth_server::http;
 
 const COLLECTIONS: &str = "/v1/tenants/default/collections";
 
+#[test]
+fn a_method_a_path_does_not_serve_is_405_with_allow_and_an_encoded_body_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coordinator, router) = open(dir.path());
+    runtime().block_on(async {
+        let (status, _) = call(&router, "POST", COLLECTIONS, &articles(1).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        for (method, path, allow) in [
+            ("PUT", COLLECTIONS.to_owned(), "POST,GET,HEAD"),
+            (
+                "POST",
+                format!("{COLLECTIONS}/articles"),
+                "GET,HEAD,PATCH,DELETE",
+            ),
+            ("PATCH", document("doc-1"), "PUT,GET,HEAD,DELETE"),
+        ] {
+            let (status, headers, answer) = send(&router, method, &path, &[], "").await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+            assert_eq!(answer["error"]["code"], "method_not_allowed");
+            assert_eq!(headers["allow"], allow, "{method} {path}");
+        }
+
+        let put = article(1).to_string();
+        for coding in ["gzip", "br", "identity, gzip"] {
+            let encoded = [("content-encoding", coding)];
+            let (status, refused) =
+                call_with(&router, "PUT", &document("doc-1"), &encoded, &put).await;
+            assert_eq!(
+                (status, &refused["error"]["code"]),
+                (StatusCode::BAD_REQUEST, &json!("invalid_request")),
+                "{coding}"
+            );
+        }
+        let (status, _) = call(&router, "GET", &document("doc-1"), "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "nothing was written");
+        let identity = [("content-encoding", "Identity")];
+        let (status, answer) = call_with(&router, "PUT", &document("doc-1"), &identity, &put).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    });
+}
+
 fn open(dir: &Path) -> (Arc<Coordinator>, Router) {
     let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), &config(dir)).unwrap());
     let router = http::router(Arc::clone(&coordinator));

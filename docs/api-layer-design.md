@@ -1,6 +1,6 @@
 # Thoth API layer: design
 
-Status: **draft 0.11**, 2026-11-20. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.12**, 2026-11-21. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
 The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document describes its surface and its implementation, crate `thoth-server`, as built by slices 1 to 10 of section 17. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it added.
 
@@ -185,7 +185,7 @@ Settings under `server:`:
 | `max_batch_documents` | 10,000 | The most documents in a batch request. At most 10,000, the engine's limit of a Batch. |
 | `request_bytes` | 256 MiB | The request memory budget (section 12). At least the larger of `max_document_bytes` and `max_batch_bytes`. |
 | `ingest_wait` | `1s` | How long a write may wait on the engine's backpressure before a 429. `0s` refuses it the moment it is held. |
-| `request_deadline` | `30s` | A call still running past it is answered 504. Greater than zero. |
+| `request_deadline` | `30s` | A call still running past it is answered 504. Greater than zero, and greater than `ingest_wait`. |
 | `max_pending_delete_jobs` | 8 | Delete jobs pending per Collection (section 6.6). |
 | `max_searches_in_flight` | 0 | Searches in flight. 0 means 4 times the Engine's searching cores. |
 
@@ -321,7 +321,7 @@ GET /v1/tenants/{tenant}/collections/{collection}/delete-jobs
 
 Asynchronous by the engine's design (ADR-0006, INVARIANTS VG5): the call appends a `DeleteByFilter` command to every Shard of the Collection, and returns once each Shard's command is in its Committed prefix; each Shard's visibility worker resolves it. On each Shard it deletes the Revisions that match and were live at that Shard's Snapshot cut, the Seq just before the command. A document put after the cut is never touched. Within a Shard no partial job is ever visible; across Shards the job completes Shard by Shard (section 9.4).
 
-The command is appended to one Shard after the other, each waiting for its commit, so a submit takes one commit wait per Shard. That is a known shortcut while Collections have few Shards. The command is the engine's own Batch and is not bounded by the ingest wait: under backpressure a submit waits, up to the request deadline, and is not answered 429 `backpressure`.
+The command is appended to one Shard after the other, each waiting for its commit, so a submit takes one commit wait per Shard. That is a known shortcut while Collections have few Shards. The command is the engine's own Batch and is not bounded by the ingest wait: when the ingest budgets are full a submit waits, up to the request deadline, and is not answered 429 `backpressure`. It does not wait on the Ingest throttle. Bounding it needs an engine entry point like `append_batch_within` (`thoth-ng-ds2.72`, then `thoth-ng-mzk2.12`).
 
 A **filter** only, never a ranked query: a text or vector clause has no "all matches" to delete. The filter grammar is the search filter's (section 6.7), with one difference in what it may name. A Delete job's filter may name any declared field, indexed or not: the engine evaluates it on a field without a filter definition from the stored payloads. A search filter may name only fields with a filter definition.
 
@@ -631,12 +631,13 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 
 | Outcome | Status | Code |
 |---------|--------|------|
-| Body is not valid JSON, an unknown member or query parameter, an invalid name or declaration, an undeclared field, a value that does not fit its field, a field sent in `fields` that is a vector or the reverse, a vector of the wrong shape or not finite, a Primary key repeated in a batch, a path parameter that is not UTF-8, a bad filter, `top_k` over its limit, a `page_size` of 0, a pagination token that was not issued for the request, `SearchError::InvalidQuery` | 400 | `invalid_request` |
+| Body is not valid JSON, a `Content-Encoding` other than `identity`, an unknown member or query parameter, an invalid name or declaration, an undeclared field, a value that does not fit its field, a field sent in `fields` that is a vector or the reverse, a vector of the wrong shape or not finite, a Primary key repeated in a batch, a path parameter that is not UTF-8, a bad filter, `top_k` over its limit, a `page_size` of 0, a pagination token that was not issued for the request, `SearchError::InvalidQuery` | 400 | `invalid_request` |
 | What the engine refuses in a Batch, refused before it is appended where the Server can tell: an Op id that is empty, over 128 bytes or reserved, a Primary key over 512 bytes, more than 16 vectors in a document, a document over the engine's record limit; and `AppendError::Refused`, `InvalidVector`, `ReservedOpId`, `EmptyOpId` | 400 | `refused` |
 | A search clause that names a declared field without the definition it reads; `SearchError::NotIndexed` | 400 | `not_indexed` |
 | Missing or wrong key. The answer carries `WWW-Authenticate: Bearer` | 401 | `unauthenticated` |
 | A document-and-search key on a call that needs a management key | 403 | `forbidden` |
 | Unknown Tenant, or one the key may not act for; unknown or dropping Collection; missing document; unknown or malformed Delete job id; a path that is no route | 404 | `not_found` |
+| A method the path does not serve. The answer carries `Allow` | 405 | `method_not_allowed` |
 | `AppendError::OpIdConflict`, a Delete job's Op id used with another filter | 409 | `op_id_conflict` |
 | Collection name taken with another declaration; name still dropping; the Tenant's Collection limit reached | 409 | `collection_exists`, `collection_dropping`, `collection_limit` |
 | An alter that declares a dropped field's name again; one that adds, changes or removes a vector definition | 409 | `field_dropped`, `vector_fixed` |
@@ -654,8 +655,6 @@ There is no `unsupported` code. The engine reports `Unsupported` only for a resc
 
 The checks run in this order: the key (401), the class of key (403), the Tenant (404), then the call. So a document-and-search key on a management call is answered 403 whatever Tenant the path names.
 
-One answer is outside the one shape: a method a path does not serve is answered 405 with an empty body, by the HTTP library.
-
 A `shard_unavailable` answer for a failed Shard is the last thing a failing Server sends: section 4.1 says how it then exits and is restarted.
 
 ## 12. Backpressure, limits and concurrency
@@ -667,7 +666,7 @@ A `shard_unavailable` answer for a failed Shard is the last thing a failing Serv
   - Once a Batch is handed to the Shard's writer, the Server waits for its outcome up to the request deadline. Past the deadline the answer is 504 and the outcome is unknown (section 10).
   - The write is not refused the moment the throttle engages. The throttle is a rate limit and most Batches pass at once while it is on; refusing them all would turn a slowdown into a storm of retries. An ingest wait of 0 gives that behaviour to whoever wants it.
   - This is engine change 7. It covers a put, a delete by Primary key and each Shard's part of a batch. A Delete job's command is not bounded by it (section 6.6).
-  - The configuration does not compare the two waits. With an ingest wait at or over the request deadline, a held write is answered 504 before it can be answered 429.
+  - The configuration refuses an ingest wait at or over the request deadline: a held write would then be answered 504 before it could be answered 429.
 - **Request deadline.** `server.request_deadline`, 30 s by default, bounds every call on the API port. A call still running then is answered 504 `deadline` and dropped. What it had started may still finish: a Batch with its writer commits, and a catalog change being written commits (section 10). A search dropped this way gives its place in the search cap back at once, while its blocking reads run to their end on their threads.
 - **Search.** A search waits for one of the Engine's searching cores (`cpu.max_searching_cores`). Without a cap in front, a burst parks one blocking thread per waiting search per Shard. The Server caps the searches in flight at `server.max_searches_in_flight`, by default 4 times the Engine's searching cores. A search past the cap is refused at once with 429 `overloaded` and `Retry-After: 1`; it does not queue. A request that is refused for its content is refused before it counts.
 - **Request memory.** No engine pool counts a request being read and encoded. The Server has its own budget, `server.request_bytes`, 256 MiB by default, for the bodies of document writes: a put and a batch. A request takes its body's declared length before the body is read, or its route's limit when it declares none. A request the budget cannot hold is refused at once with 429 `overloaded` and `Retry-After: 1`. A batch is decoded one document at a time, so a request holds its body and its encoded Puts and no JSON tree. The budget sits beside `memory.engine_budget_bytes`, not inside it (INVARIANTS C2 is about the engine's pools).
@@ -675,7 +674,7 @@ A `shard_unavailable` answer for a failed Shard is the last thing a failing Serv
   - The budget must hold the largest request, so the configuration refuses a `request_bytes` under `max_document_bytes` or `max_batch_bytes`.
   - The other calls' bodies are not counted. Each is at most 2 MiB.
 - **Limits at the door.** Body size, Primary key and Op id length, document count, `top_k`, filter depth and leaves, Shards per Collection, Collections per Tenant, with the engine's own limits as the ceiling.
-- **No compression.** The Server does not decompress request bodies or compress responses. Decompressing a body needs its own guard against a small request that expands into a huge one; ingest over the network is measured first. The Server does not read `Content-Encoding`: a compressed body is refused as a body that is not valid JSON.
+- **No compression.** The Server does not decompress request bodies or compress responses. Decompressing a body needs its own guard against a small request that expands into a huge one; ingest over the network is measured first. A request with a `Content-Encoding` other than `identity` is refused with 400 `invalid_request`, whatever its body.
 
 Defaults. Each is a setting under `server:` (section 4.2) unless the table says otherwise:
 
@@ -707,11 +706,11 @@ The Server adds its own through the same `metrics` facade, so they land in the s
 | `thoth_api_searches_in_flight` | gauge | Searches holding a place in the search cap. |
 | `thoth_catalog_version` | gauge | The version of the catalog the Server serves. |
 | `thoth_collections_dropping` | gauge | Collections in the state `dropping`. |
-| `thoth_api_shard_open{collection,shard}` | gauge | 1 for a Shard that is open and hosted, 0 for one that did not open (section 4.1). `collection` is the Collection's id; `shard` is the engine's Shard label, Tenant id, Collection id and Shard id. |
+| `thoth_api_shard_open{collection,shard}` | gauge | 1 for a Shard that is open and serving. 0 for one that did not open, failed, could not take an alter, or was closed by a drop or a stop (section 4.1). `collection` is the Collection's id; `shard` is the engine's Shard label, Tenant id, Collection id and Shard id. |
 
 The `route` label is the method and the route template the request matched, as `GET /v1/tenants/{tenant}/collections/{collection}/documents/{pk}`: never the raw path, so the series stay few. A request that matches no route is `unmatched`. A method outside GET, HEAD, POST, PUT, PATCH and DELETE is written `OTHER`, so a client cannot grow the series by inventing methods. A request refused for its key is counted like any other.
 
-Two limits of the Shard gauge. It is set when a Shard is opened, so a Shard that fails at run time keeps 1 until the Server exits. And the series of a dropped Collection's Shards stay at their last value until the Server restarts.
+The series of a dropped Collection's Shards stay, at 0, until the Server restarts: the `metrics` facade cannot remove a series. An alert on a Shard at 0 should therefore also check that its Collection is still listed.
 
 Rendering lives in `thoth-engine/src/telemetry.rs`, as `MetricsSnapshot::prometheus()`, because the bucket layout is private there:
 
@@ -818,7 +817,8 @@ The questions of earlier drafts are answered and recorded in section 2. The poin
 What is left:
 
 - **The Shards-per-Collection ceiling** has no value until slice 11 measures one; it ships as 1. Submitting a Delete job to one Shard after the other is a shortcut tied to the same slice: it holds while Collections have few Shards.
-- **The ingest wait.** Whether 1 s is the right default is for the ingest benchmark over the network to say. The configuration does not yet refuse an ingest wait at or over the request deadline (section 12).
+- **The ingest wait.** Whether 1 s is the right default is for the ingest benchmark over the network to say.
+- **A Delete job submit under ingest pressure** waits up to the request deadline instead of being answered 429, until the engine gives it a bounded append (section 6.6, `thoth-ng-ds2.72`).
 - **A page's cost, measured.** No cap limits how many pages a client walks at a large `top_k`. A measurement should say whether one is needed.
 
 Known shortcuts in the code, each marked `shortcut:` where it lives and described in the section named:
@@ -839,8 +839,7 @@ Ideal states that v1 does not reach, recorded so they are not lost:
 - Vectors returned as base64, as a request option, for bulk export.
 - An exactly uniform random set across Shards of unequal size.
 - Scoped or read-only keys, as the protection against a leaked key (section 14).
-- A 405 in the one error shape (section 11).
-- The Shard gauge following a Shard that fails or is dropped while the Server runs (section 13).
+- A dropped Collection's Shard series removed, not left at 0 (section 13).
 
 ## 19. Glossary additions
 

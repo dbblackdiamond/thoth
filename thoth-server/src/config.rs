@@ -148,6 +148,13 @@ impl Config {
                 "must be greater than zero",
             ));
         }
+        // Otherwise the 504 always comes first and a held write is never answered 429.
+        if s.ingest_wait >= s.request_deadline {
+            return Err(invalid(
+                "server.ingest_wait",
+                "must be shorter than server.request_deadline",
+            ));
+        }
         if !valid_name(&s.tenant.name) {
             return Err(invalid(
                 "server.tenant.name",
@@ -228,6 +235,8 @@ mod tests {
             "server:\n  data_dir: d\n  max_batch_documents: 10001\n",
             "server:\n  data_dir: d\n  request_bytes: 1024\n",
             "server:\n  data_dir: d\n  ingest_wait: 1\n", // a duration needs its unit
+            "server:\n  data_dir: d\n  ingest_wait: 30s\n", // not shorter than the deadline
+            "server:\n  data_dir: d\n  request_deadline: 1s\n", // the default wait is 1s
         ] {
             assert!(Config::from_yaml(&format!("{bad}{KEYS}")).is_err(), "{bad}");
         }
