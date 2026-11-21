@@ -16,26 +16,29 @@ use thoth_format::{BlockDirectory, DirEntry, FrameSlot};
 /// At least the bytes the system allocator holds for an `n`-byte request: `n` plus 32 bytes
 /// (glibc sizes a mapped chunk `roundup(roundup(n + 8, 16) + 8, page)`, so up to `n + 31` before
 /// the page rounding), rounded up to the size class quantum of the target's allocator for that
-/// size. macOS rounds to 16 B up to 1008 B, 512 B up to 32 KiB, 32 KiB up to 8 MiB and a 16 KiB
-/// page beyond. Elsewhere glibc is assumed: 16 B on its heap below 128 KiB, its lowest mmap
-/// threshold (it only rises), and a 4 KiB page from there, where it may map the chunk. macOS's
-/// 32 KiB quantum charged glibc's 64-69 KiB soak blocks ~1.45x their heap (thoth-ng-d9f). Not
-/// covered: jemalloc or mimalloc size classes, musl's mallocng, a lowered `M_MMAP_THRESHOLD`,
-/// and glibc mapping chunks on a kernel with 64 KiB pages.
+/// size. macOS 27 rounds to 16 B up to 128 B, then to four classes per doubling up to 32 KiB
+/// (32 B steps to 256 B, 64 B to 512 B, ... 4 KiB to 32 KiB), and to a 16 KiB page beyond
+/// (thoth-ng-sv2z; macOS before it rounded to 512 B up to 32 KiB and 32 KiB up to 8 MiB).
+/// Elsewhere glibc is assumed: 16 B on its heap below 128 KiB, its lowest mmap threshold (it
+/// only rises), and a 4 KiB page from there, where it may map the chunk. macOS's old 32 KiB
+/// quantum charged glibc's 64-69 KiB soak blocks ~1.45x their heap (thoth-ng-d9f). Not
+/// covered: earlier macOS releases (the charge may fall short of their coarser classes),
+/// jemalloc or mimalloc size classes, musl's mallocng, a lowered `M_MMAP_THRESHOLD`, and glibc
+/// mapping chunks on a kernel with 64 KiB pages.
 pub const fn allocated(n: usize) -> u64 {
     const KIB: usize = 1024;
+    let m = n + 32;
     let quantum = match n {
         0 => return 0,
         _ if !cfg!(target_os = "macos") => match n < 128 * KIB {
             true => 16,
             false => 4 * KIB,
         },
-        1..=1008 => 16,
-        1009..=32768 => 512,
-        32769..=8388608 => 32 * KIB,
+        _ if m <= 128 => 16,
+        _ if m <= 32 * KIB => 1 << ((m - 1).ilog2() - 2),
         _ => 16 * KIB,
     };
-    (n + 32).next_multiple_of(quantum) as u64
+    m.next_multiple_of(quantum) as u64
 }
 
 /// Heap a cached value owns, by [`allocated`] size, beyond the value itself.
@@ -818,11 +821,12 @@ mod tests {
         ];
         // Blocks, .dirs, Pack handles, frame tables, Projection indexes, Codebooks, exclusion
         // sets, resident lists, lexicon entries, index file handles.
-        assert_eq!(
-            entry_bytes,
-            [179, 224, 144, 160, 163, 291, 160, 410, 334, 186],
-            "update P6"
-        );
+        // macOS 27's coarser classes above 128 B round the B-tree nodes up (thoth-ng-sv2z).
+        let expected = match cfg!(target_os = "macos") {
+            true => [190, 241, 145, 161, 174, 302, 161, 448, 350, 192],
+            false => [179, 224, 144, 160, 163, 291, 160, 410, 334, 186],
+        };
+        assert_eq!(entry_bytes, expected, "update P6");
     }
 
     /// Counts the drops that ran while its cache's mutex was free.
