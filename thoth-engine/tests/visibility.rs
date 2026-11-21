@@ -2948,3 +2948,100 @@ fn a_rollback_below_a_merge_that_dropped_the_old_revision_hides_the_key_until_th
     all.sort();
     assert_eq!(all, [f0, a1]);
 }
+
+/// thoth-ng-knfu: the `vis` entries that let a job count a Revision killed after its cut cost
+/// the same however many jobs are pending, and are gone once no pending job needs them.
+#[test]
+fn a_jobs_count_entries_do_not_grow_with_the_pending_jobs() {
+    let entries = |jobs: u64| {
+        let mut config = config();
+        // One apply step takes every command and every kill after them.
+        config.visibility.step_records = 1000;
+        let h = harness_with(config);
+        let shard = h.open_real();
+        let searcher = Arc::new(searcher(&h, &shard));
+        let t = Setup { h, shard, searcher };
+        let docs = (0..10).map(|i| doc(&format!("pk-{i}"), "red")).collect();
+        append(&t.shard, "a", docs).unwrap();
+        for job in 1..=jobs {
+            t.submit(job, &red());
+        }
+        let docs = (0..5).map(|i| doc(&format!("pk-{i}"), "blue")).collect();
+        append(&t.shard, "b", docs).unwrap();
+        append(&t.shard, "c", vec![delete("pk-5")]).unwrap();
+        let mut w = t.worker();
+        assert!(matches!(
+            w.step(&t.shard).unwrap(),
+            VisibilityStep::Applied { .. }
+        ));
+        let pending = thoth_engine::visibility::cut_kill_entries(&t.shard).unwrap();
+        t.finish(&mut w);
+        let v = t.shard.pin().manifest().visibility.clone();
+        assert_eq!(v.delete_job(1).unwrap().resolved, Some(10));
+        let left = thoth_engine::visibility::cut_kill_entries(&t.shard).unwrap();
+        (pending, left)
+    };
+    let (one, left) = entries(1);
+    assert!(one > 0);
+    assert_eq!(left, 0);
+    assert_eq!(entries(8), (one, 0));
+}
+
+/// thoth-ng-knfu: jobs pending together, with cuts between the same Revisions' kills, count
+/// the same whichever `vis` apply a failure loses (the reopened worker's replay notes those
+/// kills again, against the jobs pending then), and no count entry outlives the jobs.
+#[test]
+fn overlapping_jobs_count_the_same_whichever_vis_apply_is_lost() {
+    use thoth_engine::fs::FaultFs;
+    let point = "visibility.published";
+    // Some(n): the n-th publish fails before its `vis` apply. Returns the counts and the hits.
+    let counts = |lost: Option<u64>| {
+        let h = harness_with(config());
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let shard = h.open(fault.clone());
+        let searcher = Arc::new(searcher(&h, &shard));
+        let t = Setup { h, shard, searcher };
+        let reds = |n: usize| (0..n).map(|i| doc(&format!("pk-{i}"), "red")).collect();
+        append(&t.shard, "a", reds(10)).unwrap();
+        t.submit(1, &red());
+        append(&t.shard, "b", reds(5)).unwrap();
+        t.submit(2, &red());
+        append(&t.shard, "c", reds(3)).unwrap();
+        append(&t.shard, "d", vec![delete("pk-5")]).unwrap();
+        t.submit(3, &red());
+        append(&t.shard, "e", vec![doc("pk-6", "blue")]).unwrap();
+        if let Some(n) = lost {
+            fault.fail_crash_point_at(point, n);
+        }
+        let mut w = t.worker();
+        let failed = loop {
+            match w.step(&t.shard) {
+                Ok(VisibilityStep::Idle) => break false,
+                Ok(_) => {}
+                Err(_) => break true,
+            }
+        };
+        assert_eq!(failed, lost.is_some());
+        let hits = fault.crash_point_hits(point);
+        drop(w);
+        let Setup { h, shard, .. } = t;
+        drop(shard);
+        let shard = h.open_real();
+        let searcher = Arc::new(common::search::searcher(&h, &shard));
+        let t = Setup { h, shard, searcher };
+        t.finish(&mut t.worker());
+        let v = t.shard.pin().manifest().visibility.clone();
+        let counts = [1, 2, 3].map(|j| v.delete_job(j).unwrap().resolved.unwrap());
+        let left = thoth_engine::visibility::cut_kill_entries(&t.shard).unwrap();
+        (counts, left, hits)
+    };
+    // Job 1: the 10 documents. Job 2: pk-0..4, put again after job 1's cut. Job 3: pk-0..2,
+    // put again after job 2's; pk-5 is deleted by id and pk-6 put blue after its cut.
+    let (clean, left, hits) = counts(None);
+    assert_eq!((clean, left), ([10, 5, 3], 0));
+    assert!(hits > 3, "{hits}");
+    for n in 1..=hits {
+        let (counts, left, _) = counts(Some(n));
+        assert_eq!((counts, left), (clean, 0), "publish {n} lost its vis apply");
+    }
+}
