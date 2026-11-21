@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 thoth-format = { path = "thoth-format" }
 thoth-engine = { path = "thoth-engine" }
+thoth-server = { path = "thoth-server" }
 ciborium = "=0.2.2"
 roaring = "=0.11.5"
 foldhash = "=0.2.0"
@@ -41,3 +42,7 @@ libc = "=0.2.191"
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 tower = { version = "=0.5.3", features = ["util"] }
 uuid = { version = "=1.29.3", features = ["v7", "serde"] }
+# The bench's HTTP client (the api workload): the versions axum already locks.
+hyper = { version = "=1.12.0", default-features = false }
+hyper-util = { version = "=0.1.21", default-features = false }
+http-body-util = "=0.1.5"

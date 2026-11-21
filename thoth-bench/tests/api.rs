@@ -1,0 +1,239 @@
+//! The api workload at small N: an in-process Server and a set the test writes, through every
+//! phase and both loops.
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use thoth_bench::api::{self, ApiConfig, Loop};
+use thoth_bench::dataset::{splitmix, Dataset};
+use thoth_engine::config::EngineConfig;
+use thoth_engine::fs::RealFs;
+use thoth_engine::telemetry::Telemetry;
+
+const DIMS: usize = 16;
+
+/// Writes `rows` vectors as an `.fbin` file. Their values are 16-bit floats, as the Server
+/// stores them, so the exact neighbours of the file's rows are those of what is stored.
+fn write_fbin(path: &Path, rows: usize, seed: u64) {
+    let data = Dataset::new(seed, 16, 1.0, DIMS, 4);
+    let mut out = Vec::new();
+    out.extend((rows as u32).to_le_bytes());
+    out.extend((DIMS as u32).to_le_bytes());
+    for row in 0..rows as u64 {
+        for x in data.vector(&mut splitmix(seed ^ row)) {
+            out.extend(half::f16::from_f32(x).to_f32().to_le_bytes());
+        }
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+fn workload(set: &Path) -> String {
+    format!(
+        "dataset_dir: {}\ndocs: 300\ndims: {DIMS}\nshards: 2\ncohorts: 3\nbatch_docs: 10\n\
+         ingest:\n  closed: {{ clients: 2, docs: 150 }}\n  \
+         open: {{ rate: 30, duration: 5s, max_in_flight: 8 }}\n\
+         search:\n  mix: {{ text: 1, vector: 1, hybrid: 1, filtered: 1 }}\n  \
+         closed: {{ clients: 2, duration: 1s }}\n  \
+         open: {{ rate: 50, duration: 1s, max_in_flight: 4 }}\n\
+         searchable_timeout: 60s\nmin_recall_at_10: 1.0\n",
+        set.display()
+    )
+}
+
+/// A loop answered 200 only, with latencies in order.
+fn answered(l: &Loop, what: &str) {
+    assert!(l.requests > 0 && l.requests_per_s > 0.0, "{what}: {l:?}");
+    assert_eq!(l.status.keys().collect::<Vec<_>>(), [&200], "{what}: {l:?}");
+    assert_eq!(l.status[&200], l.requests, "{what}");
+    assert_eq!((l.retries_429, l.transport_errors), (0, 0), "{what}");
+    let t = &l.latency_s;
+    assert!(
+        0.0 < t.p50 && t.p50 <= t.p90 && t.p90 <= t.p99 && t.p99 <= t.p999 && t.p999 <= t.max,
+        "{what}: {t:?}"
+    );
+}
+
+/// A directory holding the set: 300 documents and 100 queries.
+fn set(dir: &Path) -> std::path::PathBuf {
+    let set = dir.join("set");
+    std::fs::create_dir(&set).unwrap();
+    write_fbin(&set.join("base.fbin"), 300, 7);
+    write_fbin(&set.join("queries.fbin"), 100, 8);
+    set
+}
+
+#[test]
+fn the_api_workload_ingests_and_searches_through_an_in_process_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ApiConfig::from_yaml(&workload(&set(dir.path()))).unwrap();
+    // Seals soon, so the documents are searchable soon after ingest.
+    let mut engine = EngineConfig::default();
+    engine.log.seal_age = Duration::from_millis(200);
+    engine.log.maintenance_interval = Duration::from_millis(5);
+    let data = dir.path().join("data");
+    let r = api::run(Some(&data), engine, &c, &Telemetry::new()).unwrap();
+    // Shown when the test fails.
+    eprintln!("{}", r.summary().join("\n"));
+    assert_eq!(r.failures, [""; 0]);
+    assert_eq!(r.server, "in-process");
+
+    // The closed loop stored its share and the open loop the rest, in batches of 10.
+    answered(&r.ingest.closed, "ingest closed");
+    answered(&r.ingest.open, "ingest open");
+    assert_eq!(
+        (r.ingest.closed.requests, r.ingest.closed.documents),
+        (15, 150)
+    );
+    assert_eq!((r.ingest.open.requests, r.ingest.open.documents), (15, 150));
+    assert_eq!(r.docs, 300);
+
+    answered(&r.search.closed, "search closed");
+    answered(&r.search.open, "search open");
+    assert_eq!(r.search.closed.documents, 0);
+    // Every request due was sent or dropped at the cap.
+    assert_eq!(r.search.open.requests + r.search.open.dropped, 50);
+
+    // A Shard this small is searched exactly, so the Server finds the exact neighbours.
+    assert_eq!(
+        (r.recall_at_10, r.recall_queries, r.recall_truth),
+        (Some(1.0), 100, "exact")
+    );
+    assert_eq!(r.summary().len(), 5);
+}
+
+/// The binary, with vectors as JSON arrays: the report it writes and its summary.
+#[test]
+fn the_bench_binary_runs_the_api_workload_and_writes_its_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |file: &str| dir.path().join(file).to_str().unwrap().to_owned();
+    let workload = format!("{}vector_form: array\n", workload(&set(dir.path())));
+    std::fs::write(at("workload.yaml"), workload).unwrap();
+    let engine = "log:\n  seal_age: 200ms\n  maintenance_interval: 5ms\n";
+    std::fs::write(at("engine.yaml"), engine).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_thoth-bench"))
+        .args(["--config", &at("engine.yaml"), "--workload", "api"])
+        .args(["--workload-config", &at("workload.yaml")])
+        .args(["--data-dir", &at("data"), "--report", &at("report.json")])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("300 docs stored") && stderr.contains("recall@10 1.0000 over 100"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("request served"), "{stderr}");
+
+    let report = std::fs::read_to_string(at("report.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(
+        (&json["docs"], &json["recall_at_10"], &json["recall_truth"]),
+        (&300.into(), &1.0.into(), &"exact".into()),
+        "{report}"
+    );
+    assert_eq!(json["failures"], serde_json::json!([]), "{report}");
+    for phase in ["ingest", "search"] {
+        for lp in ["closed", "open"] {
+            let l = &json[phase][lp];
+            let numbers = ["seconds", "requests", "documents", "requests_per_s"];
+            let counts = ["retries_429", "dropped", "transport_errors", "incomplete"];
+            for number in numbers.iter().chain(&counts) {
+                assert!(l[number].is_number(), "{phase}.{lp}.{number}: {l}");
+            }
+            for quantile in ["p50", "p90", "p99", "p999", "max"] {
+                assert!(l["latency_s"][quantile].is_number(), "{phase}.{lp}: {l}");
+            }
+            assert_eq!(l["status"]["200"], l["requests"], "{phase}.{lp}: {l}");
+        }
+    }
+    assert!(json["searchable_seconds"].is_number(), "{report}");
+}
+
+/// A Server the bench did not start, at `server.url`, with its key read from `server.key_file`.
+#[test]
+fn the_api_workload_drives_the_server_at_a_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |file: &str| dir.path().join(file);
+    let mut config = thoth_server::config::Config::default();
+    config.engine.log.seal_age = Duration::from_millis(200);
+    config.engine.log.maintenance_interval = Duration::from_millis(5);
+    let s = &mut config.server;
+    (s.data_dir, s.max_shards_per_collection) = (at("data"), 2);
+    (s.management_key_file, s.document_key_file) = (at("management.keys"), at("document.keys"));
+    s.api_bind.set_port(0);
+    s.admin_bind.set_port(0);
+    std::fs::write(&s.management_key_file, "a-management-key\nanother\n").unwrap();
+    std::fs::write(&s.document_key_file, "").unwrap();
+    std::fs::write(at("wrong.key"), "not-a-key\n").unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = thoth_server::Server::bind(config, Arc::new(RealFs), Telemetry::new());
+    let server = runtime.block_on(server).unwrap();
+    let url = format!("http://{}", server.api_addr().unwrap());
+    let serving = runtime.spawn(server.serve());
+
+    let workload = workload(&set(dir.path())).replace("duration: 1s", "duration: 200ms");
+    let run = |key_file: &str| {
+        let key_file = at(key_file);
+        let target = format!(
+            "server:\n  url: {url}/\n  key_file: {}\n",
+            key_file.display()
+        );
+        let c = ApiConfig::from_yaml(&format!("{workload}{target}")).unwrap();
+        api::run(None, EngineConfig::default(), &c, &Telemetry::new()).unwrap()
+    };
+    // A key the Server does not know fails the run at its first call.
+    let refused = run("wrong.key");
+    assert!(
+        refused.failures[0].contains("create answered 401"),
+        "{refused:?}"
+    );
+    assert_eq!(refused.docs, 0);
+
+    let r = run("management.keys");
+    eprintln!("{}", r.summary().join("\n"));
+    assert_eq!(r.failures, [""; 0]);
+    assert_eq!(r.server, format!("{url}/"));
+    assert_eq!((r.docs, r.recall_at_10), (300, Some(1.0)));
+    answered(&r.search.open, "search open");
+    assert!(!serving.is_finished());
+}
+
+#[test]
+fn a_workload_is_checked_and_the_shipped_one_loads() {
+    let shipped = concat!(env!("CARGO_MANIFEST_DIR"), "/config/api-cohere.yaml");
+    let c = ApiConfig::from_yaml(&std::fs::read_to_string(shipped).unwrap()).unwrap();
+    assert!(c.ingest.closed.docs < c.docs && c.server.url.is_none());
+    // Its open loop is given the time to ingest what the closed loop leaves.
+    let open = &c.ingest.open;
+    let reach = open.rate * open.duration.as_secs_f64() * c.batch_docs as f64;
+    assert!(reach >= (c.docs - c.ingest.closed.docs) as f64);
+
+    let valid = workload(Path::new("/set"));
+    assert!(ApiConfig::from_yaml(&valid).is_ok());
+    for (bad, why) in [
+        (String::new(), "dataset_dir"),
+        (
+            valid.replace("docs: 150", "docs: 300"),
+            "ingest.closed.docs",
+        ),
+        (valid.replace("rate: 30", "rate: 0"), "rate"),
+        (
+            valid.replace(
+                "text: 1, vector: 1, hybrid: 1, filtered: 1",
+                "text: 0, vector: 0, hybrid: 0, filtered: 0",
+            ),
+            "search.mix",
+        ),
+        (
+            format!("{valid}server:\n  url: http://127.0.0.1:1\n"),
+            "key_file",
+        ),
+        (format!("{valid}nope: 1\n"), "nope"),
+    ] {
+        let refused = ApiConfig::from_yaml(&bad).unwrap_err();
+        assert!(refused.contains(why), "{why}: {refused}");
+    }
+}

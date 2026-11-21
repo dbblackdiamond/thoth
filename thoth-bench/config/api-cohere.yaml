@@ -1,0 +1,26 @@
+# The api workload (thoth-ng-mzk2.18) on Cohere's Wikipedia 2023-11 embed-multilingual-v3 (1024
+# dims, unit norm), as `scripts/fetch-cohere-wiki.py` writes it: 1M documents through a Server's
+# HTTP API. Document i is base.fbin row i; queries are the held-out queries.fbin rows. With
+# corpus.jsonl and queries.jsonl in the directory the text is theirs, else it is generated.
+# Point `dataset_dir` at your copy. At 1M, 2M, 4M or 10M documents the recall is judged against
+# the directory's gt-ip-k10-<N>M.ibin (`examples/vector_truth.rs`). Omitted fields take the
+# defaults (README.md).
+dataset_dir: /Users/bertrandsirodot/thoth-datasets/cohere-wiki-en-v3
+docs: 1000000
+ingest:
+  closed: { clients: 8, docs: 500000 }
+  # 20 batches of 100 a second: the other 500,000 documents in 250 s. Set the rate under the
+  # closed loop's throughput, and the duration so that the documents left fit in it.
+  open: { rate: 20, duration: 5m, max_in_flight: 64 }
+search:
+  mix: { text: 1, vector: 1, hybrid: 1, filtered: 1 }
+  closed: { clients: 8, duration: 60s }
+  open: { rate: 50, duration: 60s, max_in_flight: 64 }
+searchable_timeout: 30m
+min_recall_at_10: 0.9
+# Without `server`, the Server runs in-process over --data-dir: for smoke runs. Numbers worth
+# keeping need the Server on its own machine:
+# server:
+#   url: http://thoth-host:8080
+#   key_file: /path/to/management.key   # a management key of that Server, on its first line
+#   tenant: default

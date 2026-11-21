@@ -244,4 +244,16 @@ fn workload_flags_are_checked() {
         Some(2),
         "--plot needs --csv"
     );
+    assert_eq!(
+        bench(&["--config", "x", "--report", "r.json"])
+            .status
+            .code(),
+        Some(2),
+        "--report needs --workload api"
+    );
+    // The api workload takes no --data-dir for a Server elsewhere: not a usage error.
+    assert_eq!(
+        bench(&["--config", "x", "--workload", "api"]).status.code(),
+        Some(1)
+    );
 }

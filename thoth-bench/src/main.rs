@@ -9,9 +9,15 @@
 //! `thoth-bench --config <engine.yaml> --workload soak --data-dir <dir>
 //! [--workload-config <workload.yaml>] [--csv <out.csv> [--plot <out.svg>]]` runs the full gate
 //! soak (see README.md) and fails unless every pass criterion holds.
+//!
+//! `thoth-bench --config <engine.yaml> --workload api --workload-config <workload.yaml>
+//! [--data-dir <dir>] [--report <out.json>]` drives a Server's ingest and search over HTTP (see
+//! README.md): one it starts in-process over `--data-dir`, or the one the workload names.
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+use thoth_bench::api::{self, ApiConfig};
 use thoth_bench::ingest_get::{self, IngestGetConfig};
 use thoth_bench::plot;
 use thoth_bench::soak::{self, SoakConfig};
@@ -23,7 +29,9 @@ const USAGE: &str = "usage: thoth-bench --config <engine.yaml> [--ticks N] [--in
        thoth-bench --config <engine.yaml> --workload ingest-get --data-dir <dir> \
 [--workload-config <workload.yaml>] [--csv <out.csv>]
        thoth-bench --config <engine.yaml> --workload soak --data-dir <dir> \
-[--workload-config <workload.yaml>] [--csv <out.csv> [--plot <out.svg>]]";
+[--workload-config <workload.yaml>] [--csv <out.csv> [--plot <out.svg>]]
+       thoth-bench --config <engine.yaml> --workload api --workload-config <workload.yaml> \
+[--data-dir <dir>] [--report <out.json>]";
 
 struct Args {
     config: String,
@@ -34,6 +42,7 @@ struct Args {
     data_dir: Option<String>,
     csv: Option<String>,
     plot: Option<String>,
+    report: Option<String>,
 }
 
 /// Exit 2: bad command line. Exit 1: the run itself failed.
@@ -45,7 +54,7 @@ enum Failure {
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
     let (mut config, mut ticks, mut interval_ms) = (None, 1u64, 1000u64);
     let (mut workload, mut workload_config, mut data_dir, mut csv) = (None, None, None, None);
-    let mut plot = None;
+    let (mut plot, mut report) = (None, None);
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -64,16 +73,22 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
             "--data-dir" => data_dir = Some(value()?),
             "--csv" => csv = Some(value()?),
             "--plot" => plot = Some(value()?),
+            "--report" => report = Some(value()?),
             _ => return Err(Failure::Usage(format!("unknown argument {flag}"))),
         }
     }
     let config = config.ok_or_else(|| Failure::Usage("--config is required".into()))?;
     match workload.as_deref() {
-        None | Some("ingest-get" | "soak") => {}
+        None | Some("ingest-get" | "soak" | "api") => {}
         Some(w) => return Err(Failure::Usage(format!("unknown workload {w}"))),
     }
-    if workload.is_some() && data_dir.is_none() {
+    let api = workload.as_deref() == Some("api");
+    // The api workload needs a data directory only for a Server it starts itself.
+    if workload.is_some() && !api && data_dir.is_none() {
         return Err(Failure::Usage("--workload needs --data-dir".into()));
+    }
+    if report.is_some() && !api {
+        return Err(Failure::Usage("--report needs --workload api".into()));
     }
     if plot.is_some() && csv.is_none() {
         return Err(Failure::Usage("--plot needs --csv".into()));
@@ -87,6 +102,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
         data_dir,
         csv,
         plot,
+        report,
     })
 }
 
@@ -105,7 +121,8 @@ fn run(args: Args) -> Result<(), Failure> {
     tracing::info!(config = %args.config, budget = config.memory.engine_budget_bytes, "bench started");
     match args.workload.as_deref() {
         Some("soak") => return run_soak(args, config, &telemetry),
-        // parse_args admits only ingest-get besides soak.
+        Some("api") => return run_api(args, config, &telemetry),
+        // parse_args admits only ingest-get besides those.
         Some(_) => return run_ingest_get(args, config, &telemetry),
         None => {}
     }
@@ -238,11 +255,41 @@ fn run_soak(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(
     Ok(())
 }
 
+fn run_api(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(), Failure> {
+    let path = args.workload_config.as_deref();
+    let yaml = path.map(read).transpose()?.unwrap_or_default();
+    let workload = ApiConfig::from_yaml(&yaml)
+        .map_err(|e| Failure::Run(format!("{}: {e}", path.unwrap_or("--workload-config"))))?;
+    let dir = args.data_dir.as_deref().map(Path::new);
+    let report = api::run(dir, config, &workload, telemetry).map_err(Failure::Run)?;
+    if let Some(path) = &args.report {
+        let json = serde_json::to_string_pretty(&report).expect("a report serializes");
+        std::fs::write(path, json).map_err(|e| Failure::Run(format!("{path}: {e}")))?;
+    }
+    for line in report.summary() {
+        eprintln!("{line}");
+    }
+    if !report.failures.is_empty() {
+        return Err(Failure::Run(format!(
+            "api failed: {}",
+            report.failures.join("; ")
+        )));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    let args = parse_args(std::env::args().skip(1));
+    // The api workload's in-process Server logs a line per request at info: its warnings only.
+    let api = matches!(&args, Ok(args) if args.workload.as_deref() == Some("api"));
     tracing_subscriber::fmt()
+        .with_max_level(match api {
+            true => tracing::Level::WARN,
+            false => tracing::Level::INFO,
+        })
         .with_writer(std::io::stderr)
         .init();
-    match parse_args(std::env::args().skip(1)).and_then(run) {
+    match args.and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Usage(msg)) => {
             eprintln!("thoth-bench: {msg}\n{USAGE}");

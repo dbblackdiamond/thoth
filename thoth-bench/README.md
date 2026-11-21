@@ -353,3 +353,105 @@ real-data soak maps `base.fbin`, which would otherwise count as engine memory.
 
 A test runs the workload at small N on one and two Shards on every `cargo test`
 (`tests/soak.rs`); the criteria are tested on hand-made samples (`tests/soak_criteria.rs`).
+
+## api (the Server's ingest and search over HTTP, thoth-ng-mzk2.18)
+
+Drives a thoth Server through its HTTP API (`thoth-server/openapi.yaml`), as a client sees it,
+on a real set (`base.fbin` and `queries.fbin`, see "Real data" above). The phases, in order:
+
+1. Create the Collection `bench` on `shards` Shards: `text` (text), `cohort` (filter) and
+   `embedding` (vector, `dims`, `inner_product`).
+2. Ingest through the batch endpoint, `batch_docs` documents a request. Document `i` is
+   `base.fbin` row `i` under the Primary key `doc-i`, with `cohort` `i % cohorts`. Its text is
+   `corpus.jsonl` line `i` when the directory holds `corpus.jsonl` and `queries.jsonl`, else
+   1,000 bytes of the soak's Zipfian words. Vectors are sent as base64 of 16-bit floats
+   (`vector_form: base64`) or as JSON arrays (`array`). A 429 is retried with the same Op id
+   after its `Retry-After`, and counted.
+3. Wait until searchable: a search is polled until every Shard's `indexed_seq` has reached its
+   `committed_seq`, within `searchable_timeout`.
+4. Search, a mix by weight (`search.mix`) of text (the query's title with text, else 1 to 3
+   words), vector (`queries.fbin` rows), hybrid (both) and filtered vector (`cohort == x`), at
+   `top_k`. Hits carry their fields, the API's default. A 429 (too many searches in flight) is
+   counted and not retried.
+
+Ingest and search each run under two load models:
+
+- closed loop first: `clients` clients, each sending its next request when its last is
+  answered. Its throughput is the peak for that many clients. Ingest stores
+  `ingest.closed.docs` documents; search runs for `search.closed.duration`.
+- then open loop: request `n` is due at `n / rate` seconds, for `duration`, whatever the Server
+  answers meanwhile. Its latency is counted from when it was due, not from when it was sent,
+  so a request that waits behind slow answers shows that wait (no coordinated omission). A
+  request due while `max_in_flight` are in flight is dropped and counted. The ingest open loop
+  stores the documents the closed loop left and ends when none is left: set `duration` to at
+  least `(docs - ingest.closed.docs) / (rate × batch_docs)` seconds, and the rate under the
+  closed loop's throughput.
+
+After the search loops, vector recall@10: with 1M, 2M, 4M or 10M documents stored, against the
+directory's `gt-ip-k10-<N>M.ibin` (`examples/vector_truth.rs`), every query of it; with at
+most 100,000, against the exact neighbours of the first 100 queries among the rows stored, one
+pass over them; otherwise it is not measured. The truth is over the files' 32-bit rows, the
+Server searches the 16-bit values it stores.
+
+The report, per phase and loop: requests answered 200, documents, seconds, throughput, latency
+p50, p90, p99, p999 and max over the requests answered 200 (building the request and reading
+the answer included), every answer by status code, retries after 429, requests dropped,
+transport errors and searches answered `incomplete`. A summary goes to stderr and `--report`
+writes it all as JSON. The run fails (exit 1) on a transport error, on any answer other than
+200 or 429 (a 5xx among them), or on a recall under `min_recall_at_10`; it then stops sending.
+
+Workload YAML (`dataset_dir` is required, unknown fields are errors; `ingest` and `search`
+are given whole or not at all), with the defaults:
+
+```yaml
+dataset_dir: /path/to/cohere-wiki-v3
+docs: 1000000
+dims: 1024
+shards: 1
+cohorts: 10
+batch_docs: 100
+vector_form: base64
+top_k: 10
+seed: 42
+ingest:
+  closed: { clients: 8, docs: 500000 }
+  open: { rate: 10, duration: 10m, max_in_flight: 64 }
+search:
+  mix: { text: 1, vector: 1, hybrid: 1, filtered: 1 }
+  closed: { clients: 8, duration: 1m }
+  open: { rate: 50, duration: 1m, max_in_flight: 64 }
+searchable_timeout: 10m
+min_recall_at_10: 0.9
+server:              # without `url`, a Server started in-process
+  url: null          # http://host:port of a Server's API listener
+  key_file: ""       # a management key of that Server on its first line; required with `url`
+  tenant: default
+```
+
+Without `server.url` the bench starts a Server in-process over `--data-dir` (an empty
+directory; it writes its key files there), with `--config` as its engine configuration, on
+loopback and on its own tokio runtime. That is for smoke runs and the test: client and Server
+then share the machine's cores, memory and page cache, and the client's work (encoding 1024
+dimensions a document, parsing answers, the open loop's pacing thread, which spins) is taken
+from the Server.
+
+```bash
+cargo build --release -p thoth-bench
+./target/release/thoth-bench \
+  --config thoth-bench/config/default.yaml \
+  --workload api \
+  --workload-config thoth-bench/config/api-cohere.yaml \
+  --data-dir /path/to/empty/dir \
+  --report api.json
+```
+
+**Numbers worth keeping need the Server on its own machine.** Start `thoth-server` there
+with `server.api_bind` reachable from the bench's machine and `max_shards_per_collection` at
+least `shards`, set `server.url` and `server.key_file` in the workload, and run the same
+command without `--data-dir` (`--config` is still read, and unused). The Collection must be
+new: drop `bench` between runs (`DELETE /v1/tenants/<tenant>/collections/bench`), or the
+documents of an earlier, longer run are still there and the recall is judged on the wrong set.
+
+`config/api-cohere.yaml` is the 1M-document run on Cohere's Wikipedia embeddings. A test runs
+the workload at small N on every `cargo test` (`tests/api.rs`): 300 documents of 16
+dimensions on two Shards, both vector forms, recall 1.
