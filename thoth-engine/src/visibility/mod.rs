@@ -480,19 +480,51 @@ pub async fn submit_delete_job(
     job_id: u64,
     filter: &Filter,
 ) -> Result<Ack, VisibilityError> {
+    let command = delete_job_command(config, job_id, filter)?;
+    Ok(shard
+        .append_engine_batch(&job_op_name(job_id), vec![command])
+        .await?)
+}
+
+/// [`submit_delete_job`] that gives up before the writer, as [`Shard::append_batch_within`]
+/// does on the Engine's budgets: it waits at most `wait` in all on the ingest bytes budget,
+/// then the group-commit backlog. Still waiting then, it returns
+/// `VisibilityError::Append(AppendError::Backpressure { retry_after: None })`: nothing was
+/// appended, the Op id is not remembered and no budget units stay held. With a `wait` of zero
+/// it is refused unless both admit it at once. It never waits on the Ingest throttle, as
+/// `submit_delete_job` does not. Once the command is handed to the writer this is
+/// `submit_delete_job`: the bound no longer applies.
+///
+/// Needs a tokio runtime with a timer, which `submit_delete_job` does not.
+pub async fn submit_delete_job_within(
+    shard: &Shard,
+    config: &EngineConfig,
+    job_id: u64,
+    filter: &Filter,
+    wait: std::time::Duration,
+) -> Result<Ack, VisibilityError> {
+    let command = delete_job_command(config, job_id, filter)?;
+    Ok(shard
+        .append_engine_batch_within(&job_op_name(job_id), vec![command], wait)
+        .await?)
+}
+
+/// The `DeleteByFilter` command of `job_id`, its filter checked against the configured limits.
+fn delete_job_command(
+    config: &EngineConfig,
+    job_id: u64,
+    filter: &Filter,
+) -> Result<RecordBody, VisibilityError> {
     let predicate = encode_filter(filter);
     let text = &config.text_index;
     decode_filter(&predicate, text.max_filter_depth, text.max_filter_leaves)
         .map_err(|reason| VisibilityError::Job { job_id, reason })?;
-    let command = RecordBody::DeleteByFilter(DeleteByFilter {
+    Ok(RecordBody::DeleteByFilter(DeleteByFilter {
         job_id,
         snapshot_cut: CUT_AT_COMMAND,
         schema: SCHEMA_V1.to_vec(),
         predicate,
-    });
-    Ok(shard
-        .append_engine_batch(&job_op_name(job_id), vec![command])
-        .await?)
+    }))
 }
 
 /// The engine Batch name [`submit_delete_job`] appends `job_id`'s command under.

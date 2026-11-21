@@ -1015,19 +1015,33 @@ impl Shard {
             let retry_after = shared.throttle.retry_after(shared.clock.now_ms());
             return Err(AppendError::Backpressure { retry_after });
         };
-        let budgets = async {
-            let bytes = engine.ingest.acquire(bytes).await;
-            (engine.backlog.acquire(1).await, bytes)
-        };
-        let Ok(permits) = timeout_at(deadline, budgets).await else {
-            // The dropped wait gave back the bytes it held, if any.
-            engine.ingest.report();
+        let Some(permits) = budgets_within(engine, bytes, deadline).await else {
             if took {
                 shared.throttle.give_back(seqs);
             }
             return Err(AppendError::Backpressure { retry_after: None });
         };
         submit(shared, tx, prepared, permits).await
+    }
+
+    /// [`Self::append_engine_batch`] that gives up before the writer, as
+    /// [`Self::append_batch_within`] does on the ingest bytes budget and the group-commit
+    /// backlog. The engine's own Batches never wait on the Ingest throttle.
+    pub(crate) async fn append_engine_batch_within(
+        &self,
+        name: &str,
+        mutations: Vec<RecordBody>,
+        wait: Duration,
+    ) -> Result<Ack, AppendError> {
+        let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
+        let prepared = prepare(op_id, mutations, true, &[])?;
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        let deadline = tokio::time::Instant::now() + wait;
+        let bytes = prepared.frames.len() as u64;
+        let Some(permits) = budgets_within(&self.shared.engine, bytes, deadline).await else {
+            return Err(AppendError::Backpressure { retry_after: None });
+        };
+        submit(&self.shared, tx, prepared, permits).await
     }
 
     /// Counts a Deriver attached to this Shard while held: the throttle tracks the indexing
@@ -1208,6 +1222,25 @@ async fn append_prepared(
     let bytes = engine.ingest.acquire(prepared.frames.len() as u64).await;
     let permits = (engine.backlog.acquire(1).await, bytes);
     submit(shared, tx, prepared, permits).await
+}
+
+/// `bytes` of the ingest bytes budget then a backlog unit, as [`append_prepared`] takes them,
+/// or `None` if `deadline` passes first; the dropped wait gives back the bytes it held. A wait
+/// that is ready when first polled is not cut short, whatever the deadline.
+async fn budgets_within(
+    engine: &engine::EngineInner,
+    bytes: u64,
+    deadline: tokio::time::Instant,
+) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+    let budgets = async {
+        let bytes = engine.ingest.acquire(bytes).await;
+        (engine.backlog.acquire(1).await, bytes)
+    };
+    let permits = tokio::time::timeout_at(deadline, budgets).await.ok();
+    if permits.is_none() {
+        engine.ingest.report();
+    }
+    permits
 }
 
 /// [`append_prepared`] from where `prepared` holds its units of both budgets, `permits`.
