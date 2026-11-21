@@ -130,7 +130,10 @@ fn an_ingest_wait_of_zero_refuses_a_held_write_at_once() {
 
 #[test]
 fn a_write_that_clears_within_the_ingest_wait_succeeds() {
-    let (_dir, gate, router) = gated(1, |c| c.server.ingest_wait = Duration::from_secs(60));
+    let (_dir, gate, router) = gated(1, |c| {
+        c.server.ingest_wait = Duration::from_secs(60);
+        c.server.request_deadline = Duration::from_secs(120);
+    });
     runtime().block_on(async {
         gate.close();
         let first = start(&router, "PUT", document("held"), "op-0", article(0)).await;

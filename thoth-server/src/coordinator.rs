@@ -155,6 +155,9 @@ pub enum ApiError {
     InvalidRequest(String),
     #[error("{0}")]
     NotFound(String),
+    /// The path exists; the method is not served on it.
+    #[error("method not allowed on this path; the Allow header lists those it serves")]
+    MethodNotAllowed,
     #[error("Collection `{0}` exists with another declaration")]
     CollectionExists(String),
     #[error("Collection `{0}` is being dropped; its name is free once the drop finishes")]
@@ -411,6 +414,11 @@ impl Coordinator {
                 });
             }
             drop(not_open);
+            // A Collection with a failed Shard was serving, so all its Shards are hosted.
+            let host = lock(&self.hosts).get(&c.id).cloned();
+            if let Some(shard) = host.as_ref().and_then(|h| h.shards.get(at)) {
+                shard.not_open();
+            }
             self.stop(Stop::ShardFailed);
         }
         e
@@ -468,18 +476,10 @@ impl Coordinator {
                     (ids, c.definitions(ids)),
                 ),
             };
-            let gauge = metrics::gauge!(
-                SHARD_OPEN,
-                "collection" => c.id.to_string(),
-                "shard" => identity.label()
-            );
             match opened {
-                Ok(host) => {
-                    gauge.set(1.0);
-                    shards.push(Arc::new(host));
-                }
+                Ok(host) => shards.push(Arc::new(host)),
                 Err(cause) => {
-                    gauge.set(0.0);
+                    crate::host::shard_open_gauge(identity).set(0.0);
                     tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard did not open");
                     lock(&self.not_open).push(NotOpen {
                         collection: c.name.clone(),

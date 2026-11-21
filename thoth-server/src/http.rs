@@ -12,7 +12,7 @@ use axum::extract::rejection::BytesRejection;
 use axum::extract::{
     DefaultBodyLimit, FromRequestParts, MatchedPath, Path, RawQuery, Request, State,
 };
-use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, CONTENT_ENCODING, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
@@ -84,6 +84,9 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
             post(search),
         )
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
+        // After the routes: it applies to the routes added so far. axum keeps the Allow header.
+        .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
+        .layer(axum::middleware::from_fn(identity_encoding_only))
         .layer(from_fn_with_state(
             Arc::clone(&coordinator),
             within_deadline,
@@ -148,6 +151,7 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         ApiError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
         ApiError::Refused(_) => (StatusCode::BAD_REQUEST, "refused"),
         ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        ApiError::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
         ApiError::OpIdConflict => (StatusCode::CONFLICT, "op_id_conflict"),
         ApiError::CollectionExists(_) => (StatusCode::CONFLICT, "collection_exists"),
         ApiError::CollectionDropping(_) => (StatusCode::CONFLICT, "collection_dropping"),
@@ -282,6 +286,18 @@ async fn within_deadline(
     match tokio::time::timeout(deadline, next.run(request)).await {
         Ok(response) => response,
         Err(_) => ApiError::Deadline.into_response(),
+    }
+}
+
+/// A body is read as sent: one with a `Content-Encoding` other than `identity` is refused
+/// rather than parsed as compressed bytes.
+async fn identity_encoding_only(request: Request, next: Next) -> Response {
+    match request.headers().get(CONTENT_ENCODING) {
+        Some(coding) if !coding.as_bytes().eq_ignore_ascii_case(b"identity") => {
+            ApiError::InvalidRequest("a body with a Content-Encoding is not accepted".into())
+                .into_response()
+        }
+        _ => next.run(request).await,
     }
 }
 

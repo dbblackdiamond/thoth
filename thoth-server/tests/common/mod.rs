@@ -6,10 +6,35 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
+use thoth_engine::log::ShardIdentity;
+use thoth_engine::telemetry::Telemetry;
 use thoth_server::config::Config;
-use thoth_server::coordinator::Coordinator;
+use thoth_server::coordinator::{Coordinator, SHARD_OPEN};
 use thoth_server::http;
 use tower::ServiceExt;
+
+/// This test binary's global metrics recorder, installed on first use, so what any thread
+/// records lands in it. Tests tell their series apart by their Collection's id.
+pub fn global_telemetry() -> &'static Telemetry {
+    static TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
+    TELEMETRY.get_or_init(|| {
+        let telemetry = Telemetry::new();
+        telemetry.install_global().expect("the one global recorder");
+        telemetry
+    })
+}
+
+/// `thoth_api_shard_open` of Shard `shard_id` of the Collection whose id is `collection`.
+pub fn shard_open(telemetry: &Telemetry, collection: &str, shard_id: u32) -> Option<f64> {
+    let identity = ShardIdentity {
+        tenant_id: 1,
+        collection_id: collection.parse::<uuid::Uuid>().unwrap().as_u128(),
+        shard_id,
+    };
+    let shard = identity.label();
+    let labels = [("collection", collection), ("shard", shard.as_str())];
+    telemetry.snapshot().gauge(SHARD_OPEN, &labels)
+}
 
 /// The key [`config`] writes to its management key file, and [`call`] sends.
 pub const MANAGEMENT_KEY: &str = "management-key-for-tests";
@@ -176,7 +201,7 @@ pub async fn send_as(
 
 /// Checks a response against `openapi.yaml`: its operation and status are declared there and
 /// its body fits the declared schema. A path under `/v1` that the contract does not hold must
-/// be not found. The admin port's paths are not part of the contract.
+/// be not found, and a method it does not declare on a path not allowed. The admin port's paths are not part of the contract.
 fn check_contract(method: &str, path: &str, status: StatusCode, body: &Value) {
     if !path.starts_with("/v1/") {
         return;
@@ -197,7 +222,16 @@ fn check_contract(method: &str, path: &str, status: StatusCode, body: &Value) {
         assert_eq!(status, StatusCode::NOT_FOUND, "not in the contract: {what}");
         return fits(spec, &spec["components"]["schemas"]["Error"], body, &what);
     };
-    let response = &operations[method.to_lowercase()]["responses"][status.as_str()];
+    let operation = &operations[method.to_lowercase()];
+    if operation.is_null() {
+        assert_eq!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "not in the contract: {what}"
+        );
+        return fits(spec, &spec["components"]["schemas"]["Error"], body, &what);
+    }
+    let response = &operation["responses"][status.as_str()];
     let response = resolve(spec, response);
     assert!(response.is_object(), "not in the contract: {what}");
     fits(

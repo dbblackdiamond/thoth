@@ -129,6 +129,7 @@ impl Coordinator {
                 c.version
             );
             tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard's Schema is not in line with the catalog");
+            shard.not_open();
             lock(&self.not_open).push(NotOpen {
                 collection: c.name.clone(),
                 collection_id: c.id,
