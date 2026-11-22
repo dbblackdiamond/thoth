@@ -96,11 +96,12 @@ fn a_dropped_collection_answers_dropping_then_not_found_and_its_name_is_created_
     nothing_left(dir.path(), id, 2, "after the drop");
 }
 
-/// Waits for the drop task to end: the Collection is gone, or the cut crashed it. Dropping the
-/// runtime is not enough: a blocking task that has not started by then never runs.
-fn wait_for_drop(coordinator: &Coordinator, fault: &FaultFs) {
+/// Waits for the drop task to end: the Collection is gone, or `crashed` says the cut crashed
+/// it. Dropping the runtime is not enough: a blocking task that has not started by then never
+/// runs (tokio cancels a queued blocking task whose idle worker wakes after the shutdown).
+fn wait_for_drop(coordinator: &Coordinator, crashed: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !(fault.crashed() || coordinator.catalog().collections.is_empty()) {
+    while !(crashed() || coordinator.catalog().collections.is_empty()) {
         assert!(Instant::now() < deadline, "the drop task did not end");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -134,7 +135,7 @@ fn drop_cut_then_restart(cut: Cut, committed: bool) {
         Cut::Op(op, nth) => fault.crash_at(op, fault.op_count(op) + nth),
     }
     let _ = rt.block_on(coordinator.drop_collection("default", "articles"));
-    wait_for_drop(&coordinator, &fault);
+    wait_for_drop(&coordinator, || fault.crashed());
     // Dropping the runtime waits for the drop task, which has started, to return.
     drop((coordinator, rt));
     assert!(fault.crashed(), "{what}");
@@ -150,6 +151,7 @@ fn drop_cut_then_restart(cut: Cut, committed: bool) {
         let rt = runtime();
         let dropping = rt.block_on(coordinator.drop_collection("default", "articles"));
         assert!(dropping.is_ok(), "{what}: drop again: {dropping:?}");
+        wait_for_drop(&coordinator, || false);
         drop(rt);
     }
     assert_eq!(coordinator.catalog().collections, [], "{what}");
@@ -171,7 +173,7 @@ fn a_drop_cut_at_each_step_leaves_nothing_once_reconciled_at_the_next_start() {
         let (before, points) = (fault.op_count(OpKind::Remove), fault.crash_points_seen());
         rt.block_on(coordinator.drop_collection("default", "articles"))
             .unwrap();
-        wait_for_drop(&coordinator, &fault);
+        wait_for_drop(&coordinator, || fault.crashed());
         drop((coordinator, rt));
         let seen = fault.crash_points_seen();
         assert_eq!(seen[points.len()..], ["drop.keyspaces_removed"]);
