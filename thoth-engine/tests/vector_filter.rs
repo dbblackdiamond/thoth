@@ -8,7 +8,7 @@ use common::search::*;
 use common::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use thoth_engine::config::EngineConfig;
+use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::derived::{Deriver, IndexBuildPool, SegmentIndexBuilder};
 use thoth_engine::log::Shard;
 use thoth_engine::search::{
@@ -574,6 +574,26 @@ impl Fixture {
             .search_filtered(&view, &PROBE, k, &bits, expansion)
             .unwrap()
     }
+}
+
+/// thoth-ng-ds2.74: an exact filtered search reads each match's frame alone and caches
+/// nothing. Through blocks it cached every match's block, so at 32 Shards a filter matching
+/// one document in ten read and cached every block of every Shard on each search.
+#[test]
+fn an_exact_filtered_search_caches_no_block() {
+    let telemetry = Telemetry::new();
+    let rare: Vec<u32> = (0..160).step_by(10).collect();
+    let f = telemetry.in_scope(|| Fixture::new(config(1, 64, 1), Metric::L2, &rare));
+    let expected = f.brute_force(Metric::L2, &PROBE, Some(&tag("rare")), 5);
+    let cached = || telemetry.snapshot().pool_bytes(Pool::BlockCache).unwrap();
+    let before = cached();
+    let hits = f.filtered(&f.index, &tag("rare"), 5, 1);
+    assert_eq!(cached(), before, "the exact compares cached what they read");
+    assert!(
+        hits.filter_exact,
+        "16 matches fit the exact threshold of 64"
+    );
+    assert_eq!(keys_of(&hits), expected);
 }
 
 /// Every match is in the probed lists, but fewer than k exist: complete, not incomplete.

@@ -158,21 +158,32 @@ fn canonical_vector<'v>(
     skipped: &'static str,
     row: &'v mut Vec<f32>,
 ) -> Option<Cow<'v, [f32]>> {
+    canonical_or_skip(vectors, def, row).unwrap_or_else(|Skip| {
+        metrics::counter!(skipped).increment(1);
+        None
+    })
+}
+
+/// A vector [`canonical_vector`] counts as skipped.
+struct Skip;
+
+/// As [`canonical_vector`], counting nothing: `Err` where it would count a skip, for a
+/// caller off the thread whose metrics scope should count it.
+fn canonical_or_skip<'v>(
+    vectors: &[InlineVector],
+    def: &VectorDefinition,
+    row: &'v mut Vec<f32>,
+) -> Result<Option<Cow<'v, [f32]>>, Skip> {
     let mut of_field = vectors.iter().filter(|v| v.field_id == def.field_id);
     let (Some(v), None) = (of_field.next(), of_field.next()) else {
-        return None;
+        return Ok(None);
     };
-    let prepared = if v.rows() == 1 && v.dims() == def.dims as usize {
-        v.widen_row_into(0, row);
-        let row: &'v [f32] = row;
-        def.metric.prepare(row)
-    } else {
-        None
-    };
-    if prepared.is_none() {
-        metrics::counter!(skipped).increment(1);
+    if v.rows() != 1 || v.dims() != def.dims as usize {
+        return Err(Skip);
     }
-    prepared
+    v.widen_row_into(0, row);
+    let row: &'v [f32] = row;
+    def.metric.prepare(row).map(Some).ok_or(Skip)
 }
 
 /// `field_id`'s rows in `put` as a build indexes them, each prepared by the metric: a Vector
