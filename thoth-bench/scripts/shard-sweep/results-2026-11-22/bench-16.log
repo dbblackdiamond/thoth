@@ -1,0 +1,5 @@
+api: Server http://192.168.1.124:8080, 1000000 docs stored, searchable 3.2 s after ingest; recall@10 0.9987 over 1000 queries (ground truth file)
+api: ingest, closed loop: 5000 requests in 14.7 s (340.1/s), 500000 docs (34010/s); latency ms p50 23.74 p90 31.72 p99 40.54 p999 58.44 max 60.64; answers {200: 5000}, 0 retries after 429, 0 dropped, 0 transport errors, 0 incomplete
+api: ingest, open loop: 5000 requests in 250.0 s (20.0/s), 500000 docs (2000/s); latency ms p50 16.44 p90 22.24 p99 168.59 p999 709.67 max 909.65; answers {200: 5000}, 0 retries after 429, 0 dropped, 0 transport errors, 0 incomplete
+api: search, closed loop: 4545 requests in 60.1 s (75.6/s), 0 docs (0/s); latency ms p50 96.66 p90 166.82 p99 209.66 p999 261.64 max 375.60; answers {200: 4545}, 0 retries after 429, 0 dropped, 0 transport errors, 0 incomplete
+api: search, open loop: 3000 requests in 60.0 s (50.0/s), 0 docs (0/s); latency ms p50 17.11 p90 19.41 p99 20.52 p999 26.50 max 32.04; answers {200: 3000}, 0 retries after 429, 0 dropped, 0 transport errors, 0 incomplete
