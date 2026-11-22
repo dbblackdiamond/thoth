@@ -147,7 +147,7 @@ impl Coordinator {
         // The ingest wait bounds the whole submit, not each Shard's. A Shard that refuses
         // leaves the job on the Shards before it; a retry with the same Op id converges.
         let deadline = Instant::now() + self.server.ingest_wait;
-        // shortcut: one Shard after the other, a commit wait each, so up to 16 waits at the
+        // shortcut: one Shard after the other, a commit wait each, so up to 32 waits at the
         // default ceiling; submit them together if submits under load prove slow.
         for (at, shard) in host.shards.iter().enumerate() {
             let wait = deadline.saturating_duration_since(Instant::now());
