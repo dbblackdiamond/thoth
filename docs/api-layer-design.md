@@ -1,8 +1,8 @@
 # Thoth API layer: design
 
-Status: **draft 0.12**, 2026-11-21. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.13**, 2026-11-22. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
-The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document describes its surface and its implementation, crate `thoth-server`, as built by slices 1 to 10 of section 17. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it added.
+The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document describes its surface and its implementation, crate `thoth-server`, as built by slices 1 to 11 of section 17. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it added.
 
 ## 1. Goal and scope
 
@@ -53,6 +53,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-16 | TLS is terminated by a reverse proxy. The Server speaks plain HTTP. |
 | 2026-11-16 | The Shard host is written in `thoth-server`; the bench keeps its own copy. |
 | 2026-11-16 | Collections per Tenant: 1 by default. The ceiling on Shards per Collection is set from benchmark results. |
+| 2026-11-22 | Shards per Collection: at most 16 by default, the largest count the Shard benchmark ran cleanly. On one machine extra Shards add no throughput and divide search throughput by their number; the ceiling bounds the cost, not the benefit (section 12.1). |
 | 2026-11-16 | Two listeners. `/metrics` is served on an admin port, which will also carry cluster operations. |
 | 2026-11-19 | A dropped field's name cannot be declared again. The ideal, for later: the engine gives the name a fresh field id, so it can be. |
 | 2026-11-19 | A written value is checked against its field's declared index and refused if it does not fit. An alter does not check documents already stored. |
@@ -179,7 +180,7 @@ Settings under `server:`:
 | `management_key_file` | required | The management keys, one per line (section 14). |
 | `document_key_file` | required | The document-and-search keys, one per line. The file may be empty. |
 | `max_collections_per_tenant` | 1 | Section 6.8. |
-| `max_shards_per_collection` | 1 | At least 1. Section 6.8. |
+| `max_shards_per_collection` | 16 | At least 1. Sections 6.8 and 12.1. |
 | `max_document_bytes` | 16 MiB | The largest body of a single-document request. |
 | `max_batch_bytes` | 16 MiB | The largest body of a batch request. |
 | `max_batch_documents` | 10,000 | The most documents in a batch request. At most 10,000, the engine's limit of a Batch. |
@@ -450,7 +451,7 @@ POST /v1/tenants/{tenant}/collections
 - Synchronous: the call returns once the catalog change is committed and the Collection's Shards are open and hosted. Creating a Shard measured 0.1 to 2 s on a loaded machine, because the Engine's fjall Database syncs three new keyspaces for it. A Collection of many Shards therefore takes several seconds to create.
 - Creating, altering and dropping need a management key; get and list accept either key (section 14).
 - A Collection name is lowercase letters, digits, `-` and `_`, at most 63 characters. A field name is at most 256 bytes (`MAX_FIELD_NAME_BYTES`) and does not start with `_`.
-- `shards` defaults to 1 and is at most a configured ceiling. Each Shard runs its own log, seal, compaction, visibility and derived-worker threads, so the ceiling is a real resource limit. Its value comes from a benchmark of what a Shard costs, which is not run yet; until then the ceiling ships as 1 and tests raise it. The count is fixed for the Collection's life in v1.
+- `shards` defaults to 1 and is at most a configured ceiling, 16 by default. Each Shard runs its own log, seal, compaction, visibility and derived-worker threads, and every search goes to every Shard. Section 12.1 gives what a Shard costs, measured; on one machine, 1 Shard serves search best. The count is fixed for the Collection's life in v1.
 - A Tenant may hold a configured number of Collections, 1 by default. Creating one more is refused with `collection_limit`. A Collection that is dropping does not count.
 - A field may carry a text definition, a filter definition, both, a vector definition, or none (stored, not indexed). These are the engine's `IndexDefinition` kinds, without multi-vector, which the v1 API leaves out; a `text` object is the engine's `AnalyzerConfig`, and `{}` is its English default. A vector field carries no text or filter definition. Its `dims` is 1 to 16,384 (`MAX_VECTOR_DIMS`) and its `metric` is `l2`, `inner_product` or `cosine`. A Collection declares at most 4,096 fields (`MAX_ACTIVE_FIELDS`).
 - Creating a name that exists with the same declaration, the same Shard count and the same fields, returns the existing Collection; with another declaration it is refused as already existing.
@@ -690,7 +691,28 @@ Defaults. Each is a setting under `server:` (section 4.2) unless the table says 
 | Delete jobs pending per Collection | 8 | `max_pending_delete_jobs` |
 | `top_k` | 10,000 | the engine's `text_index.max_top_k` |
 | Collections per Tenant | 1 | `max_collections_per_tenant` |
-| Shards per Collection | 1, until slice 11 measures a ceiling | `max_shards_per_collection` |
+| Shards per Collection | 16 | `max_shards_per_collection` |
+
+### 12.1 What a Shard costs
+
+Measured on 2026-11-22 (slice 11, `thoth-ng-mzk2.11`) at `6289138`. The Server ran alone on plexsrv: an i7-8086K with 6 cores and 12 threads, 31 GB, NVMe, `performance` governor, engine defaults. The load generator was the bench's `api` workload, run from another machine on the same gigabit LAN (0.6 ms). Each Shard count got a fresh Server and one Collection of 1M documents from Cohere's Wikipedia set: text, a 1024-dim `inner_product` vector and a filter field. The workload is `thoth-bench/config/api-cohere.yaml`: 500k documents in a closed loop of 8 clients, the other 500k at 2,000 documents a second, then 60 s of searches with 8 clients and 60 s at 50 a second, an even mix of text, vector, hybrid and filtered. The Server was sampled once a second: threads, resident memory, open files and CPU. The scripts are in `thoth-bench/scripts/shard-sweep/`.
+
+| Shards | Threads, idle | Resident, idle with 1M docs | Open files, idle | Ingest, closed loop | Searches/s | Search p50 / p99 | Recall@10 |
+|-------:|------:|-------:|------:|------------:|----:|-----------------:|------:|
+| 1 | 30 | 462 MiB | 100 | 33.9k docs/s | 753 | 11 / 20 ms | 0.993 |
+| 2 | 35 | 495 MiB | 177 | 36.3k docs/s | 482 | 17 / 30 ms | 0.995 |
+| 4 | 45 | 513 MiB | 344 | 35.0k docs/s | 253 | 31 / 63 ms | 0.998 |
+| 8 | 65 | 573 MiB | 576 | 34.5k docs/s | 143 | 53 / 112 ms | 0.999 |
+| 16 | 105 | 666 MiB | 1,144 | 34.0k docs/s | 76 | 97 / 210 ms | 0.999 |
+| 32 | 185 | 731 MiB | 2,255 | 32.0k docs/s | 7 | 1.1 / 3.0 s | 0.998 |
+
+What it says:
+
+- **The resources a Shard holds are small.** Each Shard adds 5 threads, its log, seal, visibility, compaction and derived-worker threads, on top of 25 for the Server: 12 for the async runtime, 8 rerank readers, the trainer, trim and fjall's own. Its memory is about 0.1 MiB empty and about 9 MiB once it holds data. It adds about 70 open files at this size and almost no CPU at idle: 0.04 cores for 32 Shards. Under ingest and search, peak resident memory went from 506 MiB at 1 Shard to 794 MiB at 16. These figures do not limit the count: a machine like this one could hold hundreds of Shards.
+- **On one machine, more Shards buy nothing and cost search.** Ingest stays at about 34k documents a second whatever the count. Every search goes to every Shard, and each Shard does nearly a whole search's work on its smaller share: the CPU was saturated at about 9.5 cores in every run. So search throughput is about 750 a second divided by the Shard count, and the median search takes about 10 ms per Shard. Recall rises slightly, as each Shard scans as much as one large Shard would.
+- **32 Shards breaks down.** During the closed search loop, resident memory climbed from 0.6 to 6 GiB, the threads from 443 to 569, and 12 "slow malloc_trim" warnings were logged, yet the Server used only about 3.8 cores. Memory fell back when the loop ended. It looks like an engine fault, not a cost that grows with the count (`thoth-ng-ds2.74`).
+
+The ceiling is therefore 16, the largest count that ran cleanly. It bounds what a Collection may ask of one machine; it is not a recommendation. The benefit of more Shards comes with clustering, when they spread over several machines; until then a Collection should keep the default of 1. Raising the ceiling past 16 waits for `thoth-ng-ds2.74`.
 
 ## 13. Metrics
 
@@ -799,7 +821,7 @@ Slices 1 to 10 are built and merged into `feat/api-layer` as of 2026-11-20. Slic
 8. Engine: Prometheus rendering and the histogram sum. `/metrics` and request metrics.
 9. The two classes of key and the Tenant resolver, deadlines, failed-Shard exit, graceful shutdown.
 10. Engine: a random set of live Revisions. The empty search.
-11. Benchmark what a Shard costs in threads and memory, and set the Shards-per-Collection ceiling from it. Open.
+11. Benchmark what a Shard costs in threads and memory, and set the Shards-per-Collection ceiling from it: 16 (section 12.1).
 
 Slices 3, 4, 5, 7, 8 and 10 touched `thoth-engine`. Each engine change is additive and was made on `feat/ds2-storage-engine` as its own commit, and reached `feat/api-layer` by merging that branch.
 
@@ -816,7 +838,7 @@ The questions of earlier drafts are answered and recorded in section 2. The poin
 
 What is left:
 
-- **The Shards-per-Collection ceiling** has no value until slice 11 measures one; it ships as 1. Submitting a Delete job to one Shard after the other is a shortcut tied to the same slice: it holds while Collections have few Shards.
+- **Beyond 16 Shards.** Search on 32 Shards collapses (section 12.1, `thoth-ng-ds2.74`). Once that is fixed, a sweep past 16 says whether the ceiling can rise. Submitting a Delete job to one Shard after the other costs up to 16 commit waits at the ceiling.
 - **The ingest wait.** Whether 1 s is the right default is for the ingest benchmark over the network to say.
 - **A page's cost, measured.** No cap limits how many pages a client walks at a large `top_k`. A measurement should say whether one is needed.
 
