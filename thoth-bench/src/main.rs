@@ -239,8 +239,16 @@ fn run_soak(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<(
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+    use tracing_subscriber::{filter::Targets, prelude::*};
+    // THOTH_LOG takes `level` and `target=level` directives, e.g. `info,thoth::build_step=debug`
+    // for the derived build-step lines (thoth-ng-kyik); info by default.
+    let filter = std::env::var("THOTH_LOG")
+        .ok()
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(filter)
         .init();
     match parse_args(std::env::args().skip(1)).and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
