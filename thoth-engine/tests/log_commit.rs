@@ -391,24 +391,35 @@ fn a_full_backlog_holds_further_batches_until_the_group_commits() {
     let h = harness_with(config);
     let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
     let telemetry = Telemetry::new();
-    let shard = Arc::new(telemetry.in_scope(|| h.open(gate_fs.clone())));
+    // Opened through an Engine for its `backlog_queued` hook.
+    let engine = telemetry.in_scope(|| {
+        thoth_engine::log::Engine::open(
+            &h.root.join("derived").join("directories"),
+            h.config.clone(),
+        )
+        .unwrap()
+    });
+    let shard = Arc::new(telemetry.in_scope(|| {
+        engine
+            .open_shard(gate_fs.clone(), &h.root, IDENTITY, h.clock.clone())
+            .unwrap()
+    }));
     gate.close();
     let first = spawn_append(&shard, "op-0".into());
     gate.wait_for_blocked(1);
     let rest: Vec<_> = (1..4)
         .map(|i| spawn_append(&shard, format!("op-{i}")))
         .collect();
-    std::thread::sleep(std::time::Duration::from_millis(30));
     let backlog = || {
         telemetry
             .snapshot()
             .gauge(metric_names::BACKLOG_BATCHES, &[])
     };
-    assert_eq!(
-        backlog(),
-        Some(2.0),
-        "admission stops at the backlog budget"
-    );
+    // op-0 (in its sync) and one more hold the budget; the other two queue for a unit.
+    eventually("admission stops at the backlog budget", || {
+        engine.backlog_queued() == 2 && backlog() == Some(2.0)
+    });
+    assert!(rest.iter().all(|t| !t.is_finished()));
     gate.open(false);
     for t in std::iter::once(first).chain(rest) {
         t.join().unwrap().unwrap();
