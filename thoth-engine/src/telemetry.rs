@@ -232,9 +232,17 @@ impl metrics::HistogramFn for BoundedHistogram {
             let add = f64::from_bits(clamped);
             // A thread recording from a thread-local destructor has lost its stripe: share 0.
             let stripe = &self.sums[STRIPE.try_with(|&i| i).unwrap_or(0)].0;
-            let _ = stripe.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
-                Some((f64::from_bits(s) + add).to_bits())
-            });
+            // A CAS loop, not fetch_update: Rust 1.99 deprecates it, and try_update is newer
+            // than the oldest toolchain building this (thoth-ng-ds2.73).
+            let mut s = stripe.load(Ordering::Relaxed);
+            while let Err(now) = stripe.compare_exchange_weak(
+                s,
+                (f64::from_bits(s) + add).to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                s = now;
+            }
         }
     }
 }
