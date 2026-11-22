@@ -20,3 +20,8 @@
 *.maps
 # proptest regression seeds are meant to be committed
 !**/proptest-regressions/**/*.txt
+# Local, not source: benchmark results, agent worktrees, Python caches, repo bundle
+/linux/
+/.claude/worktrees/
+__pycache__/
+/thoth.bundle
