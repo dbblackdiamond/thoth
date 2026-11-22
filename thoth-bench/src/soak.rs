@@ -1493,13 +1493,15 @@ impl Soak<'_> {
         Ok(())
     }
 
-    /// Waits until every Shard's indexes and visibility generation cover all it committed and
-    /// every Segment's lists are of the installed Codebook (a retrain near the end of ingest
-    /// rebuilds them after it: ADR-0011's "work left after ingest"), calling `tick` every
-    /// `tick_interval` meanwhile.
+    /// Waits until every Shard's indexes and visibility generation cover all it committed, the
+    /// trainer installed a Codebook if the run holds a training sample (its first pass can come
+    /// after a fast host's whole run: thoth-ng-k5z2), and every Segment's lists are of the
+    /// installed Codebook (a retrain near the end of ingest rebuilds them after it: ADR-0011's
+    /// "work left after ingest"), calling `tick` every `tick_interval` meanwhile.
     fn settle(&self, tick: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
         let deadline = Instant::now() + self.c.settle_timeout;
         let mut last = Instant::now();
+        let trains = self.c.docs >= u64::from(self.engine.vector.training_sample_vectors);
         for rig in &self.rigs {
             let committed = rig.shard.committed_seq();
             let def = rig.index.definition().definition_id;
@@ -1523,16 +1525,19 @@ impl Soak<'_> {
                         })
                     })
                     .count();
+                let untrained = trains && suffix.is_none();
                 if m.segment_coverage() >= committed
                     && m.derived_checkpoints.visibility_seq >= committed
                     && stale == 0
+                    && !untrained
                 {
                     break;
                 }
                 if Instant::now() > deadline {
                     return Err(format!(
                         "indexes reached Seq {} and visibility Seq {} of {committed}, {stale} \
-                         Segments' lists not of the installed Codebook, within {:?}",
+                         Segments' lists not of the installed Codebook (none installed: \
+                         {untrained}), within {:?}",
                         m.segment_coverage(),
                         m.derived_checkpoints.visibility_seq,
                         self.c.settle_timeout
@@ -2439,10 +2444,14 @@ pub fn run(
         workers.into_iter().try_for_each(|h| h.join().unwrap())
     })?;
     let mut x = c.seed ^ 0x5EA4C4;
-    for i in 0..c.final_search_checks {
-        // Every fourth a filter check; the others check their hits.
-        s.search(i, &mut x, true)?;
-    }
+    // In the scope, so the last tick counts these clauses: after `settle`, the vector ones
+    // probe lists whatever the host's speed (thoth-ng-k5z2).
+    telemetry.in_scope(|| {
+        (0..c.final_search_checks).try_for_each(|i| {
+            // Every fourth a filter check; the others check their hits.
+            s.search(i, &mut x, true)
+        })
+    })?;
     let (recall, truth_seconds) = soak.recall_at_10()?;
     report.recall_at_10 = Some(recall);
     report.recall_truth_seconds = truth_seconds;
