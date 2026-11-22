@@ -249,8 +249,8 @@ pub fn values(name: &str, declared: VectorDecl, vector: VectorIn) -> Result<Vec<
             };
             // The engine's constructor takes 32-bit values and rounds them back to the same
             // 16-bit ones.
-            (bytes.chunks_exact(2))
-                .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+            (bytes.as_chunks::<2>().0.iter())
+                .map(|&b| half::f16::from_le_bytes(b).to_f32())
                 .collect()
         }
     };
