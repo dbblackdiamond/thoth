@@ -1,0 +1,97 @@
+{
+  "server": "http://192.168.1.124:8080",
+  "docs": 1000000,
+  "ingest": {
+    "closed": {
+      "seconds": 13.765858481,
+      "requests": 5000,
+      "documents": 500000,
+      "requests_per_s": 363.21744894451234,
+      "documents_per_s": 36321.744894451236,
+      "latency_s": {
+        "p50": 0.022329149,
+        "p90": 0.027895531,
+        "p99": 0.032671565,
+        "p999": 0.039593465,
+        "max": 0.044635853
+      },
+      "status": {
+        "200": 5000
+      },
+      "retries_429": 0,
+      "dropped": 0,
+      "transport_errors": 0,
+      "incomplete": 0
+    },
+    "open": {
+      "seconds": 250.000016947,
+      "requests": 5000,
+      "documents": 500000,
+      "requests_per_s": 19.99999864424009,
+      "documents_per_s": 1999.999864424009,
+      "latency_s": {
+        "p50": 0.015721496,
+        "p90": 0.016631378,
+        "p99": 0.018783948,
+        "p999": 0.02642708,
+        "max": 0.054197375
+      },
+      "status": {
+        "200": 5000
+      },
+      "retries_429": 0,
+      "dropped": 0,
+      "transport_errors": 0,
+      "incomplete": 0
+    }
+  },
+  "searchable_seconds": 3.6131356439999998,
+  "search": {
+    "closed": {
+      "seconds": 60.012708605,
+      "requests": 28907,
+      "documents": 0,
+      "requests_per_s": 481.68130837526627,
+      "documents_per_s": 0.0,
+      "latency_s": {
+        "p50": 0.016574918,
+        "p90": 0.021210489,
+        "p99": 0.030197156,
+        "p999": 0.038533324,
+        "max": 0.091380311
+      },
+      "status": {
+        "200": 28907
+      },
+      "retries_429": 0,
+      "dropped": 0,
+      "transport_errors": 0,
+      "incomplete": 0
+    },
+    "open": {
+      "seconds": 59.985389245,
+      "requests": 3000,
+      "documents": 0,
+      "requests_per_s": 50.01217859480775,
+      "documents_per_s": 0.0,
+      "latency_s": {
+        "p50": 0.004557534,
+        "p90": 0.005320303,
+        "p99": 0.005725727,
+        "p999": 0.005958006,
+        "max": 0.007377085
+      },
+      "status": {
+        "200": 3000
+      },
+      "retries_429": 0,
+      "dropped": 0,
+      "transport_errors": 0,
+      "incomplete": 0
+    }
+  },
+  "recall_at_10": 0.9947,
+  "recall_queries": 1000,
+  "recall_truth": "ground truth file",
+  "failures": []
+}

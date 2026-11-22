@@ -1,0 +1,55 @@
+=== 1 Shards
+ready
+00:01:48 baseline
+00:02:03 idle-empty
+00:02:34 drop
+00:02:34 bench
+bench exit 0
+00:09:06 idle-data
+stopped
+=== 2 Shards
+ready
+00:10:08 baseline
+00:10:23 idle-empty
+00:10:54 drop
+00:10:54 bench
+bench exit 0
+00:17:26 idle-data
+stopped
+=== 4 Shards
+ready
+00:18:29 baseline
+00:18:44 idle-empty
+00:19:14 drop
+00:19:15 bench
+bench exit 0
+00:25:50 idle-data
+stopped
+=== 8 Shards
+ready
+00:26:52 baseline
+00:27:07 idle-empty
+00:27:38 drop
+00:27:38 bench
+bench exit 0
+00:34:17 idle-data
+stopped
+=== 16 Shards
+ready
+00:35:19 baseline
+00:35:35 idle-empty
+00:36:06 drop
+00:36:06 bench
+bench exit 0
+00:42:52 idle-data
+stopped
+=== 32 Shards
+ready
+00:43:55 baseline
+00:44:11 idle-empty
+00:44:41 drop
+00:44:43 bench
+bench exit 0
+00:51:46 idle-data
+stopped
+SWEEP-DONE

@@ -1,0 +1,97 @@
+{
+  "server": "http://192.168.1.124:8080",
+  "docs": 1000000,
+  "ingest": {
+    "closed": {
+      "seconds": 14.494055718,
+      "requests": 5000,
+      "documents": 500000,
+      "requests_per_s": 344.9690064176142,
+      "documents_per_s": 34496.90064176142,
+      "latency_s": {
+        "p50": 0.023101267,
+        "p90": 0.031554573,
+        "p99": 0.038798928,
+        "p999": 0.048844225,
+        "max": 0.055402148
+      },
+      "status": {
+        "200": 5000
+      },
+      "retries_429": 0,
+      "dropped": 0,
+      "transport_errors": 0,
+      "incomplete": 0
+    },
+    "open": {
+      "seconds": 250.000010688,
+      "requests": 5000,
+      "documents": 500000,
+      "requests_per_s": 19.999999144960036,
+      "documents_per_s": 1999.9999144960036,
+      "latency_s": {
+        "p50": 0.016080352,
+        "p90": 0.018031666,
+        "p99": 0.087319643,
+        "p999": 0.392230714,
+        "max": 0.58068007
+      },
+      "status": {
+        "200": 5000
+      },
+      "retries_429": 0,
+      "dropped": 0,
+      "transport_errors": 0,
+      "incomplete": 0
+    }
+  },
+  "searchable_seconds": 3.404083101,
+  "search": {
+    "closed": {
+      "seconds": 60.036121032,
+      "requests": 8615,
+      "documents": 0,
+      "requests_per_s": 143.49694570387214,
+      "documents_per_s": 0.0,
+      "latency_s": {
+        "p50": 0.052630801,
+        "p90": 0.08081542,
+        "p99": 0.112194902,
+        "p999": 0.130973025,
+        "max": 0.152448052
+      },
+      "status": {
+        "200": 8615
+      },
+      "retries_429": 0,
+      "dropped": 0,
+      "transport_errors": 0,
+      "incomplete": 0
+    },
+    "open": {
+      "seconds": 59.991486735,
+      "requests": 3000,
+      "documents": 0,
+      "requests_per_s": 50.007095394249525,
+      "documents_per_s": 0.0,
+      "latency_s": {
+        "p50": 0.010380886,
+        "p90": 0.011442515,
+        "p99": 0.012094216,
+        "p999": 0.014815758,
+        "max": 0.016976597
+      },
+      "status": {
+        "200": 3000
+      },
+      "retries_429": 0,
+      "dropped": 0,
+      "transport_errors": 0,
+      "incomplete": 0
+    }
+  },
+  "recall_at_10": 0.9986,
+  "recall_queries": 1000,
+  "recall_truth": "ground truth file",
+  "failures": []
+}
