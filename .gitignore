@@ -6,3 +6,11 @@
 
 # Rust
 /target/
+
+# Benchmark and run output
+*.csv
+*.log
+*.txt
+*.map
+# proptest regression seeds are meant to be committed
+!**/proptest-regressions/**/*.txt
