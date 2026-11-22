@@ -279,15 +279,23 @@ fn run_api(args: Args, config: EngineConfig, telemetry: &Telemetry) -> Result<()
 }
 
 fn main() -> ExitCode {
+    use tracing_subscriber::{filter::Targets, prelude::*};
     let args = parse_args(std::env::args().skip(1));
     // The api workload's in-process Server logs a line per request at info: its warnings only.
     let api = matches!(&args, Ok(args) if args.workload.as_deref() == Some("api"));
-    tracing_subscriber::fmt()
-        .with_max_level(match api {
-            true => tracing::Level::WARN,
-            false => tracing::Level::INFO,
-        })
-        .with_writer(std::io::stderr)
+    let default = match api {
+        true => tracing::Level::WARN,
+        false => tracing::Level::INFO,
+    };
+    // THOTH_LOG takes `level` and `target=level` directives, e.g. `info,thoth::build_step=debug`
+    // for the derived build-step lines (thoth-ng-kyik); the default above otherwise.
+    let filter = std::env::var("THOTH_LOG")
+        .ok()
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(default));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(filter)
         .init();
     match args.and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
