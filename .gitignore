@@ -12,5 +12,11 @@
 *.log
 *.txt
 *.map
+*.tgz
+*.disk
+*.done
+*.svg
+*.gz
+*.maps
 # proptest regression seeds are meant to be committed
 !**/proptest-regressions/**/*.txt
