@@ -808,12 +808,20 @@ impl Deriver {
                 // After a build over its shares: one build on more (3uv).
                 let wide = self.widen(Work::BUILD, false);
                 let mut shares = Vec::new();
+                let pool_waiting = self.pool.waiting();
+                // Why no further thread was taken, for the `thoth::build_step` line below.
+                let mut short = match () {
+                    _ if !wide.is_empty() => "wide",
+                    _ if self.prepaid => "prepaid",
+                    _ => "core",
+                };
                 // Prepaid, one thread holds oversized records, on the step's reservation.
                 while let Some(core) = (wide.is_empty() && !self.prepaid)
                     .then(|| shared.engine.indexing.try_take())
                     .flatten()
                 {
                     let Some(share) = self.pool.try_reserve(worker_bytes) else {
+                        short = "share";
                         break;
                     };
                     shares.push((core, share));
@@ -834,11 +842,35 @@ impl Deriver {
                     ranges.push((next, self.build_end(&shared, m, next, pack.last_seq)?));
                 }
                 // Fewer Packs than shares: the spare ones go back now.
+                if shares.len() >= ranges.len() {
+                    short = "packs";
+                }
                 shares.truncate(ranges.len() - 1);
                 // Each Pack counts toward a stale definition's turn, as if built one a step.
                 self.since_refresh = self.since_refresh.saturating_add(ranges.len() as u32 - 1);
+                let (threads, fixed) = (shares.len() + 1, ranges.len());
+                let beside_refresh = self.merging.iter().filter(|g| g.refresh).count();
+                let beside_merge = self.merging.len() - beside_refresh;
+                let started = std::time::Instant::now();
                 let built = self.build(&shared, m, &ranges, shares);
                 drop(wide);
+                // One line per build step, off unless the `thoth::build_step` target is enabled
+                // at debug (thoth-bench: THOTH_LOG=info,thoth::build_step=debug); `lagging` is
+                // computed only then. Sealed Packs lagging > 1 on one thread, short of a share
+                // with two beside, is thoth-ng-kyik's case.
+                tracing::debug!(
+                    target: "thoth::build_step",
+                    shard = m.shard_id,
+                    lagging = m.packs.len() - m.packs.partition_point(|p| p.last_seq <= covered),
+                    threads,
+                    fixed,
+                    short,
+                    beside_refresh,
+                    beside_merge,
+                    pool_waiting,
+                    ms = started.elapsed().as_millis() as u64,
+                    ok = built.is_ok(),
+                );
                 built
             }
             Work::Merge(run) if self.beside => {
