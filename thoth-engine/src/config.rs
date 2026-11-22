@@ -423,8 +423,8 @@ pub struct VectorConfig {
     /// Lloyd iterations of k-means when training a Codebook (fewer once assignments settle).
     pub kmeans_iterations: u32,
     /// A filtered vector search compares the raw vectors of every match exactly when the
-    /// filter matches at most this many DocKeys, instead of probing lists: one Put read
-    /// through the block cache per match.
+    /// filter matches at most this many DocKeys, instead of probing lists: one Put's frame
+    /// read per match, on the rerank readers, cached nowhere. The count is per Shard.
     pub exact_filter_max_docs: u32,
     /// How often the Engine's trainer checks each Collection's vector definitions on its
     /// Shards: it converges their Codebook versions, then trains and installs one shared

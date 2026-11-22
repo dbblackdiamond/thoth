@@ -580,7 +580,10 @@ fn within(s: &SegmentInfo, bits: &RoaringBitmap, doc_keys: u64) -> Result<(), Ve
     Ok(())
 }
 
-/// `keys`, in DocKey order, compared exactly against their raw vectors.
+/// `keys` compared exactly against their raw vectors: each match's frame alone (its block's
+/// where the cache holds it), read on this thread and the Engine's rerank readers, cached
+/// nowhere. Through whole blocks, a filter matching one document in ten read every block of
+/// the Shard per search through the block cache, ~4 GB a search at 32 Shards (thoth-ng-ds2.74).
 fn exact_keys(
     d: &Definition,
     keys: &[DocKey],
@@ -588,10 +591,24 @@ fn exact_keys(
     exact: &mut TopK,
     vis: &mut Visibility<'_>,
 ) -> Result<(), VectorError> {
-    let view = vis.view;
-    view.read_puts(keys.iter().copied(), |key, put| {
-        vis.compare(d, key, put, q, exact)
-    })
+    let (def, q) = (d.def, q.to_vec());
+    // `None`: no pinned Pack holds the Put, so it was compacted away (dead). Skips are counted
+    // here, in the caller's metrics scope, not on the readers.
+    let read = vis.view.read_samples(keys.to_vec(), move |key, put| {
+        let put = put?;
+        let mut row = Vec::new();
+        let v = super::canonical_or_skip(&put.vectors, &def, &mut row);
+        Some(v.map(|v| v.map(|v| (Hit(def.metric.distance(&q, &v), key), put.pk))))
+    });
+    for found in read {
+        match found? {
+            None => vis.excluded += 1,
+            Some(Err(super::Skip)) => metrics::counter!(QUERY_SKIPPED).increment(1),
+            Some(Ok(None)) => {}
+            Some(Ok(Some((hit, pk)))) => vis.offer(exact, hit, Some(&pk))?,
+        }
+    }
+    Ok(())
 }
 
 fn finish(mut out: VectorHits, exact: TopK, vis: Visibility<'_>) -> VectorHits {
