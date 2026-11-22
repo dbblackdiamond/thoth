@@ -10,7 +10,7 @@
 //!   admin_bind: 127.0.0.1:8081
 //!   tenant: { name: default, id: 1 }
 //!   max_collections_per_tenant: 1
-//!   max_shards_per_collection: 16
+//!   max_shards_per_collection: 32
 //!   max_document_bytes: 16777216
 //!   management_key_file: /etc/thoth/management.keys
 //!   document_key_file: /etc/thoth/document.keys
@@ -47,7 +47,7 @@ pub struct ServerConfig {
     pub admin_bind: SocketAddr,
     pub tenant: TenantConfig,
     pub max_collections_per_tenant: u32,
-    /// 16, the most the Shard benchmark ran cleanly (design doc section 6.8): a Shard costs 5
+    /// 32, the most the Shard benchmark ran (design doc section 6.8): a Shard costs 5
     /// threads, but every search goes to every Shard.
     pub max_shards_per_collection: u32,
     /// The largest body of a single-document request.
@@ -94,7 +94,7 @@ impl Default for ServerConfig {
             admin_bind: SocketAddr::from(([127, 0, 0, 1], 8081)),
             tenant: TenantConfig::default(),
             max_collections_per_tenant: 1,
-            max_shards_per_collection: 16,
+            max_shards_per_collection: 32,
             max_document_bytes: 16 << 20,
             management_key_file: PathBuf::new(),
             document_key_file: PathBuf::new(),
@@ -202,7 +202,7 @@ mod tests {
             ("default", 1)
         );
         assert_eq!(c.server.max_collections_per_tenant, 1);
-        assert_eq!(c.server.max_shards_per_collection, 16);
+        assert_eq!(c.server.max_shards_per_collection, 32);
         assert_eq!(c.server.max_document_bytes, 16 << 20);
         assert_eq!(c.server.request_deadline, Duration::from_secs(30));
         assert_eq!(c.server.max_batch_bytes, 16 << 20);
