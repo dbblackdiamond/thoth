@@ -1,0 +1,5 @@
+# Extra soak settings for soak-profile.sh: one thread of top_k-1000 vector searches beside the
+# searchers (32,000 rerank candidates each), to measure what large reranks cost the rest under
+# mixed traffic, e.g. with and without vector.rerank_cache_fraction's bypass (thoth-ng-8x1c).
+large_search_threads: 1
+large_search_top_k: 1000

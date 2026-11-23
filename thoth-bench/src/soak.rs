@@ -67,6 +67,12 @@ pub struct SoakConfig {
     /// Delete job. 0 = never.
     pub delete_every: u64,
     pub search_top_k: usize,
+    /// Threads that only run vector searches of `large_search_top_k` beside the searchers, to
+    /// measure what large reranks cost the rest under mixed traffic (thoth-ng-8x1c). Their
+    /// latency is its own column (`large_search_p99_s`), judged by no criterion; their clause
+    /// work and cache lookups count in the engine's columns. 0 = none.
+    pub large_search_threads: usize,
+    pub large_search_top_k: usize,
     /// A search slower than this many seconds logs where its time went (`soak slow search:`
     /// lines in the log, a summary at the end; thoth-ng-o1qu.6). 0 = none.
     pub slow_search_s: f64,
@@ -175,6 +181,8 @@ impl Default for SoakConfig {
             rewrite_every: 4,
             delete_every: 50,
             search_top_k: 10,
+            large_search_threads: 0,
+            large_search_top_k: 1000,
             slow_search_s: 0.2,
             final_search_checks: 1000,
             seed: 42,
@@ -205,11 +213,12 @@ impl SoakConfig {
             ]
             .contains(&0)
             || c.search_top_k == 0
+            || c.large_search_top_k == 0
             || c.tick_interval.is_zero()
         {
             return Err(
                 "docs, batch_docs, shards, ingest_threads, vector_dims, vector_latent_dims, \
-                        vocab_size, search_top_k and tick_interval must be > 0"
+                        vocab_size, search_top_k, large_search_top_k and tick_interval must be > 0"
                     .into(),
             );
         }
@@ -962,6 +971,7 @@ struct Counters {
     resurrected: AtomicU64,
     mismatches: AtomicU64,
     searches: AtomicU64,
+    large_searches: AtomicU64,
     search_checked: AtomicU64,
     search_misses: AtomicU64,
     search_stale: AtomicU64,
@@ -1066,6 +1076,7 @@ struct Soak<'a> {
     search_lat: Window,
     /// The same per query kind, in [`SEARCH_KINDS`] order.
     kind_lat: [Window; 4],
+    large_lat: Window,
     commit_lat: Window,
     started: Instant,
 }
@@ -1248,14 +1259,7 @@ impl Soak<'_> {
                 boost: 1.0,
             }],
         };
-        let vector = |x: &mut u64| VectorQuery {
-            index: rig.index.clone(),
-            vector: match &self.real {
-                Some(r) => r.query(*x).to_vec(),
-                None => self.data.vector(x),
-            },
-            nprobe: None,
-        };
+        let vector = |x: &mut u64| self.vector_query(rig, x);
         match kind % 4 {
             0 => q.text = Some(text(x)),
             1 => q.vector = Some(vector(x)),
@@ -1295,6 +1299,47 @@ impl Soak<'_> {
             add(&self.n.search_checked, 1);
             if s & DELETED == 0 && !hits.contains(&(d, seq(s))) {
                 add(&self.n.search_misses, 1);
+            }
+        }
+        Ok(())
+    }
+
+    fn vector_query(&self, rig: &ShardRig, x: &mut u64) -> VectorQuery {
+        VectorQuery {
+            index: rig.index.clone(),
+            vector: match &self.real {
+                Some(r) => r.query(*x).to_vec(),
+                None => self.data.vector(x),
+            },
+            nprobe: None,
+        }
+    }
+
+    /// Vector searches of `large_search_top_k` until `done`, timed into `large_lat`; their hits
+    /// are not checked.
+    fn large_searcher(&self, t: usize, done: &AtomicBool) -> Result<(), String> {
+        let mut x = self.c.seed ^ (t as u64 + 1) << 16;
+        while !done.load(Ordering::Relaxed) {
+            x = splitmix(x);
+            let started = self.next_batch.load(Ordering::Relaxed).min(self.batches());
+            if started == 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            let rig = self.rig_of(x % started);
+            let q = Query {
+                top_k: self.c.large_search_top_k,
+                vector: Some(self.vector_query(rig, &mut x)),
+                ..Query::default()
+            };
+            let since = Instant::now();
+            match rig.searcher.search(&rig.shard.search_view(), &q) {
+                Ok(_) => {
+                    self.large_lat.push(t, since);
+                    add(&self.n.large_searches, 1);
+                }
+                Err(SearchError::IndexNotReady { .. }) => std::thread::yield_now(),
+                Err(e) => return Err(format!("large search {q:?}: {e}")),
             }
         }
         Ok(())
@@ -1693,6 +1738,8 @@ fn csv_header(shards: u32) -> String {
     // 1 on the ticks after ingest that `linger` adds.
     cols.push("lingering".into());
     cols.extend(CLAUSE_COLUMNS.map(String::from));
+    // `large_search_threads`' searches so far and their p99 over the tick (thoth-ng-8x1c).
+    cols.extend(["large_searches", "large_search_p99_s"].map(String::from));
     cols.join(",")
 }
 
@@ -2255,6 +2302,7 @@ pub fn run(
         get_lat: Window::new(c.get_threads),
         search_lat: Window::new(c.search_threads.max(1)),
         kind_lat: std::array::from_fn(|_| Window::new(c.search_threads.max(1))),
+        large_lat: Window::new(c.large_search_threads),
         commit_lat: Window::new(c.ingest_threads),
         started,
     };
@@ -2363,6 +2411,8 @@ pub fn run(
         row.extend(host);
         row.push(u8::from(lingering.get()).to_string());
         row.extend(clauses);
+        row.push(load(&s.n.large_searches).to_string());
+        row.push(s.large_lat.drain_p99().unwrap_or(0.0).to_string());
         if !lingering.get() {
             // The latencies stay in the report until judged: the harness's own memory.
             kept += 8 * (text.capacity() + vector.capacity() + hybrid.capacity()) as u64;
@@ -2391,6 +2441,11 @@ pub fn run(
                 // installed globally or not.
                 spawn_named(scope, format!("soak-searcher-{t}"), move || {
                     telemetry.in_scope(|| s.searcher(t, done))
+                })
+            }))
+            .chain((0..c.large_search_threads).map(|t| {
+                spawn_named(scope, format!("soak-large-{t}"), move || {
+                    telemetry.in_scope(|| s.large_searcher(t, done))
                 })
             }))
             .collect();

@@ -80,6 +80,7 @@ fn the_shipped_soak_workloads_load() {
         "soak-balanced.yaml",
         "soak-write-heavy.yaml",
         "soak-read-heavy.yaml",
+        "soak-large-searches.yaml",
     ] {
         let path = format!("{}/config/{file}", env!("CARGO_MANIFEST_DIR"));
         // soak-profile.sh's lines come first, then the workload's.
