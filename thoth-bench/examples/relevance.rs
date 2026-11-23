@@ -438,6 +438,8 @@ fn main() {
             let mut c = config.clone();
             c.vector.nprobe = nprobe.parse().unwrap();
             c.vector.rerank_factor = rerank.parse().unwrap();
+            // A sweep measures the width it names, scaled by TOP_K: `max_nprobe` does not cap it.
+            c.vector.max_nprobe = thoth_format::limits::MAX_IVF_LISTS as u32;
             let def = VectorDefinition::new(VECTOR, DIMS as u32, METRIC);
             rig.index = VectorIndex::open(&rig.shard, def, &c).unwrap();
             params(size, segments, lists, &c);

@@ -244,7 +244,8 @@ struct Plan {
 /// The `k` nearest live Revisions to `query` in the Segments of `view`, among the matches of
 /// `filter` (one bitmap of ordinals per Segment of the view's manifest, in its order) if
 /// given. Hybrid callers pass the same view to every retrieval they fuse. `nprobe` overrides
-/// the probe width [`scaled_nprobe`] derives from `vector.nprobe` and `k` (thoth-ng-iji2).
+/// the probe width [`scaled_nprobe`] derives from `vector.nprobe` and `k`; both are bounded by
+/// `vector.max_nprobe` (thoth-ng-iji2).
 pub(super) fn search(
     d: &Arc<Definition>,
     view: &SearchView,
@@ -294,8 +295,9 @@ pub(super) fn search(
         return Ok(out);
     }
     let v = &d.config.vector;
-    // Each Codebook caps it at its list count; a filter widens it from there. At least one list.
-    let base = nprobe.unwrap_or_else(|| scaled_nprobe(v.nprobe, k)).max(1);
+    // `vector.max_nprobe` bounds it, scaled or given, and each Codebook at its list count; a
+    // filter widens it from there. At least one list.
+    let base = (nprobe.unwrap_or_else(|| scaled_nprobe(v.nprobe, k))).clamp(1, v.max_nprobe.max(1));
     let (threads, dims) = (view.readers().threads() + 1, d.def.dims as usize);
     // A heap takes each document once: it never outgrows the Segments' Puts.
     let docs: usize = m
@@ -1277,8 +1279,8 @@ fn offer_nearest(
 /// The probe width at `k`: `nprobe` (`vector.nprobe`, tuned at top_k 10) up to `k` 10,
 /// doubling per decade of `k` above, so 2x at 100 and 4x at 1,000 (thoth-ng-iji2: at 10M on
 /// 2,048 lists, neighbour recall@1000 at nprobe 128 / 256 / 512 was 0.946 / 0.972 / 0.987, at a
-/// cost that grows less with nprobe the larger `k`, the rerank dominating). Uncapped: each
-/// Codebook caps it at its list count.
+/// cost that grows less with nprobe the larger `k`, the rerank dominating). Uncapped here: the
+/// caller bounds it by `vector.max_nprobe`, each Codebook at its list count.
 fn scaled_nprobe(nprobe: u32, k: usize) -> u32 {
     if k <= 10 {
         return nprobe;
