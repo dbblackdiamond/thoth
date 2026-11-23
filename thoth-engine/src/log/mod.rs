@@ -45,6 +45,7 @@ pub use compaction::{CompactionOutcome, CompactionReport};
 pub use engine::{Engine, Memtables, MEMTABLE_ENTRY_BYTES};
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;
+pub(crate) use read::FieldRead;
 pub use read::Revision;
 pub use view::SearchView;
 
