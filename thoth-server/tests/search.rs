@@ -189,14 +189,42 @@ fn several_shards_answer_as_one_and_pages_join_into_the_whole_ranking() {
                 );
             }
         }
-        // A filter alone takes an equal share of each Shard.
-        let en = search(&router, "many", &json!({ "filter": filter, "top_k": 9 })).await;
-        let mut of_shard = [0; 3];
-        for hit in en["hits"].as_array().unwrap() {
-            assert_eq!(hit["fields"]["lang"], "en");
-            of_shard[hit["shard"].as_u64().unwrap() as usize - 1] += 1;
+        // A filter alone takes an equal share of each Shard, one from each in turn, as far as
+        // each has matches: how many each holds depends on the routing (BLAKE3 of the
+        // Collection id, new each run), so the shares are judged against what each holds.
+        let shares = |top_k: usize| {
+            let request = json!({ "filter": filter, "top_k": top_k });
+            let router = router.clone();
+            async move {
+                let mut of_shard = [0usize; 3];
+                for hit in search(&router, "many", &request).await["hits"]
+                    .as_array()
+                    .unwrap()
+                {
+                    assert_eq!(hit["fields"]["lang"], "en");
+                    of_shard[hit["shard"].as_u64().unwrap() as usize - 1] += 1;
+                }
+                of_shard
+            }
+        };
+        let held = shares(1000).await;
+        assert_eq!(
+            held.iter().sum::<usize>(),
+            DOCUMENTS as usize / 2,
+            "every match, {held:?}"
+        );
+        let (mut want, mut taken) = ([0usize; 3], 0);
+        'deal: loop {
+            for s in 0..3 {
+                if taken == 9 {
+                    break 'deal;
+                }
+                if want[s] < held[s] {
+                    (want[s], taken) = (want[s] + 1, taken + 1);
+                }
+            }
         }
-        assert_eq!(of_shard, [3, 3, 3]);
+        assert_eq!(shares(9).await, want, "held {held:?}");
 
         // A token sent with other parameters, or not issued at all, is refused.
         let first = json!({ "text": text, "top_k": 25, "page_size": 5 });
