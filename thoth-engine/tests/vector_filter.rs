@@ -1053,7 +1053,8 @@ fn clause_lists_fused_with_rrf_are_the_search_results() {
 }
 
 /// thoth-ng-iji2: the probe width doubles per decade of the clause's window above 10, a hybrid
-/// clause's included; a query's own `nprobe` is used as given, capped at the Codebook's lists.
+/// clause's included; a query's own `nprobe` is used as given, capped at the Codebook's lists;
+/// `vector.max_nprobe` bounds both.
 #[test]
 fn the_probe_widens_with_top_k_and_a_query_may_set_its_own() {
     use thoth_engine::search::metric_names::VECTOR_LISTS_PROBED;
@@ -1089,6 +1090,22 @@ fn the_probe_widens_with_top_k_and_a_query_may_set_its_own() {
     let hits = f.search(&with(10, Some(8)));
     assert_eq!(hits.hits.len(), 10);
     assert!(!hits.incomplete);
+
+    let mut capped = config(2, 4, 2);
+    capped.vector.max_nprobe = 3;
+    let f = Fixture::new(capped, Metric::L2, &[]);
+    let view = f.shard.search_view();
+    let segments = view.manifest().segments.len() as u64;
+    let probed = |k: usize, nprobe: Option<u32>| {
+        let mut q = f.query(&PROBE, None, k);
+        q.vector.as_mut().unwrap().nprobe = nprobe;
+        let t = Telemetry::new();
+        t.in_scope(|| f.searcher.search(&view, &q).unwrap());
+        t.snapshot().counter(VECTOR_LISTS_PROBED, &[]).unwrap_or(0) / segments
+    };
+    assert_eq!(probed(10, None), 2);
+    assert_eq!(probed(100, None), 3, "the scaled 4 is capped at max_nprobe");
+    assert_eq!(probed(10, Some(6)), 3, "and so is a query's own");
 }
 
 /// thoth-ng-o1qu: each clause run counts its wall and CPU time and its work, on the searching
