@@ -810,9 +810,9 @@ components:
               minimum: 1
               description: >
                 IVF lists each Shard probes, used as given; at most
-                `vector.max_request_nprobe` (2,048 by default) and the Shard's list count.
+                `vector.max_nprobe` (512 by default) and the Shard's list count.
                 Without it: `vector.nprobe` (128 by default) at `top_k` up to 10, twice as
-                many per decade of `top_k` above.
+                many per decade of `top_k` above, up to `vector.max_nprobe`.
         filter:
           $ref: '#/components/schemas/Filter'
         top_k:

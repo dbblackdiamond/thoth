@@ -74,7 +74,7 @@ fn one() -> f64 {
 pub struct VectorClauseIn {
     pub field: String,
     pub values: VectorIn,
-    /// Lists probed, 1 to `vector.max_request_nprobe`, in place of the engine's width for
+    /// Lists probed, 1 to `vector.max_nprobe`, in place of the engine's width for
     /// `top_k`. Left out of the fingerprint when absent, so a token issued before it existed
     /// holds.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -299,7 +299,7 @@ impl Coordinator {
         if request.page_size == Some(0) {
             return refuse("`page_size` is at least 1".into());
         }
-        let max_nprobe = self.engine_config.vector.max_request_nprobe;
+        let max_nprobe = self.engine_config.vector.max_nprobe;
         if let Some(n) = request.vector.as_ref().and_then(|v| v.nprobe) {
             if !(1..=max_nprobe).contains(&n) {
                 return refuse(format!("`vector.nprobe` is 1 to {max_nprobe}, not {n}"));
