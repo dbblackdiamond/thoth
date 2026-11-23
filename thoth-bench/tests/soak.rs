@@ -215,9 +215,15 @@ fn a_soak_on_one_shard_reads_and_searches_exactly_what_was_written() {
     if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(busy("text_clause_cpu_ms") && busy("vector_clause_cpu_ms"));
     }
-    // The clause columns are last, after `lingering`, and every one is in the header.
+    // The clause columns follow `lingering`, then the large searches' two, and every one is in
+    // the header.
     let lingering = header.iter().position(|h| *h == "lingering").unwrap();
-    assert_eq!(header.len(), lingering + 17, "{header:?}");
+    assert_eq!(header.len(), lingering + 19, "{header:?}");
+    assert_eq!(
+        header[lingering + 17..],
+        ["large_searches", "large_search_p99_s"]
+    );
+    assert_eq!(at(last, "large_searches"), "0", "off by default");
     // Rerank bytes stay 0 where every frame is a block cache hit (this small run on Linux).
     for col in [
         "text_blocks_skipped_per_clause",
@@ -278,6 +284,26 @@ fn a_lingering_soak_searches_on_after_ingest_until_the_builds_go_quiet_unjudged(
     assert!(at(last, "elapsed_s") - at(linger[0], "elapsed_s") < 15.0);
     // The criteria judge the other ticks only: the gate stays comparable with a run without.
     assert_eq!(report.samples.len(), rows.len() - 1 - linger.len());
+}
+
+/// thoth-ng-8x1c: `large_search_threads` run vector searches of `large_search_top_k` beside the
+/// searchers, counted and timed in their own columns; the run still reads and searches exactly
+/// what was written.
+#[test]
+fn a_soak_with_large_searches_runs_them_beside_the_searchers() {
+    let (report, csv) = soak_with(1, "large_search_threads: 1\nlarge_search_top_k: 100\n");
+    check(&report);
+    let mut lines = csv.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let rows: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+    let at = |row: &Vec<&str>, name: &str| -> f64 {
+        row[header.iter().position(|h| *h == name).unwrap()]
+            .parse()
+            .unwrap()
+    };
+    assert!(at(rows.last().unwrap(), "large_searches") > 0.0);
+    assert!(rows.iter().any(|r| at(r, "large_search_p99_s") > 0.0));
+    assert!(SoakConfig::from_yaml("large_search_top_k: 0\n").is_err());
 }
 
 #[test]
