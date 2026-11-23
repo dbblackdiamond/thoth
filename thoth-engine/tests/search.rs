@@ -2427,7 +2427,7 @@ fn read_rows_returns_each_candidates_rows_of_a_field_exactly() {
     let view = shard.search_view();
     for field in [TOKENS, DENSE] {
         let mut got: Vec<(DocKey, Option<InlineVector>)> = view
-            .read_rows(keys.clone(), field, |key, rows| (key, rows))
+            .read_rows(keys.clone(), field, 0, |key, rows| (key, rows))
             .into_iter()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -2440,7 +2440,7 @@ fn read_rows_returns_each_candidates_rows_of_a_field_exactly() {
         want.sort_by_key(|(k, _)| *k);
         assert_eq!(got, want, "field {field}");
     }
-    let four = view.read_rows(vec![key("four")], TOKENS, |_, rows| rows);
+    let four = view.read_rows(vec![key("four")], TOKENS, 0, |_, rows| rows);
     let four = four.into_iter().next().unwrap().unwrap().unwrap();
     assert_eq!((four.rows(), four.dims()), (4, 3));
     let (mut got, mut want) = (Vec::new(), Vec::new());
@@ -2554,7 +2554,7 @@ fn read_rows_reads_and_checks_a_long_frame_only_as_far_as_its_field() {
     std::fs::write(&pack, bytes).unwrap();
     let view = shard.search_view();
     let rows = |i: usize, field| {
-        let read = view.read_rows(vec![keys[i]], field, |_, v| v.map(|v| v.rows()));
+        let read = view.read_rows(vec![keys[i]], field, 0, |_, v| v.map(|v| v.rows()));
         read.into_iter().next().unwrap()
     };
     // The single vector of a ~16.5 KB frame: its first 4 KiB, besides the Pack's directory
