@@ -76,6 +76,9 @@ pub mod metric_names {
     /// load included, summed over the threads that worked for them (counter;
     /// [`super::SearchTimings::exclusion_runs`]).
     pub const EXCLUSION_RUN_MICROS: &str = "thoth_search_exclusion_run_micros_total";
+    /// Candidates a MaxSim rescore dropped as malformed: rows or dims its definition would
+    /// refuse, a value that is not finite, or only zero rows under cosine (counter).
+    pub const RESCORE_SKIPPED: &str = "thoth_search_rescore_skipped_total";
 }
 pub use thoth_format::Number;
 
@@ -257,11 +260,22 @@ pub struct Query {
 pub enum Rescore {
     /// Exact late interaction (ColBERT's MaxSim) of the query's token rows against each
     /// candidate's rows of a multi-vector field, read through rerank's frame reads
-    /// ([`SearchView::read_rows`]). `Unsupported` until thoth-ng-nre.7.
+    /// ([`SearchView::read_rows`]) on the rerank readers (thoth-ng-nre.7).
+    ///
+    /// A candidate scores the sum over the query rows of each one's best similarity among
+    /// its rows, by the definition's metric, higher better: the largest inner product for
+    /// `InnerProduct`; the largest cosine for `Cosine` (ColBERT's normalized vectors: their
+    /// dot product); the nearest row for `L2`, scoring minus its squared distance. A
+    /// candidate without the field's rows is dropped, as it has no such score (one
+    /// [`ScoreKind`] per search): a Put without the field, one of rows or dims the definition
+    /// would refuse, or with a value that is not finite (counted,
+    /// [`metric_names::RESCORE_SKIPPED`]). A zero row matches nothing under `Cosine` (it has no
+    /// direction); a document of zero rows only is skipped. So fewer than `top_k` may return.
     MaxSim {
         /// A live `IndexKind::MultiVector` definition of the pinned schema.
         definition: IndexDefinition,
-        /// Rows of the definition's dims, row-major: 1..=`MAX_VECTOR_ROWS` rows, finite.
+        /// Rows of the definition's dims, row-major: 1..=`MAX_VECTOR_ROWS` rows, finite, none
+        /// zero under `Cosine`.
         query_vectors: Vec<f32>,
         /// Fused candidates it scores: at least `top_k`, at most `text_index.max_top_k`.
         window: usize,
@@ -406,6 +420,9 @@ pub enum ScoreKind {
     Bm25,
     /// A vector clause, alone or with text: reciprocal rank fusion (H1).
     Rrf,
+    /// A MaxSim rescore of the fused window ([`Rescore::MaxSim`]): estimated, as its
+    /// candidates came from approximate clauses (ADR-0013).
+    MaxSim,
 }
 
 /// What a result covers: the Segments of `manifest_id` index Seqs through `indexed_seq`, while

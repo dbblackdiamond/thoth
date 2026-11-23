@@ -2297,13 +2297,15 @@ fn a_query_without_rescore_returns_the_hits_and_scores_it_did_before_the_rescore
 }
 
 #[test]
-fn a_maxsim_rescore_is_checked_against_its_multi_vector_definition_then_unsupported() {
+fn a_maxsim_rescore_is_checked_against_its_multi_vector_definition() {
     use thoth_engine::search::Rescore;
     use thoth_format::Metric;
     const TOKENS: u16 = 102;
     let (h, shard, s, queries) = query_shapes();
     let tokens = IndexDefinition::multi_vector(TOKENS, 4, Metric::InnerProduct, 8);
+    let cosine = IndexDefinition::multi_vector(TOKENS + 1, 4, Metric::Cosine, 8);
     shard.add_index(tokens.clone()).unwrap();
+    shard.add_index(cosine.clone()).unwrap();
     let max = h.config.text_index.max_top_k as usize;
     let maxsim = |definition: &IndexDefinition, rows: usize, window: usize| Rescore::MaxSim {
         definition: definition.clone(),
@@ -2316,14 +2318,15 @@ fn a_maxsim_rescore_is_checked_against_its_multi_vector_definition_then_unsuppor
     };
     let view = shard.search_view();
     let unregistered = IndexDefinition::multi_vector(TOKENS, 4, Metric::L2, 8);
-    let of = |query_vectors: Vec<f32>| Rescore::MaxSim {
-        definition: tokens.clone(),
+    let of = |definition: &IndexDefinition, query_vectors: Vec<f32>| Rescore::MaxSim {
+        definition: definition.clone(),
         query_vectors,
         window: 6,
     };
-    let (ragged, nan) = (
-        of(vec![0.5; 6]),
-        of([[0.5; 4], [0.0, f32::NAN, 0.0, 0.0]].concat()),
+    let (ragged, nan, zero) = (
+        of(&tokens, vec![0.5; 6]),
+        of(&tokens, [[0.5; 4], [0.0, f32::NAN, 0.0, 0.0]].concat()),
+        of(&cosine, [[0.5; 4], [0.0; 4]].concat()),
     );
     for q in &queries {
         for (what, r) in [
@@ -2335,6 +2338,7 @@ fn a_maxsim_rescore_is_checked_against_its_multi_vector_definition_then_unsuppor
             ("past MAX_VECTOR_ROWS", maxsim(&tokens, 513, 6)),
             ("rows of other dims", ragged.clone()),
             ("a NaN", nan.clone()),
+            ("a zero row under cosine", zero.clone()),
             ("a window below top_k", maxsim(&tokens, 2, 5)),
             ("a window past max_top_k", maxsim(&tokens, 2, max + 1)),
         ] {
@@ -2355,18 +2359,21 @@ fn a_maxsim_rescore_is_checked_against_its_multi_vector_definition_then_unsuppor
             ),
             "{got:?}"
         );
+        // No document carries the field: every candidate is dropped (thoth-ng-nre.7).
         for r in [maxsim(&tokens, 1, 6), maxsim(&tokens, 512, max)] {
-            let got = s.search(&view, &with(q, r));
-            assert!(matches!(got, Err(SearchError::Unsupported(_))), "{got:?}");
+            let got = s.search(&view, &with(q, r)).unwrap();
+            assert!(got.hits.is_empty(), "{got:?}");
         }
     }
-    // Asked for nothing, it is still checked, then refused.
+    // Asked for nothing, it is still checked.
     let none = Query {
         top_k: 0,
         ..queries[0].clone()
     };
+    let got = s.search(&view, &with(&none, maxsim(&tokens, 0, 0)));
+    assert!(matches!(got, Err(SearchError::InvalidQuery(_))), "{got:?}");
     let got = s.search(&view, &with(&none, maxsim(&tokens, 1, 0)));
-    assert!(matches!(got, Err(SearchError::Unsupported(_))), "{got:?}");
+    assert!(got.unwrap().hits.is_empty());
 }
 
 #[test]
@@ -2439,7 +2446,6 @@ fn read_rows_returns_each_candidates_rows_of_a_field_exactly() {
     rows(2, 4).widen_row_into(3, &mut want);
     assert_eq!(got, want);
 }
-
 /// The real filesystem, counting the bytes read through the files it opens.
 struct CountingFs(Arc<AtomicU64>);
 struct CountedFile(Box<dyn FsFile>, Arc<AtomicU64>);
@@ -2582,6 +2588,437 @@ fn read_rows_reads_and_checks_a_long_frame_only_as_far_as_its_field() {
     for (pk, damaged) in pks.iter().zip([true, true, false]) {
         let got = shard.get(pk.as_bytes());
         assert_eq!(got.is_err(), damaged, "{pk}: {got:?}");
+    }
+}
+
+/// A uniform value in [-1, 1) from an xorshift state.
+fn uniform(x: &mut u64) -> f32 {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    (*x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+}
+
+/// Brute-force MaxSim in f64 of query rows `q` against `doc`'s stored (f16-rounded) rows:
+/// per query row the best similarity (dot; cosine; minus squared L2), summed. Rows with no
+/// direction are left out under cosine; `None` if none is left.
+fn maxsim_reference(
+    metric: thoth_format::Metric,
+    q: &[f32],
+    doc: &thoth_format::InlineVector,
+) -> Option<f64> {
+    use thoth_format::Metric;
+    let rows: Vec<Vec<f64>> = (0..doc.rows())
+        .map(|i| {
+            let mut r = Vec::new();
+            doc.widen_row_into(i, &mut r);
+            r.into_iter().map(f64::from).collect()
+        })
+        .collect();
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let mut total = 0.0;
+    for q in q.chunks(doc.dims()) {
+        let q: Vec<f64> = q.iter().copied().map(f64::from).collect();
+        let sims = rows.iter().filter_map(|r| match metric {
+            Metric::InnerProduct => Some(dot(&q, r)),
+            Metric::Cosine => {
+                let norm = dot(r, r).sqrt() * dot(&q, &q).sqrt();
+                (norm > 0.0).then(|| dot(&q, r) / norm)
+            }
+            Metric::L2 => Some(-q.iter().zip(r).map(|(x, y)| (x - y).powi(2)).sum::<f64>()),
+        });
+        total += sims.reduce(f64::max)?;
+    }
+    Some(total)
+}
+
+/// MaxSim over each window of fused candidates (filter alone and a text clause) equals a
+/// brute-force MaxSim of the same candidates' stored rows, for each metric, query row count,
+/// window and top_k; candidates without the field are dropped, and documents deleted or
+/// superseded after ingest never come back (thoth-ng-nre.7).
+#[test]
+fn maxsim_rescores_the_window_as_a_brute_force_reference_does() {
+    use std::collections::{BTreeMap, HashMap};
+    use thoth_engine::search::{Rescore, ScoreKind};
+    use thoth_format::{InlineVector, Metric};
+    const DIMS: u32 = 8;
+    const MAX_ROWS: u32 = 6;
+    let fields = [
+        (102, Metric::InnerProduct),
+        (103, Metric::Cosine),
+        (104, Metric::L2),
+    ];
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let defs: Vec<_> = fields
+        .iter()
+        .map(|&(f, m)| IndexDefinition::multi_vector(f, DIMS, m, MAX_ROWS))
+        .collect();
+    for d in &defs {
+        shard.add_index(d.clone()).unwrap();
+    }
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    // Every 7th document has no token fields; the others 1..=MAX_ROWS rows of each.
+    let doc = |i: u32, x: &mut u64| {
+        let rows = 1 + (i + (*x % 3) as u32) % MAX_ROWS;
+        let vectors: Vec<InlineVector> = match i % 7 {
+            0 => vec![],
+            _ => fields
+                .iter()
+                .map(|&(f, _)| {
+                    let values = (0..rows * DIMS).map(|_| uniform(x)).collect();
+                    InlineVector::f32_rows(f, rows, DIMS, values)
+                })
+                .collect(),
+        };
+        let text = format!(
+            "{} {}",
+            WORDS[i as usize % WORDS.len()],
+            WORDS[(i as usize * 5 + 3) % WORDS.len()]
+        );
+        (vectors, text)
+    };
+    let put = |pk: &str, vectors: Vec<InlineVector>, text: &str| {
+        RecordBody::Put(Put {
+            pk: pk.into(),
+            vectors,
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: encode_payload(&[(BODY, Value::Text(text.into()))]),
+        })
+    };
+    let mut model: BTreeMap<String, Vec<InlineVector>> = BTreeMap::new();
+    for seg in 0..2u32 {
+        let batch = (seg * 60..seg * 60 + 60)
+            .map(|i| {
+                let (v, text) = doc(i, &mut x);
+                let pk = format!("pk-{i}");
+                model.insert(pk.clone(), v.clone());
+                put(&pk, v, &text)
+            })
+            .collect();
+        append(&shard, &format!("op-{seg}"), batch).unwrap();
+        seal_now(&h, &shard);
+    }
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    // Deletes and upserts between ingest and search: their old Revisions are dead.
+    let key = |pk: &str| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key;
+    let mut dead = Vec::new();
+    let mut changes = Vec::new();
+    for i in (1..120).step_by(9) {
+        let pk = format!("pk-{i}");
+        dead.push(key(&pk));
+        if i % 2 == 0 {
+            model.remove(&pk);
+            changes.push(delete(&pk));
+        } else {
+            let (v, text) = doc(i + 1000, &mut x);
+            model.insert(pk.clone(), v.clone());
+            changes.push(put(&pk, v, &text));
+        }
+    }
+    append(&shard, "changes", changes).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    let by_key: HashMap<DocKey, &Vec<InlineVector>> =
+        model.iter().map(|(pk, v)| (key(pk), v)).collect();
+    let view = shard.search_view();
+    let bases = [
+        Query::default(),
+        Query {
+            text: Some(text_query("fox dogs quick lazy", &[(BODY, 1.0)])),
+            ..Default::default()
+        },
+    ];
+    let mut checked = 0;
+    for (d, &(field, metric)) in defs.iter().zip(&fields) {
+        for rows in [1usize, 3, 32] {
+            let q: Vec<f32> = (0..rows * DIMS as usize).map(|_| uniform(&mut x)).collect();
+            for base in &bases {
+                for (top_k, window) in [(1, 1), (5, 20), (10, 100), (10, 10_000)] {
+                    let candidates = s
+                        .search(
+                            &view,
+                            &Query {
+                                top_k: window,
+                                ..base.clone()
+                            },
+                        )
+                        .unwrap()
+                        .hits;
+                    let mut want: Vec<(DocKey, f64)> = candidates
+                        .iter()
+                        .filter_map(|c| {
+                            let v = by_key[&c.doc_key].iter().find(|v| v.field_id == field)?;
+                            Some((c.doc_key, maxsim_reference(metric, &q, v)?))
+                        })
+                        .collect();
+                    want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    want.truncate(top_k);
+                    let query = Query {
+                        top_k,
+                        rescore: Some(Rescore::MaxSim {
+                            definition: d.clone(),
+                            query_vectors: q.clone(),
+                            window,
+                        }),
+                        ..base.clone()
+                    };
+                    let got = s.search(&view, &query).unwrap().hits;
+                    let what = format!("{metric:?} {rows} rows, top {top_k} of {window}");
+                    assert_eq!(
+                        got.iter().map(|h| h.doc_key).collect::<Vec<_>>(),
+                        want.iter().map(|w| w.0).collect::<Vec<_>>(),
+                        "{what}"
+                    );
+                    for (h, (_, score)) in got.iter().zip(&want) {
+                        assert_eq!(h.kind, ScoreKind::MaxSim);
+                        let tolerance = 1e-5 * (rows as f64) * score.abs().max(1.0);
+                        assert!(
+                            (h.score - score).abs() <= tolerance,
+                            "{what}: {h:?} {score}"
+                        );
+                        assert!(!dead.contains(&h.doc_key), "{what}: {h:?} is dead");
+                    }
+                    checked += got.len();
+                }
+            }
+        }
+    }
+    assert!(checked > 400, "{checked} hits checked");
+}
+
+/// Candidates without the field's rows are dropped: no field (not counted), or rows the
+/// definition refuses, ingested before it was registered, or only zero rows under cosine
+/// (counted, in the searching thread's scope). A zero row among others matches nothing.
+#[test]
+fn maxsim_drops_candidates_without_rows_it_can_score_and_counts_the_malformed() {
+    use thoth_engine::search::metric_names::RESCORE_SKIPPED;
+    use thoth_engine::search::Rescore;
+    use thoth_format::{InlineVector, Metric};
+    const TOKENS: u16 = 102;
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    let rows = |n: u32, dims: u32, value: f32| {
+        let values = (0..n * dims).map(|i| value * (1 + i % 3) as f32).collect();
+        InlineVector::f32_rows(TOKENS, n, dims, values)
+    };
+    let zero_then = {
+        let mut v = vec![0.0; 4];
+        v.extend([1.0, 0.5, 0.25, 0.0]);
+        InlineVector::f32_rows(TOKENS, 2, 4, v)
+    };
+    let docs: Vec<(&str, Vec<InlineVector>)> = vec![
+        ("ok", vec![rows(2, 4, 0.5)]),
+        ("zero then one", vec![zero_then.clone()]),
+        ("zeros", vec![rows(2, 4, 0.0)]),
+        ("too many", vec![rows(4, 4, 0.5)]),
+        ("other dims", vec![rows(2, 3, 0.5)]),
+        ("absent", vec![]),
+    ];
+    let batch = docs
+        .iter()
+        .map(|(pk, v)| {
+            RecordBody::Put(Put {
+                pk: (*pk).into(),
+                vectors: v.clone(),
+                payload_encoding: PayloadEncoding::Cbor,
+                payload: encode_payload(&[]),
+            })
+        })
+        .collect();
+    append(&shard, "a", batch).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    let tokens = IndexDefinition::multi_vector(TOKENS, 4, Metric::Cosine, 3);
+    shard.add_index(tokens.clone()).unwrap();
+    let q = vec![1.0, 0.5, 0.25, 0.0];
+    let query = Query {
+        top_k: 10,
+        rescore: Some(Rescore::MaxSim {
+            definition: tokens,
+            query_vectors: q.clone(),
+            window: 10,
+        }),
+        ..Default::default()
+    };
+    let telemetry = Telemetry::new();
+    let got = telemetry
+        .in_scope(|| s.search(&shard.search_view(), &query))
+        .unwrap();
+    let key = |pk: &str| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key;
+    let reference = |v: &InlineVector| maxsim_reference(Metric::Cosine, &q, v).unwrap();
+    let mut want = vec![
+        (key("ok"), reference(&rows(2, 4, 0.5))),
+        (key("zero then one"), reference(&zero_then)),
+    ];
+    want.sort_by(|a, b| b.1.total_cmp(&a.1));
+    assert_eq!(
+        got.hits.iter().map(|h| h.doc_key).collect::<Vec<_>>(),
+        want.iter().map(|w| w.0).collect::<Vec<_>>()
+    );
+    for (h, (_, score)) in got.hits.iter().zip(&want) {
+        assert!((h.score - score).abs() < 1e-5, "{h:?} {score}");
+    }
+    assert!((got.hits[0].score - 1.0).abs() < 1e-5, "the same direction");
+    let skipped = telemetry.snapshot().counter(RESCORE_SKIPPED, &[]);
+    assert_eq!(skipped, Some(3), "zeros, too many, other dims");
+}
+
+/// A rescore holds its candidates, scores and rows from `memory.query_bytes` while it runs
+/// and releases them after; a pool with no room charges nothing and answers alike (P6).
+#[test]
+fn a_maxsim_rescore_holds_its_window_from_the_query_pool() {
+    use thoth_engine::search::Rescore;
+    use thoth_engine::telemetry::{QUERY_HOLDS, QUERY_KIND_BYTES, QUERY_KIND_PEAK};
+    use thoth_format::{InlineVector, Metric};
+    const TOKENS: u16 = 102;
+    let mut answers = Vec::new();
+    for budget in [64 << 20, 64] {
+        let mut c = search_config(64);
+        c.memory.query_bytes = budget;
+        let h = harness_with(c);
+        let telemetry = Telemetry::new();
+        let shard = telemetry.in_scope(|| h.open_real());
+        let s = searcher(&h, &shard);
+        let tokens = IndexDefinition::multi_vector(TOKENS, 16, Metric::InnerProduct, 8);
+        shard.add_index(tokens.clone()).unwrap();
+        let mut x = 7u64;
+        let docs = (0..200)
+            .map(|i| {
+                let values = (0..8 * 16).map(|_| uniform(&mut x)).collect();
+                RecordBody::Put(Put {
+                    pk: format!("pk-{i}").into(),
+                    vectors: vec![InlineVector::f32_rows(TOKENS, 8, 16, values)],
+                    payload_encoding: PayloadEncoding::Cbor,
+                    payload: encode_payload(&[]),
+                })
+            })
+            .collect();
+        append(&shard, "a", docs).unwrap();
+        seal_now(&h, &shard);
+        derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+        let q: Vec<f32> = (0..32 * 16).map(|_| uniform(&mut x)).collect();
+        let query = Query {
+            top_k: 10,
+            rescore: Some(Rescore::MaxSim {
+                definition: tokens,
+                query_vectors: q.clone(),
+                window: 200,
+            }),
+            ..Default::default()
+        };
+        let hits = telemetry
+            .in_scope(|| s.search(&shard.search_view(), &query))
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 10);
+        let snap = telemetry.snapshot();
+        let kind = [("kind", "rescore")];
+        assert_eq!(snap.gauge(QUERY_KIND_BYTES, &kind), Some(0.0), "released");
+        assert_eq!(snap.counter(QUERY_HOLDS, &kind), Some(1));
+        let peak = snap.gauge(QUERY_KIND_PEAK, &kind).unwrap() as u64;
+        let least = (q.len() * 4 + 200 * size_of::<DocKey>() + 8 * 16 * 2) as u64;
+        match budget > 64 {
+            true => assert!(peak >= least, "{peak} held, under {least}"),
+            false => assert_eq!(peak, 0, "charged past the pool"),
+        }
+        answers.push(hits);
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
+/// MaxSim rescore latency (thoth-ng-nre.7): windows of 100 and 1,000 candidates of
+/// `BENCH_ROWS` (57) token rows × `BENCH_DIMS` (128) each, `BENCH_QUERY_ROWS` (32) query rows,
+/// warm (every frame in the block cache), at 1 rerank reader and at `BENCH_READERS` (0: the
+/// Engine's default). `cargo test --release -p thoth-engine --test search -- --ignored
+/// --nocapture maxsim_rescore_bench`. Each row is the median of `BENCH_ROUNDS` (21) searches
+/// of the filter-alone window, without and with the rescore; their difference is the rescore.
+#[test]
+#[ignore]
+fn maxsim_rescore_bench() {
+    use thoth_engine::search::Rescore;
+    use thoth_format::{InlineVector, Metric};
+    const TOKENS: u16 = 102;
+    let env = |k: &str, default: usize| std::env::var(k).map_or(default, |v| v.parse().unwrap());
+    let (rows, dims, query_rows, rounds) = (
+        env("BENCH_ROWS", 57),
+        env("BENCH_DIMS", 128),
+        env("BENCH_QUERY_ROWS", 32),
+        env("BENCH_ROUNDS", 21),
+    );
+    for readers in [1, env("BENCH_READERS", 0) as u32] {
+        let mut c = small_config();
+        c.cpu.rerank_readers = readers;
+        c.log.seal_size_bytes = 1 << 30;
+        c.validate().unwrap();
+        let readers = c.cpu.rerank_readers();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        let s = searcher(&h, &shard);
+        let mut x = 11u64;
+        for batch in 0..5 {
+            let docs = (batch * 200..batch * 200 + 200)
+                .map(|i| {
+                    let values = (0..rows * dims).map(|_| uniform(&mut x)).collect();
+                    RecordBody::Put(Put {
+                        pk: format!("pk-{i}").into(),
+                        vectors: vec![InlineVector::f32_rows(
+                            TOKENS,
+                            rows as u32,
+                            dims as u32,
+                            values,
+                        )],
+                        payload_encoding: PayloadEncoding::Cbor,
+                        payload: encode_payload(&[]),
+                    })
+                })
+                .collect();
+            append(&shard, &format!("op-{batch}"), docs).unwrap();
+        }
+        seal_now(&h, &shard);
+        derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+        let q: Vec<f32> = (0..query_rows * dims).map(|_| uniform(&mut x)).collect();
+        for metric in [Metric::InnerProduct, Metric::Cosine] {
+            let tokens = IndexDefinition::multi_vector(TOKENS, dims as u32, metric, rows as u32);
+            shard.add_index(tokens.clone()).unwrap();
+            let view = shard.search_view();
+            for window in [100, 1000] {
+                let base = Query {
+                    top_k: window,
+                    ..Default::default()
+                };
+                let rescored = Query {
+                    top_k: 10,
+                    rescore: Some(Rescore::MaxSim {
+                        definition: tokens.clone(),
+                        query_vectors: q.clone(),
+                        window,
+                    }),
+                    ..Default::default()
+                };
+                let median = |q: &Query| {
+                    s.search(&view, q).unwrap();
+                    let mut ms: Vec<f64> = (0..rounds)
+                        .map(|_| {
+                            let t = std::time::Instant::now();
+                            assert!(!s.search(&view, q).unwrap().hits.is_empty());
+                            t.elapsed().as_secs_f64() * 1e3
+                        })
+                        .collect();
+                    ms.sort_by(f64::total_cmp);
+                    ms[ms.len() / 2]
+                };
+                let (without, with) = (median(&base), median(&rescored));
+                println!(
+                    "maxsim {metric:?} window {window} ({rows} x {dims}, {query_rows} query rows) \
+                     readers {readers}: window {without:.2} ms, with rescore {with:.2} ms, \
+                     rescore {:.2} ms",
+                    with - without
+                );
+            }
+        }
     }
 }
 
