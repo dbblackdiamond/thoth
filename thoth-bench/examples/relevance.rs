@@ -14,6 +14,11 @@
 //! Writes TREC runs `<out-dir>/runs/{bm25,vector,hybrid}.<N>.<set>.trec` and prints a `PARAMS`
 //! line (the engine's per-request vector parameters, from `<engine.yaml>`) and `QUALITY` lines
 //! per size. `<data-dir>` must be empty: reopening a prefix is not supported.
+//!
+//! thoth-ng-iji2: with `SWEEP=<nprobe:rerank_factor>,..` it instead reopens the Shard a full run
+//! left in `<data-dir>` (`<sizes>` then names the one size it holds, its last), maps the corpus'
+//! pids to their Puts through the PK directory, and runs only the vector arm once per setting,
+//! with an index opened with those values: runs `vector-np<nprobe>-rf<rerank>.<N>.<set>.trec`.
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -206,6 +211,45 @@ impl Rig {
         eprintln!("ingested {size} in {:?}", started.elapsed());
     }
 
+    /// The first `size` pids of `corpus.tsv` and their Puts' Seqs, from a Shard `ingest` filled.
+    fn reopen(&mut self, tsv: &Path, size: usize) {
+        let started = Instant::now();
+        let lines = BufReader::new(File::open(tsv).unwrap()).lines();
+        let pids: Vec<String> = (lines.take(size).map(|l| {
+            let l = l.unwrap();
+            l.split_once('\t').expect("pid\\ttext").0.to_owned()
+        }))
+        .collect();
+        assert_eq!(pids.len(), size, "corpus.tsv ends early");
+        let mut seqs = vec![0u64; size];
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let chunk = size.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (p, q) in pids.chunks(chunk).zip(seqs.chunks_mut(chunk)) {
+                s.spawn(|| {
+                    for (pid, seq) in p.iter().zip(q) {
+                        let r = self.shard.get(pid.as_bytes()).unwrap();
+                        *seq = r
+                            .unwrap_or_else(|| panic!("{pid}: not in the Shard"))
+                            .doc_key
+                            .put_seq;
+                    }
+                });
+            }
+        });
+        assert!(
+            seqs.windows(2).all(|w| w[0] < w[1]),
+            "Put Seqs out of corpus order"
+        );
+        for (i, &seq) in seqs.iter().enumerate() {
+            if i == 0 || seq != seqs[i - 1] + 1 {
+                self.starts.push((seq - 1, i));
+            }
+        }
+        self.pids = pids;
+        eprintln!("mapped {size} pids in {:?}", started.elapsed());
+    }
+
     /// Waits until the indexes and visibility cover every committed Seq, a Codebook of the
     /// scheduled list count is installed (if the Shard holds a training sample) and every
     /// Segment's lists are of it, as the soak's settle (thoth-ng-k5z2), and the Segment list
@@ -345,9 +389,11 @@ fn main() {
     };
     let config = EngineConfig::from_yaml(&std::fs::read_to_string(config).unwrap()).unwrap();
     let (corpus_dir, data, out) = (Path::new(corpus_dir), PathBuf::from(data), Path::new(out));
-    assert!(
-        !data.join("shard-1").exists(),
-        "{}: holds a Shard; reopening is not supported, give an empty data dir",
+    let sweep = std::env::var("SWEEP").ok();
+    assert_eq!(
+        data.join("shard-1").exists(),
+        sweep.is_some(),
+        "{}: a full run needs an empty data dir, SWEEP the Shard a full run left",
         data.display()
     );
     let meta: serde_json::Value =
@@ -363,38 +409,69 @@ fn main() {
     };
     let started = Instant::now();
     let mut rig = Rig::open(&config, &data);
+    if let Some(sweep) = sweep {
+        let &[size] = &sizes[..] else {
+            panic!("SWEEP takes the one size the Shard holds, not {sizes:?}")
+        };
+        rig.reopen(&corpus_dir.join("corpus.tsv"), size);
+        let (segments, lists) = rig.settle(&config);
+        for setting in sweep.split(',') {
+            let (nprobe, rerank) = setting.split_once(':').expect("nprobe:rerank_factor");
+            let mut c = config.clone();
+            c.vector.nprobe = nprobe.parse().unwrap();
+            c.vector.rerank_factor = rerank.parse().unwrap();
+            let def = VectorDefinition::new(VECTOR, DIMS as u32, METRIC);
+            rig.index = VectorIndex::open(&rig.shard, def, &c).unwrap();
+            params(size, segments, lists, &c);
+            let tag = format!("vector-np{nprobe}-rf{rerank}");
+            for set in &sets {
+                measure(&rig, out, size, set, "vector", &tag);
+            }
+        }
+        println!("DONE in {:?}", started.elapsed());
+        return;
+    }
     for &size in &sizes {
         rig.ingest(&mut corpus, size);
         let (segments, lists) = rig.settle(&config);
-        let v = &config.vector;
-        println!(
-            "PARAMS docs={size} segments={segments} metric={METRIC:?} lists={lists} nprobe={} \
-             rerank_factor={} rrf_k={} top_k={K}",
-            v.nprobe, v.rerank_factor, config.search.rrf_k
-        );
+        params(size, segments, lists, &config);
         for set in &sets {
             for arm in ARMS {
-                let t = Instant::now();
-                let runs = rig.run(arm, set);
-                let seconds = t.elapsed().as_secs_f64();
-                let name = format!("{arm}.{size}.{}.trec", set.name);
-                write_run(&out.join("runs").join(name), arm, set, &runs);
-                let per: Vec<[f64; 4]> = (set.queries.iter().zip(&runs))
-                    .map(|((qid, _), hits)| {
-                        let ranked: Vec<&str> = hits.iter().map(|(p, _)| p.as_str()).collect();
-                        quality(&ranked, &set.qrels[qid], set.min_rel)
-                    })
-                    .collect();
-                let [mrr, ndcg, r100, r1000] = mean_quality(&per);
-                println!(
-                    "QUALITY docs={size} set={} arm={arm} queries={} min_rel={} mrr10={mrr:.4} \
-                     ndcg10={ndcg:.4} recall100={r100:.4} recall1000={r1000:.4} seconds={seconds:.1}",
-                    set.name,
-                    per.len(),
-                    set.min_rel
-                );
+                measure(&rig, out, size, set, arm, arm);
             }
         }
     }
     println!("DONE in {:?}", started.elapsed());
+}
+
+fn params(size: usize, segments: usize, lists: u32, config: &EngineConfig) {
+    let v = &config.vector;
+    println!(
+        "PARAMS docs={size} segments={segments} metric={METRIC:?} lists={lists} nprobe={} \
+         rerank_factor={} rrf_k={} top_k={K}",
+        v.nprobe, v.rerank_factor, config.search.rrf_k
+    );
+}
+
+/// Every query of `set` as `arm`: its run `<out>/runs/<tag>.<size>.<set>.trec` and `QUALITY` line.
+fn measure(rig: &Rig, out: &Path, size: usize, set: &Set, arm: &str, tag: &str) {
+    let t = Instant::now();
+    let runs = rig.run(arm, set);
+    let seconds = t.elapsed().as_secs_f64();
+    let name = format!("{tag}.{size}.{}.trec", set.name);
+    write_run(&out.join("runs").join(name), tag, set, &runs);
+    let per: Vec<[f64; 4]> = (set.queries.iter().zip(&runs))
+        .map(|((qid, _), hits)| {
+            let ranked: Vec<&str> = hits.iter().map(|(p, _)| p.as_str()).collect();
+            quality(&ranked, &set.qrels[qid], set.min_rel)
+        })
+        .collect();
+    let [mrr, ndcg, r100, r1000] = mean_quality(&per);
+    println!(
+        "QUALITY docs={size} set={} arm={tag} queries={} min_rel={} mrr10={mrr:.4} \
+         ndcg10={ndcg:.4} recall100={r100:.4} recall1000={r1000:.4} seconds={seconds:.1}",
+        set.name,
+        per.len(),
+        set.min_rel
+    );
 }
