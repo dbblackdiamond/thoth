@@ -2864,6 +2864,18 @@ fn maxsim_drops_candidates_without_rows_it_can_score_and_counts_the_malformed() 
     assert!((got.hits[0].score - 1.0).abs() < 1e-5, "the same direction");
     let skipped = telemetry.snapshot().counter(RESCORE_SKIPPED, &[]);
     assert_eq!(skipped, Some(3), "zeros, too many, other dims");
+    // The stage alone, over keys a coordinator fused, answers as the whole search does.
+    let view = shard.search_view();
+    let keys = docs.iter().map(|(pk, _)| key(pk)).collect();
+    assert_eq!(s.search_rescore(&view, &query, keys).unwrap(), got.hits);
+    let none = Query {
+        rescore: None,
+        ..query.clone()
+    };
+    assert!(matches!(
+        s.search_rescore(&view, &none, vec![]),
+        Err(SearchError::InvalidQuery(_))
+    ));
 }
 
 /// A rescore holds its candidates, scores and rows from `memory.query_bytes` while it runs
