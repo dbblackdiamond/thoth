@@ -5,7 +5,8 @@ How to run thoth-bench's `api` workload against a `thoth-server` on MS MARCO v2 
 admin endpoint `GET /stats` while the run goes. Every command below was run as written, at
 100,000 documents on a laptop, Server and bench on the same machine (2026-11-23). The outputs
 shown are from that smoke run. They are not benchmark numbers: other test runs shared the
-machine at the time.
+machine at the time. Section 10 is the same procedure on the project's hosts at 1M and 4M
+documents (Server on plexsrv, bench on everest, 2026-11-23): those are the reference numbers.
 
 ## 0. What it measures, and what it does not
 
@@ -188,6 +189,16 @@ curl -s "$ADMIN/readyz"
 
 The log is one JSON line per request served: 5 MB for the two 100k runs below.
 
+On the project's hosts one benchmark runs at a time, under `flock /tmp/thoth-bench.lock`. A
+Server takes the host for as long as it runs, so hold the lock for it, on a line of its own
+(not after a `cd ... &&`: section 9), and release it by killing that `flock` afterwards:
+
+```bash
+nohup flock /tmp/thoth-bench.lock sleep 86400 > /dev/null 2>&1 < /dev/null &
+# ... the runs ...
+kill $(pgrep -f "flock /tmp/thoth-bench.loc[k] sleep 86400")
+```
+
 ## 4. Workload
 
 `thoth-bench/config/api-msmarco.yaml` is the 1M run: copy it, set `dataset_dir` to `$SET`,
@@ -240,6 +251,16 @@ POLL=$!
   --report run2.json 2> run2.log
 echo "thoth-bench exit=$?"
 kill $POLL
+```
+
+Without `jq` on the Server's host (plexsrv has none), write the same lines with the shell and
+summarise them with `jq` elsewhere (section 7's commands, after copying the file):
+
+```bash
+while :; do
+  s=$(curl -sf "$ADMIN/stats") && printf '{"at":"%s",%s\n' "$(date -u +%FT%TZ)" "${s#\{}"
+  sleep 5
+done > run2-stats.jsonl &
 ```
 
 `--config` is read and unused when `server.url` is set. Leave out `--data-dir`. The exit status
@@ -458,3 +479,50 @@ Delete `$SRV/data` to start the next Server empty. Keep `$SET` and its truth fil
   the soak's wording and only states the query count). It also shows the config parsed.
 - **`avg_5m` low at the start of a run.** It divides by the uptime while that is under 5 min,
   and the uptime includes the idle time before the bench started (section 7).
+
+## 10. Reference run: plexsrv and everest, 1M and 4M (2026-11-23)
+
+The procedure above on the project's hosts, at `a0e2535` (main), engine defaults (`engine: {}`).
+The Server alone on plexsrv (12 cores, 31 GB), `api_bind` on the LAN, `admin_bind` on loopback;
+the bench on everest (wired GbE). One Server took both runs, `bench` dropped in between.
+
+**Data, on plexsrv.** The converter's self-check, then the first 4M passages with the dev
+queries in 78 s (`--docs 4000000`; the 1M run uses the same set). `vector_truth` for
+`1000000,4000000`: 150 s and 592 s. The set is 17 GB; everest pulled it in 2.5 min (`rsync -a`
+run on everest).
+
+**The runs** (`api-msmarco.yaml` with paths set; at 4M `docs: 4000000` and
+`ingest.closed.docs: 3500000`, the open loop's 500,000 unchanged):
+
+| | 1M | 4M |
+|---|---|---|
+| recall@10, 3,903 dev queries (truth file) | 0.9838 | 0.9743 |
+| ingest, closed loop, 8 clients | 36,314 docs/s, p99 38 ms | 26,010 docs/s, p99 176 ms |
+| ingest, open loop at 2,000 docs/s | p99 18 ms | p99 33 ms |
+| searchable after ingest | 3.7 s | 1.4 s |
+| search, closed loop, 8 clients | 731/s, p50 11 ms, p99 20 ms | 195/s, p50 42 ms, p99 65 ms |
+| search, open loop at 50/s | p99 5.3 ms | p99 19 ms |
+
+Every answer was 200: no 429, no transport error, nothing dropped or incomplete.
+
+**`/stats` against the report** (section 7's `jq`, the log copied off plexsrv):
+
+| | 1M | 4M |
+|---|---|---|
+| `documents` (this run) | 1,000,000 | 4,000,000 |
+| `peak_current` | 35,748/s | 36,683/s |
+| bench closed loop | 36,314/s | 26,010/s |
+| `ingest_rate` vs bench `overall` | 3,768 vs 3,791/s | 10,241 vs 10,401/s |
+
+- `documents_ingested` read exactly 5,000,000 after both runs, as did
+  `thoth_api_documents_ingested_total` on `/metrics`: 0 retries, and nothing counted twice.
+- At 4M the peak is above the closed loop's average: `current` held about 36,000/s for the
+  first 30 s, then about 24,000/s for the rest of the 134 s loop (most likely the freshness
+  throttle, ADR-0007, once indexing fell 30 s behind: inferred from the timing, the
+  throttle's own metrics were not read), then exactly 2,000/s in the open loop. The
+  report's one closed-loop figure averages that over; the `/stats` log shows it.
+- At 1M the closed loop lasted 13.8 s, a little under section 9's 15 s, and one 10 s window
+  still fell inside it.
+- A restart after the runs (SIGTERM: stopped in 0.2 s, "the Server stops: requests in flight
+  may finish"): the first poll, 70 ms after the start, answered 503 `{"starting":true}`, the
+  next 200 with every field 0, `uptime_seconds` from 0, and the `/metrics` counter at 0.
