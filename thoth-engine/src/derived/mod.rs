@@ -1504,8 +1504,10 @@ impl Deriver {
         let mut chunk = Chunk::new(first, id);
         let origin = m.shard_id;
         let chunk_bytes = self.config.projection.chunk_bytes as usize;
-        let builds = Feed::run(&shared.engine.indexing, self.fed, builds, |feed| {
-            self.read_range(shared, m, first, last, |r, held| {
+        let started = std::time::Instant::now();
+        let mut fed = started;
+        let (builds, times) = Feed::run(&shared.engine.indexing, self.fed, builds, |feed| {
+            let read = self.read_range(shared, m, first, last, |r, held| {
                 let RecordBody::Put(put) = r.body else {
                     return Ok(());
                 };
@@ -1532,13 +1534,36 @@ impl Deriver {
                     chunks.push(full.write(self, &mut staging, r.seq)?);
                 }
                 feed.add(ordinal, key, put, held)
-            })
+            });
+            fed = std::time::Instant::now();
+            read
         })?;
+        let joined = std::time::Instant::now();
         if chunk.first_seq <= last {
             chunks.push(chunk.write(self, &mut staging, last)?);
         }
         let doc_keys = rowset.finish(last)?;
+        let tailed = std::time::Instant::now();
         let indexes = self.finish_builds(builds, &mut staging, &segment, None)?;
+        let ms = |d: std::time::Duration| d.as_millis() as u64;
+        // One line per Pack build, off unless `thoth::build_step` is enabled at debug (as the
+        // build-step line): the feed (reading, Projections, inline builds; `blocked` on a full
+        // queue), the wait for the build threads (`starved`: the longest one waited for
+        // batches), the last chunk and the Rowset (`tail`), the finishes on this thread.
+        tracing::debug!(
+            target: "thoth::build_step",
+            segment = id,
+            docs = doc_keys,
+            threaded = times.threaded,
+            feed_ms = ms(fed - started),
+            blocked_ms = ms(times.blocked),
+            starved_ms = ms(times.starved),
+            join_ms = ms(joined - fed),
+            tail_ms = ms(tailed - joined),
+            finish_ms = ms(tailed.elapsed()),
+            total_ms = ms(started.elapsed()),
+            "pack build"
+        );
         Ok(Built {
             staging,
             chunks,
@@ -1699,7 +1724,7 @@ impl Deriver {
                 payload_encoding: PayloadEncoding::Cbor,
                 payload: thoth_format::encode_payload(&[]),
             };
-            let builds = Feed::run(&shared.engine.indexing, self.fed, builds, |feed| {
+            let (builds, _) = Feed::run(&shared.engine.indexing, self.fed, builds, |feed| {
                 let mut next = merged.next()?;
                 self.read_range(shared, m, first, last, |r, held| {
                     let RecordBody::Put(put) = r.body else {
@@ -2148,6 +2173,9 @@ fn put_bytes(put: &Put) -> usize {
     put.pk.len() + put.record_bytes()
 }
 
+/// What a build thread hands back: its build, and how long it waited for batches.
+type Threaded = Result<(Build, std::time::Duration), DerivedError>;
+
 /// Hands a Segment's Puts to its builds: inline to some, batched to the threads of others.
 struct Feed<'s, 'e> {
     scope: &'s std::thread::Scope<'s, 'e>,
@@ -2157,16 +2185,24 @@ struct Feed<'s, 'e> {
     /// Highest `thread_rank` first.
     inline: Vec<(usize, Build)>,
     threads: Vec<std::sync::mpsc::SyncSender<Batch>>,
-    joins: Vec<(
-        usize,
-        std::thread::ScopedJoinHandle<'s, Result<Build, DerivedError>>,
-    )>,
+    joins: Vec<(usize, std::thread::ScopedJoinHandle<'s, Threaded>)>,
     batch: Vec<(u32, DocKey, Put)>,
     /// The reservation of the oversized Put that ends `batch`, if one does.
     held: Option<Reservation>,
     bytes: usize,
     /// A batch's bytes, and how many batches queue for each thread.
     fed: (usize, usize),
+    times: FeedTimes,
+}
+
+/// Where a feed's time went, for the `thoth::build_step` Pack lines: the reading thread blocked
+/// on a full queue (a build thread behind it), and the longest any build thread waited for a
+/// batch (the reading thread behind it).
+#[derive(Default)]
+struct FeedTimes {
+    blocked: std::time::Duration,
+    starved: std::time::Duration,
+    threaded: usize,
 }
 
 impl<'s, 'e> Feed<'s, 'e> {
@@ -2182,7 +2218,7 @@ impl<'s, 'e> Feed<'s, 'e> {
         fed: (usize, usize),
         builds: Vec<Build>,
         read: impl FnOnce(&mut Feed) -> Result<(), DerivedError>,
-    ) -> Result<Vec<Build>, DerivedError> {
+    ) -> Result<(Vec<Build>, FeedTimes), DerivedError> {
         let cores = (builds.len() > 1).then(|| cores.clone());
         let mut inline: Vec<(usize, Build)> = builds.into_iter().enumerate().collect();
         inline.sort_by_key(|(_, b)| std::cmp::Reverse(b.build.thread_rank()));
@@ -2197,23 +2233,36 @@ impl<'s, 'e> Feed<'s, 'e> {
                 held: None,
                 bytes: 0,
                 fed,
+                times: FeedTimes::default(),
             };
             feed.take_cores();
             let read = read(&mut feed).and_then(|()| feed.flush());
             let inline = std::mem::take(&mut feed.inline);
             let joins = std::mem::take(&mut feed.joins);
+            let mut times = std::mem::take(&mut feed.times);
+            times.threaded = joins.len();
             drop(feed); // hangs up: the threads finish their last batch
             let mut built: Vec<(usize, Result<Build, DerivedError>)> =
                 inline.into_iter().map(|(i, b)| (i, Ok(b))).collect();
             for (i, join) in joins {
                 match join.join() {
-                    Ok(b) => built.push((i, b)),
+                    Ok(b) => built.push((
+                        i,
+                        b.map(|(b, starved)| {
+                            times.starved = times.starved.max(starved);
+                            b
+                        }),
+                    )),
                     Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
             read?;
             built.sort_by_key(|&(i, _)| i);
-            built.into_iter().map(|(_, b)| b).collect()
+            let built = built
+                .into_iter()
+                .map(|(_, b)| b)
+                .collect::<Result<_, _>>()?;
+            Ok((built, times))
         })
     }
 
@@ -2235,12 +2284,16 @@ impl<'s, 'e> Feed<'s, 'e> {
                 .name("thoth-derived".into())
                 .spawn_scoped(self.scope, move || {
                     let _core = core;
-                    for batch in rx {
+                    let mut starved = std::time::Duration::ZERO;
+                    loop {
+                        let waited = std::time::Instant::now();
+                        let Ok(batch) = rx.recv() else { break };
+                        starved += waited.elapsed();
                         for (ordinal, key, put) in batch.puts.iter() {
                             b.add(*ordinal, *key, put)?;
                         }
                     }
-                    Ok(b)
+                    Ok((b, starved))
                 })
                 .expect("spawn a derived build thread");
             self.joins.push((i, join));
@@ -2292,8 +2345,10 @@ impl<'s, 'e> Feed<'s, 'e> {
             done,
         });
         // A thread whose build failed has hung up; its error comes back when it is joined.
+        let sending = std::time::Instant::now();
         self.threads
             .retain(|tx| tx.send(Arc::clone(&batch)).is_ok());
+        self.times.blocked += sending.elapsed();
         drop(batch);
         if let Some(wait) = wait {
             // Every thread drops the batch once built from, or once its build failed.
@@ -2787,7 +2842,7 @@ mod tests {
             origin_shard_id: 0,
             put_seq: 1,
         };
-        let built = Feed::run(&cores, (20, 1), builds, |feed| {
+        let (built, _) = Feed::run(&cores, (20, 1), builds, |feed| {
             for o in 0..10 {
                 if o == 4 {
                     drop(held.take()); // the core comes back mid-build
