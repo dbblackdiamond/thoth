@@ -14,7 +14,7 @@ const FRAME_FIXTURES: [&str; 7] = [
     "record_batch_commit.hex",
 ];
 
-use common::forge_frame;
+use common::{forge_frame, forge_put};
 
 fn put_with(pk: Vec<u8>, vectors: Vec<InlineVector>, payload: Vec<u8>) -> LogRecord {
     LogRecord {
@@ -100,7 +100,7 @@ fn an_unknown_record_tag_is_rejected() {
 #[test]
 fn an_unknown_payload_encoding_is_rejected() {
     // pk "a", no vectors, encoding 0x09, empty payload.
-    let frame = forge_frame(0x02, 1, &[1, 0, b'a', 0, 0x09, 0, 0, 0, 0]);
+    let frame = forge_put(1, &[1, 0, b'a', 0], &[0x09, 0, 0, 0, 0]);
     assert_eq!(
         LogRecord::decode(&frame).unwrap_err(),
         FormatError::UnknownPayloadEncoding(0x09)
@@ -273,10 +273,12 @@ fn an_oversize_record_is_refused_on_encode_and_decode() {
 
     // The same record forged past the encoder: pk "k", one f16 vector of 1 row and 1 dim, CBOR,
     // max payload.
-    let mut body = vec![1, 0, b'k', 1, 1, 0, 2, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1];
-    body.extend_from_slice(&(MAX_RECORD_BYTES as u32).to_le_bytes());
-    body.resize(body.len() + MAX_RECORD_BYTES, 0);
-    let frame = forge_frame(0x02, 1, &body);
+    let mut head = vec![1, 0, b'k', 1, 1, 0, 2, 1, 0, 0, 0, 1, 0, 0, 0];
+    head.extend_from_slice(&crc32c::crc32c(&[0, 0]).to_le_bytes());
+    let mut rest = vec![0, 0, 1];
+    rest.extend_from_slice(&(MAX_RECORD_BYTES as u32).to_le_bytes());
+    rest.resize(rest.len() + MAX_RECORD_BYTES, 0);
+    let frame = forge_put(1, &head, &rest);
     assert_eq!(
         LogRecord::decode(&frame).unwrap_err(),
         FormatError::RecordTooLarge {
@@ -891,4 +893,62 @@ fn a_frame_that_does_not_fill_its_oversized_block_is_refused() {
     // A block at or under the target max is never oversized, whatever it holds.
     let small = BlockHeader::new(1, 0, first.len() as u32, &first).unwrap();
     assert!(!small.is_oversized());
+}
+
+#[test]
+fn a_reader_of_one_field_checks_the_head_and_that_field_alone() {
+    // `record_put_rows.hex`: field 5 (2 rows) then field 2 (1 row) in record order; the values
+    // are field 2's at 63..67, field 5's at 67..75, the payload from 75 (thoth-ng-nre.11).
+    let bytes = golden("record_put_rows.hex");
+    let read = |b: &[u8], field: u16| {
+        let head = PutHead::decode(b)?;
+        let v = head.vectors_of(b, field)?;
+        let v: Vec<_> = v.iter().map(|v| v.to_inline()).collect();
+        Ok::<_, FormatError>((head.end_of(field), v))
+    };
+    let (end2, two) = read(&bytes, 2).unwrap();
+    let (end5, five) = read(&bytes, 5).unwrap();
+    assert_eq!((end2, end5), (67, 75));
+    assert_eq!(two, vec![InlineVector::f32(2, vec![0.5, 1.5])]);
+    assert_eq!(five[0].rows(), 2);
+    // The single vector reads from the first 67 bytes; field 5's rows need 75.
+    assert_eq!(read(&bytes[..67], 2).unwrap().1, two);
+    assert!(matches!(
+        read(&bytes[..74], 5),
+        Err(FormatError::Truncated { .. })
+    ));
+    for i in 0..bytes.len() {
+        let mut corrupt = bytes.clone();
+        corrupt[i] ^= 0x10;
+        let (two, five) = (read(&corrupt, 2), read(&corrupt, 5));
+        let bad = |r: &Result<_, FormatError>| matches!(r, Err(FormatError::BadCrc { .. }));
+        match i {
+            // The frame length, its CRC and the head: both readers refuse.
+            0..8 | 12..63 => assert!(two.is_err() && five.is_err(), "byte {i}"),
+            // The body CRC, which a reader of part of the frame cannot check, and the
+            // payload: neither reader uses them.
+            8..12 | 75.. => assert!(two.is_ok() && five.is_ok(), "byte {i}"),
+            // A field's values: only its reader refuses them.
+            63..67 => assert!(bad(&two) && five.is_ok(), "byte {i}"),
+            _ => assert!(two.is_ok() && bad(&five), "byte {i}"),
+        }
+        // A whole read refuses every one: the frame CRC covers them all.
+        assert!(LogRecord::decode(&corrupt).is_err(), "byte {i}");
+    }
+}
+
+#[test]
+fn a_put_head_whose_values_overrun_the_frame_is_refused() {
+    // pk "k", one entry of 1 row x 4 dims (8 value bytes), 2 bytes before the frame ends.
+    let head = [1, 0, b'k', 1, 1, 0, 2, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+    let frame = forge_put(1, &head, &[0, 0]);
+    assert!(matches!(
+        PutHead::decode(&frame),
+        Err(FormatError::Malformed(_))
+    ));
+    let delete = golden("record_delete_by_id.hex");
+    assert!(matches!(
+        PutHead::decode(&delete),
+        Err(FormatError::Malformed(_))
+    ));
 }

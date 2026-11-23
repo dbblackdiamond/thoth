@@ -4,7 +4,7 @@
 //! `tag..body`; `len_crc32c` covers the 4 `len` bytes and `crc32c` covers `tag..body`. The length
 //! has its own CRC so a corrupt length is `BadCrc`, never mistaken for a torn tail. The same
 //! frames fill Pack blocks.
-use crate::codec::Reader;
+use crate::codec::{check_crc, Reader};
 use crate::limits::{
     FRAME_HEADER_BYTES, MAX_BATCH_RECORDS, MAX_FRAME_BYTES, MAX_OP_ID_BYTES, MAX_PK_BYTES,
     MAX_RECORD_BYTES, MAX_VECTOR_DIMS, MAX_VECTOR_FIELDS_PER_RECORD, MAX_VECTOR_ROWS,
@@ -41,6 +41,14 @@ pub struct BatchStart {
 }
 
 /// A Revision: the canonical record `pk | inline vectors | payload_encoding | payload`.
+///
+/// Body after the Seq: `pk_len u16 | pk | count u8 | count × (field_id u16 | element u8 |
+/// rows u32 | dims u32 | crc32c u32) | head_crc32c u32 | values | payload_encoding u8 |
+/// payload_len u32 | payload`. The values are every single-row vector's (rows 1) in record
+/// order, then every other's in record order; an entry's `crc32c` covers its values, and
+/// `head_crc32c` covers `tag..` the last entry. The frame CRC still covers the whole body, so a
+/// full read and recovery check that alone; a reader of one field reads the head and that
+/// field's values, each checked by its own CRC ([`PutHead`], thoth-ng-nre.11).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Put {
     pub pk: Vec<u8>,
@@ -69,6 +77,8 @@ pub struct InlineVector {
 /// The `element` byte of f16 values. 0 is never valid; 1 (f32) and 3 (int8) are reserved.
 pub const ELEMENT_F16: u8 = 2;
 const F16_BYTES: usize = 2;
+/// A Put's vector entry: `field_id u16 | element u8 | rows u32 | dims u32 | crc32c u32`.
+const ENTRY_BYTES: usize = 15;
 
 impl InlineVector {
     /// A single vector of f32 values, rounded to f16: one row of `values.len()` dims.
@@ -417,20 +427,38 @@ impl LogRecord {
                 p.validate()?;
                 put_short_bytes(out, &p.pk);
                 out.push(p.vectors.len() as u8);
+                let entries = out.len();
                 for v in &p.vectors {
-                    out.extend_from_slice(&v.field_id.to_le_bytes());
-                    out.push(ELEMENT_F16);
-                    out.extend_from_slice(&v.rows.to_le_bytes());
-                    out.extend_from_slice(&v.dims.to_le_bytes());
                     if v.out_of_range {
                         return Err(FormatError::VectorValueOutOfRange {
                             field_id: v.field_id,
                         });
                     }
-                    for h in &v.values {
-                        out.extend_from_slice(&h.to_le_bytes());
+                    out.extend_from_slice(&v.field_id.to_le_bytes());
+                    out.push(ELEMENT_F16);
+                    out.extend_from_slice(&v.rows.to_le_bytes());
+                    out.extend_from_slice(&v.dims.to_le_bytes());
+                    out.extend_from_slice(&[0; 4]);
+                }
+                let head_end = out.len();
+                out.extend_from_slice(&[0; 4]);
+                // Single-row vectors' values first, so a reader of one stops before the rows.
+                for single in [true, false] {
+                    for (i, v) in p.vectors.iter().enumerate() {
+                        if (v.rows == 1) != single {
+                            continue;
+                        }
+                        let at = out.len();
+                        for h in &v.values {
+                            out.extend_from_slice(&h.to_le_bytes());
+                        }
+                        let crc = crc32c::crc32c(&out[at..]).to_le_bytes();
+                        let e = entries + (i + 1) * ENTRY_BYTES;
+                        out[e - 4..e].copy_from_slice(&crc);
                     }
                 }
+                let tag_at = start + FRAME_HEADER_BYTES;
+                seal_head(&mut out[tag_at..], head_end - tag_at);
                 out.push(p.payload_encoding as u8);
                 put_long_bytes(out, &p.payload);
             }
@@ -512,14 +540,7 @@ impl LogRecord {
         if frame.first() != Some(&tag::PUT) {
             return decode_body(frame).map_err(body_error);
         }
-        let mut r = Reader::new(&frame[1..]);
-        let (seq, p) = (|| {
-            let seq = r.u64()?;
-            let p = PutRef::read(&mut r)?;
-            r.finish()?;
-            Ok((seq, p))
-        })()
-        .map_err(body_error)?;
+        let (seq, p) = PutRef::read(frame).map_err(body_error)?;
         let payload_len = p.payload.len();
         let mut put = owned_put(p, Vec::new());
         // Its vectors are copied out as f16. A payload no larger is copied too and the frame
@@ -578,11 +599,15 @@ fn body_error(e: FormatError) -> FormatError {
 /// A Put read in place from its frame, checked as [`LogRecord::decode`] checks it (both CRCs,
 /// then every field, with the same errors), its payload and vector values borrowed, neither
 /// copied nor widened: an exact scan wants one field's vector of every Put (thoth-ng-e6m).
+/// The frame CRC covers the values, so their own CRCs are not checked again.
 #[derive(Debug, Clone, Copy)]
 pub struct PutRef<'a> {
     pub pk: &'a [u8],
-    /// The inline vectors as encoded, each checked.
-    vectors: &'a [u8],
+    /// The vector entries as encoded, each checked.
+    entries: &'a [u8],
+    /// Every vector's values: the single-row vectors' (`singles` bytes), then the others'.
+    values: &'a [u8],
+    singles: usize,
     pub payload_encoding: PayloadEncoding,
     pub payload: &'a [u8],
 }
@@ -597,6 +622,20 @@ pub struct VectorRef<'a> {
 }
 
 impl<'a> VectorRef<'a> {
+    /// Its values copied as f16, none widened.
+    pub fn to_inline(&self) -> InlineVector {
+        InlineVector {
+            field_id: self.field_id,
+            rows: self.rows,
+            dims: self.dims,
+            values: (self.values.as_chunks::<F16_BYTES>().0)
+                .iter()
+                .map(|b| f16::from_le_bytes(*b))
+                .collect(),
+            out_of_range: false,
+        }
+    }
+
     /// Its `rows × dims` values, row-major, widened from f16 as [`InlineVector::widen_row_into`]
     /// widens a row, into `out` (cleared first).
     pub fn widen_into(&self, out: &mut Vec<f32>) {
@@ -624,79 +663,240 @@ impl<'a> PutRef<'a> {
         if frame.first() != Some(&tag::PUT) {
             return Ok(None);
         }
-        let read = || {
-            let mut r = Reader::new(&frame[1..]);
-            let seq = r.u64()?;
-            let put = Self::read(&mut r)?;
-            r.finish()?;
-            Ok((seq, put))
-        };
-        read().map(Some).map_err(body_error)
+        Self::read(frame).map(Some).map_err(body_error)
     }
 
-    fn read(r: &mut Reader<'a>) -> Result<Self, FormatError> {
-        let len = r.u16()? as usize;
-        let pk = r.bytes(len)?;
-        check_pk(pk.len())?;
-        let count = r.u8()? as usize;
-        if count > MAX_VECTOR_FIELDS_PER_RECORD {
-            return Err(FormatError::TooManyVectors { count });
-        }
-        let (start, mut value_bytes) = (r.rest(), 0);
-        for _ in 0..count {
-            value_bytes += read_vector(r)?.values.len();
-        }
-        let vectors = &start[..start.len() - r.remaining()];
+    /// The Put whose frame's `tag..body` is `frame`, and its Seq.
+    fn read(frame: &'a [u8]) -> Result<(u64, Self), FormatError> {
+        let (head, mut r) = read_head(frame)?;
+        let values = r.bytes(head.singles + head.others)?;
         let payload_encoding = match r.u8()? {
             1 => PayloadEncoding::Cbor,
             other => return Err(FormatError::UnknownPayloadEncoding(other)),
         };
         let len = r.u32()? as usize;
         let payload = r.bytes(len)?;
-        let len = payload.len() + value_bytes;
+        let len = payload.len() + values.len();
         if len > MAX_RECORD_BYTES {
             return Err(FormatError::RecordTooLarge { len });
         }
-        Ok(Self {
-            pk,
-            vectors,
+        r.finish()?;
+        let put = Self {
+            pk: head.pk,
+            entries: head.entries,
+            values,
+            singles: head.singles,
             payload_encoding,
             payload,
-        })
+        };
+        Ok((head.seq, put))
     }
 
     /// Its inline vectors, in record order.
     pub fn vectors(&self) -> impl Iterator<Item = VectorRef<'a>> {
-        let mut r = Reader::new(self.vectors);
-        // Checked by `read`: only the end stops it.
-        std::iter::from_fn(move || read_vector(&mut r).ok())
+        let values = self.values;
+        entries(self.entries, self.singles).map(move |e| e.vector(&values[e.at..]))
     }
 }
 
-/// `field_id u16 | element u8 | rows u32 | dims u32 | values`, element and shape checked.
-fn read_vector<'a>(r: &mut Reader<'a>) -> Result<VectorRef<'a>, FormatError> {
-    let field_id = r.u16()?;
-    let element = r.u8()?;
-    if element != ELEMENT_F16 {
-        return Err(FormatError::UnknownVectorElement(element));
+/// A Put frame's head read from a prefix of the frame, for a reader of one field
+/// (thoth-ng-nre.11): its Seq, Primary key and vector entries, checked by the length CRC and
+/// the head CRC. The frame CRC is not checked, since the prefix need not hold the whole frame:
+/// [`Self::vectors_of`] checks each value section it hands out against its own CRC instead, so
+/// every byte used is checked.
+#[derive(Debug, Clone, Copy)]
+pub struct PutHead<'a> {
+    pub seq: u64,
+    pub pk: &'a [u8],
+    entries: &'a [u8],
+    singles: usize,
+    /// Where the values start, counted from the frame's first byte.
+    values_at: usize,
+    frame_len: usize,
+}
+
+impl<'a> PutHead<'a> {
+    /// The head of the Put frame starting `buf`, which may hold only a prefix of the frame,
+    /// though at least its head (`Truncated` otherwise).
+    pub fn decode(buf: &'a [u8]) -> Result<Self, FormatError> {
+        let mut r = Reader::new(buf);
+        let len_bytes = r.array::<4>()?;
+        check_crc(&len_bytes, r.u32()?)?;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        if len > MAX_FRAME_BYTES {
+            return Err(FormatError::RecordTooLarge { len });
+        }
+        r.u32()?;
+        let frame_len = FRAME_HEADER_BYTES + len;
+        let frame = &buf[FRAME_HEADER_BYTES..frame_len.min(buf.len())];
+        if frame.first() != Some(&tag::PUT) {
+            return Err(FormatError::Malformed("not a Put frame"));
+        }
+        let (head, r) = read_head(frame)?;
+        let values_at = FRAME_HEADER_BYTES + frame.len() - r.remaining();
+        // The values, then at least the payload encoding and length, lie within the frame.
+        if values_at + head.singles + head.others + 5 > frame_len {
+            return Err(FormatError::Malformed("vector values run past the frame"));
+        }
+        Ok(Self {
+            seq: head.seq,
+            pk: head.pk,
+            entries: head.entries,
+            singles: head.singles,
+            values_at,
+            frame_len,
+        })
     }
-    let (rows, dims) = (r.u32()?, r.u32()?);
-    // Both bounded before sizing the read: at most 512 × 16,384 values.
-    check_vector_shape(rows as usize, dims as usize)?;
-    let values = r.bytes(rows as usize * dims as usize * F16_BYTES)?;
-    Ok(VectorRef {
-        field_id,
-        rows,
-        dims,
-        values,
+
+    /// The whole frame's bytes, header included.
+    pub fn frame_len(&self) -> usize {
+        self.frame_len
+    }
+
+    /// The bytes from the frame's start that hold `field_id`'s vectors: the head alone if the
+    /// Put has none.
+    pub fn end_of(&self, field_id: u16) -> usize {
+        let at = self.values_at;
+        (entries(self.entries, self.singles).filter(|e| e.field_id == field_id))
+            .map(|e| at + e.at + e.len)
+            .fold(at, usize::max)
+    }
+
+    /// `field_id`'s vectors in `buf`, the frame's first [`Self::end_of`] bytes or more, each
+    /// checked against its own CRC (`BadCrc`).
+    pub fn vectors_of(
+        &self,
+        buf: &'a [u8],
+        field_id: u16,
+    ) -> Result<Vec<VectorRef<'a>>, FormatError> {
+        let at = self.values_at;
+        (entries(self.entries, self.singles).filter(|e| e.field_id == field_id))
+            .map(|e| {
+                let end = at + e.at + e.len;
+                let values = buf.get(at + e.at..end).ok_or(FormatError::Truncated {
+                    needed: end,
+                    available: buf.len(),
+                })?;
+                check_crc(values, e.crc)?;
+                Ok(e.vector(values))
+            })
+            .collect()
+    }
+}
+
+/// A Put's head: what precedes its values.
+struct Head<'a> {
+    seq: u64,
+    pk: &'a [u8],
+    entries: &'a [u8],
+    /// Value bytes of the single-row vectors, and of the others.
+    singles: usize,
+    others: usize,
+}
+
+/// The head of the Put whose `tag..` is `frame` (all of it or a prefix), each entry and the
+/// head CRC checked, and a reader past it.
+fn read_head(frame: &[u8]) -> Result<(Head<'_>, Reader<'_>), FormatError> {
+    let mut r = Reader::new(frame.get(1..).unwrap_or_default());
+    let seq = r.u64()?;
+    let len = r.u16()? as usize;
+    let pk = r.bytes(len)?;
+    check_pk(pk.len())?;
+    let count = r.u8()? as usize;
+    if count > MAX_VECTOR_FIELDS_PER_RECORD {
+        return Err(FormatError::TooManyVectors { count });
+    }
+    let (start, mut singles, mut others) = (r.rest(), 0, 0);
+    for _ in 0..count {
+        r.u16()?;
+        let element = r.u8()?;
+        if element != ELEMENT_F16 {
+            return Err(FormatError::UnknownVectorElement(element));
+        }
+        let (rows, dims) = (r.u32()?, r.u32()?);
+        // Both bounded before sizing anything: at most 512 × 16,384 values.
+        check_vector_shape(rows as usize, dims as usize)?;
+        r.u32()?;
+        let n = rows as usize * dims as usize * F16_BYTES;
+        *(if rows == 1 { &mut singles } else { &mut others }) += n;
+    }
+    let entries = &start[..start.len() - r.remaining()];
+    let covered = frame.len() - r.remaining();
+    check_crc(&frame[..covered], r.u32()?)?;
+    let head = Head {
+        seq,
+        pk,
+        entries,
+        singles,
+        others,
+    };
+    Ok((head, r))
+}
+
+/// Writes the head CRC of the Put whose `tag..` is `frame` and whose head is its first
+/// `head_len` bytes.
+fn seal_head(frame: &mut [u8], head_len: usize) {
+    let crc = crc32c::crc32c(&frame[..head_len]);
+    frame[head_len..head_len + 4].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// One vector entry, and where its values start among the Put's values.
+#[derive(Clone, Copy)]
+struct Entry {
+    field_id: u16,
+    rows: u32,
+    dims: u32,
+    crc: u32,
+    at: usize,
+    len: usize,
+}
+
+impl Entry {
+    /// The vector whose values start `values`.
+    fn vector<'a>(&self, values: &'a [u8]) -> VectorRef<'a> {
+        VectorRef {
+            field_id: self.field_id,
+            rows: self.rows,
+            dims: self.dims,
+            values: &values[..self.len],
+        }
+    }
+}
+
+/// The checked `entries` in record order: the single-row vectors' values from 0, the others'
+/// from `singles`.
+fn entries(entries: &[u8], singles: usize) -> impl Iterator<Item = Entry> + '_ {
+    let (mut single, mut other) = (0, singles);
+    let le = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    entries.as_chunks::<ENTRY_BYTES>().0.iter().map(move |e| {
+        let (rows, dims) = (le(&e[3..7]), le(&e[7..11]));
+        let len = rows as usize * dims as usize * F16_BYTES;
+        let next = if rows == 1 { &mut single } else { &mut other };
+        let at = *next;
+        *next += len;
+        Entry {
+            field_id: u16::from_le_bytes([e[0], e[1]]),
+            rows,
+            dims,
+            crc: le(&e[11..15]),
+            at,
+            len,
+        }
     })
 }
 
 /// Rewrites the Seq of one encoded frame (as written by [`LogRecord::encode`]) and its body CRC,
-/// returning the new CRC. Lets a caller encode a record before its Seq is known.
+/// returning the new CRC; a Put's head CRC too. Lets a caller encode a record before its Seq is
+/// known.
 pub fn restamp_frame_seq(frame: &mut [u8], seq: u64) -> u32 {
     let body = FRAME_HEADER_BYTES;
     frame[body + 1..body + 9].copy_from_slice(&seq.to_le_bytes());
+    if frame[body] == tag::PUT {
+        // `tag u8 | seq u64 | pk_len u16 | pk | count u8 | entries`.
+        let pk_len = u16::from_le_bytes([frame[body + 9], frame[body + 10]]) as usize;
+        let count = frame[body + 11 + pk_len] as usize;
+        seal_head(&mut frame[body..], 12 + pk_len + count * ENTRY_BYTES);
+    }
     let crc = crc32c::crc32c(&frame[body..]);
     frame[8..12].copy_from_slice(&crc.to_le_bytes());
     crc
@@ -723,7 +923,12 @@ fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
                 payload_hash: r.array()?,
             })
         }
-        tag::PUT => RecordBody::Put(read_put(&mut r)?),
+        tag::PUT => {
+            // Read whole, to the end of the frame.
+            let (seq, p) = PutRef::read(frame)?;
+            let body = RecordBody::Put(owned_put(p, p.payload.to_vec()));
+            return Ok(LogRecord { seq, body });
+        }
         tag::DELETE_BY_ID => {
             let pk = read_short_bytes(&mut r)?;
             check_pk(pk.len())?;
@@ -788,27 +993,11 @@ fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
     Ok(LogRecord { seq, body })
 }
 
-fn read_put(r: &mut Reader<'_>) -> Result<Put, FormatError> {
-    let p = PutRef::read(r)?;
-    let payload = p.payload.to_vec();
-    Ok(owned_put(p, payload))
-}
-
 /// `p` with its vectors copied as f16 and `payload` as its payload.
 fn owned_put(p: PutRef<'_>, payload: Vec<u8>) -> Put {
-    let vectors = p.vectors().map(|v| InlineVector {
-        field_id: v.field_id,
-        rows: v.rows,
-        dims: v.dims,
-        values: (v.values.as_chunks::<F16_BYTES>().0)
-            .iter()
-            .map(|b| f16::from_le_bytes(*b))
-            .collect(),
-        out_of_range: false,
-    });
     Put {
         pk: p.pk.to_vec(),
-        vectors: vectors.collect(),
+        vectors: p.vectors().map(|v| v.to_inline()).collect(),
         payload_encoding: p.payload_encoding,
         payload,
     }

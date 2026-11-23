@@ -15,11 +15,26 @@ fn doc_key() -> impl Strategy<Value = DocKey> {
     })
 }
 
-fn body() -> impl Strategy<Value = RecordBody> {
-    let vector = (any::<u16>(), 1..=4u32, 0..32u32).prop_flat_map(|(field_id, rows, dims)| {
+fn put() -> impl Strategy<Value = Put> {
+    // Few field ids, so a Put may hold two vectors of one field.
+    let vector = (0..8u16, 1..=4u32, 0..32u32).prop_flat_map(|(field_id, rows, dims)| {
         prop::collection::vec(-65_504f32..65_504.0, (rows * dims) as usize)
             .prop_map(move |values| InlineVector::f32_rows(field_id, rows, dims, values))
     });
+    (
+        bytes(512),
+        prop::collection::vec(vector, 0..16),
+        bytes(2048),
+    )
+        .prop_map(|(pk, vectors, payload)| Put {
+            pk,
+            vectors,
+            payload_encoding: PayloadEncoding::Cbor,
+            payload,
+        })
+}
+
+fn body() -> impl Strategy<Value = RecordBody> {
     prop_oneof![
         (bytes(128), 0..=10_000u32, any::<[u8; 32]>()).prop_map(
             |(op_id, expected_count, payload_hash)| {
@@ -30,19 +45,7 @@ fn body() -> impl Strategy<Value = RecordBody> {
                 })
             }
         ),
-        (
-            bytes(512),
-            prop::collection::vec(vector, 0..16),
-            bytes(2048)
-        )
-            .prop_map(|(pk, vectors, payload)| {
-                RecordBody::Put(Put {
-                    pk,
-                    vectors,
-                    payload_encoding: PayloadEncoding::Cbor,
-                    payload,
-                })
-            }),
+        put().prop_map(RecordBody::Put),
         bytes(512).prop_map(|pk| RecordBody::DeleteById { pk }),
         (any::<u64>(), any::<u64>(), bytes(256), bytes(256)).prop_map(
             |(job_id, snapshot_cut, schema, predicate)| {
@@ -239,6 +242,36 @@ proptest! {
             _ => Ok(None),
         };
         prop_assert_eq!(in_place(&frame), want);
+    }
+
+    #[test]
+    fn each_field_of_a_put_reads_from_the_start_of_its_frame(seq in any::<u64>(), put in put()) {
+        // A reader of one field (thoth-ng-nre.11) reads the frame's first `end_of` bytes and
+        // gets the field's vectors, in record order, as a whole decode does.
+        let mut frame = Vec::new();
+        LogRecord { seq, body: RecordBody::Put(put.clone()) }.encode(&mut frame).unwrap();
+        let head = PutHead::decode(&frame).unwrap();
+        prop_assert_eq!((head.seq, head.pk, head.frame_len()), (seq, &put.pk[..], frame.len()));
+        // Single-row vectors' values come first: a reader of a field of them stops before
+        // any rows.
+        let of = |f: u16| put.vectors.iter().filter(move |v| v.field_id == f);
+        for s in put.vectors.iter().filter(|v| of(v.field_id).all(|v| v.rows() == 1)) {
+            for m in put.vectors.iter().filter(|v| v.rows() > 1) {
+                prop_assert!(head.end_of(s.field_id) <= head.end_of(m.field_id));
+            }
+        }
+        for field in (0..9u16).chain([u16::MAX]) {
+            let end = head.end_of(field);
+            prop_assert!(end <= frame.len());
+            let prefix = &frame[..end];
+            let head = PutHead::decode(prefix).unwrap();
+            let read: Vec<InlineVector> =
+                head.vectors_of(prefix, field).unwrap().iter().map(|v| v.to_inline()).collect();
+            prop_assert_eq!(read, of(field).cloned().collect::<Vec<_>>());
+            if of(field).next().is_some() {
+                prop_assert!(head.vectors_of(&frame[..end - 1], field).is_err());
+            }
+        }
     }
 
     #[test]

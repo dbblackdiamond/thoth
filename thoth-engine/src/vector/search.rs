@@ -594,12 +594,14 @@ fn exact_keys(
     let (def, q) = (d.def, q.to_vec());
     // `None`: no pinned Pack holds the Put, so it was compacted away (dead). Skips are counted
     // here, in the caller's metrics scope, not on the readers.
-    let read = vis.view.read_samples(keys.to_vec(), move |key, put| {
-        let put = put?;
-        let mut row = Vec::new();
-        let v = super::canonical_or_skip(&put.vectors, &def, &mut row);
-        Some(v.map(|v| v.map(|v| (Hit(def.metric.distance(&q, &v), key), put.pk))))
-    });
+    let read = vis
+        .view
+        .read_samples(keys.to_vec(), def.field_id, move |key, put| {
+            let put = put?;
+            let mut row = Vec::new();
+            let v = super::canonical_or_skip(&put.vectors, &def, &mut row);
+            Some(v.map(|v| v.map(|v| (Hit(def.metric.distance(&q, &v), key), put.pk))))
+        });
     for found in read {
         match found? {
             None => vis.excluded += 1,
