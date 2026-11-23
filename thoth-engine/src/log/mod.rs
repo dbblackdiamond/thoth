@@ -87,6 +87,15 @@ pub struct Ack {
     pub last_seq: u64,
 }
 
+/// What [`Shard::append_batch_within`] came to: the Batch's [`Ack`], and whether this call
+/// appended it. `deduped` when it did not: its Op id was committed before, or another call
+/// with it was in flight and appended it, and the Ack is that Batch's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Appended {
+    pub ack: Ack,
+    pub deduped: bool,
+}
+
 /// Why a Shard cannot open, replay or keep writing.
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
@@ -988,7 +997,8 @@ impl Shard {
     /// that order. Still waiting then, it returns [`AppendError::Backpressure`]: nothing was
     /// appended, the Op id is not remembered, and no tokens or budget units stay held. With a
     /// `wait` of zero it is refused unless all three admit it at once. Once the Batch is
-    /// handed to the writer this is `append_batch`: the bound no longer applies.
+    /// handed to the writer this is `append_batch`: the bound no longer applies. Unlike
+    /// `append_batch` it says whether this call appended the Batch ([`Appended::deduped`]).
     ///
     /// Needs a tokio runtime with a timer, which `append_batch` does not.
     pub async fn append_batch_within(
@@ -996,7 +1006,7 @@ impl Shard {
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
         wait: Duration,
-    ) -> Result<Ack, AppendError> {
+    ) -> Result<Appended, AppendError> {
         use tokio::time::timeout_at;
         // As `append_batch` prepares it.
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
@@ -1045,7 +1055,8 @@ impl Shard {
         let Some(permits) = budgets_within(&self.shared.engine, bytes, deadline).await else {
             return Err(AppendError::Backpressure { retry_after: None });
         };
-        submit(&self.shared, tx, prepared, permits).await
+        let submitted = submit(&self.shared, tx, prepared, permits).await;
+        submitted.map(|a| a.ack)
     }
 
     /// Counts a Deriver attached to this Shard while held: the throttle tracks the indexing
@@ -1225,7 +1236,7 @@ async fn append_prepared(
     let engine = &shared.engine;
     let bytes = engine.ingest.acquire(prepared.frames.len() as u64).await;
     let permits = (engine.backlog.acquire(1).await, bytes);
-    submit(shared, tx, prepared, permits).await
+    submit(shared, tx, prepared, permits).await.map(|a| a.ack)
 }
 
 /// `bytes` of the ingest bytes budget then a backlog unit, as [`append_prepared`] takes them,
@@ -1253,19 +1264,19 @@ async fn submit(
     tx: &mpsc::Sender<writer::Message>,
     prepared: Prepared,
     permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
-) -> Result<Ack, AppendError> {
+) -> Result<Appended, AppendError> {
     let engine = &shared.engine;
     let now = shared.clock.now_ms();
-    let rx = match shared
+    let (rx, deduped) = match shared
         .ops
         .admit(&prepared.op_id, prepared.payload_hash, now)?
     {
-        ops::Admission::Recorded(ack) => return Ok(ack),
+        ops::Admission::Recorded(ack) => return Ok(Appended { ack, deduped: true }),
         ops::Admission::Wait(rx) => {
             drop(permits);
             engine.backlog.report();
             engine.ingest.report();
-            rx
+            (rx, true)
         }
         ops::Admission::Submit(_) if prepared.refused.is_some() => {
             let refused = prepared.refused.expect("checked");
@@ -1281,10 +1292,11 @@ async fn submit(
             if tx.send(writer::Message::Batch(request)).is_err() {
                 shared.ops.resolve(&op_id, &Err(writer_gone()));
             }
-            rx
+            (rx, false)
         }
     };
-    rx.await.unwrap_or_else(|_| Err(writer_gone()))
+    let outcome = rx.await.unwrap_or_else(|_| Err(writer_gone()));
+    outcome.map(|ack| Appended { ack, deduped })
 }
 
 /// What the visibility worker needs of a Shard: its state, and its writer for the engine's own
