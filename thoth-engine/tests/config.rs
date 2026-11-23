@@ -322,6 +322,7 @@ fn validation_rejects_each_kind_of_nonsense() {
         }),
         ("memory.query_bytes", |c| c.memory.query_bytes = 0),
         ("memory.compaction_bytes", |c| c.memory.compaction_bytes = 0),
+        ("cpu.background_nice", |c| c.cpu.background_nice = 20),
         ("memory.engine_budget_bytes", |c| {
             c.memory.engine_budget_bytes = 512 * MIB
         }), // pools no longer fit
