@@ -1009,6 +1009,7 @@ name = "thoth-bench"
 version = "0.1.0"
 dependencies = [
  "ciborium",
+ "half",
  "humantime-serde",
  "libc",
  "lz4_flex",

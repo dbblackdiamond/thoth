@@ -10,6 +10,7 @@ publish.workspace = true
 thoth-engine.workspace = true
 thoth-format.workspace = true
 ciborium.workspace = true
+half.workspace = true
 serde.workspace = true
 serde_yaml_ng.workspace = true
 serde_json.workspace = true
