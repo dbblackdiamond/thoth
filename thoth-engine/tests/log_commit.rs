@@ -739,9 +739,15 @@ fn a_bounded_append_gives_up_at_a_full_budget_with_nothing_appended_and_nothing_
         snap.pool_bytes(thoth_engine::config::Pool::Ingest)
     };
     // With nothing in its way it is `append_batch`, whatever the bound.
-    let ack = within("op-free", 0).unwrap();
-    assert_eq!((ack.first_seq, ack.last_seq), (1, 3));
-    assert_eq!(within("op-free", 0).unwrap(), ack, "a retry is recognised");
+    let first = within("op-free", 0).unwrap();
+    let ack = first.ack;
+    assert_eq!((ack.first_seq, ack.last_seq, first.deduped), (1, 3, false));
+    let retry = within("op-free", 0).unwrap();
+    assert_eq!(
+        (retry.ack, retry.deduped),
+        (ack, true),
+        "a retry appends nothing"
+    );
 
     // Two Batches behind a held sync fill the backlog.
     gate.close();
@@ -768,7 +774,7 @@ fn a_bounded_append_gives_up_at_a_full_budget_with_nothing_appended_and_nothing_
     }
     // Nothing of it was appended and its Op id is not remembered.
     assert_eq!(shard.committed_seq(), 9);
-    let ack = within("op-2", 0).unwrap();
+    let ack = within("op-2", 0).unwrap().ack;
     assert_eq!((ack.first_seq, ack.last_seq), (10, 12));
     assert_eq!((backlog(), ingest_bytes()), (Some(0.0), Some(0)));
 }
