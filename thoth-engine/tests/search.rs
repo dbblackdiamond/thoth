@@ -2966,6 +2966,8 @@ fn maxsim_rescore_bench() {
         let mut c = small_config();
         c.cpu.rerank_readers = readers;
         c.log.seal_size_bytes = 1 << 30;
+        // Warm: the 1,000 window's ~14.6 MB of rows is past the default 1/16 (thoth-ng-8x1c).
+        c.vector.rerank_cache_fraction = 1.0;
         c.validate().unwrap();
         let readers = c.cpu.rerank_readers();
         let h = harness_with(c);
