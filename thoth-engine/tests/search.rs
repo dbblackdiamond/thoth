@@ -2440,6 +2440,151 @@ fn read_rows_returns_each_candidates_rows_of_a_field_exactly() {
     assert_eq!(got, want);
 }
 
+/// The real filesystem, counting the bytes read through the files it opens.
+struct CountingFs(Arc<AtomicU64>);
+struct CountedFile(Box<dyn FsFile>, Arc<AtomicU64>);
+
+impl Fs for CountingFs {
+    fn create(&self, p: &Path) -> FsResult<Box<dyn FsFile>> {
+        RealFs.create(p)
+    }
+    fn open(&self, p: &Path) -> FsResult<Box<dyn FsFile>> {
+        Ok(Box::new(CountedFile(RealFs.open(p)?, Arc::clone(&self.0))))
+    }
+    fn open_append(&self, p: &Path) -> FsResult<Box<dyn FsFile>> {
+        RealFs.open_append(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> FsResult<()> {
+        RealFs.rename(a, b)
+    }
+    fn remove(&self, p: &Path) -> FsResult<()> {
+        RealFs.remove(p)
+    }
+    fn list(&self, d: &Path) -> FsResult<Vec<String>> {
+        RealFs.list(d)
+    }
+    fn create_dir_all(&self, p: &Path) -> FsResult<()> {
+        RealFs.create_dir_all(p)
+    }
+    fn sync_dir(&self, d: &Path) -> FsResult<()> {
+        RealFs.sync_dir(d)
+    }
+}
+
+type FsResult<T> = Result<T, thoth_engine::fs::FsError>;
+use std::path::Path;
+use thoth_engine::fs::{Fs, FsFile, RealFs};
+
+impl FsFile for CountedFile {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> FsResult<()> {
+        self.0.append(buf)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> FsResult<()> {
+        self.1.fetch_add(buf.len() as u64, Relaxed);
+        self.0.read_at(offset, buf)
+    }
+    fn set_len(&mut self, len: u64) -> FsResult<()> {
+        self.0.set_len(len)
+    }
+    fn sync_data(&self) -> FsResult<()> {
+        self.0.sync_data()
+    }
+    fn sync_all(&self) -> FsResult<()> {
+        self.0.sync_all()
+    }
+}
+
+#[test]
+fn read_rows_reads_and_checks_a_long_frame_only_as_far_as_its_field() {
+    use thoth_format::{InlineVector, LogRecord, Metric, PutHead};
+    const TOKENS: u16 = 102;
+    let h = harness_with(search_config(64));
+    let read_bytes = Arc::new(AtomicU64::new(0));
+    let shard = h.open(Arc::new(CountingFs(Arc::clone(&read_bytes))));
+    let def = IndexDefinition::multi_vector(TOKENS, 128, Metric::InnerProduct, 64);
+    shard.add_index(def).unwrap();
+    // 64 rows of 128 f16 dims, 16 KiB: past what a reader of one field reads whole, so it
+    // reads the head and that field's values alone (thoth-ng-nre.11).
+    let body = |pk: &str, i: u32| {
+        let rows = (0..64 * 128).map(|x| ((i * 7 + x) % 50) as f32 * 0.25);
+        let vectors = vec![
+            InlineVector::f32_rows(TOKENS, 64, 128, rows.collect()),
+            InlineVector::f32(DENSE, vec![i as f32, 0.5, -1.0, 2.0]),
+        ];
+        RecordBody::Put(Put {
+            pk: pk.into(),
+            vectors,
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: encode_payload(&[]),
+        })
+    };
+    let pks = ["rows damaged", "dense damaged", "intact"];
+    let batch = (0..3).map(|i| body(pks[i], i as u32)).collect();
+    append(&shard, "a", batch).unwrap();
+    // Read before the seal, from the active log, so no Pack read is cached.
+    let keys = pks.map(|pk| shard.get(pk.as_bytes()).unwrap().unwrap().doc_key);
+    seal_now(&h, &shard);
+    // Flip the last byte of one field's values in each of the first two Puts' frames.
+    let pack = (std::fs::read_dir(h.segments()).unwrap())
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "pack"))
+        .unwrap();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    for (i, field) in [(0, TOKENS), (1, DENSE)] {
+        let mut frame = Vec::new();
+        let record = LogRecord {
+            seq: keys[i].put_seq,
+            body: body(pks[i], i as u32),
+        };
+        record.encode(&mut frame).unwrap();
+        let at = bytes.windows(frame.len()).position(|w| w == frame).unwrap();
+        bytes[at + PutHead::decode(&frame).unwrap().end_of(field) - 1] ^= 1;
+    }
+    std::fs::write(&pack, bytes).unwrap();
+    let view = shard.search_view();
+    let rows = |i: usize, field| {
+        let read = view.read_rows(vec![keys[i]], field, |_, v| v.map(|v| v.rows()));
+        read.into_iter().next().unwrap()
+    };
+    // The single vector of a ~16.5 KB frame: its first 4 KiB, besides the Pack's directory
+    // and frame tables (a few hundred bytes); the rows: up to their end.
+    let mut intact = Vec::new();
+    let record = LogRecord {
+        seq: keys[2].put_seq,
+        body: body(pks[2], 2),
+    };
+    record.encode(&mut intact).unwrap();
+    let read = |i, field| {
+        let before = read_bytes.load(Relaxed);
+        assert!(rows(i, field).unwrap().is_some());
+        read_bytes.load(Relaxed) - before
+    };
+    let dense = read(2, DENSE);
+    assert!(intact.len() > 16 << 10 && dense < 5 << 10, "{dense} B read");
+    let tokens = read(2, TOKENS) as usize;
+    let end = PutHead::decode(&intact).unwrap().end_of(TOKENS);
+    assert!((end..intact.len()).contains(&tokens), "{tokens} B read");
+    use thoth_engine::log::LogError;
+    let corrupt = |r: Result<_, LogError>| matches!(r, Err(LogError::Corrupt { .. }));
+    // A field reads where only another field is damaged; its own damage is an error.
+    assert_eq!(rows(0, DENSE).unwrap(), Some(1));
+    assert!(corrupt(rows(0, TOKENS)));
+    assert_eq!(rows(1, TOKENS).unwrap(), Some(64));
+    assert!(corrupt(rows(1, DENSE)));
+    assert_eq!(
+        (rows(2, DENSE).unwrap(), rows(2, TOKENS).unwrap()),
+        (Some(1), Some(64))
+    );
+    // A get reads the whole frame: any damage is an error.
+    for (pk, damaged) in pks.iter().zip([true, true, false]) {
+        let got = shard.get(pk.as_bytes());
+        assert_eq!(got.is_err(), damaged, "{pk}: {got:?}");
+    }
+}
+
 /// Numbers over several Segments of 4-entry blocks: ints and floats (NaN and -0.0 among them),
 /// arrays, documents without one, a Segment with none at all, upserts and deletes.
 fn numeric_corpus(h: &Harness, shard: &Shard, s: &Searcher) {

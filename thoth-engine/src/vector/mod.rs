@@ -487,9 +487,8 @@ impl Definition {
                         return Err(VectorError::Log(LogError::Manifest(ManifestError::Closed)));
                     }
                     let field = self.def.field_id;
-                    let read = view.read_samples(keys.to_vec(), move |key, put| {
-                        let mut of_field = (put.into_iter().flat_map(|p| p.vectors))
-                            .filter(|v| v.field_id == field);
+                    let read = view.read_samples(keys.to_vec(), field, move |key, put| {
+                        let mut of_field = put.into_iter().flat_map(|p| p.vectors);
                         match (of_field.next(), of_field.next()) {
                             (Some(v), None) => (key, Some(v)),
                             _ => (key, None),

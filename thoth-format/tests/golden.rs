@@ -197,7 +197,10 @@ fn sample_records() -> Vec<(&'static str, LogRecord)> {
                 seq: 1001,
                 body: RecordBody::Put(Put {
                     pk: b"doc-1".to_vec(),
-                    vectors: vec![InlineVector::f32_rows(2, 2, 2, vec![1.0, -0.5, 0.25, 2.0])],
+                    vectors: vec![
+                        InlineVector::f32_rows(5, 2, 2, vec![1.0, -0.5, 0.25, 2.0]),
+                        InlineVector::f32(2, vec![0.5, 1.5]),
+                    ],
                     payload_encoding: PayloadEncoding::Cbor,
                     payload: vec![0xa2, 0x01, 0x62, 0x68, 0x69, 0x02, 0x07],
                 }),

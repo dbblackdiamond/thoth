@@ -3,7 +3,7 @@
 //! a search, and of every clause of one hybrid query, goes through the same view, so a later
 //! commit never changes its answer.
 use super::cache::{self, allocated, HeapBytes};
-use super::{LogError, Revision, Shard, Shared};
+use super::{FieldRead, LogError, Revision, Shard, Shared};
 use crate::manifest::{DeferredRun, Manifest, Pin, TombstoneRun, TombstoneSet};
 use roaring::RoaringTreemap;
 use std::sync::{Arc, OnceLock};
@@ -327,46 +327,52 @@ impl SearchView {
         keys: Vec<DocKey>,
         f: impl Fn(DocKey, Option<Revision>) -> R + Send + Sync + 'static,
     ) -> Vec<Result<R, LogError>> {
-        self.read_each(keys, Shared::read_frame_in, f)
+        let (shared, manifest) = (Arc::clone(&self.shared), Arc::clone(self.pin.manifest()));
+        self.shared.engine.readers.map(keys, move |&key| {
+            Ok(f(key, shared.read_frame_in(&manifest, key)?))
+        })
     }
 
-    /// As [`Self::read_frames`], caching nothing it reads: a training sample's Puts.
+    /// Each key's Primary key and inline vectors of `field_id` (a valid Put has at most one),
+    /// read as [`Self::read_rows`] reads but caching nothing: a training sample's Puts, or an
+    /// exact scan's filter matches (ds2.74).
     pub(crate) fn read_samples<R: Send + 'static>(
         &self,
         keys: Vec<DocKey>,
-        f: impl Fn(DocKey, Option<Revision>) -> R + Send + Sync + 'static,
+        field_id: u16,
+        f: impl Fn(DocKey, Option<FieldRead>) -> R + Send + Sync + 'static,
     ) -> Vec<Result<R, LogError>> {
-        self.read_each(keys, Shared::read_sample_in, f)
+        self.read_fields(keys, field_id, false, f)
     }
 
-    fn read_each<R: Send + 'static>(
+    fn read_fields<R: Send + 'static>(
         &self,
         keys: Vec<DocKey>,
-        read: fn(&Shared, &Manifest, DocKey) -> Result<Option<Revision>, LogError>,
-        f: impl Fn(DocKey, Option<Revision>) -> R + Send + Sync + 'static,
+        field_id: u16,
+        cache: bool,
+        f: impl Fn(DocKey, Option<FieldRead>) -> R + Send + Sync + 'static,
     ) -> Vec<Result<R, LogError>> {
         let (shared, manifest) = (Arc::clone(&self.shared), Arc::clone(self.pin.manifest()));
-        self.shared
-            .engine
-            .readers
-            .map(keys, move |&key| Ok(f(key, read(&shared, &manifest, key)?)))
+        self.shared.engine.readers.map(keys, move |&key| {
+            let read = shared.read_field_in(&manifest, key, field_id, cache)?;
+            Ok(f(key, read))
+        })
     }
 
     /// As [`Self::read_frames`], each key's inline vector of `field_id` mapped by `f`: all
     /// its rows (1 for a single vector, 1..=`max_vectors` for token vectors, ADR-0013).
     /// `None` where no pinned Pack holds the Put, or it holds no vector of the field or two
     /// (an invalid row). Rerank reads its candidates here, and so will a rescore's window.
+    /// Where it reads a frame alone, it reads only its head and the field's values
+    /// (thoth-ng-nre.11).
     pub fn read_rows<R: Send + 'static>(
         &self,
         keys: Vec<DocKey>,
         field_id: u16,
         f: impl Fn(DocKey, Option<InlineVector>) -> R + Send + Sync + 'static,
     ) -> Vec<Result<R, LogError>> {
-        self.read_frames(keys, move |key, put| {
-            let mut of_field = put
-                .into_iter()
-                .flat_map(|p| p.vectors)
-                .filter(|v| v.field_id == field_id);
+        self.read_fields(keys, field_id, true, move |key, put| {
+            let mut of_field = put.into_iter().flat_map(|p| p.vectors);
             match (of_field.next(), of_field.next()) {
                 (Some(v), None) => f(key, Some(v)),
                 _ => f(key, None),

@@ -1,16 +1,20 @@
-# Log frame: Put. Body is the canonical record: pk | inline vectors | payload_encoding | payload
-2c 00 00 00                # frame len u32 = 44
-59 0d 24 12                # len_crc32c over the 4 len bytes = 0x12240d59
-ec 43 cb 17                # body crc32c over tag..body = 0x17cb43ec
+# Log frame: Put. Body is the canonical record: pk | inline vectors | payload_encoding | payload,
+# the vectors as entries (each with its values' CRC) and a head CRC, then their values
+# (thoth-ng-nre.11)
+34 00 00 00                # frame len u32 = 52
+82 df 04 0d                # len_crc32c over the 4 len bytes = 0x0d04df82
+72 69 97 94                # body crc32c over tag..body = 0x94976972
 02                         # tag = Put
 e9 03 00 00 00 00 00 00    # seq u64 = 1001 (the DocKey's put_seq)
 05 00  64 6f 63 2d 31      # pk: len u16 = 5, "doc-1"
 01                         # vector_count u8 = 1
-02 00                      # vector field_id u16 = 2
-02                         # element u8 = 2 (f16)
-01 00 00 00                # rows u32 = 1 (a single vector)
-02 00 00 00                # dims u32 = 2
-00 3c  00 b8               # f16 values 1.0, -0.5
+02 00                      # entry: field_id u16 = 2
+02                         #   element u8 = 2 (f16)
+01 00 00 00                #   rows u32 = 1 (a single vector)
+02 00 00 00                #   dims u32 = 2
+80 7d c2 47                #   crc32c over its values = 0x47c27d80
+29 ee ed 24                # head crc32c over tag..the last entry = 0x24edee29
+00 3c  00 b8               # field 2's values: f16 1.0, -0.5
 01                         # payload_encoding u8 = 1 (CBOR)
 07 00 00 00                # payload_len u32 = 7
 a2 01 62 68 69 02 07       # CBOR map {1: "hi", 2: 7}
