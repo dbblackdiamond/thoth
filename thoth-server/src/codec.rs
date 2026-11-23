@@ -28,11 +28,22 @@ pub struct DocumentIn {
 }
 
 /// A vector on the wire: a JSON array of numbers, or base64 of little-endian 16-bit floats.
+/// A multi-vector's rows: a JSON array of such arrays, or base64 of the rows one after the
+/// other.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum VectorIn {
     Values(Vec<f32>),
+    Rows(Vec<Vec<f32>>),
     Base64(String),
+}
+
+/// A stored vector as a get or a search returns it: a multi-vector field's as rows.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum VectorOut {
+    Values(Vec<f64>),
+    Rows(Vec<Vec<f64>>),
 }
 
 /// A document as a get returns it.
@@ -47,7 +58,7 @@ pub struct Document {
     /// with the fewest digits that read back as that float, which a 64-bit reader takes for
     /// another number.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub vectors: Option<BTreeMap<String, Vec<f64>>>,
+    pub vectors: Option<BTreeMap<String, VectorOut>>,
 }
 
 /// A payload value as JSON. Not through ciborium's own `Serialize`: it writes a float that
@@ -236,22 +247,30 @@ impl<'de> DeserializeSeed<'de> for &mut Batch<'_> {
     }
 }
 
+/// The 16-bit floats of a base64 vector, widened.
+fn f16s(name: &str, text: &str) -> Result<Vec<f32>, ApiError> {
+    let bytes = base64(text).filter(|b| b.len() % 2 == 0);
+    let Some(bytes) = bytes else {
+        return refuse(format!(
+            "vector `{name}`: not base64 of little-endian 16-bit floats"
+        ));
+    };
+    // The engine's constructor takes 32-bit values and rounds them back to the same 16-bit
+    // ones.
+    Ok((bytes.as_chunks::<2>().0.iter())
+        .map(|&b| half::f16::from_le_bytes(b).to_f32())
+        .collect())
+}
+
 /// A vector's values, of the dimensions `declared`.
 pub fn values(name: &str, declared: VectorDecl, vector: VectorIn) -> Result<Vec<f32>, ApiError> {
     let values = match vector {
         VectorIn::Values(values) => values,
-        VectorIn::Base64(text) => {
-            let bytes = base64(&text).filter(|b| b.len() % 2 == 0);
-            let Some(bytes) = bytes else {
-                return refuse(format!(
-                    "vector `{name}`: not base64 of little-endian 16-bit floats"
-                ));
-            };
-            // The engine's constructor takes 32-bit values and rounds them back to the same
-            // 16-bit ones.
-            (bytes.as_chunks::<2>().0.iter())
-                .map(|&b| half::f16::from_le_bytes(b).to_f32())
-                .collect()
+        VectorIn::Base64(text) => f16s(name, &text)?,
+        VectorIn::Rows(_) => {
+            return refuse(format!(
+                "vector `{name}`: one vector is an array of numbers, not of rows"
+            ))
         }
     };
     if values.len() != declared.dims as usize {
@@ -262,6 +281,43 @@ pub fn values(name: &str, declared: VectorDecl, vector: VectorIn) -> Result<Vec<
         ));
     }
     Ok(values)
+}
+
+/// A multi-vector's rows, row-major: 1 to `max_rows` rows of `dims` values each.
+pub fn rows(
+    name: &str,
+    dims: u32,
+    max_rows: usize,
+    vector: VectorIn,
+) -> Result<(u32, Vec<f32>), ApiError> {
+    let width = dims as usize;
+    let values = match vector {
+        VectorIn::Rows(rows) => {
+            if let Some(row) = rows.iter().find(|r| r.len() != width) {
+                return refuse(format!(
+                    "multi-vector `{name}`: a row of {} dimensions, the field declares {dims}",
+                    row.len()
+                ));
+            }
+            rows.concat()
+        }
+        VectorIn::Base64(text) => f16s(name, &text)?,
+        // `[]` reads as an empty array of numbers: no rows.
+        VectorIn::Values(values) if values.is_empty() => values,
+        VectorIn::Values(_) => {
+            return refuse(format!(
+                "multi-vector `{name}`: an array of rows, each an array of numbers"
+            ))
+        }
+    };
+    let n = values.len() / width;
+    if !values.len().is_multiple_of(width) || !(1..=max_rows).contains(&n) {
+        return refuse(format!(
+            "multi-vector `{name}`: 1 to {max_rows} rows of {dims} values, not {} values",
+            values.len()
+        ));
+    }
+    Ok((n as u32, values))
 }
 
 impl Codec {
@@ -303,7 +359,7 @@ impl Codec {
         let mut payload = Vec::with_capacity(document.fields.len());
         for (name, mut value) in document.fields {
             let (id, decl) = self.declared(&name)?;
-            if decl.vector.is_some() {
+            if decl.in_vectors() {
                 return refuse(format!("field `{name}` is a vector: send it in `vectors`"));
             }
             normalize(&mut value);
@@ -317,13 +373,20 @@ impl Codec {
         let mut vectors = Vec::new();
         for (name, vector) in document.vectors {
             let (id, decl) = self.declared(&name)?;
-            let Some(declared) = decl.vector else {
+            if !decl.in_vectors() {
                 return refuse(format!(
                     "field `{name}` is not a vector: send it in `fields`"
                 ));
-            };
+            }
             let Some(vector) = vector else { continue };
-            let vector = InlineVector::f32(id, values(&name, declared, vector)?);
+            let vector = match (decl.vector, decl.multi_vector) {
+                (Some(declared), _) => InlineVector::f32(id, values(&name, declared, vector)?),
+                (None, Some(m)) => {
+                    let (n, values) = rows(&name, m.dims, m.max_vectors as usize, vector)?;
+                    InlineVector::f32_rows(id, n, m.dims, values)
+                }
+                (None, None) => unreachable!("checked: in `vectors`"),
+            };
             if !vector.is_finite() {
                 return refuse(format!(
                     "vector `{name}`: a value is not finite or is past the 16-bit float range"
@@ -384,12 +447,17 @@ impl Codec {
             .map_err(|e| ApiError::Internal(format!("a stored payload does not decode: {e}")))?;
         let name = |id: u16| self.by_id.get(&id).cloned();
         let widened = |v: &InlineVector| {
-            let mut values = Vec::new();
-            v.widen_row_into(0, &mut values);
-            Some((
-                name(v.field_id)?,
-                values.into_iter().map(f64::from).collect(),
-            ))
+            let name = name(v.field_id)?;
+            let mut row = Vec::new();
+            let mut rows = (0..v.rows()).map(|i| {
+                v.widen_row_into(i, &mut row);
+                row.iter().map(|&x| f64::from(x)).collect()
+            });
+            let out = match self.by_name[&name].1.multi_vector {
+                Some(_) => VectorOut::Rows(rows.collect()),
+                None => VectorOut::Values(rows.next()?),
+            };
+            Some((name, out))
         };
         Ok(Document {
             pk: String::from_utf8_lossy(&revision.pk).into_owned(),

@@ -65,8 +65,8 @@ pub struct ShardRange {
     pub hash_end: u64,
 }
 
-/// A declared field: a text definition, a filter definition, both, a vector definition, or
-/// none (stored, not indexed).
+/// A declared field: a text definition, a filter definition, both, a vector definition, a
+/// multi-vector definition, or none (stored, not indexed).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FieldDecl {
@@ -76,6 +76,8 @@ pub struct FieldDecl {
     pub filter: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector: Option<VectorDecl>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_vector: Option<MultiVectorDecl>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +87,16 @@ pub struct VectorDecl {
     pub metric: Metric,
 }
 
+/// Token vectors (ADR-0013): each document holds 1 to `max_vectors` rows of `dims` values.
+/// No first-stage index: a search's rescore reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiVectorDecl {
+    pub dims: u32,
+    pub metric: Metric,
+    pub max_vectors: u32,
+}
+
 /// `thoth_format::Metric` by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +104,23 @@ pub enum Metric {
     L2,
     InnerProduct,
     Cosine,
+}
+
+impl Metric {
+    fn format(self) -> thoth_format::Metric {
+        match self {
+            Metric::L2 => thoth_format::Metric::L2,
+            Metric::InnerProduct => thoth_format::Metric::InnerProduct,
+            Metric::Cosine => thoth_format::Metric::Cosine,
+        }
+    }
+}
+
+impl MultiVectorDecl {
+    pub fn definition(&self, field_id: u16) -> IndexDefinition {
+        let (dims, metric) = (self.dims, self.metric.format());
+        IndexDefinition::multi_vector(field_id, dims, metric, self.max_vectors)
+    }
 }
 
 impl FieldDecl {
@@ -105,14 +134,18 @@ impl FieldDecl {
             defs.push(IndexDefinition::filter(field_id));
         }
         if let Some(v) = self.vector {
-            let metric = match v.metric {
-                Metric::L2 => thoth_format::Metric::L2,
-                Metric::InnerProduct => thoth_format::Metric::InnerProduct,
-                Metric::Cosine => thoth_format::Metric::Cosine,
-            };
-            defs.push(IndexDefinition::vector(field_id, v.dims, metric));
+            defs.push(IndexDefinition::vector(field_id, v.dims, v.metric.format()));
+        }
+        if let Some(m) = self.multi_vector {
+            defs.push(m.definition(field_id));
         }
         defs
+    }
+
+    /// Whether its values travel in `vectors`, beside the payload: a vector or a multi-vector
+    /// field.
+    pub fn in_vectors(&self) -> bool {
+        self.vector.is_some() || self.multi_vector.is_some()
     }
 }
 

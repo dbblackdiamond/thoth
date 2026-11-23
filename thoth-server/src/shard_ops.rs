@@ -8,7 +8,9 @@ use std::time::Duration;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{Ack, AppendError, LogError, Revision, SearchView};
 use thoth_engine::manifest::{DeleteJobState, DeleteJobStatus};
-use thoth_engine::search::{ClauseLists, Filter, Query, SearchError, TextQuery, VectorQuery};
+use thoth_engine::search::{
+    ClauseLists, Filter, Query, Rescore, SearchError, TextQuery, VectorQuery,
+};
 use thoth_engine::visibility::{self, VisibilityError};
 use thoth_format::{DocKey, RecordBody};
 
@@ -35,18 +37,12 @@ pub struct Clauses {
     pub text: Option<TextQuery>,
     pub vector: Option<(u16, Vec<f32>)>,
     pub filter: Option<Filter>,
+    pub rescore: Option<Rescore>,
     pub top_k: usize,
 }
 
-/// Each clause's best `top_k` with its native score, through a new view of the Shard. The view
-/// comes back with them: the hits are fetched through its pin ([`fetch`]). Blocking.
-///
-/// shortcut: the view is an in-process handle; in a cluster the fetch is a second RPC on a
-/// newer view, which drops a winner that died in between (design section 9.3).
-pub fn search_clauses(
-    shard: &ShardHost,
-    clauses: Clauses,
-) -> Result<(SearchView, ClauseLists), ApiError> {
+/// The engine's query of `clauses` on `shard`.
+fn query(shard: &ShardHost, clauses: Clauses) -> Result<Query, ApiError> {
     let vector = match clauses.vector {
         Some((field_id, vector)) => {
             let index = shard.vector(field_id).ok_or_else(|| {
@@ -56,16 +52,43 @@ pub fn search_clauses(
         }
         None => None,
     };
-    let query = Query {
+    Ok(Query {
         text: clauses.text,
         vector,
         filter: clauses.filter,
-        rescore: None,
+        rescore: clauses.rescore,
         top_k: clauses.top_k,
-    };
+    })
+}
+
+/// Each clause's best `top_k` with its native score, its rescore's `window` with one, through
+/// a new view of the Shard. The view comes back with them: the hits are rescored and fetched
+/// through its pin ([`rescore`], [`fetch`]). Blocking.
+///
+/// shortcut: the view is an in-process handle; in a cluster the fetch is a second RPC on a
+/// newer view, which drops a winner that died in between (design section 9.3).
+pub fn search_clauses(
+    shard: &ShardHost,
+    clauses: Clauses,
+) -> Result<(SearchView, ClauseLists), ApiError> {
+    let query = query(shard, clauses)?;
     let view = shard.shard.search_view();
     let lists = (shard.searcher.search_clauses(&view, &query)).map_err(search_error)?;
     Ok((view, lists))
+}
+
+/// The rescore of `clauses` over `keys`, this Shard's part of the fused window, through the
+/// view that ranked them: each scored key, best first, those without the field's rows
+/// dropped. Blocking.
+pub fn rescore(
+    shard: &ShardHost,
+    view: &SearchView,
+    clauses: Clauses,
+    keys: Vec<DocKey>,
+) -> Result<Vec<(DocKey, f64)>, ApiError> {
+    let query = query(shard, clauses)?;
+    let hits = (shard.searcher.search_rescore(view, &query, keys)).map_err(search_error)?;
+    Ok(hits.into_iter().map(|h| (h.doc_key, h.score)).collect())
 }
 
 /// The empty search: up to `top_k` random live documents drawn from `seed`, in their drawn
@@ -112,7 +135,7 @@ fn search_error(e: SearchError) -> ApiError {
         SearchError::IndexNotReady { .. } => ApiError::IndexNotReady(e.to_string()),
         SearchError::Closed => ApiError::ShardUnavailable,
         SearchError::Log(e) => read_error(e),
-        // Unsupported is a rescore's, and a search sends none.
+        // Unsupported names what the engine does not implement; the Server sends none of it.
         e => ApiError::Internal(e.to_string()),
     }
 }

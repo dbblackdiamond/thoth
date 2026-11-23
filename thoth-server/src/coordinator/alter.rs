@@ -73,7 +73,10 @@ impl Coordinator {
             }
             // Its stored documents hold the field's values where the old declaration put
             // them: a vector beside the payload, anything else inside it.
-            if (current.fields.get(&field)).is_some_and(|old| old.vector != decl.vector) {
+            let moved = |old: &FieldDecl| {
+                old.vector != decl.vector || old.multi_vector != decl.multi_vector
+            };
+            if (current.fields.get(&field)).is_some_and(moved) {
                 return Err(ApiError::VectorFixed(field));
             }
             altered.fields.insert(field, decl);

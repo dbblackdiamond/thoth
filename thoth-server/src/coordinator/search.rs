@@ -4,7 +4,7 @@
 //! token holds the position reached and a fingerprint of the request. The empty search (no
 //! clause, no filter) draws a random set from each Shard instead, from a seed the token keeps.
 use super::{ApiError, Coordinator, Held, SEARCHES_IN_FLIGHT};
-use crate::codec::{values, Codec, Document, VectorIn};
+use crate::codec::{rows, values, Codec, Document, VectorIn};
 use crate::filter::FilterIn;
 use crate::shard_ops::{self, Clauses};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use thoth_engine::config::TextIndexConfig;
 use thoth_engine::hybrid::rrf;
-use thoth_engine::search::{ClauseLists, FieldBoost, TextQuery};
+use thoth_engine::search::{ClauseLists, FieldBoost, Rescore, TextQuery};
+use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::DocKey;
 use uuid::Uuid;
 
@@ -32,6 +33,19 @@ pub struct SearchRequest {
     pub return_fields: Option<Vec<String>>,
     /// The vector fields each hit carries: none when omitted.
     pub return_vectors: Option<Vec<String>>,
+    /// Left out of the fingerprint when absent, so a token issued before it existed holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rescore: Option<RescoreIn>,
+}
+
+/// The MaxSim rescore of the fused window: the best `window` candidates of the clauses,
+/// rescored against `query_vectors`, rows of the multi-vector `field`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RescoreIn {
+    pub field: String,
+    pub query_vectors: VectorIn,
+    pub window: usize,
 }
 
 /// The text clause: `query` searched in `fields`, every text-indexed field when omitted.
@@ -69,7 +83,7 @@ pub struct SearchResults {
     /// Present while hits remain before `top_k`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pagination_token: Option<String>,
-    /// `bm25`, `rrf` or `unscored`.
+    /// `bm25`, `rrf`, `unscored` or `maxsim`.
     pub score_kind: &'static str,
     pub incomplete: bool,
     pub freshness: Vec<ShardFreshness>,
@@ -171,12 +185,24 @@ fn clauses(
             .then_some(field_id)
             .ok_or_else(|| not_indexed(name, "filter"))
     };
+    // The engine checks the rest: finite values, no zero row under cosine, the window.
+    let rescore = |r: &RescoreIn| {
+        let (field_id, decl) = codec.declared(&r.field)?;
+        let m = (decl.multi_vector).ok_or_else(|| not_indexed(&r.field, "multi-vector"))?;
+        let (_, query_vectors) = rows(&r.field, m.dims, MAX_VECTOR_ROWS, r.query_vectors.clone())?;
+        Ok::<_, ApiError>(Rescore::MaxSim {
+            definition: m.definition(field_id),
+            query_vectors,
+            window: r.window,
+        })
+    };
     Ok(Clauses {
         text: request.text.as_ref().map(text).transpose()?,
         vector: request.vector.as_ref().map(vector).transpose()?,
         filter: (request.filter.as_ref())
             .map(|f| f.to_filter(&filter_field, limits))
             .transpose()?,
+        rescore: request.rescore.as_ref().map(rescore).transpose()?,
         top_k: request.top_k,
     })
 }
@@ -188,7 +214,7 @@ fn check_returned(codec: &Codec, request: &SearchRequest) -> Result<(), ApiError
         (&request.return_vectors, true),
     ] {
         for name in names.iter().flatten() {
-            if codec.declared(name)?.1.vector.is_some() != vectors {
+            if codec.declared(name)?.1.in_vectors() != vectors {
                 let (is, member) = match vectors {
                     true => ("is not", "return_fields"),
                     false => ("is", "return_vectors"),
@@ -294,6 +320,9 @@ impl Coordinator {
         // 1. Each Shard's clause lists, through one view per Shard, at once. The empty search
         // draws each Shard's random set from the token's seed, so its pages slice one ranking.
         let empty = clauses.text.is_none() && clauses.vector.is_none() && clauses.filter.is_none();
+        if empty && clauses.rescore.is_some() {
+            return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
+        }
         let tasks: Vec<_> = (host.shards.iter().enumerate())
             .map(|(at, shard)| {
                 let (shard, clauses) = (Arc::clone(shard), clauses.clone());
@@ -313,8 +342,43 @@ impl Coordinator {
             views.push(Some(view));
             lists.push(l);
         }
-        // 2 and 3. Merged per clause, fused once.
-        let (ranking, score_kind) = rank(&lists, request.top_k, self.engine_config.search.rrf_k);
+        // 2 and 3. Merged per clause, fused once: the window, which is `top_k` without a
+        // rescore.
+        let window = request.rescore.as_ref().map_or(request.top_k, |r| r.window);
+        let rrf_k = self.engine_config.search.rrf_k;
+        let (mut ranking, mut score_kind) = rank(&lists, window, rrf_k);
+        let at_of: HashMap<u32, usize> = (c.shards.iter().enumerate())
+            .map(|(at, s)| (s.shard_id, at))
+            .collect();
+        // The rescore: each Shard scores its part of the fused window through the view that
+        // ranked it. MaxSim is absolute, so the Shards' scores merge as they are.
+        if clauses.rescore.is_some() {
+            let mut keys: Vec<Vec<DocKey>> = vec![Vec::new(); views.len()];
+            for (key, _) in &ranking {
+                keys[at_of[&key.origin_shard_id]].push(*key);
+            }
+            let tasks: Vec<_> = (keys.into_iter().enumerate())
+                .filter(|(_, keys)| !keys.is_empty())
+                .map(|(at, keys)| {
+                    let view = views[at].take().expect("one rescore per Shard");
+                    let (shard, clauses) = (Arc::clone(&host.shards[at]), clauses.clone());
+                    let rescore = move || {
+                        let scored = shard_ops::rescore(&shard, &view, clauses, keys);
+                        (view, scored)
+                    };
+                    (at, tokio::task::spawn_blocking(rescore))
+                })
+                .collect();
+            ranking.clear();
+            for (at, task) in tasks {
+                let (view, scored) = task.await.map_err(internal)?;
+                views[at] = Some(view);
+                ranking.extend(scored.map_err(|e| self.failed(c, at, e))?);
+            }
+            ranking.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            score_kind = "maxsim";
+        }
+        ranking.truncate(request.top_k);
         let start = (token.position as usize).min(ranking.len());
         let end = match request.page_size {
             Some(n) => (start + n).min(ranking.len()),
@@ -322,9 +386,6 @@ impl Coordinator {
         };
         let page = &ranking[start..end];
         // 4. The page's hits, each from its Shard through the view that ranked it.
-        let at_of: HashMap<u32, usize> = (c.shards.iter().enumerate())
-            .map(|(at, s)| (s.shard_id, at))
-            .collect();
         let mut keys: Vec<Vec<DocKey>> = vec![Vec::new(); views.len()];
         for (key, _) in page {
             keys[at_of[&key.origin_shard_id]].push(*key);

@@ -100,8 +100,10 @@ impl ShardHost {
             Err(e) => return Err(e.to_string()),
         };
         align(&shard, fields, &definitions)?;
-        let (vector, text): (Vec<_>, Vec<_>) = definitions
-            .into_iter()
+        // A multi-vector definition has nothing to build: `align` registered it, and the
+        // Searcher reads it from the Schema for a rescore.
+        let (vector, text): (Vec<_>, Vec<_>) = (definitions.into_iter())
+            .filter(|d| !matches!(d.kind, IndexKind::MultiVector { .. }))
             .partition(|d| matches!(d.kind, IndexKind::Vector { .. }));
         let searcher = Searcher::new(&shard, text, config).map_err(|e| e.to_string())?;
         let mut builders = searcher.builders();
