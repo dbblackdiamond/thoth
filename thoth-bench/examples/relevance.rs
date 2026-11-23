@@ -19,6 +19,8 @@
 //! left in `<data-dir>` (`<sizes>` then names the one size it holds, its last), maps the corpus'
 //! pids to their Puts through the PK directory, and runs only the vector arm once per setting,
 //! with an index opened with those values: runs `vector-np<nprobe>-rf<rerank>.<N>.<set>.trec`.
+//! `TOP_K` (default 1000) and `THREADS` (default every core; 1 times one query at a time) set
+//! either mode's searches; each `QUALITY` line has the queries' p50/p99 ms.
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -45,7 +47,22 @@ const DIMS: usize = 1024;
 /// tuned and measured with (plain k-means cells, nprobe/rerank of thoth-ng-1yy).
 const METRIC: Metric = Metric::L2;
 const BATCH: usize = 1000;
-const K: usize = 1000;
+
+/// Hits per query: `TOP_K` if set (thoth-ng-iji2's latency rows at 10 and 100), else 1000.
+fn top_k() -> usize {
+    env_usize("TOP_K").unwrap_or(1000)
+}
+
+/// Threads searching at once: `THREADS` if set (1: one query at a time), else every core.
+fn threads() -> usize {
+    env_usize("THREADS")
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    let v = std::env::var(name).ok()?;
+    Some(v.parse().unwrap_or_else(|e| panic!("{name}={v}: {e}")))
+}
 /// The Segment list unchanged this long: merges done, as `text_queries`' settle.
 const QUIET: Duration = Duration::from_secs(30);
 const ARMS: [&str; 3] = ["bm25", "vector", "hybrid"];
@@ -300,7 +317,7 @@ impl Rig {
     /// `(pid, score)` best first, of one query of `arm`.
     fn search(&self, arm: &str, text: &str, vector: &[f32]) -> Vec<(String, f64)> {
         let mut q = Query {
-            top_k: K,
+            top_k: top_k(),
             ..Query::default()
         };
         if arm != "vector" {
@@ -327,24 +344,24 @@ impl Rig {
             .collect()
     }
 
-    /// Every query of `set` as `arm`, over all cores, in query order.
-    fn run(&self, arm: &str, set: &Set) -> Vec<Vec<(String, f64)>> {
+    /// Every query of `set` as `arm` on [`threads`], in query order, and each one's ms.
+    fn run(&self, arm: &str, set: &Set) -> (Vec<Vec<(String, f64)>>, Vec<f64>) {
         let next = AtomicUsize::new(0);
-        let out = Mutex::new(vec![Vec::new(); set.queries.len()]);
-        let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let out = Mutex::new(vec![(Vec::new(), 0.0); set.queries.len()]);
         std::thread::scope(|s| {
-            for _ in 0..threads {
+            for _ in 0..threads() {
                 s.spawn(|| loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((_, text)) = set.queries.get(i) else {
                         return;
                     };
+                    let t = Instant::now();
                     let hits = self.search(arm, text, &set.vectors[i]);
-                    out.lock().unwrap()[i] = hits;
+                    out.lock().unwrap()[i] = (hits, t.elapsed().as_secs_f64() * 1e3);
                 });
             }
         });
-        out.into_inner().unwrap()
+        out.into_inner().unwrap().into_iter().unzip()
     }
 }
 
@@ -448,16 +465,26 @@ fn params(size: usize, segments: usize, lists: u32, config: &EngineConfig) {
     let v = &config.vector;
     println!(
         "PARAMS docs={size} segments={segments} metric={METRIC:?} lists={lists} nprobe={} \
-         rerank_factor={} rrf_k={} top_k={K}",
-        v.nprobe, v.rerank_factor, config.search.rrf_k
+         rerank_factor={} rrf_k={} top_k={} threads={}",
+        v.nprobe,
+        v.rerank_factor,
+        config.search.rrf_k,
+        top_k(),
+        threads()
     );
 }
 
 /// Every query of `set` as `arm`: its run `<out>/runs/<tag>.<size>.<set>.trec` and `QUALITY` line.
 fn measure(rig: &Rig, out: &Path, size: usize, set: &Set, arm: &str, tag: &str) {
     let t = Instant::now();
-    let runs = rig.run(arm, set);
+    let (runs, mut ms) = rig.run(arm, set);
     let seconds = t.elapsed().as_secs_f64();
+    ms.sort_by(f64::total_cmp);
+    let at = |p: usize| ms.get((ms.len() * p / 100).min(ms.len().saturating_sub(1)));
+    let (p50, p99) = (
+        at(50).copied().unwrap_or(0.0),
+        at(99).copied().unwrap_or(0.0),
+    );
     let name = format!("{tag}.{size}.{}.trec", set.name);
     write_run(&out.join("runs").join(name), tag, set, &runs);
     let per: Vec<[f64; 4]> = (set.queries.iter().zip(&runs))
@@ -469,7 +496,8 @@ fn measure(rig: &Rig, out: &Path, size: usize, set: &Set, arm: &str, tag: &str) 
     let [mrr, ndcg, r100, r1000] = mean_quality(&per);
     println!(
         "QUALITY docs={size} set={} arm={tag} queries={} min_rel={} mrr10={mrr:.4} \
-         ndcg10={ndcg:.4} recall100={r100:.4} recall1000={r1000:.4} seconds={seconds:.1}",
+         ndcg10={ndcg:.4} recall100={r100:.4} recall1000={r1000:.4} seconds={seconds:.1} \
+         p50_ms={p50:.1} p99_ms={p99:.1}",
         set.name,
         per.len(),
         set.min_rel
