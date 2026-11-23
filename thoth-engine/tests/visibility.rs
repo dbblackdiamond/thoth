@@ -947,6 +947,7 @@ fn vector_and_hybrid_search_exclude_through_the_same_generation() {
         vector: Some(VectorQuery {
             index,
             vector: vec![0.0; 4],
+            nprobe: None,
         }),
         top_k: 10,
         ..Default::default()
@@ -1008,6 +1009,7 @@ fn when_deleted_candidates_dominate_search_probes_on_or_says_it_is_incomplete() 
         vector: Some(VectorQuery {
             index: index.clone(),
             vector: vec![0.0; 4],
+            nprobe: None,
         }),
         top_k: k,
         ..Default::default()

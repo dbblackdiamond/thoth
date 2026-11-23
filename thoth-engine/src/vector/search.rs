@@ -1,6 +1,8 @@
 //! Nearest-neighbour search through one [`SearchView`]: its pin and its PK-directory snapshot.
-//! Per Segment: probe the `nprobe` lists nearest the query by the Codebook its lists were built
-//! against (the installed one, or an older one the manifest keeps until they are rebuilt),
+//! Per Segment: probe the lists nearest the query by the Codebook its lists were built
+//! against (the installed one, or an older one the manifest keeps until they are rebuilt):
+//! `vector.nprobe` of them at `k` <= 10, doubling per decade of `k` above
+//! ([`scaled_nprobe`]), or the query's own width when it gives one;
 //! keeping the `k × rerank_factor` best approximate candidates by code distance (PQ: a sum of
 //! table lookups, the table built once per query and Codebook); a Segment without lists has
 //! every raw vector of its Seq range compared exactly. A
@@ -16,8 +18,8 @@
 //! same Rowsets), the search never finds the nearest `k` and filters them after: when the
 //! filter matches at most `vector.exact_filter_max_docs` DocKeys, their raw vectors are
 //! compared exactly, which is complete; otherwise the filter is pushed into list probing, and
-//! while fewer than `k` hits come back the probe widens, doubling `nprobe` up to the caller's
-//! expansion times `nprobe`. A result still short with lists left unprobed compares the
+//! while fewer than `k` hits come back the probe widens, doubling its width up to the caller's
+//! expansion times the width. A result still short with lists left unprobed compares the
 //! matches no probed list held exactly when they fit the same threshold, those without a
 //! vector (absent from the lists file's presence) and dead ones dropped first; only when they
 //! do not is it `incomplete` (V7).
@@ -241,12 +243,14 @@ struct Plan {
 
 /// The `k` nearest live Revisions to `query` in the Segments of `view`, among the matches of
 /// `filter` (one bitmap of ordinals per Segment of the view's manifest, in its order) if
-/// given. Hybrid callers pass the same view to every retrieval they fuse.
+/// given. Hybrid callers pass the same view to every retrieval they fuse. `nprobe` overrides
+/// the probe width [`scaled_nprobe`] derives from `vector.nprobe` and `k` (thoth-ng-iji2).
 pub(super) fn search(
     d: &Arc<Definition>,
     view: &SearchView,
     query: &[f32],
     k: usize,
+    nprobe: Option<u32>,
     filter: Option<(&[RoaringBitmap], u32)>,
     work: &mut VectorWork,
 ) -> Result<VectorHits, VectorError> {
@@ -290,6 +294,8 @@ pub(super) fn search(
         return Ok(out);
     }
     let v = &d.config.vector;
+    // Each Codebook caps it at its list count; a filter widens it from there. At least one list.
+    let base = nprobe.unwrap_or_else(|| scaled_nprobe(v.nprobe, k)).max(1);
     let (threads, dims) = (view.readers().threads() + 1, d.def.dims as usize);
     // A heap takes each document once: it never outgrows the Segments' Puts.
     let docs: usize = m
@@ -326,7 +332,7 @@ pub(super) fn search(
             Some(p) => p,
             None => {
                 let cb = d.codebook_for(info)?;
-                let nprobe = v.nprobe.min(cb.nlist());
+                let nprobe = base.min(cb.nlist());
                 let widest = nprobe.saturating_mul(expansion).min(cb.nlist());
                 plans.push(Plan {
                     order: cb.nearest_lists(&q, widest as usize),
@@ -402,7 +408,7 @@ pub(super) fn search(
                 .zip(f)
                 .filter_map(|(p, bits)| Some((bits.len(), p.as_ref()?.doc_keys)))
                 .fold((0, 0), |(m, e), (a, b)| (m + a, e + b));
-            let start = filtered_nprobe(v.nprobe, matches, entries);
+            let start = filtered_nprobe(base, matches, entries);
             for p in &mut plans {
                 p.nprobe = start.min(p.cb.nlist());
                 if p.nprobe > p.widest {
@@ -1268,6 +1274,20 @@ fn offer_nearest(
     Ok(())
 }
 
+/// The probe width at `k`: `nprobe` (`vector.nprobe`, tuned at top_k 10) up to `k` 10,
+/// doubling per decade of `k` above, so 2x at 100 and 4x at 1,000 (thoth-ng-iji2: at 10M on
+/// 2,048 lists, neighbour recall@1000 at nprobe 128 / 256 / 512 was 0.946 / 0.972 / 0.987, at a
+/// cost that grows less with nprobe the larger `k`, the rerank dominating). Uncapped: each
+/// Codebook caps it at its list count.
+fn scaled_nprobe(nprobe: u32, k: usize) -> u32 {
+    if k <= 10 {
+        return nprobe;
+    }
+    // Rounded, so the exact 2x and 4x at 100 and 1,000 survive floating error.
+    let factor = 2f64.powf((k as f64 / 10.0).log10());
+    (f64::from(nprobe) * factor).round() as u32
+}
+
 /// The selectivity at which a filtered probe is as wide as an unfiltered one: at 20M, recall@10
 /// 0.95 took nprobe 64 of 2,048 lists unfiltered and under a 10% filter, 96 under 1% (ADR-0011,
 /// thoth-ng-5qk).
@@ -1301,6 +1321,28 @@ mod tests {
             origin_shard_id: 1,
             put_seq,
         }
+    }
+
+    #[test]
+    fn the_probe_width_doubles_per_decade_of_k_above_10() {
+        for k in [0, 1, 10] {
+            assert_eq!(scaled_nprobe(128, k), 128, "k {k}");
+        }
+        assert_eq!(scaled_nprobe(128, 11), 132, "128 x 2^log10(1.1) = 131.7");
+        assert_eq!(scaled_nprobe(128, 50), 208, "128 x 2^log10(5) = 207.8");
+        assert_eq!(scaled_nprobe(128, 100), 256);
+        assert_eq!(scaled_nprobe(128, 1000), 512);
+        assert_eq!(scaled_nprobe(128, 10_000), 1024);
+        assert_eq!(scaled_nprobe(1, 100), 2);
+        assert_eq!(scaled_nprobe(1, 1000), 4);
+        // Exact, not floored, at every width a config may hold.
+        for n in 1..=4096 {
+            assert_eq!(scaled_nprobe(n, 100), 2 * n);
+            assert_eq!(scaled_nprobe(n, 1000), 4 * n);
+        }
+        assert_eq!(scaled_nprobe(u32::MAX, usize::MAX), u32::MAX, "saturates");
+        // A Codebook caps it at its lists: 4 x 1,024 is more than 2,048.
+        assert_eq!(scaled_nprobe(1024, 1000).min(2048), 2048);
     }
 
     #[test]

@@ -178,6 +178,7 @@ impl Fixture {
             vector: Some(VectorQuery {
                 index: self.index.clone(),
                 vector: q.to_vec(),
+                nprobe: None,
             }),
             filter,
             top_k: k,
@@ -1049,6 +1050,45 @@ fn clause_lists_fused_with_rrf_are_the_search_results() {
             assert_eq!(pairs, want, "filter {filter:?}, query {q:?}");
         }
     }
+}
+
+/// thoth-ng-iji2: the probe width doubles per decade of the clause's window above 10, a hybrid
+/// clause's included; a query's own `nprobe` is used as given, capped at the Codebook's lists.
+#[test]
+fn the_probe_widens_with_top_k_and_a_query_may_set_its_own() {
+    use thoth_engine::search::metric_names::VECTOR_LISTS_PROBED;
+    let f = Fixture::new(config(2, 4, 2), Metric::L2, &[]);
+    let view = f.shard.search_view();
+    let segments = view.manifest().segments.len() as u64;
+    let probed = |q: Query| {
+        let t = Telemetry::new();
+        t.in_scope(|| f.searcher.search(&view, &q).unwrap());
+        t.snapshot().counter(VECTOR_LISTS_PROBED, &[]).unwrap_or(0) / segments
+    };
+    let with = |k: usize, nprobe: Option<u32>| {
+        let mut q = f.query(&PROBE, None, k);
+        q.vector.as_mut().unwrap().nprobe = nprobe;
+        q
+    };
+    assert_eq!(probed(with(10, None)), 2);
+    assert_eq!(probed(with(100, None)), 4, "2x at top_k 100");
+    let hybrid = Query {
+        text: Some(TextQuery {
+            text: "fox".into(),
+            fields: vec![FieldBoost {
+                field_id: BODY,
+                boost: 1.0,
+            }],
+        }),
+        ..with(100, None)
+    };
+    assert_eq!(probed(hybrid), 4, "a hybrid clause scales by top_k too");
+    assert_eq!(probed(with(100, Some(3))), 3, "as given, not scaled");
+    assert_eq!(probed(with(5, Some(5))), 5);
+    assert_eq!(probed(with(10, Some(50))), 8, "capped at the lists");
+    let hits = f.search(&with(10, Some(8)));
+    assert_eq!(hits.hits.len(), 10);
+    assert!(!hits.incomplete);
 }
 
 /// thoth-ng-o1qu: each clause run counts its wall and CPU time and its work, on the searching
