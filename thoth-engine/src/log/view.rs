@@ -379,14 +379,18 @@ impl SearchView {
     /// `None` where no pinned Pack holds the Put, or it holds no vector of the field or two
     /// (an invalid row). Rerank reads its candidates here, and so will a rescore's window.
     /// Where it reads a frame alone, it reads only its head and the field's values
-    /// (thoth-ng-nre.11).
+    /// (thoth-ng-nre.11). `row_bytes` is the most bytes one key's rows of the field take: the
+    /// frames are cached only where [`caches_rows`] says so, else read as [`Self::read_samples`]
+    /// reads.
     pub fn read_rows<R: Send + 'static>(
         &self,
         keys: Vec<DocKey>,
         field_id: u16,
+        row_bytes: u64,
         f: impl Fn(DocKey, Option<InlineVector>) -> R + Send + Sync + 'static,
     ) -> Vec<Result<R, LogError>> {
-        self.read_fields(keys, field_id, true, move |key, put| {
+        let cache = caches_rows(&self.shared.engine.config, keys.len(), row_bytes);
+        self.read_fields(keys, field_id, cache, move |key, put| {
             let mut of_field = put.into_iter().flat_map(|p| p.vectors);
             match (of_field.next(), of_field.next()) {
                 (Some(v), None) => f(key, Some(v)),
@@ -394,6 +398,15 @@ impl SearchView {
             }
         })
     }
+}
+
+/// Whether a read of `n` keys' rows of `row_bytes` each caches the frames it reads: only while
+/// they are at most `vector.rerank_cache_fraction` of `memory.block_cache_bytes`, so a large
+/// rerank or rescore (top_k 1,000 at rerank 32: 32,000 frames, ~80 MB) does not flush the
+/// blocks and frames text searches, gets and small reranks share the cache for (thoth-ng-8x1c).
+pub(crate) fn caches_rows(config: &crate::config::EngineConfig, n: usize, row_bytes: u64) -> bool {
+    n as f64 * row_bytes as f64
+        <= config.memory.block_cache_bytes as f64 * config.vector.rerank_cache_fraction
 }
 
 /// Keys a reader takes at a time out of `n` read on `threads`: a few runs per thread, so a slow
@@ -416,6 +429,24 @@ mod tests {
         assert_eq!(run_len(320, 9), 8, "top_k 10: 40 runs over 9 threads");
         assert_eq!(run_len(32_000, 9), MAX_RUN, "top_k 1000: 500 runs");
         assert_eq!(run_len(100, 0), 25);
+    }
+
+    #[test]
+    fn rows_are_cached_only_within_a_sixteenth_of_the_block_cache_by_default() {
+        let mut c = crate::config::EngineConfig::default();
+        // 1024-dim f16 rows: 6,144 candidates fill 12 MiB, top_k 192 at rerank 32.
+        assert!(caches_rows(&c, 320, 2048), "top_k 10");
+        assert!(caches_rows(&c, 6144, 2048));
+        assert!(!caches_rows(&c, 6145, 2048));
+        assert!(!caches_rows(&c, 32_000, 2048), "top_k 1000");
+        c.vector.rerank_cache_fraction = 0.0;
+        assert!(!caches_rows(&c, 1, 1));
+        assert!(caches_rows(&c, 0, 2048), "nothing to read");
+        c.vector.rerank_cache_fraction = 1e6;
+        assert!(
+            caches_rows(&c, 320_000, 2048),
+            "top_k 10,000 caches, as before"
+        );
     }
 
     #[test]
