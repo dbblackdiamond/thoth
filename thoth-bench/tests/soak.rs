@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 use thoth_bench::dataset::Dataset;
-use thoth_bench::soak::{run, RealConfig, RealSet, Report, SoakConfig};
+use thoth_bench::soak::{run, RealConfig, RealSet, Report, Sample, SoakConfig};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::RealFs;
 use thoth_engine::telemetry::Telemetry;
@@ -68,13 +68,42 @@ fn check(report: &Report) {
         "filter checks judged documents: {report:?}"
     );
     assert!(report.recall_at_10.is_some(), "measured after the run");
-    // Memory criteria are judged at gate scale; at this size only correctness and the stall are.
-    let failures: Vec<String> = report
+    assert_eq!(
+        judged_at_this_size(report),
+        Vec::<String>::new(),
+        "{report:?}"
+    );
+}
+
+/// The gate's failures this small soak judges.
+fn judged_at_this_size(report: &Report) -> Vec<String> {
+    // Memory and latency criteria are judged at gate scale; at this size only correctness and
+    // the stall are: an absolute 0.3 s search p99 (xh0) here judges the host's load (b679).
+    report
         .gate_failures()
         .into_iter()
-        .filter(|f| !f.contains("grew") && !f.contains("resident memory"))
-        .collect();
-    assert_eq!(failures, Vec::<String>::new(), "{report:?}");
+        .filter(|f| !f.contains("grew") && !f.contains("resident memory") && !f.contains("p99"))
+        .collect()
+}
+
+#[test]
+fn a_small_soak_leaves_search_p99_to_gate_scale_but_still_judges_search_correctness() {
+    let report = Report {
+        search_misses: 1,
+        samples: vec![Sample {
+            docs: 100,
+            search_seconds: [vec![], vec![0.5], vec![]],
+            ..Sample::default()
+        }],
+        ..Report::default()
+    };
+    let all = report.gate_failures();
+    assert!(
+        all.iter()
+            .any(|f| f.starts_with("search vector p99 0.500000 s")),
+        "the gate itself still fails a slow search: {all:?}"
+    );
+    assert_eq!(judged_at_this_size(&report), ["1 search misses"]);
 }
 
 #[test]
