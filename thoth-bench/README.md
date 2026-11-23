@@ -387,9 +387,9 @@ Ingest and search each run under two load models:
   least `(docs - ingest.closed.docs) / (rate × batch_docs)` seconds, and the rate under the
   closed loop's throughput.
 
-After the search loops, vector recall@10: with 1M, 2M, 4M or 10M documents stored, against the
-directory's `gt-ip-k10-<N>M.ibin` (`examples/vector_truth.rs`), every query of it; with at
-most 100,000, against the exact neighbours of the first 100 queries among the rows stored, one
+After the search loops, vector recall@10: with a multiple of 1M documents stored (1M, 2M, 4M,
+10M, ...) and the directory's `gt-ip-k10-<N>M.ibin`, against it (`examples/vector_truth.rs`),
+every query of it; with at most 100,000, against the exact neighbours of the first 100 queries among the rows stored, one
 pass over them; otherwise it is not measured. The truth is over the files' 32-bit rows, the
 Server searches the 16-bit values it stores.
 
@@ -452,6 +452,8 @@ command without `--data-dir` (`--config` is still read, and unused). The Collect
 new: drop `bench` between runs (`DELETE /v1/tenants/<tenant>/collections/bench`), or the
 documents of an earlier, longer run are still there and the recall is judged on the wrong set.
 
-`config/api-cohere.yaml` is the 1M-document run on Cohere's Wikipedia embeddings. A test runs
+`config/api-cohere.yaml` is the 1M-document run on Cohere's Wikipedia embeddings,
+`config/api-msmarco.yaml` the same on MS MARCO v2 with mxbai embeddings (set made by
+`scripts/msmarco-api-set.py`; runbook with `/stats`: `docs/benchmark-msmarco-api.md`). A test runs
 the workload at small N on every `cargo test` (`tests/api.rs`): 300 documents of 16
 dimensions on two Shards, both vector forms, recall 1.
