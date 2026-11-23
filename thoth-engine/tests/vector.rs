@@ -3386,6 +3386,67 @@ fn a_training_sample_is_read_without_caching_its_frames() {
     );
 }
 
+/// thoth-ng-8x1c: a rerank whose candidates' rows are more than `vector.rerank_cache_fraction`
+/// of the block cache caches none of its frames: the cache's bytes are unchanged and a repeat
+/// reads the Packs again. One within it caches them, and a repeat reads nothing. The answers
+/// are the same with the default fraction, which caches both.
+#[test]
+fn a_rerank_past_its_share_of_the_block_cache_caches_none_of_its_frames() {
+    let mut h = harness_with(vector_config(8, 8, 8));
+    let (shard, _) = small_shard(&h, 400);
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    until_idle(&mut d);
+    train_and_install(&h, &shard, &index);
+    until_idle(&mut d);
+    drop((d, index, shard));
+    let q = clustered(&mut Rng(8), 1, 8, 0.4).remove(0);
+    let packs = h.segments();
+    let default = h.config.vector.rerank_cache_fraction;
+    // Every list probed: top_k 1 reranks 32 candidates, top_k 10 reranks 320, of 2 KiB rows.
+    let share = 64.0 * 2048.0 / h.config.memory.block_cache_bytes as f64;
+    let mut answers = Vec::new();
+    for fraction in [default, share] {
+        h.config.vector.rerank_cache_fraction = fraction;
+        let telemetry = Telemetry::new();
+        let fs = Arc::new(ReadCountingFs::default());
+        let shard = telemetry.in_scope(|| h.open(fs.clone()));
+        let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+        let cached = || telemetry.snapshot().pool_bytes(Pool::BlockCache).unwrap();
+        // Its Pack bytes read, and the block cache's bytes it added.
+        let run = |k: usize| {
+            let (read, held) = (fs.bytes_read_under(&packs), cached());
+            let hits = index.search(&shard.search_view(), &q, k).unwrap();
+            (hits, fs.bytes_read_under(&packs) - read, cached() - held)
+        };
+        let (small, read, added) = run(1);
+        assert_eq!(small.hits.len(), 1);
+        assert!(read > 0 && added > 0, "{fraction}: the frames were cached");
+        assert_eq!(
+            run(1).1,
+            0,
+            "{fraction}: a repeat reads them from the cache"
+        );
+        let (large, read, added) = run(10);
+        assert_eq!(large.hits.len(), 10);
+        assert!(read > 0, "{fraction}");
+        let (again, reread, _) = run(10);
+        assert_eq!(again, large, "{fraction}");
+        if fraction == default {
+            assert!(added > 0, "the frames were cached");
+            assert_eq!(reread, 0, "a repeat reads them from the cache");
+        } else {
+            assert_eq!(added, 0, "nothing was cached");
+            assert!(
+                reread * 10 >= read * 9,
+                "{reread} of {read} bytes read again"
+            );
+        }
+        answers.push((small, large));
+    }
+    assert_eq!(answers[0], answers[1], "the same answers, cached or not");
+}
+
 /// The frame table cache (`memory.frame_table_cache_bytes`) admits a Pack's tables only into
 /// free room, evicting nothing. A pool that holds every Pack's tables converges to one read per
 /// candidate; one that holds about one Pack's keeps what it admitted, and its other misses read
