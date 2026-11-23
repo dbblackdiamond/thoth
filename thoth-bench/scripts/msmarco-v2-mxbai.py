@@ -7,8 +7,11 @@ usage: msmarco-v2-mxbai.py MSMARCO_DIR OUT_DIR [--docs N] [--shards A-B] [--quer
 Passages come from the ColBERTv2 selection (MSMARCO_DIR/colbertv2_fp16_40m/selection/pids_SS.txt, shard
 SS = passages of msmarco_v2_passage/msmarco_passage_SS.gz), narrowed to a nested subset of about N
 passages: every passage judged in the dev, TREC DL 2021 and 2022 qrels, plus each other selected passage
-whose pid hashes below one fraction. A smaller N's subset is inside a larger one's, so the corpus sizes
-nre.10 compares (e.g. 1M, 4M, 10M) are slices of one encoding, and the judged passages are in all of them.
+whose pid hashes below one fraction. This is what nre.10's corpora are drawn from, not a corpus itself:
+those keep only the relevant passages (grade >= 1) at every size and sample all others, judged
+non-relevant ones included, at the full collection's rate, since the judged passages are the pooled top
+results of many systems (hard negatives) and the 40M selection already holds them 3.5x over. --docs 10e6
+covers such corpora up to 9.97M passages (thoth-ng-nre.10 notes).
 Per shard SS, in OUT_DIR:
   emb_SS.f16     raw little-endian fp16, row-major [n, 1024], L2-normalized (cosine = dot)
   pids_SS.txt    the n pids, in the same order (file order)
