@@ -28,9 +28,12 @@ engine level, not through the API.
 - **Numbers worth keeping need the Server on its own machine** and the bench on another
   (README, "api"): the bench encodes 1024 dims per document, parses answers and spins a pacing
   thread, and on the same machine it takes cores, memory and page cache from the Server.
-- The bench reads the real set (`base.fbin` is 4 GB at 1M documents), the Server does not. Run
-  the bench where the data is (plexsrv holds it) and the Server on the other host (e.g.
-  everest), or copy the set.
+- The project's split: the Server alone on plexsrv (the host whose numbers are kept), the bench
+  on everest (wired GbE, ~0.6 ms). The bench reads the real set (`base.fbin` is 4 GB at 1M
+  documents), the Server does not: convert on plexsrv, where the corpus is, then copy the set
+  to everest by running the copy on everest (everest reaches plexsrv over ssh, not the other
+  way): `rsync -a plexsrv:<set dir>/ <everest set dir>/`, with plexsrv's address as everest
+  knows it.
 - A same-machine run like the one below is a smoke test of the procedure only.
 
 Paths are variables here. Set them on each host:
