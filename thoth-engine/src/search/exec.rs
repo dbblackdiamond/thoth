@@ -1071,7 +1071,8 @@ fn nearest(
     work: &mut VectorWork,
 ) -> Result<crate::vector::VectorHits, SearchError> {
     let filter = filters.map(|f| (f, expansion));
-    Ok(v.index.search_counted(view, &v.vector, k, filter, work)?)
+    Ok(v.index
+        .search_counted(view, &v.vector, k, v.nprobe, filter, work)?)
 }
 
 impl Searcher {

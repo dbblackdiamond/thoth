@@ -203,6 +203,7 @@ fn a_definition_added_online_is_backfilled_from_projections_and_serves_once_acti
         vector: Some(thoth_engine::search::VectorQuery {
             index: vectors,
             vector: vec![0.0; 4],
+            nprobe: None,
         }),
         ..title_query("fox")
     };
