@@ -30,7 +30,7 @@ cpu:
   max_indexing_cores: 0               # threads all Shards build indexes on together; 0 = 50% of cores
   max_searching_cores: 0              # searches run at once; 0 = 30% of cores
   rerank_readers: 0                   # threads searches share reads and scoring with; 0 = 70% of cores
-  background_nice: 10                 # nice of derived, compaction and trainer threads (Linux); 0 = none
+  background_nice: 0                  # nice of derived, compaction and trainer threads (Linux); 0 = off; 10 is the candidate under A/B (o1qu.3)
 visibility:
   consolidate_at_runs: 8
   interval: 20ms                      # background worker poll when idle; 0s disables it
