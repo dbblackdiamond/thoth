@@ -726,8 +726,8 @@ fn at_start_up_shards_sharing_the_engine_engage_at_its_first_advance_on_the_mean
     // Four fresh Shards commit far more than they derive. As in the one-Shard start-up, nothing
     // is derived for 10 s, then one Shard's frontier advances; the others' builds are still
     // queued for the Engine's indexing cores and workers, so their frontiers have not moved.
-    for r in 0..4 {
-        append(&m.rigs[r].shard, "burst", puts("burst", 1000)).unwrap();
+    for r in &m.rigs[..4] {
+        append(&r.shard, "burst", puts("burst", 1000)).unwrap();
     }
     m.seal(10 * SECOND, &[0, 1, 2, 3]);
     let r = &mut m.rigs[0];
