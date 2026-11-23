@@ -80,11 +80,13 @@ pub enum HoldKind {
     VectorExact,
     /// The vector probe's heaps and largest list, or the rerank's candidates and vectors.
     VectorProbe,
+    /// A rescore's candidates and scores, its prepared query rows and each reader's rows.
+    Rescore,
 }
 
 impl HoldKind {
     /// Label values, the cached entries first.
-    pub const NAMES: [&str; 7] = [
+    pub const NAMES: [&str; 8] = [
         "entries",
         "filter_matches",
         "filter_node",
@@ -92,6 +94,7 @@ impl HoldKind {
         "skip_tables",
         "vector_exact",
         "vector_probe",
+        "rescore",
     ];
 }
 
@@ -135,9 +138,9 @@ struct Inner<K, V> {
     held: u64,
     /// `bytes` by [`HoldKind::NAMES`]: the entries, then each kind's holds; their peaks, and
     /// each kind's largest overshoot.
-    by_kind: [u64; 7],
-    peak_by_kind: [u64; 7],
-    overshoot_max: [u64; 7],
+    by_kind: [u64; 8],
+    peak_by_kind: [u64; 8],
+    overshoot_max: [u64; 8],
 }
 
 /// Holds at most `budget` bytes, each entry charged [`Lru::charge`] and the hash table its
@@ -196,9 +199,9 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
                 tick: 0,
                 bytes: 0,
                 held: 0,
-                by_kind: [0; 7],
-                peak_by_kind: [0; 7],
-                overshoot_max: [0; 7],
+                by_kind: [0; 8],
+                peak_by_kind: [0; 8],
+                overshoot_max: [0; 8],
             }),
             budget,
             max_entries,
@@ -752,7 +755,7 @@ mod tests {
         let one = Lru::<u8, Vec<u8>>::charge(&vec![0]);
         let t = Lru::<u8, Vec<u8>>::table_charge(3);
         let lru = telemetry.in_scope(|| Lru::new(4 * one + t, metrics::gauge!("pool")).by_kind());
-        let check = |want: [u64; 7]| {
+        let check = |want: [u64; 8]| {
             let snap = telemetry.snapshot();
             let kind = |n, k| snap.gauge(n, &[("kind", k)]).unwrap() as u64;
             let got = HoldKind::NAMES.map(|k| kind(QUERY_KIND_BYTES, k));
@@ -765,15 +768,15 @@ mod tests {
         for k in 0..3 {
             lru.put(k, Arc::new(vec![k]));
         }
-        check([3 * one + t, 0, 0, 0, 0, 0, 0]);
+        check([3 * one + t, 0, 0, 0, 0, 0, 0, 0]);
         let skips = lru.hold(HoldKind::SkipTables, 2 * one);
         let node = lru.hold(HoldKind::FilterNode, one);
-        check([one + t, 0, one, 0, 2 * one, 0, 0]);
+        check([one + t, 0, one, 0, 2 * one, 0, 0, 0]);
         let over = lru.hold(HoldKind::VectorProbe, 3 * one);
         assert_eq!(over.bytes, 0, "beyond the room: charged nothing");
-        check([one + t, 0, one, 0, 2 * one, 0, 0]);
+        check([one + t, 0, one, 0, 2 * one, 0, 0, 0]);
         drop((skips, node, over));
-        check([one + t, 0, 0, 0, 0, 0, 0]);
+        check([one + t, 0, 0, 0, 0, 0, 0, 0]);
         let snap = telemetry.snapshot();
         let count = |n, k| snap.counter(n, &[("kind", k)]).unwrap();
         assert_eq!(count(QUERY_HOLDS, "vector_probe"), 1);

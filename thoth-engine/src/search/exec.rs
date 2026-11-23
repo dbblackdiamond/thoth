@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
     block_count, block_postings, decode_bitmap, decode_numeric_block, decode_postings_block_into,
-    decode_tiers, tail_len, tail_read_len, DocKey, FileHeader, FileKind, Number, Posting,
-    SkipEntry, TermEntry, Tier, MAX_TIERS,
+    decode_tiers, dot, l2_squared, tail_len, tail_read_len, DocKey, FileHeader, FileKind,
+    InlineVector, Metric, Number, Posting, SkipEntry, TermEntry, Tier, MAX_TIERS,
 };
 
 /// An exhausted cursor's document: above every ordinal (Rowsets hold at most 64 Mi).
@@ -136,7 +136,7 @@ impl Searcher {
                 .collect(),
         };
         if let Some(r) = &query.rescore {
-            hits = rescore(view, r, hits)?;
+            hits = self.rescore(view, r, hits)?;
         }
         hits.truncate(query.top_k);
         let mut timings = c.timings;
@@ -334,7 +334,7 @@ impl Searcher {
             window,
         }) = &query.rescore
         {
-            let IndexKind::MultiVector { dims, .. } = definition.kind else {
+            let IndexKind::MultiVector { dims, metric, .. } = definition.kind else {
                 return bad("MaxSim rescores a multi-vector definition".into());
             };
             let id = definition.definition_id();
@@ -354,6 +354,12 @@ impl Searcher {
                 return bad(format!(
                     "MaxSim's query vectors are 1..={MAX_VECTOR_ROWS} rows of {dims} finite values, not {n} values"
                 ));
+            }
+            if query_vectors
+                .chunks(dims)
+                .any(|q| metric.prepare(q).is_none())
+            {
+                return bad("a cosine MaxSim query row of zero length has no direction".into());
             }
             if !(query.top_k..=self.config.max_top_k as usize).contains(window) {
                 return bad(format!(
@@ -1040,18 +1046,120 @@ fn nearest(
     Ok(v.index.search_counted(view, &v.vector, k, filter, work)?)
 }
 
-/// The rescore stage: the fused candidates rescored, best first. MaxSim reads each
-/// candidate's rows through `view.read_rows` (thoth-ng-nre.7).
-fn rescore(
-    _view: &SearchView,
-    r: &Rescore,
-    _candidates: Vec<Hit>,
-) -> Result<Vec<Hit>, SearchError> {
-    match r {
-        Rescore::MaxSim { .. } => Err(SearchError::Unsupported(
-            "MaxSim rescore (thoth-ng-nre.7)".into(),
-        )),
+impl Searcher {
+    /// The rescore stage: the fused candidates rescored, best first, ties by DocKey; those
+    /// without a score dropped ([`Rescore::MaxSim`]). The candidates are current in `view`
+    /// (each clause checked them), so no dead Revision comes back. Each one's rows are read
+    /// and scored on this thread and the rerank readers together, each taking the next, so a
+    /// window spreads over the readers; skips are counted here, in the caller's metrics scope.
+    fn rescore(
+        &self,
+        view: &SearchView,
+        r: &Rescore,
+        candidates: Vec<Hit>,
+    ) -> Result<Vec<Hit>, SearchError> {
+        let Rescore::MaxSim {
+            definition,
+            query_vectors,
+            ..
+        } = r;
+        let IndexKind::MultiVector {
+            dims,
+            metric,
+            max_vectors,
+            ..
+        } = definition.kind
+        else {
+            unreachable!("checked: a multi-vector definition")
+        };
+        let (dims, max_rows, n) = (dims as usize, max_vectors as usize, candidates.len());
+        // `memory.query_bytes` (P6), held through the rescore: the keys and their scores, the
+        // prepared query rows, and per thread one candidate's rows (f16), a widened row and
+        // the query rows' best similarities. The frames themselves are the read path's, as
+        // rerank's are.
+        type Scored = Result<Option<(DocKey, Option<f64>)>, crate::log::LogError>;
+        let threads = view.readers().threads().min(n.saturating_sub(1)) as u64 + 1;
+        let each = allocated(max_rows * dims * 2)
+            + allocated(dims * 4)
+            + allocated(query_vectors.len() / dims * 4);
+        let bytes = allocated(n * size_of::<DocKey>())
+            + allocated(n * size_of::<Scored>())
+            + allocated(query_vectors.len() * 4)
+            + threads * each;
+        let _held = self.caches.exclusions.hold(HoldKind::Rescore, bytes);
+        let query: Arc<[f32]> = query_vectors
+            .chunks(dims)
+            .flat_map(|q| {
+                metric
+                    .prepare(q)
+                    .expect("checked: finite, not zero")
+                    .into_owned()
+            })
+            .collect();
+        // In put_seq order, as rerank reads, so neighbouring frames share blocks.
+        let mut keys: Vec<DocKey> = candidates.iter().map(|h| h.doc_key).collect();
+        keys.sort_unstable_by_key(|k| k.put_seq);
+        let scored: Vec<Scored> = view.read_rows(keys, definition.field_id, move |key, v| {
+            v.map(|v| (key, maxsim(&query, dims, metric, max_rows, &v)))
+        });
+        let mut hits = Vec::with_capacity(n);
+        for s in scored {
+            match s? {
+                // No pinned Pack holds the Put (compacted away, so dead), or it has none of
+                // the field (or two: an invalid row).
+                None => {}
+                Some((_, None)) => {
+                    metrics::counter!(super::metric_names::RESCORE_SKIPPED).increment(1)
+                }
+                Some((doc_key, Some(score))) => hits.push(Hit {
+                    doc_key,
+                    score,
+                    kind: ScoreKind::MaxSim,
+                }),
+            }
+        }
+        hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.doc_key.cmp(&b.doc_key)));
+        Ok(hits)
     }
+}
+
+/// MaxSim of the prepared query rows `q` against `v`'s rows ([`Rescore::MaxSim`]), each row
+/// widened from its element type into one reused buffer (ADR-0013). `None` for rows the
+/// definition would refuse (count, dims, a value that is not finite), or only zero rows under
+/// cosine.
+fn maxsim(
+    q: &[f32],
+    dims: usize,
+    metric: Metric,
+    max_rows: usize,
+    v: &InlineVector,
+) -> Option<f64> {
+    if v.dims() != dims || !(1..=max_rows).contains(&v.rows()) || !v.is_finite() {
+        return None;
+    }
+    let mut best = vec![f32::NEG_INFINITY; q.len() / dims];
+    let mut row = Vec::with_capacity(dims);
+    for i in 0..v.rows() {
+        v.widen_row_into(i, &mut row);
+        // Cosine scales each dot by the row's inverse norm: the query rows are normalized.
+        let scale = match metric {
+            Metric::Cosine => match dot(&row, &row).sqrt() {
+                norm if norm > 0.0 => norm.recip(),
+                _ => continue,
+            },
+            Metric::L2 | Metric::InnerProduct => 1.0,
+        };
+        for (b, q) in best.iter_mut().zip(q.chunks_exact(dims)) {
+            let s = match metric {
+                Metric::L2 => -l2_squared(q, &row),
+                Metric::InnerProduct | Metric::Cosine => dot(q, &row) * scale,
+            };
+            *b = b.max(s);
+        }
+    }
+    // Still -inf where every row was zero under cosine.
+    let score: f64 = best.iter().map(|&b| f64::from(b)).sum();
+    score.is_finite().then_some(score)
 }
 
 /// Filter matches without a text clause: the first `k` live ones in DocKey order, score 0.
