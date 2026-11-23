@@ -66,13 +66,8 @@ fn f16_rows(path: &Path, n: usize) -> Vec<Vec<f32>> {
         .read_to_end(&mut bytes)
         .unwrap();
     assert_eq!(bytes.len(), n * DIMS * 2, "{}", path.display());
-    bytes
-        .chunks_exact(DIMS * 2)
-        .map(|row| {
-            row.chunks_exact(2)
-                .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
-                .collect()
-        })
+    (bytes.as_chunks::<{ DIMS * 2 }>().0.iter())
+        .map(|row| f16s(row))
         .collect()
 }
 
@@ -118,12 +113,17 @@ impl Corpus {
         self.f16
             .read_exact(&mut row)
             .expect("corpus.f16 ends early");
-        let v = row
-            .chunks_exact(2)
-            .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
-            .collect();
-        (pid.to_owned(), text.to_owned(), v)
+        (pid.to_owned(), text.to_owned(), f16s(&row))
     }
+}
+
+/// Little-endian f16 values as f32.
+fn f16s(bytes: &[u8]) -> Vec<f32> {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|&b| half::f16::from_le_bytes(b).to_f32())
+        .collect()
 }
 
 struct Rig {
