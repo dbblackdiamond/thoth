@@ -21,8 +21,8 @@ use thoth_format::limits::{
     BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, MAX_BLOCK_BYTES, MAX_FRAME_BYTES,
 };
 use thoth_format::{
-    whole_frames, BlockDirectory, BlockHeader, DocKey, FieldIndex, FormatError, FrameSlot,
-    InlineVector, LogRecord, PayloadEncoding, PutRef, RecordBody,
+    peek_frame_head, whole_frames, BlockDirectory, BlockHeader, DocKey, FieldIndex, FormatError,
+    FrameSlot, InlineVector, LogRecord, PayloadEncoding, PutHead, PutRef, RecordBody, RecordKind,
 };
 
 /// One committed Put as `get` returns it.
@@ -336,7 +336,7 @@ impl Shared {
         manifest: &Manifest,
         doc_key: DocKey,
     ) -> Result<Option<Revision>, LogError> {
-        self.read_pinned(manifest, doc_key, false, true)
+        self.read_pinned(manifest, doc_key, None)
     }
 
     /// [`Self::read_put_in`] of each of `keys`, ascending, handed to `visit` in turn: the Puts
@@ -378,7 +378,7 @@ impl Shared {
             let owned;
             let found = match &pack {
                 None => {
-                    owned = self.uncached_bytes(id, seq, false)?;
+                    owned = self.uncached_bytes(id, seq, None)?;
                     owned.as_ref().map(|(b, at)| (&b[..], *at, 0))
                 }
                 Some((_, path, dir)) => match dir.locate(seq) {
@@ -404,7 +404,7 @@ impl Shared {
                         match &block {
                             Some((_, b)) => Some((&b[..], offset, from)),
                             None => {
-                                owned = self.uncached_bytes(id, seq, false)?;
+                                owned = self.uncached_bytes(id, seq, None)?;
                                 owned.as_ref().map(|(b, at)| (&b[..], *at, 0))
                             }
                         }
@@ -453,28 +453,67 @@ impl Shared {
         manifest: &Manifest,
         doc_key: DocKey,
     ) -> Result<Option<Revision>, LogError> {
-        self.read_pinned(manifest, doc_key, true, true)
+        self.read_pinned(manifest, doc_key, Some(Want::Whole))
     }
 
-    /// [`Self::read_frame_in`] for a training sample: what it reads is not cached, so a
-    /// retrain's 32,768 one-off reads do not replace the block cache, whose entries the
-    /// other threads' arenas then hold freed until a trim (+150-250 MB resident, thoth-ng-cge).
-    pub(crate) fn read_sample_in(
-        &self,
-        manifest: &Manifest,
-        doc_key: DocKey,
-    ) -> Result<Option<Revision>, LogError> {
-        self.read_pinned(manifest, doc_key, true, false)
-    }
-
+    /// The Put at `doc_key` in `manifest`'s Packs, its frame read alone where it can if `want`.
     fn read_pinned(
         &self,
         manifest: &Manifest,
         doc_key: DocKey,
-        frame: bool,
-        cache: bool,
+        want: Option<Want>,
     ) -> Result<Option<Revision>, LogError> {
+        let Some(f) = self.pinned_bytes(manifest, doc_key.put_seq, want, true)? else {
+            return Ok(None);
+        };
+        let (record, _) = LogRecord::decode(f.frame()).map_err(|e| f.corrupt(e))?;
+        put_of(doc_key, record, &self.paths.docs).map(Some)
+    }
+
+    /// `doc_key`'s Primary key and inline vectors of `field_id`, read as
+    /// [`Self::read_frame_in`] reads, but where it reads the frame alone, only the frame's head
+    /// and the field's values, each checked by its own CRC (thoth-ng-nre.11): a candidate's
+    /// other fields' rows and its payload are neither read nor checked. `cache`: false for a
+    /// training sample, so a retrain's 32,768 one-off reads do not replace the block cache,
+    /// whose entries the other threads' arenas then hold freed until a trim (+150-250 MB
+    /// resident, thoth-ng-cge).
+    pub(crate) fn read_field_in(
+        &self,
+        manifest: &Manifest,
+        doc_key: DocKey,
+        field_id: u16,
+        cache: bool,
+    ) -> Result<Option<FieldRead>, LogError> {
         let seq = doc_key.put_seq;
+        let want = Some(Want::Field(field_id));
+        let Some(f) = self.pinned_bytes(manifest, seq, want, cache)? else {
+            return Ok(None);
+        };
+        let frame = f.frame();
+        if peek_frame_head(frame).is_none_or(|h| h.kind != RecordKind::Put) {
+            return Err(not_a_put(&self.paths.docs, seq));
+        }
+        let read = || {
+            let head = PutHead::decode(frame)?;
+            let vectors = head.vectors_of(frame, field_id)?;
+            Ok(FieldRead {
+                pk: head.pk.to_vec(),
+                vectors: vectors.iter().map(|v| v.to_inline()).collect(),
+            })
+        };
+        read().map(Some).map_err(|e| f.corrupt(e))
+    }
+
+    /// Where the frame at `seq` lies in `manifest`'s Packs: in its block, or alone or the part
+    /// of it `want` needs; `None` if no pinned Pack holds it. A Pack the readers' view no longer
+    /// lists is read without the caches (CC8).
+    fn pinned_bytes(
+        &self,
+        manifest: &Manifest,
+        seq: u64,
+        want: Option<Want>,
+        cache: bool,
+    ) -> Result<Option<Located>, LogError> {
         let Some(pack) = manifest.pack_for(seq) else {
             return Ok(None);
         };
@@ -485,40 +524,33 @@ impl Shared {
             .packs
             .iter()
             .any(|p| p.pack_id == pack.pack_id);
-        let record = if current {
-            self.read_from_pack(pack.pack_id, seq, frame, cache)?
+        let found = if current {
+            self.pack_bytes(pack.pack_id, seq, want, cache)?
         } else {
             drop(view);
-            self.read_from_pack_uncached(pack.pack_id, seq, frame)?
+            let found = self.uncached_bytes(pack.pack_id, seq, want)?;
+            found.map(|(b, offset)| (Arc::new(b), offset))
         };
-        record
-            .map(|r| put_of(doc_key, r, &self.paths.docs))
-            .transpose()
-    }
-
-    /// A Pack's frame at `seq` read straight from disk, `None` if the Pack does not hold it.
-    /// `frame`: only the frame where its block has a table, as [`Self::read_frame_in`] but
-    /// uncached.
-    fn read_from_pack_uncached(
-        &self,
-        pack_id: u64,
-        seq: u64,
-        frame: bool,
-    ) -> Result<Option<LogRecord>, LogError> {
-        let Some((bytes, offset)) = self.uncached_bytes(pack_id, seq, frame)? else {
+        let Some((bytes, offset)) = found else {
             return Ok(None);
         };
-        let pack = pack_path(&self.paths.segments, pack_id);
-        find_frame(&bytes, seq).map_err(|e| corrupt(&pack, offset, e))
+        let pack = pack_path(&self.paths.segments, pack.pack_id);
+        Ok(frame_at(&bytes, 0, seq).map(|at| Located {
+            bytes,
+            at,
+            pack,
+            offset,
+        }))
     }
 
-    /// What [`Self::read_from_pack_uncached`] finds `seq`'s frame in: its frame alone or its
-    /// block, and the block's offset.
+    /// What a read of Pack `pack_id` without the caches finds `seq`'s frame in: its frame
+    /// alone, or the part of it `want` needs, where its block has a table (`want` `None`: never),
+    /// else its block; and the block's offset.
     fn uncached_bytes(
         &self,
         pack_id: u64,
         seq: u64,
-        frame: bool,
+        want: Option<Want>,
     ) -> Result<Option<(Vec<u8>, u64)>, LogError> {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
@@ -530,9 +562,9 @@ impl Shared {
         let Some((i, offset, until)) = dir.locate(seq) else {
             return Ok(None);
         };
-        if frame && dir.has_frames(i) {
+        if let Some(want) = want.filter(|_| dir.has_frames(i)) {
             if let Some(slots) = read_table(&*dir_file, &dir, i)? {
-                if let Some(f) = table_frame(&*file, &dir, i, until, seq, &slots)? {
+                if let Some(f) = table_frame(&*file, &dir, i, until, seq, &slots, want)? {
                     return Ok(Some((f, offset)));
                 }
             }
@@ -560,6 +592,26 @@ impl Shared {
         frame: bool,
         cache: bool,
     ) -> Result<Option<LogRecord>, LogError> {
+        let want = frame.then_some(Want::Whole);
+        let Some((bytes, offset)) = self.pack_bytes(pack_id, seq, want, cache)? else {
+            return Ok(None);
+        };
+        let pack = pack_path(&self.paths.segments, pack_id);
+        find_frame(&bytes, seq).map_err(|e| corrupt(&pack, offset, e))
+    }
+
+    /// What Pack `pack_id` holds `seq`'s frame in, through the caches: the frame alone or the
+    /// part of it `want` needs, where its block has a frame table (`want` `None`: never), cached
+    /// on its own, keyed by its Seq with the top bit set, so it never names a block; else its
+    /// verified block. With the block's offset; `None` when the Pack holds no frame at `seq`.
+    /// `cache`: whether what is read is cached (lookups are made either way).
+    fn pack_bytes(
+        &self,
+        pack_id: u64,
+        seq: u64,
+        want: Option<Want>,
+        cache: bool,
+    ) -> Result<Option<Found>, LogError> {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
         let caches = &self.engine.caches;
@@ -574,11 +626,11 @@ impl Shared {
         let Some((i, offset, until)) = dir.locate(seq) else {
             return Ok(None);
         };
-        if frame && dir.has_frames(i) {
+        if let Some(want) = want.filter(|_| dir.has_frames(i)) {
             let frame_key = (self.cache_tag, pack_id, seq | 1 << 63);
-            let cached = caches
-                .blocks
-                .get(&frame_key)
+            // A cached part of the frame serves only a reader it holds enough for.
+            let cached = (caches.blocks.get(&frame_key))
+                .filter(|f| want.held_by(f))
                 .or_else(|| caches.blocks.get(&(self.cache_tag, pack_id, offset)));
             let found = match cached {
                 Some(b) => Some(b),
@@ -615,7 +667,7 @@ impl Shared {
                         }
                     };
                     let f = match slots.as_ref().and_then(|(t, r)| t.get(r.clone())) {
-                        Some(s) => table_frame(&**handle()?, &dir, i, until, seq, s)?,
+                        Some(s) => table_frame(&**handle()?, &dir, i, until, seq, s, want)?,
                         None => None,
                     };
                     f.map(|f| {
@@ -628,7 +680,7 @@ impl Shared {
                 }
             };
             if let Some(b) = found {
-                return find_frame(&b, seq).map_err(|e| corrupt(&pack, offset, e));
+                return Ok(Some((b, offset)));
             }
         }
         let key = (self.cache_tag, pack_id, offset);
@@ -640,7 +692,7 @@ impl Shared {
                 .get(&key)
                 .map_or_else(|| load().map(Arc::new), Ok)?,
         };
-        find_frame(&block, seq).map_err(|e| corrupt(&pack, offset, e))
+        Ok(Some((block, offset)))
     }
 }
 
@@ -766,12 +818,72 @@ fn read_table(
     Ok(FrameSlot::decode_table(&table, dir.dir.entries[i].frames_crc).ok())
 }
 
+/// What holds a Pack's frame (its verified block, or the frame alone or a verified part of
+/// it) and the block's offset.
+type Found = (Arc<Vec<u8>>, u64);
+
+/// A frame found in a pinned Pack: what holds it, where it starts there, and the Pack and
+/// block offset damage is reported at.
+struct Located {
+    bytes: Arc<Vec<u8>>,
+    at: usize,
+    pack: std::path::PathBuf,
+    offset: u64,
+}
+
+impl Located {
+    fn frame(&self) -> &[u8] {
+        &self.bytes[self.at..]
+    }
+
+    fn corrupt(&self, error: FormatError) -> LogError {
+        corrupt(&self.pack, self.offset, error)
+    }
+}
+
+/// What a frame read wants of a Put (thoth-ng-nre.11).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Want {
+    /// The whole frame, checked against both its CRCs.
+    Whole,
+    /// The frame's head and this field's values, checked against the length CRC, the head
+    /// CRC and each section's own CRC ([`PutHead`]).
+    Field(u16),
+}
+
+impl Want {
+    /// Whether `frame`, a verified frame or a verified start of one, holds what this wants.
+    fn held_by(self, frame: &[u8]) -> bool {
+        match self {
+            Want::Whole => peek_frame_head(frame).is_some_and(|h| h.len == frame.len()),
+            Want::Field(f) => PutHead::decode(frame).is_ok_and(|h| h.end_of(f) <= frame.len()),
+        }
+    }
+}
+
+/// A frame no longer than this is read whole whatever a reader wants: as many bytes and reads
+/// as before thoth-ng-nre.11 for a Put without token rows (a single 1024-dim vector and a
+/// 1 KiB payload come to about 3.4 KB).
+const WHOLE_FRAME_BYTES: usize = 8 * 1024;
+/// What a reader of one field reads first of a longer frame: the head and, unless they are
+/// longer, the single-row vectors, which come before any token rows. A field past it takes a
+/// second read.
+const FIRST_READ_BYTES: usize = 4 * 1024;
+
+/// One Put's Primary key and its inline vectors of a field ([`Shared::read_field_in`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FieldRead {
+    pub pk: Vec<u8>,
+    pub vectors: Vec<InlineVector>,
+}
+
 /// The frame at `seq` in block `i`, read alone (F12): the block's verified frame table `slots`
-/// names the frame's offset and length, and the frame is read whole and
-/// checked against both its CRCs and its Seq. `None` on anything else (a table lacking the Seq,
-/// a slot outside what the block read keeps, a frame failing a check), for the caller to read
-/// the whole block, which answers as a block read always has: the frame, `None` if the block
-/// skips it, or the damage.
+/// names the frame's offset and length, and the frame is read whole and checked against both
+/// its CRCs and its Seq, or for [`Want::Field`] read only up to the field's values (whole if
+/// short, [`WHOLE_FRAME_BYTES`]) and checked as [`PutHead`] checks it. `None` on anything else
+/// (a table lacking the Seq, a slot outside what the block read keeps, a frame failing a
+/// check), for the caller to read the whole block, which answers as a block read always has:
+/// the frame, `None` if the block skips it, or the damage.
 fn table_frame(
     pack: &dyn FsFile,
     dir: &PackDirectory,
@@ -779,6 +891,7 @@ fn table_frame(
     until: u64,
     seq: u64,
     slots: &[FrameSlot],
+    want: Want,
 ) -> Result<Option<Vec<u8>>, LogError> {
     let entry = &dir.dir.entries[i];
     let delta = seq - entry.first_put_seq;
@@ -804,12 +917,33 @@ fn table_frame(
     if !kept {
         return Ok(None);
     }
-    let mut frame = vec![0u8; len as usize];
-    pack.read_at(entry.offset + off, &mut frame)?;
-    crate::readers::count_pack_bytes(len);
-    // `len u32 | len_crc u32 | crc u32 | tag u8 | seq u64` (F6).
-    let ok = whole_frames(&frame) == Ok(frame.len())
-        && frame.get(13..21) == Some(&seq.to_le_bytes()[..]);
+    let (at, len) = (entry.offset + off, len as usize);
+    let first = match want {
+        Want::Field(_) if len > WHOLE_FRAME_BYTES => FIRST_READ_BYTES,
+        _ => len,
+    };
+    let mut frame = vec![0u8; first];
+    pack.read_at(at, &mut frame)?;
+    crate::readers::count_pack_bytes(frame.len() as u64);
+    let ok = match want {
+        // `len u32 | len_crc u32 | crc u32 | tag u8 | seq u64` (F6).
+        Want::Whole => {
+            whole_frames(&frame) == Ok(len) && frame.get(13..21) == Some(&seq.to_le_bytes()[..])
+        }
+        Want::Field(f) => {
+            let end = match PutHead::decode(&frame) {
+                Ok(h) if h.seq == seq && h.frame_len() == len => h.end_of(f),
+                _ => return Ok(None),
+            };
+            if let Some(more) = end.checked_sub(frame.len()).filter(|&n| n > 0) {
+                let read = frame.len();
+                frame.resize(end, 0);
+                pack.read_at(at + read as u64, &mut frame[read..])?;
+                crate::readers::count_pack_bytes(more as u64);
+            }
+            PutHead::decode(&frame).is_ok_and(|h| h.vectors_of(&frame, f).is_ok())
+        }
+    };
     Ok(ok.then_some(frame))
 }
 

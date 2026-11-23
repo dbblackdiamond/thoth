@@ -37,6 +37,18 @@ pub fn forge_frame(tag: u8, seq: u64, body: &[u8]) -> Vec<u8> {
     [&len[..], &len_crc.to_le_bytes(), &crc.to_le_bytes(), &inner].concat()
 }
 
+/// A Put frame of `head` (`pk_len u16 | pk | count u8 | entries`), its head CRC, then `rest`
+/// (values, payload encoding and payload), every CRC correct, so a forgery reaches the content
+/// checks behind them.
+#[allow(dead_code)]
+pub fn forge_put(seq: u64, head: &[u8], rest: &[u8]) -> Vec<u8> {
+    let mut covered = vec![0x02];
+    covered.extend_from_slice(&seq.to_le_bytes());
+    covered.extend_from_slice(head);
+    let crc = crc32c::crc32c(&covered).to_le_bytes();
+    forge_frame(0x02, seq, &[head, &crc, rest].concat())
+}
+
 /// Recomputes a field Projection's granule CRCs and meta CRC from its own counts, so a forgery
 /// reaches the checks behind them. False, changing nothing, when the counts do not describe a
 /// file of exactly this length (the decoders then see a bad CRC or a short file).

@@ -191,9 +191,11 @@ fn batches_are_acknowledged_and_readable_while_a_background_seal_is_held() {
     );
     assert!(shard.packs().is_empty(), "the Pack is not published yet");
     // The writer is not held up by the seal: new Batches commit, and every key reads back,
-    // from the sealing log and from the new active log.
-    append_n(&shard, 12..16);
-    assert_readable(&shard, 0..16, "while sealing");
+    // from the sealing log and from the new active log. Three fit the new log beside the
+    // first rotation's overflow without filling it, which would hold ingest (nre.11's head
+    // CRC made a fourth tip it over).
+    append_n(&shard, 12..15);
+    assert_readable(&shard, 0..15, "while sealing");
     let mut seqs = Vec::new();
     shard.replay(1, |r| seqs.push(r.seq)).unwrap();
     assert_eq!(
@@ -207,10 +209,10 @@ fn batches_are_acknowledged_and_readable_while_a_background_seal_is_held() {
         !shard.packs().is_empty()
     });
     eventually("the sealing log is removed", || !sealing_log(&h).exists());
-    assert_readable(&shard, 0..16, "after the seal");
+    assert_readable(&shard, 0..15, "after the seal");
     drop(shard);
     let shard = h.open(unsynced_fs());
-    assert_readable(&shard, 0..16, "after reopen");
+    assert_readable(&shard, 0..15, "after reopen");
 }
 
 #[test]

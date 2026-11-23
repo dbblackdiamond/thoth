@@ -1,17 +1,27 @@
-# Log frame: Put whose inline vector has two rows (a multi-vector field), row-major
-30 00 00 00                # frame len u32 = 48
-71 ee 26 76                # len_crc32c over the 4 len bytes = 0x7626ee71
-df 06 93 28                # body crc32c over tag..body = 0x289306df
+# Log frame: Put with a two-row inline vector (a multi-vector field) before a single vector in
+# record order: the entries keep record order, the values put single-row vectors first
+# (thoth-ng-nre.11), rows row-major
+4b 00 00 00                # frame len u32 = 75
+ff fe a7 77                # len_crc32c over the 4 len bytes = 0x77a7feff
+7f 2c 29 7a                # body crc32c over tag..body = 0x7a292c7f
 02                         # tag = Put
 e9 03 00 00 00 00 00 00    # seq u64 = 1001
 05 00  64 6f 63 2d 31      # pk: len u16 = 5, "doc-1"
-01                         # vector_count u8 = 1
-02 00                      # vector field_id u16 = 2
-02                         # element u8 = 2 (f16)
-02 00 00 00                # rows u32 = 2
-02 00 00 00                # dims u32 = 2
-00 3c  00 b8               # row 0: f16 1.0, -0.5
-00 34  00 40               # row 1: f16 0.25, 2.0
+02                         # vector_count u8 = 2
+05 00                      # entry 0: field_id u16 = 5
+02                         #   element u8 = 2 (f16)
+02 00 00 00                #   rows u32 = 2
+02 00 00 00                #   dims u32 = 2
+62 c6 e9 b7                #   crc32c over its values = 0xb7e9c662
+02 00                      # entry 1: field_id u16 = 2
+02                         #   element u8 = 2 (f16)
+01 00 00 00                #   rows u32 = 1 (a single vector)
+02 00 00 00                #   dims u32 = 2
+0a 05 4b 7d                #   crc32c over its values = 0x7d4b050a
+e3 00 ea 0a                # head crc32c over tag..the last entry = 0x0aea00e3
+00 38  00 3e               # field 2's values (single-row first): f16 0.5, 1.5
+00 3c  00 b8               # field 5's row 0: f16 1.0, -0.5
+00 34  00 40               # field 5's row 1: f16 0.25, 2.0
 01                         # payload_encoding u8 = 1 (CBOR)
 07 00 00 00                # payload_len u32 = 7
 a2 01 62 68 69 02 07       # CBOR map {1: "hi", 2: 7}
