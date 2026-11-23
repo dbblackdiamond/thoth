@@ -1128,9 +1128,13 @@ impl Searcher {
         // In put_seq order, as rerank reads, so neighbouring frames share blocks.
         let mut keys: Vec<DocKey> = candidates.iter().map(|h| h.doc_key).collect();
         keys.sort_unstable_by_key(|k| k.put_seq);
-        let scored: Vec<Scored> = view.read_rows(keys, definition.field_id, move |key, v| {
-            v.map(|v| (key, maxsim(&query, dims, metric, max_rows, &v)))
-        });
+        // At most `max_vectors` f16 rows per Put: the window caches its frames only while
+        // that bound fits rerank's share of the block cache (thoth-ng-8x1c).
+        let row_bytes = (max_rows * dims * 2) as u64;
+        let scored: Vec<Scored> =
+            view.read_rows(keys, definition.field_id, row_bytes, move |key, v| {
+                v.map(|v| (key, maxsim(&query, dims, metric, max_rows, &v)))
+            });
         let mut hits = Vec::with_capacity(n);
         for s in scored {
             match s? {

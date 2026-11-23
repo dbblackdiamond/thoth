@@ -431,6 +431,15 @@ pub struct VectorConfig {
     /// coarser than SQ8's: at nprobe 128 the real set at 10M recalled 0.970 at 16 and 0.983
     /// at 32 (thoth-ng-1yy; 12 plateaus near 0.972, ADR-0011).
     pub rerank_factor: u32,
+    /// A rerank (or MaxSim rescore) caches the frames it reads in the block cache only when
+    /// its candidates' rows, estimated as their count times a row's bytes, are at most this
+    /// fraction of `memory.block_cache_bytes`; a larger one reads them as an exact scan does,
+    /// cached nowhere, still served by what is cached. At 1/16 of the default 192 MiB a rerank
+    /// of 1024-dim rows caches up to 6,144 candidates (top_k 192 at rerank 32), where a top_k
+    /// of 1,000 read 32,000 frames, ~80 MB, into the cache per search and flushed what text
+    /// searches, gets and small reranks rely on (thoth-ng-8x1c). 0 caches none; above 1, more
+    /// than the cache holds (every rerank cached, as before, at a large enough value).
+    pub rerank_cache_fraction: f64,
     /// Vectors sampled from the Packs to train a Codebook; at least `ivf_list_count`. Each
     /// takes `dims + 8` bytes of the training's worker share (an 8-bit code per value). 8 to
     /// 16 per list recalled as well as 32 at matched codes scanned (thoth-ng-7oh); the
@@ -465,6 +474,7 @@ impl Default for VectorConfig {
             nprobe: 128,
             max_nprobe: 512,
             rerank_factor: 32,
+            rerank_cache_fraction: 0.0625,
             // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
             training_sample_vectors: 32768,
             kmeans_iterations: 10,
@@ -922,6 +932,11 @@ impl EngineConfig {
             || format!("must be in vector.nprobe..={}", limits::MAX_IVF_LISTS),
         )?;
         positive(vec.rerank_factor.into(), "vector.rerank_factor")?;
+        require(
+            vec.rerank_cache_fraction.is_finite() && vec.rerank_cache_fraction >= 0.0,
+            "vector.rerank_cache_fraction",
+            || "must be finite and at least 0".into(),
+        )?;
         require(
             vec.ivf_list_count as usize <= limits::MAX_IVF_LISTS,
             "vector.ivf_list_count",

@@ -667,7 +667,9 @@ fn rerank(
     let mut candidates: Vec<DocKey> = approx.heap.into_iter().map(|h| h.1).collect();
     candidates.sort_unstable_by_key(|k| k.put_seq);
     let (def, q) = (d.def, q.to_vec());
-    let hits = view.read_rows(candidates, def.field_id, move |key, rows| {
+    // One f16 row per Put.
+    let row_bytes = u64::from(def.dims) * 2;
+    let hits = view.read_rows(candidates, def.field_id, row_bytes, move |key, rows| {
         let rows = rows?;
         let mut row = Vec::new();
         let v = canonical_vector(std::slice::from_ref(&rows), &def, QUERY_SKIPPED, &mut row)?;
