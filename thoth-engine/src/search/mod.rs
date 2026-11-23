@@ -709,6 +709,21 @@ impl Searcher {
         self.run_clauses(view, query)
     }
 
+    /// The rescore stage of [`Self::search`] alone, for a caller that fused several Shards'
+    /// [`Self::search_clauses`] itself: `query.rescore` over `candidates`, this Shard's part
+    /// of the fused window, best first, ties by DocKey, those without a score dropped
+    /// ([`Rescore::MaxSim`]). `query` is checked as `search` checks it. The candidates must
+    /// come from `search_clauses` through this same `view`, which checked they are current:
+    /// this stage does not.
+    pub fn search_rescore(
+        &self,
+        view: &SearchView,
+        query: &Query,
+        candidates: Vec<DocKey>,
+    ) -> Result<Vec<Hit>, SearchError> {
+        self.run_rescore(view, query, candidates)
+    }
+
     /// The empty search: up to `top_k` random live documents of the Segments `view` pins
     /// (Seqs past `Freshness::indexed_seq` are not searched, as for any search), unscored,
     /// in an order drawn from `seed` rather than by DocKey. Every live document is equally
