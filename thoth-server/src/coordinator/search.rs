@@ -74,6 +74,11 @@ fn one() -> f64 {
 pub struct VectorClauseIn {
     pub field: String,
     pub values: VectorIn,
+    /// Lists probed, 1 to `vector.max_request_nprobe`, in place of the engine's width for
+    /// `top_k`. Left out of the fingerprint when absent, so a token issued before it existed
+    /// holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nprobe: Option<u32>,
 }
 
 /// A page of a search's hits.
@@ -177,7 +182,8 @@ fn clauses(
     let vector = |v: &VectorClauseIn| {
         let (field_id, decl) = codec.declared(&v.field)?;
         let declared = decl.vector.ok_or_else(|| not_indexed(&v.field, "vector"))?;
-        Ok::<_, ApiError>((field_id, values(&v.field, declared, v.values.clone())?))
+        let values = values(&v.field, declared, v.values.clone())?;
+        Ok::<_, ApiError>((field_id, values, v.nprobe))
     };
     let filter_field = |name: &str| {
         let (field_id, decl) = codec.declared(name)?;
@@ -292,6 +298,12 @@ impl Coordinator {
         }
         if request.page_size == Some(0) {
             return refuse("`page_size` is at least 1".into());
+        }
+        let max_nprobe = self.engine_config.vector.max_request_nprobe;
+        if let Some(n) = request.vector.as_ref().and_then(|v| v.nprobe) {
+            if !(1..=max_nprobe).contains(&n) {
+                return refuse(format!("`vector.nprobe` is 1 to {max_nprobe}, not {n}"));
+            }
         }
         let fingerprint = fingerprint(collection, &request);
         let token = match &request.pagination_token {

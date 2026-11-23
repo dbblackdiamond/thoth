@@ -32,11 +32,11 @@ pub fn get(shard: &ShardHost, pk: &[u8]) -> Result<Option<Revision>, ApiError> {
     shard.shard.get(pk).map_err(read_error)
 }
 
-/// A search's clauses, the vector clause by its field id.
+/// A search's clauses, the vector clause by its field id with its probe width, if set.
 #[derive(Debug, Clone)]
 pub struct Clauses {
     pub text: Option<TextQuery>,
-    pub vector: Option<(u16, Vec<f32>)>,
+    pub vector: Option<(u16, Vec<f32>, Option<u32>)>,
     pub filter: Option<Filter>,
     pub rescore: Option<Rescore>,
     pub top_k: usize,
@@ -45,11 +45,15 @@ pub struct Clauses {
 /// The engine's query of `clauses` on `shard`.
 fn query(shard: &ShardHost, clauses: Clauses) -> Result<Query, ApiError> {
     let vector = match clauses.vector {
-        Some((field_id, vector)) => {
+        Some((field_id, vector, nprobe)) => {
             let index = shard.vector(field_id).ok_or_else(|| {
                 ApiError::Internal(format!("vector field {field_id} has no handle"))
             })?;
-            Some(VectorQuery { index, vector })
+            Some(VectorQuery {
+                index,
+                vector,
+                nprobe,
+            })
         }
         None => None,
     };
