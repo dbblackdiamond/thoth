@@ -29,7 +29,10 @@ import threading
 import time
 
 import numpy as np
-import torch
+
+# The score tensors change shape every step: without this, --tokens 8192 runs out of an 8 GB GPU.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+import torch  # noqa: E402
 
 SETS = [("dev", "dev", "passv2_dev_qrels.tsv"), ("dl21", "2021", "2021.qrels.pass.final.txt"),
         ("dl22", "2022", "2022.qrels.pass.withDupes.txt")]
