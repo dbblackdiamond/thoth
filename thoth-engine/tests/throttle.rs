@@ -762,7 +762,8 @@ fn append_within(
     mutations: Vec<thoth_format::RecordBody>,
     wait: Duration,
 ) -> Result<thoth_engine::log::Ack, thoth_engine::log::AppendError> {
-    block_on(shard.append_batch_within(op_id.as_bytes().to_vec(), mutations, wait))
+    let appended = block_on(shard.append_batch_within(op_id.as_bytes().to_vec(), mutations, wait));
+    appended.map(|a| a.ack)
 }
 
 /// One Shard throttled at 90% of its derive rate, with no tokens until the clock moves.

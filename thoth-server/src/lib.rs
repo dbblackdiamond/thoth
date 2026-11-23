@@ -1,12 +1,13 @@
 //! The thoth Server: the process that hosts one Engine and listens for clients.
 //!
 //! ```text
-//! admin        /metrics, liveness and readiness probes (its own port)
+//! admin        /metrics, /stats, liveness and readiness probes (its own port)
 //! http         routes, JSON, error mapping
 //! coordinator  look up the Collection, encode, route; one plain async function per call
 //! codec        a document on the wire <-> the engine's Put
 //! filter       the filter grammar <-> the engine's Filter
 //! shard_ops    one function per Shard-local operation
+//! stats        uptime, documents ingested and their rates, for /stats
 //! host         per Shard: Shard + Searcher + VectorIndex(es) + DerivedWorker
 //! catalog      Collections: name -> ids, Shards, fields, Index definitions
 //! ```
@@ -19,6 +20,7 @@ pub mod filter;
 pub mod host;
 pub mod http;
 pub mod shard_ops;
+pub mod stats;
 
 use config::Config;
 use coordinator::{Coordinator, StartError, Stop};
