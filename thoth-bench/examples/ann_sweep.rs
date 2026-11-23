@@ -120,6 +120,8 @@ fn main() -> Result<(), String> {
     let open = |nprobe: u32, rerank: u32| {
         let mut c = cfg.clone();
         (c.vector.nprobe, c.vector.rerank_factor) = (nprobe, rerank);
+        // The sweep measures the width it names: `max_nprobe` does not cap it.
+        c.vector.max_nprobe = thoth_format::limits::MAX_IVF_LISTS as u32;
         VectorIndex::open(&shard, def, &c).map_err(|e| e.to_string())
     };
     let searcher = Searcher::new(&shard, vec![IndexDefinition::filter(COHORT)], &cfg)

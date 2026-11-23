@@ -40,7 +40,7 @@ vector:
   ivf_list_count: 256                 # below 256Ki entries; then a doubling per quadrupling (ADR-0011's C)
   max_ivf_lists: 2048                 # the schedule's cap: 2,048 from 4Mi entries
   nprobe: 128                         # at top_k <= 10; x2 per decade above (k 100: 256, 1000: 512), capped at the lists (thoth-ng-iji2). With rerank 32: recall@10 0.983, p99 17 ms on the real set at 10M (thoth-ng-1yy)
-  max_request_nprobe: 2048            # the widest nprobe a search request's vector clause may set
+  max_nprobe: 512                     # the widest probe a search starts with, scaled or set by the request (4x nprobe: the top_k-1000 width; thoth-ng-iji2)
   rerank_factor: 32                   # PQ candidates: 16 gave 0.970 at nprobe 128 on the real set at 10M
   training_sample_vectors: 32768      # 32 MiB of 1024-dim samples (8-bit codes): 16 per list at the cap
   kmeans_iterations: 10

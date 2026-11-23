@@ -421,9 +421,12 @@ pub struct VectorConfig {
     /// (thoth-ng-iji2). 128 of 2,048 with rerank 32 recalled 0.983 at p99 17 ms on the real set
     /// at 10M, against 0.959 at 64 and 16 (thoth-ng-1yy).
     pub nprobe: u32,
-    /// The widest probe a search request may set in its vector clause, which replaces the
-    /// scaled `nprobe`; the Codebook's lists cap it too. At most the format's list limit.
-    pub max_request_nprobe: u32,
+    /// The widest probe any search starts with: the scaled `nprobe` and a request's own width
+    /// alike (a request asking for more is refused by the Server); the Codebook's lists cap it
+    /// too, and a filter may widen past it. 512, 4x `nprobe`, is the top_k-1,000 width: at 10M
+    /// on plexsrv 512 took 14 ms for a top_k-10 search and 162 ms p99 under 12 at once, 1,024
+    /// 25 ms and 281 ms (thoth-ng-iji2). At least `nprobe`, at most the format's list limit.
+    pub max_nprobe: u32,
     /// Candidates reranked against raw vectors, as a multiple of top-k. PQ distances are
     /// coarser than SQ8's: at nprobe 128 the real set at 10M recalled 0.970 at 16 and 0.983
     /// at 32 (thoth-ng-1yy; 12 plateaus near 0.972, ADR-0011).
@@ -460,7 +463,7 @@ impl Default for VectorConfig {
             ivf_list_count: 256,
             max_ivf_lists: 2048,
             nprobe: 128,
-            max_request_nprobe: 2048,
+            max_nprobe: 512,
             rerank_factor: 32,
             // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
             training_sample_vectors: 32768,
@@ -914,9 +917,9 @@ impl EngineConfig {
             "must not exceed vector.ivf_list_count".into()
         })?;
         require(
-            (1..=limits::MAX_IVF_LISTS).contains(&(vec.max_request_nprobe as usize)),
-            "vector.max_request_nprobe",
-            || format!("must be in 1..={}", limits::MAX_IVF_LISTS),
+            (vec.nprobe as usize..=limits::MAX_IVF_LISTS).contains(&(vec.max_nprobe as usize)),
+            "vector.max_nprobe",
+            || format!("must be in vector.nprobe..={}", limits::MAX_IVF_LISTS),
         )?;
         positive(vec.rerank_factor.into(), "vector.rerank_factor")?;
         require(
