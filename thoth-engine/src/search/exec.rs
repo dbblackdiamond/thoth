@@ -161,6 +161,34 @@ impl Searcher {
         Ok(c)
     }
 
+    pub(super) fn run_rescore(
+        &self,
+        view: &SearchView,
+        query: &Query,
+        candidates: Vec<DocKey>,
+    ) -> Result<Vec<Hit>, SearchError> {
+        let _turn = view.turn();
+        let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
+        self.check(view.manifest(), query, false)?;
+        if !view.is_of(&shared.manifests) {
+            return Err(SearchError::InvalidQuery(
+                "the view is of another Shard".into(),
+            ));
+        }
+        let Some(r) = &query.rescore else {
+            return Err(SearchError::InvalidQuery("the query has no rescore".into()));
+        };
+        // The stage reads only the keys: the clauses' scores are not its input.
+        let hits = (candidates.into_iter())
+            .map(|doc_key| Hit {
+                doc_key,
+                score: 0.0,
+                kind: ScoreKind::Unscored,
+            })
+            .collect();
+        self.rescore(view, r, hits)
+    }
+
     /// Each clause's window through `view`, before fusion, under the caller's turn. Without a
     /// ranked clause, `seed` draws a random set of live documents instead of the filter's
     /// first matches.
