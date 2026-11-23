@@ -1,5 +1,5 @@
-//! The admin port: the liveness and readiness probes and the metrics. Read-only, no key; for the
-//! cluster's own network, not for clients.
+//! The admin port: the liveness and readiness probes, the metrics and the ingest stats.
+//! Read-only, no key; for the cluster's own network, not for clients.
 use crate::coordinator::Coordinator;
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
@@ -21,6 +21,7 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         // Passes as soon as the process is up, so a long recovery is not killed.
         .route("/livez", get(|| async { StatusCode::OK }))
         .route("/readyz", get(ready))
+        .route("/stats", get(stats))
         .route(
             "/metrics",
             get(move || std::future::ready(metrics(&telemetry))),
@@ -48,4 +49,16 @@ async fn ready(State(started): State<Started>) -> (StatusCode, Json<Value>) {
     };
     let body = json!({ "ready": ready, "starting": starting, "not_open": not_open });
     (status, Json(body))
+}
+
+/// The uptime, the documents ingested and their rates ([`crate::stats::Stats`]); 503 while
+/// the Server is starting.
+async fn stats(State(started): State<Started>) -> (StatusCode, Json<Value>) {
+    match started.get() {
+        Some(c) => (StatusCode::OK, Json(json!(c.stats()))),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "starting": true })),
+        ),
+    }
 }

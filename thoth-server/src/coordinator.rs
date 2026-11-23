@@ -9,6 +9,7 @@ use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
+use crate::stats::IngestStats;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -239,6 +240,8 @@ pub struct Coordinator {
     /// The searches in flight: without a cap a burst parks a blocking thread per waiting
     /// search and Shard.
     searches: tokio::sync::Semaphore,
+    /// The uptime, and the documents acknowledged since the start.
+    stats: Arc<IngestStats>,
 }
 
 /// The keys of both files, one per line; blank lines are skipped. A key in both files is a
@@ -324,6 +327,7 @@ impl Coordinator {
     /// cannot open does not fail the start: it is reported by [`Coordinator::not_open`] and no
     /// Collection is served. Blocking.
     pub fn open(fs: Arc<dyn Fs>, config: &Config) -> Result<Self, StartError> {
+        let stats = Arc::new(IngestStats::new());
         thoth_engine::telemetry::record_pool_budgets(&config.engine);
         let keys = read_keys(&config.server)?;
         let dir = &config.server.data_dir;
@@ -345,6 +349,7 @@ impl Coordinator {
             changes: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
+            stats,
         };
         for collection in &coordinator.catalog.snapshot().collections {
             coordinator.reconcile(collection);
@@ -360,6 +365,11 @@ impl Coordinator {
 
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.snapshot()
+    }
+
+    /// The uptime, the documents ingested and their rates: the body of `GET /stats`.
+    pub fn stats(&self) -> crate::stats::Stats {
+        self.stats.stats()
     }
 
     /// The class of the key sent as `authorization`, an `Authorization: Bearer <key>` header.
@@ -660,13 +670,19 @@ impl Coordinator {
         let at = collection.shard_of(pk.as_bytes());
         let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
         let mutation = mutation(&host.codec)?;
+        let puts = matches!(mutation, RecordBody::Put(_)) as usize;
         let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
-        let ack = shard_ops::append(shard, op_id, vec![mutation], wait)
+        // shortcut: a request dropped between the hand-off and the Ack leaves its Put
+        // uncounted, and its retry appends nothing; spawn the append if that ever matters.
+        let appended = shard_ops::append(shard, op_id, vec![mutation], wait)
             .await
             .map_err(|e| self.failed(collection, at, e))?;
+        if !appended.deduped {
+            self.stats.record(puts);
+        }
         Ok(Written {
             shard: collection.shards[at].shard_id,
-            seq: ack.first_seq + 1,
+            seq: appended.ack.first_seq + 1,
         })
     }
 
@@ -731,13 +747,20 @@ impl Coordinator {
             )));
         }
         // The parts are appended together; one that is with its writer commits even if the
-        // client has gone.
+        // client has gone, and its documents are counted then: those of a part this request
+        // appended, not of one its Op id had already committed.
         let appends: Vec<_> = (parts.into_iter().enumerate())
             .filter(|(_, (_, part))| !part.is_empty())
             .map(|(at, (_, part))| {
                 let (host, op_id, documents) = (Arc::clone(&host), op_id.clone(), part.len());
-                let append =
-                    async move { shard_ops::append(&host.shards[at], op_id, part, wait).await };
+                let stats = Arc::clone(&self.stats);
+                let append = async move {
+                    let appended = shard_ops::append(&host.shards[at], op_id, part, wait).await?;
+                    if !appended.deduped {
+                        stats.record(documents);
+                    }
+                    Ok(appended.ack)
+                };
                 (at, documents, tokio::spawn(append.in_current_span()))
             })
             .collect();

@@ -6,7 +6,7 @@ use crate::host::ShardHost;
 use std::collections::HashSet;
 use std::time::Duration;
 use thoth_engine::config::EngineConfig;
-use thoth_engine::log::{Ack, AppendError, LogError, Revision, SearchView};
+use thoth_engine::log::{AppendError, Appended, LogError, Revision, SearchView};
 use thoth_engine::manifest::{DeleteJobState, DeleteJobStatus};
 use thoth_engine::search::{
     ClauseLists, Filter, Query, Rescore, SearchError, TextQuery, VectorQuery,
@@ -14,14 +14,15 @@ use thoth_engine::search::{
 use thoth_engine::visibility::{self, VisibilityError};
 use thoth_format::{DocKey, RecordBody};
 
-/// Appends one Batch and returns once it is in the Committed prefix. A Batch still waiting
-/// on the Ingest throttle or an ingest budget after `wait` is refused, with nothing appended.
+/// Appends one Batch and returns once it is in the Committed prefix, saying whether this call
+/// appended it or its Op id had. A Batch still waiting on the Ingest throttle or an ingest
+/// budget after `wait` is refused, with nothing appended.
 pub async fn append(
     shard: &ShardHost,
     op_id: Vec<u8>,
     mutations: Vec<RecordBody>,
     wait: Duration,
-) -> Result<Ack, ApiError> {
+) -> Result<Appended, ApiError> {
     let appended = shard.shard.append_batch_within(op_id, mutations, wait);
     appended.await.map_err(append_error)
 }

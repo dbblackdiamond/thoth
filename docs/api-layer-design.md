@@ -1,6 +1,6 @@
 # Thoth API layer: design
 
-Status: **draft 0.14**, 2026-11-23. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.15**, 2026-11-23. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
 The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document describes its surface and its implementation, crate `thoth-server`, as built by slices 1 to 11 of section 17. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it added.
 
@@ -93,6 +93,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-20 | A document-and-search key is enough to delete every document, by `DELETE .../documents` and by a Delete job with `{"all": true}`. Requiring a management key would protect nothing: a document-and-search key can already match every document with an ordinary filter, such as `{"and": []}` or an `or` of an `eq` and its `not`, and can already destroy every document's content by overwriting it. The line between the keys is what they change: a document-and-search key changes and removes documents; a management key changes the Collection itself (create, alter, drop). Protecting against a leaked key is a job for scoped or read-only keys later, not for gating calls. |
 | 2026-11-23 | Multi-vector fields and the MaxSim rescore are in the v1 API (thoth-ng-nre.13), now that the engine scores them (thoth-ng-nre.7). This replaces "Multi-vector fields are not in the v1 API" of 2026-11-19 and the reason given on 2026-11-20 for leaving out `unsupported`, which stays out: the Server sends nothing the engine reports `Unsupported`. A multi-vector definition is fixed as a vector one is. Rows travel in `vectors`, as an array of arrays or as base64 of the rows one after the other. |
 | 2026-11-23 | Across Shards a rescore scores the fused window of the whole Collection, the candidates one Shard would rescore over the same documents: each Shard's clause lists are asked at the window's size, merged and fused once by the coordinator, then each Shard rescores its part of that window through the view that ranked it (engine entry point `Searcher::search_rescore`), and the coordinator merges the MaxSim scores, which are absolute. Rescoring inside each Shard's own search was the other way: it needs no engine change, but each Shard would fuse its own window by rank alone (section 9.3 says why that is wrong), so the candidates and the cost would grow with the Shard count and the answer would depend on it. |
+| 2026-11-23 | The admin port serves `GET /stats` (thoth-ng-cn2x): the uptime, the documents ingested since the Server started and their rate over the last 10 s, 5 min and 15 min, as one JSON object (section 6.9). A document ingested is a Put acknowledged by `POST .../documents` or `PUT .../documents/{pk}`: an update counts again, a retry whose Op id appends nothing does not, and a retry that appends a Shard part that had not committed counts that part. A rate is the documents in its window over the window, or over the uptime while the Server has been up less than the window. Server-wide only; the count resets at a restart. |
 
 ## 3. What sits between the calls and the engine
 
@@ -111,7 +112,7 @@ A workspace crate, `thoth-server`: a library and one binary, `thoth-server <conf
 
 ```text
 client ── HTTP/JSON ──▶ thoth-server
-Prometheus, kubelet ──▶   admin        /metrics, liveness and readiness probes (its own port)
+Prometheus, kubelet ──▶   admin        /metrics, /stats, liveness and readiness probes (its own port)
                           http         routes, JSON, keys, limits, deadline, error mapping
                           coordinator  look up the Collection, encode, route, fan out, merge
                           codec        a document on the wire <-> the engine's Put
@@ -141,6 +142,8 @@ The second seam is not yet clean in three places, each of which a cluster must c
 
 A later one, for the rescore (thoth-ng-nre.13): `Searcher::search_rescore`, the rescore stage of `search` alone, over the keys the coordinator passes, this Shard's part of the fused window, through the view `search_clauses` used. It checks the query as `search` does, and drops what `search` drops (section 9.3).
 
+A later one, for `GET /stats` (thoth-ng-cn2x): `Shard::append_batch_within` returns `Appended`, the Batch's `Ack` and whether this call appended it (`deduped` when the Op id's Batch was committed before or another call with it was in flight). The Ack alone cannot say: a retry gets the first attempt's.
+
 The two follow-ups:
 
 - **The count of a Delete job counts documents.** `DeleteJobDone`'s count was every matching Put at or below the cut, superseded ones included. It is now the documents the job deletes (section 6.6). A chunk of deleted DocKeys gains an optional count of the live ones; an older chunk reads as before.
@@ -157,7 +160,7 @@ The host is written in `thoth-server` from the bench's `ShardRig`; the bench kee
 Two listeners, each with its own bind address:
 
 - **The API port** serves every call of section 6 except metrics. It requires a key (section 14) and sits behind the reverse proxy that terminates TLS.
-- **The admin port** serves `GET /metrics`, a liveness probe and a readiness probe. It is for the cluster's own network: Prometheus and the kubelet reach it, clients do not. In v1 everything on it is read-only and it takes no key. Cluster operations will be added to this port later, and they will need authentication of their own before they are.
+- **The admin port** serves `GET /metrics`, `GET /stats`, a liveness probe and a readiness probe. It is for the cluster's own network: Prometheus and the kubelet reach it, clients do not. In v1 everything on it is read-only and it takes no key. Cluster operations will be added to this port later, and they will need authentication of their own before they are.
 
 Lifecycle, written for Kubernetes but not dependent on it:
 
@@ -528,7 +531,7 @@ What a client and an operator can rely on:
 - At start, a drop left unfinished runs to its end before the Server serves. A large one therefore delays the start: liveness passes and readiness fails meanwhile. Moving it to a background task is a known shortcut to lift if that delay matters.
 - A drop cannot be cancelled. Once `dropping` is committed the data is unreachable, and the first deleted file makes it unrecoverable.
 
-### 6.9 Metrics
+### 6.9 Metrics and stats
 
 ```text
 GET /metrics          (admin port)
@@ -536,6 +539,19 @@ GET /metrics          (admin port)
 ```
 
 Section 13.
+
+```text
+GET /stats            (admin port)
+200 { "uptime_seconds": 1.516, "documents_ingested": 11,
+      "ingest_docs_per_second": { "current": 7.26, "avg_5m": 7.26, "avg_15m": 7.26 } }
+503 { "starting": true }
+```
+
+For a person or a script with `jq`, read-only and without a key like the rest of the port (`curl -s 127.0.0.1:8081/stats | jq .ingest_docs_per_second.current`). It answers 503 until the Coordinator is open.
+
+- `uptime_seconds` counts from the moment start opens the Coordinator (`Coordinator::open`), which `Server::serve` does right after the admin port starts serving, so it includes the recovery.
+- `documents_ingested` counts the Puts acknowledged by `POST .../documents` and `PUT .../documents/{pk}` since then, also exported as `thoth_api_documents_ingested_total` (section 13). A Put that updates a key counts again. A deleted document does not count. The count is taken where the coordinator gets each Batch's outcome from the engine, and only for a Batch this call appended (`Appended::deduped` false, section 4): a retry whose Op id is already committed, or that waited for the attempt in flight with the same Op id, counts nothing, and a retry that appends a Shard part that had not committed counts that part. A batch part is counted in its own task, so it counts even if the client has gone; a single put is counted in the request, so one whose client goes while it commits is not counted, and neither is its retry. Resets at a restart.
+- `ingest_docs_per_second`: `current` over the last 10 s, `avg_5m` and `avg_15m` over the last 300 s and 900 s. Each is the documents in its window over the window's length, or over the uptime while the Server has been up less than the window, so a fresh Server does not report a falsely low rate. The documents are kept per second since start in a ring of 901 buckets, one per second of the longest window and one more, updated on each count and summed on each read; the second the window starts in counts for the share of it inside the window. No background task.
 
 ## 7. Catalog
 
@@ -749,6 +765,7 @@ The Server adds its own through the same `metrics` facade, so they land in the s
 | `thoth_api_request_seconds{route}` | histogram | How long a request took to serve. |
 | `thoth_api_request_bytes` | gauge | The request memory budget in use, in bytes (section 12). |
 | `thoth_api_searches_in_flight` | gauge | Searches holding a place in the search cap. |
+| `thoth_api_documents_ingested_total` | counter | Documents acknowledged by the document routes, as `GET /stats` counts them (section 6.9). |
 | `thoth_catalog_version` | gauge | The version of the catalog the Server serves. |
 | `thoth_collections_dropping` | gauge | Collections in the state `dropping`. |
 | `thoth_api_shard_open{collection,shard}` | gauge | 1 for a Shard that is open and serving. 0 for one that did not open, failed, could not take an alter, or was closed by a drop or a stop (section 4.1). `collection` is the Collection's id; `shard` is the engine's Shard label, Tenant id, Collection id and Shard id. |
@@ -773,7 +790,7 @@ This is the first trust boundary the project has.
 - Two classes of key. A **management key** is required to create, alter or drop a Collection and is accepted on every other call. A **document-and-search key** is accepted on every call except those three, where it is answered 403. The three are told by method and path: `POST .../collections`, and `PATCH` and `DELETE` on `.../collections/{collection}`.
 - The line between the two is what a key changes. A document-and-search key changes and removes documents; a management key changes the Collection itself. So a document-and-search key may start a Delete job, the one that deletes every document included (section 6.6). Gating that call would protect nothing: the same key can match every document with an ordinary filter, and can destroy every document's content by overwriting it. Protecting against a leaked key is a job for scoped or read-only keys later, not for gating calls.
 - Keys live in two files named in the configuration, `server.management_key_file` and `server.document_key_file`, one key per line. Both settings are required; the document file may be empty. Blank lines are skipped and the space around a key is dropped. A key in both files is a management key. Several keys per file are accepted, so a key can be rotated: add the new one, move the clients, remove the old one. The files are read at start, so each step takes a restart, and a file that cannot be read stops the start.
-- The admin port takes no key in v1 and serves only metrics and probes (section 4.1). Metrics name Tenants, Collections and Shards by id in their labels, so the port must not be reachable from outside the cluster's network.
+- The admin port takes no key in v1 and serves only metrics, stats and probes (section 4.1). Metrics name Tenants, Collections and Shards by id in their labels, so the port must not be reachable from outside the cluster's network.
 - TLS is terminated by a reverse proxy; the Server speaks plain HTTP behind it. The key therefore travels in clear between the proxy and the Server, which must share a trusted network.
 - **One Tenant in v1, but no code path knows that.** Every path names its Tenant (section 5), and a key resolves to the Tenants it may act for. In v1 every configured key may act for the one configured Tenant. The catalog is keyed by `(tenant, name)`, and Shard identities carry the Tenant id as they already do. Per-Tenant keys then narrow what each key may act for, and no path changes. A key that acts for several Tenants, such as an operator's or that of an application serving many Tenants, needs nothing new either.
 
@@ -816,6 +833,7 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 - **Keys and lifecycle:** every call needs a key and the three management calls a management key; a call past the request deadline is answered 504; a Shard that cannot open leaves the Server alive and not ready; a failed Shard ends the Server non-zero.
 - **HTTP:** the error rows of section 11 through the router, without a socket, with every response checked against the OpenAPI file.
 - **Metrics:** the rendered text parses, and a known counter and histogram come out with the right values; the real binary serves `/metrics`.
+- **Stats:** the window math against explicit times: empty, up less than a window, full windows, buckets left stale by a gap, the oldest second's share of the 10 s window. Through the routers, a batch, a put and a retry of each with the same Op id count each document once, a delete counts nothing, every rate is positive, and `/metrics` agrees.
 - **Failures** (`tests/failures.rs`): a batch of which one Shard's append fails answers 503 with each Shard's outcome and stops the Server; a read the filesystem fails answers 500 `internal`, logging the cause, without failing the Shard; a drop step that fails leaves the Collection `dropping`, its name answering 409 `collection_dropping`, the Server ready, and the next start finishes it; more fields than a Schema holds and more vectors than a record holds are refused. A Delete job pending at a restart runs after it; one the Shards can no longer decode aborts and deletes nothing. The binary exits 2 on bad arguments or configuration.
 - **Coverage** is measured with `cargo llvm-cov -p thoth-server`: 98% of lines on 2026-11-20.
 
