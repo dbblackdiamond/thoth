@@ -1,0 +1,457 @@
+# Benchmarking thoth-server on MS MARCO
+
+How to run thoth-bench's `api` workload against a `thoth-server` on MS MARCO v2 passages
+(mxbai-embed-large-v1 embeddings, 1024 dims), and how to watch the Server's ingest with the
+admin endpoint `GET /stats` while the run goes. Every command below was run as written, at
+100,000 documents on a laptop, Server and bench on the same machine (2026-11-23). The outputs
+shown are from that smoke run. They are not benchmark numbers: other test runs shared the
+machine at the time.
+
+## 0. What it measures, and what it does not
+
+The `api` workload (`thoth-bench/src/api.rs`, README section "api") drives the Server over HTTP
+as a client would. It creates the Collection `bench`, ingests through the batch endpoint, waits
+until every Shard has indexed what it committed, runs a mix of text, vector, hybrid and
+filtered searches, first as a closed loop and then as an open loop, and reports throughput and
+latency percentiles per phase.
+
+It ends with **vector recall@10**: the Server's top 10 for each query compared with the exact
+inner-product neighbours among the documents stored. That measures how well the ANN index
+approximates an exhaustive search. It is **not** retrieval quality: MS MARCO's qrels are never
+read, and no MRR or nDCG is computed. For relevance against the qrels (MRR@10, nDCG@10, R@1000
+of BM25, vector, hybrid and MaxSim rerank), use the nre.10 harness: `thoth-bench/examples/relevance.rs`
+with `thoth-bench/scripts/nre10-*.py` (`nre10-run.sh`, `nre10-eval.py`). That one runs at the
+engine level, not through the API.
+
+## 1. Hosts
+
+- **Numbers worth keeping need the Server on its own machine** and the bench on another
+  (README, "api"): the bench encodes 1024 dims per document, parses answers and spins a pacing
+  thread, and on the same machine it takes cores, memory and page cache from the Server.
+- The bench reads the real set (`base.fbin` is 4 GB at 1M documents), the Server does not. Run
+  the bench where the data is (plexsrv holds it) and the Server on the other host (e.g.
+  everest), or copy the set.
+- A same-machine run like the one below is a smoke test of the procedure only.
+
+Paths are variables here. Set them on each host:
+
+```bash
+REPO=~/thoth-ng                 # the checkout
+CORPUS=<nre10 corpus dir>       # nre10-corpus.py's OUT_DIR; on plexsrv ~/nre10/corpus
+MXBAI=<mxbai dir>               # msmarco-v2-mxbai.py's OUT_DIR; on plexsrv ~/msmarco-v2-mxbai-10m
+SET=<new dir>                   # the api real set this runbook writes
+SRV=<server dir>                # the Server's config, keys, log and data
+API=127.0.0.1:18080             # the Server's api_bind, as the bench reaches it
+ADMIN=127.0.0.1:18081           # the Server's admin_bind, polled on the Server's host
+```
+
+## 2. Data
+
+The pipeline has four steps. The first two already ran on plexsrv (thoth-ng-nre.10); their
+docstrings have the details.
+
+1. **Embeddings** (`scripts/msmarco-v2-mxbai.py`, GPU): unit-norm 1024-dim fp16 rows of a 10M
+   subset of the ColBERTv2 selection (`emb_SS.f16`, `pids_SS.txt`), and the dev, TREC DL 2021
+   and 2022 queries with the model's query prompt (`queries_{dev,2021,2022}.{tsv,f16}`).
+2. **Nested corpus** (`scripts/nre10-corpus.py`): one order of 9,966,682 passages whose first N
+   are the corpus of size N, every qrels-relevant passage first, the rest a uniform sample.
+   `corpus.tsv` (`pid<TAB>text`), `corpus.f16` (rows in the same order), `corpus.json` (written
+   last: it marks a complete corpus).
+3. **Conversion** to the api workload's layout (`scripts/msmarco-api-set.py`, below).
+4. **Truth files** for recall at 1M or more (`examples/vector_truth.rs`, below).
+
+### Conversion
+
+`msmarco-api-set.py` writes the first N passages and one query set into a new directory:
+
+| File | From | Content |
+|---|---|---|
+| `base.fbin` | `corpus.f16` | u32 rows, u32 dims, f32 rows: N × 1024 |
+| `queries.fbin` | `queries_<set>.f16` | every query's row |
+| `corpus.jsonl` | `corpus.tsv` | `{"_id": pid, "title": "", "text": passage}` per line |
+| `queries.jsonl` | `queries_<set>.tsv` | `{"_id": qid, "title": query, "text": ""}` per line |
+
+The bench reads only `title` and `text` (`_id` keeps the pid and qid for a reader): a document's
+text is title, newline, text, and a text query is the title.
+
+It checks that the fp16 files are whole rows, that each tsv has as many lines as its rows
+(`corpus.tsv` at least N), that every value is finite, that every query has text, and that
+`corpus.json`'s `n` equals `corpus.f16`'s rows. It refuses an output directory that is not new
+or empty, or that lies inside an input. It streams 64Ki rows at a time and renames each file
+from `.tmp` when it is complete. The dataset files are untrusted: run it with `python3 -I`, from
+a directory other than the inputs. It needs numpy.
+
+```bash
+cd "$(dirname "$SET")"
+python3 -I "$REPO/thoth-bench/scripts/msmarco-api-set.py" --self-check
+python3 -I "$REPO/thoth-bench/scripts/msmarco-api-set.py" "$CORPUS" "$MXBAI" "$SET" --docs 1e5
+```
+
+```text
+self-check ok
+note: no .../corpus/corpus.json (nre10-corpus.py writes it last, marking a complete corpus)
+queries: 3903 of dev
+base: 100000 of 100000 passages, 1024 dims -> .../set-100k
+```
+
+(The note is from the local slice, which has no `corpus.json` of its own. On plexsrv's corpus
+it is present and checked.)
+
+- `--queries 2021` or `2022` takes TREC DL's 477 or 500 queries instead of dev's 3,903. Each
+  set needs at least 100 queries for the recall.
+- A set of N serves any run with `docs` up to N: document `i` is row `i` and line `i`. Convert
+  once at the largest size you will run. The sizes on disk are `base.fbin` 4,096 bytes per
+  passage (1M: 4.1 GB, 4M: 16.4 GB, all 9,966,682: 40.8 GB) and `corpus.jsonl` about 270.
+- 1M and 4M are nre.10's corpus sizes, and the nested order makes them prefixes of the same
+  set.
+
+### Truth files
+
+At 100,000 documents or fewer, the bench computes the exact neighbours of the first 100
+queries in-run. At a multiple of 1M documents it needs `gt-ip-k10-<N>M.ibin` in the set
+(inner product, every query of `queries.fbin`, so recall is over all 3,903 dev queries). Any
+other size is not judged. Write the truth files into the set:
+
+```bash
+cd "$REPO"
+cargo run --release -p thoth-bench --example vector_truth -- "$SET" 1000000,4000000
+```
+
+Locally, on the 100k set with size `100000` instead of the list (the file it writes,
+`gt-ip-k10-100000.ibin`, is unused: the run judges in-run):
+
+```text
+gt-ip-k10-100000.ibin: 3903 queries over 100000 in 3.758261291s
+```
+
+The corpus has 9,966,682 passages, so there is no 10M truth. The largest judged size is 9M
+(`... -- "$SET" 9000000`): the bench accepts any multiple of 1M, not only the 1M/2M/4M/10M the
+README lists. Re-run `vector_truth` after converting with another query set: a truth file
+belongs to one `queries.fbin`.
+
+## 3. Server
+
+Build on each host:
+
+```bash
+cd "$REPO"
+cargo build --release -p thoth-server -p thoth-bench
+```
+
+Make the keys (a key is any string on a line; the bench sends the first line of its key file)
+and the config:
+
+```bash
+mkdir -p "$SRV/data"
+cd "$SRV"
+umask 077
+openssl rand -hex 32 > management.keys
+: > document.keys
+```
+
+`$SRV/thoth-server.yaml` (paths absolute):
+
+```yaml
+engine: {}
+server:
+  data_dir: /abs/path/to/server/data
+  api_bind: 127.0.0.1:18080
+  admin_bind: 127.0.0.1:18081
+  max_shards_per_collection: 32
+  management_key_file: /abs/path/to/server/management.keys
+  document_key_file: /abs/path/to/server/document.keys
+```
+
+- On the two-host setup, set `api_bind` to an address the bench host reaches (e.g.
+  `0.0.0.0:8080`) and copy `management.keys` to the bench host. Keep `admin_bind` on loopback:
+  `/stats` and `/metrics` have no key, so poll them on the Server's host.
+- `max_shards_per_collection` must be at least the workload's `shards`.
+- `engine:` is the engine's `EngineConfig` (`thoth-bench/config/default.yaml` lists the
+  defaults).
+
+Start it detached, wait for readiness:
+
+```bash
+cd "$SRV"
+nohup "$REPO/target/release/thoth-server" thoth-server.yaml >> server.log 2>&1 < /dev/null &
+echo $! > server.pid
+until curl -sf "$ADMIN/readyz" > /dev/null; do sleep 1; done
+curl -s "$ADMIN/readyz"
+```
+
+```text
+{"not_open":[],"ready":true,"starting":false}
+```
+
+The log is one JSON line per request served: 5 MB for the two 100k runs below.
+
+## 4. Workload
+
+`thoth-bench/config/api-msmarco.yaml` is the 1M run: copy it, set `dataset_dir` to `$SET`,
+`server.url` to `http://$API` and `server.key_file` to the management key file. It keeps
+`api-cohere.yaml`'s loads and even search mix so the two sets compare. MS MARCO's queries are
+short questions, so the text clause is a real BM25 query. With the default `vector_form`
+(base64 of fp16) the Server stores what it is sent, and the truth is over the f32 rows.
+
+The smoke run's workload, at 100,000 documents with short loops (a few minutes in all):
+
+```yaml
+dataset_dir: /abs/path/to/set-100k
+docs: 100000
+dims: 1024
+ingest:
+  closed: { clients: 2, docs: 80000 }
+  open: { rate: 10, duration: 2m, max_in_flight: 64 }
+search:
+  mix: { text: 1, vector: 1, hybrid: 1, filtered: 1 }
+  closed: { clients: 8, duration: 20s }
+  open: { rate: 20, duration: 20s, max_in_flight: 64 }
+searchable_timeout: 10m
+min_recall_at_10: 0.9
+server:
+  url: http://127.0.0.1:18080
+  key_file: /abs/path/to/server/management.keys
+  tenant: default
+```
+
+The open loop's ingest rate is `rate × batch_docs` documents a second (here 1,000/s), and its
+`duration` must hold the documents the closed loop left (`(docs - closed.docs) / (rate ×
+batch_docs)` s, here 20 s).
+
+## 5. Run, with `/stats` logged
+
+On the Server's host, log `/stats` every 5 s as JSON lines, each with a timestamp. Run the
+bench (on its own host in a real run). Stop the poller afterwards:
+
+```bash
+while :; do
+  curl -sf "$ADMIN/stats" | jq -c '{at: (now | todate)} + .'
+  sleep 5
+done > run2-stats.jsonl &
+POLL=$!
+
+"$REPO/target/release/thoth-bench" \
+  --config "$REPO/thoth-bench/config/default.yaml" \
+  --workload api \
+  --workload-config api-msmarco-100k.yaml \
+  --report run2.json 2> run2.log
+echo "thoth-bench exit=$?"
+kill $POLL
+```
+
+`--config` is read and unused when `server.url` is set. Leave out `--data-dir`. The exit status
+is 1 on a transport error, an answer other than 200 or 429, or a recall under
+`min_recall_at_10`. The summary (stderr, here `run2.log`), from the smoke run:
+
+```text
+api: Server http://127.0.0.1:18080, 100000 docs stored, searchable 4.6 s after ingest; recall@10 0.9900 over 100 queries (exact)
+api: ingest, closed loop: 800 requests in 29.1 s (27.5/s), 80000 docs (2751/s); latency ms p50 70.40 p90 100.56 p99 136.59 ...; answers {200: 800}, 0 retries after 429, 0 dropped, 0 transport errors, 0 incomplete
+api: ingest, open loop: 200 requests in 20.0 s (10.0/s), 20000 docs (1000/s); latency ms p50 42.41 p90 64.52 p99 500.27 ...
+api: search, closed loop: 7613 requests in 20.0 s (380.4/s), 0 docs (0/s); latency ms p50 18.87 p90 39.08 p99 55.82 ...
+api: search, open loop: 400 requests in 20.0 s (20.0/s), 0 docs (0/s); latency ms p50 5.91 p90 12.72 p99 21.75 ...
+```
+
+## 6. Reading the report
+
+`--report` holds the same numbers as JSON: per phase (`ingest`, `search`) and loop (`closed`,
+`open`), `requests`, `documents`, `seconds`, `documents_per_s`, `latency_s` (`p50` to `max`),
+`status` (answers by code), `retries_429`, `dropped`, `transport_errors`, `incomplete`. At the
+top it has `docs`, `searchable_seconds`, `recall_at_10`, `recall_queries`, `recall_truth`
+(`exact`, `ground truth file` or `none`) and `failures`.
+
+```bash
+jq '{docs, recall_at_10, recall_truth, searchable_seconds, failures,
+     ingest: (.ingest | map_values({documents, seconds, documents_per_s,
+                                    p99_ms: (.latency_s.p99*1000), retries_429}))}' run2.json
+```
+
+```json
+{
+  "docs": 100000,
+  "recall_at_10": 0.99,
+  "recall_truth": "exact",
+  "searchable_seconds": 4.60415575,
+  "failures": [],
+  "ingest": {
+    "closed": { "documents": 80000, "seconds": 29.082361583, "documents_per_s": 2750.8082440857806, "p99_ms": 136.593334, "retries_429": 0 },
+    "open": { "documents": 20000, "seconds": 20.000006, "documents_per_s": 999.99970000009, "p99_ms": 500.27054100000004, "retries_429": 0 }
+  }
+}
+```
+
+The closed loop's `documents_per_s` is the peak ingest for that many clients. The open loop's
+is the rate you set. What to read there is its latency, counted from when each request was due.
+
+## 7. `/stats`
+
+```bash
+curl -s "$ADMIN/stats" | jq .
+```
+
+```json
+{
+  "documents_ingested": 200000,
+  "ingest_docs_per_second": {
+    "avg_15m": 795.4405348542157,
+    "avg_5m": 795.4405348542157,
+    "current": 0.0
+  },
+  "uptime_seconds": 251.433
+}
+```
+
+- `documents_ingested`: the Puts acknowledged by `POST .../documents` and `PUT
+  .../documents/{pk}` since the Server started. An update counts again, and a delete does not
+  subtract. A retry whose Op id appended nothing is not counted, so the bench's retries after a
+  429 (same Op id) are not counted twice. Dropping a Collection does not reset it (above,
+  200,000 after two 100k runs).
+- `ingest_docs_per_second.current`: documents over the last 10 s, divided by 10.
+- `avg_5m`, `avg_15m`: over the last 300 s and 900 s. While the Server has been up less than
+  the window, they divide by the uptime instead, so they include the idle time before the run
+  (and any earlier run since the start).
+- `uptime_seconds`: since the Server opened its Coordinator, recovery included.
+- Everything resets when the Server restarts. Until the Coordinator is open, `/stats` answers
+  503 `{"starting": true}`.
+
+Design: `docs/api-layer-design.md` section 6.9.
+
+**Live view.** Print one line every 2 s (stop it with Ctrl-C):
+
+```bash
+while sleep 2; do curl -s "$ADMIN/stats" | jq -c '{docs: .documents_ingested, now: .ingest_docs_per_second.current}'; done
+```
+
+```text
+{"docs":200000,"now":0.0}
+{"docs":200000,"now":0.0}
+```
+
+`watch -n 2 'curl -s 127.0.0.1:18081/stats | jq .'` gives the same view full-screen, where
+`watch` is installed. It needs a terminal, so it was not run in the session behind this
+runbook.
+
+**The logged time series** (section 5), from the smoke run, 5 of its 20 lines, rates
+rounded: the closed loop from 20:13:24 to about 20:13:54, then the open loop at 1,000/s.
+
+```text
+{"at":"2026-11-23T20:13:19Z","documents_ingested":100000,"ingest_docs_per_second":{"avg_15m":740.01,"avg_5m":740.01,"current":0.0},"uptime_seconds":135.132}
+{"at":"2026-11-23T20:13:34Z","documents_ingested":130900,"ingest_docs_per_second":{"avg_15m":871.37,"avg_5m":871.37,"current":2682.27},"uptime_seconds":150.222}
+{"at":"2026-11-23T20:13:44Z","documents_ingested":159100,"ingest_docs_per_second":{"avg_15m":992.74,"avg_5m":992.74,"current":2804.25},"uptime_seconds":160.263}
+{"at":"2026-11-23T20:14:04Z","documents_ingested":192400,"ingest_docs_per_second":{"avg_15m":1066.87,"avg_5m":1066.87,"current":996.0},"uptime_seconds":180.34}
+{"at":"2026-11-23T20:14:54Z","documents_ingested":200000,"ingest_docs_per_second":{"avg_15m":867.43,"avg_5m":867.43,"current":0.0},"uptime_seconds":230.565}
+```
+
+**Summarise it.** Take the peak `current`, the documents this run added, the rate between the
+last sample before ingest and the first sample after it, and the 5-minute average at the end:
+
+```bash
+jq -s '
+  (first.documents_ingested) as $d0 | (last.documents_ingested) as $d1
+  | (map(select(.documents_ingested == $d0)) | last) as $a
+  | (map(select(.documents_ingested == $d1)) | first) as $b
+  | { samples: length,
+      documents: ($d1 - $d0),
+      peak_current: (map(.ingest_docs_per_second.current) | max),
+      ingest_rate: (($d1 - $d0) / ($b.uptime_seconds - $a.uptime_seconds)),
+      avg_5m_at_end: last.ingest_docs_per_second.avg_5m,
+      uptime_at_end: last.uptime_seconds }' run2-stats.jsonl
+```
+
+```json
+{
+  "samples": 20,
+  "documents": 100000,
+  "peak_current": 2804.25,
+  "ingest_rate": 1809.627216793341,
+  "avg_5m_at_end": 867.4343460629324,
+  "uptime_at_end": 230.565
+}
+```
+
+**Compare with the bench's report:**
+
+```bash
+jq '.ingest | {closed_docs_per_s: .closed.documents_per_s, open_docs_per_s: .open.documents_per_s,
+               overall: ((.closed.documents + .open.documents) / (.closed.seconds + .open.seconds))}' run2.json
+```
+
+```json
+{
+  "closed_docs_per_s": 2750.8082440857806,
+  "open_docs_per_s": 999.99970000009,
+  "overall": 2037.3915302862379
+}
+```
+
+How to read them side by side:
+
+- `peak_current` (2,804/s) matches the closed loop's `documents_per_s` (2,751/s) once the closed
+  loop lasts well over 10 s. A shorter loop never fills a 10 s window: see section 9.
+- `ingest_rate` (1,810/s) is below the bench's `overall` (2,037/s) because the 5 s sampling
+  widens the window by up to 10 s (55 s against 49 s). Poll faster for a closer figure.
+- `avg_5m_at_end` is 200,000 documents over 230 s of uptime: both runs and the idle time.
+  It equals the run's average only on a Server started just before the run, and a 5-minute
+  average only after 5 minutes of uptime. Compare runs on `current` and on deltas of
+  `documents_ingested`, or restart the Server before each run.
+- `documents` equals the bench's `docs` when no 429 retry appended anything twice.
+
+**Prometheus.** The same count is on `/metrics` as a counter. `rate()` over it gives the ingest
+rate without the uptime caveat:
+
+```bash
+curl -s "$ADMIN/metrics" | grep documents_ingested
+```
+
+```text
+# TYPE thoth_api_documents_ingested_total counter
+thoth_api_documents_ingested_total 200000
+```
+
+## 8. Between runs, and cleanup
+
+The Collection must be new for each run. Otherwise the documents of an earlier, longer run are
+still there and the recall is judged on the wrong set. Drop `bench` and wait until it is gone
+(the drop answers 202 with `"state": "dropping"`):
+
+```bash
+KEY=$(head -1 "$SRV/management.keys")
+C="http://$API/v1/tenants/default/collections"
+curl -s -X DELETE -H "Authorization: Bearer $KEY" "$C/bench" | jq -c '{name, state}'
+until [ "$(curl -s -H "Authorization: Bearer $KEY" "$C" | jq '[.collections[] | select(.name == "bench")] | length')" = 0 ]; do sleep 1; done
+echo "bench dropped"
+```
+
+```text
+{"name":"bench","state":"dropping"}
+bench dropped
+```
+
+Stop the Server with SIGTERM: it stops taking requests, lets those in flight finish and exits 0.
+
+```bash
+kill -TERM "$(cat "$SRV/server.pid")"
+while kill -0 "$(cat "$SRV/server.pid")" 2>/dev/null; do sleep 1; done
+tail -1 "$SRV/server.log" | jq -c '{level, message: .fields.message}'
+```
+
+```text
+{"level":"INFO","message":"the Server stops: requests in flight may finish"}
+```
+
+Delete `$SRV/data` to start the next Server empty. Keep `$SET` and its truth files.
+
+## 9. Troubleshooting (hit while writing this)
+
+- **`peak_current` far under the bench's closed-loop rate.** With 8 clients the 60,000-document
+  closed loop took 5.6 s (10,642/s). `/stats` sampled every 5 s never saw it whole: its peak
+  `current` was 6,260/s. The 10 s window needs a closed loop of 15 s or more. At 100k that
+  means fewer clients (2 above), at 1M it is long enough as configured.
+- **The pid file names a shell, not the Server.** `cd "$SRV" && nohup thoth-server ... & echo
+  $! > server.pid` backgrounds the whole `cd && nohup` list, so `$!` is a subshell. A SIGTERM
+  to it leaves the Server running. Run the `cd` on its own line, as in section 3. Then check
+  with `ps -o comm= -p "$(cat server.pid)"`.
+- **`base.fbin has 100000 rows for 1000000 docs ... and queries.fbin 3903 of the 100 the recall
+  needs`.** `docs` is above the set's N: convert a larger set (the second half of the message is
+  the soak's wording and only states the query count). It also shows the config parsed.
+- **`avg_5m` low at the start of a run.** It divides by the uptime while that is under 5 min,
+  and the uptime includes the idle time before the bench started (section 7).

@@ -1,0 +1,32 @@
+# The api workload (thoth-ng-mzk2.18) on MS MARCO v2 passages embedded with mxbai-embed-large-v1
+# (1024 dims, unit norm, so inner product is cosine): 1M documents through a Server's HTTP API.
+# `dataset_dir` is `scripts/msmarco-api-set.py`'s OUT_DIR: the nre.10 nested corpus's first N
+# passages (N >= docs; a set of N serves any docs <= N, as document i is row i and line i) and
+# the dev queries. Text and text queries are the passages and the queries
+# (corpus.jsonl/queries.jsonl). Recall@10 is vector recall against exact inner-product
+# neighbours, not relevance against the qrels: at a multiple of 1M documents it needs
+# gt-ip-k10-<N>M.ibin in the directory (`examples/vector_truth.rs <dir> 1000000`), at most
+# 100,000 documents are judged in-run, any other size is not judged. The nested corpus holds
+# 9,966,682 passages: 1M and 4M are nre.10's sizes, 9M is the largest with a truth file.
+# Runbook: docs/benchmark-msmarco-api.md. Omitted fields take the defaults (README.md).
+dataset_dir: /path/to/msmarco-api-set
+docs: 1000000
+dims: 1024
+ingest:
+  closed: { clients: 8, docs: 500000 }
+  # 20 batches of 100 a second: the other 500,000 documents in 250 s. Set the rate under the
+  # closed loop's throughput, and the duration so that the documents left fit in it.
+  open: { rate: 20, duration: 5m, max_in_flight: 64 }
+search:
+  # MS MARCO's queries are short questions, so the text clause is a real BM25 query: the same
+  # even mix as api-cohere.yaml, so the two sets compare.
+  mix: { text: 1, vector: 1, hybrid: 1, filtered: 1 }
+  closed: { clients: 8, duration: 60s }
+  open: { rate: 50, duration: 60s, max_in_flight: 64 }
+searchable_timeout: 30m
+min_recall_at_10: 0.9
+# The Server on its own machine (README.md): its api_bind, and one of its management keys.
+server:
+  url: http://thoth-host:8080
+  key_file: /path/to/management.keys
+  tenant: default
