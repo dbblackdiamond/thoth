@@ -369,6 +369,7 @@ fn main() -> Result<(), String> {
                     vector: (!filter_only).then(|| VectorQuery {
                         index: idx.clone(),
                         vector: q.to_vec(),
+                        nprobe: None,
                     }),
                     filter: Some(filter_of(w)),
                     top_k: K,

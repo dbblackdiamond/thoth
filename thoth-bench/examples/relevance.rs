@@ -333,6 +333,7 @@ impl Rig {
             q.vector = Some(VectorQuery {
                 index: self.index.clone(),
                 vector: vector.to_vec(),
+                nprobe: None,
             });
         }
         let results = self

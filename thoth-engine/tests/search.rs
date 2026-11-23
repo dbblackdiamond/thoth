@@ -1619,6 +1619,7 @@ fn hybrid_results_are_rrf_over_the_clauses_lists_from_one_view() {
             vector: Some(VectorQuery {
                 index: index.clone(),
                 vector: probe.clone(),
+                nprobe: None,
             }),
             ..text.clone()
         };
@@ -1662,6 +1663,7 @@ fn vector_query(index: &thoth_engine::vector::VectorIndex, v: Vec<f32>, k: usize
         vector: Some(thoth_engine::search::VectorQuery {
             index: index.clone(),
             vector: v,
+            nprobe: None,
         }),
         top_k: k,
         ..Default::default()

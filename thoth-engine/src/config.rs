@@ -416,9 +416,14 @@ pub struct VectorConfig {
     /// The most lists a Codebook is trained with, whatever the Shard's size: 2,048 lists at
     /// 10M recalled as 4,096 per code scanned, with the lower p99 (ADR-0011).
     pub max_ivf_lists: u32,
-    /// Lists probed per query: 128 of 2,048 with rerank 32 recalled 0.983 at p99 17 ms on
-    /// the real set at 10M, against 0.959 at 64 and 16 (thoth-ng-1yy).
+    /// Lists probed per query at top_k (the vector clause's window) up to 10, doubling per
+    /// decade of top_k above: 2x at 100, 4x at 1,000, capped at the Codebook's lists
+    /// (thoth-ng-iji2). 128 of 2,048 with rerank 32 recalled 0.983 at p99 17 ms on the real set
+    /// at 10M, against 0.959 at 64 and 16 (thoth-ng-1yy).
     pub nprobe: u32,
+    /// The widest probe a search request may set in its vector clause, which replaces the
+    /// scaled `nprobe`; the Codebook's lists cap it too. At most the format's list limit.
+    pub max_request_nprobe: u32,
     /// Candidates reranked against raw vectors, as a multiple of top-k. PQ distances are
     /// coarser than SQ8's: at nprobe 128 the real set at 10M recalled 0.970 at 16 and 0.983
     /// at 32 (thoth-ng-1yy; 12 plateaus near 0.972, ADR-0011).
@@ -455,6 +460,7 @@ impl Default for VectorConfig {
             ivf_list_count: 256,
             max_ivf_lists: 2048,
             nprobe: 128,
+            max_request_nprobe: 2048,
             rerank_factor: 32,
             // 32 MiB of 1024-dim samples: training fits one index-build worker's share.
             training_sample_vectors: 32768,
@@ -907,6 +913,11 @@ impl EngineConfig {
         require(vec.nprobe <= vec.ivf_list_count, "vector.nprobe", || {
             "must not exceed vector.ivf_list_count".into()
         })?;
+        require(
+            (1..=limits::MAX_IVF_LISTS).contains(&(vec.max_request_nprobe as usize)),
+            "vector.max_request_nprobe",
+            || format!("must be in 1..={}", limits::MAX_IVF_LISTS),
+        )?;
         positive(vec.rerank_factor.into(), "vector.rerank_factor")?;
         require(
             vec.ivf_list_count as usize <= limits::MAX_IVF_LISTS,

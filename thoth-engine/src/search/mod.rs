@@ -287,12 +287,17 @@ pub enum Rescore {
 pub struct VectorQuery {
     pub index: VectorIndex,
     pub vector: Vec<f32>,
+    /// Lists probed, as given, in place of `vector.nprobe` scaled to the clause's window
+    /// (thoth-ng-iji2); each Codebook caps it at its list count, and a filter widens it as it
+    /// does the default. `None` for the default.
+    pub nprobe: Option<u32>,
 }
 
 impl std::fmt::Debug for VectorQuery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VectorQuery")
             .field("dims", &self.vector.len())
+            .field("nprobe", &self.nprobe)
             .finish()
     }
 }

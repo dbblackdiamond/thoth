@@ -236,6 +236,12 @@ fn validation_rejects_each_kind_of_nonsense() {
         ("vector.nprobe", |c| {
             c.vector.nprobe = c.vector.ivf_list_count + 1
         }),
+        ("vector.max_request_nprobe", |c| {
+            c.vector.max_request_nprobe = 0
+        }),
+        ("vector.max_request_nprobe", |c| {
+            c.vector.max_request_nprobe = (1 << 16) + 1
+        }),
         ("vector.rerank_factor", |c| c.vector.rerank_factor = 0),
         ("vector.ivf_list_count", |c| {
             c.vector.ivf_list_count = 1 << 17;

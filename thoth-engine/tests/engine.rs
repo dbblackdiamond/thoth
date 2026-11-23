@@ -1221,6 +1221,7 @@ fn every_shards_lexicons_codebooks_and_exclusions_share_the_engines_budgets() {
         vector: Some(VectorQuery {
             index: index.clone(),
             vector: vec![10.0, 0.5, 1.0, 0.0],
+            nprobe: None,
         }),
         top_k: 3,
         ..Query::default()

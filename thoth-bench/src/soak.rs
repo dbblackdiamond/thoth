@@ -1254,6 +1254,7 @@ impl Soak<'_> {
                 Some(r) => r.query(*x).to_vec(),
                 None => self.data.vector(x),
             },
+            nprobe: None,
         };
         match kind % 4 {
             0 => q.text = Some(text(x)),
