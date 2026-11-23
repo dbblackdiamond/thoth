@@ -3,8 +3,8 @@
 //! reopens it (cold block cache) and runs fresh queries twice (cold, then the same again), with
 //! `DELAY_US` of sleep added to every Pack read to stand in for a device miss:
 //! `cargo run --release -p thoth-bench --example rerank_io -- search /tmp/r 200 100`
-//! (`READERS` overrides `cpu.rerank_readers`, the Engine's rerank readers;
-//! `SEARCHERS` runs that many searching
+//! (`READERS` overrides `cpu.rerank_readers`, the Engine's rerank readers, `CORES` `cpu.cores`;
+//! `K` sets top_k, default 10; `SEARCHERS` runs that many searching
 //! threads at once, each over every query, as the soak's searchers do). Each pass also prints
 //! resident memory and the allocator's heap in use, and on glibc its free bytes and arenas
 //! (thoth-ng-dxd), then, given `DOCS` (the docs built), the bytes and reads of `GETS` (default 1000) random gets. `COMPACT=1` on
@@ -107,6 +107,9 @@ fn open(dir: &Path, delay: Duration) -> (Engine, Shard, VectorIndex, Arc<ManualC
     if let Ok(t) = std::env::var("READERS") {
         config.cpu.rerank_readers = t.parse().unwrap();
     }
+    if let Ok(c) = std::env::var("CORES") {
+        config.cpu.cores = c.parse().unwrap();
+    }
     let clock = Arc::new(ManualClock::new(0));
     let engine = Engine::open(&dir.join("db"), config.clone()).unwrap();
     let identity = ShardIdentity {
@@ -178,6 +181,7 @@ fn search(dir: &Path, queries: usize, delay: Duration) {
     let data = Dataset::new(42, 50_000, 1.0, DIMS, 16);
     let mut x = 7;
     let searchers: usize = std::env::var("SEARCHERS").map_or(1, |s| s.parse().unwrap());
+    let k: usize = std::env::var("K").map_or(10, |s| s.parse().unwrap());
     let qs: Vec<Vec<f32>> = (0..queries * searchers)
         .map(|_| data.vector(&mut x))
         .collect();
@@ -185,8 +189,8 @@ fn search(dir: &Path, queries: usize, delay: Duration) {
         qs.iter()
             .map(|q| {
                 let t = Instant::now();
-                let hits = index.search(&shard.search_view(), q, 10).unwrap();
-                assert_eq!(hits.hits.len(), 10);
+                let hits = index.search(&shard.search_view(), q, k).unwrap();
+                assert_eq!(hits.hits.len(), k);
                 t.elapsed().as_secs_f64() * 1e3
             })
             .collect()
@@ -200,6 +204,7 @@ fn search(dir: &Path, queries: usize, delay: Duration) {
             MAP_READS.load(Relaxed),
         );
         // Each searcher its own queries.
+        let started = Instant::now();
         let mut lat: Vec<f64> = std::thread::scope(|s| {
             let ts: Vec<_> = qs
                 .chunks(queries)
@@ -217,8 +222,9 @@ fn search(dir: &Path, queries: usize, delay: Duration) {
         let at = |p: f64| lat[((lat.len() - 1) as f64 * p) as usize];
         let n = lat.len() as f64;
         println!(
-            "{pass}: p50 {:.2} ms, p99 {:.2} ms, {:.0} KiB and {:.0} reads of Packs, {:.0} Rowset \
-             reads per search",
+            "{pass}: {:.2} s, p50 {:.2} ms, p99 {:.2} ms, {:.0} KiB and {:.0} reads of Packs, \
+             {:.0} Rowset reads per search",
+            started.elapsed().as_secs_f64(),
             at(0.5),
             at(0.99),
             (BYTES.load(Relaxed) - b0) as f64 / n / 1024.0,
