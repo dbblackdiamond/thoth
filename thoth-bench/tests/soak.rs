@@ -263,7 +263,9 @@ fn a_lingering_soak_searches_on_after_ingest_until_the_builds_go_quiet_unjudged(
     let ticks: Vec<f64> = rows.iter().map(|r| at(r, "tick")).collect();
     assert!(ticks.windows(2).all(|w| w[1] == w[0] + 1.0), "{ticks:?}");
     let linger: Vec<&Vec<&str>> = rows.iter().filter(|r| at(r, "lingering") == 1.0).collect();
-    assert!(linger.len() >= 10, "300 ms of 20 ms ticks at least");
+    // Two ticks at least, as searches are compared across them: how many fit in the 300 ms quiet
+    // window is the host's load (one in 20 under 12 busy loops on everest had fewer than 10).
+    assert!(linger.len() >= 2, "{} lingering ticks", linger.len());
     assert!(linger.iter().all(|r| at(r, "docs_acked") == 1200.0));
     let searches = |r: &Vec<&str>| at(r, "searches");
     assert!(
