@@ -40,8 +40,8 @@ pub use index::{
     LexiconPage, PageRef, PayloadInfo, TermEntry, TermIndexWriter, TermPayload,
 };
 pub use ivf::{
-    l2_squared, Codebook, EntryShape, IvfDirectory, IvfFooter, IvfList, IvfListsWriter, Metric,
-    PreparedQuery,
+    dot, l2_squared, Codebook, EntryShape, IvfDirectory, IvfFooter, IvfList, IvfListsWriter,
+    Metric, PreparedQuery,
 };
 pub use pack::{
     BlockDirectory, BlockHeader, DirEntry, FrameSlot, SealFooter, FRAMES_LAYOUT, NO_PUT_SEQ,

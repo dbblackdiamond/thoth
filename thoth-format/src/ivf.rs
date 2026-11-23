@@ -126,7 +126,8 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
     sum_lanes(a, b, |x, y| (x - y) * (x - y))
 }
 
-pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
+/// Inner product.
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum_lanes(a, b, |x, y| x * y)
 }
 
