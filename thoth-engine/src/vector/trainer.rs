@@ -77,8 +77,8 @@ pub(crate) struct Trainer {
 
 impl Trainer {
     /// The group of `key`, created with its drift gauge (bound to the recorder in scope), and
-    /// the background thread started if `interval` is not zero and none runs yet.
-    pub fn group(&self, key: Key, interval: Duration) -> Arc<Group> {
+    /// the background thread started at nice `nice` if `interval` is not zero and none runs yet.
+    pub fn group(&self, key: Key, interval: Duration, nice: u32) -> Arc<Group> {
         let group = Arc::clone(lock(&self.groups).entry(key).or_insert_with(|| {
             let (tenant, collection, definition) = key;
             Arc::new(Group::new(::metrics::gauge!(
@@ -93,7 +93,10 @@ impl Trainer {
             let groups = Arc::clone(&self.groups);
             std::thread::Builder::new()
                 .name("thoth-trainer".into())
-                .spawn(move || background(&groups, &stopped, interval))
+                .spawn(move || {
+                    crate::cores::lower_priority(nice);
+                    background(&groups, &stopped, interval)
+                })
                 .expect("spawn the Codebook trainer");
             *stop = Some(tx);
         }

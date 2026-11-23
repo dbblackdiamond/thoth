@@ -2547,9 +2547,12 @@ impl DerivedWorker {
             config.projection.backoff_interval,
         );
         let c = Arc::clone(&control);
+        let nice = config.cpu.background_nice;
         let thread = std::thread::Builder::new()
             .name("thoth-derived".into())
             .spawn(move || {
+                // Its merge, refresh, build, analysis and placing threads inherit it.
+                crate::cores::lower_priority(nice);
                 let (state, cv) = &*c;
                 let mut wait = None;
                 let mut panicked_before = false;

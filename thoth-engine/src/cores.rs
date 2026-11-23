@@ -73,6 +73,20 @@ pub(crate) fn in_turn<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Lowers the calling thread to nice `nice` (`cpu.background_nice`), so on a saturated host
+/// searches preempt the background work it runs; the threads it starts inherit it
+/// (thoth-ng-o1qu.3). Linux only: elsewhere a nice is the whole process's, searches included.
+pub(crate) fn lower_priority(nice: u32) {
+    if !cfg!(target_os = "linux") || nice == 0 {
+        return;
+    }
+    // SAFETY: passes no memory. On Linux `who` 0 is the calling thread, not the process.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice as libc::c_int) } != 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, nice, "could not lower a background thread's priority");
+    }
+}
+
 impl Cores {
     pub fn new(total: u32, work: &'static str) -> Self {
         let gauge = metrics::gauge!(CORES_IN_USE, "work" => work);
@@ -125,6 +139,39 @@ impl Cores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This thread's nice, field 19 of its stat (after the parenthesised name).
+    #[cfg(target_os = "linux")]
+    fn nice() -> i32 {
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        let fields = &stat[stat.rfind(')').unwrap() + 2..];
+        fields.split(' ').nth(16).unwrap().parse().unwrap()
+    }
+
+    /// A lowered thread and the threads it starts (a derived worker's build helpers) run at the
+    /// nice asked for; a thread started elsewhere (a searcher, a rerank reader) keeps the
+    /// process's, so lowering never reaches the whole process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lowered_thread_and_its_children_run_niced_and_other_threads_do_not() {
+        let base = nice();
+        let (lowered, child) = std::thread::spawn(|| {
+            lower_priority(10);
+            (nice(), std::thread::spawn(nice).join().unwrap())
+        })
+        .join()
+        .unwrap();
+        assert_eq!((lowered, child), (base.max(10), base.max(10)));
+        assert_eq!(nice(), base, "the spawning thread is untouched");
+        let searcher = std::thread::spawn(nice).join().unwrap();
+        assert_eq!(searcher, base, "a sibling thread is untouched");
+        std::thread::spawn(move || {
+            lower_priority(0);
+            assert_eq!(nice(), base, "0 changes nothing");
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn a_core_comes_back_when_dropped_and_a_nested_turn_takes_none() {

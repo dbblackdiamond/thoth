@@ -689,6 +689,7 @@ impl VectorIndex {
         let group = shared.engine.trainer.group(
             (m.tenant_id, m.collection_id, def.definition_id),
             config.vector.trainer_interval,
+            config.cpu.background_nice,
         );
         let d = Definition {
             def,

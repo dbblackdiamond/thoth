@@ -843,7 +843,7 @@ impl Shard {
             config.clone(),
             compaction::PoolHold::new(&engine.compaction),
         ));
-        let interval = config.compaction.interval;
+        let (interval, nice) = (config.compaction.interval, config.cpu.background_nice);
         let visibility = (config.visibility.interval, config.clone());
         let writer = writer::Writer::new(
             Arc::clone(&shared),
@@ -865,7 +865,10 @@ impl Shard {
             let compactor = Arc::clone(&compactor);
             let thread = std::thread::Builder::new()
                 .name(format!("thoth-compaction-{}", identity.shard_id))
-                .spawn(move || compaction::background(&compactor, &stopped, interval))
+                .spawn(move || {
+                    crate::cores::lower_priority(nice);
+                    compaction::background(&compactor, &stopped, interval)
+                })
                 .map_err(FsError::Io)?;
             (Some(stop), Some(thread))
         };
