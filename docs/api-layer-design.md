@@ -1,6 +1,6 @@
 # Thoth API layer: design
 
-Status: **draft 0.13**, 2026-11-22. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
+Status: **draft 0.14**, 2026-11-23. Branch `feat/api-layer`, epic `thoth-ng-mzk2`.
 
 The API layer is the Server: the process that hosts one Engine and exposes it to network clients. This document describes its surface and its implementation, crate `thoth-server`, as built by slices 1 to 11 of section 17. It uses the vocabulary of `GLOSSARY.md`; section 19 lists the terms it added.
 
@@ -15,7 +15,7 @@ Seven calls on documents, and the Collection calls they depend on:
 | 3 | Get a document | `Shard::get(pk)` |
 | 4 | Delete a document | `Shard::append_batch` with one `DeleteById` |
 | 5 | Delete by filter | `visibility::submit_delete_job`, one Delete job per Shard |
-| 6 | Search | `Searcher::search_clauses` over each Shard's `search_view()`, merged; `search_random` for the empty search |
+| 6 | Search | `Searcher::search_clauses` over each Shard's `search_view()`, merged; `search_rescore` for a rescore; `search_random` for the empty search |
 | 7 | Metrics for Prometheus | `Telemetry::snapshot()`, rendered by `MetricsSnapshot::prometheus()` |
 | 8 | Create, get, list, alter and drop a Collection | none: the catalog is new (section 7) |
 
@@ -26,7 +26,7 @@ Not in v1, named so nobody assumes them:
 - Listing every document of a Collection. An empty search returns a random set instead (section 6.7).
 - Partial update of a document, conditional put, deletes inside a batch.
 - Waiting for a write to be searchable, and per-request search tuning.
-- Multi-vector fields and the MaxSim rescore (the engine reports it `Unsupported` until thoth-ng-nre.7).
+- A first-stage index on a multi-vector field: its rows are only rescored (section 6.7), and a rescore on the empty search.
 - Compression of requests or responses in the Server; a reverse proxy may compress responses.
 - Embedding inference: clients send vectors.
 - An SDK, a CLI or a Postman collection.
@@ -91,6 +91,8 @@ Not in v1, named so nobody assumes them:
 | 2026-11-20 | The requests in flight at a stop get the request deadline to finish. There is no separate setting. |
 | 2026-11-20 | The `route` label of the request metrics is the method and the route template, never the raw path. |
 | 2026-11-20 | A document-and-search key is enough to delete every document, by `DELETE .../documents` and by a Delete job with `{"all": true}`. Requiring a management key would protect nothing: a document-and-search key can already match every document with an ordinary filter, such as `{"and": []}` or an `or` of an `eq` and its `not`, and can already destroy every document's content by overwriting it. The line between the keys is what they change: a document-and-search key changes and removes documents; a management key changes the Collection itself (create, alter, drop). Protecting against a leaked key is a job for scoped or read-only keys later, not for gating calls. |
+| 2026-11-23 | Multi-vector fields and the MaxSim rescore are in the v1 API (thoth-ng-nre.13), now that the engine scores them (thoth-ng-nre.7). This replaces "Multi-vector fields are not in the v1 API" of 2026-11-19 and the reason given on 2026-11-20 for leaving out `unsupported`, which stays out: the Server sends nothing the engine reports `Unsupported`. A multi-vector definition is fixed as a vector one is. Rows travel in `vectors`, as an array of arrays or as base64 of the rows one after the other. |
+| 2026-11-23 | Across Shards a rescore scores the fused window of the whole Collection, the candidates one Shard would rescore over the same documents: each Shard's clause lists are asked at the window's size, merged and fused once by the coordinator, then each Shard rescores its part of that window through the view that ranked it (engine entry point `Searcher::search_rescore`), and the coordinator merges the MaxSim scores, which are absolute. Rescoring inside each Shard's own search was the other way: it needs no engine change, but each Shard would fuse its own window by rank alone (section 9.3 says why that is wrong), so the candidates and the cost would grow with the Shard count and the answer would depend on it. |
 
 ## 3. What sits between the calls and the engine
 
@@ -125,7 +127,7 @@ Two seams matter, and neither is a trait:
 - **HTTP handlers are thin.** Each call is a plain async function of the coordinator that takes and returns plain structs. The handler only parses, calls it and maps the result. A gRPC transport added later calls the same functions.
 - **The coordinator never touches a `Shard`.** It calls shard ops: `append`, `get`, `submit_delete_job`, `delete_job_state`, `delete_jobs`, `search_clauses`, `search_random`, `fetch`. A shard op takes a Shard and plain data and returns plain data. In v1 a shard op is a function call; in a cluster it becomes an internal RPC to the node that holds the Shard, and the coordinator does not change (section 15).
 
-The second seam is not yet clean in three places, each of which a cluster must close. `search_clauses` and `search_random` return the Shard's `SearchView`, an in-process handle, so that the fetch reads through the same pin (section 9.3). The pending-job cap of section 6.6 reads each Shard's manifest in the coordinator. A definition's `index_state` (section 6.8) is read from each Shard's manifest by the host.
+The second seam is not yet clean in three places, each of which a cluster must close. `search_clauses` and `search_random` return the Shard's `SearchView`, an in-process handle, so that the rescore and the fetch read through the same pin (section 9.3). The pending-job cap of section 6.6 reads each Shard's manifest in the coordinator. A definition's `index_state` (section 6.8) is read from each Shard's manifest by the host.
 
 **Engine changes this needed.** Seven, all additive, and two follow-ups the slices found:
 
@@ -136,6 +138,8 @@ The second seam is not yet clean in three places, each of which a cluster must c
 5. The final count and the finish time of each finished Delete job, kept in the manifest as `VisibilityState.finished_jobs` (section 6.6). The count is the `DeleteJobDone` record's; the finish time is the `committed_at_ms` of the Batch that holds that record. The manifest is CBOR with defaulted fields, so the new field is additive: an older manifest reads as "no count, no time".
 6. `Searcher::search_random`: a random set of a Shard's live Revisions from a seed the caller passes, for the empty search (section 6.7). `search` with no clause and no filter returns the oldest live Revisions, the same on every call. Section 9.3 says how the set is drawn.
 7. `Shard::append_batch_within`: an append that gives up before the writer, for answering 429 under backpressure (section 12). `append_batch` waits without bound on the Ingest throttle, the ingest bytes budget and the group-commit backlog. The new entry point takes a bound on that wait, in all. When the bound passes it returns `AppendError::Backpressure` with nothing appended and the Op id not remembered, carrying the throttle's estimate of the delay when the throttle held the Batch. Once the Batch is handed to the writer it behaves as `append_batch`. Its companion `visibility::submit_delete_job_within` bounds a Delete job's command the same way on the two budgets (`thoth-ng-ds2.72`).
+
+A later one, for the rescore (thoth-ng-nre.13): `Searcher::search_rescore`, the rescore stage of `search` alone, over the keys the coordinator passes, this Shard's part of the fused window, through the view `search_clauses` used. It checks the query as `search` does, and drops what `search` drops (section 9.3).
 
 The two follow-ups:
 
@@ -232,15 +236,18 @@ A value must fit what its field declares (section 6.8), or the document is refus
 | both | what both accept: a string, or an array of strings |
 | neither (stored only) | any JSON |
 | a vector definition | a vector of the declared dimensions, in `vectors` |
+| a multi-vector definition | 1 to `max_vectors` rows of the declared dimensions, in `vectors` |
 
-`null` is accepted for any field, and a `null` vector is no vector. Both members are optional. A document holds at most 16 vectors (`MAX_VECTOR_FIELDS_PER_RECORD`).
+`null` is accepted for any field, and a `null` vector is no vector. Both members are optional. A document holds at most 16 vectors (`MAX_VECTOR_FIELDS_PER_RECORD`), a multi-vector field's rows counting as one.
 
 A vector is written in one of two forms:
 
 - a JSON array of numbers;
 - a base64 string of little-endian 16-bit floats, the precision the engine stores, in the standard alphabet with or without padding. It is several times smaller than the array and needs no number parsing, which matters for bulk loads.
 
-Responses always return vectors as JSON arrays. A 16-bit value written as a JSON number reads back exactly.
+A multi-vector field's rows (token vectors, ADR-0013) are written as a JSON array of such arrays, one per row, even for one row, or as one base64 string of the rows one after the other, whose length gives the row count. No rows, a row of other dimensions and more rows than `max_vectors` are refused.
+
+Responses always return vectors as JSON arrays, a multi-vector field's as an array of rows. A 16-bit value written as a JSON number reads back exactly.
 
 ### 6.2 Store a document
 
@@ -389,7 +396,19 @@ POST /v1/tenants/{tenant}/collections/{collection}/search
 
 `vector.values` takes either form of section 6.1.
 
-Two members name fields, for two different purposes. `text.fields` is where the text query is searched: the text-indexed fields it is matched against, each with an optional boost. `return_fields` is what comes back: which payload fields each hit carries, all of them when omitted, none for `[]`, otherwise the names listed. `return_vectors` names the vector fields to return with each hit: none when omitted. A hit's vectors are read with its document, so they cost the Server little, but a 768-dimension vector per hit is large on the wire. A name in `return_fields` must be a declared field that is not a vector, and a name in `return_vectors` a declared vector field; anything else is refused.
+**A rescore**, optional, scores the clauses' candidates again by late interaction (ColBERT's MaxSim, ADR-0013) against a multi-vector field:
+
+```text
+"rescore": { "field": "tokens", "query_vectors": [[0.1, 0.4, ...], [0.3, -0.2, ...]], "window": 200 }
+```
+
+- The clauses rank and fuse as without it, but to `window` candidates instead of `top_k`: the fused window. Each candidate scores the sum over the query rows of each one's best similarity among its own rows, by the field's metric (inner product; cosine; minus the squared distance for `l2`). The best `top_k` return, best first, ties by Shard and Seq, and `score_kind` is `"maxsim"`.
+- A candidate without the field's rows is dropped, as it has no such score: fewer than `top_k` hits may return, and fewer than `window` are rescored. So are rows the declaration would refuse now, and a document whose rows are all zero under `cosine`.
+- `query_vectors` is 1 to 512 rows (`MAX_VECTOR_ROWS`) of the field's dimensions, in either form of a multi-vector field's rows (section 6.1), finite. Under `cosine` a zero row has no direction and is refused. `window` is at least `top_k` and at most `text_index.max_top_k`. Each is refused with `invalid_request` otherwise. A `field` that is declared but not multi-vector is refused with `not_indexed`.
+- It needs a `text`, `vector` or `filter` clause: the empty search's random set is not rescored.
+- Across Shards it scores the window of the whole Collection, as one Shard would (section 9.3). Its cost is the window's rows read from the Puts, at most `window` documents whatever the Shard count, and pages rerun it like the rest of the ranking.
+
+Two members name fields, for two different purposes. `text.fields` is where the text query is searched: the text-indexed fields it is matched against, each with an optional boost. `return_fields` is what comes back: which payload fields each hit carries, all of them when omitted, none for `[]`, otherwise the names listed. `return_vectors` names the vector and multi-vector fields to return with each hit: none when omitted. A hit's vectors are read with its document, so they cost the Server little, but a 768-dimension vector per hit is large on the wire. A name in `return_fields` must be a declared field that is not a vector, and a name in `return_vectors` a declared vector field; anything else is refused.
 
 A clause may read only a field that carries the definition it needs: a text definition for `text.fields`, a vector definition for `vector.field`, a filter definition for every field the filter names. A declared field without it is refused with `not_indexed`; a field that is not declared is refused with `invalid_request`. A definition some Shard is still building is refused with 503 `index_not_ready` and `Retry-After: 1`: the search is not answered from part of the Collection (section 7).
 
@@ -453,7 +472,7 @@ POST /v1/tenants/{tenant}/collections
 - A Collection name is lowercase letters, digits, `-` and `_`, at most 63 characters. A field name is at most 256 bytes (`MAX_FIELD_NAME_BYTES`) and does not start with `_`.
 - `shards` defaults to 1 and is at most a configured ceiling, 32 by default. Each Shard runs its own log, seal, compaction, visibility and derived-worker threads, and every search goes to every Shard. Section 12.1 gives what a Shard costs, measured; on one machine, 1 Shard serves search best. The count is fixed for the Collection's life in v1.
 - A Tenant may hold a configured number of Collections, 1 by default. Creating one more is refused with `collection_limit`. A Collection that is dropping does not count.
-- A field may carry a text definition, a filter definition, both, a vector definition, or none (stored, not indexed). These are the engine's `IndexDefinition` kinds, without multi-vector, which the v1 API leaves out; a `text` object is the engine's `AnalyzerConfig`, and `{}` is its English default. A vector field carries no text or filter definition. Its `dims` is 1 to 16,384 (`MAX_VECTOR_DIMS`) and its `metric` is `l2`, `inner_product` or `cosine`. A Collection declares at most 4,096 fields (`MAX_ACTIVE_FIELDS`).
+- A field may carry a text definition, a filter definition, both, a vector definition, a multi-vector definition, or none (stored, not indexed). These are the engine's `IndexDefinition` kinds; a `text` object is the engine's `AnalyzerConfig`, and `{}` is its English default. A vector or multi-vector field carries no other definition. Its `dims` is 1 to 16,384 (`MAX_VECTOR_DIMS`) and its `metric` is `l2`, `inner_product` or `cosine`. A multi-vector field, `{ "multi_vector": { "dims": 128, "metric": "cosine", "max_vectors": 32 } }`, also declares `max_vectors`, the rows a document may hold, 1 to 512 (`MAX_VECTOR_ROWS`); its rows are stored as 16-bit floats and have no first-stage index: only a search's rescore reads them, and its `index_state` is `active` once declared. A Collection declares at most 4,096 fields (`MAX_ACTIVE_FIELDS`).
 - Creating a name that exists with the same declaration, the same Shard count and the same fields, returns the existing Collection; with another declaration it is refused as already existing.
 
 **Get and list.** `GET /v1/tenants/{tenant}/collections/{name}` returns the shape above; `GET /v1/tenants/{tenant}/collections` returns all of the Tenant's as `{ "collections": [...] }`, the dropping ones included. `version` is the catalog version that last changed the Collection. A field's `index_state` is the least advanced `IndexState` of its definitions among the Shards: `registered`, `backfilling` or `active`. A field that is stored and not indexed has none.
@@ -473,7 +492,7 @@ PATCH /v1/tenants/{tenant}/collections/articles
 Three rules on what an alter may do:
 
 - **A dropped field's name cannot be declared again.** The field dictionary gives a name the same id every time, so declaring it again would bring the old documents' bytes back under the new declaration, whatever its type. The catalog remembers the names dropped from each Collection, and the call is refused with `field_dropped`. The ideal is an engine change that gives the name a fresh id; it is noted in section 18.
-- **A vector definition is fixed.** It cannot be changed, added to a field that exists or removed from one: the call is refused with `vector_fixed`. A stored document holds a vector beside its payload and any other value inside it, so a field cannot move between the two. A new embedding goes in a new field under a new name.
+- **A vector definition is fixed**, and so is a multi-vector one. It cannot be changed, added to a field that exists or removed from one: the call is refused with `vector_fixed`. A stored document holds a vector beside its payload and any other value inside it, so a field cannot move between the two. A new embedding goes in a new field under a new name.
 - **Existing documents are not checked.** Section 6.1's check applies to documents written after the alter. When a text or a filter definition is added to a field whose stored documents hold values that do not fit it, Backfill skips those values (`search/build.rs`) and the alter succeeds. A test pins both. Checking first would mean reading the whole Collection before every alter.
 
 What else an alter answers:
@@ -552,6 +571,7 @@ To a `Put`:
 
 - Each member of `fields` becomes one entry of the CBOR payload map under its field id. Null, bool, string, array and object map to their CBOR counterparts; numbers follow the rule of section 5. Nested keys stay strings: only top-level names go through the field dictionary.
 - Each member of `vectors` becomes an inline vector, which holds f16 values. The engine's only constructor for one is `InlineVector::f32`: the name says what it takes, 32-bit values, which it rounds to f16. There is no constructor that takes f16 values. A base64 vector is therefore widened from f16 to f32 for that call and rounded back, which loses nothing. A constructor that takes f16 directly would be a small addition to `thoth-format`; it is not planned unless ingest measurements show the conversion matters. The codec checks the dimensions against the field's declaration before anything is appended; the engine checks again (`AppendError::InvalidVector`, SC7), as it does the encoded payload (L9). The engine also refuses a value that is not finite, and a finite one past f16's range.
+- A multi-vector field's rows become one inline vector of that many rows, through `InlineVector::f32_rows`. The codec checks each row's dimensions and the row count against the declaration first; the engine checks them again.
 - Each value is checked against its field's declared index (the table in section 6.1).
 - A name in `fields` that is declared as a vector, or the reverse, is refused.
 
@@ -588,6 +608,8 @@ The coordinator asks every Shard for the query's clauses, merges, fuses once, th
 2. Merge each clause across Shards by native score: BM25 descending, vector distance ascending, ties by DocKey, cut at `top_k`. DocKeys of different Shards never collide, since a DocKey names its Origin shard.
 3. Text alone: its merged list is the result. With a vector clause: `hybrid::rrf` over the merged lists, at `search.rrf_k`, which is already a pure function of ranked lists. A vector clause alone is fused too, as a single list, so its score is an RRF score.
 4. `fetch` the hits to return from their Shards: Primary key, the requested fields and the requested vectors. That is the final `top_k`, or one page of it when the request sets `page_size` (section 6.7).
+
+With a rescore (section 6.7), steps 1 to 3 run at the rescore's `window` in place of `top_k`, and its query rides with the clauses, so each Shard checks it before searching. Between steps 3 and 4, each Shard holding part of the fused window rescores that part through the view that ranked it (`Searcher::search_rescore`, all Shards at once), the coordinator merges the scored candidates by MaxSim score, best first, ties by DocKey, and cuts at `top_k`. A MaxSim score is absolute, not a function of rank, so scores of different Shards compare. The candidates are therefore exactly the Collection's fused window, the ones a single Shard holding every document would rescore.
 
 A filter alone has no score to merge by. Steps 2 and 3 become an interleave: the first match of each Shard, then the second of each, up to `top_k`. Each Shard is still asked for `top_k`, so a Shard with few matches does not shorten the answer.
 
@@ -632,9 +654,9 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 
 | Outcome | Status | Code |
 |---------|--------|------|
-| Body is not valid JSON, a `Content-Encoding` other than `identity`, an unknown member or query parameter, an invalid name or declaration, an undeclared field, a value that does not fit its field, a field sent in `fields` that is a vector or the reverse, a vector of the wrong shape or not finite, a Primary key repeated in a batch, a path parameter that is not UTF-8, a bad filter, `top_k` over its limit, a `page_size` of 0, a pagination token that was not issued for the request, `SearchError::InvalidQuery` | 400 | `invalid_request` |
+| Body is not valid JSON, a `Content-Encoding` other than `identity`, an unknown member or query parameter, an invalid name or declaration, an undeclared field, a value that does not fit its field, a field sent in `fields` that is a vector or the reverse, a vector of the wrong shape or not finite, rows of a multi-vector field of the wrong dimensions, none or more than `max_vectors`, a Primary key repeated in a batch, a path parameter that is not UTF-8, a bad filter, `top_k` over its limit, a `page_size` of 0, a pagination token that was not issued for the request, a rescore without a clause, a rescore's query rows of the wrong shape, not finite or zero under `cosine`, a rescore `window` below `top_k` or over `text_index.max_top_k`, `SearchError::InvalidQuery` | 400 | `invalid_request` |
 | What the engine refuses in a Batch, refused before it is appended where the Server can tell: an Op id that is empty, over 128 bytes or reserved, a Primary key over 512 bytes, more than 16 vectors in a document, a document over the engine's record limit; and `AppendError::Refused`, `InvalidVector`, `ReservedOpId`, `EmptyOpId` | 400 | `refused` |
-| A search clause that names a declared field without the definition it reads; `SearchError::NotIndexed` | 400 | `not_indexed` |
+| A search clause or rescore that names a declared field without the definition it reads; `SearchError::NotIndexed` | 400 | `not_indexed` |
 | Missing or wrong key. The answer carries `WWW-Authenticate: Bearer` | 401 | `unauthenticated` |
 | A document-and-search key on a call that needs a management key | 403 | `forbidden` |
 | Unknown Tenant, or one the key may not act for; unknown or dropping Collection; missing document; unknown or malformed Delete job id; a path that is no route | 404 | `not_found` |
@@ -652,7 +674,7 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 
 `Retry-After` is in whole seconds. For `backpressure` it is the Ingest throttle's estimate of the delay, rounded up and at least 1, when the throttle held the write, and 1 when an ingest budget did. For `overloaded` and `index_not_ready` it is 1.
 
-There is no `unsupported` code. The engine reports `Unsupported` only for a rescore, and a search sends none; if it ever did, the answer would be `internal`.
+There is no `unsupported` code. The engine reports `Unsupported` for what it does not implement, and the Server sends none of it; if it ever did, the answer would be `internal`. A rescore is implemented since thoth-ng-nre.7.
 
 The checks run in this order: the key (401), the class of key (403), the Tenant (404), then the call. So a document-and-search key on a management call is answered 403 whatever Tenant the path names.
 

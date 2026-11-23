@@ -416,7 +416,9 @@ paths:
         Shard's write order, an equal share of each Shard, unscored (`unscored`). With none of
         the three, the empty search returns a random set of up to `top_k` live documents, an
         equal share of each Shard, unscored and different on each call; its pages slice one
-        set while the Shards' Segments are unchanged. Without
+        set while the Shards' Segments are unchanged. A `rescore` scores the fused window by
+        MaxSim against a multi-vector field (`maxsim`); a candidate without the field's rows
+        is dropped, so fewer than `top_k` hits may return. Without
         `page_size` the response holds all `top_k` hits and no token. With it, it holds the
         next `page_size` hits and a `pagination_token` while hits remain: send the same request
         with that token for the next page. Each page reruns the ranking for `top_k`, so pages
@@ -625,8 +627,8 @@ components:
     FieldDecl:
       type: object
       description: >
-        A text definition, a filter definition, both, a vector definition, or none (stored,
-        not indexed).
+        A text definition, a filter definition, both, a vector definition, a multi-vector
+        definition, or none (stored, not indexed).
       additionalProperties: false
       properties:
         text:
@@ -635,6 +637,8 @@ components:
           type: boolean
         vector:
           $ref: '#/components/schemas/VectorDecl'
+        multi_vector:
+          $ref: '#/components/schemas/MultiVectorDecl'
     Analyzer:
       type: object
       additionalProperties: false
@@ -659,6 +663,23 @@ components:
         metric:
           type: string
           enum: [l2, inner_product, cosine]
+    MultiVectorDecl:
+      type: object
+      description: >
+        Token vectors: each document holds 1 to `max_vectors` rows of `dims` values. No
+        first-stage index: a search's `rescore` reads them.
+      required: [dims, metric, max_vectors]
+      additionalProperties: false
+      properties:
+        dims:
+          type: integer
+          description: 1 to 16,384.
+        metric:
+          type: string
+          enum: [l2, inner_product, cosine]
+        max_vectors:
+          type: integer
+          description: 1 to 512.
     Collection:
       type: object
       required: [name, id, state, shards, version, fields]
@@ -691,6 +712,8 @@ components:
           type: boolean
         vector:
           $ref: '#/components/schemas/VectorDecl'
+        multi_vector:
+          $ref: '#/components/schemas/MultiVectorDecl'
         index_state:
           type: string
           description: >
@@ -712,13 +735,20 @@ components:
           type: object
           description: >
             The document's vectors by field name. Each is a JSON array of numbers or a base64
-            string of little-endian 16-bit floats, of the field's declared dimensions.
+            string of little-endian 16-bit floats, of the field's declared dimensions. A
+            multi-vector field's is 1 to `max_vectors` rows: a JSON array of such arrays, or
+            base64 of the rows one after the other.
           additionalProperties:
             nullable: true
             oneOf:
               - type: array
                 items:
                   type: number
+              - type: array
+                items:
+                  type: array
+                  items:
+                    type: number
               - type: string
                 format: byte
     Written:
@@ -796,6 +826,35 @@ components:
           description: The vector fields each hit carries; none when omitted.
           items:
             type: string
+        rescore:
+          type: object
+          description: >
+            A MaxSim rescore: the clauses' best `window` candidates, fused across the Shards,
+            are scored by late interaction of `query_vectors` against each one's rows of the
+            multi-vector `field`, and the best `top_k` return (`maxsim`). A candidate without
+            the field's rows is dropped, so fewer than `top_k` may return. Needs a `text`,
+            `vector` or `filter` clause.
+          required: [field, query_vectors, window]
+          additionalProperties: false
+          properties:
+            field:
+              type: string
+            query_vectors:
+              description: >
+                1 to 512 rows of the field's dimensions, finite, none zero under `cosine`: a
+                JSON array of arrays of numbers, or base64 of little-endian 16-bit floats, the
+                rows one after the other.
+              oneOf:
+                - type: array
+                  items:
+                    type: array
+                    items:
+                      type: number
+                - type: string
+                  format: byte
+            window:
+              type: integer
+              description: At least `top_k`, at most `text_index.max_top_k`.
     Filter:
       type: object
       description: >
@@ -819,7 +878,7 @@ components:
           description: Present while hits remain before `top_k`.
         score_kind:
           type: string
-          enum: [bm25, rrf, unscored]
+          enum: [bm25, rrf, unscored, maxsim]
         incomplete:
           type: boolean
           description: A Shard's vector clause may have missed hits.
@@ -859,11 +918,17 @@ components:
           additionalProperties: {}
         vectors:
           type: object
-          description: The stored 16-bit values. Present when the request named `return_vectors`.
+          description: >
+            The stored 16-bit values, a multi-vector field's as rows. Present when the request
+            named `return_vectors`.
           additionalProperties:
             type: array
             items:
-              type: number
+              oneOf:
+                - type: number
+                - type: array
+                  items:
+                    type: number
     Document:
       type: object
       required: [pk, shard, seq, fields]
@@ -880,11 +945,17 @@ components:
           additionalProperties: {}
         vectors:
           type: object
-          description: The stored 16-bit values. Present when the request asked for vectors.
+          description: >
+            The stored 16-bit values, a multi-vector field's as rows. Present when the request
+            asked for vectors.
           additionalProperties:
             type: array
             items:
-              type: number
+              oneOf:
+                - type: number
+                - type: array
+                  items:
+                    type: number
     DeleteJobIn:
       type: object
       required: [filter]

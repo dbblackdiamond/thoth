@@ -18,6 +18,7 @@ use thoth_engine::fs::Fs;
 use thoth_engine::log::{Ack, Engine, LogError, ShardIdentity, RESERVED_OP_ID_PREFIX};
 use thoth_format::limits::{
     MAX_ACTIVE_FIELDS, MAX_BATCH_BYTES, MAX_FIELD_NAME_BYTES, MAX_OP_ID_BYTES, MAX_VECTOR_DIMS,
+    MAX_VECTOR_ROWS,
 };
 use thoth_format::RecordBody;
 use tokio::sync::watch;
@@ -286,15 +287,31 @@ impl CollectionDecl {
                     "field `{name}`: a field name is 1 to {MAX_FIELD_NAME_BYTES} bytes and does not start with `_`"
                 ));
             }
-            let Some(vector) = decl.vector else { continue };
+            let dims = match (decl.vector, decl.multi_vector) {
+                (None, None) => continue,
+                (Some(v), None) => v.dims,
+                (None, Some(m)) => m.dims,
+                (Some(_), Some(_)) => {
+                    return refuse(format!(
+                        "field `{name}`: a field is a vector or a multi-vector, not both"
+                    ))
+                }
+            };
             if decl.text.is_some() || decl.filter {
                 return refuse(format!(
                     "field `{name}`: a vector field carries no text or filter definition"
                 ));
             }
-            if vector.dims == 0 || vector.dims as usize > MAX_VECTOR_DIMS {
+            if dims == 0 || dims as usize > MAX_VECTOR_DIMS {
                 return refuse(format!(
                     "field `{name}`: `dims` must be 1 to {MAX_VECTOR_DIMS}"
+                ));
+            }
+            // The engine's Schema refuses other counts: refused here, before any Shard is.
+            let rows = decl.multi_vector.map_or(1, |m| m.max_vectors);
+            if rows == 0 || rows as usize > MAX_VECTOR_ROWS {
+                return refuse(format!(
+                    "field `{name}`: `max_vectors` must be 1 to {MAX_VECTOR_ROWS}"
                 ));
             }
         }
