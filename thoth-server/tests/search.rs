@@ -263,6 +263,10 @@ fn a_hit_carries_the_fields_and_vectors_asked_for_and_bad_searches_are_refused()
         let by_base64 = search(&router, "articles", &json!({ "vector": base64, "top_k": 5 })).await;
         let by_array = search(&router, "articles", &json!({ "vector": nearest, "top_k": 5 })).await;
         assert_eq!(by_base64["hits"], by_array["hits"]);
+        // A probe width of the request's own (thoth-ng-iji2).
+        let probed = json!({ "field": "embedding", "values": AXIS, "nprobe": 2048 });
+        let probed = search(&router, "articles", &json!({ "vector": probed, "top_k": 5 })).await;
+        assert_eq!(probed["hits"], by_array["hits"]);
         // Text in the fields named, with boosts.
         let titled = json!({ "text": { "query": "disk", "fields": [{ "field": "title", "boost": 2.0 }, { "field": "body" }] }, "top_k": 100 });
         let titled = search(&router, "articles", &titled).await;
@@ -282,6 +286,9 @@ fn a_hit_carries_the_fields_and_vectors_asked_for_and_bad_searches_are_refused()
             (json!({ "text": { "query": "x", "fields": [{ "field": "lang" }] }, "top_k": 10 }), &not_indexed),
             (json!({ "vector": { "field": "title", "values": AXIS }, "top_k": 10 }), &not_indexed),
             (json!({ "vector": { "field": "embedding", "values": [1.0] }, "top_k": 10 }), &invalid),
+            (json!({ "vector": { "field": "embedding", "values": AXIS, "nprobe": 0 }, "top_k": 10 }), &invalid),
+            (json!({ "vector": { "field": "embedding", "values": AXIS, "nprobe": 2049 }, "top_k": 10 }), &invalid),
+            (json!({ "vector": { "field": "embedding", "values": AXIS, "nprobe": -1 }, "top_k": 10 }), &invalid),
             (json!({ "filter": { "eq": { "field": "author", "value": "x" } }, "top_k": 10 }), &not_indexed),
             (json!({ "filter": { "eq": { "field": "nope", "value": "x" } }, "top_k": 10 }), &invalid),
             (json!({ "filter": { "all": true }, "top_k": 10 }), &invalid),
