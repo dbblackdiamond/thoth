@@ -326,13 +326,24 @@ fn a_rescore_over_several_shards_returns_the_exact_maxsim_order_of_the_fused_win
             assert_eq!(paged, every[..5], "{clause} by pages");
         }
         // A smaller window rescores the best `window` of the clauses fused across the Shards,
-        // the ones the same search without a rescore returns, and nothing else.
+        // the ones the same search without a rescore returns, and nothing else. Which documents
+        // BM25 puts in it depends on the Shards' statistics, so on the routing (the Collection
+        // id is new each run): a filter keeps the best MaxSim document out of it, so the
+        // window's best 4 differ from the Collection's whatever the routing.
+        let best = written
+            .iter()
+            .position(|(key, _)| *key == (every[0].0, every[0].1));
+        let year = 2000 + best.expect("the best is written") as u64;
+        let half = match year < 2000 + DOCUMENTS / 2 {
+            true => json!({ "range": { "field": "year", "gt": year } }),
+            false => json!({ "range": { "field": "year", "lt": year } }),
+        };
         let text = json!({ "query": "token" });
-        let window = json!({ "text": text, "top_k": 12 });
+        let window = json!({ "text": text, "filter": half, "top_k": 12 });
         let fused = scored(&search(window).await);
         let candidates: Vec<(u64, u64)> = fused.iter().map(|h| (h.0, h.1)).collect();
-        let found = search(json!({ "text": text, "top_k": 4, "rescore": rescore(12),
-                                   "return_vectors": ["tokens"] }))
+        let found = search(json!({ "text": text, "filter": half, "top_k": 4,
+                                   "rescore": rescore(12), "return_vectors": ["tokens"] }))
         .await;
         let want = reference(&|key| candidates.contains(key));
         assert!(want.len() >= 4);
