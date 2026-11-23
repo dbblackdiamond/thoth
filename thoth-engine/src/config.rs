@@ -260,7 +260,7 @@ impl Default for SegmentConfig {
 }
 
 /// The Engine's CPU split between building indexes and serving searches.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CpuConfig {
     /// Cores the two caps below default from. Zero is the machine's
@@ -285,20 +285,9 @@ pub struct CpuConfig {
     /// inherit it), compaction thread and the Codebook trainer. On a saturated host searches,
     /// the rerank readers and the log threads, at the process's own priority, then preempt them
     /// (thoth-ng-o1qu.3); with idle cores it changes nothing. Linux only, where a thread's nice
-    /// is its own. 0 leaves them at the process's priority.
+    /// is its own. 0, the default, leaves them at the process's priority: off until the Linux
+    /// A/B decides (10 is the candidate).
     pub background_nice: u32,
-}
-
-impl Default for CpuConfig {
-    fn default() -> Self {
-        Self {
-            cores: 0,
-            max_indexing_cores: 0,
-            max_searching_cores: 0,
-            rerank_readers: 0,
-            background_nice: 10,
-        }
-    }
 }
 
 impl CpuConfig {
