@@ -30,7 +30,7 @@ use crate::log::cache::{allocated, HeapBytes, HoldKind, Lru};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -103,6 +103,10 @@ impl PartialOrd for Hit {
 struct TopK {
     cap: usize,
     heap: BinaryHeap<Hit>,
+    /// Each held DocKey's distance. Found by scanning the heap, a push cost O(cap): at top_k
+    /// 1000 (cap 32,000) the probe's merged heap serialised every share behind its lock for
+    /// ~300 ms a search (thoth-ng-7wq9).
+    held: HashMap<DocKey, f32>,
 }
 
 impl TopK {
@@ -110,7 +114,16 @@ impl TopK {
         Self {
             cap,
             heap: BinaryHeap::new(),
+            held: HashMap::new(),
         }
+    }
+
+    /// About what one holding `n` hits allocates: its heap and its map's buckets, a control
+    /// byte each.
+    fn bytes(n: usize) -> u64 {
+        let buckets = (n + 1).saturating_mul(8).div_ceil(7).next_power_of_two();
+        allocated((n + 1).next_power_of_two() * size_of::<Hit>())
+            + allocated(buckets * (size_of::<(DocKey, f32)>() + 1))
     }
 
     /// Whether a hit at `distance` could enter, before its DocKey is known.
@@ -129,15 +142,19 @@ impl TopK {
     /// Keeps the `cap` smallest, each DocKey once at its smallest distance: a multi-entry file
     /// lists a document once per row, in several lists (a single-entry one only if forged).
     fn push(&mut self, hit: Hit) {
-        if let Some(held) = self.heap.iter().find(|h| h.1 == hit.1) {
-            if *held <= hit {
+        if let Some(&held) = self.held.get(&hit.1) {
+            if held.total_cmp(&hit.0).is_le() {
                 return;
             }
+            // shortcut: O(cap), only when a held document's nearer row arrives (multi-entry
+            // lists); a keyed heap if token-vector probes at large top_k show it.
             self.heap.retain(|h| h.1 != hit.1);
         }
+        self.held.insert(hit.1, hit.0);
         self.heap.push(hit);
         if self.heap.len() > self.cap {
-            self.heap.pop();
+            let worst = self.heap.pop().expect("over cap");
+            self.held.remove(&worst.1);
         }
     }
 }
@@ -333,7 +350,7 @@ pub(super) fn search(
     // `memory.query_bytes` (P6): each thread's chunk of DocKeys, heap and widened vector.
     let held = lists.contains(&None).then(|| {
         let chunk = allocated(EXACT_CHUNK as usize * size_of::<DocKey>())
-            + allocated((k.min(docs) + 1).next_power_of_two() * size_of::<Hit>())
+            + TopK::bytes(k.min(docs))
             + allocated(dims * 4);
         (d.caches.exclusions).hold(HoldKind::VectorExact, threads as u64 * chunk)
     });
@@ -411,8 +428,8 @@ pub(super) fn search(
             });
         let n = cap.min(docs);
         let pending = allocated(PENDING_PER_CAP * n * size_of::<(f32, usize, u32)>());
-        let probe = allocated((n + 1).next_power_of_two() * size_of::<Hit>())
-            + threads as u64 * (allocated(list.max().unwrap_or(0)) + pending);
+        let probe =
+            TopK::bytes(n) + threads as u64 * (allocated(list.max().unwrap_or(0)) + pending);
         let reranked = allocated(n * size_of::<DocKey>())
             + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
             + threads as u64 * 2 * allocated(dims * 4);
