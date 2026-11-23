@@ -81,6 +81,16 @@ documents and `search_threads` searchers cycle through BM25 (1 to 3 Zipfian word
 point of the same distribution), hybrid (both) and a filter check (`cohort == b`, every document
 of the Batch), all at `search_top_k` except the filter check.
 
+`large_search_threads` (default 0: none) more threads, `soak-large-N`, run only vector searches of
+`large_search_top_k` (default 1000) on random Shards, to measure what large reranks cost the
+rest under mixed traffic (thoth-ng-8x1c: a top_k-1000 search reranks 32,000 candidates, and
+`vector.rerank_cache_fraction` decides whether their frames enter the block cache). Their hits
+are not checked and no criterion judges them: their count and per-tick p99 are the CSV's last
+columns, `large_searches` and `large_search_p99_s`, and `searches`, `search_p99_s` and
+`search_<kind>_p99_s` stay the searchers' own. Everything the engine counts includes them: the
+cache hit ratios, the clause columns, and the rerank readers' bytes in
+`fs_read_bytes_per_search` (their own thread's CPU is in `cpu_other_cores`).
+
 What is checked, against a model of each document's latest acknowledged mutation and its Seq:
 
 - every `get` returns the latest version, or nothing if deleted (a Delete job's documents count
@@ -342,6 +352,8 @@ bytes go, as rates over the tick:
   macOS `/dev/fd`). A laptop that clamps its clock under heat (thoth-ng-nmx5: ~0.8 GHz for ~40 s
   at a time) shows as `cpu_mhz_mean` dropping with the latencies rising: leave those ticks out
   of an A/B.
+- Last of all, after `lingering` and the clause columns, `large_searches` and
+  `large_search_p99_s` (0 without `large_search_threads`).
 
 `--plot` draws these against `docs_acked` into one SVG, a panel per kind, leaving out columns
 that stay zero (any workload's CSV plots).
