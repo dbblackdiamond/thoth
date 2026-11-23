@@ -260,7 +260,7 @@ impl Default for SegmentConfig {
 }
 
 /// The Engine's CPU split between building indexes and serving searches.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CpuConfig {
     /// Cores the two caps below default from. Zero is the machine's
@@ -280,6 +280,25 @@ pub struct CpuConfig {
     /// where 8 readers instead of 3 cut vector p50 17-27% at 10M and 28% at 20M under ingest
     /// at the same CPU per search and no measurable ingest cost (thoth-ng-1n3k, thoth-ng-o1qu).
     pub rerank_readers: u32,
+    /// Nice value, 0 to 19, of the threads that build in the background: each Shard's derived
+    /// worker (and every merge, refresh, build, analysis and placing thread it starts, which
+    /// inherit it), compaction thread and the Codebook trainer. On a saturated host searches,
+    /// the rerank readers and the log threads, at the process's own priority, then preempt them
+    /// (thoth-ng-o1qu.3); with idle cores it changes nothing. Linux only, where a thread's nice
+    /// is its own. 0 leaves them at the process's priority.
+    pub background_nice: u32,
+}
+
+impl Default for CpuConfig {
+    fn default() -> Self {
+        Self {
+            cores: 0,
+            max_indexing_cores: 0,
+            max_searching_cores: 0,
+            rerank_readers: 0,
+            background_nice: 10,
+        }
+    }
 }
 
 impl CpuConfig {
@@ -1075,6 +1094,12 @@ impl EngineConfig {
             || "must be greater than zero".into(),
         )?;
 
+        require(
+            self.cpu.background_nice <= 19,
+            "cpu.background_nice",
+            || "must be 0 to 19".into(),
+        )?;
+
         let total = self.pool_total_bytes();
         require(
             total <= mem.engine_budget_bytes,
@@ -1097,6 +1122,7 @@ mod tests {
                 max_indexing_cores: indexing,
                 max_searching_cores: searching,
                 rerank_readers: readers,
+                ..CpuConfig::default()
             };
             (c.indexing_cores(), c.searching_cores(), c.rerank_readers())
         };
