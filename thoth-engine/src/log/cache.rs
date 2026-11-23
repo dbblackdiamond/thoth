@@ -337,8 +337,20 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
         self.lookup(key, false)
     }
 
-    fn lookup(&self, key: &K, count_miss: bool) -> Option<Arc<V>> {
+    /// [`Lru::get`] of `first` if `keep` takes it, else of `second`, under one lock: rerank
+    /// looks up each candidate's frame, then its block (thoth-ng-7wq9).
+    pub fn get_either(&self, first: &K, keep: impl Fn(&V) -> bool, second: &K) -> Option<Arc<V>> {
         let mut inner = self.lock();
+        (self.lookup_in(&mut inner, first, true))
+            .filter(|v| keep(v))
+            .or_else(|| self.lookup_in(&mut inner, second, true))
+    }
+
+    fn lookup(&self, key: &K, count_miss: bool) -> Option<Arc<V>> {
+        self.lookup_in(&mut self.lock(), key, count_miss)
+    }
+
+    fn lookup_in(&self, inner: &mut Inner<K, V>, key: &K, count_miss: bool) -> Option<Arc<V>> {
         inner.tick += 1;
         let tick = inner.tick;
         let Some(entry) = inner.map.get_mut(key) else {
@@ -357,31 +369,36 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
 
     /// Caches `value` if it fits the budget, replacing `key`'s entry.
     pub fn put(&self, key: K, value: Arc<V>) {
-        let bytes = Self::charge(&value);
-        if bytes <= self.budget {
-            self.insert(key, value, bytes);
-        } else {
-            self.uncached.increment(1);
-        }
+        self.put_all(std::iter::once((key, value)));
     }
 
-    fn insert(&self, key: K, value: Arc<V>, bytes: u64) {
+    /// [`Lru::put`] of each entry in turn, under one lock: rerank caches its frames a run at a
+    /// time, each `put` having queued its threads on the lock (thoth-ng-7wq9).
+    pub fn put_all(&self, entries: impl IntoIterator<Item = (K, Arc<V>)>) {
         // Declared before the guard, so removed values drop after the unlock: freeing a big
         // block or closing a Pack handle never stalls other readers.
-        let mut removed = Vec::new();
+        let (mut removed, mut uncached) = (Vec::new(), Vec::new());
         let mut inner = self.lock();
-        inner.tick += 1;
-        let tick = inner.tick;
-        if let Some(old) = inner.map.insert(key.clone(), Entry { value, bytes, tick }) {
-            inner.order.remove(&old.tick);
-            inner.bytes -= old.bytes;
-            removed.push(old);
+        for (key, value) in entries {
+            let bytes = Self::charge(&value);
+            if bytes > self.budget {
+                self.uncached.increment(1);
+                uncached.push(value);
+                continue;
+            }
+            inner.tick += 1;
+            let tick = inner.tick;
+            if let Some(old) = inner.map.insert(key.clone(), Entry { value, bytes, tick }) {
+                inner.order.remove(&old.tick);
+                inner.bytes -= old.bytes;
+                removed.push(old);
+            }
+            inner.peak = inner.peak.max(inner.map.len());
+            inner.order.insert(tick, key);
+            inner.bytes += bytes;
+            Self::retable(&mut inner);
+            self.evict(&mut inner, &mut removed);
         }
-        inner.peak = inner.peak.max(inner.map.len());
-        inner.order.insert(tick, key);
-        inner.bytes += bytes;
-        Self::retable(&mut inner);
-        self.evict(&mut inner, &mut removed);
     }
 
     /// Evicts the least recently used entries until the cache is within its budget and cap.

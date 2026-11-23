@@ -353,10 +353,25 @@ impl SearchView {
         f: impl Fn(DocKey, Option<FieldRead>) -> R + Send + Sync + 'static,
     ) -> Vec<Result<R, LogError>> {
         let (shared, manifest) = (Arc::clone(&self.shared), Arc::clone(self.pin.manifest()));
-        self.shared.engine.readers.map(keys, move |&key| {
-            let read = shared.read_field_in(&manifest, key, field_id, cache)?;
-            Ok(f(key, read))
-        })
+        let readers = &self.shared.engine.readers;
+        // Runs of keys, so a run's Pack lookups are made once (thoth-ng-7wq9).
+        let runs: Vec<Vec<DocKey>> = keys
+            .chunks(run_len(keys.len(), readers.threads() + 1))
+            .map(<[DocKey]>::to_vec)
+            .collect();
+        let read = readers.map(runs, move |run| {
+            let mut memo = super::read::PackMemo::default();
+            let read: Vec<_> = run
+                .iter()
+                .map(|&key| {
+                    let read = shared.read_field_in(&manifest, key, field_id, cache, &mut memo)?;
+                    Ok(f(key, read))
+                })
+                .collect();
+            memo.flush(&shared);
+            read
+        });
+        read.into_iter().flatten().collect()
     }
 
     /// As [`Self::read_frames`], each key's inline vector of `field_id` mapped by `f`: all
@@ -381,9 +396,27 @@ impl SearchView {
     }
 }
 
+/// Keys a reader takes at a time out of `n` read on `threads`: a few runs per thread, so a slow
+/// run (a disk miss) leaves the rest to the others, of at most [`MAX_RUN`].
+fn run_len(n: usize, threads: usize) -> usize {
+    (n / (4 * threads.max(1))).clamp(1, MAX_RUN)
+}
+
+/// The longest run of keys [`run_len`] gives a reader.
+const MAX_RUN: usize = 64;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_are_dealt_in_runs_of_at_most_64_a_few_per_thread() {
+        assert_eq!(run_len(0, 9), 1);
+        assert_eq!(run_len(5, 9), 1, "fewer keys than threads: one each");
+        assert_eq!(run_len(320, 9), 8, "top_k 10: 40 runs over 9 threads");
+        assert_eq!(run_len(32_000, 9), MAX_RUN, "top_k 1000: 500 runs");
+        assert_eq!(run_len(100, 0), 25);
+    }
 
     #[test]
     fn a_killed_run_is_charged_its_capacity() {

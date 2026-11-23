@@ -35,6 +35,49 @@ pub struct Revision {
     pub vectors: Vec<InlineVector>,
 }
 
+/// One Pack's directory, read handle and frame tables, taken from the caches once for a run of
+/// reads ([`Shared::read_field_in`]) and reused while they stay in that Pack, and the frames
+/// the run read, cached together by [`PackMemo::flush`]: rerank's 32,000 candidates at top_k
+/// 1000 took six cache locks each, and threads queued on them (thoth-ng-7wq9). Holds only
+/// while the run's reads do: no read after it is served from it.
+#[derive(Default)]
+pub(crate) struct PackMemo {
+    pack_id: Option<u64>,
+    dir: Option<Arc<PackDirectory>>,
+    handle: Option<Arc<Box<dyn FsFile>>>,
+    tables: Option<Arc<Vec<FrameSlot>>>,
+    frames: Vec<(BlockKey, Arc<Vec<u8>>)>,
+    /// The frames' bytes, flushed at a large block's worth (256 KiB): held uncharged until
+    /// cached, as a block read's buffer is.
+    pending: usize,
+}
+
+impl PackMemo {
+    /// The memo of `pack_id`, its Pack's part emptied if it held another Pack's.
+    fn of(&mut self, pack_id: u64) -> &mut Self {
+        if self.pack_id != Some(pack_id) {
+            (self.pack_id, self.dir, self.handle, self.tables) = (Some(pack_id), None, None, None);
+        }
+        self
+    }
+
+    /// Caches the frames read since the last flush, under one lock.
+    pub(crate) fn flush(&mut self, shared: &Shared) {
+        if !self.frames.is_empty() {
+            (shared.engine.caches.blocks).put_all(self.frames.drain(..));
+        }
+        self.pending = 0;
+    }
+
+    fn cache(&mut self, shared: &Shared, key: BlockKey, frame: Arc<Vec<u8>>) {
+        self.pending += frame.len();
+        self.frames.push((key, frame));
+        if self.pending >= BLOCK_TARGET_MAX_BYTES {
+            self.flush(shared);
+        }
+    }
+}
+
 /// A Pack's decoded `.dir`, its layout and where its body ends (the footer's offset).
 pub(crate) struct PackDirectory {
     layout: Layout,
@@ -463,7 +506,10 @@ impl Shared {
         doc_key: DocKey,
         want: Option<Want>,
     ) -> Result<Option<Revision>, LogError> {
-        let Some(f) = self.pinned_bytes(manifest, doc_key.put_seq, want, true)? else {
+        let memo = &mut PackMemo::default();
+        let found = self.pinned_bytes(manifest, doc_key.put_seq, want, true, memo)?;
+        memo.flush(self);
+        let Some(f) = found else {
             return Ok(None);
         };
         let (record, _) = LogRecord::decode(f.frame()).map_err(|e| f.corrupt(e))?;
@@ -483,10 +529,11 @@ impl Shared {
         doc_key: DocKey,
         field_id: u16,
         cache: bool,
+        memo: &mut PackMemo,
     ) -> Result<Option<FieldRead>, LogError> {
         let seq = doc_key.put_seq;
         let want = Some(Want::Field(field_id));
-        let Some(f) = self.pinned_bytes(manifest, seq, want, cache)? else {
+        let Some(f) = self.pinned_bytes(manifest, seq, want, cache, memo)? else {
             return Ok(None);
         };
         let frame = f.frame();
@@ -513,6 +560,7 @@ impl Shared {
         seq: u64,
         want: Option<Want>,
         cache: bool,
+        memo: &mut PackMemo,
     ) -> Result<Option<Located>, LogError> {
         let Some(pack) = manifest.pack_for(seq) else {
             return Ok(None);
@@ -525,7 +573,7 @@ impl Shared {
             .iter()
             .any(|p| p.pack_id == pack.pack_id);
         let found = if current {
-            self.pack_bytes(pack.pack_id, seq, want, cache)?
+            self.pack_bytes(pack.pack_id, seq, want, cache, memo)?
         } else {
             drop(view);
             let found = self.uncached_bytes(pack.pack_id, seq, want)?;
@@ -593,7 +641,10 @@ impl Shared {
         cache: bool,
     ) -> Result<Option<LogRecord>, LogError> {
         let want = frame.then_some(Want::Whole);
-        let Some((bytes, offset)) = self.pack_bytes(pack_id, seq, want, cache)? else {
+        let memo = &mut PackMemo::default();
+        let found = self.pack_bytes(pack_id, seq, want, cache, memo)?;
+        memo.flush(self);
+        let Some((bytes, offset)) = found else {
             return Ok(None);
         };
         let pack = pack_path(&self.paths.segments, pack_id);
@@ -611,35 +662,47 @@ impl Shared {
         seq: u64,
         want: Option<Want>,
         cache: bool,
+        memo: &mut PackMemo,
     ) -> Result<Option<Found>, LogError> {
         let fs = &*self.fs;
         let pack = pack_path(&self.paths.segments, pack_id);
         let caches = &self.engine.caches;
         let key = (self.cache_tag, pack_id);
-        let handle = || {
-            caches
-                .handles
-                .get_or_load(&key, || Ok::<_, LogError>(fs.open(&pack)?))
+        let memo = memo.of(pack_id);
+        let held = memo.handle.clone();
+        let handle = || match &held {
+            Some(h) => Ok(Arc::clone(h)),
+            None => (caches.handles).get_or_load(&key, || Ok::<_, LogError>(fs.open(&pack)?)),
         };
         let dir_path = dir_path(&self.paths.segments, pack_id);
-        let dir = self.cached_dir(pack_id, &pack)?;
+        let dir = match &memo.dir {
+            Some(d) => Arc::clone(d),
+            None => {
+                let d = self.cached_dir(pack_id, &pack)?;
+                memo.dir = Some(Arc::clone(&d));
+                d
+            }
+        };
         let Some((i, offset, until)) = dir.locate(seq) else {
             return Ok(None);
         };
         if let Some(want) = want.filter(|_| dir.has_frames(i)) {
             let frame_key = (self.cache_tag, pack_id, seq | 1 << 63);
             // A cached part of the frame serves only a reader it holds enough for.
-            let cached = (caches.blocks.get(&frame_key))
-                .filter(|f| want.held_by(f))
-                .or_else(|| caches.blocks.get(&(self.cache_tag, pack_id, offset)));
+            let block = (self.cache_tag, pack_id, offset);
+            let cached = (caches.blocks).get_either(&frame_key, |f| want.held_by(f), &block);
             let found = match cached {
                 Some(b) => Some(b),
                 None => {
                     // A miss reads the Pack's every table only if they fit the pool's free
                     // room, and caches them without evicting anything; else, or if one is
                     // damaged, the block's own table is read alone and nothing is cached.
-                    let slots = match caches.frame_tables.get(&key) {
-                        Some(t) => Some((t, dir.slots(i))),
+                    let tables = memo.tables.clone();
+                    let slots = match tables.or_else(|| caches.frame_tables.get(&key)) {
+                        Some(t) => {
+                            memo.tables = Some(Arc::clone(&t));
+                            Some((t, dir.slots(i)))
+                        }
                         None => {
                             let dir_file = caches
                                 .handles
@@ -657,6 +720,7 @@ impl Shared {
                                 Some(t) => {
                                     let t = Arc::new(t);
                                     caches.frame_tables.put_if_room(key, Arc::clone(&t));
+                                    memo.tables = Some(Arc::clone(&t));
                                     Some((t, dir.slots(i)))
                                 }
                                 None => read_table(&**dir_file, &dir, i)?.map(|s| {
@@ -667,13 +731,17 @@ impl Shared {
                         }
                     };
                     let f = match slots.as_ref().and_then(|(t, r)| t.get(r.clone())) {
-                        Some(s) => table_frame(&**handle()?, &dir, i, until, seq, s, want)?,
+                        Some(s) => {
+                            let h = handle()?;
+                            memo.handle = Some(Arc::clone(&h));
+                            table_frame(&**h, &dir, i, until, seq, s, want)?
+                        }
                         None => None,
                     };
                     f.map(|f| {
                         let f = Arc::new(f);
                         if cache {
-                            caches.blocks.put(frame_key, Arc::clone(&f));
+                            memo.cache(self, frame_key, Arc::clone(&f));
                         }
                         f
                     })
@@ -821,6 +889,9 @@ fn read_table(
 /// What holds a Pack's frame (its verified block, or the frame alone or a verified part of
 /// it) and the block's offset.
 type Found = (Arc<Vec<u8>>, u64);
+
+/// A block cache key: `(cache tag, pack_id, block offset or Seq with the top bit set)`.
+type BlockKey = (u64, u64, u64);
 
 /// A frame found in a pinned Pack: what holds it, where it starts there, and the Pack and
 /// block offset damage is reported at.
