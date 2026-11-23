@@ -8,7 +8,8 @@
 //! writes each Segment's IVF lists of `(ordinal, PQ code)` against the manifest's Codebook; a
 //! Segment whose lists name an older version (or none) is stale, and the derived worker
 //! rebuilds it; the manifest keeps an older Codebook listed until no Segment's lists need it.
-//! [`VectorIndex::search`] probes the `nprobe` nearest lists of each Segment by the Codebook
+//! [`VectorIndex::search`] probes the nearest lists of each Segment (`vector.nprobe` of them at
+//! k <= 10, twice as many per decade of k above) by the Codebook
 //! its lists were built against, searches Segments without lists exactly over their raw
 //! vectors, drops candidates that are not the
 //! current revision in the query's [`SearchView`] as it produces them, and reranks against the
@@ -821,7 +822,15 @@ impl VectorIndex {
         query: &[f32],
         k: usize,
     ) -> Result<VectorHits, VectorError> {
-        search::search(&self.0, view, query, k, None, &mut VectorWork::default())
+        search::search(
+            &self.0,
+            view,
+            query,
+            k,
+            None,
+            None,
+            &mut VectorWork::default(),
+        )
     }
 
     /// The `k` nearest live Revisions to `query` among a filter's matches: `filter` holds one
@@ -829,7 +838,7 @@ impl VectorIndex {
     /// filter indexes' output on the same Rowsets). A filter matching at most
     /// `vector.exact_filter_max_docs` DocKeys is answered exactly over them; a wider one probes
     /// lists with the filter applied, doubling the lists probed up to `expansion` times
-    /// `vector.nprobe` while fewer than `k` hits come back. Short of `k` with lists unprobed,
+    /// `vector.nprobe` (scaled to `k`) while fewer than `k` hits come back. Short of `k` with lists unprobed,
     /// the matches no probed list held, less those without a vector, are compared exactly
     /// when they fit the same threshold, else it reports `incomplete` (V7). Hybrid queries pass
     /// `text_index.vector_candidate_expansion`.
@@ -846,22 +855,24 @@ impl VectorIndex {
             view,
             query,
             k,
+            None,
             Some((filter, expansion)),
             &mut VectorWork::default(),
         )
     }
 
     /// [`Self::search`], or [`Self::search_filtered`] given `(filter, expansion)`, adding what
-    /// it did to `work`.
+    /// it did to `work`; `nprobe` replaces the probe width `vector.nprobe` scales to `k`.
     pub(crate) fn search_counted(
         &self,
         view: &SearchView,
         query: &[f32],
         k: usize,
+        nprobe: Option<u32>,
         filter: Option<(&[roaring::RoaringBitmap], u32)>,
         work: &mut VectorWork,
     ) -> Result<VectorHits, VectorError> {
-        search::search(&self.0, view, query, k, filter, work)
+        search::search(&self.0, view, query, k, nprobe, filter, work)
     }
 }
 
