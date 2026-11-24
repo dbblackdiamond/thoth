@@ -526,3 +526,80 @@ Every answer was 200: no 429, no transport error, nothing dropped or incomplete.
 - A restart after the runs (SIGTERM: stopped in 0.2 s, "the Server stops: requests in flight
   may finish"): the first poll, 70 ms after the start, answered 503 `{"starting":true}`, the
   next 200 with every field 0, `uptime_seconds` from 0, and the `/metrics` counter at 0.
+
+## 11. Retrieval under load: latency as concurrent users increase
+
+`search-load` (`thoth-bench/src/bin/search-load.rs`, `thoth-bench/src/search_load.rs`,
+thoth-ng-j1d9) only searches. It runs X users against a Server for a fixed time and summarises
+the latency they saw. Each run uses one concurrency level. A sweep is a shell loop (below).
+
+**Prerequisites.** A Server holding the `bench` Collection from an ingest run (sections 3 to 5;
+do not drop it, section 8), and on the bench's host the set that run used (`$SET`). The
+Server does not embed text, so vector and hybrid searches send `queries.fbin`'s precomputed
+query embeddings. Text and hybrid searches send `queries.jsonl`'s titles. Title i and row i
+are the same dev query. No engine config is read.
+
+```bash
+cargo build --release -p thoth-bench --bin search-load
+"$REPO/target/release/search-load" --url "http://$API" --key-file "$SRV/management.keys" \
+  --set "$SET" --mode hybrid --users 8 --duration 60s --json load-hybrid-8.json
+```
+
+Flags: `--url`, `--key-file` (a management key on its first line), `--set`, `--mode
+bm25|vector|hybrid`, `--users`, `--duration` (`60s`, `2m`), and optionally `--tenant`
+(`default`), `--collection` (`bench`), `--top-k` (10), `--seed` (42), and `--json <out.json>`.
+`bm25` sends the text clause only, `vector` the vector clause only (field `embedding`), and
+`hybrid` both in one request, fused by the Server. A bad command line exits 2 with the usage.
+Before the timed period, one search must answer 200. A wrong key, Collection or dimension
+count exits 1 with the Server's message.
+
+**How a request is counted.**
+
+- Each user runs closed loop. It picks a query uniformly at random (seeded), sends it, waits
+  for the answer, then sends the next.
+- A 429 is waited out (its `Retry-After`, 1 s if absent) and the same search is resent until
+  it gets another answer. The request counts once. Its latency runs from the first send and
+  includes the waits.
+- Any other status, a transport error, or a send unanswered within 60 s makes the request
+  unsuccessful. It is counted by why and not resent, and the run goes on. The 60 s is fixed. It
+  is above the Server's default `request_deadline` (30 s, answered 504), so it only catches a
+  dead peer.
+- At the deadline, no new request starts. Requests in flight finish and count. A request whose
+  `Retry-After` wait would end past the deadline stops at the deadline and counts as
+  unsuccessful (`deadline`).
+
+**The summary** (stdout; `--json` writes the same fields):
+
+- the parameters: `server`, `tenant`, `collection`, `mode`, `users`, `duration_s`, `top_k`,
+  `seed`, `queries` (loaded);
+- `requests` (sent, each counted once), `successful`, `successful_pct`;
+- `requests_per_s`: `requests` divided by `seconds`, the time from the start of the timed
+  period to the last answer (the duration plus the drain of the requests in flight at the
+  deadline);
+- `latency_ms` over the successful requests: `min`, `max`, `avg`, `p50` (median), `p80`, `p90`,
+  `p99`, nearest rank;
+- `answers_429` (429 answers received, each followed by a resend), `failures` (unsuccessful
+  requests by status, or `timeout`, `transport error`, `deadline`, `200 unreadable`), and
+  `incomplete` (successful searches answered `incomplete`).
+
+From the test's 300-document set on a laptop (`tests/api.rs`, not a benchmark):
+
+```text
+search-load: Server http://127.0.0.1:57676, tenant default, Collection bench, mode hybrid, 4 users for 1 s, top_k 10, seed 42, 100 queries
+requests: 2987 sent, 2987 successful (100.00%), 2983.3/s (requests sent over the 1.00 s from the start to the last answer)
+latency ms (successful, from the first send, 429 waits included): min 1.14 avg 1.33 median 1.33 p80 1.36 p90 1.38 p99 1.51 max 2.74
+429 answers: 0 (each waited out and the same search resent); unsuccessful: {}; incomplete: 0
+```
+
+**A sweep**, one JSON per level, then p50 and p99 by users:
+
+```bash
+for u in 1 2 4 8 16 32 64; do
+  "$REPO/target/release/search-load" --url "http://$API" --key-file "$SRV/management.keys" \
+    --set "$SET" --mode hybrid --users "$u" --duration 60s --json "load-hybrid-$u.json" || break
+done
+jq -sr '(["users","req/s","p50_ms","p99_ms","ok_%"] | @tsv), (sort_by(.users)[] | [.users, (.requests_per_s|round), .latency_ms.p50, .latency_ms.p99, .successful_pct] | @tsv)' load-hybrid-*.json
+```
+
+Run it from the bench's host (section 1). On the same machine, the users' threads take cores
+from the Server, and the latency includes that contention.

@@ -469,3 +469,10 @@ documents of an earlier, longer run are still there and the recall is judged on 
 `scripts/msmarco-api-set.py`; runbook with `/stats`: `docs/benchmark-msmarco-api.md`). A test runs
 the workload at small N on every `cargo test` (`tests/api.rs`): 300 documents of 16
 dimensions on two Shards, both vector forms, recall 1.
+
+**Search latency as concurrent users increase** (thoth-ng-j1d9): the `search-load` binary runs
+X users against a Server that already holds `bench`, for a fixed time, at one concurrency level
+per run, e.g. `cargo run -p thoth-bench --release --bin search-load -- --url http://host:port
+--key-file management.keys --set <set dir> --mode hybrid --users 8 --duration 60s`. The flags,
+the counting rules (429 waited out and resent, the deadline) and a sweep loop are in section 11
+of `docs/benchmark-msmarco-api.md`.
