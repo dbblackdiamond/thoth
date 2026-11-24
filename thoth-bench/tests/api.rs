@@ -100,6 +100,33 @@ fn the_api_workload_ingests_and_searches_through_an_in_process_server() {
     assert_eq!(r.summary().len(), 5);
 }
 
+/// Both search durations at 0 s: an ingest-only run (e.g. to watch `/stats`). The wait until
+/// searchable and the recall still run.
+#[test]
+fn a_workload_with_no_search_time_only_ingests() {
+    let dir = tempfile::tempdir().unwrap();
+    let workload = workload(&set(dir.path()))
+        .replace("clients: 2, duration: 1s", "clients: 2, duration: 0s")
+        .replace("rate: 50, duration: 1s", "rate: 50, duration: 0s");
+    let c = ApiConfig::from_yaml(&workload).unwrap();
+    let mut engine = EngineConfig::default();
+    engine.log.seal_age = Duration::from_millis(200);
+    engine.log.maintenance_interval = Duration::from_millis(5);
+    let r = api::run(
+        Some(&dir.path().join("data")),
+        engine,
+        &c,
+        &Telemetry::new(),
+    )
+    .unwrap();
+    eprintln!("{}", r.summary().join("\n"));
+    assert_eq!(r.failures, [""; 0]);
+    assert_eq!(r.docs, 300);
+    let (closed, open) = (&r.search.closed, &r.search.open);
+    assert_eq!((closed.requests, open.requests, open.dropped), (0, 0, 0));
+    assert_eq!(r.recall_at_10, Some(1.0));
+}
+
 /// The binary, with vectors as JSON arrays: the report it writes and its summary.
 #[test]
 fn the_bench_binary_runs_the_api_workload_and_writes_its_report() {

@@ -232,6 +232,12 @@ The open loop's ingest rate is `rate × batch_docs` documents a second (here 1,0
 `duration` must hold the documents the closed loop left (`(docs - closed.docs) / (rate ×
 batch_docs)` s, here 20 s).
 
+**Ingest only** (e.g. to watch `/stats`, or to fill `bench` for section 11): set both search
+durations to `0s`, `closed: { clients: 8, duration: 0s }` and `open: { rate: 50, duration: 0s,
+max_in_flight: 64 }`. Both search loops then send nothing. The wait until searchable still runs
+(one probe every 100 ms), and so does the recall at a size with a truth file (3,903 searches in
+a row, about half a minute).
+
 ## 5. Run, with `/stats` logged
 
 On the Server's host, log `/stats` every 5 s as JSON lines, each with a timestamp. Run the
@@ -636,6 +642,47 @@ jq -sr '(["users","req/s","p50_ms","p99_ms","ok_%"] | @tsv), (sort_by(.users)[] 
 
 Run it from the bench's host (section 1). On the same machine, the users' threads take cores
 from the Server, and the latency includes that contention.
+
+**Reference sweep: plexsrv and everest, ~10M documents (2026-11-24).**
+- **Setup:**
+  - The Server ran alone on plexsrv (12 cores) at `b33a02b` (main), with engine defaults.
+  - `bench` was filled by the api workload with every passage of the nested corpus:
+    `docs: 9966682`, `ingest.closed.docs: 9466682`.
+  - search-load ran on everest, with a `cargo test` loop running beside it.
+- **Each level:** 60 s after a 10 s warmup, `--cycle 1s`, `top_k` 10.
+
+The table gives p50 / p99 in ms, with the Server's CPU over the timed minute in brackets
+(cores of 12):
+
+| users | bm25 | vector | hybrid |
+|---|---|---|---|
+| 1 | 2.9 / 14 (0.0) | 7.5 / 9.2 (0.0) | 9.1 / 20 (0.1) |
+| 10 | 2.5 / 7.7 (0.1) | 7.4 / 9.2 (0.4) | 8.5 / 13 (0.5) |
+| 50 | 2.5 / 8.5 (0.6) | 7.0 / 9.0 (2.1) | 7.9 / 14 (2.6) |
+| 100 | 2.4 / 8.7 (1.2) | 6.9 / 11 (4.2) | 8.0 / 17 (5.3) |
+| 200 | 2.5 / 9.5 (2.4) | 11 / 23 (9.1) | 49 / 4,051 (10.2) |
+| 400 | 2.7 / 12 (4.9) | 58 / 9,083 (10.3) | 75 / 14,086 (10.4) |
+| 800 | 12 / 3,024 (9.4) | 68 / 23,106 (10.4) | 89 / 27,154 (10.4) |
+
+- **Ceilings.** The Server's CPU tops out at about 10.4 of 12 cores. That happens at about
+  730 searches a second for bm25, 218 for vector and 180 for hybrid.
+- **CPU per search:** about 12 ms for bm25, 41 ms for vector and 52 ms for hybrid. A search is
+  spread over the Shards, so its latency is below its CPU.
+- **Past a ceiling the Server answers 429 rather than queueing.** Throughput stays at the
+  ceiling. Each 429 waited out adds a second to that search, which is why p90 and p99 jump in
+  whole seconds.
+- **Success rate:** 93.3% to 99.6% of requests were successful. The rest were still waiting out
+  a 429 at the deadline (`deadline`). There was no other status, no timeout and no transport
+  error.
+- **No pause** (`--cycle 0s`, 8 hybrid users): 179/s, p50 44 ms, p99 72 ms. That is the hybrid
+  ceiling again.
+- **The fill** (the api workload):
+  - Ingest, closed loop: 17,597 docs/s, p99 371 ms, with 47 answers of 429 retried.
+  - Ingest, open loop at 2,000/s: p99 42 ms.
+  - Searchable 3.0 s after ingest.
+  - Search, closed loop (8 clients, an even mix): 214/s, p50 37 ms, p99 68 ms.
+  - Search, open loop at 50/s: p99 20 ms.
+- **Data size:** the Server held 29 GB of data and used 0.5 GB of memory after the run.
 
 At hundreds of users and more, raise the open-file limit (`ulimit -n`) above the user count on
 both hosts. The client holds one connection per search in flight: about `requests_per_s` times
