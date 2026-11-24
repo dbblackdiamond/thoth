@@ -3,7 +3,9 @@ the `pack build` lines a run logs with THOTH_LOG=info,thoth::build_step=debug: p
 per field, post_ms = total - feed (what follows the feed: finishes, join, tail), and the share
 of the feed the reading thread was blocked on a build thread's full queue (text the critical
 side) vs. the share the build threads waited for batches (the reading thread the critical side).
-Fields a run does not log count 0 (thread_finish_ms before 37ei)."""
+Fields a run does not log count 0 (thread_finish_ms before 37ei). From the analysis_* and place_*
+fields (uhgc): the text analysis workers asked and got per batch, the share of its chunks
+analysed on them, and the threads each vector placing batch ran on."""
 import re
 import sys
 
@@ -42,3 +44,13 @@ for path in sys.argv[1:]:
     fb = sum(r['blocked_ms'] for r in rows) / max(1, sum(r['feed_ms'] for r in rows))
     st = sum(r['starved_ms'] for r in th) / max(1, sum(r['feed_ms'] for r in th))
     print(f'  blocked/feed {fb:.2f}  starved/feed {st:.2f}')
+    # What the text side got next to placing (uhgc).
+    if any('analysis_batches' in r for r in rows):
+        tot = {k: sum(r.get(k, 0) for r in rows) for k in [
+            'analysis_batches', 'analysis_asked', 'analysis_got', 'analysis_chunks',
+            'analysis_worker_chunks', 'place_calls', 'place_threads']}
+        b, c, p = (max(1, tot[k]) for k in ['analysis_batches', 'analysis_chunks', 'place_calls'])
+        print(f"  analysis workers per batch asked {tot['analysis_asked'] / b:.2f}"
+              f" got {tot['analysis_got'] / b:.2f}, chunks on workers {tot['analysis_worker_chunks'] / c:.2f}")
+        print(f"  placing threads per call {tot['place_threads'] / p:.2f}"
+              f" ({tot['place_calls'] / len(rows):.1f} calls per Pack)")

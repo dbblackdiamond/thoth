@@ -6,7 +6,7 @@
 use super::{canonical_rows, errors, lists_suffix, Definition, SKIPPED};
 use crate::cores::Core;
 use crate::derived::{
-    IndexBuildError, IndexOutput, Remap, Reservation, SegmentBuild, SegmentIndexBuild,
+    CoresTaken, IndexBuildError, IndexOutput, Remap, Reservation, SegmentBuild, SegmentIndexBuild,
 };
 use crate::fs::{FsError, FsFile};
 use crate::manifest::{SegmentInfo, INDEXES_DIR};
@@ -54,6 +54,8 @@ pub(super) struct IvfBuild {
     /// from batch to batch as a lagging step's build threads hold theirs (R5) and given back
     /// once anything queues on the pool ([`IvfBuild::helpers`]).
     helpers: Vec<(Core, Reservation)>,
+    /// Batches placed and the threads they ran on, for the Pack line (thoth-ng-uhgc).
+    placed: (u64, u64),
 }
 
 /// Fewest vectors a placing thread takes: below, a thread costs more than it saves.
@@ -82,6 +84,7 @@ impl IvfBuild {
             row: Vec::new(),
             measured: fresh.then_some(([0.0; 2], 0)),
             helpers: Vec::new(),
+            placed: (0, 0),
         }
     }
 
@@ -146,6 +149,7 @@ impl IvfBuild {
             (s.engine.indexing).try_take_up_to(want - self.helpers.len())
         });
         let threads = 1 + self.helpers.len() + cores.len();
+        self.placed = (self.placed.0 + 1, self.placed.1 + threads as u64);
         let measure = self.measured.is_some();
         let placed = place_on(&self.codebook, &self.pending, threads, measure);
         drop(cores);
@@ -386,6 +390,11 @@ impl SegmentIndexBuild for IvfBuild {
     /// cores, settle 317 -> 350 s, ingest 553 -> 644 s (thoth-ng-vef).
     fn thread_rank(&self) -> u8 {
         0
+    }
+
+    fn cores_taken(&self, taken: &mut CoresTaken) {
+        taken.place_calls += self.placed.0;
+        taken.place_threads += self.placed.1;
     }
 
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
