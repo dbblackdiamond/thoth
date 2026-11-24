@@ -18,23 +18,25 @@ pub struct IngestStats {
     window: Mutex<Window>,
 }
 
-/// The body of `GET /stats`.
+/// The body of `GET /stats`, in whole numbers: a fraction of a second or of a document is noise
+/// to a reader.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Stats {
-    /// Seconds since the Server started: since [`crate::coordinator::Coordinator::open`]
-    /// began, which `Server::serve` calls once the admin port is serving.
-    pub uptime_seconds: f64,
+    /// Seconds since the Server started, rounded: since
+    /// [`crate::coordinator::Coordinator::open`] began, which `Server::serve` calls once the
+    /// admin port is serving.
+    pub uptime_seconds: u64,
     pub documents_ingested: u64,
     pub ingest_docs_per_second: Rates,
 }
 
 /// Documents per second over the last 10 s (`current`), 5 min and 15 min: the documents in
-/// the window over its length, or over the uptime while that is shorter.
+/// the window over its length, or over the uptime while that is shorter, rounded.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Rates {
-    pub current: f64,
-    pub avg_5m: f64,
-    pub avg_15m: f64,
+    pub current: u64,
+    pub avg_5m: u64,
+    pub avg_15m: u64,
 }
 
 impl Default for IngestStats {
@@ -125,13 +127,14 @@ impl Window {
     }
 
     fn stats(&self, at_ms: u64) -> Stats {
+        let rate = |window| self.rate(at_ms, window).round() as u64;
         Stats {
-            uptime_seconds: at_ms as f64 / 1000.0,
+            uptime_seconds: (at_ms + 500) / 1000,
             documents_ingested: self.total,
             ingest_docs_per_second: Rates {
-                current: self.rate(at_ms, 10),
-                avg_5m: self.rate(at_ms, 300),
-                avg_15m: self.rate(at_ms, 900),
+                current: rate(10),
+                avg_5m: rate(300),
+                avg_15m: rate(900),
             },
         }
     }
@@ -141,9 +144,9 @@ impl Window {
 mod tests {
     use super::*;
 
+    /// The rates before `/stats` rounds them.
     fn rates(w: &Window, at_ms: u64) -> (f64, f64, f64) {
-        let r = w.stats(at_ms).ingest_docs_per_second;
-        (r.current, r.avg_5m, r.avg_15m)
+        (w.rate(at_ms, 10), w.rate(at_ms, 300), w.rate(at_ms, 900))
     }
 
     #[test]
@@ -153,7 +156,20 @@ mod tests {
             assert_eq!(rates(&w, at_ms), (0.0, 0.0, 0.0), "{at_ms}");
             assert_eq!(w.stats(at_ms).documents_ingested, 0);
         }
-        assert_eq!(w.stats(2_500).uptime_seconds, 2.5);
+        assert_eq!(w.stats(2_499).uptime_seconds, 2);
+        assert_eq!(w.stats(2_500).uptime_seconds, 3);
+    }
+
+    #[test]
+    fn the_body_holds_whole_seconds_and_whole_documents_a_second() {
+        let mut w = Window::new();
+        w.record(1_500, 100);
+        // 100 documents over 4.4 s: 22.7 a second, shown as 23.
+        let body = serde_json::to_string(&w.stats(4_400)).unwrap();
+        assert_eq!(
+            body,
+            r#"{"uptime_seconds":4,"documents_ingested":100,"ingest_docs_per_second":{"current":23,"avg_5m":23,"avg_15m":23}}"#
+        );
     }
 
     #[test]

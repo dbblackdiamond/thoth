@@ -316,11 +316,11 @@ curl -s "$ADMIN/stats" | jq .
 {
   "documents_ingested": 200000,
   "ingest_docs_per_second": {
-    "avg_15m": 795.4405348542157,
-    "avg_5m": 795.4405348542157,
-    "current": 0.0
+    "avg_15m": 795,
+    "avg_5m": 795,
+    "current": 0
   },
-  "uptime_seconds": 251.433
+  "uptime_seconds": 251
 }
 ```
 
@@ -334,6 +334,8 @@ curl -s "$ADMIN/stats" | jq .
   the window, they divide by the uptime instead, so they include the idle time before the run
   (and any earlier run since the start).
 - `uptime_seconds`: since the Server opened its Coordinator, recovery included.
+- The rates and the uptime are rounded to whole numbers. The `ingest_rate` below divides by an
+  uptime difference, so over a window of under a minute it is off by up to a few percent.
 - Everything resets when the Server restarts. Until the Coordinator is open, `/stats` answers
   503 `{"starting": true}`.
 
@@ -346,13 +348,28 @@ while sleep 2; do curl -s "$ADMIN/stats" | jq -c '{docs: .documents_ingested, no
 ```
 
 ```text
-{"docs":200000,"now":0.0}
-{"docs":200000,"now":0.0}
+{"docs":200000,"now":0}
+{"docs":200000,"now":0}
 ```
 
-`watch -n 2 'curl -s 127.0.0.1:18081/stats | jq .'` gives the same view full-screen, where
-`watch` is installed. It needs a terminal, so it was not run in the session behind this
-runbook.
+Full-screen, with thousands separators (`thoth-bench/scripts/commas.jq`; the separators make
+the numbers strings, so keep it for display):
+
+```bash
+watch -n 2 "curl -s $ADMIN/stats | jq -f $REPO/thoth-bench/scripts/commas.jq"
+```
+
+```json
+{
+  "documents_ingested": "9,966,682",
+  "ingest_docs_per_second": {
+    "avg_15m": "10,147",
+    "avg_5m": "1,094",
+    "current": "0"
+  },
+  "uptime_seconds": "1,696"
+}
+```
 
 **The logged time series** (section 5), from the smoke run, 5 of its 20 lines, rates
 rounded: the closed loop from 20:13:24 to about 20:13:54, then the open loop at 1,000/s.
