@@ -1,0 +1,11 @@
+# Only what the build needs: the workspace (every member, for Cargo) and the default config.
+*
+!Cargo.toml
+!Cargo.lock
+!thoth-format
+!thoth-engine
+!thoth-bench
+!thoth-server
+!docker
+**/target
+**/__pycache__
