@@ -555,8 +555,11 @@ count exits 1 with the Server's message.
 
 **How a request is counted.**
 
-- Each user runs closed loop. It picks a query uniformly at random (seeded), sends it, waits
-  for the answer, then sends the next.
+- Each user picks a query uniformly at random (seeded), sends it and waits for the answer,
+  then sends the next 1 s after the last send, like a person reading the results. A search
+  answered in 200 ms is followed 800 ms later; one answered in more than 1 s is followed at
+  once. So a user sends at most one search a second, and `requests_per_s` stays near `users`
+  until searches take over 1 s, then falls as they slow down. The 1 s is fixed.
 - A 429 is waited out (its `Retry-After`, 1 s if absent) and the same search is resent until
   it gets another answer. The request counts once. Its latency runs from the first send and
   includes the waits.
@@ -574,8 +577,8 @@ count exits 1 with the Server's message.
   `seed`, `queries` (loaded);
 - `requests` (sent, each counted once), `successful`, `successful_pct`;
 - `requests_per_s`: `requests` divided by `seconds`, the time from the start of the timed
-  period to the last answer (the duration plus the drain of the requests in flight at the
-  deadline);
+  period to the deadline, or to the last answer when requests in flight at the deadline finish
+  after it;
 - `latency_ms` over the successful requests: `min`, `max`, `avg`, `p50` (median), `p80`, `p90`,
   `p99`, nearest rank;
 - `answers_429` (429 answers received, each followed by a resend), `failures` (unsuccessful
@@ -585,16 +588,17 @@ count exits 1 with the Server's message.
 From the test's 300-document set on a laptop (`tests/api.rs`, not a benchmark):
 
 ```text
-search-load: Server http://127.0.0.1:57676, tenant default, Collection bench, mode hybrid, 4 users for 1 s, top_k 10, seed 42, 100 queries
-requests: 2987 sent, 2987 successful (100.00%), 2983.3/s (requests sent over the 1.00 s from the start to the last answer)
-latency ms (successful, from the first send, 429 waits included): min 1.14 avg 1.33 median 1.33 p80 1.36 p90 1.38 p99 1.51 max 2.74
+search-load: Server http://127.0.0.1:50197, tenant default, Collection bench, mode hybrid, 4 users for 1 s, top_k 10, seed 42, 100 queries
+requests: 4 sent, 4 successful (100.00%), 4.0/s (requests sent over the 1.00 s from the start to the deadline or the last answer after it)
+latency ms (successful, from the first send, 429 waits included): min 1.49 avg 2.00 median 1.85 p80 2.50 p90 2.50 p99 2.50 max 2.50
 429 answers: 0 (each waited out and the same search resent); unsuccessful: {}; incomplete: 0
 ```
 
-**A sweep**, one JSON per level, then p50 and p99 by users:
+**A sweep**, one JSON per level, then p50 and p99 by users. At one search a second each, the
+levels go well past the search rate the Server holds (section 10: 195/s to 731/s on plexsrv):
 
 ```bash
-for u in 1 2 4 8 16 32 64; do
+for u in 1 10 50 100 200 400 800; do
   "$REPO/target/release/search-load" --url "http://$API" --key-file "$SRV/management.keys" \
     --set "$SET" --mode hybrid --users "$u" --duration 60s --json "load-hybrid-$u.json" || break
 done

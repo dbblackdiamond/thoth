@@ -294,7 +294,8 @@ fn the_search_load_binary_searches_the_bench_collection_of_a_server() {
     assert!(stdout.contains("mode hybrid, 4 users"), "{stdout}");
     let s: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap();
-    assert!(s["requests"].as_u64().unwrap() > 0, "{s}");
+    // 4 users for 1 s, one search each: the next would start at the deadline.
+    assert_eq!(s["requests"], 4, "{s}");
     assert_eq!(s["successful"], s["requests"], "{s}");
     assert_eq!(s["successful_pct"], 100.0, "{s}");
     assert_eq!((&s["queries"], &s["mode"]), (&100.into(), &"hybrid".into()));

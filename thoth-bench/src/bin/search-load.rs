@@ -1,6 +1,6 @@
 //! Retrieval under load (thoth-ng-j1d9): `--users` users search a running Server's Collection
-//! for `--duration`, and the summary of what they saw is printed (see
-//! `thoth_bench::search_load` for how a request is counted). Exit 2: bad command line; exit 1:
+//! for `--duration`, each at most one search a second, and the summary of what they saw is
+//! printed (see `thoth_bench::search_load` for the pacing and how a request is counted). Exit 2: bad command line; exit 1:
 //! the run failed, e.g. its first search was refused.
 use std::path::PathBuf;
 use std::process::ExitCode;

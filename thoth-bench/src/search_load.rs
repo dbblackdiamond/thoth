@@ -1,7 +1,9 @@
 //! Retrieval under load (thoth-ng-j1d9): `users` users search a running Server's Collection for
 //! `duration`, to see how latency evolves with concurrent users (one level per run; a sweep is
-//! a shell loop). Each user runs closed loop: it picks a query uniformly at random (seeded) from
-//! the MS MARCO set the ingest benchmark used, sends it, waits for the answer, then the next.
+//! a shell loop). Each user picks a query uniformly at random (seeded) from the MS MARCO set the
+//! ingest benchmark used, sends it and waits for the answer, then sends the next at most one
+//! [`CYCLE`] after the last send: answered in 200 ms, the next goes 800 ms later; answered in
+//! over 1 s, the next goes at once.
 //!
 //! The rules a request is counted by:
 //! - A 429 is waited out (its `Retry-After`, 1 s if absent) and the same search resent, until it
@@ -12,8 +14,8 @@
 //!   `Retry-After` wait would end past the deadline stops at the deadline, unsuccessful
 //!   (`deadline`).
 use crate::api::{
-    closed_loop, f16_base64, json, nearest_rank, runtime, Found, Http, Job, Next, SearchRequest,
-    Tally, TextClause, VectorClause, Wire,
+    f16_base64, json, nearest_rank, runtime, Found, Http, Job, Next, SearchRequest, Tally,
+    TextClause, VectorClause, Wire,
 };
 use crate::dataset::splitmix;
 use crate::soak::{RealConfig, RealSet};
@@ -26,10 +28,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 
 /// Longest one send waits for its answer: above the Server's default request deadline (30 s,
 /// answered 504), so it only catches a dead or stuck peer.
 pub const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A user sends at most one search per cycle, timed from each search's first send.
+pub const CYCLE: Duration = Duration::from_secs(1);
 
 /// What a search holds: the `bench` Collection's `text` field, its `embedding` field, or both
 /// in one request, fused by the Server.
@@ -82,8 +88,8 @@ pub struct Summary {
     pub seed: u64,
     /// Queries a user picks from.
     pub queries: usize,
-    /// From the start of the timed period until the last request in flight at the deadline
-    /// finished: the duration plus that drain.
+    /// From the start of the timed period until the deadline, or until the last request in
+    /// flight at the deadline finished: the duration plus that drain.
     pub seconds: f64,
     /// Requests sent, each once whatever its 429 resends.
     pub requests: u64,
@@ -153,7 +159,7 @@ impl std::fmt::Display for Summary {
         writeln!(
             f,
             "requests: {} sent, {} successful ({:.2}%), {:.1}/s (requests sent over the {:.2} s \
-             from the start to the last answer)",
+             from the start to the deadline or the last answer after it)",
             self.requests, self.successful, self.successful_pct, self.requests_per_s, self.seconds
         )?;
         writeln!(
@@ -278,9 +284,6 @@ pub fn run(p: &Params) -> Result<Summary, String> {
             p.seed,
         );
         Arc::new(move || {
-            if Instant::now() >= deadline {
-                return None;
-            }
             let x = splitmix(seed ^ picks.fetch_add(1, Ordering::Relaxed)) % rows;
             let request = body(&set, mode, top_k, x);
             let job = search(
@@ -293,10 +296,39 @@ pub fn run(p: &Params) -> Result<Summary, String> {
             Some(Box::pin(job) as Job)
         })
     };
-    client.block_on(closed_loop(p.users, &tally, next));
+    client.block_on(users_loop(p.users, CYCLE, deadline, &tally, next));
     let seconds = since.elapsed().as_secs_f64();
     let t = std::mem::take(&mut *tally.lock().unwrap());
     Ok(summary(p, rows as usize, seconds, t))
+}
+
+/// `users` users, each sending `next`'s search and waiting for its answer, then for the rest of
+/// `cycle` from the send if any, until `deadline`: no search starts at or past it.
+async fn users_loop(
+    users: usize,
+    cycle: Duration,
+    deadline: Instant,
+    tally: &Arc<Mutex<Tally>>,
+    next: Next,
+) {
+    let mut tasks = JoinSet::new();
+    for _ in 0..users {
+        let (tally, next) = (Arc::clone(tally), Arc::clone(&next));
+        tasks.spawn(async move {
+            while Instant::now() < deadline {
+                let Some(job) = next() else { break };
+                let sent = Instant::now();
+                if job.await {
+                    let latency = sent.elapsed().as_secs_f64();
+                    tally.lock().unwrap().latencies.push(latency);
+                }
+                tokio::time::sleep_until((sent + cycle).min(deadline).into()).await;
+            }
+        });
+    }
+    while let Some(user) = tasks.join_next().await {
+        user.expect("a user panicked");
+    }
 }
 
 fn summary(p: &Params, queries: usize, seconds: f64, t: Tally) -> Summary {
@@ -386,7 +418,8 @@ mod tests {
             };
 
             let since = Instant::now();
-            closed_loop(1, &tally, one(since + Duration::from_secs(10))).await;
+            let deadline = since + Duration::from_secs(10);
+            users_loop(1, CYCLE, deadline, &tally, one(deadline)).await;
             let t = std::mem::take(&mut *tally.lock().unwrap());
             let s = summary(&params(), 1, since.elapsed().as_secs_f64(), t);
             assert_eq!((s.requests, s.successful, s.answers_429), (1, 1, 1));
@@ -398,13 +431,61 @@ mod tests {
 
             // A Retry-After past the deadline: the request stops at the deadline, unsuccessful.
             let since = Instant::now();
-            closed_loop(1, &tally, one(since + Duration::from_millis(100))).await;
+            let deadline = since + Duration::from_millis(100);
+            users_loop(1, CYCLE, deadline, &tally, one(deadline)).await;
             assert!(since.elapsed() < Duration::from_secs(1));
             let t = std::mem::take(&mut *tally.lock().unwrap());
             let s = summary(&params(), 1, since.elapsed().as_secs_f64(), t);
             assert_eq!((s.requests, s.successful, s.answers_429), (1, 0, 1));
             assert_eq!(s.failures, BTreeMap::from([("deadline".into(), 1)]));
             assert_eq!(s.latency_ms, Latency::default());
+        });
+    }
+
+    #[test]
+    fn a_user_sends_at_most_one_search_per_cycle_and_at_once_after_a_slow_answer() {
+        runtime("test").unwrap().block_on(async {
+            // A Server answering 200 after `delay`; requests sent by one user over `run`.
+            let sent = |delay: u64, run: u64| async move {
+                let stub = move || async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    r#"{"hits":[],"incomplete":false,"freshness":[]}"#
+                };
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move {
+                    let app = axum::Router::new().fallback(stub);
+                    axum::serve(listener, app).await.unwrap();
+                });
+                let http = Arc::new(Http::new(&base, "default", "key"));
+                let url: Arc<str> = format!("{}/bench/search", http.collections).into();
+                let tally: Arc<Mutex<Tally>> = Arc::default();
+                let since = Instant::now();
+                let deadline = since + Duration::from_millis(run);
+                let t = Arc::clone(&tally);
+                let next: Next = Arc::new(move || {
+                    let body = Bytes::from(r#"{"top_k":10}"#);
+                    let search = search(
+                        Arc::clone(&http),
+                        Arc::clone(&url),
+                        body,
+                        deadline,
+                        Arc::clone(&t),
+                    );
+                    Some(Box::pin(search) as Job)
+                });
+                users_loop(1, Duration::from_millis(200), deadline, &tally, next).await;
+                let elapsed = since.elapsed();
+                let t = std::mem::take(&mut *tally.lock().unwrap());
+                assert_eq!(t.failures, BTreeMap::new());
+                (t.latencies.len(), elapsed)
+            };
+            // Answered at once: sent at 0, 200 and 400 ms, then waits out the deadline.
+            let (n, elapsed) = sent(0, 500).await;
+            assert_eq!(n, 3);
+            assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+            // Answered in 300 ms, over the 200 ms cycle: sent at 0, 300 and 600 ms, no pause.
+            assert_eq!(sent(300, 800).await.0, 3);
         });
     }
 
