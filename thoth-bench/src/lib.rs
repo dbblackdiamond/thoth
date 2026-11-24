@@ -5,6 +5,7 @@ pub mod dataset;
 pub mod ingest_get;
 pub mod plot;
 pub mod quality;
+pub mod search_load;
 pub mod soak;
 pub mod usage;
 pub mod vectors;
