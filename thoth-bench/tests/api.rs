@@ -286,6 +286,8 @@ fn the_search_load_binary_searches_the_bench_collection_of_a_server() {
         "hybrid",
         "--duration",
         "1s",
+        "--warmup",
+        "1s",
         "--json",
         json.to_str().unwrap(),
     ]);
@@ -294,12 +296,14 @@ fn the_search_load_binary_searches_the_bench_collection_of_a_server() {
     assert!(stdout.contains("mode hybrid, 4 users"), "{stdout}");
     let s: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap();
-    // 4 users for 1 s, one search each: the next would start at the deadline.
+    // 4 users for 1 s, one search each (the next would start at the deadline), after a 1 s
+    // warmup whose 4 searches do not count.
     assert_eq!(
         (&s["requests"], &s["cycle_s"]),
         (&4.into(), &1.0.into()),
         "{s}"
     );
+    assert_eq!(s["warmup_s"], 1.0, "{s}");
     assert_eq!(s["successful"], s["requests"], "{s}");
     assert_eq!(s["successful_pct"], 100.0, "{s}");
     assert_eq!((&s["queries"], &s["mode"]), (&100.into(), &"hybrid".into()));
