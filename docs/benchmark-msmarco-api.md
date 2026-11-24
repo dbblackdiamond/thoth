@@ -108,6 +108,10 @@ it is present and checked.)
   passage (1M: 4.1 GB, 4M: 16.4 GB, all 9,966,682: 40.8 GB) and `corpus.jsonl` about 270.
 - 1M and 4M are nre.10's corpus sizes, and the nested order makes them prefixes of the same
   set.
+- **Converted once, kept on everest:** `~/Virtual_Machines/msmarco-api-set` holds all
+  9,966,682 passages with the dev queries, and `gt-ip-k10-4M.ibin`. Point `dataset_dir` at it
+  for any size and add truth files to it as you judge new sizes. Convert again only when the
+  embeddings change (thoth-ng-loc3: every MS MARCO v2 passage).
 
 ### Truth files
 

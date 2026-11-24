@@ -2,7 +2,7 @@
 """Single-vector embeddings of MS MARCO v2 passages and queries with mixedbread-ai/mxbai-embed-large-v1
 (thoth-ng-nre.10: the single-vector and hybrid arms beside the owner's ColBERTv2 token embeddings).
 
-usage: msmarco-v2-mxbai.py MSMARCO_DIR OUT_DIR [--docs N] [--shards A-B] [--queries-only]
+usage: msmarco-v2-mxbai.py MSMARCO_DIR OUT_DIR [--docs N | --all] [--shards A-B] [--queries-only]
 
 Passages come from the ColBERTv2 selection (MSMARCO_DIR/colbertv2_fp16_40m/selection/pids_SS.txt, shard
 SS = passages of msmarco_v2_passage/msmarco_passage_SS.gz), narrowed to a nested subset of about N
@@ -12,10 +12,13 @@ those keep only the relevant passages (grade >= 1) at every size and sample all 
 non-relevant ones included, at the full collection's rate, since the judged passages are the pooled top
 results of many systems (hard negatives) and the 40M selection already holds them 3.5x over. --docs 10e6
 covers such corpora up to 9.97M passages (thoth-ng-nre.10 notes).
+--all embeds every passage of msmarco_passage_SS.gz instead (138,364,198, about 2M a shard;
+thoth-ng-loc3), so a corpus of any size up to the whole collection needs no embedding run again.
 Per shard SS, in OUT_DIR:
   emb_SS.f16     raw little-endian fp16, row-major [n, 1024], L2-normalized (cosine = dot)
   pids_SS.txt    the n pids, in the same order (file order)
-  shard_SS.json  counts and settings; written last, so its presence marks the shard complete (reruns skip it)
+  shard_SS.json  counts and settings; written last, so its presence marks the shard complete (reruns skip it;
+                 one OUT_DIR holds one subset: the same --docs fraction, or --all)
 Queries (dev, 2021, 2022), with the model's query prompt: queries_NAME.f16 [n, 1024] and
 queries_NAME.tsv (qid<TAB>text) in the same order. Always written (cheap), also with --queries-only.
 
@@ -81,21 +84,24 @@ def embed(model, tok, texts, dev):
 
 
 def selected(d, shard, keep):
-    """(pid, passage) of the shard's selected passages that `keep` accepts, in file order."""
-    with open(f"{d}/{SEL}/selection/pids_{shard:02d}.txt") as f:
-        want = {p for p in (line.strip() for line in f) if p and keep(p)}
+    """(pid, passage) of the shard's selected passages that `keep` accepts, in file order; with
+    `keep` None, every passage of the shard."""
+    want = None
+    if keep is not None:
+        with open(f"{d}/{SEL}/selection/pids_{shard:02d}.txt") as f:
+            want = {p for p in (line.strip() for line in f) if p and keep(p)}
     found = 0
     z = subprocess.Popen(["pigz", "-dc", f"{d}/msmarco_v2_passage/msmarco_passage_{shard:02d}.gz"],
                          stdout=subprocess.PIPE, bufsize=1 << 20)
     for line in z.stdout:
         assert line.startswith(HEAD), line[:40]
         pid = line[len(HEAD):line.index(b'"', len(HEAD))].decode()
-        if pid in want:
+        if want is None or pid in want:
             found += 1
             yield pid, json.loads(line)["passage"]
     if z.wait() != 0:
         sys.exit(f"shard {shard:02d}: pigz failed")
-    assert found == len(want), f"shard {shard:02d}: found {found} of {len(want)} pids"
+    assert want is None or found == len(want), f"shard {shard:02d}: found {found} of {len(want)} pids"
 
 
 def write_atomic(path, write):
@@ -106,28 +112,33 @@ def write_atomic(path, write):
 
 def encode_shard(d, out, shard, keep, fraction, model, tok, dev):
     final = f"{out}/shard_{shard:02d}.json"
+    source = "selection" if keep is not None else "all"
     if os.path.exists(final):
-        done = json.load(open(final))["subset_fraction"]
-        if done != fraction:
-            sys.exit(f"shard {shard:02d}: OUT_DIR holds a subset at fraction {done}, not {fraction}")
+        done = json.load(open(final))
+        done = (done.get("passages", "selection"), done["subset_fraction"])
+        if done != (source, fraction):
+            sys.exit(f"shard {shard:02d}: OUT_DIR holds the subset {done}, not {(source, fraction)}")
         print(f"shard {shard:02d}: complete, skipped", flush=True)
         return
     t0 = time.time()
-    pids, parts, texts = [], [], []
-    for pid, text in selected(d, shard, keep):
-        pids.append(pid)
-        texts.append(text)
-        if len(texts) == CHUNK:
-            parts.append(embed(model, tok, texts, dev))
-            texts = []
-            print(f"shard {shard:02d}: {len(pids)} passages, {len(pids) / (time.time() - t0):.0f} p/s", flush=True)
-    if texts:
-        parts.append(embed(model, tok, texts, dev))
-    emb = np.concatenate(parts) if parts else np.empty((0, DIM), dtype=np.float16)
-    write_atomic(f"{out}/emb_{shard:02d}.f16", lambda f: f.write(emb.astype("<f2").tobytes()))
+    pids, texts = [], []
+    emb = f"{out}/emb_{shard:02d}.f16"
+    # Rows go to disk chunk by chunk: a whole shard (--all) is ~4 GB of them.
+    with open(emb + ".tmp", "wb") as f:
+        for pid, text in selected(d, shard, keep):
+            pids.append(pid)
+            texts.append(text)
+            if len(texts) == CHUNK:
+                f.write(embed(model, tok, texts, dev).astype("<f2").tobytes())
+                texts = []
+                print(f"shard {shard:02d}: {len(pids)} passages, {len(pids) / (time.time() - t0):.0f} p/s", flush=True)
+        if texts:
+            f.write(embed(model, tok, texts, dev).astype("<f2").tobytes())
+    assert os.path.getsize(emb + ".tmp") == len(pids) * DIM * 2, f"shard {shard:02d}: short write"
+    os.replace(emb + ".tmp", emb)
     write_atomic(f"{out}/pids_{shard:02d}.txt", lambda f: f.write("".join(p + "\n" for p in pids).encode()))
     meta = {"shard": shard, "model": REPO, "dim": DIM, "dtype": "float16", "pooling": "cls",
-            "normalized": True, "max_len": MAX_LEN, "subset_fraction": fraction,
+            "normalized": True, "max_len": MAX_LEN, "passages": source, "subset_fraction": fraction,
             "n_passages": len(pids), "pids": f"pids_{shard:02d}.txt",
             "seconds": round(time.time() - t0, 1)}
     write_atomic(final, lambda f: f.write(json.dumps(meta, indent=1).encode()))
@@ -150,9 +161,12 @@ def main():
     ap.add_argument("msmarco_dir")
     ap.add_argument("out_dir")
     ap.add_argument("--docs", type=float, default=0, help="subset size, e.g. 10e6 (default: the whole selection)")
+    ap.add_argument("--all", action="store_true", help="every passage, not only the ColBERTv2 selection")
     ap.add_argument("--shards", default="0-69")
     ap.add_argument("--queries-only", action="store_true")
     a = ap.parse_args()
+    if a.all and a.docs:
+        ap.error("--all and --docs exclude each other")
     d, out = a.msmarco_dir, a.out_dir
     os.makedirs(out, exist_ok=True)
     if not torch.cuda.is_available():
@@ -163,11 +177,15 @@ def main():
     encode_queries(d, out, model, tok, dev)
     if a.queries_only:
         return
-    judged = judged_pids(d)
-    total = sum(json.load(open(p))["n_passages"] for p in glob.glob(f"{d}/{SEL}/shard_*.json"))
-    fraction = 1.0 if not a.docs else min(1.0, max(0.0, (a.docs - len(judged)) / (total - len(judged))))
-    print(f"{len(judged)} judged of {total} selected; others kept below {fraction:.6f}", flush=True)
-    keep = lambda p: p in judged or unit(p) < fraction  # noqa: E731
+    if a.all:
+        fraction, keep = 1.0, None
+        print("every passage of msmarco_v2_passage", flush=True)
+    else:
+        judged = judged_pids(d)
+        total = sum(json.load(open(p))["n_passages"] for p in glob.glob(f"{d}/{SEL}/shard_*.json"))
+        fraction = 1.0 if not a.docs else min(1.0, max(0.0, (a.docs - len(judged)) / (total - len(judged))))
+        print(f"{len(judged)} judged of {total} selected; others kept below {fraction:.6f}", flush=True)
+        keep = lambda p: p in judged or unit(p) < fraction  # noqa: E731
     lo, hi = (int(x) for x in a.shards.split("-"))
     for shard in range(lo, hi + 1):
         encode_shard(d, out, shard, keep, fraction, model, tok, dev)
