@@ -307,11 +307,7 @@ impl Loop {
         let mut t = std::mem::take(&mut *tally.lock().unwrap());
         t.latencies.sort_unstable_by(f64::total_cmp);
         let l = &t.latencies;
-        // Nearest rank.
-        let at = |q: f64| {
-            let rank = (l.len() as f64 * q).ceil() as usize;
-            l.get(rank.saturating_sub(1)).copied().unwrap_or(0.0)
-        };
+        let at = |q: f64| nearest_rank(l, q);
         Self {
             seconds,
             requests: l.len() as u64,
@@ -388,41 +384,43 @@ impl Report {
 
 /// What a loop counts while it runs.
 #[derive(Default)]
-struct Tally {
+pub(crate) struct Tally {
     /// Of the requests answered 200, seconds.
-    latencies: Vec<f64>,
-    documents: u64,
-    status: BTreeMap<u16, u64>,
-    retries_429: u64,
-    dropped: u64,
-    transport_errors: u64,
-    incomplete: u64,
+    pub(crate) latencies: Vec<f64>,
+    pub(crate) documents: u64,
+    pub(crate) status: BTreeMap<u16, u64>,
+    pub(crate) retries_429: u64,
+    pub(crate) dropped: u64,
+    pub(crate) transport_errors: u64,
+    pub(crate) incomplete: u64,
+    /// search-load: requests not answered 200, by why (a status, `timeout`, ...).
+    pub(crate) failures: BTreeMap<String, u64>,
 }
 
-struct Answer {
-    status: u16,
-    retry_after: Option<u64>,
-    body: Bytes,
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) retry_after: Option<u64>,
+    pub(crate) body: Bytes,
 }
 
 impl Answer {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 }
 
 /// The HTTP client, and why the run failed.
-struct Http {
+pub(crate) struct Http {
     client: Client<HttpConnector, Full<Bytes>>,
     /// `http://host:port/v1/tenants/{tenant}/collections`.
-    collections: String,
+    pub(crate) collections: String,
     authorization: String,
     /// The first answer that fails the run. Once set, the loops send nothing more.
     failure: Mutex<Option<String>>,
 }
 
 impl Http {
-    fn new(base: &str, tenant: &str, key: &str) -> Self {
+    pub(crate) fn new(base: &str, tenant: &str, key: &str) -> Self {
         let mut connector = HttpConnector::new();
         // Else a request can wait on Nagle's algorithm for the ACK of the one before.
         connector.set_nodelay(true);
@@ -444,7 +442,7 @@ impl Http {
         self.failure.lock().unwrap().is_some()
     }
 
-    async fn send(
+    pub(crate) async fn send(
         &self,
         method: Method,
         url: &str,
@@ -543,7 +541,7 @@ impl Http {
 /// A vector on the wire.
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Wire<'a> {
+pub(crate) enum Wire<'a> {
     Array(&'a [f32]),
     Base64(String),
 }
@@ -572,35 +570,35 @@ struct Vectors<'a> {
 }
 
 #[derive(Default, Serialize)]
-struct SearchRequest<'a> {
+pub(crate) struct SearchRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<TextClause>,
+    pub(crate) text: Option<TextClause>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    vector: Option<VectorClause<'a>>,
+    pub(crate) vector: Option<VectorClause<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    filter: Option<serde_json::Value>,
-    top_k: usize,
+    pub(crate) filter: Option<serde_json::Value>,
+    pub(crate) top_k: usize,
     /// `[]`: hits without their payload. Omitted, a hit carries its fields, as a client's does.
     #[serde(skip_serializing_if = "Option::is_none")]
-    return_fields: Option<[&'a str; 0]>,
+    pub(crate) return_fields: Option<[&'a str; 0]>,
 }
 
 #[derive(Serialize)]
-struct TextClause {
-    query: String,
+pub(crate) struct TextClause {
+    pub(crate) query: String,
 }
 
 #[derive(Serialize)]
-struct VectorClause<'a> {
-    field: &'a str,
-    values: Wire<'a>,
+pub(crate) struct VectorClause<'a> {
+    pub(crate) field: &'a str,
+    pub(crate) values: Wire<'a>,
 }
 
 /// What the workload reads of a search's answer.
 #[derive(Debug, Deserialize)]
-struct Found {
+pub(crate) struct Found {
     hits: Vec<Hit>,
-    incomplete: bool,
+    pub(crate) incomplete: bool,
     freshness: Vec<Freshness>,
 }
 
@@ -615,7 +613,7 @@ struct Freshness {
     committed_seq: u64,
 }
 
-fn json(value: &impl Serialize) -> Bytes {
+pub(crate) fn json(value: &impl Serialize) -> Bytes {
     serde_json::to_vec(value)
         .expect("a request serializes")
         .into()
@@ -635,16 +633,29 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// `vector` as base64 of little-endian 16-bit floats.
+pub(crate) fn f16_base64(vector: &[f32]) -> String {
+    let halves = vector.iter().map(|x| half::f16::from_f32(*x));
+    let bytes: Vec<u8> = halves.flat_map(half::f16::to_le_bytes).collect();
+    base64(&bytes)
+}
+
+/// The value at quantile `q` of `sorted`, by nearest rank; 0 when empty.
+pub(crate) fn nearest_rank(sorted: &[f64], q: f64) -> f64 {
+    let rank = (sorted.len() as f64 * q).ceil() as usize;
+    sorted.get(rank.saturating_sub(1)).copied().unwrap_or(0.0)
+}
+
 /// Each recall query's nearest documents, nearest first, and where they come from.
 type Truth = (Vec<Vec<u64>>, &'static str);
 /// A request of a loop: whether it was answered 200.
-type Job = Pin<Box<dyn Future<Output = bool> + Send>>;
+pub(crate) type Job = Pin<Box<dyn Future<Output = bool> + Send>>;
 /// A loop's next request, `None` once it has no more to send.
-type Next = Arc<dyn Fn() -> Option<Job> + Send + Sync>;
+pub(crate) type Next = Arc<dyn Fn() -> Option<Job> + Send + Sync>;
 
 /// `clients` clients, each sending its next request when its last is answered, until `next`
 /// has none.
-async fn closed_loop(clients: usize, tally: &Arc<Mutex<Tally>>, next: Next) {
+pub(crate) async fn closed_loop(clients: usize, tally: &Arc<Mutex<Tally>>, next: Next) {
     let mut tasks = JoinSet::new();
     for _ in 0..clients {
         let (tally, next) = (Arc::clone(tally), Arc::clone(&next));
@@ -717,7 +728,7 @@ struct Local {
     admin: SocketAddr,
 }
 
-fn runtime(name: &str) -> Result<Runtime, String> {
+pub(crate) fn runtime(name: &str) -> Result<Runtime, String> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name(name)
@@ -802,11 +813,7 @@ impl Bench {
     fn wire<'a>(&self, vector: &'a [f32]) -> Wire<'a> {
         match self.c.vector_form {
             VectorForm::Array => Wire::Array(vector),
-            VectorForm::Base64 => {
-                let halves = vector.iter().map(|x| half::f16::from_f32(*x));
-                let bytes: Vec<u8> = halves.flat_map(half::f16::to_le_bytes).collect();
-                Wire::Base64(base64(&bytes))
-            }
+            VectorForm::Base64 => Wire::Base64(f16_base64(vector)),
         }
     }
 

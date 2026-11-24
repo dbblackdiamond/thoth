@@ -1,0 +1,442 @@
+//! Retrieval under load (thoth-ng-j1d9): `users` users search a running Server's Collection for
+//! `duration`, to see how latency evolves with concurrent users (one level per run; a sweep is
+//! a shell loop). Each user runs closed loop: it picks a query uniformly at random (seeded) from
+//! the MS MARCO set the ingest benchmark used, sends it, waits for the answer, then the next.
+//!
+//! The rules a request is counted by:
+//! - A 429 is waited out (its `Retry-After`, 1 s if absent) and the same search resent, until it
+//!   is answered otherwise. The request counts once, timed from its first send, waits included.
+//! - Any other status, a transport error, or one send unanswered within [`TIMEOUT`] is an
+//!   unsuccessful request, counted by why and not resent; the run goes on.
+//! - At the deadline no request starts. Those in flight finish and count; one whose
+//!   `Retry-After` wait would end past the deadline stops at the deadline, unsuccessful
+//!   (`deadline`).
+use crate::api::{
+    closed_loop, f16_base64, json, nearest_rank, runtime, Found, Http, Job, Next, SearchRequest,
+    Tally, TextClause, VectorClause, Wire,
+};
+use crate::dataset::splitmix;
+use crate::soak::{RealConfig, RealSet};
+use crate::vectors::Fbin;
+use hyper::body::Bytes;
+use hyper::Method;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Longest one send waits for its answer: above the Server's default request deadline (30 s,
+/// answered 504), so it only catches a dead or stuck peer.
+pub const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What a search holds: the `bench` Collection's `text` field, its `embedding` field, or both
+/// in one request, fused by the Server.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Bm25,
+    Vector,
+    Hybrid,
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "bm25" => Ok(Self::Bm25),
+            "vector" => Ok(Self::Vector),
+            "hybrid" => Ok(Self::Hybrid),
+            _ => Err(format!("--mode: {s} is not bm25, vector or hybrid")),
+        }
+    }
+}
+
+pub struct Params {
+    /// `http://host:port`, the Server's API listener.
+    pub url: String,
+    /// Holds a management key on its first line.
+    pub key_file: PathBuf,
+    pub tenant: String,
+    pub collection: String,
+    /// `queries.fbin`, `base.fbin`, and for text searches `queries.jsonl` and `corpus.jsonl`.
+    pub set: PathBuf,
+    pub mode: Mode,
+    pub users: usize,
+    pub duration: Duration,
+    pub top_k: usize,
+    pub seed: u64,
+}
+
+/// A run, with its parameters.
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    pub server: String,
+    pub tenant: String,
+    pub collection: String,
+    pub mode: Mode,
+    pub users: usize,
+    pub duration_s: f64,
+    pub top_k: usize,
+    pub seed: u64,
+    /// Queries a user picks from.
+    pub queries: usize,
+    /// From the start of the timed period until the last request in flight at the deadline
+    /// finished: the duration plus that drain.
+    pub seconds: f64,
+    /// Requests sent, each once whatever its 429 resends.
+    pub requests: u64,
+    pub successful: u64,
+    pub successful_pct: f64,
+    /// `requests / seconds`.
+    pub requests_per_s: f64,
+    /// Of the successful requests.
+    pub latency_ms: Latency,
+    /// 429 answers received, each followed by a resend.
+    pub answers_429: u64,
+    /// Unsuccessful requests by why: the status they were answered, `timeout`, `transport
+    /// error`, `deadline` or `200 unreadable`.
+    pub failures: BTreeMap<String, u64>,
+    /// Successful searches answered `incomplete`.
+    pub incomplete: u64,
+}
+
+/// Milliseconds, nearest rank; all 0 without a successful request.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Latency {
+    pub min: f64,
+    pub max: f64,
+    pub avg: f64,
+    pub p50: f64,
+    pub p80: f64,
+    pub p90: f64,
+    pub p99: f64,
+}
+
+impl Latency {
+    fn of(mut seconds: Vec<f64>) -> Self {
+        seconds.sort_unstable_by(f64::total_cmp);
+        let at = |q| nearest_rank(&seconds, q) * 1e3;
+        Self {
+            min: seconds.first().map_or(0.0, |s| s * 1e3),
+            max: at(1.0),
+            avg: seconds.iter().sum::<f64>() * 1e3 / seconds.len().max(1) as f64,
+            p50: at(0.5),
+            p80: at(0.8),
+            p90: at(0.9),
+            p99: at(0.99),
+        }
+    }
+}
+
+impl std::fmt::Display for Summary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let l = &self.latency_ms;
+        let failures: Vec<String> = (self.failures.iter())
+            .map(|(why, n)| format!("{why}: {n}"))
+            .collect();
+        writeln!(
+            f,
+            "search-load: Server {}, tenant {}, Collection {}, mode {}, {} users for {} s, \
+             top_k {}, seed {}, {} queries",
+            self.server,
+            self.tenant,
+            self.collection,
+            format!("{:?}", self.mode).to_lowercase(),
+            self.users,
+            self.duration_s,
+            self.top_k,
+            self.seed,
+            self.queries
+        )?;
+        writeln!(
+            f,
+            "requests: {} sent, {} successful ({:.2}%), {:.1}/s (requests sent over the {:.2} s \
+             from the start to the last answer)",
+            self.requests, self.successful, self.successful_pct, self.requests_per_s, self.seconds
+        )?;
+        writeln!(
+            f,
+            "latency ms (successful, from the first send, 429 waits included): min {:.2} avg \
+             {:.2} median {:.2} p80 {:.2} p90 {:.2} p99 {:.2} max {:.2}",
+            l.min, l.avg, l.p50, l.p80, l.p90, l.p99, l.max
+        )?;
+        write!(
+            f,
+            "429 answers: {} (each waited out and the same search resent); unsuccessful: {{{}}}; \
+             incomplete: {}",
+            self.answers_429,
+            failures.join(", "),
+            self.incomplete
+        )
+    }
+}
+
+/// Search `x`'s body in `mode`: query `x`'s title and embedding, of the same query.
+fn body(set: &RealSet, mode: Mode, top_k: usize, x: u64) -> Bytes {
+    json(&SearchRequest {
+        text: (mode != Mode::Vector).then(|| TextClause {
+            query: set.query_text(x).expect("loaded with text").to_owned(),
+        }),
+        vector: (mode != Mode::Bm25).then(|| VectorClause {
+            field: "embedding",
+            values: Wire::Base64(f16_base64(set.query(x))),
+        }),
+        top_k,
+        ..Default::default()
+    })
+}
+
+/// One request: sends `body` until it is answered other than 429 (see the module's rules), and
+/// whether it was answered 200.
+async fn search(
+    http: Arc<Http>,
+    url: Arc<str>,
+    body: Bytes,
+    deadline: Instant,
+    tally: Arc<Mutex<Tally>>,
+) -> bool {
+    let fail = |why: String| {
+        *tally.lock().unwrap().failures.entry(why).or_default() += 1;
+        false
+    };
+    loop {
+        let send = http.send(Method::POST, &url, None, body.clone());
+        let answer = match tokio::time::timeout(TIMEOUT, send).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => return fail("transport error".into()),
+            Err(_) => return fail("timeout".into()),
+        };
+        match answer.status {
+            200 => {
+                let Ok(found) = serde_json::from_slice::<Found>(&answer.body) else {
+                    return fail("200 unreadable".into());
+                };
+                tally.lock().unwrap().incomplete += u64::from(found.incomplete);
+                return true;
+            }
+            429 => {
+                tally.lock().unwrap().retries_429 += 1;
+                let resend = Instant::now() + Duration::from_secs(answer.retry_after.unwrap_or(1));
+                tokio::time::sleep_until(resend.min(deadline).into()).await;
+                if resend > deadline {
+                    return fail("deadline".into());
+                }
+            }
+            status => return fail(status.to_string()),
+        }
+    }
+}
+
+/// Runs the load the parameters describe against the Server at `p.url`.
+pub fn run(p: &Params) -> Result<Summary, String> {
+    let file = p.set.join("queries.fbin");
+    let queries = Fbin::open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let text = RealConfig {
+        dir: p.set.clone(),
+        text: p.mode != Mode::Vector,
+    };
+    let set = Arc::new(RealSet::open(&text, 0, queries.dims())?);
+    let rows = queries.rows() as u64;
+    let keys = std::fs::read_to_string(&p.key_file)
+        .map_err(|e| format!("{}: {e}", p.key_file.display()))?;
+    let key = keys.lines().next().unwrap_or_default().trim();
+    let http = Arc::new(Http::new(p.url.trim_end_matches('/'), &p.tenant, key));
+    let url: Arc<str> = format!("{}/{}/search", http.collections, p.collection).into();
+    let client = runtime("client")?;
+
+    // Before the timed period: a wrong key, Collection or dims fails here, with the Server's
+    // message.
+    let first = http.send(Method::POST, &url, None, body(&set, p.mode, p.top_k, 0));
+    match client.block_on(async { tokio::time::timeout(TIMEOUT, first).await }) {
+        Err(_) => return Err(format!("the first search: no answer within {TIMEOUT:?}")),
+        Ok(Err(e)) => return Err(format!("the first search: transport error: {e}")),
+        Ok(Ok(a)) if a.status != 200 => {
+            return Err(format!(
+                "the first search was answered {}: {}",
+                a.status,
+                a.text()
+            ))
+        }
+        Ok(Ok(a)) => {
+            serde_json::from_slice::<Found>(&a.body)
+                .map_err(|e| format!("the first search's answer: {e}: {}", a.text()))?;
+        }
+    }
+
+    let tally: Arc<Mutex<Tally>> = Arc::default();
+    let since = Instant::now();
+    let deadline = since + p.duration;
+    let picks = AtomicU64::new(0);
+    let next: Next = {
+        let (http, tally, mode, top_k, seed) = (
+            Arc::clone(&http),
+            Arc::clone(&tally),
+            p.mode,
+            p.top_k,
+            p.seed,
+        );
+        Arc::new(move || {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let x = splitmix(seed ^ picks.fetch_add(1, Ordering::Relaxed)) % rows;
+            let request = body(&set, mode, top_k, x);
+            let job = search(
+                Arc::clone(&http),
+                Arc::clone(&url),
+                request,
+                deadline,
+                Arc::clone(&tally),
+            );
+            Some(Box::pin(job) as Job)
+        })
+    };
+    client.block_on(closed_loop(p.users, &tally, next));
+    let seconds = since.elapsed().as_secs_f64();
+    let t = std::mem::take(&mut *tally.lock().unwrap());
+    Ok(summary(p, rows as usize, seconds, t))
+}
+
+fn summary(p: &Params, queries: usize, seconds: f64, t: Tally) -> Summary {
+    let successful = t.latencies.len() as u64;
+    let requests = successful + t.failures.values().sum::<u64>();
+    Summary {
+        server: p.url.clone(),
+        tenant: p.tenant.clone(),
+        collection: p.collection.clone(),
+        mode: p.mode,
+        users: p.users,
+        duration_s: p.duration.as_secs_f64(),
+        top_k: p.top_k,
+        seed: p.seed,
+        queries,
+        seconds,
+        requests,
+        successful,
+        successful_pct: 100.0 * successful as f64 / requests.max(1) as f64,
+        requests_per_s: requests as f64 / seconds.max(1e-9),
+        latency_ms: Latency::of(t.latencies),
+        answers_429: t.retries_429,
+        failures: t.failures,
+        incomplete: t.incomplete,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::AtomicBool;
+
+    fn params() -> Params {
+        Params {
+            url: "http://127.0.0.1:1".into(),
+            key_file: PathBuf::new(),
+            tenant: "default".into(),
+            collection: "bench".into(),
+            set: PathBuf::new(),
+            mode: Mode::Hybrid,
+            users: 1,
+            duration: Duration::from_secs(1),
+            top_k: 10,
+            seed: 42,
+        }
+    }
+
+    #[test]
+    fn a_429_is_waited_out_and_the_same_search_resent_counting_one_request() {
+        runtime("test").unwrap().block_on(async {
+            // Answers 429 (Retry-After 1), 200, then 429 (Retry-After 5) to the rest.
+            let seen: Arc<Mutex<Vec<Bytes>>> = Arc::default();
+            let bodies = Arc::clone(&seen);
+            let stub = move |body: Bytes| async move {
+                let mut seen = bodies.lock().unwrap();
+                seen.push(body);
+                match seen.len() {
+                    1 => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")]).into_response(),
+                    2 => r#"{"hits":[],"incomplete":true,"freshness":[]}"#.into_response(),
+                    _ => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "5")]).into_response(),
+                }
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async {
+                let app = axum::Router::new().fallback(stub);
+                axum::serve(listener, app).await.unwrap();
+            });
+            let http = Arc::new(Http::new(&base, "default", "key"));
+            let url: Arc<str> = format!("{}/bench/search", http.collections).into();
+            let tally: Arc<Mutex<Tally>> = Arc::default();
+            // One user sending one search.
+            let one = |deadline| {
+                let once = AtomicBool::new(true);
+                let (http, url, tally) = (Arc::clone(&http), Arc::clone(&url), Arc::clone(&tally));
+                Arc::new(move || {
+                    once.swap(false, Ordering::Relaxed).then(|| {
+                        let body = Bytes::from(r#"{"top_k":10}"#);
+                        let tally = Arc::clone(&tally);
+                        let search =
+                            search(Arc::clone(&http), Arc::clone(&url), body, deadline, tally);
+                        Box::pin(search) as Job
+                    })
+                }) as Next
+            };
+
+            let since = Instant::now();
+            closed_loop(1, &tally, one(since + Duration::from_secs(10))).await;
+            let t = std::mem::take(&mut *tally.lock().unwrap());
+            let s = summary(&params(), 1, since.elapsed().as_secs_f64(), t);
+            assert_eq!((s.requests, s.successful, s.answers_429), (1, 1, 1));
+            assert_eq!((s.incomplete, s.failures.len()), (1, 0));
+            // Timed from the first send: the Retry-After wait is in it.
+            assert!(s.latency_ms.min >= 1000.0, "{:?}", s.latency_ms);
+            let seen_bodies = seen.lock().unwrap().clone();
+            assert_eq!(seen_bodies, [r#"{"top_k":10}"#; 2]);
+
+            // A Retry-After past the deadline: the request stops at the deadline, unsuccessful.
+            let since = Instant::now();
+            closed_loop(1, &tally, one(since + Duration::from_millis(100))).await;
+            assert!(since.elapsed() < Duration::from_secs(1));
+            let t = std::mem::take(&mut *tally.lock().unwrap());
+            let s = summary(&params(), 1, since.elapsed().as_secs_f64(), t);
+            assert_eq!((s.requests, s.successful, s.answers_429), (1, 0, 1));
+            assert_eq!(s.failures, BTreeMap::from([("deadline".into(), 1)]));
+            assert_eq!(s.latency_ms, Latency::default());
+        });
+    }
+
+    #[test]
+    fn the_summary_counts_requests_once_and_ranks_latencies_by_nearest_rank() {
+        // 1 to 10 ms, out of order.
+        let latencies = [7, 3, 10, 1, 9, 2, 8, 4, 6, 5].map(|ms| f64::from(ms) / 1e3);
+        let t = Tally {
+            latencies: latencies.to_vec(),
+            retries_429: 4,
+            failures: BTreeMap::from([("503".into(), 3), ("timeout".into(), 2)]),
+            ..Default::default()
+        };
+        let s = summary(&params(), 3903, 2.5, t);
+        assert_eq!((s.requests, s.successful, s.answers_429), (15, 10, 4));
+        assert!(
+            (s.successful_pct - 66.666).abs() < 0.01,
+            "{}",
+            s.successful_pct
+        );
+        assert_eq!(s.requests_per_s, 6.0);
+        let l = &s.latency_ms;
+        let ms = [l.min, l.p50, l.p80, l.p90, l.p99, l.max].map(|x| (x * 1e3).round() / 1e3);
+        assert_eq!(ms, [1.0, 5.0, 8.0, 9.0, 10.0, 10.0]);
+        assert!((l.avg - 5.5).abs() < 1e-9, "{}", l.avg);
+        let text = s.to_string();
+        assert!(text.contains("15 sent, 10 successful (66.67%)"), "{text}");
+        assert!(text.contains("{503: 3, timeout: 2}"), "{text}");
+
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["mode"], "hybrid");
+        assert_eq!(json["latency_ms"]["p80"], 8.0);
+        assert_eq!(json["failures"]["503"], 3);
+    }
+}

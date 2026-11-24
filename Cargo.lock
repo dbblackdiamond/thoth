@@ -1274,6 +1274,7 @@ dependencies = [
  "ciborium",
  "half",
  "http-body-util",
+ "humantime",
  "humantime-serde",
  "hyper",
  "hyper-util",

@@ -201,6 +201,109 @@ fn the_api_workload_drives_the_server_at_a_url() {
     assert!(!serving.is_finished());
 }
 
+/// The search-load binary against a Server whose `bench` Collection the api workload filled:
+/// its usage errors, a first search refused, and a short hybrid run with its JSON summary.
+#[test]
+fn the_search_load_binary_searches_the_bench_collection_of_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |file: &str| dir.path().join(file);
+    let mut config = thoth_server::config::Config::default();
+    config.engine.log.seal_age = Duration::from_millis(200);
+    config.engine.log.maintenance_interval = Duration::from_millis(5);
+    let s = &mut config.server;
+    (s.data_dir, s.max_shards_per_collection) = (at("data"), 2);
+    (s.management_key_file, s.document_key_file) = (at("management.keys"), at("document.keys"));
+    s.api_bind.set_port(0);
+    s.admin_bind.set_port(0);
+    std::fs::write(&s.management_key_file, "a-management-key\n").unwrap();
+    std::fs::write(&s.document_key_file, "").unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = thoth_server::Server::bind(config, Arc::new(RealFs), Telemetry::new());
+    let server = runtime.block_on(server).unwrap();
+    let url = format!("http://{}", server.api_addr().unwrap());
+    let _serving = runtime.spawn(server.serve());
+
+    // The set with text: document i's words and query i's title share `word{i % 7}`.
+    let set = set(dir.path());
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| {
+        (0..n).map(|i| line(i) + "\n").collect::<String>()
+    };
+    let corpus = lines(300, &|i| {
+        format!(r#"{{"title":"doc {i}","text":"word{} common"}}"#, i % 7)
+    });
+    std::fs::write(set.join("corpus.jsonl"), corpus).unwrap();
+    let queries = lines(100, &|i| {
+        format!(r#"{{"title":"word{}","text":""}}"#, i % 7)
+    });
+    std::fs::write(set.join("queries.jsonl"), queries).unwrap();
+    let key_file = at("management.keys");
+    let workload = workload(&set).replace("duration: 1s", "duration: 200ms");
+    let target = format!(
+        "server:\n  url: {url}\n  key_file: {}\n",
+        key_file.display()
+    );
+    let c = ApiConfig::from_yaml(&format!("{workload}{target}")).unwrap();
+    let filled = api::run(None, EngineConfig::default(), &c, &Telemetry::new()).unwrap();
+    assert_eq!(filled.failures, [""; 0]);
+
+    let load = |extra: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_search-load"))
+            .args(["--url", &url, "--key-file", key_file.to_str().unwrap()])
+            .args(["--set", set.to_str().unwrap(), "--users", "4"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let (code, _, stderr) = load(&["--mode", "fuzzy", "--duration", "1s"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("not bm25, vector or hybrid"), "{stderr}");
+    let (code, _, stderr) = load(&["--mode", "bm25"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("--duration is required"), "{stderr}");
+    let (code, _, stderr) = load(&[
+        "--mode",
+        "vector",
+        "--duration",
+        "1s",
+        "--collection",
+        "nope",
+    ]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the first search was answered 404"),
+        "{stderr}"
+    );
+
+    let json = at("load.json");
+    let (code, stdout, stderr) = load(&[
+        "--mode",
+        "hybrid",
+        "--duration",
+        "1s",
+        "--json",
+        json.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    eprintln!("{stdout}");
+    assert!(stdout.contains("mode hybrid, 4 users"), "{stdout}");
+    let s: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap();
+    assert!(s["requests"].as_u64().unwrap() > 0, "{s}");
+    assert_eq!(s["successful"], s["requests"], "{s}");
+    assert_eq!(s["successful_pct"], 100.0, "{s}");
+    assert_eq!((&s["queries"], &s["mode"]), (&100.into(), &"hybrid".into()));
+    assert_eq!(s["failures"], serde_json::json!({}), "{s}");
+    let l = &s["latency_ms"];
+    let ms = ["min", "p50", "p80", "p90", "p99", "max"].map(|q| l[q].as_f64().unwrap());
+    assert!(ms[0] > 0.0 && ms.windows(2).all(|w| w[0] <= w[1]), "{l}");
+}
+
 #[test]
 fn a_workload_is_checked_and_the_shipped_one_loads() {
     let shipped = concat!(env!("CARGO_MANIFEST_DIR"), "/config/api-cohere.yaml");

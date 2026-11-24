@@ -1,0 +1,89 @@
+//! Retrieval under load (thoth-ng-j1d9): `--users` users search a running Server's Collection
+//! for `--duration`, and the summary of what they saw is printed (see
+//! `thoth_bench::search_load` for how a request is counted). Exit 2: bad command line; exit 1:
+//! the run failed, e.g. its first search was refused.
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+use thoth_bench::search_load::{self, Mode, Params};
+
+const USAGE: &str = "usage: search-load --url <http://host:port> --key-file <file> --set <dir> \
+--mode bm25|vector|hybrid --users <N> --duration <e.g. 60s> [--tenant default] \
+[--collection bench] [--top-k 10] [--seed 42] [--json <out.json>]";
+
+fn parse(mut args: impl Iterator<Item = String>) -> Result<(Params, Option<String>), String> {
+    let (mut url, mut key_file, mut set, mut mode, mut users, mut duration) =
+        (None, None, None, None, None, None);
+    let (mut tenant, mut collection) = ("default".to_owned(), "bench".to_owned());
+    let (mut top_k, mut seed, mut json) = (10, 42, None);
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        let number = |v: &str| {
+            v.parse::<u64>()
+                .map_err(|_| format!("{flag}: not a number: {v}"))
+        };
+        match flag.as_str() {
+            "--url" => url = Some(value),
+            "--key-file" => key_file = Some(PathBuf::from(value)),
+            "--tenant" => tenant = value,
+            "--collection" => collection = value,
+            "--set" => set = Some(PathBuf::from(value)),
+            "--mode" => mode = Some(value.parse::<Mode>()?),
+            "--users" => users = Some(number(&value)? as usize),
+            "--duration" => {
+                let d = humantime::parse_duration(&value).map_err(|e| format!("{flag}: {e}"))?;
+                duration = Some(d);
+            }
+            "--top-k" => top_k = number(&value)? as usize,
+            "--seed" => seed = number(&value)?,
+            "--json" => json = Some(value),
+            _ => return Err(format!("unknown argument {flag}")),
+        }
+    }
+    let need = |what: &str| format!("{what} is required");
+    let params = Params {
+        url: url.ok_or_else(|| need("--url"))?,
+        key_file: key_file.ok_or_else(|| need("--key-file"))?,
+        tenant,
+        collection,
+        set: set.ok_or_else(|| need("--set"))?,
+        mode: mode.ok_or_else(|| need("--mode"))?,
+        users: users.ok_or_else(|| need("--users"))?,
+        duration: duration.ok_or_else(|| need("--duration"))?,
+        top_k,
+        seed,
+    };
+    if !params.url.starts_with("http://") {
+        return Err("--url must be http://host:port".into());
+    }
+    if params.users == 0 || params.top_k == 0 || params.duration == Duration::ZERO {
+        return Err("--users, --top-k and --duration must be above 0".into());
+    }
+    Ok((params, json))
+}
+
+fn main() -> ExitCode {
+    let (params, json) = match parse(std::env::args().skip(1)) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("search-load: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let summary = match search_load::run(&params) {
+        Ok(summary) => summary,
+        Err(e) => {
+            eprintln!("search-load: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    println!("{summary}");
+    if let Some(path) = json {
+        let out = serde_json::to_string_pretty(&summary).expect("a summary serializes");
+        if let Err(e) = std::fs::write(&path, out) {
+            eprintln!("search-load: {path}: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::SUCCESS
+}
