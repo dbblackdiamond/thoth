@@ -41,8 +41,8 @@ Paths are variables here. Set them on each host:
 
 ```bash
 REPO=~/thoth-ng                 # the checkout
-CORPUS=<nre10 corpus dir>       # nre10-corpus.py's OUT_DIR; on plexsrv ~/nre10/corpus
-MXBAI=<mxbai dir>               # msmarco-v2-mxbai.py's OUT_DIR; on plexsrv ~/msmarco-v2-mxbai-10m
+CORPUS=<nre10 corpus dir>       # nre10-corpus.py's OUT_DIR; on plexsrv ~/datasets/msmarco-v2/nre10-nested-corpus
+MXBAI=<mxbai dir>               # msmarco-v2-mxbai.py's OUT_DIR; on plexsrv ~/datasets/msmarco-v2/mxbai-embed-large-v1-10m
 SET=<new dir>                   # the api real set this runbook writes
 SRV=<server dir>                # the Server's config, keys, log and data
 API=127.0.0.1:18080             # the Server's api_bind, as the bench reaches it
