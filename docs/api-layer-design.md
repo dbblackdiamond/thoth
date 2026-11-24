@@ -545,13 +545,14 @@ Section 13.
 
 ```text
 GET /stats            (admin port)
-200 { "uptime_seconds": 1.516, "documents_ingested": 11,
-      "ingest_docs_per_second": { "current": 7.26, "avg_5m": 7.26, "avg_15m": 7.26 } }
+200 { "uptime_seconds": 2, "documents_ingested": 11,
+      "ingest_docs_per_second": { "current": 7, "avg_5m": 7, "avg_15m": 7 } }
 503 { "starting": true }
 ```
 
 For a person or a script with `jq`, read-only and without a key like the rest of the port (`curl -s 127.0.0.1:8081/stats | jq .ingest_docs_per_second.current`). It answers 503 until the Coordinator is open.
 
+- Every field is a whole number: the uptime and the rates are rounded to the nearest second and document a second.
 - `uptime_seconds` counts from the moment start opens the Coordinator (`Coordinator::open`), which `Server::serve` does right after the admin port starts serving, so it includes the recovery.
 - `documents_ingested` counts the Puts acknowledged by `POST .../documents` and `PUT .../documents/{pk}` since then, also exported as `thoth_api_documents_ingested_total` (section 13). A Put that updates a key counts again. A deleted document does not count. The count is taken where the coordinator gets each Batch's outcome from the engine, and only for a Batch this call appended (`Appended::deduped` false, section 4): a retry whose Op id is already committed, or that waited for the attempt in flight with the same Op id, counts nothing, and a retry that appends a Shard part that had not committed counts that part. A batch part is counted in its own task, so it counts even if the client has gone; a single put is counted in the request, so one whose client goes while it commits is not counted, and neither is its retry. Resets at a restart.
 - `ingest_docs_per_second`: `current` over the last 10 s, `avg_5m` and `avg_15m` over the last 300 s and 900 s. Each is the documents in its window over the window's length, or over the uptime while the Server has been up less than the window, so a fresh Server does not report a falsely low rate. The documents are kept per second since start in a ring of 901 buckets, one per second of the longest window and one more, updated on each count and summed on each read; the second the window starts in counts for the share of it inside the window. No background task.
