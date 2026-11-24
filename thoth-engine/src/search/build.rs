@@ -940,8 +940,9 @@ fn sorted(postings: &foldhash::HashMap<String, Term>) -> Vec<(&String, &Term)> {
 
 impl TextBuild {
     /// Analyses the pending Puts, `CHUNK_DOCS` at a time on this thread and on up to
-    /// `ANALYSIS_WORKERS` free indexing cores, and adds their terms in ordinal order, so the
-    /// build is the same on any number of threads.
+    /// `ANALYSIS_WORKERS` indexing cores, each taken once free, at the batch's start or between
+    /// its chunks, and held to the batch's end; adds their terms in ordinal order, so the build
+    /// is the same on any number of threads.
     fn analyse(&mut self) -> Result<(), IndexBuildError> {
         use std::sync::atomic::AtomicUsize;
         let pending = std::mem::take(&mut self.pending);
@@ -968,52 +969,55 @@ impl TextBuild {
             chunk.iter().map(doc).collect()
         };
         let asked = ANALYSIS_WORKERS.min(chunks.len().saturating_sub(1));
-        let workers = match &self.seg.common.cores {
-            Some(c) => c.try_take_up_to(asked),
-            None => Vec::new(),
-        };
-        if !chunks.is_empty() {
-            let t = &mut self.taken;
-            t.analysis_batches += 1;
-            t.analysis_asked += asked as u64;
-            t.analysis_got += workers.len() as u64;
-            t.analysis_chunks += chunks.len() as u64;
-        }
-        let mut mine = 0;
+        let cores = self.seg.common.cores.clone();
+        let (mut got, mut mine) = (0, 0);
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
-            for core in workers {
-                let (tx, next, chunks, analyse) = (tx.clone(), &next, &chunks, &analyse);
-                std::thread::Builder::new()
-                    .name("thoth-derived".into())
-                    .spawn_scoped(scope, move || {
-                        let _core = core;
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(chunk) = chunks.get(i) else { return };
-                            if tx.send((i, analyse(chunk))).is_err() {
-                                return;
-                            }
-                        }
-                    })
-                    .expect("spawn a text analysis thread");
-            }
-            drop(tx);
+            let mut tx = Some(tx);
             let mut ready = BTreeMap::new();
             for want in 0..chunks.len() {
                 let docs = loop {
                     if let Some(docs) = ready.remove(&want) {
                         break docs;
                     }
-                    // Not analysed yet: analyse the next chunk here, or wait for a worker's.
+                    // Not analysed yet: first a worker on each indexing core free now, at the
+                    // batch's start and between its chunks, while two are left. Placing takes
+                    // every free core for each of its batches and gives them back after it, so
+                    // taken at the batch's start only they were 1.26 of 3 (thoth-ng-uhgc).
+                    while got < asked && next.load(Ordering::Relaxed) + 1 < chunks.len() {
+                        let Some(core) = cores.as_ref().and_then(Cores::try_take) else {
+                            break;
+                        };
+                        let Some(tx) = tx.clone() else { break };
+                        let (next, chunks, analyse) = (&next, &chunks, &analyse);
+                        std::thread::Builder::new()
+                            .name("thoth-derived".into())
+                            .spawn_scoped(scope, move || {
+                                let _core = core;
+                                loop {
+                                    let i = next.fetch_add(1, Ordering::Relaxed);
+                                    let Some(chunk) = chunks.get(i) else { return };
+                                    if tx.send((i, analyse(chunk))).is_err() {
+                                        return;
+                                    }
+                                }
+                            })
+                            .expect("spawn a text analysis thread");
+                        got += 1;
+                    }
+                    // Then the next chunk here, or wait for a worker's.
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let (i, docs) = match chunks.get(i) {
                         Some(chunk) => {
                             mine += 1;
                             (i, analyse(chunk))
                         }
-                        None => rx.recv().expect("a worker analyses every chunk it took"),
+                        None => {
+                            // No worker starts now: one that failed has hung up.
+                            drop(tx.take());
+                            rx.recv().expect("a worker analyses every chunk it took")
+                        }
                     };
                     ready.insert(i, docs);
                 };
@@ -1030,7 +1034,14 @@ impl TextBuild {
             }
             Ok::<_, IndexBuildError>(())
         })?;
-        self.taken.analysis_worker_chunks += (chunks.len() - mine) as u64;
+        if !chunks.is_empty() {
+            let t = &mut self.taken;
+            t.analysis_batches += 1;
+            t.analysis_asked += asked as u64;
+            t.analysis_got += got as u64;
+            t.analysis_chunks += chunks.len() as u64;
+            t.analysis_worker_chunks += (chunks.len() - mine) as u64;
+        }
         self.pending_bytes = 0;
         self.seg.batch = 0;
         Ok(())
@@ -2285,6 +2296,58 @@ mod tests {
         assert_eq!(built[0], built[1]);
         assert_eq!(built[0], built[2]);
         assert_eq!(built[0], built[3], "spilled and unspilled");
+    }
+
+    /// thoth-ng-uhgc: a text analysis batch that found every indexing core taken at its start
+    /// (placing holds them a batch of its own at a time) takes them once given back, between its
+    /// chunks, never more than the budget's, and gives them back at its end.
+    #[test]
+    fn a_text_batch_takes_the_cores_placing_gives_back_between_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cores = Cores::new(2, "test");
+        let c = Common {
+            cores: Some(cores.clone()),
+            ..common(dir.path(), 128)
+        };
+        let mut b = TextBuild {
+            seg: Segment::new(&c, &segment(1 << 30)),
+            analyzer: Arc::new(Analyzer::new(&AnalyzerConfig::default())),
+            postings: Default::default(),
+            runs: Vec::new(),
+            doc_count: 0,
+            sum_len: 0,
+            pending: Vec::new(),
+            pending_bytes: 0,
+            taken: CoresTaken::default(),
+        };
+        // About 2 MB pending, one batch of 125 chunks at this share.
+        for (i, t) in zipf_texts(2000).into_iter().enumerate() {
+            let key = DocKey {
+                origin_shard_id: 3,
+                put_seq: i as u64 + 1,
+            };
+            b.add(i as u32, key, &put(Some(Value::Text(t)))).unwrap();
+        }
+        assert_eq!(b.taken, CoresTaken::default(), "not analysed yet");
+        let placing = cores.try_take_up_to(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // Given back once the batch has added a chunk's terms, analysed on its own thread.
+                while c.metrics.peak.load(Ordering::Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                drop(placing);
+            });
+            b.analyse().unwrap();
+        });
+        let t = b.taken;
+        assert_eq!(
+            (t.analysis_batches, t.analysis_asked, t.analysis_got),
+            (1, 3, 2),
+            "{t:?}"
+        );
+        assert!(t.analysis_worker_chunks > 0, "{t:?}");
+        assert_eq!(cores.try_take_up_to(3).len(), 2, "all given back");
     }
 
     #[test]
