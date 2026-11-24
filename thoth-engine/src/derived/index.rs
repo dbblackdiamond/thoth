@@ -153,6 +153,22 @@ impl Remap {
     }
 }
 
+/// The indexing cores a build's adds took beside its own thread, summed over a Pack's builds
+/// for its `thoth::build_step` line: what the text side got next to placing (thoth-ng-uhgc).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoresTaken {
+    /// Text analysis batches, the workers they asked for and got, their chunks and the chunks
+    /// analysed on those workers rather than on the build's own thread.
+    pub analysis_batches: u64,
+    pub analysis_asked: u64,
+    pub analysis_got: u64,
+    pub analysis_chunks: u64,
+    pub analysis_worker_chunks: u64,
+    /// Vector placing batches and the threads they ran on, the build's own included.
+    pub place_calls: u64,
+    pub place_threads: u64,
+}
+
 /// One definition's build over one Segment.
 pub trait SegmentIndexBuild: Send {
     /// Every Rowset entry, in ordinal order, with its canonical Put.
@@ -163,6 +179,8 @@ pub trait SegmentIndexBuild: Send {
     fn thread_rank(&self) -> u8 {
         0
     }
+    /// Adds the cores its adds took so far to `taken`; none by default.
+    fn cores_taken(&self, _taken: &mut CoresTaken) {}
     /// Writes the definition's files through `out`. A failure leaves the old Segments serving.
     fn finish(self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError>;
 }

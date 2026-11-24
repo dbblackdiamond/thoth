@@ -17,8 +17,8 @@ use super::{
 use crate::config::TextIndexConfig;
 use crate::cores::Cores;
 use crate::derived::{
-    BuildInput, DerivedFiles, IndexBuildError, IndexFile, IndexOutput, MergeInput, Remap,
-    SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder,
+    BuildInput, CoresTaken, DerivedFiles, IndexBuildError, IndexFile, IndexOutput, MergeInput,
+    Remap, SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder,
 };
 use crate::fs::{FsError, FsFile};
 use crate::manifest::{SegmentIndex, INDEXES_DIR};
@@ -719,6 +719,7 @@ impl SegmentIndexBuilder for TextBuilder {
             sum_len: 0,
             pending: Vec::new(),
             pending_bytes: 0,
+            taken: CoresTaken::default(),
         }))
     }
 }
@@ -926,6 +927,8 @@ struct TextBuild {
     /// Puts not analysed yet (their payloads only), and the bytes they hold.
     pending: Vec<(u32, Put)>,
     pending_bytes: u64,
+    /// Its analysis batches' workers, for the Pack line (thoth-ng-uhgc).
+    taken: CoresTaken,
 }
 
 /// `postings` in term order.
@@ -964,10 +967,19 @@ impl TextBuild {
             };
             chunk.iter().map(doc).collect()
         };
+        let asked = ANALYSIS_WORKERS.min(chunks.len().saturating_sub(1));
         let workers = match &self.seg.common.cores {
-            Some(c) => c.try_take_up_to(ANALYSIS_WORKERS.min(chunks.len().saturating_sub(1))),
+            Some(c) => c.try_take_up_to(asked),
             None => Vec::new(),
         };
+        if !chunks.is_empty() {
+            let t = &mut self.taken;
+            t.analysis_batches += 1;
+            t.analysis_asked += asked as u64;
+            t.analysis_got += workers.len() as u64;
+            t.analysis_chunks += chunks.len() as u64;
+        }
+        let mut mine = 0;
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -997,7 +1009,10 @@ impl TextBuild {
                     // Not analysed yet: analyse the next chunk here, or wait for a worker's.
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let (i, docs) = match chunks.get(i) {
-                        Some(chunk) => (i, analyse(chunk)),
+                        Some(chunk) => {
+                            mine += 1;
+                            (i, analyse(chunk))
+                        }
                         None => rx.recv().expect("a worker analyses every chunk it took"),
                     };
                     ready.insert(i, docs);
@@ -1015,6 +1030,7 @@ impl TextBuild {
             }
             Ok::<_, IndexBuildError>(())
         })?;
+        self.taken.analysis_worker_chunks += (chunks.len() - mine) as u64;
         self.pending_bytes = 0;
         self.seg.batch = 0;
         Ok(())
@@ -1156,6 +1172,15 @@ impl SegmentIndexBuild for TextBuild {
     /// The costliest build per Put: its analysis.
     fn thread_rank(&self) -> u8 {
         2
+    }
+
+    fn cores_taken(&self, taken: &mut CoresTaken) {
+        let t = &self.taken;
+        taken.analysis_batches += t.analysis_batches;
+        taken.analysis_asked += t.analysis_asked;
+        taken.analysis_got += t.analysis_got;
+        taken.analysis_chunks += t.analysis_chunks;
+        taken.analysis_worker_chunks += t.analysis_worker_chunks;
     }
 
     fn finish(mut self: Box<Self>, out: &mut IndexOutput<'_>) -> Result<(), IndexBuildError> {
@@ -2065,6 +2090,7 @@ mod tests {
             sum_len: 0,
             pending: Vec::new(),
             pending_bytes: 0,
+            taken: CoresTaken::default(),
         };
         let max = u32::MAX;
         let p = |ordinal, tf, len| Posting { ordinal, tf, len };
@@ -2228,6 +2254,7 @@ mod tests {
                     sum_len: 0,
                     pending: Vec::new(),
                     pending_bytes: 0,
+                    taken: CoresTaken::default(),
                 };
                 for (i, p) in puts.iter().enumerate() {
                     let key = DocKey {
@@ -2278,6 +2305,7 @@ mod tests {
             sum_len: 0,
             pending: Vec::new(),
             pending_bytes: 0,
+            taken: CoresTaken::default(),
         };
         let key = DocKey {
             origin_shard_id: 3,
@@ -2323,6 +2351,7 @@ mod tests {
                 sum_len: 0,
                 pending: Vec::new(),
                 pending_bytes: 0,
+                taken: CoresTaken::default(),
             };
             let docs = docs.clone();
             let started = std::time::Instant::now();

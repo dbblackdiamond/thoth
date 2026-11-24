@@ -31,7 +31,7 @@ mod warm;
 
 pub use files::{DerivedFiles, RowsetReader};
 pub use index::{
-    intersect, BuildInput, IndexBuildError, IndexFile, IndexOutput, MergeInput, Remap,
+    intersect, BuildInput, CoresTaken, IndexBuildError, IndexFile, IndexOutput, MergeInput, Remap,
     SegmentBuild, SegmentIndexBuild, SegmentIndexBuilder, SegmentMatches,
 };
 pub use metrics::names as metric_names;
@@ -1544,12 +1544,17 @@ impl Deriver {
         }
         let doc_keys = rowset.finish(last)?;
         let tailed = std::time::Instant::now();
+        let mut taken = CoresTaken::default();
+        for b in &builds {
+            b.build.cores_taken(&mut taken);
+        }
         let indexes = self.finish_builds(builds, &mut staging, &segment, None)?;
         let ms = |d: std::time::Duration| d.as_millis() as u64;
         // One line per Pack build, off unless `thoth::build_step` is enabled at debug (as the
         // build-step line): the feed (reading, Projections, inline builds; `blocked` on a full
         // queue), the wait for the build threads (`starved`: the longest one waited for
-        // batches), the last chunk and the Rowset (`tail`), the finishes on this thread.
+        // batches), the last chunk and the Rowset (`tail`), the finishes on this thread; and
+        // the cores the feed's text analysis and vector placing took (thoth-ng-uhgc).
         tracing::debug!(
             target: "thoth::build_step",
             segment = id,
@@ -1562,6 +1567,13 @@ impl Deriver {
             tail_ms = ms(tailed - joined),
             finish_ms = ms(tailed.elapsed()),
             total_ms = ms(started.elapsed()),
+            analysis_batches = taken.analysis_batches,
+            analysis_asked = taken.analysis_asked,
+            analysis_got = taken.analysis_got,
+            analysis_chunks = taken.analysis_chunks,
+            analysis_worker_chunks = taken.analysis_worker_chunks,
+            place_calls = taken.place_calls,
+            place_threads = taken.place_threads,
             "pack build"
         );
         Ok(Built {
