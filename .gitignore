@@ -25,3 +25,5 @@
 /.claude/worktrees/
 __pycache__/
 /thoth.bundle
+# docker/compose.yaml settings, one per host
+/docker/.env

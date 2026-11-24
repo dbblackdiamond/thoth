@@ -1,0 +1,30 @@
+# thoth-server from the published image (docs/docker.md). Once per host, from this directory:
+#
+#   mkdir -p ~/thoth/keys ~/thoth/data
+#   ( umask 077; openssl rand -hex 32 > ~/thoth/keys/management.keys; : > ~/thoth/keys/document.keys )
+#   echo "THOTH_USER=$(id -u):$(id -g)" > .env
+#
+# Then `docker compose up -d`, `docker compose logs -f`, `docker compose down`.
+# Settings in .env (all optional but THOTH_USER):
+#   THOTH_HOME   data/ and keys/ on the host            default ~/thoth
+#   THOTH_TAG    image tag                              default latest
+#   THOTH_CPUS   CPUs the Server may use, e.g. 11       default 0: all
+#   THOTH_ADMIN  where the admin port (/stats) listens  default 127.0.0.1: this host only; 0.0.0.0: the LAN
+services:
+  thoth:
+    image: dbblackdiamond/thoth:${THOTH_TAG:-latest}
+    platform: linux/amd64
+    # Your own uid:gid, so the bind-mounted data and the mode-600 keys stay yours.
+    user: ${THOTH_USER:?put THOTH_USER=uid:gid in .env, see the top of compose.yaml}
+    volumes:
+      - ${THOTH_HOME:-~/thoth}/data:/var/lib/thoth/data
+      - ${THOTH_HOME:-~/thoth}/keys:/etc/thoth/keys:ro
+      # Your own config: copy docker/thoth-server.yaml, change it, and uncomment.
+      # - ${THOTH_HOME:-~/thoth}/thoth-server.yaml:/etc/thoth/thoth-server.yaml:ro
+    ports:
+      - "8080:8080"
+      - "${THOTH_ADMIN:-127.0.0.1}:8081:8081"
+    cpus: ${THOTH_CPUS:-0}
+    # SIGTERM lets the requests in flight finish; a large Batch needs more than the 10 s default.
+    stop_grace_period: 60s
+    restart: unless-stopped
