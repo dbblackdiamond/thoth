@@ -471,9 +471,9 @@ the workload at small N on every `cargo test` (`tests/api.rs`): 300 documents of
 dimensions on two Shards, both vector forms, recall 1.
 
 **Search latency as concurrent users increase** (thoth-ng-j1d9): the `search-load` binary runs
-X users against a Server that already holds `bench`, each at most one search a second, for a
-fixed time, at one concurrency level
-per run, e.g. `cargo run -p thoth-bench --release --bin search-load -- --url http://host:port
+X users against a Server that already holds `bench`, each at most one search a second
+(`--cycle 0s`: no pause, a stress test), for a fixed time, at one concurrency level per run,
+e.g. `cargo run -p thoth-bench --release --bin search-load -- --url http://host:port
 --key-file management.keys --set <set dir> --mode hybrid --users 8 --duration 60s`. The flags,
-the pacing, the counting rules (429 waited out and resent, the deadline) and a sweep loop are in section 11
-of `docs/benchmark-msmarco-api.md`.
+the pacing, the counting rules (429 waited out and resent, the deadline) and a sweep loop are
+in section 11 of `docs/benchmark-msmarco-api.md`.
