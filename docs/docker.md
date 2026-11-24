@@ -81,8 +81,22 @@ curl -s 127.0.0.1:8081/stats
 docker inspect -f '{{.State.Health.Status}}' thoth     # healthy
 ```
 
+**With compose** (`docker/compose.yaml`): the `--user` form above, plus `restart:
+unless-stopped` and a 60 s stop grace. Once per host, in `docker/`, after making the keys:
+
+```bash
+echo "THOTH_USER=$(id -u):$(id -g)" > .env
+docker compose up -d          # docker compose logs -f, docker compose down
+```
+
+`.env` (not committed) can also set `THOTH_HOME` (default `~/thoth`), `THOTH_TAG` (default
+`latest`), `THOTH_CPUS` (e.g. `11` to leave plexsrv's embedding run a core; default all) and
+`THOTH_ADMIN` (`0.0.0.0` publishes the admin port to the LAN; default `127.0.0.1`). Checked on
+the Mac with `1dd45be`: healthy in about 8 s, `/readyz` and `/stats` answered, the API gave
+200 with the key and 401 without.
+
 **Your own config.** Copy `docker/thoth-server.yaml`, change it, and mount it over the
-default:
+default (in compose, uncomment the third volume):
 
 ```bash
 docker run ... -v ~/thoth/thoth-server.yaml:/etc/thoth/thoth-server.yaml:ro dbblackdiamond/thoth:latest
