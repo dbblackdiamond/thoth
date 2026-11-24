@@ -2,8 +2,8 @@
 //! `duration`, to see how latency evolves with concurrent users (one level per run; a sweep is
 //! a shell loop). Each user picks a query uniformly at random (seeded) from the MS MARCO set the
 //! ingest benchmark used, sends it and waits for the answer, then sends the next at most one
-//! [`CYCLE`] after the last send: answered in 200 ms, the next goes 800 ms later; answered in
-//! over 1 s, the next goes at once.
+//! `cycle` after the last send: at 1 s, answered in 200 ms, the next goes 800 ms later;
+//! answered in over 1 s, the next goes at once. A zero cycle never pauses (a stress test).
 //!
 //! The rules a request is counted by:
 //! - A 429 is waited out (its `Retry-After`, 1 s if absent) and the same search resent, until it
@@ -33,9 +33,6 @@ use tokio::task::JoinSet;
 /// Longest one send waits for its answer: above the Server's default request deadline (30 s,
 /// answered 504), so it only catches a dead or stuck peer.
 pub const TIMEOUT: Duration = Duration::from_secs(60);
-
-/// A user sends at most one search per cycle, timed from each search's first send.
-pub const CYCLE: Duration = Duration::from_secs(1);
 
 /// What a search holds: the `bench` Collection's `text` field, its `embedding` field, or both
 /// in one request, fused by the Server.
@@ -71,6 +68,9 @@ pub struct Params {
     pub mode: Mode,
     pub users: usize,
     pub duration: Duration,
+    /// A user sends at most one search per cycle, timed from each search's first send; zero:
+    /// the next as soon as the last is answered.
+    pub cycle: Duration,
     pub top_k: usize,
     pub seed: u64,
 }
@@ -84,6 +84,7 @@ pub struct Summary {
     pub mode: Mode,
     pub users: usize,
     pub duration_s: f64,
+    pub cycle_s: f64,
     pub top_k: usize,
     pub seed: u64,
     /// Queries a user picks from.
@@ -145,13 +146,14 @@ impl std::fmt::Display for Summary {
         writeln!(
             f,
             "search-load: Server {}, tenant {}, Collection {}, mode {}, {} users for {} s, \
-             top_k {}, seed {}, {} queries",
+             cycle {} s, top_k {}, seed {}, {} queries",
             self.server,
             self.tenant,
             self.collection,
             format!("{:?}", self.mode).to_lowercase(),
             self.users,
             self.duration_s,
+            self.cycle_s,
             self.top_k,
             self.seed,
             self.queries
@@ -296,7 +298,7 @@ pub fn run(p: &Params) -> Result<Summary, String> {
             Some(Box::pin(job) as Job)
         })
     };
-    client.block_on(users_loop(p.users, CYCLE, deadline, &tally, next));
+    client.block_on(users_loop(p.users, p.cycle, deadline, &tally, next));
     let seconds = since.elapsed().as_secs_f64();
     let t = std::mem::take(&mut *tally.lock().unwrap());
     Ok(summary(p, rows as usize, seconds, t))
@@ -341,6 +343,7 @@ fn summary(p: &Params, queries: usize, seconds: f64, t: Tally) -> Summary {
         mode: p.mode,
         users: p.users,
         duration_s: p.duration.as_secs_f64(),
+        cycle_s: p.cycle.as_secs_f64(),
         top_k: p.top_k,
         seed: p.seed,
         queries,
@@ -373,6 +376,7 @@ mod tests {
             mode: Mode::Hybrid,
             users: 1,
             duration: Duration::from_secs(1),
+            cycle: Duration::from_secs(1),
             top_k: 10,
             seed: 42,
         }
@@ -419,7 +423,7 @@ mod tests {
 
             let since = Instant::now();
             let deadline = since + Duration::from_secs(10);
-            users_loop(1, CYCLE, deadline, &tally, one(deadline)).await;
+            users_loop(1, Duration::from_secs(1), deadline, &tally, one(deadline)).await;
             let t = std::mem::take(&mut *tally.lock().unwrap());
             let s = summary(&params(), 1, since.elapsed().as_secs_f64(), t);
             assert_eq!((s.requests, s.successful, s.answers_429), (1, 1, 1));
@@ -432,7 +436,7 @@ mod tests {
             // A Retry-After past the deadline: the request stops at the deadline, unsuccessful.
             let since = Instant::now();
             let deadline = since + Duration::from_millis(100);
-            users_loop(1, CYCLE, deadline, &tally, one(deadline)).await;
+            users_loop(1, Duration::from_secs(1), deadline, &tally, one(deadline)).await;
             assert!(since.elapsed() < Duration::from_secs(1));
             let t = std::mem::take(&mut *tally.lock().unwrap());
             let s = summary(&params(), 1, since.elapsed().as_secs_f64(), t);

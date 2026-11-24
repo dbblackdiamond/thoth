@@ -1,23 +1,26 @@
 //! Retrieval under load (thoth-ng-j1d9): `--users` users search a running Server's Collection
-//! for `--duration`, each at most one search a second, and the summary of what they saw is
-//! printed (see `thoth_bench::search_load` for the pacing and how a request is counted). Exit 2: bad command line; exit 1:
-//! the run failed, e.g. its first search was refused.
+//! for `--duration`, each at most one search per `--cycle` (1 s; 0s: no pause), and the summary
+//! of what they saw is printed (see `thoth_bench::search_load` for the pacing and how a request
+//! is counted). Exit 2: bad command line; exit 1: the run failed, e.g. its first search was
+//! refused.
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use thoth_bench::search_load::{self, Mode, Params};
 
 const USAGE: &str = "usage: search-load --url <http://host:port> --key-file <file> --set <dir> \
---mode bm25|vector|hybrid --users <N> --duration <e.g. 60s> [--tenant default] \
-[--collection bench] [--top-k 10] [--seed 42] [--json <out.json>]";
+--mode bm25|vector|hybrid --users <N> --duration <e.g. 60s> [--cycle 1s, 0s: no pause] \
+[--tenant default] [--collection bench] [--top-k 10] [--seed 42] [--json <out.json>]";
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<(Params, Option<String>), String> {
     let (mut url, mut key_file, mut set, mut mode, mut users, mut duration) =
         (None, None, None, None, None, None);
     let (mut tenant, mut collection) = ("default".to_owned(), "bench".to_owned());
     let (mut top_k, mut seed, mut json) = (10, 42, None);
+    let mut cycle = Duration::from_secs(1);
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        let time = |v: &str| humantime::parse_duration(v).map_err(|e| format!("{flag}: {e}"));
         let number = |v: &str| {
             v.parse::<u64>()
                 .map_err(|_| format!("{flag}: not a number: {v}"))
@@ -30,10 +33,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(Params, Option<Strin
             "--set" => set = Some(PathBuf::from(value)),
             "--mode" => mode = Some(value.parse::<Mode>()?),
             "--users" => users = Some(number(&value)? as usize),
-            "--duration" => {
-                let d = humantime::parse_duration(&value).map_err(|e| format!("{flag}: {e}"))?;
-                duration = Some(d);
-            }
+            "--duration" => duration = Some(time(&value)?),
+            "--cycle" => cycle = time(&value)?,
             "--top-k" => top_k = number(&value)? as usize,
             "--seed" => seed = number(&value)?,
             "--json" => json = Some(value),
@@ -50,6 +51,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(Params, Option<Strin
         mode: mode.ok_or_else(|| need("--mode"))?,
         users: users.ok_or_else(|| need("--users"))?,
         duration: duration.ok_or_else(|| need("--duration"))?,
+        cycle,
         top_k,
         seed,
     };

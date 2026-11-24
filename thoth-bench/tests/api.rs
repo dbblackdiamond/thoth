@@ -295,7 +295,11 @@ fn the_search_load_binary_searches_the_bench_collection_of_a_server() {
     let s: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap();
     // 4 users for 1 s, one search each: the next would start at the deadline.
-    assert_eq!(s["requests"], 4, "{s}");
+    assert_eq!(
+        (&s["requests"], &s["cycle_s"]),
+        (&4.into(), &1.0.into()),
+        "{s}"
+    );
     assert_eq!(s["successful"], s["requests"], "{s}");
     assert_eq!(s["successful_pct"], 100.0, "{s}");
     assert_eq!((&s["queries"], &s["mode"]), (&100.into(), &"hybrid".into()));
@@ -303,6 +307,23 @@ fn the_search_load_binary_searches_the_bench_collection_of_a_server() {
     let l = &s["latency_ms"];
     let ms = ["min", "p50", "p80", "p90", "p99", "max"].map(|q| l[q].as_f64().unwrap());
     assert!(ms[0] > 0.0 && ms.windows(2).all(|w| w[0] <= w[1]), "{l}");
+
+    // No pause: each user sends its next search as soon as the last is answered.
+    let (code, stdout, stderr) = load(&[
+        "--mode",
+        "bm25",
+        "--duration",
+        "1s",
+        "--cycle",
+        "0s",
+        "--json",
+        at("stress.json").to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("cycle 0 s"), "{stdout}");
+    let s: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(at("stress.json")).unwrap()).unwrap();
+    assert!(s["requests"].as_u64().unwrap() > 4, "{s}");
 }
 
 #[test]
