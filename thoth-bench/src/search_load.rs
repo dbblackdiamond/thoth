@@ -4,8 +4,13 @@
 //! ingest benchmark used, sends it and waits for the answer, then sends the next at most one
 //! `cycle` after the last send: at 1 s, answered in 200 ms, the next goes 800 ms later;
 //! answered in over 1 s, the next goes at once. A zero cycle never pauses (a stress test).
+//! Users start spread evenly over the first cycle, so the searches arrive at a steady `users`
+//! per cycle from the start, not in one burst each cycle. A `warmup` before the timed period
+//! runs the same load uncounted.
 //!
 //! The rules a request is counted by:
+//! - Only searches first sent in the timed period count: one sent during the warmup counts
+//!   nowhere, even if answered after it.
 //! - A 429 is waited out (its `Retry-After`, 1 s if absent) and the same search resent, until it
 //!   is answered otherwise. The request counts once, timed from its first send, waits included.
 //! - Any other status, a transport error, or one send unanswered within [`TIMEOUT`] is an
@@ -71,6 +76,8 @@ pub struct Params {
     /// A user sends at most one search per cycle, timed from each search's first send; zero:
     /// the next as soon as the last is answered.
     pub cycle: Duration,
+    /// Before the timed period: the same load, its searches not counted (zero: none).
+    pub warmup: Duration,
     pub top_k: usize,
     pub seed: u64,
 }
@@ -85,6 +92,7 @@ pub struct Summary {
     pub users: usize,
     pub duration_s: f64,
     pub cycle_s: f64,
+    pub warmup_s: f64,
     pub top_k: usize,
     pub seed: u64,
     /// Queries a user picks from.
@@ -146,7 +154,7 @@ impl std::fmt::Display for Summary {
         writeln!(
             f,
             "search-load: Server {}, tenant {}, Collection {}, mode {}, {} users for {} s, \
-             cycle {} s, top_k {}, seed {}, {} queries",
+             cycle {} s, warmup {} s, top_k {}, seed {}, {} queries",
             self.server,
             self.tenant,
             self.collection,
@@ -154,6 +162,7 @@ impl std::fmt::Display for Summary {
             self.users,
             self.duration_s,
             self.cycle_s,
+            self.warmup_s,
             self.top_k,
             self.seed,
             self.queries
@@ -197,7 +206,8 @@ fn body(set: &RealSet, mode: Mode, top_k: usize, x: u64) -> Bytes {
 }
 
 /// One request: sends `body` until it is answered other than 429 (see the module's rules), and
-/// whether it was answered 200.
+/// whether it was answered 200. Counts it in `tally`, a success with its latency from the first
+/// send.
 async fn search(
     http: Arc<Http>,
     url: Arc<str>,
@@ -205,6 +215,7 @@ async fn search(
     deadline: Instant,
     tally: Arc<Mutex<Tally>>,
 ) -> bool {
+    let first = Instant::now();
     let fail = |why: String| {
         *tally.lock().unwrap().failures.entry(why).or_default() += 1;
         false
@@ -221,7 +232,9 @@ async fn search(
                 let Ok(found) = serde_json::from_slice::<Found>(&answer.body) else {
                     return fail("200 unreadable".into());
                 };
-                tally.lock().unwrap().incomplete += u64::from(found.incomplete);
+                let mut t = tally.lock().unwrap();
+                t.latencies.push(first.elapsed().as_secs_f64());
+                t.incomplete += u64::from(found.incomplete);
                 return true;
             }
             429 => {
@@ -273,8 +286,8 @@ pub fn run(p: &Params) -> Result<Summary, String> {
         }
     }
 
-    let tally: Arc<Mutex<Tally>> = Arc::default();
-    let since = Instant::now();
+    let (tally, warm): (Arc<Mutex<Tally>>, Arc<Mutex<Tally>>) = Default::default();
+    let since = Instant::now() + p.warmup;
     let deadline = since + p.duration;
     let picks = AtomicU64::new(0);
     let next: Next = {
@@ -286,6 +299,12 @@ pub fn run(p: &Params) -> Result<Summary, String> {
             p.seed,
         );
         Arc::new(move || {
+            // A search first sent in the warmup counts in `warm`, which nothing reads.
+            let tally = if Instant::now() < since {
+                &warm
+            } else {
+                &tally
+            };
             let x = splitmix(seed ^ picks.fetch_add(1, Ordering::Relaxed)) % rows;
             let request = body(&set, mode, top_k, x);
             let job = search(
@@ -293,37 +312,33 @@ pub fn run(p: &Params) -> Result<Summary, String> {
                 Arc::clone(&url),
                 request,
                 deadline,
-                Arc::clone(&tally),
+                Arc::clone(tally),
             );
             Some(Box::pin(job) as Job)
         })
     };
-    client.block_on(users_loop(p.users, p.cycle, deadline, &tally, next));
+    client.block_on(users_loop(p.users, p.cycle, deadline, next));
     let seconds = since.elapsed().as_secs_f64();
     let t = std::mem::take(&mut *tally.lock().unwrap());
     Ok(summary(p, rows as usize, seconds, t))
 }
 
 /// `users` users, each sending `next`'s search and waiting for its answer, then for the rest of
-/// `cycle` from the send if any, until `deadline`: no search starts at or past it.
-async fn users_loop(
-    users: usize,
-    cycle: Duration,
-    deadline: Instant,
-    tally: &Arc<Mutex<Tally>>,
-    next: Next,
-) {
+/// `cycle` from the send if any, until `deadline`: no search starts at or past it. User `i`
+/// starts `i / users` of a cycle in, so the searches arrive at a steady `users` per cycle
+/// rather than all at once each cycle.
+async fn users_loop(users: usize, cycle: Duration, deadline: Instant, next: Next) {
+    let start = Instant::now();
     let mut tasks = JoinSet::new();
-    for _ in 0..users {
-        let (tally, next) = (Arc::clone(tally), Arc::clone(&next));
+    for i in 0..users {
+        let next = Arc::clone(&next);
+        let first = start + cycle.mul_f64(i as f64 / users as f64);
         tasks.spawn(async move {
+            tokio::time::sleep_until(first.min(deadline).into()).await;
             while Instant::now() < deadline {
                 let Some(job) = next() else { break };
                 let sent = Instant::now();
-                if job.await {
-                    let latency = sent.elapsed().as_secs_f64();
-                    tally.lock().unwrap().latencies.push(latency);
-                }
+                job.await;
                 tokio::time::sleep_until((sent + cycle).min(deadline).into()).await;
             }
         });
@@ -344,6 +359,7 @@ fn summary(p: &Params, queries: usize, seconds: f64, t: Tally) -> Summary {
         users: p.users,
         duration_s: p.duration.as_secs_f64(),
         cycle_s: p.cycle.as_secs_f64(),
+        warmup_s: p.warmup.as_secs_f64(),
         top_k: p.top_k,
         seed: p.seed,
         queries,
@@ -377,6 +393,7 @@ mod tests {
             users: 1,
             duration: Duration::from_secs(1),
             cycle: Duration::from_secs(1),
+            warmup: Duration::ZERO,
             top_k: 10,
             seed: 42,
         }
@@ -423,7 +440,7 @@ mod tests {
 
             let since = Instant::now();
             let deadline = since + Duration::from_secs(10);
-            users_loop(1, Duration::from_secs(1), deadline, &tally, one(deadline)).await;
+            users_loop(1, Duration::from_secs(1), deadline, one(deadline)).await;
             let t = std::mem::take(&mut *tally.lock().unwrap());
             let s = summary(&params(), 1, since.elapsed().as_secs_f64(), t);
             assert_eq!((s.requests, s.successful, s.answers_429), (1, 1, 1));
@@ -436,7 +453,7 @@ mod tests {
             // A Retry-After past the deadline: the request stops at the deadline, unsuccessful.
             let since = Instant::now();
             let deadline = since + Duration::from_millis(100);
-            users_loop(1, Duration::from_secs(1), deadline, &tally, one(deadline)).await;
+            users_loop(1, Duration::from_secs(1), deadline, one(deadline)).await;
             assert!(since.elapsed() < Duration::from_secs(1));
             let t = std::mem::take(&mut *tally.lock().unwrap());
             let s = summary(&params(), 1, since.elapsed().as_secs_f64(), t);
@@ -447,13 +464,20 @@ mod tests {
     }
 
     #[test]
-    fn a_user_sends_at_most_one_search_per_cycle_and_at_once_after_a_slow_answer() {
+    fn users_start_spread_over_the_first_cycle_then_send_one_search_per_cycle_or_at_once_if_slower()
+    {
         runtime("test").unwrap().block_on(async {
-            // A Server answering 200 after `delay`; requests sent by one user over `run`.
-            let sent = |delay: u64, run: u64| async move {
-                let stub = move || async move {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                    r#"{"hits":[],"incomplete":false,"freshness":[]}"#
+            // A Server answering 200 after `delay`; requests `users` users send over `run`, and
+            // when each reached the Server.
+            let sent = |users: usize, delay: u64, run: u64| async move {
+                let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::default();
+                let seen = Arc::clone(&arrivals);
+                let stub = move || {
+                    seen.lock().unwrap().push(Instant::now());
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        r#"{"hits":[],"incomplete":false,"freshness":[]}"#
+                    }
                 };
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let base = format!("http://{}", listener.local_addr().unwrap());
@@ -478,18 +502,25 @@ mod tests {
                     );
                     Some(Box::pin(search) as Job)
                 });
-                users_loop(1, Duration::from_millis(200), deadline, &tally, next).await;
+                users_loop(users, Duration::from_millis(200), deadline, next).await;
                 let elapsed = since.elapsed();
                 let t = std::mem::take(&mut *tally.lock().unwrap());
                 assert_eq!(t.failures, BTreeMap::new());
-                (t.latencies.len(), elapsed)
+                let at = arrivals.lock().unwrap().clone();
+                (t.latencies.len(), elapsed, at)
             };
             // Answered at once: sent at 0, 200 and 400 ms, then waits out the deadline.
-            let (n, elapsed) = sent(0, 500).await;
+            let (n, elapsed, _) = sent(1, 0, 500).await;
             assert_eq!(n, 3);
             assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
             // Answered in 300 ms, over the 200 ms cycle: sent at 0, 300 and 600 ms, no pause.
-            assert_eq!(sent(300, 800).await.0, 3);
+            assert_eq!(sent(1, 300, 800).await.0, 3);
+            // 2 users start 100 ms apart over the first 200 ms cycle, not at once (without the
+            // spread they arrive within microseconds; the 10 ms floor leaves room for late
+            // timers on a busy machine).
+            let (n, _, at) = sent(2, 0, 200).await;
+            assert_eq!(n, 2);
+            assert!(at[1] - at[0] >= Duration::from_millis(10), "{at:?}");
         });
     }
 

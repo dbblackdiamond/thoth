@@ -1,6 +1,6 @@
 //! Retrieval under load (thoth-ng-j1d9): `--users` users search a running Server's Collection
-//! for `--duration`, each at most one search per `--cycle` (1 s; 0s: no pause), and the summary
-//! of what they saw is printed (see `thoth_bench::search_load` for the pacing and how a request
+//! for `--duration` after an uncounted `--warmup`, each at most one search per `--cycle` (1 s;
+//! 0s: no pause), and the summary of what they saw is printed (see `thoth_bench::search_load` for the pacing and how a request
 //! is counted). Exit 2: bad command line; exit 1: the run failed, e.g. its first search was
 //! refused.
 use std::path::PathBuf;
@@ -10,14 +10,14 @@ use thoth_bench::search_load::{self, Mode, Params};
 
 const USAGE: &str = "usage: search-load --url <http://host:port> --key-file <file> --set <dir> \
 --mode bm25|vector|hybrid --users <N> --duration <e.g. 60s> [--cycle 1s, 0s: no pause] \
-[--tenant default] [--collection bench] [--top-k 10] [--seed 42] [--json <out.json>]";
+[--warmup 0s] [--tenant default] [--collection bench] [--top-k 10] [--seed 42] [--json <out.json>]";
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<(Params, Option<String>), String> {
     let (mut url, mut key_file, mut set, mut mode, mut users, mut duration) =
         (None, None, None, None, None, None);
     let (mut tenant, mut collection) = ("default".to_owned(), "bench".to_owned());
     let (mut top_k, mut seed, mut json) = (10, 42, None);
-    let mut cycle = Duration::from_secs(1);
+    let (mut cycle, mut warmup) = (Duration::from_secs(1), Duration::ZERO);
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         let time = |v: &str| humantime::parse_duration(v).map_err(|e| format!("{flag}: {e}"));
@@ -35,6 +35,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(Params, Option<Strin
             "--users" => users = Some(number(&value)? as usize),
             "--duration" => duration = Some(time(&value)?),
             "--cycle" => cycle = time(&value)?,
+            "--warmup" => warmup = time(&value)?,
             "--top-k" => top_k = number(&value)? as usize,
             "--seed" => seed = number(&value)?,
             "--json" => json = Some(value),
@@ -52,6 +53,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(Params, Option<Strin
         users: users.ok_or_else(|| need("--users"))?,
         duration: duration.ok_or_else(|| need("--duration"))?,
         cycle,
+        warmup,
         top_k,
         seed,
     };

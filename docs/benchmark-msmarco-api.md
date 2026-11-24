@@ -547,7 +547,7 @@ cargo build --release -p thoth-bench --bin search-load
 
 Flags: `--url`, `--key-file` (a management key on its first line), `--set`, `--mode
 bm25|vector|hybrid`, `--users`, `--duration` (`60s`, `2m`), and optionally `--cycle` (`1s`,
-below), `--tenant` (`default`), `--collection` (`bench`), `--top-k` (10), `--seed` (42), and
+below), `--warmup` (`0s`, below), `--tenant` (`default`), `--collection` (`bench`), `--top-k` (10), `--seed` (42), and
 `--json <out.json>`.
 `bm25` sends the text clause only, `vector` the vector clause only (field `embedding`), and
 `hybrid` both in one request, fused by the Server. A bad command line exits 2 with the usage.
@@ -563,6 +563,14 @@ count exits 1 with the Server's message.
   until searches take over 1 s, then falls as they slow down. `--cycle` sets the 1 s.
   `--cycle 0s` removes the pause for a stress test: each user sends its next search as soon as
   the last is answered, so N users keep N searches in flight at all times.
+- Users start spread evenly over the first cycle: user i starts i/users of a cycle in. So the
+  searches arrive at a steady `users` a second from the start, not in one burst each second.
+  A Server stall longer than the cycle bunches them up again: every user whose answer it held
+  sends its next search the moment it ends. Read a latency spike after a stall with that in
+  mind.
+- `--warmup 30s` runs the same load for 30 s before the timed period without counting it, e.g.
+  to fill the Server's caches first. A search first sent during the warmup counts nowhere, even
+  if it is answered after the warmup ends.
 - A 429 is waited out (its `Retry-After`, 1 s if absent) and the same search is resent until
   it gets another answer. The request counts once. Its latency runs from the first send and
   includes the waits.
@@ -576,7 +584,8 @@ count exits 1 with the Server's message.
 
 **The summary** (stdout; `--json` writes the same fields):
 
-- the parameters: `server`, `tenant`, `collection`, `mode`, `users`, `duration_s`, `cycle_s`, `top_k`,
+- the parameters: `server`, `tenant`, `collection`, `mode`, `users`, `duration_s`, `cycle_s`, `warmup_s`,
+  `top_k`,
   `seed`, `queries` (loaded);
 - `requests` (sent, each counted once), `successful`, `successful_pct`;
 - `requests_per_s`: `requests` divided by `seconds`, the time from the start of the timed
@@ -591,9 +600,9 @@ count exits 1 with the Server's message.
 From the test's 300-document set on a laptop (`tests/api.rs`, not a benchmark):
 
 ```text
-search-load: Server http://127.0.0.1:51164, tenant default, Collection bench, mode hybrid, 4 users for 1 s, cycle 1 s, top_k 10, seed 42, 100 queries
+search-load: Server http://127.0.0.1:51860, tenant default, Collection bench, mode hybrid, 4 users for 1 s, cycle 1 s, warmup 1 s, top_k 10, seed 42, 100 queries
 requests: 4 sent, 4 successful (100.00%), 4.0/s (requests sent over the 1.00 s from the start to the deadline or the last answer after it)
-latency ms (successful, from the first send, 429 waits included): min 1.41 avg 2.14 median 2.10 p80 2.83 p90 2.83 p99 2.83 max 2.83
+latency ms (successful, from the first send, 429 waits included): min 5.28 avg 5.89 median 5.77 p80 6.32 p90 6.32 p99 6.32 max 6.32
 429 answers: 0 (each waited out and the same search resent); unsuccessful: {}; incomplete: 0
 ```
 
@@ -610,3 +619,10 @@ jq -sr '(["users","req/s","p50_ms","p99_ms","ok_%"] | @tsv), (sort_by(.users)[] 
 
 Run it from the bench's host (section 1). On the same machine, the users' threads take cores
 from the Server, and the latency includes that contention.
+
+At hundreds of users and more, raise the open-file limit (`ulimit -n`) above the user count on
+both hosts. The client holds one connection per search in flight: about `requests_per_s` times
+the latency, so close to one per user once answers take near a second. Past the limit (1,024 by
+default on Linux, 256 on macOS) searches fail as `transport error` on the client or are refused
+by the Server. The bench host must also keep up (it encodes every body): watch its CPU, since a
+saturated client measures itself.
