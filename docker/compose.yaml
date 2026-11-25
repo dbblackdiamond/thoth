@@ -2,20 +2,15 @@
 #
 #   mkdir -p ~/thoth/keys ~/thoth/data
 #   ( umask 077; openssl rand -hex 32 > ~/thoth/keys/management.keys; : > ~/thoth/keys/document.keys )
-#   echo "THOTH_USER=$(id -u):$(id -g)" > .env
+#   cp .env.example .env      # then set THOTH_USER in it; the other settings are optional
 #
 # Then `docker compose up -d`, `docker compose logs -f`, `docker compose down`.
-# Settings in .env (all optional but THOTH_USER):
-#   THOTH_HOME   data/ and keys/ on the host            default ~/thoth
-#   THOTH_TAG    image tag                              default latest
-#   THOTH_CPUS   CPUs the Server may use, e.g. 11       default 0: all
-#   THOTH_ADMIN  where the admin port (/stats) listens  default 127.0.0.1: this host only; 0.0.0.0: the LAN
 services:
   thoth:
     image: dbblackdiamond/thoth:${THOTH_TAG:-latest}
     platform: linux/amd64
     # Your own uid:gid, so the bind-mounted data and the mode-600 keys stay yours.
-    user: ${THOTH_USER:?put THOTH_USER=uid:gid in .env, see the top of compose.yaml}
+    user: ${THOTH_USER:?set THOTH_USER=uid:gid in .env, see .env.example}
     volumes:
       - ${THOTH_HOME:-~/thoth}/data:/var/lib/thoth/data
       - ${THOTH_HOME:-~/thoth}/keys:/etc/thoth/keys:ro
