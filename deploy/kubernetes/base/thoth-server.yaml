@@ -1,8 +1,27 @@
 # The Server's config in Kubernetes (thoth-ng-92we), mounted from the thoth-config ConfigMap at
 # /etc/thoth/config/. kustomization.yaml generates the ConfigMap from this file, so an edit gives
 # it a new name and `kubectl apply -k` restarts the pod with it (the Server reads it only at start).
-# `engine: {}` runs the engine's tuned defaults (docs/configuration.md); write only what you change.
-engine: {}
+# Write only what you change: everything else takes the engine's tuned defaults
+# (docs/configuration.md), and a later retune of them still reaches you.
+#
+# Sized for the StatefulSet's 8 CPUs and 8 GiB:
+# - CPU needs nothing here. With cpu.cores 0 the engine counts the CPUs the pod's limit allows and
+#   derives its threads and the Server's search cap from them.
+# - Memory: the engine's pools are capped at engine_budget_bytes; the rest of the pod's limit is
+#   page cache for the data, which is what search gains from once the data outgrows it. A larger
+#   budget measured nothing for ingest or text search (it only moves bytes out of the page cache),
+#   with one exception, raised here: resident IVF lists. With every list of a 10M collection
+#   resident, vector p50 fell 23% and searches/s rose 11-13% (thoth-ng-1n3k;
+#   docs/workload-sensitivities.md, "Memory: engine budget").
+engine:
+  memory:
+    # The default 1.5 GiB plus 768 MiB for the lists below: the pools sum to 2,144 MiB, leaving
+    # 160 MiB of headroom as the default does (128 MiB). With server.request_bytes (256 MiB) and
+    # the process itself, about 3 GiB of the 8 GiB; the rest is page cache.
+    engine_budget_bytes: 2415919104   # 2.25 GiB
+    # ~84 B per vector entry: 1 GiB keeps the lists of ~12M documents (one vector field) resident.
+    # For a larger Collection, raise both by entries x 84 B (and the pod's memory limit with them).
+    ann_resident_bytes: 1073741824    # 1 GiB
 server:
   # The PersistentVolumeClaim `data` (statefulset.yaml).
   data_dir: /var/lib/thoth/data

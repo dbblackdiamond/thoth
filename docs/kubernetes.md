@@ -85,10 +85,16 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
   indexing, 30% for searching, 70% for rerank readers, and the Server's search cap at 4 x the
   searching cores (one more search is answered 429). At 8 CPUs: 4, 2, 5 and 8 searches at once.
   Set a CPU limit, or the engine sizes itself for the whole node.
-- **Memory.** The engine's pools are capped at `memory.engine_budget_bytes` (1.5 GiB) and the
-  request bodies at `server.request_bytes` (256 MiB). The rest of the limit is page cache for the
-  data, which search benefits from once the data outgrows it (`docs/workload-sensitivities.md`).
-  Raise the limit for search-heavy use; ingest does not need it.
+- **Memory.** The engine's pools are capped at `memory.engine_budget_bytes` and the request
+  bodies at `server.request_bytes` (256 MiB). The rest of the limit is page cache for the data,
+  which search benefits from once the data outgrows it (`docs/workload-sensitivities.md`).
+  The budget is a cap, not a target: a larger one measured nothing for ingest or text search, as
+  it only moves bytes out of the page cache. The one pool worth growing with the pod is
+  `memory.ann_resident_bytes`, the IVF lists kept in memory (~84 B per vector entry): with every
+  list of a 10M Collection resident, vector p50 fell 23% (thoth-ng-1n3k). The base's
+  `thoth-server.yaml` sets it to 1 GiB (lists of ~12M documents) and the budget to 2.25 GiB,
+  the default plus the difference; for a larger Collection raise both by entries x 84 B. Raise
+  the pod's limit for search-heavy use; ingest does not need it.
 - **Storage.** About 3 KB per document on the MS MARCO set (29 GB at 10M documents). Prefer a
   StorageClass on local or low-latency SSDs: ingest waits on fsync latency, and search on random
   reads once the data no longer fits in memory. Set `storageClassName` in the volume claim to
