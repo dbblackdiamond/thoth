@@ -12,9 +12,10 @@
 //! the manifest, never on which Segment holds the document. Results carry the freshness of the
 //! manifest they read.
 //!
-//! Visibility: a document counts only while the PK directory names its DocKey, checked for
-//! each document that would enter the top k in the [`SearchView`]'s PK snapshot, taken with
-//! its manifest pin. Visibility generations (ds2.8) replace the check.
+//! Visibility: a candidate counts unless the pinned Visibility generation (ds2.8) excludes it,
+//! the [`SearchView`]'s exclusions. A Revision killed by a mutation the visibility worker has
+//! not consumed yet still shows. Only a view from `Shard::search_view_latest` also checks each
+//! candidate against the PK snapshot taken with the pin; the Server does not use one.
 //!
 //! Definitions come from the schema of the manifest a search pins ([`crate::schema`]): per
 //! field and kind its Active definition, so a replacement serves only once complete. A field

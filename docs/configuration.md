@@ -404,7 +404,7 @@ one per Engine, shared by all Shards.
 | `ann_resident_bytes` | `301989888` (288 MiB) | Resident lists: PQ codes and Ordinals of whole Segments' list files, admitted only into free room. A probe of a resident Segment reads no list from disk. |
 | `index_build_worker_bytes` | `83886080` (80 MiB) | Working memory of one index builder, Backfill or Codebook training. |
 | `index_build_workers` | `3` | Index-build worker shares. Pool: `index_build_worker_bytes` x this. |
-| `delete_worker_bytes` | `33554432` (32 MiB) | Delete-by-filter iterators and output batches, and a visibility step's working set. |
+| `delete_worker_bytes` | `33554432` (32 MiB) | The bound on one visibility step's working set (its records and a Delete job chunk's keys), checked at start. Not reserved at run time: each Shard's visibility worker holds up to this, so N Shards up to N times it, while the budget counts it once. |
 | `query_bytes` | `67108864` (64 MiB) | Query candidates and filter operations, plus cached exclusion sets. |
 | `compaction_bytes` | `83886080` (80 MiB) | Canonical, visibility and index compaction buffers. |
 

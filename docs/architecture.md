@@ -534,7 +534,7 @@ whose pools sum past `memory.engine_budget_bytes`. Each reports `thoth_pool_byte
 | `index_build` | derived worker steps and Codebook training (`IndexBuildPool`) |
 | `query` | a search's working memory and the exclusion runs (`Lru::hold`) |
 | `compaction` | seal and compaction buffers (`CompactionPool`) |
-| `delete_worker` | configured and counted in the sum; no code charges it (section 7) |
+| `delete_worker` | a static bound, checked at start, on one visibility step's working set; nothing reserves from it at run time, so N Shards may hold N times it (INVARIANTS.md VG3) |
 
 The Server's request memory budget (`server.request_bytes`) is outside these pools. On Linux
 with glibc a `thoth-trim` thread calls `malloc_trim` every 10 s and pins glibc's mmap and trim
@@ -829,9 +829,10 @@ Differences between the design documents and `main`; the code is what runs.
   Revision is indexed. Delete jobs are resolved by each Shard's visibility worker, not by
   separate delete workers.
 - **Memory pools.** The design's per-tenant and per-collection subdivision of budgets does not
-  exist: every pool is Engine-wide. `memory.delete_worker_bytes` (the `delete_worker` pool) is
-  configured and counted in the budget sum, but no code charges it (grep finds `Pool::DeleteWorker`
-  only in `config.rs`).
+  exist: every pool is Engine-wide. `memory.delete_worker_bytes` (the `delete_worker` pool) is not
+  a run-time pool: it is the bound, checked at start, on one visibility step's working set
+  (INVARIANTS.md VG3), counted once in the budget sum although each Shard's visibility worker
+  may hold one step's worth.
 - **Replication and clustering.** Quorum commit, leader terms and fencing, follower
   reconciliation, relocation, Shard splits and catalog activation epochs are not implemented.
   Commit is a local `sync_data`. The Schema is per Shard (`schema.rs`, `shortcut:`), and the

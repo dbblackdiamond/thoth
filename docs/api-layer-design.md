@@ -172,7 +172,7 @@ Lifecycle, written for Kubernetes but not dependent on it:
 - **A Shard the Engine dropped.** A Shard whose keyspaces were removed is marked dropped in the Engine for good (section 4, the second follow-up). Only the Shards of an active Collection are opened, so meeting the mark means the catalog and the Engine disagree. The Shard is not hosted, not created again and never retried, and the readiness probe lists it with that cause. It needs an operator.
 - **A failed Shard.** `AppendError::Failed` or a stopped writer means the Shard must be reopened. The Server does not reopen in place. The call that met the failure answers 503 `shard_unavailable`. The Server then logs the cause, lists the Shard in the readiness answer, stops as on SIGTERM and exits non-zero. The supervisor restarts it and the engine's open path does the recovery it is tested for. One failed Shard therefore restarts every Collection in the process.
 - **Stop.** On SIGTERM: fail readiness, stop accepting requests, let requests in flight finish for up to the request deadline (section 12), drop the ones still running then, and drop the hosts so each Shard's writer drains its queue. The process exits 0.
-- **Data.** One process owns one data directory, on a persistent volume. Two processes on one directory are refused by the engine's own open checks, not by this layer. Section 7 says what the directory holds.
+- **Data.** One process owns one data directory, on a persistent volume. A second process on the same directory is refused when it opens the Engine: fjall takes a lock file in `directories/` and a second open fails (`Locked`), before the catalog or any Shard is read. thoth takes no lock of its own. Section 7 says what the directory holds.
 
 ### 4.2 Configuration and logs
 

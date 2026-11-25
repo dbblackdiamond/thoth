@@ -595,7 +595,10 @@ pub struct MemoryConfig {
     /// Working memory of one index builder or backfill worker.
     pub index_build_worker_bytes: u64,
     pub index_build_workers: u32,
-    /// Delete-by-filter worker iterators and output batches.
+    /// The bound on one visibility step's working set: its records and a Delete job chunk's
+    /// keys ([`VisibilityConfig::working_bytes`]), checked at start. Nothing reserves from it at
+    /// run time: each Shard's visibility worker runs one step at a time, so N Shards may hold up
+    /// to N times this while the budget counts it once (INVARIANTS.md VG3).
     pub delete_worker_bytes: u64,
     /// Global reservation for query candidates and filter operations.
     pub query_bytes: u64,
