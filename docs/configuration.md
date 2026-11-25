@@ -1,0 +1,584 @@
+# thoth configuration reference
+
+Every option of the thoth engine (`EngineConfig`) and of the thoth Server (`ServerConfig`,
+`TenantConfig`): what it does, its default, its unit, its limits, and when to change it. The code
+is the source of truth: `thoth-engine/src/config.rs` and `thoth-server/src/config.rs`. If this
+page and the code disagree, the code wins.
+
+Related pages: `docs/docker.md` (running the image with your own config),
+`docs/api-layer-design.md` (the Server's behaviour: sections 4.2, 6.9 and 12),
+`docs/workload-sensitivities.md` (what each workload is bound by) and
+`docs/thoth-bench-options.md` (thoth-bench's own options). Domain terms are used as
+`GLOSSARY.md` defines them.
+
+## 1. The config file
+
+`thoth-server` takes one argument, the path of a YAML file:
+
+```bash
+thoth-server /etc/thoth/thoth-server.yaml
+```
+
+The file has two sections:
+
+- `engine:` is the engine's `EngineConfig` (sections 3 to 15 below). It has no data
+  directory of its own: `server.data_dir` is it.
+- `server:` holds the Server's own settings (section 16).
+
+Parsing rules:
+
+- **A missing field takes its default**, at every level. `engine: {}`, or no `engine:` at all,
+  runs every engine default.
+- **An unknown field is an error**, at every level. A typo fails the start; it is never ignored.
+- **Durations are humantime strings** with their unit: `250ms`, `10s`, `1m 30s`, `24h`. A bare
+  number (`ingest_wait: 1`) is an error.
+- **Sizes are bytes**, as plain integers (`268435456`, not `256MiB`).
+- **No environment variable overrides a value.**
+- The whole config is validated at start. The first failing check stops the Server with exit
+  code 2 and a line such as
+  `thoth-server: <path>: invalid config value for log.seal_age: must be below search.freshness_resume: ...`.
+  Fix it and start again; only one error is reported per start.
+
+How to see the defaults:
+
+- This page lists every one.
+- `thoth-bench/config/default.yaml` lists the engine defaults with a one-line comment each, but
+  not every field (see section 18). A test (`thoth-bench/tests/cli.rs`,
+  `the_shipped_default_config_loads`) keeps the values it does list equal to the code.
+- At run time, `GET /metrics` on the admin port exports each memory pool's effective budget as
+  `thoth_pool_budget_bytes{pool="..."}`.
+
+The thoth-bench configs under `thoth-bench/config/` (for example `gate-4g.yaml`,
+`droplet-32g-balanced.yaml`) are engine configs at the top level. To use one in the Server,
+indent it under `engine:`.
+
+### A minimal Server config
+
+`server.data_dir`, `server.management_key_file` and `server.document_key_file` are required.
+Everything else has a default:
+
+```yaml
+server:
+  data_dir: /var/lib/thoth/data
+  management_key_file: /etc/thoth/keys/management.keys
+  document_key_file: /etc/thoth/keys/document.keys
+```
+
+This listens on loopback only (`127.0.0.1:8080` for the API, `127.0.0.1:8081` for admin). Both
+key files must exist and be readable at start: one key per line, blank lines ignored. The
+document key file may be empty.
+
+The Docker image ships `docker/thoth-server.yaml`: `engine: {}`, both listeners on `0.0.0.0`
+(a container's loopback is unreachable from the host), and paths inside the container. To change
+it, see `docs/docker.md`, "Your own config". Write only the fields you change, so a later retune
+of the defaults still reaches you.
+
+## 2. Reading the tables
+
+- Each engine section is a YAML mapping under `engine:`; for example `log.seal_age` is written
+  `engine: { log: { seal_age: 5s } }`.
+- "Shard" means each Shard: a per-Shard option applies to every Shard of every Collection.
+  "Engine" means once per process, shared by all Shards.
+- "Must be > 0" and other limits are checked at start (section 1).
+- Options marked **experiment** exist to A/B a change; leave them at the default unless you are
+  running that A/B.
+
+## 3. `log`: the Canonical log
+
+Group commit, sealing and retry dedupe, per Shard.
+
+| Option | Default | What it does |
+|---|---|---|
+| `seal_size_bytes` | `268435456` (256 MiB) | Seal the active log into a Pack once it reaches this size... |
+| `seal_age` | `5s` | ...or this age, whichever comes first. Segments build only from sealed Packs, so the Indexing lag cannot fall below it. |
+| `group_commit_max_backlog_batches` | `1024` | Batches waiting for the next group fsync before ingest is backpressured. |
+| `op_id_retention` | `24h` | How long an Op id is remembered for retry dedupe. |
+| `op_id_sweep_interval` | `60s` | How often expired Op ids are swept from the Operation directory. |
+| `op_id_sweep_batch_entries` | `4096` | Expired Op ids deleted per sweep batch; a larger backlog continues on later writer ticks. |
+| `op_directory_catch_up_batches` | `1024` | Replayed Batches recorded per Operation directory write while catching up on open. |
+| `maintenance_interval` | `100ms` | How often an idle writer wakes to check the seal age and the sweep interval. |
+| `op_directory_worker_threads` | `2` | Flush and compaction threads of the fjall database holding every Shard's Operation and PK directories (Engine-wide). |
+
+- `seal_size_bytes` must be > 0 and at least `pack.block_target_max_bytes`.
+- `seal_age` must be > 0 and below `search.freshness_resume`; otherwise a throttled Shard could
+  never resume.
+- `maintenance_interval` must be > 0 and at most `seal_age`.
+- All the others must be > 0.
+- `op_id_retention` is how long a client may retry a write with the same Op id and still get it
+  deduplicated. Raise it if clients retry after longer outages; each remembered Op id costs room
+  in the Operation directory.
+- `op_directory_worker_threads`: from 2, fjall keeps its first thread for flushes, so a flush
+  never queues behind fjall's own merges (thoth-ng-lwy). That thread re-queues merge requests
+  while another merges, a busy loop of up to one core during merges. Keep it at 2 or more.
+- A smaller `seal_size_bytes` or `seal_age` gives more, smaller Packs (more compaction work); a
+  larger `seal_age` raises the floor of the Indexing lag.
+
+## 4. `pack`: Pack blocks
+
+| Option | Default | What it does |
+|---|---|---|
+| `block_target_min_bytes` | `65536` (64 KiB) | Smallest target size of a Pack block, uncompressed. |
+| `block_target_max_bytes` | `262144` (256 KiB) | Largest target size of a Pack block, uncompressed. Also the format's ceiling. |
+| `block_codec` | `lz4` | Codec of the blocks compaction writes: `none`, `lz4` or `zstd`. A block is stored raw when the codec does not shrink it. A seal compresses nothing: it keeps the log's frames in place (ADR-0008). |
+| `zstd_level` | `3` | zstd level, used only when `block_codec` is `zstd`. |
+| `max_open_packs` | `8192` | Pack read handles point reads keep open, over every Shard of the Engine: the read path's file-descriptor budget. |
+
+- `block_target_min_bytes` must be > 0 and at most `block_target_max_bytes`.
+- `block_target_max_bytes` must be at most 262144, the format limit. A record larger than a
+  block is one raw frame that readers stream.
+- `zstd_level` must be in the range the linked zstd library accepts
+  (`zstd::compression_level_range()`).
+- `max_open_packs` must be > 0. The read path holds up to twice this many descriptors (index
+  files have their own LRU of this size), so at the default the process needs soft and hard
+  open-file limits of at least 20,000 (thoth-ng-7f43). Lower it if you cannot raise
+  `ulimit -n`; raise it (and the limit) if a large data set reopens Packs often.
+- `block_codec` and `zstd_level` change only the blocks written from now on; the codec id is in
+  each Pack's header.
+
+## 5. `pk_directory`: the PK directory
+
+The PK directory's memtable is its committed tail (ADR-0004).
+
+| Option | Default | What it does |
+|---|---|---|
+| `memtable_queue_depth` | `2` | Frozen memtables allowed to queue for flush before writes stall. |
+| `stall_poll_interval` | `1ms` | How often a stalled writer checks whether a flush made room. |
+
+- Both must be > 0.
+- `memtable_queue_depth` also sizes the memtable pool: `memory.memtable_bytes` x
+  (2 + `memtable_queue_depth`). Raising it by one adds one `memtable_bytes` to the pool sum
+  (section 17).
+
+## 6. `manifest`
+
+| Option | Default | What it does |
+|---|---|---|
+| `gc_interval` | `30s` | How often unreferenced Packs and manifests are deleted, besides on open. Must be > 0. |
+
+## 7. `compaction`: Canonical compaction
+
+Triggers for rewriting Packs and Projection chunks (ADR-0005), per Shard.
+
+| Option | Default | What it does |
+|---|---|---|
+| `dead_fraction_trigger` | `0.5` | Compact a Pack once this fraction of its Revisions is dead, and a Projection chunk once this fraction of its rows is. |
+| `small_pack_count_trigger` | `8` | ...or once this many small, seq-adjacent Packs exist. |
+| `small_pack_max_bytes` | `67108864` (64 MiB) | A Pack at or below this size counts as small. |
+| `interval` | `10s` | How often the background compaction worker checks the triggers. `0s` disables the worker. |
+| `dead_sample_puts` | `256` | Puts a dead-fraction estimate checks against the PK directory, read from blocks spread across the Pack. |
+| `failed_input_skip_runs` | `8` | Runs a trigger skips Packs whose compaction failed or backed off, so other candidates get their turn. |
+| `merge_projection_chunks` | `true` | **Experiment.** Merge runs of small seq-adjacent Projection chunks of one Segment. Chunks past the dead-fraction trigger are rewritten either way. |
+
+- `dead_fraction_trigger` must be in (0, 1]. Lower compacts sooner: less dead data on disk and
+  in reads, more rewriting.
+- `small_pack_count_trigger` must be at least 2.
+- `small_pack_max_bytes` must be > 0 and at most `log.seal_size_bytes`.
+- `dead_sample_puts` must be > 0.
+- `interval: 0s` leaves compaction to the caller (`Shard::compact`). The Server does not call
+  it, so in the Server this stops compaction: for embedders and tests only.
+- `merge_projection_chunks` was added for the thoth-ng-165 A/B. Off, about 2x more Projection
+  files remain, and about one Projection's worth of rewriting per data set is saved.
+
+## 8. `segments`: index Segments and their Rowsets
+
+| Option | Default | What it does |
+|---|---|---|
+| `merge_fan_in` | `8` | Size-tiered merge: this many Segments of a tier merge into one. |
+| `max_rowset_doc_keys` | `67108864` (64 Mi) | Puts per Rowset. No merge exceeds it, and a Pack over it builds several Segments, split at Batch ends (a single Batch larger than it gets a Segment of its own). |
+| `max_segments_per_shard` | `64` | Over this many Segments per Shard, the smallest run of any tiers merges when no run of one tier can, so query fan-out comes back under it. |
+| `refresh_every_steps` | `4` | While builds or merges are pending, every this-many-th step rebuilds a stale Index definition instead, so a Codebook change is not starved by sustained ingest. |
+
+- `merge_fan_in` must be at least 2.
+- `max_rowset_doc_keys` must be in 1 to 67108864 (the format limit).
+- `max_segments_per_shard` must be at least `merge_fan_in`. When no two adjacent Segments fit
+  `max_rowset_doc_keys`, a warning is logged and the Shard stays over it.
+- `refresh_every_steps` must be > 0. A step building several Packs counts each. Stale vector
+  lists are rebuilt first at once unless the last rebuild failed, because ANN searches scan a
+  Segment without current lists exactly.
+- Every search visits every Segment, so fewer, larger Segments favour search; a larger
+  `merge_fan_in` merges less often but with more inputs.
+
+## 9. `cpu`: cores for indexing and searching
+
+The Engine's CPU split between building indexes and serving searches. Every cap here is
+Engine-wide, shared by all Shards.
+
+| Option | Default | What it does |
+|---|---|---|
+| `cores` | `0` | Cores the caps below derive from. `0` is the cores the process may use (`std::thread::available_parallelism`). |
+| `max_indexing_cores` | `0` | Threads every Shard's derived worker builds Segments on, together. `0` is 50% of `cores`, at least 1. |
+| `max_searching_cores` | `0` | Searches the Engine runs at once; more wait their turn. `0` is 30% of `cores`, at least 1. |
+| `rerank_readers` | `0` | Rerank reader threads the Engine starts, shared by every search. `0` is 70% of `cores`, at least 1. |
+| `background_nice` | `0` | **Experiment.** Nice value (0 to 19) of the background build threads. `0` leaves them at the process's priority. |
+
+- **Derived values.** The shares round down, then take at least 1: on 12 cores the caps are 6
+  indexing, 3 searching and 8 rerank readers; on 16 cores 8, 4 and 11; on 32 cores 16, 9 and
+  22. A non-zero value is used as is. The 50/30 split came from the thoth-ng-i2l A/B at 3M.
+- **`cores: 0` follows the container.** On Linux `available_parallelism` honours the CPU
+  affinity and the cgroup CPU quota, so `docker run --cpus 4` gives 4. Set `cores` when the
+  process should size itself to less than it can see, for example beside another service.
+- **Indexing.** Each lagging Pack builds on its own thread, and each definition on its own
+  thread beside it, within `max_indexing_cores`. A Shard's derived worker always has its own
+  thread too. Codebook training sizes itself for up to `max_indexing_cores` + 1 threads.
+- **Searching.** A search waits for one of `max_searching_cores` turns
+  (`thoth_cores_in_use{work="searching"}` shows them in use). The 20% left of `cores` is room
+  beside the Shards' own threads, not a bound. The Server's search cap derives from this value
+  (section 16).
+- **`rerank_readers`** read a vector search's candidates, score its probed lists and run a text
+  clause's shares, and a hybrid search runs one of its two clauses on them. They take no search
+  turn and sleep when idle, so more of them cost only oversubscription beside ingest. On 12
+  threads, 8 readers instead of 3 cut vector p50 by 17-27% at 10M and 28% at 20M under ingest,
+  at the same CPU per search (thoth-ng-1n3k, thoth-ng-o1qu).
+- **`background_nice`** applies to each Shard's derived worker (and every merge, refresh,
+  build, analysis and placing thread it starts), compaction thread and the Codebook trainer. On
+  a saturated host searches, rerank readers and log threads then preempt them; with idle cores
+  it changes nothing. Linux only. Must be 0 to 19. Leave it at 0: the A/B on plexsrv (10M
+  documents, read-heavy soak) found that nice 10 cost 35% of ingest and 2.6x the indexing lag,
+  for no search-latency gain at equal index size (thoth-ng-o1qu.3, closed 2026-11-24).
+
+## 10. `projection`: the derived worker
+
+The derived worker builds Projections, Rowsets and Segments from sealed Packs, per Shard.
+
+| Option | Default | What it does |
+|---|---|---|
+| `chunk_bytes` | `16777216` (16 MiB) | A Projection chunk is written once its columns hold this many bytes. |
+| `poll_interval` | `100ms` | How often an idle worker looks for new sealed Packs and due merges. |
+| `backoff_interval` | `1s` | How long a worker waits when the index-build pool has no room, or after a failure. |
+| `read_granule_bytes` | `4096` (4 KiB) | Granule of the field Projection files written from now on: each stores a CRC32C of every this many bytes of its columns, and a positioned row read fetches and checks whole granules. |
+
+- `chunk_bytes` must be > 0, and twice it must fit `memory.index_build_worker_bytes`, because
+  encoding copies the columns.
+- `poll_interval` and `backoff_interval` must be > 0.
+- `read_granule_bytes` must be > 0. Readers use each file's own granule, so changing it never
+  affects files already written. A larger granule reads more bytes per row fetched; a smaller
+  one stores more checksums.
+
+## 11. `visibility`: deletes, upserts and Delete jobs
+
+The visibility worker applies deletes and upserts' predecessors to search, per Shard.
+
+| Option | Default | What it does |
+|---|---|---|
+| `consolidate_at_runs` | `8` | Consolidate Tombstone runs into the base once this many accumulate. |
+| `step_records` | `10000` | Committed records one visibility step consumes at most: bounds its working set. |
+| `delete_chunk_keys` | `10000` | DocKeys per `DeleteDocKeys` chunk a Delete job appends. |
+| `run_block_keys` | `1024` | Put seqs per block of a Tombstone run. |
+| `interval` | `20ms` | How often the background visibility worker polls when idle, and waits after a failure. `0s` disables the worker. |
+| `index_wait` | `30s` | How long a Delete job whose filter the indexes answer waits for the Segments to cover more of its Seqs before resolving the rest from the payloads. `0s` reads them at once. |
+| `apply_interval` | `250ms` | After an apply step that caught up with the log, how much more the worker lets gather before the next step. `0s` steps at once. |
+
+- `consolidate_at_runs` must be at least 2. `step_records` and `delete_chunk_keys` must be > 0.
+  `run_block_keys` must be in 1 to 65536.
+- `step_records` and `delete_chunk_keys` together must fit `memory.delete_worker_bytes`: the
+  check is (`step_records` + `delete_chunk_keys`) x 576 bytes (a 512-byte Primary key plus 64).
+  At the defaults that is 11,520,000 bytes (about 11 MiB) of the 32 MiB pool.
+- `interval: 0s` is for embedders and tests (the caller then runs `VisibilityWorker`). Without
+  a worker, Snapshot search never excludes a delete or an upsert's predecessor, Delete jobs
+  never resolve and compaction never drops anything. Do not use it in the Server.
+- `index_wait`: with a lagging derived worker, a Delete job costs a wait rather than a read of
+  every unindexed Put. Lower it to resolve Delete jobs sooner at the cost of those reads.
+- `apply_interval`: a delete or an upsert's predecessor can stay visible to Snapshot search up
+  to this much longer. Larger values let each step's flushes serve more records (on macOS each
+  is a full flush that holds up the log's commits). A quiet log with a Delete job pending does
+  not wait.
+
+## 12. `vector`: the IVF/PQ vector index
+
+The IVF/PQ index (ADR-0012), its Codebooks (ADR-0015) and how searches probe it (ADR-0011).
+
+| Option | Default | What it does |
+|---|---|---|
+| `ivf_list_count` | `256` | The fewest coarse lists a Codebook is trained with. |
+| `max_ivf_lists` | `2048` | The most lists a Codebook is trained with, whatever the Shard's size. |
+| `nprobe` | `128` | Lists probed per query at `top_k` up to 10, doubling per decade of `top_k` above (2x at 100, 4x at 1,000), capped at the Codebook's lists. |
+| `max_nprobe` | `512` | The widest probe any search starts with, scaled from `nprobe` or given by the request. |
+| `rerank_factor` | `32` | Candidates reranked against raw vectors, as a multiple of `top_k`. |
+| `rerank_cache_fraction` | `0.0625` (1/16) | A rerank (or MaxSim rescore) caches the frames it reads in the block cache only when its candidates' rows are at most this fraction of `memory.block_cache_bytes`. |
+| `training_sample_vectors` | `32768` | Vectors sampled from the Packs to train a Codebook. |
+| `kmeans_iterations` | `10` | Lloyd iterations of k-means when training a Codebook (fewer once assignments settle). |
+| `exact_filter_max_docs` | `4096` | A filtered vector search compares the raw vectors of every match exactly when the filter matches at most this many DocKeys in a Shard, instead of probing lists. |
+| `trainer_interval` | `1s` | How often the Engine's Codebook trainer checks each Collection's vector definitions. `0s` disables it. |
+| `drift_retrain_ratio` | `1.3` | Retrain once new vectors' mean squared error exceeds the installed Codebook's held-out baseline by this ratio. |
+| `drift_min_vectors` | `32768` | New vectors a drift ratio rests on. |
+
+- **List-count schedule.** A Codebook gets the largest power of two at most the square root of
+  the Shard's Rowset entries, clamped to `ivf_list_count..=max_ivf_lists`. At the defaults:
+  256 lists below 256Ki entries, 512 from there, 1,024 at 1Mi, 2,048 from 4Mi.
+- `ivf_list_count` must be > 0 and at most 65536; `max_ivf_lists` must be in
+  `ivf_list_count` to 65536. 2,048 lists at 10M recalled as 4,096 per code scanned, with the
+  lower p99 (ADR-0011).
+- `nprobe` must be > 0 and at most `ivf_list_count`. 128 of 2,048 lists with rerank 32 recalled
+  0.983 at p99 17 ms on the real set at 10M, against 0.959 at 64 and 16 (thoth-ng-1yy). Raise
+  it for recall, lower it for latency.
+- `max_nprobe` must be in `nprobe` to 65536. The Server refuses (400) a request whose
+  `vector.nprobe` is outside 1 to `max_nprobe`. The Codebook's lists also cap it, and a filter
+  may widen past it. 512 is the `top_k` 1,000 width: at 10M, 512 took 14 ms for a `top_k` 10
+  search and 162 ms p99 with 12 at once; 1,024 took 25 ms and 281 ms (thoth-ng-iji2).
+- `rerank_factor` must be > 0. PQ distances are coarse: at `nprobe` 128 on the real set at 10M,
+  16 recalled 0.970 and 32 recalled 0.983 (thoth-ng-1yy).
+- `rerank_cache_fraction` must be finite and at least 0. The rows are estimated as the
+  candidate count times a row's bytes. A larger rerank reads as an exact scan does, cached
+  nowhere. At the default, a rerank of 1024-dim rows caches up to 6,144 candidates (`top_k` 192
+  at rerank 32); without the bound, a `top_k` 1,000 search read about 80 MB into the cache per
+  search and flushed what text searches, gets and small reranks rely on (thoth-ng-8x1c). `0`
+  caches none; above 1, every rerank is cached as before.
+- `training_sample_vectors` must be at least `ivf_list_count`. Each sample takes `dims + 8`
+  bytes of the training's index-build worker share: 32768 x 1032 bytes is about 32 MiB at 1024
+  dims, inside the 80 MiB share. Raise `memory.index_build_worker_bytes` with it. 8 to 16 per
+  list recalled as well as 32 (thoth-ng-7oh); the default is 16 per list at 2,048 lists.
+- `kmeans_iterations` must be > 0.
+- `exact_filter_max_docs`: the exact path reads one Put's frame per match, on the rerank
+  readers, cached nowhere. Raising it makes more filtered searches exact and read more.
+- `trainer_interval`: each check converges the Shards' Codebook versions, then trains and
+  installs one shared version when none is installed, one was lost, the list-count schedule
+  wants more lists, or new vectors drifted. `0s` leaves training to the caller
+  (`VectorIndex::maintain`, or `train` and `install`): for embedders and tests; in the Server
+  no Codebook would ever be trained.
+- `drift_retrain_ratio` must be above 1. The error is measured to the vector's list centroid or
+  to its decoded code. Lower retrains sooner, at the cost of more training.
+- `drift_min_vectors` must be > 0. No ratio is reported below it, and the estimate halves its
+  sums once it holds twice as many, so it follows the latest vectors.
+
+## 13. `search`
+
+| Option | Default | What it does |
+|---|---|---|
+| `rrf_k` | `60` | Reciprocal rank fusion constant for hybrid queries. |
+| `freshness_target` | `30s` | A Shard whose Indexing lag passes it has its appends rate limited to its derive rate: the Ingest throttle (ADR-0007)... |
+| `freshness_resume` | `10s` | ...until the lag falls below this. |
+
+- `rrf_k` must be > 0. A larger value flattens the weight of the top ranks in a hybrid fusion.
+- `freshness_target` must be > 0; `freshness_resume` must be > 0 and below `freshness_target`;
+  and `log.seal_age` must be below `freshness_resume`.
+- `freshness_target` bounds how stale search may get under ingest. The owner lowered it from
+  120 s to 30 s on 2026-11-10: at 120 s, ingest could burst past it and the lag reached about
+  500 s (thoth-ng-q6s). Raising it lets ingest run faster for longer before the throttle, at the
+  cost of staler search. A throttled write waits up to `server.ingest_wait`, then gets 429
+  (section 16).
+
+## 14. `text_index`: BM25 text and filter indexes
+
+The text and filter indexes (ADR-0003, ADR-0014): their file layout and query-time limits.
+
+| Option | Default | What it does |
+|---|---|---|
+| `bm25_k1` | `1.2` | BM25 term-frequency saturation. |
+| `bm25_b` | `0.75` | BM25 length normalization. |
+| `postings_block_docs` | `128` | Postings per block: the unit of block-max WAND skipping and of a postings read. |
+| `lexicon_page_bytes` | `16384` (16 KiB) | A lexicon page closes once its encoded keys and entries reach this size; pages are what the lexicon cache holds. |
+| `numeric_block_entries` | `1024` | Entries per numeric docvalue block: the unit of a range read. |
+| `max_top_k` | `10000` | Largest `top_k` a query may ask for. |
+| `max_filter_depth` | `64` | Deepest filter tree a query (or a Delete job) may send: bounds evaluation's recursion. |
+| `max_filter_leaves` | `1024` | Most leaves (`Eq`, `In`, `Range`) in one query's (or Delete job's) filter. |
+| `vector_candidate_expansion` | `4` | A hybrid query's vector clause widens to at most this many times `top_k` candidates when exclusions or the filter leave fewer than `top_k`. |
+
+- `bm25_k1` must be finite and at least 0; `bm25_b` must be in [0, 1].
+- `postings_block_docs` and `numeric_block_entries` must be in 1 to 65536. `lexicon_page_bytes`,
+  `max_top_k`, `max_filter_depth`, `max_filter_leaves` and `vector_candidate_expansion` must be
+  > 0.
+- `postings_block_docs`, `lexicon_page_bytes` and `numeric_block_entries` shape the files
+  written; the code does not say whether existing files are affected by a change.
+- `max_top_k`, `max_filter_depth` and `max_filter_leaves` are request limits: the Server
+  refuses a search past `max_top_k` with 400, and the engine refuses a filter past the other two.
+  A rescore window must also be at most `max_top_k`.
+
+## 15. `memory`: the memory budget and its pools
+
+Hard RAM budgets per pool. Their sum must fit `engine_budget_bytes`. Unless noted, a pool is
+one per Engine, shared by all Shards.
+
+| Option | Default | What it does |
+|---|---|---|
+| `engine_budget_bytes` | `1610612736` (1.5 GiB) | The ceiling the pools' sum is checked against at start. |
+| `ingest_bytes` | `83886080` (80 MiB) | Ingest and Batch compression buffers, including the group-commit backlog. |
+| `memtable_bytes` | `33554432` (32 MiB) | One PK directory memtable's heap. Pool: x (2 + `pk_directory.memtable_queue_depth`). |
+| `op_cache_bytes` | `8388608` (8 MiB) | Operation directories, all Shards together: half fjall's block cache, half their active memtables. Pool: x 2. |
+| `block_cache_bytes` | `201326592` (192 MiB) | Canonical block cache. |
+| `block_dir_cache_bytes` | `83886080` (80 MiB) | Pack block directory cache. About 1.5 B per Put: about 55M Puts' Packs. |
+| `frame_table_cache_bytes` | `16777216` (16 MiB) | Each Pack's decoded frame table, admitted only into free room. A hit saves a rerank the table read. About 12 B per Put. |
+| `projection_cache_bytes` | `16777216` (16 MiB) | Verified Projection indexes for positioned row reads. |
+| `lexicon_cache_bytes` | `67108864` (64 MiB) | BM25 lexicon pages and filter dictionary blocks. |
+| `filter_cache_bytes` | `16777216` (16 MiB) | Numeric filters' matches per Segment and predicate, kept only for evaluations that read many blocks. |
+| `ann_cache_bytes` | `100663296` (96 MiB) | ANN routing, Codebooks and candidate buffers. A Codebook at 2,048 lists x 1024 dims is about 9 MiB. |
+| `ann_resident_bytes` | `301989888` (288 MiB) | Resident lists: PQ codes and Ordinals of whole Segments' list files, admitted only into free room. A probe of a resident Segment reads no list from disk. |
+| `index_build_worker_bytes` | `83886080` (80 MiB) | Working memory of one index builder, Backfill or Codebook training. |
+| `index_build_workers` | `3` | Index-build worker shares. Pool: `index_build_worker_bytes` x this. |
+| `delete_worker_bytes` | `33554432` (32 MiB) | Delete-by-filter iterators and output batches, and a visibility step's working set. |
+| `query_bytes` | `67108864` (64 MiB) | Query candidates and filter operations, plus cached exclusion sets. |
+| `compaction_bytes` | `83886080` (80 MiB) | Canonical, visibility and index compaction buffers. |
+
+Constraints:
+
+- Every field must be > 0.
+- **The pools must sum to at most `engine_budget_bytes`.** The sum counts `memtable_bytes` x
+  (2 + `memtable_queue_depth`), `op_cache_bytes` x 2 and `index_build_worker_bytes` x
+  `index_build_workers`; every other pool once. At the defaults the pools sum to 1,408 MiB:
+  80 + 128 + 16 + 192 + 80 + 16 + 16 + 64 + 16 + 96 + 288 + 240 + 32 + 64 + 80. The 128 MiB
+  left is headroom for what glibc keeps between trims.
+- `ingest_bytes` must hold one maximal Batch: at least `67108864` (64 MiB).
+- `block_cache_bytes` and `index_build_worker_bytes` must hold one block read: at least
+  `524288` (512 KiB, twice the largest block target).
+- `compaction_bytes` must hold the Pack builder's buffers plus one block read: with `lz4` at the
+  default block size that is 1,074,810 bytes (about 1 MiB).
+- **The index-build pool must hold one worker share plus one oversized record**:
+  `index_build_worker_bytes` x `index_build_workers` >= `index_build_worker_bytes` +
+  67,174,412 bytes (one 64 MiB record's frame with its header). At 80 MiB a share this needs at
+  least 2 workers; otherwise a build waiting for such a record would wait forever.
+- `projection.chunk_bytes` x 2 must fit `index_build_worker_bytes`, and the visibility working
+  set must fit `delete_worker_bytes` (sections 10 and 11).
+
+What each pool does when it is full:
+
+- The caches (`block_cache`, `block_dir_cache`, `projection_cache`, `lexicon_cache`,
+  `filter_cache`, `ann_cache`) evict least-recently-used entries. A miss reads from disk.
+- `frame_table_cache` and `ann_resident` admit an entry only into free room: nothing is
+  evicted for a newcomer, and what does not fit is read from disk each time it is needed.
+- `ingest_bytes` backpressures writes: a Batch waits for room (in the Server, up to
+  `server.ingest_wait`, then 429).
+- `index_build`: a build that finds no room waits `projection.backoff_interval` and tries
+  again, so a small pool slows indexing and can raise the Indexing lag.
+- `query_bytes`: a hold the pool has no room for is charged nothing and counted in
+  `thoth_pool_query_over_budget_total`; the search is not refused.
+
+When to change them:
+
+- The default 1.5 GiB budget suits a small machine or a container. On a larger machine raise
+  `engine_budget_bytes` and give the extra to the pools your workload reads from. The bench's
+  `thoth-bench/config/gate-4g.yaml`, `gate-16g.yaml` and `droplet-32g-balanced.yaml` are
+  worked examples (each comment says what the extra went to).
+- `ann_resident_bytes`: about 84 B per entry with 1024-dim vectors (a 4-byte Ordinal and 160
+  4-bit PQ codes), dead Revisions included: about 7.9 GiB per 100M documents holds every list
+  (ADR-0011). The default holds about 3.6M entries. Size it to the vector data you want served
+  without list reads.
+- `block_dir_cache_bytes` (about 1.5 B per Put) and `frame_table_cache_bytes` (about 12 B per
+  Put) scale with the documents stored.
+- `index_build_workers`: 3 lets a rebuild or the trainer hold one share without halving the
+  builds (owner, 2026-11-09, thoth-ng-j6d).
+- The Server's `server.request_bytes` (256 MiB by default) sits beside this budget, not in it.
+  Add both when sizing the host or the container's memory limit.
+
+## 16. `server`: the Server
+
+The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
+
+| Option | Default | What it does |
+|---|---|---|
+| `data_dir` | none: **required** | The one data directory the process owns. |
+| `api_bind` | `127.0.0.1:8080` | Address of the API listener. |
+| `admin_bind` | `127.0.0.1:8081` | Address of the admin listener (`/livez`, `/readyz`, `/stats`, `/metrics`). |
+| `tenant.name` | `default` | The one Tenant v1 serves: the `{tenant}` in every API path. |
+| `tenant.id` | `1` | That Tenant's id, stored with its Collections in the Catalog. |
+| `max_collections_per_tenant` | `1` | Active Collections the Tenant may hold; one more create is answered 409 `collection_limit`. |
+| `max_shards_per_collection` | `32` | Most Shards a Collection may ask for. |
+| `max_document_bytes` | `16777216` (16 MiB) | Largest body of a single-document request. |
+| `max_batch_bytes` | `16777216` (16 MiB) | Largest body of a batch request. |
+| `max_batch_documents` | `10000` | Most documents in a batch request. |
+| `management_key_file` | none: **required** | The management keys, one per line, read at start. A management key may create, alter and drop Collections and is accepted on every call. |
+| `document_key_file` | none: **required** | The document-and-search keys, one per line, read at start. May be empty. Accepted on every call except creating, altering and dropping a Collection. |
+| `request_deadline` | `30s` | A call still running past it is answered 504; a write's outcome is then unknown. |
+| `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
+| `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
+| `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
+| `max_searches_in_flight` | `0` | Searches in flight; one more is refused at once with 429 `overloaded`. `0` is 4 x the Engine's searching cores. |
+
+Constraints:
+
+- `data_dir`, `management_key_file` and `document_key_file` must be set, and both key files
+  must be readable at start.
+- `tenant.name` must be 1 to 63 lowercase letters, digits, `-` or `_`.
+- `max_shards_per_collection` must be > 0.
+- `max_batch_documents` must be at most 10000, the engine's limit of a Batch.
+- `request_deadline` must be > 0, and `ingest_wait` must be shorter than it (otherwise a held
+  write would be answered 504 before it could get its 429).
+- `request_bytes` must be at least the larger of `max_document_bytes` and `max_batch_bytes`.
+
+When to change them:
+
+- **`api_bind`, `admin_bind`**: loopback by default; exposing either is an explicit change. In
+  Docker both are `0.0.0.0` and `-p` decides what the host exposes (`docs/docker.md`). The admin
+  port has no key, but its routes only read.
+- **`max_shards_per_collection`**: 32 is the largest count measured, not a recommendation. On
+  one machine more Shards cost search throughput and buy no ingest (`docs/api-layer-design.md`,
+  section 12.1).
+- **`max_searches_in_flight`**: the default is 4 x `cpu.max_searching_cores`, as derived in
+  section 9 (12 on 12 cores, 16 on 16). Past the cap a search does not queue, so clients see
+  429 rather than growing latency. Raise it if a bursty client gets 429s while the CPU has room;
+  lower it to keep tail latency down. `docs/docker.md` shows 64 as an example.
+- **`request_deadline`**: raise it for large batch writes or deep searches on a slow host.
+- **`ingest_wait`**: the default absorbs a brief pause without the client seeing it. `0s` makes
+  every throttled write fail fast. The 429 carries a `Retry-After`.
+- **`request_bytes`**: a request holds its share until it is answered, so while its Batches
+  commit its bytes count here and in `memory.ingest_bytes`. Lower it on a small host; raise it
+  for many concurrent large batch writes.
+- **`max_document_bytes`, `max_batch_bytes`, `max_batch_documents`**: request size limits; a
+  larger body is refused with 413. Other requests' bodies are capped at 2 MiB, not
+  configurable.
+- **`tenant`**: v1 serves one Tenant. Each Collection records the Tenant id it was created
+  with; what changing `tenant.id` on an existing `data_dir` does is not documented in the code.
+
+## 17. Interactions
+
+**The memory budget and its pools.** `engine_budget_bytes` does nothing at run time: it is the
+ceiling the pools' sum is checked against at start. Raising one pool without raising the budget
+(or lowering another pool) fails the start with
+`invalid config value for memory.engine_budget_bytes: pools need N bytes, more than the budget`.
+Some pools are multiplied before the sum:
+
+- `memtable_bytes` x (2 + `pk_directory.memtable_queue_depth`): raising the queue depth by one
+  costs one more `memtable_bytes`.
+- `op_cache_bytes` x 2.
+- `index_build_worker_bytes` x `index_build_workers`.
+
+Process memory is more than the budget: add the Server's `request_bytes`, the allocator's
+retained memory (the default leaves 128 MiB of headroom for it) and thread stacks.
+
+**Floors tied to other options.**
+
+- `projection.chunk_bytes` x 2 <= `index_build_worker_bytes`.
+- `training_sample_vectors` x (`dims` + 8) must fit one index-build share at training time (not
+  checked at start: the dims are a Collection's).
+- (`visibility.step_records` + `visibility.delete_chunk_keys`) x 576 <= `delete_worker_bytes`.
+- `compaction_bytes` >= the Pack builder's buffers for `pack.block_target_max_bytes` and
+  `pack.block_codec`, plus one block read.
+
+**The CPU shares and the Server's search cap.** `cpu.cores` feeds `max_indexing_cores` (50%),
+`max_searching_cores` (30%) and `rerank_readers` (70%) when those are 0, and
+`server.max_searches_in_flight` (when 0) is 4 x the searching cores. So with every one at 0,
+setting `cpu.cores: 8` gives 4 indexing cores, 2 searching cores, 5 rerank readers and a Server
+cap of 8 searches. Setting `max_searching_cores` directly also moves the Server cap; setting
+`rerank_readers` does not.
+
+**Time ordering.** `log.maintenance_interval` <= `log.seal_age` < `search.freshness_resume` <
+`search.freshness_target`. Raising `seal_age` past 10 s needs `freshness_resume` (and maybe
+`freshness_target`) raised first. On the Server side, `ingest_wait` < `request_deadline`.
+
+**Size ordering.** `pack.block_target_min_bytes` <= `pack.block_target_max_bytes` <=
+`log.seal_size_bytes`, and `compaction.small_pack_max_bytes` <= `log.seal_size_bytes`.
+
+**Vector widths.** `vector.nprobe` <= `vector.ivf_list_count` <= `vector.max_ivf_lists`, and
+`nprobe` <= `max_nprobe`; all at most 65536. `training_sample_vectors` >= `ivf_list_count`.
+The Server accepts a request's `vector.nprobe` up to `max_nprobe`.
+
+**Request limits.** `server.max_batch_documents` <= 10000. `server.request_bytes` >=
+`max_document_bytes` and `max_batch_bytes`. A search's `top_k` is limited by the engine's
+`text_index.max_top_k`, checked by the Server.
+
+**Switches that turn work off.** `compaction.interval: 0s`, `visibility.interval: 0s` and
+`vector.trainer_interval: 0s` disable a background worker and leave its work to the caller. The
+Server never does that work itself, so in the Server they stop compaction, deletes and Codebook
+training. They exist for embedders and tests.
+
+## 18. Known gaps between this page and other files
+
+- `thoth-bench/config/default.yaml` does not list every field. Missing:
+  `log.op_id_sweep_interval`, `log.op_id_sweep_batch_entries`,
+  `log.op_directory_catch_up_batches`, `log.maintenance_interval`,
+  `log.op_directory_worker_threads`, `pack.block_codec`, `pack.zstd_level`,
+  `pk_directory.stall_poll_interval`, `compaction.merge_projection_chunks`, the whole
+  `projection` section, `visibility.step_records`, `visibility.delete_chunk_keys`,
+  `visibility.run_block_keys` and the whole `text_index` section. The test passes because a
+  missing field takes its default.
+- `default.yaml`'s comment on `memory.ann_resident_bytes` says 68 B per entry (about 4.4M
+  entries); the code's comment says 84 B with 4-bit PQ codes (about 3.6M entries). This page
+  follows the code.
