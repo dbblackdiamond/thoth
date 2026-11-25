@@ -67,9 +67,10 @@ spec:
           # The CPU limit sizes the engine: it counts the CPUs the cgroup allows and derives its
           # indexing (50%), searching (30%) and rerank (70%) threads, and the Server's search cap
           # (4 x the searching cores: 429 past it), from them. 8 CPUs: 4 / 2 / 5, 8 searches.
-          # Memory: the engine's pools are capped at memory.engine_budget_bytes (1.5 GiB), the
-          # request bodies at server.request_bytes (256 MiB); the rest of the limit is page
-          # cache for the data, which search reads benefit from (docs/workload-sensitivities.md).
+          # Memory: the engine's pools are capped at memory.engine_budget_bytes (2.25 GiB in
+          # thoth-server.yaml, for 1 GiB of resident IVF lists), the request bodies at
+          # server.request_bytes (256 MiB); the rest of the limit is page cache for the data,
+          # which search reads benefit from (docs/workload-sensitivities.md).
           resources:
             requests:
               cpu: "8"

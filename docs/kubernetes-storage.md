@@ -115,7 +115,7 @@ citation names the code or ADR). The measured runs are on local NVMe.
    it removes the old ones.
 
 **Memory is often the better buy.** Search reads go through the page cache, and the pod's memory
-limit beyond the engine budget (1.5 GiB) and the request budget (256 MiB) is that cache
+limit beyond the engine budget (2.25 GiB in the base) and the request budget (256 MiB) is that cache
 (`docs/kubernetes.md`, "Sizing"). Data that fits in it makes the volume's read IOPS irrelevant to
 search; ingest needs no more memory than the default (`docs/workload-sensitivities.md`, "Memory
 and ingest"). Buy IOPS when the data cannot fit in memory you can afford.
