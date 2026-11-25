@@ -2,6 +2,9 @@
 
 Gate harness for the thoth storage engine.
 
+Every flag, workload field, example, environment variable and script, with its default:
+`docs/thoth-bench-options.md`.
+
 ## ingest-get (first gate: ingest + exact point reads)
 
 Writers ingest `docs` documents, each a CBOR payload (`payload_bytes` of blob, its Primary key
