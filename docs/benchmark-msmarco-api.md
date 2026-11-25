@@ -330,6 +330,12 @@ curl -s "$ADMIN/stats" | jq .
     "avg_5m": 795,
     "current": 0
   },
+  "searches_per_second": {
+    "avg_15m": 9,
+    "avg_5m": 27,
+    "current": 46
+  },
+  "searches_served": 8213,
   "uptime_seconds": 251
 }
 ```
@@ -343,8 +349,15 @@ curl -s "$ADMIN/stats" | jq .
 - `avg_5m`, `avg_15m`: over the last 300 s and 900 s. While the Server has been up less than
   the window, they divide by the uptime instead, so they include the idle time before the run
   (and any earlier run since the start).
+- `searches_served`: the searches answered 200 since the Server started, each page of a paged
+  search counted once. A search refused with 429 (over `max_searches_in_flight`) or 400, or one
+  that failed, is not counted, so during a search-load run it is the successful searches, and
+  the tool's 429 resends are not counted twice.
+- `searches_per_second`: the same three windows as the ingest rates (`current` over 10 s,
+  `avg_5m`, `avg_15m`), over searches answered.
 - `uptime_seconds`: since the Server opened its Coordinator, recovery included.
-- The rates and the uptime are rounded to whole numbers. The `ingest_rate` below divides by an
+- The rates and the uptime are rounded to whole numbers. A search rate under 0.5 a second shows
+  as 0. The `ingest_rate` below divides by an
   uptime difference, so over a window of under a minute it is off by up to a few percent.
 - Everything resets when the Server restarts. Until the Coordinator is open, `/stats` answers
   503 `{"starting": true}`.
@@ -609,7 +622,8 @@ count exits 1 with the Server's message.
   `Retry-After` wait would end past the deadline stops at the deadline and counts as
   unsuccessful (`deadline`).
 
-**The summary** (stdout; `--json` writes the same fields):
+**The summary** (stdout, in aligned blocks with thousands separators; `--json` writes the same
+fields as numbers):
 
 - the parameters: `server`, `tenant`, `collection`, `mode`, `users`, `duration_s`, `cycle_s`, `warmup_s`,
   `top_k`,
@@ -627,10 +641,26 @@ count exits 1 with the Server's message.
 From the test's 300-document set on a laptop (`tests/api.rs`, not a benchmark):
 
 ```text
-search-load: Server http://127.0.0.1:51860, tenant default, Collection bench, mode hybrid, 4 users for 1 s, cycle 1 s, warmup 1 s, top_k 10, seed 42, 100 queries
-requests: 4 sent, 4 successful (100.00%), 4.0/s (requests sent over the 1.00 s from the start to the deadline or the last answer after it)
-latency ms (successful, from the first send, 429 waits included): min 5.28 avg 5.89 median 5.77 p80 6.32 p90 6.32 p99 6.32 max 6.32
-429 answers: 0 (each waited out and the same search resent); unsuccessful: {}; incomplete: 0
+search-load   hybrid, 4 users for 1 s, cycle 1 s, warmup 1 s, top_k 10
+Server        http://127.0.0.1:51860, tenant default, Collection bench
+Queries       100, seed 42
+
+Requests      over 1.00 s: the duration, plus answers after the deadline
+  sent                   4
+  successful             4  100.00 %
+  per second           4.0
+  429 answers            0  each waited out, the same search resent
+  unsuccessful           0
+  incomplete             0
+
+Latency, ms   successful searches, from the first send, 429 waits included
+  min                 5.28
+  avg                 5.89
+  p50 (median)        5.77
+  p80                 6.32
+  p90                 6.32
+  p99                 6.32
+  max                 6.32
 ```
 
 **A sweep**, one JSON per level, then p50 and p99 by users. At one search a second each, the
@@ -674,7 +704,11 @@ The table gives p50 / p99 in ms, with the Server's CPU over the timed minute in 
   spread over the Shards, so its latency is below its CPU.
 - **Past a ceiling the Server answers 429 rather than queueing.** Throughput stays at the
   ceiling. Each 429 waited out adds a second to that search, which is why p90 and p99 jump in
-  whole seconds.
+  whole seconds. Read `answers_429` before reading p99 as search time. The cap is the Server's
+  `server.max_searches_in_flight`, by default 4 × `engine.cpu.max_searching_cores`, which is
+  30% of the cores the Server sees (16 searches on a 16-CPU Docker VM). Both are set in the
+  Server's config (docs/docker.md, "Your own config"), not in search-load. Raising only the
+  first makes searches wait for a core instead of being refused.
 - **Success rate:** 93.3% to 99.6% of requests were successful. The rest were still waiting out
   a 429 at the deadline (`deadline`). There was no other status, no timeout and no transport
   error.
