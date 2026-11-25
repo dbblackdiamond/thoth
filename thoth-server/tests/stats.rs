@@ -1,5 +1,5 @@
-//! `GET /stats` on the admin port: the documents the document routes acknowledged, and their
-//! rates.
+//! `GET /stats` on the admin port: the documents the document routes acknowledged, the
+//! searches answered, and their rates.
 mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -24,7 +24,8 @@ async fn get(admin: &Router, path: &str) -> (StatusCode, String) {
 }
 
 #[test]
-fn stats_counts_the_documents_acknowledged_once_whatever_the_op_id_retries() {
+fn stats_counts_the_documents_acknowledged_once_whatever_the_op_id_retries_and_the_searches_answered(
+) {
     let dir = tempfile::tempdir().unwrap();
     let telemetry = Telemetry::new();
     let rt = runtime();
@@ -57,6 +58,12 @@ fn stats_counts_the_documents_acknowledged_once_whatever_the_op_id_retries() {
             }
             // A delete is not a document ingested.
             assert_eq!(call(&api, "DELETE", &document("doc-4"), "").await.0, 200);
+            // A search answered counts; one refused does not.
+            let search = format!("{COLLECTIONS}/articles/search");
+            let answered = call(&api, "POST", &search, r#"{"top_k": 3}"#).await;
+            assert_eq!(answered.0, StatusCode::OK, "{}", answered.1);
+            let refused = call(&api, "POST", &search, r#"{"top_k": 1000000}"#).await;
+            assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{}", refused.1);
             let (status, stats) = get(&admin, "/stats").await;
             assert_eq!(status, StatusCode::OK);
             (stats, get(&admin, "/metrics").await.1)
@@ -72,18 +79,27 @@ fn stats_counts_the_documents_acknowledged_once_whatever_the_op_id_retries() {
         [
             "documents_ingested",
             "ingest_docs_per_second",
+            "searches_per_second",
+            "searches_served",
             "uptime_seconds"
         ]
     );
     assert_eq!(stats["documents_ingested"], 11, "{stats}");
-    assert!(stats["uptime_seconds"].as_f64().unwrap() > 0.0, "{stats}");
-    let rates = stats["ingest_docs_per_second"].as_object().unwrap();
-    assert_eq!(rates.len(), 3, "{stats}");
-    for rate in ["current", "avg_5m", "avg_15m"] {
-        assert!(rates[rate].as_f64().unwrap() > 0.0, "{rate}: {stats}");
+    assert_eq!(stats["searches_served"], 1, "{stats}");
+    // Whole seconds: 0 while up under half a second.
+    assert!(stats["uptime_seconds"].as_u64().is_some(), "{stats}");
+    for block in ["ingest_docs_per_second", "searches_per_second"] {
+        let rates = stats[block].as_object().unwrap();
+        let mut names: Vec<_> = rates.keys().collect();
+        names.sort();
+        assert_eq!(names, ["avg_15m", "avg_5m", "current"], "{stats}");
+        // Up less than 10 s, every rate is the count over the uptime.
+        assert_eq!(rates["current"], rates["avg_15m"], "{block}: {stats}");
     }
-    // Up less than 10 s, every rate is the documents over the uptime.
-    assert_eq!(rates["current"], rates["avg_15m"]);
+    assert!(
+        stats["ingest_docs_per_second"]["current"].as_u64().unwrap() > 0,
+        "{stats}"
+    );
 
     let counted = metrics
         .lines()

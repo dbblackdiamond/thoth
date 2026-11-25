@@ -95,6 +95,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-23 | Across Shards a rescore scores the fused window of the whole Collection, the candidates one Shard would rescore over the same documents: each Shard's clause lists are asked at the window's size, merged and fused once by the coordinator, then each Shard rescores its part of that window through the view that ranked it (engine entry point `Searcher::search_rescore`), and the coordinator merges the MaxSim scores, which are absolute. Rescoring inside each Shard's own search was the other way: it needs no engine change, but each Shard would fuse its own window by rank alone (section 9.3 says why that is wrong), so the candidates and the cost would grow with the Shard count and the answer would depend on it. |
 | 2026-11-23 | The admin port serves `GET /stats` (thoth-ng-cn2x): the uptime, the documents ingested since the Server started and their rate over the last 10 s, 5 min and 15 min, as one JSON object (section 6.9). A document ingested is a Put acknowledged by `POST .../documents` or `PUT .../documents/{pk}`: an update counts again, a retry whose Op id appends nothing does not, and a retry that appends a Shard part that had not committed counts that part. A rate is the documents in its window over the window, or over the uptime while the Server has been up less than the window. Server-wide only; the count resets at a restart. |
 | 2026-11-23 | A search's vector clause may set `nprobe`, the IVF lists each Shard probes, 1 to `vector.max_nprobe` (512 by default), used as given (thoth-ng-iji2). Without it the engine probes `vector.nprobe` (128) at `top_k` up to 10 and twice as many per decade of `top_k` above, so 256 at 100 and 512 at 1,000: at 10M documents nprobe 128 lost recall at large `top_k` (recall@1000 0.909 against 0.940 exact), and the wider probe costs least where `top_k` is large. Both are capped at `vector.max_nprobe` (512, the `top_k`-1,000 width, so no search probes every list: a top_k-10 search took 5 ms at 128 and 25 ms at 1,024 lists, 281 ms p99 under 12 at once) and at a Shard's list count. |
+| 2026-11-25 | `GET /stats` also reports the searches answered since the Server started (`searches_served`) and their rates over the same three windows (`searches_per_second`). A search counts when the Coordinator returns its results: a refused (429, 400) or failed search does not, and each page of a paged search is one. |
 
 ## 3. What sits between the calls and the engine
 
@@ -546,16 +547,19 @@ Section 13.
 ```text
 GET /stats            (admin port)
 200 { "uptime_seconds": 2, "documents_ingested": 11,
-      "ingest_docs_per_second": { "current": 7, "avg_5m": 7, "avg_15m": 7 } }
+      "ingest_docs_per_second": { "current": 7, "avg_5m": 7, "avg_15m": 7 },
+      "searches_served": 3,
+      "searches_per_second": { "current": 2, "avg_5m": 2, "avg_15m": 2 } }
 503 { "starting": true }
 ```
 
 For a person or a script with `jq`, read-only and without a key like the rest of the port (`curl -s 127.0.0.1:8081/stats | jq .ingest_docs_per_second.current`). It answers 503 until the Coordinator is open.
 
-- Every field is a whole number: the uptime and the rates are rounded to the nearest second and document a second.
+- Every field is a whole number: the uptime and the rates are rounded to the nearest second, document a second and search a second.
 - `uptime_seconds` counts from the moment start opens the Coordinator (`Coordinator::open`), which `Server::serve` does right after the admin port starts serving, so it includes the recovery.
 - `documents_ingested` counts the Puts acknowledged by `POST .../documents` and `PUT .../documents/{pk}` since then, also exported as `thoth_api_documents_ingested_total` (section 13). A Put that updates a key counts again. A deleted document does not count. The count is taken where the coordinator gets each Batch's outcome from the engine, and only for a Batch this call appended (`Appended::deduped` false, section 4): a retry whose Op id is already committed, or that waited for the attempt in flight with the same Op id, counts nothing, and a retry that appends a Shard part that had not committed counts that part. A batch part is counted in its own task, so it counts even if the client has gone; a single put is counted in the request, so one whose client goes while it commits is not counted, and neither is its retry. Resets at a restart.
 - `ingest_docs_per_second`: `current` over the last 10 s, `avg_5m` and `avg_15m` over the last 300 s and 900 s. Each is the documents in its window over the window's length, or over the uptime while the Server has been up less than the window, so a fresh Server does not report a falsely low rate. The documents are kept per second since start in a ring of 901 buckets, one per second of the longest window and one more, updated on each count and summed on each read; the second the window starts in counts for the share of it inside the window. No background task.
+- `searches_served` counts the searches answered 200 since start (each page of a paged search is one), counted as the Coordinator returns the results. A search refused (429 at `max_searches_in_flight`, 400) or failed is not counted. `searches_per_second` has the same three windows, kept in a ring of its own. Resets at a restart.
 
 ## 7. Catalog
 
