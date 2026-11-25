@@ -1,0 +1,863 @@
+# thoth architecture
+
+A map of the thoth Server and engine as the code on `main` builds them: the components, what
+each one is responsible for, what it owns (threads, files, memory), how they connect, and how a
+request or a background job flows through them. It is a map, not a specification: the reasoning
+lives in the ADRs and design documents it links to, and the code is the source of truth. If this
+page and the code disagree, the code wins.
+
+Related pages: `Hybrid_Search_Engine_Storage_Document_Design_v0_3.md` (the storage design),
+`docs/api-layer-design.md` (the Server), `docs/adr/` (decisions 0001 to 0015),
+`docs/configuration.md` (every option), `docs/workload-sensitivities.md` (what bounds each
+workload), `docs/vector-search-primer.md` (IVF and PQ in plain terms) and `INVARIANTS.md` (the
+rules each subsystem keeps; grep it by section). Domain terms are used as `GLOSSARY.md` defines
+them.
+
+## 1. Overview
+
+thoth is a single-process hybrid search Server. A client stores JSON documents in a Collection
+and searches them with BM25 text, nearest-neighbour vectors (IVF lists of PQ codes, reranked
+against the raw vectors), filters, or a hybrid of text and vector fused by reciprocal rank
+fusion (RRF). Documents are durable once the Canonical log has synced them; everything a search
+reads (Segments, their indexes, the Visibility generation) is derived from the log in the
+background and published through a per-Shard manifest.
+
+### The crates
+
+| Crate | What it is | Depends on |
+|---|---|---|
+| `thoth-format` | On-disk formats: log records and frames, Packs, payloads, Projections, Rowsets, index files (postings, bitmaps, docvalues), IVF lists and Codebooks, PQ, tombstone runs, the field dictionary, format limits. Pure encode/decode; no I/O. | nothing in the workspace |
+| `thoth-engine` | The storage and search engine as a library: the Engine, Shards, the Canonical log, manifests, derived state, text, filter and vector search, visibility, memory and CPU pools. No network code. | `thoth-format` |
+| `thoth-server` | The `thoth-server` binary and its library: HTTP API and admin listeners, Coordinator, catalog, Shard hosts, document codec. | `thoth-engine`, `thoth-format` |
+| `thoth-bench` | Benchmark and gate harness (`thoth-bench`), not part of a running Server. It holds its own copy of the Shard wiring (`ShardRig`, `thoth-bench/src/soak.rs`) and the ANN prototypes of ADR-0011 (`thoth-bench/src/ann/`). | all three |
+
+The dependency direction is one way: `format <- engine <- server <- bench`.
+
+### The whole system
+
+```text
+  clients                              Prometheus, probes
+     |  HTTP/JSON, Bearer key               |  no key
+     v                                      v
++------------------+               +-------------------+
+| API listener     |               | admin listener    |
+| http.rs router   |               | admin.rs router   |
++--------+---------+               +---------+---------+
+         |                                   |  /readyz /stats /metrics
+         v                                   v
++--------------------------------------------------------------+
+| Coordinator (coordinator.rs)                                 |
+|   catalog snapshot (CatalogStore)   keys, budgets, stats     |
+|   hosts: Collection id -> CollectionHost                     |
+|            field dictionary + Codec + one ShardHost per Shard|
++------------------------------+-------------------------------+
+                               |  shard_ops.rs: append, get, search_clauses,
+                               |  rescore, fetch, submit_delete_job, ...
+                               v
++--------------------------------------------------------------+
+| ShardHost (host.rs), one per open Shard                      |
+|   Shard | Searcher | VectorIndex per vector field | Derived- |
+|   (log) | (text +  |                              | Worker   |
+|         |  filter) |                              |          |
++------------------------------+-------------------------------+
+                               |
+                               v
++--------------------------------------------------------------+
+| Engine (log/engine.rs), one per process                      |
+|   fjall Database: every Shard's ops / pk / vis keyspaces     |
+|   ingest budgets, caches, compaction and index-build pools,  |
+|   indexing and searching cores, rerank readers, trainer      |
++------------------------------+-------------------------------+
+                               |  Fs seam (fs/)
+                               v
+  data_dir/  catalog-*  directories/  collections/{id}/fields/
+             collections/{id}/shard-{n}/  (log, Packs, manifest, derived, indexes)
+```
+
+## 2. The Server
+
+`thoth-server/src/lib.rs` lists the modules: `admin`, `http`, `coordinator`, `codec`, `filter`,
+`shard_ops`, `stats`, `host`, `catalog`, `config`. The behaviour of every call is specified in
+`docs/api-layer-design.md`; `thoth-server/openapi.yaml` is the HTTP contract.
+
+### 2.1 Process, start and stop
+
+- **Binary.** `thoth-server <config.yaml>` (`thoth-server/src/main.rs`). It parses the YAML
+  (`config.rs`: an `engine:` section, the engine's `EngineConfig`, and a `server:` section,
+  `ServerConfig`), installs JSON line logs (`json_logs`) and the global metrics recorder
+  (`Telemetry`), and runs `Server` on a tokio multi-thread runtime.
+- **Start** (`Server::bind`, `Server::serve`): bind both listeners, so a bad address fails
+  first; serve the admin router at once; then, on a blocking thread, `Coordinator::open`: read
+  the key files, `Engine::open` at `data_dir/directories`, `CatalogStore::open`, and reconcile
+  every Collection. Only then does the API router serve. `/livez` passes from the first moment,
+  `/readyz` only once the Coordinator is open and every Shard is open.
+- **Stop.** On SIGTERM the Coordinator records `Stop::Terminated`; readiness fails, the API
+  listener stops accepting, requests in flight get up to `server.request_deadline`, then
+  `Coordinator::close` drops every host so each Shard's writer drains its queue. Exit 0.
+- **A failed Shard.** A shard op that meets a failed writer (`ApiError::ShardFailed`) records
+  `Stop::ShardFailed` (`Coordinator::failed`): the Server stops as on SIGTERM and exits non-zero,
+  so its supervisor restarts it and the engine's open path recovers the Shard. The Server never
+  reopens a Shard in place.
+- **A Shard that cannot open** at start does not stop the process: it is listed in
+  `Coordinator::not_open`, `/readyz` answers 503 naming it, and every API call answers 503
+  `shard_unavailable` (`Coordinator::serving`).
+
+### 2.2 Listeners and routers
+
+- **API port** (`server.api_bind`, `http.rs`, `router`): routes under
+  `/v1/tenants/{tenant}/collections/...` for Collections, documents (single and batch), Delete
+  jobs and search. A handler only parses, calls one Coordinator function and maps the result.
+  Middleware, outermost first: `in_request_span` (request id, `thoth_api_requests_total`,
+  `thoth_api_request_seconds`), `authorize`, `within_deadline` (504 past
+  `server.request_deadline`), `identity_encoding_only`. Document routes add a body limit and
+  `within_request_bytes` (section 2.6). `ApiError` maps to one status and code (`status`) and,
+  for 429 and some 503s, a `Retry-After` header (`retry_after`).
+- **Admin port** (`server.admin_bind`, `admin.rs`): `/livez`, `/readyz`, `/stats` (`ApiStats`,
+  `stats.rs`) and `/metrics` (the `Telemetry` snapshot as Prometheus text). Read-only, no key.
+
+### 2.3 Authentication
+
+Keys are read at start from `server.management_key_file` and `server.document_key_file`, one per
+line, and kept only as BLAKE3 hashes with their `KeyClass` (`read_keys`, `Coordinator.keys`).
+`Coordinator::authenticate` hashes the `Authorization: Bearer <key>` value and compares it with
+every configured hash.
+
+| Key class | Accepted on |
+|---|---|
+| `KeyClass::Management` | every call; required to create, alter or drop a Collection (`needs_management_key`) |
+| `KeyClass::Document` | every call except create, alter and drop |
+
+`Coordinator::may_act_for` is the Tenant resolver: in v1 every key acts for the one Tenant of
+`server.tenant`; any other Tenant name is not found.
+
+### 2.4 The Coordinator
+
+`thoth-server/src/coordinator.rs` and `coordinator/` (`alter.rs`, `delete_jobs.rs`,
+`dropping.rs`, `search.rs`). The part of a request's handling that is not local to one Shard:
+look up the Collection, encode, route, fan out, merge. Each call is a plain async function over
+plain structs; it never touches a `Shard` directly, only through `shard_ops.rs`.
+
+What `Coordinator` owns:
+
+| Field | What |
+|---|---|
+| `engine: Engine` | the process's one Engine |
+| `catalog: CatalogStore` | the catalog and its in-memory snapshot |
+| `hosts: Mutex<HashMap<Uuid, Arc<CollectionHost>>>` | the hosted Collections |
+| `not_open: Mutex<Vec<NotOpen>>` | Shards that are not open, and why (readiness) |
+| `changes: Mutex<()>` | held across a catalog change and its reconcile: changes are serial |
+| `keys` | key hashes and classes |
+| `stop: watch::Sender<Option<Stop>>` | why the Server stops, once it does |
+| `searches: Semaphore` | the searches-in-flight cap |
+| `stats: Arc<ApiStats>` | uptime, documents ingested, searches answered |
+
+Routing: `Collection::shard_of` hashes `BLAKE3(collection_id ‖ pk)`, reads the first 8 bytes
+big-endian and finds the Shard whose `ShardRange` holds it (`catalog.rs`, `shard_ranges`: `n`
+equal contiguous ranges).
+
+### 2.5 The catalog
+
+`thoth-server/src/catalog.rs`. The versioned record of which Collections exist: `Catalog`
+(`version`, `collections`), each `Collection` with its Tenant, name, UUIDv7 id,
+`CollectionState` (`Active` or `Dropping`), `ShardRange`s, declared fields (`FieldDecl`: text
+analyzer, filter, vector or multi-vector), dropped field names and the version that last
+changed it.
+
+- **On disk:** `data_dir/catalog-{version:06}`, each a complete version (JSON behind a CRC
+  line), written to `.tmp`, synced, renamed, directory synced, through the engine's `Fs`. The
+  newest readable version is the catalog; the previous one is kept.
+- **In memory:** `CatalogStore::snapshot` returns an `Arc<Catalog>`; `CatalogStore::commit`
+  makes the next version durable, then swaps the snapshot. A failed write fails every later
+  change until restart.
+- **Reconcile** (`Coordinator::reconcile`, idempotent, run for every Collection at start and
+  after every change): for an active Collection, open its field dictionary
+  (`FieldDictionaryStore`, `data_dir/collections/{id}/fields/`), resolve the declared names to
+  field ids, open each Shard through `ShardHost::open` and bring its Schema into line
+  (`host::align`). A hosted Collection after an alter is realigned (`realign`) and gets a new
+  `CollectionHost` with the new codec over the same Shards. A `Dropping` Collection runs the
+  drop task (`finish_drop`: close its Shards, `Engine::remove_shard_keyspaces`, delete
+  `collections/{id}/`, commit a version without it), resuming wherever it stopped.
+
+### 2.6 Shard hosts, the codec and shard ops
+
+- **`ShardHost`** (`host.rs`): one open Shard with what serving needs around it: the `Shard`,
+  a `Searcher` (text and filter definitions), one `VectorIndex` per vector field, and a
+  `DerivedWorker` running a `Deriver` fed with all their builders. Opening registers the
+  declared definitions the Schema lacks (`align`). The worker is declared first, so it is
+  dropped before the Shard. The `thoth_api_shard_open` gauge says whether it serves.
+- **`CollectionHost`**: the Collection's `FieldDictionaryStore`, its `Codec` and its
+  `ShardHost`s, in Shard order. An alter replaces the whole `CollectionHost` value.
+- **`Codec`** (`codec.rs`): a JSON document on the wire to the engine's `Put` (a CBOR map keyed
+  by field id, ADR-0002, with vectors as inline vectors), and a `Revision` back to JSON. Every
+  name must be declared; values must fit their field.
+- **`FilterIn`** (`filter.rs`): the JSON filter grammar to the engine's `Filter`.
+- **`shard_ops.rs`**: one function per Shard-local operation (`append`, `get`,
+  `search_clauses`, `search_random`, `rescore`, `fetch`, `submit_delete_job`,
+  `delete_job_state`, `delete_jobs`). This is the seam a cluster would turn into RPCs.
+
+### 2.7 Limits and budgets
+
+Every refusal here is immediate and appends nothing. Options are in `docs/configuration.md`,
+section 16.
+
+| Guard | Where | Answer |
+|---|---|---|
+| Body size per route (`max_document_bytes`, `max_batch_bytes`; 2 MiB elsewhere) | `http.rs`, `DefaultBodyLimit` | 413 `too_large` |
+| Request memory budget (`request_bytes`), a semaphore of bytes held from before the body is read until the answer | `within_request_bytes` | 429 `overloaded` |
+| Searches in flight (`max_searches_in_flight`, default 4 x searching cores) | `Coordinator::search`, `searches.try_acquire` | 429 `overloaded` |
+| Pending Delete jobs per Collection (`max_pending_delete_jobs`) | `submit_delete_job` | 429 `overloaded` |
+| Ingest wait (`ingest_wait`): a write held by the Ingest throttle, the ingest bytes budget or the group-commit backlog for that long | `Shard::append_batch_within` | 429 `backpressure`, `Retry-After` from the throttle |
+| Request deadline (`request_deadline`) | `within_deadline` | 504 `deadline` |
+| A definition some Shard is still building | engine `SearchError::IndexNotReady` | 503 `index_not_ready` |
+
+The request memory budget sits beside the engine's budget, not inside it (section 3.14).
+
+### 2.8 Stats and metrics
+
+- `ApiStats` (`stats.rs`) counts documents acknowledged (not deduplicated retries) and searches
+  answered, with rates over 10 s, 5 min and 15 min, for `GET /stats`.
+- Every `thoth_*` series, the engine's and the Server's (`thoth_api_*`, `thoth_catalog_version`,
+  `thoth_collections_dropping`), goes through the `metrics` facade into the one global
+  `Telemetry` recorder, rendered by `MetricsSnapshot::prometheus()` (section 3.17).
+
+## 3. The engine
+
+`thoth-engine/src/lib.rs` exposes `clock`, `config`, `cores`, `derived`, `fields`, `fs`,
+`hybrid`, `log`, `manifest`, `schema`, `search`, `telemetry`, `vector` and `visibility`, plus
+the crate-private `readers`. Every tuning value comes from `EngineConfig` (`config.rs`), never
+from a literal.
+
+### 3.1 Engine and Shard
+
+An **Engine** (`log/engine.rs`) hosts many Shards of any Collections and owns what they share. A
+**Shard** (`log/mod.rs`) is one Shard's Canonical log and the state around it. The Server opens
+one Engine and opens every Shard through it (`Engine::open_shard`). `Shard::open` also exists
+for a Shard with an Engine of its own (tests and the bench); its fjall Database then lives at
+`shard/derived/directories/`.
+
+What the Engine owns (`EngineInner`):
+
+| Member | What | Sized by |
+|---|---|---|
+| `db: fjall::Database` | one Database for every Shard's Operation (`ops`), PK (`pk`) and visibility (`vis`) keyspaces, plus a `dropped` keyspace of removed identities (ADR-0004) | `memory.op_cache_bytes`, `log.op_directory_worker_threads` |
+| `ingest`, `backlog: Budget` | the ingest bytes budget and the group-commit backlog every writer reserves from | `memory.ingest_bytes`, `log.group_commit_max_backlog_batches` |
+| `caches: Arc<Caches>` | block, `.dir`, frame-table, Projection, lexicon, filter, Codebook, resident-lists and exclusion caches (`log/read.rs`) | one `memory.*` pool each |
+| `compaction: CompactionPool` | seals' and compactions' buffers | `memory.compaction_bytes` |
+| `index_build: IndexBuildPool` | what every derived worker and the trainer reserve from | `memory.index_build_worker_bytes` x `index_build_workers` |
+| `indexing`, `searching: Cores` | counted cores for builds and for searches | `cpu.max_indexing_cores`, `cpu.max_searching_cores` |
+| `readers: Readers` | the rerank reader threads | `cpu.rerank_readers` |
+| `trainer: Trainer` | the Codebook trainer and its groups (ADR-0015) | `vector.trainer_interval` |
+| `backlogged: Backlogged` | the derive rates the Ingest throttles share (ADR-0007) | |
+| memtable tracking (`memtables`, `ops_memtables`, `rotating`) | keeps every Shard's memtables within `memory.memtable_bytes` and the op cache; the frozen-memtable valve (`wait_for_room`) | `pk_directory.memtable_queue_depth` |
+
+What a Shard owns (`Shared`, plus the threads in `Shard`): its directory (`Paths`), the read
+`View` (a manifest `Pin`, the sealing log if any, the active log handle), the committed Seq and
+length, the active log's sparse frame index (`ActiveIndex`), its `OpDirectory`, `PkDirectory`
+and `vis` keyspace handles, its `Throttle`, its `ManifestStore`, a cache tag that prefixes its
+keys in the Engine's caches, and the threads `thoth-log-{n}`, `thoth-seal-{n}`,
+`thoth-compaction-{n}` and `thoth-visibility-{n}` (section 5). Dropping a `Shard` stops its
+writer after the queued Batches and joins its threads.
+
+`ShardIdentity` (`tenant_id`, `collection_id`, `shard_id`) is carried in every file header and
+names the Shard's keyspaces (`{directory}.{tenant}.{collection:x}.{shard}`). An identity can be
+open once per Engine.
+
+### 3.2 The Canonical log and group commit
+
+`thoth-engine/src/log/mod.rs`, `writer.rs`, `active.rs`, `frames.rs`, `prefix_crc.rs`;
+`thoth-format/src/record.rs`. INVARIANTS: "Canonical log".
+
+- **Responsibility.** The only synchronous durable write of ingest. A Batch is `BatchStart`,
+  its mutations (`Put`, `DeleteById`, or the engine's own `DeleteByFilter`, `DeleteDocKeys`,
+  `DeleteJobDone`), and `BatchCommit`, each a CRC-framed record with a Seq. Only whole Batches
+  inside the synced prefix count (the Committed prefix).
+- **Writer.** One `Writer` thread per Shard (`thoth-log-{shard_id}`) is the single serialized
+  appender. Each wake it takes every queued Batch as one group: append them all to
+  `docs/active.log`, `sync_data` once, record outcomes in the Operation directory and PK
+  writes in one fjall batch, then acknowledge each with an `Ack` (`first_seq`, `last_seq`).
+  Between groups (`maintain`, at least every `log.maintenance_interval`) it rotates the log for
+  sealing, sweeps expired Op ids, runs manifest GC every `manifest.gc_interval`, and flushes the
+  directory memtables of a quiet Shard. Any filesystem or directory error is fatal to the
+  writer: every waiting and later Batch fails until the Shard is reopened.
+- **Admission.** `Shard::append_batch` / `append_batch_within` validate and encode the Batch on
+  the caller (`prepare`), then wait on the Ingest throttle (section 3.13), the ingest bytes
+  budget and the group-commit backlog, in that order, before handing it to the writer.
+- **Recovery** on open (`Shard::open_in`): repair the `docs/` directory, scan the active log's
+  committed prefix and cut an incomplete trailing Batch, reconcile with the Packs on disk and
+  the manifest, re-seal a leftover `sealing.log`, and catch the Operation directory up from the
+  log (`ops::catch_up`).
+- **Files:** `docs/active.log` (with `active.log.next` while rotating, and `sealing.log` while
+  a rotated log waits for its seal).
+
+### 3.3 Sealing and Packs
+
+`log/sealer.rs`, `log/pack.rs`, `log/active.rs` (`rotate`); `thoth-format/src/pack.rs`.
+ADR-0008.
+
+- **Rotation.** When the active log reaches `log.seal_size_bytes` or `log.seal_age`, the writer
+  renames `active.log` to `sealing.log`, installs a fresh `active.log`, and hands a `SealJob` to
+  its seal thread (`thoth-seal-{shard_id}`). The writer keeps committing meanwhile; a log full
+  again while a seal runs waits for it (backpressure).
+- **Seal in place.** `sealer::run` appends a footer to the rotated log, writes its sparse block
+  directory `.dir`, renames the log to `docs/segments/doc-{pack_id:06}.pack`, publishes the Pack
+  in the manifest, and moves readers' `View` off the sealing log. No record is rewritten: a
+  sealed Pack keeps the log's frame layout.
+- **Packs** are immutable and cover disjoint Seq ranges. Canonical compaction (section 3.6)
+  writes "blocked" Packs (compressed blocks, `pack.block_codec`) instead.
+- **Point reads** (`log/read.rs`): the manifest's Seq ranges pick the Pack, its `.dir` picks a
+  block, and one block (or, for `get` and rerank, one frame through the frame table) is read,
+  verified and decompressed through the block cache. A DocKey in the active or sealing log is
+  found through its `ActiveIndex`.
+
+### 3.4 The PK directory, the Operation directory and Op ids
+
+`log/pk.rs`, `log/ops.rs`, `log/engine.rs`. ADR-0004. INVARIANTS: "PK directory and point
+reads".
+
+- **PK directory** (`PkDirectory`, keyspace `pk.*`): Primary key to the DocKey of its Current
+  revision; a `DeleteById` removes the key. The writer applies a group's entries before it
+  acknowledges, so an acknowledged write is visible to `get` at once: fjall's memtable is the
+  Committed tail. `pk_directory_seq` is the Seq covered by flushed tables. It also holds a
+  Delete job's resolved keys until its `DeleteJobDone`.
+- **Operation directory** (`OpDirectory`, keyspace `ops.*`): Op id to payload hash, outcome
+  and commit time, kept for `log.op_id_retention`. A retry with the same Op id and content
+  returns the recorded outcome; other content is `OpIdConflict`. The writer sweeps expired
+  entries every `log.op_id_sweep_interval`. Engine Batches use Op ids under
+  `RESERVED_OP_ID_PREFIX`.
+- Both are derived state: rebuilt from the log past their applied Seq on open. The Database is
+  opened with `manual_journal_persist`: the log, not fjall's journal, is the authority.
+- **Memory.** The Engine keeps the active memtables within `memory.memtable_bytes` (PK and
+  visibility) and half of `memory.op_cache_bytes` (Operation) by rotating the largest
+  (`note_batch`), and stalls every fjall batch while too many frozen PK memtables queue
+  (`wait_for_room`, the write stall).
+
+### 3.5 The manifest, pins and GC
+
+`thoth-engine/src/manifest.rs`. INVARIANTS: "Manifests, pins and GC".
+
+- **Responsibility.** The immutable per-Shard composition that readers pin: Packs
+  (`packs`, `active_pack_id`), directory roots, `derived_checkpoints` (`committed_seq`,
+  `pk_directory_seq`, `projection_seq`, `index_seq`, `visibility_seq`), Projection chunks,
+  Rowsets, Segments with their per-definition index files, Codebooks, the `VisibilityState`
+  (the Visibility generation and Delete jobs), the `Schema`, and retention pins.
+- **Publication.** `ManifestStore::publish` is the single serialized publisher: it applies a
+  `ManifestDelta` to the latest manifest (rebase), writes and syncs `MANIFEST-{id:06}`, then
+  stages `CURRENT.tmp` and renames it over `CURRENT`, syncing the directory at each step. Every
+  worker (seal, compaction, derived worker, visibility worker, trainer, schema change) publishes
+  through it, so none overwrites another's update.
+- **Pins.** `Shard::pin` returns a `Pin`: a counted hold on one manifest and every file it
+  names. `Staged` guards keep written-but-unpublished files out of GC's reach.
+- **GC** (`ManifestStore::gc`, through `Shared::gc`): deletes Packs, manifests and derived files
+  that no root reaches. Roots are the committed manifest and its predecessor, pinned manifests
+  and staged files. It runs on open and on the writer's tick every `manifest.gc_interval`, and
+  frees resident lists and index file handles of files no longer named.
+
+### 3.6 Canonical compaction
+
+`log/compaction.rs`. ADR-0005. INVARIANTS: "Canonical compaction".
+
+- **Responsibility.** Rewrite seq-adjacent Packs without their Dead revisions, every DocKey
+  unchanged, so no derived file is invalidated. It keeps what replay still needs: DeleteByIds
+  unless the merge includes the Shard's oldest Pack, Delete job records always, Puts above the
+  drop floor (a pending Delete job's cut, the Segments' coverage). Inputs must lie at or below
+  the compaction horizon: the PK directory's durable Seq and the visibility worker's.
+- **Projection chunks** compact on the same thread (`Compactor::compact_projections`).
+- **Thread and trigger.** `thoth-compaction-{shard_id}`, every `compaction.interval` (0
+  disables it): a Pack past `compaction.dead_fraction_trigger` dead (estimated by sampling),
+  or `compaction.small_pack_count_trigger` small seq-adjacent Packs. Output Pack ids are
+  requested from the writer. Buffers come from the `compaction` pool.
+- **Files:** new `docs/segments/doc-{id}.pack` and `.dir`; inputs go at GC.
+
+### 3.7 The derived worker: Projections, Rowsets, Segments
+
+`thoth-engine/src/derived/` (`mod.rs`, `index.rs`, `files.rs`, `warm.rs`). INVARIANTS:
+"Projections and the field dictionary", "Rowsets and Segments".
+
+- **Responsibility.** Build everything a search reads from sealed Packs, never from the active
+  log. A `Deriver` does one `Step` at a time: build the next sealed range (Projection chunks of
+  every field, a Rowset, and a Segment, running every `SegmentIndexBuilder` over it), merge
+  Segments size-tiered (`segments.merge_fan_in`, `segments.max_segments_per_shard`), rebuild
+  one stale definition on one Segment (a backfill, or IVF lists after a Codebook change), drop
+  retired definitions' files, or report `Idle` or `BackedOff`.
+- **Shared-rowset rule.** Every definition on a Segment uses that Segment's Rowset ordinals;
+  builders run in lockstep (`derived/index.rs`). A merge asks each definition to merge its
+  inputs' files and rebuilds from the Packs only those that cannot.
+- **Publication.** Files are staged (`.tmp`), synced and renamed (`derived/files.rs`), then
+  published in one `ManifestDelta`. A merged Segment's files are read into the page cache
+  before its publish (`derived/warm.rs`).
+- **Threads.** `DerivedWorker` runs the Deriver on a `thoth-derived` thread: steps back to back
+  while there is work, polls every `projection.poll_interval` when idle, waits
+  `projection.backoff_interval` after a backoff or failure. Merges and refreshes run on extra
+  `thoth-derived` threads beside the steps, and builds fan out per definition. Each step
+  reserves a worker's share of the Engine's index-build pool and takes indexing cores.
+- **Files:** `derived/projections/f{field:05}-{first}-{last}[-g{gen}].col`,
+  `derived/rowsets/rowset-{id:06}.map`, `indexes/d{definition}-s{segment:06}-{name}` (and
+  `-b{n}` for a backfill).
+
+### 3.8 The Schema and the field dictionary
+
+`thoth-engine/src/schema.rs`, `fields.rs`.
+
+- **Schema** (in the manifest): a Shard's active fields and Index definitions. A definition's
+  state follows from the manifest: `Registered`, `Backfilling`, `Active` (every Segment carries
+  it), `Retired`. A replacement on the same field and kind serves only once Active; a dropped
+  definition leaves only its id, as a tombstone. Changes go through `Shard::change_schema`
+  (`SchemaChange`), which the Server's `align` drives. The Schema is per Shard; a
+  Collection-wide activation epoch is a noted `shortcut:`.
+- **Field dictionary** (`FieldDictionaryStore`): the Collection's append-only map from field
+  name to `u16` id (ADR-0002), as `fields-{version:06}.dict` files. Ids never renumber.
+
+### 3.9 Text and filter indexes, and the Searcher
+
+`thoth-engine/src/search/` (`mod.rs`, `build.rs`, `exec.rs`, `read.rs`, `analyzer.rs`,
+`codec.rs`); `thoth-format/src/index.rs`, `postings.rs`, `docvalues.rs`. ADR-0003, ADR-0014.
+INVARIANTS: "BM25, filters and search".
+
+- **Index definitions.** A text definition (BM25 postings in impact tiers with block-max skip
+  entries and a paged lexicon, analyzed by the `Analyzer`: UAX #29 words, lowercase, stop
+  words, stemmer) and a filter definition (Roaring equality bitmaps for text and bool values,
+  sorted numeric docvalues for ranges). Both build per Segment through `SegmentIndexBuilder`,
+  within the build's memory, spilling sorted runs to one `.tmp` file (`build.rs`).
+- **Searcher.** One per Shard. `Searcher::search_clauses` runs a `Query` over the Segments one
+  `SearchView` pins: filters become per-Segment ordinal bitmaps, the text clause is scored by
+  MaxScore over impact tiers, multi-field BM25 with per-field boosts. Liveness is checked as a
+  document would enter the top k. Results carry `Freshness` (`indexed_seq`, `committed_seq`,
+  `visibility_seq`). A field whose definition is still backfilling is `IndexNotReady`.
+- **SearchView** (`log/view.rs`): one manifest pin plus a fjall snapshot of the PK directory.
+  Every clause of one search goes through the same view. The default view excludes what the
+  pinned Visibility generation excludes; `Shard::search_view_latest` also checks the PK
+  snapshot, and the Server does not use it.
+- **Reads** go through the Engine's lexicon and filter caches; postings, bitmaps and docvalue
+  blocks by positioned reads, every piece CRC-verified (`read.rs`).
+
+### 3.10 The vector index
+
+`thoth-engine/src/vector/` (`mod.rs`, `build.rs`, `search.rs`, `kmeans.rs`, `trainer.rs`);
+`thoth-format/src/ivf.rs`, `coarse.rs`, `pq.rs`. ADR-0009 to ADR-0012, ADR-0015. Background:
+`docs/vector-search-primer.md`.
+
+- **`VectorIndex`**: one per vector definition and Shard. As a `SegmentIndexBuilder` it writes
+  each Segment's IVF lists of `(ordinal, PQ code)` against the manifest's Codebook
+  (`build.rs`); a merge concatenates its inputs' lists.
+- **Codebook**: coarse centroids plus 16 PQ centroids per subspace (4-bit codes), and drift
+  baselines, written as `indexes/cb-d{definition:06}-v{version:06}.cbk` and listed in the
+  manifest. Lists name the version they were built with; a Segment whose lists name an older
+  version is stale and the derived worker rebuilds it. From 1,024 lists a vector is assigned
+  through centroid groups (ADR-0010, `Coarse::assign`).
+- **Trainer** (`Trainer`, `Group`, `trainer.rs`): one Engine thread, `thoth-trainer`, started
+  by the first vector definition opened. Every `vector.trainer_interval` it maintains each
+  group (one per Collection and definition across the Engine's Shards): install the newest
+  version any Shard holds in those behind it, then train (k-means, `kmeans.rs`, from a sample
+  across the Shards, within the index-build pool) when none is installed, one was lost, the
+  list-count schedule wants more lists, or drift passed `vector.drift_retrain_ratio`.
+- **Search** (`search.rs`): probe the `vector.nprobe` nearest lists per Segment (more for larger
+  k), score PQ codes with one ADC table per query (`Lut`), keep `k x rerank_factor`
+  candidates, drop non-current revisions as they would enter a heap, then rerank against the
+  raw vectors read from their Packs (ADR-0009: there is no raw-vector Projection). Probing and
+  reranking fan out over the rerank readers. A Segment without lists is scanned exactly.
+  Under a filter, at most `vector.exact_filter_max_docs` matches are compared exactly;
+  otherwise the filter is pushed into probing, widening while short of k.
+- **Resident lists** (`ResidentLists`): a Segment's whole lists file, verified once and kept in
+  `memory.ann_resident_bytes` if it fits the free room (never evicted for). A short-lived
+  `resident-lists` thread loads one file at a time per Engine; a merge loads its output before
+  publishing. Files not held are probed list by list from disk (ADR-0011).
+- **Multi-vector** definitions (token vectors, ADR-0013) have no Segment files: a MaxSim
+  `Rescore` reads their rows from the Packs after fusion.
+
+### 3.11 Hybrid fusion and rescore
+
+`thoth-engine/src/hybrid.rs`; `search/exec.rs`; `thoth-server/src/coordinator/search.rs`.
+INVARIANTS: "Hybrid fusion".
+
+- `hybrid::rrf` fuses ranked DocKey lists: each key scores the sum of `1 / (search.rrf_k +
+  rank)` over the lists holding it. Every list must come through one `SearchView` per Shard.
+- Inside one Shard, `Searcher::search` runs a hybrid query's two clauses at once (this thread
+  and a free rerank reader, under one search turn) and fuses them. The Server instead calls
+  `search_clauses` on every Shard and fuses once in the Coordinator (`rank`), because RRF
+  scores of different Shards do not compare (section 4.3).
+- A rescore (`Rescore::MaxSim`) runs after fusion over the fused window, per Shard through the
+  same view (`Searcher::search_rescore`).
+
+### 3.12 Visibility: deletes, upserts and Delete jobs
+
+`thoth-engine/src/visibility/` (`mod.rs`, `runs.rs`); `thoth-format/src/tombstones.rs`.
+ADR-0006. INVARIANTS: "Visibility generations and Delete jobs".
+
+- **Responsibility.** Publish the Visibility generation: which DocKeys a search excludes. A
+  `VisibilityWorker` consumes the committed log past `visibility_seq`. Every Put or DeleteById
+  kills the key's previous Revision; the worker knows it from its own lagging copy of the PK
+  directory, the `vis.*` keyspace. A Revision killed by a DeleteById, or by a Put the Segments
+  already cover, joins `direct`; one killed by a Put not yet indexed joins a deferred run that
+  counts once the Segments cover the Put, so a key never drops out of search while its new
+  Revision is unindexed.
+- **Delete jobs.** `visibility::submit_delete_job_within` appends a `DeleteByFilter` command
+  (an engine Batch). The worker resolves it at its Snapshot cut: filter indexes for the
+  Segments that cover it, Put payloads above them; it appends `DeleteDocKeys` chunks, then
+  `DeleteJobDone`, which moves the job's runs into `jobs` in one generation. Job state lives in
+  `VisibilityState` (`pending_jobs`, `finished_jobs`, `aborted_jobs`).
+- Runs of a set consolidate at `visibility.consolidate_at_runs`.
+- **Thread and trigger.** `thoth-visibility-{shard_id}`: steps back to back while there is
+  work, polls every `visibility.interval` (0 disables it), and waits `visibility.apply_interval`
+  after catching up. Compaction and Delete jobs wait for it.
+- **Files:** `visibility/run-{id:06}.tsr` (sorted put_seqs, block-compressed). Readers load
+  runs into the Engine's exclusion cache (charged to `memory.query_bytes`).
+
+### 3.13 The Ingest throttle
+
+`thoth-engine/src/log/throttle.rs`. ADR-0007.
+
+- **Responsibility.** Bound the Indexing lag (now minus the commit time of the oldest committed
+  Seq the Segments do not cover, visibility has not applied, or a Delete job has not completed)
+  by slowing client appends. Above `search.freshness_target`, or near it with a backlog too
+  large to clear in time, a Shard's client appends are rate limited to a fraction of the
+  Engine's measured derive rate (`Backlogged`), ramping back up once the lag falls below
+  `search.freshness_resume`.
+- `Shared::report_visibility` moves it on every commit and writer tick. Engine Batches (Delete
+  job records) are never throttled.
+
+### 3.14 Memory pools and the budget
+
+`thoth-engine/src/config.rs` (`MemoryConfig`, `Pool`), `telemetry.rs`. INVARIANTS:
+"Configuration and memory". Options: `docs/configuration.md`, section 15.
+
+Fifteen pools (`Pool::ALL`), all Engine-wide. Configuration validation refuses a configuration
+whose pools sum past `memory.engine_budget_bytes`. Each reports `thoth_pool_bytes{pool}` and
+`thoth_pool_budget_bytes{pool}`.
+
+| Pool | Charged by |
+|---|---|
+| `ingest` | Batches between admission and acknowledgement (`EngineInner.ingest`) |
+| `memtable`, `op_cache` | PK and visibility memtables; Operation memtables and fjall's block cache |
+| `block_cache`, `block_dir_cache`, `frame_table_cache` | Pack blocks, `.dir` directories, frame tables (`Caches`) |
+| `projection_cache`, `lexicon_cache`, `filter_cache` | Projection indexes, lexicon pages and index directories, numeric filter results |
+| `ann_cache`, `ann_resident` | Codebooks; resident IVF lists |
+| `index_build` | derived worker steps and Codebook training (`IndexBuildPool`) |
+| `query` | a search's working memory and the exclusion runs (`Lru::hold`) |
+| `compaction` | seal and compaction buffers (`CompactionPool`) |
+| `delete_worker` | configured and counted in the sum; no code charges it (section 7) |
+
+The Server's request memory budget (`server.request_bytes`) is outside these pools. On Linux
+with glibc a `thoth-trim` thread calls `malloc_trim` every 10 s and pins glibc's mmap and trim
+thresholds (`start_malloc_trimmer`).
+
+### 3.15 CPU pools
+
+`thoth-engine/src/cores.rs`, `readers.rs`. Options: `docs/configuration.md`, section 9.
+
+| Pool | Type | Default size | Used by |
+|---|---|---|---|
+| Indexing cores | `Cores` (counted, no threads) | 50% of `cpu.cores` | each Deriver step and the build threads it starts |
+| Searching cores | `Cores`; a search holds one `Turn` per Shard it searches | 30% of `cpu.cores` | `Searcher` runs (`SearchView::turn`); excess searches wait |
+| Rerank readers | `Readers`, threads `thoth-rerank-{i}` | 70% of `cpu.cores` | vector rerank reads, list scoring, text clause shares, the second clause of a hybrid search (`Readers::map`) |
+
+`cpu.cores` of 0 is `std::thread::available_parallelism`. `cpu.background_nice` lowers the
+derived, compaction and trainer threads on Linux.
+
+### 3.16 The Fs seam
+
+`thoth-engine/src/fs/` (`mod.rs`, `real.rs`, `fault.rs`). INVARIANTS: "Filesystem".
+
+Engine code reaches the disk only through the `Fs` and `FsFile` traits: create, open, append,
+positioned read, rename, remove, list, sync, `will_need` (a `posix_fadvise` hint on Linux).
+`RealFs` is the production implementation; `FaultFs` fails, tears or crashes any operation, and
+named `crash_point`s let tests stop a protocol between any two steps. The Server's catalog,
+field dictionaries and drop task use the same seam; its config and key files are read with
+`std::fs`, and fjall does its own I/O under `directories/`.
+
+### 3.17 Telemetry
+
+`thoth-engine/src/telemetry.rs`. Metrics go through the `metrics` facade and traces through
+`tracing`. `Telemetry` is the recorder: the Server and bench install it globally, tests scope
+it. `MetricsSnapshot` reads it, and `MetricsSnapshot::prometheus()` renders the exposition
+format for `GET /metrics`. Shard gauges carry a `shard` label (`ShardIdentity::label`);
+Engine-wide gauges, counters and histograms do not.
+
+### 3.18 thoth-format
+
+Every layout is little-endian, fixed-width, CRC-checked, and pinned by byte-exact fixtures in
+`thoth-format/tests/golden/`. Decoders read through a bounds-checked cursor (`codec.rs`) and
+enforce `limits.rs` on untrusted bytes.
+
+| Module | Format |
+|---|---|
+| `record.rs`, `scan.rs` | log records and frames; classifying a log's end for recovery |
+| `pack.rs`, `header.rs` | Packs, block headers, seal footer, `.dir`; the common `FileHeader` |
+| `payload.rs`, `fields.rs`, `doc_key.rs` | CBOR payloads keyed by field id; the field dictionary; `DocKey` (12 B) |
+| `projection.rs`, `positioned.rs` | Projection chunks and their positioned row reads |
+| `rowset.rs` | Rowset maps (ordinal to DocKey) |
+| `index.rs`, `postings.rs`, `docvalues.rs` | text, equality and numeric index files |
+| `ivf.rs`, `coarse.rs`, `pq.rs` | Codebooks and IVF lists; coarse assignment; PQ codes and ADC tables |
+| `tombstones.rs` | visibility runs |
+
+## 4. Flows
+
+### 4.1 The write path
+
+A batch request, `POST .../documents`:
+
+```text
+client
+  | POST /v1/tenants/t/collections/c/documents  {"documents": [...]}
+  v
+http.rs: span, authorize, deadline, body limit, request_bytes budget
+  v
+Coordinator::put_documents
+  | catalog snapshot -> Collection -> CollectionHost
+  | Codec::batch: JSON -> Puts (field ids, CBOR, inline vectors); refuse early
+  | split by Collection::shard_of; one part per Shard, same Op id
+  | tokio::spawn one shard_ops::append per part
+  v
+Shard::append_batch_within (per Shard, bounded by server.ingest_wait)
+  | prepare: encode frames, payload hash, validate
+  | wait: Ingest throttle -> ingest bytes budget -> group-commit backlog
+  |       (still waiting at ingest_wait: 429 backpressure, nothing appended)
+  v
+writer thread thoth-log-{n}: one group
+  | append frames to docs/active.log
+  | sync_data once
+  | one fjall batch: Operation directory outcomes + PK directory entries
+  | release budgets, Ack {first_seq, last_seq}
+  v
+Coordinator: one outcome per Shard part -> 200, or an error with "shards"
+```
+
+What follows, in the background:
+
+1. **Sealing.** At `log.seal_size_bytes` or `log.seal_age` the writer rotates the log and
+   `thoth-seal-{n}` seals it into `docs/segments/doc-{id}.pack` and publishes it. Until then a
+   `get` reads the Put from the active or sealing log.
+2. **Indexing.** `thoth-derived` sees the newly sealed range on its next poll, builds its
+   Projection chunks, Rowset and Segment (text, filter, IVF lists), and publishes them. From
+   that manifest on, searches find the Put: `Freshness.indexed_seq` covers it.
+3. **Visibility.** `thoth-visibility-{n}` consumes the Batch. If the Put superseded a Revision,
+   the old one is excluded once the Segments cover the new one.
+4. **Throttle.** `report_visibility` feeds the Indexing lag to the Ingest throttle.
+
+A single put, `PUT .../documents/{pk}`, or delete, `DELETE .../documents/{pk}`, is the same with
+one mutation on one Shard (`Coordinator::write`).
+
+### 4.2 The read path: get
+
+`GET .../documents/{pk}`: `Coordinator::get_document` routes to the owning Shard and, under
+`spawn_blocking`, calls `Shard::get`: the PK directory (memtable, then tables) gives the DocKey
+of the Current revision; the manifest's Seq ranges pick the Pack (or the sealing or active log);
+the `.dir` picks the block; the block, or only the Put's frame where the block is not cached
+and has a frame table, is read and verified through the block cache. The `Codec` turns the
+`Revision` back into JSON. A get reflects every acknowledged write.
+
+### 4.3 The read path: search
+
+`POST .../search`, a hybrid query over a Collection of several Shards:
+
+```text
+Coordinator::search
+  | check top_k, nprobe, token; build Clauses (field ids, Filter, Rescore)
+  | searches.try_acquire()            (none free: 429 overloaded)
+  |
+  | 1. per Shard, at once, spawn_blocking: shard_ops::search_clauses
+  |      Shard::search_view()  = manifest Pin + PK snapshot + exclusions
+  |      Searcher::search_clauses(view, query)
+  |        take a search turn (cpu.max_searching_cores)
+  |        filter  -> per-Segment ordinal bitmaps
+  |        text    -> MaxScore over impact tiers  -+ at once: this thread
+  |        vector  -> probe lists, PQ ADC, rerank -+ and a rerank reader
+  |                   from Packs (rerank readers)
+  |      -> ClauseLists {text: (DocKey, bm25), vector: (DocKey, dist), freshness}
+  |
+  | 2. merge each clause across Shards by native score, cut at the window
+  | 3. text only: bm25 list; with a vector clause: hybrid::rrf once
+  |    (optional) rescore: Searcher::search_rescore per Shard, through its view
+  | 4. slice the page; per Shard, spawn_blocking: shard_ops::fetch
+  |      SearchView::read_frames(keys) through the same pin; Codec -> JSON
+  v
+SearchResults {hits, score_kind, incomplete, freshness per Shard, pagination_token}
+```
+
+- Each Shard is asked for the full `top_k` (or the rescore window): the best hits may all sit on
+  one Shard.
+- A filter alone is unscored: the Shards' first matches are interleaved. The empty search draws
+  a random set per Shard from a seed kept in the pagination token (`search_random`).
+- Pages are stateless: each page reruns the ranking; its token holds the position and a
+  fingerprint of the request.
+- A search reads only what the pinned Segments index: Seqs past `indexed_seq` are not searched,
+  and kills past `visibility_seq` still show.
+
+### 4.4 A Delete job
+
+`POST .../delete-jobs` (or `DELETE .../documents` for all): the Coordinator derives the job id
+from the Op id (`job_id_of`), checks the pending-job cap, and on each Shard in turn calls
+`shard_ops::submit_delete_job`, which appends a `DeleteByFilter` engine Batch. Each Shard's
+visibility worker resolves the job at its own Snapshot cut and publishes it in one generation.
+`GET .../delete-jobs/{id}` combines the Shards' states (`combine`): aborted if any aborted,
+completed when all completed. Completion is per Shard, not atomic across Shards.
+
+### 4.5 Background jobs
+
+| Job | Thread | Trigger | Writes | Publishes |
+|---|---|---|---|---|
+| Seal | `thoth-seal-{n}` | writer: log at `log.seal_size_bytes` or `log.seal_age` | `doc-{id}.pack`, `.dir` | Pack added, active log moves on |
+| Derived build, merge, refresh | `thoth-derived` (+ helpers) | poll every `projection.poll_interval` for sealed ranges, tiers due, stale or missing definitions | Projections, Rowsets, `indexes/` | Segments, Projection chunks, checkpoints |
+| Canonical compaction | `thoth-compaction-{n}` | every `compaction.interval`: dead fraction, small Packs, Projection chunks | new Packs, Projection chunks | Pack and chunk swap |
+| Visibility | `thoth-visibility-{n}` | committed log past `visibility_seq`; pending Delete jobs; every `visibility.interval` when idle | `visibility/run-*.tsr`; job Batches in the log | Visibility generation, `visibility_seq` |
+| Codebook trainer | `thoth-trainer` | every `vector.trainer_interval` | `indexes/cb-*.cbk` | Codebook in each Shard's manifest |
+| Resident list load | `resident-lists` | a probe of a Segment whose lists fit the free room | none (memory) | none |
+| Manifest GC | writer `thoth-log-{n}` | on open and every `manifest.gc_interval` | deletes files | none |
+| Op id sweep | writer `thoth-log-{n}` | every `log.op_id_sweep_interval` | Operation directory | none |
+| Memtable flushes | fjall workers | memtable rotation by the Engine or fjall | fjall tables under `directories/` | `pk_directory_seq` |
+| malloc trim | `thoth-trim` | every 10 s (Linux, glibc) | none | none |
+| Collection drop | tokio blocking thread | `DELETE .../collections/{c}`, or reconcile at start | removes `collections/{id}/`, keyspaces | catalog version |
+
+## 5. Threads and concurrency
+
+### 5.1 The threads of a running Server
+
+| Thread | How many | Owner | Sized by |
+|---|---|---|---|
+| tokio workers | one per core (tokio's default) | the runtime in `main.rs` | the machine |
+| tokio blocking threads | on demand | `spawn_blocking`: search, fetch, get, create, alter, drop, start | tokio's default cap |
+| `thoth-rerank-{i}` | `cpu.rerank_readers` | Engine (`Readers`) | 70% of cores by default |
+| `thoth-trainer` | 1, once a vector definition opens | Engine (`Trainer`) | |
+| `thoth-trim` | 1, Linux glibc only | process | |
+| fjall workers | `log.op_directory_worker_threads` | Engine's Database | |
+| `resident-lists` | at most 1 at a time | Engine (`Caches.resident_loading`) | |
+| `thoth-log-{shard_id}` | 1 per Shard | `Shard` (`Writer`) | |
+| `thoth-seal-{shard_id}` | 1 per Shard | `Writer` | |
+| `thoth-compaction-{shard_id}` | 1 per Shard, unless `compaction.interval` is 0 | `Shard` | |
+| `thoth-visibility-{shard_id}` | 1 per Shard, unless `visibility.interval` is 0 | `Shard` | |
+| `thoth-derived` | 1 per Shard, plus merge, refresh and build helpers | `DerivedWorker` | indexing cores, index-build pool |
+| k-means threads (unnamed) | scoped, during a training | trainer | |
+
+Shard threads are named by `shard_id` only, so Shard 1 of two Collections both run a
+`thoth-log-1`. `docs/api-layer-design.md`, section 12.1, measured 5 threads per Shard plus about
+25 for the Server.
+
+### 5.2 Synchronisation and publication
+
+| Mechanism | What it protects | Where |
+|---|---|---|
+| Catalog snapshot (`Arc<Catalog>` swapped on commit) | requests read one catalog version without locking it | `CatalogStore::snapshot`, `commit` |
+| `Coordinator.changes` mutex | create, alter and drop are serial, each with its reconcile | `coordinator.rs` |
+| `CollectionHost` swap | an alter replaces the host; calls in flight keep the old `Arc` | `Coordinator.hosts` |
+| Writer channel and group commit | one appender per Shard; Batches queue in an `mpsc` channel | `log/writer.rs` |
+| Manifest publication | one serialized publisher per Shard; deltas rebase on the latest | `ManifestStore::publish` |
+| `Pin` | a reader's files stay on disk until it drops the pin | `manifest.rs` |
+| `SearchView` | one pin and one PK snapshot for every clause, rescore and fetch of a search | `log/view.rs` |
+| Read `View` (`RwLock`) | `get` and replays see a consistent Packs + sealing log + active log | `log/mod.rs` |
+| Budgets (`Budget`) | ingest bytes, backlog, index-build share; waiters queue | `log/metrics.rs`, `derived/mod.rs` |
+| Search turn (`Cores::turn`) | at most `cpu.max_searching_cores` searches run at once | `cores.rs` |
+| `visibility_turn` | a Shard's visibility steps take turns | `log/mod.rs` |
+| Semaphores in the Server | searches in flight, request bytes | `coordinator.rs`, `http.rs` |
+
+## 6. On-disk layout
+
+One Server owns one `server.data_dir`. Engine-written paths inside a Shard directory are listed
+in `log/mod.rs` and `manifest.rs`.
+
+```text
+data_dir/
+  catalog-000041, catalog-000042        catalog versions (CatalogStore)
+  directories/                          the Engine's fjall Database (Engine::open):
+                                          ops.*, pk.*, vis.* keyspaces per Shard, dropped
+  collections/{collection_id}/
+    fields/fields-000003.dict           field dictionary versions (FieldDictionaryStore)
+    shard-{n}/
+      CURRENT                           names the committed manifest
+      MANIFEST-000217                   manifest versions (ManifestStore)
+      docs/
+        active.log                      the active Canonical log (Writer)
+        active.log.next                 a new active log while rotating
+        sealing.log                     a rotated log until its seal publishes
+        segments/doc-000123.pack        Packs (seal, compaction)
+        segments/doc-000123.dir         their block directories
+      derived/
+        projections/f00002-....col      Projection chunks (Deriver, compaction)
+        rowsets/rowset-000045.map       Rowsets (Deriver)
+      indexes/
+        d{def}-s000045-{name}           a definition's files on one Segment (builders)
+        cb-d{def}-v000003.cbk           Codebooks (trainer, VectorIndex::install)
+      visibility/
+        run-000012.tsr                  tombstone runs (VisibilityWorker)
+```
+
+| Path | Written by | Read by |
+|---|---|---|
+| `catalog-*` | `CatalogStore::commit` | `CatalogStore::open` at start |
+| `directories/` | the writer's fjall batches, the visibility worker, fjall flushes | `get`, dedupe, `SearchView` |
+| `collections/{id}/fields/` | `FieldDictionaryStore` on create and alter | reconcile, `Codec` |
+| `CURRENT`, `MANIFEST-*` | `ManifestStore::publish` | open, every pin |
+| `docs/active.log`, `sealing.log` | writer | recovery, `get`, seal |
+| `docs/segments/*.pack`, `*.dir` | seal, compaction | `get`, rerank, fetch, Deriver, Delete job resolution |
+| `derived/projections/` | Deriver, projection compaction | backfills, Delete job resolution |
+| `derived/rowsets/` | Deriver | every search |
+| `indexes/` | Deriver's builders, trainer | every search |
+| `visibility/` | visibility worker | every search (exclusions) |
+
+Every file is staged (`.tmp`), synced, renamed and its directory synced before a manifest names
+it; leftovers are removed on open and by GC. The only cross-process lock is fjall's lock file in
+`directories/`.
+
+## 7. Where the design docs differ
+
+Differences between the design documents and `main`; the code is what runs.
+
+**Storage design (`Hybrid_Search_Engine_Storage_Document_Design_v0_3.md`)**
+
+- **Directory layout.** The design's `/data/{tenant_id}/{collection_id}/{shard_id}/` with
+  `derived/ops/`, `derived/pk/`, `derived/vectors/`, `docs/dicts/`, `indexes/{index_id}/gen-*`,
+  `indexes/codebooks/`, `visibility/base-*.bin`, `visibility/runs/` and `jobs/checkpoints/` is
+  not what is built. The code uses `data_dir/collections/{collection_id}/shard-{n}/` (no Tenant
+  in the path), one Engine-wide fjall Database in `data_dir/directories/` for every Shard's
+  directories (ADR-0004), flat `indexes/` and `visibility/` directories, and no `dicts/`,
+  `vectors/` or `jobs/` directory (section 6).
+- **No raw-vector Projection.** The design's dense and sparse raw-vector store, and the
+  manifest's `vector_projections`, do not exist: rerank and exact scans read raw vectors from
+  the Packs (ADR-0009).
+- **Vector index.** Only the IVF/PQ index exists. The SPANN/SPFresh-style target (routing
+  pages, partitions with delta files) is not built; ADR-0011 integrated the bounded IVF design
+  instead. PQ codes are 4-bit, 16 centroids per subspace, not 256 (ADR-0012), and a Codebook is
+  one file per version, `indexes/cb-d…-v….cbk`.
+- **Sealing.** The design seals by rewriting the log as compressed blocks. The code seals in
+  place, appending a footer and `.dir` (ADR-0008); only compaction writes blocked Packs.
+- **Committed tail.** The design's separate memory-bounded overlay with spill runs is fjall's
+  memtable of the PK directory (ADR-0004).
+- **Index lifecycle.** The design's `REGISTERED → BACKFILLING → CATCHING_UP → READY → ACTIVE →
+  RETIRED` with `PAUSED` and `FAILED`, and physical `BUILDING → PUBLISHED → RETIRING → GC`,
+  are four states in the code: `Registered`, `Backfilling`, `Active`, `Retired`
+  (`IndexState`), derived from the manifest.
+- **Visibility worker.** The design finds an upsert's predecessor through the PK directory; the
+  code's worker keeps its own lagging copy, the `vis` keyspace, and defers a kill until the new
+  Revision is indexed. Delete jobs are resolved by each Shard's visibility worker, not by
+  separate delete workers.
+- **Memory pools.** The design's per-tenant and per-collection subdivision of budgets does not
+  exist: every pool is Engine-wide. `memory.delete_worker_bytes` (the `delete_worker` pool) is
+  configured and counted in the budget sum, but no code charges it (grep finds `Pool::DeleteWorker`
+  only in `config.rs`).
+- **Replication and clustering.** Quorum commit, leader terms and fencing, follower
+  reconciliation, relocation, Shard splits and catalog activation epochs are not implemented.
+  Commit is a local `sync_data`. The Schema is per Shard (`schema.rs`, `shortcut:`), and the
+  trainer's cross-node agreement waits for a catalog (`trainer.rs`).
+- **Phase-1 scope fence.** Superseded by ADR-0001: the first gate covers the full engine.
+- **Search consistency options.** The design's opt-in `latest-exclusions` read exists in the
+  engine (`Shard::search_view_latest`) but the Server always uses the default snapshot view; a
+  `refresh=true` brute-force search of the unindexed tail does not exist.
+- **Identifiers.** The design's `segment_id` names a canonical file; in the code canonical files
+  are Packs (`pack_id`) and a Segment is the index unit, as `GLOSSARY.md` defines.
+
+**API layer design (`docs/api-layer-design.md`)**
+
+- Section 4.1 says two processes on one data directory are refused by the engine's own open
+  checks. No thoth code takes a lock: the refusal is fjall's lock file in `directories/`.
+  `Coordinator::open` opens the Engine before the catalog, so a second Server fails there,
+  before it reads the catalog or opens a Shard; nothing else guards those files.
+- Otherwise the design matches the code read for this page: listeners, lifecycle, keys, the
+  catalog and its reconcile, routing, the search's query-then-fetch with one fusion, and the
+  limits of section 12. Its section 4 lists the engine changes the Server needed; all are
+  present (`search_clauses`, `remove_shard_keyspaces`, `delete_job_submitted`,
+  `VisibilityState.finished_jobs`, `search_random`, `append_batch_within`, `search_rescore`).
+
+**Module docs**
+
+- `thoth-engine/src/search/mod.rs` still says a document counts "only while the PK directory
+  names its DocKey" and that Visibility generations "replace the check". The default
+  `SearchView` checks the Visibility generation's exclusions only; the PK snapshot is consulted
+  only by a `search_view_latest` view (`SearchView::is_current_put`).
