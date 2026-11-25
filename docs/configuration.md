@@ -42,9 +42,9 @@ Parsing rules:
 How to see the defaults:
 
 - This page lists every one.
-- `thoth-bench/config/default.yaml` lists the engine defaults with a one-line comment each, but
-  not every field (see section 18). A test (`thoth-bench/tests/cli.rs`,
-  `the_shipped_default_config_loads`) keeps the values it does list equal to the code.
+- `thoth-bench/config/default.yaml` lists every engine field at its default with a one-line
+  comment each. A test (`thoth-bench/tests/cli.rs`, `the_shipped_default_config_loads`) keeps
+  its fields, their order and their values equal to the code.
 - At run time, `GET /metrics` on the admin port exports each memory pool's effective budget as
   `thoth_pool_budget_bytes{pool="..."}`.
 
@@ -568,17 +568,3 @@ The Server accepts a request's `vector.nprobe` up to `max_nprobe`.
 `vector.trainer_interval: 0s` disable a background worker and leave its work to the caller. The
 Server never does that work itself, so in the Server they stop compaction, deletes and Codebook
 training. They exist for embedders and tests.
-
-## 18. Known gaps between this page and other files
-
-- `thoth-bench/config/default.yaml` does not list every field. Missing:
-  `log.op_id_sweep_interval`, `log.op_id_sweep_batch_entries`,
-  `log.op_directory_catch_up_batches`, `log.maintenance_interval`,
-  `log.op_directory_worker_threads`, `pack.block_codec`, `pack.zstd_level`,
-  `pk_directory.stall_poll_interval`, `compaction.merge_projection_chunks`, the whole
-  `projection` section, `visibility.step_records`, `visibility.delete_chunk_keys`,
-  `visibility.run_block_keys` and the whole `text_index` section. The test passes because a
-  missing field takes its default.
-- `default.yaml`'s comment on `memory.ann_resident_bytes` says 68 B per entry (about 4.4M
-  entries); the code's comment says 84 B with 4-bit PQ codes (about 3.6M entries). This page
-  follows the code.

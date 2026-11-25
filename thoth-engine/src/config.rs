@@ -285,8 +285,9 @@ pub struct CpuConfig {
     /// inherit it), compaction thread and the Codebook trainer. On a saturated host searches,
     /// the rerank readers and the log threads, at the process's own priority, then preempt them
     /// (thoth-ng-o1qu.3); with idle cores it changes nothing. Linux only, where a thread's nice
-    /// is its own. 0, the default, leaves them at the process's priority: off until the Linux
-    /// A/B decides (10 is the candidate).
+    /// is its own. 0, the default, leaves them at the process's priority: on plexsrv nice 10
+    /// cost 35% of ingest and 2.6x the indexing lag for no search-latency gain at equal index
+    /// size (thoth-ng-o1qu.3).
     pub background_nice: u32,
 }
 
@@ -409,9 +410,9 @@ impl VisibilityConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct VectorConfig {
     /// The fewest coarse centroids a Codebook is trained with: the list count below
-    /// `ivf_list_count`² Rowset entries. From there it doubles each time the Shard quadruples
-    /// (the largest power of two at most the square root of the entries), up to
-    /// `max_ivf_lists` (ADR-0011's C, [`crate::vector::scheduled_lists`]).
+    /// (2 x `ivf_list_count`)² Rowset entries (256Ki at 256). From there it doubles each time
+    /// the Shard quadruples (the largest power of two at most the square root of the entries),
+    /// up to `max_ivf_lists` (ADR-0011's C, [`crate::vector::scheduled_lists`]).
     pub ivf_list_count: u32,
     /// The most lists a Codebook is trained with, whatever the Shard's size: 2,048 lists at
     /// 10M recalled as 4,096 per code scanned, with the lower p99 (ADR-0011).

@@ -45,14 +45,47 @@ fn the_shipped_default_config_loads() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let shipped =
-        thoth_engine::config::EngineConfig::from_yaml(&std::fs::read_to_string(path).unwrap())
-            .unwrap();
+    let yaml = std::fs::read_to_string(path).unwrap();
+    // A field the file omits takes its default, so the values alone cannot catch it: compare the
+    // key paths too, in order. Values are left to the check below ("24h" vs serde's "1day").
+    let listed = key_paths(&serde_yaml_ng::from_str(&yaml).unwrap());
+    let expected = key_paths(
+        &serde_yaml_ng::from_str(&thoth_engine::config::EngineConfig::default().to_yaml()).unwrap(),
+    );
+    let missing: Vec<_> = expected.iter().filter(|p| !listed.contains(p)).collect();
+    let extra: Vec<_> = listed.iter().filter(|p| !expected.contains(p)).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "default.yaml must list every EngineConfig field: missing {missing:?}, unknown {extra:?}"
+    );
+    assert_eq!(
+        listed, expected,
+        "default.yaml lists fields out of the struct's order"
+    );
+    let shipped = thoth_engine::config::EngineConfig::from_yaml(&yaml).unwrap();
     assert_eq!(
         shipped,
         thoth_engine::config::EngineConfig::default(),
         "default.yaml drifted from the defaults"
     );
+}
+
+/// Every leaf's dotted key path (`log.seal_age`), in document order.
+fn key_paths(value: &serde_yaml_ng::Value) -> Vec<String> {
+    let Some(map) = value.as_mapping() else {
+        return vec![String::new()];
+    };
+    map.iter()
+        .flat_map(|(key, child)| {
+            let key = key.as_str().expect("config keys are strings");
+            key_paths(child)
+                .into_iter()
+                .map(move |rest| match rest.as_str() {
+                    "" => key.to_owned(),
+                    _ => format!("{key}.{rest}"),
+                })
+        })
+        .collect()
 }
 
 #[test]
