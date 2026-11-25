@@ -357,7 +357,7 @@ fn verdict(failed: bool) -> &'static str {
 }
 
 /// `n` with a comma every three digits.
-fn commas(n: i64) -> String {
+pub(crate) fn commas(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut s = String::from(if n < 0 { "-" } else { "" });
     for (i, c) in digits.chars().enumerate() {

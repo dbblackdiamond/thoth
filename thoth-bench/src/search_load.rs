@@ -23,7 +23,7 @@ use crate::api::{
     TextClause, VectorClause, Wire,
 };
 use crate::dataset::splitmix;
-use crate::soak::{RealConfig, RealSet};
+use crate::soak::{commas, RealConfig, RealSet};
 use crate::vectors::Fbin;
 use hyper::body::Bytes;
 use hyper::Method;
@@ -148,46 +148,71 @@ impl Latency {
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let l = &self.latency_ms;
-        let failures: Vec<String> = (self.failures.iter())
+        let mode = format!("{:?}", self.mode).to_lowercase();
+        let unsuccessful: u64 = self.failures.values().sum();
+        let why: Vec<String> = (self.failures.iter())
             .map(|(why, n)| format!("{why}: {n}"))
             .collect();
-        writeln!(
-            f,
-            "search-load: Server {}, tenant {}, Collection {}, mode {}, {} users for {} s, \
-             cycle {} s, warmup {} s, top_k {}, seed {}, {} queries",
-            self.server,
-            self.tenant,
-            self.collection,
-            format!("{:?}", self.mode).to_lowercase(),
-            self.users,
-            self.duration_s,
-            self.cycle_s,
-            self.warmup_s,
-            self.top_k,
-            self.seed,
-            self.queries
-        )?;
-        writeln!(
-            f,
-            "requests: {} sent, {} successful ({:.2}%), {:.1}/s (requests sent over the {:.2} s \
-             from the start to the deadline or the last answer after it)",
-            self.requests, self.successful, self.successful_pct, self.requests_per_s, self.seconds
-        )?;
-        writeln!(
-            f,
-            "latency ms (successful, from the first send, 429 waits included): min {:.2} avg \
-             {:.2} median {:.2} p80 {:.2} p90 {:.2} p99 {:.2} max {:.2}",
-            l.min, l.avg, l.p50, l.p80, l.p90, l.p99, l.max
-        )?;
-        write!(
-            f,
-            "429 answers: {} (each waited out and the same search resent); unsuccessful: {{{}}}; \
-             incomplete: {}",
-            self.answers_429,
-            failures.join(", "),
-            self.incomplete
-        )
+        let count = |n: u64| commas(n as i64);
+        let lines = [
+            format!(
+                "search-load   {mode}, {} users for {} s, cycle {} s, warmup {} s, top_k {}",
+                self.users, self.duration_s, self.cycle_s, self.warmup_s, self.top_k
+            ),
+            format!(
+                "Server        {}, tenant {}, Collection {}",
+                self.server, self.tenant, self.collection
+            ),
+            format!(
+                "Queries       {}, seed {}",
+                count(self.queries as u64),
+                self.seed
+            ),
+            String::new(),
+            format!(
+                "Requests      over {:.2} s: the duration, plus answers after the deadline",
+                self.seconds
+            ),
+            row("sent", &count(self.requests), ""),
+            row(
+                "successful",
+                &count(self.successful),
+                &format!("{:.2} %", self.successful_pct),
+            ),
+            row("per second", &format!("{:.1}", self.requests_per_s), ""),
+            row(
+                "429 answers",
+                &count(self.answers_429),
+                "each waited out, the same search resent",
+            ),
+            row("unsuccessful", &count(unsuccessful), &why.join(", ")),
+            row("incomplete", &count(self.incomplete), ""),
+            String::new(),
+            "Latency, ms   successful searches, from the first send, 429 waits included".into(),
+            row("min", &ms(l.min), ""),
+            row("avg", &ms(l.avg), ""),
+            row("p50 (median)", &ms(l.p50), ""),
+            row("p80", &ms(l.p80), ""),
+            row("p90", &ms(l.p90), ""),
+            row("p99", &ms(l.p99), ""),
+            row("max", &ms(l.max), ""),
+        ];
+        f.write_str(&lines.join("\n"))
     }
+}
+
+/// One line of a block: its label, its value aligned right, and a note.
+fn row(label: &str, value: &str, note: &str) -> String {
+    format!("  {label:<14}{value:>10}  {note}")
+        .trim_end()
+        .into()
+}
+
+/// Milliseconds to 2 decimals, with a comma every three digits.
+fn ms(x: f64) -> String {
+    let s = format!("{x:.2}");
+    let (whole, decimals) = s.split_once('.').expect("{:.2} has a point");
+    format!("{}.{decimals}", commas(whole.parse().expect("digits")))
 }
 
 /// Search `x`'s body in `mode`: query `x`'s title and embedding, of the same query.
@@ -546,9 +571,32 @@ mod tests {
         let ms = [l.min, l.p50, l.p80, l.p90, l.p99, l.max].map(|x| (x * 1e3).round() / 1e3);
         assert_eq!(ms, [1.0, 5.0, 8.0, 9.0, 10.0, 10.0]);
         assert!((l.avg - 5.5).abs() < 1e-9, "{}", l.avg);
-        let text = s.to_string();
-        assert!(text.contains("15 sent, 10 successful (66.67%)"), "{text}");
-        assert!(text.contains("{503: 3, timeout: 2}"), "{text}");
+        // Aligned blocks: the run, the requests, the latencies.
+        let text = [
+            "search-load   hybrid, 1 users for 1 s, cycle 1 s, warmup 0 s, top_k 10",
+            "Server        http://127.0.0.1:1, tenant default, Collection bench",
+            "Queries       3,903, seed 42",
+            "",
+            "Requests      over 2.50 s: the duration, plus answers after the deadline",
+            "  sent                  15",
+            "  successful            10  66.67 %",
+            "  per second           6.0",
+            "  429 answers            4  each waited out, the same search resent",
+            "  unsuccessful           5  503: 3, timeout: 2",
+            "  incomplete             0",
+            "",
+            "Latency, ms   successful searches, from the first send, 429 waits included",
+            "  min                 1.00",
+            "  avg                 5.50",
+            "  p50 (median)        5.00",
+            "  p80                 8.00",
+            "  p90                 9.00",
+            "  p99                10.00",
+            "  max                10.00",
+        ]
+        .join("\n");
+        assert_eq!(s.to_string(), text);
+        assert_eq!([super::ms(5_437.186), super::ms(0.0)], ["5,437.19", "0.00"]);
 
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["mode"], "hybrid");

@@ -320,7 +320,10 @@ fn the_search_load_binary_searches_the_bench_collection_of_a_server() {
     ]);
     assert_eq!(code, Some(0), "{stderr}");
     eprintln!("{stdout}");
-    assert!(stdout.contains("mode hybrid, 4 users"), "{stdout}");
+    assert!(
+        stdout.contains("search-load   hybrid, 4 users for 1 s"),
+        "{stdout}"
+    );
     let s: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap();
     // 4 users for 1 s, one search each (the next would start at the deadline), after a 1 s
