@@ -375,7 +375,7 @@ fn a_workload_is_checked_and_the_shipped_one_loads() {
     for (bad, why) in [
         (String::new(), "dataset_dir"),
         (
-            valid.replace("docs: 150", "docs: 300"),
+            valid.replace("docs: 150", "docs: 301"),
             "ingest.closed.docs",
         ),
         (valid.replace("rate: 30", "rate: 0"), "rate"),
@@ -395,4 +395,86 @@ fn a_workload_is_checked_and_the_shipped_one_loads() {
         let refused = ApiConfig::from_yaml(&bad).unwrap_err();
         assert!(refused.contains(why), "{why}: {refused}");
     }
+    // A loop of 0 s never sends, so its rate and cap may be 0; an ingest may be closed loop only.
+    let idle = valid.replace(
+        "rate: 50, duration: 1s, max_in_flight: 4",
+        "rate: 0, duration: 0s, max_in_flight: 0",
+    );
+    assert!(ApiConfig::from_yaml(&idle).is_ok(), "{idle}");
+    let refused = valid.replace("rate: 50, duration: 1s", "rate: 0, duration: 1s");
+    assert!(ApiConfig::from_yaml(&refused).unwrap_err().contains("rate"));
+    assert!(ApiConfig::from_yaml(&valid.replace("docs: 150", "docs: 300")).is_ok());
+}
+
+fn quick_engine() -> EngineConfig {
+    let mut engine = EngineConfig::default();
+    engine.log.seal_age = Duration::from_millis(200);
+    engine.log.maintenance_interval = Duration::from_millis(5);
+    engine
+}
+
+/// `closed.docs` at `docs`: the open ingest has nothing to send, and the open search loop, at
+/// 0 s, a rate of 0.
+#[test]
+fn an_ingest_wholly_closed_loop_leaves_the_open_loop_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let workload = workload(&set(dir.path()))
+        .replace("docs: 150", "docs: 300")
+        .replace("clients: 2, duration: 1s", "clients: 2, duration: 0s")
+        .replace(
+            "rate: 50, duration: 1s, max_in_flight: 4",
+            "rate: 0, duration: 0s, max_in_flight: 0",
+        );
+    let c = ApiConfig::from_yaml(&workload).unwrap();
+    let data = dir.path().join("data");
+    let r = api::run(Some(&data), quick_engine(), &c, &Telemetry::new()).unwrap();
+    eprintln!("{}", r.summary().join("\n"));
+    assert_eq!(r.failures, [""; 0]);
+    assert_eq!(
+        (r.docs, r.docs_requested, r.ingest.closed.documents),
+        (300, 300, 300)
+    );
+    let open = &r.ingest.open;
+    assert_eq!((open.requests, open.documents, open.dropped), (0, 0, 0));
+    assert!(
+        open.requests_per_s == 0.0 && open.latency_s.max == 0.0,
+        "{open:?}"
+    );
+    assert_eq!(r.recall_at_10, Some(1.0));
+    assert_eq!(r.summary().len(), 5, "no warning");
+}
+
+/// An open ingest whose duration ends first: the run passes on what it stored, and says so.
+#[test]
+fn an_open_ingest_out_of_time_passes_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let workload = workload(&set(dir.path()))
+        .replace("rate: 30, duration: 5s", "rate: 10, duration: 200ms")
+        .replace("clients: 2, duration: 1s", "clients: 2, duration: 0s")
+        .replace("rate: 50, duration: 1s", "rate: 50, duration: 0s");
+    let c = ApiConfig::from_yaml(&workload).unwrap();
+    let data = dir.path().join("data");
+    let r = api::run(Some(&data), quick_engine(), &c, &Telemetry::new()).unwrap();
+    let summary = r.summary().join("\n");
+    eprintln!("{summary}");
+    assert_eq!(r.failures, [""; 0]);
+    // Due at 0 and 100 ms: two batches of 10.
+    assert_eq!((r.docs, r.docs_requested), (170, 300));
+    assert!(
+        summary.contains("warning: stored 170 of 300 documents"),
+        "{summary}"
+    );
+    // Judged on the documents stored.
+    assert_eq!((r.recall_at_10, r.recall_truth), (Some(1.0), "exact"));
+}
+
+/// A set of other dims: the error names the workload's field, `dims`.
+#[test]
+fn a_set_of_other_dims_names_the_dims_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let workload = workload(&set(dir.path())).replace("dims: 16", "dims: 8");
+    let c = ApiConfig::from_yaml(&workload).unwrap();
+    let data = dir.path().join("data");
+    let e = api::run(Some(&data), quick_engine(), &c, &Telemetry::new()).unwrap_err();
+    assert!(e.contains("dims is 8: set dims to the files'"), "{e}");
 }

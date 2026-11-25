@@ -206,7 +206,10 @@ impl ApiConfig {
             serde_yaml_ng::from_str(yaml).map_err(|e| e.to_string())?
         };
         let (i, s) = (&c.ingest, &c.search);
-        let open = |o: &OpenLoop| o.rate.is_finite() && o.rate > 0.0 && o.max_in_flight > 0;
+        // A loop of 0 s never sends: its rate and cap do not matter.
+        let open = |o: &OpenLoop| {
+            o.duration.is_zero() || (o.rate.is_finite() && o.rate > 0.0 && o.max_in_flight > 0)
+        };
         let m = &s.mix;
         let checks = [
             (
@@ -219,12 +222,12 @@ impl ApiConfig {
                 "docs, dims, shards, cohorts, batch_docs, top_k and both closed.clients must be > 0",
             ),
             (
-                i.closed.docs > 0 && i.closed.docs < c.docs,
-                "ingest.closed.docs must be above 0 and below docs: the open loop ingests the rest",
+                i.closed.docs > 0 && i.closed.docs <= c.docs,
+                "ingest.closed.docs must be above 0 and at most docs: the open loop ingests the rest",
             ),
             (
                 open(&i.open) && open(&s.open),
-                "an open loop's rate and max_in_flight must be > 0",
+                "an open loop's rate and max_in_flight must be > 0, unless its duration is 0s",
             ),
             (
                 u64::from(m.text) + u64::from(m.vector) + u64::from(m.hybrid) + u64::from(m.filtered)
@@ -250,6 +253,9 @@ pub struct Report {
     pub server: String,
     /// Documents stored: `base.fbin` rows `0..docs`.
     pub docs: u64,
+    /// Documents the workload asked for (its `docs`). More than `docs` when the open loop's
+    /// duration ended first.
+    pub docs_requested: u64,
     pub ingest: Phase,
     /// How long the Shards took, after ingest, to index what they had committed.
     pub searchable_seconds: f64,
@@ -369,7 +375,7 @@ impl Report {
                      and they are too many for an exact pass"
                 .into(),
         };
-        vec![
+        let lines = vec![
             format!(
                 "api: Server {}, {} docs stored, searchable {:.1} s after ingest; {recall}",
                 self.server, self.docs, self.searchable_seconds
@@ -378,7 +384,19 @@ impl Report {
             self.ingest.open.line("ingest, open loop"),
             self.search.closed.line("search, closed loop"),
             self.search.open.line("search, open loop"),
-        ]
+        ];
+        lines.into_iter().chain(self.short_ingest()).collect()
+    }
+
+    /// A warning when the run passed with fewer documents than asked for.
+    pub fn short_ingest(&self) -> Option<String> {
+        (self.failures.is_empty() && self.docs < self.docs_requested).then(|| {
+            format!(
+                "api: warning: stored {} of {} documents: the open loop's duration ended first; \
+                 recall is judged on the stored documents, or not measured",
+                self.docs, self.docs_requested
+            )
+        })
     }
 }
 
@@ -679,6 +697,10 @@ pub(crate) async fn closed_loop(clients: usize, tally: &Arc<Mutex<Tally>>, next:
 /// wait (no coordinated omission). One due while `max_in_flight` are in flight is dropped
 /// and takes nothing from `next`.
 async fn open_loop(o: &OpenLoop, tally: &Arc<Mutex<Tally>>, next: Next) {
+    // Its rate may then be 0, and `0 / rate` not a number.
+    if o.duration.is_zero() {
+        return;
+    }
     let start = tokio::time::Instant::now();
     let in_flight = Arc::new(tokio::sync::Semaphore::new(o.max_in_flight));
     let mut tasks = JoinSet::new();
@@ -804,8 +826,8 @@ struct Bench {
     /// The generated text's words.
     words: Dataset,
     http: Http,
-    /// In every Op id, so a second run on the same Collection appends again instead of being
-    /// answered from the first run's Op ids.
+    /// In every Op id, so no Op id repeats one of an earlier run. (A run never shares its
+    /// Collection with an earlier one: it must create `bench`.)
     run: u128,
 }
 
@@ -1006,6 +1028,10 @@ impl Bench {
         if self.http.failed() {
             return;
         }
+        // Now, as well as in the summary: the searches may run for a while yet.
+        if let Some(warning) = report.short_ingest() {
+            eprintln!("{warning}");
+        }
 
         let since = Instant::now();
         let any = SearchRequest {
@@ -1116,7 +1142,8 @@ pub fn run(
         dir: c.dataset_dir.clone(),
         text: has("corpus.jsonl") && has("queries.jsonl"),
     };
-    let set = RealSet::open(&real, c.docs, c.dims)?;
+    // RealSet's errors name the soak's field.
+    let set = RealSet::open(&real, c.docs, c.dims).map_err(|e| e.replace("vector_dims", "dims"))?;
     let client = runtime("client")?;
     let (base, key, mut local) = match &c.server.url {
         Some(url) => {
@@ -1148,6 +1175,7 @@ pub fn run(
     });
     let mut report = Report {
         server: c.server.url.clone().unwrap_or("in-process".into()),
+        docs_requested: c.docs,
         recall_truth: "none",
         ..Default::default()
     };

@@ -89,6 +89,8 @@ fn concurrent_ingest_and_gets_read_back_exactly_what_was_written() {
 fn a_workload_config_rejects_unknown_fields_and_zero_sizes() {
     assert!(IngestGetConfig::from_yaml("dokcs: 5\n").is_err());
     assert!(IngestGetConfig::from_yaml("docs: 0\n").is_err());
+    assert!(IngestGetConfig::from_yaml("vector_dims: 0\n").is_err());
+    assert!(IngestGetConfig::from_yaml("payload_bytes: 0\n").is_ok());
     assert_eq!(
         IngestGetConfig::from_yaml("").unwrap(),
         IngestGetConfig::default()

@@ -291,3 +291,69 @@ fn workload_flags_are_checked() {
         Some(1)
     );
 }
+
+#[test]
+fn help_prints_the_usage_and_exits_0() {
+    for flag in ["--help", "-h"] {
+        let out = bench(&[flag]);
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("usage: thoth-bench"));
+        let out = Command::new(env!("CARGO_BIN_EXE_search-load"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("usage: search-load"));
+    }
+}
+
+/// A flag the invocation would not use is refused rather than ignored.
+#[test]
+fn flags_the_run_would_not_use_are_refused() {
+    let soak = ["--workload", "soak", "--data-dir", "d"];
+    let ingest_get = ["--workload", "ingest-get", "--data-dir", "d", "--csv", "c"];
+    for (extra, why) in [
+        (
+            vec!["--workload-config", "w.yaml"],
+            "--workload-config needs --workload",
+        ),
+        (vec!["--data-dir", "d"], "--data-dir needs --workload"),
+        (vec!["--csv", "c.csv"], "--csv needs --workload"),
+        (
+            [&soak[..], &["--ticks", "2"]].concat(),
+            "--ticks is only used without --workload",
+        ),
+        (
+            [&soak[..], &["--interval-ms", "5"]].concat(),
+            "--interval-ms is only used",
+        ),
+        (
+            vec!["--workload", "api", "--csv", "c.csv"],
+            "--csv is not used by the api workload",
+        ),
+        (
+            [&ingest_get[..], &["--plot", "p"]].concat(),
+            "--plot is not used by the ingest-get workload",
+        ),
+    ] {
+        let out = bench(&[&["--config", "x"][..], &extra].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{extra:?}: {stderr}");
+        assert!(stderr.contains(why), "{extra:?}: {stderr}");
+    }
+}
+
+#[test]
+fn an_unparsable_thoth_log_is_named_on_stderr() {
+    let out = Command::new(env!("CARGO_BIN_EXE_thoth-bench"))
+        .args(["--config", "/nonexistent/engine.yaml"])
+        .env("THOTH_LOG", "x=nope")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("THOTH_LOG=\"x=nope\" does not parse"),
+        "{stderr}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+}
