@@ -11,7 +11,7 @@
 //! comparing every centroid (`Coarse::nearest`, what `assign` did before thoth-ng-7oh) and of
 //! the build's grouped `Codebook::assign`, and how many vectors grouping puts in another
 //! list than the nearest centroid's. Then recall rows for both assignments (`assign` column
-//! `flat` or `grouped`), unless `NO_RECALL` is set.
+//! `flat` or `grouped`), unless `NO_RECALL=1`.
 //!
 //! With `PQ=<m,..>` (thoth-ng-r46, ADR 0012) it instead compares SQ8 codes against PQ codes of
 //! each `m` (the engine's `kmeans::pq`, `Pq`, `Lut`), of raw vectors and, for reference only,
@@ -20,12 +20,12 @@
 //! per scored code and table cost on stderr. Each `pq,` row also has the codes scored per query
 //! and per-search latency p50/p99 in ms (in memory, no I/O: choosing lists and scanning them,
 //! then that plus reranking 12 and 16 x k raw vectors), with a search on every core at once,
-//! or one at a time with `SERIAL` set (which skips the SQ8 rows).
+//! or one at a time with `SERIAL=1` (which skips the SQ8 rows).
 //!
 //! With `FBIN=<dir>` (thoth-ng-mk3) the vectors are instead the first N rows of
 //! `<dir>/base.fbin` and the queries all of `<dir>/queries.fbin` (`thoth_bench::vectors`), with
 //! `<dir>/gt-ip-k10-<N/1M>M.ibin` as ground truth when it exists; `<latent_dims>` is ignored.
-//! With `F16` set (thoth-ng-7ze) the vectors are rounded to f16 as a Put stores them before
+//! With `F16=1` (thoth-ng-7ze) the vectors are rounded to f16 as a Put stores them before
 //! training, encoding and rerank; the ground truth stays the f32 one.
 //!
 //! `cargo run --release -p thoth-bench --example ivf_recall -- <latent_dims> <N> [nlist,..]
@@ -98,7 +98,7 @@ fn main() {
         Some(b) => b.all()[..n * DIMS].to_vec(),
         None => par(n, |i| vector(i as u64)).into_iter().flatten().collect(),
     };
-    if std::env::var_os("F16").is_some() {
+    if std::env::var("F16").is_ok_and(|v| v == "1") {
         // Through the Put's own rounding, so this is what the engine stores and reads back.
         let mut row = Vec::new();
         for r in v.chunks_mut(DIMS) {
@@ -147,7 +147,7 @@ fn main() {
              grouped != flat on {:.4}% of vectors",
             100.0 * missed as f64 / n as f64
         );
-        if std::env::var_os("NO_RECALL").is_some() {
+        if std::env::var("NO_RECALL").is_ok_and(|v| v == "1") {
             continue;
         }
         if let Some(ms) = std::env::var_os("PQ") {
@@ -321,9 +321,9 @@ fn recall<S>(
     }
 }
 
-/// `SERIAL` set: time queries one at a time (an idle machine) instead of on every core at once.
+/// `SERIAL=1`: time queries one at a time (an idle machine) instead of on every core at once.
 fn serial() -> bool {
-    std::env::var_os("SERIAL").is_some()
+    std::env::var("SERIAL").is_ok_and(|v| v == "1")
 }
 
 /// Recall@10 at each nprobe (`NPROBE`, default 16,24,32) and rerank factor (4, 8, 16) for SQ8

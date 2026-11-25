@@ -59,7 +59,7 @@ fn run(shard: &Shard, searcher: &Searcher, queries: &[String], threads: usize) -
                         }],
                     }),
                     top_k: TOP_K,
-                    filter: std::env::var_os("FILTER").map(|_| {
+                    filter: (std::env::var("FILTER").is_ok_and(|v| v == "1")).then(|| {
                         Filter::Not(Box::new(Filter::Range {
                             field_id: COHORT,
                             lower: Bound::Unbounded,

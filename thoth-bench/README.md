@@ -177,10 +177,17 @@ search_threads: 2
 rewrite_every: 4
 delete_every: 50
 search_top_k: 10
+large_search_threads: 0
+large_search_top_k: 1000
+slow_search_s: 0.2
 final_search_checks: 1000
 seed: 42
 tick_interval: 1s
 settle_timeout: 120s
+linger: 0s
+linger_quiet: 60s
+# real:           absent by default: generated vectors and text ("Real data" below)
+# multi_vector:   absent by default: no token vectors ("Token vectors" below)
 criteria:
   rss_slack_bytes: 0
   max_slope_fraction: 0.05
@@ -400,7 +407,10 @@ Ingest and search each run under two load models:
   request due while `max_in_flight` are in flight is dropped and counted. The ingest open loop
   stores the documents the closed loop left and ends when none is left: set `duration` to at
   least `(docs - ingest.closed.docs) / (rate × batch_docs)` seconds, and the rate under the
-  closed loop's throughput.
+  closed loop's throughput. If its `duration` ends first, the run still passes on the
+  documents stored, with a warning on stderr and in the summary (the report's `docs` against
+  `docs_requested`). With `ingest.closed.docs` equal to `docs` it has nothing to send. A loop
+  whose `duration` is `0s` sends nothing, and its `rate` and `max_in_flight` may then be 0.
 
 After the search loops, vector recall@10: with a multiple of 1M documents stored (1M, 2M, 4M,
 10M, ...) and the directory's `gt-ip-k10-<N>M.ibin`, against it (`examples/vector_truth.rs`),
@@ -464,8 +474,9 @@ cargo build --release -p thoth-bench
 with `server.api_bind` reachable from the bench's machine and `max_shards_per_collection` at
 least `shards`, set `server.url` and `server.key_file` in the workload, and run the same
 command without `--data-dir` (`--config` is still read, and unused). The Collection must be
-new: drop `bench` between runs (`DELETE /v1/tenants/<tenant>/collections/bench`), or the
-documents of an earlier, longer run are still there and the recall is judged on the wrong set.
+new: the bench creates `bench` and needs the answer 201, so while an earlier run's `bench`
+exists (or is still being dropped) the Server answers 409 and the run fails. Drop it between
+runs (`DELETE /v1/tenants/<tenant>/collections/bench`).
 
 `config/api-cohere.yaml` is the 1M-document run on Cohere's Wikipedia embeddings,
 `config/api-msmarco.yaml` the same on MS MARCO v2 with mxbai embeddings (set made by

@@ -13,7 +13,8 @@
 //! text (its text), vector (its `<mxbai-dir>/queries_*.f16` row) and hybrid (both), top 1000.
 //! Writes TREC runs `<out-dir>/runs/{bm25,vector,hybrid}.<N>.<set>.trec` and prints a `PARAMS`
 //! line (the engine's per-request vector parameters, from `<engine.yaml>`) and `QUALITY` lines
-//! per size. `<data-dir>` must be empty: reopening a prefix is not supported.
+//! per size. `<data-dir>` must not hold a Shard (`shard-1/`): reopening a prefix is not
+//! supported.
 //!
 //! thoth-ng-iji2: with `SWEEP=<nprobe:rerank_factor>,..` it instead reopens the Shard a full run
 //! left in `<data-dir>` (`<sizes>` then names the one size it holds, its last), maps the corpus'
@@ -411,7 +412,7 @@ fn main() {
     assert_eq!(
         data.join("shard-1").exists(),
         sweep.is_some(),
-        "{}: a full run needs an empty data dir, SWEEP the Shard a full run left",
+        "{}: a full run needs a data dir without shard-1/, SWEEP the Shard a full run left",
         data.display()
     );
     let meta: serde_json::Value =

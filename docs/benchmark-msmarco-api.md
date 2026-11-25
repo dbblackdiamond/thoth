@@ -234,11 +234,15 @@ server:
 
 The open loop's ingest rate is `rate × batch_docs` documents a second (here 1,000/s), and its
 `duration` must hold the documents the closed loop left (`(docs - closed.docs) / (rate ×
-batch_docs)` s, here 20 s).
+batch_docs)` s, here 20 s). If it ends first, the run still passes on the documents stored,
+with a warning on stderr and in the summary (`stored N of M documents`); the report's `docs`
+is then below `docs_requested`, and the recall is judged on what was stored, or not measured.
+`closed.docs` may equal `docs`: the open loop then has nothing to send.
 
 **Ingest only** (e.g. to watch `/stats`, or to fill `bench` for section 11): set both search
 durations to `0s`, `closed: { clients: 8, duration: 0s }` and `open: { rate: 50, duration: 0s,
-max_in_flight: 64 }`. Both search loops then send nothing. The wait until searchable still runs
+max_in_flight: 64 }`. Both search loops then send nothing (at `0s`, an open loop's `rate` and
+`max_in_flight` may also be 0). The wait until searchable still runs
 (one probe every 100 ms), and so does the recall at a size with a truth file (3,903 searches in
 a row, about half a minute).
 
@@ -290,8 +294,8 @@ api: search, open loop: 400 requests in 20.0 s (20.0/s), 0 docs (0/s); latency m
 `--report` holds the same numbers as JSON: per phase (`ingest`, `search`) and loop (`closed`,
 `open`), `requests`, `documents`, `seconds`, `documents_per_s`, `latency_s` (`p50` to `max`),
 `status` (answers by code), `retries_429`, `dropped`, `transport_errors`, `incomplete`. At the
-top it has `docs`, `searchable_seconds`, `recall_at_10`, `recall_queries`, `recall_truth`
-(`exact`, `ground truth file` or `none`) and `failures`.
+top it has `docs` (stored), `docs_requested`, `searchable_seconds`, `recall_at_10`,
+`recall_queries`, `recall_truth` (`exact`, `ground truth file` or `none`) and `failures`.
 
 ```bash
 jq '{docs, recall_at_10, recall_truth, searchable_seconds, failures,
@@ -473,9 +477,10 @@ thoth_api_documents_ingested_total 200000
 
 ## 8. Between runs, and cleanup
 
-The Collection must be new for each run. Otherwise the documents of an earlier, longer run are
-still there and the recall is judged on the wrong set. Drop `bench` and wait until it is gone
-(the drop answers 202 with `"state": "dropping"`):
+The Collection must be new for each run: the bench creates `bench` and needs the answer 201,
+so while an earlier run's `bench` exists, or is still being dropped, the Server answers 409 and
+the run fails at once. Drop `bench` and wait until it is gone (the drop answers 202 with
+`"state": "dropping"`):
 
 ```bash
 KEY=$(head -1 "$SRV/management.keys")

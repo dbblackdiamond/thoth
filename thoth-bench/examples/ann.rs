@@ -1,8 +1,9 @@
 //! ADR-0011 comparison harness (thoth-ng-940): runs an index through the `AnnIndex` seam at
 //! each size, prints one CSV row per size and filter, then the decision rule's table projected
 //! to 100M (each size judged at its tuned breadth: the narrowest swept reaching recall 0.97).
-//! `INDEX=ivf` is today's flat IVF (256 lists, PQ64); `INDEX=c` is ADR-0011's C (lists by
-//! the schedule up to `MAX_LISTS`, default 2048; `SEARCHERS` threads per query, default 6).
+//! `INDEX=ivf` is today's flat IVF (256 lists, the engine's PQ of `PQ_SUBQUANTIZERS`
+//! subspaces); `INDEX=c` is ADR-0011's C (lists by the schedule up to `MAX_LISTS`, default
+//! 2048; `SEARCHERS` threads per query, default 6).
 //!
 //! `cargo run --release -p thoth-bench --example ann -- <sizes,..> [queries]`
 //!

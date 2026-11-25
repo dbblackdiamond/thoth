@@ -1,9 +1,10 @@
 //! thoth-ng-a9z: what placing a vector in a Segment build costs, split into its list
 //! (`Codebook::assign`) and its PQ code (`Codebook::quantize`), per nlist, on the soak's
 //! vectors (1024 dims from 16 latent). The Codebook is the engine's: k-means centroids and
-//! 64-subspace PQ over `16 × nlist` sample rows. Prints µs per vector on one thread, then on
-//! every core at once (each core's own share of the vectors), and what `assign_batch` costs
-//! instead of `assign` (thoth-ng-a9z), checking it gives every vector the same list.
+//! its PQ (`PQ_SUBQUANTIZERS` subspaces) over `16 × nlist` sample rows. Prints µs per
+//! vector on one thread, then on every core at once (each core's own share of the vectors),
+//! and what `assign_batch` costs instead of `assign` (thoth-ng-a9z), checking it gives every
+//! vector the same list.
 //!
 //! `cargo run --release -p thoth-bench --example ivf_place -- <N> <nlist,..> [threads,..]`
 //! (threads default: 1 and every core)
@@ -14,7 +15,7 @@ use thoth_engine::vector::kmeans::{self, kmeans, Rng, Rows};
 use thoth_format::{Codebook, FileHeader, Pq};
 
 const DIMS: usize = 1024;
-const M: usize = 64;
+const M: usize = thoth_engine::vector::PQ_SUBQUANTIZERS;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
