@@ -1,0 +1,29 @@
+# The thoth Server in Kubernetes (docs/kubernetes.md). Make the two key files first (keys/ is not
+# committed), then:
+#
+#   kubectl apply -k deploy/kubernetes/base --context <your cluster>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: thoth
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: thoth
+resources:
+  - namespace.yaml
+  - services.yaml
+  - statefulset.yaml
+# Generated with a content hash in their names: a changed config or key file gives the pod new
+# volumes, so it restarts and reads them (the Server reads both only at start).
+configMapGenerator:
+  - name: thoth-config
+    files:
+      - thoth-server.yaml
+secretGenerator:
+  - name: thoth-keys
+    files:
+      - keys/management.keys
+      - keys/document.keys
+images:
+  # Pin a published linux/amd64 tag: the main commit it was built from (docs/docker.md).
+  - name: dbblackdiamond/thoth
+    newTag: 1dd45be

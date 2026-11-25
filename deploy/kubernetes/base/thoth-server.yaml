@@ -1,0 +1,15 @@
+# The Server's config in Kubernetes (thoth-ng-92we), mounted from the thoth-config ConfigMap at
+# /etc/thoth/config/. kustomization.yaml generates the ConfigMap from this file, so an edit gives
+# it a new name and `kubectl apply -k` restarts the pod with it (the Server reads it only at start).
+# `engine: {}` runs the engine's tuned defaults (docs/configuration.md); write only what you change.
+engine: {}
+server:
+  # The PersistentVolumeClaim `data` (statefulset.yaml).
+  data_dir: /var/lib/thoth/data
+  # All interfaces in the pod. Which Service exposes which port, and to whom, is services.yaml's.
+  api_bind: 0.0.0.0:8080
+  admin_bind: 0.0.0.0:8081
+  max_shards_per_collection: 32
+  # The thoth-keys Secret, mounted read-only.
+  management_key_file: /etc/thoth/keys/management.keys
+  document_key_file: /etc/thoth/keys/document.keys

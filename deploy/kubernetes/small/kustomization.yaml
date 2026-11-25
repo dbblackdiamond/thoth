@@ -1,0 +1,30 @@
+# A small footprint, for a small cluster or a trial: 1 CPU, 768 MiB, a 512 MiB engine budget and a
+# 1 GiB volume. Enough for some thousands to a few hundred thousand documents, not for benchmarks.
+#
+#   kubectl apply -k deploy/kubernetes/small --context <your cluster>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+configMapGenerator:
+  - name: thoth-config
+    behavior: replace
+    files:
+      - thoth-server.yaml
+patches:
+  - target:
+      kind: StatefulSet
+      name: thoth
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: 250m
+            memory: 768Mi
+          limits:
+            cpu: "1"
+            memory: 768Mi
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 1Gi

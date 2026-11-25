@@ -29,3 +29,5 @@ __pycache__/
 /docker/.env
 /keys/
 /data/
+# deploy/kubernetes key files: secrets, never committed
+/deploy/kubernetes/base/keys/
