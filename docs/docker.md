@@ -85,13 +85,14 @@ docker inspect -f '{{.State.Health.Status}}' thoth     # healthy
 unless-stopped` and a 60 s stop grace. Once per host, in `docker/`, after making the keys:
 
 ```bash
-echo "THOTH_USER=$(id -u):$(id -g)" > .env
+cp .env.example .env          # then set THOTH_USER to what `echo "$(id -u):$(id -g)"` prints
 docker compose up -d          # docker compose logs -f, docker compose down
 ```
 
 `.env` (not committed) can also set `THOTH_HOME` (default `~/thoth`), `THOTH_TAG` (default
 `latest`), `THOTH_CPUS` (e.g. `11` to leave plexsrv's embedding run a core; default all) and
-`THOTH_ADMIN` (`0.0.0.0` publishes the admin port to the LAN; default `127.0.0.1`). Checked on
+`THOTH_ADMIN` (`0.0.0.0` publishes the admin port to the LAN; default `127.0.0.1`).
+`.env.example` lists them with their defaults. Checked on
 the Mac with `1dd45be`: healthy in about 8 s, `/readyz` and `/stats` answered, the API gave
 200 with the key and 401 without.
 
