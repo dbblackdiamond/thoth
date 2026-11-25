@@ -1,0 +1,31 @@
+# thoth's data volume on GKE node pools that take Persistent Disk (N2, N2D, E2, C3, ...): pd-ssd
+# (docs/kubernetes-storage.md, "GCP"). GKE's own premium-rwo is pd-ssd too, but ext4 and Delete.
+#
+#   kubectl apply -f deploy/kubernetes/storage/gcp-pd-ssd.yaml --context <cluster>
+#
+# Then name it in the volume claim (deploy/kubernetes/storage/overlay-example/).
+# Sources, as of 2026-11-25:
+#   https://docs.cloud.google.com/compute/docs/disks/performance
+#   https://docs.cloud.google.com/kubernetes-engine/docs/how-to/persistent-volumes/gce-pd-csi-driver
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: thoth-pd-ssd
+provisioner: pd.csi.storage.gke.io
+parameters:
+  # Nothing to provision: 6,000 IOPS and 240 MiB/s, plus 30 IOPS and 0.48 MiB/s per GiB, so a
+  # 100 GiB disk gets 9,000 IOPS and 288 MiB/s. The VM caps it: an N2 with 2 to 15 vCPUs at
+  # 15,000 IOPS (240 MiB/s below 8 vCPUs, 800 MiB/s from 8). The smallest disk is 10 GiB.
+  type: pd-ssd
+  # xfs: no blocks reserved for root (ext4 keeps 5% that the thoth user cannot use). GKE supports
+  # it "as long as your node image supports it"; if the volume fails to mount, use ext4.
+  csi.storage.k8s.io/fstype: xfs
+# Keep the disk when the claim or the namespace is deleted: v1 has no replication.
+reclaimPolicy: Retain
+# Zonal disks: create the disk in the zone the pod is scheduled to.
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+# relatime (the kernel default) already writes atime at most once a day per file; this drops
+# that too. Never add anything that weakens fdatasync (nobarrier, data=writeback).
+mountOptions:
+  - noatime

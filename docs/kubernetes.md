@@ -92,7 +92,8 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
 - **Storage.** About 3 KB per document on the MS MARCO set (29 GB at 10M documents). Prefer a
   StorageClass on local or low-latency SSDs: ingest waits on fsync latency, and search on random
   reads once the data no longer fits in memory. Set `storageClassName` in the volume claim to
-  choose one.
+  choose one. Which class on AWS, GCP and DigitalOcean, and how to measure it:
+  `docs/kubernetes-storage.md`.
 - **The small overlay** sets 250m CPU requested and 1 CPU limit, 768 MiB, a 1 GiB volume, and an
   engine budget of 512 MiB (the `gate-512m` pools) with a 64 MiB request budget. At 1 CPU the
   engine runs 1 indexing core, 1 searching core and 1 rerank reader, and takes 4 searches at once.

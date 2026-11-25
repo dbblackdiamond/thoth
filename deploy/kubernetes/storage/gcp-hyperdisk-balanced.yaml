@@ -1,0 +1,37 @@
+# thoth's data volume on GKE: Hyperdisk Balanced with IOPS and throughput provisioned
+# (docs/kubernetes-storage.md, "GCP"). For node pools of a series that takes Hyperdisk Balanced
+# (C3, C3D, C4, C4A, C4D, N4, N4D, ...); N4 and C4 take no Persistent Disk at all. On N2 or E2
+# nodes use gcp-pd-ssd.yaml instead. Needs GKE 1.26 or later.
+#
+#   kubectl apply -f deploy/kubernetes/storage/gcp-hyperdisk-balanced.yaml --context <cluster>
+#
+# Then name it in the volume claim (deploy/kubernetes/storage/overlay-example/).
+# Sources, as of 2026-11-25:
+#   https://docs.cloud.google.com/kubernetes-engine/docs/how-to/persistent-volumes/hyperdisk
+#   https://docs.cloud.google.com/compute/docs/disks/hd-types/hyperdisk-balanced
+#   https://github.com/kubernetes-sigs/gcp-compute-persistent-disk-csi-driver
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: thoth-hyperdisk-balanced
+provisioner: pd.csi.storage.gke.io
+parameters:
+  type: hyperdisk-balanced
+  # 6,000 IOPS and 300 MiB/s. Without them a 100 GiB disk gets 3,600 IOPS and 290 MiB/s
+  # (6 x GiB + 3,000; 1.5 x GiB + 140). Hyperdisk Balanced allows at most 500 IOPS per GiB, so
+  # this class needs a claim of 12 GiB or more. The VM caps the disk: n4-*-8 at 30,000 IOPS and
+  # 480 MiB/s, c3-*-8 at 50,000 and 800. Performance can be changed once every 4 hours.
+  provisioned-iops-on-create: "6000"
+  provisioned-throughput-on-create: "300Mi"
+  # xfs: no blocks reserved for root (ext4 keeps 5% that the thoth user cannot use). GKE supports
+  # it "as long as your node image supports it"; if the volume fails to mount, use ext4.
+  csi.storage.k8s.io/fstype: xfs
+# Keep the disk when the claim or the namespace is deleted: v1 has no replication.
+reclaimPolicy: Retain
+# Zonal disks: create the disk in the zone the pod is scheduled to.
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+# relatime (the kernel default) already writes atime at most once a day per file; this drops
+# that too. Never add anything that weakens fdatasync (nobarrier, data=writeback).
+mountOptions:
+  - noatime
