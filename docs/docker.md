@@ -72,6 +72,9 @@ A bind-mounted data directory owned by someone else is not writable by `thoth`, 
 
 - `-p 127.0.0.1:8081:8081` (above): the host only.
 - `-p 8081:8081`: the LAN as well.
+- Other host ports: change only the left side of `-p`, e.g. `-p 18080:8080 -p
+  127.0.0.1:18081:8081`. Inside the container the Server always listens on 8080 and 8081, and
+  the health check calls 8081. `-p 18081:18081` gives an empty reply.
 
 From the host:
 
