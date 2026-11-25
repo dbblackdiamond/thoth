@@ -3,7 +3,8 @@
 //! rows): the coarse k-means as a whole, then one of its rounds split into grouping the
 //! centroids (`Coarse::group_on` the k-means threads, once per round), assigning every
 //! row as `kmeans`' assignment step does (decode, `assign`, distance), and the rest of the
-//! round (the update, by difference); what `assign_batch` would cost instead; then PQ training.
+//! round (the update, by difference); what `assign_batch` would cost instead; then PQ training
+//! (the engine's `PQ_SUBQUANTIZERS` subspaces).
 //!
 //! `cargo run --release -p thoth-bench --example kmeans_phases -- <nlist,..> [threads] [rows]`
 //! (threads default 7, the trainer's on 12 cores: indexing cores + 1; rows default 32768)
@@ -11,6 +12,7 @@ use std::time::Instant;
 use thoth_bench::ann::par;
 use thoth_bench::dataset::{splitmix, Dataset};
 use thoth_engine::vector::kmeans::{kmeans, pq, Rng, Rows};
+use thoth_engine::vector::PQ_SUBQUANTIZERS;
 use thoth_format::{l2_squared, Coarse};
 
 const DIMS: usize = 1024;
@@ -76,7 +78,13 @@ fn main() {
         });
         let batch = secs(t);
         let t = Instant::now();
-        std::hint::black_box(pq(&sample, 64, ITERATIONS, &mut Rng::new(8), threads));
+        std::hint::black_box(pq(
+            &sample,
+            PQ_SUBQUANTIZERS,
+            ITERATIONS,
+            &mut Rng::new(8),
+            threads,
+        ));
         let pq_s = secs(t);
         // Assumes every round ran (no early stop: rows still move at round 10 at these sizes).
         let round = total / ITERATIONS as f64;

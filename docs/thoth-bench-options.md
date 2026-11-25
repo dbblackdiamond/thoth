@@ -46,7 +46,7 @@ ingest:
 search:
   mix: { text: 1, vector: 1, hybrid: 1, filtered: 1 }
   closed: { clients: 8, duration: 0s }                   # 0s: this phase is skipped
-  open: { rate: 50, duration: 0s, max_in_flight: 64 }    # rate and max_in_flight must still be > 0
+  open: { rate: 50, duration: 0s, max_in_flight: 64 }    # at 0s, rate and max_in_flight may be 0
 server:
   url: http://thoth-host:8080
   key_file: /abs/path/to/management.keys
@@ -87,6 +87,7 @@ thoth-bench --config <engine.yaml> [--ticks N] [--interval-ms MS]
 thoth-bench --config <engine.yaml> --workload ingest-get --data-dir <dir> [--workload-config <workload.yaml>] [--csv <out.csv>]
 thoth-bench --config <engine.yaml> --workload soak --data-dir <dir> [--workload-config <workload.yaml>] [--csv <out.csv> [--plot <out.svg>]]
 thoth-bench --config <engine.yaml> --workload api --workload-config <workload.yaml> [--data-dir <dir>] [--report <out.json>]
+thoth-bench --help
 ```
 
 | Flag | Default | Meaning |
@@ -101,32 +102,37 @@ thoth-bench --config <engine.yaml> --workload api --workload-config <workload.ya
 | `--ticks <N>` | `1` | Without `--workload`: snapshots to print. |
 | `--interval-ms <MS>` | `1000` | Without `--workload`: the pause between snapshots. |
 
-- Every flag takes a value. A flag the parser does not know, a missing value or a number that
-  does not parse is a usage error. There is no `--help`: it is an unknown flag, and the error
-  prints the usage.
+- Every flag takes a value, except `--help` (or `-h`), which prints the usage to stdout and
+  exits 0. A flag the parser does not know, a missing value or a number that does not parse is
+  a usage error, and the error prints the usage.
 - Without `--workload`, each tick prints `# tick N` and a snapshot of the engine's metrics to
   stdout, the pool budgets of `--config` included (`thoth_pool_budget_bytes{pool=...}`). Use it
   to check that a config loads and what its pools come to.
 - The summary and the gate lines go to stderr. `ingest-get` and `soak` write the CSV to stdout
   when `--csv` is absent.
 - `THOTH_LOG` sets the log filter (see [Environment variables](#environment-variables)). The
-  default is `info`, and `warn` for `api`, whose in-process Server would log every request.
+  default is `info`, and `warn` for `api`, whose in-process Server would log every request. A
+  value that does not parse is named in a warning on stderr, and the default applies.
 
 Exit codes:
 
 | Code | When |
 |---|---|
-| `0` | The run passed. |
+| `0` | The run passed, or `--help`. |
 | `1` | The run failed: `--config` or `--workload-config` unreadable or invalid, the data directory unusable, a gate criterion failed (`ingest-get`, `soak`), or an `api` failure (transport error, an answer other than 200 or 429, recall under `min_recall_at_10`). |
-| `2` | A bad command line: unknown flag, missing value, bad number, missing `--config`, unknown workload, `--workload ingest-get` or `soak` without `--data-dir`, `--report` without `--workload api`, `--plot` without `--csv`. |
+| `2` | A bad command line: unknown flag, missing value, bad number, missing `--config`, unknown workload, `--workload ingest-get` or `soak` without `--data-dir`, `--report` without `--workload api`, `--plot` without `--csv`, or a flag the invocation would not use (below). |
 
-Flags that are accepted and then ignored (no error):
+A flag the invocation would not use is refused (exit 2, the message says why), so a command
+line never seems to do more than it does:
 
-- `--workload-config`, `--data-dir`, `--csv` without `--workload`.
-- `--ticks` and `--interval-ms` with a `--workload`.
-- `--csv` with `--workload api`, and `--plot` with `--workload ingest-get` (the SVG is drawn
-  only for `soak`).
-- `--data-dir` with `--workload api` when the workload sets `server.url`.
+- `--workload-config`, `--data-dir` or `--csv` without `--workload` ("needs --workload").
+- `--ticks` or `--interval-ms` with a `--workload` ("is only used without --workload").
+- `--csv` with `--workload api` ("is not used by the api workload": the api writes `--report`).
+- `--plot` with `--workload ingest-get` or `api` (the SVG is drawn only by `soak`).
+
+One flag is still accepted and ignored, as the parser cannot tell: `--data-dir` with
+`--workload api` when the workload sets `server.url` (the workload file is read after the
+command line).
 
 ## Workloads and their YAML
 
@@ -155,8 +161,9 @@ One Shard, writers and point readers, no search. `IngestGetConfig` in
 | `seed` | `42` | Seed of every generated payload and vector. |
 | `tick_interval` | `1s` | One CSV row per tick. |
 
-- `docs`, `batch_docs`, `ingest_threads` and `tick_interval` must be above 0.
-- `vector_dims` and `payload_bytes` are not checked.
+- `docs`, `batch_docs`, `vector_dims`, `ingest_threads` and `tick_interval` must be above 0.
+- `payload_bytes` may be 0: the payload still holds the document's Primary key and version,
+  so every read is still checked.
 - The gate fails (exit 1) on any miss, stale read, resurrected delete or mismatch, a PK
   directory write stall above 0 s, or a pool above its budget at any tick.
 
@@ -231,7 +238,7 @@ write):
 
 - `base.fbin` needs at least `docs` rows and `queries.fbin` at least 100, both of
   `vector_dims` dims. Otherwise the run stops before it starts. The error names
-  `vector_dims`.
+  `vector_dims` (for the `api` workload, which opens a set the same way, it names `dims`).
 - A `corpus.jsonl` line over 1 MiB, or fewer than `docs` lines, is an error before the run.
 
 `multi_vector` (`MultiVectorConfig`; all three fields required when the section is given):
@@ -286,7 +293,7 @@ Top level:
 | Field | Default | Meaning |
 |---|---|---|
 | `closed.clients` | `8` | Closed-loop clients, each sending its next Batch when its last is answered. |
-| `closed.docs` | `500000` | Documents the closed loop ingests (rows `0..closed.docs`). The open loop has the rest of `docs`. |
+| `closed.docs` | `500000` | Documents the closed loop ingests (rows `0..closed.docs`). The open loop has the rest of `docs`, none if it equals `docs`. |
 | `open.rate` | `10.0` | Batches per second the open loop sends: `rate × batch_docs` documents a second. |
 | `open.duration` | `600s` | How long the open loop runs. It also ends once every document is sent. |
 | `open.max_in_flight` | `64` | A Batch due while this many are in flight is dropped (counted) and sent later in the loop. |
@@ -311,17 +318,20 @@ Validation (the first that fails is reported):
 - `dataset_dir` is required.
 - `docs`, `dims`, `shards`, `cohorts`, `batch_docs`, `top_k`, `ingest.closed.clients` and
   `search.closed.clients` must be above 0.
-- `ingest.closed.docs` must be above 0 and below `docs`: the open loop always has documents
-  left. An ingest wholly closed loop is not possible; `docs - 1` is the closest.
-- Both open loops need `rate` and `max_in_flight` above 0 (and `rate` finite), even when their
-  `duration` is `0s`.
+- `ingest.closed.docs` must be above 0 and at most `docs`. At `docs` the ingest is wholly
+  closed loop: the open loop has nothing to send and its loop reports 0 requests.
+- An open loop needs `rate` and `max_in_flight` above 0 (and `rate` finite), unless its
+  `duration` is `0s`: it then never sends, and both may be 0.
 - `search.mix` needs at least one weight above 0.
 - `server.url` needs `server.key_file`.
 
 Gotchas:
 
 - The open-loop ingest stops at `open.duration` whether or not every document was sent. The
-  run does not fail then: the report's `docs` is what was stored. Give it at least
+  run does not fail then, but says so: a warning on stderr when the ingest ends, and a last
+  summary line, `api: warning: stored N of M documents: the open loop's duration ended first;
+  recall is judged on the stored documents, or not measured`. The report's `docs` is what was
+  stored and `docs_requested` the workload's `docs`. Give it at least
   `(docs - closed.docs) / (rate × batch_docs)` seconds, and a `rate` under the closed loop's
   throughput.
 - A search phase with `duration: 0s` sends nothing. With both at `0s` the run only ingests;
@@ -406,6 +416,7 @@ shell loop (`docs/benchmark-msmarco-api.md`, section 11).
 search-load --url <http://host:port> --key-file <file> --set <dir> --mode bm25|vector|hybrid
   --users <N> --duration <e.g. 60s> [--cycle 1s] [--warmup 0s] [--tenant default]
   [--collection bench] [--top-k 10] [--seed 42] [--json <out.json>]
+search-load --help
 ```
 
 | Flag | Default | Meaning |
@@ -453,12 +464,12 @@ Exit codes:
 
 | Code | When |
 |---|---|
-| `0` | The run finished, whatever share of its requests succeeded. |
+| `0` | The run finished, whatever share of its requests succeeded; or `--help`. |
 | `1` | The run failed: the set or key file unreadable, the first search not answered 200, or the `--json` file not written. |
 | `2` | A bad command line: unknown flag, missing value, missing required flag, bad number or duration, unknown `--mode`, `--url` not `http://`, or `--users`, `--top-k` or `--duration` at 0. |
 
-- Every flag takes a value; there is no `--help` (it is an unknown flag, and the error prints
-  the usage).
+- Every flag takes a value, except `--help` (or `-h`), which prints the usage to stdout and
+  exits 0.
 - `queries.fbin` needs at least 100 rows, and `base.fbin` must have the same dims (the set is
   opened as the `api` workload opens it).
 - At hundreds of users, raise `ulimit -n` above the user count on both hosts: the client holds
@@ -474,13 +485,8 @@ The examples are measurement harnesses kept beside the bench. Run them with
 and arguments are positional. A missing or malformed argument panics. An environment variable
 that does not parse panics, with the variable's name (`ann`, `ann_sweep`) or with `unwrap`.
 
-Two kinds of environment switch behave differently:
-
-- **"Set" switches**: any value turns them on, `0` included. These are `ivf_recall`'s `F16`,
-  `NO_RECALL` and `SERIAL`, and `soak_text`'s `FILTER`.
-- **"= 1" switches**: only the value `1` turns them on. These are `ann`'s `CHURN`, `SERIAL`,
-  `RELIST` and `LOAD`, `ann_sweep`'s `FILTER_ONLY`, `rerank_io`'s `COMPACT`, and
-  `FRAME_TABLES_WARM`.
+An on/off environment switch is on only when its value is `1`; unset, empty, `0` or any other
+value is off (see [Environment variables](#environment-variables)).
 
 Where an example reads a real vector set, the set's directory holds the layout that
 `scripts/fetch-cohere-wiki.py` or `scripts/msmarco-api-set.py` writes:
@@ -558,8 +564,8 @@ Compaction is off for the timings.
 ### ivf_place
 
 What placing a vector costs in a Segment build, split into its list (`Codebook::assign`) and its
-PQ code (`quantize`), per nlist, on the soak's vectors (1024 dims from 16 latent), with a
-64-subspace PQ trained on `16 × nlist` rows. It also times `assign_batch` and checks that it
+PQ code (`quantize`), per nlist, on the soak's vectors (1024 dims from 16 latent), with
+the engine's PQ (`PQ_SUBQUANTIZERS`, 160 subspaces) trained on `16 × nlist` rows. It also times `assign_batch` and checks that it
 gives the same lists.
 
 `cargo run --release -p thoth-bench --example ivf_place -- <N> <nlist,..> [threads,..]`
@@ -592,17 +598,17 @@ the powers of two and the halfway steps between them, up to `min(nlist, 1024)`.
 | Variable | Default | Meaning |
 |---|---|---|
 | `FBIN` | unset | Real set directory: the first N rows of `base.fbin`, every row of `queries.fbin`, and `gt-ip-k10-<N/1M>M.ibin` as the truth when it exists. |
-| `F16` | unset | Set: vectors are rounded to f16 as a Put stores them. The truth stays f32. |
-| `NO_RECALL` | unset | Set: skips the recall rows, leaving the training and assignment costs. |
+| `F16` | unset | `1`: vectors are rounded to f16 as a Put stores them. The truth stays f32. |
+| `NO_RECALL` | unset | `1`: skips the recall rows, leaving the training and assignment costs. |
 | `PQ` | unset | `m,..`: compares SQ8 with PQ of each `m` (`pq,` rows, rerank factors 4, 8, 12, 16, 32). |
 | `NPROBE` | `16,24,32` | nprobe values of the `PQ` rows. |
-| `SERIAL` | unset | Set: `PQ` searches time one query at a time and skip the SQ8 rows. |
+| `SERIAL` | unset | `1`: `PQ` searches time one query at a time and skip the SQ8 rows. |
 
 ### kmeans_phases
 
 Where Codebook training time goes, per nlist, on the soak's vectors: the coarse k-means, then
 one round split into grouping, assigning and updating, then `assign_batch`, then PQ training
-(64 subspaces, 10 iterations).
+(the engine's `PQ_SUBQUANTIZERS`, 160 subspaces, 10 iterations).
 
 `cargo run --release -p thoth-bench --example kmeans_phases -- <nlist,..> [threads] [rows]`
 
@@ -750,7 +756,7 @@ lines with lexicon cache hits and misses per query.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FILTER` | unset | Set: adds a dense `Not(cohort < x)` filter to each query. |
+| `FILTER` | unset | `1`: adds a dense `Not(cohort < x)` filter to each query. |
 
 ### text_queries
 
@@ -813,11 +819,16 @@ files (`docs/benchmark-msmarco-api.md`, section 2).
 ## Environment variables
 
 Every variable read anywhere in thoth-bench. The `thoth-bench` binary reads only `THOTH_LOG`;
-`search-load` reads none. "Set" means any value, `0` included.
+`search-load` reads none.
+
+One rule for every on/off switch (`CHURN`, `SERIAL`, `RELIST`, `LOAD`, `FILTER_ONLY`, `F16`,
+`NO_RECALL`, `FILTER`, `COMPACT`, `FRAME_TABLES_WARM`, `KEEP_DATA`): on only when its value is
+`1`. Unset, empty, `0` or any other value is off. (In `ann` and `ann_sweep` a switch is read as
+a number, so a value that is not one panics with the variable's name.)
 
 | Variable | Read by | Default | Meaning |
 |---|---|---|---|
-| `THOTH_LOG` | `thoth-bench` (`src/main.rs`) | `info`; `warn` for `--workload api` | Log filter, to stderr: `level` and `target=level` directives, e.g. `info,thoth::build_step=debug` for the per-Pack build-step lines `soak-tools/packs.py` reads. A value that does not parse falls back to the default silently. |
+| `THOTH_LOG` | `thoth-bench` (`src/main.rs`) | `info`; `warn` for `--workload api` | Log filter, to stderr: `level` and `target=level` directives, e.g. `info,thoth::build_step=debug` for the per-Pack build-step lines `soak-tools/packs.py` reads. A value that does not parse is named in a one-line warning on stderr, and the default applies. |
 | `FRAME_TABLES_MB` | `src/ann/packs.rs`: only the `ann` example with `PACKS` set | unset (the engine's `frame_table_cache_bytes`, 16 MiB) | Frame table pool in MiB, added to the engine budget. `0` caches none (stored as 1 byte). |
 | `FRAME_TABLES_WARM` | same | unset | `1`: loads every Pack's tables that fit before the queries, and prints the pool's bytes per Put. |
 | `MAX_OPEN_PACKS` | same | unset (the engine's `pack.max_open_packs`, 8192) | The Pack handle budget. |
@@ -836,7 +847,7 @@ Every variable read anywhere in thoth-bench. The `thoth-bench` binary reads only
 | `CONFIG` | `scripts/soak-profile.sh`, `scripts/baseline.sh` | `thoth-bench/config/default.yaml` | Engine config. In `baseline.sh`, a `PROFILE` argument replaces it. |
 | `WORKLOAD` | `scripts/baseline.sh` | unset | Workload YAML appended to the soak config when no `PROFILE` is given. |
 | `DATA` | `scripts/soak-profile.sh` | `OUT/data` | Data dir. Emptied first and deleted at the end. |
-| `KEEP_DATA` | `scripts/soak-profile.sh` | unset | Any non-empty value (`0` included) keeps the data dir. |
+| `KEEP_DATA` | `scripts/soak-profile.sh` | unset | `1`: keeps the data dir. |
 | `THOTH_*` | `scripts/baseline.sh` | | Recorded to `RESULTS/env.txt`; they reach the bench through the environment. |
 
 ## Scripts
@@ -864,7 +875,7 @@ under `-I`.
 
 | Script | Usage | Purpose |
 |---|---|---|
-| `commas.jq` | `watch -n 2 "curl -s $ADMIN/stats \| jq -f thoth-bench/scripts/commas.jq"` | `/stats` for a person: every number rounded to an integer and written with thousands separators, as a string. Needs jq 1.6 or later. |
+| `commas.jq` | `watch -n 2 "curl -s $ADMIN/stats \| jq -f thoth-bench/scripts/commas.jq"` | `/stats` for a person: every number rounded to an integer (half up) and written with thousands separators, as a string, its sign kept. Needs jq 1.6 or later. |
 
 ### Datasets
 
@@ -919,6 +930,6 @@ noted `iostat*.log`, `sys1.csv`, `footprint.csv`, perf text). "Gate window" mean
 | `post.py` | `RUN_DIR...` | Ticks around each tier-3 publish (gate, linger-pre, post60, linger-after). Run by `baseline.sh`. |
 | `pubsec.py` | `RUN_DIR [FROM TO]` (default `-10 20`) | Per second around the last tier-3 publish: iostat, PSI, faults. |
 | `rd.py` | `RUN_DIR...` | Per 5M-document band: get p99, hybrid p50 and p99, and disk await. |
-| `t3docs.py` | `RUN_DIR...` | Tier-2-and-up merges (start and end s, documents) and the ingest rate over the last 400 s. No docstring. |
+| `t3docs.py` | `RUN_DIR...` | Tier-2-and-up merges (start and end s, documents) and the ingest rate over the last 400 s. |
 | `tail.py` | `RUN_DIR...` | Gate-window hybrid p99 tails near memtable drops and inside the tier-3 merge. |
 | `textcpu.py` | `RESULT_DIR...` | Text-clause CPU by component, from `perf-gate.txt.gz`. |

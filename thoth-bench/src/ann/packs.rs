@@ -226,8 +226,9 @@ impl<'a> Packs<'a> {
             config.memory.engine_budget_bytes += bytes;
             config.memory.frame_table_cache_bytes = bytes;
         }
-        // MAX_OPEN_PACKS / BLOCK_DIR_MB: the Pack handle budget (default 64) and the block
-        // directory pool (default 16 MiB, on top of the engine budget), to find which of the
+        // MAX_OPEN_PACKS / BLOCK_DIR_MB: the Pack handle budget and the block directory pool
+        // (its excess over the default on top of the engine budget), unset the engine's
+        // `pack.max_open_packs` and `memory.block_dir_cache_bytes`: to find which of the
         // engine's defaults a rerank over many Packs outgrows (thoth-ng-4x8).
         if let Ok(n) = std::env::var("MAX_OPEN_PACKS") {
             config.pack.max_open_packs = n.parse().expect("MAX_OPEN_PACKS");

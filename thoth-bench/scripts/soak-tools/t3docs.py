@@ -1,3 +1,7 @@
+"""python3 -I t3docs.py RUN_DIR...: per run (soak.log, soak.csv), the end of ingest (s), the ingest
+rate over its last 400 s (docs/s), and the last 4 merges of tier 2 and up from the `merged Segments`
+log lines: `t<tier> <start>-<end>s <docs at start>M-<docs at end>M`, seconds from `bench started`
+and documents acknowledged then."""
 import csv, re, sys, datetime, bisect
 A = re.compile(r"\x1b\[[0-9;]*m")
 ts = lambda s: datetime.datetime.fromisoformat(s[:26])

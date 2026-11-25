@@ -140,7 +140,7 @@ for f in "$out"/perf-*.data; do
   [ -e "$f" ] && perf script -i "$f" 2>/dev/null | gzip >"${f%.data}.txt.gz"
 done
 gzip -f "$out"/states-*.txt 2>/dev/null
-[ -n "${KEEP_DATA:-}" ] || rm -rf "$data"
+[ "${KEEP_DATA:-}" = 1 ] || rm -rf "$data"
 tar czf "$out.tgz" --exclude='*.data' --exclude="$(basename "$out")/data" -C "$(dirname "$out")" "$(basename "$out")"
 echo "$(date '+%F %T') exit=$status: $out.tgz"
 tail -2 "$out/soak.log"
