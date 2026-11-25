@@ -31,7 +31,8 @@ const USAGE: &str = "usage: thoth-bench --config <engine.yaml> [--ticks N] [--in
        thoth-bench --config <engine.yaml> --workload soak --data-dir <dir> \
 [--workload-config <workload.yaml>] [--csv <out.csv> [--plot <out.svg>]]
        thoth-bench --config <engine.yaml> --workload api --workload-config <workload.yaml> \
-[--data-dir <dir>] [--report <out.json>]";
+[--data-dir <dir>] [--report <out.json>]
+       thoth-bench --help";
 
 struct Args {
     config: String,
@@ -45,14 +46,15 @@ struct Args {
     report: Option<String>,
 }
 
-/// Exit 2: bad command line. Exit 1: the run itself failed.
+/// Exit 2: bad command line. Exit 1: the run itself failed. `--help`: the usage, exit 0.
 enum Failure {
     Usage(String),
     Run(String),
+    Help,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
-    let (mut config, mut ticks, mut interval_ms) = (None, 1u64, 1000u64);
+    let (mut config, mut ticks, mut interval_ms) = (None, None, None);
     let (mut workload, mut workload_config, mut data_dir, mut csv) = (None, None, None, None);
     let (mut plot, mut report) = (None, None);
     while let Some(flag) = args.next() {
@@ -65,9 +67,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
                 .map_err(|_| Failure::Usage(format!("{flag}: not a number: {v}")))
         };
         match flag.as_str() {
+            "--help" | "-h" => return Err(Failure::Help),
             "--config" => config = Some(value()?),
-            "--ticks" => ticks = number(value()?)?,
-            "--interval-ms" => interval_ms = number(value()?)?,
+            "--ticks" => ticks = Some(number(value()?)?),
+            "--interval-ms" => interval_ms = Some(number(value()?)?),
             "--workload" => workload = Some(value()?),
             "--workload-config" => workload_config = Some(value()?),
             "--data-dir" => data_dir = Some(value()?),
@@ -90,13 +93,40 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Failure> {
     if report.is_some() && !api {
         return Err(Failure::Usage("--report needs --workload api".into()));
     }
+    // A flag the run would not use is refused, so a command line never seems to do more than
+    // it does.
+    let unused = match workload.as_deref() {
+        None => [
+            ("--workload-config", workload_config.is_some()),
+            ("--data-dir", data_dir.is_some()),
+            ("--csv", csv.is_some()),
+        ]
+        .into_iter()
+        .find(|(_, given)| *given)
+        .map(|(flag, _)| format!("{flag} needs --workload")),
+        Some(w) => [
+            ("--ticks", ticks.is_some()),
+            ("--interval-ms", interval_ms.is_some()),
+        ]
+        .into_iter()
+        .find(|(_, given)| *given)
+        .map(|(flag, _)| format!("{flag} is only used without --workload"))
+        .or_else(|| (api && csv.is_some()).then(|| "--csv is not used by the api workload".into()))
+        .or_else(|| {
+            (plot.is_some() && w != "soak")
+                .then(|| format!("--plot is not used by the {w} workload, only by soak"))
+        }),
+    };
+    if let Some(why) = unused {
+        return Err(Failure::Usage(why));
+    }
     if plot.is_some() && csv.is_none() {
         return Err(Failure::Usage("--plot needs --csv".into()));
     }
     Ok(Args {
         config,
-        ticks,
-        interval: Duration::from_millis(interval_ms),
+        ticks: ticks.unwrap_or(1),
+        interval: Duration::from_millis(interval_ms.unwrap_or(1000)),
         workload,
         workload_config,
         data_dir,
@@ -289,16 +319,24 @@ fn main() -> ExitCode {
     };
     // THOTH_LOG takes `level` and `target=level` directives, e.g. `info,thoth::build_step=debug`
     // for the derived build-step lines (thoth-ng-kyik); the default above otherwise.
-    let filter = std::env::var("THOTH_LOG")
-        .ok()
-        .and_then(|s| s.parse::<Targets>().ok())
-        .unwrap_or_else(|| Targets::new().with_default(default));
+    let fallback = || Targets::new().with_default(default);
+    let filter = match std::env::var("THOTH_LOG") {
+        Ok(s) => s.parse::<Targets>().unwrap_or_else(|e| {
+            eprintln!("thoth-bench: THOTH_LOG={s:?} does not parse ({e}): logging at {default}");
+            fallback()
+        }),
+        Err(_) => fallback(),
+    };
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .with(filter)
         .init();
     match args.and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(Failure::Help) => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         Err(Failure::Usage(msg)) => {
             eprintln!("thoth-bench: {msg}\n{USAGE}");
             ExitCode::from(2)

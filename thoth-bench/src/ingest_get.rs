@@ -66,8 +66,15 @@ impl IngestGetConfig {
         } else {
             serde_yaml_ng::from_str(yaml).map_err(|e| e.to_string())?
         };
-        if c.docs == 0 || c.batch_docs == 0 || c.ingest_threads == 0 || c.tick_interval.is_zero() {
-            return Err("docs, batch_docs, ingest_threads and tick_interval must be > 0".into());
+        // payload_bytes may be 0: the payload still holds the document's pk and version.
+        if [c.docs, c.batch_docs].contains(&0)
+            || [c.vector_dims, c.ingest_threads].contains(&0)
+            || c.tick_interval.is_zero()
+        {
+            return Err(
+                "docs, batch_docs, vector_dims, ingest_threads and tick_interval must be > 0"
+                    .into(),
+            );
         }
         Ok(c)
     }
