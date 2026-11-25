@@ -1,0 +1,171 @@
+# Measures a StorageClass the way thoth uses its volume (docs/kubernetes-storage.md, "How to
+# measure a volume"): fdatasync latency of small appends (ingest), random reads of 4 and 64 KiB
+# at queue depth 1 and 16 (search past the page cache), and large sequential writes (seals,
+# builds, compaction). Set the StorageClass and the size below, then:
+#
+#   kubectl apply -f deploy/kubernetes/storage/fio-job.yaml --context <cluster>
+#   kubectl -n thoth-fio wait --for=condition=complete job/fio --timeout=30m --context <cluster>
+#   kubectl -n thoth-fio logs job/fio --context <cluster>
+#   kubectl delete -f deploy/kubernetes/storage/fio-job.yaml --context <cluster>
+#
+# Its own namespace: the thoth namespace enforces the restricted Pod Security Standard, and this
+# pod runs as root to install fio. Run it on the node type thoth will use: a volume's speed is
+# capped by the instance or VM it is attached to. That cap is shared by every volume on the node,
+# so while fio runs, other pods' volumes there slow down: keep it off nodes with production work.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: thoth-fio
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fio-data
+  namespace: thoth-fio
+spec:
+  accessModes: ["ReadWriteOnce"]
+  # The class under test, e.g. thoth-gp3, thoth-hyperdisk-balanced, do-block-storage-xfs.
+  storageClassName: do-block-storage-xfs
+  resources:
+    requests:
+      # The size thoth will get: on pd-balanced and pd-ssd the performance scales with it.
+      storage: 100Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fio-jobs
+  namespace: thoth-fio
+data:
+  thoth.fio: |
+    [global]
+    directory=/data
+    runtime=60
+    time_based=1
+    group_reporting=1
+
+    # Ingest: the log writer appends a group of Batches, then calls fdatasync once
+    # (thoth-engine/src/log/writer.rs). Read the "sync percentiles", not the write latency.
+    [fdatasync-4k]
+    filename=fio-log
+    size=256m
+    rw=write
+    bs=4k
+    ioengine=sync
+    fdatasync=1
+
+    [fdatasync-64k]
+    stonewall
+    filename=fio-log
+    size=256m
+    rw=write
+    bs=64k
+    ioengine=sync
+    fdatasync=1
+
+    # Search past the page cache: rerank frames from the Packs, IVF lists, text postings.
+    # O_DIRECT, so the page cache answers none of them. fio writes the 8 GiB file first.
+    [randread-4k-qd1]
+    stonewall
+    filename=fio-read
+    size=8g
+    rw=randread
+    bs=4k
+    direct=1
+    ioengine=libaio
+    iodepth=1
+
+    [randread-4k-qd16]
+    stonewall
+    filename=fio-read
+    size=8g
+    rw=randread
+    bs=4k
+    direct=1
+    ioengine=libaio
+    iodepth=16
+
+    [randread-64k-qd1]
+    stonewall
+    filename=fio-read
+    size=8g
+    rw=randread
+    bs=64k
+    direct=1
+    ioengine=libaio
+    iodepth=1
+
+    [randread-64k-qd16]
+    stonewall
+    filename=fio-read
+    size=8g
+    rw=randread
+    bs=64k
+    direct=1
+    ioengine=libaio
+    iodepth=16
+
+    # Seals, Segment builds and compaction: large sequential writes.
+    [seqwrite-1m]
+    stonewall
+    filename=fio-seq
+    size=8g
+    rw=write
+    bs=1m
+    direct=1
+    ioengine=libaio
+    iodepth=8
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fio
+  namespace: thoth-fio
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      # nodeSelector:
+      #   node.kubernetes.io/instance-type: <the type thoth runs on>
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fio
+          # Debian's fio (built with libaio), from a pinned point release.
+          image: debian:12.12-slim
+          command:
+            - sh
+            - -c
+            - >-
+              apt-get update -qq &&
+              apt-get install -y -qq --no-install-recommends fio >/dev/null &&
+              fio --version &&
+              fio /etc/fio/thoth.fio
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: "1"
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: jobs
+              mountPath: /etc/fio
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: fio-data
+        - name: jobs
+          configMap:
+            name: fio-jobs

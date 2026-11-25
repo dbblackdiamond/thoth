@@ -1,0 +1,22 @@
+# Points the thoth volume claim at a StorageClass (docs/kubernetes-storage.md, "Choose the class in
+# an overlay"). Here the small overlay on DigitalOcean's existing do-block-storage-xfs-retain; for
+# your own, change `resources` (../../base or your overlay) and `value` (thoth-gp3,
+# thoth-hyperdisk-balanced, thoth-pd-ssd, ...), and apply the StorageClass first, on its own.
+#
+#   kubectl apply -k deploy/kubernetes/storage/overlay-example --context <cluster>
+#
+# Only for a new StatefulSet: its volumeClaimTemplates cannot be changed once it exists, and an
+# existing claim keeps the class it was made with.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../small
+patches:
+  - target:
+      kind: StatefulSet
+      name: thoth
+    # `add`, not `replace`: the base names no storageClassName (it takes the cluster's default).
+    patch: |-
+      - op: add
+        path: /spec/volumeClaimTemplates/0/spec/storageClassName
+        value: do-block-storage-xfs-retain
