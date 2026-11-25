@@ -99,15 +99,63 @@ docker compose up -d          # docker compose logs -f, docker compose down
 the Mac with `1dd45be`: healthy in about 8 s, `/readyz` and `/stats` answered, the API gave
 200 with the key and 401 without.
 
-**Your own config.** Copy `docker/thoth-server.yaml`, change it, and mount it over the
-default (in compose, uncomment the third volume):
+## Your own config
 
-```bash
-docker run ... -v ~/thoth/thoth-server.yaml:/etc/thoth/thoth-server.yaml:ro dbblackdiamond/thoth:latest
-```
+The Server reads `/etc/thoth/thoth-server.yaml` at start (the image's copy is
+`docker/thoth-server.yaml`). To change a setting, mount your own file over it.
 
-Keep `data_dir` and the key paths as the container sees them, and the binds on `0.0.0.0`.
-`engine:` takes `EngineConfig` (defaults in `thoth-bench/config/default.yaml`).
+1. Start from the image's own file:
+
+   ```bash
+   docker run --rm --entrypoint cat dbblackdiamond/thoth:latest /etc/thoth/thoth-server.yaml \
+     > ~/thoth/thoth-server.yaml
+   ```
+
+2. Edit it. A field you leave out takes its default. This one sizes the engine for 8 cores
+   and gives calls more time and the Server more searches at once:
+
+   ```yaml
+   engine:
+     cpu:
+       cores: 8                    # what the engine's indexing and searching caps derive from; default: the CPUs it sees
+   server:
+     data_dir: /var/lib/thoth/data
+     api_bind: 0.0.0.0:8080
+     admin_bind: 0.0.0.0:8081
+     max_shards_per_collection: 32
+     management_key_file: /etc/thoth/keys/management.keys
+     document_key_file: /etc/thoth/keys/document.keys
+     request_deadline: 60s         # default 30s; a call still running then is answered 504
+     max_searches_in_flight: 64    # default 0: 4 x the engine's searching cores; one more is 429
+   ```
+
+3. Run with it: the usual command plus a third `-v`. In compose, uncomment the third volume
+   of `docker/compose.yaml`, which mounts `$THOTH_HOME/thoth-server.yaml`.
+
+   ```bash
+   docker run -d --name thoth --user "$(id -u):$(id -g)" \
+     -v ~/thoth/data:/var/lib/thoth/data -v ~/thoth/keys:/etc/thoth/keys:ro \
+     -v ~/thoth/thoth-server.yaml:/etc/thoth/thoth-server.yaml:ro \
+     -p 8080:8080 -p 127.0.0.1:8081:8081 dbblackdiamond/thoth:latest
+   ```
+
+- **Keep these as the container sees them:**
+  - `data_dir` and the two key paths, which are where the `-v` mounts put them.
+  - The binds on `0.0.0.0:8080` and `0.0.0.0:8081`. `-p` maps to those ports, and the
+    health check calls 8081. For other ports, change the left side of `-p` instead.
+- **Read at start only:** after editing the file, `docker restart thoth`.
+- **A mistake stops the Server.** An unknown or misspelled field, or a value that does not
+  parse, exits with code 2. `docker logs thoth` names the field, e.g. ``server: unknown field
+  `request_deadlin` ``.
+- **Where the fields are documented:**
+  - `server:` is `ServerConfig` in `thoth-server/src/config.rs`, with a comment on each
+    field.
+  - `engine:` is `EngineConfig`. Every field, its default and a comment are in
+    `thoth-bench/config/default.yaml`.
+- **Without `--user`,** the `thoth` user must be able to read the file (`chmod 644`).
+
+Checked on the Mac with `1dd45be`: the file above gave a healthy Server and API 200. A
+misspelled field exited 2 with the message above.
 
 ## Build and publish
 
