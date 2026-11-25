@@ -9,7 +9,7 @@ use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
-use crate::stats::IngestStats;
+use crate::stats::ApiStats;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -240,8 +240,8 @@ pub struct Coordinator {
     /// The searches in flight: without a cap a burst parks a blocking thread per waiting
     /// search and Shard.
     searches: tokio::sync::Semaphore,
-    /// The uptime, and the documents acknowledged since the start.
-    stats: Arc<IngestStats>,
+    /// The uptime, and the documents acknowledged and the searches answered since the start.
+    stats: Arc<ApiStats>,
 }
 
 /// The keys of both files, one per line; blank lines are skipped. A key in both files is a
@@ -327,7 +327,7 @@ impl Coordinator {
     /// cannot open does not fail the start: it is reported by [`Coordinator::not_open`] and no
     /// Collection is served. Blocking.
     pub fn open(fs: Arc<dyn Fs>, config: &Config) -> Result<Self, StartError> {
-        let stats = Arc::new(IngestStats::new());
+        let stats = Arc::new(ApiStats::new());
         thoth_engine::telemetry::record_pool_budgets(&config.engine);
         let keys = read_keys(&config.server)?;
         let dir = &config.server.data_dir;
@@ -367,7 +367,8 @@ impl Coordinator {
         self.catalog.snapshot()
     }
 
-    /// The uptime, the documents ingested and their rates: the body of `GET /stats`.
+    /// The uptime, the documents ingested, the searches answered and their rates: the body of
+    /// `GET /stats`.
     pub fn stats(&self) -> crate::stats::Stats {
         self.stats.stats()
     }
@@ -678,7 +679,7 @@ impl Coordinator {
             .await
             .map_err(|e| self.failed(collection, at, e))?;
         if !appended.deduped {
-            self.stats.record(puts);
+            self.stats.record_ingest(puts);
         }
         Ok(Written {
             shard: collection.shards[at].shard_id,
@@ -757,7 +758,7 @@ impl Coordinator {
                 let append = async move {
                     let appended = shard_ops::append(&host.shards[at], op_id, part, wait).await?;
                     if !appended.deduped {
-                        stats.record(documents);
+                        stats.record_ingest(documents);
                     }
                     Ok(appended.ack)
                 };

@@ -454,6 +454,7 @@ impl Coordinator {
             position: end as u32,
             ..token
         };
+        self.stats.record_search();
         Ok(SearchResults {
             hits,
             pagination_token: (end < ranking.len()).then(|| next.encode()),

@@ -1,5 +1,6 @@
-//! What `GET /stats` on the admin port reports: the uptime, the documents ingested since the
-//! Server started, and their rate over the last 10 s, 5 min and 15 min.
+//! What `GET /stats` on the admin port reports: the uptime, the documents ingested and the
+//! searches answered since the Server started, and their rates over the last 10 s, 5 min and
+//! 15 min.
 use serde::Serialize;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -12,10 +13,12 @@ pub const DOCUMENTS_INGESTED: &str = "thoth_api_documents_ingested_total";
 /// starts in is partly in it.
 const BUCKETS: usize = 901;
 
-/// The documents ingested since the Server started, by the second they were acknowledged in.
-pub struct IngestStats {
+/// The documents ingested and the searches answered since the Server started, by the second
+/// they were acknowledged or answered in.
+pub struct ApiStats {
     start: Instant,
-    window: Mutex<Window>,
+    ingest: Mutex<Window>,
+    search: Mutex<Window>,
 }
 
 /// The body of `GET /stats`, in whole numbers: a fraction of a second or of a document is noise
@@ -28,9 +31,13 @@ pub struct Stats {
     pub uptime_seconds: u64,
     pub documents_ingested: u64,
     pub ingest_docs_per_second: Rates,
+    /// Searches answered 200: a page of a paged search is one. Refused (429) or failed
+    /// searches are not counted.
+    pub searches_served: u64,
+    pub searches_per_second: Rates,
 }
 
-/// Documents per second over the last 10 s (`current`), 5 min and 15 min: the documents in
+/// Documents or searches per second over the last 10 s (`current`), 5 min and 15 min: those in
 /// the window over its length, or over the uptime while that is shorter, rounded.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Rates {
@@ -39,36 +46,49 @@ pub struct Rates {
     pub avg_15m: u64,
 }
 
-impl Default for IngestStats {
+impl Default for ApiStats {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl IngestStats {
+impl ApiStats {
     /// Starts the uptime, and renders the counter at 0 until a document comes.
     pub fn new() -> Self {
         metrics::counter!(DOCUMENTS_INGESTED).increment(0);
         Self {
             start: Instant::now(),
-            window: Mutex::new(Window::new()),
+            ingest: Mutex::new(Window::new()),
+            search: Mutex::new(Window::new()),
         }
     }
 
     /// Counts `documents` acknowledged now.
-    pub fn record(&self, documents: usize) {
+    pub fn record_ingest(&self, documents: usize) {
         if documents == 0 {
             return;
         }
         metrics::counter!(DOCUMENTS_INGESTED).increment(documents as u64);
+        self.record(&self.ingest, documents as u64);
+    }
+
+    /// Counts one search answered now.
+    pub fn record_search(&self) {
+        self.record(&self.search, 1);
+    }
+
+    fn record(&self, window: &Mutex<Window>, n: u64) {
         // The time is read under the lock, so the buckets are filled in time order.
-        let mut window = self.window.lock().unwrap_or_else(|p| p.into_inner());
-        window.record(self.elapsed_ms(), documents as u64);
+        let mut window = window.lock().unwrap_or_else(|p| p.into_inner());
+        window.record(self.elapsed_ms(), n);
     }
 
     pub fn stats(&self) -> Stats {
-        let window = self.window.lock().unwrap_or_else(|p| p.into_inner());
-        window.stats(self.elapsed_ms())
+        let lock = |w: &Mutex<Window>| {
+            let w = w.lock().unwrap_or_else(|p| p.into_inner());
+            (w.total, w.rates(self.elapsed_ms()))
+        };
+        stats(self.elapsed_ms(), lock(&self.ingest), lock(&self.search))
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -76,8 +96,20 @@ impl IngestStats {
     }
 }
 
-/// The documents of each of the last [`BUCKETS`] seconds, keyed by the second since start, and
-/// their total since start. A bucket whose second is not the one asked for is stale: 0.
+/// The body at `at_ms` since start, from each window's total and rates.
+fn stats(at_ms: u64, (documents, ingest): (u64, Rates), (searches, search): (u64, Rates)) -> Stats {
+    Stats {
+        uptime_seconds: (at_ms + 500) / 1000,
+        documents_ingested: documents,
+        ingest_docs_per_second: ingest,
+        searches_served: searches,
+        searches_per_second: search,
+    }
+}
+
+/// The documents (or searches) of each of the last [`BUCKETS`] seconds, keyed by the second
+/// since start, and their total since start. A bucket whose second is not the one asked for is
+/// stale: 0.
 struct Window {
     total: u64,
     buckets: [(u64, u64); BUCKETS],
@@ -126,16 +158,12 @@ impl Window {
         (whole as f64 + oldest) / window as f64
     }
 
-    fn stats(&self, at_ms: u64) -> Stats {
+    fn rates(&self, at_ms: u64) -> Rates {
         let rate = |window| self.rate(at_ms, window).round() as u64;
-        Stats {
-            uptime_seconds: (at_ms + 500) / 1000,
-            documents_ingested: self.total,
-            ingest_docs_per_second: Rates {
-                current: rate(10),
-                avg_5m: rate(300),
-                avg_15m: rate(900),
-            },
+        Rates {
+            current: rate(10),
+            avg_5m: rate(300),
+            avg_15m: rate(900),
         }
     }
 }
@@ -154,22 +182,40 @@ mod tests {
         let w = Window::new();
         for at_ms in [0, 999, 5_000, 2_000_000] {
             assert_eq!(rates(&w, at_ms), (0.0, 0.0, 0.0), "{at_ms}");
-            assert_eq!(w.stats(at_ms).documents_ingested, 0);
+            assert_eq!(w.total, 0);
         }
-        assert_eq!(w.stats(2_499).uptime_seconds, 2);
-        assert_eq!(w.stats(2_500).uptime_seconds, 3);
+        let none = (0, w.rates(0));
+        assert_eq!(stats(2_499, none.clone(), none.clone()).uptime_seconds, 2);
+        assert_eq!(stats(2_500, none.clone(), none).uptime_seconds, 3);
     }
 
     #[test]
-    fn the_body_holds_whole_seconds_and_whole_documents_a_second() {
-        let mut w = Window::new();
-        w.record(1_500, 100);
-        // 100 documents over 4.4 s: 22.7 a second, shown as 23.
-        let body = serde_json::to_string(&w.stats(4_400)).unwrap();
+    fn the_body_holds_whole_seconds_and_whole_documents_and_searches_a_second() {
+        let (mut ingest, mut search) = (Window::new(), Window::new());
+        ingest.record(1_500, 100);
+        // 100 documents over 4.4 s: 22.7 a second, shown as 23; 9 searches: 2.0, shown as 2.
+        for at_ms in [
+            1_000, 2_000, 2_100, 3_000, 3_500, 4_000, 4_100, 4_200, 4_399,
+        ] {
+            search.record(at_ms, 1);
+        }
+        let at = 4_400;
+        let both = |w: &Window| (w.total, w.rates(at));
+        let body = serde_json::to_string(&stats(at, both(&ingest), both(&search))).unwrap();
         assert_eq!(
             body,
-            r#"{"uptime_seconds":4,"documents_ingested":100,"ingest_docs_per_second":{"current":23,"avg_5m":23,"avg_15m":23}}"#
+            r#"{"uptime_seconds":4,"documents_ingested":100,"ingest_docs_per_second":{"current":23,"avg_5m":23,"avg_15m":23},"searches_served":9,"searches_per_second":{"current":2,"avg_5m":2,"avg_15m":2}}"#
         );
+    }
+
+    #[test]
+    fn searches_and_documents_are_counted_apart() {
+        let s = ApiStats::new();
+        s.record_ingest(500);
+        s.record_search();
+        s.record_search();
+        let got = s.stats();
+        assert_eq!((got.documents_ingested, got.searches_served), (500, 2));
     }
 
     #[test]
@@ -183,7 +229,7 @@ mod tests {
         let (current, avg_5m, avg_15m) = rates(&w, 20_000);
         assert_eq!(current, 10.0);
         assert_eq!((avg_5m, avg_15m), (10.0, 10.0));
-        assert_eq!(w.stats(20_000).documents_ingested, 200);
+        assert_eq!(w.total, 200);
     }
 
     #[test]
@@ -200,7 +246,7 @@ mod tests {
         assert_eq!(current, 10.0);
         assert_eq!(avg_5m, (290.0 + 100.0) / 300.0);
         assert_eq!(avg_15m, (890.0 + 100.0) / 900.0);
-        assert_eq!(w.stats(1_010_000).documents_ingested, 1_100);
+        assert_eq!(w.total, 1_100);
     }
 
     #[test]
@@ -227,6 +273,6 @@ mod tests {
         // A new document reuses the bucket and starts it from 0.
         w.record(1_807_500, 9);
         assert_eq!(rates(&w, 1_808_000), (0.9, 9.0 / 300.0, 9.0 / 900.0));
-        assert_eq!(w.stats(1_808_000).documents_ingested, 909);
+        assert_eq!(w.total, 909);
     }
 }
