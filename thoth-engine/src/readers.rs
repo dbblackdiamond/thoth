@@ -133,9 +133,12 @@ impl Readers {
             }),
             all_done: Condvar::new(),
         });
+        // A reader's reads are its caller's: a search's, a trainer's sample.
+        let group = crate::fs::counting::group();
         for _ in 0..self.threads.min(fan.n.saturating_sub(1)) {
             let fan = Arc::clone(&fan);
-            let job: Box<dyn FnOnce() + Send + 'a> = Box::new(move || fan.work(true));
+            let job: Box<dyn FnOnce() + Send + 'a> =
+                Box::new(move || crate::fs::counting::lend(group, || fan.work(true)));
             // SAFETY: the job reaches `'a` data only through `fan.work`, under its read lock.
             // Before returning, this call takes the write lock (so every running `work` has
             // finished calling `f`) and takes `items` and `f` out, so a reader starting later
@@ -291,6 +294,23 @@ mod tests {
         let mut want: Vec<u64> = table.chunks(7).map(|s| s.iter().sum::<u64>() * 2).collect();
         want.sort();
         assert_eq!(sums, want);
+    }
+
+    #[test]
+    fn the_readers_charge_their_io_to_the_callers_group() {
+        use crate::fs::counting::{group, lend};
+        let readers = Readers::new(2);
+        let seen = lend(3, || {
+            readers.map((0..20).collect(), |_: &usize| {
+                std::thread::sleep(Duration::from_millis(2));
+                let name = std::thread::current().name().unwrap_or("").to_owned();
+                (name.starts_with("thoth-rerank"), group())
+            })
+        });
+        assert!(seen.iter().any(|(reader, _)| *reader), "a reader helped");
+        assert!(seen.iter().all(|(_, g)| *g == 3), "{seen:?}");
+        let after = readers.map(vec![0usize; 20], |_| group());
+        assert!(after.iter().all(|g| *g != 3), "lent for the one map only");
     }
 
     #[test]

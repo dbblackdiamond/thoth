@@ -443,7 +443,7 @@ impl Coordinator {
                 let (host, fields, vectors) =
                     (Arc::clone(&host), Arc::clone(&fields), Arc::clone(&vectors));
                 let fetch = move || {
-                    let read = shard_ops::fetch(&view, keys)?;
+                    let read = thoth_engine::fs::for_search(|| shard_ops::fetch(&view, keys))?;
                     let mut documents = Vec::with_capacity(read.len());
                     for (key, revision) in read {
                         // Pinned by the view, so always there; a cluster's newer view may miss it.

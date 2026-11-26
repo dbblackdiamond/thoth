@@ -577,7 +577,11 @@ positioned read, rename, remove, list, sync, `will_need` (a `posix_fadvise` hint
 `RealFs` is the production implementation; `FaultFs` fails, tears or crashes any operation, and
 named `crash_point`s let tests stop a protocol between any two steps. The Server's catalog,
 field dictionaries and drop task use the same seam; its config and key files are read with
-`std::fs`, and fjall does its own I/O under `directories/`.
+`std::fs`, and fjall does its own I/O under `directories/`. The Server wraps `RealFs` in
+`CountingFs` (`fs/counting.rs`), which counts reads and appends by file kind and thread group
+into `thoth_fs_read_bytes_total`, `thoth_fs_reads_total` and `thoth_fs_written_bytes_total`
+(`docs/api-layer-design.md` section 13); the soak keeps its own counting `Fs` and shares the
+file kinds.
 
 ### 3.17 Telemetry
 

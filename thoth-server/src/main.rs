@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 use std::sync::Arc;
-use thoth_engine::fs::RealFs;
+use thoth_engine::fs::{CountingFs, RealFs};
 use thoth_engine::telemetry::Telemetry;
 use thoth_server::config::Config;
 use thoth_server::Server;
@@ -33,7 +33,9 @@ fn main() -> ExitCode {
         .build()
         .expect("the tokio runtime builds");
     let served = runtime.block_on(async {
-        let server = Server::bind(config, Arc::new(RealFs), telemetry).await?;
+        // Counted into `telemetry`, installed above: `thoth_fs_*` by file kind and thread group.
+        let fs = Arc::new(CountingFs::new(Arc::new(RealFs)));
+        let server = Server::bind(config, fs, telemetry).await?;
         server.serve().await
     });
     match served {
