@@ -10,9 +10,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::derived::{Deriver, IndexBuildPool, SegmentIndexBuilder};
-use thoth_engine::log::Shard;
+use thoth_engine::log::{SearchView, Shard};
 use thoth_engine::search::{
-    FieldBoost, Filter, FilterValue, Query, SearchError, Searcher, TextQuery, VectorQuery,
+    ClauseLists, FieldBoost, Filter, FilterValue, Query, SearchError, Searcher, TextBound,
+    TextQuery, VectorQuery,
 };
 use thoth_engine::telemetry::Telemetry;
 use thoth_engine::vector::{
@@ -1197,4 +1198,207 @@ fn clause_counters_report_each_clauses_time_and_work() {
     assert!(bytes > 0 && bytes <= candidates * block, "{bytes}");
     let shares = c(VECTOR_SHARES, &[("by", "caller")]) + c(VECTOR_SHARES, &[("by", "reader")]);
     assert!((2..=2 * 2 * segments).contains(&shares), "{shares}");
+}
+
+/// Shards of one Engine, as a Collection's: Shard `i` holds `segments[i]` Segments of 20
+/// documents (every ninth tagged "rare"), with lists if `trained[i]`, else searched exactly.
+struct Shards {
+    rigs: Vec<(Deriver, Searcher, VectorIndex, Shard)>,
+    _engine: thoth_engine::log::Engine,
+    _dir: tempfile::TempDir,
+}
+
+impl Shards {
+    fn new(mut config: EngineConfig, segments: &[u32], trained: &[bool]) -> Self {
+        use thoth_engine::log::{Engine, ShardIdentity};
+        // No background install: each Shard keeps the lists this sets up.
+        config.vector.trainer_interval = std::time::Duration::from_secs(3600);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("directories"), config.clone()).unwrap();
+        let clock = Arc::new(thoth_engine::clock::ManualClock::new(1_700_000_000_000));
+        let mut next = 0u32;
+        let mut rigs = Vec::new();
+        for (s, (&n, &train)) in segments.iter().zip(trained).enumerate() {
+            let identity = ShardIdentity {
+                shard_id: s as u32 + 1,
+                ..IDENTITY
+            };
+            let root = dir.path().join(format!("shard-{s}"));
+            let fs = Arc::new(thoth_engine::fs::RealFs);
+            let shard = engine
+                .open_shard(fs, &root, identity, clock.clone())
+                .unwrap();
+            let searcher = Searcher::new(&shard, definitions(), &config).unwrap();
+            let index = VectorIndex::open(&shard, vdef(Metric::L2), &config).unwrap();
+            let mut builders = searcher.builders();
+            builders.push(Arc::new(index.clone()) as Arc<dyn SegmentIndexBuilder>);
+            let pool = IndexBuildPool::new(&config);
+            let mut deriver = Deriver::new(&shard, pool, builders, config.clone()).unwrap();
+            for b in 0..n {
+                let docs = (0..20)
+                    .map(|_| {
+                        next += 1;
+                        let tag = if next.is_multiple_of(9) {
+                            "rare"
+                        } else {
+                            "common"
+                        };
+                        doc(next, &near(next), tag)
+                    })
+                    .collect();
+                append(&shard, &format!("op-{b}"), docs).unwrap();
+                let committed = shard.committed_seq();
+                clock.advance(config.log.seal_age);
+                eventually("the active log seals", || {
+                    (shard.packs().last()).is_some_and(|p| p.last_seq == committed)
+                });
+                derive_all(&mut deriver, &shard);
+            }
+            if train {
+                let cb = index.train(&shard, &IndexBuildPool::new(&config)).unwrap();
+                index.install(&shard, cb).unwrap();
+                derive_all(&mut deriver, &shard);
+            }
+            assert_eq!(shard.search_view().manifest().segments.len(), n as usize);
+            rigs.push((deriver, searcher, index, shard));
+        }
+        Self {
+            rigs,
+            _engine: engine,
+            _dir: dir,
+        }
+    }
+
+    /// Each Shard's query of a shape: "fox 3" if `text`, near [`PROBE`] if `vector`.
+    fn queries(&self, text: bool, vector: bool, filter: &Option<Filter>, k: usize) -> Vec<Query> {
+        let text = text.then(|| TextQuery {
+            text: "fox 3".into(),
+            fields: vec![FieldBoost {
+                field_id: BODY,
+                boost: 1.0,
+            }],
+        });
+        (self.rigs.iter())
+            .map(|(_, _, index, _)| Query {
+                text: text.clone(),
+                vector: vector.then(|| VectorQuery {
+                    index: index.clone(),
+                    vector: PROBE.to_vec(),
+                    nprobe: None,
+                }),
+                filter: filter.clone(),
+                top_k: k,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn views(&self) -> Vec<SearchView> {
+        self.rigs.iter().map(|r| r.3.search_view()).collect()
+    }
+
+    /// Each Shard's own `search_clauses_unreranked`, one after the other.
+    fn alone(
+        &self,
+        views: &[SearchView],
+        queries: &[Query],
+        bound: Option<&TextBound>,
+    ) -> Vec<ClauseLists> {
+        (self.rigs.iter().zip(views).zip(queries))
+            .map(|((r, v), q)| r.1.search_clauses_unreranked(v, q, bound).unwrap())
+            .collect()
+    }
+
+    fn pooled(
+        &self,
+        views: &[SearchView],
+        queries: &[Query],
+        bound: Option<&TextBound>,
+    ) -> Vec<ClauseLists> {
+        let parts: Vec<_> = (self.rigs.iter().zip(views).zip(queries))
+            .map(|((r, v), q)| (&r.1, v, q))
+            .collect();
+        let lists = thoth_engine::search::search_clauses_pooled(&parts, bound);
+        lists.into_iter().map(Result::unwrap).collect()
+    }
+}
+
+/// The Shards' text lists merged by score, cut at `k`, as the Coordinator merges them.
+fn merged_text(lists: &[ClauseLists], k: usize) -> Vec<(DocKey, f64)> {
+    let mut all: Vec<(DocKey, f64)> = (lists.iter())
+        .flat_map(|l| l.text.iter().flatten().copied())
+        .collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    all.truncate(k);
+    all
+}
+
+/// Every shape over uneven Shards (6, 1, 2 and 4 Segments; two with lists, two searched
+/// exactly; a filter widening on some, answered exactly on others), at every width: each Shard's
+/// lists from one pooled search are what its own search returns, and with the Shards' shared
+/// text bound the merged text window is too (thoth-ng-s2ev.4).
+#[test]
+fn pooled_shards_return_what_each_shards_own_search_returns() {
+    let s = Shards::new(config(1, 2, 8), &[6, 1, 2, 4], &[true, false, false, true]);
+    let views = s.views();
+    for k in [0, 1, 6, 30] {
+        for filter in [None, Some(tag("rare")), Some(tag("common"))] {
+            for (text, vector) in [(true, false), (false, true), (true, true), (false, false)] {
+                let queries = s.queries(text, vector, &filter, k);
+                let alone = s.alone(&views, &queries, None);
+                let what = format!("k {k}, filter {filter:?}, text {text}, vector {vector}");
+                let found = |l: &ClauseLists| {
+                    (l.text.iter().flatten().count())
+                        + l.vector.as_ref().map_or(0, Vec::len)
+                        + l.vector_candidates.len()
+                        + l.unscored.as_ref().map_or(0, Vec::len)
+                };
+                assert_eq!(alone.iter().map(found).sum::<usize>() > 0, k > 0, "{what}");
+                assert_eq!(s.pooled(&views, &queries, None), alone, "{what}");
+                let bound = TextBound::new();
+                let pooled = s.pooled(&views, &queries, Some(&bound));
+                assert_eq!(merged_text(&pooled, k), merged_text(&alone, k), "{what}");
+                for (p, a) in pooled.iter().zip(&alone) {
+                    assert_eq!(
+                        (&p.vector, &p.vector_candidates, &p.unscored),
+                        (&a.vector, &a.vector_candidates, &a.unscored),
+                        "{what}"
+                    );
+                    assert_eq!((p.freshness, p.incomplete), (a.freshness, a.incomplete));
+                }
+            }
+        }
+    }
+}
+
+/// With one searching core and one rerank reader, concurrent pooled searches of uneven Shards
+/// (one of eight Segments, others of one) all finish, each Shard's lists what its own search
+/// returns: the pooled search takes one turn, and its phases' work nests on the readers
+/// without waiting for a turn or a reader another holds.
+#[test]
+fn concurrent_pooled_searches_of_uneven_shards_finish_on_one_core_and_one_reader() {
+    let mut c = config(1, 2, 8);
+    c.cpu.max_searching_cores = 1;
+    c.cpu.rerank_readers = 1;
+    let s = Shards::new(c, &[8, 1, 1], &[true, false, true]);
+    let views = s.views();
+    let mut shapes = Vec::new();
+    for filter in [None, Some(tag("rare"))] {
+        for (text, vector) in [(true, true), (false, true), (true, false)] {
+            let queries = s.queries(text, vector, &filter, 6);
+            let alone = s.alone(&views, &queries, None);
+            shapes.push((queries, alone));
+        }
+    }
+    std::thread::scope(|scope| {
+        for t in 0..8 {
+            let (s, views, shapes) = (&s, &views, &shapes);
+            scope.spawn(move || {
+                for i in 0..6 {
+                    let (queries, alone) = &shapes[(t + i) % shapes.len()];
+                    assert_eq!(&s.pooled(views, queries, None), alone);
+                }
+            });
+        }
+    });
 }

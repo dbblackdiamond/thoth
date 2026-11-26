@@ -28,7 +28,7 @@
 //! rerank) is charged to `memory.query_bytes` while it runs, estimated up front (P6, V4).
 use super::{canonical_vector, corrupt, Definition, VectorError, EXACT_SCANS, QUERY_SKIPPED};
 use crate::derived::RowsetReader;
-use crate::log::cache::{allocated, HeapBytes, HoldKind, Lru};
+use crate::log::cache::{allocated, HeapBytes, HoldKind, Lru, QueryHeld};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
@@ -263,122 +263,195 @@ pub(super) fn search(
     rerank: bool,
     work: &mut VectorWork,
 ) -> Result<VectorHits, VectorError> {
-    let (filter, expansion) = match filter {
-        Some((f, e)) => (Some(f), e.max(1)),
-        None => (None, 1),
-    };
-    if !view.is_of(&d.store) {
-        return Err(VectorError::BadQuery(
-            "the view is of another Shard than the index".into(),
-        ));
-    }
     let _turn = view.turn();
-    let metric = d.def.metric;
-    let q = prepared(d, query)?;
-    let m = view.manifest();
-    if filter.is_some_and(|f| f.len() != m.segments.len()) {
-        return Err(VectorError::BadQuery(
-            "a filter is one bitmap per Segment of the view".into(),
-        ));
-    }
-    let mut out = VectorHits {
-        hits: Vec::new(),
-        indexed_through: m.segment_coverage(),
-        exact_segments: 0,
-        excluded: 0,
-        incomplete: false,
-        filter_exact: false,
-        probed_lists: 0,
-        candidates: Vec::new(),
-    };
-    if k == 0 {
-        return Ok(out);
-    }
-    let v = &d.config.vector;
-    // `vector.max_nprobe` bounds it, scaled or given, and each Codebook at its list count; a
-    // filter widens it from there. At least one list.
-    let base = (nprobe.unwrap_or_else(|| scaled_nprobe(v.nprobe, k))).clamp(1, v.max_nprobe.max(1));
-    let (threads, dims) = (view.readers().threads() + 1, d.def.dims as usize);
-    // A heap takes each document once: it never outgrows the Segments' Puts.
-    let docs: usize = m
-        .segments
-        .iter()
-        .map(|s| (s.last_seq - s.first_seq + 1) as usize)
-        .sum();
-    let mut vis = Visibility::new(view);
-    let mut exact = TopK::new(k);
-    if let Some(f) = filter {
-        let all: Vec<(&SegmentInfo, &RoaringBitmap)> = m.segments.iter().zip(f).collect();
-        if let Some(keys) = exact_plan(d, m, &all)? {
-            exact_keys(d, &keys, &q, &mut exact, &mut vis)?;
-            out.filter_exact = true;
-            out.exact_segments = m.segments.len() as u32;
-            return Ok(finish(out, exact, vis));
+    let mut probes = [Probe::new(d, view, query, k, nprobe, filter, rerank)?];
+    probe(&mut probes, view.readers());
+    let [p] = probes;
+    let (hits, done) = p.finish()?;
+    *work = done;
+    Ok(hits)
+}
+
+/// One [`search`] past its setup ([`Probe::new`]), its lists left to [`probe`], with other
+/// Shards' searches of the same query, before [`Probe::finish`] ends it.
+pub(crate) struct Probe<'a> {
+    d: &'a Arc<Definition>,
+    view: &'a SearchView,
+    q: Cow<'a, [f32]>,
+    k: usize,
+    filter: Option<&'a [RoaringBitmap]>,
+    rerank: bool,
+    out: VectorHits,
+    vis: Visibility<'a>,
+    exact: TopK,
+    /// `None` without lists to probe: none in the view, or the filter was answered exactly.
+    lists: Option<Probing<'a>>,
+    /// A probe round's first error, which fails the search.
+    failed: Option<VectorError>,
+    work: VectorWork,
+}
+
+/// The lists one search probes, and what its rounds found.
+struct Probing<'a> {
+    plans: Vec<Plan>,
+    probed: Vec<Option<Probed>>,
+    /// The filter's matches the probed lists held, per Segment.
+    seen: Vec<RoaringBitmap>,
+    approx: Merged,
+    cap: usize,
+    /// Whether a round is due.
+    more: bool,
+    _held: QueryHeld<'a>,
+}
+
+impl<'a> Probe<'a> {
+    /// Checks the query, compares exactly what has no lists (or a filter's few matches), and
+    /// opens the lists to probe. Under the caller's turn.
+    pub(crate) fn new(
+        d: &'a Arc<Definition>,
+        view: &'a SearchView,
+        query: &'a [f32],
+        k: usize,
+        nprobe: Option<u32>,
+        filter: Option<(&'a [RoaringBitmap], u32)>,
+        rerank: bool,
+    ) -> Result<Self, VectorError> {
+        let (filter, expansion) = match filter {
+            Some((f, e)) => (Some(f), e.max(1)),
+            None => (None, 1),
+        };
+        if !view.is_of(&d.store) {
+            return Err(VectorError::BadQuery(
+                "the view is of another Shard than the index".into(),
+            ));
         }
+        let q = prepared(d, query)?;
+        let m = view.manifest();
+        if filter.is_some_and(|f| f.len() != m.segments.len()) {
+            return Err(VectorError::BadQuery(
+                "a filter is one bitmap per Segment of the view".into(),
+            ));
+        }
+        let mut p = Self {
+            d,
+            view,
+            q,
+            k,
+            filter,
+            rerank,
+            out: VectorHits {
+                hits: Vec::new(),
+                indexed_through: m.segment_coverage(),
+                exact_segments: 0,
+                excluded: 0,
+                incomplete: false,
+                filter_exact: false,
+                probed_lists: 0,
+                candidates: Vec::new(),
+            },
+            vis: Visibility::new(view),
+            exact: TopK::new(k),
+            lists: None,
+            failed: None,
+            work: VectorWork::default(),
+        };
+        if k > 0 {
+            p.lists = p.setup(nprobe, expansion)?;
+        }
+        Ok(p)
     }
-    // Each Segment's lists and the Codebook they were built against, which may be older than
-    // the installed one until the derived worker rebuilds them: each Codebook in use is probed
-    // with its own nearest lists.
-    let mut plans: Vec<Plan> = Vec::new();
-    let mut lists: Vec<Option<(usize, &String)>> = Vec::with_capacity(m.segments.len());
-    for s in &m.segments {
-        let entry = s
-            .indexes
+
+    fn setup(
+        &mut self,
+        nprobe: Option<u32>,
+        expansion: u32,
+    ) -> Result<Option<Probing<'a>>, VectorError> {
+        let (d, view, k, filter, rerank) = (self.d, self.view, self.k, self.filter, self.rerank);
+        let (m, q) = (view.manifest(), &*self.q);
+        let v = &d.config.vector;
+        // `vector.max_nprobe` bounds it, scaled or given, and each Codebook at its list count; a
+        // filter widens it from there. At least one list.
+        let base =
+            (nprobe.unwrap_or_else(|| scaled_nprobe(v.nprobe, k))).clamp(1, v.max_nprobe.max(1));
+        let (threads, dims) = (view.readers().threads() + 1, d.def.dims as usize);
+        // A heap takes each document once: it never outgrows the Segments' Puts.
+        let docs: usize = m
+            .segments
             .iter()
-            .find(|i| i.definition_id == d.def.definition_id);
-        let Some((info, i)) = entry.and_then(|i| Some((m.codebook_of(i)?, i))) else {
-            lists.push(None);
-            continue;
-        };
-        let p = match plans.iter().position(|p| p.cb.version() == info.version) {
-            Some(p) => p,
-            None => {
-                let cb = d.codebook_for(info)?;
-                let nprobe = base.min(cb.nlist());
-                let widest = nprobe.saturating_mul(expansion).min(cb.nlist());
-                plans.push(Plan {
-                    order: cb.nearest_lists(&q, widest as usize),
-                    query: cb.prepare(&q),
-                    cb,
-                    nprobe,
-                    widest,
-                    done: 0,
-                });
-                plans.len() - 1
+            .map(|s| (s.last_seq - s.first_seq + 1) as usize)
+            .sum();
+        if let Some(f) = filter {
+            let all: Vec<(&SegmentInfo, &RoaringBitmap)> = m.segments.iter().zip(f).collect();
+            if let Some(keys) = exact_plan(d, m, &all)? {
+                exact_keys(d, &keys, q, &mut self.exact, &mut self.vis)?;
+                self.out.filter_exact = true;
+                self.out.exact_segments = m.segments.len() as u32;
+                return Ok(None);
             }
-        };
-        let suffix = super::lists_suffix(info.version);
-        lists.push(
-            i.files
+        }
+        // Each Segment's lists and the Codebook they were built against, which may be older than
+        // the installed one until the derived worker rebuilds them: each Codebook in use is probed
+        // with its own nearest lists.
+        let mut plans: Vec<Plan> = Vec::new();
+        let mut lists: Vec<Option<(usize, &String)>> = Vec::with_capacity(m.segments.len());
+        for s in &m.segments {
+            let entry = s
+                .indexes
                 .iter()
-                .find(|f| f.ends_with(&suffix))
-                .map(|f| (p, f)),
-        );
-    }
-    // `memory.query_bytes` (P6): each thread's chunk of DocKeys, heap and widened vector.
-    let held = lists.contains(&None).then(|| {
-        let chunk = allocated(EXACT_CHUNK as usize * size_of::<DocKey>())
-            + TopK::bytes(k.min(docs))
-            + allocated(dims * 4);
-        (d.caches.exclusions).hold(HoldKind::VectorExact, threads as u64 * chunk)
-    });
-    for (i, s) in m.segments.iter().enumerate() {
-        if lists[i].is_some() {
-            continue;
+                .find(|i| i.definition_id == d.def.definition_id);
+            let Some((info, i)) = entry.and_then(|i| Some((m.codebook_of(i)?, i))) else {
+                lists.push(None);
+                continue;
+            };
+            let p = match plans.iter().position(|p| p.cb.version() == info.version) {
+                Some(p) => p,
+                None => {
+                    let cb = d.codebook_for(info)?;
+                    let nprobe = base.min(cb.nlist());
+                    let widest = nprobe.saturating_mul(expansion).min(cb.nlist());
+                    plans.push(Plan {
+                        order: cb.nearest_lists(q, widest as usize),
+                        query: cb.prepare(q),
+                        cb,
+                        nprobe,
+                        widest,
+                        done: 0,
+                    });
+                    plans.len() - 1
+                }
+            };
+            let suffix = super::lists_suffix(info.version);
+            lists.push(
+                i.files
+                    .iter()
+                    .find(|f| f.ends_with(&suffix))
+                    .map(|f| (p, f)),
+            );
         }
-        out.exact_segments += 1;
-        metrics::counter!(EXACT_SCANS).increment(1);
-        match filter {
-            Some(f) => exact_over(d, view, s, Some(&f[i]), &q, &mut exact, &mut vis)?,
-            None => exact_over(d, view, s, None, &q, &mut exact, &mut vis)?,
+        // `memory.query_bytes` (P6): each thread's chunk of DocKeys, heap and widened vector.
+        let held = lists.contains(&None).then(|| {
+            let chunk = allocated(EXACT_CHUNK as usize * size_of::<DocKey>())
+                + TopK::bytes(k.min(docs))
+                + allocated(dims * 4);
+            (d.caches.exclusions).hold(HoldKind::VectorExact, threads as u64 * chunk)
+        });
+        for (i, s) in m.segments.iter().enumerate() {
+            if lists[i].is_some() {
+                continue;
+            }
+            self.out.exact_segments += 1;
+            metrics::counter!(EXACT_SCANS).increment(1);
+            let (exact, vis) = (&mut self.exact, &mut self.vis);
+            match filter {
+                Some(f) => exact_over(d, view, s, Some(&f[i]), q, exact, vis)?,
+                None => exact_over(d, view, s, None, q, exact, vis)?,
+            }
         }
-    }
-    drop(held);
-    if !plans.is_empty() {
+        drop(held);
+        if plans.is_empty() {
+            return Ok(None);
+        }
         let cap = k.saturating_mul(v.rerank_factor as usize);
-        let approx = Merged::new(cap);
-        // The filter's matches the probed lists held, per Segment.
-        let mut seen = vec![RoaringBitmap::new(); m.segments.len()];
         // Each Segment's lists are opened once for the query.
         let probed = m
             .segments
@@ -415,7 +488,7 @@ pub(super) fn search(
                 p.nprobe = start.min(p.cb.nlist());
                 if p.nprobe > p.widest {
                     p.widest = p.nprobe;
-                    p.order = p.cb.nearest_lists(&q, p.widest as usize);
+                    p.order = p.cb.nearest_lists(q, p.widest as usize);
                 }
             }
         }
@@ -442,57 +515,118 @@ pub(super) fn search(
             + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
             + threads as u64 * 2 * allocated(dims * 4);
         let held = if rerank { probe.max(reranked) } else { probe };
-        let _held = (d.caches.exclusions).hold(HoldKind::VectorProbe, held);
-        loop {
-            // Each round probes only the lists it adds: the `(Segment, list)` pairs, nearest
-            // first, a share per thread, each share taking the next pair none has taken and
-            // scoring it into the one merged heap with the liveness check at admission.
-            let rounds = plans.iter().map(|p| p.nprobe as usize - p.done).max();
-            let mut pairs = Vec::new();
-            for r in 0..rounds.unwrap_or(0) {
-                for (i, pr) in probed.iter().enumerate() {
-                    let Some(pr) = pr else { continue };
-                    let p = &plans[pr.plan];
-                    if p.done + r < p.nprobe as usize {
-                        pairs.push((i, p.order[p.done + r]));
-                    }
-                }
-            }
-            work.lists_probed += pairs.len() as u64;
-            let (next, caller) = (AtomicUsize::new(0), std::thread::current().id());
-            let shares = vec![(); threads.min(pairs.len())];
-            let outs = view.readers().map(shares, |()| {
-                let on_caller = std::thread::current().id() == caller;
-                let share = next_pairs(&pairs, &next);
-                (
-                    scan_share(view, &probed, &plans, share, filter, &approx),
-                    on_caller,
-                )
-            });
-            for (out, on_caller) in outs {
-                let out = out?;
-                match (out.lists > 0, on_caller) {
-                    (false, _) => {}
-                    (true, true) => work.caller_shares += 1,
-                    (true, false) => work.reader_shares += 1,
-                }
-                work.codes_scored += out.codes;
-                vis.excluded += out.excluded;
-                for (i, bits) in out.seen {
-                    seen[i] |= bits;
-                }
-            }
-            for p in &mut plans {
-                p.done = p.nprobe as usize;
-            }
-            let have = exact.heap.len() + super::lock(&approx.heap).heap.len();
-            if filter.is_none() || have >= k || plans.iter().all(|p| p.nprobe >= p.widest) {
-                break;
-            }
-            for p in &mut plans {
-                p.nprobe = p.nprobe.saturating_mul(2).min(p.widest);
+        Ok(Some(Probing {
+            plans,
+            seen: vec![RoaringBitmap::new(); m.segments.len()],
+            probed,
+            approx: Merged::new(cap),
+            cap,
+            more: true,
+            _held: (d.caches.exclusions).hold(HoldKind::VectorProbe, held),
+        }))
+    }
+
+    /// The lists the due round adds per Segment, at most.
+    fn rounds(&self) -> Option<usize> {
+        let p = self.lists.as_ref().filter(|p| p.more)?;
+        Some(
+            p.plans
+                .iter()
+                .map(|p| p.nprobe as usize - p.done)
+                .max()
+                .unwrap_or(0),
+        )
+    }
+
+    /// The due round's `(Segment index, list)` pairs `r` deep: each Segment's `r`-th list of
+    /// those the round adds.
+    fn round_pairs(&self, r: usize, mut f: impl FnMut(usize, u32)) {
+        let Some(p) = self.lists.as_ref().filter(|p| p.more) else {
+            return;
+        };
+        for (i, pr) in p.probed.iter().enumerate() {
+            let Some(pr) = pr else { continue };
+            let plan = &p.plans[pr.plan];
+            if plan.done + r < plan.nprobe as usize {
+                f(i, plan.order[plan.done + r]);
             }
         }
+    }
+
+    /// Adds what one share of a round found.
+    fn absorb(&mut self, share: Result<Share, VectorError>, on_caller: bool) {
+        let p = self.lists.as_mut().expect("dealt from a probing search");
+        let share = match share {
+            Ok(share) => share,
+            Err(e) => {
+                self.failed.get_or_insert(e);
+                p.more = false;
+                return;
+            }
+        };
+        match (share.lists > 0, on_caller) {
+            (false, _) => {}
+            (true, true) => self.work.caller_shares += 1,
+            (true, false) => self.work.reader_shares += 1,
+        }
+        self.work.codes_scored += share.codes;
+        self.vis.excluded += share.excluded;
+        for (i, bits) in share.seen {
+            p.seen[i] |= bits;
+        }
+    }
+
+    /// Ends the due round: another is due only under a filter short of `k` hits with room to
+    /// widen, doubling the lists probed.
+    fn end_round(&mut self) {
+        let Some(p) = self.lists.as_mut().filter(|p| p.more) else {
+            return;
+        };
+        for plan in &mut p.plans {
+            plan.done = plan.nprobe as usize;
+        }
+        let have = self.exact.heap.len() + super::lock(&p.approx.heap).heap.len();
+        if self.filter.is_none() || have >= self.k || p.plans.iter().all(|p| p.nprobe >= p.widest) {
+            p.more = false;
+            return;
+        }
+        for plan in &mut p.plans {
+            plan.nprobe = plan.nprobe.saturating_mul(2).min(plan.widest);
+        }
+    }
+
+    /// The search's hits after its probe rounds: reranked, or with its candidates; and what it
+    /// did. Under the caller's turn.
+    pub(crate) fn finish(self) -> Result<(VectorHits, VectorWork), VectorError> {
+        let Self {
+            d,
+            view,
+            q,
+            k,
+            filter,
+            rerank,
+            mut out,
+            mut vis,
+            mut exact,
+            lists,
+            failed,
+            mut work,
+        } = self;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let Some(Probing {
+            plans,
+            probed,
+            seen,
+            approx,
+            _held,
+            ..
+        }) = lists
+        else {
+            return Ok((finish(out, exact, vis), work));
+        };
+        let m = view.manifest();
         out.probed_lists = plans.iter().map(|p| p.done as u32).max().unwrap_or(0);
         let approx = approx.heap.into_inner().unwrap_or_else(|p| p.into_inner());
         // Unreranked, a candidate counts as a hit: a rerank drops few (non-finite rows), and
@@ -501,7 +635,7 @@ pub(super) fn search(
             work.rerank_candidates = approx.heap.len() as u64;
             let read = crate::readers::pack_bytes();
             let keys = approx.heap.into_iter().map(|h| h.1).collect();
-            rerank_into(d, view, keys, &q, metric, &mut exact)?;
+            rerank_into(d, view, keys, &q, d.def.metric, &mut exact)?;
             work.rerank_bytes = crate::readers::pack_bytes() - read;
             exact.heap.len()
         } else {
@@ -541,8 +675,45 @@ pub(super) fn search(
                 }
             };
         }
+        Ok((finish(out, exact, vis), work))
     }
-    Ok(finish(out, exact, vis))
+}
+
+/// Probes the lists of `probes`, searches of one query on several Shards (or one), a round at a
+/// time for them all. Each round probes only the lists it adds: every search's `(Segment,
+/// list)` pairs, nearest first (each Segment's first list of the round, then its second, and so
+/// on, across the searches), dealt from one index to a share per thread (this one and the free
+/// rerank readers), each share taking the next pair none has taken and scoring it into its
+/// search's merged heap with the liveness check at admission. A round ends every search but a
+/// filtered one short of `k` that can widen. Dealt per Shard, a Shard of many Segments, or one
+/// whose share a busy reader took late, was the tail of the search (thoth-ng-s2ev.4).
+pub(crate) fn probe(probes: &mut [Probe<'_>], readers: &crate::readers::Readers) {
+    while let Some(rounds) = probes.iter().filter_map(Probe::rounds).max() {
+        let mut pairs = Vec::new();
+        for r in 0..rounds {
+            for (pi, p) in probes.iter().enumerate() {
+                p.round_pairs(r, |i, l| pairs.push((pi, i, l)));
+            }
+        }
+        for &(pi, _, _) in &pairs {
+            probes[pi].work.lists_probed += 1;
+        }
+        let (next, caller) = (AtomicUsize::new(0), std::thread::current().id());
+        let shares = vec![(); (readers.threads() + 1).min(pairs.len())];
+        let all: &[Probe<'_>] = probes;
+        let outs = readers.map(shares, |()| {
+            let on_caller = std::thread::current().id() == caller;
+            (scan_share(all, next_pairs(&pairs, &next)), on_caller)
+        });
+        for (scanned, on_caller) in outs {
+            for (p, share) in probes.iter_mut().zip(scanned) {
+                if let Some(share) = share {
+                    p.absorb(share, on_caller);
+                }
+            }
+        }
+        probes.iter_mut().for_each(Probe::end_round);
+    }
 }
 
 /// The DocKeys of `matches`, in DocKey order, if comparing them all exactly fits the query:
@@ -1206,52 +1377,88 @@ fn order_key(d: f32) -> u32 {
     }
 }
 
-/// Scores `share`'s `(Segment index, list)` pairs into `merged`, offering candidates it may
-/// admit through the view's liveness check in batches, nearest first (a multi-entry file's
-/// document once, at its best row of the share's lists). However the shares interleave,
-/// `merged` ends with the `cap` nearest live documents of every share's lists: each one's
-/// nearest row is offered (see [`Merged::may_admit`]) and the heap keeps the smallest whatever
-/// the order.
+/// Scores `share`'s `(search, Segment index, list)` pairs, each into its search's merged heap,
+/// offering candidates it may admit through the view's liveness check in batches per search,
+/// nearest first (a multi-entry file's document once, at its best row of the share's lists).
+/// However the shares interleave, a search's heap ends with the `cap` nearest live documents
+/// of every share's lists: each one's nearest row is offered (see [`Merged::may_admit`]) and
+/// the heap keeps the smallest whatever the order. One outcome per search of `probes`, `None`
+/// for those the share took no pair of.
 fn scan_share(
-    view: &SearchView,
-    probed: &[Option<Probed>],
-    plans: &[Plan],
-    share: impl Iterator<Item = (usize, u32)>,
-    filter: Option<&[RoaringBitmap]>,
-    merged: &Merged,
-) -> Result<Share, VectorError> {
-    let mut out = Share {
-        excluded: 0,
-        lists: 0,
-        codes: 0,
-        seen: Vec::new(),
-    };
-    let cap = super::lock(&merged.heap).cap;
-    let mut rows: Vec<Vec<(u32, f32)>> = vec![Vec::new(); probed.len()];
-    let mut pending = Vec::new();
-    let mut excluded = 0;
-    let mut resolve = |dist, i: usize, ordinal| {
-        let pr = probed[i].as_ref().expect("pending from probed Segments");
-        let key = pr.rowset.doc_key(ordinal)?;
-        let live = merged.offer(Hit(dist, key), || Ok(view.is_current_put(key, None)?))?;
-        excluded += u64::from(!live);
-        Ok(())
-    };
+    probes: &[Probe<'_>],
+    share: impl Iterator<Item = (usize, usize, u32)>,
+) -> Vec<Option<Result<Share, VectorError>>> {
+    let mut scans: Vec<Option<Scan>> = probes.iter().map(|_| None).collect();
     let (mut buf, mut dists) = (Vec::new(), Vec::new());
-    for (i, l) in share {
+    for (pi, i, l) in share {
+        let p = &probes[pi];
+        let scan = scans[pi].get_or_insert_with(|| Scan::new(p));
+        if scan.failed.is_none() {
+            if let Err(e) = scan.list(p, i, l, &mut buf, &mut dists) {
+                scan.failed = Some(e);
+            }
+        }
+    }
+    (scans.into_iter().zip(probes))
+        .map(|(scan, p)| scan.map(|s| s.finish(p)))
+        .collect()
+}
+
+/// One share's scan of one search's lists: what they held, and the candidates not offered yet.
+struct Scan {
+    out: Share,
+    /// A multi-entry file's rows, per Segment index.
+    rows: Vec<Vec<(u32, f32)>>,
+    pending: Vec<(f32, usize, u32)>,
+    failed: Option<VectorError>,
+}
+
+impl Scan {
+    fn new(p: &Probe<'_>) -> Self {
+        let probing = p.lists.as_ref().expect("dealt from a probing search");
+        Self {
+            out: Share {
+                excluded: 0,
+                lists: 0,
+                codes: 0,
+                seen: Vec::new(),
+            },
+            rows: vec![Vec::new(); probing.probed.len()],
+            pending: Vec::new(),
+            failed: None,
+        }
+    }
+
+    /// Scores Segment `i`'s list `l`, offering the pending candidates once they are many.
+    fn list(
+        &mut self,
+        p: &Probe<'_>,
+        i: usize,
+        l: u32,
+        buf: &mut Vec<u8>,
+        dists: &mut Vec<f32>,
+    ) -> Result<(), VectorError> {
+        let Probing {
+            plans,
+            probed,
+            approx,
+            cap,
+            ..
+        } = p.lists.as_ref().expect("dealt from a probing search");
+        let out = &mut self.out;
         out.lists += 1;
         let pr = probed[i].as_ref().expect("dealt from a Segment with lists");
         let plan = &plans[pr.plan];
-        let only = filter.map(|f| &f[i]);
+        let only = p.filter.map(|f| &f[i]);
         let multi = pr.lists.dir().footer.entry_shape == EntryShape::Multi;
-        let list = pr.lists.list(l, &mut buf)?;
+        let list = pr.lists.list(l, buf)?;
         // Every code at once, 32 to a table pass (o1qu.4); a filter drops entries after.
         dists.clear();
-        plan.cb.list_distances(&plan.query, &list, &mut dists);
+        plan.cb.list_distances(&plan.query, &list, dists);
         out.codes += dists.len() as u64;
         // The bound once per list and batch, not per entry: other shares keep moving it.
-        let mut bound = merged.bound.load(Relaxed);
-        for ((ordinal, _row), &dist) in list.keys().zip(&dists) {
+        let mut bound = approx.bound.load(Relaxed);
+        for ((ordinal, _row), &dist) in list.keys().zip(dists.iter()) {
             if let Some(f) = only {
                 if !f.contains(ordinal) {
                     continue;
@@ -1273,27 +1480,62 @@ fn scan_share(
                 ));
             }
             if multi {
-                rows[i].push((ordinal, dist));
+                self.rows[i].push((ordinal, dist));
                 continue;
             }
-            pending.push((dist, i, ordinal));
-            if pending.len() >= PENDING_PER_CAP * cap {
-                offer_nearest(&mut pending, merged, &mut resolve)?;
-                bound = merged.bound.load(Relaxed);
+            self.pending.push((dist, i, ordinal));
+            if self.pending.len() >= PENDING_PER_CAP * cap {
+                let excluded = &mut out.excluded;
+                offer_nearest(&mut self.pending, approx, |d, i, o| {
+                    resolve(p, excluded, d, i, o)
+                })?;
+                bound = approx.bound.load(Relaxed);
             }
         }
+        Ok(())
     }
-    for (i, rows) in rows.into_iter().enumerate().filter(|(_, r)| !r.is_empty()) {
-        for (ordinal, dist) in best_rows(rows) {
-            pending.push((dist, i, ordinal));
-            if pending.len() >= PENDING_PER_CAP * cap {
-                offer_nearest(&mut pending, merged, &mut resolve)?;
+
+    /// Offers what is pending, a multi-entry file's documents at their best rows first.
+    fn finish(mut self, p: &Probe<'_>) -> Result<Share, VectorError> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        let probing = p.lists.as_ref().expect("dealt from a probing search");
+        let (approx, cap) = (&probing.approx, probing.cap);
+        let excluded = &mut self.out.excluded;
+        let mut offer = |d, i, o| resolve(p, excluded, d, i, o);
+        let rows = std::mem::take(&mut self.rows);
+        for (i, rows) in rows.into_iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+            for (ordinal, dist) in best_rows(rows) {
+                self.pending.push((dist, i, ordinal));
+                if self.pending.len() >= PENDING_PER_CAP * cap {
+                    offer_nearest(&mut self.pending, approx, &mut offer)?;
+                }
             }
         }
+        offer_nearest(&mut self.pending, approx, offer)?;
+        Ok(self.out)
     }
-    offer_nearest(&mut pending, merged, &mut resolve)?;
-    out.excluded = excluded;
-    Ok(out)
+}
+
+/// Offers Segment `i`'s `ordinal` at `dist` into `p`'s merged heap: its DocKey from the Rowset,
+/// then the liveness check, a dead one counted in `excluded`.
+fn resolve(
+    p: &Probe<'_>,
+    excluded: &mut u64,
+    dist: f32,
+    i: usize,
+    ordinal: u32,
+) -> Result<(), VectorError> {
+    let probing = p.lists.as_ref().expect("dealt from a probing search");
+    let pr = probing.probed[i]
+        .as_ref()
+        .expect("pending from probed Segments");
+    let key = pr.rowset.doc_key(ordinal)?;
+    let live =
+        (probing.approx).offer(Hit(dist, key), || Ok(p.view.is_current_put(key, None)?))?;
+    *excluded += u64::from(!live);
+    Ok(())
 }
 
 /// A share's pending candidates (`(distance, Segment index, ordinal)`) at most this many times
@@ -1307,10 +1549,7 @@ const PENDING_PER_CAP: usize = 4;
 /// threads end at most a list apart. More shares than threads balanced too, but each share's
 /// last pending batch offered more candidates to the liveness check: 4 per thread cost 15-20%
 /// more CPU per vector clause on the 1M soak (thoth-ng-o1qu.2).
-fn next_pairs<'a>(
-    pairs: &'a [(usize, u32)],
-    next: &'a AtomicUsize,
-) -> impl Iterator<Item = (usize, u32)> + 'a {
+fn next_pairs<'a, T: Copy>(pairs: &'a [T], next: &'a AtomicUsize) -> impl Iterator<Item = T> + 'a {
     std::iter::from_fn(|| pairs.get(next.fetch_add(1, Relaxed)).copied())
 }
 

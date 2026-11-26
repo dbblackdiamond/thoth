@@ -850,6 +850,21 @@ impl Searcher {
     }
 }
 
+/// [`Searcher::search_clauses_unreranked`] of each of `parts`, a `(Searcher, view, query)` per
+/// Shard of one Engine, as one search (thoth-ng-s2ev.4): under one turn on
+/// `cpu.max_searching_cores` (none of its own inside one), on this thread and the free rerank
+/// readers, each phase's work of every Shard dealt from one pool rather than a Shard's search at
+/// a time: the text clauses' Segment ranges, largest first, and the vector clauses' `(Segment,
+/// list)` pairs, nearest first, each into its own Shard's heap. Each part's lists, in their
+/// order, are what its own call returns, but for the timings (`total` and `exclusion_runs` are
+/// the whole search's) and the clause costs, counted once for each pool. Blocking.
+pub fn search_clauses_pooled(
+    parts: &[(&Searcher, &SearchView, &Query)],
+    text_bound: Option<&TextBound>,
+) -> Vec<Result<ClauseLists, SearchError>> {
+    exec::run_pooled(parts, text_bound)
+}
+
 /// Payloads under this many bytes have their field decoded whole, in one pass: a few hundred
 /// KiB of `Value`s at most. A larger one is checked, then streamed (thoth-ng-ds2.71).
 const WHOLE_FIELD_BELOW: usize = 16 << 10;

@@ -4,12 +4,13 @@
 use crate::coordinator::ApiError;
 use crate::host::ShardHost;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{AppendError, Appended, LogError, Revision, SearchView};
 use thoth_engine::manifest::{DeleteJobState, DeleteJobStatus};
 use thoth_engine::search::{
-    ClauseLists, Filter, Query, Rescore, SearchError, TextBound, TextQuery, VectorQuery,
+    self, ClauseLists, Filter, Query, Rescore, SearchError, TextBound, TextQuery, VectorQuery,
 };
 use thoth_engine::visibility::{self, VisibilityError};
 use thoth_format::{DocKey, RecordBody};
@@ -90,6 +91,30 @@ pub fn search_clauses(
             .search_clauses_unreranked(&view, &query, text_bound),
     };
     Ok((view, lists.map_err(search_error)?))
+}
+
+/// [`search_clauses`] of every Shard of `shards` without the rerank, as one search: each phase's
+/// work of all of them dealt from one pool, not a Shard's search at a time
+/// (`thoth_engine::search::search_clauses_pooled`, thoth-ng-s2ev.4). Each Shard's outcome, in
+/// their order. Blocking.
+pub fn search_clauses_pooled(
+    shards: &[Arc<ShardHost>],
+    clauses: &Clauses,
+    text_bound: Option<&TextBound>,
+) -> Vec<Result<(SearchView, ClauseLists), ApiError>> {
+    let queries: Vec<_> = (shards.iter()).map(|s| query(s, clauses.clone())).collect();
+    let views: Vec<SearchView> = shards.iter().map(|s| s.shard.search_view()).collect();
+    let parts: Vec<_> = (shards.iter().zip(&queries).zip(&views))
+        .filter_map(|((s, q), view)| Some((&s.searcher, view, q.as_ref().ok()?)))
+        .collect();
+    let mut lists = search::search_clauses_pooled(&parts, text_bound).into_iter();
+    (queries.into_iter().zip(views))
+        .map(|(q, view)| {
+            q?;
+            let l = lists.next().expect("one per query");
+            Ok((view, l.map_err(search_error)?))
+        })
+        .collect()
 }
 
 /// The vector clause's rerank of `keys`, this Shard's part of the search's best approximate

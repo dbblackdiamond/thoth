@@ -177,6 +177,19 @@ impl Readers {
         }
         results
     }
+
+    /// [`Self::map`] in the items' order, each inside the caller's search turn
+    /// ([`crate::cores::in_turn`]): the work of one search, wherever it runs.
+    pub fn each<'a, T, R>(&self, items: Vec<T>, f: impl Fn(&T) -> R + Send + Sync + 'a) -> Vec<R>
+    where
+        T: Send + Sync + 'a,
+        R: Send + 'a,
+    {
+        let items = items.into_iter().enumerate().collect();
+        let mut done = self.map(items, |(at, item)| (*at, crate::cores::in_turn(|| f(item))));
+        done.sort_unstable_by_key(|(at, _)| *at);
+        done.into_iter().map(|(_, r)| r).collect()
+    }
 }
 
 /// The next job, `None` once the pool is dropped and its queue drained.
