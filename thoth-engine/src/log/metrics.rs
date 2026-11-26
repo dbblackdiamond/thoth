@@ -22,6 +22,9 @@ pub mod names {
     /// Wall time in `thoth-trim`'s `malloc_trim` calls, microseconds (counter; Linux glibc,
     /// on the global recorder only: the thread outlives any scope).
     pub const MALLOC_TRIM_MICROS: &str = "thoth_malloc_trim_micros_total";
+    /// `thoth-trim` ticks skipped as resident was at or below `THOTH_MALLOC_TRIM_ABOVE` (counter;
+    /// Linux glibc, global recorder only).
+    pub const MALLOC_TRIM_SKIPPED: &str = "thoth_malloc_trim_skipped_total";
     /// Batches admitted and not yet resolved (gauge).
     pub const BACKLOG_BATCHES: &str = "thoth_log_backlog_batches";
     /// Bytes of the active log, header included (gauge, per `shard`).

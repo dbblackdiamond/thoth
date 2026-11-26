@@ -539,7 +539,8 @@ whose pools sum past `memory.engine_budget_bytes`. Each reports `thoth_pool_byte
 
 The Server's request memory budget (`server.request_bytes`) is outside these pools. On Linux
 with glibc a `thoth-trim` thread calls `malloc_trim` every 10 s and pins glibc's mmap and trim
-thresholds (`start_malloc_trimmer`).
+thresholds (`start_malloc_trimmer`; `THOTH_MALLOC_TRIM_*` and `THOTH_M_*` environment overrides
+for A/B soaks, INVARIANTS.md P6).
 
 ### 3.15 CPU pools
 
