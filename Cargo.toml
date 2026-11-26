@@ -5,7 +5,7 @@ members = ["thoth-format", "thoth-engine", "thoth-bench", "thoth-server"]
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
-license = "UNLICENSED"
+license = "MPL-2.0"
 publish = false
 
 # Exact pins: the disk format and its golden fixtures must not drift with a dependency bump.
