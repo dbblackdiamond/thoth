@@ -347,6 +347,13 @@ impl Coordinator {
             move || {
                 // The text lists merge by score, cut at the window: the Shards prune together.
                 let bound = (shards.len() > 1 && clauses.text.is_some()).then(TextBound::new);
+                if !empty && !rerank {
+                    // The Shards' clause work from one pool, under the one turn this takes.
+                    let pooled = |_: &()| {
+                        shard_ops::search_clauses_pooled(&shards, &clauses, bound.as_ref())
+                    };
+                    return engine.search_each(vec![()], pooled).pop().expect("one");
+                }
                 let shards = shards.into_iter().enumerate().collect();
                 engine.search_each(shards, |(at, shard)| match empty {
                     true => shard_ops::search_random(

@@ -9,10 +9,10 @@ use super::{
     Rescore, Results, ScoreKind, SearchError, SearchTimings, Searcher, TextBound, TextQuery,
 };
 use crate::derived::{DerivedError, RowsetReader};
-use crate::log::cache::{allocated, HoldKind};
+use crate::log::cache::{allocated, HoldKind, QueryHeld};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
-use crate::vector::VectorWork;
+use crate::vector::{VectorHits, VectorWork};
 use roaring::RoaringBitmap;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -61,6 +61,15 @@ struct SegmentCtx<'m> {
     info: &'m SegmentInfo,
     rowset: Arc<RowsetReader>,
     len: u64,
+}
+
+/// What a query's clauses run over ([`Searcher::begin`]): the pinned Segments, the filter's
+/// matches on each, the definitions read, and the matches' `memory.query_bytes` hold.
+struct Scope<'a> {
+    segments: Vec<SegmentCtx<'a>>,
+    filters: Option<Vec<RoaringBitmap>>,
+    defs: Defs,
+    _matches: Option<QueryHeld<'a>>,
 }
 
 /// The definitions one query reads, resolved once in the manifest it pins.
@@ -219,22 +228,16 @@ impl Searcher {
         Ok(hits)
     }
 
-    /// Each clause's window through `view`, before fusion, under the caller's turn. Without a
-    /// ranked clause, `seed` draws a random set of live documents instead of the filter's
-    /// first matches. Without `rerank`, the vector clause's approximate candidates are left
-    /// unreranked in `vector_candidates`.
-    #[allow(clippy::too_many_arguments)]
-    fn clauses(
-        &self,
-        view: &SearchView,
+    /// What every clause reads first, under the caller's turn: the query checked against
+    /// `view`, its empty lists with their freshness, and, unless `top_k` is 0, the [`Scope`]
+    /// the clauses run over.
+    fn begin<'a>(
+        &'a self,
+        view: &'a SearchView,
         query: &Query,
-        prune: bool,
         partial: bool,
-        seed: Option<u64>,
-        rerank: bool,
         started: Instant,
-        text_bound: Option<&TextBound>,
-    ) -> Result<ClauseLists, SearchError> {
+    ) -> Result<(ClauseLists, Option<Scope<'a>>), SearchError> {
         let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
         let timings = SearchTimings {
             turn_wait: started.elapsed(),
@@ -254,7 +257,6 @@ impl Searcher {
             visibility_seq: m.derived_checkpoints.visibility_seq,
         };
         // Clauses -> fused candidates (the window) -> optional rescore -> top_k (ADR-0013).
-        let window = window(query);
         let ranked = query.text.is_some() || query.vector.is_some();
         let mut lists = ClauseLists {
             text: query.text.as_ref().map(|_| Vec::new()),
@@ -266,7 +268,7 @@ impl Searcher {
             timings,
         };
         if query.top_k == 0 {
-            return Ok(lists);
+            return Ok((lists, None));
         }
         // Only a partial search reads a definition some Segment lacks: such a Segment matches
         // no filter and no text. Segments stay in place, as the vector clause reads filters by
@@ -292,8 +294,44 @@ impl Searcher {
             ),
             None => None,
         };
-        let filters = filters.as_deref();
         lists.timings.filter = filtering.elapsed();
+        let scope = Scope {
+            segments,
+            filters,
+            defs,
+            _matches,
+        };
+        Ok((lists, Some(scope)))
+    }
+
+    /// Each clause's window through `view`, before fusion, under the caller's turn. Without a
+    /// ranked clause, `seed` draws a random set of live documents instead of the filter's
+    /// first matches. Without `rerank`, the vector clause's approximate candidates are left
+    /// unreranked in `vector_candidates`.
+    #[allow(clippy::too_many_arguments)]
+    fn clauses(
+        &self,
+        view: &SearchView,
+        query: &Query,
+        prune: bool,
+        partial: bool,
+        seed: Option<u64>,
+        rerank: bool,
+        started: Instant,
+        text_bound: Option<&TextBound>,
+    ) -> Result<ClauseLists, SearchError> {
+        let (mut lists, scope) = self.begin(view, query, partial, started)?;
+        let Some(Scope {
+            segments,
+            filters,
+            defs,
+            _matches,
+        }) = scope
+        else {
+            return Ok(lists);
+        };
+        let filters = filters.as_deref();
+        let window = window(query);
         let text = |t: &TextQuery| {
             let top = SharedTop::new(window, text_bound);
             let (work, cost) = cost(|| self.text(view, &segments, t, filters, prune, &top, &defs));
@@ -763,6 +801,29 @@ impl Searcher {
         top: &SharedTop,
         defs: &Defs,
     ) -> Result<TextWork, SearchError> {
+        let Some(prep) = self.text_prepare(segments, q, defs)? else {
+            return Ok(TextWork::default());
+        };
+        let part = TextPart {
+            searcher: self,
+            view,
+            segments,
+            filters,
+            prep: &prep,
+            top,
+        };
+        let mut works = score_texts(&[part], prune, view.readers());
+        works.pop().expect("one part")
+    }
+
+    /// Pass 1 of the text clause: its terms, and every Segment's files and term entries summed
+    /// into collection statistics. `None` when the query has no term.
+    fn text_prepare(
+        &self,
+        segments: &[SegmentCtx<'_>],
+        q: &TextQuery,
+        defs: &Defs,
+    ) -> Result<Option<TextPrep>, SearchError> {
         // One clause per distinct (field, term), weighted by the term's count in the query.
         let mut fields = Vec::with_capacity(q.fields.len());
         let mut clauses: Vec<(usize, String, u32)> = Vec::new();
@@ -782,9 +843,8 @@ impl Searcher {
             fields.push((def, fb.boost));
         }
         if clauses.is_empty() {
-            return Ok(TextWork::default());
+            return Ok(None);
         }
-        // Pass 1: every Segment's files and term entries, summed into collection statistics.
         let (mut docs, mut lens) = (vec![0u64; fields.len()], vec![0u64; fields.len()]);
         let mut df = vec![0u64; clauses.len()];
         let mut opened = Vec::with_capacity(segments.len());
@@ -831,97 +891,13 @@ impl Searcher {
                 fields[*fi].1 * f64::from(*qtf) * idf
             })
             .collect();
-        // Pass 2: MaxScore over the Segments, the large ones split into ordinal ranges, dealt
-        // to this thread and the free rerank readers, largest first, all into `top` and pruning
-        // against its threshold.
-        let shares = view.readers().threads() as u64 + 1;
-        let total: u64 = segments
-            .iter()
-            .zip(&opened)
-            .filter(|(_, o)| o.is_some())
-            .map(|(s, _)| s.len)
-            .sum();
-        let span = total.div_ceil(shares).max(MIN_RANGE);
-        let mut items: Vec<(usize, Range<u32>)> = Vec::new();
-        for (si, (seg, opened)) in segments.iter().zip(&opened).enumerate() {
-            if opened.is_some() && seg.len > 0 {
-                let step = seg.len.div_ceil(seg.len.div_ceil(span));
-                for lo in (0..seg.len).step_by(step as usize) {
-                    items.push((si, lo as u32..(lo + step).min(seg.len) as u32));
-                }
-            }
-        }
-        items.sort_by_key(|(_, r)| std::cmp::Reverse(r.len()));
-        // Each Segment's skip tables, decoded by the first of its ranges to need them while
-        // the others wait, shared by all, and dropped with the last: the ranges left, and the
-        // tables with their `memory.query_bytes` hold (thoth-ng-o1qu.5).
-        let mut left = vec![0usize; segments.len()];
-        for (si, _) in &items {
-            left[*si] += 1;
-        }
-        let shared: Vec<Mutex<(usize, Option<Arc<_>>)>> =
-            left.into_iter().map(|n| Mutex::new((n, None))).collect();
-        let outs = view.readers().map(items, |(si, range)| {
-            let (seg, Some((files, entries))) = (&segments[*si], &opened[*si]) else {
-                unreachable!("only opened Segments are dealt");
-            };
-            let lock = || shared[*si].lock().unwrap_or_else(PoisonError::into_inner);
-            let tables = {
-                let mut slot = lock();
-                match &slot.1 {
-                    Some(t) => Arc::clone(t),
-                    None => {
-                        let scoring = (&weights[..], &bm25[..]);
-                        let t = self.skip_tables(seg, files, entries, &clauses, scoring)?;
-                        let t = Arc::new(t);
-                        slot.1 = Some(Arc::clone(&t));
-                        t
-                    }
-                }
-            };
-            let filter = filters.map(|f| &f[*si]);
-            let n = clauses.len();
-            let range = range.clone();
-            let mut cursors: Vec<Cursor<'_>> = (tables.0.iter())
-                .map(|t| {
-                    let fi = clauses[t.clause].0;
-                    Cursor::new(&files[fi], t, bm25[fi], &norms[fi], range.start)
-                })
-                .collect();
-            // A Segment's blocks count once, in its first range.
-            let first = range.start == 0;
-            let scored = maxscore(&mut cursors, n, filter, prune, range, top, |o, score| {
-                let key = seg.rowset.doc_key(o)?;
-                let hit = Hit {
-                    doc_key: key,
-                    score,
-                    kind: ScoreKind::Bm25,
-                };
-                top.offer(hit, || Ok(view.is_current(key)?))
-            })?;
-            let mut work = TextWork {
-                scored,
-                ..TextWork::default()
-            };
-            for c in &cursors {
-                work.blocks += if first { c.skips.len() as u64 } else { 0 };
-                work.decoded += c.decoded;
-            }
-            let mut slot = lock();
-            slot.0 -= 1;
-            if slot.0 == 0 {
-                slot.1 = None;
-            }
-            Ok::<_, SearchError>(work)
-        });
-        let mut work = TextWork::default();
-        for out in outs {
-            let w = out?;
-            work.blocks += w.blocks;
-            work.decoded += w.decoded;
-            work.scored += w.scored;
-        }
-        Ok(work)
+        Ok(Some(TextPrep {
+            clauses,
+            opened,
+            bm25,
+            norms,
+            weights,
+        }))
     }
 
     /// One Segment's skip tables for a text clause: every tier of each clause's term in
@@ -958,6 +934,157 @@ impl Searcher {
     }
 }
 
+/// A text clause's terms (`(field index, term, count in the query)`), each covered Segment's
+/// files and term entries, and its BM25 statistics, from [`Searcher::text_prepare`].
+struct TextPrep {
+    clauses: Vec<(usize, String, u32)>,
+    opened: Vec<Option<Opened>>,
+    bm25: Vec<Bm25>,
+    norms: Vec<Vec<f64>>,
+    weights: Vec<f64>,
+}
+
+/// A Segment's text files, one per field, and its term entries, one per clause.
+type Opened = (Vec<IndexFile>, Vec<Option<TermEntry>>);
+
+/// One Shard's text clause in [`score_texts`]: its view's Segments and filter matches, its
+/// pass 1 and the heap its hits go to.
+struct TextPart<'a> {
+    searcher: &'a Searcher,
+    view: &'a SearchView,
+    segments: &'a [SegmentCtx<'a>],
+    filters: Option<&'a [RoaringBitmap]>,
+    prep: &'a TextPrep,
+    top: &'a SharedTop,
+}
+
+/// Pass 2 of the text clauses of `parts` (one per Shard): MaxScore over their Segments, the
+/// large ones split into ordinal ranges, every part's dealt from one index to this thread and
+/// the free rerank readers, largest first, each into its part's `top` and pruning against its
+/// threshold. Each part's work, in their order.
+fn score_texts(
+    parts: &[TextPart<'_>],
+    prune: bool,
+    readers: &crate::readers::Readers,
+) -> Vec<Result<TextWork, SearchError>> {
+    let shares = readers.threads() as u64 + 1;
+    let total: u64 = (parts.iter())
+        .flat_map(|p| p.segments.iter().zip(&p.prep.opened))
+        .filter(|(_, o)| o.is_some())
+        .map(|(s, _)| s.len)
+        .sum();
+    let span = total.div_ceil(shares).max(MIN_RANGE);
+    let mut items: Vec<(usize, usize, Range<u32>)> = Vec::new();
+    for (pi, p) in parts.iter().enumerate() {
+        for (si, (seg, opened)) in p.segments.iter().zip(&p.prep.opened).enumerate() {
+            if opened.is_some() && seg.len > 0 {
+                let step = seg.len.div_ceil(seg.len.div_ceil(span));
+                for lo in (0..seg.len).step_by(step as usize) {
+                    items.push((pi, si, lo as u32..(lo + step).min(seg.len) as u32));
+                }
+            }
+        }
+    }
+    items.sort_by_key(|(_, _, r)| std::cmp::Reverse(r.len()));
+    // Each Segment's skip tables, decoded by the first of its ranges to need them while
+    // the others wait, shared by all, and dropped with the last: the ranges left, and the
+    // tables with their `memory.query_bytes` hold (thoth-ng-o1qu.5).
+    let mut left: Vec<Vec<usize>> = parts.iter().map(|p| vec![0; p.segments.len()]).collect();
+    for (pi, si, _) in &items {
+        left[*pi][*si] += 1;
+    }
+    let shared: Vec<Vec<_>> = (left.into_iter())
+        .map(|l| {
+            (l.into_iter())
+                .map(|n| Mutex::new((n, None::<Arc<_>>)))
+                .collect()
+        })
+        .collect();
+    let outs = readers.map(items, |(pi, si, range)| {
+        let TextPart {
+            searcher,
+            view,
+            segments,
+            filters,
+            prep,
+            top,
+        } = &parts[*pi];
+        let (seg, Some((files, entries))) = (&segments[*si], &prep.opened[*si]) else {
+            unreachable!("only opened Segments are dealt");
+        };
+        let lock = || {
+            shared[*pi][*si]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let scored = || {
+            let tables = {
+                let mut slot = lock();
+                match &slot.1 {
+                    Some(t) => Arc::clone(t),
+                    None => {
+                        let scoring = (&prep.weights[..], &prep.bm25[..]);
+                        let t =
+                            searcher.skip_tables(seg, files, entries, &prep.clauses, scoring)?;
+                        let t = Arc::new(t);
+                        slot.1 = Some(Arc::clone(&t));
+                        t
+                    }
+                }
+            };
+            let filter = filters.map(|f| &f[*si]);
+            let n = prep.clauses.len();
+            let range = range.clone();
+            let mut cursors: Vec<Cursor<'_>> = (tables.0.iter())
+                .map(|t| {
+                    let fi = prep.clauses[t.clause].0;
+                    Cursor::new(&files[fi], t, prep.bm25[fi], &prep.norms[fi], range.start)
+                })
+                .collect();
+            // A Segment's blocks count once, in its first range.
+            let first = range.start == 0;
+            let scored = maxscore(&mut cursors, n, filter, prune, range, top, |o, score| {
+                let key = seg.rowset.doc_key(o)?;
+                let hit = Hit {
+                    doc_key: key,
+                    score,
+                    kind: ScoreKind::Bm25,
+                };
+                top.offer(hit, || Ok(view.is_current(key)?))
+            })?;
+            let mut work = TextWork {
+                scored,
+                ..TextWork::default()
+            };
+            for c in &cursors {
+                work.blocks += if first { c.skips.len() as u64 } else { 0 };
+                work.decoded += c.decoded;
+            }
+            let mut slot = lock();
+            slot.0 -= 1;
+            if slot.0 == 0 {
+                slot.1 = None;
+            }
+            Ok::<_, SearchError>(work)
+        };
+        (*pi, scored())
+    });
+    let mut works: Vec<Result<TextWork, SearchError>> =
+        parts.iter().map(|_| Ok(TextWork::default())).collect();
+    for (pi, out) in outs {
+        match (&mut works[pi], out) {
+            (Ok(work), Ok(w)) => {
+                work.blocks += w.blocks;
+                work.decoded += w.decoded;
+                work.scored += w.scored;
+            }
+            (Ok(_), Err(e)) => works[pi] = Err(e),
+            (Err(_), _) => {}
+        }
+    }
+    works
+}
+
 /// What one BM25 clause read and scored.
 #[derive(Default)]
 struct TextWork {
@@ -985,8 +1112,14 @@ fn cost<R>(f: impl FnOnce() -> R) -> (R, Cost) {
 /// Counts one run of `clause` and its cost, on this thread's recorder: the searching thread's,
 /// wherever the clause ran.
 fn record_clause(clause: &'static str, cost: Cost) {
-    use super::metric_names::{CLAUSES, CLAUSE_CPU_MICROS, CLAUSE_WALL_MICROS};
+    use super::metric_names::CLAUSES;
     metrics::counter!(CLAUSES, "clause" => clause).increment(1);
+    record_cost(clause, cost);
+}
+
+/// Adds `cost` to `clause`'s, counting no run: a part of runs counted already.
+fn record_cost(clause: &'static str, cost: Cost) {
+    use super::metric_names::{CLAUSE_CPU_MICROS, CLAUSE_WALL_MICROS};
     let wall = cost.wall.as_micros() as u64;
     metrics::counter!(CLAUSE_WALL_MICROS, "clause" => clause).increment(wall);
     metrics::counter!(CLAUSE_CPU_MICROS, "clause" => clause).increment(cost.cpu_ns / 1000);
@@ -1003,12 +1136,8 @@ fn record_text(w: &TextWork, cost: Cost) {
 /// A deferred rerank's work and cost, counted to the vector clause it finishes (not as a clause
 /// of its own).
 fn record_rerank(w: &VectorWork, cost: Cost) {
-    use super::metric_names::{
-        CLAUSE_CPU_MICROS, CLAUSE_WALL_MICROS, VECTOR_RERANK_BYTES, VECTOR_RERANK_CANDIDATES,
-    };
-    let wall = cost.wall.as_micros() as u64;
-    metrics::counter!(CLAUSE_WALL_MICROS, "clause" => "vector").increment(wall);
-    metrics::counter!(CLAUSE_CPU_MICROS, "clause" => "vector").increment(cost.cpu_ns / 1000);
+    use super::metric_names::{VECTOR_RERANK_BYTES, VECTOR_RERANK_CANDIDATES};
+    record_cost("vector", cost);
     metrics::counter!(VECTOR_RERANK_CANDIDATES).increment(w.rerank_candidates);
     metrics::counter!(VECTOR_RERANK_BYTES).increment(w.rerank_bytes);
 }
@@ -1106,6 +1235,223 @@ fn finish(timings: &mut SearchTimings, started: Instant, excluding: u64) {
     let excluding = crate::readers::exclusion_ns().saturating_sub(excluding);
     timings.exclusion_runs = Duration::from_nanos(excluding);
     metrics::counter!(super::metric_names::EXCLUSION_RUN_MICROS).increment(excluding / 1000);
+}
+
+/// [`super::search_clauses_pooled`]: [`Searcher::run_clauses`] without rerank of every part,
+/// phase by phase, each phase's work of every part dealt from one pool on this thread and the
+/// free rerank readers, under one turn: each view checked and its filter evaluated; each text
+/// clause's statistics and each vector clause's setup; then the text clauses' Segment ranges
+/// from one index and the vector clauses' lists from another, the two at once; then each vector
+/// clause's end. Every part's work is what its own run does, so are its lists.
+pub(super) fn run_pooled(
+    parts: &[(&Searcher, &SearchView, &Query)],
+    text_bound: Option<&TextBound>,
+) -> Vec<Result<ClauseLists, SearchError>> {
+    let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
+    let Some(&(_, view, _)) = parts.first() else {
+        return Vec::new();
+    };
+    let readers = view.readers();
+    debug_assert!(parts.iter().all(|p| std::ptr::eq(p.1.readers(), readers)));
+    let _turn = view.turn();
+    let begun = readers.each(parts.to_vec(), |&(s, view, query)| {
+        s.begin(view, query, false, started)
+    });
+    let (mut lists, scopes): (Vec<_>, Vec<_>) = (begun.into_iter())
+        .map(|b| match b {
+            Ok((l, scope)) => (Ok(l), scope),
+            Err(e) => (Err(e), None),
+        })
+        .unzip();
+    #[derive(Clone, Copy)]
+    enum Step {
+        Vector,
+        Text,
+        Unscored,
+    }
+    // Short-lived: one per clause of a Shard, until the pools take them.
+    #[allow(clippy::large_enum_variant)]
+    enum Set<'a> {
+        Vector(Result<crate::vector::Probe<'a>, SearchError>, Cost),
+        Text(Result<Option<TextPrep>, SearchError>, Cost),
+        Unscored(Result<Vec<DocKey>, SearchError>),
+    }
+    let mut steps = Vec::new();
+    for (at, (_, _, q)) in parts.iter().enumerate() {
+        if scopes[at].is_none() {
+            continue;
+        }
+        if q.vector.is_some() {
+            steps.push((at, Step::Vector));
+        }
+        if q.text.is_some() {
+            steps.push((at, Step::Text));
+        }
+        if q.vector.is_none() && q.text.is_none() {
+            steps.push((at, Step::Unscored));
+        }
+    }
+    let set = readers.each(steps, |&(at, step)| {
+        let ((s, view, query), scope) = (parts[at], scopes[at].as_ref().expect("begun"));
+        let filters = scope.filters.as_deref();
+        let set = match step {
+            Step::Vector => {
+                let v = query.vector.as_ref().expect("a vector clause");
+                let filter = filters.map(|f| (f, s.config.vector_candidate_expansion));
+                let (probe, cost) = cost(|| {
+                    let k = window(query);
+                    Ok(v.index.probe(view, &v.vector, k, v.nprobe, filter, false)?)
+                });
+                Set::Vector(probe, cost)
+            }
+            Step::Text => {
+                let t = query.text.as_ref().expect("a text clause");
+                let (prep, cost) = cost(|| s.text_prepare(&scope.segments, t, &scope.defs));
+                Set::Text(prep, cost)
+            }
+            Step::Unscored => {
+                let mut top = TopK::new(window(query));
+                let found = filter_only(view, &scope.segments, filters, &mut top);
+                Set::Unscored(
+                    found.map(|()| top.into_hits().into_iter().map(|h| h.doc_key).collect()),
+                )
+            }
+        };
+        (at, set)
+    });
+    let mut texts: Vec<Option<_>> = parts.iter().map(|_| None).collect();
+    let (mut probes, mut probed) = (Vec::new(), Vec::new());
+    let mut found: Vec<Option<(Result<VectorHits, _>, _, _)>> =
+        parts.iter().map(|_| None).collect();
+    for (at, set) in set {
+        match set {
+            Set::Vector(Ok(p), cost) => {
+                probes.push(p);
+                probed.push((at, cost));
+            }
+            Set::Vector(Err(e), cost) => found[at] = Some((Err(e), VectorWork::default(), cost)),
+            Set::Text(prep, cost) => texts[at] = Some((prep, cost)),
+            Set::Unscored(found) => match (&mut lists[at], found) {
+                (Ok(l), Ok(keys)) => l.unscored = Some(keys),
+                (l, Err(e)) => *l = Err(e),
+                (Err(_), Ok(_)) => {}
+            },
+        }
+    }
+    let tops: Vec<Option<SharedTop>> = (texts.iter().zip(parts))
+        .map(|(t, (_, _, q))| {
+            let prepared = matches!(t, Some((Ok(Some(_)), _)));
+            prepared.then(|| SharedTop::new(window(q), text_bound))
+        })
+        .collect();
+    let mut scored = Vec::new();
+    let text_parts: Vec<TextPart<'_>> = (texts.iter().enumerate())
+        .filter_map(|(at, t)| {
+            let Some((Ok(Some(prep)), _)) = t else {
+                return None;
+            };
+            let ((searcher, view, _), scope) = (parts[at], scopes[at].as_ref()?);
+            scored.push(at);
+            Some(TextPart {
+                searcher,
+                view,
+                segments: &scope.segments,
+                filters: scope.filters.as_deref(),
+                prep,
+                top: tops[at].as_ref()?,
+            })
+        })
+        .collect();
+    // The two clauses' pools at once, on this thread and a rerank reader if one is free, as a
+    // hybrid search of one Shard runs its clauses; the vector clauses' first.
+    let probes = Mutex::new(probes);
+    let mut jobs = Vec::new();
+    if !probed.is_empty() {
+        jobs.push(true);
+    }
+    if !text_parts.is_empty() {
+        jobs.push(false);
+    }
+    let (mut text_works, mut text_pool, mut probe_pool) = (Vec::new(), None, None);
+    let ran = readers.each(jobs, |&vector| match vector {
+        true => {
+            let mut probes = probes.lock().unwrap_or_else(PoisonError::into_inner);
+            (None, cost(|| crate::vector::probe(&mut probes, readers)).1)
+        }
+        false => {
+            let (works, cost) = cost(|| score_texts(&text_parts, true, readers));
+            (Some(works), cost)
+        }
+    });
+    for (works, cost) in ran {
+        match works {
+            Some(works) => (text_works, text_pool) = (works, Some(cost)),
+            None => probe_pool = Some(cost),
+        }
+    }
+    let probes = probes.into_inner().unwrap_or_else(PoisonError::into_inner);
+    for ((at, setup), p) in probed.into_iter().zip(probes) {
+        let (done, end) = cost(|| p.finish());
+        let cost = Cost {
+            wall: setup.wall + end.wall,
+            cpu_ns: setup.cpu_ns + end.cpu_ns,
+        };
+        found[at] = Some(match done {
+            Ok((hits, work)) => (Ok(hits), work, cost),
+            Err(e) => (Err(e.into()), VectorWork::default(), cost),
+        });
+    }
+    for (cost, clause) in [(text_pool, "text"), (probe_pool, "vector")] {
+        if let Some(cost) = cost {
+            record_cost(clause, cost);
+        }
+    }
+    let mut text_works = text_works.into_iter();
+    let mut hits: Vec<Option<Result<TextWork, SearchError>>> = parts.iter().map(|_| None).collect();
+    for at in scored {
+        hits[at] = text_works.next();
+    }
+    let pool_wall = |c: Option<Cost>| c.map_or(Duration::ZERO, |c| c.wall);
+    let mut tops = tops.into_iter();
+    for (at, slot) in lists.iter_mut().enumerate() {
+        let top = tops.next().flatten();
+        let Ok(l) = slot else { continue };
+        // A failed text clause fails the Shard first, as when it ran first.
+        if let Some((prep, cost)) = texts[at].take() {
+            let work = match (prep, hits[at].take()) {
+                (Err(e), _) | (_, Some(Err(e))) => {
+                    *slot = Err(e);
+                    continue;
+                }
+                (Ok(_), Some(Ok(work))) => work,
+                (Ok(_), None) => TextWork::default(),
+            };
+            record_text(&work, cost);
+            l.timings.text = cost.wall + pool_wall(top.as_ref().and(text_pool));
+            let top = top.map_or_else(Vec::new, SharedTop::into_hits);
+            l.text = Some(top.into_iter().map(|h| (h.doc_key, h.score)).collect());
+        }
+        if let Some((found, work, cost)) = found[at].take() {
+            let found = match found {
+                Ok(found) => found,
+                Err(e) => {
+                    *slot = Err(e);
+                    continue;
+                }
+            };
+            record_vector(&work, cost);
+            l.timings.vector = cost.wall + pool_wall(probe_pool);
+            l.incomplete |= found.incomplete;
+            l.vector = Some(found.hits);
+            l.vector_candidates = found.candidates;
+        }
+    }
+    let mut timings = SearchTimings::default();
+    finish(&mut timings, started, excluding);
+    for l in lists.iter_mut().flatten() {
+        (l.timings.total, l.timings.exclusion_runs) = (timings.total, timings.exclusion_runs);
+    }
+    lists
 }
 
 /// The vector clause's nearest `k` through `view` among the filter's matches. The filter goes

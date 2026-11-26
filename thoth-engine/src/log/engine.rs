@@ -212,11 +212,7 @@ impl Engine {
         R: Send,
     {
         let _turn = self.inner.searching.turn();
-        let items = items.into_iter().enumerate().collect();
-        let mut done =
-            (self.inner.readers).map(items, |(at, item)| (*at, crate::cores::in_turn(|| f(item))));
-        done.sort_unstable_by_key(|(at, _)| *at);
-        done.into_iter().map(|(_, r)| r).collect()
+        self.inner.readers.each(items, f)
     }
 
     /// Removes a closed Shard's `ops`, `pk` and `vis` keyspaces from the Database, for

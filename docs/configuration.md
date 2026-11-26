@@ -228,12 +228,14 @@ Engine-wide, shared by all Shards.
 - **Searching.** A search waits for one of `max_searching_cores` turns
   (`thoth_cores_in_use{work="searching"}` shows them in use), one turn whatever its Shards:
   the Server runs a Collection's Shard searches inside it, on the search's thread and the free
-  rerank readers, so a search of N Shards no longer waits for N turns (thoth-ng-eili). The 20% left of `cores` is room
+  rerank readers, so a search of N Shards no longer waits for N turns (thoth-ng-eili), and
+  deals their clause work from one pool rather than a Shard at a time (thoth-ng-s2ev.4). The 20% left of `cores` is room
   beside the Shards' own threads, not a bound. The Server's search cap derives from this value
   (section 16).
 - **`rerank_readers`** read a vector search's candidates, score its probed lists and run a text
   clause's shares, a hybrid search runs one of its two clauses on them, and a search of several
-  Shards its Shard searches. They take no search
+  Shards deals them every Shard's work: each Shard's setup, then all its Shards' text ranges
+  from one index and their probed lists from another. They take no search
   turn and sleep when idle, so more of them cost only oversubscription beside ingest. On 12
   threads, 8 readers instead of 3 cut vector p50 by 17-27% at 10M and 28% at 20M under ingest,
   at the same CPU per search (thoth-ng-1n3k, thoth-ng-o1qu).

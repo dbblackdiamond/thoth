@@ -589,6 +589,9 @@ impl<K: Hash + Eq + Clone, V: HeapBytes> Lru<K, V> {
     }
 }
 
+/// A search's working memory, held in `memory.query_bytes` (the exclusions' pool).
+pub(crate) type QueryHeld<'a> = Held<'a, (u64, u64), super::view::Excluded>;
+
 /// Working memory charged to an [`Lru`]'s budget until dropped ([`Lru::hold`]).
 pub struct Held<'a, K: Hash + Eq + Clone, V: HeapBytes> {
     lru: &'a Lru<K, V>,

@@ -20,7 +20,7 @@ pub mod kmeans;
 mod search;
 mod trainer;
 
-pub(crate) use search::VectorWork;
+pub(crate) use search::{probe, Probe, VectorWork};
 pub use search::{ResidentLists, VectorHits};
 pub(crate) use trainer::Trainer;
 pub use trainer::{Maintained, Reason, DRIFT};
@@ -864,8 +864,8 @@ impl VectorIndex {
         )
     }
 
-    /// [`Self::search`], or [`Self::search_filtered`] given `(filter, expansion)`, adding what
-    /// it did to `work`; `nprobe` replaces the probe width `vector.nprobe` scales to `k`.
+    /// [`Self::search`], or [`Self::search_filtered`] given `(filter, expansion)`, with what it
+    /// did in `work`; `nprobe` replaces the probe width `vector.nprobe` scales to `k`.
     /// Without `rerank`, the approximate candidates come back unreranked
     /// ([`VectorHits::candidates`]), for [`Self::rerank_counted`].
     #[allow(clippy::too_many_arguments)]
@@ -880,6 +880,21 @@ impl VectorIndex {
         work: &mut VectorWork,
     ) -> Result<VectorHits, VectorError> {
         search::search(&self.0, view, query, k, nprobe, filter, rerank, work)
+    }
+
+    /// [`Self::search_counted`] up to its probe, for [`probe`] to probe with other Shards'
+    /// searches of the same query, then [`Probe::finish`]. Under the caller's turn.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn probe<'a>(
+        &'a self,
+        view: &'a SearchView,
+        query: &'a [f32],
+        k: usize,
+        nprobe: Option<u32>,
+        filter: Option<(&'a [roaring::RoaringBitmap], u32)>,
+        rerank: bool,
+    ) -> Result<Probe<'a>, VectorError> {
+        Probe::new(&self.0, view, query, k, nprobe, filter, rerank)
     }
 
     /// The nearest `k` of `candidates`, approximate ones of unreranked searches through this
