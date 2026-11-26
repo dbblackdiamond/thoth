@@ -4,6 +4,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use thoth_engine::fs::{CountingFs, RealFs};
 use thoth_engine::telemetry::Telemetry;
 use thoth_server::coordinator::Coordinator;
 use thoth_server::{admin, http};
@@ -107,4 +109,65 @@ fn requests_are_counted_and_timed_by_route_template_and_status_and_metrics_rende
         "{text}"
     );
     assert_eq!(sample(&text, "thoth_api_searches_in_flight"), Some(0.0));
+}
+
+#[test]
+fn reads_are_counted_by_file_kind_and_thread_group_a_search_by_its_turn() {
+    const DOCUMENTS: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let telemetry = Telemetry::new();
+    let rt = runtime();
+    let mut config = config(dir.path());
+    config.engine.log.seal_age = Duration::from_millis(100);
+    config.engine.log.maintenance_interval = Duration::from_millis(50);
+    // Its counters are this test's, whichever thread reads.
+    let fs = telemetry.in_scope(|| CountingFs::new(Arc::new(RealFs)));
+    let coordinator = Arc::new(Coordinator::open(Arc::new(fs), &config).unwrap());
+    let api = http::router(Arc::clone(&coordinator));
+    let admin = admin::router(admin::Started::new(OnceLock::from(coordinator)), telemetry);
+    let text = rt.block_on(async {
+        let created = call(&api, "POST", COLLECTIONS, &articles(1).to_string()).await;
+        assert_eq!(created.0, StatusCode::CREATED);
+        for i in 0..DOCUMENTS as u64 {
+            let put = article(i).to_string();
+            let put = call(&api, "PUT", &document(&format!("doc-{i}")), &put).await;
+            assert_eq!(put.0, StatusCode::OK, "{}", put.1);
+        }
+        let search = format!("{COLLECTIONS}/articles/search");
+        let every = r#"{"filter":{"range":{"field":"year","gte":0}},"top_k":1000}"#;
+        let started = Instant::now();
+        while call(&api, "POST", &search, every).await.1["hits"]
+            .as_array()
+            .map_or(0, Vec::len)
+            < DOCUMENTS
+        {
+            assert!(started.elapsed() < Duration::from_secs(60), "not indexed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = r#"{"text":{"query":"search","fields":[{"field":"title"}]},"top_k":5}"#;
+        let vector = r#"{"vector":{"field":"embedding","values":[1,0,0,0,0,0,0,0]},"top_k":5}"#;
+        for request in [text, vector] {
+            let (status, found) = call(&api, "POST", &search, request).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["hits"].as_array().unwrap().len(), 5, "{found}");
+        }
+        let request = Request::get("/metrics").body(Body::empty()).unwrap();
+        let response = admin.oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+        String::from_utf8(body.await.unwrap().to_vec()).unwrap()
+    });
+    let value = |name: &str, kind: &str, group: &str| {
+        let series = format!(r#"{name}{{group="{group}",kind="{kind}"}}"#);
+        sample(&text, &series).unwrap_or_else(|| panic!("{series} in {text}"))
+    };
+    let read = |kind, group| value("thoth_fs_read_bytes_total", kind, group);
+    assert!(read("text_index", "search") > 0.0, "{text}");
+    assert!(value("thoth_fs_reads_total", "text_index", "search") > 0.0);
+    // The vector clause's rerank and the hits' fetch read the Packs.
+    assert!(read("pack", "search") > 0.0, "{text}");
+    // The builds read the Packs on their own threads, and wrote the index the searches read.
+    assert!(read("pack", "derived") > 0.0, "{text}");
+    let written = value("thoth_fs_written_bytes_total", "text_index", "derived");
+    assert!(written > 0.0, "{text}");
+    assert_eq!(read("text_index", "trainer"), 0.0);
 }

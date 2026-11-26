@@ -59,6 +59,11 @@ impl Drop for Turn {
     }
 }
 
+/// Whether this thread is inside a search's turn, its own or one [`in_turn`] lent it.
+pub(crate) fn searching() -> bool {
+    SEARCHING.get()
+}
+
 /// Runs `f` on this thread as part of a search whose turn another thread holds (a hybrid
 /// clause or a Shard's search on a rerank reader): a search inside takes no turn of its own, so
 /// one search holds one turn, and a reader never waits for a turn its caller holds.

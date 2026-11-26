@@ -475,6 +475,15 @@ curl -s "$ADMIN/metrics" | grep documents_ingested
 thoth_api_documents_ingested_total 200000
 ```
 
+Which files a search reads, and how much, is on `/metrics` too:
+`thoth_fs_read_bytes_total{kind,group}` and `thoth_fs_reads_total{kind,group}`, logical reads
+(page-cache hits count) by file kind and thread group, `group="search"` for a search's reads
+wherever they run (`docs/api-layer-design.md` section 13):
+
+```bash
+curl -s "$ADMIN/metrics" | grep 'thoth_fs_read_bytes_total{group="search"'
+```
+
 ## 8. Between runs, and cleanup
 
 The Collection must be new for each run: the bench creates `bench` and needs the answer 201,

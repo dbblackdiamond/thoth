@@ -50,28 +50,14 @@ pub const KINDS: [&str; 11] = [
     "other",
 ];
 
-/// Index in [`KINDS`] of the file at `path`, staged (`.tmp`) or in place, by its name.
+/// Index in [`KINDS`] of the file at `path`, by the engine's [`thoth_engine::fs::kind_of`]: the
+/// kinds the soak has no column for (Pack directories, Codebooks, manifests, ...) are `other`.
 pub fn kind_of(path: &Path) -> usize {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let kind = if name.ends_with("-ivf-spill.tmp") {
-        "ivf_spill"
-    } else if name.ends_with("-spill.tmp") {
-        "text_spill"
-    } else {
-        let name = name.strip_suffix(".tmp").unwrap_or(name);
-        match name.rsplit_once(['.', '-']).map_or("", |(_, ext)| ext) {
-            "pack" => "pack",
-            "log" => "log",
-            "col" => "projection",
-            "vec" => "vector_projection",
-            "map" => "rowset",
-            "bm25" => "text_index",
-            "eq" | "num" => "filter_index",
-            "lists" => "ivf_lists",
-            _ => "other",
-        }
-    };
-    KINDS.iter().position(|k| *k == kind).expect("a kind")
+    let kind = thoth_engine::fs::kind_of(path);
+    KINDS
+        .iter()
+        .position(|k| *k == kind)
+        .unwrap_or(KINDS.len() - 1)
 }
 
 /// Index in [`GROUPS`] of a thread named `name`. The engine's rerank readers count as
@@ -638,6 +624,8 @@ mod tests {
             ("d/indexes/d1-s000004-spill.tmp", "text_spill"),
             ("d/indexes/d3-s000004-ivf-spill.tmp", "ivf_spill"),
             ("d/manifest-000001", "other"),
+            ("d/MANIFEST-000001", "other"),
+            ("d/segments/doc-000012.dir", "other"),
         ] {
             assert_eq!(kind(path), want, "{path}");
         }

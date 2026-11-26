@@ -1,10 +1,12 @@
 //! The filesystem seam. Engine code reaches the disk only through [`Fs`], so [`FaultFs`] can
-//! fail, tear or crash any operation in tests.
+//! fail, tear or crash any operation in tests, and [`CountingFs`] counts its reads.
 use std::path::Path;
 
+pub(crate) mod counting;
 mod fault;
 mod real;
 
+pub use counting::{for_search, kind_of, CountingFs, KINDS, READS, READ_BYTES, WRITTEN_BYTES};
 pub use fault::FaultFs;
 pub use real::RealFs;
 
