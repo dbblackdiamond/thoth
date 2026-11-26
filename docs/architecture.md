@@ -475,9 +475,10 @@ INVARIANTS: "Hybrid fusion".
 - Inside one Shard, `Searcher::search` runs a hybrid query's two clauses at once (this thread
   and a free rerank reader, under one search turn) and fuses them. The Server instead calls
   `search_clauses` on every Shard and fuses once in the Coordinator (`rank`), because RRF
-  scores of different Shards do not compare (section 4.3).
+  scores of different Shards do not compare (section 4.3). It runs the Shards' searches as one
+  (`Engine::search_each`): one turn, the Shards on its thread and the free rerank readers.
 - A rescore (`Rescore::MaxSim`) runs after fusion over the fused window, per Shard through the
-  same view (`Searcher::search_rescore`).
+  same view (`Searcher::search_rescore`), the Shards again under one turn.
 
 ### 3.12 Visibility: deletes, upserts and Delete jobs
 
@@ -549,8 +550,8 @@ for A/B soaks, INVARIANTS.md P6).
 | Pool | Type | Default size | Used by |
 |---|---|---|---|
 | Indexing cores | `Cores` (counted, no threads) | 50% of `cpu.cores` | each Deriver step and the build threads it starts |
-| Searching cores | `Cores`; a search holds one `Turn` per Shard it searches | 30% of `cpu.cores` | `Searcher` runs (`SearchView::turn`); excess searches wait |
-| Rerank readers | `Readers`, threads `thoth-rerank-{i}` | 70% of `cpu.cores` | vector rerank reads, list scoring, text clause shares, the second clause of a hybrid search (`Readers::map`) |
+| Searching cores | `Cores`; a search holds one `Turn`, whatever its Shards (`Engine::search_each`) | 30% of `cpu.cores` | `Searcher` runs (`SearchView::turn`); excess searches wait |
+| Rerank readers | `Readers`, threads `thoth-rerank-{i}` | 70% of `cpu.cores` | vector rerank reads, list scoring, text clause shares, the second clause of a hybrid search, a multi-Shard search's Shard searches (`Readers::map`) |
 
 `cpu.cores` of 0 is `std::thread::available_parallelism`. `cpu.background_nice` lowers the
 derived, compaction and trainer threads on Linux.
@@ -656,10 +657,11 @@ Coordinator::search
   | check top_k, nprobe, token; build Clauses (field ids, Filter, Rescore)
   | searches.try_acquire()            (none free: 429 overloaded)
   |
-  | 1. per Shard, at once, spawn_blocking: shard_ops::search_clauses
+  | 1. one spawn_blocking: Engine::search_each
+  |      take a search turn (cpu.max_searching_cores), one for every Shard
+  |    per Shard, on this thread and the free rerank readers: shard_ops::search_clauses
   |      Shard::search_view()  = manifest Pin + PK snapshot + exclusions
-  |      Searcher::search_clauses(view, query)
-  |        take a search turn (cpu.max_searching_cores)
+  |      Searcher::search_clauses(view, query)   (inside the turn: takes none)
   |        filter  -> per-Segment ordinal bitmaps
   |        text    -> MaxScore over impact tiers  -+ at once: this thread
   |        vector  -> probe lists, PQ ADC, rerank -+ and a rerank reader
@@ -668,7 +670,8 @@ Coordinator::search
   |
   | 2. merge each clause across Shards by native score, cut at the window
   | 3. text only: bm25 list; with a vector clause: hybrid::rrf once
-  |    (optional) rescore: Searcher::search_rescore per Shard, through its view
+  |    (optional) rescore: Searcher::search_rescore per Shard, through its view,
+  |               the Shards under one turn again (Engine::search_each)
   | 4. slice the page; per Shard, spawn_blocking: shard_ops::fetch
   |      SearchView::read_frames(keys) through the same pin; Codec -> JSON
   v

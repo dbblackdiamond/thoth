@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::RealFs;
+use thoth_server::config::Config;
 use thoth_server::coordinator::Coordinator;
 use thoth_server::http;
 
@@ -17,9 +18,14 @@ const DOCUMENTS: u64 = 60;
 
 /// A Server whose Packs seal, and whose Segments are built from them, within a moment.
 fn open(dir: &Path) -> (Arc<Coordinator>, Router) {
+    open_with(dir, |_| {})
+}
+
+fn open_with(dir: &Path, edit: impl FnOnce(&mut Config)) -> (Arc<Coordinator>, Router) {
     let mut config = config(dir);
     config.engine.log.seal_age = Duration::from_millis(100);
     config.engine.log.maintenance_interval = Duration::from_millis(50);
+    edit(&mut config);
     let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), &config).unwrap());
     let router = http::router(Arc::clone(&coordinator));
     (coordinator, router)
@@ -256,6 +262,66 @@ fn several_shards_answer_as_one_and_pages_join_into_the_whole_ranking() {
             sent["pagination_token"] = forged.clone();
             assert_eq!(refused(&router, "many", &sent).await, invalid, "{forged}");
         }
+    });
+}
+
+/// A search holds one turn whatever its Shards, its Shard searches on the rerank readers
+/// inside it (thoth-ng-eili): on one searching core and one reader, concurrent searches of
+/// four Shards, whose hybrid clauses fan out on that reader again, all finish, and answer as
+/// the same search alone does, and as one Shard does.
+#[test]
+fn concurrent_searches_of_several_shards_on_one_core_and_one_reader_all_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime();
+    let (_coordinator, router) = open_with(dir.path(), |config| {
+        config.engine.cpu.max_searching_cores = 1;
+        config.engine.cpu.rerank_readers = 1;
+        config.server.max_searches_in_flight = 32;
+    });
+    rt.block_on(async {
+        for (name, shards) in [("one", 1), ("many", 4)] {
+            let mut decl = articles(shards);
+            decl["name"] = json!(name);
+            let (status, created) = call(&router, "POST", COLLECTIONS, &decl.to_string()).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            for i in 0..DOCUMENTS {
+                let path = format!("{COLLECTIONS}/{name}/documents/doc-{i}");
+                ok(&router, "PUT", &path, &article(i)).await;
+            }
+        }
+        wait_indexed(&router, "one").await;
+        wait_indexed(&router, "many").await;
+        let vector = json!({ "field": "embedding", "values": AXIS });
+        let text = json!({ "query": "disk search" });
+        let filter = json!({ "eq": { "field": "lang", "value": "en" } });
+        let requests = [
+            json!({ "vector": vector, "top_k": 10 }),
+            json!({ "text": text, "top_k": 25 }),
+            json!({ "text": text, "vector": vector, "top_k": 25 }),
+            json!({ "text": text, "vector": vector, "filter": filter, "top_k": 25 }),
+            json!({ "filter": filter, "top_k": 25 }),
+        ];
+        let one = search(&router, "one", &requests[0]).await;
+        assert_eq!(pks(&search(&router, "many", &requests[0]).await), pks(&one));
+        let mut alone = Vec::new();
+        for request in &requests {
+            alone.push(pks(&search(&router, "many", request).await));
+        }
+        let mut searches = tokio::task::JoinSet::new();
+        for round in 0..4 {
+            for (at, request) in requests.iter().enumerate() {
+                let (router, request) = (router.clone(), request.clone());
+                searches.spawn(async move {
+                    (at, round, pks(&search(&router, "many", &request).await))
+                });
+            }
+        }
+        let started = Instant::now();
+        while let Some(done) = searches.join_next().await {
+            let (at, round, got) = done.unwrap();
+            assert_eq!(got, alone[at], "{} in round {round}", requests[at]);
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "they finished");
     });
 }
 

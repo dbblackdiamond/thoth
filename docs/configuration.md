@@ -226,11 +226,14 @@ Engine-wide, shared by all Shards.
   thread beside it, within `max_indexing_cores`. A Shard's derived worker always has its own
   thread too. Codebook training sizes itself for up to `max_indexing_cores` + 1 threads.
 - **Searching.** A search waits for one of `max_searching_cores` turns
-  (`thoth_cores_in_use{work="searching"}` shows them in use). The 20% left of `cores` is room
+  (`thoth_cores_in_use{work="searching"}` shows them in use), one turn whatever its Shards:
+  the Server runs a Collection's Shard searches inside it, on the search's thread and the free
+  rerank readers, so a search of N Shards no longer waits for N turns (thoth-ng-eili). The 20% left of `cores` is room
   beside the Shards' own threads, not a bound. The Server's search cap derives from this value
   (section 16).
 - **`rerank_readers`** read a vector search's candidates, score its probed lists and run a text
-  clause's shares, and a hybrid search runs one of its two clauses on them. They take no search
+  clause's shares, a hybrid search runs one of its two clauses on them, and a search of several
+  Shards its Shard searches. They take no search
   turn and sleep when idle, so more of them cost only oversubscription beside ingest. On 12
   threads, 8 readers instead of 3 cut vector p50 by 17-27% at 10M and 28% at 20M under ingest,
   at the same CPU per search (thoth-ng-1n3k, thoth-ng-o1qu).
@@ -508,7 +511,8 @@ When to change them:
   one machine more Shards cost search throughput and buy no ingest (`docs/api-layer-design.md`,
   section 12.1).
 - **`max_searches_in_flight`**: the default is 4 x `cpu.max_searching_cores`, as derived in
-  section 9 (12 on 12 cores, 16 on 16). Past the cap a search does not queue, so clients see
+  section 9 (12 on 12 cores, 16 on 16): one search holds one turn however many Shards its
+  Collection has, so the cap counts searches, not Shard searches. Past the cap a search does not queue, so clients see
   429 rather than growing latency. Raise it if a bursty client gets 429s while the CPU has room;
   lower it to keep tail latency down. `docs/docker.md` shows 64 as an example.
 - **`request_deadline`**: raise it for large batch writes or deep searches on a slow host.
