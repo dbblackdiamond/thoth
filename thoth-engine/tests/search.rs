@@ -1864,6 +1864,145 @@ fn text_counters_report_blocks_decoded_of_blocks_held_and_documents_scored() {
     assert!(decoded * 4 < blocks && scored < 30, "{decoded} {scored}");
 }
 
+/// The Shards of one search pruning their text clauses against one [`TextBound`]
+/// (thoth-ng-s2ev.3) merge to the windows they merge to apart, text alone and hybrid (the
+/// Server's merge: text by score then DocKey, cut at the window, fused by RRF), ties at the
+/// window's last score across Shards included; and a Shard searched after one holding the best
+/// hits scores fewer documents.
+#[test]
+fn shards_sharing_a_text_bound_merge_to_the_same_windows() {
+    use thoth_engine::fs::RealFs;
+    use thoth_engine::log::ShardIdentity;
+    use thoth_engine::search::metric_names::TEXT_DOCS_SCORED;
+    use thoth_engine::search::{ClauseLists, TextBound};
+    use thoth_engine::vector::VectorIndex;
+    struct Of {
+        _h: Harness,
+        shard: Shard,
+        s: Searcher,
+        index: VectorIndex,
+    }
+    // Shard `shard_id` of one Collection, holding `text(i)` for i in 0..n.
+    let open = |shard_id: u32, n: u32, text: &dyn Fn(u32) -> String| {
+        let h = harness_with(search_config(64));
+        let identity = ShardIdentity {
+            shard_id,
+            ..IDENTITY
+        };
+        let shard = Shard::open(
+            Arc::new(RealFs),
+            &h.root,
+            identity,
+            h.config.clone(),
+            h.clock.clone(),
+        )
+        .unwrap();
+        let s = searcher(&h, &shard);
+        let docs = (0..n)
+            .map(|i| vector_doc(i, [i as f32, shard_id as f32, 0.0, 1.0], &text(i), "red"))
+            .collect();
+        append(&shard, "a", docs).unwrap();
+        seal_now(&h, &shard);
+        derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+        let index = VectorIndex::open(&shard, vector_def(), &h.config).unwrap();
+        Of {
+            _h: h,
+            shard,
+            s,
+            index,
+        }
+    };
+    // Each Shard's lists in turn, through `bound`, with the text clause's documents scored.
+    let search = |shards: &[&Of], q: &dyn Fn(&Of) -> Query, bound: Option<&TextBound>| {
+        let t = Telemetry::new();
+        let mut scored = Vec::new();
+        let lists: Vec<ClauseLists> = (shards.iter())
+            .map(|o| {
+                let before = t.snapshot().counter(TEXT_DOCS_SCORED, &[]).unwrap_or(0);
+                let l = t.in_scope(|| o.s.search_clauses(&o.shard.search_view(), &q(o), bound));
+                let after = t.snapshot().counter(TEXT_DOCS_SCORED, &[]).unwrap_or(0);
+                scored.push(after - before);
+                l.unwrap()
+            })
+            .collect();
+        (lists, scored)
+    };
+    let merge = |lists: &[ClauseLists], k: usize, rrf_k: u32| {
+        let mut text: Vec<(DocKey, f64)> = (lists.iter())
+            .flat_map(|l| l.text.iter().flatten().copied())
+            .collect();
+        text.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        text.truncate(k);
+        let mut vector: Vec<(DocKey, f32)> = (lists.iter())
+            .flat_map(|l| l.vector.iter().flatten().copied())
+            .collect();
+        vector.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        vector.truncate(k);
+        let t: Vec<DocKey> = text.iter().map(|h| h.0).collect();
+        let v: Vec<DocKey> = vector.iter().map(|h| h.0).collect();
+        let fused = (!v.is_empty()).then(|| thoth_engine::hybrid::rrf(&[&t, &v], rrf_k, k));
+        (text, fused)
+    };
+    // 1. The best hits on one Shard: every 10th document of shard 9 holds "zebra" thrice in
+    // few words, shard 4's rare "zebra"s sit among many words.
+    let best = open(9, 300, &|i| match i % 10 {
+        0 => "fox zebra zebra zebra".into(),
+        _ => "fox fox dog".into(),
+    });
+    let rest = open(4, 300, &|i| match i % 50 {
+        0 => format!("fox zebra {}", WORDS[..13].join(" ")),
+        _ => ["fox", "fox dog", "fox fox", "dog fox the quick"][i as usize % 4].into(),
+    });
+    let rrf_k = best._h.config.search.rrf_k;
+    for k in [1, 5, 40] {
+        let text = |_: &Of| Query {
+            text: Some(text_query("fox zebra", &[(BODY, 1.0)])),
+            top_k: k,
+            ..Default::default()
+        };
+        let hybrid = |o: &Of| Query {
+            text: text(o).text,
+            ..vector_query(&o.index, vec![150.0, 6.0, 0.0, 1.0], k)
+        };
+        for q in [&text as &dyn Fn(&Of) -> Query, &hybrid] {
+            let (apart, apart_scored) = search(&[&best, &rest], q, None);
+            let bound = TextBound::new();
+            let (together, together_scored) = search(&[&best, &rest], q, Some(&bound));
+            let want = merge(&apart, k, rrf_k);
+            assert_eq!(merge(&together, k, rrf_k), want, "k={k}");
+            assert_eq!(want.0.len(), k);
+            if k < 30 {
+                // The window is shard 9's: shard 4 prunes what it would have scored.
+                assert!(want.0.iter().all(|h| h.0.origin_shard_id == 9));
+                assert_eq!(apart_scored[0], together_scored[0]);
+                assert!(
+                    together_scored[1] * 4 < apart_scored[1],
+                    "{together_scored:?} {apart_scored:?}"
+                );
+            }
+        }
+    }
+    // 2. Ties across Shards: the same documents on two Shards score the same. Searched
+    // second, shard 4's tie the bound shard 9 set and win by DocKey: 10 of each score.
+    let same = |i: u32| ["fox", "fox dog", "fox fox"][i as usize % 3].to_string();
+    let (high, low) = (open(9, 30, &same), open(4, 30, &same));
+    for k in [1, 3, 10] {
+        let q = |_: &Of| Query {
+            text: Some(text_query("fox", &[(BODY, 1.0)])),
+            top_k: k,
+            ..Default::default()
+        };
+        let (apart, _) = search(&[&high, &low], &q, None);
+        let bound = TextBound::new();
+        let (together, _) = search(&[&high, &low], &q, Some(&bound));
+        let want = merge(&apart, k, rrf_k);
+        assert_eq!(merge(&together, k, rrf_k), want, "k={k}");
+        assert!(want.0.iter().all(|h| h.0.origin_shard_id == 4), "k={k}");
+        let last = want.0[k - 1].1;
+        assert!(apart[0].text.as_ref().unwrap().iter().any(|h| h.1 == last));
+    }
+}
+
 /// A term in every document, split into impact tiers (ADR-0014): pruned searches equal
 /// exhaustive ones bit for bit and brute-force BM25, alone, with a rarer term and in a long
 /// question of tiered terms, top k cut inside a tier and across them, with deletes and upserts

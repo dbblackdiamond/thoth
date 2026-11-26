@@ -1018,7 +1018,7 @@ fn clause_lists_fused_with_rrf_are_the_search_results() {
         ];
         for q in &shapes {
             let got = f.searcher.search(&view, q).unwrap();
-            let c = f.searcher.search_clauses(&view, q).unwrap();
+            let c = f.searcher.search_clauses(&view, q, None).unwrap();
             assert_eq!((c.freshness, c.incomplete), (got.freshness, got.incomplete));
             let pairs: Vec<(DocKey, f64)> = got.hits.iter().map(|h| (h.doc_key, h.score)).collect();
             if let Some(t) = &c.text {

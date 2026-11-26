@@ -386,6 +386,54 @@ pub struct ClauseLists {
     pub timings: SearchTimings,
 }
 
+/// The text clause's pruning threshold shared by the Shards of one search
+/// ([`Searcher::search_clauses`]), clones sharing it (thoth-ng-s2ev.3): each Shard's text
+/// clause prunes against the higher of its own heap's threshold and this one, and raises this
+/// one to its own as its heap fills. A Shard's full heap holds a window of hits at least its
+/// worst score, so no hit below that worst can be in the window the caller merges from the
+/// Shards' lists, by score then DocKey as one heap would: pruning against it changes no
+/// merged window. Ties keep today's results: the threshold is the heap's worst less 1e-12 of
+/// it (B4). BM25 statistics are per Shard; this compares the Shards' scores as that merge
+/// does.
+#[derive(Debug, Clone)]
+pub struct TextBound(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl TextBound {
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(ordered(f64::NEG_INFINITY).into()))
+    }
+
+    /// Relaxed, as the in-Shard threshold: a stale one is only lower, so prunes less, and
+    /// nothing else is read through it.
+    fn get(&self) -> f64 {
+        let k = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        f64::from_bits(if k >> 63 == 1 { k ^ (1 << 63) } else { !k })
+    }
+
+    fn raise(&self, threshold: f64) {
+        // Loaded first: once the heaps settle, most raises are no-ops and need no write.
+        if threshold > self.get() {
+            (self.0).fetch_max(ordered(threshold), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Default for TextBound {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `x`'s bits, as unsigned integers ordered as [`f64::total_cmp`] orders the floats.
+fn ordered(x: f64) -> u64 {
+    let b = x.to_bits();
+    if b >> 63 == 0 {
+        b | (1 << 63)
+    } else {
+        !b
+    }
+}
+
 /// Where one search's time went (thoth-ng-o1qu.6). In a hybrid search the clauses overlap.
 /// Any two compare equal, so two searches' [`Results`] compare by their answers.
 #[derive(Debug, Clone, Copy, Default)]
@@ -706,13 +754,16 @@ impl Searcher {
     /// [`Self::search`] stopped before fusion: each clause's window with its native score.
     /// Fusing them with [`crate::hybrid::rrf`] at `search.rrf_k` is what `search` returns
     /// (a text clause alone is returned as it is). Hits are read back through the same `view`
-    /// ([`SearchView::read_frames`]).
+    /// ([`SearchView::read_frames`]). With `text_bound`, the text clause prunes against the
+    /// Shards' shared threshold too ([`TextBound`]): pass one per search of several Shards
+    /// whose text lists are merged by score, cut at the window.
     pub fn search_clauses(
         &self,
         view: &SearchView,
         query: &Query,
+        text_bound: Option<&TextBound>,
     ) -> Result<ClauseLists, SearchError> {
-        self.run_clauses(view, query)
+        self.run_clauses(view, query, text_bound)
     }
 
     /// The rescore stage of [`Self::search`] alone, for a caller that fused several Shards'
