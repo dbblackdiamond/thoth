@@ -3,20 +3,20 @@
 # ds2.13 streams oversized blocks, the block pools no longer need 64 MiB each, so this trials
 # two index workers; if it fails, the previous profile (four pools at 80 MiB, one worker) stands.
 memory:
-  engine_budget_bytes: 536870912     # 512 MiB
-  ingest_bytes: 67108864             # 64 MiB: a client batch still arrives whole
-  memtable_bytes: 16777216            # x (2 + memtable_queue_depth)
-  op_cache_bytes: 8388608             # x 2: fjall cache, active, frozen and kept Operation memtables
-  block_cache_bytes: 33554432
-  block_dir_cache_bytes: 8388608
-  frame_table_cache_bytes: 8388608
-  projection_cache_bytes: 8388608
-  lexicon_cache_bytes: 29360128       # 28 MiB: with the filter cache, the 32 MiB both shared before
-  filter_cache_bytes: 4194304
-  ann_cache_bytes: 16777216
-  ann_resident_bytes: 16777216        # ~200k entries' lists at 84 B; the rest read per probe
-  index_build_worker_bytes: 83886080
+  engine_budget_bytes: 512Mi
+  ingest_bytes: 64Mi                 # a client batch still arrives whole
+  memtable_bytes: 16Mi                # x (2 + memtable_queue_depth)
+  op_cache_bytes: 8Mi                 # x 2: fjall cache, active, frozen and kept Operation memtables
+  block_cache_bytes: 32Mi
+  block_dir_cache_bytes: 8Mi
+  frame_table_cache_bytes: 8Mi
+  projection_cache_bytes: 8Mi
+  lexicon_cache_bytes: 28Mi           # with the filter cache, the 32 MiB both shared before
+  filter_cache_bytes: 4Mi
+  ann_cache_bytes: 16Mi
+  ann_resident_bytes: 16Mi            # ~200k entries' lists at 84 B; the rest read per probe
+  index_build_worker_bytes: 80Mi
   index_build_workers: 2
-  delete_worker_bytes: 16777216
-  query_bytes: 33554432
-  compaction_bytes: 16777216
+  delete_worker_bytes: 16Mi
+  query_bytes: 32Mi
+  compaction_bytes: 16Mi

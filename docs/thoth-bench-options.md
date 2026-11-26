@@ -142,6 +142,8 @@ All three workload configs share these rules:
   tables. An empty or absent `--workload-config` gives every default.
 - Unknown fields are errors, at every level.
 - Durations are humantime strings: `500ms`, `30s`, `10m`, `1h`.
+- `payload_bytes` and `rss_slack_bytes` take bytes or a binary unit (`1Ki`, `64Mi`), as the engine
+  config does (`docs/configuration.md`, section 1).
 - A config that fails validation stops the run before it starts, with exit 1.
 
 ### ingest-get

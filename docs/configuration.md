@@ -32,7 +32,12 @@ Parsing rules:
 - **An unknown field is an error**, at every level. A typo fails the start; it is never ignored.
 - **Durations are humantime strings** with their unit: `250ms`, `10s`, `1m 30s`, `24h`. A bare
   number (`ingest_wait: 1`) is an error.
-- **Sizes are bytes**, as plain integers (`268435456`, not `256MiB`).
+- **Sizes** (every `*_bytes` field, the engine's and the Server's) are a plain number of bytes
+  (`268435456`) or a number with a binary unit as Kubernetes writes them: `256Mi`, `16Ki`, `1Gi`,
+  `2Ti`, or with a trailing B (`256MiB`). A fraction is allowed when it comes to whole bytes
+  (`1.5Gi`; not `0.1Ki`). Decimal units (`16G`, `16GB`, `500M`) are an error: they would read as
+  powers of 1000, about 7% short of what was meant at G. Units are case-sensitive (`16gi` is an
+  error). The tables below give the defaults in bytes.
 - **No environment variable overrides a value.**
 - The whole config is validated at start. The first failing check stops the Server with exit
   code 2 and a line such as
