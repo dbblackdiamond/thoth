@@ -1048,6 +1048,29 @@ fn clause_lists_fused_with_rrf_are_the_search_results() {
                 }
             };
             assert_eq!(pairs, want, "filter {filter:?}, query {q:?}");
+            // thoth-ng-s2ev.2: unreranked, then its candidates reranked, the clause lists are
+            // the same.
+            let u = f
+                .searcher
+                .search_clauses_unreranked(&view, q, None)
+                .unwrap();
+            assert_eq!(
+                (&u.text, u.incomplete, u.freshness),
+                (&c.text, c.incomplete, c.freshness)
+            );
+            if c.vector.is_none() {
+                assert!(u.vector.is_none() && u.vector_candidates.is_empty());
+                continue;
+            }
+            assert!(c.vector_candidates.is_empty());
+            let most = 6 * f.h.config.vector.rerank_factor as usize;
+            assert!(!u.vector_candidates.is_empty() && u.vector_candidates.len() <= most);
+            let keys = u.vector_candidates.iter().map(|h| h.0).collect();
+            let mut v = u.vector.clone().unwrap();
+            v.extend(f.searcher.search_rerank(&view, q, keys).unwrap());
+            v.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            v.truncate(6);
+            assert_eq!(Some(v), c.vector, "filter {filter:?}");
         }
     }
 }

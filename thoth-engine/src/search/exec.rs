@@ -99,7 +99,7 @@ impl Searcher {
     ) -> Result<Results, SearchError> {
         let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
         let _turn = view.turn();
-        let c = self.clauses(view, query, prune, partial, seed, started, None)?;
+        let c = self.clauses(view, query, prune, partial, seed, true, started, None)?;
         let mut hits: Vec<Hit> = match (&c.text, &c.vector) {
             (_, Some(vector)) => {
                 // Each clause ranked its own window through the same view; RRF fuses them.
@@ -153,11 +153,12 @@ impl Searcher {
         &self,
         view: &SearchView,
         query: &Query,
+        rerank: bool,
         text_bound: Option<&TextBound>,
     ) -> Result<ClauseLists, SearchError> {
         let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
         let _turn = view.turn();
-        let mut c = self.clauses(view, query, true, false, None, started, text_bound)?;
+        let mut c = self.clauses(view, query, true, false, None, rerank, started, text_bound)?;
         finish(&mut c.timings, started, excluding);
         Ok(c)
     }
@@ -190,9 +191,38 @@ impl Searcher {
         self.rescore(view, r, hits)
     }
 
+    pub(super) fn run_rerank(
+        &self,
+        view: &SearchView,
+        query: &Query,
+        candidates: Vec<DocKey>,
+    ) -> Result<Vec<(DocKey, f32)>, SearchError> {
+        let _turn = view.turn();
+        let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
+        self.check(view.manifest(), query, false)?;
+        if !view.is_of(&shared.manifests) {
+            return Err(SearchError::InvalidQuery(
+                "the view is of another Shard".into(),
+            ));
+        }
+        let Some(v) = &query.vector else {
+            return Err(SearchError::InvalidQuery(
+                "the query has no vector clause".into(),
+            ));
+        };
+        let mut work = VectorWork::default();
+        let (hits, cost) = cost(|| {
+            (v.index).rerank_counted(view, &v.vector, window(query), candidates, &mut work)
+        });
+        let hits = hits?;
+        record_rerank(&work, cost);
+        Ok(hits)
+    }
+
     /// Each clause's window through `view`, before fusion, under the caller's turn. Without a
     /// ranked clause, `seed` draws a random set of live documents instead of the filter's
-    /// first matches.
+    /// first matches. Without `rerank`, the vector clause's approximate candidates are left
+    /// unreranked in `vector_candidates`.
     #[allow(clippy::too_many_arguments)]
     fn clauses(
         &self,
@@ -201,6 +231,7 @@ impl Searcher {
         prune: bool,
         partial: bool,
         seed: Option<u64>,
+        rerank: bool,
         started: Instant,
         text_bound: Option<&TextBound>,
     ) -> Result<ClauseLists, SearchError> {
@@ -228,6 +259,7 @@ impl Searcher {
         let mut lists = ClauseLists {
             text: query.text.as_ref().map(|_| Vec::new()),
             vector: query.vector.as_ref().map(|_| Vec::new()),
+            vector_candidates: Vec::new(),
             unscored: (!ranked).then(Vec::new),
             freshness,
             incomplete: false,
@@ -270,7 +302,8 @@ impl Searcher {
         let vector = |v: &super::VectorQuery| {
             let mut work = VectorWork::default();
             let expansion = self.config.vector_candidate_expansion;
-            let (found, cost) = cost(|| nearest(view, v, filters, window, expansion, &mut work));
+            let (found, cost) =
+                cost(|| nearest(view, v, filters, window, expansion, rerank, &mut work));
             found.map(|f| (f, work, cost))
         };
         let (texts, found) = match (&query.text, &query.vector) {
@@ -317,6 +350,7 @@ impl Searcher {
             lists.timings.vector = cost.wall;
             lists.incomplete |= found.incomplete;
             lists.vector = Some(found.hits);
+            lists.vector_candidates = found.candidates;
         }
         Ok(lists)
     }
@@ -966,6 +1000,19 @@ fn record_text(w: &TextWork, cost: Cost) {
     metrics::counter!(TEXT_DOCS_SCORED).increment(w.scored);
 }
 
+/// A deferred rerank's work and cost, counted to the vector clause it finishes (not as a clause
+/// of its own).
+fn record_rerank(w: &VectorWork, cost: Cost) {
+    use super::metric_names::{
+        CLAUSE_CPU_MICROS, CLAUSE_WALL_MICROS, VECTOR_RERANK_BYTES, VECTOR_RERANK_CANDIDATES,
+    };
+    let wall = cost.wall.as_micros() as u64;
+    metrics::counter!(CLAUSE_WALL_MICROS, "clause" => "vector").increment(wall);
+    metrics::counter!(CLAUSE_CPU_MICROS, "clause" => "vector").increment(cost.cpu_ns / 1000);
+    metrics::counter!(VECTOR_RERANK_CANDIDATES).increment(w.rerank_candidates);
+    metrics::counter!(VECTOR_RERANK_BYTES).increment(w.rerank_bytes);
+}
+
 fn record_vector(w: &VectorWork, cost: Cost) {
     use super::metric_names::{
         VECTOR_CODES_SCORED, VECTOR_LISTS_PROBED, VECTOR_RERANK_BYTES, VECTOR_RERANK_CANDIDATES,
@@ -1071,11 +1118,12 @@ fn nearest(
     filters: Option<&[RoaringBitmap]>,
     k: usize,
     expansion: u32,
+    rerank: bool,
     work: &mut VectorWork,
 ) -> Result<crate::vector::VectorHits, SearchError> {
     let filter = filters.map(|f| (f, expansion));
     Ok(v.index
-        .search_counted(view, &v.vector, k, v.nprobe, filter, work)?)
+        .search_counted(view, &v.vector, k, v.nprobe, filter, rerank, work)?)
 }
 
 impl Searcher {

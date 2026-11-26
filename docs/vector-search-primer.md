@@ -48,7 +48,9 @@ wanted, the index:
 3. returns the true best 10 among them.
 
 A larger factor catches more of the cases PQ ranked wrongly, but each search reads more from
-disk: rerank 16 means 160 vectors.
+disk: rerank 16 means 160 vectors. Per search, not per Shard: a search of several Shards takes
+the 120 best of all their candidates, PQ scores comparing across them (one Codebook per
+Collection), and reads each from its own Shard.
 
 ## `recall@10`: how many of the right answers we found
 

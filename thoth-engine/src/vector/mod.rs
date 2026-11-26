@@ -830,6 +830,7 @@ impl VectorIndex {
             k,
             None,
             None,
+            true,
             &mut VectorWork::default(),
         )
     }
@@ -858,12 +859,16 @@ impl VectorIndex {
             k,
             None,
             Some((filter, expansion)),
+            true,
             &mut VectorWork::default(),
         )
     }
 
     /// [`Self::search`], or [`Self::search_filtered`] given `(filter, expansion)`, adding what
     /// it did to `work`; `nprobe` replaces the probe width `vector.nprobe` scales to `k`.
+    /// Without `rerank`, the approximate candidates come back unreranked
+    /// ([`VectorHits::candidates`]), for [`Self::rerank_counted`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn search_counted(
         &self,
         view: &SearchView,
@@ -871,9 +876,23 @@ impl VectorIndex {
         k: usize,
         nprobe: Option<u32>,
         filter: Option<(&[roaring::RoaringBitmap], u32)>,
+        rerank: bool,
         work: &mut VectorWork,
     ) -> Result<VectorHits, VectorError> {
-        search::search(&self.0, view, query, k, nprobe, filter, work)
+        search::search(&self.0, view, query, k, nprobe, filter, rerank, work)
+    }
+
+    /// The nearest `k` of `candidates`, approximate ones of unreranked searches through this
+    /// `view`, reranked against their raw vectors, adding what it did to `work`.
+    pub(crate) fn rerank_counted(
+        &self,
+        view: &SearchView,
+        query: &[f32],
+        k: usize,
+        candidates: Vec<DocKey>,
+        work: &mut VectorWork,
+    ) -> Result<Vec<(DocKey, f32)>, VectorError> {
+        search::rerank_candidates(&self.0, view, query, k, candidates, work)
     }
 }
 

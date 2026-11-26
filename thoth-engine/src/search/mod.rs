@@ -375,8 +375,12 @@ pub struct ClauseLists {
     pub text: Option<Vec<(DocKey, f64)>>,
     /// With a vector clause: `(DocKey, distance)` by the definition's metric, lower is better;
     /// nearest first, ties by DocKey ([`crate::vector::VectorHits::hits`]): the list fusion
-    /// reads, after rerank.
+    /// reads, after rerank. From [`Searcher::search_clauses_unreranked`], only the exact hits.
     pub vector: Option<Vec<(DocKey, f32)>>,
+    /// From [`Searcher::search_clauses_unreranked`]: the vector clause's approximate
+    /// candidates, at most the window times `vector.rerank_factor`, nearest first by code
+    /// distance, ties by DocKey ([`crate::vector::VectorHits::candidates`]). Empty otherwise.
+    pub vector_candidates: Vec<(DocKey, f32)>,
     /// Without a ranked clause: the filter's first live matches (every live document without
     /// a filter), in DocKey order, unscored.
     pub unscored: Option<Vec<DocKey>>,
@@ -763,7 +767,34 @@ impl Searcher {
         query: &Query,
         text_bound: Option<&TextBound>,
     ) -> Result<ClauseLists, SearchError> {
-        self.run_clauses(view, query, text_bound)
+        self.run_clauses(view, query, true, text_bound)
+    }
+
+    /// [`Self::search_clauses`] with the vector clause's rerank left to the caller, who reranks
+    /// once for several Shards: their candidates merged by code distance, comparable across a
+    /// Collection's Shards as they share its Codebook (ADR-0015), the best window times
+    /// `vector.rerank_factor` reranked, each through its Shard's [`Self::search_rerank`].
+    /// `text_bound` as [`Self::search_clauses`] takes it.
+    pub fn search_clauses_unreranked(
+        &self,
+        view: &SearchView,
+        query: &Query,
+        text_bound: Option<&TextBound>,
+    ) -> Result<ClauseLists, SearchError> {
+        self.run_clauses(view, query, false, text_bound)
+    }
+
+    /// The vector clause's rerank of [`Self::search_clauses_unreranked`]: `candidates`, from its
+    /// `vector_candidates` through this same `view`, against their raw vectors; the nearest
+    /// window of them (`top_k`, or the rescore's), nearest first, ties by DocKey. With the exact
+    /// hits it returned, they are the clause's list. `query` is checked as `search` checks it.
+    pub fn search_rerank(
+        &self,
+        view: &SearchView,
+        query: &Query,
+        candidates: Vec<DocKey>,
+    ) -> Result<Vec<(DocKey, f32)>, SearchError> {
+        self.run_rerank(view, query, candidates)
     }
 
     /// The rescore stage of [`Self::search`] alone, for a caller that fused several Shards'
