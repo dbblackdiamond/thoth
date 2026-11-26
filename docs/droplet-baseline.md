@@ -127,3 +127,44 @@ diff /tmp/r /tmp/l && echo copy verified
 
 Destroy the droplet only after `copy verified` and `ps -eo args | grep -c '[b]aseline.sh'` prints
 0 on it. Then note the results in bead thoth-ng-cw3p.
+
+## 8. The MS MARCO API set from Spaces
+
+The API benchmarks (`thoth-bench --workload api`, `search-load`; `docs/benchmark-msmarco-api.md`)
+read the 10M MS MARCO API set. A copy lives in the private Spaces bucket `thoth-datasets` (sfo3),
+under `msmarco-api-set/`, uploaded on 2026-11-26:
+
+| Object | Size | Uncompressed |
+|---|---|---|
+| `base.fbin.zst` | 24.1 GB | 40.8 GB |
+| `corpus.jsonl.zst` | 1.3 GB | 3.5 GB |
+| `queries.fbin.zst`, `queries.jsonl.zst`, `gt-ip-k10-4M.ibin.zst` | 9.6 MB | 16.4 MB |
+| `SHA256SUMS` | | the uncompressed files' checksums |
+
+Two scripts copy it to a droplet without the Spaces key ever reaching it:
+
+- `thoth-bench/scripts/spaces-presign.sh` runs on the host that holds the key and prints one
+  presigned download URL per object, valid 6 h by default. It needs the aws CLI v2 and reads
+  only the key file given (line 1: the access key id, line 2: the secret, each the last field
+  of its line), never the host's `~/.aws`.
+- `thoth-bench/scripts/spaces-fetch.sh` runs on the droplet. It streams each `.zst` object
+  through zstd into the target directory, so no compressed copy lands on disk, then checks
+  `SHA256SUMS`. It needs curl and zstd.
+
+From the Mac, with `K` the host holding the key (`K=user@host`) and `KEY` its key file there:
+
+```bash
+D=root@<droplet-ip>
+ssh $D 'apt-get install -y -qq zstd >/dev/null'
+scp thoth-bench/scripts/spaces-fetch.sh $D:/root/
+ssh $K "bash -s -- $KEY" < thoth-bench/scripts/spaces-presign.sh \
+  | ssh $D 'bash /root/spaces-fetch.sh /root/msmarco-api-set'
+```
+
+- The URLs pass through the pipe only: they are not printed or written on the Mac. Anyone holding
+  one can read that object until it expires, so do not paste them anywhere.
+- The droplet needs 44.3 GB (41.3 GiB) free for the set. On 2026-11-26 the copy took 3.5 min from sfo3 to a
+  droplet in sfo2 (`base.fbin` 188 s), and the last lines read `OK` for each of the five files.
+- Then point `dataset_dir` in `bench.yaml` (and `--set` for `search-load`) at `/root/msmarco-api-set`.
+- For the API benchmarks, put the set on a client droplet in the Server droplet's VPC and use the
+  Server's private address: from a home connection, ingest measures the uplink, not thoth.
