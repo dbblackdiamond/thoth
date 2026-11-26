@@ -77,6 +77,7 @@ impl Memtables {
 
 /// Owns what every Shard opened through it shares. Shards keep it alive, so it may be dropped
 /// while they are open.
+#[derive(Clone)]
 pub struct Engine {
     inner: Arc<EngineInner>,
 }
@@ -199,6 +200,23 @@ impl Engine {
         clock: Arc<dyn Clock>,
     ) -> Result<Shard, LogError> {
         Shard::open_in(Arc::clone(&self.inner), fs, root, identity, clock)
+    }
+
+    /// `f` of every item, in their order, as one search: under one turn on
+    /// `cpu.max_searching_cores`, on this thread and as many rerank readers as are free. The
+    /// searches `f` runs (one per Shard of a Collection) take no turn of their own, so a search
+    /// holds one turn whatever its Shards. Blocking.
+    pub fn search_each<T, R>(&self, items: Vec<T>, f: impl Fn(&T) -> R + Send + Sync) -> Vec<R>
+    where
+        T: Send + Sync,
+        R: Send,
+    {
+        let _turn = self.inner.searching.turn();
+        let items = items.into_iter().enumerate().collect();
+        let mut done =
+            (self.inner.readers).map(items, |(at, item)| (*at, crate::cores::in_turn(|| f(item))));
+        done.sort_unstable_by_key(|(at, _)| *at);
+        done.into_iter().map(|(_, r)| r).collect()
     }
 
     /// Removes a closed Shard's `ops`, `pk` and `vis` keyspaces from the Database, for
@@ -675,6 +693,46 @@ mod tests {
             hammer.join().unwrap();
         });
         assert_eq!(small.keyspaces.pk.sealed_memtable_count(), 0);
+    }
+
+    /// A search of several Shards holds one turn: with one searching core and one reader, a
+    /// Shard search inside takes no turn and waits for none, wherever it runs, and concurrent
+    /// searches whose Shard searches fan out on the readers again all finish.
+    #[test]
+    fn a_search_of_several_shards_holds_one_turn_and_nested_fan_outs_finish() {
+        use crate::telemetry::{Telemetry, SEARCH_TURN_WAIT_SECONDS};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig::default();
+        config.cpu.max_searching_cores = 1;
+        config.cpu.rerank_readers = 1;
+        config.validate().unwrap();
+        let telemetry = Telemetry::new();
+        let engine = telemetry
+            .in_scope(|| Engine::open(dir.path(), config))
+            .unwrap();
+        let search = |shards: u32| {
+            engine.search_each((0..shards).collect(), |&i| {
+                let searching = &engine.inner.searching;
+                assert!(searching.try_take().is_none(), "the search's turn holds it");
+                drop(searching.turn()); // would wait forever if it took the core
+                let fanned = engine.inner.readers.map((0..8u32).collect(), |&j| {
+                    std::thread::sleep(Duration::from_micros(200));
+                    j
+                });
+                i * 100 + fanned.iter().sum::<u32>()
+            })
+        };
+        assert_eq!(search(4), [28, 128, 228, 328], "in the items' order");
+        assert_eq!(search(1), [28]);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| assert_eq!(search(4), [28, 128, 228, 328]));
+            }
+        });
+        let waits = (telemetry.snapshot())
+            .histogram(SEARCH_TURN_WAIT_SECONDS, &[])
+            .unwrap();
+        assert_eq!(waits.count, 10, "one turn per search");
     }
 
     #[test]

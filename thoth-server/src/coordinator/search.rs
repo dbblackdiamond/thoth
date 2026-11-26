@@ -335,22 +335,25 @@ impl Coordinator {
         if empty && clauses.rescore.is_some() {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
         }
-        let tasks: Vec<_> = (host.shards.iter().enumerate())
-            .map(|(at, shard)| {
-                let (shard, clauses) = (Arc::clone(shard), clauses.clone());
-                let seed = token.seed.wrapping_add(at as u64);
-                tokio::task::spawn_blocking(move || match empty {
-                    true => shard_ops::search_random(&shard, seed, clauses.top_k),
-                    false => shard_ops::search_clauses(&shard, clauses),
+        // As one search: one turn, its Shards on this thread and the free rerank readers.
+        let (engine, shards, seed) = (self.engine.clone(), host.shards.clone(), token.seed);
+        let task = tokio::task::spawn_blocking({
+            let clauses = clauses.clone();
+            move || {
+                let shards = shards.into_iter().enumerate().collect();
+                engine.search_each(shards, |(at, shard)| match empty {
+                    true => shard_ops::search_random(
+                        shard,
+                        seed.wrapping_add(*at as u64),
+                        clauses.top_k,
+                    ),
+                    false => shard_ops::search_clauses(shard, clauses.clone()),
                 })
-            })
-            .collect();
+            }
+        });
         let (mut views, mut lists) = (Vec::new(), Vec::new());
-        for (at, task) in tasks.into_iter().enumerate() {
-            let (view, l) = task
-                .await
-                .map_err(internal)?
-                .map_err(|e| self.failed(c, at, e))?;
+        for (at, searched) in task.await.map_err(internal)?.into_iter().enumerate() {
+            let (view, l) = searched.map_err(|e| self.failed(c, at, e))?;
             views.push(Some(view));
             lists.push(l);
         }
@@ -369,22 +372,27 @@ impl Coordinator {
             for (key, _) in &ranking {
                 keys[at_of[&key.origin_shard_id]].push(*key);
             }
-            let tasks: Vec<_> = (keys.into_iter().enumerate())
-                .filter(|(_, keys)| !keys.is_empty())
-                .map(|(at, keys)| {
-                    let view = views[at].take().expect("one rescore per Shard");
-                    let (shard, clauses) = (Arc::clone(&host.shards[at]), clauses.clone());
-                    let rescore = move || {
-                        let scored = shard_ops::rescore(&shard, &view, clauses, keys);
-                        (view, scored)
-                    };
-                    (at, tokio::task::spawn_blocking(rescore))
-                })
-                .collect();
+            // As one search too: one turn for every Shard's part.
+            let (engine, shards, clauses) =
+                (self.engine.clone(), host.shards.clone(), clauses.clone());
+            let rescore = move || {
+                let parts = (keys.into_iter().enumerate())
+                    .filter(|(_, keys)| !keys.is_empty())
+                    .map(|(at, keys)| (at, views[at].as_ref().expect("ranked"), keys))
+                    .collect();
+                let scored = engine.search_each(parts, |(at, view, keys)| {
+                    let scored =
+                        shard_ops::rescore(&shards[*at], view, clauses.clone(), keys.clone());
+                    (*at, scored)
+                });
+                (views, scored)
+            };
+            let scored;
+            (views, scored) = tokio::task::spawn_blocking(rescore)
+                .await
+                .map_err(internal)?;
             ranking.clear();
-            for (at, task) in tasks {
-                let (view, scored) = task.await.map_err(internal)?;
-                views[at] = Some(view);
+            for (at, scored) in scored {
                 ranking.extend(scored.map_err(|e| self.failed(c, at, e))?);
             }
             ranking.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
