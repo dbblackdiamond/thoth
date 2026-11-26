@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thoth_format::limits;
 
+pub mod byte_size;
+
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
@@ -49,6 +51,7 @@ pub struct EngineConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct LogConfig {
     /// Seal the active log into a Pack at this size...
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub seal_size_bytes: u64,
     /// ...or at this age, whichever comes first.
     #[serde(with = "humantime_serde")]
@@ -95,7 +98,9 @@ impl Default for LogConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PackConfig {
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub block_target_min_bytes: u64,
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub block_target_max_bytes: u64,
     /// Codec for the blocks compaction writes; a block is stored raw whenever the codec does not
     /// shrink it. A seal compresses nothing: it keeps the log's frames in place (ADR-0008).
@@ -197,6 +202,7 @@ pub struct CompactionConfig {
     /// ...or once this many small, seq-adjacent Packs exist.
     pub small_pack_count_trigger: u32,
     /// A Pack at or below this size counts as small.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub small_pack_max_bytes: u64,
     /// How often the background worker checks the triggers; zero disables it, leaving
     /// `Shard::compact` to the caller.
@@ -326,6 +332,7 @@ impl CpuConfig {
 pub struct ProjectionConfig {
     /// A Projection chunk is written once its columns hold this many bytes. Encoding copies
     /// them, so twice this must fit one index-build worker's budget.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub chunk_bytes: u64,
     /// How often an idle worker looks for new sealed Packs and due merges.
     #[serde(with = "humantime_serde")]
@@ -337,6 +344,7 @@ pub struct ProjectionConfig {
     /// every this many bytes of its columns, and a positioned row read fetches and checks
     /// whole granules. Readers use each file's own granule, so changing it never affects
     /// files already written.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub read_granule_bytes: u32,
 }
 
@@ -524,6 +532,7 @@ pub struct TextIndexConfig {
     pub postings_block_docs: u32,
     /// A lexicon page closes once its encoded keys and entries reach this size; pages are what the
     /// lexicon cache holds.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub lexicon_page_bytes: u32,
     /// Entries per numeric docvalue block: the unit of a range read.
     pub numeric_block_entries: u32,
@@ -558,51 +567,67 @@ impl Default for TextIndexConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct MemoryConfig {
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub engine_budget_bytes: u64,
     /// Ingest and batch compression buffers, including the group-commit backlog.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub ingest_bytes: u64,
     /// One PK directory memtable's heap; frozen ones in the flush queue count again each, and
     /// so do those fjall keeps after their flush until its next rotation: one more.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub memtable_bytes: u64,
     /// Operation directories: half for fjall's block cache, half for their active memtables'
     /// heap, all Shards' together. The pool is twice this: one frozen Operation memtable and
     /// one fjall keeps after its flush count that half again each (the valve does not count
     /// them, so `memtable_queue_depth` does not size them).
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub op_cache_bytes: u64,
     /// Canonical block cache, one per Engine.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub block_cache_bytes: u64,
     /// Pack block directory cache, one per Engine.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub block_dir_cache_bytes: u64,
     /// Each Pack's decoded frame tables (F12), one entry per Pack, one cache per Engine,
     /// admitted only into free room (nothing is evicted for them): a hit saves rerank the table
     /// read, leaving one read per candidate. About 12 B per Put (P6).
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub frame_table_cache_bytes: u64,
     /// Verified Projection indexes for positioned row reads, one cache per Engine.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub projection_cache_bytes: u64,
     /// BM25 lexicon and filter dictionary blocks.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub lexicon_cache_bytes: u64,
     /// Numeric filters' matches per Segment and predicate, kept only for evaluations that read
     /// many blocks (B7), one cache per Engine.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub filter_cache_bytes: u64,
     /// ANN routing, codebooks and candidate buffers.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub ann_cache_bytes: u64,
     /// Resident IVF lists (PQ codes and ordinals of whole Segments' lists files), one cache per
     /// Engine, admitted only into free room (nothing is evicted for them): a probe of a resident
     /// Segment reads no list from disk. About 84 B per entry with 1024-dim vectors (a 4-byte
     /// ordinal and 160 4-bit PQ codes, thoth-ng-o1qu.4; 68 B with the 8-bit codes before), dead
     /// revisions included, so about 7.9 GiB per 100M documents holds every list (ADR-0011).
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub ann_resident_bytes: u64,
     /// Working memory of one index builder or backfill worker.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub index_build_worker_bytes: u64,
     pub index_build_workers: u32,
     /// The bound on one visibility step's working set: its records and a Delete job chunk's
     /// keys ([`VisibilityConfig::working_bytes`]), checked at start. Nothing reserves from it at
     /// run time: each Shard's visibility worker runs one step at a time, so N Shards may hold up
     /// to N times this while the budget counts it once (INVARIANTS.md VG3).
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub delete_worker_bytes: u64,
     /// Global reservation for query candidates and filter operations.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub query_bytes: u64,
     /// Canonical, visibility and index compaction buffers.
+    #[serde(deserialize_with = "byte_size::deserialize")]
     pub compaction_bytes: u64,
 }
 

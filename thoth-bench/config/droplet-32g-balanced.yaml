@@ -4,20 +4,20 @@
 # Must-be-resident pools as gate-16g.yaml (fit to 100M); the extra goes to block, lexicon and query.
 # Pools sum to 30,336 MiB; the rest is headroom for what glibc keeps between trims.
 memory:
-  engine_budget_bytes: 34359738368    # 32 GiB
-  ingest_bytes: 83886080              # 80 MiB
-  memtable_bytes: 67108864            # 64 MiB x (2 + memtable_queue_depth)
-  op_cache_bytes: 33554432            # 32 MiB x 2
-  block_cache_bytes: 12884901888      # 12 GiB
-  block_dir_cache_bytes: 335544320    # 320 MiB: ~2.9 B per Put at 100M Puts
-  frame_table_cache_bytes: 1342177280 # 1.25 GiB: ~12 B per Put at 100M Puts
-  projection_cache_bytes: 536870912   # 512 MiB
-  lexicon_cache_bytes: 4294967296     # 4 GiB
-  filter_cache_bytes: 268435456       # 256 MiB
-  ann_cache_bytes: 536870912          # 512 MiB
-  ann_resident_bytes: 8589934592      # 8 GiB: ~7.9 GiB of lists per 100M at 84 B
-  index_build_worker_bytes: 83886080  # 80 MiB x index_build_workers
+  engine_budget_bytes: 32Gi
+  ingest_bytes: 80Mi
+  memtable_bytes: 64Mi                # x (2 + memtable_queue_depth)
+  op_cache_bytes: 32Mi                # x 2
+  block_cache_bytes: 12Gi
+  block_dir_cache_bytes: 320Mi        # ~2.9 B per Put at 100M Puts
+  frame_table_cache_bytes: 1280Mi     # ~12 B per Put at 100M Puts
+  projection_cache_bytes: 512Mi
+  lexicon_cache_bytes: 4Gi
+  filter_cache_bytes: 256Mi
+  ann_cache_bytes: 512Mi
+  ann_resident_bytes: 8Gi             # ~7.9 GiB of lists per 100M at 84 B
+  index_build_worker_bytes: 80Mi      # x index_build_workers
   index_build_workers: 4
-  delete_worker_bytes: 33554432
-  query_bytes: 2147483648             # 2 GiB
-  compaction_bytes: 83886080
+  delete_worker_bytes: 32Mi
+  query_bytes: 2Gi
+  compaction_bytes: 80Mi

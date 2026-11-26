@@ -5,20 +5,20 @@
 cpu:
   max_searching_cores: 8              # searches at once
 memory:
-  engine_budget_bytes: 34359738368    # 32 GiB
-  ingest_bytes: 83886080
-  memtable_bytes: 67108864
-  op_cache_bytes: 33554432
-  block_cache_bytes: 10737418240      # 10 GiB
-  block_dir_cache_bytes: 335544320
-  frame_table_cache_bytes: 1342177280
-  projection_cache_bytes: 536870912
-  lexicon_cache_bytes: 4294967296
-  filter_cache_bytes: 536870912       # 512 MiB
-  ann_cache_bytes: 536870912
-  ann_resident_bytes: 8589934592
-  index_build_worker_bytes: 83886080
+  engine_budget_bytes: 32Gi
+  ingest_bytes: 80Mi
+  memtable_bytes: 64Mi
+  op_cache_bytes: 32Mi
+  block_cache_bytes: 10Gi
+  block_dir_cache_bytes: 320Mi
+  frame_table_cache_bytes: 1280Mi
+  projection_cache_bytes: 512Mi
+  lexicon_cache_bytes: 4Gi
+  filter_cache_bytes: 512Mi
+  ann_cache_bytes: 512Mi
+  ann_resident_bytes: 8Gi
+  index_build_worker_bytes: 80Mi
   index_build_workers: 4
-  delete_worker_bytes: 33554432
-  query_bytes: 4294967296             # 4 GiB: more searches at once
-  compaction_bytes: 83886080
+  delete_worker_bytes: 32Mi
+  query_bytes: 4Gi                    # more searches at once
+  compaction_bytes: 80Mi

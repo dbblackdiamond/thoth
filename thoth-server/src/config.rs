@@ -51,6 +51,7 @@ pub struct ServerConfig {
     /// threads, but every search goes to every Shard.
     pub max_shards_per_collection: u32,
     /// The largest body of a single-document request.
+    #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
     pub max_document_bytes: usize,
     /// The management keys, one per line, read at start. Required. A management key is
     /// required to create, alter or drop a Collection and is accepted on every call.
@@ -62,6 +63,7 @@ pub struct ServerConfig {
     #[serde(with = "humantime_serde")]
     pub request_deadline: Duration,
     /// The largest body of a batch request, and the most documents it may hold.
+    #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
     pub max_batch_bytes: usize,
     pub max_batch_documents: usize,
     /// How long a write may wait on the Ingest throttle and the ingest budgets before it is
@@ -70,6 +72,7 @@ pub struct ServerConfig {
     pub ingest_wait: Duration,
     /// The budget for the bodies of document writes being read, encoded and appended. Beside
     /// the engine's `memory.engine_budget_bytes`, not inside it.
+    #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
     pub request_bytes: usize,
     /// Delete jobs pending per Collection: a guard, past which a submit is answered 429.
     pub max_pending_delete_jobs: usize,
@@ -210,6 +213,28 @@ mod tests {
         assert_eq!(c.server.ingest_wait, Duration::from_secs(1));
         assert_eq!(c.server.request_bytes, 256 << 20);
         assert_eq!(c.engine, EngineConfig::default());
+    }
+
+    #[test]
+    fn byte_sizes_take_binary_units_in_both_sections() {
+        let c = Config::from_yaml(&format!(
+            "engine:\n  memory:\n    engine_budget_bytes: 2304Mi\n    ann_resident_bytes: 1Gi\n  text_index:\n    lexicon_page_bytes: 16KiB\nserver:\n  data_dir: d\n  request_bytes: 0.25Gi\n  max_batch_bytes: 16777216\n{KEYS}",
+        ))
+        .unwrap();
+        assert_eq!(c.engine.memory.engine_budget_bytes, 2_415_919_104);
+        assert_eq!(c.engine.memory.ann_resident_bytes, 1 << 30);
+        assert_eq!(c.engine.text_index.lexicon_page_bytes, 16 << 10);
+        assert_eq!(c.server.request_bytes, 256 << 20);
+        assert_eq!(c.server.max_batch_bytes, 16 << 20);
+        let err = Config::from_yaml(&format!(
+            "engine:\n  memory:\n    engine_budget_bytes: 2GB\nserver:\n  data_dir: d\n{KEYS}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("engine_budget_bytes") && err.contains("2Gi"),
+            "{err}"
+        );
     }
 
     #[test]

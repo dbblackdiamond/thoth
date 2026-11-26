@@ -31,6 +31,7 @@ pub struct IngestGetConfig {
     pub docs: u64,
     pub batch_docs: u64,
     /// Bytes of the payload's blob field; the CBOR payload is a few bytes larger.
+    #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
     pub payload_bytes: usize,
     pub vector_dims: usize,
     pub ingest_threads: usize,

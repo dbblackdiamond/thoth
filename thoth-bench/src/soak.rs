@@ -49,6 +49,7 @@ pub struct SoakConfig {
     pub docs: u64,
     pub batch_docs: u64,
     /// Bytes of each document's Zipfian text; the CBOR payload is a little larger.
+    #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
     pub payload_bytes: usize,
     pub vector_dims: usize,
     /// Dimensions of the space vectors are drawn in before the map into `vector_dims`.
@@ -126,6 +127,7 @@ pub struct RealConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct Criteria {
     /// Engine resident memory may exceed `memory.engine_budget_bytes` by this much.
+    #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
     pub rss_slack_bytes: u64,
     /// Over the second half of the run, a reservation pool may grow by this fraction of its
     /// budget, and memory no pool accounts for by this fraction of the engine budget.

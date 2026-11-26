@@ -18,10 +18,10 @@ engine:
     # The default 1.5 GiB plus 768 MiB for the lists below: the pools sum to 2,144 MiB, leaving
     # 160 MiB of headroom as the default does (128 MiB). With server.request_bytes (256 MiB) and
     # the process itself, about 3 GiB of the 8 GiB; the rest is page cache.
-    engine_budget_bytes: 2415919104   # 2.25 GiB
+    engine_budget_bytes: 2304Mi       # 2.25 GiB
     # ~84 B per vector entry: 1 GiB keeps the lists of ~12M documents (one vector field) resident.
     # For a larger Collection, raise both by entries x 84 B (and the pod's memory limit with them).
-    ann_resident_bytes: 1073741824    # 1 GiB
+    ann_resident_bytes: 1Gi
 server:
   # The PersistentVolumeClaim `data` (statefulset.yaml).
   data_dir: /var/lib/thoth/data

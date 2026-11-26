@@ -1,7 +1,7 @@
 # thoth EngineConfig at its defaults. Omitted fields take these values; unknown fields are errors.
-# Sizes are bytes; durations are humantime ("10s", "24h").
+# Sizes are bytes or binary units ("16Ki", "256Mi", "1.5Gi"; docs/configuration.md); durations are humantime ("10s", "24h").
 log:
-  seal_size_bytes: 268435456          # 256 MiB: seal the active log into a Pack...
+  seal_size_bytes: 256Mi              # seal the active log into a Pack...
   seal_age: 5s                        # ...or after 5 s: indexing lag cannot fall below it
   group_commit_max_backlog_batches: 1024
   op_id_retention: 24h                # Op id dedupe window
@@ -11,8 +11,8 @@ log:
   maintenance_interval: 100ms         # an idle writer's wake-up to check the seal age and sweep interval
   op_directory_worker_threads: 2      # fjall flush and compaction threads; from 2, one is kept for flushes (thoth-ng-lwy)
 pack:
-  block_target_min_bytes: 65536       # 64 KiB
-  block_target_max_bytes: 262144      # 256 KiB (format ceiling)
+  block_target_min_bytes: 64Ki
+  block_target_max_bytes: 256Ki       # the format ceiling
   block_codec: lz4                    # codec of the blocks compaction writes (none, lz4, zstd); a seal compresses nothing
   zstd_level: 3                       # used when block_codec is zstd
   max_open_packs: 8192                # Packs point reads keep open (file-descriptor budget)
@@ -24,7 +24,7 @@ manifest:
 compaction:
   dead_fraction_trigger: 0.5          # compact a Pack once half its Revisions are dead...
   small_pack_count_trigger: 8         # ...or once 8 small seq-adjacent Packs exist
-  small_pack_max_bytes: 67108864      # 64 MiB counts as small
+  small_pack_max_bytes: 64Mi          # a Pack up to this counts as small
   interval: 10s                       # background trigger check; 0s disables the worker
   dead_sample_puts: 256               # Puts sampled per dead-fraction estimate
   failed_input_skip_runs: 8           # runs that skip Packs whose compaction failed or backed off
@@ -41,10 +41,10 @@ cpu:
   rerank_readers: 0                   # threads searches share reads and scoring with; 0 = 70% of cores
   background_nice: 0                  # nice of derived, compaction and trainer threads (Linux); 0 = off. Nice 10 cost 35% of ingest and 2.6x the indexing lag for no search gain (o1qu.3)
 projection:
-  chunk_bytes: 16777216               # 16 MiB: a Projection chunk is written at this size; twice it fits a build worker
+  chunk_bytes: 16Mi                   # a Projection chunk is written at this size; twice it fits a build worker
   poll_interval: 100ms                # an idle derived worker's check for new sealed Packs and due merges
   backoff_interval: 1s                # wait when the index-build pool has no room, or after a failure
-  read_granule_bytes: 4096            # 4 KiB: CRC32C granule of new field Projection files
+  read_granule_bytes: 4Ki             # CRC32C granule of new field Projection files
 visibility:
   consolidate_at_runs: 8
   step_records: 10000                 # committed records one visibility step consumes at most
@@ -74,27 +74,27 @@ text_index:
   bm25_k1: 1.2                        # BM25 term-frequency saturation
   bm25_b: 0.75                        # BM25 length normalization, in [0, 1]
   postings_block_docs: 128            # postings per block: the unit of block-max WAND skipping and of a read
-  lexicon_page_bytes: 16384           # 16 KiB: a lexicon page closes at this size; pages are what the lexicon cache holds
+  lexicon_page_bytes: 16Ki            # a lexicon page closes at this size; pages are what the lexicon cache holds
   numeric_block_entries: 1024         # entries per numeric docvalue block: the unit of a range read
   max_top_k: 10000                    # largest top_k a query may ask for
   max_filter_depth: 64                # deepest filter tree a query may send
   max_filter_leaves: 1024             # most Eq, In and Range leaves in one query's filter
   vector_candidate_expansion: 4       # a hybrid vector clause widens to at most 4x top_k when exclusions or the filter leave fewer
 memory:                               # pools must sum to at most engine_budget_bytes
-  engine_budget_bytes: 1610612736     # 1.5 GiB (owner, 2026-11-09): the pools sum to 1408 MiB; the rest is headroom for what glibc keeps between trims
-  ingest_bytes: 83886080              # 80 MiB: one maximal batch and the largest block
-  memtable_bytes: 33554432            # 32 MiB each; x (2 + memtable_queue_depth)
-  op_cache_bytes: 8388608             # x 2: fjall cache, active, frozen and kept Operation memtables
-  block_cache_bytes: 201326592        # holds at least the largest block
-  block_dir_cache_bytes: 83886080     # ~1.5 B per Put: ~55M Puts' Packs
-  frame_table_cache_bytes: 16777216   # rerank's frame tables, per Pack: ~12 B/Put (~1.4M Puts)
-  projection_cache_bytes: 16777216
-  lexicon_cache_bytes: 67108864
-  filter_cache_bytes: 16777216        # numeric filters' matches, only those that read more than 8 blocks
-  ann_cache_bytes: 100663296          # 96 MiB: Codebooks (~9 MiB each at 2,048 lists x 1024 dims)
-  ann_resident_bytes: 301989888       # 288 MiB of resident IVF lists: ~3.6M entries at 84 B with 1024-dim 4-bit PQ codes (thoth-ng-d9ev, o1qu.4)
-  index_build_worker_bytes: 83886080  # 80 MiB x index_build_workers; holds the largest block
+  engine_budget_bytes: 1536Mi         # 1.5 GiB (owner, 2026-11-09): the pools sum to 1408 MiB; the rest is headroom for what glibc keeps between trims
+  ingest_bytes: 80Mi                  # one maximal batch and the largest block
+  memtable_bytes: 32Mi                # each memtable; x (2 + memtable_queue_depth)
+  op_cache_bytes: 8Mi                 # x 2: fjall cache, active, frozen and kept Operation memtables
+  block_cache_bytes: 192Mi            # holds at least the largest block
+  block_dir_cache_bytes: 80Mi         # ~1.5 B per Put: ~55M Puts' Packs
+  frame_table_cache_bytes: 16Mi       # rerank's frame tables, per Pack: ~12 B/Put (~1.4M Puts)
+  projection_cache_bytes: 16Mi
+  lexicon_cache_bytes: 64Mi
+  filter_cache_bytes: 16Mi            # numeric filters' matches, only those that read more than 8 blocks
+  ann_cache_bytes: 96Mi               # Codebooks (~9 MiB each at 2,048 lists x 1024 dims)
+  ann_resident_bytes: 288Mi           # resident IVF lists: ~3.6M entries at 84 B with 1024-dim 4-bit PQ codes (thoth-ng-d9ev, o1qu.4)
+  index_build_worker_bytes: 80Mi      # x index_build_workers; holds the largest block
   index_build_workers: 3              # owner, 2026-11-09 (j6d): a rebuild or trainer holds one, two stay for builds
-  delete_worker_bytes: 33554432
-  query_bytes: 67108864
-  compaction_bytes: 83886080          # 80 MiB; holds the largest block
+  delete_worker_bytes: 32Mi
+  query_bytes: 64Mi
+  compaction_bytes: 80Mi              # holds the largest block
