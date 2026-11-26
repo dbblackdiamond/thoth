@@ -6,7 +6,7 @@ use super::build::{EQUALITY_FILE, NUMERIC_FILE, TEXT_FILE};
 use super::read::{self, corrupt, Expected, IndexFile};
 use super::{
     equality_key, ClauseLists, Definition, Filter, FilterValue, Freshness, Hit, IndexKind, Query,
-    Rescore, Results, ScoreKind, SearchError, SearchTimings, Searcher, TextQuery,
+    Rescore, Results, ScoreKind, SearchError, SearchTimings, Searcher, TextBound, TextQuery,
 };
 use crate::derived::{DerivedError, RowsetReader};
 use crate::log::cache::{allocated, HoldKind};
@@ -99,7 +99,7 @@ impl Searcher {
     ) -> Result<Results, SearchError> {
         let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
         let _turn = view.turn();
-        let c = self.clauses(view, query, prune, partial, seed, started)?;
+        let c = self.clauses(view, query, prune, partial, seed, started, None)?;
         let mut hits: Vec<Hit> = match (&c.text, &c.vector) {
             (_, Some(vector)) => {
                 // Each clause ranked its own window through the same view; RRF fuses them.
@@ -153,10 +153,11 @@ impl Searcher {
         &self,
         view: &SearchView,
         query: &Query,
+        text_bound: Option<&TextBound>,
     ) -> Result<ClauseLists, SearchError> {
         let (started, excluding) = (Instant::now(), crate::readers::exclusion_ns());
         let _turn = view.turn();
-        let mut c = self.clauses(view, query, true, false, None, started)?;
+        let mut c = self.clauses(view, query, true, false, None, started, text_bound)?;
         finish(&mut c.timings, started, excluding);
         Ok(c)
     }
@@ -192,6 +193,7 @@ impl Searcher {
     /// Each clause's window through `view`, before fusion, under the caller's turn. Without a
     /// ranked clause, `seed` draws a random set of live documents instead of the filter's
     /// first matches.
+    #[allow(clippy::too_many_arguments)]
     fn clauses(
         &self,
         view: &SearchView,
@@ -200,6 +202,7 @@ impl Searcher {
         partial: bool,
         seed: Option<u64>,
         started: Instant,
+        text_bound: Option<&TextBound>,
     ) -> Result<ClauseLists, SearchError> {
         let shared = self.shared.upgrade().ok_or(SearchError::Closed)?;
         let timings = SearchTimings {
@@ -260,7 +263,7 @@ impl Searcher {
         let filters = filters.as_deref();
         lists.timings.filter = filtering.elapsed();
         let text = |t: &TextQuery| {
-            let top = SharedTop::new(window);
+            let top = SharedTop::new(window, text_bound);
             let (work, cost) = cost(|| self.text(view, &segments, t, filters, prune, &top, &defs));
             work.map(|w| (top.into_hits(), w, cost))
         };
@@ -1361,17 +1364,20 @@ impl TopK {
 
 /// The text clause's best `k` hits, shared by the shares scoring it, with its threshold read
 /// without the lock (as the vector probe's `Merged`). Shares offer out of DocKey order, so a hit
-/// tying the worst enters if its DocKey is lower ([`TopK::admits`]).
+/// tying the worst enters if its DocKey is lower ([`TopK::admits`]). With `shards`, the floor
+/// is also the search's other Shards' ([`TextBound`]).
 pub(super) struct SharedTop {
     heap: Mutex<TopK>,
     floor: AtomicU64,
+    shards: Option<TextBound>,
 }
 
 impl SharedTop {
-    fn new(k: usize) -> Self {
+    fn new(k: usize, shards: Option<&TextBound>) -> Self {
         Self {
             heap: Mutex::new(TopK::new(k)),
             floor: AtomicU64::new(f64::NEG_INFINITY.to_bits()),
+            shards: shards.cloned(),
         }
     }
 
@@ -1379,10 +1385,12 @@ impl SharedTop {
         self.heap.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Scores at or below it cannot enter: the heap's worst once full, less [`TIE_SLACK`].
-    /// Relaxed: a stale one is only lower, and nothing else is read through it.
+    /// Scores at or below it cannot enter: the heap's worst once full, less [`TIE_SLACK`], or
+    /// the other Shards' if higher (they cannot enter the merged window). Relaxed: a stale one
+    /// is only lower, and nothing else is read through it.
     fn floor(&self) -> f64 {
-        f64::from_bits(self.floor.load(Relaxed))
+        let own = f64::from_bits(self.floor.load(Relaxed));
+        self.shards.as_ref().map_or(own, |s| own.max(s.get()))
     }
 
     /// Offers `hit` through `live`, the liveness check, which runs without the lock.
@@ -1402,6 +1410,9 @@ impl SharedTop {
                 let worst = top.threshold();
                 let floor = worst - worst.abs() * TIE_SLACK;
                 self.floor.store(floor.to_bits(), Relaxed);
+                if let Some(s) = &self.shards {
+                    s.raise(floor);
+                }
             }
         }
         Ok(())

@@ -661,7 +661,7 @@ Coordinator::search
   |      take a search turn (cpu.max_searching_cores), one for every Shard
   |    per Shard, on this thread and the free rerank readers: shard_ops::search_clauses
   |      Shard::search_view()  = manifest Pin + PK snapshot + exclusions
-  |      Searcher::search_clauses(view, query)   (inside the turn: takes none)
+  |      Searcher::search_clauses(view, query, the search's TextBound)   (takes no turn)
   |        filter  -> per-Segment ordinal bitmaps
   |        text    -> MaxScore over impact tiers  -+ at once: this thread
   |        vector  -> probe lists, PQ ADC, rerank -+ and a rerank reader
@@ -679,7 +679,9 @@ SearchResults {hits, score_kind, incomplete, freshness per Shard, pagination_tok
 ```
 
 - Each Shard is asked for the full `top_k` (or the rescore window): the best hits may all sit on
-  one Shard.
+  one Shard. With several Shards, their text clauses prune against one shared threshold
+  (`TextBound`, thoth-ng-s2ev.3), the highest worst score of any Shard's full heap (less 1e-12
+  of it, B4): no text hit below it can be in the merged window.
 - A filter alone is unscored: the Shards' first matches are interleaved. The empty search draws
   a random set per Shard from a seed kept in the pagination token (`search_random`).
 - Pages are stateless: each page reruns the ranking; its token holds the position and a

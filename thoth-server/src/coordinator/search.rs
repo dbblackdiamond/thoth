@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use thoth_engine::config::TextIndexConfig;
 use thoth_engine::hybrid::rrf;
-use thoth_engine::search::{ClauseLists, FieldBoost, Rescore, TextQuery};
+use thoth_engine::search::{ClauseLists, FieldBoost, Rescore, TextBound, TextQuery};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::DocKey;
 use uuid::Uuid;
@@ -340,6 +340,8 @@ impl Coordinator {
         let task = tokio::task::spawn_blocking({
             let clauses = clauses.clone();
             move || {
+                // The text lists merge by score, cut at the window: the Shards prune together.
+                let bound = (shards.len() > 1 && clauses.text.is_some()).then(TextBound::new);
                 let shards = shards.into_iter().enumerate().collect();
                 engine.search_each(shards, |(at, shard)| match empty {
                     true => shard_ops::search_random(
@@ -347,7 +349,7 @@ impl Coordinator {
                         seed.wrapping_add(*at as u64),
                         clauses.top_k,
                     ),
-                    false => shard_ops::search_clauses(shard, clauses.clone()),
+                    false => shard_ops::search_clauses(shard, clauses.clone(), bound.as_ref()),
                 })
             }
         });
