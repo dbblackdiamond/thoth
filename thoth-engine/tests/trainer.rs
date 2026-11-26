@@ -289,12 +289,21 @@ fn the_shards_of_a_collection_cache_one_copy_of_its_codebook() {
     );
 }
 
+/// The schedule counts the Collection's entries, not the largest Shard's: every Shard probes
+/// the same lists, so together they scan what one Shard of all the entries would
+/// (thoth-ng-s2ev.1).
 #[test]
-fn the_list_count_schedule_retrains_every_shard_once_the_largest_grows() {
-    let mut w = World::new(config(), 2);
+fn the_list_count_schedule_retrains_every_shard_once_the_collection_grows() {
+    let nlist = |w: &World| w.rigs[0].index.codebook().unwrap().unwrap().nlist();
     let mut rng = Rng(3);
-    // 40 entries a Shard: 4 lists.
-    for i in 0..2 {
+    // One Shard is its Collection: 70 entries, 8 lists.
+    let mut one = World::new(config(), 1);
+    one.ingest(0, &cloud(&mut rng, 70, 0.0, 0.3));
+    one.rigs[0].index.maintain().unwrap();
+    assert_eq!(nlist(&one), 8);
+    // 40 entries a Shard, 160 in all: 8 lists.
+    let mut w = World::new(config(), 4);
+    for i in 0..4 {
         w.ingest(i, &cloud(&mut rng, 40, 0.0, 0.3));
     }
     assert!(matches!(
@@ -304,20 +313,23 @@ fn the_list_count_schedule_retrains_every_shard_once_the_largest_grows() {
             ..
         }
     ));
-    assert_eq!(w.rigs[0].index.codebook().unwrap().unwrap().nlist(), 4);
-    // Shard 2 alone grows to 70 entries: the schedule wants 8 lists, for both Shards.
-    w.ingest(1, &cloud(&mut rng, 30, 0.0, 0.3));
+    assert_eq!(nlist(&w), 8);
+    // 70 a Shard, 8 lists' worth each, but 280 in all: 16 lists, for every Shard.
+    for i in 0..4 {
+        w.ingest(i, &cloud(&mut rng, 30, 0.0, 0.3));
+    }
     assert!(w.rigs[1].index.retrain_due().unwrap());
     assert_eq!(
         w.rigs[0].index.maintain().unwrap(),
         Maintained::Trained {
             version: 2,
             reason: Reason::Schedule,
-            shards: 2
+            shards: 4
         }
     );
     w.shared_version();
-    assert_eq!(w.rigs[0].index.codebook().unwrap().unwrap().nlist(), 8);
+    assert_eq!(nlist(&w), 16);
+    assert!(!w.rigs[2].index.retrain_due().unwrap());
     assert_eq!(w.rigs[0].index.maintain().unwrap(), Maintained::Idle);
 }
 
@@ -376,6 +388,8 @@ fn new_vectors_that_drift_retrain_and_stationary_ones_do_not() {
 fn the_background_trainer_trains_and_retrains_a_lost_codebook_without_a_caller() {
     let mut c = config();
     c.vector.trainer_interval = Duration::from_millis(5);
+    // 4 lists fixed: 80 entries in all schedule 8, a retrain that would race the checks below.
+    c.vector.max_ivf_lists = 4;
     let mut w = World::new(c, 2);
     let mut rng = Rng(5);
     for i in 0..2 {
@@ -443,8 +457,9 @@ fn a_crash_part_way_through_an_install_across_shards_converges_on_restart() {
             w.ingest(i, &cloud(&mut rng, 40, 0.0, 0.3));
         }
         w.rigs[0].index.maintain().unwrap();
-        // Shard 1 grows: the next pass trains v2 of 8 lists for all three.
-        w.ingest(0, &cloud(&mut rng, 30, 0.0, 0.3));
+        // Shard 1 grows the Collection from 120 entries to 260: the next pass trains v2 of 16
+        // lists for all three.
+        w.ingest(0, &cloud(&mut rng, 140, 0.0, 0.3));
         assert!(w.rigs[0].index.retrain_due().unwrap());
     }
     let fresh = || {
@@ -643,7 +658,10 @@ fn the_first_codebook_samples_shards_without_segments_too() {
 /// for 4-bit PQ, thoth-ng-o1qu.4).
 #[test]
 fn an_unstopped_training_trains_the_same_codebook_bytes() {
-    let mut w = World::new(config(), 2);
+    // 4 lists, as when pinned: 80 entries in all schedule 8 since thoth-ng-s2ev.1.
+    let mut c = config();
+    c.vector.max_ivf_lists = 4;
+    let mut w = World::new(c, 2);
     let mut rng = Rng(12);
     for i in 0..2 {
         w.ingest(i, &cloud(&mut rng, 40, 4.0 * i as f32, 0.2));

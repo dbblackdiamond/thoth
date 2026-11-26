@@ -37,7 +37,8 @@ pub enum Reason {
     /// The Shards hold different Codebooks of one version: a pass over some of them trained
     /// it while another, closed then, held that version already.
     Diverged,
-    /// The list-count schedule wants more lists for the largest Shard's entries (ADR-0011).
+    /// The list-count schedule wants more lists for the Shards' entries together (ADR-0011,
+    /// amended by thoth-ng-s2ev.1).
     Schedule,
     /// New vectors drifted past `vector.drift_retrain_ratio` (ADR 0015).
     Drift,
@@ -203,6 +204,14 @@ impl Group {
         v
     }
 
+    /// The open Shards' Rowset entries (dead included) together, which schedule the list
+    /// count: every Shard probes the same lists of the one Codebook.
+    pub fn entries(&self) -> u64 {
+        (self.members().iter())
+            .map(|(d, _)| d.store.current().map_or(0, |m| rowset_entries(&m)))
+            .sum()
+    }
+
     /// Adds a new Segment's `n` vectors' summed errors against `cb` to the estimate, and
     /// reports the ratio. Builds of an older version than the estimate's are left out; a newer
     /// one starts it afresh. Once it holds `2 × drift_min_vectors` its sums halve, so it
@@ -233,10 +242,10 @@ impl Group {
     }
 
     /// Whether new vectors drifted from `cb`: their ratio exceeds `vector.drift_retrain_ratio`
-    /// and they number at least a quarter of the largest Shard's entries. A retrain samples
-    /// every entry, so it fits new vectors only once they are a fair share of them; and a
-    /// retrain rebuilds every Segment's lists, so a quarter bounds the rebuilds a drifting
-    /// stream causes to about four per entry.
+    /// and they number at least a quarter of the Shards' entries together (the vectors are
+    /// measured across the Shards too). A retrain samples every entry, so it fits new vectors
+    /// only once they are a fair share of them; and a retrain rebuilds every Segment's lists,
+    /// so a quarter bounds the rebuilds a drifting stream causes to about four per entry.
     fn drifted(&self, cb: &Codebook, entries: u64, v: &VectorConfig) -> bool {
         let d = lock(&self.drift);
         d.seen >= entries / 4
@@ -298,7 +307,7 @@ impl Group {
         let entries: Vec<u64> = (manifests.iter())
             .map(|m| m.as_deref().map_or(0, rowset_entries))
             .collect();
-        let largest = entries.iter().copied().max().unwrap_or(0);
+        let total: u64 = entries.iter().sum();
         // What each Shard can give a sample: its entries, or before any Segment its sealed
         // Packs' records, which stand for its vectors.
         let weights: Vec<u64> = (manifests.iter().zip(&entries))
@@ -317,8 +326,8 @@ impl Group {
             Some(_) if installed.iter().any(Option::is_none) => Some(Reason::Lost),
             // Every Shard is at the newest version here, so a second CRC is a second Codebook.
             Some(cb) if crcs().any(|c| c != cb.crc()) => Some(Reason::Diverged),
-            Some(cb) if cb.nlist() < scheduled_lists(largest, v) => Some(Reason::Schedule),
-            Some(cb) => self.drifted(cb, largest, v).then_some(Reason::Drift),
+            Some(cb) if cb.nlist() < scheduled_lists(total, v) => Some(Reason::Schedule),
+            Some(cb) => self.drifted(cb, total, v).then_some(Reason::Drift),
         };
         let Some(reason) = reason else {
             return Ok(Maintained::Idle);
@@ -328,7 +337,7 @@ impl Group {
                 return Err(VectorError::Waiting(wait));
             }
         }
-        let nlist = scheduled_lists(largest, v) as usize;
+        let nlist = scheduled_lists(total, v) as usize;
         let rows = sample_size(v.training_sample_vectors);
         let engine = &members[0].1.engine;
         let cores = engine.indexing.clone();

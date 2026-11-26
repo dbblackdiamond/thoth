@@ -449,7 +449,8 @@ INVARIANTS: "BM25, filters and search".
   group (one per Collection and definition across the Engine's Shards): install the newest
   version any Shard holds in those behind it, then train (k-means, `kmeans.rs`, from a sample
   across the Shards, within the index-build pool) when none is installed, one was lost, the
-  list-count schedule wants more lists, or drift passed `vector.drift_retrain_ratio`.
+  list-count schedule wants more lists for the Shards' entries together, or drift passed
+  `vector.drift_retrain_ratio`.
 - **Search** (`search.rs`): probe the `vector.nprobe` nearest lists per Segment (more for larger
   k), score PQ codes with one ADC table per query (`Lut`), keep `k x rerank_factor`
   candidates, drop non-current revisions as they would enter a heap, then rerank against the

@@ -150,7 +150,7 @@ A query's asymmetric-distance table for one Codebook: per subspace, the query's 
 _Avoid_: Lookup table, distance cache
 
 **List-count schedule**:
-How many lists a Codebook is trained with: the largest power of two at most the square root of the Shard's Rowset entries (dead revisions included), within `vector.ivf_list_count` and `vector.max_ivf_lists`, so lists double each time the Shard quadruples and stop at the cap (ADR 0011's C). `VectorIndex::retrain_due` says when the installed Codebook falls behind it.
+How many lists a Codebook is trained with: the largest power of two at most the square root of the Rowset entries (dead revisions included) of the Collection's Shards in the Engine together, within `vector.ivf_list_count` and `vector.max_ivf_lists`, so lists double each time the Collection quadruples and stop at the cap (ADR 0011's C; the Shards' sum since thoth-ng-s2ev.1, ADR 0015). `VectorIndex::retrain_due` says when the installed Codebook falls behind it.
 _Avoid_: Growth rule, nlist policy
 
 **Codebook trainer**:

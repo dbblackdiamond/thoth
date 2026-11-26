@@ -115,11 +115,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// ADR-0011's C: the list count a Shard of `entries` Rowset entries (dead included) trains,
-/// the largest power of two at most the square root of the entries, within
-/// `vector.ivf_list_count..=vector.max_ivf_lists`. So it doubles each time the Shard
-/// quadruples (by default 256 below 256Ki entries, 512 from there, 1,024 at 1Mi, 2,048 at
-/// 4Mi) and stops at the cap.
+/// ADR-0011's C: the list count a Collection of `entries` Rowset entries (dead included,
+/// summed over its Shards in the Engine: each probes the same lists of the one Codebook,
+/// thoth-ng-s2ev.1) trains, the largest power of two at most the square root of the entries,
+/// within `vector.ivf_list_count..=vector.max_ivf_lists`. So it doubles each time the
+/// Collection quadruples (by default 256 below 256Ki entries, 512 from there, 1,024 at 1Mi,
+/// 2,048 at 4Mi) and stops at the cap.
 pub fn scheduled_lists(entries: u64, v: &crate::config::VectorConfig) -> u32 {
     let root = entries.isqrt();
     let pow2 = root.checked_ilog2().map_or(1, |l| 1u64 << l);
@@ -735,9 +736,9 @@ impl VectorIndex {
     }
 
     /// Whether the installed Codebook has fewer lists than [`scheduled_lists`] wants for the
-    /// latest manifest's Rowset entries, so a retrain is due (ADR-0011: a doubling per
-    /// quadrupling). `false` with no Codebook installed. The Engine's trainer checks this for
-    /// every Shard of the Collection ([`Self::maintain`]).
+    /// Rowset entries of the Collection's open Shards in this Engine (their latest manifests),
+    /// so a retrain is due (ADR-0011: a doubling per quadrupling): the Engine's trainer's
+    /// Schedule reason ([`Self::maintain`]). `false` with no Codebook installed.
     pub fn retrain_due(&self) -> Result<bool, VectorError> {
         let d = &*self.0;
         let Some(m) = d.store.current() else {
@@ -746,11 +747,12 @@ impl VectorIndex {
         let Some(info) = m.codebook(d.def.definition_id) else {
             return Ok(false);
         };
-        Ok(d.codebook_for(info)?.nlist() < scheduled_lists(rowset_entries(&m), &d.config.vector))
+        Ok(d.codebook_for(info)?.nlist() < scheduled_lists(d.group.entries(), &d.config.vector))
     }
 
-    /// Trains the next Codebook version of this Shard alone, of the list count
-    /// [`scheduled_lists`] gives the pinned manifest's Rowset entries, from a uniform sample of
+    /// Trains the next Codebook version from this Shard alone, of the list count
+    /// [`scheduled_lists`] gives the Rowset entries of the Collection's open Shards in this
+    /// Engine (as [`Self::retrain_due`] and the trainer count them), from a uniform sample of
     /// up to `vector.training_sample_vectors` of the field's raw vectors of the definition's
     /// dims in the pinned manifest's Segments' Rowset entries, and an eighth more held out
     /// to measure its drift baselines on: entries are drawn first, then only
@@ -762,8 +764,7 @@ impl VectorIndex {
     /// one version from every Shard of the Collection instead ([`Self::maintain`]).
     pub fn train(&self, shard: &Shard, pool: &IndexBuildPool) -> Result<Codebook, VectorError> {
         let d = &*self.0;
-        let entries = d.store.current().map_or(0, |m| rowset_entries(&m));
-        let nlist = scheduled_lists(entries, &d.config.vector) as usize;
+        let nlist = scheduled_lists(d.group.entries(), &d.config.vector) as usize;
         let rows = sample_size(d.config.vector.training_sample_vectors);
         let _reservation = d.reserve(pool, nlist, rows[0] + rows[1])?;
         let view = shard.search_view();
