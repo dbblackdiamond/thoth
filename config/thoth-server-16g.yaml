@@ -1,0 +1,32 @@
+# The image's default config (thoth-ng-dfvs). Mount your own over /etc/thoth/thoth-server.yaml
+# to change any of it (docs/docker.md).
+# `engine: {}` runs the engine's tuned defaults, the values thoth-bench/config/default.yaml lists
+# (a test keeps the two equal). Write only what you change, so a later retune still reaches you.
+engine:
+  memory:
+    engine_budget_bytes: 16Gi
+    ingest_bytes: 80Mi
+    memtable_bytes: 64Mi                # x (2 + memtable_queue_depth)
+    op_cache_bytes: 32Mi                # x 2: fjall cache, active, frozen and kept Operation memtables
+    block_cache_bytes: 2Gi
+    block_dir_cache_bytes: 320Mi        # ~2.9 B per Put at 100M Puts (c2h's upper end)
+    frame_table_cache_bytes: 1280Mi     # ~12 B per Put at 100M Puts
+    projection_cache_bytes: 256Mi
+    lexicon_cache_bytes: 1Gi
+    filter_cache_bytes: 128Mi
+    ann_cache_bytes: 512Mi
+    ann_resident_bytes: 8Gi             # ~7.9 GiB of lists per 100M at 84 B, dead included
+    index_build_worker_bytes: 80Mi
+    index_build_workers: 4
+    delete_worker_bytes: 32Mi
+    query_bytes: 1Gi
+    compaction_bytes: 80Mi
+server:
+  data_dir: /var/lib/thoth/data
+  # All interfaces inside the container: a container's own loopback is unreachable from the
+  # host. Which of them the host exposes, and to whom, is up to `docker run -p`.
+  api_bind: 0.0.0.0:8080
+  admin_bind: 0.0.0.0:8081
+  max_shards_per_collection: 32
+  management_key_file: /etc/thoth/keys/management.keys
+  document_key_file: /etc/thoth/keys/document.keys
