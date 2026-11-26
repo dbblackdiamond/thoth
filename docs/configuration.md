@@ -295,7 +295,7 @@ The IVF/PQ index (ADR-0012), its Codebooks (ADR-0015) and how searches probe it 
 | Option | Default | What it does |
 |---|---|---|
 | `ivf_list_count` | `256` | The fewest coarse lists a Codebook is trained with. |
-| `max_ivf_lists` | `2048` | The most lists a Codebook is trained with, whatever the Shard's size. |
+| `max_ivf_lists` | `2048` | The most lists a Codebook is trained with, whatever the Collection's size. |
 | `nprobe` | `128` | Lists probed per query at `top_k` up to 10, doubling per decade of `top_k` above (2x at 100, 4x at 1,000), capped at the Codebook's lists. |
 | `max_nprobe` | `512` | The widest probe any search starts with, scaled from `nprobe` or given by the request. |
 | `rerank_factor` | `32` | Candidates reranked against raw vectors, as a multiple of `top_k`. |
@@ -308,8 +308,9 @@ The IVF/PQ index (ADR-0012), its Codebooks (ADR-0015) and how searches probe it 
 | `drift_min_vectors` | `32768` | New vectors a drift ratio rests on. |
 
 - **List-count schedule.** A Codebook gets the largest power of two at most the square root of
-  the Shard's Rowset entries, clamped to `ivf_list_count..=max_ivf_lists`. At the defaults:
-  256 lists below 256Ki entries, 512 from there, 1,024 at 1Mi, 2,048 from 4Mi.
+  the Rowset entries of the Collection's Shards in the Engine together (each Shard probes the
+  same lists, ADR-0015), clamped to `ivf_list_count..=max_ivf_lists`. At the defaults: 256
+  lists below 256Ki entries, 512 from there, 1,024 at 1Mi, 2,048 from 4Mi.
 - `ivf_list_count` must be > 0 and at most 65536; `max_ivf_lists` must be in
   `ivf_list_count` to 65536. 2,048 lists at 10M recalled as 4,096 per code scanned, with the
   lower p99 (ADR-0011).

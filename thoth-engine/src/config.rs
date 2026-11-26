@@ -418,11 +418,12 @@ impl VisibilityConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct VectorConfig {
     /// The fewest coarse centroids a Codebook is trained with: the list count below
-    /// (2 x `ivf_list_count`)² Rowset entries (256Ki at 256). From there it doubles each time
-    /// the Shard quadruples (the largest power of two at most the square root of the entries),
-    /// up to `max_ivf_lists` (ADR-0011's C, [`crate::vector::scheduled_lists`]).
+    /// (2 x `ivf_list_count`)² Rowset entries (256Ki at 256), counted over the Collection's
+    /// Shards in the Engine. From there it doubles each time the Collection quadruples (the
+    /// largest power of two at most the square root of the entries), up to `max_ivf_lists`
+    /// (ADR-0011's C, [`crate::vector::scheduled_lists`]).
     pub ivf_list_count: u32,
-    /// The most lists a Codebook is trained with, whatever the Shard's size: 2,048 lists at
+    /// The most lists a Codebook is trained with, whatever the Collection's size: 2,048 lists at
     /// 10M recalled as 4,096 per code scanned, with the lower p99 (ADR-0011).
     pub max_ivf_lists: u32,
     /// Lists probed per query at top_k (the vector clause's window) up to 10, doubling per
