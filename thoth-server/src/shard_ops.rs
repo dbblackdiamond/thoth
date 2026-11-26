@@ -69,20 +69,40 @@ fn query(shard: &ShardHost, clauses: Clauses) -> Result<Query, ApiError> {
 /// Each clause's best `top_k` with its native score, its rescore's `window` with one, through
 /// a new view of the Shard. The view comes back with them: the hits are rescored and fetched
 /// through its pin ([`rescore`], [`fetch`]). The text clause prunes against `text_bound` too,
-/// the search's Shards' shared threshold. Blocking.
+/// the search's Shards' shared threshold. Without `rerank`, the vector clause's approximate
+/// candidates come back unreranked, for the search to rerank its best through [`rerank`].
+/// Blocking.
 ///
 /// shortcut: the view is an in-process handle; in a cluster the fetch is a second RPC on a
 /// newer view, which drops a winner that died in between (design section 9.3).
 pub fn search_clauses(
     shard: &ShardHost,
     clauses: Clauses,
+    rerank: bool,
     text_bound: Option<&TextBound>,
 ) -> Result<(SearchView, ClauseLists), ApiError> {
     let query = query(shard, clauses)?;
     let view = shard.shard.search_view();
-    let lists = shard.searcher.search_clauses(&view, &query, text_bound);
-    let lists = lists.map_err(search_error)?;
-    Ok((view, lists))
+    let lists = match rerank {
+        true => shard.searcher.search_clauses(&view, &query, text_bound),
+        false => shard
+            .searcher
+            .search_clauses_unreranked(&view, &query, text_bound),
+    };
+    Ok((view, lists.map_err(search_error)?))
+}
+
+/// The vector clause's rerank of `keys`, this Shard's part of the search's best approximate
+/// candidates, through the view that found them: the nearest, with their exact distances.
+/// Blocking.
+pub fn rerank(
+    shard: &ShardHost,
+    view: &SearchView,
+    clauses: Clauses,
+    keys: Vec<DocKey>,
+) -> Result<Vec<(DocKey, f32)>, ApiError> {
+    let query = query(shard, clauses)?;
+    (shard.searcher.search_rerank(view, &query, keys)).map_err(search_error)
 }
 
 /// The rescore of `clauses` over `keys`, this Shard's part of the fused window, through the
@@ -111,6 +131,7 @@ pub fn search_random(
     let lists = ClauseLists {
         text: None,
         vector: None,
+        vector_candidates: Vec::new(),
         unscored: Some(found.hits.iter().map(|h| h.doc_key).collect()),
         freshness: found.freshness,
         incomplete: found.incomplete,

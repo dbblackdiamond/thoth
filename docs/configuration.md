@@ -301,7 +301,7 @@ The IVF/PQ index (ADR-0012), its Codebooks (ADR-0015) and how searches probe it 
 | `max_ivf_lists` | `2048` | The most lists a Codebook is trained with, whatever the Collection's size. |
 | `nprobe` | `128` | Lists probed per query at `top_k` up to 10, doubling per decade of `top_k` above (2x at 100, 4x at 1,000), capped at the Codebook's lists. |
 | `max_nprobe` | `512` | The widest probe any search starts with, scaled from `nprobe` or given by the request. |
-| `rerank_factor` | `32` | Candidates reranked against raw vectors, as a multiple of `top_k`. |
+| `rerank_factor` | `32` | Candidates reranked against raw vectors, as a multiple of `top_k`: per search, whatever its Shards. |
 | `rerank_cache_fraction` | `0.0625` (1/16) | A rerank (or MaxSim rescore) caches the frames it reads in the block cache only when its candidates' rows are at most this fraction of `memory.block_cache_bytes`. |
 | `training_sample_vectors` | `32768` | Vectors sampled from the Packs to train a Codebook. |
 | `kmeans_iterations` | `10` | Lloyd iterations of k-means when training a Codebook (fewer once assignments settle). |
@@ -325,7 +325,10 @@ The IVF/PQ index (ADR-0012), its Codebooks (ADR-0015) and how searches probe it 
   may widen past it. 512 is the `top_k` 1,000 width: at 10M, 512 took 14 ms for a `top_k` 10
   search and 162 ms p99 with 12 at once; 1,024 took 25 ms and 281 ms (thoth-ng-iji2).
 - `rerank_factor` must be > 0. PQ distances are coarse: at `nprobe` 128 on the real set at 10M,
-  16 recalled 0.970 and 32 recalled 0.983 (thoth-ng-1yy).
+  16 recalled 0.970 and 32 recalled 0.983 (thoth-ng-1yy). A search of several Shards keeps the
+  best `top_k x rerank_factor` of all its Shards' candidates and reranks only those, each in
+  its Shard: reranked per Shard, 4 Shards read 1.9 MB of frames per search at 10M against
+  153 KB on 1 (thoth-ng-s2ev.2).
 - `rerank_cache_fraction` must be finite and at least 0. The rows are estimated as the
   candidate count times a row's bytes. A larger rerank reads as an exact scan does, cached
   nowhere. At the default, a rerank of 1024-dim rows caches up to 6,144 candidates (`top_k` 192

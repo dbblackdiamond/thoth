@@ -455,7 +455,11 @@ INVARIANTS: "BM25, filters and search".
   k), score PQ codes with one ADC table per query (`Lut`), keep `k x rerank_factor`
   candidates, drop non-current revisions as they would enter a heap, then rerank against the
   raw vectors read from their Packs (ADR-0009: there is no raw-vector Projection). Probing and
-  reranking fan out over the rerank readers. A Segment without lists is scanned exactly.
+  reranking fan out over the rerank readers. A Segment without lists is scanned exactly. A
+  search of several Shards reranks once: each Shard returns its candidates unreranked
+  (`Searcher::search_clauses_unreranked`), the Coordinator keeps the best `k x rerank_factor`
+  of them all by code distance (one Codebook per Collection, ADR-0015) and each Shard reranks
+  its part through the same view (`Searcher::search_rerank`, thoth-ng-s2ev.2).
   Under a filter, at most `vector.exact_filter_max_docs` matches are compared exactly;
   otherwise the filter is pushed into probing, widening while short of k.
 - **Resident lists** (`ResidentLists`): a Segment's whole lists file, verified once and kept in
@@ -477,6 +481,8 @@ INVARIANTS: "Hybrid fusion".
   `search_clauses` on every Shard and fuses once in the Coordinator (`rank`), because RRF
   scores of different Shards do not compare (section 4.3). It runs the Shards' searches as one
   (`Engine::search_each`): one turn, the Shards on its thread and the free rerank readers.
+  With several Shards the vector clause's rerank is a phase of its own, once for the search
+  (`rerank_once`, section 3.10), before the merge.
 - A rescore (`Rescore::MaxSim`) runs after fusion over the fused window, per Shard through the
   same view (`Searcher::search_rescore`), the Shards again under one turn.
 
@@ -661,12 +667,16 @@ Coordinator::search
   |      take a search turn (cpu.max_searching_cores), one for every Shard
   |    per Shard, on this thread and the free rerank readers: shard_ops::search_clauses
   |      Shard::search_view()  = manifest Pin + PK snapshot + exclusions
-  |      Searcher::search_clauses(view, query, the search's TextBound)   (takes no turn)
+  |      Searcher::search_clauses(view, query, the search's TextBound)   (inside the turn: takes
+  |                                               none; several Shards: _unreranked)
   |        filter  -> per-Segment ordinal bitmaps
   |        text    -> MaxScore over impact tiers  -+ at once: this thread
   |        vector  -> probe lists, PQ ADC, rerank -+ and a rerank reader
-  |                   from Packs (rerank readers)
+  |                   from Packs (rerank readers; several Shards: not yet)
   |      -> ClauseLists {text: (DocKey, bm25), vector: (DocKey, dist), freshness}
+  | 1b. several Shards, vector clause: rerank_once, the Shards under one turn again
+  |      the best window x rerank_factor candidates of all Shards by PQ distance;
+  |      per Shard, its part: Searcher::search_rerank through its view
   |
   | 2. merge each clause across Shards by native score, cut at the window
   | 3. text only: bm25 list; with a vector clause: hybrid::rrf once

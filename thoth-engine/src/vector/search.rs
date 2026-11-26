@@ -32,6 +32,7 @@ use crate::log::cache::{allocated, HeapBytes, HoldKind, Lru};
 use crate::log::SearchView;
 use crate::manifest::{Manifest, SegmentInfo};
 use roaring::RoaringBitmap;
+use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -61,6 +62,10 @@ pub struct VectorHits {
     pub incomplete: bool,
     /// The filter matched few enough DocKeys that all of them were compared exactly.
     pub filter_exact: bool,
+    /// Searched without its rerank: the approximate candidates left to [`rerank_candidates`],
+    /// nearest first by code distance, ties by DocKey, `hits` holding only the exact ones (the
+    /// Segments compared exactly). Empty when the search reranked them itself.
+    pub candidates: Vec<(DocKey, f32)>,
     /// Lists probed per Segment with lists, after any widening (0 without lists); the most of
     /// any Codebook's when Segments' lists are of several.
     pub probed_lists: u32,
@@ -245,7 +250,9 @@ struct Plan {
 /// `filter` (one bitmap of ordinals per Segment of the view's manifest, in its order) if
 /// given. Hybrid callers pass the same view to every retrieval they fuse. `nprobe` overrides
 /// the probe width [`scaled_nprobe`] derives from `vector.nprobe` and `k`; both are bounded by
-/// `vector.max_nprobe` (thoth-ng-iji2).
+/// `vector.max_nprobe` (thoth-ng-iji2). Without `rerank`, the approximate candidates come back
+/// unreranked ([`VectorHits::candidates`]), for a caller reranking several Shards' best at once.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn search(
     d: &Arc<Definition>,
     view: &SearchView,
@@ -253,6 +260,7 @@ pub(super) fn search(
     k: usize,
     nprobe: Option<u32>,
     filter: Option<(&[RoaringBitmap], u32)>,
+    rerank: bool,
     work: &mut VectorWork,
 ) -> Result<VectorHits, VectorError> {
     let (filter, expansion) = match filter {
@@ -266,16 +274,7 @@ pub(super) fn search(
     }
     let _turn = view.turn();
     let metric = d.def.metric;
-    let q = (query.len() == d.def.dims as usize)
-        .then(|| metric.prepare(query))
-        .flatten()
-        .ok_or_else(|| {
-            VectorError::BadQuery(format!(
-                "a query is {} finite values (of non-zero length under cosine), not {}",
-                d.def.dims,
-                query.len()
-            ))
-        })?;
+    let q = prepared(d, query)?;
     let m = view.manifest();
     if filter.is_some_and(|f| f.len() != m.segments.len()) {
         return Err(VectorError::BadQuery(
@@ -290,6 +289,7 @@ pub(super) fn search(
         incomplete: false,
         filter_exact: false,
         probed_lists: 0,
+        candidates: Vec::new(),
     };
     if k == 0 {
         return Ok(out);
@@ -441,7 +441,8 @@ pub(super) fn search(
         let reranked = allocated(n * size_of::<DocKey>())
             + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
             + threads as u64 * 2 * allocated(dims * 4);
-        let _held = (d.caches.exclusions).hold(HoldKind::VectorProbe, probe.max(reranked));
+        let held = if rerank { probe.max(reranked) } else { probe };
+        let _held = (d.caches.exclusions).hold(HoldKind::VectorProbe, held);
         loop {
             // Each round probes only the lists it adds: the `(Segment, list)` pairs, nearest
             // first, a share per thread, each share taking the next pair none has taken and
@@ -494,11 +495,22 @@ pub(super) fn search(
         }
         out.probed_lists = plans.iter().map(|p| p.done as u32).max().unwrap_or(0);
         let approx = approx.heap.into_inner().unwrap_or_else(|p| p.into_inner());
-        work.rerank_candidates = approx.heap.len() as u64;
-        let read = crate::readers::pack_bytes();
-        rerank(d, view, approx, &q, metric, &mut exact)?;
-        work.rerank_bytes = crate::readers::pack_bytes() - read;
-        if exact.heap.len() < k && plans.iter().any(|p| (p.done as u32) < p.cb.nlist()) {
+        // Unreranked, a candidate counts as a hit: a rerank drops few (non-finite rows), and
+        // the caller's may keep any of them.
+        let found = if rerank {
+            work.rerank_candidates = approx.heap.len() as u64;
+            let read = crate::readers::pack_bytes();
+            let keys = approx.heap.into_iter().map(|h| h.1).collect();
+            rerank_into(d, view, keys, &q, metric, &mut exact)?;
+            work.rerank_bytes = crate::readers::pack_bytes() - read;
+            exact.heap.len()
+        } else {
+            out.candidates = (approx.heap.into_sorted_vec().into_iter())
+                .map(|Hit(dist, key)| (key, dist))
+                .collect();
+            exact.heap.len() + out.candidates.len()
+        };
+        if found < k && plans.iter().any(|p| (p.done as u32) < p.cb.nlist()) {
             out.incomplete = match filter {
                 None => true,
                 Some(f) => {
@@ -649,6 +661,53 @@ fn finish(mut out: VectorHits, exact: TopK, vis: Visibility<'_>) -> VectorHits {
     out
 }
 
+/// `query` prepared for `d`'s metric: `dims` finite values, not all zero under cosine.
+fn prepared<'q>(d: &Definition, query: &'q [f32]) -> Result<Cow<'q, [f32]>, VectorError> {
+    (query.len() == d.def.dims as usize)
+        .then(|| d.def.metric.prepare(query))
+        .flatten()
+        .ok_or_else(|| {
+            VectorError::BadQuery(format!(
+                "a query is {} finite values (of non-zero length under cosine), not {}",
+                d.def.dims,
+                query.len()
+            ))
+        })
+}
+
+/// The rerank a [`search`] without `rerank` left out: `candidates`, approximate ones such
+/// searches found through this `view` (each checked current there), reranked against their raw
+/// vectors, the nearest `k` of them, nearest first, ties by DocKey.
+pub(super) fn rerank_candidates(
+    d: &Arc<Definition>,
+    view: &SearchView,
+    query: &[f32],
+    k: usize,
+    candidates: Vec<DocKey>,
+    work: &mut VectorWork,
+) -> Result<Vec<(DocKey, f32)>, VectorError> {
+    if !view.is_of(&d.store) {
+        return Err(VectorError::BadQuery(
+            "the view is of another Shard than the index".into(),
+        ));
+    }
+    let _turn = view.turn();
+    let q = prepared(d, query)?;
+    // `memory.query_bytes` (P6), as `search` holds it for its own rerank.
+    let (threads, n) = (view.readers().threads() + 1, candidates.len());
+    let held = allocated(n * size_of::<DocKey>())
+        + allocated(n * size_of::<Result<Option<Hit>, crate::log::LogError>>())
+        + threads as u64 * 2 * allocated(d.def.dims as usize * 4);
+    let _held = (d.caches.exclusions).hold(HoldKind::VectorProbe, held);
+    let mut exact = TopK::new(k);
+    work.rerank_candidates = n as u64;
+    let read = crate::readers::pack_bytes();
+    rerank_into(d, view, candidates, &q, d.def.metric, &mut exact)?;
+    work.rerank_bytes = crate::readers::pack_bytes() - read;
+    let hits = exact.heap.into_sorted_vec().into_iter();
+    Ok(hits.map(|Hit(dist, key)| (key, dist)).collect())
+}
+
 /// Reranks approximate candidates against their raw vectors into `exact`, each read as its
 /// frame alone where its block is not cached, in put_seq order on this thread and the
 /// Engine's rerank readers together (`SearchView::read_rows`, as a rescore reads), so their
@@ -656,15 +715,14 @@ fn finish(mut out: VectorHits, exact: TopK, vis: Visibility<'_>) -> VectorHits {
 /// compacted away, so it is dead: it is dropped. The heap keeps the smallest by (distance,
 /// DocKey) whatever the order, so the answer is the same as a serial rerank's; any read's
 /// error fails the search.
-fn rerank(
+fn rerank_into(
     d: &Definition,
     view: &SearchView,
-    approx: TopK,
+    mut candidates: Vec<DocKey>,
     q: &[f32],
     metric: Metric,
     exact: &mut TopK,
 ) -> Result<(), VectorError> {
-    let mut candidates: Vec<DocKey> = approx.heap.into_iter().map(|h| h.1).collect();
     candidates.sort_unstable_by_key(|k| k.put_seq);
     let (def, q) = (d.def, q.to_vec());
     // One f16 row per Put.
