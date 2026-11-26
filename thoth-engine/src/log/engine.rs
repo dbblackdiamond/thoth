@@ -259,8 +259,9 @@ fn dropped_key(identity: ShardIdentity) -> Vec<u8> {
     .concat()
 }
 
-/// How often the process's free glibc heap is handed back to the kernel (INVARIANTS P6).
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// How often the process's free glibc heap is handed back to the kernel by default
+/// (INVARIANTS P6).
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), test))]
 const MALLOC_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Starts, once per process, a thread `thoth-trim` that calls `malloc_trim(0)` every
@@ -278,14 +279,22 @@ const MALLOC_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(10
 /// For A/B soaks (thoth-ng-m5g), `THOTH_M_MMAP_THRESHOLD` and `THOTH_M_TRIM_THRESHOLD`, read
 /// once here, override either pin in bytes; `0` skips that mallopt call. Setting either one
 /// still turns off both dynamic thresholds (glibc), so only both `0` is glibc's default.
+/// Likewise (thoth-ng-hgf0) `THOTH_MALLOC_TRIM_EVERY` overrides the interval (humantime, e.g.
+/// `30s`; `0` starts no thread, the pins still apply) and `THOTH_MALLOC_TRIM_ABOVE` (bytes or a
+/// binary unit, e.g. `8Gi`) skips each tick whose resident size is at or below it, counting it
+/// in `thoth_malloc_trim_skipped_total`. The effective settings are logged once at INFO.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn start_malloc_trimmer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        for (param, var, pinned) in [
+        let mut pins = [0; 2];
+        for ((param, var, pinned), pin) in [
             (libc::M_MMAP_THRESHOLD, "THOTH_M_MMAP_THRESHOLD", 1 << 20),
             (libc::M_TRIM_THRESHOLD, "THOTH_M_TRIM_THRESHOLD", 2 << 20),
-        ] {
+        ]
+        .into_iter()
+        .zip(&mut pins)
+        {
             let bytes = std::env::var(var).map_or(pinned, |v| {
                 v.parse()
                     .unwrap_or_else(|_| panic!("{var}={v}: not a byte count"))
@@ -294,16 +303,30 @@ fn start_malloc_trimmer() {
                 // SAFETY: mallopt only changes glibc's allocation policy; it is thread-safe.
                 unsafe { libc::mallopt(param, bytes) };
             }
+            *pin = bytes;
         }
+        let (every, above) = malloc_trim_settings(
+            std::env::var("THOTH_MALLOC_TRIM_EVERY").ok().as_deref(),
+            std::env::var("THOTH_MALLOC_TRIM_ABOVE").ok().as_deref(),
+        );
+        tracing::info!(
+            every = ?every,
+            above_bytes = ?above,
+            m_mmap_threshold = pins[0],
+            m_trim_threshold = pins[1],
+            "malloc trimmer"
+        );
+        let Some(every) = every else { return };
         std::thread::Builder::new()
             .name("thoth-trim".into())
-            .spawn(|| loop {
-                std::thread::sleep(MALLOC_TRIM_EVERY);
-                let (wall, cpu, resident) = (
-                    Instant::now(),
-                    crate::readers::thread_cpu_ns(),
-                    resident_bytes(),
-                );
+            .spawn(move || loop {
+                std::thread::sleep(every);
+                let resident = resident_bytes();
+                if above.is_some_and(|floor| resident <= floor as i64) {
+                    ::metrics::counter!(names::MALLOC_TRIM_SKIPPED).increment(1);
+                    continue;
+                }
+                let (wall, cpu) = (Instant::now(), crate::readers::thread_cpu_ns());
                 // SAFETY: malloc_trim only releases free pages of glibc's arenas.
                 unsafe { libc::malloc_trim(0) };
                 let took = wall.elapsed();
@@ -321,6 +344,24 @@ fn start_malloc_trimmer() {
             })
             .expect("spawn the malloc trimmer");
     });
+}
+
+/// The trimmer's interval (`None`: no trimmer) and resident floor in bytes, from the values of
+/// `THOTH_MALLOC_TRIM_EVERY` and `THOTH_MALLOC_TRIM_ABOVE`. Panics on a value that does not parse.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), test))]
+fn malloc_trim_settings(
+    every: Option<&str>,
+    above: Option<&str>,
+) -> (Option<std::time::Duration>, Option<u64>) {
+    let every = every.map_or(MALLOC_TRIM_EVERY, |v| {
+        humantime_serde::re::humantime::parse_duration(v)
+            .unwrap_or_else(|e| panic!("THOTH_MALLOC_TRIM_EVERY={v}: {e}"))
+    });
+    let above = above.map(|v| {
+        crate::config::byte_size::parse(v)
+            .unwrap_or_else(|e| panic!("THOTH_MALLOC_TRIM_ABOVE={v}: {e}"))
+    });
+    ((!every.is_zero()).then_some(every), above)
 }
 
 /// A `malloc_trim` this slow or slower is logged.
@@ -551,6 +592,47 @@ mod tests {
             }
         }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn malloc_trim_settings_default_to_every_10s_without_a_floor() {
+        assert_eq!(
+            malloc_trim_settings(None, None),
+            (Some(Duration::from_secs(10)), None)
+        );
+    }
+
+    #[test]
+    fn malloc_trim_settings_parse_an_interval_and_a_floor() {
+        assert_eq!(
+            malloc_trim_settings(Some("30s"), Some("8Gi")),
+            (Some(Duration::from_secs(30)), Some(8 << 30))
+        );
+        assert_eq!(
+            malloc_trim_settings(Some("1m 30s"), Some("123456")),
+            (Some(Duration::from_secs(90)), Some(123_456))
+        );
+    }
+
+    #[test]
+    fn a_zero_malloc_trim_interval_turns_the_trimmer_off() {
+        assert_eq!(malloc_trim_settings(Some("0"), None), (None, None));
+        assert_eq!(
+            malloc_trim_settings(Some("0s"), Some("1Gi")),
+            (None, Some(1 << 30))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "THOTH_MALLOC_TRIM_EVERY=soon")]
+    fn an_unparsable_malloc_trim_interval_panics() {
+        malloc_trim_settings(Some("soon"), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "THOTH_MALLOC_TRIM_ABOVE=8G")]
+    fn an_unparsable_malloc_trim_floor_panics() {
+        malloc_trim_settings(None, Some("8G"));
     }
 
     fn identity(shard_id: u32) -> ShardIdentity {
