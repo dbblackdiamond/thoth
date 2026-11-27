@@ -271,6 +271,13 @@ For replication (stage 2):
 
 Stage 1b carries most of the replication machinery; stage 2 adds the commit rule and automatic decisions on top. That is the reason moves come first.
 
+Stage 1b can itself be delivered in two steps, the first a subset of the second so nothing is thrown away:
+
+- **A move that refuses writes for the whole copy.** The source freezes the Shard's log (client appends and its own workers' records), the destination copies the files and the keyspaces, and the hand-over and retire follow: section 8 without its step 3. Searches and gets are answered by the source throughout. Writes to that one Shard are refused, retryably, for as long as the copy takes: minutes for a Shard of 10M documents, by its size over the network's rate. It needs engine changes 6 and 8 and the freeze of change 7, and none of the log shipping.
+- **Log shipping** (changes 4 and 5, the rest of 7) then shortens the refusal to the hand-over.
+
+Whether the first step is worth releasing on its own is the owner's call (section 15).
+
 ## 13. Operating a cluster
 
 - **Starting one.** The first Node starts as a cluster of one. Others are added by an operator call naming their cluster address; they join as learners of the Raft group, and an operator makes 3 or 5 of them voters.
@@ -293,6 +300,7 @@ The engine's method, extended to several Nodes:
 For the owner:
 
 - **Replicas and the smallest in-sync set** (stage 2). The default `replicas`, and whether a Shard down to one in-sync copy still accepts writes or refuses them until a second is back.
+- **A move that refuses writes during the copy** (section 12): an acceptable first deliverable of stage 1b, or only a step on the way to the online move.
 - **Joining.** An operator call per Node, as section 13 proposes, or Nodes that find the cluster from configured seed addresses and join by themselves.
 - **Voters.** Chosen by the operator, or picked and replaced by the cluster.
 - **Encryption between Nodes.** Plain HTTP/2 with a cluster key, leaving encryption to the network or a mesh as the API leaves TLS to a proxy, or TLS in the Server.
