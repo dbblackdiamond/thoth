@@ -12,6 +12,13 @@ const MIB: u64 = 1 << 20;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// An Engine whose trimmer trims every tick: by default it trims only above the engine budget,
+/// which these tests' resident never reaches (thoth-ng-hgf0). The first open reads the setting.
+fn open_trimming_engine(dir: &std::path::Path) -> Engine {
+    std::env::set_var("THOTH_MALLOC_TRIM_ABOVE", "0");
+    Engine::open(&dir.join("directories"), EngineConfig::default()).unwrap()
+}
+
 fn rss_anon() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let kb = status
@@ -30,7 +37,7 @@ fn rss_anon() -> u64 {
 fn memory_freed_below_a_live_chunk_returns_to_the_kernel_while_an_engine_is_open() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let _engine = Engine::open(&dir.path().join("directories"), EngineConfig::default()).unwrap();
+    let _engine = open_trimming_engine(dir.path());
     // 160 MiB of touched 64 KiB chunks (under glibc's mmap threshold, so on the heap), all freed
     // but the last, which keeps the arena's top from being trimmed.
     let last = {
@@ -69,7 +76,7 @@ fn falls(from: u64, by: u64) {
 fn a_thread_arenas_free_top_returns_to_the_kernel_after_a_big_buffer_while_an_engine_is_open() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let _engine = Engine::open(&dir.path().join("directories"), EngineConfig::default()).unwrap();
+    let _engine = open_trimming_engine(dir.path());
     let held = std::thread::spawn(|| {
         // Freeing a 16 MiB mapping would raise glibc's dynamic thresholds to 16 and 32 MiB...
         drop(std::hint::black_box(vec![1u8; 16 << 20]));
