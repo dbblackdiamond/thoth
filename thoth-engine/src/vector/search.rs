@@ -347,8 +347,10 @@ struct Probing<'a> {
     probed: Vec<Option<Probed>>,
     /// The filter's matches the probed lists held, per Segment.
     seen: Vec<RoaringBitmap>,
-    approx: Merged,
+    approx: Merged<'a>,
     cap: usize,
+    /// The most the heap holds: `cap`, or the Segments' Puts if fewer.
+    most: usize,
     /// Whether a round is due.
     more: bool,
     _held: QueryHeld<'a>,
@@ -576,6 +578,7 @@ impl<'a> Probe<'a> {
             probed,
             approx: Merged::new(cap),
             cap,
+            most: n,
             more: true,
             _held: (d.caches.exclusions).hold(HoldKind::VectorProbe, held),
         }))
@@ -775,28 +778,25 @@ pub(crate) fn probe(probes: &mut [Probe<'_>], readers: &crate::readers::Readers)
 /// Has the heaps of `probes` share one bound ([`Shared`]) if they are several, of one query
 /// keeping as many candidates: the searches of a query on a Collection's Shards.
 fn share_bound(probes: &mut [Probe<'_>]) {
-    let mut all: Vec<(&[f32], usize, &mut Probing<'_>)> = (probes.iter_mut())
-        .filter_map(|p| Some((&*p.q, p.k, p.lists.as_mut()?)))
+    let mut all: Vec<_> = (probes.iter_mut())
+        .filter_map(|p| Some((&*p.q, p.k, p.d, p.lists.as_mut()?)))
         .collect();
-    let Some((q, cap)) = all.first().map(|(q, _, p)| (*q, p.cap)) else {
+    let Some((q, cap)) = all.first().map(|(q, _, _, p)| (*q, p.cap)) else {
         return;
     };
     let bits = |q: &[f32]| q.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     if all.len() < 2
         || all
             .iter()
-            .any(|(r, _, p)| bits(r) != bits(q) || p.cap != cap)
+            .any(|(r, _, _, p)| bits(r) != bits(q) || p.cap != cap)
     {
         return;
     }
-    let shared = Shared::new(all.len());
-    for (slot, (_, k, p)) in all.iter_mut().enumerate() {
-        p.approx.share(
-            Arc::clone(&shared),
-            slot,
-            *k,
-            cap.div_ceil(shared.nth.len()),
-        );
+    let (shared, m) = (Shared::new(all.len()), cap.div_ceil(all.len()));
+    for (slot, (_, k, d, p)) in all.iter_mut().enumerate() {
+        // `memory.query_bytes` (P6), as the heap's own is held: its `m` nearest.
+        let held = (d.caches.exclusions).hold(HoldKind::VectorProbe, TopK::bytes(m.min(p.most)));
+        p.approx.share(Arc::clone(&shared), slot, *k, m, held);
     }
 }
 
@@ -1406,21 +1406,22 @@ struct Share {
 /// [`order_key`], `u32::MAX` until then), read without the lock (thoth-ng-kgbo). With a heap
 /// per share, each paid a DocKey read and a liveness check for each of its own `cap` nearest:
 /// shares × `cap` per search, most of them dropped at the merge.
-struct Merged {
+struct Merged<'a> {
     heap: Mutex<TopK>,
     bound: AtomicU32,
     /// Its part in the bound of the search's Shards' heaps, if it shares one ([`Merged::share`]).
-    sharing: Option<Sharing>,
+    sharing: Option<Sharing<'a>>,
     /// Whether the heap holds `k` live documents.
     joined: AtomicBool,
 }
 
 /// One heap's part in [`Shared`]: its slot, `k`, and its `m` nearest live documents.
-struct Sharing {
+struct Sharing<'a> {
     all: Arc<Shared>,
     slot: usize,
     k: usize,
     near: Mutex<TopK>,
+    _held: QueryHeld<'a>,
 }
 
 /// The bound the heaps of one search's Shards share (thoth-ng-w3bg). The caller reranks the
@@ -1445,7 +1446,7 @@ impl Shared {
     }
 }
 
-impl Merged {
+impl<'a> Merged<'a> {
     fn new(cap: usize) -> Self {
         Self {
             heap: Mutex::new(TopK::new(cap)),
@@ -1458,9 +1459,16 @@ impl Merged {
     /// Joins `all` in `slot`, keeping its `m` nearest. Its bound applies once this heap holds
     /// `k` live documents, so a Shard it cuts still finds `k`, and whether it is short of them
     /// (`incomplete`, a filtered probe's widening) is what it would be alone.
-    fn share(&mut self, all: Arc<Shared>, slot: usize, k: usize, m: usize) {
+    /// `held`: the near heap's charge, released with it.
+    fn share(&mut self, all: Arc<Shared>, slot: usize, k: usize, m: usize, held: QueryHeld<'a>) {
         let near = Mutex::new(TopK::new(m));
-        self.sharing = Some(Sharing { all, slot, k, near });
+        self.sharing = Some(Sharing {
+            all,
+            slot,
+            k,
+            near,
+            _held: held,
+        });
     }
 
     /// The bound a candidate is checked against: the heap's own, or the search's if lower.
@@ -1717,7 +1725,7 @@ fn next_pairs<'a, T: Copy>(pairs: &'a [T], next: &'a AtomicUsize) -> impl Iterat
 /// order, so the result is the same; only `excluded` counts fewer of the dead.
 fn offer_nearest(
     pending: &mut Vec<(f32, usize, u32)>,
-    merged: &Merged,
+    merged: &Merged<'_>,
     mut offer: impl FnMut(f32, usize, u32) -> Result<(), VectorError>,
 ) -> Result<(), VectorError> {
     pending.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -1988,6 +1996,7 @@ mod tests {
         // Each Shard's heap, its share's streams offered nearest first in batches, and offers.
         let run = |cap: usize, k: usize, shared: bool| {
             let all = Shared::new(streams.len());
+            let pool = Lru::new(u64::MAX, metrics::gauge!("test_query_bytes"));
             let offers = AtomicUsize::new(0);
             let heaps: Vec<Vec<Hit>> = std::thread::scope(|s| {
                 let handles: Vec<_> = (streams.iter().enumerate())
@@ -1995,7 +2004,8 @@ mod tests {
                         let mut merged = Merged::new(cap);
                         if shared {
                             let m = cap.div_ceil(streams.len());
-                            merged.share(Arc::clone(&all), shard, k, m);
+                            let held = pool.hold(HoldKind::VectorProbe, TopK::bytes(m));
+                            merged.share(Arc::clone(&all), shard, k, m, held);
                         }
                         let offers = &offers;
                         s.spawn(move || {
