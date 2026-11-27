@@ -67,6 +67,9 @@ pub struct ApiConfig {
     pub searchable_timeout: Duration,
     /// Least vector recall@10, judged when it is measured.
     pub min_recall_at_10: f64,
+    /// When a truth applies, the recall pass also runs at each of these `vector.nprobe` values
+    /// (1 to 512), after the default-width pass (thoth-ng-aywd.1). Empty: only that pass.
+    pub recall_nprobes: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -194,6 +197,7 @@ impl Default for ApiConfig {
             },
             searchable_timeout: Duration::from_secs(600),
             min_recall_at_10: 0.9,
+            recall_nprobes: Vec::new(),
         }
     }
 }
@@ -238,6 +242,11 @@ impl ApiConfig {
                 c.server.url.is_none() || !c.server.key_file.as_os_str().is_empty(),
                 "server.url needs server.key_file",
             ),
+            (
+                // The Server's default vector.max_nprobe: catch a typo before a long ingest.
+                c.recall_nprobes.iter().all(|n| (1..=512).contains(n)),
+                "recall_nprobes must each be 1 to 512",
+            ),
         ];
         match checks.iter().find(|(holds, _)| !holds) {
             Some((_, why)) => Err((*why).into()),
@@ -267,6 +276,10 @@ pub struct Report {
     pub recall_queries: usize,
     /// `ground truth file`, `exact` (computed over the ingested rows) or `none`.
     pub recall_truth: &'static str,
+    /// Recall@10 over the same queries at each of `recall_nprobes` (thoth-ng-aywd.1); omitted
+    /// when it is empty or no truth applies.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub recall_at_10_by_nprobe: BTreeMap<u32, f64>,
     /// Why the run failed; empty when it passed.
     pub failures: Vec<String>,
 }
@@ -390,7 +403,15 @@ impl Report {
             self.search.closed.line("search, closed loop"),
             self.search.open.line("search, open loop"),
         ];
-        lines.into_iter().chain(self.short_ingest()).collect()
+        let by_nprobe = self.recall_at_10_by_nprobe.iter().map(|(n, r)| {
+            format!(
+                "api: recall@10 {r:.4} at nprobe {n} over {} queries ({})",
+                self.recall_queries, self.recall_truth
+            )
+        });
+        (lines.into_iter().chain(by_nprobe))
+            .chain(self.short_ingest())
+            .collect()
     }
 
     /// A warning when the run passed with fewer documents than asked for.
@@ -634,6 +655,9 @@ pub(crate) struct TextClause {
 pub(crate) struct VectorClause<'a> {
     pub(crate) field: &'a str,
     pub(crate) values: Wire<'a>,
+    /// IVF lists each Shard probes; omitted, the Server's default width (thoth-ng-aywd.1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) nprobe: Option<u32>,
 }
 
 /// What the workload reads of a search's answer.
@@ -922,11 +946,12 @@ impl Bench {
         })
     }
 
-    /// The vector clause of query `x` modulo the queries.
+    /// The vector clause of query `x` modulo the queries, at the Server's default width.
     fn clause(&self, x: u64) -> VectorClause<'_> {
         VectorClause {
             field: "embedding",
             values: self.wire(self.set.query(x)),
+            nprobe: None,
         }
     }
 
@@ -1149,12 +1174,16 @@ impl Bench {
         Ok(Some((nearest, "exact")))
     }
 
-    /// The 10 documents the Server finds nearest to each of the first `queries` queries.
-    async fn nearest(&self, queries: usize) -> Option<Vec<Vec<u64>>> {
+    /// The 10 documents the Server finds nearest to each of the first `queries` queries,
+    /// probing `nprobe` lists (`None`: the Server's default).
+    async fn nearest(&self, queries: usize, nprobe: Option<u32>) -> Option<Vec<Vec<u64>>> {
         let mut nearest = Vec::with_capacity(queries);
         for q in 0..queries as u64 {
             let request = SearchRequest {
-                vector: Some(self.clause(q)),
+                vector: Some(VectorClause {
+                    nprobe,
+                    ..self.clause(q)
+                }),
                 top_k: 10,
                 return_fields: Some([]),
                 ..Default::default()
@@ -1229,10 +1258,19 @@ pub fn run(
     // The truth is a pass on every core: off the runtime.
     if !bench.http.failed() {
         if let Some((truth, from)) = bench.truth(report.docs)? {
-            if let Some(nearest) = client.block_on(bench.nearest(truth.len())) {
+            if let Some(nearest) = client.block_on(bench.nearest(truth.len(), None)) {
                 report.recall_at_10 = Some(recall(&nearest, &truth));
                 report.recall_queries = truth.len();
                 report.recall_truth = from;
+                // Recall against probe width (thoth-ng-aywd.1). A refused width fails the run.
+                for &n in &c.recall_nprobes {
+                    let Some(nearest) = client.block_on(bench.nearest(truth.len(), Some(n))) else {
+                        break;
+                    };
+                    report
+                        .recall_at_10_by_nprobe
+                        .insert(n, recall(&nearest, &truth));
+                }
             }
         }
     }
@@ -1308,6 +1346,54 @@ mod tests {
         assert!(report.summary()[0].contains("searchable: not measured"));
         report.searchable_seconds = Some(4.25);
         assert!(report.summary()[0].contains("searchable 4.2 s after ingest"));
+    }
+
+    #[test]
+    fn recall_nprobes_is_optional_validated_and_printed_one_line_each() {
+        // thoth-ng-aywd.1: absent or empty, the config, Report and summary are as before.
+        let c = ApiConfig::from_yaml("dataset_dir: /set").unwrap();
+        assert!(c.recall_nprobes.is_empty());
+        let c = ApiConfig::from_yaml("dataset_dir: /set\nrecall_nprobes: [32, 512]").unwrap();
+        assert_eq!(c.recall_nprobes, [32, 512]);
+        for bad in ["[0]", "[64, 513]", "[-1]"] {
+            let yaml = format!("dataset_dir: /set\nrecall_nprobes: {bad}");
+            assert!(ApiConfig::from_yaml(&yaml).is_err(), "{bad}");
+        }
+
+        let mut report = Report {
+            recall_at_10: Some(0.97),
+            recall_queries: 3903,
+            recall_truth: "ground truth file",
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert!(value.get("recall_at_10_by_nprobe").is_none());
+        assert_eq!(report.summary().len(), 5);
+        report.recall_at_10_by_nprobe = BTreeMap::from([(32, 0.9), (256, 0.98765)]);
+        let summary = report.summary();
+        assert_eq!(
+            summary[5..],
+            [
+                "api: recall@10 0.9000 at nprobe 32 over 3903 queries (ground truth file)",
+                "api: recall@10 0.9877 at nprobe 256 over 3903 queries (ground truth file)",
+            ]
+        );
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["recall_at_10_by_nprobe"]["256"], 0.98765);
+        assert_eq!(value["recall_at_10"], 0.97);
+
+        // The clause carries nprobe only when set.
+        let clause = |nprobe| VectorClause {
+            field: "embedding",
+            values: Wire::Array(&[]),
+            nprobe,
+        };
+        assert!(!String::from_utf8(json(&clause(None)).to_vec())
+            .unwrap()
+            .contains("nprobe"));
+        assert!(String::from_utf8(json(&clause(Some(64))).to_vec())
+            .unwrap()
+            .contains(r#""nprobe":64"#));
     }
 
     #[test]

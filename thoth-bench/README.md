@@ -416,7 +416,9 @@ After the search loops, vector recall@10: with a multiple of 1M documents stored
 10M, ...) and the directory's `gt-ip-k10-<N>M.ibin`, against it (`examples/vector_truth.rs`),
 every query of it; with at most 100,000, against the exact neighbours of the first 100 queries among the rows stored, one
 pass over them; otherwise it is not measured. The truth is over the files' 32-bit rows, the
-Server searches the 16-bit values it stores.
+Server searches the 16-bit values it stores. With `recall_nprobes` (e.g. `[32, 64, 128]`,
+each 1 to 512) the recall runs again at each `vector.nprobe`, into `recall_at_10_by_nprobe`;
+`recall_at_10` stays the default width, the one judged (thoth-ng-aywd.1).
 
 The report, per phase and loop: requests answered 200, documents, seconds, throughput, latency
 p50, p90, p99, p999 and max over the requests answered 200 (building the request and reading
@@ -447,6 +449,7 @@ search:
   open: { rate: 50, duration: 1m, max_in_flight: 64 }
 searchable_timeout: 10m
 min_recall_at_10: 0.9
+recall_nprobes: []   # e.g. [32, 64, 128, 256, 512]: recall@10 also at each vector.nprobe
 server:              # without `url`, a Server started in-process
   url: null          # http://host:port of a Server's API listener
   key_file: ""       # a management key of that Server on its first line; required with `url`

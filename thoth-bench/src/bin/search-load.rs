@@ -10,7 +10,8 @@ use thoth_bench::search_load::{self, Mode, Params};
 
 const USAGE: &str = "usage: search-load --url <http://host:port> --key-file <file> --set <dir> \
 --mode bm25|vector|hybrid --users <N> --duration <e.g. 60s> [--cycle 1s, 0s: no pause] \
-[--warmup 0s] [--tenant default] [--collection bench] [--top-k 10] [--seed 42] [--json <out.json>]
+[--warmup 0s] [--tenant default] [--collection bench] [--top-k 10] [--nprobe <1..max_nprobe>] \
+[--seed 42] [--json <out.json>]
        search-load --help";
 
 /// The parameters and `--json`'s file; `None` for `--help`.
@@ -20,7 +21,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
     let (mut url, mut key_file, mut set, mut mode, mut users, mut duration) =
         (None, None, None, None, None, None);
     let (mut tenant, mut collection) = ("default".to_owned(), "bench".to_owned());
-    let (mut top_k, mut seed, mut json) = (10, 42, None);
+    let (mut top_k, mut seed, mut json, mut nprobe) = (10, 42, None, None);
     let (mut cycle, mut warmup) = (Duration::from_secs(1), Duration::ZERO);
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
@@ -45,6 +46,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
             "--warmup" => warmup = time(&value)?,
             "--top-k" => top_k = number(&value)? as usize,
             "--seed" => seed = number(&value)?,
+            // The Server refuses one above its own vector.max_nprobe, at the first search.
+            "--nprobe" => {
+                let n = value.parse::<u32>();
+                nprobe = Some(n.map_err(|_| format!("{flag}: not a number: {value}"))?);
+            }
             "--json" => json = Some(value),
             _ => return Err(format!("unknown argument {flag}")),
         }
@@ -62,13 +68,18 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
         cycle,
         warmup,
         top_k,
+        nprobe,
         seed,
     };
     if !params.url.starts_with("http://") {
         return Err("--url must be http://host:port".into());
     }
-    if params.users == 0 || params.top_k == 0 || params.duration == Duration::ZERO {
-        return Err("--users, --top-k and --duration must be above 0".into());
+    if params.users == 0
+        || params.top_k == 0
+        || params.duration == Duration::ZERO
+        || params.nprobe == Some(0)
+    {
+        return Err("--users, --top-k, --nprobe and --duration must be above 0".into());
     }
     Ok(Some((params, json)))
 }
@@ -101,4 +112,40 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(extra: &[&str]) -> Result<Parsed, String> {
+        let base = [
+            "--url",
+            "http://h:1",
+            "--key-file",
+            "k",
+            "--set",
+            "s",
+            "--mode",
+            "vector",
+            "--users",
+            "2",
+            "--duration",
+            "1s",
+        ];
+        parse(base.iter().chain(extra).map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn nprobe_is_optional_and_above_0() {
+        // thoth-ng-aywd.1: absent, requests carry no nprobe (the Server's default width).
+        let (p, _) = parsed(&[]).unwrap().unwrap();
+        assert_eq!(p.nprobe, None);
+        let (p, _) = parsed(&["--nprobe", "64"]).unwrap().unwrap();
+        assert_eq!(p.nprobe, Some(64));
+        for bad in ["0", "x", "-1", "4294967296"] {
+            assert!(parsed(&["--nprobe", bad]).is_err(), "{bad}");
+        }
+        assert!(parsed(&["--nprobe"]).is_err());
+    }
 }
