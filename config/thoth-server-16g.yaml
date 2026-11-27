@@ -21,6 +21,11 @@ engine:
     delete_worker_bytes: 32Mi
     query_bytes: 1Gi
     compaction_bytes: 80Mi
+  cpu:
+    cores: 0                            # what the caps default from; 0 = the machine's
+    max_indexing_cores: 4               # threads all Shards build indexes on together; 0 = 50% of cores
+    max_searching_cores: 12              # searches run at once; 0 = 30% of cores
+    rerank_readers: 0                   # threads searches share reads and scoring with; 0 = 70% of cores
 server:
   data_dir: /var/lib/thoth/data
   # All interfaces inside the container: a container's own loopback is unreachable from the
