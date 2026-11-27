@@ -1,6 +1,6 @@
 # Thoth clustering: design
 
-Status: **draft 0.3**, 2026-11-26. Epic `thoth-ng-yyyx`. Nothing here is built.
+Status: **draft 0.4**, 2026-11-26. Epic `thoth-ng-yyyx`. Nothing here is built.
 
 **Vocabulary pending.** Section 2 and `GLOSSARY.md` hold the words agreed so far. Sections 3 to 16 still use draft 0.1's words for a Shard's Replicas: read "leader" as Master Replica, "follower" as Slave Replica, "learner" as a Replica catching up, and "Raft leader" as the Leader. They are rewritten in one pass once the number called "term" there has its name (section 15).
 
@@ -57,8 +57,8 @@ Not in scope, named so nobody assumes them:
 | 2026-11-26 | Between Nodes: plain HTTP/2 on the cluster listener, one cluster key read from a file, encryption left to the network. The listener binds to loopback by default. TLS in the Server is later work. |
 | 2026-11-26 | The Raft library is `openraft`, pinned exactly (ADR-0016). The owner has run it on another project. The first clustering task shows that a seeded simulation over `FaultFs`, a stepped clock and the in-memory transport replays identically. |
 | 2026-11-26 | A Move copies the Shard's `pk`, `ops` and `vis` keyspaces by scanning a fjall snapshot on the source and bulk-loading on the destination (`Database::snapshot`, `Keyspace::start_ingestion`). It never relies on rebuilding them from the copied Packs; rebuild stays local crash recovery. |
-| 2026-11-26 | The Replica that accepts a Shard's writes is its **Master Replica**; every other Replica of the Shard is a **Slave Replica**. The words collide with neither the Leader, which is a Node, nor the Primary key. |
-| 2026-11-26 | A Node joins a cluster by an operator's API call, and voters are added and removed by API calls, as nodes are added to a Kubernetes cluster. No joining from configuration. The shape of the calls is open (section 15). |
+| 2026-11-26 | The Replica that accepts a Shard's writes is its **Master Replica**; every other Replica of the Shard is a **Slave Replica**. The words collide with neither the Leader, which is a Node, nor the Primary key. **Reopened the same day**: Thoth is to be published, and most projects have dropped this pair. The names are open again (section 15). |
+| 2026-11-26 | A Node joins a cluster by an operator's API call, and voters are added and removed by API calls, as nodes are added to a Kubernetes cluster. No joining from configuration. |
 | 2026-11-26 | A Schema definition becomes active for a Collection once every in-sync Replica of every Shard has it. A Replica enters an In-sync set only once it can serve every active definition. So no change of Master Replica and no choice of Replica turns a search into `index_not_ready`. |
 | 2026-11-26 | The bar for a search across Nodes, measured at the end of stage 1a's first search slice: on the droplet setup at 10M MS MARCO, a 4-Shard Collection spread over 4 Nodes has a search p99 no worse than the same Collection on one Node, and more searches per second, at unchanged recall. If not, the search rounds are redesigned before anything is built on them. |
 | 2026-11-26 | The ceiling of 32 Shards per Collection stays until that benchmark exists, and is restated from it. |
@@ -68,6 +68,11 @@ Not in scope, named so nobody assumes them:
 | 2026-11-26 | Cluster operations on the admin listener require a management key. The read-only calls (metrics, stats, probes, listing Nodes and Placement) keep taking none. |
 | 2026-11-26 | Nodes of two adjacent releases run together, from the first clustered release, so a cluster is upgraded one Node at a time. Every message between Nodes and every Catalog change tolerates fields it does not know; a test runs two versions together. Skipping a release is not supported. |
 | 2026-11-26 | Recorded as ADRs: replication by an In-sync set kept in the Catalog (ADR-0017); each Replica builds its own Segments (ADR-0018). |
+| 2026-11-26 | The join call is made on the Node being added, on its admin listener, with a management key. Its body names the cluster address of any Node of the cluster; that Node passes the request to the Leader. It is accepted only if the joining Node holds no Collection: the Node drops its own empty Catalog and takes the cluster's. It joins holding no Replicas, and both sides must hold the same cluster key. Every Server starts as a cluster of one, so the first Node is the one the others join and every Node has the same configuration. In Kubernetes a person, a Job or a documented `postStart` hook makes the call. |
+| 2026-11-26 | Without a Leader (the voters have no majority) a Shard whose Replicas are untouched keeps serving searches, gets and writes. Only what needs a Catalog change stops: creating a Collection, a Move, replacing a failed Replica. So the lease that keeps gets exact is held between the Replica that accepts writes and its own In-sync set, and is not granted by the Leader. |
+| 2026-11-26 | When voters are lost for good and no majority can return, a recovery call on one surviving Node makes it the only voter. It states its price (a Catalog change the lost voters accepted and this Node never received is gone) and reports the Catalog version the Node holds; the operator picks the survivor with the highest. Built in stage 1a. |
+| 2026-11-26 | Removing a Node is refused while any Placement names it. A live Node has its Replicas moved off first; a dead Node has them replaced on other Nodes first, which needs stage 2. In stages 1a and 1b a Node lost for good takes its Shards' documents with it: the ways out are recovering the disk or dropping the Collections. No call recreates a Shard empty. |
+| 2026-11-26 | At creation the Leader places each Replica on the Node holding the fewest Replicas, never two Replicas of one Shard on one Node, and refuses a create that asks for more `replicas` than there are Nodes. No awareness of racks or zones; an operator corrects a Placement with Moves. |
 
 ## 3. What the cluster starts from
 
@@ -329,12 +334,8 @@ The engine's method, extended to several Nodes:
 
 For the owner:
 
-- **The name of the number** that rises each time a Shard's Master Replica changes ("term" in sections 3 to 16).
-- **The join call**: on which Node it is made, what it names, and what the joining Node must be.
-- **The voter calls**, and what the cluster reports about its voters.
-- **Without a Leader.** Whether Shards whose Replicas are untouched keep serving reads and writes while the voters have no majority, and so who grants the lease.
-- **Voters lost for good**, and removing a Node that still holds Replicas.
-- **Placement at creation.**
+- **Names** for the Replica that accepts a Shard's writes, for the others, and for the number that rises when that role changes hands. Thoth is to be published, so not "master" and "slave"; not "leader", which is a Node.
+- **Whether every Node votes**, or the voters are a few Nodes an operator names.
 
 To research or measure:
 
