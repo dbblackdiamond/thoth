@@ -231,7 +231,7 @@ _Avoid_: Host, machine, member, peer
 
 **Leader**:
 The Node that currently leads the cluster: Catalog changes pass through it, and it decides the changes a failed Node calls for. Never said of a Replica.
-_Avoid_: Controller, master, coordinator (that is a request's)
+_Avoid_: Controller, coordinator (that is a request's), master (that is a Replica's)
 
 **Voter**:
 A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say.
@@ -240,6 +240,14 @@ _Avoid_: Learner, observer
 **Placement**:
 Which Nodes hold a Shard's Replicas, as the Catalog records it.
 _Avoid_: Assignment, allocation, placement map
+
+**Master Replica**:
+The one Replica of a Shard that accepts its writes and answers gets of its Primary keys. Named by the Catalog; only a Catalog change makes another Replica the Master.
+_Avoid_: Leader (that is a Node), primary (that is a key), writer, owner, master (alone, when a Node could be meant)
+
+**Slave Replica**:
+Every Replica of a Shard that is not its Master Replica. It copies the Master Replica's Canonical log, and is in the In-sync set or Catching up.
+_Avoid_: Follower, secondary, backup, standby (it serves searches)
 
 **In-sync set**:
 The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it.

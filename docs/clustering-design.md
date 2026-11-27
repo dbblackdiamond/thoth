@@ -1,8 +1,8 @@
 # Thoth clustering: design
 
-Status: **draft 0.2**, 2026-11-26. Epic `thoth-ng-yyyx`. Nothing here is built.
+Status: **draft 0.3**, 2026-11-26. Epic `thoth-ng-yyyx`. Nothing here is built.
 
-**Vocabulary pending.** Section 2 and `GLOSSARY.md` hold the words agreed so far. Sections 3 to 16 still use draft 0.1's "leader", "follower", "term" and "learner" for a Shard's Replicas; they are rewritten once the names for those are agreed ("Leader" now means the Node that leads the cluster, and nothing of a Shard).
+**Vocabulary pending.** Section 2 and `GLOSSARY.md` hold the words agreed so far. Sections 3 to 16 still use draft 0.1's words for a Shard's Replicas: read "leader" as Master Replica, "follower" as Slave Replica, "learner" as a Replica catching up, and "Raft leader" as the Leader. They are rewritten in one pass once the number called "term" there has its name (section 15).
 
 Clustering lets several Servers serve one set of Collections: a Collection's Shards spread over machines, a Shard can move between them, and, in a second stage, a Shard has replicas so that losing a machine loses neither data nor service. This document uses the vocabulary of `GLOSSARY.md`; section 16 lists the terms it proposes to add. It builds on `docs/api-layer-design.md` section 15, which lists what the Server already does so that a cluster can be added, and on the "Multi-tenancy and clustering" and "Crash recovery and replication boundaries" sections of the storage design.
 
@@ -41,7 +41,7 @@ Not in scope, named so nobody assumes them:
 | 2026-11-26 | Nodes speak HTTP/2 with CBOR bodies to each other, on `axum` and `ciborium`, both already in the workspace. Messages evolve by defaulted fields, as the manifest does. Not gRPC. |
 | 2026-11-26 | With replicas, any in-sync replica may serve a search; a get of a Primary key is always answered by the Shard's leader and stays exact. |
 | 2026-11-26 | A Shard is logical: a hash range and one history of Seqs. A **Replica** is one Node's copy, with its own Manifest, Packs and Segments. The engine's `Shard` type keeps its name; an open `Shard` is one Replica. |
-| 2026-11-26 | **Leader** means the Node that leads the cluster, the standard sense, and is never said of a Shard or a Replica. The Replica that accepts a Shard's writes, the others, and the number that orders them get other names (open, section 15). |
+| 2026-11-26 | **Leader** means the Node that leads the cluster, the standard sense, and is never said of a Shard or a Replica. The Replica that accepts a Shard's writes, the others, and the number that orders them get other names (below). |
 | 2026-11-26 | No "learner". A Node is a **voter** or a non-voter. A Replica is in the In-sync set or **catching up**. |
 | 2026-11-26 | One Catalog with one version: the Nodes, the Collections and each Shard's Placement and In-sync set. No separate placement map. |
 | 2026-11-26 | One mode. A Server given no cluster to join is a cluster of one Node with one voter. A v1 data directory is converted at its first start from its newest catalog file, one way. |
@@ -57,6 +57,17 @@ Not in scope, named so nobody assumes them:
 | 2026-11-26 | Between Nodes: plain HTTP/2 on the cluster listener, one cluster key read from a file, encryption left to the network. The listener binds to loopback by default. TLS in the Server is later work. |
 | 2026-11-26 | The Raft library is `openraft`, pinned exactly (ADR-0016). The owner has run it on another project. The first clustering task shows that a seeded simulation over `FaultFs`, a stepped clock and the in-memory transport replays identically. |
 | 2026-11-26 | A Move copies the Shard's `pk`, `ops` and `vis` keyspaces by scanning a fjall snapshot on the source and bulk-loading on the destination (`Database::snapshot`, `Keyspace::start_ingestion`). It never relies on rebuilding them from the copied Packs; rebuild stays local crash recovery. |
+| 2026-11-26 | The Replica that accepts a Shard's writes is its **Master Replica**; every other Replica of the Shard is a **Slave Replica**. The words collide with neither the Leader, which is a Node, nor the Primary key. |
+| 2026-11-26 | A Node joins a cluster by an operator's API call, and voters are added and removed by API calls, as nodes are added to a Kubernetes cluster. No joining from configuration. The shape of the calls is open (section 15). |
+| 2026-11-26 | A Schema definition becomes active for a Collection once every in-sync Replica of every Shard has it. A Replica enters an In-sync set only once it can serve every active definition. So no change of Master Replica and no choice of Replica turns a search into `index_not_ready`. |
+| 2026-11-26 | The bar for a search across Nodes, measured at the end of stage 1a's first search slice: on the droplet setup at 10M MS MARCO, a 4-Shard Collection spread over 4 Nodes has a search p99 no worse than the same Collection on one Node, and more searches per second, at unchanged recall. If not, the search rounds are redesigned before anything is built on them. |
+| 2026-11-26 | The ceiling of 32 Shards per Collection stays until that benchmark exists, and is restated from it. |
+| 2026-11-26 | While a Shard has no Master Replica (a Move's hand-over, a failed Master Replica), the Coordinator holds its writes and gets for the ingest wait, then answers 503 with `Retry-After`. Searches go on, on any in-sync Replica. A retried write is deduplicated by its Op id. |
+| 2026-11-26 | Starting targets, both settings, tuned by measurement before stage 2 is done: a failed Slave Replica stalls its Shards' writes for about 5 seconds; a failed Master Replica stalls its Shards' writes and gets for about 15 seconds. |
+| 2026-11-26 | Making a Replica that is not in sync the Master Replica is an explicit operator call, never automatic and never a setting. It names the Shard and the Replica, and its answer reports the last Seq that Replica holds. |
+| 2026-11-26 | Cluster operations on the admin listener require a management key. The read-only calls (metrics, stats, probes, listing Nodes and Placement) keep taking none. |
+| 2026-11-26 | Nodes of two adjacent releases run together, from the first clustered release, so a cluster is upgraded one Node at a time. Every message between Nodes and every Catalog change tolerates fields it does not know; a test runs two versions together. Skipping a release is not supported. |
+| 2026-11-26 | Recorded as ADRs: replication by an In-sync set kept in the Catalog (ADR-0017); each Replica builds its own Segments (ADR-0018). |
 
 ## 3. What the cluster starts from
 
@@ -318,10 +329,12 @@ The engine's method, extended to several Nodes:
 
 For the owner:
 
-- **Names** for the Replica that accepts a Shard's writes, for the others, and for the number that orders them.
-- **Joining.** An operator call per Node, as section 13 proposes, or Nodes that find the cluster from configured seed addresses and join by themselves.
-- **Voters.** Chosen by the operator, or picked and replaced by the cluster.
-- **Shards per Collection.** The ceiling of 32 was set by what one machine pays. With Shards on several Nodes it should be raised or restated per Node, from a benchmark.
+- **The name of the number** that rises each time a Shard's Master Replica changes ("term" in sections 3 to 16).
+- **The join call**: on which Node it is made, what it names, and what the joining Node must be.
+- **The voter calls**, and what the cluster reports about its voters.
+- **Without a Leader.** Whether Shards whose Replicas are untouched keep serving reads and writes while the voters have no majority, and so who grants the lease.
+- **Voters lost for good**, and removing a Node that still holds Replicas.
+- **Placement at creation.**
 
 To research or measure:
 
