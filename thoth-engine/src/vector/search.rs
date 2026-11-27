@@ -239,7 +239,7 @@ impl<'a> Visibility<'a> {
 struct Plan {
     cb: Arc<Codebook>,
     /// The query, ready to score the Codebook's codes.
-    query: PreparedQuery,
+    query: Arc<PreparedQuery>,
     order: Vec<u32>,
     nprobe: u32,
     widest: u32,
@@ -264,12 +264,62 @@ pub(super) fn search(
     work: &mut VectorWork,
 ) -> Result<VectorHits, VectorError> {
     let _turn = view.turn();
-    let mut probes = [Probe::new(d, view, query, k, nprobe, filter, rerank)?];
+    let shared = Prepared::default();
+    let mut probes = [Probe::new(
+        d, view, query, k, nprobe, filter, rerank, &shared,
+    )?];
     probe(&mut probes, view.readers());
     let [p] = probes;
     let (hits, done) = p.finish()?;
     *work = done;
     Ok(hits)
+}
+
+/// What the Probes of one search share per Codebook, built by the first that needs them: the
+/// query's nearest lists and its prepared query. Every Shard of a Collection probes the same
+/// Codebook (ADR-0015), so each Shard's Probe built the same ones; the nearest lists compare
+/// every centroid, 2,048 x 1,024 dims at 10M, once per Shard per search (thoth-ng-my6s).
+#[derive(Default)]
+pub(crate) struct Prepared(Mutex<Vec<PreparedFor>>);
+
+struct PreparedFor {
+    /// The Codebook's version and CRC, which names its content.
+    codebook: (u64, u32),
+    /// The prepared query, bit for bit.
+    q: Vec<u32>,
+    order: Vec<u32>,
+    query: Arc<PreparedQuery>,
+}
+
+impl Prepared {
+    /// `cb.nearest_lists(q, n)` and `cb.prepare(q)`, the first computed again only when a Probe
+    /// wants more lists than any before it: the nearest lists are ordered by (distance, list),
+    /// so fewer of them are a prefix of more. Under the lock, so the Shards' Probes wait for the
+    /// first to build them rather than each building the same.
+    fn get(&self, cb: &Codebook, q: &[f32], n: usize) -> (Vec<u32>, Arc<PreparedQuery>) {
+        let n = n.clamp(1, cb.nlist() as usize);
+        let (codebook, bits) = ((cb.version(), cb.crc()), q.iter().map(|x| x.to_bits()));
+        let mut all = super::lock(&self.0);
+        let at = match (all.iter())
+            .position(|s| s.codebook == codebook && s.q.iter().copied().eq(bits.clone()))
+        {
+            Some(at) => at,
+            None => {
+                all.push(PreparedFor {
+                    codebook,
+                    q: bits.collect(),
+                    order: Vec::new(),
+                    query: Arc::new(cb.prepare(q)),
+                });
+                all.len() - 1
+            }
+        };
+        let s = &mut all[at];
+        if s.order.len() < n {
+            s.order = cb.nearest_lists(q, n);
+        }
+        (s.order[..n].to_vec(), Arc::clone(&s.query))
+    }
 }
 
 /// One [`search`] past its setup ([`Probe::new`]), its lists left to [`probe`], with other
@@ -306,7 +356,9 @@ struct Probing<'a> {
 
 impl<'a> Probe<'a> {
     /// Checks the query, compares exactly what has no lists (or a filter's few matches), and
-    /// opens the lists to probe. Under the caller's turn.
+    /// opens the lists to probe, its nearest lists and prepared query from `shared` (the same
+    /// for every Shard's Probe of one search). Under the caller's turn.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         d: &'a Arc<Definition>,
         view: &'a SearchView,
@@ -315,6 +367,7 @@ impl<'a> Probe<'a> {
         nprobe: Option<u32>,
         filter: Option<(&'a [RoaringBitmap], u32)>,
         rerank: bool,
+        shared: &Prepared,
     ) -> Result<Self, VectorError> {
         let (filter, expansion) = match filter {
             Some((f, e)) => (Some(f), e.max(1)),
@@ -356,7 +409,7 @@ impl<'a> Probe<'a> {
             work: VectorWork::default(),
         };
         if k > 0 {
-            p.lists = p.setup(nprobe, expansion)?;
+            p.lists = p.setup(nprobe, expansion, shared)?;
         }
         Ok(p)
     }
@@ -365,6 +418,7 @@ impl<'a> Probe<'a> {
         &mut self,
         nprobe: Option<u32>,
         expansion: u32,
+        shared: &Prepared,
     ) -> Result<Option<Probing<'a>>, VectorError> {
         let (d, view, k, filter, rerank) = (self.d, self.view, self.k, self.filter, self.rerank);
         let (m, q) = (view.manifest(), &*self.q);
@@ -409,9 +463,10 @@ impl<'a> Probe<'a> {
                     let cb = d.codebook_for(info)?;
                     let nprobe = base.min(cb.nlist());
                     let widest = nprobe.saturating_mul(expansion).min(cb.nlist());
+                    let (order, query) = shared.get(&cb, q, widest as usize);
                     plans.push(Plan {
-                        order: cb.nearest_lists(q, widest as usize),
-                        query: cb.prepare(q),
+                        order,
+                        query,
                         cb,
                         nprobe,
                         widest,
@@ -488,7 +543,7 @@ impl<'a> Probe<'a> {
                 p.nprobe = start.min(p.cb.nlist());
                 if p.nprobe > p.widest {
                     p.widest = p.nprobe;
-                    p.order = p.cb.nearest_lists(q, p.widest as usize);
+                    p.order = shared.get(&p.cb, q, p.widest as usize).0;
                 }
             }
         }
@@ -1622,6 +1677,62 @@ mod tests {
             origin_shard_id: 1,
             put_seq,
         }
+    }
+
+    /// A search's Probes get the nearest lists and prepared query each would have built,
+    /// whatever widths they ask for in whatever order, one set per Codebook and query.
+    #[test]
+    fn shared_lists_and_prepared_query_are_what_each_probe_builds() {
+        let (dims, nlist, mut x) = (8usize, 64usize, 7u64);
+        let mut next = move || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let header = FileHeader {
+            tenant_id: 1,
+            collection_id: 2,
+            origin_shard_id: 0,
+            pack_id: 0,
+            first_seq: 0,
+            block_codec: 0,
+        };
+        let mut cb = |version| {
+            let centroids: Vec<f32> = (0..nlist * dims).map(|_| next()).collect();
+            let pq = thoth_format::Pq::new(dims, 4, (0..16 * dims).map(|_| next()).collect());
+            Codebook::new_pq(header, 9, version, dims as u32, centroids, pq.unwrap())
+                .unwrap()
+                .with_metric(Metric::InnerProduct)
+        };
+        let (a, b) = (cb(1), cb(2));
+        let (q, r): (Vec<f32>, Vec<f32>) = ((0..dims).map(|x| x as f32).collect(), vec![1.0; dims]);
+        let shared = Prepared::default();
+        let codes: Vec<[u8; 2]> = (0..=255u8).map(|c| [c, c.rotate_left(3)]).collect();
+        for (cb, q, n) in [
+            (&a, &q, 8),
+            (&a, &q, 3),
+            (&b, &q, 5),
+            (&a, &q, 40),
+            (&a, &r, 2),
+            (&a, &q, 0),
+            (&a, &q, 99),
+        ] {
+            let (order, query) = shared.get(cb, q, n);
+            assert_eq!(order, cb.nearest_lists(q, n), "{} {n}", cb.version());
+            let fresh = cb.prepare(q);
+            for c in &codes {
+                assert_eq!(
+                    cb.prepared_distance(&query, c),
+                    cb.prepared_distance(&fresh, c)
+                );
+            }
+        }
+        assert_eq!(
+            super::super::lock(&shared.0).len(),
+            3,
+            "a and b of q, a of r"
+        );
     }
 
     #[test]
