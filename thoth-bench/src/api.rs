@@ -7,7 +7,7 @@
 //! in-process on its own runtime, for smoke runs and the test, or the one at `server.url`.
 use crate::dataset::{splitmix, Dataset};
 use crate::soak::{exact_nearest_by, recall, RealConfig, RealSet, RECALL_QUERIES};
-use crate::vectors::read_ibin;
+use crate::vectors::{read_ibin, truth_file};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request};
@@ -1143,12 +1143,23 @@ impl Bench {
     }
 
     /// Each recall query's 10 nearest documents of rows `0..docs` by inner product, and where
-    /// they come from: the set's ground-truth file for that many rows, else one exact pass
-    /// over the rows while they are few enough. `None` otherwise.
+    /// they come from: one exact pass over the rows while they are few enough, else the set's
+    /// ground-truth file for exactly that many rows (`truth_file`: any count, so the full
+    /// 9,966,682-passage set is judged too, thoth-ng-aywd.2). `None` otherwise.
     fn truth(&self, docs: u64) -> Result<Option<Truth>, String> {
-        let file = format!("gt-ip-k10-{}M.ibin", docs / 1_000_000);
-        let file = self.c.dataset_dir.join(file);
-        if docs > 0 && docs.is_multiple_of(1_000_000) && file.exists() {
+        if docs == 0 {
+            return Ok(None);
+        }
+        if docs <= EXACT_TRUTH_MAX_DOCS {
+            let queries: Vec<Vec<f32>> = (0..RECALL_QUERIES as u64)
+                .map(|q| self.set.query(q).to_vec())
+                .collect();
+            let row = |doc: u64| Some(self.set.vector(doc).to_vec());
+            let nearest = exact_nearest_by(Metric::InnerProduct, &queries, docs, 10, row);
+            return Ok(Some((nearest, "exact")));
+        }
+        let file = self.c.dataset_dir.join(truth_file(docs));
+        if file.exists() {
             let rows = read_ibin(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             let queries = self.set.vectors.queries.rows();
             if rows.len() > queries || rows.iter().any(|row| row.len() < 10) {
@@ -1163,15 +1174,7 @@ impl Bench {
                 "ground truth file",
             )));
         }
-        if docs == 0 || docs > EXACT_TRUTH_MAX_DOCS {
-            return Ok(None);
-        }
-        let queries: Vec<Vec<f32>> = (0..RECALL_QUERIES as u64)
-            .map(|q| self.set.query(q).to_vec())
-            .collect();
-        let row = |doc: u64| Some(self.set.vector(doc).to_vec());
-        let nearest = exact_nearest_by(Metric::InnerProduct, &queries, docs, 10, row);
-        Ok(Some((nearest, "exact")))
+        Ok(None)
     }
 
     /// The 10 documents the Server finds nearest to each of the first `queries` queries,
@@ -1394,6 +1397,59 @@ mod tests {
         assert!(String::from_utf8(json(&clause(Some(64))).to_vec())
             .unwrap()
             .contains(r#""nprobe":64"#));
+    }
+
+    #[test]
+    fn a_truth_file_is_found_for_the_exact_count_stored() {
+        use crate::vectors::write_ibin;
+        // thoth-ng-aywd.2: a set of 1 row and RECALL_QUERIES queries of 2 dims; the truth is
+        // read by name only, so `docs` may exceed the rows.
+        let dir = tempfile::tempdir().unwrap();
+        let fbin = |name: &str, rows: usize| {
+            let mut b = [rows as u32, 2].map(u32::to_le_bytes).concat();
+            b.extend((0..rows * 2).flat_map(|i| (i as f32).to_le_bytes()));
+            std::fs::write(dir.path().join(name), b).unwrap();
+        };
+        fbin("base.fbin", 1);
+        fbin("queries.fbin", RECALL_QUERIES);
+        let c = ApiConfig {
+            dataset_dir: dir.path().into(),
+            dims: 2,
+            ..Default::default()
+        };
+        let real = RealConfig {
+            dir: c.dataset_dir.clone(),
+            text: false,
+        };
+        let bench = Bench {
+            set: RealSet::open(&real, 0, 2).unwrap(),
+            c,
+            words: Dataset::new(1, 10, 1.0, 1, 1),
+            http: Http::new("http://127.0.0.1:1", "default", "key"),
+            run: 0,
+        };
+        let ids = vec![(0..10).collect::<Vec<u32>>(); RECALL_QUERIES];
+        let write = |n: u64| write_ibin(&dir.path().join(truth_file(n)), &ids).unwrap();
+        let found = |docs| bench.truth(docs).unwrap().map(|(t, from)| (t.len(), from));
+
+        assert_eq!(found(9_966_682), None);
+        write(9_966_682);
+        assert_eq!(
+            found(9_966_682),
+            Some((RECALL_QUERIES, "ground truth file"))
+        );
+        // One document fewer or more is another set: not judged by this file.
+        assert_eq!((found(9_966_681), found(9_966_683)), (None, None));
+        // Whole millions keep their `<N>M` name, which no exact count can take.
+        write(4_000_000);
+        assert!(dir.path().join("gt-ip-k10-4M.ibin").exists());
+        assert_eq!(
+            found(4_000_000),
+            Some((RECALL_QUERIES, "ground truth file"))
+        );
+        assert_eq!(truth_file(9_966_682), "gt-ip-k10-9966682.ibin");
+        assert_eq!(truth_file(100_000), "gt-ip-k10-100000.ibin");
+        assert_eq!(found(0), None);
     }
 
     #[test]

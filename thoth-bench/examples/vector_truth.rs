@@ -2,8 +2,10 @@
 //! each size of `<sizes>` (default 1M, 2M, 4M, 10M) up to the rows of `<dir>/base.fbin`, the 10
 //! nearest of its first `size` rows to each row of `<dir>/queries.fbin` by negated inner
 //! product (the Cohere set is unit-norm and is searched by dot product), written as
-//! `<dir>/gt-ip-k10-<size>.ibin`. A size is a prefix of the file, so its truth holds for any
-//! insert order of those rows.
+//! `<dir>/gt-ip-k10-<size>.ibin` (`vectors::truth_file`: `4M` for whole millions, else the exact
+//! count, e.g. `9966682` for the full MS MARCO API set, which the api workload then judges,
+//! thoth-ng-aywd.2). A size is a prefix of the file, so its truth holds for any insert order of
+//! those rows.
 //!
 //! With `DRIFT=<k>` it instead times `cluster_order` over the first `<sizes>[0]` rows into `k`
 //! clusters and prints the cluster sizes (approximate: ascending runs of ids).
@@ -12,7 +14,7 @@
 use std::path::Path;
 use std::time::Instant;
 use thoth_bench::soak::exact_nearest_by;
-use thoth_bench::vectors::{cluster_order, write_ibin, Fbin};
+use thoth_bench::vectors::{cluster_order, truth_file, write_ibin, Fbin};
 use thoth_format::Metric;
 
 fn main() {
@@ -59,21 +61,12 @@ fn main() {
         let ids: Vec<Vec<u32>> = (truth.iter())
             .map(|t| t.iter().map(|&i| i as u32).collect())
             .collect();
-        let name = format!("gt-ip-k10-{}.ibin", label(n));
+        let name = truth_file(n as u64);
         write_ibin(&dir.join(&name), &ids).unwrap();
         eprintln!(
             "{name}: {} queries over {n} in {:?}",
             ids.len(),
             t.elapsed()
         );
-    }
-}
-
-/// 1000000 as "1M", 150000 as "150000".
-fn label(n: usize) -> String {
-    if n.is_multiple_of(1_000_000) {
-        format!("{}M", n / 1_000_000)
-    } else {
-        n.to_string()
     }
 }

@@ -412,8 +412,9 @@ Ingest and search each run under two load models:
   `docs_requested`). With `ingest.closed.docs` equal to `docs` it has nothing to send. A loop
   whose `duration` is `0s` sends nothing, and its `rate` and `max_in_flight` may then be 0.
 
-After the search loops, vector recall@10: with a multiple of 1M documents stored (1M, 2M, 4M,
-10M, ...) and the directory's `gt-ip-k10-<N>M.ibin`, against it (`examples/vector_truth.rs`),
+After the search loops, vector recall@10: with the directory's truth for exactly the documents
+stored, `gt-ip-k10-<N>M.ibin` at a multiple of 1M or `gt-ip-k10-<count>.ibin` otherwise (e.g.
+`gt-ip-k10-9966682.ibin`, the full MS MARCO API set; `examples/vector_truth.rs`), against it,
 every query of it; with at most 100,000, against the exact neighbours of the first 100 queries among the rows stored, one
 pass over them; otherwise it is not measured. The truth is over the files' 32-bit rows, the
 Server searches the 16-bit values it stores. With `recall_nprobes` (e.g. `[32, 64, 128]`,
