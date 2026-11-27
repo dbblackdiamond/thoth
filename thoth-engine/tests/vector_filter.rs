@@ -1204,6 +1204,8 @@ fn clause_counters_report_each_clauses_time_and_work() {
 /// documents (every ninth tagged "rare"), with lists if `trained[i]`, else searched exactly.
 struct Shards {
     rigs: Vec<(Deriver, Searcher, VectorIndex, Shard)>,
+    /// Where the Shards' file reads are counted.
+    telemetry: Telemetry,
     _engine: thoth_engine::log::Engine,
     _dir: tempfile::TempDir,
 }
@@ -1218,13 +1220,16 @@ impl Shards {
         let clock = Arc::new(thoth_engine::clock::ManualClock::new(1_700_000_000_000));
         let mut next = 0u32;
         let mut rigs = Vec::new();
+        let telemetry = Telemetry::new();
         for (s, (&n, &train)) in segments.iter().zip(trained).enumerate() {
             let identity = ShardIdentity {
                 shard_id: s as u32 + 1,
                 ..IDENTITY
             };
             let root = dir.path().join(format!("shard-{s}"));
-            let fs = Arc::new(thoth_engine::fs::RealFs);
+            let fs = Arc::new(telemetry.in_scope(|| {
+                thoth_engine::fs::CountingFs::new(Arc::new(thoth_engine::fs::RealFs))
+            }));
             let shard = engine
                 .open_shard(fs, &root, identity, clock.clone())
                 .unwrap();
@@ -1264,9 +1269,21 @@ impl Shards {
         }
         Self {
             rigs,
+            telemetry,
             _engine: engine,
             _dir: dir,
         }
+    }
+
+    /// Rowset reads so far: a candidate's DocKey each, once a Rowset is open.
+    fn rowset_reads(&self) -> u64 {
+        let snap = self.telemetry.snapshot();
+        (["search", "other"].iter())
+            .map(|g| {
+                let labels = [("group", *g), ("kind", "rowset")];
+                snap.counter(thoth_engine::fs::READS, &labels).unwrap_or(0)
+            })
+            .sum()
     }
 
     /// Each Shard's query of a shape: "fox 3" if `text`, near [`PROBE`] if `vector`.
@@ -1323,6 +1340,17 @@ impl Shards {
     }
 }
 
+/// The Shards' approximate vector candidates merged by code distance, cut at `cap`: what the
+/// Coordinator reranks (`rerank_once`).
+fn merged_candidates(lists: &[ClauseLists], cap: usize) -> Vec<(DocKey, f32)> {
+    let mut all: Vec<(DocKey, f32)> = (lists.iter())
+        .flat_map(|l| l.vector_candidates.iter().copied())
+        .collect();
+    all.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    all.truncate(cap);
+    all
+}
+
 /// The Shards' text lists merged by score, cut at `k`, as the Coordinator merges them.
 fn merged_text(lists: &[ClauseLists], k: usize) -> Vec<(DocKey, f64)> {
     let mut all: Vec<(DocKey, f64)> = (lists.iter())
@@ -1335,11 +1363,15 @@ fn merged_text(lists: &[ClauseLists], k: usize) -> Vec<(DocKey, f64)> {
 
 /// Every shape over uneven Shards (6, 1, 2 and 4 Segments; two with lists, two searched
 /// exactly; a filter widening on some, answered exactly on others), at every width: each Shard's
-/// lists from one pooled search are what its own search returns, and with the Shards' shared
-/// text bound the merged text window is too (thoth-ng-s2ev.4).
+/// lists from one pooled search are what its own search returns, but for its approximate
+/// candidates, cut by the bound the Shards' heaps share, whose best `k × rerank_factor` are those
+/// of the Shards' own searches (thoth-ng-w3bg); with the Shards' shared text bound the merged
+/// text window is too (thoth-ng-s2ev.4).
 #[test]
 fn pooled_shards_return_what_each_shards_own_search_returns() {
-    let s = Shards::new(config(1, 2, 8), &[6, 1, 2, 4], &[true, false, false, true]);
+    let c = config(1, 2, 8);
+    let factor = c.vector.rerank_factor as usize;
+    let s = Shards::new(c, &[6, 1, 2, 4], &[true, false, false, true]);
     let views = s.views();
     for k in [0, 1, 6, 30] {
         for filter in [None, Some(tag("rare")), Some(tag("common"))] {
@@ -1354,20 +1386,67 @@ fn pooled_shards_return_what_each_shards_own_search_returns() {
                         + l.unscored.as_ref().map_or(0, Vec::len)
                 };
                 assert_eq!(alone.iter().map(found).sum::<usize>() > 0, k > 0, "{what}");
-                assert_eq!(s.pooled(&views, &queries, None), alone, "{what}");
+                let unbounded = s.pooled(&views, &queries, None);
                 let bound = TextBound::new();
                 let pooled = s.pooled(&views, &queries, Some(&bound));
                 assert_eq!(merged_text(&pooled, k), merged_text(&alone, k), "{what}");
-                for (p, a) in pooled.iter().zip(&alone) {
-                    assert_eq!(
-                        (&p.vector, &p.vector_candidates, &p.unscored),
-                        (&a.vector, &a.vector_candidates, &a.unscored),
-                        "{what}"
-                    );
-                    assert_eq!((p.freshness, p.incomplete), (a.freshness, a.incomplete));
+                let text = |l: &[ClauseLists]| l.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+                assert_eq!(text(&unbounded), text(&alone), "{what}");
+                for lists in [&unbounded, &pooled] {
+                    let cap = k * factor;
+                    let candidates = merged_candidates(lists, cap);
+                    assert_eq!(candidates, merged_candidates(&alone, cap), "{what}");
+                    for (p, a) in lists.iter().zip(&alone) {
+                        assert_eq!((&p.vector, &p.unscored), (&a.vector, &a.unscored), "{what}");
+                        assert_eq!((p.freshness, p.incomplete), (a.freshness, a.incomplete));
+                    }
                 }
             }
         }
+    }
+}
+
+/// thoth-ng-w3bg: four Shards' heaps, each able to fill on its own (every list probed), share
+/// one bound in a pooled search: it reads fewer of their DocKeys than their own searches do,
+/// and the best `k × rerank_factor` of their candidates, the exact hits, and whether each is
+/// `incomplete` are theirs.
+#[test]
+fn shards_of_one_pooled_search_share_a_bound_and_read_fewer_doc_keys_for_the_same_best() {
+    let mut c = config(8, 2, 8);
+    // Few shares, so few offer at once before any heap is full.
+    c.cpu.rerank_readers = 1;
+    let factor = c.vector.rerank_factor as usize;
+    let s = Shards::new(c, &[4, 4, 4, 4], &[true; 4]);
+    let views = s.views();
+    for k in [1, 2] {
+        let queries = s.queries(false, true, &None, k);
+        s.alone(&views, &queries, None);
+        let before = s.rowset_reads();
+        let alone = s.alone(&views, &queries, None);
+        let alone_reads = s.rowset_reads() - before;
+        let pooled = s.pooled(&views, &queries, None);
+        let pooled_reads = s.rowset_reads() - before - alone_reads;
+        let cap = k * factor;
+        assert!(
+            alone.iter().all(|a| a.vector_candidates.len() == cap),
+            "k {k}: full heaps"
+        );
+        assert_eq!(
+            merged_candidates(&pooled, cap),
+            merged_candidates(&alone, cap),
+            "k {k}"
+        );
+        for (p, a) in pooled.iter().zip(&alone) {
+            assert_eq!(
+                (&p.vector, p.incomplete),
+                (&a.vector, a.incomplete),
+                "k {k}"
+            );
+        }
+        assert!(
+            pooled_reads < alone_reads,
+            "k {k}: {pooled_reads} vs {alone_reads}"
+        );
     }
 }
 
