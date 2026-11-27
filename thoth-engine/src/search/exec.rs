@@ -1038,7 +1038,7 @@ fn score_texts(
             let mut cursors: Vec<Cursor<'_>> = (tables.0.iter())
                 .map(|t| {
                     let fi = prep.clauses[t.clause].0;
-                    Cursor::new(&files[fi], t, prep.bm25[fi], &prep.norms[fi], range.start)
+                    Cursor::new(&files[fi], t, prep.bm25[fi], &prep.norms[fi], range.clone())
                 })
                 .collect();
             // A Segment's blocks count once, in its first range.
@@ -1955,13 +1955,22 @@ struct Cursor<'f> {
     /// yet past.
     maxes: &'f [f64],
     shallow: usize,
+    /// The end of the ordinals it scores: no read-ahead past the block holding the last.
+    until: u32,
     /// Blocks [`Self::load`] decoded.
     decoded: u64,
 }
 
 impl<'f> Cursor<'f> {
-    /// A cursor over `t` for the ordinals from `from` on.
-    fn new(file: &'f IndexFile, t: &'f TierTable, bm25: Bm25, norms: &'f [f64], from: u32) -> Self {
+    /// A cursor over `t` for the ordinals in `range`.
+    fn new(
+        file: &'f IndexFile,
+        t: &'f TierTable,
+        bm25: Bm25,
+        norms: &'f [f64],
+        range: Range<u32>,
+    ) -> Self {
+        let from = range.start;
         Self {
             file,
             clause: t.clause,
@@ -1983,6 +1992,7 @@ impl<'f> Cursor<'f> {
             maxes: &t.maxes,
             // Every `d` it is asked about is at least `from`: the blocks before end before it.
             shallow: t.skips.partition_point(|s| s.last_ordinal < from),
+            until: range.end,
             decoded: 0,
         }
     }
@@ -1992,12 +2002,14 @@ impl<'f> Cursor<'f> {
         let (from, to) = (self.starts[b], self.starts[b] + u64::from(s.len));
         if from < self.span || to > self.span + self.bytes.len() as u64 {
             // Stepping to the next block: read the tier's blocks within READ_AHEAD with it, one
-            // read instead of one per block (each is still checked as it is decoded).
+            // read instead of one per block (each is still checked as it is decoded), but none
+            // whose ordinals all lie past the range: the next range's cursors read those
+            // (thoth-ng-upib: 12% of a 10M search's text index bytes).
             let mut end = to;
             if b == self.block.wrapping_add(1) {
                 for j in b + 1..self.skips.len() {
                     let e = self.starts[j] + u64::from(self.skips[j].len);
-                    if e - from > READ_AHEAD {
+                    if e - from > READ_AHEAD || self.skips[j - 1].last_ordinal + 1 >= self.until {
                         break;
                     }
                     end = e;
