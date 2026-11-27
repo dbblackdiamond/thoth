@@ -141,7 +141,7 @@ impl Engine {
     /// [`crate::telemetry::Telemetry`] scope too.
     pub fn open(directories: &Path, config: EngineConfig) -> Result<Self, LogError> {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        start_malloc_trimmer();
+        start_malloc_trimmer(config.memory.engine_budget_bytes);
         // The op cache budget is split between fjall's block cache, one per Database, and the
         // Operation directories' memtables, engine-wide (see `note_batch`).
         let db = Database::builder(directories)
@@ -293,12 +293,17 @@ const MALLOC_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(10
 /// For A/B soaks (thoth-ng-m5g), `THOTH_M_MMAP_THRESHOLD` and `THOTH_M_TRIM_THRESHOLD`, read
 /// once here, override either pin in bytes; `0` skips that mallopt call. Setting either one
 /// still turns off both dynamic thresholds (glibc), so only both `0` is glibc's default.
+/// A tick trims only when the resident size is above `budget`, the first Engine's
+/// `memory.engine_budget_bytes`, and counts a skipped one in `thoth_malloc_trim_skipped_total`:
+/// on a 10M droplet each trim stalled allocating threads 210-530 ms, about 12 ms of search p99
+/// at 300 users, for 4% of resident (thoth-ng-hgf0).
+///
 /// Likewise (thoth-ng-hgf0) `THOTH_MALLOC_TRIM_EVERY` overrides the interval (humantime, e.g.
 /// `30s`; `0` starts no thread, the pins still apply) and `THOTH_MALLOC_TRIM_ABOVE` (bytes or a
-/// binary unit, e.g. `8Gi`) skips each tick whose resident size is at or below it, counting it
-/// in `thoth_malloc_trim_skipped_total`. The effective settings are logged once at INFO.
+/// binary unit, e.g. `8Gi`; `0` trims every tick) the floor. The effective settings are logged
+/// once at INFO.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn start_malloc_trimmer() {
+fn start_malloc_trimmer(budget: u64) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let mut pins = [0; 2];
@@ -322,6 +327,7 @@ fn start_malloc_trimmer() {
         let (every, above) = malloc_trim_settings(
             std::env::var("THOTH_MALLOC_TRIM_EVERY").ok().as_deref(),
             std::env::var("THOTH_MALLOC_TRIM_ABOVE").ok().as_deref(),
+            budget,
         );
         tracing::info!(
             every = ?every,
@@ -336,7 +342,7 @@ fn start_malloc_trimmer() {
             .spawn(move || loop {
                 std::thread::sleep(every);
                 let resident = resident_bytes();
-                if above.is_some_and(|floor| resident <= floor as i64) {
+                if resident <= above as i64 {
                     ::metrics::counter!(names::MALLOC_TRIM_SKIPPED).increment(1);
                     continue;
                 }
@@ -361,17 +367,19 @@ fn start_malloc_trimmer() {
 }
 
 /// The trimmer's interval (`None`: no trimmer) and resident floor in bytes, from the values of
-/// `THOTH_MALLOC_TRIM_EVERY` and `THOTH_MALLOC_TRIM_ABOVE`. Panics on a value that does not parse.
+/// `THOTH_MALLOC_TRIM_EVERY` and `THOTH_MALLOC_TRIM_ABOVE`, the floor `budget` when unset.
+/// Panics on a value that does not parse.
 #[cfg(any(all(target_os = "linux", target_env = "gnu"), test))]
 fn malloc_trim_settings(
     every: Option<&str>,
     above: Option<&str>,
-) -> (Option<std::time::Duration>, Option<u64>) {
+    budget: u64,
+) -> (Option<std::time::Duration>, u64) {
     let every = every.map_or(MALLOC_TRIM_EVERY, |v| {
         humantime_serde::re::humantime::parse_duration(v)
             .unwrap_or_else(|e| panic!("THOTH_MALLOC_TRIM_EVERY={v}: {e}"))
     });
-    let above = above.map(|v| {
+    let above = above.map_or(budget, |v| {
         crate::config::byte_size::parse(v)
             .unwrap_or_else(|e| panic!("THOTH_MALLOC_TRIM_ABOVE={v}: {e}"))
     });
@@ -609,44 +617,51 @@ mod tests {
     }
 
     #[test]
-    fn malloc_trim_settings_default_to_every_10s_without_a_floor() {
+    fn malloc_trim_settings_default_to_every_10s_above_the_budget() {
         assert_eq!(
-            malloc_trim_settings(None, None),
-            (Some(Duration::from_secs(10)), None)
+            malloc_trim_settings(None, None, 16 << 30),
+            (Some(Duration::from_secs(10)), 16 << 30)
         );
     }
 
     #[test]
     fn malloc_trim_settings_parse_an_interval_and_a_floor() {
         assert_eq!(
-            malloc_trim_settings(Some("30s"), Some("8Gi")),
-            (Some(Duration::from_secs(30)), Some(8 << 30))
+            malloc_trim_settings(Some("30s"), Some("8Gi"), 16 << 30),
+            (Some(Duration::from_secs(30)), 8 << 30)
         );
         assert_eq!(
-            malloc_trim_settings(Some("1m 30s"), Some("123456")),
-            (Some(Duration::from_secs(90)), Some(123_456))
+            malloc_trim_settings(Some("1m 30s"), Some("123456"), 16 << 30),
+            (Some(Duration::from_secs(90)), 123_456)
+        );
+        assert_eq!(
+            malloc_trim_settings(None, Some("0"), 16 << 30),
+            (Some(Duration::from_secs(10)), 0)
         );
     }
 
     #[test]
     fn a_zero_malloc_trim_interval_turns_the_trimmer_off() {
-        assert_eq!(malloc_trim_settings(Some("0"), None), (None, None));
         assert_eq!(
-            malloc_trim_settings(Some("0s"), Some("1Gi")),
-            (None, Some(1 << 30))
+            malloc_trim_settings(Some("0"), None, 1 << 30),
+            (None, 1 << 30)
+        );
+        assert_eq!(
+            malloc_trim_settings(Some("0s"), Some("2Gi"), 1 << 30),
+            (None, 2 << 30)
         );
     }
 
     #[test]
     #[should_panic(expected = "THOTH_MALLOC_TRIM_EVERY=soon")]
     fn an_unparsable_malloc_trim_interval_panics() {
-        malloc_trim_settings(Some("soon"), None);
+        malloc_trim_settings(Some("soon"), None, 1 << 30);
     }
 
     #[test]
     #[should_panic(expected = "THOTH_MALLOC_TRIM_ABOVE=8G")]
     fn an_unparsable_malloc_trim_floor_panics() {
-        malloc_trim_settings(None, Some("8G"));
+        malloc_trim_settings(None, Some("8G"), 1 << 30);
     }
 
     fn identity(shard_id: u32) -> ShardIdentity {
