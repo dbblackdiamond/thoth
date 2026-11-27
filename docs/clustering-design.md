@@ -1,6 +1,6 @@
 # Thoth clustering: design
 
-Status: **draft 0.6**, 2026-11-26. Epic `thoth-ng-yyyx`. Nothing here is built.
+Status: **draft 0.7**, 2026-11-27. Epic `thoth-ng-yyyx`. Nothing here is built.
 
 Clustering lets several Servers serve one set of Collections: a Collection's Shards spread over machines, a Shard can move between them, and, in a second stage, a Shard has several Replicas so that losing a machine loses neither data nor service. This document uses the vocabulary of `GLOSSARY.md`; its Cluster section holds the terms added for this design. It builds on `docs/api-layer-design.md` section 15, which lists what the Server already does so that a cluster can be added, and on the "Multi-tenancy and clustering" and "Crash recovery and replication boundaries" sections of the storage design.
 
@@ -24,22 +24,23 @@ Not in scope, named so nobody assumes them:
 - Partial search results when a Shard is unreachable.
 - Several regions, a remote storage tier, and per-Tenant quotas.
 - Shipping built index files between Replicas as an optimisation. Each Replica derives its own (section 9.5).
+- Awareness of racks or zones in Placement, and TLS between Nodes inside the Server.
 - Backups of a cluster.
 
-## 2. Decisions so far
+## 2. Decisions
 
 | Date | Decision |
 |------|----------|
 | 2026-11-26 | One design covers scale-out and replication, and it is built in stages: Shards spread over Nodes with one copy each first, Replicas after. Placement, Primary terms and fencing are designed once, for both. |
 | 2026-11-26 | Consensus is inside Thoth: the Nodes run a Raft group among themselves that holds the Catalog. No dependency on the Kubernetes API or on an external store; the same on Kubernetes and on bare machines. |
 | 2026-11-26 | The design targets tens of Nodes and a few hundred Shards, tested at 3 to 5 Nodes. Every Node holds the whole Catalog and can coordinate any request. No gossip layer. |
-| 2026-11-26 | A Shard moves to another Node online, when an operator asks on the admin port. A Collection's Shard count stays fixed at creation. Automatic balancing can be added later on the same mechanism. |
-| 2026-11-26 | Replication is by an In-sync set kept in the Catalog: the Replica that accepts a Shard's writes ships its Canonical log to the others and acknowledges a Batch once every Replica of the In-sync set has synced it; the Catalog removes a failed Replica from the set, or names another Replica to accept writes under a higher number. Two copies survive the loss of one. The Canonical log stays the only log. Not a Raft group per Shard, and not asynchronous copies (ADR-0017). |
+| 2026-11-26 | A Shard moves to another Node online, when an operator asks on the admin listener. A Collection's Shard count stays fixed at creation. Automatic balancing can be added later on the same mechanism. |
+| 2026-11-26 | Replication is by an In-sync set kept in the Catalog: a Shard's Primary Replica ships its Canonical log to its Secondary Replicas and acknowledges a Batch once every Replica of the In-sync set has synced it; the Catalog removes a failed Replica from the set, or names another Primary Replica under a higher Primary term. Two copies survive the loss of one. The Canonical log stays the only log. Not a Raft group per Shard, and not asynchronous copies (ADR-0017). |
 | 2026-11-26 | A search that cannot reach one of its Collection's Shards fails with 503. No partial results. |
 | 2026-11-26 | Nodes speak HTTP/2 with CBOR bodies to each other, on `axum` and `ciborium`, both already in the workspace. Messages evolve by defaulted fields, as the manifest does. Not gRPC. |
-| 2026-11-26 | With several Replicas, any in-sync Replica may serve a search; a get of a Primary key is always answered by the Replica that accepts the Shard's writes and stays exact. |
+| 2026-11-26 | With several Replicas, any in-sync Replica may serve a search; a get of a Primary key is always answered by the Shard's Primary Replica and stays exact. |
 | 2026-11-26 | A Shard is logical: a hash range and one history of Seqs. A **Replica** is one Node's copy, with its own Manifest, Packs and Segments. The engine's `Shard` type keeps its name; an open `Shard` is one Replica. |
-| 2026-11-26 | **Leader** means the Node that leads the cluster, the standard sense, and is never said of a Shard or a Replica. The Replica that accepts a Shard's writes, the others, and the number that orders them get other names (below). |
+| 2026-11-26 | **Leader** means the Node that leads the cluster, the standard sense, and is never said of a Shard or a Replica. |
 | 2026-11-26 | No "learner". A Node is a **voter** or a non-voter. A Replica is in the In-sync set or **catching up**. |
 | 2026-11-26 | One Catalog with one version: the Nodes, the Collections and each Shard's Placement and In-sync set. No separate placement map. |
 | 2026-11-26 | One mode. A Server given no cluster to join is a cluster of one Node with one voter. A v1 data directory is converted at its first start from its newest catalog file, one way. |
@@ -49,14 +50,14 @@ Not in scope, named so nobody assumes them:
 | 2026-11-26 | A Move that refuses the Shard's writes for the whole copy is a milestone of stage 1b, not a released feature. Operators get Moves when they are online. |
 | 2026-11-26 | `replicas` is a Collection setting, 1 by default, and can be altered. `min_in_sync` is a Collection setting, 1 by default: with fewer Replicas in sync the Shard refuses writes. The documentation names `replicas` 3 with `min_in_sync` 2 as the setup with no single-copy window. |
 | 2026-11-26 | A Node that returns with its data rejoins by itself: its Replicas catch up and re-enter their In-sync sets. A Replica lost for good is replaced by an operator call until a balancer exists; a metric and readiness report every Shard below its `replicas`. |
-| 2026-11-26 | Exact gets rest on a lease and so on clocks: the Replica that accepts writes answers gets only while its lease holds, and is not replaced before the lease has run out. The bound on clock drift between Nodes is a written operating requirement. |
+| 2026-11-26 | Exact gets rest on a lease and so on clocks: a Primary Replica answers gets only while the lease its In-sync set grants it holds, and a Replica that takes over first waits that lease out. The bound on clock drift between Nodes is a written operating requirement. |
 | 2026-11-26 | Each Replica builds its own Segments from its own log and runs its own compaction and merges. The index-build CPU is paid once per Replica. Shipping built Segments is a later optimisation. |
 | 2026-11-26 | Independent searches promise freshness per Replica and no more: a document can appear in one search and be missing from the next. A pagination token names the Replica that answered for each Shard; later pages go to those Replicas while they are in sync, and to any in-sync Replica otherwise. |
 | 2026-11-26 | Between Nodes: plain HTTP/2 on the cluster listener, one cluster key read from a file, encryption left to the network. The listener binds to loopback by default. TLS in the Server is later work. |
 | 2026-11-26 | The Raft library is `openraft`, pinned exactly (ADR-0016). The owner has run it on another project. The first clustering task shows that a seeded simulation over `FaultFs`, a stepped clock and the in-memory transport replays identically. |
 | 2026-11-26 | A Move copies the Shard's `pk`, `ops` and `vis` keyspaces by scanning a fjall snapshot on the source and bulk-loading on the destination (`Database::snapshot`, `Keyspace::start_ingestion`). It never relies on rebuilding them from the copied Packs; rebuild stays local crash recovery. |
 | 2026-11-26 | The Replica that accepts a Shard's writes is its **Primary Replica**; every other Replica of the Shard is a **Secondary Replica**; the number that rises each time the Catalog names a Primary Replica is the Shard's **Primary term**. The bare word "primary" is never used: it is "Primary Replica" or "Primary key". "Master" and "slave" were considered and dropped: Thoth is to be published. |
-| 2026-11-26 | A Node joins a cluster by an operator's API call, as nodes are added to a Kubernetes cluster. No joining from configuration. (Voters were first to be named by API calls too; the voter count below replaced that.) |
+| 2026-11-26 | A Node joins a cluster by an operator's API call, as nodes are added to a Kubernetes cluster. No joining from configuration. |
 | 2026-11-26 | A Schema definition becomes active for a Collection once every in-sync Replica of every Shard has it. A Replica enters an In-sync set only once it can serve every active definition. So no change of Primary Replica and no choice of Replica turns a search into `index_not_ready`. |
 | 2026-11-26 | The bar for a search across Nodes, measured at the end of stage 1a's first search slice: on the droplet setup at 10M MS MARCO, a 4-Shard Collection spread over 4 Nodes has a search p99 no worse than the same Collection on one Node, and more searches per second, at unchanged recall. If not, the search rounds are redesigned before anything is built on them. |
 | 2026-11-26 | The ceiling of 32 Shards per Collection stays until that benchmark exists, and is restated from it. |
@@ -71,7 +72,7 @@ Not in scope, named so nobody assumes them:
 | 2026-11-26 | When voters are lost for good and no majority can return, a recovery call on one surviving Node makes it the only voter. It states its price (a Catalog change the lost voters accepted and this Node never received is gone) and reports the Catalog version the Node holds; the operator picks the survivor with the highest. Built in stage 1a. |
 | 2026-11-26 | Removing a Node is refused while any Placement names it. A live Node has its Replicas moved off first; a dead Node has them replaced on other Nodes first, which needs stage 2. In stages 1a and 1b a Node lost for good takes its Shards' documents with it: the ways out are recovering the disk or dropping the Collections. No call recreates a Shard empty. |
 | 2026-11-26 | At creation the Leader places each Replica on the Node holding the fewest Replicas, never two Replicas of one Shard on one Node, and refuses a create that asks for more `replicas` than there are Nodes. No awareness of racks or zones; an operator corrects a Placement with Moves. |
-| 2026-11-26 | The cluster has a **voter count**, 3 by default, which an operator sets to 1, 3 or 5. Nodes become voters in the order they join until the count is reached; later Nodes do not vote, and the join call says nothing about voting. The number of voters is always odd: a cluster of 2 Nodes keeps 1 voter and gets 3 when the third joins. When a voter is removed, its seat goes to the up-to-date Node with the lowest id. A voter that is down keeps its seat until an operator acts: one call takes the vote away from a named Node, and may name the Node that takes over. The Leader is always a voter. The Node listing and a metric report the voters, the voter count and any voter that is down. |
+| 2026-11-26 | The cluster has a **voter count**, 3 by default, which an operator sets to 1, 3 or 5. Nodes become voters in the order they join until the count is reached; later Nodes do not vote, and the join call says nothing about voting. The number of voters is always odd: a cluster of 2 Nodes keeps 1 voter and gets 3 when the third joins. When a voter is removed, its seat goes to the Node that is up with the most recent Catalog, the lowest Node id breaking ties. A voter that is down keeps its seat until an operator acts: one call takes the vote away from a named Node, and may name the Node that takes over. The Leader is always a voter. The Node listing and a metric report the voters, the voter count and any voter that is down. |
 
 ## 3. What the cluster starts from
 
@@ -88,7 +89,7 @@ What does not exist: commit is one local `sync_data`; a Shard has no notion of a
 
 Three facts of today's code constrain the design and are easy to miss:
 
-1. **The search seam is not clean, and is moving.** `search_clauses` returns the Shard's `SearchView`, an in-process handle that `rerank`, `rescore` and `fetch` then read through. Epic `thoth-ng-s2ev` adds `search_clauses_pooled`, one call over all of a Collection's Shards, and `TextBound`, a pruning threshold the Shards of a search share in memory. Both are right within a Node and cannot cross Nodes as they are (section 6).
+1. **The search seam is not clean.** `search_clauses` returns the Shard's `SearchView`, an in-process handle that `rerank`, `rescore` and `fetch` then read through. Epic `thoth-ng-s2ev`, now closed, added `search_clauses_pooled`, one call over all of a Collection's Shards, and `TextBound`, a pruning threshold the Shards of a search share in memory. Both are right within a Node and cannot cross Nodes as they are (section 6).
 2. **A Shard is not only its directory.** Its PK directory, Operation directory and visibility worker state are the `pk`, `ops` and `vis` keyspaces of the Engine's one fjall Database, shared with every other Shard of the Node. Copying `shard-{n}/` does not copy a Shard (section 8).
 3. **Background workers append to the Canonical log.** The visibility worker writes a Delete job's resolved DocKeys and its `DeleteJobDone` through the same log as client Batches. On a Secondary Replica those records arrive from the Primary Replica, so the worker must not write them there (section 9).
 
@@ -111,7 +112,7 @@ Node ── HTTP/2, CBOR ─▶ Node                cluster listener (new): shar
 thoth-engine    one Engine per Node
 ```
 
-**Three listeners.** The API and admin listeners stay as they are. A third, the cluster listener (`server.cluster_bind`), carries everything Nodes say to each other. It takes a cluster key read from a file, the same on every Node. Operator calls for the cluster go on the admin listener, as the API design planned, and require a management key; the read-only calls there keep taking none.
+**Three listeners.** The API and admin listeners stay as they are. A third, the cluster listener (`server.cluster_bind`), carries everything Nodes say to each other. It takes a cluster key read from a file, the same on every Node, and binds to loopback unless configured otherwise. Operator calls for the cluster go on the admin listener, as the API design planned, and require a management key; the read-only calls there keep taking none.
 
 **Node identity.** A Node generates a UUIDv7 at its first start and keeps it in its data directory. The Catalog knows a Node by that id; its addresses can change. In Kubernetes the workload becomes a StatefulSet of several pods, each with its own volume, and the existing headless Service gives each a stable name.
 
@@ -136,23 +137,23 @@ Liveness is not in the Catalog. Heartbeats go to the Leader and stay in memory; 
 - **One change is one log entry**, applied in order on every Node. The Catalog version is the count of applied changes. A change is checked when applied, against the state it applies to: a name already taken, a stale Primary term (section 9), a Tenant's Collection limit.
 - **Storage.** The Raft log and its snapshots are written through the engine's `Fs` seam, so `FaultFs` tests them. A snapshot is the whole Catalog, which is small; today's `catalog-{version}` file is that snapshot's ancestor. A v1 data directory starts its cluster of one from its newest catalog file.
 - **Reading.** A Node routes from its applied snapshot without asking anyone, as requests read the in-memory snapshot today. A snapshot can be stale; section 6.1 says how staleness is caught where it matters.
-- **Without a Leader** (the voters have no majority) the Catalog cannot change: no Collection can be created or altered, no Shard moved, no Primary Replica replaced, no failed Replica removed from an In-sync set. Searches, gets and writes keep working on every Shard whose Replicas are untouched, because none of them needs a Catalog change (section 9.3 for the lease).
+- **Without a Leader** (the voters have no majority) the Catalog cannot change: no Collection can be created or altered, no Shard moved, no Primary Replica replaced, no failed Replica removed from an In-sync set. Searches, gets and writes keep working on every Shard whose Replicas are untouched, because none of them needs a Catalog change (section 9.3 for the lease). A Shard that loses a Replica meanwhile stops acknowledging writes until there is a Leader again.
 - **Implementation.** `openraft` (ADR-0016).
 
 ### 5.3 Reconcile, per Node
 
 Today a Catalog change is committed by its write and a reconcile brings the Shards into line. That shape carries over unchanged, with one difference: each Node reconciles only what the Catalog places on it. It opens the Replicas it should hold, aligns their Schema, installs the Codebook version the Catalog names, drops what a `dropping` Collection or a finished Move no longer places there. Reconcile stays idempotent and runs at start and after each applied change.
 
-A call that waits for an outcome (an alter returns once every Shard's Schema is changed; a create once every Shard is open) waits for the Nodes concerned to report the Catalog version they have reconciled to. A Node that is down makes the call time out with the change committed and the reconcile pending, which is what a restart does today.
+A call that waits for an outcome (an alter returns once every in-sync Replica's Schema is changed; a create once every Replica is open) waits for the Nodes concerned to report the Catalog version they have reconciled to. A Node that is down makes the call time out with the change committed and the reconcile pending, which is what a restart does today.
 
 ## 6. Shard operations across Nodes
 
 ### 6.1 Routing and stale Catalogs
 
-The Coordinator looks up the Shard in its Catalog snapshot and calls the shard op on the Node that holds its Primary Replica: a function call when that is itself, an RPC otherwise. Every shard RPC carries the Shard's Primary term as the caller knows it.
+The Coordinator looks up the Shard in its Catalog snapshot and calls the shard op on a Node the Catalog names for it: the one holding its Primary Replica for a write or a get, one holding an in-sync Replica for a search (section 9.4). That is a function call when the Node is itself, an RPC otherwise. Every shard RPC carries the Shard's Primary term as the caller knows it.
 
-- A Node that does not hold the Shard's Primary Replica at that Primary term refuses, and names the Catalog version it has applied.
-- The caller waits until its own snapshot reaches that version, routes again and retries once. This is safe for writes because the Op id deduplicates.
+- A Node whose Replica is not what the caller takes it for at that Primary term (the Primary Replica, or an in-sync Replica) refuses, and names the Catalog version it has applied.
+- The caller waits until its own snapshot reaches that version, routes again and retries once; a second refusal is a 503. This is safe for writes because the Op id deduplicates.
 - A Node that cannot be reached makes the request fail as an unavailable Shard does today: 503 for that Shard's part of a batch, 503 for a search.
 - While a Shard has no Primary Replica (a hand-over, a failed Primary Replica), the Coordinator holds its writes and gets for the ingest wait before answering 503 with `Retry-After`.
 
@@ -184,7 +185,7 @@ The three places where the API design says the shard ops seam is not clean can b
 - **Writes.** A batch is split by Shard as today; each part goes to its Shard's Primary Replica. Nothing else changes: parts are atomic per Shard, the response lists each Shard's outcome.
 - **Get.** To the Primary Replica of the Primary key's Shard.
 - **Delete jobs.** One job per Shard with one job id, submitted to each Primary Replica. Their states are collected by RPC.
-- **Create.** One Catalog change names the Collection, its field ids, its Shards and the Node of each, chosen by the Leader: each Replica goes to the Node holding the fewest Replicas, never two Replicas of one Shard on one Node, and a create asking for more `replicas` than there are Nodes is refused. Smarter placement, by bytes and load, comes with automatic balancing.
+- **Create.** One Catalog change names the Collection, its field ids, its Shards and the Placement of each, chosen by the Leader: each Replica goes to the Node holding the fewest Replicas, never two Replicas of one Shard on one Node, and a create asking for more `replicas` than there are Nodes is refused. Smarter placement, by bytes and load, comes with automatic balancing.
 - **Drop.** The `dropping` state as today; each Node removes its Replicas and reports; the Collection leaves the Catalog when all have.
 - **Metrics and stats.** Per Node. `GET /stats` counts what that Node coordinated.
 
@@ -200,7 +201,7 @@ Each Node applies a Schema change to its Replicas and reports, per Index definit
 
 ### 7.3 Codebooks
 
-One Node trains for a (Collection, vector definition): the Primary Replica of the Collection's lowest-numbered Shard, so the Catalog names the trainer and nothing is elected. It samples the other Shards through a shard op, trains, and proposes the new version and its file's hash as a Catalog change. Each Node then copies the file from the trainer, checks the hash and installs it in its Replicas with the existing `install`. The list-count schedule counts the entries of the Collection's Shards on every Node, which the Nodes report. This is `thoth-ng-8ta`.
+One Node trains for a (Collection, vector definition): the one holding the Primary Replica of the Collection's lowest-numbered Shard, so the Catalog names the trainer and nothing is elected. It samples the other Shards through a shard op, trains, and proposes the new version and its file's hash as a Catalog change. Each Node then copies the file from the trainer, checks the hash and installs it in its Replicas with the existing `install`. The list-count schedule counts the entries of the Collection's Shards on every Node, which the Nodes report. This is `thoth-ng-8ta`.
 
 ### 7.4 BM25 statistics
 
@@ -212,11 +213,11 @@ A Move is: add a Replica, bring it up to date, hand over, remove the old one. It
 
 1. **Start.** An operator names a Shard and a destination Node. A Catalog change adds the destination to the Shard's Placement, **catching up**: it receives the log and is not in the In-sync set, so nothing waits on it.
 2. **Bootstrap.** The source takes a durable Pin on its current manifest (the first producer of `RetentionPin`, which GC must then honour). The destination copies the pinned Packs and derived files, checking each file's hash, and receives the Shard's `pk`, `ops` and `vis` keyspaces as they were at that manifest.
-3. **Catch up.** The source ships the Canonical log from the pinned manifest's Seq on, and the destination appends the frames as they are, with the Primary Replica's Seqs. The destination runs its own derived workers.
-4. **Hand over.** When the new Replica is within a small distance of the source's log end, the source stops accepting appends for this Shard, ships the rest, and a Catalog change makes the destination the Primary Replica under the next Primary term. Writes to this Shard are refused, retryably, for the length of this step: the time to ship a tail and commit one Catalog change.
-5. **Retire.** A Catalog change removes the source from the Shard's Replicas. Its reconcile then removes the Replica's files and keyspaces, through the path a dropped Shard takes today.
+3. **Catch up.** The source ships the Canonical log from the pinned manifest's Seq on, and the destination appends the frames as they are, with the Seqs they carry. The destination runs its own derived workers.
+4. **Hand over.** When the new Replica is within a small distance of the source's log end and can serve every active definition (section 7.2), the source stops accepting appends and answering gets for this Shard and ships the rest. One Catalog change then puts the destination in the In-sync set and makes it the Primary Replica under the next Primary term. Writes and gets for this Shard wait at the Coordinator for the length of this step (section 6.1): the time to ship a tail and commit one Catalog change. If the change is not made, the source resumes.
+5. **Retire.** A Catalog change removes the source from the Shard's Placement. Its reconcile then removes the Replica's files and keyspaces, through the path a dropped Shard takes today.
 
-A failure at any step leaves the source serving. A catching-up Replica that dies is removed by a Catalog change and its partial files by its Node's reconcile. A crash of either Node is resumed by reconcile, from the Catalog's record of the step.
+A failure at any step before the hand-over's Catalog change leaves the source serving. Moving a Secondary Replica is the same without the change of Primary Replica: the new Replica enters the In-sync set and the old one leaves the Placement. A catching-up Replica that dies is removed by a Catalog change and its partial files by its Node's reconcile. A crash of either Node is resumed by reconcile, from the Catalog's record of the step.
 
 Open in this section (section 15): how the keyspace copy is lined up with the copied Manifest, and what makes the frames of a compacted log shippable.
 
@@ -239,15 +240,15 @@ These go to `INVARIANTS.md` when built.
 
 ### 9.2 Commit
 
-The Primary Replica appends and syncs a Batch as today, and ships the frames. A Secondary Replica appends them as they are, syncs, and answers with the Seq it has durable. The committed Seq is the lowest durable Seq of the In-sync set; the Primary Replica acknowledges Batches up to it and tells the Secondary Replicas with its next shipment. A Secondary Replica that joins the In-sync set does so by a Catalog change the Primary Replica proposes once the Secondary Replica holds the log up to the committed Seq and is keeping up.
+The Primary Replica appends and syncs a Batch as today, and ships the frames. A Secondary Replica appends them as they are, syncs, and answers with the Seq it has durable. The committed Seq is the lowest durable Seq of the In-sync set; the Primary Replica acknowledges Batches up to it and tells the Secondary Replicas with its next shipment. A Secondary Replica that joins the In-sync set does so by a Catalog change the Primary Replica proposes once the Secondary Replica holds the log up to the committed Seq, is keeping up, and can serve every active definition (section 7.2).
 
 ### 9.3 Failures
 
-- **A Secondary Replica fails or stalls.** Acknowledgements wait until the Primary Replica has had it removed from the In-sync set (CL3): a detection timeout plus one Catalog change. It rejoins catching up.
-- **The Primary Replica fails.** Nodes heartbeat to the Leader. When a Shard's Primary Replica is silent past a timeout, the Leader proposes a Catalog change naming another member of the In-sync set as Primary Replica, under the next Primary term.
+- **A Secondary Replica fails or stalls.** Acknowledgements wait until the Primary Replica has had it removed from the In-sync set (CL3): a detection timeout plus one Catalog change, about 5 seconds as the starting target. It rejoins catching up.
+- **The Primary Replica fails.** Nodes heartbeat to the Leader. When a Shard's Primary Replica is silent past a timeout, the Leader proposes a Catalog change naming another member of the In-sync set as Primary Replica, under the next Primary term. Writes and gets wait for the detection, the rest of the lease and that change: about 15 seconds as the starting target.
 - **The new Primary Replica's log** may hold Batches the old Primary Replica never acknowledged. They stay: they become committed once the In-sync set has them. Clients that got no answer retry with their Op id and are deduplicated either way.
 - **A Secondary Replica's log may differ from the new Primary Replica's** past the committed Seq. The Secondary Replica cuts its log back to where the two agree and copies from there. To find that point, a Primary Replica's first record in a Primary term is a **Primary term marker**, a new record kind. CL6 keeps this simple: nothing derived, and no sealed Pack, ever held the part that is cut.
-- **A deposed Primary Replica that is cut off** cannot acknowledge a write: it cannot reach its In-sync set (CL2) and cannot shrink it under a stale Primary term (CL3). It could still answer a get from stale state, so gets rest on a **lease**. Each in-sync Secondary Replica grants the Primary Replica a lease of fixed length and renews it with each acknowledgement; the Primary Replica answers gets only while every one of them holds. A Secondary Replica that a Catalog change makes the Primary Replica first waits until the lease it last granted has run out, by its own clock plus the drift bound. The Leader grants nothing, so gets go on without one. A Shard whose In-sync set is the Primary Replica alone needs no lease: no Catalog change can name another Replica over it (CL4).
+- **A deposed Primary Replica that is cut off** cannot acknowledge a write: it cannot reach its In-sync set (CL2) and cannot shrink it under a stale Primary term (CL3). It could still answer a get from stale state, so gets rest on a **lease**. Each in-sync Secondary Replica grants the Primary Replica a lease of fixed length and renews it each time it acknowledges a shipment or a heartbeat; the Primary Replica answers gets only while every one of them holds. A Secondary Replica that a Catalog change makes the Primary Replica first waits until the lease it last granted has run out, by its own clock plus the drift bound. The Leader grants nothing, so gets go on without one. A Shard whose In-sync set is the Primary Replica alone needs no lease: no Catalog change names another Replica over it without its taking part (CL4; in a Move's hand-over the source stops serving first, section 8).
 - **Every in-sync Replica is lost.** The Shard is unavailable until one returns. Making a catching-up Replica the Primary Replica can lose acknowledged writes; it is an explicit operator call that names the Shard and the Replica and reports the last Seq that Replica holds, never automatic and never a setting.
 
 ### 9.4 Reads
@@ -264,8 +265,9 @@ Little, by design of the v1 contract:
 
 - Any Node answers any request. A load balancer or a Service in front of the Nodes replaces the single address.
 - A Collection gains the settings `replicas` and `min_in_sync` in stage 2, both 1 by default. Until then every Shard has one copy.
-- 503 gains causes: a Shard whose Node is down, a Shard with no Primary Replica, a write during a hand-over. The Coordinator first holds such a write or get for the ingest wait; all are retryable, and a retried write is deduplicated by its Op id.
+- 503 gains causes: a Shard whose Node is down, and a Shard with no Primary Replica (a Move's hand-over, a failed Primary Replica). For the second the Coordinator first holds the write or the get for the ingest wait. All are retryable, and a retried write is deduplicated by its Op id.
 - Limits that are per Server become per Node: the request memory budget, the searches in flight. `/metrics` and `/stats` are per Node.
+- With Replicas, successive searches can differ in freshness, and a pagination token names the Replica that answered for each Shard (section 9.4).
 - "Durable once acknowledged" keeps its meaning and gains strength with Replicas: on every in-sync Replica.
 - With one copy per Shard (stage 1), a lost Node makes its Shards unavailable until it returns with its volume. A Collection with a Shard there is unsearchable meanwhile. On a network volume nothing is lost; on local NVMe the Shards are.
 
@@ -284,7 +286,7 @@ For a Move (stage 1b):
 4. A Secondary Replica's append: frames with the Seqs they already carry, no Op id admission, no assignment of Seqs.
 5. A reader of the Canonical log's frames from a Seq, held back from compaction and GC by a `RetentionPin`, and GC honouring those pins.
 6. Export and import of a Shard's `pk`, `ops` and `vis` keyspaces.
-7. A Shard's role: as a Secondary Replica it refuses client appends and its visibility worker writes nothing to the log.
+7. A Replica's role: as a Secondary Replica it refuses client appends and its visibility worker writes nothing to the log.
 8. A Primary term on the Shard, and the Primary term marker record in `thoth-format`, with golden files.
 
 For replication (stage 2):
@@ -292,17 +294,17 @@ For replication (stage 2):
 9. A committed Seq distinct from the durable one, and every consumer of the log bounded by it (CL6).
 10. An append that waits for the In-sync set, within `append_batch_within`'s bound.
 11. Cutting back the uncommitted end of a Secondary Replica's active log.
-12. The Primary Replica's lease for gets, on the `Clock` seam.
+12. The lease a Primary Replica holds from its In-sync set, for gets, on the `Clock` seam.
 
 ## 12. Stages
 
-**Stage 0, before any Node.** `thoth-ng-s2ev` lands, so the search shard ops stop moving. The seam is closed in the single Server (section 6.3). The transport seam and its in-memory implementation exist.
+**Stage 0, before any Node.** `thoth-ng-s2ev` has landed, so the search shard ops no longer move. The seam is closed in the single Server (section 6.3). The transport seam and its in-memory implementation exist.
 
-**Stage 1a, a cluster with fixed placement.** Node identity and the cluster listener. The Catalog as a Raft state machine, first as a cluster of one, then several Nodes joining. The join call, the voters, and the recovery call for voters lost for good. Placement at creation. The shard service and routing with Primary terms. The field dictionary, Schema activation and Codebooks through the Catalog. Reconcile per Node. Kubernetes manifests for several Nodes. At the end, a Collection spans Nodes and adding a Node helps new Collections only.
+**Stage 1a, a cluster with fixed placement.** Node identity and the cluster listener. The Catalog as a Raft state machine, first as a cluster of one, then several Nodes joining. The join call, the voters, and the recovery call for voters lost for good. Placement at creation. The shard service and routing with Primary terms. The field dictionary, Schema activation and Codebooks through the Catalog. Reconcile per Node. Kubernetes manifests for several Nodes. The search across Nodes is measured against its bar (section 2) as soon as its first slice exists, not at the end of the stage. At the end, a Collection spans Nodes and adding a Node helps new Collections only.
 
 **Stage 1b, moving a Shard.** A catching-up Replica: bootstrap, log shipping, the Secondary Replica's append. The hand-over and the retire. The admin calls. At the end, an operator can spread existing Shards onto new Nodes and drain a Node.
 
-**Stage 2, replication.** `replicas` at creation. The in-sync commit. Heartbeats, failure detection, the change of Primary Replica. Cutting back a Secondary Replica's log. Searches on Secondary Replicas. The lease. At the end, a Node can be lost without losing data or, after the detection timeout, service.
+**Stage 2, replication.** `replicas` and `min_in_sync`. The in-sync commit. Adding and replacing a Replica by operator call. Heartbeats, failure detection, the change of Primary Replica. Cutting back a Secondary Replica's log. Searches on Secondary Replicas. The lease. At the end, a Node can be lost without losing data or, after the detection timeout, service.
 
 Stage 1b carries most of the replication machinery; stage 2 adds the commit rule and automatic decisions on top. That is the reason Moves come first.
 
@@ -323,15 +325,15 @@ The first step is a milestone and is not released: operators get Moves when they
 - **Operator calls** are on the admin listener. Those that change the cluster require a management key: join, remove a Node, set the voter count, take the vote from a Node, the recovery call, move a Shard, and in stage 2 add or replace a Replica and make a catching-up Replica the Primary Replica. Those that only read take none: list Nodes with the voters among them, show a Collection's Placement.
 - **Keys and configuration** are files, the same on every Node; distributing them is the operator's job, a Secret and a ConfigMap in Kubernetes.
 - **Upgrades** are one Node at a time, so Nodes of two adjacent releases run together: every message and every Catalog change tolerates fields it does not know and defaults those it lacks. Skipping a release is not supported.
-- **Reported**: every Shard below its `replicas`, every voter that is down, and the stall targets of section 2 as settings.
+- **Reported**, by a metric and in the Node listing: every Shard below its `replicas` (which readiness reports too), the voters, the voter count and every voter that is down. The timeouts behind the two stall targets of section 2 are settings.
 
 ## 14. Testing
 
 The engine's method, extended to several Nodes:
 
-- **Simulation in one process.** Several Nodes over `FaultFs`, a `ManualClock` and the in-memory transport, driven from a seed: partitions, delays, drops, crashes at any write or message. A reference model checks that no acknowledged write is lost, that no two Primary Replicas act in one Primary term, that a get is exact, and that the Catalog is the same on every Node at the same version.
+- **Simulation in one process.** Several Nodes over `FaultFs`, a `ManualClock` and the in-memory transport, driven from a seed: partitions, delays, drops, crashes at any write or message. A reference model checks that no acknowledged write is lost, that no two Primary Replicas act in one Primary term, that a get is exact, and that the Catalog is the same on every Node at the same version. The first clustering task shows that a run replays identically from its seed (ADR-0016).
 - **Crash at every step** of a Move and of a change of Primary Replica, as `catalog_crash.rs` does for the Catalog.
-- **Several processes on one machine**, through the real transport, for the HTTP/2 path and for upgrades between versions.
+- **Several processes on one machine**, through the real transport, for the HTTP/2 path and for two adjacent releases running together.
 - **Benchmarks**: the cost of the search rounds against one process; ingest with 1, 2 and 3 Replicas; the time a Shard refuses writes during a hand-over; the time to recover from a lost Primary Replica.
 
 ## 15. Open points
