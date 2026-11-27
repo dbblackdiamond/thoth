@@ -1,6 +1,6 @@
 # Thoth clustering: design
 
-Status: **draft 0.8**, 2026-11-27. Epic `thoth-ng-yyyx`. Nothing here is built.
+Status: **accepted by the owner**, 2026-11-27 (draft 0.8). Epic `thoth-ng-yyyx`, whose description is the spec. Nothing here is built.
 
 Clustering lets several Servers serve one set of Collections: a Collection's Shards spread over machines, a Shard can move between them, and, in a second stage, a Shard has several Replicas so that losing a machine loses neither data nor service. This document uses the vocabulary of `GLOSSARY.md`; its Cluster section holds the terms added for this design. It builds on `docs/api-layer-design.md` section 15, which lists what the Server already does so that a cluster can be added, and on the "Multi-tenancy and clustering" and "Crash recovery and replication boundaries" sections of the storage design.
 
@@ -340,7 +340,7 @@ The engine's method, extended to several Nodes:
 
 ## 15. Open points
 
-Nothing is open for the owner: section 2 holds every decision, and the owner has yet to confirm that this document says what was decided.
+Nothing is open for the owner: section 2 holds every decision, and the owner confirmed this document on 2026-11-27.
 
 To research or measure:
 
