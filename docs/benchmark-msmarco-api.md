@@ -109,16 +109,20 @@ it is present and checked.)
 - 1M and 4M are nre.10's corpus sizes, and the nested order makes them prefixes of the same
   set.
 - **Converted once, kept on everest:** `~/Virtual_Machines/msmarco-api-set` holds all
-  9,966,682 passages with the dev queries, and `gt-ip-k10-4M.ibin`. Point `dataset_dir` at it
+  9,966,682 passages with the dev queries, `gt-ip-k10-4M.ibin` and, once computed,
+  `gt-ip-k10-9966682.ibin` (thoth-ng-aywd.2). Point `dataset_dir` at it
   for any size and add truth files to it as you judge new sizes. Convert again only when the
   embeddings change (thoth-ng-loc3: every MS MARCO v2 passage).
 
 ### Truth files
 
 At 100,000 documents or fewer, the bench computes the exact neighbours of the first 100
-queries in-run. At a multiple of 1M documents it needs `gt-ip-k10-<N>M.ibin` in the set
-(inner product, every query of `queries.fbin`, so recall is over all 3,903 dev queries). Any
-other size is not judged. Write the truth files into the set:
+queries in-run. Above that it needs a truth file in the set for exactly the documents stored
+(inner product, every query of `queries.fbin`, so recall is over all 3,903 dev queries):
+`gt-ip-k10-<N>M.ibin` at a multiple of 1M (`gt-ip-k10-4M.ibin`), else `gt-ip-k10-<count>.ibin`
+(`gt-ip-k10-9966682.ibin`). A count has one name only (4,000,000 is `4M`, never `4000000`),
+and a run storing one document more or fewer finds no file and is not judged
+(thoth-ng-aywd.2). Write the truth files into the set:
 
 ```bash
 cd "$REPO"
@@ -132,10 +136,31 @@ Locally, on the 100k set with size `100000` instead of the list (the file it wri
 gt-ip-k10-100000.ibin: 3903 queries over 100000 in 3.758261291s
 ```
 
-The corpus has 9,966,682 passages, so there is no 10M truth. The largest judged size is 9M
-(`... -- "$SET" 9000000`): the bench accepts any multiple of 1M, not only the 1M/2M/4M/10M the
-README lists. Re-run `vector_truth` after converting with another query set: a truth file
-belongs to one `queries.fbin`.
+**The full set.** The corpus has 9,966,682 passages, so there is no 10M truth: a full
+ingest is `docs: 9966682` (every row of `base.fbin`), judged by `gt-ip-k10-9966682.ibin`:
+
+```bash
+cd "$REPO"
+cargo run --release -p thoth-bench --example vector_truth -- "$SET" 9966682
+```
+
+```text
+gt-ip-k10-9966682.ibin: 3903 queries over 9966682 in ...
+```
+
+That is 3,903 × 9,966,682 inner products of 1,024 dims (4 × 10^13 multiply-adds), on every
+core, reading `base.fbin` (40.8 GB) once. It is linear in the rows, so from the 100k run
+above (3.8 s on the Mac) expect about 6-7 min on the Mac, plus the read: under a minute
+from local NVMe, about 6.5 min over NFS at 105 MB/s. A host with fewer cores scales up. Time
+`1000000` first (a tenth of it) to calibrate. Memory stays small: the rows are mapped,
+and the truth is 3,903 heaps of 10. The file is 156,128 bytes. `vector_truth` writes into
+the set's directory and only reads `base.fbin` and `queries.fbin`. To keep it out of a
+read-only set, give it a new directory holding symlinks to those two files, then copy the
+truth file in.
+
+Any other size can be judged the same way, e.g. `9000000` (`gt-ip-k10-9M.ibin`) or
+`2500000` (`gt-ip-k10-2500000.ibin`). Re-run `vector_truth` after converting with another
+query set: a truth file belongs to one `queries.fbin`.
 
 ## 3. Server
 

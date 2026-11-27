@@ -145,6 +145,7 @@ under `msmarco-api-set/`, uploaded on 2026-11-26:
 | `base.fbin.zst` | 24.1 GB | 40.8 GB |
 | `corpus.jsonl.zst` | 1.3 GB | 3.5 GB |
 | `queries.fbin.zst`, `queries.jsonl.zst`, `gt-ip-k10-4M.ibin.zst` | 9.6 MB | 16.4 MB |
+| `gt-ip-k10-9966682.ibin.zst`: the truth of the full set, for recall@10 of a `docs: 9966682` run (thoth-ng-aywd.2; not uploaded yet) | under 0.2 MB | 156 KB |
 | `SHA256SUMS` | | the uncompressed files' checksums |
 
 Two scripts copy it to a droplet without the Spaces key ever reaching it:

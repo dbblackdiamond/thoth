@@ -4,10 +4,11 @@
 # passages (N >= docs; a set of N serves any docs <= N, as document i is row i and line i) and
 # the dev queries. Text and text queries are the passages and the queries
 # (corpus.jsonl/queries.jsonl). Recall@10 is vector recall against exact inner-product
-# neighbours, not relevance against the qrels: at a multiple of 1M documents it needs
-# gt-ip-k10-<N>M.ibin in the directory (`examples/vector_truth.rs <dir> 1000000`), at most
-# 100,000 documents are judged in-run, any other size is not judged. The nested corpus holds
-# 9,966,682 passages: 1M and 4M are nre.10's sizes, 9M is the largest with a truth file.
+# neighbours, not relevance against the qrels: it needs the truth for exactly the documents
+# stored in the directory, gt-ip-k10-<N>M.ibin at a multiple of 1M (`examples/vector_truth.rs
+# <dir> 1000000`), else gt-ip-k10-<count>.ibin; at most 100,000 documents are judged in-run.
+# The nested corpus holds 9,966,682 passages: 1M and 4M are nre.10's sizes, and docs: 9966682
+# is the full set (gt-ip-k10-9966682.ibin).
 # Runbook: docs/benchmark-msmarco-api.md. Omitted fields take the defaults (README.md).
 dataset_dir: /path/to/msmarco-api-set
 docs: 1000000

@@ -102,6 +102,17 @@ impl Drop for Fbin {
     }
 }
 
+/// The ground truth of a set's first `n` rows, as `vector_truth` writes it: `gt-ip-k10-4M.ibin`
+/// for whole millions, else the exact count, e.g. `gt-ip-k10-9966682.ibin` (thoth-ng-aywd.2).
+/// No count has both names, so neither can be read for the other.
+pub fn truth_file(n: u64) -> String {
+    if n > 0 && n.is_multiple_of(1_000_000) {
+        format!("gt-ip-k10-{}M.ibin", n / 1_000_000)
+    } else {
+        format!("gt-ip-k10-{n}.ibin")
+    }
+}
+
 /// Writes `rows` as an `.ibin` file.
 pub fn write_ibin(path: &Path, rows: &[Vec<u32>]) -> io::Result<()> {
     let dims = rows.first().map_or(0, Vec::len);

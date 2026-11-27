@@ -266,7 +266,7 @@ Top level:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `dataset_dir` | required | Holds `base.fbin` and `queries.fbin`. With `corpus.jsonl` and `queries.jsonl` too, the documents' text and the text queries are theirs; otherwise both are generated. May hold `gt-ip-k10-<N>M.ibin` for the recall. |
+| `dataset_dir` | required | Holds `base.fbin` and `queries.fbin`. With `corpus.jsonl` and `queries.jsonl` too, the documents' text and the text queries are theirs; otherwise both are generated. May hold truth files for the recall: `gt-ip-k10-<N>M.ibin`, or `gt-ip-k10-<count>.ibin` for a count that is not whole millions. |
 | `docs` | `1000000` | Documents to ingest, closed loop then open loop. Document `i` is `base.fbin` row `i`, Primary key `doc-i`. |
 | `dims` | `1024` | Vector dimensions: the Collection's `embedding` field. Must equal the files'. |
 | `shards` | `1` | Shards of the `bench` Collection. |
@@ -341,10 +341,11 @@ Gotchas:
   throughput.
 - A search phase with `duration: 0s` sends nothing. With both at `0s` the run only ingests;
   the wait until searchable and the recall still run.
-- The recall is measured when `docs` stored is a multiple of 1,000,000 and
-  `dataset_dir/gt-ip-k10-<N>M.ibin` exists (every query of it), or when at most 100,000
-  documents were stored (exact neighbours of the first 100 queries). Otherwise it is not
-  measured and not judged.
+- The recall is measured when at most 100,000 documents were stored (exact neighbours of the
+  first 100 queries), or when `dataset_dir` holds the truth for exactly the documents stored
+  (every query of it): `gt-ip-k10-<N>M.ibin` at a multiple of 1,000,000, else
+  `gt-ip-k10-<count>.ibin`, e.g. `gt-ip-k10-9966682.ibin` for the full MS MARCO API set
+  (thoth-ng-aywd.2). Otherwise it is not measured and not judged.
 - `recall_at_10` is always the Server's default width. With `recall_nprobes`, the report adds
   `recall_at_10_by_nprobe` (`{"32": 0.91, ...}`, over the same queries and truth) and the
   summary one line per value. Only `recall_at_10` is judged against `min_recall_at_10`. Each
@@ -503,8 +504,8 @@ Where an example reads a real vector set, the set's directory holds the layout t
 `scripts/fetch-cohere-wiki.py` or `scripts/msmarco-api-set.py` writes:
 
 - `base.fbin` and `queries.fbin`: `u32 rows`, `u32 dims`, then f32 rows, all little-endian.
-- `gt-ip-k10-<N>M.ibin`, optionally: the exact top 10 of each query over the first N rows,
-  written by `vector_truth`.
+- `gt-ip-k10-<N>M.ibin` or `gt-ip-k10-<count>.ibin`, optionally: the exact top 10 of each
+  query over the first N rows, written by `vector_truth`.
 
 ### ann
 
@@ -813,8 +814,10 @@ then recall@10 of 100 fresh queries at search beams 10, 20, 40, 75, 100, 150 and
 
 Exact ground truth for a real set: for each size up to `base.fbin`'s rows, the 10 nearest of its
 first `size` rows to each query by inner product, as `<dir>/gt-ip-k10-<label>.ibin`. The label is
-`<n>M` for whole millions, else the plain count. The `api` workload and `ann_sweep` read these
-files (`docs/benchmark-msmarco-api.md`, section 2).
+`<n>M` for whole millions, else the plain count (`vectors::truth_file`). The `api` workload reads
+the file for exactly the documents it stored, so `9966682` judges a full MS MARCO API ingest
+(thoth-ng-aywd.2). `ann_sweep` and `ivf_recall` read only the `<n>M` names
+(`docs/benchmark-msmarco-api.md`, section 2).
 
 `cargo run --release -p thoth-bench --example vector_truth -- <dir> [size,..]`
 
