@@ -20,7 +20,7 @@ pub mod kmeans;
 mod search;
 mod trainer;
 
-pub(crate) use search::{probe, Probe, VectorWork};
+pub(crate) use search::{probe, Prepared, Probe, VectorWork};
 pub use search::{ResidentLists, VectorHits};
 pub(crate) use trainer::Trainer;
 pub use trainer::{Maintained, Reason, DRIFT};
@@ -883,7 +883,8 @@ impl VectorIndex {
     }
 
     /// [`Self::search_counted`] up to its probe, for [`probe`] to probe with other Shards'
-    /// searches of the same query, then [`Probe::finish`]. Under the caller's turn.
+    /// searches of the same query, then [`Probe::finish`]; those searches pass the same
+    /// `shared`. Under the caller's turn.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn probe<'a>(
         &'a self,
@@ -893,8 +894,9 @@ impl VectorIndex {
         nprobe: Option<u32>,
         filter: Option<(&'a [roaring::RoaringBitmap], u32)>,
         rerank: bool,
+        shared: &Prepared,
     ) -> Result<Probe<'a>, VectorError> {
-        Probe::new(&self.0, view, query, k, nprobe, filter, rerank)
+        Probe::new(&self.0, view, query, k, nprobe, filter, rerank, shared)
     }
 
     /// The nearest `k` of `candidates`, approximate ones of unreranked searches through this

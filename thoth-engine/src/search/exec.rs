@@ -1291,6 +1291,7 @@ pub(super) fn run_pooled(
             steps.push((at, Step::Unscored));
         }
     }
+    let shared = crate::vector::Prepared::default();
     let set = readers.each(steps, |&(at, step)| {
         let ((s, view, query), scope) = (parts[at], scopes[at].as_ref().expect("begun"));
         let filters = scope.filters.as_deref();
@@ -1300,7 +1301,7 @@ pub(super) fn run_pooled(
                 let filter = filters.map(|f| (f, s.config.vector_candidate_expansion));
                 let (probe, cost) = cost(|| {
                     let k = window(query);
-                    Ok(v.index.probe(view, &v.vector, k, v.nprobe, filter, false)?)
+                    Ok((v.index).probe(view, &v.vector, k, v.nprobe, filter, false, &shared)?)
                 });
                 Set::Vector(probe, cost)
             }
