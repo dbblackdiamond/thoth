@@ -192,6 +192,7 @@ Triggers for rewriting Packs and Projection chunks (ADR-0005), per Shard.
 | `max_rowset_doc_keys` | `67108864` (64 Mi) | Puts per Rowset. No merge exceeds it, and a Pack over it builds several Segments, split at Batch ends (a single Batch larger than it gets a Segment of its own). |
 | `max_segments_per_shard` | `64` | Over this many Segments per Shard, the smallest run of any tiers merges when no run of one tier can, so query fan-out comes back under it. |
 | `refresh_every_steps` | `4` | While builds or merges are pending, every this-many-th step rebuilds a stale Index definition instead, so a Codebook change is not starved by sustained ingest. |
+| `quiet_merge_after` | `30s` | Once a Shard has had nothing to build and nothing unsealed this long, its trailing tier-0 Segments merge into one tier-1 Segment, however few. `0s` is off. |
 
 - `merge_fan_in` must be at least 2.
 - `max_rowset_doc_keys` must be in 1 to 67108864 (the format limit).
@@ -202,6 +203,11 @@ Triggers for rewriting Packs and Projection chunks (ADR-0005), per Shard.
   Segment without current lists exactly.
 - Every search visits every Segment, so fewer, larger Segments favour search; a larger
   `merge_fan_in` merges less often but with more inputs.
+- Size-tiered merges leave each Shard up to `merge_fan_in` - 1 Segments per tier, so a
+  Collection of several Shards keeps several such tails (thoth-ng-egu3: 4M documents settled to
+  8 Segments on 1 Shard, 20 on 4). `quiet_merge_after` merges the tier-0 tail once ingest has
+  stopped; any write to the Shard restarts the wait, so steady ingest never triggers it. Only
+  tier 0 merges, so a burst after a pause rewrites its own few Packs, not the Shard.
 
 ## 9. `cpu`: cores for indexing and searching
 

@@ -1398,6 +1398,47 @@ mod review {
     }
 
     #[test]
+    fn a_quiet_shard_merges_its_tier_0_tail() {
+        // Six one-Put Packs at fan-in 4 leave tiers [1, 0, 0]; once the Shard has been quiet for
+        // `quiet_merge_after`, the two tier-0 Segments merge into one of tier 1, and the two
+        // tier-1 ones, short of the fan-in, stay.
+        let c = derived_config(4);
+        let after = c.segments.quiet_merge_after;
+        let h = harness_with(c);
+        let shard = h.open_real();
+        one_pack_each(&h, &shard, 0, 6);
+        let mut d = deriver(&h, &shard, vec![]);
+        until_idle(&mut d);
+        let tiers = |shard: &Shard| -> Vec<u32> {
+            shard
+                .pin()
+                .manifest()
+                .segments
+                .iter()
+                .map(|s| s.tier)
+                .collect()
+        };
+        assert_eq!(tiers(&shard), vec![1, 0, 0]);
+        h.clock.advance(after - std::time::Duration::from_millis(1));
+        assert!(until_idle(&mut d).is_empty(), "not quiet long enough yet");
+        h.clock.advance(std::time::Duration::from_millis(1));
+        let steps = until_idle(&mut d);
+        assert!(matches!(steps[..], [Step::Merged { .. }]), "{steps:?}");
+        assert_eq!(tiers(&shard), vec![1, 1]);
+        let keys: Vec<u64> = shard
+            .pin()
+            .manifest()
+            .rowsets
+            .iter()
+            .map(|r| r.doc_keys)
+            .collect();
+        assert_eq!(keys, vec![4, 2]);
+        check_rowsets(&shard, false);
+        h.clock.advance(after);
+        assert!(until_idle(&mut d).is_empty());
+    }
+
+    #[test]
     fn a_pack_over_the_rowset_limit_builds_segments_that_end_at_batch_ends() {
         let mut c = derived_config(64);
         c.segments.max_rowset_doc_keys = 5;

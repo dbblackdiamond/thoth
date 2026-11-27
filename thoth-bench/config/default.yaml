@@ -34,6 +34,7 @@ segments:
   max_rowset_doc_keys: 67108864       # 64 Mi DocKeys
   max_segments_per_shard: 64
   refresh_every_steps: 4              # a stale definition's rebuild every 4th step under ingest
+  quiet_merge_after: 30s              # quiet this long, a Shard's tier-0 tail merges; 0s is off
 cpu:
   cores: 0                            # what the caps default from; 0 = the machine's
   max_indexing_cores: 0               # threads all Shards build indexes on together; 0 = 50% of cores
