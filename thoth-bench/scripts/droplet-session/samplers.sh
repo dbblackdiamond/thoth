@@ -19,7 +19,10 @@ start)
 run)
   echo $$ > "$D/samplers.pid"
   if [ -z "${DISK:-}" ]; then
-    DISK=$(lsblk -no pkname "$(findmnt -no SOURCE -T "$VAR")" 2>/dev/null | head -1)
+    # A partition's disk (vda1 -> vda); an LVM or dm volume has no parent: its own name (dm-0).
+    src=$(findmnt -no SOURCE -T "$VAR" 2>/dev/null)
+    DISK=$(lsblk -no pkname "$src" 2>/dev/null | head -1)
+    DISK=${DISK:-$(lsblk -no kname "$src" 2>/dev/null | head -1)}
     DISK=${DISK:-vda}
   fi
   ( while [ ! -e "$D/stop" ]; do
