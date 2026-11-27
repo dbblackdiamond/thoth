@@ -857,7 +857,9 @@ impl Searcher {
 /// a time: the text clauses' Segment ranges, largest first, and the vector clauses' `(Segment,
 /// list)` pairs, nearest first, each into its own Shard's heap. Each part's lists, in their
 /// order, are what its own call returns, but for the timings (`total` and `exclusion_runs` are
-/// the whole search's) and the clause costs, counted once for each pool. Blocking.
+/// the whole search's), the clause costs, counted once for each pool, and the vector
+/// candidates: the heaps of parts of one query share a bound (thoth-ng-w3bg), so a part may
+/// return fewer, the best window × `vector.rerank_factor` of them all unchanged. Blocking.
 pub fn search_clauses_pooled(
     parts: &[(&Searcher, &SearchView, &Query)],
     text_bound: Option<&TextBound>,

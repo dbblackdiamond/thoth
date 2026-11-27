@@ -35,7 +35,7 @@ use roaring::RoaringBitmap;
 use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::{
@@ -743,6 +743,7 @@ impl<'a> Probe<'a> {
 /// filtered one short of `k` that can widen. Dealt per Shard, a Shard of many Segments, or one
 /// whose share a busy reader took late, was the tail of the search (thoth-ng-s2ev.4).
 pub(crate) fn probe(probes: &mut [Probe<'_>], readers: &crate::readers::Readers) {
+    share_bound(probes);
     while let Some(rounds) = probes.iter().filter_map(Probe::rounds).max() {
         let mut pairs = Vec::new();
         for r in 0..rounds {
@@ -768,6 +769,34 @@ pub(crate) fn probe(probes: &mut [Probe<'_>], readers: &crate::readers::Readers)
             }
         }
         probes.iter_mut().for_each(Probe::end_round);
+    }
+}
+
+/// Has the heaps of `probes` share one bound ([`Shared`]) if they are several, of one query
+/// keeping as many candidates: the searches of a query on a Collection's Shards.
+fn share_bound(probes: &mut [Probe<'_>]) {
+    let mut all: Vec<(&[f32], usize, &mut Probing<'_>)> = (probes.iter_mut())
+        .filter_map(|p| Some((&*p.q, p.k, p.lists.as_mut()?)))
+        .collect();
+    let Some((q, cap)) = all.first().map(|(q, _, p)| (*q, p.cap)) else {
+        return;
+    };
+    let bits = |q: &[f32]| q.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    if all.len() < 2
+        || all
+            .iter()
+            .any(|(r, _, p)| bits(r) != bits(q) || p.cap != cap)
+    {
+        return;
+    }
+    let shared = Shared::new(all.len());
+    for (slot, (_, k, p)) in all.iter_mut().enumerate() {
+        p.approx.share(
+            Arc::clone(&shared),
+            slot,
+            *k,
+            cap.div_ceil(shared.nth.len()),
+        );
     }
 }
 
@@ -1380,6 +1409,40 @@ struct Share {
 struct Merged {
     heap: Mutex<TopK>,
     bound: AtomicU32,
+    /// Its part in the bound of the search's Shards' heaps, if it shares one ([`Merged::share`]).
+    sharing: Option<Sharing>,
+    /// Whether the heap holds `k` live documents.
+    joined: AtomicBool,
+}
+
+/// One heap's part in [`Shared`]: its slot, `k`, and its `m` nearest live documents.
+struct Sharing {
+    all: Arc<Shared>,
+    slot: usize,
+    k: usize,
+    near: Mutex<TopK>,
+}
+
+/// The bound the heaps of one search's Shards share (thoth-ng-w3bg). The caller reranks the
+/// best `cap` of all their candidates (the Coordinator's `rerank_once`), so a candidate farther
+/// than `cap` live documents of any of them is in nobody's answer. Unshared, each Shard read a
+/// DocKey and checked liveness for its own `cap` nearest: 4 Shards ~2,840 per search against
+/// one Shard's ~735 on 4M documents.
+struct Shared {
+    /// The least of two: the worst of any full heap, and the most of [`Self::nth`] once every
+    /// heap set its slot (`m` = `cap` / heaps, rounded up, from each: `cap` at least).
+    bound: AtomicU32,
+    /// Each heap's `m`-th nearest live document, `u32::MAX` until it holds `m`.
+    nth: Vec<AtomicU32>,
+}
+
+impl Shared {
+    fn new(heaps: usize) -> Arc<Self> {
+        Arc::new(Self {
+            bound: AtomicU32::new(u32::MAX),
+            nth: (0..heaps).map(|_| AtomicU32::new(u32::MAX)).collect(),
+        })
+    }
 }
 
 impl Merged {
@@ -1387,15 +1450,35 @@ impl Merged {
         Self {
             heap: Mutex::new(TopK::new(cap)),
             bound: AtomicU32::new(u32::MAX),
+            sharing: None,
+            joined: AtomicBool::new(false),
         }
     }
 
-    /// Whether a candidate at `distance` may still enter. A bound read is one the heap had when
-    /// it held `cap` live documents at most that far, so one strictly farther can be neither
-    /// in the result nor its document's nearest row: dropping it changes nothing. Relaxed: a
-    /// stale bound is only looser, and nothing else is read through it.
+    /// Joins `all` in `slot`, keeping its `m` nearest. Its bound applies once this heap holds
+    /// `k` live documents, so a Shard it cuts still finds `k`, and whether it is short of them
+    /// (`incomplete`, a filtered probe's widening) is what it would be alone.
+    fn share(&mut self, all: Arc<Shared>, slot: usize, k: usize, m: usize) {
+        let near = Mutex::new(TopK::new(m));
+        self.sharing = Some(Sharing { all, slot, k, near });
+    }
+
+    /// The bound a candidate is checked against: the heap's own, or the search's if lower.
+    fn bound(&self) -> u32 {
+        let own = self.bound.load(Relaxed);
+        match &self.sharing {
+            Some(s) if self.joined.load(Relaxed) => own.min(s.all.bound.load(Relaxed)),
+            _ => own,
+        }
+    }
+
+    /// Whether a candidate at `distance` may still enter. A bound read is one a heap (this one,
+    /// or another Shard's of the search) had when it held `cap` live documents at most that
+    /// far, so one strictly farther can be neither in the best `cap` of them all nor its
+    /// document's nearest row: dropping it changes nothing the caller keeps. Relaxed: a stale
+    /// bound is only looser, and nothing else is read through it.
     fn may_admit(&self, distance: f32) -> bool {
-        order_key(distance) <= self.bound.load(Relaxed)
+        order_key(distance) <= self.bound()
     }
 
     /// Offers `hit` through `live`, the liveness check, which runs without the lock; `false`
@@ -1413,10 +1496,29 @@ impl Merged {
         }
         let mut top = super::lock(&self.heap);
         top.push(hit);
-        if top.heap.len() == top.cap {
+        let (len, worst) = (top.heap.len(), top.heap.peek().expect("just pushed").0);
+        if len == top.cap {
             // Under the lock, so stores follow the heap: its worst only ever shrinks.
-            let worst = top.heap.peek().expect("a full heap").0;
             self.bound.store(order_key(worst), Relaxed);
+        }
+        if let Some(s) = &self.sharing {
+            if len == top.cap {
+                s.all.bound.fetch_min(order_key(worst), Relaxed);
+            }
+            if len >= s.k {
+                self.joined.store(true, Relaxed);
+            }
+            let mut near = super::lock(&s.near);
+            if near.admits(hit) {
+                near.push(hit);
+                if near.heap.len() == near.cap {
+                    let nth = near.heap.peek().expect("a full heap").0;
+                    s.all.nth[s.slot].store(order_key(nth), Relaxed);
+                    // Stale slots are only higher: each value held its `m` live documents.
+                    let most = s.all.nth.iter().map(|n| n.load(Relaxed)).max();
+                    s.all.bound.fetch_min(most.unwrap_or(u32::MAX), Relaxed);
+                }
+            }
         }
         Ok(true)
     }
@@ -1512,7 +1614,7 @@ impl Scan {
         plan.cb.list_distances(&plan.query, &list, dists);
         out.codes += dists.len() as u64;
         // The bound once per list and batch, not per entry: other shares keep moving it.
-        let mut bound = approx.bound.load(Relaxed);
+        let mut bound = approx.bound();
         for ((ordinal, _row), &dist) in list.keys().zip(dists.iter()) {
             if let Some(f) = only {
                 if !f.contains(ordinal) {
@@ -1544,7 +1646,7 @@ impl Scan {
                 offer_nearest(&mut self.pending, approx, |d, i, o| {
                     resolve(p, excluded, d, i, o)
                 })?;
-                bound = approx.bound.load(Relaxed);
+                bound = approx.bound();
             }
         }
         Ok(())
@@ -1828,14 +1930,14 @@ mod tests {
                                     Ok(())
                                 };
                                 let mut pending = Vec::new();
-                                let mut bound = merged.bound.load(Relaxed);
+                                let mut bound = merged.bound();
                                 for &(dist, o) in stream.iter().skip(share).step_by(shares) {
                                     if order_key(dist) <= bound {
                                         pending.push((dist, 0, o));
                                     }
                                     if pending.len() >= PENDING_PER_CAP * cap {
                                         offer_nearest(&mut pending, merged, &mut offer).unwrap();
-                                        bound = merged.bound.load(Relaxed);
+                                        bound = merged.bound();
                                     }
                                 }
                                 offer_nearest(&mut pending, merged, offer).unwrap();
@@ -1845,6 +1947,91 @@ mod tests {
                     let heap = merged.heap.into_inner().unwrap().heap;
                     assert_eq!(heap.into_sorted_vec(), scan, "cap {cap}, {shares} shares");
                 }
+            }
+        }
+    }
+
+    /// thoth-ng-w3bg: Shards' heaps under one search-wide bound offer fewer candidates, yet the
+    /// best `cap` of all their candidates (what the caller reranks) is the one unshared heaps
+    /// give, ties at the bound included, and each heap is short of `k` exactly when its
+    /// unshared one is.
+    #[test]
+    fn shards_under_one_bound_offer_fewer_and_keep_the_best_cap_of_them_all() {
+        let mut x = 11u64;
+        let mut next = |m: u64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) % m
+        };
+        // 60 distances, so ties at the bound (broken by DocKey); dead keys; shard 3 holds few,
+        // so its heap stays short of `k` at some caps.
+        let streams: Vec<Vec<(f32, u32)>> = [3000, 2000, 2500, 6]
+            .iter()
+            .map(|&n| {
+                (0..n)
+                    .map(|_| (next(60) as f32 / 4.0, next(2000) as u32))
+                    .collect()
+            })
+            .collect();
+        let live = |o: u32| !o.is_multiple_of(5);
+        let shard_key = |s: usize, o: u32| DocKey {
+            origin_shard_id: s as u32,
+            put_seq: u64::from(o),
+        };
+        let best = |heaps: &[Vec<Hit>], cap: usize| {
+            let mut all = heaps.concat();
+            all.sort_unstable();
+            all.truncate(cap);
+            all
+        };
+        // Each Shard's heap, its share's streams offered nearest first in batches, and offers.
+        let run = |cap: usize, k: usize, shared: bool| {
+            let all = Shared::new(streams.len());
+            let offers = AtomicUsize::new(0);
+            let heaps: Vec<Vec<Hit>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (streams.iter().enumerate())
+                    .map(|(shard, stream)| {
+                        let mut merged = Merged::new(cap);
+                        if shared {
+                            let m = cap.div_ceil(streams.len());
+                            merged.share(Arc::clone(&all), shard, k, m);
+                        }
+                        let offers = &offers;
+                        s.spawn(move || {
+                            let mut offer = |dist, _, o: u32| {
+                                offers.fetch_add(1, Relaxed);
+                                merged.offer(Hit(dist, shard_key(shard, o)), || Ok(live(o)))?;
+                                Ok(())
+                            };
+                            let (mut pending, mut b) = (Vec::new(), merged.bound());
+                            for &(dist, o) in stream {
+                                if order_key(dist) <= b {
+                                    pending.push((dist, 0, o));
+                                }
+                                if pending.len() >= PENDING_PER_CAP * cap {
+                                    offer_nearest(&mut pending, &merged, &mut offer).unwrap();
+                                    b = merged.bound();
+                                }
+                            }
+                            offer_nearest(&mut pending, &merged, offer).unwrap();
+                            merged.heap.into_inner().unwrap().heap.into_sorted_vec()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            (heaps, offers.into_inner())
+        };
+        for (cap, k) in [(8, 1), (32, 4), (320, 10)] {
+            let (alone, alone_offers) = run(cap, k, false);
+            for _ in 0..10 {
+                let (heaps, offers) = run(cap, k, true);
+                assert_eq!(best(&heaps, cap), best(&alone, cap), "cap {cap}");
+                for (h, a) in heaps.iter().zip(&alone) {
+                    assert_eq!(h.len() < k, a.len() < k, "cap {cap}: short of k alike");
+                }
+                assert!(offers < alone_offers, "cap {cap}: {offers} {alone_offers}");
             }
         }
     }

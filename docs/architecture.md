@@ -486,7 +486,11 @@ INVARIANTS: "Hybrid fusion".
   setup; then every Shard's text Segment ranges from one index, largest first, and their
   `(Segment, list)` probe pairs from another, nearest first, each into its own Shard's heap
   (`vector::probe`); then each vector clause's end. A Shard of many Segments is no longer the
-  tail of the search, and each Shard's lists are what its own search returns.
+  tail of the search, and each Shard's lists are what its own search returns, but for its
+  vector candidates: the Shards' heaps share a bound, a distance at least `window x
+  rerank_factor` live documents of them all are within, so a Shard offers none farther and
+  returns fewer, the best `window x rerank_factor` of them all, which `rerank_once` reranks,
+  unchanged (thoth-ng-w3bg).
   With several Shards the vector clause's rerank is a phase of its own, once for the search
   (`rerank_once`, section 3.10), before the merge.
 - A rescore (`Rescore::MaxSim`) runs after fusion over the fused window, per Shard through the
