@@ -1,6 +1,6 @@
 # Thoth clustering: design
 
-Status: **draft 0.5**, 2026-11-26. Epic `thoth-ng-yyyx`. Nothing here is built.
+Status: **draft 0.6**, 2026-11-26. Epic `thoth-ng-yyyx`. Nothing here is built.
 
 Clustering lets several Servers serve one set of Collections: a Collection's Shards spread over machines, a Shard can move between them, and, in a second stage, a Shard has several Replicas so that losing a machine loses neither data nor service. This document uses the vocabulary of `GLOSSARY.md`; its Cluster section holds the terms added for this design. It builds on `docs/api-layer-design.md` section 15, which lists what the Server already does so that a cluster can be added, and on the "Multi-tenancy and clustering" and "Crash recovery and replication boundaries" sections of the storage design.
 
@@ -56,7 +56,7 @@ Not in scope, named so nobody assumes them:
 | 2026-11-26 | The Raft library is `openraft`, pinned exactly (ADR-0016). The owner has run it on another project. The first clustering task shows that a seeded simulation over `FaultFs`, a stepped clock and the in-memory transport replays identically. |
 | 2026-11-26 | A Move copies the Shard's `pk`, `ops` and `vis` keyspaces by scanning a fjall snapshot on the source and bulk-loading on the destination (`Database::snapshot`, `Keyspace::start_ingestion`). It never relies on rebuilding them from the copied Packs; rebuild stays local crash recovery. |
 | 2026-11-26 | The Replica that accepts a Shard's writes is its **Primary Replica**; every other Replica of the Shard is a **Secondary Replica**; the number that rises each time the Catalog names a Primary Replica is the Shard's **Primary term**. The bare word "primary" is never used: it is "Primary Replica" or "Primary key". "Master" and "slave" were considered and dropped: Thoth is to be published. |
-| 2026-11-26 | A Node joins a cluster by an operator's API call, and voters are added and removed by API calls, as nodes are added to a Kubernetes cluster. No joining from configuration. |
+| 2026-11-26 | A Node joins a cluster by an operator's API call, as nodes are added to a Kubernetes cluster. No joining from configuration. (Voters were first to be named by API calls too; the voter count below replaced that.) |
 | 2026-11-26 | A Schema definition becomes active for a Collection once every in-sync Replica of every Shard has it. A Replica enters an In-sync set only once it can serve every active definition. So no change of Primary Replica and no choice of Replica turns a search into `index_not_ready`. |
 | 2026-11-26 | The bar for a search across Nodes, measured at the end of stage 1a's first search slice: on the droplet setup at 10M MS MARCO, a 4-Shard Collection spread over 4 Nodes has a search p99 no worse than the same Collection on one Node, and more searches per second, at unchanged recall. If not, the search rounds are redesigned before anything is built on them. |
 | 2026-11-26 | The ceiling of 32 Shards per Collection stays until that benchmark exists, and is restated from it. |
@@ -71,6 +71,7 @@ Not in scope, named so nobody assumes them:
 | 2026-11-26 | When voters are lost for good and no majority can return, a recovery call on one surviving Node makes it the only voter. It states its price (a Catalog change the lost voters accepted and this Node never received is gone) and reports the Catalog version the Node holds; the operator picks the survivor with the highest. Built in stage 1a. |
 | 2026-11-26 | Removing a Node is refused while any Placement names it. A live Node has its Replicas moved off first; a dead Node has them replaced on other Nodes first, which needs stage 2. In stages 1a and 1b a Node lost for good takes its Shards' documents with it: the ways out are recovering the disk or dropping the Collections. No call recreates a Shard empty. |
 | 2026-11-26 | At creation the Leader places each Replica on the Node holding the fewest Replicas, never two Replicas of one Shard on one Node, and refuses a create that asks for more `replicas` than there are Nodes. No awareness of racks or zones; an operator corrects a Placement with Moves. |
+| 2026-11-26 | The cluster has a **voter count**, 3 by default, which an operator sets to 1, 3 or 5. Nodes become voters in the order they join until the count is reached; later Nodes do not vote, and the join call says nothing about voting. The number of voters is always odd: a cluster of 2 Nodes keeps 1 voter and gets 3 when the third joins. When a voter is removed, its seat goes to the up-to-date Node with the lowest id. A voter that is down keeps its seat until an operator acts: one call takes the vote away from a named Node, and may name the Node that takes over. The Leader is always a voter. The Node listing and a metric report the voters, the voter count and any voter that is down. |
 
 ## 3. What the cluster starts from
 
@@ -122,7 +123,7 @@ thoth-engine    one Engine per Node
 
 The Catalog gains what a cluster shares. Everything a Node needs to route a request or to decide what it must host is in it; nothing that changes at the rate of writes is.
 
-- **Nodes**: id, cluster and API addresses, state (`joining`, `active`, `draining`, `removed`), and whether it votes.
+- **Nodes**: id, cluster and API addresses, state (`joining`, `active`, `draining`, `removed`), and whether it votes. Beside them, the cluster's **voter count**.
 - **Collections**: as today, and the two things that are per Collection but live on one disk today: the **field dictionary** (name to field id, assigned by the Catalog change that declares the field) and, per vector definition, the **Codebook version** with the hash of its file.
 - **Per Shard**, beside its hash range: its **Placement** (the Nodes holding its Replicas), which of them is the **Primary Replica**, the **Primary term**, and the **In-sync set**; a Replica placed and not in the set is catching up (section 8). With one copy, the Placement, the Primary Replica and the In-sync set are the same single Node.
 - **Per Index definition**: whether it is active Collection-wide, the activation epoch `thoth-ng-ds2.42` asks for (section 7.2).
@@ -131,7 +132,7 @@ Liveness is not in the Catalog. Heartbeats go to the Leader and stay in memory; 
 
 ### 5.2 The Raft group
 
-- **Voters and non-voters.** A few Nodes vote, 3 or 5; the others receive the log as non-voters. Every Node therefore holds the whole Catalog, and the majority needed does not grow with the cluster. The Leader is always one of the voters.
+- **Voters and non-voters.** The cluster's voter count is 1, 3 or 5, and 3 by default; the other Nodes receive the log as non-voters. Every Node therefore holds the whole Catalog, and the majority needed does not grow with the cluster. The Leader is always one of the voters. Section 13 says which Nodes vote.
 - **One change is one log entry**, applied in order on every Node. The Catalog version is the count of applied changes. A change is checked when applied, against the state it applies to: a name already taken, a stale Primary term (section 9), a Tenant's Collection limit.
 - **Storage.** The Raft log and its snapshots are written through the engine's `Fs` seam, so `FaultFs` tests them. A snapshot is the whole Catalog, which is small; today's `catalog-{version}` file is that snapshot's ancestor. A v1 data directory starts its cluster of one from its newest catalog file.
 - **Reading.** A Node routes from its applied snapshot without asking anyone, as requests read the in-memory snapshot today. A snapshot can be stale; section 6.1 says how staleness is caught where it matters.
@@ -316,10 +317,10 @@ The first step is a milestone and is not released: operators get Moves when they
 
 - **Starting one.** Every Server starts as a cluster of one, so the first Node is the one the others join and every Node has the same configuration.
 - **Joining.** The join call is made on the Node being added, on its admin listener. Its body names the cluster address of any Node of the cluster, which passes the request to the Leader. It is accepted only if the joining Node holds no Collection and holds the same cluster key: the Node drops its own empty Catalog and takes the cluster's, and holds no Replicas until a create or a Move places some on it. In Kubernetes a person, a Job or a documented `postStart` hook makes the call.
-- **Voters.** Which Nodes vote is open (section 15).
+- **Voters.** Nodes become voters in the order they join, until the cluster's voter count is reached (3 by default; an operator sets it to 1, 3 or 5). The number of voters is always odd: a cluster of 2 Nodes keeps 1 voter and gets 3 when the third joins. When a voter is removed, its seat goes to the Node that is up with the most recent Catalog, the lowest Node id breaking ties. A voter that is down keeps its seat, because the cluster never decides that a Node is gone: an operator call takes the vote away from a named Node, the seat is filled the same way, and the call may name the Node that takes over.
 - **Voters lost for good.** When no majority of voters can return, a recovery call on one surviving Node makes it the only voter. A Catalog change the lost voters accepted and that Node never received is gone; the call reports the Catalog version the Node holds, and the operator picks the survivor with the highest.
 - **Removing a Node.** Refused while any Placement names it. A live Node has its Replicas moved off first, one Move per Shard; a dead Node has them replaced on other Nodes first, which needs stage 2. In stages 1a and 1b a Node lost for good takes its Shards' documents with it: the ways out are recovering the disk or dropping the Collections.
-- **Operator calls** are on the admin listener. Those that change the cluster require a management key: join, remove a Node, the voter and recovery calls, move a Shard, and in stage 2 add or replace a Replica and make a catching-up Replica the Primary Replica. Those that only read take none: list Nodes, show a Collection's Placement.
+- **Operator calls** are on the admin listener. Those that change the cluster require a management key: join, remove a Node, set the voter count, take the vote from a Node, the recovery call, move a Shard, and in stage 2 add or replace a Replica and make a catching-up Replica the Primary Replica. Those that only read take none: list Nodes with the voters among them, show a Collection's Placement.
 - **Keys and configuration** are files, the same on every Node; distributing them is the operator's job, a Secret and a ConfigMap in Kubernetes.
 - **Upgrades** are one Node at a time, so Nodes of two adjacent releases run together: every message and every Catalog change tolerates fields it does not know and defaults those it lacks. Skipping a release is not supported.
 - **Reported**: every Shard below its `replicas`, every voter that is down, and the stall targets of section 2 as settings.
@@ -335,9 +336,7 @@ The engine's method, extended to several Nodes:
 
 ## 15. Open points
 
-For the owner:
-
-- **Which Nodes vote**: named by an operator, or the first Nodes to join up to a count set for the cluster, with a replacement chosen by the cluster when a voter is removed.
+Nothing is open for the owner: section 2 holds every decision, and the owner has yet to confirm that this document says what was decided.
 
 To research or measure:
 

@@ -234,7 +234,7 @@ The Node that currently leads the cluster: Catalog changes pass through it, and 
 _Avoid_: Controller, master, coordinator (that is a request's)
 
 **Voter**:
-A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say.
+A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say. A cluster has a voter count, and the Leader is always a Voter.
 _Avoid_: Learner, observer
 
 **Placement**:
