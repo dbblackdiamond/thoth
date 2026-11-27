@@ -175,3 +175,6 @@ ssh $K "bash -s -- $KEY" < thoth-bench/scripts/spaces-presign.sh \
 - Then point `dataset_dir` in `bench.yaml` (and `--set` for `search-load`) at `/root/msmarco-api-set`.
 - For the API benchmarks, put the set on a client droplet in the Server droplet's VPC and use the
   Server's private address: from a home connection, ingest measures the uplink, not thoth.
+
+A whole API session (Server setup, the blocks of ingests and search sweeps, copy-off and
+analysis) is scripted in `thoth-bench/scripts/droplet-session/` (its README.md).
