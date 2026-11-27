@@ -231,7 +231,7 @@ _Avoid_: Host, machine, member, peer
 
 **Leader**:
 The Node that currently leads the cluster: Catalog changes pass through it, and it decides the changes a failed Node calls for. Never said of a Replica.
-_Avoid_: Controller, coordinator (that is a request's), master (that is a Replica's)
+_Avoid_: Controller, master, coordinator (that is a request's)
 
 **Voter**:
 A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say.
@@ -241,13 +241,17 @@ _Avoid_: Learner, observer
 Which Nodes hold a Shard's Replicas, as the Catalog records it.
 _Avoid_: Assignment, allocation, placement map
 
-**Master Replica**:
-The one Replica of a Shard that accepts its writes and answers gets of its Primary keys. Named by the Catalog; only a Catalog change makes another Replica the Master.
-_Avoid_: Leader (that is a Node), primary (that is a key), writer, owner, master (alone, when a Node could be meant)
+**Primary Replica**:
+The one Replica of a Shard that accepts its writes and answers gets of its Primary keys. Named by the Catalog; only a Catalog change makes another Replica the Primary Replica. Never the bare word "primary": it is a Primary Replica or a Primary key.
+_Avoid_: Leader (that is a Node), master, writer, owner, primary (alone)
 
-**Slave Replica**:
-Every Replica of a Shard that is not its Master Replica. It copies the Master Replica's Canonical log, and is in the In-sync set or Catching up.
-_Avoid_: Follower, secondary, backup, standby (it serves searches)
+**Secondary Replica**:
+Every Replica of a Shard that is not its Primary Replica. It copies the Primary Replica's Canonical log, and is in the In-sync set or Catching up.
+_Avoid_: Follower, slave, backup, standby (it serves searches), secondary (alone)
+
+**Primary term**:
+A number per Shard that rises each time the Catalog names a Primary Replica for it. A Replica refuses whatever is sent under a lower one. Always two words.
+_Avoid_: Term (alone), epoch, generation
 
 **In-sync set**:
 The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it.
