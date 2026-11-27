@@ -274,6 +274,9 @@ pub struct Deriver {
     rebuild_merges: bool,
     /// Over `segments.max_segments_per_shard` with no run under the Rowset limit: logged once.
     stuck_over_cap: bool,
+    /// Clock ms since which every step found the Shard quiet (nothing to build, nothing
+    /// unsealed): once `segments.quiet_merge_after` ago, its tier-0 tail merges.
+    quiet_since: Option<u64>,
     /// Worker shares the next build, merge and refresh ask for (by [`Work::kind`]): one more
     /// after one failed over its shares, up to the pool, and one again once one succeeds on
     /// every share asked for (thoth-ng-3uv, thoth-ng-ue6; [`Self::widen`]).
@@ -467,6 +470,7 @@ impl Deriver {
             merging: Vec::new(),
             rebuild_merges: false,
             stuck_over_cap: false,
+            quiet_since: None,
             wide: [1; 3],
             build_shares: 1,
             prepay: false,
@@ -496,6 +500,7 @@ impl Deriver {
             fed: self.fed,
             rebuild_merges: self.rebuild_merges,
             stuck_over_cap: false,
+            quiet_since: None,
             wide: [1; 3],
             // As many as the step that starts it took (`widen`).
             build_shares: self.build_shares,
@@ -738,6 +743,10 @@ impl Deriver {
         // Nothing to build and nothing unsealed: no ingest for at least `log.seal_age`, so no
         // build is starved by refreshes holding the beside slots.
         let quiet = covered == sealed && shared.committed_seq() <= sealed;
+        let now = shared.clock.now_ms();
+        self.quiet_since = quiet.then(|| self.quiet_since.unwrap_or(now));
+        let after = self.config.segments.quiet_merge_after.as_millis() as u64;
+        let settled = after > 0 && self.quiet_since.is_some_and(|t| now >= t + after);
         // Missing lists are rebuilt inline (below), on no beside slot.
         let refresh = (picked.first())
             .map(|&(s, b)| Work::Refresh(s, b))
@@ -750,7 +759,7 @@ impl Deriver {
         // Not while an entry lacks lists: a merge of Segments still without vector lists made a
         // big one ANN searches scanned exactly until its refresh (f4u: vector p99 1.8 -> 10.8 s).
         let beside_merge = (self.beside && !lists && room)
-            .then(|| self.plan_merge(m))
+            .then(|| self.plan_merge(m, settled))
             .flatten();
         // A merge over stale entries leaves fewer of them (vector lists of one older Codebook
         // concatenated into one stale entry, thoth-ng-ea8; of mixed ones rebuilt against the
@@ -770,7 +779,7 @@ impl Deriver {
             })?;
             Some(Work::Build(covered + 1, pack.last_seq))
         } else {
-            (self.plan_merge(m).filter(|_| room))
+            (self.plan_merge(m, settled).filter(|_| room))
                 .map(Work::Merge)
                 .or(refresh)
         };
@@ -1062,8 +1071,9 @@ impl Deriver {
     /// The first run of `merge_fan_in` adjacent Segments of one tier whose Rowsets together
     /// fit `segments.max_rowset_doc_keys`; else, over `segments.max_segments_per_shard`, the
     /// run of any tiers holding the fewest doc keys that fits, `merge_fan_in` long or, if none
-    /// is, the longest that is (at least two).
-    fn plan_merge(&mut self, m: &Manifest) -> Option<std::ops::Range<usize>> {
+    /// is, the longest that is (at least two). `settled` (quiet for `segments.quiet_merge_after`)
+    /// adds the trailing run of tier-0 Segments, however short, before that.
+    fn plan_merge(&mut self, m: &Manifest, settled: bool) -> Option<std::ops::Range<usize>> {
         if self.config.memory.index_build_workers < 3 && !self.merging.is_empty() {
             return None;
         }
@@ -1099,6 +1109,21 @@ impl Deriver {
         let runs = |n: usize| (0..(m.segments.len() + 1).saturating_sub(n)).map(move |i| i..i + n);
         let k = seg.merge_fan_in as usize;
         if let Some(run) = runs(k).find(|r| one_tier(r) && free(r) && fits(r)) {
+            return Some(run);
+        }
+        // Quiet a while: the tier-0 tail merges into one tier-1 Segment, else each Shard keeps
+        // up to `merge_fan_in` - 1 small ones a search probes (4 Shards at 4M: 5 Segments each,
+        // 1 Shard 8, thoth-ng-egu3). Tier 0 only, so a burst after a pause rewrites its own few
+        // Packs, not a tail of the higher tiers.
+        let n = m.segments.len();
+        let tail = n
+            - (m.segments.iter().rev())
+                .take_while(|s| s.tier == 0)
+                .count();
+        if let Some(run) = (tail..n.saturating_sub(1))
+            .map(|i| i..n)
+            .find(|r| settled && free(r) && fits(r))
+        {
             return Some(run);
         }
         // Over the cap, searches fan out to too many Segments: merge the smallest run whatever

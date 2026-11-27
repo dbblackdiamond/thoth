@@ -252,6 +252,11 @@ pub struct SegmentConfig {
     /// building several Packs counts each. Stale vector lists go first at once unless the last
     /// rebuild failed: ANN searches scan a Segment without current lists exactly.
     pub refresh_every_steps: u32,
+    /// Once a Shard has had nothing to build and nothing unsealed this long, its trailing
+    /// tier-0 Segments merge into one, however few: a Shard otherwise keeps up to
+    /// `merge_fan_in` - 1 per tier for good, and every Segment costs each search. Zero is off.
+    #[serde(with = "humantime_serde")]
+    pub quiet_merge_after: Duration,
 }
 
 impl Default for SegmentConfig {
@@ -261,6 +266,7 @@ impl Default for SegmentConfig {
             max_rowset_doc_keys: limits::MAX_ROWSET_DOC_KEYS,
             max_segments_per_shard: 64,
             refresh_every_steps: 4,
+            quiet_merge_after: Duration::from_secs(30),
         }
     }
 }
