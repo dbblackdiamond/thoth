@@ -6,7 +6,8 @@ results on the Mac. Droplet #1 (2026-11-16) followed these steps; its results ar
 
 ## 0. Before provisioning
 
-- The code to measure is committed on `feat/ds2-storage-engine` and the gates pass.
+- The code to measure is committed on `feat/ds2-storage-engine`, pushed to `origin`, and the
+  gates pass.
 - For the profile runs (balanced, write, read): thoth-ng-ybri is fixed. Droplet #1's balanced 10M
   failed the vector and hybrid p99 gates once its 12 GiB block cache filled.
 - Size: Memory-Optimized, 16 vCPU, 128 GiB, 400 GiB local NVMe, Ubuntu 24.04 LTS (about $1/h).
@@ -16,22 +17,27 @@ results on the Mac. Droplet #1 (2026-11-16) followed these steps; its results ar
 
 ## 1. Ship the code (on the Mac)
 
-The repo has no remote: send a git bundle.
+The repo is public on GitHub (`origin`, github.com/dbblackdiamond/thoth): push the branch, and
+the droplet clones it.
 
 ```bash
 cd ~/Documents/perso/source/thoth-ng
-git bundle create /tmp/thoth.bundle HEAD feat/ds2-storage-engine
+git push origin feat/ds2-storage-engine
 D=root@<droplet-ip>
-scp /tmp/thoth.bundle thoth-bench/scripts/baseline-setup.sh $D:/root/
 ```
+
+For a commit you do not want on GitHub, send a git bundle instead
+(`git bundle create /tmp/thoth.bundle HEAD <branch>`, `scp` it, and clone from the bundle file).
 
 ## 2. Set up the host (on the droplet)
 
 ```bash
 ssh $D
-git clone -b feat/ds2-storage-engine /root/thoth.bundle /root/thoth-ng
-bash /root/baseline-setup.sh > /root/setup.log 2>&1; echo setup=$?
+git clone -b feat/ds2-storage-engine https://github.com/dbblackdiamond/thoth.git /root/thoth-ng
+bash /root/thoth-ng/thoth-bench/scripts/baseline-setup.sh > /root/setup.log 2>&1; echo setup=$?
 ```
+
+Ubuntu 24.04 droplet images ship git, so the clone works before `baseline-setup.sh` runs.
 
 On a fresh droplet, first-boot apt may still hold its lock (setup exits 100, "Could not get
 lock"): wait for it (`while pgrep -x apt-get >/dev/null; do sleep 5; done`) and rerun.
