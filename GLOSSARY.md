@@ -15,8 +15,12 @@ A set of documents sharing one schema, field dictionary and codebooks, owned by 
 _Avoid_: Database, index (as a container), table
 
 **Shard**:
-The unit of placement, replica leadership and manifest publication within a Collection.
+A Collection's unit of placement: a range of the Primary key hash space and the one history of Seqs written for it. Held as one or more Replicas.
 _Avoid_: Partition (reserved for ANN partitions), node
+
+**Replica**:
+One Node's copy of a Shard, with its own copy of the Canonical log and its own Manifest, Packs and derived structures. The Replicas of a Shard agree on Seqs and DocKeys and on nothing physical. Where this glossary says a Shard's Manifest, Schema, Segments, Indexing lag or Ingest throttle, it is each Replica's; in the code an open `Shard` is one Replica.
+_Avoid_: Copy, instance, shard (when one Node's copy is meant)
 
 **Engine**:
 The in-process host of Shards, of any Collections. It owns what they share: the ingest budgets, the memtable budgets, the one fjall Database holding every Shard's PK and Operation directories, and the Codebook trainer.
@@ -182,7 +186,7 @@ An immutable published set of index artifacts for one or more Index definitions.
 An immutable published set of DocKey exclusions (superseded, deleted-by-id, and completed Delete jobs).
 
 **Manifest**:
-The immutable per-Shard composition of canonical files, Index generations, a Visibility generation and derived checkpoints that a reader pins.
+The immutable per-Replica composition of canonical files, Index generations, a Visibility generation and derived checkpoints that a reader pins.
 _Avoid_: Metadata file, superblock
 
 **Pin**:
@@ -208,8 +212,8 @@ The process that hosts one Engine and exposes it to network clients through the 
 _Avoid_: Node (kept for a member of a cluster), instance, daemon
 
 **Catalog**:
-The Server's versioned record of which Collections exist: each one's Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions. Every change is one new immutable version.
-_Avoid_: Metadata store, registry, Schema (that is one Shard's)
+The cluster's versioned record of its Nodes, its Collections and where each Shard's Replicas are. Per Collection: its Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions. Per Shard: its Placement and its In-sync set. Every change is one new immutable version, the same on every Node.
+_Avoid_: Metadata store, registry, placement map, Schema (that is one Replica's)
 
 **Field**:
 A named top-level member of a document that the Collection's declaration lists, with the Index definitions it carries. A document member the Collection does not declare is refused.
@@ -218,3 +222,33 @@ _Avoid_: Column, attribute, property
 **Coordinator**:
 The part of the Server's handling of a request that is not local to one Shard: authenticate, look up the Collection, encode, route, fan out, merge.
 _Avoid_: Router, gateway, broker
+
+### Cluster
+
+**Node**:
+A Server as a member of a cluster. A Node is its data directory: a Server that starts on an empty one is a new Node, whatever its name or address. A Server that joins no cluster is a cluster of one Node.
+_Avoid_: Host, machine, member, peer
+
+**Leader**:
+The Node that currently leads the cluster: Catalog changes pass through it, and it decides the changes a failed Node calls for. Never said of a Replica.
+_Avoid_: Controller, master, coordinator (that is a request's)
+
+**Voter**:
+A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say.
+_Avoid_: Learner, observer
+
+**Placement**:
+Which Nodes hold a Shard's Replicas, as the Catalog records it.
+_Avoid_: Assignment, allocation, placement map
+
+**In-sync set**:
+The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it.
+_Avoid_: ISR, quorum, replica set
+
+**Catching up**:
+The state of a Replica that copies its Shard's Canonical log and is not in the In-sync set: no acknowledgement waits for it.
+_Avoid_: Learner, lagging, out of sync
+
+**Move**:
+Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves.
+_Avoid_: Relocation, migration, rebalance (that is a policy that triggers Moves)

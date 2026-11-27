@@ -1,6 +1,8 @@
 # Thoth clustering: design
 
-Status: **draft 0.1**, 2026-11-26. Epic `thoth-ng-yyyx`. Nothing here is built.
+Status: **draft 0.2**, 2026-11-26. Epic `thoth-ng-yyyx`. Nothing here is built.
+
+**Vocabulary pending.** Section 2 and `GLOSSARY.md` hold the words agreed so far. Sections 3 to 16 still use draft 0.1's "leader", "follower", "term" and "learner" for a Shard's Replicas; they are rewritten once the names for those are agreed ("Leader" now means the Node that leads the cluster, and nothing of a Shard).
 
 Clustering lets several Servers serve one set of Collections: a Collection's Shards spread over machines, a Shard can move between them, and, in a second stage, a Shard has replicas so that losing a machine loses neither data nor service. This document uses the vocabulary of `GLOSSARY.md`; section 16 lists the terms it proposes to add. It builds on `docs/api-layer-design.md` section 15, which lists what the Server already does so that a cluster can be added, and on the "Multi-tenancy and clustering" and "Crash recovery and replication boundaries" sections of the storage design.
 
@@ -38,6 +40,23 @@ Not in scope, named so nobody assumes them:
 | 2026-11-26 | A search that cannot reach one of its Collection's Shards fails with 503. No partial results. |
 | 2026-11-26 | Nodes speak HTTP/2 with CBOR bodies to each other, on `axum` and `ciborium`, both already in the workspace. Messages evolve by defaulted fields, as the manifest does. Not gRPC. |
 | 2026-11-26 | With replicas, any in-sync replica may serve a search; a get of a Primary key is always answered by the Shard's leader and stays exact. |
+| 2026-11-26 | A Shard is logical: a hash range and one history of Seqs. A **Replica** is one Node's copy, with its own Manifest, Packs and Segments. The engine's `Shard` type keeps its name; an open `Shard` is one Replica. |
+| 2026-11-26 | **Leader** means the Node that leads the cluster, the standard sense, and is never said of a Shard or a Replica. The Replica that accepts a Shard's writes, the others, and the number that orders them get other names (open, section 15). |
+| 2026-11-26 | No "learner". A Node is a **voter** or a non-voter. A Replica is in the In-sync set or **catching up**. |
+| 2026-11-26 | One Catalog with one version: the Nodes, the Collections and each Shard's Placement and In-sync set. No separate placement map. |
+| 2026-11-26 | One mode. A Server given no cluster to join is a cluster of one Node with one voter. A v1 data directory is converted at its first start from its newest catalog file, one way. |
+| 2026-11-26 | A Node is its data directory, not its name or address. A Server that returns on an empty disk is a new Node; the old one is removed by an operator, never by the cluster's guess. |
+| 2026-11-26 | Stages 1a and 1b ship as scale-out without high availability: with one copy per Shard and no partial results, a Collection is unsearchable while any Node holding one of its Shards is down. Availability comes with stage 2. |
+| 2026-11-26 | The single-Node gate at 100M documents (`thoth-ng-ds2.46`) is set aside for now. Clustering does not wait for it. |
+| 2026-11-26 | A Move that refuses the Shard's writes for the whole copy is a milestone of stage 1b, not a released feature. Operators get Moves when they are online. |
+| 2026-11-26 | `replicas` is a Collection setting, 1 by default, and can be altered. `min_in_sync` is a Collection setting, 1 by default: with fewer Replicas in sync the Shard refuses writes. The documentation names `replicas` 3 with `min_in_sync` 2 as the setup with no single-copy window. |
+| 2026-11-26 | A Node that returns with its data rejoins by itself: its Replicas catch up and re-enter their In-sync sets. A Replica lost for good is replaced by an operator call until a balancer exists; a metric and readiness report every Shard below its `replicas`. |
+| 2026-11-26 | Exact gets rest on a lease and so on clocks: the Replica that accepts writes answers gets only while its lease holds, and is not replaced before the lease has run out. The bound on clock drift between Nodes is a written operating requirement. |
+| 2026-11-26 | Each Replica builds its own Segments from its own log and runs its own compaction and merges. The index-build CPU is paid once per Replica. Shipping built Segments is a later optimisation. |
+| 2026-11-26 | Independent searches promise freshness per Replica and no more: a document can appear in one search and be missing from the next. A pagination token names the Replica that answered for each Shard; later pages go to those Replicas while they are in sync, and to any in-sync Replica otherwise. |
+| 2026-11-26 | Between Nodes: plain HTTP/2 on the cluster listener, one cluster key read from a file, encryption left to the network. The listener binds to loopback by default. TLS in the Server is later work. |
+| 2026-11-26 | The Raft library is `openraft`, pinned exactly (ADR-0016). The owner has run it on another project. The first clustering task shows that a seeded simulation over `FaultFs`, a stepped clock and the in-memory transport replays identically. |
+| 2026-11-26 | A Move copies the Shard's `pk`, `ops` and `vis` keyspaces by scanning a fjall snapshot on the source and bulk-loading on the destination (`Database::snapshot`, `Keyspace::start_ingestion`). It never relies on rebuilding them from the copied Packs; rebuild stays local crash recovery. |
 
 ## 3. What the cluster starts from
 
@@ -103,7 +122,7 @@ Liveness is not in the Catalog. Heartbeats go to the Raft leader and stay in mem
 - **Storage.** The Raft log and its snapshots are written through the engine's `Fs` seam, so `FaultFs` tests them. A snapshot is the whole Catalog, which is small; today's `catalog-{version}` file is that snapshot's ancestor. A v1 data directory starts its cluster of one from its newest catalog file.
 - **Reading.** A Node routes from its applied snapshot without asking anyone, as requests read the in-memory snapshot today. A snapshot can be stale; section 6.1 says how staleness is caught where it matters.
 - **When the group has no majority**, the Catalog cannot change: no Collection can be created or altered, no Shard moved, no leader replaced. Reads and writes of documents keep working on every Shard whose replicas are untouched, because no document write needs a Catalog round.
-- **Implementation.** A Raft library, not our own: section 15.
+- **Implementation.** `openraft` (ADR-0016).
 
 ### 5.3 Reconcile, per Node
 
@@ -299,21 +318,16 @@ The engine's method, extended to several Nodes:
 
 For the owner:
 
-- **Replicas and the smallest in-sync set** (stage 2). The default `replicas`, and whether a Shard down to one in-sync copy still accepts writes or refuses them until a second is back.
-- **A move that refuses writes during the copy** (section 12): an acceptable first deliverable of stage 1b, or only a step on the way to the online move.
+- **Names** for the Replica that accepts a Shard's writes, for the others, and for the number that orders them.
 - **Joining.** An operator call per Node, as section 13 proposes, or Nodes that find the cluster from configured seed addresses and join by themselves.
 - **Voters.** Chosen by the operator, or picked and replaced by the cluster.
-- **Encryption between Nodes.** Plain HTTP/2 with a cluster key, leaving encryption to the network or a mesh as the API leaves TLS to a proxy, or TLS in the Server.
-- **The engine's bar.** Whether the single-Node gate at 100M documents (`thoth-ng-ds2.46`) still stands, or a target size per Shard and per Node replaces it now that a Collection can span Nodes.
 - **Shards per Collection.** The ceiling of 32 was set by what one machine pays. With Shards on several Nodes it should be raised or restated per Node, from a benchmark.
 
 To research or measure:
 
-- **The Raft library.** It must store through `Fs`, run on `Clock` and the transport seam, and support learners, membership changes and snapshots. `thoth-ng-yyyx.2`.
-- **Transferring the keyspaces.** fjall's ways to read a keyspace at a point in time and to load one in bulk, against rebuilding the PK directory by replaying the Packs. `thoth-ng-yyyx.3`.
+- **Lining a keyspace copy up with the Manifest.** A fjall snapshot is at fjall's own sequence number, not a Seq. The copy is matched to the pinned Manifest through each keyspace's applied-Seq key, and the `vis` keyspace must never arrive ahead of the copied Manifest's `visibility_seq` (`thoth-ng-yyyx.3`).
 - **Shipping a compacted log.** Compaction drops superseded Puts, so Seqs skip in a Pack. A learner far behind is bootstrapped from files and never from frames; the exact boundary, and what the pin must hold, need the compaction rules (INVARIANTS CC2) read closely.
 - **The cost of the search rounds**, and whether the rerank can ride with the clauses when a Node holds few Shards.
-- **Paging across replicas.** A token could name the replicas that answered its first page. The random set of an empty search is drawn from a replica's own Segments, so it differs between replicas.
 - **The lease.** Its length against the detection timeout, and whether confirming leadership with the in-sync set on each get is affordable instead.
 - **Heartbeats and timeouts**: the values, and what a slow disk or a long compaction does to them.
 
