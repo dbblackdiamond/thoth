@@ -7,7 +7,7 @@ The Replicas of a Shard exchange the Canonical log and nothing else. Each one bu
 
 ## Considered Options
 
-- **Ship built Segments from the Master Replica** (Lucene's segment replication). The index-build CPU is paid once per Shard, not once per Replica. Rejected for now: it needs a file-shipping protocol with its own pins and crash cases, it ties every Slave Replica's merges and file retention to the Master Replica's schedule, and a new Master Replica would have to take over files it did not build. It stays possible later as an optimisation behind the same replication rules.
+- **Ship built Segments from the Primary Replica** (Lucene's segment replication). The index-build CPU is paid once per Shard, not once per Replica. Rejected for now: it needs a file-shipping protocol with its own pins and crash cases, it ties every Secondary Replica's merges and file retention to the Primary Replica's schedule, and a new Primary Replica would have to take over files it did not build. It stays possible later as an optimisation behind the same replication rules.
 
 ## Consequences
 
