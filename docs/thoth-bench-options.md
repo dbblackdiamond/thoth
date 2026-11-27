@@ -280,6 +280,7 @@ Top level:
 | `search` | see below | The search mix and loops. |
 | `searchable_timeout` | `10m` | How long, after ingest, every Shard may take to index what it committed. Polled every 100 ms. |
 | `min_recall_at_10` | `0.9` | Least vector recall@10, judged when it is measured. |
+| `recall_nprobes` | `[]` | `vector.nprobe` values, e.g. `[32, 64, 128, 256, 512]`. When the recall is measured, it runs again at each, every recall search probing that many lists (thoth-ng-aywd.1). Empty: only the default-width pass. |
 
 `server` (`Target`; every field optional):
 
@@ -326,6 +327,8 @@ Validation (the first that fails is reported):
   `duration` is `0s`: it then never sends, and both may be 0.
 - `search.mix` needs at least one weight above 0.
 - `server.url` needs `server.key_file`.
+- `recall_nprobes` values must each be 1 to 512 (the Server's default `vector.max_nprobe`; a
+  Server with a lower max refuses the search, and the run fails).
 
 Gotchas:
 
@@ -342,6 +345,11 @@ Gotchas:
   `dataset_dir/gt-ip-k10-<N>M.ibin` exists (every query of it), or when at most 100,000
   documents were stored (exact neighbours of the first 100 queries). Otherwise it is not
   measured and not judged.
+- `recall_at_10` is always the Server's default width. With `recall_nprobes`, the report adds
+  `recall_at_10_by_nprobe` (`{"32": 0.91, ...}`, over the same queries and truth) and the
+  summary one line per value. Only `recall_at_10` is judged against `min_recall_at_10`. Each
+  value adds another pass of `recall_queries` searches in a row (3,903 on the MS MARCO set,
+  about half a minute at the default width; more at a wider probe).
 - The bench creates `bench` and needs the answer 201. If `bench` exists (or is still being
   dropped), the Server answers 409 and the run fails. Drop it between runs
   (`docs/benchmark-msmarco-api.md`, section 8).
@@ -417,7 +425,7 @@ shell loop (`docs/benchmark-msmarco-api.md`, section 11).
 ```text
 search-load --url <http://host:port> --key-file <file> --set <dir> --mode bm25|vector|hybrid
   --users <N> --duration <e.g. 60s> [--cycle 1s] [--warmup 0s] [--tenant default]
-  [--collection bench] [--top-k 10] [--seed 42] [--json <out.json>]
+  [--collection bench] [--top-k 10] [--nprobe <N>] [--seed 42] [--json <out.json>]
 search-load --help
 ```
 
@@ -434,6 +442,7 @@ search-load --help
 | `--tenant` | `default` | The Collection's tenant. |
 | `--collection` | `bench` | The Collection to search. |
 | `--top-k` | `10` | `top_k` of every search. Above 0. |
+| `--nprobe` | none | `vector.nprobe` of every search with a vector clause (`vector`, `hybrid`): the IVF lists each Shard probes, 1 to the Server's `vector.max_nprobe` (512 by default; above it the first search is refused, exit 1). Absent: the Server's default width. Ignored by `bm25`. Recorded in the summary and the JSON (`nprobe`, `null` when absent or `bm25`). |
 | `--seed` | `42` | Seed of the query picks. |
 | `--json` | none | Also write the summary as JSON to this file. |
 
@@ -468,7 +477,7 @@ Exit codes:
 |---|---|
 | `0` | The run finished, whatever share of its requests succeeded; or `--help`. |
 | `1` | The run failed: the set or key file unreadable, the first search not answered 200, or the `--json` file not written. |
-| `2` | A bad command line: unknown flag, missing value, missing required flag, bad number or duration, unknown `--mode`, `--url` not `http://`, or `--users`, `--top-k` or `--duration` at 0. |
+| `2` | A bad command line: unknown flag, missing value, missing required flag, bad number or duration, unknown `--mode`, `--url` not `http://`, or `--users`, `--top-k`, `--nprobe` or `--duration` at 0. |
 
 - Every flag takes a value, except `--help` (or `-h`), which prints the usage to stdout and
   exits 0.

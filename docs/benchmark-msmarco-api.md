@@ -298,6 +298,21 @@ top it has `docs` (stored), `docs_requested`, `searchable_seconds` (`null` if th
 before the Shards were searchable), `recall_at_10`,
 `recall_queries`, `recall_truth` (`exact`, `ground truth file` or `none`) and `failures`.
 
+**Recall against nprobe** (thoth-ng-aywd.1). With `recall_nprobes: [32, 64, 128, 256, 512]`
+in the workload, the recall pass runs once at the Server's default width (`recall_at_10`, the
+one judged against `min_recall_at_10`), then once per value with that `vector.nprobe` on every
+recall search. The report adds `recall_at_10_by_nprobe`, e.g. `{"32": 0.91, "64": 0.95}`
+(keys are strings in JSON: `jq '.recall_at_10_by_nprobe["64"]'`), and the summary one line
+per value:
+
+```text
+api: recall@10 0.9000 at nprobe 32 over 3903 queries (ground truth file)
+```
+
+Without a truth for the documents stored, none of these run. Each value is 3,903 more
+searches in a row. Values above 512 are refused when the workload is read. A Server whose
+`vector.max_nprobe` is lower than a value refuses that search, and the run fails.
+
 ```bash
 jq '{docs, recall_at_10, recall_truth, searchable_seconds, failures,
      ingest: (.ingest | map_values({documents, seconds, documents_per_s,
@@ -602,8 +617,12 @@ cargo build --release -p thoth-bench --bin search-load
 
 Flags: `--url`, `--key-file` (a management key on its first line), `--set`, `--mode
 bm25|vector|hybrid`, `--users`, `--duration` (`60s`, `2m`), and optionally `--cycle` (`1s`,
-below), `--warmup` (`0s`, below), `--tenant` (`default`), `--collection` (`bench`), `--top-k` (10), `--seed` (42), and
-`--json <out.json>`.
+below), `--warmup` (`0s`, below), `--tenant` (`default`), `--collection` (`bench`), `--top-k` (10),
+`--nprobe` (absent: the Server's default width), `--seed` (42), and `--json <out.json>`.
+`--nprobe N` sets `vector.nprobe` on every request with a vector clause (`vector` and
+`hybrid`; `bm25` has none and ignores it), 1 to the Server's `vector.max_nprobe` (512 by
+default). A value above it fails the first search (exit 1); 0 is a bad command line
+(thoth-ng-aywd.1).
 `bm25` sends the text clause only, `vector` the vector clause only (field `embedding`), and
 `hybrid` both in one request, fused by the Server. A bad command line exits 2 with the usage.
 Before the timed period, one search must answer 200. A wrong key, Collection or dimension
@@ -641,8 +660,8 @@ count exits 1 with the Server's message.
 fields as numbers):
 
 - the parameters: `server`, `tenant`, `collection`, `mode`, `users`, `duration_s`, `cycle_s`, `warmup_s`,
-  `top_k`,
-  `seed`, `queries` (loaded);
+  `top_k`, `nprobe` (`null` when absent or in `bm25` mode; the first line ends `, nprobe N`
+  when set), `seed`, `queries` (loaded);
 - `requests` (sent, each counted once), `successful`, `successful_pct`;
 - `requests_per_s`: `requests` divided by `seconds`, the time from the start of the timed
   period to the deadline, or to the last answer when requests in flight at the deadline finish

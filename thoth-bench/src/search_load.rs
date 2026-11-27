@@ -61,6 +61,7 @@ impl std::str::FromStr for Mode {
     }
 }
 
+#[derive(Clone)]
 pub struct Params {
     /// `http://host:port`, the Server's API listener.
     pub url: String,
@@ -79,6 +80,9 @@ pub struct Params {
     /// Before the timed period: the same load, its searches not counted (zero: none).
     pub warmup: Duration,
     pub top_k: usize,
+    /// `vector.nprobe` of every request with a vector clause; `None`: the Server's default
+    /// width (thoth-ng-aywd.1).
+    pub nprobe: Option<u32>,
     pub seed: u64,
 }
 
@@ -94,6 +98,8 @@ pub struct Summary {
     pub cycle_s: f64,
     pub warmup_s: f64,
     pub top_k: usize,
+    /// The vector clause's `nprobe`; `None` when not set, or in `bm25` mode (no vector clause).
+    pub nprobe: Option<u32>,
     pub seed: u64,
     /// Queries a user picks from.
     pub queries: usize,
@@ -154,9 +160,12 @@ impl std::fmt::Display for Summary {
             .map(|(why, n)| format!("{why}: {n}"))
             .collect();
         let count = |n: u64| commas(n as i64);
+        let nprobe = self
+            .nprobe
+            .map_or(String::new(), |n| format!(", nprobe {n}"));
         let lines = [
             format!(
-                "search-load   {mode}, {} users for {} s, cycle {} s, warmup {} s, top_k {}",
+                "search-load   {mode}, {} users for {} s, cycle {} s, warmup {} s, top_k {}{nprobe}",
                 self.users, self.duration_s, self.cycle_s, self.warmup_s, self.top_k
             ),
             format!(
@@ -215,8 +224,9 @@ fn ms(x: f64) -> String {
     format!("{}.{decimals}", commas(whole.parse().expect("digits")))
 }
 
-/// Search `x`'s body in `mode`: query `x`'s title and embedding, of the same query.
-fn body(set: &RealSet, mode: Mode, top_k: usize, x: u64) -> Bytes {
+/// Search `x`'s body in `p.mode`: query `x`'s title and embedding, of the same query.
+fn body(set: &RealSet, p: &Params, x: u64) -> Bytes {
+    let mode = p.mode;
     json(&SearchRequest {
         text: (mode != Mode::Vector).then(|| TextClause {
             query: set.query_text(x).expect("loaded with text").to_owned(),
@@ -224,8 +234,9 @@ fn body(set: &RealSet, mode: Mode, top_k: usize, x: u64) -> Bytes {
         vector: (mode != Mode::Bm25).then(|| VectorClause {
             field: "embedding",
             values: Wire::Base64(f16_base64(set.query(x))),
+            nprobe: p.nprobe,
         }),
-        top_k,
+        top_k: p.top_k,
         ..Default::default()
     })
 }
@@ -294,7 +305,7 @@ pub fn run(p: &Params) -> Result<Summary, String> {
 
     // Before the timed period: a wrong key, Collection or dims fails here, with the Server's
     // message.
-    let first = http.send(Method::POST, &url, None, body(&set, p.mode, p.top_k, 0));
+    let first = http.send(Method::POST, &url, None, body(&set, p, 0));
     match client.block_on(async { tokio::time::timeout(TIMEOUT, first).await }) {
         Err(_) => return Err(format!("the first search: no answer within {TIMEOUT:?}")),
         Ok(Err(e)) => return Err(format!("the first search: transport error: {e}")),
@@ -316,13 +327,8 @@ pub fn run(p: &Params) -> Result<Summary, String> {
     let deadline = since + p.duration;
     let picks = AtomicU64::new(0);
     let next: Next = {
-        let (http, tally, mode, top_k, seed) = (
-            Arc::clone(&http),
-            Arc::clone(&tally),
-            p.mode,
-            p.top_k,
-            p.seed,
-        );
+        let (http, tally, seed) = (Arc::clone(&http), Arc::clone(&tally), p.seed);
+        let p = p.clone();
         Arc::new(move || {
             // A search first sent in the warmup counts in `warm`, which nothing reads.
             let tally = if Instant::now() < since {
@@ -331,7 +337,7 @@ pub fn run(p: &Params) -> Result<Summary, String> {
                 &tally
             };
             let x = splitmix(seed ^ picks.fetch_add(1, Ordering::Relaxed)) % rows;
-            let request = body(&set, mode, top_k, x);
+            let request = body(&set, &p, x);
             let job = search(
                 Arc::clone(&http),
                 Arc::clone(&url),
@@ -386,6 +392,7 @@ fn summary(p: &Params, queries: usize, seconds: f64, t: Tally) -> Summary {
         cycle_s: p.cycle.as_secs_f64(),
         warmup_s: p.warmup.as_secs_f64(),
         top_k: p.top_k,
+        nprobe: p.nprobe.filter(|_| p.mode != Mode::Bm25),
         seed: p.seed,
         queries,
         seconds,
@@ -420,6 +427,7 @@ mod tests {
             cycle: Duration::from_secs(1),
             warmup: Duration::ZERO,
             top_k: 10,
+            nprobe: None,
             seed: 42,
         }
     }
@@ -602,5 +610,22 @@ mod tests {
         assert_eq!(json["mode"], "hybrid");
         assert_eq!(json["latency_ms"]["p80"], 8.0);
         assert_eq!(json["failures"]["503"], 3);
+
+        // thoth-ng-aywd.1: `--nprobe` is recorded when a vector clause carries it.
+        assert!(json["nprobe"].is_null());
+        let at = |mode, nprobe| {
+            let p = Params {
+                mode,
+                nprobe,
+                ..params()
+            };
+            summary(&p, 1, 1.0, Tally::default())
+        };
+        let s = at(Mode::Vector, Some(64));
+        let first =
+            "search-load   vector, 1 users for 1 s, cycle 1 s, warmup 0 s, top_k 10, nprobe 64";
+        assert_eq!(s.to_string().lines().next(), Some(first));
+        assert_eq!(serde_json::to_value(&s).unwrap()["nprobe"], 64);
+        assert_eq!(at(Mode::Bm25, Some(64)).nprobe, None);
     }
 }
