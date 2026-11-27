@@ -1983,65 +1983,96 @@ mod tests {
             })
             .collect();
         let live = |o: u32| !o.is_multiple_of(5);
-        let shard_key = |s: usize, o: u32| DocKey {
-            origin_shard_id: s as u32,
-            put_seq: u64::from(o),
-        };
         let best = |heaps: &[Vec<Hit>], cap: usize| {
             let mut all = heaps.concat();
             all.sort_unstable();
             all.truncate(cap);
             all
         };
-        // Each Shard's heap, its share's streams offered nearest first in batches, and offers.
-        let run = |cap: usize, k: usize, shared: bool| {
+        // Feeds a Shard's stream from `at` until it offers a batch, nearest first, as a share
+        // does; whether the stream is done.
+        let feed = |shard: usize, at: &mut usize, merged: &Merged<'_>, offers: &AtomicUsize| {
+            let mut offer = |dist, _, o: u32| {
+                offers.fetch_add(1, Relaxed);
+                let key = DocKey {
+                    origin_shard_id: shard as u32,
+                    put_seq: u64::from(o),
+                };
+                merged.offer(Hit(dist, key), || Ok(live(o)))?;
+                Ok(())
+            };
+            let (cap, b) = (super::super::lock(&merged.heap).cap, merged.bound());
+            let mut pending = Vec::new();
+            for &(dist, o) in &streams[shard][*at..] {
+                *at += 1;
+                if order_key(dist) <= b {
+                    pending.push((dist, 0, o));
+                }
+                if pending.len() >= PENDING_PER_CAP * cap {
+                    offer_nearest(&mut pending, merged, &mut offer).unwrap();
+                    return false;
+                }
+            }
+            offer_nearest(&mut pending, merged, offer).unwrap();
+            true
+        };
+        // Each Shard's heap and the candidates offered: a thread per Shard, or one thread taking
+        // a batch of each in turn, so a bound reaches the others the same way every run.
+        let run = |cap: usize, k: usize, shared: bool, threads: bool| {
             let all = Shared::new(streams.len());
             let pool = Lru::new(u64::MAX, metrics::gauge!("test_query_bytes"));
             let offers = AtomicUsize::new(0);
-            let heaps: Vec<Vec<Hit>> = std::thread::scope(|s| {
-                let handles: Vec<_> = (streams.iter().enumerate())
-                    .map(|(shard, stream)| {
-                        let mut merged = Merged::new(cap);
-                        if shared {
-                            let m = cap.div_ceil(streams.len());
-                            let held = pool.hold(HoldKind::VectorProbe, TopK::bytes(m));
-                            merged.share(Arc::clone(&all), shard, k, m, held);
-                        }
-                        let offers = &offers;
+            let merged: Vec<Merged<'_>> = (0..streams.len())
+                .map(|shard| {
+                    let mut merged = Merged::new(cap);
+                    if shared {
+                        let m = cap.div_ceil(streams.len());
+                        let held = pool.hold(HoldKind::VectorProbe, TopK::bytes(m));
+                        merged.share(Arc::clone(&all), shard, k, m, held);
+                    }
+                    merged
+                })
+                .collect();
+            if threads {
+                std::thread::scope(|s| {
+                    for (shard, m) in merged.iter().enumerate() {
+                        let (feed, offers) = (&feed, &offers);
                         s.spawn(move || {
-                            let mut offer = |dist, _, o: u32| {
-                                offers.fetch_add(1, Relaxed);
-                                merged.offer(Hit(dist, shard_key(shard, o)), || Ok(live(o)))?;
-                                Ok(())
-                            };
-                            let (mut pending, mut b) = (Vec::new(), merged.bound());
-                            for &(dist, o) in stream {
-                                if order_key(dist) <= b {
-                                    pending.push((dist, 0, o));
-                                }
-                                if pending.len() >= PENDING_PER_CAP * cap {
-                                    offer_nearest(&mut pending, &merged, &mut offer).unwrap();
-                                    b = merged.bound();
-                                }
-                            }
-                            offer_nearest(&mut pending, &merged, offer).unwrap();
-                            merged.heap.into_inner().unwrap().heap.into_sorted_vec()
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
+                            let mut at = 0;
+                            while !feed(shard, &mut at, m, offers) {}
+                        });
+                    }
+                });
+            } else {
+                let mut at = vec![0; streams.len()];
+                let mut done = vec![false; streams.len()];
+                while done.contains(&false) {
+                    for (shard, m) in merged.iter().enumerate() {
+                        if !done[shard] {
+                            done[shard] = feed(shard, &mut at[shard], m, &offers);
+                        }
+                    }
+                }
+            }
+            let heaps = (merged.into_iter())
+                .map(|m| m.heap.into_inner().unwrap().heap.into_sorted_vec())
+                .collect::<Vec<_>>();
             (heaps, offers.into_inner())
         };
+        // At cap 320 the 6-document Shard never holds m = 80, so only the full-heap rule cuts.
         for (cap, k) in [(8, 1), (32, 4), (320, 10)] {
-            let (alone, alone_offers) = run(cap, k, false);
+            let (alone, alone_offers) = run(cap, k, false, false);
+            let (heaps, offers) = run(cap, k, true, false);
+            assert_eq!(best(&heaps, cap), best(&alone, cap), "cap {cap}");
+            assert!(offers < alone_offers, "cap {cap}: {offers} {alone_offers}");
+            // However the threads interleave, the same best `cap`, never more offers.
             for _ in 0..10 {
-                let (heaps, offers) = run(cap, k, true);
+                let (heaps, offers) = run(cap, k, true, true);
                 assert_eq!(best(&heaps, cap), best(&alone, cap), "cap {cap}");
                 for (h, a) in heaps.iter().zip(&alone) {
                     assert_eq!(h.len() < k, a.len() < k, "cap {cap}: short of k alike");
                 }
-                assert!(offers < alone_offers, "cap {cap}: {offers} {alone_offers}");
+                assert!(offers <= alone_offers, "cap {cap}: {offers} {alone_offers}");
             }
         }
     }
