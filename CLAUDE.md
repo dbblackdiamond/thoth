@@ -24,7 +24,7 @@ bd close <id>         # Complete work
 
 ## Session Completion
 
-This repo has **no git remote** and beads is local-only: never `git push` or `bd dolt push`. Work is complete when it is committed locally.
+The repo's git remote is `origin` (github.com/dbblackdiamond/thoth, **public**): pushing to it is allowed. Beads is local-only: never `bd dolt push`. Work is complete when it is committed locally.
 
 When ending a work session:
 
