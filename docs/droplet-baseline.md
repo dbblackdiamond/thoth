@@ -6,7 +6,7 @@ results on the Mac. Droplet #1 (2026-11-16) followed these steps; its results ar
 
 ## 0. Before provisioning
 
-- The code to measure is committed on `feat/ds2-storage-engine`, pushed to `origin`, and the
+- The code to measure is committed on `main`, pushed to `origin`, and the
   gates pass.
 - For the profile runs (balanced, write, read): thoth-ng-ybri is fixed. Droplet #1's balanced 10M
   failed the vector and hybrid p99 gates once its 12 GiB block cache filled.
@@ -22,7 +22,7 @@ the droplet clones it.
 
 ```bash
 cd ~/Documents/perso/source/thoth-ng
-git push origin feat/ds2-storage-engine
+git push origin main
 D=root@<droplet-ip>
 ```
 
@@ -33,7 +33,7 @@ For a commit you do not want on GitHub, send a git bundle instead
 
 ```bash
 ssh $D
-git clone -b feat/ds2-storage-engine https://github.com/dbblackdiamond/thoth.git /root/thoth-ng
+git clone -b main https://github.com/dbblackdiamond/thoth.git /root/thoth-ng
 bash /root/thoth-ng/thoth-bench/scripts/baseline-setup.sh > /root/setup.log 2>&1; echo setup=$?
 ```
 
