@@ -257,8 +257,9 @@ pub struct Report {
     /// duration ended first.
     pub docs_requested: u64,
     pub ingest: Phase,
-    /// How long the Shards took, after ingest, to index what they had committed.
-    pub searchable_seconds: f64,
+    /// How long the Shards took, after ingest, to index what they had committed; `None` when
+    /// the run ended before they had (thoth-ng-2pd7).
+    pub searchable_seconds: Option<f64>,
     pub search: Phase,
     /// Vector recall@10 over `recall_queries` queries after the search loops; `None` when no
     /// truth fits `docs`.
@@ -375,10 +376,14 @@ impl Report {
                      and they are too many for an exact pass"
                 .into(),
         };
+        let searchable = match self.searchable_seconds {
+            Some(s) => format!("searchable {s:.1} s after ingest"),
+            None => "searchable: not measured".into(),
+        };
         let lines = vec![
             format!(
-                "api: Server {}, {} docs stored, searchable {:.1} s after ingest; {recall}",
-                self.server, self.docs, self.searchable_seconds
+                "api: Server {}, {} docs stored, {searchable}; {recall}",
+                self.server, self.docs
             ),
             self.ingest.closed.line("ingest, closed loop"),
             self.ingest.open.line("ingest, open loop"),
@@ -518,17 +523,36 @@ impl Http {
     }
 
     /// One request outside the loops, which must answer `status`: else the run fails, `None`.
-    async fn must(&self, what: &str, status: u16, url: &str, body: Bytes) -> Option<Answer> {
-        match self.send(Method::POST, url, None, body).await {
-            Ok(answer) if answer.status == status => return Some(answer),
-            Ok(answer) => self.fail(format!(
-                "{what} answered {}: {}",
-                answer.status,
-                answer.text()
-            )),
-            Err(e) => self.fail(format!("{what}: transport error: {e}")),
+    /// A 429 (a cap of the Server's, as when a search load shares it) is resent after its
+    /// `Retry-After` until `deadline` (thoth-ng-2pd7).
+    async fn must(
+        &self,
+        what: &str,
+        status: u16,
+        url: &str,
+        body: Bytes,
+        deadline: Instant,
+    ) -> Option<Answer> {
+        loop {
+            match self.send(Method::POST, url, None, body.clone()).await {
+                Ok(answer) if answer.status == status => return Some(answer),
+                Ok(answer) if answer.status == 429 && Instant::now() < deadline => {
+                    let wait = Duration::from_secs(answer.retry_after.unwrap_or(1));
+                    tokio::time::sleep(
+                        wait.min(deadline.saturating_duration_since(Instant::now())),
+                    )
+                    .await;
+                    continue;
+                }
+                Ok(answer) => self.fail(format!(
+                    "{what} answered {}: {}",
+                    answer.status,
+                    answer.text()
+                )),
+                Err(e) => self.fail(format!("{what}: transport error: {e}")),
+            }
+            return None;
         }
-        None
     }
 
     /// Stores one batch under `op_id`: whether it was stored. A 429 is retried with the same
@@ -950,10 +974,18 @@ impl Bench {
         }
     }
 
-    /// One search outside the loops, which must answer 200.
-    async fn find(&self, what: &str, request: &SearchRequest<'_>) -> Option<Found> {
+    /// One search outside the loops, which must answer 200; a 429 is resent until `deadline`.
+    async fn find(
+        &self,
+        what: &str,
+        request: &SearchRequest<'_>,
+        deadline: Instant,
+    ) -> Option<Found> {
         let url = self.search_url();
-        let answer = self.http.must(what, 200, &url, json(request)).await?;
+        let answer = self
+            .http
+            .must(what, 200, &url, json(request), deadline)
+            .await?;
         match serde_json::from_slice(&answer.body) {
             Ok(found) => Some(found),
             Err(e) => {
@@ -1006,7 +1038,13 @@ impl Bench {
                 "embedding": { "vector": { "dims": c.dims, "metric": "inner_product" } },
             },
         });
-        let created = (self.http).must("create", 201, &self.http.collections, json(&declaration));
+        let created = (self.http).must(
+            "create",
+            201,
+            &self.http.collections,
+            json(&declaration),
+            Instant::now(),
+        );
         if created.await.is_none() {
             return;
         }
@@ -1040,7 +1078,8 @@ impl Bench {
             ..Default::default()
         };
         loop {
-            let Some(found) = self.find("the wait until searchable", &any).await else {
+            let deadline = since + c.searchable_timeout;
+            let Some(found) = self.find("the wait until searchable", &any, deadline).await else {
                 return;
             };
             let indexed = |f: &Freshness| f.indexed_seq >= f.committed_seq;
@@ -1056,7 +1095,7 @@ impl Bench {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        report.searchable_seconds = since.elapsed().as_secs_f64();
+        report.searchable_seconds = Some(since.elapsed().as_secs_f64());
 
         let counter = Arc::new(AtomicU64::new(0));
         let since = Instant::now();
@@ -1120,7 +1159,8 @@ impl Bench {
                 return_fields: Some([]),
                 ..Default::default()
             };
-            let found = self.find("a recall search", &request).await?;
+            let deadline = Instant::now() + self.c.searchable_timeout;
+            let found = self.find("a recall search", &request, deadline).await?;
             let doc = |hit: &Hit| hit.pk.strip_prefix("doc-")?.parse().ok();
             nearest.push(found.hits.iter().filter_map(doc).collect());
         }
@@ -1263,24 +1303,30 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_prints_no_searchable_time_the_run_did_not_measure() {
+        let mut report = Report::default();
+        assert!(report.summary()[0].contains("searchable: not measured"));
+        report.searchable_seconds = Some(4.25);
+        assert!(report.summary()[0].contains("searchable 4.2 s after ingest"));
+    }
+
+    #[test]
     fn a_429_is_retried_with_the_same_op_id_after_its_retry_after_and_counted() {
         runtime("test").unwrap().block_on(async {
             let seen: Arc<Mutex<Vec<String>>> = Arc::default();
             let op_ids = Arc::clone(&seen);
             let refuse_once = move |headers: HeaderMap| async move {
                 let mut seen = op_ids.lock().unwrap();
-                seen.push(headers["op-id"].to_str().unwrap().to_owned());
+                let op_id = headers.get("op-id").map_or("", |v| v.to_str().unwrap());
+                seen.push(op_id.to_owned());
                 match seen.len() {
                     1 => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")]).into_response(),
                     _ => StatusCode::OK.into_response(),
                 }
             };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let http = Http::new(
-                &format!("http://{}", listener.local_addr().unwrap()),
-                "default",
-                "key",
-            );
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let http = Http::new(&base, "default", "key");
             tokio::spawn(async {
                 let app = axum::Router::new().fallback(refuse_once);
                 axum::serve(listener, app).await.unwrap();
@@ -1296,6 +1342,24 @@ mod tests {
             assert_eq!(l.retries_429, 1);
             assert_eq!(l.status, BTreeMap::from([(200, 1), (429, 1)]));
             assert!(!http.failed());
+
+            // A request outside the loops resends a 429 until its deadline, then fails.
+            seen.lock().unwrap().clear();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let since = Instant::now();
+            let answer = http.must("probe", 200, &base, Bytes::new(), deadline).await;
+            assert_eq!(answer.map(|a| a.status), Some(200));
+            assert!(
+                since.elapsed() >= Duration::from_secs(1),
+                "waited Retry-After"
+            );
+            assert!(!http.failed());
+            seen.lock().unwrap().clear();
+            assert!(http
+                .must("probe", 200, &base, Bytes::new(), Instant::now())
+                .await
+                .is_none());
+            assert!(http.failed());
 
             // A transport error fails the run: the documents stored would have a gap.
             let http = Http::new("http://127.0.0.1:1", "default", "key");

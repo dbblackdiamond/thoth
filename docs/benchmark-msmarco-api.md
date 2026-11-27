@@ -294,7 +294,8 @@ api: search, open loop: 400 requests in 20.0 s (20.0/s), 0 docs (0/s); latency m
 `--report` holds the same numbers as JSON: per phase (`ingest`, `search`) and loop (`closed`,
 `open`), `requests`, `documents`, `seconds`, `documents_per_s`, `latency_s` (`p50` to `max`),
 `status` (answers by code), `retries_429`, `dropped`, `transport_errors`, `incomplete`. At the
-top it has `docs` (stored), `docs_requested`, `searchable_seconds`, `recall_at_10`,
+top it has `docs` (stored), `docs_requested`, `searchable_seconds` (`null` if the run ended
+before the Shards were searchable), `recall_at_10`,
 `recall_queries`, `recall_truth` (`exact`, `ground truth file` or `none`) and `failures`.
 
 ```bash
