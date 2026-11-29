@@ -15,8 +15,10 @@ Every claim carries its basis:
 
 Most numbers come from soaks at earlier commits than `main`. The code has changed since (text
 search in parallel, cheaper PQ scoring, adaptive probing, rerank readers at 70% of the cores),
-so the magnitudes are dated. The directions have held from one change to the next. For the
-options named here see `docs/configuration.md`; for the bench flags, `docs/thoth-bench-options.md`.
+so the magnitudes are dated. The directions have held from one change to the next. For
+current magnitudes, measured at 10M on one host and one commit, see `docs/performance.md`. For
+the options named here see `docs/configuration.md`; for the bench flags,
+`docs/thoth-bench-options.md`.
 
 ## Hosts
 
