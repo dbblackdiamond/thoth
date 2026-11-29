@@ -7,6 +7,7 @@ admin endpoint `GET /stats` while the run goes. Every command below was run as w
 shown are from that smoke run. They are not benchmark numbers: other test runs shared the
 machine at the time. Section 10 is the same procedure on the project's hosts at 1M and 4M
 documents (Server on plexsrv, bench on everest, 2026-11-23): those are the reference numbers.
+The 10M results of this procedure on a 16 vCPU droplet are in `docs/performance.md`.
 
 ## 0. What it measures, and what it does not
 
