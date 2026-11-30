@@ -47,3 +47,10 @@ uuid = { version = "=1.29.3", features = ["v7", "serde"] }
 hyper = { version = "=1.12.0", default-features = false }
 hyper-util = { version = "=0.1.21", default-features = false }
 http-body-util = "=0.1.5"
+# The Catalog's Raft group (ADR-0016): serde for its messages, log and snapshots, not clap; its
+# runtime on tokio with election timeouts drawn from a seed (`openraft_rt::deterministic_rng`).
+openraft = { version = "=0.10.2", default-features = false, features = ["serde"] }
+openraft-rt = "=0.10.2"
+openraft-rt-tokio = "=0.10.2"
+# The stream openraft hands its state machine; the version openraft and axum already lock.
+futures-util = { version = "=0.3.34", default-features = false }

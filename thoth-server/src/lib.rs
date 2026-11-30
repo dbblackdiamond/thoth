@@ -9,6 +9,7 @@
 //! shard_ops      one function per Shard-local operation
 //! shard_service  the shard ops as messages, sent to a Node through the transport
 //! transport      Node-to-Node messages behind a seam; in memory for now
+//! raft           the Catalog's Raft group: openraft over Fs and the transport
 //! stats          uptime, documents ingested and their rates, for /stats
 //! host           per Shard: Shard + Searcher + VectorIndex(es) + DerivedWorker
 //! catalog        Collections: name -> ids, Shards, fields, Index definitions
@@ -21,6 +22,7 @@ pub mod coordinator;
 pub mod filter;
 pub mod host;
 pub mod http;
+pub mod raft;
 pub mod shard_ops;
 pub mod shard_service;
 pub mod stats;
