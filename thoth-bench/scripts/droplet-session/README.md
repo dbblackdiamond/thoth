@@ -29,10 +29,10 @@ file; a derivation that changes nothing fails the setup):
 | `c16-cores4`, `-cores8`, `-cores16` | `c16`, cpu.cores N and max_searching_cores 3N/4 (c16's 12 of 16) | F, with CPUQuota N x 100% |
 | `k8s` | `deploy/kubernetes/base/thoth-server.yaml` as shipped | (base of the next one) |
 | `k8s-s6` | `k8s` plus max_searching_cores 6, as session 2 ran it (exxg.3) | E, MemoryMax=8G CPUQuota=800% |
+| `4g` | `config/thoth-server-4g.yaml` | E, `$E4G_PROPS` |
 
 Session 3 also ran `k8s-s6-bc64`, `k8s-s6` with block_cache_bytes 64Mi (thoth-ng-qdob, step
 `E-k8s-bc64`). The pod config has shipped 64Mi since, so that arm is gone.
-| `4g` | `config/thoth-server-4g.yaml` | E, `$E4G_PROPS` |
 
 The data dirs live in `/var/lib/thoth/<name>`; `restart.sh` points the configs' `data_dir`
 (`/var/lib/thoth/data`) at one with a symlink. `d10-1s` and `d10-4s` (B) stay for C, D, E, F, J;

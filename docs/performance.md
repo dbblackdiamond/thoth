@@ -73,20 +73,21 @@ Once a Shard's indexing lag passes `search.freshness_target` (30 s), ADR-0007's 
 throttle admits writes at 90% of the rate the index builds keep up with. It answers the rest
 with 429, and the bench waits them out and resends them.
 
-| Run | Shards | Documents | Acknowledged in | docs/s | Searchable after | 429s | Server CPU (cores) | Segments once settled |
+| Run | Shards | Documents | Acknowledged in | docs/s | Searchable after | 429s | Server CPU while acknowledging (cores) | Segments once settled |
 |---|---|---|---|---|---|---|---|---|
-| 1M | 1 | 1,000,000 | 14.3 s | 69,909 | 26.8 s | 0 | 4.4 | 2 |
-| 10M | 1 | 9,966,682 | 684.8 s | 14,554 | 9.0 s | 986 | 4.0 | 7 |
-| 10M | 4 | 9,966,682 | 608.6 s | 16,377 | 8.2 s | 681 | 5.4 | 25 |
+| 1M | 1 | 1,000,000 | 14.3 s | 69,909 | 26.8 s | 0 | 6.5 | 2 |
+| 10M | 1 | 9,966,682 | 684.8 s | 14,554 | 9.0 s | 986 | 3.3 | 7 |
+| 10M | 4 | 9,966,682 | 608.6 s | 16,377 | 8.2 s | 681 | 5.1 | 25 |
 
 - **At 1M, the throttle never engages.** Writes are acknowledged at the log's speed, and
-  indexing finishes 27 s later.
+  indexing finishes 27 s later. The client sent 217 MB/s, and 7.5 of the Server's 16 cores
+  stayed idle, so the CPU was not the limit. What was is not known.
 - **At 10M, ingest runs at the index builds' rate** and the backlog stays short: everything
   was searchable 8 to 9 s after the last acknowledgement.
 - **Batch latency was uneven.** The median Batch was acknowledged in 0.2 s (1 Shard) and
   0.4 s (4 Shards), but the slowest 1% took 7.5 s and 5.3 s.
-- **The Server used only 4 to 5.4 of its 16 cores.** The next table shows that more cores
-  don't speed it up.
+- **At 10M the Server used only 3.3 to 5.1 of its 16 cores.** The next table shows that more
+  cores don't speed it up.
 
 ### More indexing cores (4M documents)
 
@@ -101,7 +102,8 @@ new Collection.
 
 The time until everything is searchable stays at 147 to 174 s whatever the cap. More cores
 move indexing from after the acknowledgements to during them, but the total doesn't shrink.
-The Server used 4 to 5 cores in every run, so a serial step limits ingest, not the core count.
+In every run the Server used 5 to 7 cores while acknowledging and 2.5 to 4 after, so a serial
+step limits ingest, not the core count.
 This is open as thoth-ng-weod.
 
 Judge an ingest by the time until searchable, not by the acknowledged rate. With 4 indexing
@@ -286,7 +288,7 @@ A 10M ingest into a new 4-Shard Collection. From 60 s in, 100 users ran hybrid s
 | Indexing lag per Shard, mean over the ingest | 24 s | 35 s |
 | Search p50 / p99 | 8.0 / 16.1 ms (settled 10M, 100 users) | 16.0 / 49.3 ms |
 | Searches answered | | 100/s, no 429, no failures |
-| Server CPU | 5.4 cores | 9.6 cores |
+| Server CPU | 5.1 cores | 9.6 cores during the searches |
 
 Search keeps its rate while ingest runs, at about twice the settled latency. Ingest loses 8%.
 
