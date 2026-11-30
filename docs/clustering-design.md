@@ -214,14 +214,40 @@ They stay per Shard, and become per Replica: `N`, `df` and `avgdl` are read from
 A Move is: add a Replica, bring it up to date, hand over, remove the old one. It is the same mechanism a new Replica needs in stage 2, which is why it comes before replication and not beside it.
 
 1. **Start.** An operator names a Shard and a destination Node, which must not be draining. A Catalog change adds the destination to the Shard's Placement, **catching up**: it receives the log and is not in the In-sync set, so nothing waits on it.
-2. **Bootstrap.** The source takes a durable Pin on its current manifest (the first producer of `RetentionPin`, which GC must then honour). The destination copies the pinned Packs and derived files, checking each file's hash, and receives the Shard's `pk`, `ops` and `vis` keyspaces as they were at that manifest.
-3. **Catch up.** The source ships the Canonical log from the pinned manifest's Seq on, and the destination appends the frames as they are, with the Seqs they carry. The destination runs its own derived workers.
+2. **Bootstrap.** The source takes a durable Pin on its current manifest (the first producer of `RetentionPin`, which GC must then honour). The destination copies the pinned Packs and derived files, checking each file's hash, and receives the Shard's `pk`, `ops` and `vis` keyspaces from one snapshot taken with the Pin, and the frames of the Canonical log that bring its log up to them (section 8.1).
+3. **Catch up.** The source ships the Canonical log from the end of the bootstrap's frames on, and the destination appends the frames as they are, with the Seqs they carry. The destination runs its own derived workers.
 4. **Hand over.** When the new Replica is within a small distance of the source's log end and can serve every active definition (section 7.2), the source stops accepting appends and answering gets for this Shard and ships the rest. One Catalog change then puts the destination in the In-sync set and makes it the Primary Replica under the next Primary term. Writes and gets for this Shard wait at the Coordinator for the length of this step (section 6.1): the time to ship a tail and commit one Catalog change. If the change is not made, the source resumes.
 5. **Retire.** A Catalog change removes the source from the Shard's Placement. Its reconcile then removes the Replica's files and keyspaces, through the path a dropped Shard takes today.
 
 A failure at any step before the hand-over's Catalog change leaves the source serving. Moving a Secondary Replica is the same without the change of Primary Replica: the new Replica enters the In-sync set and the old one leaves the Placement. A catching-up Replica that dies is removed by a Catalog change and its partial files by its Node's reconcile. A crash of either Node is resumed by reconcile, from the Catalog's record of the step.
 
-Open in this section (section 15): how the keyspace copy is lined up with the copied Manifest, and what makes the frames of a compacted log shippable.
+Open in this section (section 15): what makes the frames of a compacted log shippable, and a Shard moved back to a Node it left.
+
+### 8.1 Lining the keyspace copy up with the Manifest
+
+The three keyspaces are not at a Seq. One fjall snapshot holds every keyspace of the Engine at one fjall sequence number, and each directory records the Seq it has applied the log through under its `m` key, in the same fjall batch as its entries. The copy is matched to the pinned Manifest through those keys.
+
+**The rule.** Holding the Shard's visibility turn (the lock every visibility step holds), the source pins its committed Manifest `M`, takes one snapshot of the Database, reads its committed Seq `L`, and lets the turn go. The destination receives `M`'s Packs and derived files, the three keyspaces scanned through the snapshot, and the frames of the Canonical log from `M`'s last Pack through `L`, which it writes as its active log. Then it opens the Shard. The scans, the file copies and the frames come after the turn is released: the turn covers a pin and a snapshot, microseconds, once it has waited out at most one step.
+
+Read through the snapshot, with `H` the highest horizon of any compaction whose output `M` lists:
+
+- `ops` and `pk` are applied through one Seq `A`, and `H <= A <= L`. One fjall batch writes both. The writer applies them after the group's sync and after it moves the committed Seq, so `L`, read last, is never below `A`. Compaction never passes `pk_directory_seq` (CC2), and the snapshot comes after the Pin.
+- `vis` is applied through `V`, and `H <= V <= visibility_seq <= L`, with `visibility_seq` the one `M` holds. A step publishes its generation and only then applies `vis`, both inside the turn, so every apply the snapshot shows belongs to a generation `M` already holds. Compaction's horizon never passes the Seq `vis` has made durable (CC2, VG3), and the snapshot comes after the Pin. The visibility worker and the seals read only the committed prefix, so neither `visibility_seq` nor `M`'s `committed_seq` passes `L`.
+
+**Why it is safe.** Each bound is a state the engine's crash recovery already opens from, so the destination opens the copy through the paths a restart takes:
+
+- A directory behind the log replays the missing Batches from the frames (P3, L6). One ahead of the log refuses to open. `A <= L` keeps it behind. The frames are what makes that hold: `A` is past `M`'s last Pack whenever the active log holds a Batch, which under writes is always.
+- `vis` behind the Manifest replays forward to `visibility_seq` without producing exclusions (VG3). One ahead refuses to start: it cannot be taken back, and rebuilding it would miss the Puts compaction has dropped. `V <= visibility_seq` keeps it behind.
+- Both replays read only Seqs past `H`, which no compaction rewrote: every compaction output ends at or below its horizon (CC2). So they find every Put they need.
+- `M` is never ahead of the copied log (M4), because `visibility_seq` and `committed_seq` are at most `L`.
+
+The turn is what keeps `vis` behind. Without it, a step can publish a newer generation and apply `vis` between the Pin and the snapshot: `vis` then arrives ahead of `M`, and the destination's visibility worker refuses it (`LogError::Inconsistent`). Taking the snapshot before the Pin trades that gap for its mirror: a compaction published between the two may have dropped Puts past `V` that the replay of `vis` needs (`H > V`). The export also checks `V <= visibility_seq` through the snapshot and refuses a copy that fails it, so a bad copy is never handed over.
+
+The copy answers searches as the source did through `M`, whose Segments and visibility generation it holds, and gets and Op ids as the source did at `L`, where its log ends. Catching up goes on from `L + 1`.
+
+Shown by `thoth-engine/tests/shard_copy.rs`, a prototype on test-only helpers (the export and import are `thoth-ng-yyyx.27`; its Pin is in process): a copy taken while the Shard is written to, sealed, derived and stepped answers every get, search and Op id lookup as the source did, then carries on with its own workers to exactly the live Revisions; a `vis` snapshotted after a step overtook the Pin is refused, and under the turn the same step waits.
+
+**Cost.** Measured on one Apple M3 Max laptop, release build, at 1M documents written in Batches of 100, twice (`measure_the_directory_copy`): the three keyspaces copied in 5.5 and 5.8 s, about 5.7 µs a document. `pk` and `vis` hold one entry per live Primary key, about 26 MiB each with these short keys; `ops` two per Batch inside the retention window, 0.7 MiB. Scanning through the snapshot costs about 0.15 to 0.2 µs an entry; the bulk load about 2 µs an entry, plus about 0.4 s a keyspace, mostly its syncs. Upserts lengthen `vis` values by the predecessors they keep. Extrapolated linearly to 10M documents, not measured: about 50 s with the keyspaces copied one after the other, about 25 s with the three in parallel, and about 0.5 GiB to send. The 10M measurement on the droplet setup is still to do (section 15).
 
 ## 9. Replication
 
@@ -287,7 +313,7 @@ For a Move (stage 1b):
 
 4. A Secondary Replica's append: frames with the Seqs they already carry, no Op id admission, no assignment of Seqs.
 5. A reader of the Canonical log's frames from a Seq, held back from compaction and GC by a `RetentionPin`, and GC honouring those pins.
-6. Export and import of a Shard's `pk`, `ops` and `vis` keyspaces.
+6. Export and import of a Shard's `pk`, `ops` and `vis` keyspaces, lined up with the Manifest as section 8.1 says: a scan through one snapshot, in key order, and a bulk load into empty keyspaces created with the options a Shard opens them with, then a sync of the Database before the Shard opens (the keyspaces' creation is in its journal, which the Engine persists by hand).
 7. A Replica's role: as a Secondary Replica it refuses client appends and its visibility worker writes nothing to the log.
 8. A Primary term on the Shard, and the Primary term marker record in `thoth-format`, with golden files.
 
@@ -344,8 +370,9 @@ Nothing is open for the owner: section 2 holds every decision, and the owner con
 
 To research or measure:
 
-- **Lining a keyspace copy up with the Manifest.** A fjall snapshot is at fjall's own sequence number, not a Seq. The copy is matched to the pinned Manifest through each keyspace's applied-Seq key, and the `vis` keyspace must never arrive ahead of the copied Manifest's `visibility_seq` (`thoth-ng-yyyx.3`).
-- **Shipping a compacted log.** Compaction drops superseded Puts, so Seqs skip in a Pack. A Replica far behind is bootstrapped from files and never from frames; the exact boundary, and what the pin must hold, need the compaction rules (INVARIANTS CC2) read closely.
+- **The keyspace copy at 10M documents.** The rule is settled (section 8.1); its cost is measured on one laptop at 1M documents only (`thoth-ng-yyyx.3`). It is to be measured on the droplet setup at 10M MS MARCO.
+- **Shipping a compacted log.** Compaction drops superseded Puts, so Seqs skip in a Pack. A Replica far behind is bootstrapped from files and never from frames; the exact boundary, and what the pin must hold, need the compaction rules (INVARIANTS CC2) read closely. That includes the bootstrap's own frames past the pinned Manifest's last Pack (section 8.1): a compaction may rewrite the Packs sealed after the Pin before they are read.
+- **A Shard moved back to a Node it left.** The retire removes a Replica's keyspaces through the drop path (`remove_shard_keyspaces`), which marks the Shard's identity dropped on that Node for good, so a later Move back there is refused (`LogError::Dropped`). The retire needs a mark that an import lifts, or none.
 - **The cost of the search rounds**, against the bar of section 2, and whether the rerank can ride with the clauses when a Node holds few Shards.
 - **The lease.** Its length against the detection timeout and the stall targets, and the drift bound to require of the Nodes' clocks.
 - **Heartbeats and timeouts**: the values, and what a slow disk or a long compaction does to them.
