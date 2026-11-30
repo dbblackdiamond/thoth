@@ -6,11 +6,13 @@
 use super::compaction::CompactionPool;
 use super::metrics::{names, Budget};
 use super::read::Caches;
+use super::shard_copy::ShardImport;
 use super::{LogError, Shard, ShardIdentity};
 use crate::clock::Clock;
 use crate::config::{EngineConfig, Pool};
 use crate::cores::Cores;
 use crate::fs::Fs;
+use crate::manifest::Manifest;
 use crate::readers::Readers;
 use crate::telemetry::POOL_BYTES;
 use fjall::config::PartitioningPolicy;
@@ -234,14 +236,7 @@ impl Engine {
         inner.db.persist(PersistMode::SyncAll)?;
         // Flushed to a table, so its memtable does not pin old journals.
         let _ = inner.dropped.rotate_memtable();
-        for directory in ["ops", "pk", "vis"] {
-            let name = identity.keyspace_name(directory);
-            if inner.db.keyspace_exists(&name) {
-                let handle = inner.db.keyspace(&name, KeyspaceCreateOptions::default)?;
-                inner.db.delete_keyspace(handle)?;
-            }
-        }
-        Ok(())
+        inner.delete_keyspaces(identity)
     }
 
     /// Bytes of every memtable in the Database, active and frozen, open Shards' or not.
@@ -257,91 +252,16 @@ impl Engine {
         self.inner.backlog.queued()
     }
 
-    /// Bulk-loads `entries` (a [`DirectorySnapshot::scan`] of another Engine's Shard) into
-    /// `identity`'s `directory` keyspace ("ops", "pk" or "vis"), created with the options a
-    /// Shard opens it with. It must be empty, and `identity` not open. Prototype of a Move's
-    /// import (thoth-ng-yyyx.3); the production one is thoth-ng-yyyx.27.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn import_directory(
+    /// Starts importing the Shard `manifest` names at `root`, from a [`super::ShardExport`] of
+    /// another Engine's Replica of it (clustering design 8.1): see [`ShardImport`].
+    pub fn import_shard(
         &self,
-        identity: ShardIdentity,
-        directory: &str,
-        entries: &[(Vec<u8>, Vec<u8>)],
-    ) -> Result<(), LogError> {
-        let slot = self.inner.register(identity)?;
-        let ks = slot.keyspaces.named(directory);
-        if !ks.is_empty()? {
-            return Err(LogError::Inconsistent {
-                path: self.inner.path.clone(),
-                reason: format!(
-                    "importing into keyspace {:?}, which is not empty",
-                    ks.name()
-                ),
-            });
-        }
-        let mut ingestion = ks.start_ingestion()?;
-        for (key, value) in entries {
-            ingestion.write(&key[..], &value[..])?;
-        }
-        ingestion.finish()?;
-        // The tables are synced; the keyspace's creation is in the journal, persisted by hand.
-        self.inner.db.persist(PersistMode::SyncAll)?;
-        Ok(())
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-impl Keyspaces {
-    fn named(&self, directory: &str) -> &Keyspace {
-        match directory {
-            "ops" => &self.ops,
-            "pk" => &self.pk,
-            "vis" => &self.vis,
-            _ => panic!("no directory keyspace {directory:?}"),
-        }
-    }
-}
-
-/// A Shard's `ops`, `pk` and `vis` keyspaces as one snapshot of its Engine's Database holds
-/// them: every keyspace at one fjall seqno. Prototype of a Move's export (thoth-ng-yyyx.3).
-#[cfg(any(test, feature = "test-util"))]
-pub struct DirectorySnapshot {
-    snapshot: fjall::Snapshot,
-    keyspaces: Keyspaces,
-}
-
-/// One directory keyspace's keys and values, in key order.
-#[cfg(any(test, feature = "test-util"))]
-pub type DirectoryEntries = Vec<(Vec<u8>, Vec<u8>)>;
-
-#[cfg(any(test, feature = "test-util"))]
-impl DirectorySnapshot {
-    /// Every entry of the `directory` keyspace ("ops", "pk" or "vis"), in key order.
-    pub fn scan(&self, directory: &str) -> Result<DirectoryEntries, LogError> {
-        use fjall::Readable;
-        (self.snapshot.iter(self.keyspaces.named(directory)))
-            .map(|g| {
-                let (key, value) = g.into_inner()?;
-                Ok((key.to_vec(), value.to_vec()))
-            })
-            .collect()
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-impl Shard {
-    /// Holds this Shard's visibility turn until dropped: meanwhile no visibility step
-    /// publishes a generation or applies the `vis` keyspace.
-    pub fn hold_visibility(&self) -> std::sync::MutexGuard<'_, ()> {
-        (self.shared.visibility_turn.lock()).unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// One snapshot of this Shard's directory keyspaces.
-    pub fn directory_snapshot(&self) -> DirectorySnapshot {
-        DirectorySnapshot {
-            snapshot: self.shared.engine.db.snapshot(),
-            keyspaces: self._slot.keyspaces.clone(),
-        }
+        fs: Arc<dyn Fs>,
+        root: &Path,
+        manifest: Manifest,
+        through: u64,
+    ) -> Result<ShardImport, LogError> {
+        ShardImport::begin(Arc::clone(&self.inner), fs, root, manifest, through)
     }
 }
 
@@ -489,7 +409,7 @@ fn resident_bytes() -> i64 {
 
 /// Registers an open Shard's keyspaces with its Engine; dropping it unregisters them.
 pub(crate) struct Slot {
-    engine: Arc<EngineInner>,
+    pub engine: Arc<EngineInner>,
     pub identity: ShardIdentity,
     pub keyspaces: Keyspaces,
     /// Leads the Shard's keys in the Engine's caches.
@@ -516,8 +436,26 @@ impl EngineInner {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Removes `identity`'s keyspaces; those already gone are skipped.
+    fn delete_keyspaces(&self, identity: ShardIdentity) -> Result<(), LogError> {
+        for directory in ["ops", "pk", "vis"] {
+            let name = identity.keyspace_name(directory);
+            if self.db.keyspace_exists(&name) {
+                let handle = self.db.keyspace(&name, KeyspaceCreateOptions::default)?;
+                self.db.delete_keyspace(handle)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Creates or opens `identity`'s keyspaces and claims them for one Shard.
     pub fn register(self: &Arc<Self>, identity: ShardIdentity) -> Result<Slot, LogError> {
+        self.claim(identity, false)
+    }
+
+    /// [`Self::register`], first removing `identity`'s keyspaces if `clear`: an import starts
+    /// over on what an interrupted one left, in keyspaces created empty.
+    pub fn claim(self: &Arc<Self>, identity: ShardIdentity, clear: bool) -> Result<Slot, LogError> {
         // Taken before the keyspaces are opened: `remove_shard_keyspaces` holds it too, so an
         // open racing a drop either fails or claims the keyspaces before they can be removed.
         let mut open = self.lock_open();
@@ -526,6 +464,9 @@ impl EngineInner {
         }
         if open.contains_key(&identity) {
             return Err(LogError::AlreadyOpen(identity));
+        }
+        if clear {
+            self.delete_keyspaces(identity)?;
         }
         let ops_memtable = self.config.memory.op_cache_bytes / 2;
         let pk_memtable = self.config.memory.memtable_bytes;

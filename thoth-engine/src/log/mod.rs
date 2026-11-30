@@ -39,6 +39,7 @@ pub(crate) mod pk;
 mod prefix_crc;
 pub(crate) mod read;
 mod sealer;
+mod shard_copy;
 pub(crate) mod throttle;
 pub(crate) mod view;
 mod writer;
@@ -46,14 +47,12 @@ mod writer;
 #[doc(hidden)]
 pub use compaction::PoolHold;
 pub use compaction::{CompactionOutcome, CompactionReport};
-#[cfg(any(test, feature = "test-util"))]
-#[doc(hidden)]
-pub use engine::{DirectoryEntries, DirectorySnapshot};
 pub use engine::{Engine, Memtables, MEMTABLE_ENTRY_BYTES};
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;
 pub(crate) use read::FieldRead;
 pub use read::Revision;
+pub use shard_copy::{Directory, ShardExport, ShardImport};
 pub use view::SearchView;
 
 /// Who owns a Shard's files; every file header carries it and opening checks it.
@@ -118,6 +117,10 @@ pub enum LogError {
     /// Checksum-valid content that breaks Batch framing, Seq order, identity or file layout.
     #[error("{path}: {reason}")]
     Inconsistent { path: PathBuf, reason: String },
+    /// An import into this Shard directory has not finished ([`ShardImport`]): what it wrote
+    /// is not a Shard yet. An import begun there again starts over.
+    #[error("{0}: an import into this directory has not finished")]
+    Importing(PathBuf),
     #[error("operation directory: {0}")]
     OpDirectory(#[from] fjall::Error),
     #[error(transparent)]
@@ -785,6 +788,9 @@ impl Shard {
     ) -> Result<Self, LogError> {
         let config = engine.config.clone();
         let slot = engine.register(identity)?;
+        if shard_copy::importing(&*fs, root)? {
+            return Err(LogError::Importing(root.to_owned()));
+        }
         let paths = Paths::new(root);
         let read_chunk = config.pack.block_target_max_bytes as usize;
         // shortcut: the new `docs/` and `docs/segments/` are not dir-synced into their parents;
