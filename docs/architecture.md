@@ -201,6 +201,11 @@ changed it.
   op on the Coordinator's own Node stays a function call; the test-only
   `server.shard_ops_through_transport` sends the Server's own through the in-memory network,
   and a Node out of reach is answered as an unavailable Shard (503).
+- **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016), not yet serving: its log
+  and snapshots written whole through `Fs`, its messages as CBOR through the `Transport`, and
+  a stand-in state machine until the Catalog is applied from the log. Its runtime
+  (`raft/runtime.rs`) draws election timeouts from a seed and wakes tasks in a fixed order, so
+  a seeded simulation of three Nodes with cuts and partitions replays (`tests/raft_replay.rs`).
 
 ### 2.7 Limits and budgets
 
