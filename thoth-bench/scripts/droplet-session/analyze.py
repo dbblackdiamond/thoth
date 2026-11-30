@@ -304,14 +304,15 @@ def ingest_table(steps):
         srv = s.server(ph[1], 1e12) if ph else {}  # to the samplers' end: the settled Segments
         tail = [m for m in s.metrics if m["t"] >= s.metrics[-1]["t"] - 60] if s.metrics else []
         merges_tail = sum(tail[-1].get(k, 0) - tail[0].get(k, 0) for k in tail[-1] if k.startswith("thoth_segment_merges_total")) if tail else None
-        vm = s.vm(*s.window(ph, 0)) if ph else None
+        # While acknowledging only: the phase also holds the recall queries and the search mix.
+        vm = s.vm(ph[1] + 3, ph[1] + c["seconds"]) if ph and c.get("seconds") else None
         rows.append([s.name, shards_of(s), r.get("docs"), c.get("documents_per_s"), c.get("seconds"),
                      r.get("searchable_seconds"), None if r.get("recall_at_10") is None else f'{r["recall_at_10"]:.4f}',
                      c.get("retries_429"),
                      vm[0]["thoth CPU cores"] if vm else None, srv.get("segments at end"), merges_tail,
                      nprobe_recalls(r)])
     table(["step", "shards", "docs", "docs/s", "ingest s", "searchable s", "recall@10", "429 retries",
-           "cpu cores", "segments", "merges last 60s", "recall per nprobe"], rows)
+           "cpu cores acking", "segments", "merges last 60s", "recall per nprobe"], rows)
 
 
 def search_rows(s):
