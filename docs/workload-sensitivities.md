@@ -26,10 +26,16 @@ the options named here see `docs/configuration.md`; for the bench flags,
 |---|---|---|---|---|
 | plexsrv | i7-8086K, 6 cores / 12 threads (the "12 cores" of the benchmark docs) | 31 GB | WD NVMe (WDS500G2X0C) | Server for the reference API runs; most soaks |
 | everest | i7-10750H laptop, 6 cores / 12 threads, throttles under heat | 31 GB | Samsung 970 EVO Plus NVMe | bench client; correctness and A/B soaks. About half plexsrv's speed |
-| DigitalOcean droplets #2 to #4 | Xeon Platinum 8358, 16 vCPU (one thread per core, ~2.6 GHz) | 128 GiB | local NVMe | 10M, 20M, 40M soaks (thoth-ng-cw3p, thoth-ng-o1qu) |
+| DigitalOcean droplets #2 to #4 | Xeon Platinum 8358, 16 vCPU (~2.6 GHz; the guest sees one thread per core, but the vCPUs are probably hyperthreads, see "Search, CPU") | 128 GiB | local NVMe | 10M, 20M, 40M soaks (thoth-ng-cw3p, thoth-ng-o1qu) |
+| DigitalOcean g-16vcpu-64gb, droplet sessions 2 and 3 | Xeon Platinum 8358, 16 vCPU, as above | 64 GB | the droplet's own disk | API runs at 1M to 10M (`docs/performance.md`), bench on a 4 vCPU droplet over the private network |
 | Mac | M3 Max, 16 cores | 128 GiB | internal SSD | Shard sweeps (macOS fsync), Docker image checks |
 
-Two kinds of run feed this document:
+Comparisons across hosts are weak, even between hosts of one type: two g-16vcpu-64gb droplets
+with the same CPU model, binary and config ingested the same 4M documents at 19,500 and 33,100
+docs/s (droplet sessions 2 and 3, `docs/performance.md` "Changes since session 2"). Several
+readings below compare plexsrv, everest and the droplets; each says so.
+
+Three kinds of run feed this document:
 
 - **The API runs** (`docs/benchmark-msmarco-api.md` sections 10 and 11): the Server alone on
   plexsrv, the bench on everest over wired GbE, MS MARCO v2 passages (text ~270 bytes, a
@@ -40,6 +46,10 @@ Two kinds of run feed this document:
   ingest, 4 get and 2 search threads), generated or Cohere documents of ~1 KB payload plus one
   1024-dim vector, a quarter of Batches rewritten and some deleted. The soak's ingest rate is
   therefore the rate under mixed load, not ingest alone.
+- **Droplet session 3** (`docs/performance.md`, 2026-11-29, commit `b2f3a62`): the API runs
+  again, the Server alone on a 16 vCPU droplet and the bench on a second droplet, at 1M, 4M and
+  9.97M documents, `config/thoth-server-16g.yaml` unless stated. Ingest and search ran
+  separately except in block H. Cited as "session 3" with the block's letter.
 
 ## Summary
 
@@ -48,13 +58,13 @@ ranges tried. **M**, **D**, **N** as above.
 
 | Workload | Core count | Per-core speed | Engine budget (`memory.*`) | OS page cache (RAM beyond the budget) | Drive throughput and latency | fsync latency | Network |
 |---|---|---|---|---|---|---|---|
-| Ingest, burst (before the throttle engages) | high, M | unknown, N | low, D | low, D | low, D | high on macOS, low on Linux NVMe, M | unknown, N (estimated near GbE) |
+| Ingest, burst (before the throttle engages) | some, M (12 threads saturated; 7.5 of 16 idle at 70k docs/s) | unknown, N | low, D | low, D | low, D | high on macOS, low on Linux NVMe, M | high on GbE, M (cross-host) |
 | Ingest, sustained (throttled to the index build) | low past ~5 free cores, M | high, M | low, M (except build shares) | low, M | low, M | low, M | low, D |
 | Indexing: Segment builds, IVF training, merges | some, M | high, M | some, M (`index_build_workers`) | unknown, N | low, M | low, D | none |
 | Compaction | low, M | low, M | low, D | some, M | some, M (it hurts reads, not ingest) | some, M | none |
 | Search, bm25 | high, M | high, D | low, M | high once data outgrows RAM, M (confounded) | some past RAM, N | none, D | low, D |
 | Search, vector | high, M | high, D | some, M (`ann_resident_bytes`) | high once data outgrows RAM, M (confounded) | some past RAM, M | none, D | low, D |
-| Search, hybrid | high, M | high, D | some, M | high once data outgrows RAM, M (confounded) | some past RAM, N | none, D | low, D |
+| Search, hybrid | high, M (less than in proportion on hyperthreads) | high, D | some, M | high once data outgrows RAM, M (confounded) | high once what it reads outgrows RAM, M (confounded) | none, D | low, D |
 | Search, filtered | unknown, N | unknown, N | unknown, N | high for selective filters, D | some, D | none, D | low, D |
 | Mixed: ingest and search together | high, M (they share the cores) | high, M | low, M | as search | as search | as ingest | as ingest |
 
@@ -62,9 +72,10 @@ In one line each:
 
 - **Sustained ingest is CPU-bound in the index builds**, held there by the Ingest throttle. It
   wants fast cores, about 4 to 5 of them free, not more cores, more memory or a faster drive.
-- **Search is CPU-bound while the data fits in RAM**, and scales with cores. Past RAM it also
-  waits on page-cache misses. A larger engine budget helps vector search a little and text
-  search not at all.
+- **Search is CPU-bound while what it reads fits in RAM**, and scales with cores, less than in
+  proportion on hyperthreaded vCPUs. Once it no longer fits, search waits on the disk and
+  leaves cores idle. A larger engine budget helps vector search a little and text search not
+  at all.
 - **Under mixed load the two compete for cores**, and whichever side runs a closed loop takes
   what the other leaves.
 
@@ -89,6 +100,10 @@ token bucket at 90% of the measured derive rate. The Server answers a write held
   the log could take. The lag cannot fall below `seal_age` plus one Pack build, so the
   throttle rarely releases (thoth-ng-weod).
 
+That is the design. Measured, the lag ran to 2 to 2.4 minutes early in every 10M ingest, with
+the throttle already refusing writes (session 3, thoth-ng-9nac; "Indexing after ingest"
+below).
+
 ### Burst ingest
 
 - **M, API, plexsrv, 2026-11-23 (`benchmark-msmarco-api.md` section 10):** closed loop with 8
@@ -105,11 +120,16 @@ token bucket at 90% of the measured derive rate. The Server answers a write held
   Before syncs were coalesced per device: 38,537 / 26,034 / 15,532 / 11,462 docs/s for 1 / 2 /
   4 / 8 Shards. After: 39,803 / 29,238 / 26,247 / 26,243. With a slow flush, the drive's flush
   rate was the limit. On Linux NVMe it is not.
-- **N, network:** a document on the API is about 3.1 KB on the wire (2,732 bytes of base64
-  vector, ~270 bytes of text, the JSON around them). At 36,000 docs/s that is about 110 MB/s,
-  roughly 90% of GbE's usable bandwidth. The bench ran over GbE. The API's ~36k burst may
-  therefore be partly network-bound. The engine-only sweep reached the same ~35k with the host
-  CPU-saturated, so the two limits are close and the runs cannot tell them apart.
+- **M, API, 16 vCPU droplet, 1M (session 3 block A):** 69,909 docs/s with 6 clients over the
+  droplets' private network, the throttle never engaged. The client sent 217 MB/s. The Server
+  used 6.5 cores while acknowledging and left 7.5 of its 16 idle, so the CPU was not the
+  limit. What was is not known.
+- **M (cross-host), network:** a document on the API is about 3.1 KB on the wire (2,732 bytes
+  of base64 vector, ~270 bytes of text, the JSON around them). At 36,000 docs/s that is about
+  110 MB/s, roughly 90% of GbE's usable bandwidth, and plexsrv's bench ran over GbE. The same
+  bench over the droplets' faster network sent twice that with cores to spare, so plexsrv's
+  ~36k burst was probably GbE-bound. The hosts differ, and the engine-only sweep reached ~35k
+  with plexsrv CPU-saturated (readers and searchers beside it), so this is not settled.
 
 ### Sustained ingest
 
@@ -133,6 +153,8 @@ token bucket at 90% of the measured derive rate. The Server answers a write held
 - **M, more indexing room did not raise ingest:** the droplet's write profile (6 build workers,
   6 idle cores) estimated 10.5k capacity but ingested 6,852 docs/s, against 6,683 for the
   default profile. Late Packs joining a lagging step (thoth-ng-fly9) gave no gain on plexsrv.
+  Through the API, `max_indexing_cores` 4, 8 and 12 gave the same time until searchable for
+  4M documents ("Indexing after ingest").
 - **M, taking cores away does lower it:** nice 10 on the build threads cost 35% of ingest
   (5,403/5,137 → 3,391/3,468 docs/s) and 2.6x the lag (thoth-ng-o1qu.3, plexsrv, 10M
   read-heavy soak, 2026-11-23). With the CPU saturated by searches, the read profile's capacity
@@ -142,6 +164,10 @@ token bucket at 90% of the measured derive rate. The Server answers a write held
   6-7k on the same host. The API phase runs no gets or searches beside it, and its passages
   are a quarter of the soak's text, while text analysis is about half of build CPU
   (thoth-ng-o1qu notes). Which of the two explains the gap has not been isolated (N).
+- **M, the same gap on one CPU model (session 3 block B):** through the API the 16 vCPU
+  droplet ingested 9.97M documents at 14,554 docs/s into 1 Shard and 16,377 into 4, using 3.3
+  and 5.1 of its 16 cores while acknowledging. The soaks on droplets of the same CPU model give
+  6.3k to 6.8k. So the host does not explain the gap.
 
 ### Memory and ingest
 
@@ -190,9 +216,22 @@ applies. In addition:
 - **M, the cap binds on small hosts:** on everest (12 threads, 6 indexing cores), 39-44% of
   build steps were one-thread steps with more than one Pack lagging, mostly short of a core
   (thoth-ng-weod, 2026-11-22). On the 16 vCPU droplet derived work used 4.1 of 8.
+- **M, and not on 16 vCPU (session 3 block G, 4M through the API):** with
+  `max_indexing_cores` 4, 8 and 12, everything was searchable 147 to 174 s after the first
+  write, on 1 Shard and on 4. More cores moved indexing from after the acknowledgements into
+  them, so the acknowledged rate fell (66k → 34k docs/s on 1 Shard) while the total held. The
+  Server used 5 to 7 cores while acknowledging and left 7 to 8 idle: a serial step, not the
+  cap, set the pace (thoth-ng-weod).
 - **M, catching up after ingest is quick at these sizes:** the API runs were searchable 3.7 s,
-  1.4 s and 3.0 s after ingest at 1M, 4M and ~10M (sections 10 and 11). The throttle had kept
-  the lag near 30 s, and the open loop at 2,000 docs/s let the builds catch up.
+  1.4 s and 3.0 s after ingest at 1M, 4M and ~10M (sections 10 and 11), and 8.2 to 9.0 s
+  after the last acknowledgement in session 3's 10M runs.
+- **M, but the lag overshoots the target early on (session 3, thoth-ng-9nac):** in all three
+  10M ingests the indexing lag peaked at 2 to 2.4 minutes against the 30 s
+  `freshness_target`. The throttle began refusing writes 60 to 120 s in and kept refusing
+  them, but for the first 3 to 5 minutes the lag still grew about a second per second: no new
+  data became searchable in that stretch. It then fell back within a minute, and later rises
+  stayed under 70 s. A tighter throttle could not have shortened such a stretch. The cause is
+  not identified.
 - **M, IVF training is CPU and a build share:** the trainer takes one `index_build_workers`
   share (thoth-ng-j6d). On plexsrv, Codebook versions 1 to 4 (256 to 2,048 lists) trained in
   about 15 to 90 s each in the 10M and 20M soaks (thoth-ng-ds2.46 notes). Training samples are read around
@@ -249,6 +288,28 @@ applies. In addition:
   about 14, 48 and 58 ms (my arithmetic). Past the ceiling the Server answered 429 rather than
   queueing. The Server held 29 GB of data, about all of its 31 GB of RAM, and its own RSS was
   0.5 GB.
+- **M, API at a later commit on 16 vCPU (session 3 block C, 9.97M, data in RAM):** CPU per
+  search 14 / 26 / 40 ms for bm25 / vector / hybrid on 1 Shard, 18 / 35 / 53 ms on 4. Hybrid
+  saturated at 358 and 270 searches/s (1 and 4 Shards), vector at 464 and 402; bm25 on 1 Shard
+  still kept up at 800/s. Vector saturated with only 10 to 13 of the 16 cores busy (hybrid 13 to 14), so
+  `max_searching_cores` (12) may bind before the CPU (not tested). An A/B on that host put
+  `b2f3a62` 12-15% below `05b6c88` in 4-Shard CPU per search, from sharing work across a
+  search's Shards (thoth-ng-my6s, thoth-ng-w3bg); plexsrv's figures above predate both.
+- **M, Shards on one host cost search CPU (session 3):** 4 Shards cost 25-35% more CPU per
+  search than 1 (25 Segments to probe against 7), which lowered hybrid saturation from 358/s
+  to 270/s. They ingested 12% faster.
+- **M (capped), cores and hyperthreads (session 3 block F):** hybrid with `cpu.cores` N,
+  `max_searching_cores` 3N/4 and `CPUQuota` N × 100% on the 16 vCPU droplet saturated at
+  147 / 254 / 354 searches/s on 1 Shard for 4 / 8 / 16 CPUs (~90 / 185 / 266 on 4 Shards).
+  Throughput follows the cores, less than in proportion: CPU per search rose from 26 to 40 ms
+  (1 Shard) and 35 to 53 ms (4 Shards) as the cap rose. The likely reason is that the vCPUs
+  are hyperthreads, and under a low cap each busy thread had a physical core to itself (N:
+  the guest cannot see which vCPUs share a core). A real 4 or 8 vCPU host was not measured and
+  would likely do worse than these capped rows.
+- **M, where search CPU goes (session 3 block J, perf, hybrid at 200 users):** vector list
+  scans about 39%, text scoring and postings decode about 27%, the kernel read path 6-7% with
+  the data in the page cache, malloc/free 4-5%, block checksums 2%. Most of it is the engine's
+  own scoring loops, which fits the summary's "high, D" for per-core speed.
 - **M, more reader threads cut vector latency at the same CPU per search:** plexsrv 10M,
   2026-11-17 (thoth-ng-1n3k). Raising the readers from 3 to 8 cut vector p50 by 17-27% under
   ingest and 27% without it, at the same 55-58 ms CPU per search, with no measurable ingest
@@ -264,7 +325,9 @@ applies. In addition:
   o1qu.1/.4/.5 cut both). Throughput at fixed cores therefore falls as a Collection grows.
 - **M, recall costs CPU:** on everest, 10M Cohere vectors, warm cache (thoth-ng-1yy,
   2026-11-09): nprobe 64 / rerank 16 gave recall@10 0.959 at p99 11.7 ms, and 128 / 32 (the
-  default) gave 0.983 at 17.4 ms.
+  default) gave 0.983 at 17.4 ms. On the API set (mxbai vectors, 9.97M, 1 Shard, session 3
+  block D), nprobe 64 / 128 / 256 gave 0.936 / 0.961 / 0.977 for 21 / 27 / 42 ms of CPU per
+  vector search. Recall at a given nprobe depends on the vectors.
 
 ### Memory: engine budget
 
@@ -286,6 +349,11 @@ applies. In addition:
   ratio was 0.3-2%, since rerank candidates fall at random over tens of GB (thoth-ng-d9ev). A
   12 GiB block cache made vector p99 worse on plexsrv, through lock holds since fixed
   (thoth-ng-ybri, thoth-ng-oskj). Not re-measured since the fix.
+- **M, under a memory limit a smaller block cache helps (session 3 block E, thoth-ng-qdob):**
+  in the Kubernetes pod profile (8 CPUs, `MemoryMax` 8G, 2.25 GiB budget) at 9.97M documents,
+  the 192 MiB block cache missed 94% of lookups. Cut to 64 MiB, its bytes went to the page
+  cache: hybrid p99 at 150 users fell from 44 to 38 ms, and saturation rose from 152/s to
+  168/s. One run each. The pod config has shipped 64 MiB since.
 
 ### Memory: page cache, and the drive behind it
 
@@ -305,7 +373,20 @@ applies. In addition:
   the droplet, I/O was a tail term, and per-tick disk reads showed no monotone effect on
   latency (thoth-ng-o1qu notes). Data past RAM costs latency, but how much is I/O and how much
   is CPU has not been separated.
-- **N:** none of the API runs had data past RAM. The ~10M sweep held 29 GB on a 31 GB host.
+- **M (confounded), API search under a memory limit (session 3 block E):** hybrid on the 9.97M
+  4-Shard Collection, the page cache dropped before each profile, one host and commit:
+  - 16 GiB config, no limit (64 GB): kept up with 200 users at p50 / p99 13.6 / 31 ms.
+  - Kubernetes pod (8 CPUs, `MemoryMax` 8G): 150/s at 18.3 / 44 ms with 6.5 of its 8 cores
+    busy and 3-7% IO pressure, saturating at 152/s. CPU or its search cap of 6 bound it, not
+    memory.
+  - 4 GiB config (4 CPUs, `MemoryMax` 6G, 512 MiB of resident lists for ~0.9 GB of lists): at
+    most 45/s, p99 in seconds, with only 1.5 to 2.2 of its 4 cores busy, 38-45 MB/s read
+    from disk and 12-14% IO pressure. The same 4 CPUs with the data in the page cache held
+    90 to 100/s (block F, 16 GiB config).
+
+  The 4 GiB run is the first where search clearly waited on the disk with cores idle. It is
+  confounded: the configs, the CPU limits and the resident lists all differ between the
+  profiles.
 
 ### Network
 
@@ -314,7 +395,9 @@ applies. In addition:
   (`docs/api-layer-design.md`). At 730 searches/s with a few KB per answer that is a few MB/s.
   The RTT (0.6 ms on the LAN) adds to latency, not to throughput.
 - **M, the client side:** past a few hundred users the bench host's open-file limit and CPU
-  become the limit (section 11). A saturated client measures itself.
+  become the limit (section 11). A saturated client measures itself. In session 3, where each
+  user sends at most one search a second, a 4 vCPU client stayed at least 88% idle at 800
+  users.
 
 ## Ingest and search together
 
@@ -333,8 +416,15 @@ applies. In addition:
   cores on plexsrv left ingest within run-to-run noise (6,052-6,747 → 6,159-6,284 docs/s at 10M;
   7,811 → 7,736 at 20M), because derived work used 3-4 cores whatever was allowed
   (thoth-ng-1n3k, thoth-ng-o1qu).
-- **N:** the API's search ceilings were measured on a quiet Server. Under ingest, indexing takes
-  about 4 cores (above), so the ceilings would be lower, roughly in proportion. Not run.
+- **M, API, one load level (session 3 block H):** a 9.97M 4-Shard ingest with 100 hybrid users
+  from 60 s in, for 480 s, while the Collection grew from about 1M to 8M documents:
+  - Searches held 100/s with no 429, at p50 / p99 16.0 / 49.3 ms, against 8.0 / 16.1 ms on the
+    settled 10M Collection.
+  - Ingest ran at 15,071 docs/s against 16,377 alone (-8%). Everything was searchable 12.8 s
+    after the last acknowledgement, against 8.2 s.
+  - The Server used 9.6 cores during the searches, against 5.1 for the ingest alone.
+- **N:** the search ceiling under ingest. Indexing takes about 4 to 5 cores (above), so it
+  would be lower than the quiet Server's, roughly in proportion. Not run.
 
 ## The owner's three hypotheses
 
@@ -355,12 +445,15 @@ data outgrows it.
 
 - Threads, measured: search throughput and latency follow the cores and readers (the API
   ceilings at 10.4 cores; 3 → 8 readers -17..-27% vector p50; 8 searching cores +40%
-  searches/s at 20M). Sustained ingest does not use idle cores (droplet: 3-6 idle at the same
-  rate as plexsrv). Ingest follows per-core speed instead (everest half of plexsrv at the same
-  busy cores).
+  searches/s at 20M; 147 / 254 / 354 hybrid searches/s under a 4 / 8 / 16 CPU cap at 10M).
+  Sustained ingest does not use idle cores (droplet: 3-6 idle at the same rate as plexsrv;
+  `max_indexing_cores` 4 to 12 gave the same 4M ingest time). Ingest follows per-core speed
+  instead (everest half of plexsrv at the same busy cores, cross-host).
 - Memory, measured: the engine budget moves vector search 5-23% and text not at all. Ingest
   does not move with it either. RAM for the page cache cut search p50 by 30-50% at 20M when
-  the data fit (cross-host, confounded). For ingest the same comparison showed no change.
+  the data fit (cross-host, confounded). On one host, hybrid search under a 6 GiB limit fell to
+  45/s with cores idle, while an 8 GiB limit held 150/s (confounded by the configs). For ingest
+  no comparison showed a change.
 
 **3. "Ingestion performance is mostly dependent on underlying drive speed."** Does not hold on
 Linux with NVMe. It holds where fsync is slow.
@@ -379,10 +472,10 @@ Linux with NVMe. It holds where fsync is slow.
 
 | | Ingest-heavy | Search-heavy |
 |---|---|---|
-| CPU | Fast cores before many cores: sustained ingest follows one Pack build's latency. About 5 cores for indexing, plus what searches need. | Cores: throughput ≈ cores busy ÷ CPU per search (at ~10M: ~14 ms bm25, ~48 ms vector, ~58 ms hybrid at the ceiling), and CPU per search grows with the Collection. |
-| RAM | The default 1.5 GiB engine budget is enough. Leave the rest to the OS. | Enough for the data, or at least for what search reads: text index, IVF lists, and the Packs rerank reads at random. Raise `memory.ann_resident_bytes` until every list is resident (~84 B per entry). |
+| CPU | Fast cores before many cores: sustained ingest follows one Pack build's latency. About 5 cores for indexing, plus what searches need. | Cores: throughput ≈ cores busy ÷ CPU per search. At 10M on 16 vCPU (`b2f3a62`): ~14 / 26 / 40 ms for bm25 / vector / hybrid on 1 Shard, ~18 / 35 / 53 ms on 4. Use the 16-vCPU figures for smaller hosts too (`docs/performance.md`, "CPU scaling and sizing"). CPU per search grows with the Collection, and 1 Shard per host costs less than 4. |
+| RAM | The default 1.5 GiB engine budget is enough. Leave the rest to the OS. | Enough for the data, or at least for what search reads: text index, IVF lists, and the Packs rerank reads at random. Raise `memory.ann_resident_bytes` until every list is resident (~84 B per entry). Under a memory limit, keep the block cache small (64 MiB in the pod config). |
 | Drive | Local NVMe for low fdatasync latency. Size it for capacity: ~3 KB per document on the API set, ~6.5 KB on the soak's. | Local NVMe matters once the data outgrows RAM (random 4-64 KiB reads). |
-| Network | At burst rates the API carries ~3 KB per document. GbE is about the limit at ~36k docs/s (estimate). | Small requests and answers; LAN latency adds per request. |
+| Network | At burst rates the API carries ~3.1 KB per document. GbE likely capped plexsrv at ~36k docs/s; over a faster network the droplets reached 70k. | Small requests and answers; LAN latency adds per request. |
 
 ### Which knob moves which limit
 
@@ -391,46 +484,60 @@ Details and defaults: `docs/configuration.md`.
 | Knob | Moves | Evidence |
 |---|---|---|
 | `cpu.cores` (or `--cpus` in Docker) | Every CPU cap and the search admission cap derive from it | D: `config.rs`; M: `docs/docker.md` |
-| `cpu.max_indexing_cores` (50%) | Build parallelism. Binds on ~12-thread hosts; idle cores beyond do not raise ingest | M: thoth-ng-weod |
-| `cpu.max_searching_cores` (30%) | Searches run at once, and through 4× it `server.max_searches_in_flight`, the 429 point | M: section 11, `docs/docker.md` |
+| `cpu.max_indexing_cores` (50%) | Build parallelism. Binds on ~12-thread hosts; idle cores beyond do not raise ingest (4, 8 and 12 on 16 vCPU: the same time until searchable) | M: thoth-ng-weod, session 3 G |
+| `cpu.max_searching_cores` (30%) | Searches run at once, and through 4× it `server.max_searches_in_flight`, the 429 point. May cap vector search before the CPU does (N) | M: section 11, `docs/docker.md` |
 | `server.max_searches_in_flight` | Refuse (429) or queue past the cap: raising it makes searches wait for a core | D: section 11 |
 | `cpu.rerank_readers` (70%) | Per-search fan-out of vector probes, rerank and text shares: latency at the same CPU | M: thoth-ng-1n3k, o1qu M8C8 |
 | `cpu.background_nice` (0) | Trades ingest (-35%) for search throughput under a closed loop. No latency gain measured | M: thoth-ng-o1qu.3 |
 | `memory.index_build_workers` (3) | Concurrent builds, merges and training, so sustained ingest | M: thoth-ng-j6d |
 | `memory.ann_resident_bytes` (288 MiB) | IVF list reads per vector search | M: thoth-ng-d9ev, thoth-ng-1n3k |
-| `memory.block_cache_bytes` (192 MiB) | Little: hit ratio 0.3-2% at 10M. Do not raise it for search | M: thoth-ng-d9ev |
-| `vector.nprobe`, `vector.rerank_factor` | CPU per vector search against recall | M: thoth-ng-1yy |
+| `memory.block_cache_bytes` (192 MiB) | Little: hit ratio 0.3-6% at 10M. Do not raise it for search. Under a memory limit, lower it: 64 MiB raised the 8 GiB pod's hybrid saturation 10% | M: thoth-ng-d9ev, thoth-ng-qdob |
+| `vector.nprobe`, `vector.rerank_factor` | CPU per vector search against recall (128 → 256 at 10M: +1.6 points of recall for 50-55% more CPU) | M: thoth-ng-1yy, session 3 D |
 | `vector.rerank_cache_fraction` | Keeps large-`top_k` reranks from flushing the block cache | M: thoth-ng-8x1c |
 | `search.freshness_target`, `search.freshness_resume` | How long a burst runs at log speed before the throttle, and the lag held. Not the sustained rate | D: ADR-0007 |
 | `server.ingest_wait` (1 s) | How long a throttled write waits before 429 | D: `docs/api-layer-design.md` |
-| Shards per Collection | Ingest on one host is flat across 1 to 8 Shards on Linux (CPU-bound) | M: thoth-ng-5bq |
+| Shards per Collection | Engine-only ingest was flat across 1 to 8 Shards on Linux (CPU-bound). Through the API at 10M, 4 Shards ingested 12% faster than 1 and cost 25-35% more CPU per search | M: thoth-ng-5bq, session 3 B and C |
 
 ## Open questions
 
-1. **Is the API's burst ingest (~36k docs/s) network-bound?** Rerun section 10's 1M ingest
-   with the bench on a 10 GbE link, or on plexsrv pinned to separate cores. Log the Server's
-   CPU and NIC throughput during the closed loop.
-2. **Why does sustained ingest run at ~17.6k docs/s on the API set and 6-7k in the soak?** Run
-   the soak on the MS MARCO set with no gets or searches (`soak-no-reads.yaml` with `real`),
-   then with them. That separates document shape from concurrent reads.
+1. **Is the API's burst ingest (~36k docs/s) network-bound?** Probably, from another host:
+   the droplets ran 70k docs/s at 217 MB/s with cores idle (session 3 A). To settle it, rerun
+   section 10's 1M ingest on plexsrv with the bench on a 10 GbE link, or on plexsrv pinned to
+   separate cores, logging the Server's CPU and NIC throughput. What limits the droplets'
+   70k is also open.
+2. **Why does sustained ingest run at 14.5k to 17.6k docs/s on the API set and 6-7k in the
+   soak?** Not the host: session 3 saw the gap on the soaks' CPU model. Run the soak on the
+   MS MARCO set with no gets or searches (`soak-no-reads.yaml` with `real`), then with them.
+   That separates document shape from concurrent reads.
 3. **Ingest on slower storage.** Run a 10M default soak on a SATA SSD and on a network block
    volume, or add latency with `dm-delay`. Read docs/s, commit p99 and fdatasync time
    (`log_sync_seconds`) against the NVMe runs.
 4. **Page cache vs search, unconfounded.** Same host, same code, at 10M and 20M, with the
    Server's cgroup memory limited (`systemd-run -p MemoryMax=`, thoth-ng-j8vg's plan). Read
    search p50/p99, refaults and device reads. That replaces the droplet-vs-plexsrv comparison.
-5. **API search past RAM.** Repeat the section 11 sweep at a size whose data exceeds RAM, or
-   under a memory limit, and compare the ceilings with the ~10M ones.
-6. **API search under ingest.** Run `search-load` while an open-loop ingest runs at a fixed
-   rate, and compare the ceilings with the quiet Server's.
-7. **Do the search ceilings scale with cores?** Run the sweep with `--cpus 4`, `8` and `12`
-   (and `server.max_searches_in_flight` raised so admission is not what binds). Then CPU per
-   search and the ceiling's linearity are direct measurements.
+   Session 3's profiles (block E) limited memory but changed the config and CPUs with it; vary
+   `MemoryMax` alone, on one config and CPU count.
+5. **API search past RAM.** Partly answered by session 3 E: 8 GiB held 150 hybrid/s at 10M, 6
+   GiB with the 4 GiB config fell to 45/s. Still open: the ceilings at a size whose data
+   exceeds a host's whole RAM.
+6. **API search under ingest.** Session 3 H ran one level: 100 hybrid users kept their rate at
+   twice the latency, and ingest lost 8%. Still open: the ceiling under ingest, from a sweep
+   while an open-loop ingest runs at a fixed rate.
+7. **Do the search ceilings scale with cores?** Answered on a capped host (session 3 F):
+   yes, less than in proportion, probably from hyperthreads. Still open: real 4 and 8 vCPU
+   hosts, to check the capped rows against them.
 8. **Filtered search.** The API sweep has no filtered mode. Measure selective (under 4,096
    matches) and broad filters, cold and warm.
 9. **Ingest on many cores.** On a 32+ core host, does sustained ingest stay at the plexsrv rate
-   (build latency) as thoth-ng-weod predicts?
+   (build latency) as thoth-ng-weod predicts? On 16 vCPU, more indexing cores did not help
+   (session 3 G).
 10. **Budgets below the default.** A 1 GiB and a 512 MiB budget with 3 build shares, if they
     fit, to separate the shares' effect from the budget's.
 11. **Indexing with Packs out of the page cache.** A memory-limited host whose RAM is smaller
     than a few minutes of ingest. Read build time per Pack and device reads.
+12. **Does `max_searching_cores` cap vector search before the CPU?** Vector saturated with 10
+    to 13 of 16 cores busy (session 3 C). Rerun the 800-user vector level with
+    `max_searching_cores` 12 and 16.
+13. **Why does the indexing lag overshoot the target early in an ingest?** 2 to 2.4 minutes
+    against 30 s in every 10M ingest, while the throttle was refusing writes and nothing new
+    became searchable for minutes (thoth-ng-9nac).
