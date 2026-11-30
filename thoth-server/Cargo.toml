@@ -26,6 +26,10 @@ uuid.workspace = true
 ciborium.workspace = true
 blake3.workspace = true
 half.workspace = true
+openraft.workspace = true
+openraft-rt.workspace = true
+openraft-rt-tokio.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
