@@ -95,6 +95,7 @@ fn body() -> impl Strategy<Value = RecordBody> {
                 })
             }
         ),
+        any::<u64>().prop_map(|primary_term| RecordBody::PrimaryTermMarker { primary_term }),
     ]
 }
 
