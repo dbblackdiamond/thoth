@@ -367,7 +367,7 @@ The first step is a milestone and is not released: operators get Moves when they
 
 The engine's method, extended to several Nodes:
 
-- **Simulation in one process.** Several Nodes over `FaultFs`, a `ManualClock` and the in-memory transport, driven from a seed: partitions, delays, drops, crashes at any write or message. A reference model checks that no acknowledged write is lost, that no two Primary Replicas act in one Primary term, that a get is exact, and that the Catalog is the same on every Node at the same version. The first clustering task shows that a run replays identically from its seed (ADR-0016).
+- **Simulation in one process.** Several Nodes over `FaultFs`, tokio's paused clock and the in-memory transport, driven from a seed: partitions, delays, drops, crashes at any write or message. A reference model checks that no acknowledged write is lost, that no two Primary Replicas act in one Primary term, that a get is exact, and that the Catalog is the same on every Node at the same version. A run of the Catalog's Raft group replays identically from its seed (`thoth-server/tests/raft_replay.rs`, ADR-0016): openraft's clock is its runtime's, so the simulation steps tokio's paused clock rather than a `ManualClock`, and its runtime wakes tasks in a fixed order.
 - **Crash at every step** of a Move and of a change of Primary Replica, as `catalog_crash.rs` does for the Catalog.
 - **Several processes on one machine**, through the real transport, for the HTTP/2 path and for two adjacent releases running together.
 - **Benchmarks**: the cost of the search rounds against one process; ingest with 1, 2 and 3 Replicas; the time a Shard refuses writes during a hand-over; the time to recover from a lost Primary Replica.
@@ -384,7 +384,6 @@ To research or measure:
 - **The cost of the search rounds**, against the bar of section 2, and whether the rerank can ride with the clauses when a Node holds few Shards.
 - **The lease.** Its length against the detection timeout and the stall targets, and the drift bound to require of the Nodes' clocks.
 - **Heartbeats and timeouts**: the values, and what a slow disk or a long compaction does to them.
-- **The determinism of a simulation over `openraft`** (`thoth-ng-yyyx.2`).
 
 ## 16. Vocabulary
 
