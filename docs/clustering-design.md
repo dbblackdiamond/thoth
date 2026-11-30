@@ -215,13 +215,13 @@ A Move is: add a Replica, bring it up to date, hand over, remove the old one. It
 
 1. **Start.** An operator names a Shard and a destination Node, which must not be draining. A Catalog change adds the destination to the Shard's Placement, **catching up**: it receives the log and is not in the In-sync set, so nothing waits on it.
 2. **Bootstrap.** The source takes a durable Pin on its current manifest (the first producer of `RetentionPin`, which GC must then honour). The destination copies the pinned Packs and derived files, checking each file's hash, and receives the Shard's `pk`, `ops` and `vis` keyspaces from one snapshot taken with the Pin, and the frames of the Canonical log that bring its log up to them (section 8.1).
-3. **Catch up.** The source ships the Canonical log from the end of the bootstrap's frames on, and the destination appends the frames as they are, with the Seqs they carry. The destination runs its own derived workers.
+3. **Catch up.** The source ships the Canonical log from the end of the bootstrap's frames on, and the destination appends the frames as they are, with the Seqs they carry. While the pin is held the source compacts nothing past the pinned manifest's last Packed Seq, so the log there, the bootstrap's own frames included, stays whole Batches (INVARIANTS CL9, CL10). The destination runs its own derived workers.
 4. **Hand over.** When the new Replica is within a small distance of the source's log end and can serve every active definition (section 7.2), the source stops accepting appends and answering gets for this Shard and ships the rest. One Catalog change then puts the destination in the In-sync set and makes it the Primary Replica under the next Primary term. Writes and gets for this Shard wait at the Coordinator for the length of this step (section 6.1): the time to ship a tail and commit one Catalog change. If the change is not made, the source resumes.
 5. **Retire.** A Catalog change removes the source from the Shard's Placement. Its reconcile then removes the Replica's files and keyspaces, through the path a dropped Shard takes today.
 
 A failure at any step before the hand-over's Catalog change leaves the source serving. Moving a Secondary Replica is the same without the change of Primary Replica: the new Replica enters the In-sync set and the old one leaves the Placement. A catching-up Replica that dies is removed by a Catalog change and its partial files by its Node's reconcile. A crash of either Node is resumed by reconcile, from the Catalog's record of the step.
 
-Open in this section (section 15): what makes the frames of a compacted log shippable, and a Shard moved back to a Node it left.
+Open in this section (section 15): a Shard moved back to a Node it left.
 
 ### 8.1 Lining the keyspace copy up with the Manifest
 
@@ -371,7 +371,7 @@ Nothing is open for the owner: section 2 holds every decision, and the owner con
 To research or measure:
 
 - **The keyspace copy at 10M documents.** The rule is settled (section 8.1); its cost is measured on one laptop at 1M documents only (`thoth-ng-yyyx.3`). It is to be measured on the droplet setup at 10M MS MARCO.
-- **Shipping a compacted log.** Compaction drops superseded Puts, so Seqs skip in a Pack. A Replica far behind is bootstrapped from files and never from frames; the exact boundary, and what the pin must hold, need the compaction rules (INVARIANTS CC2) read closely. That includes the bootstrap's own frames past the pinned Manifest's last Pack (section 8.1): a compaction may rewrite the Packs sealed after the Pin before they are read.
+- **Shipping a compacted log**, settled (`thoth-ng-yyyx.32`). Compaction drops records and keeps each Pack's Seq range, so Seqs skip in a compacted Pack and its frames are never shipped: the reader refuses any Seq the log no longer holds. A retention pin records its manifest's last Packed Seq, and while it is held compaction takes no input past that Seq, so the log past it stays sealed Batches, whole, and a Replica copied from the pinned manifest follows it as frames from the next Seq. A Replica that needs a Seq at or below that is bootstrapped from files. The price is that the Packs sealed during a Move wait for compaction. That covers the bootstrap's own frames past the pinned Manifest's last Pack (section 8.1). INVARIANTS CL9 and CL10.
 - **A Shard moved back to a Node it left.** The retire removes a Replica's keyspaces through the drop path (`remove_shard_keyspaces`), which marks the Shard's identity dropped on that Node for good, so a later Move back there is refused (`LogError::Dropped`). The retire needs a mark that an import lifts, or none.
 - **The cost of the search rounds**, against the bar of section 2, and whether the rerank can ride with the clauses when a Node holds few Shards.
 - **The lease.** Its length against the detection timeout and the stall targets, and the drift bound to require of the Nodes' clocks.

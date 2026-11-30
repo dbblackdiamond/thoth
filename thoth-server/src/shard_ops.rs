@@ -397,8 +397,10 @@ pub(crate) fn append_error(e: AppendError) -> ApiError {
         AppendError::NotPrimaryReplica | AppendError::StalePrimaryTerm { .. } => {
             ApiError::ShardUnavailable
         }
-        // The coordinator builds Puts and DeleteByIds only.
-        AppendError::NotAMutation | AppendError::EngineRecord => ApiError::Internal(e.to_string()),
+        // The coordinator builds Puts and DeleteByIds only, and ships no log.
+        AppendError::NotAMutation | AppendError::EngineRecord | AppendError::ShipRefused { .. } => {
+            ApiError::Internal(e.to_string())
+        }
     }
 }
 

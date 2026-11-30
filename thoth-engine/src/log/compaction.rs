@@ -428,6 +428,7 @@ impl Compactor {
         self.shared.sync_visibility()?;
         let horizon = self.shared.compaction_horizon();
         let pin = self.pin();
+        let horizon = horizon.min(pin.manifest().retained_seq());
         let Some(inputs) = self.select(&mut state, pin.manifest(), horizon)? else {
             return Ok(CompactionOutcome::Idle);
         };
@@ -451,6 +452,8 @@ impl Compactor {
         let horizon = self.shared.compaction_horizon();
         let pin = self.pin();
         let m = pin.manifest();
+        // Read from the manifest the run pins, so a pin taken after the horizon still binds.
+        let horizon = horizon.min(m.retained_seq());
         let refuse = |why: String| Err(LogError::CompactionRefused(why));
         let Some(start) = pack_ids
             .first()
@@ -471,7 +474,8 @@ impl Compactor {
         if last > horizon {
             return refuse(format!(
                 "inputs reach Seq {last}, past the compaction horizon {horizon} \
-                 (pk_directory_seq and the visibility directory's durable Seq)"
+                 (pk_directory_seq, the visibility directory's durable Seq and the retention \
+                 pins' Seqs)"
             ));
         }
         self.run(&mut state, &pin, horizon, inputs)

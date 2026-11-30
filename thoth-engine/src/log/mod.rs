@@ -136,6 +136,11 @@ pub enum LogError {
     /// opened again, so its leftover files are not served next to empty directories.
     #[error("Shard {0:?} was dropped from this engine")]
     Dropped(ShardIdentity),
+    /// [`Shard::ship_log`] cannot ship whole Batches from `seq`: it is not a Batch's first Seq,
+    /// or compaction dropped records past it (CL9). A Replica that needs them is bootstrapped
+    /// from files.
+    #[error("the log cannot be shipped from Seq {seq}: {reason}")]
+    NotShippable { seq: u64, reason: String },
 }
 
 /// Why a Batch was not acknowledged.
@@ -184,6 +189,11 @@ pub enum AppendError {
     /// under the current Primary term with the same Op id.
     #[error("Primary term {primary_term} is below this Replica's {current}")]
     StalePrimaryTerm { primary_term: u64, current: u64 },
+    /// Only from [`Shard::append_shipped`]: the records are not whole Batches from this
+    /// Replica's next Seq, `next_seq`, or this Replica is not a Secondary Replica (CL10).
+    /// Nothing was appended: ship again from `next_seq`.
+    #[error("shipped records refused at Seq {next_seq}: {reason}")]
+    ShipRefused { next_seq: u64, reason: String },
 }
 
 pub(crate) struct Paths {
@@ -556,6 +566,8 @@ struct Prepared {
     /// A vector the registered definitions refuse (SC7). Decided after the Op id is admitted,
     /// so a retry of a Batch committed before a registration still gets its Ack.
     refused: Option<AppendError>,
+    /// A shipped Batch's BatchStart Seq and commit time, which the writer keeps (CL10).
+    shipped: Option<(u64, u64)>,
 }
 
 /// Leads the Op ids of the Batches the engine appends itself (Delete jobs); client Batches
@@ -664,7 +676,64 @@ fn prepare(
         pk_writes,
         job_writes,
         refused,
+        shipped: None,
     })
+}
+
+/// Checks that `records` are whole Batches from Seq `next_seq` on, and encodes each as `prepare`
+/// does, carrying its Seq and commit time. The payload hash must be the BatchStart's: the
+/// mutations then encode to the frames shipped, so the writer writes those bytes (CL10).
+fn prepare_shipped(records: Vec<LogRecord>, next_seq: u64) -> Result<Vec<Prepared>, AppendError> {
+    let refuse = |reason: String| AppendError::ShipRefused { next_seq, reason };
+    let (mut batches, mut seq) = (Vec::new(), next_seq);
+    let mut records = records.into_iter();
+    while let Some(first) = records.next() {
+        let RecordBody::BatchStart(start) = first.body else {
+            return Err(refuse(format!("Seq {} is not a BatchStart", first.seq)));
+        };
+        if first.seq != seq {
+            return Err(refuse(format!(
+                "a Batch at Seq {} where {seq} is next",
+                first.seq
+            )));
+        }
+        let mut mutations = Vec::new();
+        let commit = loop {
+            let next = seq + 1 + mutations.len() as u64;
+            let Some(r) = records.next() else {
+                return Err(refuse(format!("the Batch at Seq {seq} has no BatchCommit")));
+            };
+            if r.seq != next {
+                return Err(refuse(format!("Seq {} where {next} is next", r.seq)));
+            }
+            match r.body {
+                RecordBody::BatchCommit(c) => break c,
+                RecordBody::BatchStart(_) => {
+                    return Err(refuse(format!("Seq {next} nests a Batch")))
+                }
+                body => mutations.push(body),
+            }
+        };
+        let n = mutations.len();
+        if commit.op_id != start.op_id
+            || commit.actual_count as usize != n
+            || start.expected_count as usize != n
+        {
+            return Err(refuse(format!("the Batch at Seq {seq} is not whole")));
+        }
+        // Delete job records only under the engine's Op ids, as on the Primary Replica.
+        let mut p =
+            prepare(start.op_id, mutations, false, &[]).map_err(|e| refuse(e.to_string()))?;
+        if p.payload_hash != start.payload_hash {
+            return Err(refuse(format!(
+                "the Batch at Seq {seq} fails its payload hash"
+            )));
+        }
+        p.shipped = Some((seq, commit.committed_at_ms));
+        seq += n as u64 + 2;
+        batches.push(p);
+    }
+    Ok(batches)
 }
 
 /// One open Shard's Canonical log. Dropping it stops the writer after the queued Batches.
@@ -1349,6 +1418,80 @@ impl Shard {
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
         self.shared.replay(from_seq, u64::MAX, |_| false, visit)
     }
+
+    /// The committed records from `from_seq`, a Batch's first Seq, on, as whole Batches for a
+    /// Secondary Replica to append ([`Self::append_shipped`]): through the committed Seq, or
+    /// through the first Batch at whose end the Puts' record bytes reach `max_bytes`. Empty
+    /// past the committed Seq. [`LogError::NotShippable`] if `from_seq` starts no Batch or a
+    /// Seq from it on is gone, dropped by compaction: a retention pin keeps every Seq past its
+    /// own (CL9), so a Replica copied from the pinned manifest always finds them.
+    ///
+    /// shortcut: each call reads the Pack holding `from_seq` from its start; seek through its
+    /// `.dir` once a Move's catch-up shows that re-read in its cost.
+    pub fn ship_log(&self, from_seq: u64, max_bytes: u64) -> Result<Vec<LogRecord>, LogError> {
+        let end = self.committed_seq();
+        let (mut records, mut bytes, mut full) = (Vec::<LogRecord>::new(), 0, false);
+        let mut refused = None;
+        self.shared.replay_while(
+            from_seq,
+            u64::MAX,
+            |_| false,
+            |r| {
+                let next = records.last().map_or(from_seq, |l| l.seq + 1);
+                if r.seq != next {
+                    refused = Some(format!("no record at Seq {next}"));
+                    return false;
+                }
+                if r.seq == from_seq && !matches!(r.body, RecordBody::BatchStart(_)) {
+                    refused = Some("it starts no Batch".into());
+                    return false;
+                }
+                if let RecordBody::Put(p) = &r.body {
+                    bytes += p.record_bytes() as u64;
+                }
+                full = matches!(r.body, RecordBody::BatchCommit(_)) && bytes >= max_bytes;
+                records.push(r.clone());
+                !full
+            },
+        )?;
+        // A compacted tail leaves no later record to show its gap.
+        let last = records.last().map_or(from_seq.saturating_sub(1), |r| r.seq);
+        if refused.is_none() && !full && last < end {
+            refused = Some(format!("no record at Seq {}", last + 1));
+        }
+        match refused {
+            Some(reason) => Err(LogError::NotShippable {
+                seq: from_seq,
+                reason,
+            }),
+            None => Ok(records),
+        }
+    }
+
+    /// Appends whole Batches its Primary Replica shipped ([`Self::ship_log`]) to this Secondary
+    /// Replica's log, as they are: each record at the Seq it carries, the first at
+    /// [`Self::committed_seq`] + 1, as one group under one sync, without Op id admission, the
+    /// Ingest throttle or the ingest budgets. The Operation and PK directories take each Batch
+    /// as the writer takes its own, its Op id with the commit time its BatchCommit carries, so
+    /// lookups and their expiry answer as on the Primary Replica (CL10). Resolves once durable,
+    /// with the committed Seq. [`AppendError::ShipRefused`] appends nothing.
+    pub async fn append_shipped(&self, records: Vec<LogRecord>) -> Result<u64, AppendError> {
+        let next_seq = self.committed_seq() + 1;
+        // The only writer of a Secondary Replica's log (CL7); a Primary Replica writes its own.
+        if self.shared.replica().role != ReplicaRole::SecondaryReplica {
+            let reason = "this Replica is not a Secondary Replica".into();
+            return Err(AppendError::ShipRefused { next_seq, reason });
+        }
+        let batches = prepare_shipped(records, next_seq)?;
+        if batches.is_empty() {
+            return Ok(next_seq - 1);
+        }
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        tx.send(writer::Message::Ship { batches, reply })
+            .map_err(|_| writer_gone())?;
+        rx.await.unwrap_or_else(|_| Err(writer_gone()))
+    }
 }
 
 /// Admits `prepared` against the Operation directory and hands it to the writer.
@@ -1416,7 +1559,7 @@ async fn submit(
                 prepared,
                 _permits: permits,
             };
-            if tx.send(writer::Message::Batch(request)).is_err() {
+            if tx.send(writer::Message::Batch(Box::new(request))).is_err() {
                 shared.ops.resolve(&op_id, &Err(writer_gone()));
             }
             (rx, false)

@@ -426,9 +426,11 @@ fn a_retention_pin_keeps_its_manifest_and_packs_through_gc_and_a_reopen_until_re
     let d = dir();
     let s = replaced(&d, Arc::new(RealFs));
     let taken = s.publish(take("move-1")).unwrap();
+    // Manifest 1's Packs end at Seq 20: compaction keeps the log past it whole (CL9).
     let pin = RetentionPin {
         holder: "move-1".into(),
         manifest_id: 1,
+        seq: 20,
     };
     assert_eq!(taken.retention_pins, vec![pin.clone()]);
     // One pin per holder, and only a held pin is released: neither publishes.
