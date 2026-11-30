@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thoth_engine::fs::{Fs, FsError};
+use thoth_engine::log::ShardIdentity;
 use thoth_engine::search::{AnalyzerConfig, IndexDefinition};
 use uuid::Uuid;
 
@@ -184,6 +185,15 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
 }
 
 impl Collection {
+    /// The identity of the Shard at `at` in `shards`.
+    pub fn identity(&self, at: usize) -> ShardIdentity {
+        ShardIdentity {
+            tenant_id: self.tenant_id,
+            collection_id: self.id.as_u128(),
+            shard_id: self.shards[at].shard_id,
+        }
+    }
+
     /// Every declared Index definition, once the field dictionary gave the declared fields
     /// `ids`, in the order of `fields`.
     pub fn definitions(&self, ids: &[u16]) -> Vec<IndexDefinition> {

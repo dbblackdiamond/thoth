@@ -29,6 +29,8 @@ half.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Paused time, so the in-memory transport's delays replay from its seed.
+tokio = { workspace = true, features = ["test-util"] }
 # To check that a drop left none of its keyspaces in the Engine's Database.
 fjall.workspace = true
 tower.workspace = true

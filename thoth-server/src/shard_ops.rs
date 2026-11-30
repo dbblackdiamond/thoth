@@ -1,13 +1,14 @@
 //! Shard ops: one function per Shard-local operation. Each takes a hosted Shard and plain
 //! data and returns plain data, so the coordinator never touches a `Shard`. Here a shard op is
-//! a function call; in a cluster it becomes an RPC to the node that holds the Shard.
+//! a function call; to a Shard on another Node it is a message (`shard_service`).
 use crate::coordinator::ApiError;
 use crate::host::ShardHost;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::config::EngineConfig;
-use thoth_engine::log::{AppendError, Appended, LogError, Revision, SearchView};
+use thoth_engine::log::{AppendError, Appended, Engine, LogError, Revision, SearchView};
 use thoth_engine::manifest::{DeleteJobState, DeleteJobStatus};
 use thoth_engine::search::{
     self, ClauseLists, Filter, Query, Rescore, SearchError, TextBound, TextQuery, VectorQuery,
@@ -34,7 +35,7 @@ pub fn get(shard: &ShardHost, pk: &[u8]) -> Result<Option<Revision>, ApiError> {
 }
 
 /// A search's clauses, the vector clause by its field id with its probe width, if set.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clauses {
     pub text: Option<TextQuery>,
     pub vector: Option<(u16, Vec<f32>, Option<u32>)>,
@@ -115,6 +116,28 @@ pub fn search_clauses_pooled(
             Ok((view, l.map_err(search_error)?))
         })
         .collect()
+}
+
+/// The clauses of every Shard of `shards`, as one search: with `rerank`, each Shard's
+/// [`search_clauses`] reranked; without, [`search_clauses_pooled`] under the text bound the
+/// Shards share. Under one turn (`Engine::search_each`). Each Shard's outcome, in their order.
+/// Blocking.
+pub fn search_shards(
+    engine: &Engine,
+    shards: &[Arc<ShardHost>],
+    clauses: &Clauses,
+    rerank: bool,
+) -> Vec<Result<(SearchView, ClauseLists), ApiError>> {
+    // The text lists merge by score, cut at the window: the Shards prune together.
+    let bound = (shards.len() > 1 && clauses.text.is_some()).then(TextBound::new);
+    if !rerank {
+        // The Shards' clause work from one pool, under the one turn this takes.
+        let pooled = |_: &()| search_clauses_pooled(shards, clauses, bound.as_ref());
+        return engine.search_each(vec![()], pooled).pop().expect("one");
+    }
+    engine.search_each(shards.iter().collect(), |shard| {
+        search_clauses(shard, clauses.clone(), true, bound.as_ref())
+    })
 }
 
 /// The vector clause's rerank of `keys`, this Shard's part of the search's best approximate
@@ -297,6 +320,7 @@ pub fn delete_job_state(
 }
 
 /// One Delete job as a Shard's manifest knows it, with a pending job's encoded filter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShardJob {
     pub job_id: u64,
     pub status: DeleteJobStatus,
@@ -354,7 +378,7 @@ pub fn index_states(shard: &ShardHost) -> Vec<(u64, thoth_engine::schema::IndexS
         .collect()
 }
 
-fn append_error(e: AppendError) -> ApiError {
+pub(crate) fn append_error(e: AppendError) -> ApiError {
     match e {
         AppendError::Refused(_)
         | AppendError::InvalidVector { .. }

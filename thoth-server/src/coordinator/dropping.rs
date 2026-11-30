@@ -37,10 +37,10 @@ impl Coordinator {
         let (this, dropping) = dropping
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))??;
-        let info = this.info(&dropping);
+        let info = this.info(&dropping).await;
         // Long on a large Collection: the call does not wait for it.
         tokio::task::spawn_blocking(move || span.in_scope(|| this.reconcile(&dropping)));
-        Ok(info)
+        info
     }
 
     fn mark_dropping(&self, tenant: &str, name: &str) -> Result<Collection, ApiError> {

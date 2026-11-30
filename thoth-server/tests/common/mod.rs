@@ -57,6 +57,10 @@ pub fn config(dir: &Path) -> Config {
     config.server.max_shards_per_collection = 4;
     // The search suite's `*_by_key` binaries run it again with the rounds by DocKey.
     config.server.search_rounds_by_key = env!("CARGO_CRATE_NAME").ends_with("_by_key");
+    // `THOTH_TEST_SHARD_TRANSPORT=1 cargo test -p thoth-server --tests` runs the whole suite
+    // again with every shard op a message through the in-memory transport.
+    config.server.shard_ops_through_transport =
+        std::env::var_os("THOTH_TEST_SHARD_TRANSPORT").is_some();
     config.validate().unwrap();
     config
 }

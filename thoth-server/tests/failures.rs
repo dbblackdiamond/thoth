@@ -1,5 +1,5 @@
 //! Failure paths through the API router: a filesystem that fails one operation under a batch,
-//! a read and a drop, and the refusals at the engine's limits.
+//! a read and a drop, the refusals at the engine's limits, and a Node out of reach.
 mod common;
 use axum::http::StatusCode;
 use common::*;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, OpKind};
 use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_VECTOR_FIELDS_PER_RECORD};
-use thoth_server::coordinator::{Coordinator, Stop};
+use thoth_server::coordinator::{Coordinator, Stop, IN_MEMORY_NODES};
 use thoth_server::http;
 
 /// A Coordinator over `fs` and its API router.
@@ -63,6 +63,56 @@ fn a_batch_part_whose_shard_fails_reports_each_shards_outcome_and_the_server_sto
         assert_eq!(open(3 - failed_shard), Some(1.0), "the other Shard serves");
         let (status, _) = call(&router, "GET", &document("doc-0"), "").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    });
+}
+
+#[test]
+fn a_node_out_of_reach_is_answered_503_as_an_unavailable_shard_and_the_server_serves_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.server.shard_ops_through_transport = true;
+    let coordinator = Arc::new(Coordinator::open(unsynced_fs(), &config).unwrap());
+    let router = http::router(Arc::clone(&coordinator));
+    let network = Arc::clone(coordinator.in_memory_network().unwrap());
+    let collection = format!("{COLLECTIONS}/articles");
+    runtime().block_on(async {
+        let (status, _) = call(&router, "POST", COLLECTIONS, &articles(2).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        ok(&router, "PUT", &document("doc-1"), &article(1)).await;
+        let [coordinator_node, shards_node] = IN_MEMORY_NODES;
+        network.partition(coordinator_node, shards_node);
+        let batch = json!({ "documents": [batch_article(2), batch_article(3)] });
+        let search = json!({ "text": { "query": "search" }, "top_k": 10 });
+        let filter = json!({ "filter": { "all": true } });
+        for (method, path, body) in [
+            ("PUT", document("doc-1"), article(1)),
+            ("GET", document("doc-1"), Value::Null),
+            ("DELETE", document("doc-1"), Value::Null),
+            ("POST", format!("{collection}/documents"), batch),
+            ("POST", format!("{collection}/search"), search),
+            ("GET", collection.clone(), Value::Null),
+            ("POST", format!("{collection}/delete-jobs"), filter),
+            ("GET", format!("{collection}/delete-jobs"), Value::Null),
+        ] {
+            let body = if body.is_null() {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            let (status, headers, answer) = send(&router, method, &path, &[], &body).await;
+            let what = format!("{method} {path}: {answer}");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            assert_eq!(answer["error"]["code"], "shard_unavailable", "{what}");
+            // As an unavailable Shard today: no Retry-After.
+            assert!(headers.get("retry-after").is_none(), "{what}");
+        }
+        // Out of reach is not failed: the Server keeps serving, and once the partition heals
+        // the calls succeed.
+        assert_eq!(coordinator.stopping(), None);
+        assert!(coordinator.not_open().is_empty());
+        network.heal();
+        let got = ok(&router, "GET", &document("doc-1"), &Value::Null).await;
+        assert_eq!(got["fields"]["year"], 2001);
     });
 }
 
