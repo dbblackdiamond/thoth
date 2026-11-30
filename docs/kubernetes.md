@@ -44,8 +44,8 @@ replica and its own PersistentVolumeClaim (`data-thoth-0`), not a Deployment:
 
 ## Deploy
 
-You need a cluster with **linux/amd64 nodes**: the published images are amd64. (The tag
-`635b173` on Docker Hub is arm64 only; see `docs/docker.md` to build for amd64.)
+The image runs on **linux/amd64 and linux/arm64 nodes** from `3b1af0c` (v0.0.1) on. (Of the
+older tags, `1dd45be` is amd64 only and `635b173` arm64 only; see `docs/docker.md`.)
 
 1. **Make the keys** (once). A key is any string on a line; the document key file may be empty.
 
@@ -56,8 +56,8 @@ You need a cluster with **linux/amd64 nodes**: the published images are amd64. (
      : > deploy/kubernetes/base/keys/document.keys )
    ```
 
-2. **Pick the image tag** in `base/kustomization.yaml` (`images:`, `newTag`): a published amd64
-   tag, the main commit it was built from. The default is `1dd45be`.
+2. **Pick the image tag** in `base/kustomization.yaml` (`images:`, `newTag`): a published
+   tag, the main commit it was built from. The default is `3b1af0c`, v0.0.1.
 
 3. **Apply**, naming the cluster explicitly:
 
