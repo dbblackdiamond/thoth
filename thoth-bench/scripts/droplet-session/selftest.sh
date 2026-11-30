@@ -80,6 +80,5 @@ grep -q "^    cores: 8 " "$E/c16-cores8.yaml" && grep -q "max_searching_cores: 6
 grep -q "max_searching_cores: 3 " "$E/c16-cores4.yaml" || fail cores4
 grep -q "max_indexing_cores: 12 " "$E/c16-idx12.yaml" || fail idx12
 grep -A2 '^engine:$' "$E/k8s-s6.yaml" | grep -q '^    max_searching_cores: 6$' || fail k8s-s6
-grep -A1 '^  memory:$' "$E/k8s-s6-bc64.yaml" | grep -q '^    block_cache_bytes: 64Mi$' || fail bc64
 grep -q "data_dir: $T/p/var/lib/thoth/data" "$E/4g.yaml" && grep -q 'api_bind: 127.0.0.1:8080' "$E/4g.yaml" || fail "paths"
 echo "selftest ok"

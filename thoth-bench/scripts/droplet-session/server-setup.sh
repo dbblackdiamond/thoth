@@ -61,10 +61,8 @@ for n in 4 8; do
   variant "c16-cores$n" c16 "s/^    cores: 0 /    cores: $n /" "s/max_searching_cores: 12 /max_searching_cores: $((n * 3 / 4)) /"
 done
 variant c16-cores16 c16 "s/^    cores: 0 /    cores: 16 /"   # c16's 12 searching cores are 3/4 of 16 already
-# The Kubernetes base with max_searching_cores 6 for its 8 CPUs, as session 2 ran it (thoth-ng-exxg.3);
-# then the same with the block cache cut to 64Mi (thoth-ng-qdob).
+# The Kubernetes base with max_searching_cores 6 for its 8 CPUs, as session 2 ran it (thoth-ng-exxg.3).
 variant k8s-s6 k8s 's/^engine:$/engine:\n  cpu:\n    max_searching_cores: 6/'
-variant k8s-s6-bc64 k8s-s6 's/^  memory:$/  memory:\n    block_cache_bytes: 64Mi/'
 chmod 0644 "$ETC"/*.yaml
 
 # The unit; restart.sh's drop-in sets ExecStart, limits and env per run.

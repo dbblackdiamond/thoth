@@ -205,7 +205,7 @@ so each started cold.
 | Profile | Limits | Engine | 50 users | 100 users | 150 users | 200 users |
 |---|---|---|---|---|---|---|
 | 16 GiB host | none (16 vCPU, 64 GB) | `config/thoth-server-16g.yaml` | 50/s, 8.9 / 16 ms | 100/s, 7.9 / 16 ms | 150/s, 9.7 / 20 ms | 200/s, 13.6 / 31 ms |
-| Kubernetes pod | 8 CPUs, 8 GiB | `deploy/kubernetes/base/thoth-server.yaml` (2.25 GiB budget, 192 MiB block cache), `max_searching_cores` 6 | 50/s, 12.7 / 26 ms | 100/s, 11.5 / 30 ms | 150/s, 18.3 / 44 ms | 152/s\*, 103 ms / 6.1 s |
+| Kubernetes pod | 8 CPUs, 8 GiB | `deploy/kubernetes/base/thoth-server.yaml` as of `b2f3a62` (2.25 GiB budget, 192 MiB block cache), `max_searching_cores` 6 | 50/s, 12.7 / 26 ms | 100/s, 11.5 / 30 ms | 150/s, 18.3 / 44 ms | 152/s\*, 103 ms / 6.1 s |
 | Kubernetes pod, 64 MiB block cache | 8 CPUs, 8 GiB | as above, `block_cache_bytes` 64Mi | 50/s, 12.6 / 25 ms | 100/s, 11.1 / 27 ms | 150/s, 16.0 / 38 ms | 168/s\*, 88 ms / 4.2 s |
 | 4 GiB host | 4 CPUs, 6 GiB | `config/thoth-server-4g.yaml` (4 GiB budget, 512 MiB of resident IVF lists) | 30/s\*, 79 ms / 9.1 s | 37/s\*, 104 ms / 16 s | 43/s\*, 106 ms / 24 s | 45/s\*, 105 ms / 28 s |
 
@@ -219,9 +219,10 @@ For the pod, the shipped config takes `max_searching_cores` from its 8 CPUs. The
 to 6, as the previous session did.
 
 - **The 8 GiB pod holds 150 hybrid searches/s at 10M** with p99 under 45 ms.
-- **The pod's block cache does little at this size.** It missed 94% of reads at the shipped
-  192 MiB. Cutting it to 64 MiB gave those bytes to the page cache: p99 at 150 users fell from
-  44 to 38 ms, and saturation rose from 152/s to 168/s (thoth-ng-qdob).
+- **The pod's block cache does little at this size.** It missed 94% of reads at the 192 MiB
+  it shipped with then. Cutting it to 64 MiB gave those bytes to the page cache: p99 at 150
+  users fell from 44 to 38 ms, and saturation rose from 152/s to 168/s (thoth-ng-qdob). The
+  pod config now ships 64 MiB.
 - **The 4 GiB profile cannot serve this Collection.** It used 1.5 to 2.2 of its 4 cores, read
   38 to 45 MB/s from disk, and spent 12 to 14% of its time stalled on IO. That makes it memory
   bound, not CPU bound.
