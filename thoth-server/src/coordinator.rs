@@ -9,14 +9,17 @@ use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
+use crate::shard_service::{ShardClient, ShardService};
 use crate::stats::ApiStats;
+use crate::transport::{Faults, InMemoryNetwork};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
-use thoth_engine::log::{Ack, Engine, LogError, ShardIdentity, RESERVED_OP_ID_PREFIX};
+use thoth_engine::log::{Ack, Engine, LogError, Revision, ShardIdentity, RESERVED_OP_ID_PREFIX};
 use thoth_format::limits::{
     MAX_ACTIVE_FIELDS, MAX_BATCH_BYTES, MAX_FIELD_NAME_BYTES, MAX_OP_ID_BYTES, MAX_VECTOR_DIMS,
     MAX_VECTOR_ROWS,
@@ -38,6 +41,10 @@ pub use search::{SearchRequest, SearchResults};
 pub const SHARD_OPEN: &str = "thoth_api_shard_open";
 /// Searches in flight (gauge).
 pub const SEARCHES_IN_FLIGHT: &str = "thoth_api_searches_in_flight";
+/// Tests only: the names of the Coordinator and of the Node holding its Shards on the
+/// in-memory network of `server.shard_ops_through_transport`.
+#[doc(hidden)]
+pub const IN_MEMORY_NODES: [&str; 2] = ["coordinator", "node"];
 
 /// Adds `amount` to a gauge for as long as it lives, so a call the deadline cancels gives it
 /// back too.
@@ -150,8 +157,9 @@ pub enum Stop {
     ShardFailed,
 }
 
-/// A call's refusal; the HTTP layer maps each to its status and code.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+/// A call's refusal; the HTTP layer maps each to its status and code. A shard op's crosses
+/// between Nodes (`shard_service`).
+#[derive(Debug, Clone, PartialEq, thiserror::Error, Serialize, Deserialize)]
 pub enum ApiError {
     #[error("{0}")]
     InvalidRequest(String),
@@ -229,7 +237,11 @@ pub struct Coordinator {
     fs: Arc<dyn Fs>,
     engine: Engine,
     catalog: CatalogStore,
-    hosts: Mutex<HashMap<Uuid, Arc<CollectionHost>>>,
+    /// Shared with the shard service, when there is one.
+    hosts: Arc<Mutex<HashMap<Uuid, Arc<CollectionHost>>>>,
+    /// Tests only (`server.shard_ops_through_transport`): the shard ops go to this Server's own
+    /// Shards through an in-memory network, rather than being called.
+    remote: Option<(ShardClient, Arc<InMemoryNetwork>)>,
     not_open: Mutex<Vec<NotOpen>>,
     /// Held across a catalog change and its reconcile.
     changes: Mutex<()>,
@@ -337,6 +349,24 @@ impl Coordinator {
             0 => 4 * config.engine.cpu.searching_cores(),
             n => n,
         };
+        let hosts = Arc::<Mutex<_>>::default();
+        let remote = config.server.shard_ops_through_transport.then(|| {
+            // Each message held up to a millisecond, so concurrent ones reorder.
+            let faults = Faults {
+                drop: 0.0,
+                max_delay: Duration::from_millis(1),
+            };
+            let network = InMemoryNetwork::new(1, faults);
+            let service = ShardService {
+                hosts: Arc::clone(&hosts),
+                engine: engine.clone(),
+                config: config.engine.clone(),
+            };
+            let [coordinator, node] = IN_MEMORY_NODES;
+            network.serve(node, Arc::new(service).handler());
+            let client = ShardClient::new(network.transport(coordinator), node);
+            (client, network)
+        });
         let coordinator = Self {
             searches: tokio::sync::Semaphore::new(searches as usize),
             server: config.server.clone(),
@@ -344,7 +374,8 @@ impl Coordinator {
             fs,
             engine,
             catalog,
-            hosts: Mutex::default(),
+            hosts,
+            remote,
             not_open: Mutex::default(),
             changes: Mutex::default(),
             keys,
@@ -365,6 +396,17 @@ impl Coordinator {
 
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.snapshot()
+    }
+
+    /// Tests only: the in-memory network of `server.shard_ops_through_transport`.
+    #[doc(hidden)]
+    pub fn in_memory_network(&self) -> Option<&Arc<InMemoryNetwork>> {
+        self.remote.as_ref().map(|(_, network)| network)
+    }
+
+    /// The shard ops' client, when they go through the transport.
+    fn remote(&self) -> Option<&ShardClient> {
+        self.remote.as_ref().map(|(client, _)| client)
     }
 
     /// The uptime, the documents ingested, the searches answered and their rates: the body of
@@ -540,10 +582,15 @@ impl Coordinator {
         Ok(self.server.tenant.id)
     }
 
-    fn info(&self, c: &Collection) -> CollectionInfo {
+    async fn info(&self, c: &Collection) -> Result<CollectionInfo, ApiError> {
         let host = lock(&self.hosts).get(&c.id).cloned();
-        let shards = host.iter().flat_map(|h| &h.shards);
-        let states: Vec<_> = shards.map(|s| shard_ops::index_states(s)).collect();
+        let mut states = Vec::new();
+        for (at, shard) in host.iter().flat_map(|h| h.shards.iter().enumerate()) {
+            states.push(match self.remote() {
+                Some(remote) => remote.index_states(c.identity(at)).await?,
+                None => shard_ops::index_states(shard),
+            });
+        }
         let field = |(name, decl): (&String, &FieldDecl)| {
             let index_state = host
                 .as_ref()
@@ -551,14 +598,14 @@ impl Coordinator {
             let decl = decl.clone();
             (name.clone(), FieldInfo { decl, index_state })
         };
-        CollectionInfo {
+        Ok(CollectionInfo {
             name: c.name.clone(),
             id: c.id,
             state: c.state,
             shards: c.shards.len() as u32,
             version: c.version,
             fields: c.fields.iter().map(field).collect(),
-        }
+        })
     }
 
     /// Creates a Collection and returns once the catalog change is committed and its Shards
@@ -575,12 +622,16 @@ impl Coordinator {
             tracing::Span::current(),
         );
         // Syncs the catalog and opens Shards: blocking file work.
-        tokio::task::spawn_blocking(move || span.in_scope(|| this.create(&tenant, decl)))
+        let created =
+            tokio::task::spawn_blocking(move || span.in_scope(|| this.create(&tenant, decl)));
+        let created = created
             .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .map_err(|e| ApiError::Internal(e.to_string()))??;
+        self.info(&created).await
     }
 
-    fn create(&self, tenant: &str, decl: CollectionDecl) -> Result<CollectionInfo, ApiError> {
+    /// The Collection created, or the existing one of the same declaration.
+    fn create(&self, tenant: &str, decl: CollectionDecl) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
         decl.validate(self.server.max_shards_per_collection)?;
         let _change = lock(&self.changes);
@@ -592,7 +643,7 @@ impl Coordinator {
             let same =
                 existing.shards.len() == decl.shards as usize && existing.fields == decl.fields;
             return match same {
-                true => Ok(self.info(existing)),
+                true => Ok(existing.clone()),
                 false => Err(ApiError::CollectionExists(decl.name)),
             };
         }
@@ -624,7 +675,7 @@ impl Coordinator {
         self.reconcile(&collection);
         self.serving(tenant)?;
         tracing::info!(collection = %collection.name, collection_id = %collection.id, shards = decl.shards, version = collection.version, "Collection created");
-        Ok(self.info(&collection))
+        Ok(collection)
     }
 
     pub async fn get_collection(
@@ -634,7 +685,7 @@ impl Coordinator {
     ) -> Result<CollectionInfo, ApiError> {
         let tenant_id = self.serving(tenant)?;
         match self.catalog.snapshot().collection(tenant_id, name) {
-            Some(c) => Ok(self.info(c)),
+            Some(c) => self.info(c).await,
             None => Err(ApiError::NotFound(format!("no Collection `{name}`"))),
         }
     }
@@ -642,10 +693,15 @@ impl Coordinator {
     pub async fn list_collections(&self, tenant: &str) -> Result<Vec<CollectionInfo>, ApiError> {
         let tenant_id = self.serving(tenant)?;
         let catalog = self.catalog.snapshot();
-        Ok((catalog.collections.iter())
+        let mut listed = Vec::new();
+        for c in catalog
+            .collections
+            .iter()
             .filter(|c| c.tenant_id == tenant_id)
-            .map(|c| self.info(c))
-            .collect())
+        {
+            listed.push(self.info(c).await?);
+        }
+        Ok(listed)
     }
 
     /// The Collection `name` of `tenant` in `catalog` and its host, when it is served.
@@ -679,9 +735,12 @@ impl Coordinator {
         let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
         // shortcut: a request dropped between the hand-off and the Ack leaves its Put
         // uncounted, and its retry appends nothing; spawn the append if that ever matters.
-        let appended = shard_ops::append(shard, op_id, vec![mutation], wait)
-            .await
-            .map_err(|e| self.failed(collection, at, e))?;
+        let mutations = vec![mutation];
+        let appended = match self.remote() {
+            Some(remote) => (remote.append(collection.identity(at), op_id, mutations, wait)).await,
+            None => shard_ops::append(shard, op_id, mutations, wait).await,
+        };
+        let appended = appended.map_err(|e| self.failed(collection, at, e))?;
         if !appended.deduped {
             self.stats.record_ingest(puts);
         }
@@ -758,9 +817,13 @@ impl Coordinator {
             .filter(|(_, (_, part))| !part.is_empty())
             .map(|(at, (_, part))| {
                 let (host, op_id, documents) = (Arc::clone(&host), op_id.clone(), part.len());
-                let stats = Arc::clone(&self.stats);
+                let (stats, identity) = (Arc::clone(&self.stats), collection.identity(at));
+                let remote = self.remote().cloned();
                 let append = async move {
-                    let appended = shard_ops::append(&host.shards[at], op_id, part, wait).await?;
+                    let appended = match remote {
+                        Some(remote) => remote.append(identity, op_id, part, wait).await?,
+                        None => shard_ops::append(&host.shards[at], op_id, part, wait).await?,
+                    };
                     if !appended.deduped {
                         stats.record_ingest(documents);
                     }
@@ -793,18 +856,24 @@ impl Coordinator {
         let (collection, host) = self.hosted(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
         let key = pk.as_bytes().to_vec();
-        // Reads files and decodes a payload: blocking.
-        let read = tokio::task::spawn_blocking(move || {
-            let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
-            let revision = shard_ops::get(shard, &key)?;
-            revision
-                .map(|r| host.codec.document(&r, vectors))
-                .transpose()
-        });
-        let document = read
+        let document = match self.remote() {
+            Some(remote) => {
+                let revision = remote.get(collection.identity(at), key).await;
+                let document = |r: Revision| host.codec.document(&r, vectors);
+                revision.and_then(|r| r.map(document).transpose())
+            }
+            // Reads files and decodes a payload: blocking.
+            None => tokio::task::spawn_blocking(move || {
+                let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
+                let revision = shard_ops::get(shard, &key)?;
+                revision
+                    .map(|r| host.codec.document(&r, vectors))
+                    .transpose()
+            })
             .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?
-            .map_err(|e| self.failed(collection, at, e))?;
+            .map_err(|e| ApiError::Internal(e.to_string()))?,
+        };
+        let document = document.map_err(|e| self.failed(collection, at, e))?;
         document.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")))
     }
 }

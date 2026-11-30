@@ -37,17 +37,22 @@ impl Coordinator {
             tracing::Span::current(),
         );
         // Syncs the catalog, the field dictionary and each Shard's manifest: blocking file work.
-        tokio::task::spawn_blocking(move || span.in_scope(|| this.alter(&tenant, &name, alter)))
+        let altered = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| this.alter(&tenant, &name, alter))
+        });
+        let altered = altered
             .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .map_err(|e| ApiError::Internal(e.to_string()))??;
+        self.info(&altered).await
     }
 
+    /// The Collection altered, or as it is when the alter changes nothing.
     fn alter(
         &self,
         tenant: &str,
         name: &str,
         alter: CollectionAlter,
-    ) -> Result<CollectionInfo, ApiError> {
+    ) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
         let _change = lock(&self.changes);
         let catalog = self.catalog.snapshot();
@@ -89,7 +94,7 @@ impl Coordinator {
             ));
         }
         if altered == *current {
-            return Ok(self.info(current));
+            return Ok(altered);
         }
         let mut next = Catalog::clone(&catalog);
         next.version += 1;
@@ -105,7 +110,7 @@ impl Coordinator {
         self.reconcile(&altered);
         self.serving(tenant)?;
         tracing::info!(collection = %altered.name, collection_id = %altered.id, version = altered.version, "Collection altered");
-        Ok(self.info(&altered))
+        Ok(altered)
     }
 
     /// The reconcile of a Collection that is hosted already: resolves the declared names to
@@ -209,13 +214,13 @@ mod tests {
         block_on(c.put_document(("default", "notes", pk), None, document)).map(|w| w.seq)
     }
 
-    fn alter(c: &Coordinator, alter: Value) -> Result<CollectionInfo, ApiError> {
+    fn alter(c: &Coordinator, alter: Value) -> Result<Collection, ApiError> {
         c.alter("default", "notes", serde_json::from_value(alter).unwrap())
     }
 
     fn wait_active(c: &Coordinator, field: &str) {
         wait(&format!("`{field}` is active"), || {
-            let info = c.info(&c.catalog().collections[0]);
+            let info = block_on(c.info(&c.catalog().collections[0])).unwrap();
             info.fields[field].index_state == Some("active")
         });
     }

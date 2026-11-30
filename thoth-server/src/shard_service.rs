@@ -1,0 +1,917 @@
+//! The shard service: the shard ops as messages, for a Coordinator to reach the Shards of a
+//! Node through a [`Transport`] (clustering design sections 4 and 6). Each op has a request and
+//! a response, CBOR on the wire. A message evolves by defaulted fields, and a decoder skips the
+//! fields it does not know. [`ShardService`] answers them on the Node holding the Shards;
+//! [`ShardClient`] sends them from the Coordinator. No `SearchView` crosses: each round of a
+//! search names DocKeys, and one call to a Node names every Shard of the search it answers for
+//! (section 6.2).
+use crate::coordinator::ApiError;
+use crate::host::{CollectionHost, ShardHost};
+use crate::shard_ops::{self, append_error, Clauses, ShardJob};
+use crate::transport::{Handler, Transport};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thoth_engine::config::EngineConfig;
+use thoth_engine::log::{AppendError, Appended, Engine, Revision, ShardIdentity};
+use thoth_engine::manifest::DeleteJobStatus;
+use thoth_engine::schema::IndexState;
+use thoth_engine::search::{ClauseLists, Filter};
+use thoth_engine::vector::{RowCodes, Sample};
+use thoth_format::{DocKey, LogRecord, Put, RecordBody};
+use uuid::Uuid;
+
+/// A shard op sent to a Node, by the Shards it names. Each is answered by the
+/// [`ShardResponse`] of the same name, or by the op's [`ApiError`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ShardRequest {
+    Append {
+        shard: ShardIdentity,
+        op_id: Vec<u8>,
+        /// Each mutation's frame, as the Canonical log holds it: the Node decodes it whole.
+        mutations: Vec<Vec<u8>>,
+        wait: Duration,
+    },
+    Get {
+        shard: ShardIdentity,
+        pk: Vec<u8>,
+    },
+    /// The clauses of each of `shards`, as one search (`shard_ops::search_shards`).
+    Search {
+        shards: Vec<ShardIdentity>,
+        clauses: Clauses,
+        rerank: bool,
+    },
+    /// The empty search: each Shard's random set, drawn from its seed.
+    SearchRandom {
+        shards: Vec<(ShardIdentity, u64)>,
+        top_k: usize,
+    },
+    /// The rerank of each Shard's keys, by key.
+    Rerank {
+        clauses: Clauses,
+        keys: Vec<(ShardIdentity, Vec<DocKey>)>,
+    },
+    /// The rescore of each Shard's keys, by key.
+    Rescore {
+        clauses: Clauses,
+        keys: Vec<(ShardIdentity, Vec<DocKey>)>,
+    },
+    /// The Revisions at each Shard's keys, by key.
+    Fetch {
+        keys: Vec<(ShardIdentity, Vec<DocKey>)>,
+    },
+    SubmitDeleteJob {
+        shard: ShardIdentity,
+        job_id: u64,
+        filter: Filter,
+        wait: Duration,
+    },
+    DeleteJobState {
+        shard: ShardIdentity,
+        job_id: u64,
+    },
+    DeleteJobs {
+        shard: ShardIdentity,
+    },
+    PendingDeleteJobs {
+        shard: ShardIdentity,
+    },
+    IndexStates {
+        shard: ShardIdentity,
+    },
+    SampleVectors {
+        shard: ShardIdentity,
+        field_id: u16,
+        want: [usize; 2],
+        seed: u64,
+    },
+}
+
+/// The answer to a [`ShardRequest`]. An op of several Shards answers each one's outcome, in
+/// the order the request named them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ShardResponse {
+    Append {
+        appended: Appended,
+    },
+    Get {
+        revision: Option<RevisionFrame>,
+    },
+    /// To `Search` and `SearchRandom`.
+    Search {
+        lists: Vec<Result<ClauseLists, ApiError>>,
+    },
+    Rerank {
+        hits: Vec<Result<Vec<(DocKey, f32)>, ApiError>>,
+    },
+    Rescore {
+        hits: Vec<Result<Vec<(DocKey, f64)>, ApiError>>,
+    },
+    Fetch {
+        revisions: Vec<Result<FramedPart, ApiError>>,
+    },
+    SubmitDeleteJob {},
+    DeleteJobState {
+        status: Option<DeleteJobStatus>,
+    },
+    DeleteJobs {
+        jobs: Vec<ShardJob>,
+    },
+    PendingDeleteJobs {
+        job_ids: Vec<u64>,
+    },
+    IndexStates {
+        states: Vec<(u64, IndexState)>,
+    },
+    SampleVectors {
+        sample: SampleRows,
+    },
+}
+
+/// One Shard's part of a fetch on the wire: the Revision at each key, `None` where none is
+/// current.
+pub type FramedPart = Vec<(DocKey, Option<RevisionFrame>)>;
+
+/// A Revision on the wire: its DocKey and its Put's frame, which the decode checks whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevisionFrame {
+    pub doc_key: DocKey,
+    pub frame: Vec<u8>,
+}
+
+impl RevisionFrame {
+    fn of(r: Revision) -> Result<Self, ApiError> {
+        let put = Put {
+            pk: r.pk,
+            vectors: r.vectors,
+            payload_encoding: r.payload_encoding,
+            payload: r.payload,
+        };
+        let record = LogRecord {
+            seq: r.doc_key.put_seq,
+            body: RecordBody::Put(put),
+        };
+        let frame = frame(record).map_err(|e| ApiError::Internal(e.to_string()))?;
+        Ok(Self {
+            doc_key: r.doc_key,
+            frame,
+        })
+    }
+
+    fn revision(self) -> Result<Revision, ApiError> {
+        match LogRecord::decode_owned(self.frame) {
+            Ok(LogRecord {
+                body: RecordBody::Put(p),
+                ..
+            }) => Ok(Revision {
+                doc_key: self.doc_key,
+                pk: p.pk,
+                payload_encoding: p.payload_encoding,
+                payload: p.payload,
+                vectors: p.vectors,
+            }),
+            Ok(_) => Err(ApiError::Internal("a Revision's frame is not a Put".into())),
+            Err(e) => Err(ApiError::Internal(format!("a Revision's frame: {e}"))),
+        }
+    }
+}
+
+/// A Codebook training's sample on the wire (`Sample::into_parts`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SampleRows {
+    pub dims: usize,
+    pub train: RowCodes,
+    pub holdout: RowCodes,
+}
+
+impl SampleRows {
+    fn of(sample: Sample) -> Self {
+        let (dims, [train, holdout]) = sample.into_parts();
+        Self {
+            dims,
+            train,
+            holdout,
+        }
+    }
+
+    fn sample(self) -> Result<Sample, ApiError> {
+        let parts = [self.train, self.holdout];
+        Sample::from_parts(self.dims, parts)
+            .ok_or_else(|| ApiError::Internal("a sample whose rows are not whole".into()))
+    }
+}
+
+/// `record`'s frame: the Canonical log's encoding of it.
+fn frame(record: LogRecord) -> Result<Vec<u8>, thoth_format::FormatError> {
+    let mut out = Vec::new();
+    record.encode(&mut out)?;
+    Ok(out)
+}
+
+fn encode<T: Serialize>(message: &T) -> Vec<u8> {
+    let mut out = Vec::new();
+    ciborium::into_writer(message, &mut out).expect("a message encodes");
+    out
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T, ApiError> {
+    ciborium::from_reader(bytes).map_err(|e| ApiError::Internal(format!("{what}: {e}")))
+}
+
+fn internal(e: tokio::task::JoinError) -> ApiError {
+    ApiError::Internal(e.to_string())
+}
+
+async fn blocking<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(internal)
+}
+
+/// The shard ops of a Node's hosted Shards, served to Coordinators.
+pub struct ShardService {
+    pub hosts: Arc<Mutex<HashMap<Uuid, Arc<CollectionHost>>>>,
+    pub engine: Engine,
+    pub config: EngineConfig,
+}
+
+impl ShardService {
+    /// The service as a Node's transport serves it: a request's bytes to its answer's.
+    pub fn handler(self: Arc<Self>) -> Handler {
+        Arc::new(move |request: Vec<u8>| {
+            let service = Arc::clone(&self);
+            Box::pin(async move {
+                let answer = match decode(&request, "a shard request") {
+                    Ok(request) => service.serve(request).await,
+                    Err(e) => Err(e),
+                };
+                encode(&answer)
+            })
+        })
+    }
+
+    /// The hosted Shard `identity`; not hosted, it is unavailable.
+    fn shard(&self, identity: ShardIdentity) -> Result<Arc<ShardHost>, ApiError> {
+        let hosts = self.hosts.lock().unwrap_or_else(|p| p.into_inner());
+        let host = hosts.get(&Uuid::from_u128(identity.collection_id));
+        let shard = host.and_then(|h| h.shards.iter().find(|s| s.identity == identity));
+        shard.cloned().ok_or(ApiError::ShardUnavailable)
+    }
+
+    fn parts<T>(
+        &self,
+        parts: Vec<(ShardIdentity, T)>,
+    ) -> Result<Vec<(Arc<ShardHost>, T)>, ApiError> {
+        (parts.into_iter())
+            .map(|(identity, part)| Ok((self.shard(identity)?, part)))
+            .collect()
+    }
+
+    /// Each op runs as the Coordinator runs it on its own Shards: the blocking ones off the
+    /// async threads, a search's rounds under one turn.
+    async fn serve(&self, request: ShardRequest) -> Result<ShardResponse, ApiError> {
+        use ShardRequest as Q;
+        use ShardResponse as A;
+        let engine = self.engine.clone();
+        Ok(match request {
+            Q::Append {
+                shard,
+                op_id,
+                mutations,
+                wait,
+            } => {
+                let shard = self.shard(shard)?;
+                let decoded = mutations.into_iter().map(|frame| {
+                    let record = LogRecord::decode_owned(frame);
+                    record.map(|r| r.body).map_err(|e| {
+                        ApiError::Internal(format!("a mutation's frame does not decode: {e}"))
+                    })
+                });
+                let mutations = decoded.collect::<Result<_, _>>()?;
+                let appended = shard_ops::append(&shard, op_id, mutations, wait).await?;
+                A::Append { appended }
+            }
+            Q::Get { shard, pk } => {
+                let shard = self.shard(shard)?;
+                let revision = blocking(move || shard_ops::get(&shard, &pk)).await??;
+                let revision = revision.map(RevisionFrame::of).transpose()?;
+                A::Get { revision }
+            }
+            Q::Search {
+                shards,
+                clauses,
+                rerank,
+            } => {
+                let shards = (shards.into_iter())
+                    .map(|s| self.shard(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let lists = blocking(move || {
+                    let searched = shard_ops::search_shards(&engine, &shards, &clauses, rerank);
+                    (searched.into_iter())
+                        .map(|s| s.map(|(_, lists)| lists))
+                        .collect()
+                });
+                A::Search {
+                    lists: lists.await?,
+                }
+            }
+            Q::SearchRandom { shards, top_k } => {
+                let shards = self.parts(shards)?;
+                let lists = blocking(move || {
+                    engine.search_each(shards, |(shard, seed)| {
+                        shard_ops::search_random(shard, *seed, top_k).map(|(_, lists)| lists)
+                    })
+                });
+                A::Search {
+                    lists: lists.await?,
+                }
+            }
+            Q::Rerank { clauses, keys } => {
+                let parts = self.parts(keys)?;
+                let hits = blocking(move || {
+                    engine.search_each(parts, |(shard, keys)| {
+                        shard_ops::rerank_by_key(shard, clauses.clone(), keys.clone())
+                    })
+                });
+                A::Rerank { hits: hits.await? }
+            }
+            Q::Rescore { clauses, keys } => {
+                let parts = self.parts(keys)?;
+                let hits = blocking(move || {
+                    engine.search_each(parts, |(shard, keys)| {
+                        shard_ops::rescore_by_key(shard, clauses.clone(), keys.clone())
+                    })
+                });
+                A::Rescore { hits: hits.await? }
+            }
+            Q::Fetch { keys } => {
+                // Each Shard's part at once, as the Coordinator reads its own Shards'.
+                let reads: Vec<_> = (self.parts(keys)?.into_iter())
+                    .map(|(shard, keys)| {
+                        tokio::task::spawn_blocking(move || {
+                            let read = thoth_engine::fs::for_search(|| {
+                                shard_ops::fetch_by_key(&shard, keys)
+                            })?;
+                            (read.into_iter())
+                                .map(|(key, r)| Ok((key, r.map(RevisionFrame::of).transpose()?)))
+                                .collect()
+                        })
+                    })
+                    .collect();
+                let mut revisions = Vec::with_capacity(reads.len());
+                for read in reads {
+                    revisions.push(read.await.map_err(internal)?);
+                }
+                A::Fetch { revisions }
+            }
+            Q::SubmitDeleteJob {
+                shard,
+                job_id,
+                filter,
+                wait,
+            } => {
+                let shard = self.shard(shard)?;
+                let config = &self.config;
+                shard_ops::submit_delete_job(&shard, config, job_id, &filter, wait).await?;
+                A::SubmitDeleteJob {}
+            }
+            Q::DeleteJobState { shard, job_id } => {
+                let shard = self.shard(shard)?;
+                let read = blocking(move || shard_ops::delete_job_state(&shard, job_id));
+                A::DeleteJobState {
+                    status: read.await??,
+                }
+            }
+            Q::DeleteJobs { shard } => A::DeleteJobs {
+                jobs: shard_ops::delete_jobs(&*self.shard(shard)?),
+            },
+            Q::PendingDeleteJobs { shard } => A::PendingDeleteJobs {
+                job_ids: shard_ops::pending_delete_jobs(&*self.shard(shard)?),
+            },
+            Q::IndexStates { shard } => A::IndexStates {
+                states: shard_ops::index_states(&*self.shard(shard)?),
+            },
+            Q::SampleVectors {
+                shard,
+                field_id,
+                want,
+                seed,
+            } => {
+                let shard = self.shard(shard)?;
+                let read =
+                    blocking(move || shard_ops::sample_vectors(&shard, field_id, want, seed));
+                A::SampleVectors {
+                    sample: SampleRows::of(read.await??),
+                }
+            }
+        })
+    }
+}
+
+/// The shard ops of one Node, sent through a [`Transport`]: the Coordinator's side. Each
+/// takes and returns what the shard op of its name does.
+#[derive(Clone)]
+pub struct ShardClient {
+    transport: Arc<dyn Transport>,
+    node: String,
+}
+
+fn unexpected() -> ApiError {
+    ApiError::Internal("a shard answer to another request".into())
+}
+
+/// `outcomes`, one per Shard or part of `asked`, in their order.
+fn each<T>(asked: usize, outcomes: Vec<T>) -> Result<Vec<T>, ApiError> {
+    match outcomes.len() == asked {
+        true => Ok(outcomes),
+        false => Err(ApiError::Internal(format!(
+            "{} shard outcomes for {asked} Shards",
+            outcomes.len()
+        ))),
+    }
+}
+
+type Parts = Vec<(ShardIdentity, Vec<DocKey>)>;
+
+impl ShardClient {
+    pub fn new(transport: Arc<dyn Transport>, node: &str) -> Self {
+        Self {
+            transport,
+            node: node.to_owned(),
+        }
+    }
+
+    async fn call(&self, request: ShardRequest) -> Result<ShardResponse, ApiError> {
+        let answer = self.transport.call(&self.node, encode(&request)).await;
+        // A Node that cannot be reached is an unavailable Shard (clustering design 6.1).
+        let answer = answer.map_err(|_| ApiError::ShardUnavailable)?;
+        decode::<Result<ShardResponse, ApiError>>(&answer, "a shard answer")?
+    }
+
+    pub async fn append(
+        &self,
+        shard: ShardIdentity,
+        op_id: Vec<u8>,
+        mutations: Vec<RecordBody>,
+        wait: Duration,
+    ) -> Result<Appended, ApiError> {
+        // A mutation the log cannot frame is refused as the Shard refuses it.
+        let framed = mutations.into_iter().map(|body| {
+            frame(LogRecord { seq: 0, body }).map_err(|e| append_error(AppendError::Refused(e)))
+        });
+        let mutations = framed.collect::<Result<_, _>>()?;
+        let request = ShardRequest::Append {
+            shard,
+            op_id,
+            mutations,
+            wait,
+        };
+        match self.call(request).await? {
+            ShardResponse::Append { appended } => Ok(appended),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn get(
+        &self,
+        shard: ShardIdentity,
+        pk: Vec<u8>,
+    ) -> Result<Option<Revision>, ApiError> {
+        match self.call(ShardRequest::Get { shard, pk }).await? {
+            ShardResponse::Get { revision } => revision.map(RevisionFrame::revision).transpose(),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn search(
+        &self,
+        shards: Vec<ShardIdentity>,
+        clauses: Clauses,
+        rerank: bool,
+    ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
+        let asked = shards.len();
+        let request = ShardRequest::Search {
+            shards,
+            clauses,
+            rerank,
+        };
+        match self.call(request).await? {
+            ShardResponse::Search { lists } => each(asked, lists),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn search_random(
+        &self,
+        shards: Vec<(ShardIdentity, u64)>,
+        top_k: usize,
+    ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
+        let asked = shards.len();
+        match self
+            .call(ShardRequest::SearchRandom { shards, top_k })
+            .await?
+        {
+            ShardResponse::Search { lists } => each(asked, lists),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn rerank(
+        &self,
+        clauses: Clauses,
+        keys: Parts,
+    ) -> Result<Vec<Result<Vec<(DocKey, f32)>, ApiError>>, ApiError> {
+        let asked = keys.len();
+        match self.call(ShardRequest::Rerank { clauses, keys }).await? {
+            ShardResponse::Rerank { hits } => each(asked, hits),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn rescore(
+        &self,
+        clauses: Clauses,
+        keys: Parts,
+    ) -> Result<Vec<Result<Vec<(DocKey, f64)>, ApiError>>, ApiError> {
+        let asked = keys.len();
+        match self.call(ShardRequest::Rescore { clauses, keys }).await? {
+            ShardResponse::Rescore { hits } => each(asked, hits),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn fetch(&self, keys: Parts) -> Result<Vec<Result<FetchedPart, ApiError>>, ApiError> {
+        let asked = keys.len();
+        let revisions = match self.call(ShardRequest::Fetch { keys }).await? {
+            ShardResponse::Fetch { revisions } => each(asked, revisions)?,
+            _ => return Err(unexpected()),
+        };
+        let revision = |(key, r): (DocKey, Option<RevisionFrame>)| {
+            Ok((key, r.map(RevisionFrame::revision).transpose()?))
+        };
+        let part = |read: Vec<_>| read.into_iter().map(revision).collect();
+        Ok(revisions.into_iter().map(|r| r.and_then(part)).collect())
+    }
+
+    pub async fn submit_delete_job(
+        &self,
+        shard: ShardIdentity,
+        job_id: u64,
+        filter: Filter,
+        wait: Duration,
+    ) -> Result<(), ApiError> {
+        let request = ShardRequest::SubmitDeleteJob {
+            shard,
+            job_id,
+            filter,
+            wait,
+        };
+        match self.call(request).await? {
+            ShardResponse::SubmitDeleteJob {} => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn delete_job_state(
+        &self,
+        shard: ShardIdentity,
+        job_id: u64,
+    ) -> Result<Option<DeleteJobStatus>, ApiError> {
+        match self
+            .call(ShardRequest::DeleteJobState { shard, job_id })
+            .await?
+        {
+            ShardResponse::DeleteJobState { status } => Ok(status),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn delete_jobs(&self, shard: ShardIdentity) -> Result<Vec<ShardJob>, ApiError> {
+        match self.call(ShardRequest::DeleteJobs { shard }).await? {
+            ShardResponse::DeleteJobs { jobs } => Ok(jobs),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn pending_delete_jobs(&self, shard: ShardIdentity) -> Result<Vec<u64>, ApiError> {
+        match self.call(ShardRequest::PendingDeleteJobs { shard }).await? {
+            ShardResponse::PendingDeleteJobs { job_ids } => Ok(job_ids),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn index_states(
+        &self,
+        shard: ShardIdentity,
+    ) -> Result<Vec<(u64, IndexState)>, ApiError> {
+        match self.call(ShardRequest::IndexStates { shard }).await? {
+            ShardResponse::IndexStates { states } => Ok(states),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn sample_vectors(
+        &self,
+        shard: ShardIdentity,
+        field_id: u16,
+        want: [usize; 2],
+        seed: u64,
+    ) -> Result<Sample, ApiError> {
+        let request = ShardRequest::SampleVectors {
+            shard,
+            field_id,
+            want,
+            seed,
+        };
+        match self.call(request).await? {
+            ShardResponse::SampleVectors { sample } => sample.sample(),
+            _ => Err(unexpected()),
+        }
+    }
+}
+
+/// One Shard's part of a fetch: the Revision at each key, `None` where none is current.
+pub type FetchedPart = Vec<(DocKey, Option<Revision>)>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ciborium::Value;
+    use std::fmt::Debug;
+    use std::ops::Bound;
+    use thoth_engine::log::Ack;
+    use thoth_engine::manifest::DeleteJobState;
+    use thoth_engine::search::{
+        FieldBoost, FilterValue, Freshness, IndexDefinition, Number, Rescore, SearchTimings,
+        TextQuery,
+    };
+    use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding};
+
+    fn shard() -> ShardIdentity {
+        ShardIdentity {
+            tenant_id: 1,
+            collection_id: 2 << 64,
+            shard_id: 3,
+        }
+    }
+
+    fn key(put_seq: u64) -> DocKey {
+        DocKey {
+            origin_shard_id: 3,
+            put_seq,
+        }
+    }
+
+    fn revision() -> Revision {
+        Revision {
+            doc_key: key(9),
+            pk: b"doc-9".to_vec(),
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: encode_payload(&[(1, Value::Text("a title".into()))]),
+            vectors: vec![
+                InlineVector::f32(4, vec![0.5, -1.0]),
+                InlineVector::f32_rows(5, 2, 2, vec![1.0, 0.0, 0.0, 1.0]),
+            ],
+        }
+    }
+
+    fn clauses() -> Clauses {
+        let range = Filter::Range {
+            field_id: 3,
+            lower: Bound::Included(Number::Int(2000)),
+            upper: Bound::Excluded(Number::Float(2010.5)),
+        };
+        let lang = Filter::In {
+            field_id: 2,
+            values: vec![FilterValue::Text("en".into()), FilterValue::Bool(true)],
+        };
+        Clauses {
+            text: Some(TextQuery {
+                text: "disk-first search".into(),
+                fields: vec![FieldBoost {
+                    field_id: 1,
+                    boost: 2.0,
+                }],
+            }),
+            vector: Some((4, vec![0.5, -1.0], Some(8))),
+            filter: Some(Filter::And(vec![lang, Filter::Not(Box::new(range))])),
+            rescore: Some(Rescore::MaxSim {
+                definition: IndexDefinition::multi_vector(5, 2, Metric::InnerProduct, 4),
+                query_vectors: vec![1.0, 0.0],
+                window: 20,
+            }),
+            top_k: 10,
+        }
+    }
+
+    fn lists() -> ClauseLists {
+        ClauseLists {
+            text: Some(vec![(key(1), 3.25)]),
+            vector: Some(vec![(key(2), 0.125)]),
+            vector_candidates: vec![(key(3), 0.5)],
+            unscored: Some(vec![key(4)]),
+            freshness: Freshness {
+                manifest_id: 7,
+                indexed_seq: 5,
+                committed_seq: 6,
+                visibility_seq: 5,
+            },
+            incomplete: true,
+            timings: SearchTimings::default(),
+        }
+    }
+
+    fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(message: &T) {
+        let decoded: T = decode(&encode(message), "a message").unwrap();
+        assert_eq!(&decoded, message);
+    }
+
+    #[test]
+    fn every_shard_op_has_messages_that_round_trip_through_cbor() {
+        let wait = Duration::from_millis(1500);
+        let keys = vec![(shard(), vec![key(1), key(2)])];
+        let put = RecordBody::Put(Put {
+            pk: revision().pk,
+            vectors: revision().vectors,
+            payload_encoding: PayloadEncoding::Cbor,
+            payload: revision().payload,
+        });
+        let delete = RecordBody::DeleteById {
+            pk: b"doc-1".to_vec(),
+        };
+        let mutations: Vec<Vec<u8>> = (vec![put.clone(), delete.clone()].into_iter())
+            .map(|body| frame(LogRecord { seq: 0, body }).unwrap())
+            .collect();
+        let requests = [
+            ShardRequest::Append {
+                shard: shard(),
+                op_id: b"op-1".to_vec(),
+                mutations: mutations.clone(),
+                wait,
+            },
+            ShardRequest::Get {
+                shard: shard(),
+                pk: b"doc-1".to_vec(),
+            },
+            ShardRequest::Search {
+                shards: vec![shard(), shard()],
+                clauses: clauses(),
+                rerank: false,
+            },
+            ShardRequest::SearchRandom {
+                shards: vec![(shard(), 42)],
+                top_k: 10,
+            },
+            ShardRequest::Rerank {
+                clauses: clauses(),
+                keys: keys.clone(),
+            },
+            ShardRequest::Rescore {
+                clauses: clauses(),
+                keys: keys.clone(),
+            },
+            ShardRequest::Fetch { keys },
+            ShardRequest::SubmitDeleteJob {
+                shard: shard(),
+                job_id: 77,
+                filter: clauses().filter.unwrap(),
+                wait,
+            },
+            ShardRequest::DeleteJobState {
+                shard: shard(),
+                job_id: 77,
+            },
+            ShardRequest::DeleteJobs { shard: shard() },
+            ShardRequest::PendingDeleteJobs { shard: shard() },
+            ShardRequest::IndexStates { shard: shard() },
+            ShardRequest::SampleVectors {
+                shard: shard(),
+                field_id: 4,
+                want: [64, 8],
+                seed: 7,
+            },
+        ];
+        requests.iter().for_each(round_trip);
+        // A mutation's frame decodes to the mutation framed.
+        let decoded = mutations.into_iter().map(LogRecord::decode_owned);
+        let bodies: Vec<_> = decoded.map(|r| r.unwrap().body).collect();
+        assert_eq!(bodies, [put, delete]);
+
+        let frame = RevisionFrame::of(revision()).unwrap();
+        let sample = SampleRows {
+            dims: 2,
+            train: (vec![0, 255, 7, 9], vec![(-1.0, 0.5), (0.0, 0.25)]),
+            holdout: (vec![1, 2], vec![(0.5, 0.125)]),
+        };
+        let failed = ApiError::ShardFailed("the log's sync failed".into());
+        let responses = [
+            ShardResponse::Append {
+                appended: Appended {
+                    ack: Ack {
+                        first_seq: 4,
+                        last_seq: 7,
+                    },
+                    deduped: true,
+                },
+            },
+            ShardResponse::Get {
+                revision: Some(frame.clone()),
+            },
+            ShardResponse::Search {
+                lists: vec![Ok(lists()), Err(ApiError::IndexNotReady("building".into()))],
+            },
+            ShardResponse::Rerank {
+                hits: vec![Ok(vec![(key(1), 0.25)]), Err(failed.clone())],
+            },
+            ShardResponse::Rescore {
+                hits: vec![Ok(vec![(key(1), 1.5)])],
+            },
+            ShardResponse::Fetch {
+                revisions: vec![Ok(vec![(key(9), Some(frame.clone())), (key(8), None)])],
+            },
+            ShardResponse::SubmitDeleteJob {},
+            ShardResponse::DeleteJobState {
+                status: Some(DeleteJobStatus {
+                    state: DeleteJobState::Completed,
+                    resolved: Some(12),
+                    finished_at_ms: Some(1_700_000_000_000),
+                }),
+            },
+            ShardResponse::DeleteJobs {
+                jobs: vec![ShardJob {
+                    job_id: 77,
+                    status: DeleteJobStatus {
+                        state: DeleteJobState::Pending,
+                        resolved: Some(3),
+                        finished_at_ms: None,
+                    },
+                    predicate: Some(vec![1, 2, 3]),
+                }],
+            },
+            ShardResponse::PendingDeleteJobs { job_ids: vec![77] },
+            ShardResponse::IndexStates {
+                states: vec![(11, IndexState::Active), (12, IndexState::Backfilling)],
+            },
+            ShardResponse::SampleVectors {
+                sample: sample.clone(),
+            },
+        ];
+        for response in responses {
+            round_trip(&Ok::<_, ApiError>(response));
+        }
+        let refusals = [
+            failed,
+            ApiError::Backpressure {
+                retry_after_secs: 3,
+            },
+            ApiError::ShardUnavailable,
+        ];
+        for refusal in refusals {
+            round_trip(&Err::<ShardResponse, _>(refusal));
+        }
+        // What a Revision's frame and a sample's rows carry comes back whole, and rows that
+        // are not whole are refused.
+        assert_eq!(frame.revision().unwrap(), revision());
+        assert_eq!(SampleRows::of(sample.clone().sample().unwrap()), sample);
+        let torn = SampleRows { dims: 3, ..sample };
+        assert!(torn.sample().is_err());
+    }
+
+    /// The map `depth` maps down `value`, each the value of the one entry of the one above:
+    /// at 1 a variant's fields, at 2 `Ok`'s variant's.
+    fn fields(value: &mut Value, depth: usize) -> &mut Vec<(Value, Value)> {
+        let Value::Map(entries) = value else {
+            panic!("{value:?}")
+        };
+        match depth {
+            0 => entries,
+            _ => fields(&mut entries[0].1, depth - 1),
+        }
+    }
+
+    #[test]
+    fn a_message_carrying_a_field_this_release_does_not_know_decodes() {
+        let unknown = || (Value::Text("primary_term".into()), Value::Integer(7.into()));
+        // A newer Node's request carries a Primary term, and its Shard identity a field too.
+        let get = ShardRequest::Get {
+            shard: shard(),
+            pk: b"doc-1".to_vec(),
+        };
+        let mut value = Value::serialized(&get).unwrap();
+        let get_fields = fields(&mut value, 1);
+        get_fields.push(unknown());
+        fields(&mut get_fields[0].1, 0).push(unknown());
+        assert_eq!(decode::<ShardRequest>(&encode(&value), "").unwrap(), get);
+        // And its answer.
+        let answer = Ok::<_, ApiError>(ShardResponse::IndexStates {
+            states: vec![(11, IndexState::Active)],
+        });
+        let mut value = Value::serialized(&answer).unwrap();
+        fields(&mut value, 2).push(unknown());
+        let decoded = decode::<Result<ShardResponse, ApiError>>(&encode(&value), "").unwrap();
+        assert_eq!(decoded, answer);
+    }
+}

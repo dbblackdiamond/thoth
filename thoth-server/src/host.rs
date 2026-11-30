@@ -19,6 +19,7 @@ use thoth_engine::vector::{VectorDefinition, VectorIndex};
 pub struct ShardHost {
     /// Declared first: dropped before the Shard.
     _worker: DerivedWorker,
+    pub identity: ShardIdentity,
     pub shard: Shard,
     pub searcher: Searcher,
     /// One per vector definition declared; the reconcile adds the ones an alter declares.
@@ -118,6 +119,7 @@ impl ShardHost {
         open.set(1.0);
         Ok(Self {
             _worker: DerivedWorker::start(deriver, config),
+            identity,
             shard,
             searcher,
             vectors: Mutex::new(vectors),

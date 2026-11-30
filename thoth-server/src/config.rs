@@ -85,6 +85,12 @@ pub struct ServerConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub search_rounds_by_key: bool,
+    /// Tests only, never read from the file: the Coordinator reaches its own Shards as Shards
+    /// on another Node, every shard op a message through an in-memory transport
+    /// (`transport::InMemoryNetwork`), and every search's rounds after the clauses by DocKey.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub shard_ops_through_transport: bool,
 }
 
 /// The one Tenant v1 serves.
@@ -115,6 +121,7 @@ impl Default for ServerConfig {
             max_pending_delete_jobs: 8,
             max_searches_in_flight: 0,
             search_rounds_by_key: false,
+            shard_ops_through_transport: false,
         }
     }
 }
