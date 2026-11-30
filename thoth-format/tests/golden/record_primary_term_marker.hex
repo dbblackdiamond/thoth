@@ -1,0 +1,8 @@
+# Log frame: PrimaryTermMarker. The first mutation a Primary Replica writes under a new
+# Primary term, alone in an engine Batch.
+11 00 00 00                # frame len u32 = 17
+42 50 46 7c                # len_crc32c over the 4 len bytes = 0x7c465042
+fb 04 04 8d                # body crc32c over tag..body = 0x8d0404fb
+08                         # tag = PrimaryTermMarker
+ef 03 00 00 00 00 00 00    # seq u64 = 1007
+02 00 00 00 00 00 00 00    # primary_term u64 = 2
