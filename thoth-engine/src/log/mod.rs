@@ -13,7 +13,8 @@ use crate::clock::Clock;
 use crate::config::EngineConfig;
 use crate::fs::{Fs, FsError, FsFile};
 use crate::manifest::{
-    GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin, ReplicaRole, ReplicaState,
+    GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin, ReplicaRole,
+    ReplicaState, RetentionPin,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -1209,6 +1210,34 @@ impl Shard {
             .manifests
             .pin()
             .expect("an open Shard always has a committed manifest")
+    }
+
+    /// Takes `holder`'s durable retention pin on the committed manifest: GC keeps that manifest
+    /// and every file it names, across restarts, until the pin is released (M5). A holder holds
+    /// at most one; a second is a `Conflict`.
+    pub fn take_retention_pin(&self, holder: &str) -> Result<RetentionPin, LogError> {
+        let m = self.shared.publish(ManifestDelta {
+            take_retention_pin: Some(holder.to_owned()),
+            ..Default::default()
+        })?;
+        let pin = m.retention_pins.iter().find(|p| p.holder == holder);
+        Ok(pin.expect("the publish took it").clone())
+    }
+
+    /// Releases `holder`'s retention pin, whether or not the holder is still there; one it
+    /// does not hold is a `Conflict`. GC then reclaims what only that pin kept, once the
+    /// manifest before the release is no longer the predecessor (M6).
+    pub fn release_retention_pin(&self, holder: &str) -> Result<(), LogError> {
+        self.shared.publish(ManifestDelta {
+            release_retention_pins: vec![holder.to_owned()],
+            ..Default::default()
+        })?;
+        Ok(())
+    }
+
+    /// The committed manifest's retention pins.
+    pub fn retention_pins(&self) -> Vec<RetentionPin> {
+        self.shared.view().pin.manifest().retention_pins.clone()
     }
 
     /// Publishes `delta` and moves the readers' view onto the result, as canonical compaction
