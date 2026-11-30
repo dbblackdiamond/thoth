@@ -130,7 +130,7 @@ Two seams matter, and neither is a trait:
 - **HTTP handlers are thin.** Each call is a plain async function of the coordinator that takes and returns plain structs. The handler only parses, calls it and maps the result. A gRPC transport added later calls the same functions.
 - **The coordinator never touches a `Shard`.** It calls shard ops: `append`, `get`, `submit_delete_job`, `delete_job_state`, `delete_jobs`, `search_clauses`, `search_random`, `fetch`. A shard op takes a Shard and plain data and returns plain data. In v1 a shard op is a function call; in a cluster it becomes an internal RPC to the node that holds the Shard, and the coordinator does not change (section 15).
 
-The second seam is not yet clean in three places, each of which a cluster must close. `search_clauses` and `search_random` return the Shard's `SearchView`, an in-process handle, so that the rescore and the fetch read through the same pin (section 9.3). The pending-job cap of section 6.6 reads each Shard's manifest in the coordinator. A definition's `index_state` (section 6.8) is read from each Shard's manifest by the host.
+The second seam was not clean in three places, each of which a cluster must close; all three are closed (clustering design section 6.3). `search_clauses` and `search_random` return the Shard's `SearchView`, an in-process handle, so that the rescore and the fetch read through the same pin (section 9.3); a Shard searched as one on another Node keeps no view, and its rerank, rescore and fetch name DocKeys, each on a new view (`rerank_by_key`, `rescore_by_key`, `fetch_by_key`, thoth-ng-yyyx.4). The pending-job cap of section 6.6 and a definition's `index_state` (section 6.8), once read from each Shard's manifest by the coordinator and the host, come from the shard ops `pending_delete_jobs` and `index_states` (thoth-ng-yyyx.5).
 
 **Engine changes this needed.** Seven, all additive, and two follow-ups the slices found:
 
@@ -830,7 +830,7 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 
 **What the engine already provides for it:** `ShardIdentity` and the Origin shard in every DocKey; per-Shard Op id deduplication; the Canonical log as the replication stream (storage design); Codebook versions agreed across a Collection's Shards, with a noted seam for the catalog.
 
-**Known work for the clustering layer itself**, recorded so it is not mistaken for done: catalog consensus, placement and leader fencing, log replication, an internal shard service and its protocol, closing the three places where the shard ops seam is not clean (section 4), moving the field dictionary under the catalog, the activation epoch for schema changes, and cross-Shard BM25 statistics.
+**Known work for the clustering layer itself**, recorded so it is not mistaken for done: catalog consensus, placement and leader fencing, log replication, an internal shard service and its protocol, moving the field dictionary under the catalog, the activation epoch for schema changes, and cross-Shard BM25 statistics.
 
 ## 16. Testing
 
