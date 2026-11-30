@@ -2,8 +2,9 @@
 
 The image holds `thoth-server`, the API Server, with the engine in the same process. It is
 published as `dbblackdiamond/thoth` on Docker Hub, which is public. Each image is tagged with
-the main commit it was built from, and `latest` is the newest one. The image is `linux/amd64`
-only.
+the main commit it was built from, a release also with its version (`0.0.1`), and `latest` is
+the newest one. From `3b1af0c` (v0.0.1) on, an image holds both `linux/amd64` and
+`linux/arm64`. Of the older tags, `1dd45be` is amd64 only and `635b173` arm64 only.
 
 The image is built by the multi-stage `Dockerfile` at the repo root:
 
@@ -159,27 +160,36 @@ misspelled field exited 2 with the message above.
 
 ## Build and publish
 
-The image is `linux/amd64`, the hosts' architecture.
+A published image holds `linux/amd64` and `linux/arm64`, built together from a clean checkout
+of a main commit (`git archive <commit> | tar -x -C <dir>` gives one).
 
-- **On an x86 host** (everest builds natively, and it is logged in to Docker Hub):
+- **On the Mac (Apple silicon)**, with Docker Desktop's containerd image store: arm64 compiles
+  natively and amd64 under emulation. For v0.0.1 that took 30 s and 72 s of compiling.
+
+  ```bash
+  TAG=<the commit, 7 characters>
+  docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+    -t dbblackdiamond/thoth:$TAG --load .
+  docker run --rm --platform linux/amd64 ...   # and linux/arm64: check each before pushing
+  docker push dbblackdiamond/thoth:$TAG
+  docker buildx imagetools create -t dbblackdiamond/thoth:latest dbblackdiamond/thoth:$TAG
+  ```
+
+  `--provenance=false --sbom=false` publishes the image without build-metadata attestations.
+  A release adds its version to the `imagetools create` tags (`-t dbblackdiamond/thoth:0.0.1`).
+
+- **On an x86 host** (everest builds natively, and it is logged in to Docker Hub), the plain
+  build gives an amd64-only image:
 
   ```bash
   git clone -b main <bundle or checkout> thoth-ng && cd thoth-ng
   TAG=$(git rev-parse --short=7 HEAD)
   docker build -t dbblackdiamond/thoth:$TAG .
   docker image inspect -f '{{.Os}}/{{.Architecture}}' dbblackdiamond/thoth:$TAG   # linux/amd64
-  docker tag dbblackdiamond/thoth:$TAG dbblackdiamond/thoth:latest
-  docker push dbblackdiamond/thoth:$TAG && docker push dbblackdiamond/thoth:latest
+  docker push dbblackdiamond/thoth:$TAG
   ```
 
-- **On the Mac (Apple silicon):** force the platform, or the image comes out `linux/arm64`.
-  The x86 compile then runs under emulation, much slower than on everest:
-
-  ```bash
-  docker buildx build --platform linux/amd64 -t dbblackdiamond/thoth:$TAG .
-  ```
-
-  To run an amd64 image on the Mac, add `--platform linux/amd64` to `docker run`.
+To run the other architecture's image on the Mac, add `--platform linux/amd64` to `docker run`.
 
 `.dockerignore` sends only the workspace and `docker/`, so `target/`, `.git` and `.beads`
 stay out of the build context.

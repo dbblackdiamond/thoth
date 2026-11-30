@@ -34,7 +34,7 @@ Clustering is designed (`docs/clustering-design.md`) but not built.
 
 ### With Docker
 
-The image is `dbblackdiamond/thoth` on Docker Hub (linux/amd64).
+The image is `dbblackdiamond/thoth` on Docker Hub (linux/amd64 and linux/arm64).
 
 ```bash
 mkdir -p ~/thoth/keys ~/thoth/data
