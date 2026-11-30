@@ -65,6 +65,13 @@ impl Rows {
         self.set(self.len() - 1, row);
     }
 
+    /// Appends `other`'s rows, of the same dims, as they are.
+    pub fn append(&mut self, other: Rows) {
+        assert_eq!(self.dims, other.dims, "rows of other dims");
+        self.codes.extend(other.codes);
+        self.ranges.extend(other.ranges);
+    }
+
     /// Replaces row `i` with a row of finite values.
     pub fn set(&mut self, i: usize, row: &[f32]) {
         let min = row.iter().copied().fold(f32::INFINITY, f32::min);

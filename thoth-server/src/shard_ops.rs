@@ -221,6 +221,24 @@ fn current(view: &SearchView, keys: Vec<DocKey>) -> Result<Vec<DocKey>, ApiError
     Ok(live)
 }
 
+/// The Shard's share of a Codebook training's sample of `field_id`'s vector definition: up to
+/// `want[0]` vectors to train on, drawn from `seed`, and `want[1]` more held out, each part at
+/// most what one training draws (`thoth_engine::vector::VectorIndex::sample`). Reads files:
+/// blocking.
+pub fn sample_vectors(
+    shard: &ShardHost,
+    field_id: u16,
+    want: [usize; 2],
+    seed: u64,
+) -> Result<thoth_engine::vector::Sample, ApiError> {
+    let index = (shard.vector(field_id))
+        .ok_or_else(|| ApiError::Internal(format!("vector field {field_id} has no handle")))?;
+    index.sample(&shard.shard, want, seed).map_err(|e| match e {
+        thoth_engine::vector::VectorError::Log(e) => read_error(e),
+        e => ApiError::Internal(e.to_string()),
+    })
+}
+
 fn read_error(e: LogError) -> ApiError {
     match e {
         LogError::WriterStopped(_) => ApiError::ShardFailed(e.to_string()),

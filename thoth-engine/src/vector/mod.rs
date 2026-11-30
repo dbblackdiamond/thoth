@@ -233,8 +233,9 @@ fn sample_size(capacity: u32) -> [usize; 2] {
     [capacity as usize, capacity as usize / 8]
 }
 
-/// A training sample: rows k-means trains on, and rows held out of it.
-struct Sample {
+/// A training sample: rows k-means trains on, and rows held out of it. One Shard's comes from
+/// [`VectorIndex::sample`]; [`VectorIndex::train_version`] trains on several.
+pub struct Sample {
     train: kmeans::Rows,
     holdout: kmeans::Rows,
 }
@@ -245,6 +246,11 @@ impl Sample {
             train: kmeans::Rows::new(dims),
             holdout: kmeans::Rows::new(dims),
         }
+    }
+
+    /// Rows to train on, and rows held out.
+    pub fn rows(&self) -> [usize; 2] {
+        [self.train.len(), self.holdout.len()]
     }
 
     /// The rows still short of their `target`, training rows first.
@@ -569,6 +575,49 @@ impl Definition {
         Ok(cb.with_baselines(mean(sums[0]), mean(sums[1]))?)
     }
 
+    /// [`Self::fit`]'s Codebook as its file, and the file's BLAKE3 hash: what a Collection's
+    /// Shards install ([`Self::install_version`]).
+    fn train_version(
+        &self,
+        cores: &crate::cores::Cores,
+        version: u64,
+        nlist: usize,
+        sample: Sample,
+        rng: &mut kmeans::Rng,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(Vec<u8>, [u8; 32]), VectorError> {
+        let file = self
+            .fit(cores, version, nlist, sample, rng, stop)?
+            .encode()?;
+        let hash = *blake3::hash(&file).as_bytes();
+        Ok((file, hash))
+    }
+
+    /// Installs Codebook `version` from `file` in the Shard of `shared` ([`Self::install_in`]),
+    /// refusing a file whose BLAKE3 hash is not `hash` or that holds another version.
+    fn install_version(
+        &self,
+        shared: &Arc<Shared>,
+        version: u64,
+        hash: &[u8; 32],
+        file: &[u8],
+    ) -> Result<(), VectorError> {
+        if blake3::hash(file).as_bytes() != hash {
+            return Err(VectorError::Refused(format!(
+                "the file of Codebook v{version} is not the one its hash names"
+            )));
+        }
+        let codebook = Codebook::decode(file)
+            .map_err(|e| VectorError::Refused(format!("the file of Codebook v{version}: {e}")))?;
+        if codebook.version() != version {
+            return Err(VectorError::Refused(format!(
+                "the file of Codebook v{version} holds v{}",
+                codebook.version()
+            )));
+        }
+        self.install_in(shared, codebook)
+    }
+
     /// Writes `codebook` into the Shard of `shared` and publishes it as this definition's
     /// Codebook ([`VectorIndex::install`]).
     fn install_in(&self, shared: &Arc<Shared>, codebook: Codebook) -> Result<(), VectorError> {
@@ -790,6 +839,76 @@ impl VectorIndex {
     /// Collection instead ([`Self::maintain`]).
     pub fn install(&self, shard: &Shard, codebook: Codebook) -> Result<(), VectorError> {
         self.0.install_in(shard.shared(), codebook)
+    }
+
+    /// This Shard's share of a sample for a training elsewhere ([`Self::train_version`]): up
+    /// to `want[0]` usable vectors to train on, drawn as [`Self::train`] draws them in an order
+    /// seeded by `seed`, then up to `want[1]` more held out. Each part is at most what one
+    /// training draws: `vector.training_sample_vectors`, and an eighth of it held out.
+    ///
+    /// shortcut: the sample's bytes are not reserved from the index-build pool; reserve them
+    /// once a trainer on another Node holds samples (thoth-ng-yyyx.22).
+    pub fn sample(
+        &self,
+        shard: &Shard,
+        want: [usize; 2],
+        seed: u64,
+    ) -> Result<Sample, VectorError> {
+        let d = &*self.0;
+        let most = sample_size(d.config.vector.training_sample_vectors);
+        let want = [want[0].min(most[0]), want[1].min(most[1])];
+        let mut sample = Sample::new(d.def.dims as usize);
+        let (pool, view) = (shard.index_build_pool(), shard.search_view());
+        let mut rng = kmeans::Rng::new(seed);
+        d.sample_into((shard.shared(), &pool), &view, want, &mut rng, &mut sample)?;
+        Ok(sample)
+    }
+
+    /// Trains Codebook `version` from `samples`, the Collection's Shards' ([`Self::sample`]),
+    /// of the list count [`scheduled_lists`] gives `entries` (the Rowset entries of the
+    /// Collection's Shards), k-means seeded by `seed`, and returns its file and the file's
+    /// BLAKE3 hash for [`Self::install_version`]: it reads and writes no Shard. Holds one
+    /// index-build worker's share while it runs, and stops once this Shard closes.
+    pub fn train_version(
+        &self,
+        version: u64,
+        entries: u64,
+        samples: Vec<Sample>,
+        seed: u64,
+    ) -> Result<(Vec<u8>, [u8; 32]), VectorError> {
+        let d = &*self.0;
+        let mut sample = Sample::new(d.def.dims as usize);
+        for s in samples {
+            if s.train.dims != sample.train.dims {
+                return Err(VectorError::Refused("a sample of other dims".into()));
+            }
+            sample.train.append(s.train);
+            sample.holdout.append(s.holdout);
+        }
+        let shared = d.files.shared.upgrade().ok_or(VectorError::Stopped)?;
+        let (pool, cores) = (&shared.engine.index_build, shared.engine.indexing.clone());
+        let nlist = scheduled_lists(entries, &d.config.vector) as usize;
+        let rows = sample.train.len() + sample.holdout.len();
+        let _reservation = d.reserve(pool, nlist, rows)?;
+        // No Shard is held through k-means (thoth-ng-4lg).
+        drop(shared);
+        let mut rng = kmeans::Rng::new(seed);
+        d.train_version(&cores, version, nlist, sample, &mut rng, &|| {
+            d.store.is_closed()
+        })
+    }
+
+    /// Installs Codebook `version`, named from outside with its file's BLAKE3 `hash`, from
+    /// `file` into this Shard as [`Self::install`] does, refusing a file whose hash differs or
+    /// that holds another version.
+    pub fn install_version(
+        &self,
+        shard: &Shard,
+        version: u64,
+        hash: &[u8; 32],
+        file: &[u8],
+    ) -> Result<(), VectorError> {
+        self.0.install_version(shard.shared(), version, hash, file)
     }
 
     /// One pass of the Engine's trainer over this definition on the Collection's Shards of
