@@ -193,7 +193,14 @@ changed it.
 - **`FilterIn`** (`filter.rs`): the JSON filter grammar to the engine's `Filter`.
 - **`shard_ops.rs`**: one function per Shard-local operation (`append`, `get`,
   `search_clauses`, `search_random`, `rescore`, `fetch`, `submit_delete_job`,
-  `delete_job_state`, `delete_jobs`). This is the seam a cluster would turn into RPCs.
+  `delete_job_state`, `delete_jobs`). This is the seam a cluster turns into RPCs.
+- **`shard_service.rs`** and **`transport.rs`**: each shard op as a request and a response
+  message, CBOR, that the Coordinator sends to the Node holding the Shards through the
+  `Transport` trait (clustering design sections 4 and 6). Its one implementation so far is
+  `InMemoryNetwork`, which delays, drops, reorders and partitions messages from a seed. A shard
+  op on the Coordinator's own Node stays a function call; the test-only
+  `server.shard_ops_through_transport` sends the Server's own through the in-memory network,
+  and a Node out of reach is answered as an unavailable Shard (503).
 
 ### 2.7 Limits and budgets
 
