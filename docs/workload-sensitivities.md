@@ -375,16 +375,16 @@ applies. In addition:
   is CPU has not been separated.
 - **M (confounded), API search under a memory limit (session 3 block E):** hybrid on the 9.97M
   4-Shard Collection, the page cache dropped before each profile, one host and commit:
-  - 16 GiB config, no limit (64 GB): kept up with 200 users at p50 / p99 13.6 / 31 ms.
+  - 64 GB host, no limit, 16 GiB config: kept up with 200 users at p50 / p99 13.6 / 31 ms.
   - Kubernetes pod (8 CPUs, `MemoryMax` 8G): 150/s at 18.3 / 44 ms with 6.5 of its 8 cores
     busy and 3-7% IO pressure, saturating at 152/s. CPU or its search cap of 6 bound it, not
     memory.
-  - 4 GiB config (4 CPUs, `MemoryMax` 6G, 512 MiB of resident lists for ~0.9 GB of lists): at
-    most 45/s, p99 in seconds, with only 1.5 to 2.2 of its 4 cores busy, 38-45 MB/s read
-    from disk and 12-14% IO pressure. The same 4 CPUs with the data in the page cache held
+  - 6 GiB host (4 CPUs, `MemoryMax` 6G), 4 GiB config (512 MiB of resident lists for
+    ~0.9 GB of lists): at most 45/s, p99 in seconds, with only 1.5 to 2.2 of its 4 cores
+    busy, 38-45 MB/s read from disk and 12-14% IO pressure. The same 4 CPUs with the data in the page cache held
     90 to 100/s (block F, 16 GiB config).
 
-  The 4 GiB run is the first where search clearly waited on the disk with cores idle. It is
+  The 6 GiB run is the first where search clearly waited on the disk with cores idle. It is
   confounded: the configs, the CPU limits and the resident lists all differ between the
   profiles.
 
