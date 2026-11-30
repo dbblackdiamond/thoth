@@ -479,6 +479,15 @@ impl Manifest {
         self.segments.last().map_or(0, |s| s.last_seq)
     }
 
+    /// Every file this manifest names, relative to the Shard directory: each Pack and its block
+    /// directory, then [`Self::derived_files`]. Its own `MANIFEST-*` is not among them.
+    pub fn files(&self) -> impl Iterator<Item = String> + '_ {
+        let packs = self.packs.iter().flat_map(|p| {
+            ["pack", "dir"].map(|ext| format!("docs/segments/doc-{:06}.{ext}", p.pack_id))
+        });
+        packs.chain(self.derived_files())
+    }
+
     /// Every derived file this manifest references, relative to the Shard directory.
     pub fn derived_files(&self) -> impl Iterator<Item = String> + '_ {
         let projections = self.projections.iter().flat_map(ProjectionChunk::files);
@@ -1181,6 +1190,15 @@ impl ManifestStore {
         Ok(m)
     }
 
+    /// `MANIFEST-{id}`, which a retention pin names, read from its file: also after a restart,
+    /// when no pin holds it in process.
+    pub(crate) fn retained(&self, id: u64) -> Result<Manifest, ManifestError> {
+        self.load(id).map_err(|reason| ManifestError::Corrupt {
+            path: self.root.join(manifest_name(id)),
+            reason: format!("retention-pinned manifest: {reason}"),
+        })
+    }
+
     /// Refuses every later publish and GC. Taken under the publisher lock, so it waits for one
     /// in progress.
     pub fn close(&self) {
@@ -1244,6 +1262,20 @@ impl ManifestStore {
 
     /// Applies `delta` to the latest manifest and commits the result durably.
     pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, ManifestError> {
+        self.publish_with(|base| delta.apply(base))
+    }
+
+    /// Commits `m` whole under the next manifest id, whatever is latest: a Move's import of
+    /// another Replica's manifest (clustering design 8.1).
+    pub(crate) fn install(&self, m: Manifest) -> Result<Arc<Manifest>, ManifestError> {
+        self.publish_with(|_| Ok(m))
+    }
+
+    /// Commits `next` of the latest manifest durably, under the next manifest id.
+    fn publish_with(
+        &self,
+        next: impl FnOnce(&Manifest) -> Result<Manifest, ManifestError>,
+    ) -> Result<Arc<Manifest>, ManifestError> {
         let mut latest = lock(&self.latest);
         latest.usable()?;
         let base = latest
@@ -1251,7 +1283,7 @@ impl ManifestStore {
             .as_deref()
             .cloned()
             .unwrap_or_else(|| Manifest::empty(self.identity));
-        let mut next = delta.apply(&base)?;
+        let mut next = next(&base)?;
         next.manifest_id = latest.next_id;
         // The id is spent even if the publish fails, so a retry never meets a leftover file.
         latest.next_id += 1;
@@ -1323,11 +1355,7 @@ impl ManifestStore {
             .collect();
         for id in retained {
             if roots.iter().all(|m| m.manifest_id != id) {
-                let m = self.load(id).map_err(|reason| ManifestError::Corrupt {
-                    path: self.root.join(manifest_name(id)),
-                    reason: format!("retention-pinned manifest: {reason}"),
-                })?;
-                roots.push(Arc::new(m));
+                roots.push(Arc::new(self.retained(id)?));
             }
         }
         let (mut live_packs, mut live_files) = (BTreeSet::new(), BTreeSet::new());

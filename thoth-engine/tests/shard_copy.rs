@@ -1,132 +1,126 @@
-//! A Move's bootstrap copy of a Shard, prototyped (thoth-ng-yyyx.3, docs/clustering-design.md
-//! section 8): the pinned Manifest's files, the `ops`, `pk` and `vis` keyspaces read through one
-//! fjall snapshot, and the Canonical log's frames past the Manifest's Packs, opened on another
-//! Engine. The Pin is in process (the durable `RetentionPin` is thoth-ng-yyyx.26), the keyspaces
-//! go through the test-util export and import (the production ones are thoth-ng-yyyx.27), and
-//! the frames are written as the new Replica's active log, where a Secondary Replica's append
-//! (design section 11, change 4) will put them.
+//! A Move's bootstrap copy of a Shard (docs/clustering-design.md section 8.1): `Shard::export`
+//! pins the Manifest and snapshots the `ops`, `pk` and `vis` keyspaces under the visibility
+//! turn; `Engine::import_shard` loads them, the Manifest's files and the Canonical log's frames
+//! past them into another Engine, where they open as the same Shard. The cross-Node copy of the
+//! files is thoth-ng-yyyx.37; here they are copied on the local filesystem. The frames come from
+//! `Shard::ship_log`, whole while the export's retention pin is held (INVARIANTS CL9).
 mod common;
 use ciborium::Value;
 use common::derived::seal_now;
 use common::search::*;
 use common::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use thoth_engine::clock::ManualClock;
-use thoth_engine::config::EngineConfig;
 use thoth_engine::derived::Step;
-use thoth_engine::fs::RealFs;
-use thoth_engine::log::{Ack, DirectorySnapshot, Engine, LogError, SearchView, Shard};
+use thoth_engine::fs::{FaultFs, Fs};
+use thoth_engine::log::{
+    Ack, AppendError, Directory, Engine, LogError, SearchView, Shard, ShardExport,
+};
+use thoth_engine::manifest::{Manifest, ReplicaRole, ReplicaState};
 use thoth_engine::search::{FieldBoost, Filter, FilterValue, Query, Searcher, TextQuery};
-use thoth_engine::visibility::{VisibilityError, VisibilityStep, VisibilityWorker};
-use thoth_format::{encode_payload, FileHeader, FileKind, PayloadEncoding, Put, RecordBody};
+use thoth_engine::visibility::VisibilityWorker;
+use thoth_format::{encode_payload, LogRecord, PayloadEncoding, Put, RecordBody};
 
-const DIRECTORIES: [&str; 3] = ["ops", "pk", "vis"];
+const MOVE: &str = "move-1";
 
-/// What a Move's bootstrap takes from the source in one go.
-struct Copy {
-    /// Pins the Manifest whose files are copied; the source's search through it is what the
-    /// copy must answer.
-    view: SearchView,
-    directories: DirectorySnapshot,
-    /// The source's committed Seq once the snapshot is taken: the frames shipped run through it.
+/// One directory keyspace's entries, in key order.
+type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// What an import needs, read out of a [`ShardExport`] once, for imports run many times.
+struct Copied {
+    manifest: Manifest,
     through: u64,
+    directories: [Entries; 3],
+    frames: Vec<LogRecord>,
 }
 
-impl Copy {
-    /// The rule (design section 8.1): under the Shard's visibility turn, pin the Manifest, then
-    /// snapshot the directories, then read the committed Seq.
-    fn take(src: &Shard) -> Self {
-        let _turn = src.hold_visibility();
-        let view = src.search_view();
-        let directories = src.directory_snapshot();
-        let through = src.committed_seq();
-        Copy {
-            view,
-            directories,
-            through,
-        }
-    }
+fn entries(export: &ShardExport, d: Directory) -> Entries {
+    let scan = export.scan(d).map(|e| {
+        let (k, v) = e.unwrap();
+        (k.as_ref().to_vec(), v.as_ref().to_vec())
+    });
+    scan.collect()
+}
 
-    /// Each directory's applied Seq (its `m` key, little-endian) through the snapshot.
-    fn applied(&self) -> [u64; 3] {
-        DIRECTORIES.map(|d| {
-            let entries = self.directories.scan(d).unwrap();
-            entries
-                .iter()
-                .find(|(k, _)| k == b"m")
-                .map_or(0, |(_, v)| u64::from_le_bytes(v[..].try_into().unwrap()))
-        })
-    }
+/// The frames from the export's Manifest's last Pack + 1 through its committed Seq.
+fn frames(src: &Shard, export: &ShardExport) -> Vec<LogRecord> {
+    let from = export.manifest().canonical_checkpoint() + 1;
+    let mut frames = src.ship_log(from, u64::MAX).unwrap();
+    // `L` ends a Batch: what follows it the source committed after the export.
+    frames.retain(|r| r.seq <= export.through());
+    frames
+}
 
-    /// What makes the copy open as the source answered: `ops` and `pk` (one fjall batch)
-    /// not past the frames, `vis` not past the Manifest's visibility_seq, which is not past
-    /// the frames either.
-    fn check(&self) {
-        let [ops, pk, vis] = self.applied();
-        let visibility_seq = self.view.manifest().derived_checkpoints.visibility_seq;
-        assert_eq!(ops, pk, "the directories are applied in one fjall batch");
-        assert!(pk <= self.through, "{pk} > {}", self.through);
-        assert!(vis <= visibility_seq, "vis {vis} ahead of {visibility_seq}");
-        assert!(visibility_seq <= self.through);
+fn copied(src: &Shard, export: &ShardExport) -> Copied {
+    Copied {
+        manifest: export.manifest().clone(),
+        through: export.through(),
+        directories: Directory::ALL.map(|d| entries(export, d)),
+        frames: frames(src, export),
     }
 }
 
-/// Builds a Replica of `src` (rooted at `src_root`) at `dst` from `copy` and opens it on an
-/// Engine of its own, with no visibility worker running.
-fn bootstrap(
+/// Copies every file `m` names from `src_root` to `dst`.
+fn copy_files(src_root: &Path, m: &Manifest, dst: &Path) {
+    for rel in m.files() {
+        let to = dst.join(&rel);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(src_root.join(&rel), to).unwrap();
+    }
+}
+
+/// Imports `export` of `src` (rooted at `src_root`) at `dst` into `engine`, streaming each
+/// directory from the export's snapshot.
+fn import(
     src: &Shard,
     src_root: &Path,
-    copy: &Copy,
+    export: &ShardExport,
+    engine: &Engine,
+    fs: Arc<dyn Fs>,
     dst: &Path,
-    config: &EngineConfig,
-    clock: Arc<ManualClock>,
-) -> Result<Shard, LogError> {
-    let m = copy.view.manifest();
-    let cp = |rel: &str| {
-        let to = dst.join(rel);
-        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        std::fs::copy(src_root.join(rel), to).unwrap();
-    };
-    for p in &m.packs {
-        cp(&format!("docs/segments/doc-{:06}.pack", p.pack_id));
-        cp(&format!("docs/segments/doc-{:06}.dir", p.pack_id));
+) -> Result<(), LogError> {
+    let m = export.manifest();
+    let mut import = engine.import_shard(fs, dst, m.clone(), export.through())?;
+    copy_files(src_root, m, dst);
+    for d in Directory::ALL {
+        import.load_directory(d, export.scan(d))?;
     }
-    m.derived_files().for_each(|f| cp(&f));
-    let name = format!("MANIFEST-{:06}", m.manifest_id);
-    cp(&name);
-    std::fs::write(dst.join("CURRENT"), format!("{name}\n")).unwrap();
-    // The frames past the Manifest's Packs, as the new Replica's active log.
-    // shortcut: whole only because these tests compact nothing while they are read; what holds
-    // them back from compaction is design section 15's "Shipping a compacted log".
-    let header = FileHeader {
-        tenant_id: m.tenant_id,
-        collection_id: m.collection_id,
-        origin_shard_id: m.shard_id,
-        pack_id: m.active_pack_id,
-        first_seq: m.canonical_checkpoint() + 1,
-        block_codec: thoth_format::FRAMES_LAYOUT,
-    };
-    let mut log = header.encode(FileKind::Pack).to_vec();
-    src.replay(header.first_seq, |r| {
-        if r.seq <= copy.through {
-            r.encode(&mut log).unwrap();
-        }
-    })
-    .unwrap();
-    std::fs::write(dst.join("docs/active.log"), log).unwrap();
-    let mut config = config.clone();
-    config.visibility.interval = Duration::ZERO;
-    let engine = Engine::open(&dst.join("derived").join("directories"), config).unwrap();
-    for d in DIRECTORIES {
-        engine
-            .import_directory(IDENTITY, d, &copy.directories.scan(d).unwrap())
-            .unwrap();
+    import.finish(frames(src, export).into_iter().map(Ok))
+}
+
+/// [`import`] from a [`Copied`].
+fn import_copied(
+    c: &Copied,
+    src_root: &Path,
+    engine: &Engine,
+    fs: Arc<dyn Fs>,
+    dst: &Path,
+) -> Result<(), LogError> {
+    let mut import = engine.import_shard(fs, dst, c.manifest.clone(), c.through)?;
+    copy_files(src_root, &c.manifest, dst);
+    for (d, entries) in Directory::ALL.into_iter().zip(&c.directories) {
+        import.load_directory(d, entries.iter().map(|(k, v)| Ok((k, v))))?;
     }
-    engine.open_shard(Arc::new(RealFs), dst, IDENTITY, clock)
+    import.finish(c.frames.iter().cloned().map(Ok))
+}
+
+fn applied(entries: &Entries) -> u64 {
+    let m = entries.iter().find(|(k, _)| k == b"m");
+    m.map_or(0, |(_, v)| u64::from_le_bytes(v[..].try_into().unwrap()))
+}
+
+/// What makes the copy open as the source answered (design 8.1): `ops` and `pk` (one fjall
+/// batch) not past the frames, `vis` not past the Manifest's visibility_seq, nor that past them.
+fn check(export: &ShardExport) {
+    let [ops, pk, vis] = Directory::ALL.map(|d| applied(&entries(export, d)));
+    let visibility_seq = export.manifest().derived_checkpoints.visibility_seq;
+    assert_eq!(ops, pk, "the directories are applied in one fjall batch");
+    assert!(pk <= export.through(), "{pk} > {}", export.through());
+    assert!(vis <= visibility_seq, "vis {vis} ahead of {visibility_seq}");
+    assert!(visibility_seq <= export.through());
 }
 
 fn doc(pk: &str, n: u64) -> RecordBody {
@@ -270,14 +264,22 @@ fn write(src: &Shard, written: &Mutex<Vec<Written>>, n: u64, keys: u64) {
     });
 }
 
-/// Criterion 2: a copy taken while the Shard is written to, sealed, derived and its visibility
-/// worker steps, opens on another Engine and answers every get, search and Op id lookup as the
-/// source did: gets and Op ids at the shipped log's end, searches through the copied Manifest.
+/// A Batch through `wait` on a Shard that admits it at once.
+fn retry(dst: &Shard, w: &Written) -> Result<thoth_engine::log::Appended, AppendError> {
+    let wait = Duration::from_secs(30);
+    block_on(dst.append_batch_within(w.op_id.clone().into(), w.mutations.clone(), wait))
+}
+
+/// Criteria 1 to 4: an export taken while the Shard is written to, sealed, derived and its
+/// visibility worker steps, imported into an Engine that never held the Shard, opens and
+/// answers every get, search and Op id lookup as the source did: gets and Op ids at the
+/// shipped log's end, searches through the pinned Manifest. Made the Primary Replica, it
+/// deduplicates every retried Op id the source applied and carries on.
 #[test]
-fn a_copy_taken_under_writes_answers_as_the_source_did() {
+fn an_export_taken_under_writes_imports_into_another_engine_and_answers_as_the_source_did() {
     const KEYS: u64 = 300;
     let mut c = search_config(64);
-    // The Shard's own visibility worker steps beside the copy.
+    // The Shard's own visibility worker steps beside the export.
     c.visibility.interval = Duration::from_millis(1);
     c.visibility.apply_interval = Duration::from_millis(1);
     c.validate().unwrap();
@@ -296,10 +298,16 @@ fn a_copy_taken_under_writes_answers_as_the_source_did() {
     while let thoth_engine::log::CompactionOutcome::Compacted(_) = src.compact().unwrap() {
         compacted += 1;
     }
-    assert!(compacted > 0, "the copied Manifest holds compacted Packs");
+    assert!(compacted > 0, "the pinned Manifest holds compacted Packs");
 
-    let stop = AtomicBool::new(false);
-    let (copy, replica) = std::thread::scope(|scope| {
+    let (stop, deriving) = (AtomicBool::new(false), AtomicBool::new(true));
+    let dst = h.root.with_file_name("replica");
+    let engine = Engine::open(
+        &h.root.with_file_name("replica-directories"),
+        h.config.clone(),
+    );
+    let engine = engine.unwrap();
+    let (view, export) = std::thread::scope(|scope| {
         let _stop = StopOnDrop(&stop);
         scope.spawn(|| {
             for n in 400.. {
@@ -309,8 +317,8 @@ fn a_copy_taken_under_writes_answers_as_the_source_did() {
                 write(&src, &written, n, KEYS);
             }
         });
-        scope.spawn(|| {
-            while !stop.load(Ordering::Relaxed) {
+        let deriver = scope.spawn(|| {
+            while deriving.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 if matches!(d.step().unwrap(), Step::Idle | Step::BackedOff) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -318,61 +326,88 @@ fn a_copy_taken_under_writes_answers_as_the_source_did() {
         });
         let batches = || written.lock().unwrap().len();
         eventually("writes under way", || batches() >= 600);
-        // The rule holds for every copy taken while the workers run.
-        for _ in 0..50 {
-            Copy::take(&src).check();
+        // The turn keeps every export lined up while the visibility worker steps.
+        for i in 0..20 {
+            let holder = format!("probe-{i}");
+            check(&src.export(&holder).unwrap());
+            src.release_retention_pin(&holder).unwrap();
         }
-        let copy = Copy::take(&src);
-        copy.check();
-        eventually("more writes after the copy", || batches() >= 900);
-        let dst = h.root.with_file_name("replica");
-        // Built while the source is still written to.
-        let replica = bootstrap(&src, &h.root, &copy, &dst, &h.config, h.clock.clone());
-        (copy, replica.expect("the replica opens"))
+        // The source's search through the pinned Manifest is what the copy must answer: a view
+        // of the same Manifest, taken before the pin with nothing published between. Writes and
+        // seals go on; Segments and generations change only as the source's search would see.
+        deriving.store(false, Ordering::Relaxed);
+        deriver.join().unwrap();
+        let (view, export) = loop {
+            let view = src.search_view();
+            let export = src.export(MOVE).unwrap();
+            if view.manifest().manifest_id == export.manifest().manifest_id {
+                break (view, export);
+            }
+            drop(export);
+            src.release_retention_pin(MOVE).unwrap();
+        };
+        assert_eq!(**view.manifest(), *export.manifest(), "the pinned Manifest");
+        check(&export);
+        eventually("more writes after the export", || {
+            batches() >= 900 && src.committed_seq() > export.through()
+        });
+        // Imported while the source is still written to.
+        import(&src, &h.root, &export, &engine, unsynced_fs(), &dst).unwrap();
+        (view, export)
     });
+    // Its holder is done with it.
+    src.release_retention_pin(MOVE).unwrap();
+    assert!(src.retention_pins().is_empty());
     let written = written.into_inner().unwrap();
-    assert!(written.iter().any(|w| w.ack.last_seq > copy.through));
     // The frames past the copied Packs hold Seqs the directories and the generation consumed.
-    assert!(copy.view.manifest().canonical_checkpoint() < copy.through);
+    assert!(export.manifest().canonical_checkpoint() < export.through());
 
-    // The visibility state recovers to the copied Manifest without a refusal.
+    let replica = engine
+        .open_shard(unsynced_fs(), &dst, IDENTITY, h.clock.clone())
+        .unwrap();
+    assert_eq!(
+        replica.replica(),
+        ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: 0
+        },
+        "a copy is a Secondary Replica until a hand-over"
+    );
+    assert_eq!(replica.committed_seq(), export.through());
+    // The visibility state recovers to the pinned Manifest without a refusal.
     VisibilityWorker::new(&replica, None, h.config.clone()).unwrap();
     let rs = Searcher::new(&replica, definitions(), &h.config).unwrap();
-    assert_searches_match(&s, &copy.view, &rs, &replica);
-    assert_gets_match(&replica, &state_at(&written, copy.through));
-    // Every Batch through the copy is recorded with its Ack; the next one is new here.
-    let wait = Duration::from_secs(30);
-    let mut ordered = written.clone();
+    assert_searches_match(&s, &view, &rs, &replica);
+    assert_gets_match(&replica, &state_at(&written, export.through()));
+
+    // The hand-over: made the Primary Replica under the next Primary term, it finds every
+    // Batch through the export recorded with its Ack, and the next one is new.
+    let primary = ReplicaState {
+        role: ReplicaRole::PrimaryReplica,
+        primary_term: 1,
+    };
+    block_on(replica.set_replica(primary)).unwrap();
+    let mut ordered: Vec<Written> = written;
     ordered.sort_by_key(|w| w.ack.first_seq);
-    for w in ordered.iter().filter(|w| w.ack.last_seq <= copy.through) {
-        let r = block_on(replica.append_batch_within(
-            w.op_id.clone().into(),
-            w.mutations.clone(),
-            wait,
-        ))
-        .unwrap();
+    let (through, after): (Vec<Written>, Vec<Written>) =
+        (ordered.into_iter()).partition(|w| w.ack.last_seq <= export.through());
+    for w in &through {
+        let r = retry(&replica, w).unwrap();
         assert!(r.deduped && r.ack == w.ack, "{}", w.op_id);
     }
-    let next = ordered
-        .iter()
-        .find(|w| w.ack.last_seq > copy.through)
-        .unwrap();
-    let r = block_on(replica.append_batch_within(
-        next.op_id.clone().into(),
-        next.mutations.clone(),
-        wait,
-    ))
-    .unwrap();
-    assert!(
-        !r.deduped && r.ack == next.ack,
-        "the Replica's log goes on at the same Seqs"
-    );
+    let r = retry(&replica, &after[0]).unwrap();
+    assert!(!r.deduped && r.ack.first_seq > export.through());
+    let mut history = through;
+    history.push(Written {
+        ack: r.ack,
+        ..after[0].clone()
+    });
 
-    // The Replica carries on from the copy with its own workers: once its Segments and its
-    // generation cover its log, a search sees exactly the live Revisions.
+    // The Replica carries on with its own workers: once its Segments and its generation cover
+    // its log, a search sees exactly the live Revisions.
     seal_now(&h, &replica);
     derive_all(&mut deriver_for(&h, &replica, &rs), &replica);
-    let state = state_at(&written, next.ack.last_seq);
+    let state = state_at(&history, r.ack.last_seq);
     assert_gets_match(&replica, &state);
     for tag in ["red", "blue"] {
         let f = Filter::Eq {
@@ -394,94 +429,256 @@ fn a_copy_taken_under_writes_answers_as_the_source_did() {
     }
 }
 
-/// Criterion 3: a `vis` keyspace snapshotted after a step published a newer generation than
-/// the pinned Manifest's is ahead of it, and the copy's visibility worker refuses to start
-/// (VG3). Taken under the visibility turn, the same step waits, and the copy opens and answers.
-#[test]
-fn a_vis_ahead_of_the_copied_manifest_is_refused_and_the_turn_keeps_it_behind() {
-    let h = harness_with(search_config(64));
-    let src = h.open(unsynced_fs());
-    let s = searcher(&h, &src);
+/// A compacted, derived and stepped Shard, quiescent: `(written, the source's Searcher)`.
+fn history(h: &Harness, src: &Shard) -> (Vec<Written>, Searcher) {
+    let s = searcher(h, src);
     let written = Mutex::new(Vec::new());
     for n in 0..200 {
-        write(&src, &written, n, 100);
+        write(src, &written, n, 100);
     }
-    let mut d = deriver_for(&h, &src, &s);
-    derive_all(&mut d, &src);
-    let mut w = VisibilityWorker::new(&src, None, h.config.clone()).unwrap();
-    for n in 200..220 {
-        write(&src, &written, n, 100);
+    derive_all(&mut deriver_for(h, src, &s), src);
+    flush_for_compaction(src, &h.config);
+    while let thoth_engine::log::CompactionOutcome::Compacted(_) = src.compact().unwrap() {}
+    for n in 200..240 {
+        write(src, &written, n, 100);
     }
+    derive_all(&mut deriver_for(h, src, &s), src);
+    (written.into_inner().unwrap(), s)
+}
 
-    // The pin, then a step, then the snapshot: `vis` is applied past the pinned generation.
+/// Criterion 3, the copy used and not rebuilt: an import opens on the exported keyspaces
+/// byte for byte, with no directory caught up or rebuilt from the log (a rebuild answers the
+/// same gets, so answers alone would not show it), and answers as the source did.
+#[test]
+fn an_import_opens_on_the_exported_keyspaces_byte_for_byte() {
+    let h = harness_with(search_config(64));
+    let src = h.open(unsynced_fs());
+    let (written, s) = history(&h, &src);
     let view = src.search_view();
-    assert!(matches!(
-        w.step(&src).unwrap(),
-        VisibilityStep::Applied { .. }
-    ));
-    let ahead = Copy {
-        view,
-        directories: src.directory_snapshot(),
-        through: src.committed_seq(),
-    };
-    let visibility_seq = ahead.view.manifest().derived_checkpoints.visibility_seq;
-    let [ops, pk, vis] = ahead.applied();
-    assert!(vis > visibility_seq, "{vis} <= {visibility_seq}");
-    assert!(ops == pk && pk <= ahead.through);
-    let dst = h.root.with_file_name("ahead");
-    let replica = bootstrap(&src, &h.root, &ahead, &dst, &h.config, h.clock.clone()).unwrap();
-    let r = VisibilityWorker::new(&replica, None, h.config.clone());
+    let export = src.export(MOVE).unwrap();
+    assert_eq!(**view.manifest(), *export.manifest());
+    check(&export);
+    let dst = h.root.with_file_name("replica");
+    let mut config = h.config.clone();
+    // Each Batch a catch-up replays would hit `ops.catch_up_flushed`.
+    config.log.op_directory_catch_up_batches = 1;
+    let engine = Engine::open(&h.root.with_file_name("replica-directories"), config).unwrap();
+    import(&src, &h.root, &export, &engine, unsynced_fs(), &dst).unwrap();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let replica = engine
+        .open_shard(fault.clone(), &dst, IDENTITY, h.clock.clone())
+        .unwrap();
+    assert_eq!(fault.crash_point_hits("ops.catch_up_flushed"), 0);
+    VisibilityWorker::new(&replica, None, h.config.clone()).unwrap();
+    let opened = replica.export("check").unwrap();
+    for d in Directory::ALL {
+        assert!(entries(&opened, d) == entries(&export, d), "{d:?}");
+    }
+    let rs = Searcher::new(&replica, definitions(), &h.config).unwrap();
+    assert_searches_match(&s, &view, &rs, &replica);
+    assert_gets_match(&replica, &state_at(&written, export.through()));
+}
+
+/// An export whose `vis` is applied past the pinned Manifest's visibility_seq is refused and
+/// its retention pin released: the copy's visibility worker would refuse it (VG3). The turn
+/// keeps a step from overtaking the pin; a manifest fallback (M4) still can leave `vis` ahead.
+#[test]
+fn an_export_of_a_vis_ahead_of_its_manifest_is_refused_and_unpinned() {
+    let h = harness();
+    let src = h.open_real();
+    append(&src, "a", vec![put("k", b"1")]).unwrap();
+    settle(&src);
+    // Held so no GC takes it before the fallback.
+    let pin = src.pin();
+    let behind = pin.manifest().manifest_id;
+    append(&src, "b", vec![put("k", b"2")]).unwrap();
+    settle(&src);
+    assert!(src.view_manifest_id() > behind);
+    drop((pin, src));
+    std::fs::write(h.root.join("CURRENT"), format!("MANIFEST-{behind:06}\n")).unwrap();
+    let src = h.open_real();
+    assert_eq!(src.view_manifest_id(), behind);
+    let r = src.export(MOVE);
     assert!(
-        matches!(r, Err(VisibilityError::Log(LogError::Inconsistent { .. }))),
+        matches!(r, Err(LogError::Inconsistent { .. })),
         "{:?}",
         r.err()
     );
-    drop((replica, ahead));
+    assert!(src.retention_pins().is_empty());
+}
 
-    // Under the turn: the step that would overtake the pin runs only once the snapshot is taken.
-    for n in 220..240 {
-        write(&src, &written, n, 100);
+/// An import refuses what would not open as the exported Shard, and leaves its marker.
+#[test]
+fn an_import_refuses_a_shard_directory_a_gap_in_its_frames_and_a_missing_directory() {
+    let h = harness();
+    let src = h.open(unsynced_fs());
+    for i in 0..20 {
+        append(&src, &format!("op-{i}"), vec![put(&format!("k{i}"), b"v")]).unwrap();
     }
-    let copy = std::thread::scope(|scope| {
-        let turn = src.hold_visibility();
-        let step = scope.spawn(|| w.step(&src).unwrap());
-        let view = src.search_view();
-        let directories = src.directory_snapshot();
-        let through = src.committed_seq();
-        drop(turn);
-        assert!(matches!(
-            step.join().unwrap(),
-            VisibilityStep::Applied { .. }
-        ));
-        Copy {
-            view,
-            directories,
-            through,
-        }
-    });
-    copy.check();
-    let visibility_seq =
-        |m: &thoth_engine::manifest::Manifest| m.derived_checkpoints.visibility_seq;
-    assert!(visibility_seq(src.pin().manifest()) > visibility_seq(copy.view.manifest()));
-    let dst = h.root.with_file_name("behind");
-    let replica = bootstrap(&src, &h.root, &copy, &dst, &h.config, h.clock.clone()).unwrap();
-    VisibilityWorker::new(&replica, None, h.config.clone()).unwrap();
-    // Nothing was written since the copy, so the Replica opens on the copied keyspaces as they
-    // are: no directory was rebuilt or caught up.
-    for d in DIRECTORIES {
-        let opened = replica.directory_snapshot().scan(d).unwrap();
-        assert!(opened == copy.directories.scan(d).unwrap(), "{d}");
+    settle(&src);
+    let export = src.export(MOVE).unwrap();
+    let c = copied(&src, &export);
+    let engine = Engine::open(&h.root.with_file_name("directories"), h.config.clone()).unwrap();
+    let fs = unsynced_fs();
+    let refused = |r: Result<(), LogError>| match r {
+        Err(LogError::Inconsistent { reason, .. }) => reason,
+        r => panic!("{r:?}"),
+    };
+    // The source's own directory holds a Shard.
+    let r = engine.import_shard(fs.clone(), &h.root, c.manifest.clone(), c.through);
+    assert!(refused(r.map(drop)).contains("a Shard is already here"));
+
+    let dst = h.root.with_file_name("replica");
+    let begin = || engine.import_shard(fs.clone(), &dst, c.manifest.clone(), c.through);
+    let mut import = begin().unwrap();
+    copy_files(&h.root, &c.manifest, &dst);
+    for (d, e) in Directory::ALL.into_iter().zip(&c.directories).take(2) {
+        import
+            .load_directory(d, e.iter().map(|(k, v)| Ok((k, v))))
+            .unwrap();
     }
-    let rs = Searcher::new(&replica, definitions(), &h.config).unwrap();
-    assert_searches_match(&s, &copy.view, &rs, &replica);
-    assert_gets_match(
-        &replica,
-        &state_at(&written.into_inner().unwrap(), copy.through),
+    let unordered = c.directories[2].iter().rev().map(|(k, v)| Ok((k, v)));
+    let r = import.load_directory(Directory::Visibility, unordered);
+    assert!(refused(r).contains("out of order"));
+    let r = import.finish(c.frames.iter().cloned().map(Ok));
+    assert!(refused(r).contains("Visibility directory was not imported"));
+    let opened = engine.open_shard(fs.clone(), &dst, IDENTITY, h.clock.clone());
+    assert!(matches!(opened.err(), Some(LogError::Importing(_))));
+
+    let mut import = begin().unwrap();
+    for (d, e) in Directory::ALL.into_iter().zip(&c.directories) {
+        import
+            .load_directory(d, e.iter().map(|(k, v)| Ok((k, v))))
+            .unwrap();
+    }
+    let gap = c.frames.iter().enumerate().filter(|(i, _)| *i != 3);
+    let r = import.finish(gap.map(|(_, r)| Ok(r.clone())));
+    assert!(refused(r).contains("expected"), "a gap in the frames");
+    let opened = engine.open_shard(fs.clone(), &dst, IDENTITY, h.clock.clone());
+    assert!(matches!(opened.err(), Some(LogError::Importing(_))));
+
+    // Begun again, it starts over and finishes.
+    import_copied(&c, &h.root, &engine, fs.clone(), &dst).unwrap();
+    let replica = engine
+        .open_shard(fs, &dst, IDENTITY, h.clock.clone())
+        .unwrap();
+    assert_eq!(
+        replica.get(b"k7").unwrap().unwrap().payload,
+        cbor_payload(b"v")
     );
 }
 
-/// Criterion 4, measured locally (the 10M droplet run is still to do): the keyspace copy's
-/// time per directory. Run in release:
+/// Every key's Current revision: payload and put_seq.
+fn gets(shard: &Shard, keys: u64) -> Vec<Option<(Vec<u8>, u64)>> {
+    let get = |k| shard.get(format!("pk-{k:03}").as_bytes()).unwrap();
+    (0..keys)
+        .map(|k| get(k).map(|r| (r.payload, r.doc_key.put_seq)))
+        .collect()
+}
+
+/// Criterion 5: a power cut at each step of an import, under each seed, leaves a directory
+/// that a later open either refuses as an unfinished import, which an import begun again
+/// clears and completes, or opens as the whole Shard.
+#[test]
+fn a_crash_at_each_step_of_an_import_leaves_no_shard_or_the_whole_shard() {
+    let h = harness_with(search_config(64));
+    let src = h.open(unsynced_fs());
+    history(&h, &src);
+    let export = src.export(MOVE).unwrap();
+    let c = copied(&src, &export);
+    let want = gets(&src, 100);
+    assert!(want.iter().flatten().count() > 50);
+
+    // The import's steps, each crash point as often as it is reached.
+    let points = {
+        let dir = tempfile::tempdir().unwrap();
+        let fault = FaultFs::new(unsynced_fs());
+        let engine = Engine::open(&dir.path().join("directories"), h.config.clone()).unwrap();
+        let dst = dir.path().join("shard");
+        let fs = Arc::new(fault);
+        import_copied(&c, &h.root, &engine, fs.clone(), &dst).unwrap();
+        let seen = fs.crash_points_seen();
+        seen.into_iter()
+            .flat_map(|p| (1..=fs.crash_point_hits(&p)).map(move |nth| (p.clone(), nth)))
+            .collect::<Vec<_>>()
+    };
+    let names: BTreeSet<&str> = points.iter().map(|(p, _)| &p[..]).collect();
+    for p in [
+        "import.marked",
+        "import.directory_loaded",
+        "active.dir_synced",
+        "import.files_synced",
+        "current.renamed",
+        "import.unmarked",
+    ] {
+        assert!(names.contains(p), "{p} in {names:?}");
+    }
+    let cases: Vec<(String, u64, Option<u64>)> = points
+        .iter()
+        .flat_map(|(p, nth)| [None, Some(1)].map(|seed| (p.clone(), *nth, seed)))
+        .collect();
+    let (whole, refused) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let next = AtomicUsize::new(0);
+    // Each case mostly waits on fjall's real syncs.
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while let Some((point, nth, seed)) = cases.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    let counter = match crash_case(&h, &c, &want, point, *nth, *seed) {
+                        true => &whole,
+                        false => &refused,
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    assert!(whole.into_inner() > 0 && refused.into_inner() > 0);
+}
+
+/// Imports `c` with a power cut at the `nth` `point`, then opens the directory on a new Engine
+/// over the same Database. Returns whether it opened whole without a second import.
+fn crash_case(
+    h: &Harness,
+    c: &Copied,
+    want: &[Option<(Vec<u8>, u64)>],
+    point: &str,
+    nth: u64,
+    seed: Option<u64>,
+) -> bool {
+    let what = format!("{point} #{nth}, entry seed {seed:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let (dst, directories) = (dir.path().join("shard"), dir.path().join("directories"));
+    let fault = Arc::new(match seed {
+        None => FaultFs::new(unsynced_fs()),
+        Some(seed) => FaultFs::with_partial_dir_entries(unsynced_fs(), seed),
+    });
+    fault.arm_crash_point_at(point, nth);
+    let engine = Engine::open(&directories, h.config.clone()).unwrap();
+    let r = import_copied(c, &h.root, &engine, fault.clone(), &dst);
+    assert!(r.is_err() && fault.crashed(), "{what}: {r:?}");
+    drop(engine);
+    let fs = fault.recover();
+
+    let engine = Engine::open(&directories, h.config.clone()).unwrap();
+    let open = || engine.open_shard(fs.clone(), &dst, IDENTITY, h.clock.clone());
+    let (shard, whole) = match open() {
+        Ok(shard) => (shard, true),
+        Err(LogError::Importing(_)) => {
+            import_copied(c, &h.root, &engine, fs.clone(), &dst).unwrap();
+            (open().unwrap(), false)
+        }
+        Err(e) => panic!("{what}: {e}"),
+    };
+    assert_eq!(gets(&shard, 100), want, "{what}");
+    assert_eq!(shard.committed_seq(), c.through, "{what}");
+    assert_eq!(shard.replica().role, ReplicaRole::SecondaryReplica);
+    whole
+}
+
+/// The keyspace copy's time per directory, measured locally (the 10M droplet run is still to
+/// do). Run in release:
 /// `THOTH_COPY_DOCS=1000000 cargo test --release -p thoth-engine --test shard_copy -- --ignored --nocapture`
 #[test]
 #[ignore]
@@ -503,25 +700,30 @@ fn measure_the_directory_copy() {
         "{docs} docs in Batches of {batch}: written and settled in {:.1} s",
         started.elapsed().as_secs_f64()
     );
-    let copy = Copy::take(&src);
-    copy.check();
-    for d in DIRECTORIES {
+    let export = src.export(MOVE).unwrap();
+    check(&export);
+    let engine = Engine::open(&h.root.with_file_name("directories"), h.config.clone()).unwrap();
+    let dst = h.root.with_file_name("replica");
+    let m = export.manifest().clone();
+    let mut import = engine
+        .import_shard(unsynced_fs(), &dst, m, export.through())
+        .unwrap();
+    for d in Directory::ALL {
+        let (n, bytes) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let counted = export.scan(d).inspect(|e| {
+            let (k, v) = e.as_ref().unwrap();
+            n.fetch_add(1, Ordering::Relaxed);
+            bytes.fetch_add(k.as_ref().len() + v.as_ref().len(), Ordering::Relaxed);
+        });
         let t = Instant::now();
-        let entries = copy.directories.scan(d).unwrap();
-        let scanned = t.elapsed();
-        let bytes: usize = entries.iter().map(|(k, v)| k.len() + v.len()).sum();
-        let dir = h.root.with_file_name(format!("import-{d}"));
-        let engine = Engine::open(&dir, h.config.clone()).unwrap();
-        let t = Instant::now();
-        engine.import_directory(IDENTITY, d, &entries).unwrap();
-        let imported = t.elapsed();
-        let per_doc = (scanned + imported).as_nanos() as f64 / docs as f64;
+        import.load_directory(d, counted).unwrap();
+        let took = t.elapsed();
         eprintln!(
-            "{d}: {} entries, {:.1} MiB; scan {:.3} s, import {:.3} s; {per_doc:.0} ns per document",
-            entries.len(),
-            bytes as f64 / (1 << 20) as f64,
-            scanned.as_secs_f64(),
-            imported.as_secs_f64(),
+            "{d:?}: {} entries, {:.1} MiB; scanned and loaded in {:.3} s, {:.0} ns per document",
+            n.into_inner(),
+            bytes.into_inner() as f64 / (1 << 20) as f64,
+            took.as_secs_f64(),
+            took.as_nanos() as f64 / docs as f64,
         );
     }
 }
