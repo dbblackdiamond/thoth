@@ -1,6 +1,6 @@
 # Issue tracker: Beads (bd)
 
-Issues and specs for this repo live in beads (`bd`). Beads has no remote of its own (never `bd dolt push`): its data is local in `.beads/`, and `.beads/issues.jsonl` travels with git. Run `bd prime` for the full command reference.
+Issues and specs for this repo live in beads (`bd`). Beads has no remote of its own (never `bd dolt push`): its data is local in `.beads/`. `.beads/issues.jsonl` is a local export, ignored by git and never committed (owner, 2026-11-29: the repo is public). Run `bd prime` for the full command reference.
 
 ## Conventions
 

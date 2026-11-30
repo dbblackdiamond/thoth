@@ -71,3 +71,6 @@ bd.db
 # They would override fork protection in .git/info/exclude.
 # Config files (metadata.json, config.yaml) are tracked by git by default
 # since no pattern above ignores them.
+
+# Issue export (bd export.auto): local only, not tracked (owner 2026-11-29). The data lives in dolt/.
+issues.jsonl
