@@ -129,17 +129,9 @@ impl Coordinator {
         // shortcut: counts the jobs the manifests hold, so a burst of submits faster than the
         // visibility workers consume them passes the cap; count submitted ones too if the cap
         // must be exact.
-        let mut pending = HashSet::new();
-        for shard in &host.shards {
-            let pin = shard.shard.pin();
-            pending.extend(
-                pin.manifest()
-                    .visibility
-                    .pending_jobs
-                    .iter()
-                    .map(|j| j.job_id),
-            );
-        }
+        let pending: HashSet<u64> = (host.shards.iter())
+            .flat_map(|s| shard_ops::pending_delete_jobs(s))
+            .collect();
         let max = self.server.max_pending_delete_jobs;
         if !pending.contains(&job_id) && pending.len() >= max {
             return Err(ApiError::PendingJobs(max));

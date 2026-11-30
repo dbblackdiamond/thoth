@@ -273,6 +273,23 @@ pub fn delete_jobs(shard: &ShardHost) -> Vec<ShardJob> {
     pending.chain(finished).collect()
 }
 
+/// The job ids of the Shard's pending Delete jobs: not those whose command the visibility
+/// worker has not consumed.
+pub fn pending_delete_jobs(shard: &ShardHost) -> Vec<u64> {
+    let pin = shard.shard.pin();
+    let pending = pin.manifest().visibility.pending_jobs.iter();
+    pending.map(|j| j.job_id).collect()
+}
+
+/// The state of each Index definition the Shard's Schema lists, by definition id.
+pub fn index_states(shard: &ShardHost) -> Vec<(u64, thoth_engine::schema::IndexState)> {
+    let pin = shard.shard.pin();
+    let m = pin.manifest();
+    (m.schema.indexes.iter())
+        .filter_map(|i| Some((i.definition_id, m.index_state(i.definition_id)?)))
+        .collect()
+}
+
 fn append_error(e: AppendError) -> ApiError {
     match e {
         AppendError::Refused(_)
