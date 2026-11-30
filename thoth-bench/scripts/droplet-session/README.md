@@ -27,9 +27,11 @@ file; a derivation that changes nothing fails the setup):
 | `c16` | `config/thoth-server-16g.yaml` (max_indexing_cores 4, max_searching_cores 12) | A, B, C, D, E, G, H, J |
 | `c16-idx0`, `-idx8`, `-idx12` | `c16`, max_indexing_cores 0/8/12 | I (session 2's `c16-idx0`), G |
 | `c16-cores4`, `-cores8`, `-cores16` | `c16`, cpu.cores N and max_searching_cores 3N/4 (c16's 12 of 16) | F, with CPUQuota N x 100% |
-| `k8s` | `deploy/kubernetes/base/thoth-server.yaml` as shipped | (base of the next two) |
+| `k8s` | `deploy/kubernetes/base/thoth-server.yaml` as shipped | (base of the next one) |
 | `k8s-s6` | `k8s` plus max_searching_cores 6, as session 2 ran it (exxg.3) | E, MemoryMax=8G CPUQuota=800% |
-| `k8s-s6-bc64` | `k8s-s6` with block_cache_bytes 64Mi (thoth-ng-qdob) | E, same limits |
+
+Session 3 also ran `k8s-s6-bc64`, `k8s-s6` with block_cache_bytes 64Mi (thoth-ng-qdob, step
+`E-k8s-bc64`). The pod config has shipped 64Mi since, so that arm is gone.
 | `4g` | `config/thoth-server-4g.yaml` | E, `$E4G_PROPS` |
 
 The data dirs live in `/var/lib/thoth/<name>`; `restart.sh` points the configs' `data_dir`
@@ -46,7 +48,7 @@ The data dirs live in `/var/lib/thoth/<name>`; `restart.sh` points the configs' 
 | I | `I-base-4m-4s`: base binary, `c16-idx0`, 4M, 4 Shards; compare with session 2's `r4m-new-4s` |
 | J | `J-perf-<1s,4s>`: hybrid at 200 users, perf for 60 s in the middle |
 | D | `D-np<32..512>-<1s,4s>`: vector at 100 users per nprobe |
-| E | `E-c16`, `E-k8s`, `E-k8s-bc64`, `E-4g`: hybrid at 50 to 200 users on `d10-4s`, page cache dropped at each start |
+| E | `E-c16`, `E-k8s`, `E-4g`: hybrid at 50 to 200 users on `d10-4s`, page cache dropped at each start |
 | F | `F-cores<4,8,16>-<1s,4s>`: hybrid at 6, 12, 19 and 25 users per core |
 | G | `G-idx<4,8,12>-<1s,4s>`: 4M ingests |
 | H | `H-ingest-search`: a 10M 4-Shard ingest, 100 hybrid users from 60 s in for 480 s |

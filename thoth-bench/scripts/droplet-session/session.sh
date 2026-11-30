@@ -154,7 +154,6 @@ block_E() { # deployment profiles on the 4-Shard data, caches dropped at each st
   local u; u=$(users 50 100 150 200)
   step E-c16 sweep_step c16 d10-4s yes hybrid "$u"
   step E-k8s sweep_step k8s-s6 d10-4s yes hybrid "$u" MemoryMax=8G CPUQuota=800%
-  step E-k8s-bc64 sweep_step k8s-s6-bc64 d10-4s yes hybrid "$u" MemoryMax=8G CPUQuota=800%
   # shellcheck disable=SC2086
   step E-4g sweep_step 4g d10-4s yes hybrid "$u" $E4G_PROPS
 }

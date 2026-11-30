@@ -15,13 +15,18 @@
 #   docs/workload-sensitivities.md, "Memory: engine budget").
 engine:
   memory:
-    # The default 1.5 GiB plus 768 MiB for the lists below: the pools sum to 2,144 MiB, leaving
-    # 160 MiB of headroom as the default does (128 MiB). With server.request_bytes (256 MiB) and
-    # the process itself, about 3 GiB of the 8 GiB; the rest is page cache.
+    # The default 1.5 GiB plus 768 MiB for the lists below. With the block cache below, the
+    # pools sum to 2,016 MiB, leaving 288 MiB of headroom (the default leaves 128 MiB). With
+    # server.request_bytes (256 MiB) and the process itself, about 3 GiB of the 8 GiB; the rest
+    # is page cache.
     engine_budget_bytes: 2304Mi       # 2.25 GiB
     # ~84 B per vector entry: 1 GiB keeps the lists of ~12M documents (one vector field) resident.
     # For a larger Collection, raise both by entries x 84 B (and the pod's memory limit with them).
     ann_resident_bytes: 1Gi
+    # The default 192 MiB missed 94% of lookups at 10M documents. Given to the page cache, 128
+    # MiB of it cut hybrid p99 at 150 users from 44 to 38 ms, and raised the most searches/s
+    # from 152 to 168 (thoth-ng-qdob, docs/performance.md).
+    block_cache_bytes: 64Mi
 server:
   # The PersistentVolumeClaim `data` (statefulset.yaml).
   data_dir: /var/lib/thoth/data
