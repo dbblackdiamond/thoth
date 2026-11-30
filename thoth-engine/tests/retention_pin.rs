@@ -62,10 +62,12 @@ fn derive(d: &mut Deriver) -> usize {
     }
 }
 
-/// Compacts every Pack and publishes twice, so neither the committed manifest nor its
-/// predecessor lists the old Packs, then GCs.
+/// Compacts every Pack the retention pins let compaction take (CL9) and publishes twice, so
+/// neither the committed manifest nor its predecessor lists the old Packs, then GCs.
 fn compact_all(shard: &Shard) {
-    let ids: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    let retained = shard.pin().manifest().retained_seq();
+    let packs = shard.packs().into_iter().filter(|p| p.last_seq <= retained);
+    let ids: Vec<u64> = packs.map(|p| p.pack_id).collect();
     shard.compact_packs(&ids).unwrap();
     shard.publish(ManifestDelta::default()).unwrap();
     shard.publish(ManifestDelta::default()).unwrap();
@@ -86,6 +88,7 @@ fn a_retention_pin_keeps_every_file_through_compaction_merges_and_a_restart_unti
     let want = RetentionPin {
         holder: "move-1".into(),
         manifest_id: before.manifest().manifest_id,
+        seq: before.manifest().canonical_checkpoint(),
     };
     assert_eq!(pin, want);
     let pinned = files(before.manifest());

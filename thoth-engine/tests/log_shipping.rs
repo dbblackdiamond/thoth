@@ -1,0 +1,456 @@
+//! Log shipping (clustering design 8 step 3, 9.2): a Primary Replica's reader of its log from a
+//! Seq, kept whole past a retention pin's Seq (CL9), and a Secondary Replica that appends the
+//! shipped Batches as they are and derives, compacts and merges on its own (CL10).
+mod common;
+use ciborium::Value;
+use common::derived::*;
+use common::search::*;
+use common::*;
+use std::sync::Arc;
+use std::time::Duration;
+use thoth_engine::derived::Step;
+use thoth_engine::fs::FaultFs;
+use thoth_engine::log::{AppendError, CompactionOutcome, LogError, Revision, Shard};
+use thoth_engine::manifest::{DeleteJobState, ReplicaRole, ReplicaState};
+use thoth_engine::search::{FieldBoost, Filter, FilterValue, Query, TextQuery};
+use thoth_engine::visibility::submit_delete_job;
+use thoth_format::{encode_payload, DocKey, LogRecord, PayloadEncoding, Put, RecordBody};
+
+fn primary(primary_term: u64) -> ReplicaState {
+    ReplicaState {
+        role: ReplicaRole::PrimaryReplica,
+        primary_term,
+    }
+}
+
+fn secondary(primary_term: u64) -> ReplicaState {
+    ReplicaState {
+        role: ReplicaRole::SecondaryReplica,
+        primary_term,
+    }
+}
+
+const TITLES: [&str; 4] = [
+    "quick brown fox",
+    "lazy dog",
+    "the fox and the dog",
+    "zebra",
+];
+const COLOURS: [&str; 3] = ["red", "green", "blue"];
+
+fn doc(pk: usize, round: usize) -> RecordBody {
+    let at = pk + round;
+    RecordBody::Put(Put {
+        pk: format!("pk-{pk}").into_bytes(),
+        vectors: vec![],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[
+            (TITLE, Value::Text(format!("{} {round}", TITLES[at % 4]))),
+            (TAG, Value::Text(COLOURS[at % 3].into())),
+        ]),
+    })
+}
+
+/// Batch `i` of a round: three Puts over twelve keys, so each round rewrites every key twice,
+/// and a DeleteById every fifth Batch.
+fn batch(round: usize, i: usize) -> Vec<RecordBody> {
+    let mut b: Vec<_> = (0..3).map(|j| doc((3 * i + j) % 12, round)).collect();
+    if i % 5 == 4 {
+        b.push(delete(&format!("pk-{}", (i + round) % 12)));
+    }
+    b
+}
+
+/// Eight Batches, sealed every four.
+fn ingest(h: &Harness, shard: &Shard, round: usize) {
+    for i in 0..8 {
+        append(shard, &format!("r{round}-{i}"), batch(round, i)).unwrap();
+        if i % 4 == 3 {
+            seal_now(h, shard);
+        }
+    }
+}
+
+/// Ships `source`'s log to `to` from its next Seq, `max_bytes` at a time, until `to` holds
+/// all of it; returns the shipments.
+fn catch_up(source: &Shard, to: &Shard, max_bytes: u64) -> usize {
+    for shipments in 0.. {
+        let records = source.ship_log(to.committed_seq() + 1, max_bytes).unwrap();
+        let Some(last) = records.last().map(|r| r.seq) else {
+            assert_eq!(to.committed_seq(), source.committed_seq());
+            return shipments;
+        };
+        assert!(matches!(records[0].body, RecordBody::BatchStart(_)));
+        assert!(matches!(
+            records.last().unwrap().body,
+            RecordBody::BatchCommit(_)
+        ));
+        assert_eq!(block_on(to.append_shipped(records)).unwrap(), last);
+    }
+    unreachable!()
+}
+
+fn gets(shard: &Shard) -> Vec<Option<Revision>> {
+    let get = |k| shard.get(format!("pk-{k}").as_bytes()).unwrap();
+    (0..12).map(get).collect()
+}
+
+fn red() -> Filter {
+    Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text("red".into()),
+    }
+}
+
+fn refused(r: Result<u64, AppendError>, next: u64) -> bool {
+    matches!(r, Err(AppendError::ShipRefused { next_seq, .. }) if next_seq == next)
+}
+
+#[test]
+fn a_compacted_log_ships_only_past_a_retention_pins_seq_which_compaction_keeps_whole() {
+    let h = harness_with(derived_config(2));
+    let shard = h.open_real();
+    ingest(&h, &shard, 0);
+    flush_for_compaction(&shard, &h.config);
+    let ids: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    shard.compact_packs(&ids).unwrap();
+    // Compaction dropped superseded Puts and DeleteByIds: no whole Batches from Seq 1.
+    let gone = shard.ship_log(1, u64::MAX);
+    assert!(
+        matches!(gone, Err(LogError::NotShippable { seq: 1, .. })),
+        "{gone:?}"
+    );
+
+    let pin = shard.take_retention_pin("move-1").unwrap();
+    assert_eq!(
+        pin.seq,
+        shard.committed_seq(),
+        "the pinned manifest's last Packed Seq"
+    );
+    let from = pin.seq + 1;
+    ingest(&h, &shard, 1);
+    seal_now(&h, &shard);
+    flush_for_compaction(&shard, &h.config);
+    let past = |shard: &Shard| -> Vec<u64> {
+        let packs = shard.packs().into_iter().filter(|p| p.first_seq >= from);
+        packs.map(|p| p.pack_id).collect()
+    };
+    let sealed = past(&shard);
+    assert!(sealed.len() > 1, "{sealed:?}");
+    let refused = shard.compact_packs(&sealed);
+    assert!(
+        matches!(refused, Err(LogError::CompactionRefused(_))),
+        "{refused:?}"
+    );
+    // The triggers rewrite only Packs at or below the pin's Seq.
+    for _ in 0..10 {
+        if !matches!(shard.compact().unwrap(), CompactionOutcome::Compacted(_)) {
+            break;
+        }
+    }
+    assert_eq!(past(&shard), sealed, "the sealed Packs past the pin stay");
+
+    let whole = shard.ship_log(from, u64::MAX).unwrap();
+    assert_eq!(
+        regroup_from(whole.clone(), from - 1),
+        committed_from(&shard, from)
+    );
+    // Bounded reads end at a BatchCommit, and the next starts after it.
+    let (mut shipped, mut next) = (Vec::new(), from);
+    loop {
+        let records = shard.ship_log(next, 1).unwrap();
+        let Some(last) = records.last() else { break };
+        assert!(matches!(last.body, RecordBody::BatchCommit(_)));
+        next = last.seq + 1;
+        shipped.extend(records);
+    }
+    assert_eq!(shipped, whole);
+    let inside = shard.ship_log(from + 1, u64::MAX);
+    assert!(
+        matches!(inside, Err(LogError::NotShippable { .. })),
+        "a Seq inside a Batch starts nothing: {inside:?}"
+    );
+
+    // Released, the Packs past it compact like any other, and the reader has lost its place.
+    shard.release_retention_pin("move-1").unwrap();
+    shard.compact_packs(&sealed).unwrap();
+    let lost = shard.ship_log(from, u64::MAX);
+    assert!(
+        matches!(lost, Err(LogError::NotShippable { .. })),
+        "{lost:?}"
+    );
+}
+
+#[test]
+fn a_secondary_replica_fed_the_log_holds_its_seqs_and_answers_gets_searches_and_op_ids_alike() {
+    let (hp, hs) = (
+        harness_with(search_config(2)),
+        harness_with(search_config(2)),
+    );
+    let source = hp.open_real();
+    block_on(source.set_replica(primary(1))).unwrap();
+    // A pin on the first manifest keeps the whole log shippable (CL9).
+    assert_eq!(source.take_retention_pin("move-1").unwrap().seq, 0);
+    let to = hs.open_real();
+    block_on(to.set_replica(secondary(1))).unwrap();
+
+    ingest(&hp, &source, 0);
+    catch_up(&source, &to, 256);
+    ingest(&hp, &source, 1);
+    ingest(&hp, &source, 2);
+    block_on(submit_delete_job(&source, &hp.config, 1, &red())).unwrap();
+    settle(&source);
+    let job = |s: &Shard| s.pin().manifest().visibility.delete_job(1).map(|j| j.state);
+    assert_eq!(job(&source), Some(DeleteJobState::Completed));
+    assert!(catch_up(&source, &to, 256) > 1, "bounded shipments");
+
+    // The same Batches at the same Seqs, so the same DocKeys, and the same gets: the Delete
+    // job's records retire its keys on the Secondary Replica too.
+    assert_eq!(committed(&to), committed(&source));
+    let records = source.ship_log(1, u64::MAX).unwrap();
+    assert_eq!(
+        to.ship_log(1, u64::MAX).unwrap(),
+        records,
+        "the frames as they are: commit times and checksums too"
+    );
+    assert_eq!(gets(&to), gets(&source));
+    assert!(gets(&source).iter().any(Option::is_none), "deletes shipped");
+
+    // Each Replica seals, derives, merges and compacts on its own.
+    seal_now(&hs, &to);
+    let (on_source, on_to) = (searcher(&hp, &source), searcher(&hs, &to));
+    derive_all(&mut deriver_for(&hp, &source, &on_source), &source);
+    let steps = derive_all(&mut deriver_for(&hs, &to, &on_to), &to);
+    assert!(
+        steps.iter().any(|s| matches!(s, Step::Merged { .. })),
+        "{steps:?}"
+    );
+    assert_eq!(job(&to), Some(DeleteJobState::Completed));
+    flush_for_compaction(&to, &hs.config);
+    let ids: Vec<u64> = to.packs().iter().map(|p| p.pack_id).collect();
+    let compacted = to.compact_packs(&ids).unwrap();
+    assert!(matches!(compacted, CompactionOutcome::Compacted(_)));
+    assert_eq!(gets(&to), gets(&source));
+
+    let tagged = Query {
+        filter: Some(Filter::Eq {
+            field_id: TAG,
+            value: FilterValue::Text("green".into()),
+        }),
+        top_k: 1000,
+        ..Default::default()
+    };
+    let fox = Query {
+        text: Some(TextQuery {
+            text: "fox".into(),
+            fields: vec![FieldBoost {
+                field_id: TITLE,
+                boost: 1.0,
+            }],
+        }),
+        top_k: 1000,
+        ..Default::default()
+    };
+    let hits = |s: &thoth_engine::search::Searcher, shard: &Shard, q: &Query| {
+        let r = s.search(&shard.search_view(), q).unwrap();
+        r.hits.iter().map(|h| h.doc_key).collect::<Vec<DocKey>>()
+    };
+    let green = hits(&on_source, &source, &tagged);
+    assert!(!green.is_empty());
+    assert_eq!(hits(&on_to, &to, &tagged), green);
+    // Scores rest on each Replica's own Segments; the documents found do not.
+    let sorted = |mut k: Vec<DocKey>| {
+        k.sort();
+        k
+    };
+    let foxes = sorted(hits(&on_source, &source, &fox));
+    assert!(!foxes.is_empty());
+    assert_eq!(sorted(hits(&on_to, &to, &fox)), foxes);
+
+    // Named the Primary Replica, it dedupes a retry onto the Ack the source recorded, and
+    // refuses the Op id with other content, as the source does.
+    block_on(to.set_replica(primary(2))).unwrap();
+    let retry = |s: &Shard, op: &str, content: Vec<RecordBody>| {
+        let appended = s.append_batch_within(op.into(), content, Duration::ZERO);
+        block_on(appended)
+    };
+    for (op, content) in [("r0-0", batch(0, 0)), ("r2-7", batch(2, 7))] {
+        let a = retry(&source, op, content.clone()).unwrap();
+        let b = retry(&to, op, content).unwrap();
+        assert!(a.deduped && b.deduped, "{op}");
+        assert_eq!(a.ack, b.ack, "{op}");
+        for s in [&source, &to] {
+            let other = retry(s, op, vec![doc(0, 9)]);
+            assert!(matches!(other, Err(AppendError::OpIdConflict)), "{op}");
+        }
+    }
+    // And each Op id expires at its BatchCommit's time plus the retention on both, though the
+    // Secondary Replica's own clock stood earlier when it appended the Batch.
+    let committed_at = records.iter().find_map(|r| match &r.body {
+        RecordBody::BatchCommit(c) if c.op_id == b"r2-7" => Some(c.committed_at_ms),
+        _ => None,
+    });
+    let expiry = committed_at.unwrap() + hp.config.log.op_id_retention.as_millis() as u64;
+    for (now, deduped) in [(expiry - 1, true), (expiry, false)] {
+        hp.clock.set(now);
+        hs.clock.set(now);
+        for s in [&source, &to] {
+            let r = retry(s, "r2-7", batch(2, 7)).unwrap();
+            assert_eq!(r.deduped, deduped, "at {now}, expiry {expiry}");
+        }
+    }
+}
+
+#[test]
+fn shipped_records_that_do_not_continue_the_log_are_refused_and_append_nothing() {
+    let (hp, hs) = (harness(), harness());
+    let source = hp.open_real();
+    for i in 0..3 {
+        append(&source, &format!("b{i}"), batch(0, i)).unwrap();
+    }
+    let all = source.ship_log(1, u64::MAX).unwrap();
+    let batches: Vec<Vec<LogRecord>> = {
+        let ends = all
+            .iter()
+            .filter(|r| matches!(r.body, RecordBody::BatchCommit(_)));
+        let mut start = 0;
+        ends.map(|end| {
+            let b = all[start..=(end.seq - 1) as usize].to_vec();
+            start = end.seq as usize;
+            b
+        })
+        .collect()
+    };
+    let to = hs.open_real();
+    let ship = |records: Vec<LogRecord>| block_on(to.append_shipped(records));
+    assert!(
+        refused(ship(all.clone()), 1),
+        "a Primary Replica writes its own log"
+    );
+    block_on(to.set_replica(secondary(1))).unwrap();
+
+    let mut forged = batches[0].clone();
+    if let RecordBody::Put(p) = &mut forged[1].body {
+        p.pk = b"forged".to_vec();
+    }
+    let cut = batches[0][..batches[0].len() - 1].to_vec();
+    for bad in [batches[1].clone(), cut, forged] {
+        assert!(refused(ship(bad), 1));
+        assert_eq!(to.committed_seq(), 0, "nothing appended");
+    }
+    assert_eq!(ship(vec![]).unwrap(), 0);
+    let first_end = batches[0].last().unwrap().seq;
+    assert_eq!(ship(batches[0].clone()).unwrap(), first_end);
+    assert!(
+        refused(ship(batches[0].clone()), first_end + 1),
+        "held already"
+    );
+    assert!(
+        refused(ship(batches[2].clone()), first_end + 1),
+        "skips a Batch"
+    );
+    ship(all[first_end as usize..].to_vec()).unwrap();
+    assert_eq!(committed(&to), committed(&source));
+    assert_eq!(gets(&to), gets(&source));
+}
+
+#[test]
+fn a_crash_on_either_side_resumes_from_the_last_durable_seq_with_nothing_duplicated_or_skipped() {
+    for point in ["commit.appended", "commit.synced", "commit.recorded"] {
+        secondary_crash(point);
+        source_crash(point);
+    }
+}
+
+/// Opens the source on `fs` as the Primary Replica under Primary term 1, its log pinned whole,
+/// and the Secondary Replica on `to_fs`.
+fn pair(
+    hp: &Harness,
+    hs: &Harness,
+    fs: Arc<dyn thoth_engine::fs::Fs>,
+    to_fs: Arc<dyn thoth_engine::fs::Fs>,
+) -> (Shard, Shard) {
+    let source = hp.open(fs);
+    block_on(source.set_replica(primary(1))).unwrap();
+    source.take_retention_pin("move-1").unwrap();
+    let to = hs.open(to_fs);
+    block_on(to.set_replica(secondary(1))).unwrap();
+    (source, to)
+}
+
+/// A power cut at `point` while the Secondary Replica appends a shipment: it recovers the
+/// shipment whole or not at all, refuses what it holds, and resumes from its next Seq.
+fn secondary_crash(point: &str) {
+    let (hp, hs) = (
+        harness_with(derived_config(2)),
+        harness_with(derived_config(2)),
+    );
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let (source, to) = pair(&hp, &hs, unsynced_fs(), fault.clone());
+    ingest(&hp, &source, 0);
+    ingest(&hp, &source, 1);
+    let first = source.ship_log(1, 256).unwrap();
+    block_on(to.append_shipped(first.clone())).unwrap();
+    let before = to.committed_seq();
+    let shipment = source.ship_log(before + 1, 256).unwrap();
+    let after = shipment.last().unwrap().seq;
+    fault.arm_crash_point(point);
+    let crashed = block_on(to.append_shipped(shipment));
+    assert!(crashed.is_err() && fault.crashed(), "{point}: {crashed:?}");
+    drop(to);
+
+    let to = hs.open(fault.recover());
+    let durable = to.committed_seq();
+    let want = if point == "commit.appended" {
+        before
+    } else {
+        after
+    };
+    assert_eq!(durable, want, "{point}: the shipment is whole or absent");
+    assert_eq!(to.replica(), secondary(1), "{point}");
+    let again = block_on(to.append_shipped(first));
+    assert!(refused(again, durable + 1), "{point}: held already");
+    catch_up(&source, &to, 256);
+    assert_eq!(committed(&to), committed(&source), "{point}");
+    assert_eq!(gets(&to), gets(&source), "{point}");
+}
+
+/// A power cut at `point` while the source commits a Batch, the Secondary Replica part way
+/// behind: the source recovers its committed prefix and its retention pin, and the Secondary
+/// Replica follows on from its own next Seq.
+fn source_crash(point: &str) {
+    let (hp, hs) = (
+        harness_with(derived_config(2)),
+        harness_with(derived_config(2)),
+    );
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let (source, to) = pair(&hp, &hs, fault.clone(), unsynced_fs());
+    ingest(&hp, &source, 0);
+    block_on(to.append_shipped(source.ship_log(1, 256).unwrap())).unwrap();
+    assert!(to.committed_seq() < source.committed_seq());
+    fault.arm_crash_point(point);
+    assert!(append(&source, "in-doubt", batch(1, 0)).is_err(), "{point}");
+    drop(source);
+
+    let source = hp.open(fault.recover());
+    assert_eq!(
+        source.retention_pins().len(),
+        1,
+        "{point}: the pin survives"
+    );
+    for i in 1..8 {
+        append(&source, &format!("r1-{i}"), batch(1, i)).unwrap();
+    }
+    seal_now(&hp, &source);
+    flush_for_compaction(&source, &hp.config);
+    let compacted = source.compact().unwrap();
+    assert!(
+        matches!(compacted, CompactionOutcome::Idle),
+        "{point}: the pin holds the log"
+    );
+    catch_up(&source, &to, 256);
+    let in_doubt = committed(&source).iter().any(|b| b.op_id == b"in-doubt");
+    assert_eq!(in_doubt, point != "commit.appended", "{point}");
+    assert_eq!(committed(&to), committed(&source), "{point}");
+    assert_eq!(gets(&to), gets(&source), "{point}");
+}

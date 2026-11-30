@@ -31,7 +31,7 @@ pub(crate) struct Request {
 
 /// What the writer serves. Compaction's requests go through it so they never race a seal.
 pub(crate) enum Message {
-    Batch(Request),
+    Batch(Box<Request>),
     /// Reserve `count` Pack ids below the next active log's: the writer rotates the active log (or
     /// replaces it, when empty) to an id past them, and replies with the first one. Parked while
     /// a seal is in flight and the active log is not empty.
@@ -42,6 +42,12 @@ pub(crate) enum Message {
     /// Reply once the background seal in flight, if any, has finished; parked meanwhile.
     Settle {
         reply: SyncSender<Result<(), LogError>>,
+    },
+    /// Shipped Batches, appended at the Seqs they carry as one group, unless the first is not
+    /// the next Seq; replies with the committed Seq (CL10).
+    Ship {
+        batches: Vec<Prepared>,
+        reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
     },
 }
 
@@ -163,7 +169,7 @@ impl Writer {
                     let (mut group, mut requests) = (Vec::new(), Vec::new());
                     for m in std::iter::once(first).chain(rx.try_iter()) {
                         match m {
-                            Message::Batch(r) => group.push(r),
+                            Message::Batch(r) => group.push(*r),
                             other => requests.push(other),
                         }
                     }
@@ -171,7 +177,12 @@ impl Writer {
                         self.commit_group(group);
                     }
                     for r in requests {
-                        self.serve_compaction(r);
+                        match r {
+                            Message::Ship { batches, reply } => {
+                                let _ = reply.send(self.append_shipped(batches));
+                            }
+                            r => self.serve_compaction(r),
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -209,7 +220,7 @@ impl Writer {
             }
         }
         let waits = match &request {
-            Message::Batch(_) => unreachable!("Batches are grouped"),
+            Message::Batch(_) | Message::Ship { .. } => unreachable!("Batches are grouped"),
             Message::Reserve { .. } => self.sealing && !self.active_empty(),
             Message::Settle { .. } => self.sealing,
         };
@@ -228,7 +239,7 @@ impl Writer {
             Message::Settle { reply } => {
                 let _ = reply.send(Ok(()));
             }
-            Message::Batch(_) => unreachable!("Batches are grouped"),
+            Message::Batch(_) | Message::Ship { .. } => unreachable!("Batches are grouped"),
         }
     }
 
@@ -268,17 +279,20 @@ impl Writer {
         }
     }
 
-    fn commit_group(&mut self, mut group: Vec<Request>) {
+    fn commit_group(&mut self, group: Vec<Request>) {
+        let (mut batches, permits): (Vec<_>, Vec<_>) =
+            group.into_iter().map(|r| (r.prepared, r._permits)).unzip();
         let outcome = match &self.failure {
             Some(e) => Err(Arc::clone(e)),
-            None => self.write_group(&mut group).map_err(|e| {
+            None => self.write_group(&mut batches).map_err(|e| {
                 self.fail(e);
                 Arc::clone(self.failure.as_ref().unwrap())
             }),
         };
         // Release the budgets (and report them) before any ack: a client woken by its ack must
         // find its bytes and backlog unit free, and the gauges at zero (thoth-ng-gud).
-        let op_ids: Vec<_> = group.into_iter().map(|r| r.prepared.op_id).collect();
+        drop(permits);
+        let op_ids: Vec<_> = batches.into_iter().map(|p| p.op_id).collect();
         self.budgets.iter().for_each(Budget::report);
         match outcome {
             Ok(acks) => {
@@ -296,20 +310,50 @@ impl Writer {
         }
     }
 
-    fn write_group(&mut self, group: &mut [Request]) -> Result<Vec<Ack>, LogError> {
+    /// Appends shipped Batches as one group, unless the first is not the next Seq: nothing is
+    /// appended then, and the writer goes on (CL10). `batches` is not empty.
+    fn append_shipped(&mut self, mut batches: Vec<Prepared>) -> Result<u64, AppendError> {
+        if let Some(e) = &self.failure {
+            return Err(AppendError::Failed(Arc::clone(e)));
+        }
+        let first = batches[0].shipped.expect("shipped").0;
+        if first != self.next_seq {
+            let reason = format!("the first Batch is at Seq {first}");
+            let next_seq = self.next_seq;
+            return Err(AppendError::ShipRefused { next_seq, reason });
+        }
+        match self.write_group(&mut batches) {
+            Ok(_) => Ok(self.next_seq - 1),
+            Err(e) => {
+                self.fail(e);
+                Err(AppendError::Failed(Arc::clone(
+                    self.failure.as_ref().unwrap(),
+                )))
+            }
+        }
+    }
+
+    fn write_group(&mut self, group: &mut [Prepared]) -> Result<Vec<Ack>, LogError> {
         let fs = &*self.shared.fs;
         // One commit time per group, read at its start: each BatchCommit carries it, and those
-        // frames are the bytes the sync makes durable, so it cannot be read after the sync.
+        // frames are the bytes the sync makes durable, so it cannot be read after the sync. A
+        // shipped Batch keeps the Seq and commit time it carries.
         let now = self.shared.clock.now_ms();
+        let committed_at = |p: &Prepared| p.shipped.map_or(now, |(_, at)| at);
         if self.file.len() == FileHeader::LEN as u64 {
             self.first_batch_at = Some(now);
         }
         let mut acks = Vec::with_capacity(group.len());
         let mut frame = Vec::new();
         let mut indexed = Vec::new();
-        for request in group.iter_mut() {
-            let p = &mut request.prepared;
+        for p in group.iter_mut() {
             let first_seq = self.next_seq;
+            if p.shipped.is_some_and(|(seq, _)| seq != first_seq) {
+                return Err(active::inconsistent(
+                    &self.shared.paths.active,
+                    format!("a shipped Batch out of line at Seq {first_seq}"),
+                ));
+            }
             let count = p.frame_lens.len() as u32;
             frame.clear();
             encode(
@@ -341,7 +385,7 @@ impl Writer {
                     op_id: p.op_id.clone(),
                     actual_count: count,
                     batch_crc32c: crc,
-                    committed_at_ms: now,
+                    committed_at_ms: committed_at(p),
                 }),
             );
             self.file.append(&frame)?;
@@ -380,11 +424,11 @@ impl Writer {
         let outcomes: Vec<_> = group
             .iter()
             .zip(&acks)
-            .map(|(r, ack)| (&r.prepared.op_id[..], r.prepared.payload_hash, *ack, now))
+            .map(|(p, ack)| (&p.op_id[..], p.payload_hash, *ack, committed_at(p)))
             .collect();
         let mut writes = PkWrites::new();
-        for (request, ack) in group.iter().zip(&acks) {
-            for (i, pk, is_put) in &request.prepared.pk_writes {
+        for (p, ack) in group.iter().zip(&acks) {
+            for (i, pk, is_put) in &p.pk_writes {
                 let doc_key = DocKey {
                     origin_shard_id: self.header.origin_shard_id,
                     put_seq: ack.first_seq + 1 + *i as u64,
@@ -397,7 +441,7 @@ impl Writer {
         engine.wait_for_room()?;
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, committed.seq);
-        let jobs = group.iter().flat_map(|r| &r.prepared.job_writes);
+        let jobs = group.iter().flat_map(|p| &p.job_writes);
         pk.stage(&mut batch, &mut writes, jobs, committed.seq)?;
         ops.commit(batch)?;
         engine.note_batch();
@@ -639,7 +683,7 @@ fn reply_err(request: Message, error: LogError) {
         Message::Settle { reply } => {
             let _ = reply.send(Err(error));
         }
-        Message::Batch(_) => unreachable!("Batches are grouped"),
+        Message::Batch(_) | Message::Ship { .. } => unreachable!("Batches are grouped"),
     }
 }
 

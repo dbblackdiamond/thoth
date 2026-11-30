@@ -372,6 +372,11 @@ pub struct DerivedCheckpoints {
 pub struct RetentionPin {
     pub holder: String,
     pub manifest_id: u64,
+    /// The pinned manifest's last Packed Seq: while the pin is held compaction takes no input
+    /// past it, so the log past it ships as frames (CL9). 0 in a pin written before it, which
+    /// holds every Pack back.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 /// A Replica's part in its Shard (clustering design 9.1).
@@ -522,6 +527,15 @@ impl Manifest {
     /// Last Seq held by the Packs, 0 without any.
     pub fn canonical_checkpoint(&self) -> u64 {
         self.packs.last().map_or(0, |p| p.last_seq)
+    }
+
+    /// The last Seq compaction may rewrite while the retention pins are held (CL9).
+    pub fn retained_seq(&self) -> u64 {
+        self.retention_pins
+            .iter()
+            .map(|p| p.seq)
+            .min()
+            .unwrap_or(u64::MAX)
     }
 
     /// The Pack whose Seq range holds `seq`.
@@ -692,6 +706,7 @@ impl ManifestDelta {
             m.retention_pins.push(RetentionPin {
                 holder: holder.clone(),
                 manifest_id: base.manifest_id,
+                seq: base.canonical_checkpoint(),
             });
         }
         let c = &mut m.derived_checkpoints;
