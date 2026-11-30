@@ -45,6 +45,9 @@ mod writer;
 #[doc(hidden)]
 pub use compaction::PoolHold;
 pub use compaction::{CompactionOutcome, CompactionReport};
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use engine::{DirectoryEntries, DirectorySnapshot};
 pub use engine::{Engine, Memtables, MEMTABLE_ENTRY_BYTES};
 pub use metrics::names as metric_names;
 pub use pack::PackInfo;

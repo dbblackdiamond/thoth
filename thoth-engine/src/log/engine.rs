@@ -256,6 +256,93 @@ impl Engine {
     pub fn backlog_queued(&self) -> u64 {
         self.inner.backlog.queued()
     }
+
+    /// Bulk-loads `entries` (a [`DirectorySnapshot::scan`] of another Engine's Shard) into
+    /// `identity`'s `directory` keyspace ("ops", "pk" or "vis"), created with the options a
+    /// Shard opens it with. It must be empty, and `identity` not open. Prototype of a Move's
+    /// import (thoth-ng-yyyx.3); the production one is thoth-ng-yyyx.27.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn import_directory(
+        &self,
+        identity: ShardIdentity,
+        directory: &str,
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), LogError> {
+        let slot = self.inner.register(identity)?;
+        let ks = slot.keyspaces.named(directory);
+        if !ks.is_empty()? {
+            return Err(LogError::Inconsistent {
+                path: self.inner.path.clone(),
+                reason: format!(
+                    "importing into keyspace {:?}, which is not empty",
+                    ks.name()
+                ),
+            });
+        }
+        let mut ingestion = ks.start_ingestion()?;
+        for (key, value) in entries {
+            ingestion.write(&key[..], &value[..])?;
+        }
+        ingestion.finish()?;
+        // The tables are synced; the keyspace's creation is in the journal, persisted by hand.
+        self.inner.db.persist(PersistMode::SyncAll)?;
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Keyspaces {
+    fn named(&self, directory: &str) -> &Keyspace {
+        match directory {
+            "ops" => &self.ops,
+            "pk" => &self.pk,
+            "vis" => &self.vis,
+            _ => panic!("no directory keyspace {directory:?}"),
+        }
+    }
+}
+
+/// A Shard's `ops`, `pk` and `vis` keyspaces as one snapshot of its Engine's Database holds
+/// them: every keyspace at one fjall seqno. Prototype of a Move's export (thoth-ng-yyyx.3).
+#[cfg(any(test, feature = "test-util"))]
+pub struct DirectorySnapshot {
+    snapshot: fjall::Snapshot,
+    keyspaces: Keyspaces,
+}
+
+/// One directory keyspace's keys and values, in key order.
+#[cfg(any(test, feature = "test-util"))]
+pub type DirectoryEntries = Vec<(Vec<u8>, Vec<u8>)>;
+
+#[cfg(any(test, feature = "test-util"))]
+impl DirectorySnapshot {
+    /// Every entry of the `directory` keyspace ("ops", "pk" or "vis"), in key order.
+    pub fn scan(&self, directory: &str) -> Result<DirectoryEntries, LogError> {
+        use fjall::Readable;
+        (self.snapshot.iter(self.keyspaces.named(directory)))
+            .map(|g| {
+                let (key, value) = g.into_inner()?;
+                Ok((key.to_vec(), value.to_vec()))
+            })
+            .collect()
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Shard {
+    /// Holds this Shard's visibility turn until dropped: meanwhile no visibility step
+    /// publishes a generation or applies the `vis` keyspace.
+    pub fn hold_visibility(&self) -> std::sync::MutexGuard<'_, ()> {
+        (self.shared.visibility_turn.lock()).unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// One snapshot of this Shard's directory keyspaces.
+    pub fn directory_snapshot(&self) -> DirectorySnapshot {
+        DirectorySnapshot {
+            snapshot: self.shared.engine.db.snapshot(),
+            keyspaces: self._slot.keyspaces.clone(),
+        }
+    }
 }
 
 /// `identity`'s key in the Engine's `dropped` keyspace: 28 bytes, big-endian.
