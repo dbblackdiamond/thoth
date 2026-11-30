@@ -12,7 +12,9 @@
 use crate::clock::Clock;
 use crate::config::EngineConfig;
 use crate::fs::{Fs, FsError, FsFile};
-use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin};
+use crate::manifest::{
+    GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin, ReplicaRole, ReplicaState,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -155,8 +157,8 @@ pub enum AppendError {
     /// Op ids starting with [`RESERVED_OP_ID_PREFIX`] are the engine's own.
     #[error("op ids starting with the reserved prefix are the engine's")]
     ReservedOpId,
-    /// `DeleteByFilter`, `DeleteDocKeys` and `DeleteJobDone` are the engine's own records:
-    /// a forged one could delete any DocKey or set any snapshot cut.
+    /// `DeleteByFilter`, `DeleteDocKeys`, `DeleteJobDone` and `PrimaryTermMarker` are the
+    /// engine's own records: a forged one could delete any DocKey or set any snapshot cut.
     #[error("Delete job records are the engine's, appended under its reserved Op ids")]
     EngineRecord,
     /// The writer failed (a failed sync is fatal) or the Operation directory failed. The Batch
@@ -169,6 +171,14 @@ pub enum AppendError {
     /// bound, when the throttle held the Batch; `None` when a budget did.
     #[error("held by ingest backpressure past the bound")]
     Backpressure { retry_after: Option<Duration> },
+    /// This Replica is not its Shard's Primary Replica (CL7). Nothing was appended: retry on
+    /// the Primary Replica with the same Op id.
+    #[error("this Replica is not its Shard's Primary Replica")]
+    NotPrimaryReplica,
+    /// The caller's Primary term is below this Replica's (CL5). Nothing was appended: retry
+    /// under the current Primary term with the same Op id.
+    #[error("Primary term {primary_term} is below this Replica's {current}")]
+    StalePrimaryTerm { primary_term: u64, current: u64 },
 }
 
 pub(crate) struct Paths {
@@ -268,6 +278,22 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// The Replica's role and Primary term, as the committed manifest records them.
+    fn replica(&self) -> ReplicaState {
+        self.manifests
+            .current()
+            .map(|m| m.replica)
+            .unwrap_or_default()
+    }
+
+    /// Refuses an append on a Replica that is not its Shard's Primary Replica (CL7).
+    fn check_writes(&self) -> Result<(), AppendError> {
+        match self.replica().role {
+            ReplicaRole::PrimaryReplica => Ok(()),
+            ReplicaRole::SecondaryReplica => Err(AppendError::NotPrimaryReplica),
+        }
+    }
+
     /// The Seq compaction may drop dead Puts through: the PK directory's durable runs name
     /// their successors, and the visibility worker has durably consumed them, so neither
     /// replays a dropped Put.
@@ -931,6 +957,7 @@ impl Shard {
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
             return Err(AppendError::ReservedOpId);
         }
+        self.shared.check_writes()?;
         let rules = self
             .shared
             .manifests
@@ -1012,6 +1039,7 @@ impl Shard {
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
             return Err(AppendError::ReservedOpId);
         }
+        self.shared.check_writes()?;
         let rules = (self.shared.manifests.current())
             .map(|m| m.schema.vector_rules())
             .unwrap_or_default();
@@ -1038,6 +1066,71 @@ impl Shard {
         submit(shared, tx, prepared, permits).await
     }
 
+    /// [`Shard::append_batch_within`] under the caller's Primary term: one below this
+    /// Replica's is refused with [`AppendError::StalePrimaryTerm`], nothing appended (CL5).
+    pub async fn append_batch_under(
+        &self,
+        primary_term: u64,
+        op_id: Vec<u8>,
+        mutations: Vec<RecordBody>,
+        wait: Duration,
+    ) -> Result<Appended, AppendError> {
+        let current = self.shared.replica().primary_term;
+        if primary_term < current {
+            return Err(AppendError::StalePrimaryTerm {
+                primary_term,
+                current,
+            });
+        }
+        self.append_batch_within(op_id, mutations, wait).await
+    }
+
+    /// This Replica's role and its Shard's Primary term. A Shard never told them is the
+    /// Primary Replica at Primary term 0.
+    pub fn replica(&self) -> ReplicaState {
+        self.shared.replica()
+    }
+
+    /// Makes this Replica `replica.role` under `replica.primary_term`, durably: the manifest
+    /// keeps both across a restart. A Primary term below the current one is refused with
+    /// [`AppendError::StalePrimaryTerm`] (CL1). Becoming the Primary Replica under a higher
+    /// Primary term first appends a Batch holding only its Primary term marker (clustering
+    /// design 9.3). `AppendError::Failed` if that append or the manifest publish failed:
+    /// calling again with the same state is safe.
+    pub async fn set_replica(&self, replica: ReplicaState) -> Result<(), AppendError> {
+        let current = self.shared.replica();
+        if replica.primary_term < current.primary_term {
+            return Err(AppendError::StalePrimaryTerm {
+                primary_term: replica.primary_term,
+                current: current.primary_term,
+            });
+        }
+        if replica == current {
+            return Ok(());
+        }
+        if replica.role == ReplicaRole::PrimaryReplica
+            && replica.primary_term > current.primary_term
+        {
+            // Before the publish: a crash between them leaves the marker under the old state,
+            // and the call made again finds the marker's Op id committed and appends no other.
+            let name = format!("primary-term-{}", replica.primary_term);
+            let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
+            let marker = RecordBody::PrimaryTermMarker {
+                primary_term: replica.primary_term,
+            };
+            let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+            append_prepared(&self.shared, tx, prepare(op_id, vec![marker], true, &[])?).await?;
+        }
+        let delta = ManifestDelta {
+            replica: Some(replica),
+            ..Default::default()
+        };
+        self.shared
+            .publish(delta)
+            .map_err(|e| AppendError::Failed(Arc::new(e)))?;
+        Ok(())
+    }
+
     /// [`Self::append_engine_batch`] that gives up before the writer, as
     /// [`Self::append_batch_within`] does on the ingest bytes budget and the group-commit
     /// backlog. The engine's own Batches never wait on the Ingest throttle.
@@ -1047,6 +1140,7 @@ impl Shard {
         mutations: Vec<RecordBody>,
         wait: Duration,
     ) -> Result<Ack, AppendError> {
+        self.shared.check_writes()?;
         let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
         let prepared = prepare(op_id, mutations, true, &[])?;
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
@@ -1314,6 +1408,7 @@ impl ShardHandle {
         name: &str,
         mutations: Vec<RecordBody>,
     ) -> Result<Ack, AppendError> {
+        self.shared.check_writes()?;
         let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
         append_prepared(
             &self.shared,

@@ -374,6 +374,25 @@ pub struct RetentionPin {
     pub manifest_id: u64,
 }
 
+/// A Replica's part in its Shard (clustering design 9.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicaRole {
+    /// Accepts the Shard's writes, and its workers append their own records.
+    #[default]
+    PrimaryReplica,
+    /// Copies the Primary Replica's log: refuses client appends, and its workers append
+    /// nothing (CL7).
+    SecondaryReplica,
+}
+
+/// A Replica's role and its Shard's Primary term, as it was last told them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaState {
+    pub role: ReplicaRole,
+    /// Only grows (CL1). Term 0 has no Primary term marker: the log's start is its own.
+    pub primary_term: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub manifest_id: u64,
@@ -407,6 +426,9 @@ pub struct Manifest {
     /// Active fields and Index definitions (ds2.9).
     #[serde(default)]
     pub schema: Schema,
+    /// Absent from manifests written before it: the Primary Replica at Primary term 0.
+    #[serde(default)]
+    pub replica: ReplicaState,
 }
 
 impl Manifest {
@@ -433,6 +455,7 @@ impl Manifest {
             codebooks: Vec::new(),
             visibility: VisibilityState::default(),
             schema: Schema::default(),
+            replica: ReplicaState::default(),
         }
     }
 
@@ -601,6 +624,8 @@ pub struct ManifestDelta {
     /// purged is left as it is. Each one's newest Codebook stays, marked lost, as its version
     /// floor (V1, SC5).
     pub purge_definitions: Vec<u64>,
+    /// Replaces the Replica's state; refused under a Primary term below the latest's (CL1).
+    pub replica: Option<ReplicaState>,
 }
 
 impl ManifestDelta {
@@ -671,6 +696,15 @@ impl ManifestDelta {
             }
         }
         c.projection_seq.sort_unstable();
+        if let Some(r) = self.replica {
+            if r.primary_term < m.replica.primary_term {
+                return conflict(format!(
+                    "Primary term {} is below {}",
+                    r.primary_term, m.replica.primary_term
+                ));
+            }
+            m.replica = r;
+        }
         self.apply_derived(base, &mut m)?;
         m.retire_replaced();
         Ok(m)

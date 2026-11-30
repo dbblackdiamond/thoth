@@ -269,8 +269,9 @@ open once per Engine.
 
 - **Responsibility.** The only synchronous durable write of ingest. A Batch is `BatchStart`,
   its mutations (`Put`, `DeleteById`, or the engine's own `DeleteByFilter`, `DeleteDocKeys`,
-  `DeleteJobDone`), and `BatchCommit`, each a CRC-framed record with a Seq. Only whole Batches
-  inside the synced prefix count (the Committed prefix).
+  `DeleteJobDone`, `PrimaryTermMarker`), and `BatchCommit`, each a CRC-framed record with a
+  Seq. Only whole Batches inside the synced prefix count (the Committed prefix). A Secondary
+  Replica refuses client Batches, and its workers append nothing (CL7).
 - **Writer.** One `Writer` thread per Shard (`thoth-log-{shard_id}`) is the single serialized
   appender. Each wake it takes every queued Batch as one group: append them all to
   `docs/active.log`, `sync_data` once, record outcomes in the Operation directory and PK
