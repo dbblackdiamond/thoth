@@ -79,6 +79,12 @@ pub struct ServerConfig {
     /// Searches in flight; one more is refused with 429. Zero is 4 times the Engine's
     /// searching cores.
     pub max_searches_in_flight: u32,
+    /// Tests only, never read from the file: every Shard is searched as one on another Node
+    /// would be, its rerank, rescore and fetch by DocKey, each on a new view of the Shard,
+    /// rather than through the view of the clauses round (clustering design section 6.2).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub search_rounds_by_key: bool,
 }
 
 /// The one Tenant v1 serves.
@@ -108,6 +114,7 @@ impl Default for ServerConfig {
             request_bytes: 256 << 20,
             max_pending_delete_jobs: 8,
             max_searches_in_flight: 0,
+            search_rounds_by_key: false,
         }
     }
 }

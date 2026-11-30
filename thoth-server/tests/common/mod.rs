@@ -55,6 +55,8 @@ pub fn config(dir: &Path) -> Config {
     config.server.admin_bind.set_port(0);
     config.server.max_collections_per_tenant = 2;
     config.server.max_shards_per_collection = 4;
+    // The search suite's `*_by_key` binaries run it again with the rounds by DocKey.
+    config.server.search_rounds_by_key = env!("CARGO_CRATE_NAME").ends_with("_by_key");
     config.validate().unwrap();
     config
 }
