@@ -542,8 +542,12 @@ impl Coordinator {
 
     fn info(&self, c: &Collection) -> CollectionInfo {
         let host = lock(&self.hosts).get(&c.id).cloned();
+        let shards = host.iter().flat_map(|h| &h.shards);
+        let states: Vec<_> = shards.map(|s| shard_ops::index_states(s)).collect();
         let field = |(name, decl): (&String, &FieldDecl)| {
-            let index_state = host.as_ref().and_then(|h| h.index_state(name, decl));
+            let index_state = host
+                .as_ref()
+                .and_then(|h| h.index_state(name, decl, &states));
             let decl = decl.clone();
             (name.clone(), FieldInfo { decl, index_state })
         };

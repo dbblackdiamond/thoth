@@ -185,16 +185,23 @@ pub struct CollectionHost {
 }
 
 impl CollectionHost {
-    /// The least advanced state of the field's definitions among the Shards; `None` for a
-    /// field that is stored, not indexed.
-    pub fn index_state(&self, name: &str, decl: &FieldDecl) -> Option<&'static str> {
+    /// The least advanced state of the field's definitions among the Shards, from each
+    /// Shard's `states` (`shard_ops::index_states`); `None` for a field that is stored, not
+    /// indexed.
+    pub fn index_state(
+        &self,
+        name: &str,
+        decl: &FieldDecl,
+        states: &[Vec<(u64, IndexState)>],
+    ) -> Option<&'static str> {
         let field_id = self.fields.id(name)?;
-        let manifests: Vec<_> = self.shards.iter().map(|s| s.shard.pin()).collect();
         decl.definitions(field_id)
             .iter()
             .flat_map(|d| {
                 let id = d.definition_id();
-                manifests.iter().map(move |m| m.manifest().index_state(id))
+                let on =
+                    move |s: &Vec<(u64, IndexState)>| s.iter().find(|(i, _)| *i == id).map(|i| i.1);
+                states.iter().map(on)
             })
             .map(|state| match state {
                 Some(IndexState::Active) => 2,
