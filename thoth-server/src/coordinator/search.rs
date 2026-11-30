@@ -1,8 +1,11 @@
 //! Search, query then fetch (design section 9.3): each Shard's clause lists through one view
 //! per Shard, merged per clause by native score, fused once, then only the page's hits fetched
-//! through the same views. Pages are stateless: each reruns the ranking for `top_k` and its
-//! token holds the position reached and a fingerprint of the request. The empty search (no
-//! clause, no filter) draws a random set from each Shard instead, from a seed the token keeps.
+//! through the same views. A Shard searched as one on another Node keeps no view past the
+//! clauses: its rerank, rescore and fetch name DocKeys, each on a new view, and a candidate
+//! that died in between is dropped (clustering design section 6.2). Pages are stateless: each
+//! reruns the ranking for `top_k` and its token holds the position reached and a fingerprint of
+//! the request. The empty search (no clause, no filter) draws a random set from each Shard
+//! instead, from a seed the token keeps.
 use super::{ApiError, Coordinator, Held, SEARCHES_IN_FLIGHT};
 use crate::catalog::Collection;
 use crate::codec::{rows, values, Codec, Document, VectorIn};
@@ -368,9 +371,10 @@ impl Coordinator {
             }
         });
         let (mut views, mut lists) = (Vec::new(), Vec::new());
+        let by_key = self.server.search_rounds_by_key;
         for (at, searched) in task.await.map_err(internal)?.into_iter().enumerate() {
             let (view, l) = searched.map_err(|e| self.failed(c, at, e))?;
-            views.push(Some(view));
+            views.push((!by_key).then_some(view));
             lists.push(l);
         }
         // 2 and 3. Merged per clause, fused once: the window, which is `top_k` without a
@@ -387,7 +391,7 @@ impl Coordinator {
             .map(|(at, s)| (s.shard_id, at))
             .collect();
         // The rescore: each Shard scores its part of the fused window through the view that
-        // ranked it. MaxSim is absolute, so the Shards' scores merge as they are.
+        // ranked it, or by key. MaxSim is absolute, so the Shards' scores merge as they are.
         if clauses.rescore.is_some() {
             let mut keys: Vec<Vec<DocKey>> = vec![Vec::new(); views.len()];
             for (key, _) in &ranking {
@@ -399,11 +403,14 @@ impl Coordinator {
             let rescore = move || {
                 let parts = (keys.into_iter().enumerate())
                     .filter(|(_, keys)| !keys.is_empty())
-                    .map(|(at, keys)| (at, views[at].as_ref().expect("ranked"), keys))
+                    .map(|(at, keys)| (at, views[at].as_ref(), keys))
                     .collect();
                 let scored = engine.search_each(parts, |(at, view, keys)| {
-                    let scored =
-                        shard_ops::rescore(&shards[*at], view, clauses.clone(), keys.clone());
+                    let (shard, clauses, keys) = (&shards[*at], clauses.clone(), keys.clone());
+                    let scored = match view {
+                        Some(view) => shard_ops::rescore(shard, view, clauses, keys),
+                        None => shard_ops::rescore_by_key(shard, clauses, keys),
+                    };
                     (*at, scored)
                 });
                 (views, scored)
@@ -426,7 +433,7 @@ impl Coordinator {
             None => ranking.len(),
         };
         let page = &ranking[start..end];
-        // 4. The page's hits, each from its Shard through the view that ranked it.
+        // 4. The page's hits, each from its Shard through the view that ranked it, or by key.
         let mut keys: Vec<Vec<DocKey>> = vec![Vec::new(); views.len()];
         for (key, _) in page {
             keys[at_of[&key.origin_shard_id]].push(*key);
@@ -439,14 +446,18 @@ impl Coordinator {
         let tasks: Vec<_> = (keys.into_iter().enumerate())
             .filter(|(_, keys)| !keys.is_empty())
             .map(|(at, keys)| {
-                let view = views[at].take().expect("one fetch per Shard");
+                let view = views[at].take();
                 let (host, fields, vectors) =
                     (Arc::clone(&host), Arc::clone(&fields), Arc::clone(&vectors));
                 let fetch = move || {
-                    let read = thoth_engine::fs::for_search(|| shard_ops::fetch(&view, keys))?;
+                    let read = thoth_engine::fs::for_search(|| match &view {
+                        Some(view) => shard_ops::fetch(view, keys),
+                        None => shard_ops::fetch_by_key(&host.shards[at], keys),
+                    })?;
                     let mut documents = Vec::with_capacity(read.len());
                     for (key, revision) in read {
-                        // Pinned by the view, so always there; a cluster's newer view may miss it.
+                        // Pinned by the view that ranked it, so always there; by key, one
+                        // compacted away since is not.
                         let Some(revision) = revision else { continue };
                         let mut document = host.codec.document(&revision, vectors.is_some())?;
                         if let Some(names) = &*fields {
@@ -503,8 +514,8 @@ impl Coordinator {
     /// The vector clause's rerank, once for a search of several Shards: their approximate
     /// candidates merged by code distance (comparable, the Collection's Shards sharing one
     /// Codebook, ADR-0015), the best `window` × `vector.rerank_factor` reranked, each through the
-    /// view of the Shard that found it, into that Shard's vector list. Reranked per Shard, a
-    /// search read and scored that many per Shard (thoth-ng-s2ev.2).
+    /// view of the Shard that found it or by key, into that Shard's vector list. Reranked per
+    /// Shard, a search read and scored that many per Shard (thoth-ng-s2ev.2).
     async fn rerank_once(
         &self,
         c: &Collection,
@@ -534,10 +545,14 @@ impl Coordinator {
         let rerank = move || {
             let parts = (keys.into_iter().enumerate())
                 .filter(|(_, keys)| !keys.is_empty())
-                .map(|(at, keys)| (at, views[at].as_ref().expect("searched"), keys))
+                .map(|(at, keys)| (at, views[at].as_ref(), keys))
                 .collect();
             let reranked = engine.search_each(parts, |(at, view, keys)| {
-                let reranked = shard_ops::rerank(&shards[*at], view, clauses.clone(), keys.clone());
+                let (shard, clauses, keys) = (&shards[*at], clauses.clone(), keys.clone());
+                let reranked = match view {
+                    Some(view) => shard_ops::rerank(shard, view, clauses, keys),
+                    None => shard_ops::rerank_by_key(shard, clauses, keys),
+                };
                 (*at, reranked)
             });
             (views, reranked)
@@ -550,5 +565,114 @@ impl Coordinator {
             lists[at].vector.get_or_insert_default().extend(hits);
         }
         Ok(views)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use serde_json::json;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use thoth_engine::fs::RealFs;
+
+    /// A Coordinator searching by key, whose Packs seal, and whose Segments are built from them,
+    /// within a moment.
+    fn open(dir: &Path) -> Arc<Coordinator> {
+        let mut config = Config::default();
+        config.server.data_dir = dir.to_owned();
+        // The test calls the coordinator directly, so no key is ever presented.
+        for (file, name) in [
+            (&mut config.server.management_key_file, "management.keys"),
+            (&mut config.server.document_key_file, "document.keys"),
+        ] {
+            *file = dir.join(name);
+            std::fs::write(&*file, "").unwrap();
+        }
+        config.engine.log.seal_age = Duration::from_millis(100);
+        config.engine.log.maintenance_interval = Duration::from_millis(50);
+        config.server.search_rounds_by_key = true;
+        config.validate().unwrap();
+        Arc::new(Coordinator::open(Arc::new(RealFs), &config).unwrap())
+    }
+
+    fn from<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// Over HTTP nothing runs between two rounds of one search, so the rounds are driven here
+    /// as the coordinator runs them: the clauses, then the rerank, rescore and fetch by key.
+    #[test]
+    fn a_candidate_deleted_after_the_clauses_round_is_dropped_by_each_later_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = open(dir.path());
+        let tokens = json!({ "dims": 2, "metric": "inner_product", "max_vectors": 1 });
+        let decl = json!({ "name": "notes", "fields": {
+            "title": { "text": {} },
+            "embedding": { "vector": { "dims": 2, "metric": "l2" } },
+            "tokens": { "multi_vector": tokens }
+        }});
+        c.create("default", from(decl)).unwrap();
+        for i in 0..4 {
+            let pk = format!("doc-{i}");
+            let document = json!({ "fields": { "title": format!("note {i}") },
+                "vectors": { "embedding": [1.0, i], "tokens": [[1.0, i]] } });
+            let put = c.put_document(("default", "notes", &pk), None, from(document));
+            rt.block_on(put).unwrap();
+        }
+        let request: SearchRequest = from(json!({
+            "text": { "query": "note" },
+            "vector": { "field": "embedding", "values": [1.0, 0.0] },
+            "rescore": { "field": "tokens", "query_vectors": [[1.0, 0.0]], "window": 4 },
+            "top_k": 4
+        }));
+        let search = || rt.block_on(c.search(("default", "notes"), request.clone()));
+        let started = Instant::now();
+        while search().unwrap().hits.len() < 4 {
+            assert!(started.elapsed() < Duration::from_secs(60), "indexing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let catalog = c.catalog.snapshot();
+        let (_, host) = c.hosted(&catalog, "default", "notes").unwrap();
+        let clauses = clauses(&host.codec, &request, &c.engine_config.text_index).unwrap();
+        let shard = &host.shards[0];
+
+        // The clauses round: its DocKeys are all that is kept of it.
+        let (view, lists) = shard_ops::search_clauses(shard, clauses.clone(), true, None).unwrap();
+        drop(view);
+        let keys: Vec<DocKey> = lists.text.unwrap().iter().map(|h| h.0).collect();
+        assert_eq!(keys.len(), 4);
+        let dead = shard_ops::get(shard, b"doc-0").unwrap().unwrap().doc_key;
+        rt.block_on(c.delete_document(("default", "notes", "doc-0"), None))
+            .unwrap();
+        let started = Instant::now();
+        while shard.shard.search_view().is_current(dead).unwrap() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the delete shows"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Each later round takes a view of its own, in which the candidate is dead.
+        let live: BTreeSet<DocKey> = keys.iter().copied().filter(|k| *k != dead).collect();
+        let reranked = shard_ops::rerank_by_key(shard, clauses.clone(), keys.clone()).unwrap();
+        let rescored = shard_ops::rescore_by_key(shard, clauses.clone(), keys.clone()).unwrap();
+        let fetched = shard_ops::fetch_by_key(shard, keys).unwrap();
+        assert_eq!(reranked.iter().map(|h| h.0).collect::<BTreeSet<_>>(), live);
+        assert_eq!(rescored.iter().map(|h| h.0).collect::<BTreeSet<_>>(), live);
+        let fetched = fetched.iter().filter(|(_, r)| r.is_some());
+        assert_eq!(fetched.map(|(k, _)| *k).collect::<BTreeSet<_>>(), live);
+        // And the search still succeeds, without it.
+        let pks: Vec<String> = (search().unwrap().hits.into_iter())
+            .map(|h| h.document.pk)
+            .collect();
+        assert_eq!(pks.len(), 3);
+        assert!(!pks.contains(&"doc-0".to_owned()), "{pks:?}");
     }
 }

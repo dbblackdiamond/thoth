@@ -74,8 +74,8 @@ fn query(shard: &ShardHost, clauses: Clauses) -> Result<Query, ApiError> {
 /// candidates come back unreranked, for the search to rerank its best through [`rerank`].
 /// Blocking.
 ///
-/// shortcut: the view is an in-process handle; in a cluster the fetch is a second RPC on a
-/// newer view, which drops a winner that died in between (design section 9.3).
+/// The view is an in-process handle: a Shard on another Node keeps none, and its later rounds
+/// take a new one each ([`rerank_by_key`], [`rescore_by_key`], [`fetch_by_key`]).
 pub fn search_clauses(
     shard: &ShardHost,
     clauses: Clauses,
@@ -173,6 +173,52 @@ pub fn fetch(
 ) -> Result<Vec<(DocKey, Option<Revision>)>, ApiError> {
     let read = view.read_frames(keys, |key, revision| (key, revision));
     read.into_iter().map(|r| r.map_err(read_error)).collect()
+}
+
+/// [`rerank`] of `keys`, found by an earlier round, through a new view of the Shard: nothing of
+/// that round is needed, as for a Shard on another Node (clustering design section 6.2). A key
+/// that died since is dropped. Blocking.
+pub fn rerank_by_key(
+    shard: &ShardHost,
+    clauses: Clauses,
+    keys: Vec<DocKey>,
+) -> Result<Vec<(DocKey, f32)>, ApiError> {
+    let view = shard.shard.search_view();
+    let keys = current(&view, keys)?;
+    rerank(shard, &view, clauses, keys)
+}
+
+/// [`rescore`] of `keys` through a new view of the Shard, as [`rerank_by_key`]. Blocking.
+pub fn rescore_by_key(
+    shard: &ShardHost,
+    clauses: Clauses,
+    keys: Vec<DocKey>,
+) -> Result<Vec<(DocKey, f64)>, ApiError> {
+    let view = shard.shard.search_view();
+    let keys = current(&view, keys)?;
+    rescore(shard, &view, clauses, keys)
+}
+
+/// [`fetch`] of `keys` through a new view of the Shard, as [`rerank_by_key`]. Blocking.
+pub fn fetch_by_key(
+    shard: &ShardHost,
+    keys: Vec<DocKey>,
+) -> Result<Vec<(DocKey, Option<Revision>)>, ApiError> {
+    let view = shard.shard.search_view();
+    let keys = current(&view, keys)?;
+    fetch(&view, keys)
+}
+
+/// Those of `keys` still current in `view`, in their order: the rounds after the clauses check
+/// liveness again, as the engine's rerank and rescore trust their view's clauses to have.
+fn current(view: &SearchView, keys: Vec<DocKey>) -> Result<Vec<DocKey>, ApiError> {
+    let mut live = Vec::with_capacity(keys.len());
+    for key in keys {
+        if view.is_current(key).map_err(read_error)? {
+            live.push(key);
+        }
+    }
+    Ok(live)
 }
 
 fn read_error(e: LogError) -> ApiError {
