@@ -16,7 +16,9 @@ use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
 use thoth_engine::manifest::CodebookInfo;
 use thoth_engine::telemetry::{Telemetry, CORES_IN_USE};
-use thoth_engine::vector::{Maintained, Reason, VectorDefinition, VectorError, VectorIndex, DRIFT};
+use thoth_engine::vector::{
+    Maintained, Reason, Sample, VectorDefinition, VectorError, VectorIndex, DRIFT,
+};
 use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
 
 /// 4-dim PQ subspaces: at 1-dim ones the sampled rows' 8-bit rounding is as large as the code
@@ -669,6 +671,77 @@ fn an_unstopped_training_trains_the_same_codebook_bytes() {
     w.rigs[0].index.maintain().unwrap();
     let crc = w.rigs[0].index.codebook().unwrap().unwrap().crc();
     assert_eq!(crc, 0x4058_ce0d, "{crc:#010x}");
+}
+
+/// The trainer trains a file and installs that file by its hash in each Shard, and it is the
+/// file the trainer wrote before that split: the same Codebook, so the same recall (BLAKE3
+/// pinned from the trainer before thoth-ng-yyyx.38, on the data of the test above).
+#[test]
+fn the_trainer_installs_the_file_it_installed_before_the_split() {
+    let mut c = config();
+    c.vector.max_ivf_lists = 4;
+    let mut w = World::new(c, 2);
+    let mut rng = Rng(12);
+    for i in 0..2 {
+        w.ingest(i, &cloud(&mut rng, 40, 4.0 * i as f32, 0.2));
+    }
+    w.rigs[0].index.maintain().unwrap();
+    let info = w.shared_version();
+    for id in 1..=2 {
+        let file = std::fs::read(w.root(id).join(info.path())).unwrap();
+        assert_eq!(
+            blake3::hash(&file).to_hex().as_str(),
+            "f042e2303a0dad539683d99ccc30a7861b258547a1259e9e76473dbe6593ea31"
+        );
+    }
+}
+
+/// What a trainer on another Node runs (thoth-ng-yyyx.38): each Shard gives a sample of at
+/// most what one training draws, a version trains from the samples into a file and its hash
+/// with no Shard changed, and each Shard installs it from that file only.
+#[test]
+fn a_version_trained_from_samples_installs_only_from_its_own_file() {
+    let mut w = World::new(config(), 2);
+    let mut rng = Rng(14);
+    w.ingest(0, &cloud(&mut rng, 100, 0.0, 0.2));
+    w.ingest(1, &cloud(&mut rng, 40, 4.0, 0.2));
+    let samples: Vec<Sample> = (w.rigs.iter())
+        .map(|r| r.index.sample(&r.shard, [usize::MAX; 2], 3).unwrap())
+        .collect();
+    // 64 to train on and 8 held out at most; the second Shard has 40 in all.
+    let rows: Vec<_> = samples.iter().map(Sample::rows).collect();
+    assert_eq!(rows, [[64, 8], [40, 0]]);
+    let (file, hash) = (w.rigs[0].index).train_version(1, 140, samples, 5).unwrap();
+    assert_eq!(blake3::hash(&file).as_bytes(), &hash);
+    assert_eq!(w.installed(), [None, None], "training installs nothing");
+    let mut other = file.clone();
+    *other.last_mut().unwrap() ^= 1;
+    for rig in &w.rigs {
+        let differs = rig.index.install_version(&rig.shard, 1, &hash, &other);
+        assert!(
+            matches!(differs, Err(VectorError::Refused(_))),
+            "{differs:?}"
+        );
+        let misnamed = rig.index.install_version(&rig.shard, 2, &hash, &file);
+        assert!(
+            matches!(misnamed, Err(VectorError::Refused(_))),
+            "{misnamed:?}"
+        );
+    }
+    assert_eq!(w.installed(), [None, None]);
+    for rig in &w.rigs {
+        rig.index
+            .install_version(&rig.shard, 1, &hash, &file)
+            .unwrap();
+    }
+    let info = w.shared_version();
+    assert_eq!(info.version, 1);
+    for id in 1..=2 {
+        assert_eq!(std::fs::read(w.root(id).join(info.path())).unwrap(), file);
+    }
+    // 140 entries schedule 8 lists, so the Engine's trainer has nothing to do.
+    assert_eq!(w.rigs[1].index.codebook().unwrap().unwrap().nlist(), 8);
+    assert_eq!(w.rigs[0].index.maintain().unwrap(), Maintained::Idle);
 }
 
 /// Closing the Engine (its Shards, then itself) while a training is in k-means stops it

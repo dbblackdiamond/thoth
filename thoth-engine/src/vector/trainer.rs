@@ -7,9 +7,12 @@
 //! Codebook is installed yet, one was lost, the list-count schedule wants more lists, or new
 //! vectors drifted from the installed Codebook's held-out baselines.
 //!
-//! The seam for a catalog: a Codebook is the Collection's, its file the same bytes in every
-//! Shard, so another node could install a version this one trained by `install`; which node
-//! trains, and how versions are agreed across nodes, waits for a catalog.
+//! The seam for a Catalog: a Codebook is the Collection's, its file the same bytes in every
+//! Shard. A pass trains a version from a sample into a file and its BLAKE3 hash without
+//! touching a Shard, then installs that version, file and hash in each Shard as one named
+//! from outside: the halves `VectorIndex::train_version` and `VectorIndex::install_version`
+//! give a trainer on another Node, which samples each Shard by `VectorIndex::sample`. Which
+//! Node trains, and how versions are agreed across Nodes, is the Catalog's (thoth-ng-yyyx.22).
 use super::{
     kmeans, rowset_entries, sample_size, scheduled_lists, Definition, Sample, VectorError,
 };
@@ -363,7 +366,8 @@ impl Group {
     }
 
     /// Samples `members` by `weights`, trains version `max floor + 1` and installs it in every
-    /// Shard still open: the part of a pass that backs off when it fails.
+    /// Shard still open: the part of a pass that backs off when it fails. The training touches
+    /// no Shard and each install checks the file's hash, as across Nodes.
     fn train(
         &self,
         (members, manifests): (Vec<Member>, Vec<Option<Arc<crate::manifest::Manifest>>>),
@@ -398,10 +402,10 @@ impl Group {
         let stores: Vec<_> = members.iter().map(|(d, _)| Arc::clone(&d.store)).collect();
         drop((members, manifests));
         let stop = || stores.iter().all(|s| s.is_closed());
-        let cb = lead.fit(cores, version, nlist, sample, &mut rng, &stop)?;
+        let (file, hash) = lead.train_version(cores, version, nlist, sample, &mut rng, &stop)?;
         let members = self.members();
         for (d, shared) in &members {
-            d.install_in(shared, cb.clone())?;
+            d.install_version(shared, version, &hash, &file)?;
         }
         tracing::info!(
             version,
