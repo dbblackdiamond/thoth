@@ -350,6 +350,11 @@ fn append_error(e: AppendError) -> ApiError {
         AppendError::Backpressure { retry_after } => ApiError::Backpressure {
             retry_after_secs: retry_after.map_or(1, |d| d.as_secs_f64().ceil().max(1.0) as u64),
         },
+        // Retryable: nothing was appended. Every Shard here is a Primary Replica at term 0 until
+        // a cluster tells it otherwise.
+        AppendError::NotPrimaryReplica | AppendError::StalePrimaryTerm { .. } => {
+            ApiError::ShardUnavailable
+        }
         // The coordinator builds Puts and DeleteByIds only.
         AppendError::NotAMutation | AppendError::EngineRecord => ApiError::Internal(e.to_string()),
     }
