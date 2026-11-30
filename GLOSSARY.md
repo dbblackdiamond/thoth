@@ -190,7 +190,7 @@ The immutable per-Replica composition of canonical files, Index generations, a V
 _Avoid_: Metadata file, superblock
 
 **Pin**:
-A reader's, job's or replica's hold on a Manifest and the files it references; nothing pinned is garbage-collected.
+A reader's, job's or replica's hold on a Manifest and the files it references; nothing pinned is garbage-collected. A reader's pin lives in memory; a retention pin is durable, kept in the Manifest under its holder's name until the Shard releases it, as a Move's bootstrap needs.
 _Avoid_: Lock, lease
 
 **Seal**:
