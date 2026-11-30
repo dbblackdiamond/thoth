@@ -15,6 +15,7 @@ use crate::index::IndexFooter;
 use crate::projection::behind_crc;
 use crate::rowset::check_derived_header;
 use crate::{FileHeader, FileKind, FormatError};
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 fn bad<T>(m: &'static str) -> Result<T, FormatError> {
@@ -27,7 +28,7 @@ const ENTRY_LEN: usize = 12;
 const BLOCK_REF_LEN: usize = 25;
 
 /// A number a filter compares: integers and floats compare exactly with each other.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Number {
     Int(i64),
     Float(f64),

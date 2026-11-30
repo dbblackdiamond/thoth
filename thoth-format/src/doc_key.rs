@@ -1,9 +1,10 @@
 use crate::codec::Reader;
 use crate::FormatError;
+use serde::{Deserialize, Serialize};
 
 /// Persisted identity of a Revision inside a Shard: `(origin_shard_id, put_seq)`.
 /// The collection is implied by the containing file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DocKey {
     pub origin_shard_id: u32,
     pub put_seq: u64,

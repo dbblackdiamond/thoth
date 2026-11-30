@@ -257,7 +257,7 @@ pub struct Query {
 }
 
 /// A rescore stage over the fused candidates (ADR-0013 item 4).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Rescore {
     /// Exact late interaction (ColBERT's MaxSim) of the query's token rows against each
     /// candidate's rows of a multi-vector field, read through rerank's frame reads
@@ -304,13 +304,13 @@ impl std::fmt::Debug for VectorQuery {
 }
 
 /// Query text scored over several fields: the sum of each field's BM25 times its boost.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextQuery {
     pub text: String,
     pub fields: Vec<FieldBoost>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FieldBoost {
     pub field_id: u16,
     /// Finite and positive.
@@ -318,7 +318,7 @@ pub struct FieldBoost {
 }
 
 /// The filter AST. A field matches a value when it holds it, or holds an array with it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Filter {
     And(Vec<Filter>),
     Or(Vec<Filter>),
@@ -340,7 +340,7 @@ pub enum Filter {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FilterValue {
     Bool(bool),
     Int(i64),
@@ -368,7 +368,7 @@ pub struct Results {
 /// lists of several Shards can be merged by score and fused once with [`crate::hybrid::rrf`].
 /// A list holds at most the clause window: `top_k`, or a rescore's window (the rescore is the
 /// caller's to apply, after fusion).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClauseLists {
     /// With a text clause: `(DocKey, BM25 score)`, higher is better; best first, ties by
     /// DocKey. Alone, it is what [`Searcher::search`] returns.
@@ -440,7 +440,7 @@ fn ordered(x: f64) -> u64 {
 
 /// Where one search's time went (thoth-ng-o1qu.6). In a hybrid search the clauses overlap.
 /// Any two compare equal, so two searches' [`Results`] compare by their answers.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct SearchTimings {
     /// The search's whole run in the engine, its turn wait included.
     pub total: std::time::Duration,
@@ -485,7 +485,7 @@ pub enum ScoreKind {
 
 /// What a result covers: the Segments of `manifest_id` index Seqs through `indexed_seq`, while
 /// the Shard had committed through `committed_seq`. Later Seqs are not searched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Freshness {
     pub manifest_id: u64,
     pub indexed_seq: u64,

@@ -16,6 +16,7 @@ use crate::manifest::{
     GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin, ReplicaRole,
     ReplicaState, RetentionPin,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -56,7 +57,7 @@ pub use read::Revision;
 pub use view::SearchView;
 
 /// Who owns a Shard's files; every file header carries it and opening checks it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ShardIdentity {
     pub tenant_id: u64,
     pub collection_id: u128,
@@ -87,7 +88,7 @@ impl ShardIdentity {
 
 /// Outcome of a committed Batch: `first_seq` is its BatchStart, `last_seq` its BatchCommit.
 /// Mutation `i` of the Batch has Seq `first_seq + 1 + i`; a Put's Seq is its DocKey's put_seq.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ack {
     pub first_seq: u64,
     pub last_seq: u64,
@@ -96,7 +97,7 @@ pub struct Ack {
 /// What [`Shard::append_batch_within`] came to: the Batch's [`Ack`], and whether this call
 /// appended it. `deduped` when it did not: its Op id was committed before, or another call
 /// with it was in flight and appended it, and the Ack is that Batch's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Appended {
     pub ack: Ack,
     pub deduped: bool,

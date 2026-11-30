@@ -190,7 +190,7 @@ impl From<FinishedJob> for (u64, u64, u64) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeleteJobState {
     Pending,
     Completed,
@@ -198,7 +198,7 @@ pub enum DeleteJobState {
 }
 
 /// What a manifest knows of one Delete job ([`VisibilityState::delete_job`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteJobStatus {
     pub state: DeleteJobState,
     /// Documents deleted ([`FinishedJob::resolved`]): so far while pending, final once

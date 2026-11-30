@@ -53,7 +53,7 @@ pub struct SchemaIndex {
     pub retired: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexState {
     Registered,
     Backfilling,

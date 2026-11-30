@@ -233,6 +233,10 @@ fn sample_size(capacity: u32) -> [usize; 2] {
     [capacity as usize, capacity as usize / 8]
 }
 
+/// Rows of a [`Sample`] as plain data: every row's 8-bit codes, row-major, and each row's
+/// `(min, step)`.
+pub type RowCodes = (Vec<u8>, Vec<(f32, f32)>);
+
 /// A training sample: rows k-means trains on, and rows held out of it. One Shard's comes from
 /// [`VectorIndex::sample`]; [`VectorIndex::train_version`] trains on several.
 pub struct Sample {
@@ -251,6 +255,32 @@ impl Sample {
     /// Rows to train on, and rows held out.
     pub fn rows(&self) -> [usize; 2] {
         [self.train.len(), self.holdout.len()]
+    }
+
+    /// The sample as plain data, for a message: its dims, then its rows to train on and its
+    /// rows held out.
+    pub fn into_parts(self) -> (usize, [RowCodes; 2]) {
+        let dims = self.train.dims;
+        (
+            dims,
+            [self.train, self.holdout].map(|r| (r.codes, r.ranges)),
+        )
+    }
+
+    /// The sample of [`Self::into_parts`]'s parts; `None` unless each holds `dims` codes a row.
+    pub fn from_parts(dims: usize, parts: [RowCodes; 2]) -> Option<Self> {
+        let [train, holdout] = parts.map(|(codes, ranges)| {
+            let whole = ranges.len().checked_mul(dims) == Some(codes.len());
+            whole.then_some(kmeans::Rows {
+                dims,
+                codes,
+                ranges,
+            })
+        });
+        Some(Self {
+            train: train?,
+            holdout: holdout?,
+        })
     }
 
     /// The rows still short of their `target`, training rows first.
