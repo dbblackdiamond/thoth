@@ -27,8 +27,8 @@ use openraft::type_config::alias::{
     EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
 use openraft::{
-    EntryPayload, OptionalSend, RaftLogReader, RaftNetworkFactory, RaftNetworkV2,
-    RaftSnapshotBuilder, StoredMembership,
+    ChangeMembers, EntryPayload, OptionalSend, Precondition, RaftLogReader, RaftNetworkFactory,
+    RaftNetworkV2, RaftSnapshotBuilder, StoredMembership,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -331,13 +331,25 @@ impl RaftStateMachine<Types> for StateMachine {
                     EntryPayload::Normal(change) => catalog.apply(change),
                     // Raft's own entry: the Nodes follow it. One that changes them is a Catalog
                     // change, so that a version is one Catalog on every Node; the first records
-                    // the Node that started the cluster, and does not count.
+                    // the Node that started the cluster, and does not count. A Node votes in
+                    // any config of a joint membership, so a promotion's joint entry is its one
+                    // version, and the entry that ends the joint membership changes nothing.
                     EntryPayload::Membership(m) => {
                         let voters: BTreeSet<NodeId> = m.voter_ids().collect();
+                        let next = catalog.version + u64::from(!catalog.nodes.is_empty());
                         let record = |(id, addr): (&NodeId, &NodeAddr)| {
                             let (addr, voter) = (addr.clone(), voters.contains(id));
-                            let state = NodeState::Active;
-                            (Uuid::from_u128(*id), NodeRecord { addr, state, voter })
+                            let (state, uuid) = (NodeState::Active, Uuid::from_u128(*id));
+                            let joined = catalog.nodes.get(&uuid).map_or(next, |n| n.joined);
+                            (
+                                uuid,
+                                NodeRecord {
+                                    addr,
+                                    state,
+                                    voter,
+                                    joined,
+                                },
+                            )
                         };
                         let nodes: BTreeMap<Uuid, NodeRecord> = m.nodes().map(record).collect();
                         if !catalog.nodes.is_empty() && catalog.nodes != nodes {
@@ -556,6 +568,50 @@ async fn join(raft: &Raft, (key, transport): Side<'_>, join: Join) -> JoinAnswer
             ask(transport, &to, &forwarded).await
         }
         _ => JoinAnswer::Retry(e.to_string()),
+    }
+}
+
+/// The voters in join order (clustering design section 13): while this Node is the Leader,
+/// each time its metrics change it makes voters of the Nodes its applied Catalog says are due
+/// ([`Catalog::voters_due`]), and ends a joint membership a Leader before it left. So the
+/// Leader that adds a Node promotes the Nodes due once the add is applied, and if it stops in
+/// between, the next Leader does. A promotion is proposed only while the membership is the one
+/// the Catalog was read from. Runs until the group stops.
+pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
+    let mut metrics = raft.metrics();
+    loop {
+        let leads = {
+            let m = metrics.borrow_watched();
+            m.current_leader == Some(m.id)
+        };
+        if leads {
+            seat(&raft, &applied).await;
+        }
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// One step of [`seat_voters`] on the Leader. A step that fails is tried again at the next
+/// change of the metrics, as the change it waited for (an entry applied, a Leader's first entry
+/// committed) makes one.
+async fn seat(raft: &Raft, applied: &Mutex<Applied>) {
+    let (due, membership) = {
+        let applied = lock(applied);
+        (applied.catalog.voters_due(), applied.membership.clone())
+    };
+    let joint = membership.membership().get_joint_config().len() > 1;
+    if due.is_empty() && !joint {
+        return;
+    }
+    let promote = ChangeMembers::AddVoterIds(due.iter().map(Uuid::as_u128).collect());
+    let unchanged = Precondition::LastMembershipLogId {
+        last_membership_log_id: *membership.log_id(),
+    };
+    match raft.change_membership_if(promote, false, [unchanged]).await {
+        Ok(_) => tracing::info!(promoted = ?due, "the voters are seated"),
+        Err(e) => tracing::debug!(error = %e, "the voters are not seated yet"),
     }
 }
 

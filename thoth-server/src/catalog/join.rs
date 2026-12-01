@@ -1,7 +1,8 @@
 //! A Node joins a cluster (clustering design section 13): one call on the Node that joins,
 //! naming the cluster address of any Node of the cluster, which passes it on to the Leader. The
 //! Leader adds it as a non-voter, and it takes the cluster's Catalog in place of its own, which
-//! must hold no Collection.
+//! must hold no Collection. The Leader then seats the voters the add makes due
+//! ([`raft::seat_voters`]); the join does not wait for it.
 //!
 //! Its steps, and what a cut at each leaves:
 //!
@@ -41,7 +42,8 @@ fn refused(why: &str) -> CatalogError {
 
 impl CatalogStore {
     /// Joins the cluster of the Node at the cluster address `address`, and returns once this
-    /// Node holds the cluster's Catalog, as a non-voter. Refused if the two Nodes do not hold
+    /// Node holds the cluster's Catalog, as a non-voter until the Leader promotes it. Refused if
+    /// the two Nodes do not hold
     /// the same cluster key, or this Node holds a Collection or is a member of another cluster;
     /// nothing is changed then. A member of that cluster already succeeds at once. A join under
     /// way, one that did not finish, is finished whatever `address` names. Blocking.
