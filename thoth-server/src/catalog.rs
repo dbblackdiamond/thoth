@@ -147,7 +147,8 @@ pub enum Change {
         fields: BTreeMap<String, FieldDecl>,
         dropped_fields: BTreeSet<String>,
     },
-    /// An active Collection becomes `dropping`.
+    /// An active Collection becomes `dropping`; placed on no Node of the cluster (on lost Nodes
+    /// only), it leaves the Catalog at once.
     Drop(Uuid),
     /// A `dropping` Collection whose drop finished leaves the Catalog. Logged by a Server of
     /// before, which dropped every Replica itself; a Node now reports [`Change::Dropped`].
@@ -494,6 +495,8 @@ impl Catalog {
             Change::Drop(id) => {
                 let c = self.find(id, CollectionState::Active)?;
                 (c.state, c.version) = (CollectionState::Dropping, version);
+                // Placed on lost Nodes only, it has no Node to report its drop.
+                self.take_out_dropped();
             }
             Change::Remove(id) => {
                 self.find(id, CollectionState::Dropping)?;
@@ -613,7 +616,7 @@ impl Catalog {
 
     /// Takes out each `dropping` Collection no Placement of which names a Node of the cluster:
     /// its drop is finished, as a lost Node, out of the cluster, never reports. Applied with a
-    /// report ([`Change::Dropped`]) and with a membership that takes Nodes out.
+    /// drop, a report ([`Change::Dropped`]) and a membership that takes Nodes out.
     pub(crate) fn take_out_dropped(&mut self) {
         let nodes = &self.nodes;
         let held = |c: &Collection| {
