@@ -441,8 +441,9 @@ impl Coordinator {
             stats,
         };
         let catalog = coordinator.catalog.snapshot();
-        // shortcut: with several Nodes and no Placement yet, a Node hosts the Collections it
-        // created, those whose directory it holds; Placement replaces this (thoth-ng-yyyx.16).
+        // shortcut: with several Nodes, a Node hosts the Collections it created, those whose
+        // directory it holds, whatever their Placement, until each Node opens what the
+        // Placement names on it (thoth-ng-yyyx.16).
         let held = coordinator
             .fs
             .list(&dir.join("collections"))
@@ -681,14 +682,21 @@ impl Coordinator {
 
     /// Commits a Catalog change; returns the version it made.
     fn commit(&self, change: Change) -> Result<u64, ApiError> {
-        (self.catalog.commit(change))
-            .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))
+        self.catalog.commit(change).map_err(|e| match e {
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("committing the catalog: {e}")),
+        })
     }
 
     /// Commits a change to Collection `id`; returns the Collection as applied, with the field
     /// ids the change assigned.
     fn applied(&self, id: Uuid, change: Change) -> Result<Collection, ApiError> {
         self.commit(change)?;
+        self.applied_collection(id)
+    }
+
+    /// Collection `id` as this Node's Catalog holds it.
+    fn applied_collection(&self, id: Uuid) -> Result<Collection, ApiError> {
         let catalog = self.catalog.snapshot();
         let c = catalog.collections.iter().find(|c| c.id == id);
         c.cloned()
@@ -759,16 +767,60 @@ impl Coordinator {
         let tenant_id = self.serving(tenant)?;
         decl.validate(self.server.max_shards_per_collection)?;
         let _change = lock(&self.changes);
+        if let Some(existing) = self.existing(tenant_id, &decl)? {
+            return Ok(existing);
+        }
+        let id = Uuid::now_v7();
+        let collection = Collection {
+            tenant_id,
+            name: decl.name.clone(),
+            id,
+            state: CollectionState::Active,
+            shards: shard_ranges(decl.shards),
+            fields: decl.fields.clone(),
+            dropped_fields: Default::default(),
+            // Applying the change assigns the field ids.
+            field_ids: Some(BTreeMap::new()),
+            version: 0,
+        };
+        let change = Change::Create {
+            collection,
+            max_collections: self.server.max_collections_per_tenant,
+        };
+        // The change is committed by its write to the Catalog's log, which places its Shards;
+        // the reconcile after it is finished at the next start if the process stops first.
+        // Applying it checks the name and the limit again: a create on another Node may have
+        // come first, and this Node holds it once refused.
+        if let Err(e) = self.commit(change) {
+            return self.existing(tenant_id, &decl)?.ok_or(e);
+        }
+        let collection = self.applied_collection(id)?;
+        // shortcut: this Node hosts every Shard, whatever the Placement, until each Node opens
+        // what the Placement names on it (thoth-ng-yyyx.16).
+        self.reconcile(&collection);
+        self.serving(tenant)?;
+        tracing::info!(collection = %collection.name, collection_id = %collection.id, shards = decl.shards, version = collection.version, "Collection created");
+        Ok(collection)
+    }
+
+    /// The Tenant's Collection of `decl`'s name and declaration, as this Node's Catalog holds
+    /// it; refused if the name is taken by another declaration or a drop, or if the Tenant
+    /// holds its limit of Collections.
+    fn existing(
+        &self,
+        tenant_id: u64,
+        decl: &CollectionDecl,
+    ) -> Result<Option<Collection>, ApiError> {
         let catalog = self.catalog.snapshot();
         if let Some(existing) = catalog.collection(tenant_id, &decl.name) {
             if existing.state == CollectionState::Dropping {
-                return Err(ApiError::CollectionDropping(decl.name));
+                return Err(ApiError::CollectionDropping(decl.name.clone()));
             }
             let same =
                 existing.shards.len() == decl.shards as usize && existing.fields == decl.fields;
             return match same {
-                true => Ok(existing.clone()),
-                false => Err(ApiError::CollectionExists(decl.name)),
+                true => Ok(Some(existing.clone())),
+                false => Err(ApiError::CollectionExists(decl.name.clone())),
             };
         }
         let limit = self.server.max_collections_per_tenant;
@@ -778,26 +830,7 @@ impl Coordinator {
         if held >= limit as usize {
             return Err(ApiError::CollectionLimit(limit));
         }
-        let id = Uuid::now_v7();
-        let collection = Collection {
-            tenant_id,
-            name: decl.name,
-            id,
-            state: CollectionState::Active,
-            shards: shard_ranges(decl.shards),
-            fields: decl.fields,
-            dropped_fields: Default::default(),
-            // Applying the change assigns the field ids.
-            field_ids: Some(BTreeMap::new()),
-            version: 0,
-        };
-        // The change is committed by its write to the Catalog's log; the reconcile after it is
-        // finished at the next start if the process stops first.
-        let collection = self.applied(id, Change::Create(collection))?;
-        self.reconcile(&collection);
-        self.serving(tenant)?;
-        tracing::info!(collection = %collection.name, collection_id = %collection.id, shards = decl.shards, version = collection.version, "Collection created");
-        Ok(collection)
+        Ok(None)
     }
 
     pub async fn get_collection(

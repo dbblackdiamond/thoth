@@ -2,7 +2,8 @@
 //! and snapshots written through the engine's [`Fs`] and its messages carried by the
 //! [`Transport`]. An entry is one Catalog [`Change`], and the state machine is the [`Catalog`]
 //! it is applied to. A Node asks to join the group with a [`Join`], which any Node passes to the
-//! Leader (clustering design section 13).
+//! Leader (clustering design section 13), and a Node that is not the Leader [`propose`]s its
+//! changes to it.
 //!
 //! A run replays from its seed (`tests/raft_replay.rs`): openraft draws its election timeouts
 //! from [`Runtime`]'s seed, reads the time from tokio's clock and wakes its tasks in a fixed
@@ -331,7 +332,8 @@ impl RaftStateMachine<Types> for StateMachine {
                     EntryPayload::Normal(change) => catalog.apply(change),
                     // Raft's own entry: the Nodes follow it. One that changes them is a Catalog
                     // change, so that a version is one Catalog on every Node; the first records
-                    // the Node that started the cluster, and does not count. A Node votes in
+                    // the Node that started the cluster, and does not count, and places the
+                    // Collections of a Server of before, which that Node holds. A Node votes in
                     // any config of a joint membership, so a promotion's joint entry is its one
                     // version, and the entry that ends the joint membership changes nothing.
                     EntryPayload::Membership(m) => {
@@ -352,10 +354,14 @@ impl RaftStateMachine<Types> for StateMachine {
                             )
                         };
                         let nodes: BTreeMap<Uuid, NodeRecord> = m.nodes().map(record).collect();
-                        if !catalog.nodes.is_empty() && catalog.nodes != nodes {
+                        let first = catalog.nodes.is_empty();
+                        if !first && catalog.nodes != nodes {
                             catalog.version += 1;
                         }
                         catalog.nodes = nodes;
+                        if first {
+                            catalog.place_unplaced();
+                        }
                         let version = catalog.version;
                         applied.membership = StoredMembership::new(Some(entry.log_id), m);
                         Ok(version)
@@ -399,6 +405,8 @@ enum Message {
     /// Boxed: it carries the whole Catalog.
     Snapshot(Box<(Vote, SnapshotMetaOf<Types>, Applied)>),
     Join(Join),
+    /// A Catalog change, from a Node that is not the Leader.
+    Change(Change),
 }
 
 /// A Node's side of the Raft group's messages: it reaches the other Nodes at their cluster
@@ -531,9 +539,26 @@ pub async fn ask(transport: &dyn Transport, to: &str, join: &Join) -> JoinAnswer
     }
 }
 
-/// What a Node serves to the others: their Raft messages, answered by `raft`, and their
-/// [`Join`]s, passed on to the Leader through `transport`. Each arrives through the network,
-/// which refused it unless it held this Node's cluster key.
+/// Proposes `change` to the Node at the cluster address `to`, the Leader as the caller knows
+/// it: the index of the log entry it committed, and what applying it came to. Refused unless
+/// that Node is the Leader; not passed on.
+pub async fn propose(
+    transport: &dyn Transport,
+    to: &str,
+    change: &Change,
+) -> Result<(u64, Outcome), String> {
+    let message = cbor(&Message::Change(change.clone()));
+    let answer = transport
+        .call(to, message)
+        .await
+        .map_err(|e| e.to_string())?;
+    let answer = ciborium::from_reader::<Result<(u64, Outcome), String>, _>(answer.as_slice());
+    answer.map_err(|e| e.to_string())?
+}
+
+/// What a Node serves to the others: their Raft messages, answered by `raft`, their Catalog
+/// changes, and their [`Join`]s, passed on to the Leader through `transport`. Each arrives
+/// through the network, which refused it unless it held this Node's cluster key.
 pub fn handler(raft: Raft, transport: Arc<dyn Transport>) -> Handler {
     Arc::new(move |request: Vec<u8>| {
         let (raft, transport) = (raft.clone(), Arc::clone(&transport));
@@ -645,5 +670,8 @@ async fn serve(raft: &Raft, transport: &dyn Transport, request: &[u8]) -> Vec<u8
             )
         }
         Message::Join(message) => answer(Ok::<_, String>(join(raft, transport, message).await)),
+        Message::Change(change) => answer(
+            (raft.client_write(change).await).map(|written| (written.log_id.index(), written.data)),
+        ),
     }
 }

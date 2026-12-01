@@ -104,9 +104,12 @@ fn a_collection_of_several_shards_is_created_read_back_listed_and_survives_a_res
         assert_eq!(listed, json!({ "collections": [created, notes] }));
         created
     });
-    // The hash range of each Shard is recorded at creation.
+    // The hash range of each Shard is recorded at creation, and its Placement: the one Node.
     let catalog = coordinator.catalog();
-    assert_eq!(catalog.collections[0].shards, shard_ranges(3));
+    let mut shards = shard_ranges(3);
+    let node = *catalog.nodes.keys().next().unwrap();
+    shards.iter_mut().for_each(|s| s.place(node));
+    assert_eq!(catalog.collections[0].shards, shards);
     let root = (dir.path().join("collections")).join(created["id"].as_str().unwrap());
     for shard in ["shard-1", "shard-2", "shard-3"] {
         assert!(root.join(shard).is_dir(), "{shard}");

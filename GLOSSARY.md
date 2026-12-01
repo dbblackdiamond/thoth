@@ -212,7 +212,7 @@ The process that hosts one Engine and exposes it to network clients through the 
 _Avoid_: Node (kept for a member of a cluster), instance, daemon
 
 **Catalog**:
-The cluster's versioned record of its Nodes, its Collections and where each Shard's Replicas are. Per Collection: its Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions, and its field dictionary, whose ids the change declaring each Field assigns. Per Shard: its Placement and its In-sync set. Every change is one new immutable version, the same on every Node.
+The cluster's versioned record of its Nodes, its Collections and where each Shard's Replicas are. Per Collection: its Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions, and its field dictionary, whose ids the change declaring each Field assigns. Per Shard: its Placement, its Primary Replica, its Primary term and its In-sync set. Every change is one new immutable version, the same on every Node.
 _Avoid_: Metadata store, registry, placement map, Schema (that is one Replica's)
 
 **Field**:

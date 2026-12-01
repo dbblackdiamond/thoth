@@ -25,6 +25,7 @@ struct Server {
     child: Child,
     /// Every line it logged, shown when a test fails.
     log: Arc<Mutex<Vec<String>>>,
+    api: String,
     admin: String,
     cluster: String,
     /// Its data directory, which holds its configuration and key files too.
@@ -103,6 +104,7 @@ fn ready((mut child, log, dir): Spawned) -> Server {
     };
     let address = |name: &str| listens[name].as_str().unwrap().to_owned();
     let server = Server {
+        api: address("api"),
         admin: address("admin"),
         cluster: address("cluster"),
         child,
@@ -200,6 +202,24 @@ fn two_servers_join_and_read_the_same_node_listing_from_both() {
     let mut listens = [a.cluster.as_str(), b.cluster.as_str()];
     listens.sort();
     assert_eq!(listed, listens, "{listing}");
+    // A create on B, which is not the Leader, goes to A, and places a Shard on each Node.
+    let notes = json!({ "name": "notes", "shards": 2 }).to_string();
+    let collections = "/v1/tenants/default/collections";
+    let (status, created) = http(&b.api, "POST", collections, Some(MANAGEMENT_KEY), &notes);
+    assert_eq!(status, 201, "{created}");
+    let (_, placement) = a.call("GET", "/cluster/placement", None, "");
+    assert_eq!(
+        b.call("GET", "/cluster/placement", None, ""),
+        (200, placement.clone())
+    );
+    let shards = placement["collections"][0]["shards"].as_array().unwrap();
+    let mut placed: Vec<&Value> = shards.iter().map(|s| &s["placement"][0]).collect();
+    placed.sort_by_key(|id| id.as_str());
+    let mut ids: Vec<&Value> = (listing["nodes"].as_array().unwrap().iter())
+        .map(|n| &n["id"])
+        .collect();
+    ids.sort_by_key(|id| id.as_str());
+    assert_eq!(placed, ids, "{placement}");
     a.stop();
     b.stop();
 }
