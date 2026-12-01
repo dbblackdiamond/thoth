@@ -77,7 +77,7 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 ## 2. The Server
 
 `thoth-server/src/lib.rs` lists the modules: `admin`, `http`, `coordinator`, `codec`, `filter`,
-`shard_ops`, `shard_service`, `transport`, `raft`, `stats`, `host`, `catalog`, `config`. The behaviour of every call is specified in
+`shard_ops`, `shard_service`, `file_copy`, `transport`, `raft`, `stats`, `host`, `catalog`, `config`. The behaviour of every call is specified in
 `docs/api-layer-design.md`; `thoth-server/openapi.yaml` is the HTTP contract.
 
 ### 2.1 Process, start and stop
@@ -124,10 +124,11 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   management key.
 - **Cluster port** (`server.cluster_bind`, `transport/http2.rs`, `Http2::router`), bound only
   with a cluster key: `POST /` over HTTP/2 without TLS, a CBOR message to this Node's handler
-  (`raft::handler`: Raft messages, refused when sent under an earlier recovery's term; joins;
-  and a vote taken away or the Nodes down, asked of the Leader) and its CBOR answer. 401 unless the call sends the cluster key as `Authorization:
-  Bearer <key>`, checked before the body is read (at most `MAX_MESSAGE_BYTES`); 503 until the
-  Raft group serves.
+  (`file_copy::handler`: a chunk of a file the Node offered; anything else to `raft::handler`:
+  Raft messages, refused when sent under an earlier recovery's term; joins; and a vote taken
+  away or the Nodes down, asked of the Leader) and its CBOR answer. 401 unless the call sends
+  the cluster key as `Authorization: Bearer <key>`, checked before the body is read (at most
+  `MAX_MESSAGE_BYTES`); 503 until the Raft group serves.
 
 ### 2.3 Authentication
 
@@ -256,6 +257,13 @@ changed it.
   listener yet. A shard op on the Coordinator's own Node stays a function call; the test-only
   `server.shard_ops_through_transport` sends the Server's own through the in-memory network,
   and a Node out of reach is answered as an unavailable Shard (503).
+- **`file_copy.rs`**: a file one Node offers under a name (`Offers`, held by its
+  `catalog::Cluster`) and another copies (`fetch`), for Codebook files and a Move's files
+  (clustering design section 8.2). The copier asks for 4 MiB chunks one call at a time, over
+  either transport, writes them through `Fs` to a `.tmp` and renames it into place only once the
+  whole file hashes to the BLAKE3 hash it was given; a call with no answer is sent again from the
+  same offset. The Node serves the files it offered and nothing else, beside its Raft group
+  (`file_copy::handler`, wrapped around `raft::handler` in `CatalogStore`). INVARIANTS MV3.
 - **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016): its log and snapshots
   written whole through `Fs`, its messages and joins as CBOR through the `Transport`, to each
   Node at its cluster address (`NodeAddr::cluster`: `server.cluster_address`, by default the
