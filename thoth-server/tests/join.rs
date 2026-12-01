@@ -15,9 +15,11 @@ use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::telemetry::Telemetry;
 use thoth_server::admin;
 use thoth_server::catalog::{
-    shard_ranges, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection, CollectionState,
+    shard_ranges, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
+    CollectionState, NodeAddr,
 };
 use thoth_server::coordinator::Coordinator;
+use thoth_server::raft::{ask, Join, JoinAnswer};
 use thoth_server::transport::{Faults, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -525,6 +527,50 @@ fn commit(stores: &[Option<CatalogStore>], change: &Change, wait: Duration) -> O
         std::thread::sleep(Duration::from_millis(10));
     }
     None
+}
+
+#[test]
+fn a_node_restarted_at_another_address_is_recorded_there_never_at_another_node_s() {
+    let network = network();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let a = store(Arc::new(RealFs), dirs[0].path(), &network);
+    let b = store(Arc::new(RealFs), dirs[1].path(), &network);
+    let (a_address, b_id) = (address(&a), address(&b).parse::<Uuid>().unwrap());
+    b.join(&a_address).unwrap();
+    let before = agree(&a, &b);
+    // Asked to record B at A's address, the Leader refuses, and nothing changes.
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    let at = |cluster: &str| NodeAddr {
+        api: None,
+        cluster: Some(cluster.into()),
+    };
+    let join = Join {
+        id: b_id.as_u128(),
+        addr: at(&a_address),
+        add: true,
+        forwarded: false,
+    };
+    let transport = network.keyed(key).transport("a test");
+    let answer = runtime().block_on(ask(&*transport, &a_address, &join));
+    let refused =
+        matches!(&answer, JoinAnswer::Refused(why) if why.contains("holds that cluster address"));
+    assert!(refused, "{answer:?}");
+    assert_eq!(a.snapshot(), before);
+    // B, which does not lead, restarts at another address: its start has the Leader record it
+    // there, one Catalog change, and catches up.
+    drop(b);
+    let cluster = Cluster {
+        network: network.keyed(key),
+        key,
+        offers: Arc::default(),
+    };
+    let b = CatalogStore::open(Arc::new(RealFs), dirs[1].path(), at("b-moved"), cluster).unwrap();
+    let catalog = agree(&a, &b);
+    assert_eq!(catalog.version, before.version + 1);
+    assert_eq!(catalog.nodes[&b_id].addr, at("b-moved"));
+    // The Leader reaches it there.
+    a.commit(create("notes")).unwrap();
+    assert_eq!(agree(&a, &b).collections.len(), 1);
 }
 
 #[test]

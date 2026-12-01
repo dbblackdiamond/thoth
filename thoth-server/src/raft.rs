@@ -565,8 +565,9 @@ impl RaftNetworkV2<Types> for ToNode {
     }
 }
 
-/// A Node's request to join the cluster, sent to any Node of it, which passes it to the Leader.
-/// It carries no key: the network refuses the call unless both Nodes hold the same cluster key.
+/// A Node's request to join the cluster, sent to any Node of it, which passes it to the Leader;
+/// from a member, to be reached at `addr` now ([`join`]). It carries no key: the network refuses
+/// the call unless both Nodes hold the same cluster key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Join {
     pub id: NodeId,
@@ -640,15 +641,19 @@ pub fn handler(raft: Raft, transport: Arc<dyn Transport>) -> Handler {
 }
 
 /// The answer to `join`: a member already, or added as a non-voter by the Leader, this Node or
-/// the one it passes `join` on to through `transport`.
-async fn join(raft: &Raft, transport: &dyn Transport, join: Join) -> JoinAnswer {
+/// the one it passes `join` on to through `transport`. A member that asks to be added at other
+/// addresses than those recorded, as after a restart on a new port, is recorded at them instead:
+/// one membership change (`SetNodes`), so one Catalog change, refused for a cluster address
+/// another Node holds.
+pub(crate) async fn join(raft: &Raft, transport: &dyn Transport, join: Join) -> JoinAnswer {
     let m = raft.metrics().borrow_watched().clone();
     if let Err(e) = m.running_state {
         return JoinAnswer::Retry(e.to_string());
     }
     // Committed: a membership a Leader appended may be lost with it.
     let membership = m.committed_membership_config;
-    if membership.get_node(&join.id).is_some() {
+    let recorded = membership.get_node(&join.id);
+    if recorded.is_some_and(|r| *r == join.addr || !join.add) {
         return JoinAnswer::Member;
     }
     if membership.voter_ids().next().is_none() {
@@ -659,7 +664,24 @@ async fn join(raft: &Raft, transport: &dyn Transport, join: Join) -> JoinAnswer 
     }
     // Without waiting for the Node to catch up: it waits itself, and a Leader waiting on a
     // Node that went down would never answer.
-    let e = match raft.add_learner(join.id, join.addr.clone(), false).await {
+    let done = match recorded {
+        None => raft.add_learner(join.id, join.addr.clone(), false).await,
+        // openraft dials a Node at the address its membership holds.
+        Some(_) => {
+            let to = join.addr.cluster.as_ref();
+            let held = |(id, a): &(&NodeId, &NodeAddr)| **id != join.id && a.cluster.as_ref() == to;
+            if let Some((held, _)) = membership.nodes().find(held) {
+                let held = Uuid::from_u128(*held);
+                return JoinAnswer::Refused(format!("Node {held} holds that cluster address"));
+            }
+            let nodes = ChangeMembers::SetNodes(BTreeMap::from([(join.id, join.addr.clone())]));
+            let unchanged = Precondition::LastMembershipLogId {
+                last_membership_log_id: *membership.log_id(),
+            };
+            raft.change_membership_if(nodes, false, [unchanged]).await
+        }
+    };
+    let e = match done {
         Ok(_) => return JoinAnswer::Member,
         Err(e) => e,
     };

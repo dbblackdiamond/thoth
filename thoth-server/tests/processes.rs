@@ -387,3 +387,34 @@ fn a_file_of_300_mib_is_copied_from_another_process_over_its_cluster_listener() 
         assert!(refused, "{name}: {copied:?}");
     }
 }
+
+#[test]
+fn a_joined_server_restarted_on_another_port_is_listed_at_its_new_address_and_serves() {
+    let [a, b] = start([CLUSTER_KEY, CLUSTER_KEY]);
+    let join = json!({ "address": a.cluster }).to_string();
+    let (status, joined) = b.call("POST", "/cluster/join", Some(MANAGEMENT_KEY), &join);
+    assert_eq!(status, 200, "{joined}");
+    let version = same_listing(&[&a, &b])["version"].as_u64().unwrap();
+    let id_at = |listing: &Value, cluster: &str| {
+        let nodes = listing["nodes"].as_array().unwrap();
+        nodes
+            .iter()
+            .find(|n| n["cluster"] == cluster)
+            .map(|n| n["id"].clone())
+    };
+    let (before, id) = (b.cluster.clone(), id_at(&joined, &b.cluster).unwrap());
+    // B, which does not lead, binds port 0 again: almost surely another port.
+    let b = ready(spawn(b.stop(), CLUSTER_KEY));
+    let listing = same_listing(&[&a, &b]);
+    assert_eq!(id_at(&listing, &b.cluster), Some(id), "{listing}");
+    // Its start had the Leader record it there, a Catalog change.
+    let changed = u64::from(b.cluster != before);
+    assert_eq!(listing["version"], version + changed, "{listing}");
+    // It serves: a create on B goes to A, and returns once B applied it, A reaching B.
+    let notes = json!({ "name": "notes" }).to_string();
+    let collections = "/v1/tenants/default/collections";
+    let (status, created) = http(&b.api, "POST", collections, Some(MANAGEMENT_KEY), &notes);
+    assert_eq!(status, 201, "{created}");
+    a.stop();
+    b.stop();
+}

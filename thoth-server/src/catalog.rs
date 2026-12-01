@@ -23,7 +23,7 @@ use crate::file_copy::{self, Offers};
 use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};
 use crate::transport::{self, Faults, InMemoryNetwork};
 use openraft::async_runtime::WatchReceiver;
-use openraft::{ChangeMembers, SnapshotPolicy};
+use openraft::SnapshotPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -790,11 +790,7 @@ impl CatalogStore {
     ///
     /// A Node given no cluster address, as one without a cluster key, is reached at its id. The
     /// address is recorded when the Node starts its cluster or joins one, and again at a start
-    /// that finds it changed, when the Node is the Leader (a cluster of one always is).
-    ///
-    /// shortcut: a Node that is not the Leader keeps the address recorded, so it must keep its
-    /// address across restarts (a stable name in Kubernetes); record it through the Leader once
-    /// Nodes move.
+    /// that finds it changed ([`CatalogStore::record_address`]).
     pub fn open(
         fs: Arc<dyn Fs>,
         dir: &Path,
@@ -834,20 +830,25 @@ impl CatalogStore {
         Ok(store)
     }
 
-    /// Initializes a Node that has no Raft state as a cluster of one, then waits until its
-    /// Catalog holds what its log does, at most [`WAIT`]: without a Leader, it holds what it
-    /// applied.
+    /// Initializes a Node that has no Raft state as a cluster of one; has any other recorded at
+    /// its address if it changed; then waits until its Catalog holds what its log does: both
+    /// within [`WAIT`]. Without a Leader, it holds what it applied.
     fn recover(&self) -> Result<(), CatalogError> {
         let raft = self.raft();
         let snapshot = (self.local.fs.list(&self.local.dir)?.iter()).any(|n| n == raft::SNAPSHOT);
         self.local.block_on(async {
+            let deadline = tokio::time::Instant::now() + WAIT;
             if !raft.is_initialized().await.map_err(raft_error)? {
                 let members = BTreeMap::from([(self.local.id.as_u128(), self.local.addr.clone())]);
                 raft.initialize(members).await.map_err(raft_error)?;
+            } else {
+                // First: the Leader reaches this Node only at the address it records.
+                self.record_address(&raft, deadline).await;
             }
             // Bounded: a Node whose cluster has no Leader it can reach starts on the Catalog it
             // applied rather than hang, so that it serves, and can be recovered (`recover.rs`).
-            let m = match raft.wait_for_recovery(Some(WAIT)).await {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let m = match raft.wait_for_recovery(Some(left)).await {
                 Err(openraft::metrics::WaitError::Timeout(..)) => {
                     let version = self.snapshot().version;
                     tracing::warn!(
@@ -872,19 +873,58 @@ impl CatalogStore {
                 let purged = wait.metrics(|m| m.purged.is_some(), "purge").await;
                 purged.map_err(raft_error)?;
             }
-            // A changed address is recorded by the Leader, which a cluster of one always is. Not
-            // recorded (a promotion under way), it stays as it was, which fails no start.
-            let m = raft.metrics().borrow_watched().clone();
-            let (id, addr) = (self.local.id.as_u128(), &self.local.addr);
-            let recorded = m.committed_membership_config.get_node(&id);
-            if m.current_leader == Some(id) && recorded.is_some_and(|r| r != addr) {
-                let nodes = ChangeMembers::SetNodes(BTreeMap::from([(id, addr.clone())]));
-                if let Err(e) = raft.change_membership(nodes, false).await {
-                    tracing::warn!(error = %e, "the changed cluster address is not recorded");
-                }
-            }
             Ok(())
         })
+    }
+
+    /// Has the Leader record this Node at its addresses when its membership holds others, as
+    /// after a restart on a new port: a [`raft::Join`] of a member, one Catalog change, asked of
+    /// this Node, which records it if it leads or passes it to the Leader it knows, then of each
+    /// Node its membership lists, until one answers or `deadline`. Not recorded (no Leader
+    /// answers, or another Node holds the address), the addresses stay as they were, which fails
+    /// no start: the Leader does not reach the Node then, which starts on the Catalog it applied.
+    async fn record_address(&self, raft: &Raft, deadline: tokio::time::Instant) {
+        let (id, addr) = (self.local.id.as_u128(), &self.local.addr);
+        let membership = raft.metrics().borrow_watched().membership_config.clone();
+        if membership
+            .get_node(&id)
+            .is_none_or(|recorded| recorded == addr)
+        {
+            return;
+        }
+        let others: Vec<String> = (membership.nodes())
+            .filter(|(n, _)| **n != id)
+            .filter_map(|(_, a)| a.cluster.clone())
+            .collect();
+        let ask = raft::Join {
+            id,
+            addr: addr.clone(),
+            add: true,
+            forwarded: false,
+        };
+        let transport = self.transport();
+        let asked = async {
+            loop {
+                let mut answer = raft::join(raft, &*transport, ask.clone()).await;
+                for to in &others {
+                    if !matches!(answer, raft::JoinAnswer::Retry(_)) {
+                        break;
+                    }
+                    answer = raft::ask(&*transport, to, &ask).await;
+                }
+                match answer {
+                    raft::JoinAnswer::Member => return Ok(()),
+                    raft::JoinAnswer::Refused(why) => return Err(why),
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                }
+            }
+        };
+        let cluster = addr.cluster.as_deref().unwrap_or_default();
+        match tokio::time::timeout_at(deadline, asked).await {
+            Ok(Ok(())) => tracing::info!(cluster, "the Node's new cluster address is recorded"),
+            Ok(Err(why)) => tracing::warn!(cluster, why, "the Node's new address is refused"),
+            Err(_) => tracing::warn!(cluster, "no Leader recorded the Node's new address"),
+        }
     }
 
     /// The Raft group running now.
