@@ -815,9 +815,10 @@ impl Searcher {
     /// The empty search: up to `top_k` random live documents of the Segments `view` pins
     /// (Seqs past `Freshness::indexed_seq` are not searched, as for any search), unscored,
     /// in an order drawn from `seed` rather than by DocKey. Every live document is equally
-    /// likely, whatever its Segment; none comes twice. The same seed over the same Segments
-    /// gives the same sequence, so one `top_k` can be paged by slicing it; another seed
-    /// gives another. A Shard whose drawn rows are mostly dead falls back to a scan.
+    /// likely, whatever its Segment; none comes twice. The same seed over the same live
+    /// documents gives the same sequence, whatever Segments hold them, so one `top_k` can be
+    /// paged by slicing it across seals and merges; another seed gives another. One pass over
+    /// the Segments' DocKeys.
     pub fn search_random(
         &self,
         view: &SearchView,
