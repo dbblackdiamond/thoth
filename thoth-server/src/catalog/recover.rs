@@ -18,20 +18,30 @@
 //!   alone or with others it could elect a Leader with, never draws a Node that holds the
 //!   recovered Catalog back to the Catalog of before.
 //!
-//! Its writes, with the group stopped, and what a cut at each leaves ([`raft::write_recovery`]):
-//! the vote first, then the snapshot. A cut before the vote is durable changes nothing. One
-//! before the snapshot is durable leaves the Node as it was under a vote of the next recovery: it
-//! refuses the Nodes of before, has no Leader still, and the call made again recovers it, one
-//! recovery further. Once the snapshot is durable the Node starts recovered, and openraft purges
-//! its log, all of it below the snapshot's index.
+//! A recovery is an election that needs every Node not named lost (INVARIANTS RG2), so that no
+//! second one is made beside it: each such Node promises it, holding a durable vote for this
+//! Node at its term (`raft::promise`), and refuses while it leads, hears from a Leader, is the
+//! only voter of its Catalog (a recovery it made), has its group stopped (a recovery it makes),
+//! or holds a vote at that term or later for another Node. A Node named lost that answers is not
+//! lost, and refuses the call. Two calls at once each stop their group before they ask, so each
+//! refuses the other.
+//!
+//! Its steps, and what a cut at each leaves ([`CatalogStore::make_only_voter`]):
+//!
+//! 1. Ask every other Node of the Catalog whether it would promise, writing nothing: the
+//!    recovery's term is above every vote they report. The dry run ends here.
+//! 2. Stop the group: from here on this Node promises no other recovery.
+//! 3. Write its own vote at the recovery's term. A cut before it is durable changes nothing; one
+//!    after leaves the Node as it was under a vote of the next recovery: it refuses the Nodes of
+//!    before, has no Leader still, and the call made again recovers it, one recovery further.
+//! 4. Ask every Node not named lost for its promise. A refusal, or a cut, leaves the Nodes that
+//!    promised under that vote too, refusing the Nodes of before as this one does; the call made
+//!    again, here or on another survivor, goes past it.
+//! 5. Write the snapshot, once every promise is durable. Once it is, the Node starts recovered,
+//!    and openraft purges its log, all of it below the snapshot's index.
 use super::*;
 use crate::raft::NodeId;
-use openraft::async_runtime::WatchReceiver;
-use std::time::Duration;
-
-/// How long the call listens for a Leader before it takes the cluster to have none. A Leader
-/// sends to every Node several times a second.
-const LEADER_WAIT: Duration = Duration::from_secs(1);
+use std::collections::BTreeMap;
 
 /// What a recovery makes, or would.
 #[derive(Debug, Clone)]
@@ -53,8 +63,9 @@ impl CatalogStore {
     /// `lost` leave it, and every other Node follows this one as a non-voter. Unless `confirm`,
     /// changes nothing and reports what it would make. Refused, with nothing changed, while
     /// this Node leads or hears from a Leader, while a join is under way, when a Node of `lost`
-    /// is this one or not in its Catalog, and when the voters left without `lost` could elect a
-    /// Leader. Returns once this Node leads. Blocking.
+    /// is this one or not in its Catalog, when the voters left without `lost` could elect a
+    /// Leader, when a Node not named lost does not promise it, or would not, and when a Node
+    /// named lost answers. Returns once this Node leads. Blocking.
     pub fn make_only_voter(
         &self,
         lost: &BTreeSet<Uuid>,
@@ -67,21 +78,29 @@ impl CatalogStore {
             ));
         }
         let raft = self.raft();
-        self.local.block_on(no_leader(&raft))?;
+        self.local
+            .block_on(raft::no_leader(&raft))
+            .map_err(refused)?;
         let lost: BTreeSet<NodeId> = lost.iter().map(Uuid::as_u128).collect();
-        let (report, _) = recovery(fs, dir, id, &lost)?;
+        let (report, recovered, nodes) = recovery(fs, dir, id, &lost, 0)?;
+        let seen = self.promises(&nodes, &lost, &recovered, false)?;
         if !confirm {
             return Ok(report);
         }
-        // Stopped, so what is read is what is replaced.
+        // Stopped, so what is read is what is replaced, and this Node promises nothing else.
         self.local.block_on(raft.shutdown()).map_err(raft_error)?;
-        let (report, recovered) = match recovery(fs, dir, id, &lost) {
+        let (report, recovered, nodes) = match recovery(fs, dir, id, &lost, seen) {
             Ok(made) => made,
             Err(e) => {
                 *lock(&self.group) = self.local.start()?;
                 return Err(e);
             }
         };
+        raft::write_recovery_vote(fs, dir, &recovered)?;
+        if let Err(e) = self.promises(&nodes, &lost, &recovered, true) {
+            *lock(&self.group) = self.local.start()?;
+            return Err(e);
+        }
         raft::write_recovery(fs, dir, &recovered)?;
         *lock(&self.group) = self.local.start()?;
         let raft = self.raft();
@@ -102,36 +121,78 @@ impl CatalogStore {
             ..report
         })
     }
+
+    /// Asks every Node of `nodes` but this one, all at once, to promise the recovery `recovered`
+    /// ([`raft::ask_promise`]), or with `keep` false whether it would; returns the highest term
+    /// their votes hold. Refused, naming each, unless every Node not in `lost` promises, and no
+    /// Node of `lost` answers: whatever answers at its address, but another Node, is that Node
+    /// running.
+    fn promises(
+        &self,
+        nodes: &BTreeMap<NodeId, NodeAddr>,
+        lost: &BTreeSet<NodeId>,
+        recovered: &Applied,
+        keep: bool,
+    ) -> Result<u64, CatalogError> {
+        let (id, transport) = (self.local.id.as_u128(), self.transport());
+        let asks = (nodes.iter().filter(|(n, _)| **n != id)).map(|(n, addr)| {
+            let transport = &*transport;
+            async move {
+                let answer = match &addr.cluster {
+                    Some(to) => raft::ask_promise(transport, to, *n, recovered, keep).await,
+                    None => Err("it has no cluster address".into()),
+                };
+                (*n, answer)
+            }
+        });
+        let answers = self.local.block_on(futures_util::future::join_all(asks));
+        let (mut seen, mut why) = (0, Vec::new());
+        for (n, answer) in answers {
+            let (named, lost) = (Uuid::from_u128(n), lost.contains(&n));
+            match answer {
+                Ok(Ok(p)) if p.node != n => {
+                    if !lost {
+                        let at = Uuid::from_u128(p.node);
+                        why.push(format!(
+                            "Node {named} does not answer: Node {at} answers at its address"
+                        ));
+                    }
+                }
+                Err(_) if lost => {}
+                _ if lost => why.push(format!(
+                    "Node {named} is named lost and answers: it is not lost"
+                )),
+                Err(e) => why.push(format!("Node {named} does not answer: {e}")),
+                Ok(Err(e)) => why.push(format!("Node {named} refuses: {e}")),
+                Ok(Ok(p)) => {
+                    seen = seen.max(p.vote.leader_id.term);
+                    if let Some(r) = p.refused {
+                        why.push(format!("Node {named} refuses: {r}"));
+                    }
+                }
+            }
+        }
+        match why.is_empty() {
+            true => Ok(seen),
+            false => Err(refused(format!(
+                "every Node not named lost must promise the recovery, and no Node named lost \
+                 answer: {}",
+                why.join("; ")
+            ))),
+        }
+    }
 }
 
-/// Refused while `raft` leads, or hears from a Leader within [`LEADER_WAIT`].
-async fn no_leader(raft: &Raft) -> Result<(), CatalogError> {
-    let m = raft.metrics().borrow_watched().clone();
-    if m.current_leader == Some(m.id) {
-        return Err(refused("this Node is the Leader"));
-    }
-    let before = m.last_leader_contact;
-    let heard = move |m: &openraft::RaftMetrics<raft::Types>| {
-        let contact = m.last_leader_contact;
-        m.current_leader == Some(m.id) || (contact.is_some() && contact != before)
-    };
-    let wait = raft.wait(Some(LEADER_WAIT));
-    match wait.metrics(heard, "a Leader").await {
-        Ok(_) => Err(refused(
-            "this Node hears from a Leader: the cluster needs no recovery",
-        )),
-        Err(_) => Ok(()),
-    }
-}
-
-/// What a recovery of the data directory `dir` of Node `id` makes, the Nodes `lost` leaving, and
-/// the state it writes; refused as [`CatalogStore::make_only_voter`] says.
+/// What a recovery of the data directory `dir` of Node `id` makes, the Nodes `lost` leaving, at
+/// a term above `seen` and every term the Node used: the state it writes, and the Nodes of the
+/// Catalog it holds, which it asks; refused as [`CatalogStore::make_only_voter`] says.
 fn recovery(
     fs: &dyn Fs,
     dir: &Path,
     id: NodeId,
     lost: &BTreeSet<NodeId>,
-) -> Result<(Recovery, Applied), CatalogError> {
+    seen: u64,
+) -> Result<(Recovery, Applied, BTreeMap<NodeId, NodeAddr>), CatalogError> {
     let (held, term) = raft::held(fs, dir)?;
     let membership = held.membership.membership();
     if membership.get_node(&id).is_none() {
@@ -153,11 +214,12 @@ fn recovery(
             "the voters left without the lost Nodes are a majority, and can elect a Leader",
         ));
     }
-    let recovered = raft::recovery(&held, term, id, lost);
+    let nodes = (membership.nodes()).map(|(n, a)| (*n, a.clone())).collect();
+    let recovered = raft::recovery(&held, term.max(seen), id, lost);
     let report = Recovery {
         held: held.catalog.version,
         catalog: Arc::clone(&recovered.catalog),
         made: false,
     };
-    Ok((report, recovered))
+    Ok((report, recovered, nodes))
 }

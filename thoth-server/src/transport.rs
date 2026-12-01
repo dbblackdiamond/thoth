@@ -103,6 +103,13 @@ impl InMemoryNetwork {
         }
     }
 
+    /// `node` stops, as a process that exits: a call to it is not answered until it serves
+    /// again. A Node dropped in a test leaves its handler, which answers what its stopped parts
+    /// answer.
+    pub fn stop(&self, node: &str) {
+        self.state().nodes.remove(node);
+    }
+
     /// Messages between `a` and `b` are lost, either way, until [`Self::heal`].
     pub fn partition(&self, a: &str, b: &str) {
         self.state().cut.insert((a.to_owned(), b.to_owned()));

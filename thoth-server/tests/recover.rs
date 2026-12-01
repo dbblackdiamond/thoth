@@ -1,7 +1,8 @@
 //! Voters lost for good (clustering design section 13): when the voters left are no majority, the
 //! recovery call makes one surviving Node the only voter. Nodes in one process, on one in-memory
-//! network, each over its own data directory. A Node lost for good is one whose Server stops; a
-//! lost Node that returns is one restarted on its data directory.
+//! network, each over its own data directory. A Node lost for good is one whose Server stops,
+//! and whose address answers nothing ([`lose`]); a lost Node that returns is one restarted on its
+//! data directory.
 mod common;
 
 use axum::http::StatusCode;
@@ -14,18 +15,36 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, RealFs};
 use thoth_engine::telemetry::Telemetry;
+use thoth_engine::vector::kmeans::Rng;
 use thoth_server::admin;
 use thoth_server::catalog::{
-    shard_ranges, Catalog, CatalogStore, Change, Cluster, Collection, CollectionState,
+    shard_ranges, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
+    CollectionState, Recovery,
 };
 use thoth_server::coordinator::Coordinator;
-use thoth_server::transport::{Faults, InMemoryNetwork};
+use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
 
 fn network() -> Arc<InMemoryNetwork> {
     InMemoryNetwork::new(0, Faults::default())
+}
+
+/// The Nodes `ids`, whose Servers stopped, answer nothing at their addresses, as a process that
+/// exited: lost for good.
+fn lose(network: &InMemoryNetwork, ids: &[impl ToString]) {
+    for id in ids {
+        network.stop(&id.to_string());
+    }
+}
+
+/// Why `recovery` was refused.
+fn refusal(recovery: Result<Recovery, CatalogError>) -> String {
+    match recovery {
+        Err(CatalogError::RecoveryRefused(why)) => why,
+        other => panic!("not refused: {other:?}"),
+    }
 }
 
 /// Waits until every one of `catalogs` reads the same Catalog with `voters` voters, and returns
@@ -168,6 +187,7 @@ fn two_voters_of_three_lost_for_good_the_third_is_made_the_only_voter_on_the_adm
     // A and B are lost for good: C and D are left, without a Leader.
     let (a_dir, b_dir) = (dirs[0].path(), dirs[1].path());
     drop((a, b));
+    lose(&network, &ids[..2]);
     rt.block_on(async {
         // Each survivor reports the version it holds and the Catalog the call would make,
         // changing nothing.
@@ -406,6 +426,7 @@ fn recovered_from_a_non_voter_the_survivors_follow_it_are_seated_and_refuse_the_
     // A and B, two voters of three, are lost for good.
     let lost = BTreeSet::from([ids[0], ids[1]]);
     drop(stores.drain(..2));
+    lose(&network, &ids[..2]);
     let [c, d, e] = [&stores[0], &stores[1], &stores[2]];
     // D, a non-voter, reports what it holds, then recovers: the only voter.
     let report = d.make_only_voter(&lost, false).unwrap();
@@ -454,58 +475,343 @@ fn recovered_from_a_non_voter_the_survivors_follow_it_are_seated_and_refuse_the_
     }
 }
 
-/// Recovers D, a non-voter, once A and B are lost, cut at the crash point `point` of D's
-/// writes; restarts D on what the cut left, and makes the call again unless it was made.
-fn cut_then_recover(point: &str) {
+/// Recovers D, a non-voter, once A and B are lost, cut at the crash point `point` of the writes
+/// of Node `at`: D's own (its vote, its snapshot) or E's (its promise's vote). Restarts that Node
+/// on what the cut left, and makes the call again unless it was made.
+fn cut_then_recover(at: usize, point: &str) {
     let network = network();
-    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
     let fault = Arc::new(FaultFs::new(unsynced_fs()));
-    let fs = [
-        unsynced_fs(),
-        unsynced_fs(),
-        unsynced_fs(),
-        fault.clone() as Arc<dyn Fs>,
-    ];
+    let mut fs: Vec<Arc<dyn Fs>> = (0..5).map(|_| unsynced_fs()).collect();
+    fs[at] = fault.clone();
     let (mut stores, ids) = cluster(&dirs, &fs, &network);
     let before = stores[0].snapshot();
     let lost = BTreeSet::from([ids[0], ids[1]]);
-    let d = stores.pop().unwrap();
     drop(stores.drain(..2));
-    let c = &stores[0];
+    lose(&network, &ids[..2]);
+    let cut = format!("{} {point}", ["D", "E"][at - 3]);
     fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
-    assert!(d.make_only_voter(&lost, true).is_err(), "{point}");
-    assert!(fault.crashed(), "{point}");
-    drop(d);
-    // Without a Leader, the start waits for one, then opens on what D applied.
-    let d = store(fault.recover(), dirs[3].path(), &network);
-    // Made once the snapshot is durable, and not before.
+    assert!(stores[1].make_only_voter(&lost, true).is_err(), "{cut}");
+    assert!(fault.crashed(), "{cut}");
+    // Without a Leader, the start waits for one, then opens on what the Node applied.
+    drop(stores.remove(at - 2));
+    let reopened = store(fault.recover(), dirs[at].path(), &network);
+    stores.insert(at - 2, reopened);
+    let [c, d, e] = [&stores[0], &stores[1], &stores[2]];
+    // Made once D's snapshot is durable, and not before.
     let made = voting(&d.snapshot()) == BTreeSet::from([ids[3]]);
-    assert_eq!(made, point == "snapshot.dir_synced", "{point}");
+    assert_eq!(made, cut == "D snapshot.dir_synced", "{cut}");
     if !made {
         let report = d.make_only_voter(&lost, false).unwrap();
-        assert_eq!(report.held, before.version, "{point}");
+        assert_eq!(report.held, before.version, "{cut}");
         d.make_only_voter(&lost, true)
-            .unwrap_or_else(|e| panic!("{point}: again: {e}"));
+            .unwrap_or_else(|e| panic!("{cut}: again: {e}"));
     }
-    let recovered = settled(&[c, &d], 1);
-    assert_eq!(voting(&recovered), BTreeSet::from([ids[3]]), "{point}");
-    assert_eq!(recovered.version, before.version + 1, "{point}");
-    commit(&[&d], "notes");
+    // C and E follow D, which seats them: one version more.
+    let recovered = settled(&[c, d, e], 3);
     assert_eq!(
-        names(&settled(&[c, &d], 1)),
+        voting(&recovered),
+        ids[2..].iter().copied().collect(),
+        "{cut}"
+    );
+    assert_eq!(recovered.version, before.version + 2, "{cut}");
+    commit(&[c, d, e], "notes");
+    assert_eq!(
+        names(&settled(&[c, d, e], 3)),
         ["articles", "notes"],
-        "{point}"
+        "{cut}"
     );
 }
 
 #[test]
 fn a_cut_at_each_write_of_a_recovery_leaves_it_made_or_not_and_the_call_again_makes_it() {
-    let points = ["catalog", "snapshot"]
-        .map(|file| ["synced", "renamed", "dir_synced"].map(|step| format!("{file}.{step}")));
+    let points = |files: &[&str]| -> Vec<String> {
+        let steps = ["synced", "renamed", "dir_synced"];
+        let each = files
+            .iter()
+            .flat_map(|f| steps.map(|step| format!("{f}.{step}")));
+        each.collect()
+    };
+    // D's vote and snapshot; E's promise, its vote.
+    let cuts = (points(&["catalog", "snapshot"]).into_iter().map(|p| (3, p)))
+        .chain(points(&["catalog"]).into_iter().map(|p| (4, p)));
     // Each cut on a network and directories of its own, all at once: most wait for a Leader.
     std::thread::scope(|s| {
-        for point in points.iter().flatten() {
-            s.spawn(move || cut_then_recover(point));
+        for (at, point) in cuts {
+            s.spawn(move || cut_then_recover(at, &point));
         }
     });
+}
+
+/// Two calls confirmed at once, on C and on D, A and B lost: on a network whose messages are each
+/// held up to 20 ms, drawn from `seed`, the second call `seed / 2` times 300 ms after the first,
+/// and up to 30 ms more drawn from it, the first on C for an even seed, on D for an odd one.
+fn at_once(seed: u64) {
+    let faults = Faults {
+        drop: 0.0,
+        max_delay: Duration::from_millis(20),
+    };
+    let network = InMemoryNetwork::new(seed, faults);
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut stores, ids) = cluster(&dirs, &[], &network);
+    let lost = BTreeSet::from([ids[0], ids[1]]);
+    drop(stores.drain(..2));
+    lose(&network, &ids[..2]);
+    let (c, d) = (&stores[0], &stores[1]);
+    // In either order, the second at once or in a later step of the first, which takes about
+    // 2.5 s: it listens for a Leader a second, asks the others a second, then takes its vote.
+    let mut rng = Rng::new(seed);
+    let after = Duration::from_millis(seed / 2 * 300 + rng.below(30));
+    let waits = match seed % 2 {
+        0 => [Duration::ZERO, after],
+        _ => [after, Duration::ZERO],
+    };
+    let call = |s: &CatalogStore, wait| {
+        std::thread::sleep(wait);
+        s.make_only_voter(&lost, true)
+    };
+    let calls = std::thread::scope(|t| {
+        let on_c = t.spawn(|| call(c, waits[0]));
+        let on_d = t.spawn(|| call(d, waits[1]));
+        [on_c.join().unwrap(), on_d.join().unwrap()]
+    });
+    let at = format!("seed {seed}, the second after {after:?}");
+    // Made on one at most. The other is refused, naming the Node whose promise it lacks, or
+    // already follows it.
+    let mut made = Vec::new();
+    for ((called, me), other) in calls
+        .into_iter()
+        .zip([ids[2], ids[3]])
+        .zip([ids[3], ids[2]])
+    {
+        match called {
+            Ok(recovery) => {
+                assert!(recovery.made, "{at}");
+                made.push(me);
+            }
+            Err(CatalogError::RecoveryRefused(why)) => {
+                let named = why.contains(&other.to_string());
+                let follows = why.contains("no Node of its Catalog");
+                assert!(named || follows, "{at}: {why}");
+            }
+            Err(e) => panic!("{at}: {e}"),
+        }
+    }
+    assert!(made.len() <= 1, "{at}: both made");
+    // Neither made: the call again, on the one or the other, makes it.
+    let voter = match made.first() {
+        Some(made) => *made,
+        None => {
+            let (again, me) = [(c, ids[2]), (d, ids[3])][rng.below(2) as usize];
+            let again = again.make_only_voter(&lost, true);
+            assert!(again.unwrap_or_else(|e| panic!("{at}: again: {e}")).made);
+            me
+        }
+    };
+    let recovered = settled(&[c, d], 1);
+    assert_eq!(voting(&recovered), BTreeSet::from([voter]), "{at}");
+    commit(&[c, d], "notes");
+    assert_eq!(names(&settled(&[c, d], 1)), ["articles", "notes"], "{at}");
+}
+
+#[test]
+fn two_calls_at_once_on_two_survivors_make_one_at_most_and_the_call_again_makes_it() {
+    std::thread::scope(|s| {
+        for seed in 0..20 {
+            s.spawn(move || at_once(seed));
+        }
+    });
+}
+
+/// C and D cut off from each other, each naming the other lost, both reaching E: two calls at
+/// once, as [`at_once`] draws them from `seed` but 100 ms apart a step. Each needs E's promise,
+/// and E promises one Node a recovery's term.
+fn cut_off_at_once(seed: u64) {
+    let faults = Faults {
+        drop: 0.0,
+        max_delay: Duration::from_millis(20),
+    };
+    let network = InMemoryNetwork::new(seed, faults);
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut stores, ids) = cluster(&dirs, &[], &network);
+    drop(stores.drain(..2));
+    lose(&network, &ids[..2]);
+    network.partition(&ids[2].to_string(), &ids[3].to_string());
+    let (c, d) = (&stores[0], &stores[1]);
+    let mut rng = Rng::new(seed);
+    let after = Duration::from_millis(seed / 2 * 100 + rng.below(30));
+    let waits = match seed % 2 {
+        0 => [Duration::ZERO, after],
+        _ => [after, Duration::ZERO],
+    };
+    let call = |s: &CatalogStore, other: Uuid, wait| {
+        std::thread::sleep(wait);
+        s.make_only_voter(&BTreeSet::from([ids[0], ids[1], other]), true)
+    };
+    let made = std::thread::scope(|t| {
+        let on_c = t.spawn(|| call(c, ids[3], waits[0]));
+        let on_d = t.spawn(|| call(d, ids[2], waits[1]));
+        [on_c.join().unwrap(), on_d.join().unwrap()]
+    });
+    let made = made.iter().filter(|m| m.is_ok()).count();
+    assert!(
+        made <= 1,
+        "seed {seed}, the second after {after:?}: both made"
+    );
+}
+
+#[test]
+fn two_calls_at_once_naming_each_other_lost_through_a_node_both_reach_make_one_at_most() {
+    std::thread::scope(|s| {
+        for seed in 0..12 {
+            s.spawn(move || cut_off_at_once(seed));
+        }
+    });
+}
+
+#[test]
+fn a_second_call_on_another_survivor_once_one_is_made_is_refused_heard_or_not() {
+    let network = network();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let fs = [unsynced_fs(), unsynced_fs(), unsynced_fs(), fault.clone()];
+    let (mut stores, ids) = cluster(&dirs, &fs, &network);
+    let lost = BTreeSet::from([ids[0], ids[1]]);
+    let d = stores.pop().unwrap();
+    drop(stores.drain(..2));
+    lose(&network, &ids[..2]);
+    let c = &stores[0];
+    // D's recovery is made, its snapshot durable, and D stops at once: C promised it, and is cut
+    // off from D before D starts again, so it holds the Catalog of before.
+    let point = "snapshot.dir_synced";
+    fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+    assert!(d.make_only_voter(&lost, true).is_err());
+    drop(d);
+    let (c_at, d_at) = (ids[2].to_string(), ids[3].to_string());
+    network.partition(&c_at, &d_at);
+    let d = store(fault.recover(), dirs[3].path(), &network);
+    assert_eq!(voting(&d.snapshot()), BTreeSet::from([ids[3]]));
+    assert_eq!(voting(&c.snapshot()), ids[..3].iter().copied().collect());
+    // C hears nothing from D: refused, as D does not answer.
+    for confirm in [false, true] {
+        let why = refusal(c.make_only_voter(&lost, confirm));
+        assert!(
+            why.contains(&format!("Node {d_at} does not answer")),
+            "{why}"
+        );
+    }
+    // C hears from D, and follows it: refused, naming it.
+    network.heal();
+    settled(&[c, &d], 1);
+    let why = refusal(c.make_only_voter(&lost, true));
+    assert!(why.contains(&d_at), "{why}");
+    assert_eq!(voting(&settled(&[c, &d], 1)), BTreeSet::from([ids[3]]));
+}
+
+#[test]
+fn a_lost_voter_that_returns_cannot_recover_the_cluster_back_to_the_catalog_of_before() {
+    let network = network();
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut stores, ids) = cluster(&dirs, &[], &network);
+    drop(stores.drain(..2));
+    lose(&network, &ids[..2]);
+    // D recovers, A and B lost; C, D and E vote, then C and D are lost too: E has no Leader.
+    let lost = BTreeSet::from([ids[0], ids[1]]);
+    assert!(stores[1].make_only_voter(&lost, true).unwrap().made);
+    let recovered = settled(&stores.iter().collect::<Vec<_>>(), 3);
+    let e = stores.pop().unwrap();
+    drop(stores);
+    lose(&network, &ids[2..4]);
+    // A returns on its data directory, without a Leader either, and asks E, which refuses it.
+    let a = store(unsynced_fs(), dirs[0].path(), &network);
+    let why = refusal(a.make_only_voter(&BTreeSet::from([ids[1], ids[2], ids[3]]), true));
+    let refused = format!("Node {} refuses: Node {} is not in", ids[4], ids[0]);
+    assert!(why.contains(&refused), "{why}");
+    assert_eq!(e.snapshot(), recovered);
+}
+
+#[test]
+fn every_node_not_named_lost_must_promise_and_a_node_named_lost_must_not_answer() {
+    let network = network();
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut stores, ids) = cluster(&dirs, &[], &network);
+    let e = stores.pop().unwrap();
+    drop(stores.drain(..2));
+    lose(&network, &ids[..2]);
+    let (c, d) = (&stores[0], &stores[1]);
+    let lost = BTreeSet::from([ids[0], ids[1]]);
+    let e_at = ids[4].to_string();
+    // E answers as a Node of an earlier release, which does not read the ask: refused, naming it.
+    let earlier: Handler = Arc::new(|_| {
+        Box::pin(async {
+            let mut answer = Vec::new();
+            let unknown = Err::<(), _>("unknown variant `Promise`".to_owned());
+            ciborium::into_writer(&unknown, &mut answer).unwrap();
+            answer
+        })
+    });
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    network.keyed(key).serve(&e_at, earlier);
+    let why = refusal(d.make_only_voter(&lost, true));
+    assert!(why.contains(&format!("Node {e_at} refuses")), "{why}");
+    // E stops: refused, naming it, until it is named lost.
+    drop(e);
+    lose(&network, &ids[4..]);
+    for confirm in [false, true] {
+        let why = refusal(d.make_only_voter(&lost, confirm));
+        assert!(
+            why.contains(&format!("Node {e_at} does not answer")),
+            "{why}"
+        );
+    }
+    // C, named lost, answers: it is not lost.
+    let why = refusal(d.make_only_voter(&BTreeSet::from([ids[0], ids[1], ids[2]]), true));
+    let c_at = ids[2].to_string();
+    assert!(
+        why.contains(&format!("Node {c_at} is named lost and answers")),
+        "{why}"
+    );
+    // E named lost too: made, C following.
+    let lost = BTreeSet::from([ids[0], ids[1], ids[4]]);
+    assert!(d.make_only_voter(&lost, true).unwrap().made);
+    let recovered = settled(&[c, d], 1);
+    assert_eq!(voting(&recovered), BTreeSet::from([ids[3]]));
+    assert_eq!(recovered.nodes.len(), 2);
+}
+
+/// What the recovery does not guard: two survivors cut off from each other, each named lost by
+/// the other's call, two statements of the operator that contradict each other and that neither
+/// Node can check, as neither reaches the other. Both are made, of one recovery count; when they
+/// meet, neither Catalog is drawn into the other: each holds the other out of its membership,
+/// sends it nothing and refuses its join.
+#[test]
+fn two_survivors_cut_off_each_naming_the_other_lost_are_both_made_and_refuse_each_other() {
+    let network = network();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut stores, ids) = cluster(&dirs, &[], &network);
+    drop(stores.drain(..2));
+    lose(&network, &ids[..2]);
+    let (c, d) = (&stores[0], &stores[1]);
+    let (c_at, d_at) = (ids[2].to_string(), ids[3].to_string());
+    network.partition(&c_at, &d_at);
+    let made = |s: &CatalogStore, lost: [Uuid; 3]| {
+        assert!(s.make_only_voter(&lost.into(), true).unwrap().made);
+    };
+    made(d, [ids[0], ids[1], ids[2]]);
+    made(c, [ids[0], ids[1], ids[3]]);
+    network.heal();
+    commit(&[c], "on-c");
+    commit(&[d], "on-d");
+    for (s, other) in [(c, &d_at), (d, &c_at)] {
+        let joined = s.join(other).unwrap_err();
+        assert!(joined.to_string().contains("was removed"), "{joined}");
+    }
+    // Several heartbeats after they meet, each holds its own Catalog.
+    std::thread::sleep(Duration::from_secs(2));
+    let (on_c, on_d) = (c.snapshot(), d.snapshot());
+    assert_eq!(names(&on_c), ["articles", "on-c"]);
+    assert_eq!(names(&on_d), ["articles", "on-d"]);
+    assert_eq!(voting(&on_c), BTreeSet::from([ids[2]]));
+    assert_eq!(voting(&on_d), BTreeSet::from([ids[3]]));
+    assert!(on_c.removed.contains(&ids[3]) && on_d.removed.contains(&ids[2]));
 }
