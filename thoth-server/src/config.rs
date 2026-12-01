@@ -14,6 +14,7 @@
 //!   max_document_bytes: 16777216
 //!   management_key_file: /etc/thoth/management.keys
 //!   document_key_file: /etc/thoth/document.keys
+//!   cluster_key_file: /etc/thoth/cluster.key     # optional: none, and the Node joins nothing
 //!   request_deadline: 30s
 //!   max_batch_bytes: 16777216
 //!   max_batch_documents: 10000
@@ -59,6 +60,9 @@ pub struct ServerConfig {
     /// The document-and-search keys, one per line, read at start. Required, and may be empty.
     /// Accepted on every call except creating, altering and dropping a Collection.
     pub document_key_file: PathBuf,
+    /// The cluster key, the same file on every Node, read at start. Optional: without it the
+    /// Node neither joins a cluster nor lets another Node join its own.
+    pub cluster_key_file: PathBuf,
     /// A call still running past it is answered 504; a write's outcome is then unknown.
     #[serde(with = "humantime_serde")]
     pub request_deadline: Duration,
@@ -113,6 +117,7 @@ impl Default for ServerConfig {
             max_document_bytes: 16 << 20,
             management_key_file: PathBuf::new(),
             document_key_file: PathBuf::new(),
+            cluster_key_file: PathBuf::new(),
             request_deadline: Duration::from_secs(30),
             max_batch_bytes: 16 << 20,
             max_batch_documents: MAX_BATCH_RECORDS,

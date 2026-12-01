@@ -33,7 +33,7 @@ fn collection(i: usize) -> Collection {
 }
 
 fn open(fs: Arc<dyn Fs>, dir: &Path) -> Option<CatalogStore> {
-    CatalogStore::open(fs, dir, Default::default()).ok()
+    CatalogStore::open(fs, dir, Default::default(), Default::default()).ok()
 }
 
 /// Commits creates until the catalog holds three Collections; returns how many it held when
