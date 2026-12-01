@@ -328,7 +328,7 @@ fn settled(stores: &[&CatalogStore], voters: usize) -> Arc<Catalog> {
 
 /// The change that creates a Collection `name`.
 fn create(name: &str) -> Change {
-    Change::Create(Collection {
+    let collection = Collection {
         tenant_id: 1,
         name: name.into(),
         id: Uuid::now_v7(),
@@ -338,12 +338,16 @@ fn create(name: &str) -> Change {
         dropped_fields: Default::default(),
         field_ids: None,
         version: 0,
-    })
+    };
+    Change::Create {
+        collection,
+        max_collections: u32::MAX,
+    }
 }
 
-/// Commits `change` through whichever of the Nodes up in `stores` leads, trying for `wait`:
-/// the Leader's index, or `None` if none took it. Only a Leader takes a change; a Node that
-/// is not refuses it at once.
+/// Commits `change` through the first of the Nodes up in `stores` that takes it, trying for
+/// `wait`: that Node's index, or `None` if none did. A Node that is not the Leader passes it to
+/// the Leader, and fails while there is none.
 fn commit(stores: &[Option<CatalogStore>], change: &Change, wait: Duration) -> Option<usize> {
     let start = Instant::now();
     while start.elapsed() < wait {
@@ -385,17 +389,19 @@ fn with_three_voters_the_catalog_changes_after_one_voter_stops_and_not_after_two
 
     // A, the Leader, stops: B or C is elected, and the Catalog changes on every Node up.
     stores[0] = None;
-    let leader = commit(&stores, &create("one"), Duration::from_secs(10));
-    let leader = leader.expect("two voters of three elect a Leader");
+    let took = commit(&stores, &create("one"), Duration::from_secs(10));
+    took.expect("two voters of three elect a Leader");
+    let catalog = settled(&stores.iter().flatten().collect::<Vec<_>>(), 3);
+    assert_eq!(catalog.collections.len(), 1);
+    let elected = stores[3].as_ref().unwrap().leader();
+    let leader = (ids.iter()).position(|id| Some(*id) == elected).unwrap();
     assert!(
         leader == 1 || leader == 2,
         "a Node that does not vote never leads"
     );
-    let catalog = settled(&stores.iter().flatten().collect::<Vec<_>>(), 3);
-    assert_eq!(catalog.collections.len(), 1);
 
     // The Leader stops too: one voter and D are left, a majority of the Nodes up and not of the
-    // voters, and the Catalog no longer changes.
+    // voters, and the Catalog no longer changes, through either.
     stores[leader] = None;
     let refused = commit(&stores, &create("two"), Duration::from_secs(2));
     assert_eq!(refused, None);
@@ -463,8 +469,15 @@ fn a_node_joins_a_cluster_converted_from_catalog_files_and_gets_its_collections(
     let a = store(unsynced_fs(), a_dir.path(), &network);
     let b = store(unsynced_fs(), b_dir.path(), &network);
     b.join(&address(&a)).unwrap();
-    // Only the snapshot holds the converted Collections: B got it, not the log alone.
+    // Only the snapshot holds the converted Collections: B got it, not the log alone. They are
+    // placed on A, which held them.
     let catalog = agree(&a, &b);
+    let a_id = Uuid::parse_str(&address(&a)).unwrap();
+    let placed = |mut c: Collection| {
+        c.shards.iter_mut().for_each(|s| s.place(a_id));
+        c
+    };
+    let collections: Vec<Collection> = collections.into_iter().map(placed).collect();
     assert_eq!((catalog.version, &catalog.collections), (3, &collections));
 }
 

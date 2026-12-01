@@ -1,5 +1,6 @@
-//! The admin port: the liveness and readiness probes, the metrics, the ingest stats and the
-//! cluster's Nodes, which take no key, and the cluster operations, which take a management key.
+//! The admin port: the liveness and readiness probes, the metrics, the ingest stats, the
+//! cluster's Nodes and its Placement, which take no key, and the cluster operations, which take
+//! a management key.
 //! For the cluster's own network, not for clients.
 use crate::catalog::Catalog;
 use crate::coordinator::{ApiError, Coordinator, KeyClass};
@@ -32,6 +33,7 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
             get(move || std::future::ready(metrics(&telemetry))),
         )
         .route("/cluster/nodes", get(nodes))
+        .route("/cluster/placement", get(placement))
         .route("/cluster/join", post(join))
         .with_state(started)
 }
@@ -90,6 +92,22 @@ async fn nodes(State(started): State<Started>) -> Response {
         Some(c) => Json(listing(&c.catalog())).into_response(),
         None => starting(),
     }
+}
+
+/// `GET /cluster/placement`: every Collection's Shards, each with its hash range, Placement,
+/// Primary Replica, Primary term and In-sync set, as this Node's Catalog records them, and its
+/// version; 503 while the Server is starting.
+async fn placement(State(started): State<Started>) -> Response {
+    let Some(c) = started.get() else {
+        return starting();
+    };
+    let catalog = c.catalog();
+    let collection = |c: &crate::catalog::Collection| {
+        let (id, name, state, shards) = (c.id, &c.name, c.state, &c.shards);
+        json!({ "id": id, "name": name, "state": state, "shards": shards })
+    };
+    let collections: Vec<Value> = catalog.collections.iter().map(collection).collect();
+    Json(json!({ "version": catalog.version, "collections": collections })).into_response()
 }
 
 /// The body of `POST /cluster/join`.

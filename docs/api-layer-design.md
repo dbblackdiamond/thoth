@@ -485,6 +485,7 @@ POST /v1/tenants/{tenant}/collections
 - A Tenant may hold a configured number of Collections, 1 by default. Creating one more is refused with `collection_limit`. A Collection that is dropping does not count.
 - A field may carry a text definition, a filter definition, both, a vector definition, a multi-vector definition, or none (stored, not indexed). These are the engine's `IndexDefinition` kinds; a `text` object is the engine's `AnalyzerConfig`, and `{}` is its English default. A vector or multi-vector field carries no other definition. Its `dims` is 1 to 16,384 (`MAX_VECTOR_DIMS`) and its `metric` is `l2`, `inner_product` or `cosine`. A multi-vector field, `{ "multi_vector": { "dims": 128, "metric": "cosine", "max_vectors": 32 } }`, also declares `max_vectors`, the rows a document may hold, 1 to 512 (`MAX_VECTOR_ROWS`); its rows are stored as 16-bit floats and have no first-stage index: only a search's rescore reads them, and its `index_state` is `active` once declared. A Collection declares at most 4,096 fields (`MAX_ACTIVE_FIELDS`).
 - Creating a name that exists with the same declaration, the same Shard count and the same fields, returns the existing Collection; with another declaration it is refused as already existing.
+- In a cluster any Node takes a create, and the Leader decides it (`docs/clustering-design.md` section 6.4): one catalog change, checked again when applied for the name and the Tenant's limit, so two creates on two Nodes at once are answered as if one came after the other, `collection_exists` or `collection_limit` alike on every Node. Applying it places each Shard (section 6.10). With no Leader known or reached, or none that commits it within 30 seconds, the answer is 503 `cluster_unavailable`; the create may still have been committed, and its retry returns the Collection.
 
 **Get and list.** `GET /v1/tenants/{tenant}/collections/{name}` returns the shape above; `GET /v1/tenants/{tenant}/collections` returns all of the Tenant's as `{ "collections": [...] }`, the dropping ones included. `version` is the catalog version that last changed the Collection. A field's `index_state` is the least advanced `IndexState` of its definitions among the Shards: `registered`, `backfilling` or `active`. A field that is stored and not indexed has none.
 
@@ -565,9 +566,9 @@ For a person or a script with `jq`, read-only and without a key like the rest of
 - `ingest_docs_per_second`: `current` over the last 10 s, `avg_5m` and `avg_15m` over the last 300 s and 900 s. Each is the documents in its window over the window's length, or over the uptime while the Server has been up less than the window, so a fresh Server does not report a falsely low rate. The documents are kept per second since start in a ring of 901 buckets, one per second of the longest window and one more, updated on each count and summed on each read; the second the window starts in counts for the share of it inside the window. No background task.
 - `searches_served` counts the searches answered 200 since start (each page of a paged search is one), counted as the Coordinator returns the results. A search refused (429 at `max_searches_in_flight`, 400) or failed is not counted. `searches_per_second` has the same three windows, kept in a ring of its own. Resets at a restart.
 
-### 6.10 The cluster's Nodes, and joining a cluster
+### 6.10 The cluster's Nodes, its Placement, and joining a cluster
 
-Clustering stage 1a (`docs/clustering-design.md` section 13, `thoth-ng-yyyx.9`). Both on the admin port; both answer 503 `{ "starting": true }` until the Coordinator is open.
+Clustering stage 1a (`docs/clustering-design.md` section 13, `thoth-ng-yyyx.9`, `thoth-ng-yyyx.15`). All on the admin port; all answer 503 `{ "starting": true }` until the Coordinator is open.
 
 ```text
 GET /cluster/nodes       (admin port, no key)
@@ -577,6 +578,17 @@ GET /cluster/nodes       (admin port, no key)
 ```
 
 The Nodes as this Node's Catalog records them, by id, with the Catalog version that holds them. `api` is the Node's API address (its `api_bind`), `cluster` the address the other Nodes reach it at (`cluster_address`, section 4.2; for a Node without a cluster key, which no Node reaches, its id). `state` is `active`. `voter` tells whether its agreement counts when the Catalog changes. `voter_count` is the cluster's voter count, 3 by default: Nodes become voters in the order they join, as many as the largest odd number the count and the Nodes allow (1 voter for 1 or 2 Nodes, 3 for 3 or more), so the Nodes past the count hold the same Catalog without a vote (`docs/clustering-design.md` section 13). Read on any Node, the answer is the same once that Node holds the Catalog's latest version.
+
+```text
+GET /cluster/placement   (admin port, no key)
+200 { "version": 4,
+      "collections": [ { "id": "0192f0c1-...", "name": "articles", "state": "active",
+                         "shards": [ { "shard_id": 1, "hash_start": 0, "hash_end": 4611686018427387903,
+                                       "placement": ["0192f0c2-..."], "primary_replica": "0192f0c2-...",
+                                       "primary_term": 0, "in_sync": ["0192f0c2-..."] }, ... ] }, ... ] }
+```
+
+Every Collection's Shards as this Node's Catalog records them, with the Catalog version: each Shard's hash range, its Placement (the Nodes holding its Replicas, by id), its Primary Replica, its Primary term and its In-sync set. With one Replica per Shard the three name the same Node: a create places each Shard on the Node holding the fewest Replicas, the lowest Node id breaking ties, and a Collection of a Server of before is placed on its one Node. Read on any Node, the answer is the same once that Node holds the Catalog's latest version. Until each Node opens what the Placement names (`thoth-ng-yyyx.16`), the Node that took a create hosts all its Shards.
 
 ```text
 POST /cluster/join       (admin port, management key)
@@ -590,7 +602,7 @@ Made on the Node that joins. The Node named passes the request to the Leader, wh
 
 The catalog is the record of which Collections exist. It is the only mutable metadata the layer owns, and the piece a clustering layer will later replicate, so it is built as a sequence of immutable versions from the start.
 
-**Content.** Per Collection: its Tenant, name, `collection_id` (a UUIDv7, never reused), its state (`active` or `dropping`), its Shards with the hash range each owns (section 9.1), its declared fields with their definitions, the names of the fields dropped from it (section 6.8), its field dictionary (each name ever declared to its field id, assigned by the change that declares it; `docs/clustering-design.md` section 7.1), and the catalog version that last changed it. Names are unique per Tenant.
+**Content.** Per Collection: its Tenant, name, `collection_id` (a UUIDv7, never reused), its state (`active` or `dropping`), its Shards with the hash range each owns (section 9.1) and each one's Placement, Primary Replica, Primary term and In-sync set (section 6.10), its declared fields with their definitions, the names of the fields dropped from it (section 6.8), its field dictionary (each name ever declared to its field id, assigned by the change that declares it; `docs/clustering-design.md` section 7.1), and the catalog version that last changed it. Names are unique per Tenant.
 
 **Storage.** Since clustering stage 1a (`docs/clustering-design.md` section 5.2, `thoth-ng-yyyx.7`) every change is one entry of the catalog's Raft log, in a cluster of one Node whose only voter is the Server. A change is checked when applied, against the catalog it applies to, and the catalog version is the count of changes applied: from an empty catalog at version 0, the versions are those the catalog files gave before. A Node joining or leaving the cluster, and Nodes becoming voters, are changes too (section 6.10). The data directory holds the Node's id (`node-id`, a UUIDv7 made at its first start), the Raft log (`raft-log`) and its snapshot (`raft-snapshot`), and while a join is under way its mark (`join`), each written whole behind its CRC-32C the way the field dictionary writes its versions: to a temporary file, synced, renamed into place, directory synced, all through the engine's `Fs` seam so the crash-injection filesystem can test it.
 
@@ -721,7 +733,7 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | `SearchError::IndexNotReady` (a definition some Shard is still building) | 503 + `Retry-After` | `index_not_ready` |
 | A Shard that is not open, `AppendError::Failed`, `LogError::WriterStopped`, `SearchError::Closed` | 503 | `shard_unavailable` |
 | Admin port, a join refused: the Node holds a Collection or belongs to another cluster, or the cluster keys differ (section 6.10) | 409 | `join_refused` |
-| Admin port, a join the cluster did not answer: the Node named not reached, or no Leader | 503 | `cluster_unavailable` |
+| Admin port, a join the cluster did not answer: the Node named not reached, or no Leader; a create, alter or drop on a Node that knows or reaches no Leader, or that no Leader commits within 30 s | 503 | `cluster_unavailable` |
 | The request deadline passed: a Batch handed to the writer with no outcome yet, or any other call still running | 504 | `deadline` |
 | Corruption, filesystem errors, a catalog write that failed. The cause is logged, not sent | 500 | `internal` |
 

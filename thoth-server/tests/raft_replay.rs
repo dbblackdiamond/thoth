@@ -58,7 +58,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The write of `value`: a Collection of that id and name.
 fn create(value: u64) -> Change {
-    Change::Create(Collection {
+    let collection = Collection {
         tenant_id: 1,
         name: format!("c{value}"),
         id: Uuid::from_u128(value.into()),
@@ -68,7 +68,11 @@ fn create(value: u64) -> Change {
         dropped_fields: Default::default(),
         field_ids: None,
         version: 0,
-    })
+    };
+    Change::Create {
+        collection,
+        max_collections: u32::MAX,
+    }
 }
 
 /// The values written that a Node applied, in the order it applied them.

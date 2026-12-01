@@ -1,7 +1,7 @@
 //! Power cuts while the catalog changes. The store keeps the old or the new version at every
 //! filesystem operation of a commit, of its open and of the conversion of a data directory of
-//! before, and a Server restarted after a cut at each step of a create reaches the committed
-//! state through its reconcile. A field's id is the one the Catalog change that declared it
+//! before, whose Collections are placed on its one Node, and a Server restarted after a cut at
+//! each step of a create reaches the committed state through its reconcile. A field's id is the one the Catalog change that declared it
 //! assigned, in the Catalog and in its Node's local copy, after a cut between the two writes;
 //! a Collection of before keeps the ids its local copy gave, whatever cut its first start meets.
 mod common;
@@ -32,6 +32,19 @@ fn collection(i: usize) -> Collection {
     }
 }
 
+fn creating(collection: Collection) -> Change {
+    Change::Create {
+        collection,
+        max_collections: u32::MAX,
+    }
+}
+
+/// `c` as the Catalog of one Node, `node`, records it: every Shard placed there.
+fn placed(mut c: Collection, node: Uuid) -> Collection {
+    c.shards.iter_mut().for_each(|s| s.place(node));
+    c
+}
+
 fn open(fs: Arc<dyn Fs>, dir: &Path) -> Option<CatalogStore> {
     CatalogStore::open(fs, dir, Default::default(), Default::default()).ok()
 }
@@ -44,7 +57,7 @@ fn commits(fs: Arc<dyn Fs>, dir: &Path) -> usize {
     };
     let mut held = store.snapshot().collections.len();
     while held < 3 {
-        if store.commit(Change::Create(collection(held))).is_err() {
+        if store.commit(creating(collection(held))).is_err() {
             break;
         }
         held += 1;
@@ -61,7 +74,8 @@ fn check_store(fs: Arc<dyn Fs>, dir: &Path, acknowledged: usize, what: &str) {
         held == acknowledged || held == acknowledged + 1,
         "{what}: {acknowledged} acknowledged, {held} held"
     );
-    let expected: Vec<Collection> = (0..held).map(collection).collect();
+    let node = *catalog.nodes.keys().next().unwrap();
+    let expected: Vec<Collection> = (0..held).map(|i| placed(collection(i), node)).collect();
     assert_eq!(
         (catalog.version, &catalog.collections),
         (held as u64, &expected),
@@ -272,16 +286,21 @@ fn a_cut_at_every_step_of_a_conversion_reopens_unconverted_or_converted() {
                 let store =
                     open(Arc::clone(&fs), dir.path()).unwrap_or_else(|| panic!("{what}: reopen"));
                 let catalog = store.snapshot();
+                assert_eq!(catalog.nodes.len(), 1, "{what}");
+                // Placed on its one Node.
+                let node = *catalog.nodes.keys().next().unwrap();
+                let converted: Vec<Collection> = (before.collections.iter())
+                    .map(|c| placed(c.clone(), node))
+                    .collect();
                 assert_eq!(
                     (catalog.version, &catalog.collections),
-                    (2, &before.collections),
+                    (2, &converted),
                     "{what}"
                 );
-                assert_eq!(catalog.nodes.len(), 1, "{what}");
                 let names = fs.list(dir.path()).unwrap();
                 let left = names.iter().filter(|n| n.starts_with("catalog-"));
                 assert_eq!(left.count(), 0, "{what}: {names:?}");
-                let created = store.commit(Change::Create(collection(2)));
+                let created = store.commit(creating(collection(2)));
                 assert_eq!(created.unwrap(), 3, "{what}");
                 drop(store);
                 let store = open(fs, dir.path()).unwrap();

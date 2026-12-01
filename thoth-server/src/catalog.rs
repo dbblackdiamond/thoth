@@ -1,6 +1,6 @@
 //! The catalog: the versioned record of the cluster's Nodes and of which Collections exist,
-//! with their ids, state, Shards and hash ranges, declared fields, field dictionary and Index
-//! definitions.
+//! with their ids, state, Shards, hash ranges and Placement, declared fields, field dictionary
+//! and Index definitions.
 //!
 //! Every change is one entry of the Catalog's Raft log (`raft.rs`, clustering design section
 //! 5.2), checked when it is applied, and the Catalog version is the count of changes applied.
@@ -110,9 +110,13 @@ pub enum NodeState {
 /// applied to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
-    /// A new Collection, its version set when applied. Refused if its Tenant holds one of that
-    /// name.
-    Create(Collection),
+    /// A new Collection, its version, field ids and Placement set when applied. Refused if its
+    /// Tenant holds one of that name, or `max_collections` active ones: the limit of the Node
+    /// that proposed it, so every Node applying it refuses alike.
+    Create {
+        collection: Collection,
+        max_collections: u32,
+    },
     /// An active Collection's declared fields and the names dropped from it.
     Alter {
         id: Uuid,
@@ -133,7 +137,7 @@ pub enum Change {
 impl Display for Change {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Change::Create(c) => write!(f, "create {} `{}`", c.id, c.name),
+            Change::Create { collection: c, .. } => write!(f, "create {} `{}`", c.id, c.name),
             Change::Alter { id, .. } => write!(f, "alter {id}"),
             Change::Drop(id) => write!(f, "drop {id}"),
             Change::Remove(id) => write!(f, "remove {id}"),
@@ -178,12 +182,40 @@ pub enum CollectionState {
     Dropping,
 }
 
-/// The contiguous range of the 64-bit hash space a Shard owns, both ends included.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A Shard as the Catalog records it: the contiguous range of the 64-bit hash space it owns,
+/// both ends included, and where its Replicas are (clustering design section 5.1). A Shard of a
+/// Collection of before has no Placement until the change that records its Node
+/// ([`Catalog::place_unplaced`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardRange {
     pub shard_id: u32,
     pub hash_start: u64,
     pub hash_end: u64,
+    /// The Nodes holding its Replicas.
+    #[serde(default)]
+    pub placement: BTreeSet<Uuid>,
+    /// The Node holding the Replica that accepts its writes; none while no Replica does.
+    #[serde(default)]
+    pub primary_replica: Option<Uuid>,
+    /// Rises each time the Catalog names another Primary Replica. The first is named at Primary
+    /// term 0, the term a Replica opens with before it is told one (INVARIANTS CL1).
+    #[serde(default)]
+    pub primary_term: u64,
+    /// The Nodes whose Replica holds every acknowledged Batch; a placed Replica outside it is
+    /// catching up.
+    #[serde(default)]
+    pub in_sync: BTreeSet<Uuid>,
+}
+
+impl ShardRange {
+    /// Places its one Replica on `node`: its Placement, its Primary Replica at Primary term 0
+    /// and its In-sync set.
+    pub fn place(&mut self, node: Uuid) {
+        self.placement = BTreeSet::from([node]);
+        self.primary_replica = Some(node);
+        self.primary_term = 0;
+        self.in_sync = BTreeSet::from([node]);
+    }
 }
 
 /// A declared field: a text definition, a filter definition, both, a vector definition, a
@@ -281,14 +313,25 @@ impl Catalog {
     pub fn apply(&mut self, change: Change) -> Outcome {
         let version = self.version + 1;
         match change {
-            Change::Create(mut c) => {
+            Change::Create {
+                collection: mut c,
+                max_collections,
+            } => {
                 if self.collection(c.tenant_id, &c.name).is_some() {
                     return Err(format!("the Tenant holds a Collection `{}`", c.name));
+                }
+                let held = (self.collections.iter())
+                    .filter(|h| h.tenant_id == c.tenant_id && h.state == CollectionState::Active);
+                if held.count() >= max_collections as usize {
+                    return Err(format!(
+                        "the Tenant holds its limit of {max_collections} Collections"
+                    ));
                 }
                 if c.field_ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
                     return Err("a create carries no field id: applying it assigns them".into());
                 }
                 c.assign_field_ids()?;
+                self.place(&mut c);
                 c.version = version;
                 self.collections.push(c);
             }
@@ -338,6 +381,44 @@ impl Catalog {
         Ok(version)
     }
 
+    /// Places each of `c`'s Shards on the active Node holding the fewest Replicas, the lowest
+    /// Node id breaking ties ([`ShardRange::place`], clustering design section 6.4). It reads
+    /// only this Catalog, so every Node applying the change places alike. Without a Node, places
+    /// none.
+    fn place(&self, c: &mut Collection) {
+        let active = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.state == NodeState::Active);
+        let mut held: BTreeMap<Uuid, usize> = active.map(|(id, _)| (*id, 0)).collect();
+        let shards = self.collections.iter().flat_map(|c| &c.shards);
+        for id in shards.flat_map(|s| &s.placement) {
+            if let Some(n) = held.get_mut(id) {
+                *n += 1;
+            }
+        }
+        for shard in &mut c.shards {
+            // The first of the fewest, in id order.
+            let Some((&id, n)) = held.iter_mut().min_by_key(|(_, n)| **n) else {
+                return;
+            };
+            *n += 1;
+            shard.place(id);
+        }
+    }
+
+    /// Places the Shards of the Collections that have none: those of a Server of before, when
+    /// the change that records the Node that started the cluster is applied, so on that Node.
+    pub(crate) fn place_unplaced(&mut self) {
+        for at in 0..self.collections.len() {
+            let mut c = self.collections[at].clone();
+            if c.shards.iter().any(|s| s.placement.is_empty()) {
+                self.place(&mut c);
+                self.collections[at] = c;
+            }
+        }
+    }
+
     fn find(&mut self, id: Uuid, state: CollectionState) -> Result<&mut Collection, String> {
         (self.collections.iter_mut())
             .find(|c| c.id == id && c.state == state)
@@ -381,6 +462,10 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
             } else {
                 start(i + 1) - 1
             },
+            placement: BTreeSet::new(),
+            primary_replica: None,
+            primary_term: 0,
+            in_sync: BTreeSet::new(),
         })
         .collect()
 }
@@ -466,8 +551,9 @@ pub enum CatalogError {
     /// The join is refused, and would be again.
     #[error("the join is refused: {0}")]
     JoinRefused(String),
-    /// The cluster did not answer the join in time: the Node named is not reached, or has no
-    /// Leader. A join that dropped this Node's own Catalog resumes at the next call or start.
+    /// The cluster did not answer a join in time, or a change: the Node named is not reached,
+    /// or there is no Leader. A join that dropped this Node's own Catalog resumes at the next
+    /// call or start.
     #[error("the cluster did not answer: {0}")]
     Unavailable(String),
 }
@@ -784,13 +870,40 @@ impl CatalogStore {
     }
 
     /// Commits `change` and returns the version it made, once applied: the snapshot holds it
-    /// then. The change is committed once its log write is durable, so a call that fails may
+    /// then, as it holds a change that refused it. A Node that is not the Leader passes it to
+    /// the Leader. Fails with [`CatalogError::Unavailable`] when no Leader is known or reached,
+    /// or none commits it within the wait: a Leader cut off from the voters' majority commits
+    /// nothing. The change is committed once its log write is durable, so a call that fails may
     /// have committed it. A failed write stops the Raft group, and every later change fails
     /// until the Server is restarted. Blocking.
     pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
-        let written = self.local.block_on(self.raft().client_write(change));
-        let outcome = written.map_err(raft_error)?.data;
-        outcome.map_err(CatalogError::Refused)
+        let (raft, transport) = (self.raft(), self.transport());
+        let committed = async {
+            let e = match raft.client_write(change.clone()).await {
+                Ok(written) => return Ok::<_, CatalogError>(written.data),
+                Err(e) => e,
+            };
+            let leader = e.forward_to_leader().ok_or_else(|| raft_error(&e))?;
+            let to = (leader.leader_node.as_ref()).and_then(|n| n.cluster.clone());
+            let to = to.ok_or_else(|| CatalogError::Unavailable("no Leader is known".into()))?;
+            let proposed = raft::propose(&*transport, &to, &change).await;
+            let (index, outcome) = proposed.map_err(CatalogError::Unavailable)?;
+            let wait = raft.wait(Some(WAIT));
+            let applied = wait
+                .applied_index_at_least(Some(index), "the change applied")
+                .await;
+            applied.map_err(raft_error)?;
+            Ok(outcome)
+        };
+        let late = || CatalogError::Unavailable("no Leader committed the change in time".into());
+        let outcome = (self.local).block_on(async { tokio::time::timeout(WAIT, committed).await });
+        outcome.map_err(|_| late())??.map_err(CatalogError::Refused)
+    }
+
+    /// The Leader as this Node knows it.
+    pub fn leader(&self) -> Option<Uuid> {
+        let metrics = self.raft().metrics().borrow_watched().clone();
+        metrics.current_leader.map(Uuid::from_u128)
     }
 }
 
@@ -836,8 +949,21 @@ mod tests {
         CatalogStore::open(fs, dir, addr, Cluster::default())
     }
 
+    fn creating(collection: Collection) -> Change {
+        Change::Create {
+            collection,
+            max_collections: u32::MAX,
+        }
+    }
+
     fn create(store: &CatalogStore, name: &str) -> Result<u64, CatalogError> {
-        store.commit(Change::Create(collection(name)))
+        store.commit(creating(collection(name)))
+    }
+
+    /// `c` as a Catalog of one Node, `node`, records it: every Shard placed there.
+    fn placed(mut c: Collection, node: Uuid) -> Collection {
+        c.shards.iter_mut().for_each(|s| s.place(node));
+        c
     }
 
     /// `catalog` as a Server of before wrote it, as `catalog-{version:06}` in `dir`.
@@ -954,7 +1080,7 @@ mod tests {
         (c.fields, c.dropped_fields) = (declared(&["title", "body"]), BTreeSet::new());
         c.field_ids = Some(BTreeMap::new());
         let changes = [
-            Change::Create(c),
+            creating(c),
             // A dropped field keeps its id; the new ones take the next, in name order.
             alter(id, &["title", "zeta", "alpha"], &["body"]),
             alter(id, &["title", "zeta", "alpha", "abstract"], &["body"]),
@@ -980,7 +1106,7 @@ mod tests {
         let applied = one.clone();
         let mut carrying = collection("b");
         carrying.field_ids = Some(BTreeMap::from([("title".to_string(), 7)]));
-        assert!(one.apply(Change::Create(carrying)).is_err());
+        assert!(one.apply(creating(carrying)).is_err());
         let many: Vec<String> = (0..MAX_FIELD_IDS - 4).map(|i| format!("f{i}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert!(one.apply(alter(id, &many, &["body"])).is_err());
@@ -993,12 +1119,77 @@ mod tests {
     }
 
     #[test]
+    fn a_create_is_placed_and_checked_when_applied_alike_on_every_node() {
+        let ids: Vec<Uuid> = (1..=4).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        let with = |mut c: Collection, shards| {
+            c.shards = shard_ranges(shards);
+            Change::Create {
+                collection: c,
+                max_collections: 3,
+            }
+        };
+        let two = collection("two");
+        let changes = [
+            with(collection("four"), 4),
+            with(two.clone(), 2),
+            with(collection("four"), 1),
+            with(collection("three"), 3),
+            with(collection("five"), 1),
+            Change::Drop(two.id),
+            with(collection("five"), 1),
+        ];
+        let (mut one, mut other) = (catalog.clone(), catalog);
+        let outcomes: Vec<bool> = (changes.iter())
+            .map(|change| one.apply(change.clone()).is_ok())
+            .collect();
+        for change in changes {
+            let _ = other.apply(change);
+        }
+        assert_eq!(
+            one, other,
+            "every Node applying the log places and refuses alike"
+        );
+        // Refused: a name taken, and a fourth Collection; a dropping one does not count.
+        assert_eq!(outcomes, [true, true, false, true, false, true, true]);
+        let on = |name: &str| -> Vec<Uuid> {
+            let c = one.collections.iter().find(|c| c.name == name).unwrap();
+            for s in &c.shards {
+                let only = BTreeSet::from([s.primary_replica.unwrap()]);
+                assert_eq!(
+                    (&s.placement, &s.in_sync, s.primary_term),
+                    (&only, &only, 0)
+                );
+            }
+            c.shards
+                .iter()
+                .map(|s| s.primary_replica.unwrap())
+                .collect()
+        };
+        // Each on the Node holding the fewest Replicas, the lowest id first; a dropping
+        // Collection's Replicas are still held.
+        assert_eq!(on("four"), ids);
+        assert_eq!(on("two"), [ids[0], ids[1]]);
+        assert_eq!(on("three"), [ids[2], ids[3], ids[0]]);
+        assert_eq!(on("five"), [ids[1]]);
+    }
+
+    #[test]
     fn a_collection_of_before_records_its_local_dictionary_once() {
         let mut catalog = Catalog::default();
         // A create logged before the Catalog held field ids: it carries none.
         let before = collection("a");
         let id = before.id;
-        catalog.apply(Change::Create(before)).unwrap();
+        catalog.apply(creating(before)).unwrap();
         catalog
             .apply(alter(id, &["title", "body"], &["subtitle"]))
             .unwrap();
@@ -1127,15 +1318,17 @@ mod tests {
         let before = files_of_before(dir.path());
         let store = open(Arc::new(RealFs), dir.path()).unwrap();
         let catalog = store.snapshot();
-        assert_eq!(
-            (catalog.version, &catalog.collections),
-            (2, &before.collections)
-        );
         assert_eq!(catalog.nodes.len(), 1, "the Node is recorded");
         assert_eq!(
             catalog.voter_count, VOTER_COUNT,
             "the default, which no file holds"
         );
+        // Its Collections are placed on it.
+        let node = *catalog.nodes.keys().next().unwrap();
+        let converted: Vec<Collection> = (before.collections.into_iter())
+            .map(|c| placed(c, node))
+            .collect();
+        assert_eq!((catalog.version, &catalog.collections), (2, &converted));
         assert_eq!(create(&store, "c").unwrap(), 3);
         drop(store);
         let mut names = RealFs.list(dir.path()).unwrap();
@@ -1159,10 +1352,9 @@ mod tests {
         std::fs::write(&newest, &bytes).unwrap();
         let store = open(Arc::new(RealFs), dir.path()).unwrap();
         let catalog = store.snapshot();
-        assert_eq!(
-            (catalog.version, &catalog.collections),
-            (1, &first.collections)
-        );
+        let node = *catalog.nodes.keys().next().unwrap();
+        let converted = vec![placed(first.collections[0].clone(), node)];
+        assert_eq!((catalog.version, &catalog.collections), (1, &converted));
         drop(store);
 
         let dir = tempfile::tempdir().unwrap();
