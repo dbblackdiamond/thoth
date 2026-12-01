@@ -227,10 +227,31 @@ fn rowset_entries(m: &Manifest) -> u64 {
     m.rowsets.iter().map(|r| r.doc_keys).sum()
 }
 
+/// A Shard's weight in a sample: its Rowset `entries`, or before any Segment its sealed Packs'
+/// records, which stand for its vectors.
+fn sample_weight(m: &Manifest, entries: u64) -> u64 {
+    match entries {
+        0 => m.packs.iter().map(|p| p.record_count).sum(),
+        e => e,
+    }
+}
+
 /// Vectors a training draws for a sample of `capacity`: `capacity` for k-means, and an eighth
 /// more held out of it to measure the Codebook's drift baselines on (ADR 0015).
-fn sample_size(capacity: u32) -> [usize; 2] {
+pub fn sample_size(capacity: u32) -> [usize; 2] {
     [capacity as usize, capacity as usize / 8]
+}
+
+/// What a Shard holds of a vector definition, for a training across Nodes
+/// ([`VectorIndex::held`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    /// Rowset entries, dead revisions included: what the list-count schedule counts.
+    pub entries: u64,
+    /// Its weight in a sample: its entries, or before any Segment its sealed Packs' records.
+    pub weight: u64,
+    /// The version any next Codebook of the definition must exceed, a lost one's included.
+    pub floor: u64,
 }
 
 /// Rows of a [`Sample`] as plain data: every row's 8-bit codes, row-major, and each row's
@@ -871,13 +892,30 @@ impl VectorIndex {
         self.0.install_in(shard.shared(), codebook)
     }
 
+    /// What this Shard holds of the definition in its latest manifest, for a training across
+    /// Nodes: its entries for the list-count schedule, its weight in the sample, and its
+    /// version floor, which the trained version must exceed.
+    pub fn held(&self) -> Held {
+        let d = &*self.0;
+        let Some(m) = d.store.current() else {
+            return Held::default();
+        };
+        let entries = rowset_entries(&m);
+        Held {
+            entries,
+            weight: sample_weight(&m, entries),
+            floor: m.codebook_version_floor(d.def.definition_id),
+        }
+    }
+
     /// This Shard's share of a sample for a training elsewhere ([`Self::train_version`]): up
     /// to `want[0]` usable vectors to train on, drawn as [`Self::train`] draws them in an order
     /// seeded by `seed`, then up to `want[1]` more held out. Each part is at most what one
     /// training draws: `vector.training_sample_vectors`, and an eighth of it held out.
     ///
-    /// shortcut: the sample's bytes are not reserved from the index-build pool; reserve them
-    /// once a trainer on another Node holds samples (thoth-ng-yyyx.22).
+    /// shortcut: the sample's bytes (at most one training's draw, about 37 MiB at 1,024 dims)
+    /// are reserved neither here nor on the trainer while it gathers the Shards'; reserve them
+    /// from the index-build pool if trainings across Nodes show in memory under load.
     pub fn sample(
         &self,
         shard: &Shard,

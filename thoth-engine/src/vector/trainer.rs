@@ -14,7 +14,8 @@
 //! give a trainer on another Node, which samples each Shard by `VectorIndex::sample`. Which
 //! Node trains, and how versions are agreed across Nodes, is the Catalog's (thoth-ng-yyyx.22).
 use super::{
-    kmeans, rowset_entries, sample_size, scheduled_lists, Definition, Sample, VectorError,
+    kmeans, rowset_entries, sample_size, sample_weight, scheduled_lists, Definition, Sample,
+    VectorError,
 };
 use crate::config::VectorConfig;
 use crate::log::{SearchView, Shared};
@@ -314,10 +315,7 @@ impl Group {
         // What each Shard can give a sample: its entries, or before any Segment its sealed
         // Packs' records, which stand for its vectors.
         let weights: Vec<u64> = (manifests.iter().zip(&entries))
-            .map(|(m, &e)| match (m, e) {
-                (Some(m), 0) => m.packs.iter().map(|p| p.record_count).sum(),
-                _ => e,
-            })
+            .map(|(m, &e)| m.as_deref().map_or(e, |m| sample_weight(m, e)))
             .collect();
         let held: u64 = weights.iter().sum();
         let crcs = || installed.iter().flatten().map(|c| c.crc());
