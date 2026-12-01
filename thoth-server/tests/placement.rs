@@ -642,6 +642,58 @@ fn a_drop_cut_at_each_step_on_either_node_is_finished_by_the_reconcile_at_its_re
     }
 }
 
+/// A drop's report that no Leader commits keeps no Node from stopping: its task holds the
+/// Coordinator only while it tries, and the Node sends the report at its next start.
+#[test]
+fn a_node_whose_drop_report_finds_no_leader_stops_at_once_and_reports_at_its_next_start() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let deadline = Duration::from_secs(3);
+    let up = |at: usize, fs: Arc<dyn Fs>| node_on(fs, dirs[at].path(), &network, deadline);
+    let mut nodes = vec![up(0, fault.clone()), up(1, unsynced_fs())];
+    joined(&nodes);
+    // The Leader, the one voter, drains: the Collection's one Shard is placed on the other Node.
+    let leader = nodes[0].coordinator.node_id();
+    runtime()
+        .block_on(nodes[0].coordinator.drain(leader, true))
+        .unwrap();
+    let id = id_of(&created(
+        &nodes[0],
+        &json!({ "name": "articles" }).to_string(),
+    ));
+    holds_what_is_placed(&dirs, &nodes, id);
+    // The Leader's power is cut at its Raft log's write of the other Node's report, the next
+    // after the drop's, before it is durable; it stays down.
+    let point = "catalog.synced";
+    fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 2);
+    let dropping = runtime().block_on(call(&nodes[0].api, "DELETE", ARTICLES, ""));
+    assert_eq!(dropping.0, StatusCode::ACCEPTED, "{}", dropping.1);
+    let start = Instant::now();
+    while !fault.crashed() {
+        assert!(start.elapsed() < Duration::from_secs(60), "not cut");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop(nodes.remove(0));
+    // The other Node removed its Replica and sends its report again: it stops at once.
+    let files = dirs[1].path().join("collections").join(id.to_string());
+    assert!(!files.exists());
+    let started = Instant::now();
+    stop(nodes.remove(0));
+    let stopped = started.elapsed();
+    assert!(stopped < Duration::from_secs(10), "{stopped:?}");
+    // Both return: the other Node reports at its start, and the Collection leaves.
+    let nodes = vec![up(0, fault.recover()), up(1, unsynced_fs())];
+    left_everywhere(&nodes, id, "the report at the start");
+    for node in nodes {
+        stop(node);
+    }
+    for dir in &dirs {
+        nothing_left(dir.path(), id, 1, "after the drop");
+    }
+}
+
 /// The `index_state` of the field `field` of `articles` on `node`.
 fn index_state(node: &Node, field: &str) -> Value {
     let path = format!("{COLLECTIONS}/articles");
