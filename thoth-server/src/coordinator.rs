@@ -270,6 +270,9 @@ pub struct Coordinator {
     not_open: Mutex<Vec<NotOpen>>,
     /// Held across a catalog change and its reconcile, and across each reconcile.
     changes: Mutex<()>,
+    /// The `dropping` Collections whose drop task started on this Node since its start: each
+    /// runs once per start ([`Coordinator::drops`]).
+    drops: Mutex<BTreeSet<Uuid>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -488,6 +491,7 @@ impl Coordinator {
             remote,
             not_open: Mutex::default(),
             changes: Mutex::default(),
+            drops: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             stats,
@@ -496,6 +500,11 @@ impl Coordinator {
         let placed = |c: &&Collection| (c.shards.iter()).any(|s| coordinator.here(&catalog, s));
         for collection in catalog.collections.iter().filter(placed) {
             coordinator.reconcile(collection);
+        }
+        // shortcut: at start a drop left unfinished runs before the Server serves; move it to
+        // a background task if a large one delays starts.
+        for dropping in coordinator.drops() {
+            coordinator.finish_drop(&dropping);
         }
         coordinator.reconciled(catalog.version);
         Ok(coordinator)
@@ -509,7 +518,8 @@ impl Coordinator {
 
     /// Reconciles what the Catalog places on this Node after each change it applies, on a
     /// thread of its own, until the Coordinator is dropped or stops
-    /// ([`Coordinator::reconcile_placed`]).
+    /// ([`Coordinator::reconcile_placed`]), and starts the drop task of each `dropping`
+    /// Collection placed here, each on a thread of its own ([`Coordinator::drops`]).
     fn follow(self: &Arc<Self>) {
         let Some(applied) = self.catalog.watch_applied() else {
             return;
@@ -532,6 +542,12 @@ impl Coordinator {
                         };
                         if change.is_some() {
                             this.reconcile_placed();
+                            for dropping in this.drops() {
+                                let this = Arc::clone(&this);
+                                let task = std::thread::Builder::new().name("thoth-drop".into());
+                                let task = task.spawn(move || this.finish_drop(&dropping));
+                                task.expect("a thread for the drop task");
+                            }
                         }
                         change.is_some()
                     };
@@ -556,8 +572,9 @@ impl Coordinator {
 
     /// Brings what this Node's applied Catalog places on it into line: each active Collection
     /// changed since the version this Node last reconciled to, then reports that Catalog's
-    /// version. A `dropping` Collection is left to its drop task. Idempotent; run under
-    /// `changes` after each change this Node makes and each one it applies.
+    /// version. A `dropping` Collection is left to its drop task ([`Coordinator::drops`]).
+    /// Idempotent; run under `changes` after each change this Node makes and each one it
+    /// applies.
     fn reconcile_placed(&self) {
         let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
         if since >= catalog.version || !lock(&self.not_open).is_empty() {
@@ -848,13 +865,11 @@ impl Coordinator {
     /// each Shard the Catalog places on this Node, which registers the declared definitions its
     /// Schema lacks, drops the ones no longer declared and orphans the dropped fields. A
     /// Collection with no Shard here is left alone. A `dropping` Collection's Shards are not
-    /// opened: the drop task runs from wherever it stopped. Idempotent; runs for every
+    /// opened: its drop task removes them ([`Coordinator::drops`]). Idempotent; runs for every
     /// Collection placed here at start and after each catalog change.
     fn reconcile(&self, c: &Collection) {
-        // shortcut: at start a drop left unfinished runs before the Server serves; move it to
-        // a background task if a large one delays starts.
         if c.state == CollectionState::Dropping {
-            return self.finish_drop(c);
+            return;
         }
         let hosted = lock(&self.hosts).get(&c.id).cloned();
         if let Some(host) = hosted {
