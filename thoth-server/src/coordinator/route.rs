@@ -278,10 +278,20 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use thoth_engine::fs::RealFs;
+    use thoth_format::Codebook;
 
     /// A Node over `dir` on `network`, holding the tests' cluster key, whose Packs seal, and
     /// whose Segments are built from them, within a moment.
     fn open(dir: &Path, network: &Arc<InMemoryNetwork>) -> Arc<Coordinator> {
+        tuned(dir, network, |_| {})
+    }
+
+    /// [`open`], its configuration changed by `tune`.
+    fn tuned(
+        dir: &Path,
+        network: &Arc<InMemoryNetwork>,
+        tune: fn(&mut Config),
+    ) -> Arc<Coordinator> {
         let mut config = Config::default();
         config.server.data_dir = dir.to_owned();
         config.server.request_deadline = Duration::from_secs(5);
@@ -298,6 +308,7 @@ mod tests {
         config.server.cluster_key_file = dir.join("cluster.key");
         std::fs::write(&config.server.cluster_key_file, "cluster-key").unwrap();
         config.server.max_shards_per_collection = 4;
+        tune(&mut config);
         config.validate().unwrap();
         Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(network)).unwrap()
     }
@@ -377,8 +388,58 @@ mod tests {
         assert_eq!((again.ack, again.deduped), (appended.ack, true));
     }
 
+    /// A Codebook of four lists, trained once the Shards hold 48 vectors; a filtered vector
+    /// search probes them too; the rerank keeps `top_k` candidates, so the Collection's cut,
+    /// not each Shard's or Node's, decides which are reranked.
+    fn coded(config: &mut Config) {
+        let v = &mut config.engine.vector;
+        (v.ivf_list_count, v.max_ivf_lists, v.nprobe) = (4, 4, 4);
+        (v.training_sample_vectors, v.rerank_factor) = (48, 1);
+        v.exact_filter_max_docs = 0;
+    }
+
+    /// [`coded`], training no Codebook: it is installed by hand.
+    fn untrained(config: &mut Config) {
+        coded(config);
+        config.engine.vector.trainer_interval = Duration::ZERO;
+    }
+
+    /// The Codebook of `c`'s field `embedding` on every Replica `nodes` hold, once each holds the
+    /// same one and has built every Segment's lists against it.
+    fn coded_everywhere(nodes: &[&Arc<Coordinator>], c: &Collection) -> Codebook {
+        let field = c.field_ids.as_ref().unwrap()["embedding"];
+        let start = Instant::now();
+        loop {
+            let replicas: Vec<Arc<ShardHost>> =
+                (nodes.iter()).flat_map(|n| n.replicas(c.id)).collect();
+            let held: Vec<Option<Arc<Codebook>>> = (replicas.iter())
+                .map(|s| s.vector(field).unwrap().codebook().unwrap())
+                .collect();
+            let file = |cb: &Option<Arc<Codebook>>| cb.as_ref().map(|cb| cb.encode().unwrap());
+            let built = |s: &Arc<ShardHost>, version: u64| {
+                let view = s.shard.search_view();
+                let m = view.manifest();
+                (m.segments.iter()).all(|segment| {
+                    (segment.indexes.iter())
+                        .any(|i| m.codebook_of(i).is_some_and(|cb| cb.version == version))
+                })
+            };
+            if let Some(Some(cb)) = held.first() {
+                let alike = held.iter().all(|h| file(h) == file(&held[0]));
+                if replicas.len() == c.shards.len()
+                    && alike
+                    && replicas.iter().all(|s| built(s, cb.version()))
+                {
+                    return Codebook::clone(cb);
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "no Codebook");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Document `i` of a batch: the searched term a different number of times, another word
-    /// every third, a language and a year.
+    /// every third, a language, a year and a vector.
     fn note(i: u64) -> serde_json::Value {
         let (word, times) = (
             ["disk", "memory", "flash"][i as usize % 3],
@@ -386,24 +447,31 @@ mod tests {
         );
         let title = format!("{word} {} note {i}", vec!["search"; times].join(" "));
         let lang = ["en", "fr"][i as usize % 2];
-        json!({ "pk": format!("doc-{i}"), "fields": { "title": title, "lang": lang, "year": 2000 + i } })
+        // Scattered over a cube 100 wide, so that 4-bit codes misorder near neighbours.
+        let vector =
+            [7_919, 104_729, 1_299_709, 15_485_863].map(|p| (i * p % 10_007) as f32 / 100.0);
+        json!({ "pk": format!("doc-{i}"), "fields": { "title": title, "lang": lang, "year": 2000 + i },
+            "vectors": { "embedding": vector } })
     }
 
     #[test]
-    fn text_filtered_and_empty_searches_answer_alike_spread_over_nodes_and_on_one_node() {
+    fn searches_answer_alike_spread_over_nodes_and_on_one_node() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-        let spread: Vec<_> = dirs[..3].iter().map(|d| open(d.path(), &network)).collect();
+        let spread: Vec<_> = (dirs[..3].iter())
+            .map(|d| tuned(d.path(), &network, coded))
+            .collect();
         let leader = spread[0].node_id().to_string();
         for node in &spread[1..] {
             rt.block_on(node.join(leader.clone())).unwrap();
         }
         let decl = json!({ "name": "notes", "shards": 4, "fields": {
-            "title": { "text": {} }, "lang": { "filter": true }, "year": { "filter": true }
+            "title": { "text": {} }, "lang": { "filter": true }, "year": { "filter": true },
+            "embedding": { "vector": { "dims": 4, "metric": "l2" } }
         }});
         let decl: CollectionDecl = serde_json::from_value(decl).unwrap();
         // Sent again while a Node placed is late to open its Replica, as a client does.
@@ -420,7 +488,11 @@ mod tests {
         assert_eq!(holders.len(), 3, "{c:?}");
         // The same Collection on a Node alone, its id included, so that its Shards own the same
         // keys: created as a create is, by one Catalog change that places its Shards.
-        let alone = open(dirs[3].path(), &InMemoryNetwork::new(0, Faults::default()));
+        let alone = tuned(
+            dirs[3].path(),
+            &InMemoryNetwork::new(0, Faults::default()),
+            untrained,
+        );
         let collection = Collection {
             field_ids: Some(BTreeMap::new()),
             ..c.clone()
@@ -463,13 +535,26 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+        // The Codebook the cluster trained, installed on the Node alone too.
+        let codebook = coded_everywhere(&spread.iter().collect::<Vec<_>>(), c);
+        let field = c.field_ids.as_ref().unwrap()["embedding"];
+        for s in alone.replicas(c.id) {
+            let index = s.vector(field).unwrap();
+            index.install(&s.shard, codebook.clone()).unwrap();
+        }
+        let installed = coded_everywhere(&[&alone], c);
+        assert_eq!(installed.encode().unwrap(), codebook.encode().unwrap());
 
         let en = json!({ "eq": { "field": "lang", "value": "en" } });
+        let near = json!({ "field": "embedding", "values": [50.0, 50.0, 50.0, 50.0] });
         let requests = [
             json!({ "text": { "query": "disk search" }, "top_k": 30, "page_size": 7 }),
             json!({ "text": { "query": "search" }, "filter": en, "top_k": 30, "page_size": 7 }),
             json!({ "filter": { "range": { "field": "year", "gte": 2010 } }, "top_k": 30, "page_size": 7 }),
             json!({ "top_k": 30, "page_size": 7 }),
+            json!({ "vector": near, "top_k": 30, "page_size": 7 }),
+            json!({ "vector": near, "filter": en, "top_k": 30, "page_size": 7 }),
+            json!({ "text": { "query": "disk search" }, "vector": near, "top_k": 30, "page_size": 7 }),
         ];
         for request in requests {
             // The first page through a Node of the cluster draws the empty search's seed; its
