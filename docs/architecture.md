@@ -260,8 +260,9 @@ changed it.
   there, `Engine::remove_shard_keyspaces`, delete `collections/{id}/`, commit
   `Change::Dropped`, which takes the Node out of the Placement and, the last, the Collection
   out of the Catalog), resuming wherever it stopped. `drops` claims it once per start: at
-  start, within the drop call on its Node, and on the `thoth-reconcile` thread, which runs it
-  on a `thoth-drop` thread; a step that fails gives the claim back.
+  start, in the task the drop call on its Node starts, once it runs, and on the
+  `thoth-reconcile` thread, which runs it on a `thoth-drop` thread. The report is sent again
+  with a backoff while no Leader commits it; another step that fails gives the claim back.
 
 ### 2.6 Shard hosts, the codec and shard ops
 

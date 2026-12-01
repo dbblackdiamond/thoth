@@ -6,7 +6,7 @@
 //! The task is driven by the catalog state and every step is idempotent, so a drop cut at any
 //! step is finished by the reconcile at the Node's next start.
 use super::{lock, ApiError, CollectionInfo, Coordinator};
-use crate::catalog::{Change, Collection, CollectionState};
+use crate::catalog::{CatalogError, Change, Collection, CollectionState};
 use crate::host::ShardHost;
 use std::path::Path;
 use std::sync::Arc;
@@ -35,23 +35,24 @@ impl Coordinator {
             let dropping = marked.in_scope(|| this.mark_dropping(&tenant, &name))?;
             Ok::<_, ApiError>((this, dropping))
         });
-        let (this, (dropping, drops)) = dropping
+        let (this, dropping) = dropping
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))??;
         let info = this.info(&dropping).await;
-        // Long on a large Collection: the call does not wait for it.
-        let drop = move || drops.iter().for_each(|c| this.finish_drop(c));
+        // Long on a large Collection: the call does not wait for it. Claimed once it starts, so a
+        // task its runtime cancels first leaves the drop to the reconcile thread.
+        let drop = move || {
+            let drops = {
+                let _change = lock(&this.changes);
+                this.drops()
+            };
+            drops.iter().for_each(|c| this.finish_drop(c))
+        };
         tokio::task::spawn_blocking(move || span.in_scope(drop));
         info
     }
 
-    /// Commits the drop, and claims the drop tasks this Node runs: this one's when a Shard of it
-    /// is placed here.
-    fn mark_dropping(
-        &self,
-        tenant: &str,
-        name: &str,
-    ) -> Result<(Collection, Vec<Collection>), ApiError> {
+    fn mark_dropping(&self, tenant: &str, name: &str) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
         let _change = lock(&self.changes);
         let catalog = self.catalog.snapshot();
@@ -63,13 +64,13 @@ impl Coordinator {
         dropping.version = self.commit(Change::Drop(dropping.id))?;
         dropping.state = CollectionState::Dropping;
         tracing::info!(collection = %dropping.name, collection_id = %dropping.id, version = dropping.version, "Collection dropping");
-        Ok((dropping, self.drops()))
+        Ok(dropping)
     }
 
     /// Claims the drop task of each `dropping` Collection placed on this Node whose task has not
-    /// started here since the start; the caller runs them ([`Coordinator::finish_drop`]). Run
-    /// under `changes`, or at start, so no reconcile reading the Collection active opens its
-    /// Shards meanwhile.
+    /// started here since the start, for the caller to run at once ([`Coordinator::finish_drop`]):
+    /// a claim never waits on a task that may not run. Run under `changes`, or at start, so no
+    /// reconcile reading the Collection active opens its Shards meanwhile.
     pub(super) fn drops(&self) -> Vec<Collection> {
         let catalog = self.catalog.snapshot();
         let mut started = lock(&self.drops);
@@ -82,9 +83,10 @@ impl Coordinator {
             .collect()
     }
 
-    /// The drop task on this Node, from wherever an earlier run stopped. A step that fails leaves
-    /// the Collection `dropping` and this Node in its Placement, for the reconcile after the next
-    /// change this Node applies (a report that found no Leader), or at its next start.
+    /// The drop task on this Node, from wherever an earlier run stopped. Its report is sent again
+    /// until a Leader commits it. Another step that fails leaves the Collection `dropping` and
+    /// this Node in its Placement, for the reconcile after the next change this Node applies, or
+    /// at its next start.
     pub(super) fn finish_drop(&self, c: &Collection) {
         match self.drop_steps(c) {
             Ok(()) => {
@@ -121,12 +123,24 @@ impl Coordinator {
         let deleted = remove_tree(&*self.fs, &collections.join(c.id.to_string()))
             .and_then(|()| self.fs.sync_dir(&collections));
         deleted.map_err(|e| format!("deleting its files: {e}"))?;
-        let _change = lock(&self.changes);
-        let node = self.catalog.id();
-        let reported = self.catalog.commit(Change::Dropped { id: c.id, node });
-        reported
-            .map(drop)
-            .map_err(|e| format!("committing the catalog: {e}"))
+        // Sent again while no Leader commits it: no later change may come to retry it.
+        let (node, mut wait) = (self.catalog.id(), Duration::from_millis(100));
+        loop {
+            let reported = {
+                let _change = lock(&self.changes);
+                self.catalog.commit(Change::Dropped { id: c.id, node })
+            };
+            match reported {
+                Err(CatalogError::Unavailable(why)) if self.stopping().is_none() => {
+                    tracing::warn!(collection = %c.name, collection_id = %c.id, why, "the drop's report found no Leader: sent again");
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(Duration::from_secs(5));
+                }
+                reported => {
+                    return (reported.map(drop)).map_err(|e| format!("committing the catalog: {e}"))
+                }
+            }
+        }
     }
 
     /// Drops `shard`, which closes it, once no call in flight holds it.
