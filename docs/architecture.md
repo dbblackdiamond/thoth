@@ -188,10 +188,11 @@ caller waits until its Catalog holds that version and sends once more (`Coordina
 a second refusal answering 503. A Delete job's ops go the same way (`Coordinator::on_primary`).
 A search groups the Collection's Shards by the Node holding an in-sync Replica of each
 (`Coordinator::search_route`, this Node first): this Node's are a function call through pinned
-views, and each other Node gets one `Search`, `SearchRandom` or `Fetch` message per round naming
-its Shards and their Primary terms, refused by a Node not holding an in-sync Replica at that term
-(clustering design section 6.2). A vector clause or a rescore still needs every Shard on this
-Node.
+views, and each other Node gets one `Search`, `SearchRandom`, `Rerank` or `Fetch` message per
+round naming its Shards and their Primary terms, refused by a Node not holding an in-sync Replica
+at that term (clustering design section 6.2). The vector clause's rerank keeps the Collection's
+best candidates and sends each Node its part (`Coordinator::rerank_once`); the fusion runs once,
+here. A rescore still needs every Shard on this Node.
 
 Codebooks (`coordinator/codebooks.rs`, clustering design section 7.3): a Node's thread
 `thoth-trainer-codebooks`, started with the reconcile thread (`Coordinator::follow`), looks at
