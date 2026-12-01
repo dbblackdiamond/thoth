@@ -1248,6 +1248,7 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openraft::type_config::alias::EntryPayloadOf;
 
     #[test]
     fn a_snapshot_that_takes_the_catalog_back_takes_the_reconciled_version_back() {
@@ -1345,54 +1346,62 @@ mod tests {
         assert_eq!(catalog.version, 2);
     }
 
-    #[test]
-    fn a_drop_held_back_only_by_a_node_a_recovery_takes_out_finishes_with_the_recovery() {
-        use crate::catalog::{shard_ranges, Collection, CollectionState};
-        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
-        let nodes: BTreeMap<NodeId, NodeAddr> =
-            (1..=3).map(|id| (id, NodeAddr::default())).collect();
-        let voters = BTreeSet::from([1, 2, 3]);
-        let membership = MembershipOf::<Types>::new(vec![voters], nodes).unwrap();
-        let a = Collection {
+    /// A Collection `name` of `shards` Shards, as its create carries it.
+    fn collection(name: &str, shards: u32) -> crate::catalog::Collection {
+        crate::catalog::Collection {
             tenant_id: 1,
-            name: "a".into(),
+            name: name.into(),
             id: Uuid::now_v7(),
-            state: CollectionState::Active,
-            shards: shard_ranges(3),
+            state: crate::catalog::CollectionState::Active,
+            shards: crate::catalog::shard_ranges(shards),
             fields: BTreeMap::new(),
             dropped_fields: BTreeSet::new(),
             field_ids: None,
             active: Vec::new(),
             reported: Default::default(),
             version: 0,
-        };
-        let creating = |c: &Collection| Change::Create {
+        }
+    }
+
+    fn creating(c: &crate::catalog::Collection) -> Change {
+        Change::Create {
             collection: c.clone(),
             max_collections: u32::MAX,
-        };
-        let dropped = |node| Change::Dropped { id: a.id, node };
+        }
+    }
+
+    /// The membership of Nodes 1, 2 and 3, the three voting.
+    fn three() -> EntryPayloadOf<Types> {
+        let nodes: BTreeMap<NodeId, NodeAddr> =
+            (1..=3).map(|id| (id, NodeAddr::default())).collect();
+        let m = MembershipOf::<Types>::new(vec![BTreeSet::from([1, 2, 3])], nodes).unwrap();
+        EntryPayload::Membership(m)
+    }
+
+    /// What applying `log` from its start makes, each entry under term 1.
+    fn applied(log: &[EntryPayloadOf<Types>]) -> Applied {
+        let mut applied = Applied::default();
+        for (index, payload) in log.iter().cloned().enumerate() {
+            let log_id = log_id(1, index as u64);
+            applied.apply(Entry { log_id, payload }).unwrap();
+        }
+        applied
+    }
+
+    #[test]
+    fn a_drop_held_back_only_by_a_node_a_recovery_takes_out_finishes_with_the_recovery() {
+        use crate::catalog::CollectionState;
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let a = collection("a", 3);
+        let dropped = |node| EntryPayload::Normal(Change::Dropped { id: a.id, node });
         // Three Shards, one on each Node. Nodes 1 and 2 report the drop; 3, down, does not.
-        let log: Vec<Entry> = [
-            EntryPayload::Membership(membership),
+        let log = [
+            three(),
             EntryPayload::Normal(creating(&a)),
             EntryPayload::Normal(Change::Drop(a.id)),
-            EntryPayload::Normal(dropped(ids[0])),
-            EntryPayload::Normal(dropped(ids[1])),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, payload)| Entry {
-            log_id: log_id(1, index as u64),
-            payload,
-        })
-        .collect();
-        let applied = |log: &[Entry]| {
-            let mut applied = Applied::default();
-            for entry in log {
-                applied.apply(entry.clone()).unwrap();
-            }
-            applied
-        };
+            dropped(ids[0]),
+            dropped(ids[1]),
+        ];
         let before = applied(&log);
         let c = before.catalog.collection(1, "a").unwrap();
         let placed: Vec<&BTreeSet<Uuid>> = c.shards.iter().map(|s| &s.placement).collect();
@@ -1406,13 +1415,34 @@ mod tests {
         assert_eq!(recovered.catalog.collections, []);
         assert_eq!(recovered.catalog.version, before.catalog.version + 1);
         let mut catalog = (*recovered.catalog).clone();
-        let again = creating(&Collection {
-            id: Uuid::now_v7(),
-            ..a.clone()
-        });
-        assert!(catalog.apply(again).is_ok());
+        assert!(catalog.apply(creating(&collection("a", 3))).is_ok());
         // Every Node applying the same log reaches the same Catalog.
         assert_eq!(recovery(&applied(&log), 1, 1, &lost), recovered);
+    }
+
+    #[test]
+    fn a_drop_no_node_of_the_cluster_is_placed_on_finishes_as_it_is_applied() {
+        use crate::catalog::CollectionState;
+        // b's one Shard on Node 1, c's two on Nodes 2 and 3.
+        let (b, c) = (collection("b", 1), collection("c", 2));
+        let log = [
+            three(),
+            EntryPayload::Normal(creating(&b)),
+            EntryPayload::Normal(creating(&c)),
+        ];
+        // Nodes 1 and 2 are lost for good: no Node left is placed on b, which has no Node to
+        // report its drop. Applied, the drop finishes at once, in its own version.
+        let recovered = recovery(&applied(&log), 1, 3, &BTreeSet::from([1, 2]));
+        let mut catalog = (*recovered.catalog).clone();
+        let version = catalog.version + 1;
+        assert_eq!(catalog.apply(Change::Drop(b.id)), Ok(version));
+        assert_eq!(catalog.collection(1, "b"), None);
+        assert_eq!(catalog.version, version);
+        assert!(catalog.apply(creating(&collection("b", 1))).is_ok());
+        // Node 3, left, is placed on c: its drop waits for its report.
+        catalog.apply(Change::Drop(c.id)).unwrap();
+        let held = catalog.collection(1, "c").unwrap();
+        assert_eq!(held.state, CollectionState::Dropping);
     }
 
     /// The Catalog's append as a follower makes it, the whole `raft-log` written and synced at
