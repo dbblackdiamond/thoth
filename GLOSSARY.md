@@ -286,5 +286,5 @@ The Node that trains a Collection's Codebooks: the one holding the Primary Repli
 _Avoid_: Codebook trainer (that is the Engine's thread), Leader (that is the Catalog's), master
 
 **Offered file**:
-A file a Node lets the other Nodes copy, under a name, until it withdraws it. A Node copies one by its name, never by a path, and keeps it only if it hashes to the hash it was given: a Codebook's file, a Move's Packs and derived files.
+A file a Node lets the other Nodes copy, under a name, until it withdraws it. A Node copies one by its name, never by a path, and keeps it only if it hashes to the hash it was given: a Codebook's file, a Move's Packs and derived files, and the keyspaces and frames its source stages for it.
 _Avoid_: Shared file, download, export (that is a Shard's)

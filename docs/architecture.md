@@ -282,7 +282,13 @@ changed it.
   Move takes from this Node is made a Secondary Replica, which freezes its log (CL7), and holds
   the retention pin `move-{id}`; one the Catalog names the Primary Replica with no such Move
   takes writes; every other pin is released (INVARIANTS MV4). A Move's destination opens
-  nothing (`ShardRange::hosted_on`). A `Dropping` Collection's Shards
+  nothing while the Move is at its bootstrap (`ShardRange::hosted_on`): `bootstraps` claims the
+  Move and a `thoth-move` thread copies the Shard (`coordinator/bootstrap.rs`), asking the
+  source for an export (`ShardRequest::ExportShard`, answered by the source's Coordinator, which
+  stages its keyspaces and frames as files and offers them with its Manifest's files), importing
+  each file checked (`Engine::import_shard`, `file_copy::fetch`), then committing
+  `Change::MoveBootstrapped`; its reconcile then opens the Replica beside those the Collection
+  has here (INVARIANTS MV5). A `Dropping` Collection's Shards
   are not opened: each Node placed on it runs the drop task (`finish_drop`: close its Shards
   there, `Engine::remove_shard_keyspaces`, delete `collections/{id}/`, commit
   `Change::Dropped`, which takes the Node out of the Placement and, the last, the Collection
@@ -329,8 +335,9 @@ changed it.
   either transport, writes them through `Fs` to a `.tmp` and renames it into place only once the
   whole file hashes to the BLAKE3 hash it was given; a Node that answers another length than the
   one given is refused at its first chunk; a call with no answer is sent again from the same
-  offset. The Node serves the files it offered and nothing else, beside its Raft group
-  (`file_copy::handler`, wrapped around `raft::handler` in `CatalogStore`). INVARIANTS MV3.
+  offset. The Node serves the files it offered and nothing else, at most 4 chunk reads at once,
+  beside its Raft group (`file_copy::handler`, wrapped around `raft::handler` in
+  `CatalogStore`). INVARIANTS MV3.
 - **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016): its log and snapshots
   written whole through `Fs`, its messages and joins as CBOR through the `Transport`, to each
   Node at its cluster address (`NodeAddr::cluster`: `server.cluster_address`, by default the
@@ -910,6 +917,7 @@ all completed. Completion is per Shard, not atomic across Shards.
 | malloc trim | `thoth-trim` | every 10 s (Linux, glibc) | none | none |
 | Collection drop, per Node placed | tokio blocking thread, or `thoth-drop` | `DELETE .../collections/{c}` on that Node, the `dropping` state applied, or reconcile at start | removes `collections/{id}/`, keyspaces | the Node's report (`Change::Dropped`) |
 | Reconcile after an applied change | `thoth-reconcile` | the Catalog's state machine applied entries | field dictionary, new Shards, a moving Shard's role and retention pin | the Node's reconciled version |
+| A Move's bootstrap, on its destination | `thoth-move` | the reconcile finds a Move to this Node at its bootstrap | the Shard's directory and keyspaces (an import) | `Change::MoveBootstrapped` |
 | Catalog's Raft group | `thoth-catalog` | a change committed; openraft's timers | `raft-log`; `raft-snapshot` every 100 changes | the applied Catalog |
 
 ## 5. Threads and concurrency
