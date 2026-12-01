@@ -35,6 +35,7 @@ use uuid::Uuid;
 mod alter;
 mod delete_jobs;
 mod dropping;
+mod moves;
 mod route;
 mod search;
 pub use alter::CollectionAlter;
@@ -237,6 +238,10 @@ pub enum ApiError {
     /// Removing a Node is refused: it leads, is not draining, or a Placement names it.
     #[error("{0}")]
     RemoveRefused(String),
+    /// A Move not started: its destination is draining or holds the Shard, or the Shard is
+    /// moving already.
+    #[error("{0}")]
+    MoveRefused(String),
     /// The recovery call refused; nothing changed.
     #[error("{0}")]
     RecoveryRefused(String),
@@ -521,10 +526,11 @@ impl Coordinator {
         Ok(coordinator)
     }
 
-    /// Whether `catalog` places a Replica of Shard `s` on this Node. A Node alone in its Catalog
-    /// holds every Shard, whatever its Placement names.
+    /// Whether `catalog` places an open Replica of Shard `s` on this Node
+    /// ([`ShardRange::hosted_on`]). A Node alone in its Catalog holds every Shard, whatever its
+    /// Placement names.
     fn here(&self, catalog: &Catalog, s: &ShardRange) -> bool {
-        catalog.nodes.len() < 2 || s.placement.contains(&self.catalog.id())
+        catalog.nodes.len() < 2 || s.hosted_on(self.catalog.id())
     }
 
     /// Reconciles what the Catalog places on this Node after each change it applies, on a
@@ -954,12 +960,19 @@ impl Coordinator {
     /// each Shard the Catalog places on this Node, which registers the declared definitions its
     /// Schema lacks, drops the ones no longer declared and orphans the dropped fields. A
     /// Collection with no Shard here is left alone. A `dropping` Collection's Shards are not
-    /// opened: its drop task removes them ([`Coordinator::drops`]). Idempotent; runs for every
+    /// opened: its drop task removes them ([`Coordinator::drops`]). Then holds each hosted Shard
+    /// as the Moves the Catalog lists ask ([`Coordinator::hold_moves`]). Idempotent; runs for every
     /// Collection placed here at start and after each catalog change.
     fn reconcile(&self, c: &Collection) {
         if c.state == CollectionState::Dropping {
             return;
         }
+        self.open_placed(c);
+        self.hold_moves(c);
+    }
+
+    /// Opens and hosts the Shards the Catalog places here, or realigns those hosted.
+    fn open_placed(&self, c: &Collection) {
         let hosted = lock(&self.hosts).get(&c.id).cloned();
         if let Some(host) = hosted {
             return self.realign(c, &host);

@@ -43,6 +43,7 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/cluster/nodes/{id}/unseat", post(unseat))
         .route("/cluster/recover", post(recover))
         .route("/cluster/voter-count", put(voter_count))
+        .route("/cluster/moves", post(start_move))
         .with_state(started)
 }
 
@@ -110,13 +111,18 @@ async fn nodes(State(started): State<Started>) -> Response {
 }
 
 /// `GET /cluster/placement`: every Collection's Shards, each with its hash range, Placement,
-/// Primary Replica, Primary term and In-sync set, as this Node's Catalog records them, and its
-/// version; 503 while the Server is starting.
+/// Primary Replica, Primary term, In-sync set and Move under way, as this Node's Catalog records
+/// them, and its version; 503 while the Server is starting.
 async fn placement(State(started): State<Started>) -> Response {
-    let Some(c) = started.get() else {
-        return starting();
-    };
-    let catalog = c.catalog();
+    match started.get() {
+        Some(c) => placed(c),
+        None => starting(),
+    }
+}
+
+/// The Placement listing, as `coordinator` reads it.
+fn placed(coordinator: &Coordinator) -> Response {
+    let catalog = coordinator.catalog();
     let collection = |c: &crate::catalog::Collection| {
         let (id, name, state, shards) = (c.id, &c.name, c.state, &c.shards);
         json!({ "id": id, "name": name, "state": state, "shards": shards })
@@ -332,6 +338,44 @@ async fn voter_count(
     };
     match set.await {
         Ok(()) => listed(coordinator).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The body of `POST /cluster/moves`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveIn {
+    /// The Collection's id.
+    collection: Uuid,
+    /// The Shard's id in it.
+    shard: u32,
+    /// The Node it moves to.
+    destination: Uuid,
+}
+
+/// `POST /cluster/moves`, with a management key: starts a Move of the Shard to `destination`,
+/// which joins its Placement, catching up, while its source refuses the Shard's writes. Answers
+/// the Placement once the source holds the Move.
+async fn start_move(
+    State(started): State<Started>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let moved = async {
+        management(coordinator, &headers)?;
+        let MoveIn {
+            collection,
+            shard,
+            destination,
+        } = crate::http::parse(body)?;
+        coordinator.start_move(collection, shard, destination).await
+    };
+    match moved.await {
+        Ok(()) => placed(coordinator),
         Err(e) => e.into_response(),
     }
 }
