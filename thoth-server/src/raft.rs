@@ -1391,6 +1391,8 @@ mod tests {
                     fields: fields.clone(),
                     dropped_fields: BTreeSet::new(),
                     field_ids: None,
+                    active: Vec::new(),
+                    reported: Default::default(),
                     version: 0,
                 },
                 max_collections: u32::MAX,

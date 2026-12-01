@@ -28,6 +28,8 @@ fn collection(i: usize) -> Collection {
         fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
         dropped_fields: Default::default(),
         field_ids: None,
+        active: Vec::new(),
+        reported: Default::default(),
         version: i as u64 + 1,
     }
 }
@@ -400,6 +402,8 @@ fn articles_of_before(dir: &Path) {
         fields: BTreeMap::from(fields),
         dropped_fields: BTreeSet::from(["subtitle".to_string()]),
         field_ids: None,
+        active: Vec::new(),
+        reported: Default::default(),
         version: 1,
     };
     let fields = dir.join("collections").join(articles.id.to_string());

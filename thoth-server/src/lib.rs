@@ -156,7 +156,12 @@ impl Server {
             }
         };
         let coordinator = tokio::task::spawn_blocking(move || match cluster {
-            None => Coordinator::open(fs, &config).map(Arc::new),
+            None => Coordinator::open(fs, &config).map(|coordinator| {
+                let coordinator = Arc::new(coordinator);
+                // It reports the definitions its Replicas finish building.
+                coordinator.follow();
+                coordinator
+            }),
             Some(cluster) => {
                 let address = Some(config.server.cluster_address());
                 Coordinator::open_in(fs, &config, cluster, address)

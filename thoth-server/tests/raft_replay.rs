@@ -68,6 +68,8 @@ fn create(value: u64) -> Change {
         fields: Default::default(),
         dropped_fields: Default::default(),
         field_ids: None,
+        active: Vec::new(),
+        reported: Default::default(),
         version: 0,
     };
     Change::Create {

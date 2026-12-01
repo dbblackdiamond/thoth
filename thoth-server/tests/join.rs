@@ -563,6 +563,8 @@ fn create(name: &str) -> Change {
         fields: BTreeMap::new(),
         dropped_fields: Default::default(),
         field_ids: None,
+        active: Vec::new(),
+        reported: Default::default(),
         version: 0,
     };
     Change::Create {
@@ -897,6 +899,8 @@ fn a_node_joins_a_cluster_converted_from_catalog_files_and_gets_its_collections(
             fields: BTreeMap::new(),
             dropped_fields: Default::default(),
             field_ids: None,
+            active: Vec::new(),
+            reported: Default::default(),
             version: i as u64,
         })
         .collect();

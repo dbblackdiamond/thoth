@@ -218,6 +218,7 @@ fn clauses(
             .transpose()?,
         rescore: request.rescore.as_ref().map(rescore).transpose()?,
         top_k: request.top_k,
+        active: None,
     })
 }
 
@@ -364,7 +365,12 @@ impl Coordinator {
                     )
                 })?,
         };
-        let clauses = clauses(&host.codec, &request, limits)?;
+        // The Catalog, not each Shard, decides which definition a field's clause reads, so a
+        // definition not active for the Collection is refused alike on every Node and Shard.
+        let clauses = Clauses {
+            active: Some(c.active_ids()),
+            ..clauses(&host.codec, &request, limits)?
+        };
         check_returned(&host.codec, &request)?;
         let _permit = self
             .searches
