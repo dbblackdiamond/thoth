@@ -54,3 +54,8 @@ openraft-rt = "=0.10.2"
 openraft-rt-tokio = "=0.10.2"
 # The stream openraft hands its state machine; the version openraft and axum already lock.
 futures-util = { version = "=0.3.34", default-features = false }
+
+# Tests hash files of hundreds of MiB (a copy between Nodes is checked by its BLAKE3 hash):
+# unoptimized, BLAKE3 runs at tens of MB/s.
+[profile.dev.package.blake3]
+opt-level = 3

@@ -8,6 +8,7 @@
 //! filter         the filter grammar <-> the engine's Filter
 //! shard_ops      one function per Shard-local operation
 //! shard_service  the shard ops as messages, sent to a Node through the transport
+//! file_copy      a file one Node offers, copied by another in chunks and checked by its hash
 //! transport      Node-to-Node messages behind a seam: in memory, or the cluster listener (its
 //!                own port) and its HTTP/2 client
 //! raft          the Catalog's Raft group: openraft over Fs and the transport
@@ -20,6 +21,7 @@ pub mod catalog;
 pub mod codec;
 pub mod config;
 pub mod coordinator;
+pub mod file_copy;
 pub mod filter;
 pub mod host;
 pub mod http;
@@ -145,8 +147,12 @@ impl Server {
                 let key = key.expect("the listener is bound only with a cluster key file");
                 let network = Http2::new(&key).map_err(StartError::Keys)?;
                 let served = axum::serve(listener, network.router()).into_future();
-                let key = Some(blake3::hash(key.as_bytes()));
-                (Some(Cluster { network, key }), Some(tokio::spawn(served)))
+                let cluster = Cluster {
+                    network,
+                    key: Some(blake3::hash(key.as_bytes())),
+                    offers: Arc::default(),
+                };
+                (Some(cluster), Some(tokio::spawn(served)))
             }
         };
         let coordinator = tokio::task::spawn_blocking(move || match cluster {

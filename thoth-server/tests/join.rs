@@ -454,6 +454,7 @@ fn try_store(
     let cluster = Cluster {
         network: network.keyed(key),
         key,
+        offers: Arc::default(),
     };
     CatalogStore::open(fs, dir, Default::default(), cluster)
 }

@@ -1,0 +1,543 @@
+//! Copying a file from another Node (clustering design sections 7.3 and 8): a Node offers a
+//! file under a name ([`Offers`]), and another copies it by that name ([`fetch`]), checked
+//! against the BLAKE3 hash it was given. A Codebook's file goes this way, and a Move's Packs
+//! and derived files.
+//!
+//! The transport carries whole messages, so a file goes in chunks: each request asks for the
+//! chunk at an offset, and is answered with at most [`CHUNK_BYTES`] of the file and the file's
+//! length. The copy has one call in flight, so each side holds about one chunk whatever the
+//! file's size; a chunk fits the in-memory transport and the cluster listener alike, well under
+//! its `MAX_MESSAGE_BYTES`; and a call with no answer is sent again from the same offset.
+//! A request names a file the Node offered, never a path, so it reaches nothing else.
+use crate::transport::{CallError, Handler, Transport};
+use ciborium::Value;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use thoth_engine::fs::{Fs, FsError};
+
+/// The most bytes of a file one answer carries.
+pub const CHUNK_BYTES: usize = 4 << 20;
+/// Calls for one chunk that may go unanswered in a row before the copy gives up.
+const ATTEMPTS: u32 = 8;
+/// How long a call waits for its answer.
+const CALL_WAIT: Duration = Duration::from_secs(30);
+/// The wait before a call is sent again, doubled each time up to a second.
+const RETRY_WAIT: Duration = Duration::from_millis(20);
+
+/// The files a Node serves to the others, each under the name it was offered as.
+#[derive(Default)]
+pub struct Offers(Mutex<HashMap<String, PathBuf>>);
+
+impl Offers {
+    /// Serves the file at `path` as `name`, in place of any earlier one, until withdrawn.
+    pub fn offer(&self, name: &str, path: &Path) {
+        self.lock().insert(name.to_owned(), path.to_owned());
+    }
+
+    /// Serves `name` no more: a copy of it under way fails.
+    pub fn withdraw(&self, name: &str) {
+        self.lock().remove(name);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, PathBuf>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// A request for a chunk of an offered file. An enum, so that none of the other messages the
+/// Node's handler serves (Raft's, joins) decodes as one: their variants have other names.
+#[derive(Debug, Serialize, Deserialize)]
+enum FileRequest {
+    /// The chunk of the file offered as `name` from `offset`.
+    FileRead { name: String, offset: u64 },
+}
+
+/// The answer to a [`FileRequest::FileRead`].
+#[derive(Serialize, Deserialize)]
+struct Chunk {
+    /// The whole file's.
+    len: u64,
+    /// Up to [`CHUNK_BYTES`] from the offset, as a CBOR byte string: a `Vec<u8>` would go as
+    /// an array of integers.
+    bytes: Value,
+}
+
+/// Why a copy failed. Nothing of the file is at its place, and a file there before is as it was.
+#[derive(Debug, thiserror::Error)]
+pub enum CopyError {
+    /// The Node offers no file by that name, holds another cluster key, or answered what does
+    /// not follow.
+    #[error("{0}")]
+    Refused(String),
+    /// Calls for one chunk went unanswered 8 times in a row, over about 2 seconds of waits.
+    #[error("{0}")]
+    Unreachable(String),
+    #[error("the file copied does not hash to the hash expected")]
+    HashMismatch,
+    #[error(transparent)]
+    Fs(#[from] FsError),
+}
+
+fn cbor(value: &impl Serialize) -> Vec<u8> {
+    let mut out = Vec::new();
+    ciborium::into_writer(value, &mut out).expect("a message encodes");
+    out
+}
+
+/// What a Node serves: the chunks of the files `offers` holds, read through `fs`, and every
+/// other request through `rest`.
+pub fn handler(fs: Arc<dyn Fs>, offers: Arc<Offers>, rest: Handler) -> Handler {
+    Arc::new(move |request: Vec<u8>| {
+        let Ok(FileRequest::FileRead { name, offset }) = ciborium::from_reader(&request[..]) else {
+            return rest(request);
+        };
+        let (fs, path) = (Arc::clone(&fs), offers.lock().get(&name).cloned());
+        Box::pin(async move {
+            let read = tokio::task::spawn_blocking(move || read(&*fs, path, &name, offset));
+            cbor(&read.await.unwrap_or_else(|e| Err(e.to_string())))
+        })
+    })
+}
+
+/// The chunk from `offset` of the file at `path`, offered as `name`, or why not. The message
+/// names no path: the peer knows only the name.
+fn read(fs: &dyn Fs, path: Option<PathBuf>, name: &str, offset: u64) -> Result<Chunk, String> {
+    let path = path.ok_or_else(|| format!("no file is offered as `{name}`"))?;
+    let failed = |e: FsError| format!("`{name}` cannot be read: {e}");
+    let file = fs.open(&path).map_err(failed)?;
+    let len = file.len();
+    let left = (len.checked_sub(offset)).ok_or_else(|| format!("`{name}` ends before {offset}"))?;
+    let mut bytes = vec![0; left.min(CHUNK_BYTES as u64) as usize];
+    file.read_at(offset, &mut bytes).map_err(failed)?;
+    Ok(Chunk {
+        len,
+        bytes: Value::Bytes(bytes),
+    })
+}
+
+/// Copies the file the Node at `from` offers as `name` to `to`, through `fs` and `transport`,
+/// and returns once it is there, whole and durable. It is written as `to` + `.tmp` and renamed
+/// to `to` only once its bytes hash to `hash` (BLAKE3) and are synced, so `to` is never a part
+/// of the file. A failed copy removes its `.tmp`; one dropped or cut by a crash may leave it,
+/// and the next copy to `to` removes it and starts over. `to`'s directory must exist, and one
+/// copy at a time goes to `to`.
+pub async fn fetch(
+    fs: &Arc<dyn Fs>,
+    transport: &dyn Transport,
+    from: &str,
+    name: &str,
+    hash: &[u8; 32],
+    to: &Path,
+) -> Result<(), CopyError> {
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let copied = copy(fs, transport, from, name, hash, &tmp, to).await;
+    if copied.is_err() {
+        let _ = fs.remove(&tmp);
+    }
+    copied
+}
+
+async fn copy(
+    fs: &Arc<dyn Fs>,
+    transport: &dyn Transport,
+    from: &str,
+    name: &str,
+    hash: &[u8; 32],
+    tmp: &Path,
+    to: &Path,
+) -> Result<(), CopyError> {
+    let (f, t) = (Arc::clone(fs), tmp.to_owned());
+    let mut file = blocking(move || {
+        match f.remove(&t) {
+            Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            removed => removed?,
+        }
+        f.create(&t)
+    })
+    .await?;
+    let (mut hasher, mut offset, mut len) = (blake3::Hasher::new(), 0, None);
+    loop {
+        let chunk = read_chunk(transport, from, name, offset).await?;
+        let bytes = chunk.bytes.into_bytes().unwrap_or_default();
+        let end = offset + bytes.len() as u64;
+        let total = *len.get_or_insert(chunk.len);
+        if chunk.len != total || end > total || (bytes.is_empty() && offset < total) {
+            let at = format!("{offset} of {total} bytes");
+            return Err(CopyError::Refused(format!(
+                "`{from}` answered a chunk of `{name}` at {at} that does not follow"
+            )));
+        }
+        (file, hasher) = blocking(move || {
+            file.append(&bytes)?;
+            hasher.update(&bytes);
+            Ok((file, hasher))
+        })
+        .await?;
+        offset = end;
+        if offset == total {
+            break;
+        }
+    }
+    if hasher.finalize() != blake3::Hash::from_bytes(*hash) {
+        return Err(CopyError::HashMismatch);
+    }
+    let (f, tmp, to) = (Arc::clone(fs), tmp.to_owned(), to.to_owned());
+    blocking(move || {
+        file.sync_data()?;
+        drop(file);
+        f.crash_point("file_copy.synced")?;
+        f.rename(&tmp, &to)?;
+        f.crash_point("file_copy.renamed")?;
+        let dir = to.parent().filter(|d| !d.as_os_str().is_empty());
+        f.sync_dir(dir.unwrap_or(Path::new(".")))
+    })
+    .await
+}
+
+/// The chunk of `name` from `offset`, the call sent again while it has no answer.
+async fn read_chunk(
+    transport: &dyn Transport,
+    from: &str,
+    name: &str,
+    offset: u64,
+) -> Result<Chunk, CopyError> {
+    let request = cbor(&FileRequest::FileRead {
+        name: name.to_owned(),
+        offset,
+    });
+    let (mut attempt, mut wait) = (1, RETRY_WAIT);
+    loop {
+        let call = tokio::time::timeout(CALL_WAIT, transport.call(from, request.clone())).await;
+        let failed = match call {
+            Ok(Ok(answer)) => {
+                return match ciborium::from_reader::<Result<Chunk, String>, _>(&answer[..]) {
+                    Ok(Ok(chunk)) => Ok(chunk),
+                    Ok(Err(e)) => Err(CopyError::Refused(format!("`{from}` refused: {e}"))),
+                    Err(e) => Err(CopyError::Refused(format!(
+                        "`{from}` answered `{name}` with what does not decode: {e}"
+                    ))),
+                };
+            }
+            Ok(Err(e @ CallError::Refused(_))) => return Err(CopyError::Refused(e.to_string())),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("no answer from `{from}` within {CALL_WAIT:?}"),
+        };
+        if attempt == ATTEMPTS {
+            return Err(CopyError::Unreachable(failed));
+        }
+        tracing::debug!(from, name, offset, error = %failed, "a chunk of a file is asked again");
+        tokio::time::sleep(wait).await;
+        (attempt, wait) = (attempt + 1, (wait * 2).min(Duration::from_secs(1)));
+    }
+}
+
+/// Runs `f`, which reaches the disk, off the async threads.
+async fn blocking<R: Send + 'static>(
+    f: impl FnOnce() -> Result<R, FsError> + Send + 'static,
+) -> Result<R, CopyError> {
+    let done = tokio::task::spawn_blocking(f).await;
+    Ok(done.map_err(|e| FsError::Io(std::io::Error::other(e)))??)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{CatalogStore, Cluster, NodeAddr};
+    use crate::transport::{Faults, InMemoryNetwork};
+    use std::collections::BTreeSet;
+    use std::future::Future;
+    use thoth_engine::fs::{FaultFs, OpKind, RealFs};
+
+    /// `len` bytes no two chunks of which are alike.
+    fn bytes(len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        blake3::Hasher::new().finalize_xof().fill(&mut out);
+        out
+    }
+
+    fn hash(bytes: &[u8]) -> [u8; 32] {
+        *blake3::hash(bytes).as_bytes()
+    }
+
+    /// Runs `f` on one thread in paused time, as the in-memory transport's tests do.
+    fn paused<T>(f: impl Future<Output = T>) -> T {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(f)
+    }
+
+    /// A Node `a` on `network` offering what `offers` holds beside an echo, every chunk asked
+    /// logged as its offset and the length of its answer. `cut` runs before each one is read.
+    fn serve(
+        network: &Arc<InMemoryNetwork>,
+        offers: &Arc<Offers>,
+        cut: impl Fn(u64) + Send + Sync + 'static,
+    ) -> Arc<Mutex<Vec<(u64, usize)>>> {
+        let echo: Handler = Arc::new(|request| Box::pin(async move { request }));
+        let files = handler(Arc::new(RealFs), Arc::clone(offers), echo);
+        let asked = Arc::<Mutex<Vec<(u64, usize)>>>::default();
+        let log = Arc::clone(&asked);
+        let logged: Handler = Arc::new(move |request: Vec<u8>| {
+            let read = ciborium::from_reader(&request[..]);
+            let Ok(FileRequest::FileRead { offset, .. }) = read else {
+                return files(request);
+            };
+            cut(offset);
+            let (answer, log) = (files(request), Arc::clone(&log));
+            Box::pin(async move {
+                let answer = answer.await;
+                log.lock().unwrap().push((offset, answer.len()));
+                answer
+            })
+        });
+        network.serve("a", logged);
+        asked
+    }
+
+    /// The names in `dir`.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_of_several_chunks_is_copied_whole_through_a_lossy_network_one_chunk_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
+        let file = bytes(2 * CHUNK_BYTES + 123);
+        std::fs::write(&source, &file).unwrap();
+        let faults = Faults {
+            drop: 0.2,
+            max_delay: Duration::from_millis(5),
+        };
+        let network = InMemoryNetwork::new(5, faults);
+        let offers = Arc::new(Offers::default());
+        offers.offer("f", &source);
+        let asked = serve(&network, &offers, |_| {});
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        let b = network.transport("b");
+        paused(fetch(&fs, &*b, "a", "f", &hash(&file), &to)).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), file);
+        assert_eq!(names(dir.path()), ["copy", "source"]);
+        // Each chunk asked from where the copy stood, again while lost; each answer a chunk at
+        // most, besides its framing.
+        let asked = asked.lock().unwrap().clone();
+        let offsets: Vec<u64> = asked.iter().map(|(o, _)| *o).collect();
+        let chunks = [0, CHUNK_BYTES as u64, 2 * CHUNK_BYTES as u64];
+        let mut distinct = offsets.clone();
+        distinct.dedup();
+        assert_eq!(distinct, chunks, "{offsets:?}");
+        assert!(offsets.len() > 3, "the seed loses some: {offsets:?}");
+        assert!(
+            asked.iter().all(|(_, n)| *n <= CHUNK_BYTES + 64),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_whose_bytes_do_not_hash_as_expected_is_refused_and_nothing_of_it_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
+        std::fs::write(&source, bytes(CHUNK_BYTES + 1)).unwrap();
+        std::fs::write(&to, "an earlier copy").unwrap();
+        let network = InMemoryNetwork::new(1, Faults::default());
+        let offers = Arc::new(Offers::default());
+        offers.offer("f", &source);
+        serve(&network, &offers, |_| {});
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        let b = network.transport("b");
+        let copied = paused(fetch(&fs, &*b, "a", "f", &[7; 32], &to));
+        assert!(matches!(copied, Err(CopyError::HashMismatch)), "{copied:?}");
+        assert_eq!(std::fs::read(&to).unwrap(), b"an earlier copy");
+        assert_eq!(names(dir.path()), ["copy", "source"]);
+    }
+
+    #[test]
+    fn only_a_file_the_node_offered_is_served_and_any_other_request_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
+        let file = bytes(10);
+        std::fs::write(&source, &file).unwrap();
+        let network = InMemoryNetwork::new(1, Faults::default());
+        let offers = Arc::new(Offers::default());
+        offers.offer("f", &source);
+        serve(&network, &offers, |_| {});
+        let (fs, b): (Arc<dyn Fs>, _) = (Arc::new(RealFs), network.transport("b"));
+        let copy = |name: &str| paused(fetch(&fs, &*b, "a", name, &hash(&file), &to));
+        let path = source.to_str().unwrap();
+        for name in ["g", "", "../source", "f/../f", path, &format!("{path}/..")] {
+            let copied = copy(name);
+            assert!(
+                matches!(&copied, Err(CopyError::Refused(_))),
+                "{name}: {copied:?}"
+            );
+            assert_eq!(names(dir.path()), ["source"]);
+        }
+        copy("f").unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), file);
+        // Withdrawn, it is refused.
+        offers.withdraw("f");
+        assert!(matches!(copy("f"), Err(CopyError::Refused(_))));
+        // A chunk past its end is refused.
+        offers.offer("f", &source);
+        let past = cbor(&FileRequest::FileRead {
+            name: "f".into(),
+            offset: 11,
+        });
+        let answer = paused(b.call("a", past)).unwrap();
+        let answer: Result<Chunk, String> = ciborium::from_reader(&answer[..]).unwrap();
+        assert_eq!(answer.err().unwrap(), "`f` ends before 11");
+        // Any other message is served as before.
+        assert_eq!(paused(b.call("a", cbor(&"raft"))).unwrap(), cbor(&"raft"));
+        // A Node holding another cluster key is refused.
+        let other = network
+            .keyed(Some(blake3::hash(b"another key")))
+            .transport("b");
+        let copied = paused(fetch(&fs, &*other, "a", "f", &hash(&file), &to));
+        assert!(matches!(copied, Err(CopyError::Refused(_))), "{copied:?}");
+    }
+
+    #[test]
+    fn a_copy_cut_off_from_its_node_resumes_where_it_stood_and_gives_up_on_one_that_stays_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
+        let file = bytes(2 * CHUNK_BYTES + 1);
+        std::fs::write(&source, &file).unwrap();
+        let network = InMemoryNetwork::new(1, Faults::default());
+        let offers = Arc::new(Offers::default());
+        offers.offer("f", &source);
+        // The second chunk's answer is lost as the two Nodes are cut, for 100 ms.
+        let (cut, once) = (Arc::clone(&network), std::sync::Once::new());
+        let asked = serve(&network, &offers, move |offset| {
+            if offset == CHUNK_BYTES as u64 {
+                once.call_once(|| {
+                    cut.partition("a", "b");
+                    let heal = Arc::clone(&cut);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        heal.heal();
+                    });
+                });
+            }
+        });
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        let b = network.transport("b");
+        paused(fetch(&fs, &*b, "a", "f", &hash(&file), &to)).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), file);
+        // Its chunk was served, its answer lost, and asked again once healed: never the first.
+        let offsets: Vec<u64> = asked.lock().unwrap().iter().map(|(o, _)| *o).collect();
+        let (one, two) = (CHUNK_BYTES as u64, 2 * CHUNK_BYTES as u64);
+        assert_eq!(offsets, [0, one, one, two]);
+        // Cut for good: it gives up, and leaves nothing.
+        std::fs::remove_file(&to).unwrap();
+        network.partition("a", "b");
+        let copied = paused(fetch(&fs, &*b, "a", "f", &hash(&file), &to));
+        assert!(
+            matches!(copied, Err(CopyError::Unreachable(_))),
+            "{copied:?}"
+        );
+        assert_eq!(names(dir.path()), ["source"]);
+    }
+
+    #[test]
+    fn a_copy_cut_by_a_power_cut_at_any_step_leaves_the_file_whole_or_absent_and_is_made_again() {
+        let file = bytes(CHUNK_BYTES + 5);
+        let hash = hash(&file);
+        let ops = [
+            (OpKind::Remove, 1),
+            (OpKind::Create, 1),
+            (OpKind::Append, 1),
+            (OpKind::Append, 2),
+            (OpKind::SyncData, 1),
+            (OpKind::Rename, 1),
+            (OpKind::SyncDir, 1),
+        ];
+        let points = ["file_copy.synced", "file_copy.renamed"];
+        let cuts = (ops.iter().map(|&(op, nth)| (Some((op, nth)), None)))
+            .chain(points.iter().map(|&p| (None, Some(p))));
+        // What each cut left, besides the source.
+        let mut left = BTreeSet::new();
+        for (op, point) in cuts {
+            // A cut drops what no directory sync covered; or, from seed 7, keeps the `.tmp`'s
+            // create; from seed 3, its rename too.
+            for seed in [None, Some(7), Some(3)] {
+                let dir = tempfile::tempdir().unwrap();
+                let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
+                std::fs::write(&source, &file).unwrap();
+                let network = InMemoryNetwork::new(1, Faults::default());
+                let offers = Arc::new(Offers::default());
+                offers.offer("f", &source);
+                serve(&network, &offers, |_| {});
+                let b = network.transport("b");
+                let fault = Arc::new(match seed {
+                    None => FaultFs::new(Arc::new(RealFs)),
+                    Some(seed) => FaultFs::with_partial_dir_entries(Arc::new(RealFs), seed),
+                });
+                match (op, point) {
+                    (Some((op, nth)), _) => fault.crash_at(op, nth),
+                    (_, Some(point)) => fault.arm_crash_point(point),
+                    _ => unreachable!(),
+                }
+                let fs: Arc<dyn Fs> = Arc::clone(&fault) as _;
+                let copied = paused(fetch(&fs, &*b, "a", "f", &hash, &to));
+                let what = format!("cut at {op:?} {point:?}, seed {seed:?}: {copied:?}");
+                assert!(
+                    matches!(copied, Err(CopyError::Fs(FsError::Crashed))),
+                    "{what}"
+                );
+                let fs = fault.recover();
+                left.extend(names(dir.path()).into_iter().filter(|n| n != "source"));
+                // Whole, or not there: never a part of it.
+                match std::fs::read(&to) {
+                    Ok(copy) => assert!(copy == file, "{what}"),
+                    Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{what}"),
+                }
+                // Made again, whole, its `.tmp` gone.
+                paused(fetch(&fs, &*b, "a", "f", &hash, &to)).unwrap();
+                assert!(std::fs::read(&to).unwrap() == file, "{what}");
+                assert_eq!(names(dir.path()), ["copy", "source"], "{what}");
+            }
+        }
+        assert_eq!(Vec::from_iter(left), ["copy", "copy.tmp"]);
+    }
+
+    #[test]
+    fn a_node_serves_the_files_it_offers_beside_its_raft_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
+        let file = bytes(CHUNK_BYTES + 1);
+        std::fs::write(&source, &file).unwrap();
+        let network = InMemoryNetwork::new(1, Faults::default());
+        let key = Some(blake3::hash(b"the cluster key"));
+        let cluster = Cluster {
+            network: network.keyed(key),
+            key,
+            offers: Arc::default(),
+        };
+        let addr = NodeAddr {
+            api: None,
+            cluster: Some("a".into()),
+        };
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        let node = dir.path().join("node");
+        let store = CatalogStore::open(Arc::clone(&fs), &node, addr, cluster.clone()).unwrap();
+        cluster.offers.offer("f", &source);
+        let b = network.keyed(key).transport("b");
+        paused(fetch(&fs, &*b, "a", "f", &hash(&file), &to)).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), file);
+        // The Raft group it serves beside answers as before.
+        assert_eq!(store.snapshot().nodes.len(), 1);
+    }
+}
