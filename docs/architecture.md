@@ -102,7 +102,8 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 - **A failed Shard.** A shard op that meets a failed writer (`ApiError::ShardFailed`) records
   `Stop::ShardFailed` (`Coordinator::failed`): the Server stops as on SIGTERM and exits non-zero,
   so its supervisor restarts it and the engine's open path recovers the Shard. The Server never
-  reopens a Shard in place.
+  reopens a Shard in place. In a cluster it is the Node holding the Shard that stops, whichever
+  Node the request came through.
 - **A Shard that cannot open** at start does not stop the process: it is listed in
   `Coordinator::not_open`, `/readyz` answers 503 naming it, and every API call answers 503
   `shard_unavailable` (`Coordinator::serving`).
@@ -126,9 +127,11 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   management key.
 - **Cluster port** (`server.cluster_bind`, `transport/http2.rs`, `Http2::router`), bound only
   with a cluster key: `POST /` over HTTP/2 without TLS, a CBOR message to this Node's handler
-  (`file_copy::handler`: a chunk of a file the Node offered; anything else to `raft::handler`:
-  Raft messages, refused when sent under an earlier recovery's term; joins; and a vote taken
-  away or the Nodes down, asked of the Leader) and its CBOR answer. 401 unless the call sends
+  (`shard_service::handler`: a shard op, a `ShardOp` message, answered by the Coordinator once
+  it is open; anything else to `file_copy::handler`: a chunk of a file the Node offered; and
+  anything else to `raft::handler`: Raft messages, refused when sent under an earlier
+  recovery's term; joins; and a vote taken away or the Nodes down, asked of the Leader) and its
+  CBOR answer. 401 unless the call sends
   the cluster key as `Authorization: Bearer <key>`, checked before the body is read (at most
   `MAX_MESSAGE_BYTES`); 503 until the Raft group serves.
 
@@ -151,7 +154,7 @@ every configured hash. The cluster listener does the same with the cluster key
 ### 2.4 The Coordinator
 
 `thoth-server/src/coordinator.rs` and `coordinator/` (`alter.rs`, `delete_jobs.rs`,
-`dropping.rs`, `search.rs`). The part of a request's handling that is not local to one Shard:
+`dropping.rs`, `route.rs`, `search.rs`). The part of a request's handling that is not local to one Shard:
 look up the Collection, encode, route, fan out, merge. Each call is a plain async function over
 plain structs; it never touches a `Shard` directly, only through `shard_ops.rs`.
 
@@ -160,8 +163,9 @@ What `Coordinator` owns:
 | Field | What |
 |---|---|
 | `engine: Engine` | the process's one Engine |
-| `catalog: CatalogStore` | the catalog and its in-memory snapshot |
-| `hosts: Mutex<HashMap<Uuid, Arc<CollectionHost>>>` | the hosted Collections |
+| `catalog: Arc<CatalogStore>` | the catalog and its in-memory snapshot |
+| `hosts: Mutex<HashMap<Uuid, Arc<CollectionHost>>>` | the hosted Collections: on a Node of a cluster, over the Shards placed on it |
+| `service: Arc<ShardService>` | the shard ops of the hosted Shards, as other Nodes call them |
 | `not_open: Mutex<Vec<NotOpen>>` | Shards that are not open, and why (readiness) |
 | `changes: Mutex<()>` | held across a catalog change and its reconcile, and across each reconcile: changes are serial |
 | `keys` | key hashes and classes |
@@ -171,7 +175,16 @@ What `Coordinator` owns:
 
 Routing: `Collection::shard_of` hashes `BLAKE3(collection_id ‖ pk)`, reads the first 8 bytes
 big-endian and finds the Shard whose `ShardRange` holds it (`catalog.rs`, `shard_ranges`: `n`
-equal contiguous ranges).
+equal contiguous ranges). A write's or a get's Shard then goes to the Node holding its Primary
+Replica in the Catalog snapshot the request read (`coordinator/route.rs`, `Coordinator::primary`;
+every Shard when the Node is alone in its Catalog): a `shard_ops` call when that is this Node,
+a `ShardClient` message to its cluster address otherwise, carrying the Shard's Primary term. A
+Node holding none of the Collection's Shards encodes with a codec of the Catalog's declaration
+(`Coordinator::codec`). The receiving Node's `ShardService` refuses a call for a Shard whose
+Primary Replica it does not hold at that Primary term with `ApiError::Misrouted(version)`; the
+caller waits until its Catalog holds that version and sends once more (`Coordinator::rerouted`),
+a second refusal answering 503. Searches and Delete jobs still need every Shard on this Node
+(`Coordinator::hosted`).
 
 ### 2.5 The catalog
 
@@ -269,10 +282,14 @@ changed it.
   hold the same cluster key (`InMemoryNetwork::keyed`); and `transport::http2::Http2`, the
   cluster listener and its client (HTTP/2 without TLS, one pooled connection per Node, the
   cluster key on every call). A call has no answer as `CallError::Unreachable`, or
-  `CallError::Refused` for another key. The shard service does not go over the cluster
-  listener yet. A shard op on the Coordinator's own Node stays a function call; the test-only
-  `server.shard_ops_through_transport` sends the Server's own through the in-memory network,
-  and a Node out of reach is answered as an unavailable Shard (503).
+  `CallError::Refused` for another key. The shard service goes over the cluster listener: a
+  shard op travels as `ShardOp(request)`, a variant no other message there has, so the
+  listener's handler (`shard_service::handler`, put around the Catalog's by the network side
+  `coordinator::route::ShardOps`) tells it from the others; the Coordinator answers it once
+  open, and 503 while it starts or after it stops. A shard op on the Coordinator's own Node
+  stays a function call; the test-only `server.shard_ops_through_transport` sends the Server's
+  own through the in-memory network, and a Node out of reach is answered as an unavailable
+  Shard (503).
 - **`file_copy.rs`**: a file one Node offers under a name (`Offers`, held by its
   `catalog::Cluster`) and another copies (`fetch`), for Codebook files and a Move's files
   (clustering design section 8.2). The copier asks for 4 MiB chunks one call at a time, over
