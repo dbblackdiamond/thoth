@@ -5,6 +5,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::telemetry::Telemetry;
@@ -202,8 +203,42 @@ pub async fn send(
     send_as(router, Some(MANAGEMENT_KEY), method, path, headers, body).await
 }
 
-/// [`send`] sending `key`, or no key.
+/// How long [`send_as`] goes on sending a request the Server holds back.
+const BACKPRESSURE_DEADLINE: Duration = Duration::from_secs(120);
+
+/// [`send`] sending `key`, or no key. A write answered 429 `backpressure` is sent again as it
+/// was, under the same Op-Id, after the `Retry-After` it names, as a client must (API design
+/// section 10), for at most [`BACKPRESSURE_DEADLINE`] in all: under CPU load one Segment build
+/// can outlast `search.freshness_resume`, and the Ingest throttle then holds back a test's next
+/// small writes (thoth-ng-161p). [`send_once_as`] sends once.
+/// shortcut: a write without an Op-Id goes again under a new Op id from the Server, so a
+/// batch's parts that committed are appended again; send an Op-Id where that matters.
 pub async fn send_as(
+    router: &Router,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, HeaderMap, Value) {
+    let deadline = Instant::now() + BACKPRESSURE_DEADLINE;
+    loop {
+        let answer = send_once_as(router, key, method, path, headers, body).await;
+        let (status, headers, body) = &answer;
+        if *status != StatusCode::TOO_MANY_REQUESTS || body["error"]["code"] != "backpressure" {
+            return answer;
+        }
+        let secs = headers["retry-after"].to_str().unwrap().parse().unwrap();
+        let after = Duration::from_secs(secs);
+        if Instant::now() + after > deadline {
+            return answer;
+        }
+        tokio::time::sleep(after).await;
+    }
+}
+
+/// [`send_as`] without sending again: what a test of backpressure itself sees.
+pub async fn send_once_as(
     router: &Router,
     key: Option<&str>,
     method: &str,
