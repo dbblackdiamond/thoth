@@ -27,12 +27,14 @@ struct Server {
     log: Arc<Mutex<Vec<String>>>,
     admin: String,
     cluster: String,
-    _dir: tempfile::TempDir,
+    /// Its data directory, which holds its configuration and key files too.
+    dir: Option<tempfile::TempDir>,
 }
 
-/// Starts a Server holding `cluster_key`, without waiting for it to listen.
-fn spawn(cluster_key: &str) -> (Child, Arc<Mutex<Vec<String>>>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
+type Spawned = (Child, Arc<Mutex<Vec<String>>>, tempfile::TempDir);
+
+/// Starts a Server over `dir` holding `cluster_key`, without waiting for it to listen.
+fn spawn(dir: tempfile::TempDir, cluster_key: &str) -> Spawned {
     let d = dir.path().display();
     for (name, key) in [
         ("management.keys", MANAGEMENT_KEY),
@@ -76,37 +78,42 @@ server:
     (child, log, dir)
 }
 
-/// Servers holding each of `keys`, started together, each once it is ready.
+/// Servers holding each of `keys`, each over a new data directory, started together, each once
+/// it is ready.
 fn start<const N: usize>(keys: [&str; N]) -> [Server; N] {
-    keys.map(spawn).map(|(mut child, log, dir)| {
-        let start = Instant::now();
-        let listens = loop {
-            let lines = log.lock().unwrap().clone();
-            let line = lines.iter().find_map(|l| {
-                let line: Value = serde_json::from_str(l).ok()?;
-                (line["fields"]["message"] == "the Server listens").then_some(line)
-            });
-            if let Some(line) = line {
-                break line["fields"].clone();
-            }
-            assert!(child.try_wait().unwrap().is_none(), "it exited: {lines:#?}");
-            assert!(start.elapsed() < WAIT, "it does not listen: {lines:#?}");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let address = |name: &str| listens[name].as_str().unwrap().to_owned();
-        let server = Server {
-            admin: address("admin"),
-            cluster: address("cluster"),
-            child,
-            log,
-            _dir: dir,
-        };
-        while server.call("GET", "/readyz", None, "").0 != 200 {
-            assert!(start.elapsed() < WAIT, "it is not ready");
-            std::thread::sleep(Duration::from_millis(10));
+    keys.map(|key| spawn(tempfile::tempdir().unwrap(), key))
+        .map(ready)
+}
+
+/// The Server `spawn` started, once it is ready.
+fn ready((mut child, log, dir): Spawned) -> Server {
+    let start = Instant::now();
+    let listens = loop {
+        let lines = log.lock().unwrap().clone();
+        let line = lines.iter().find_map(|l| {
+            let line: Value = serde_json::from_str(l).ok()?;
+            (line["fields"]["message"] == "the Server listens").then_some(line)
+        });
+        if let Some(line) = line {
+            break line["fields"].clone();
         }
-        server
-    })
+        assert!(child.try_wait().unwrap().is_none(), "it exited: {lines:#?}");
+        assert!(start.elapsed() < WAIT, "it does not listen: {lines:#?}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let address = |name: &str| listens[name].as_str().unwrap().to_owned();
+    let server = Server {
+        admin: address("admin"),
+        cluster: address("cluster"),
+        child,
+        log,
+        dir: Some(dir),
+    };
+    while server.call("GET", "/readyz", None, "").0 != 200 {
+        assert!(start.elapsed() < WAIT, "it is not ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server
 }
 
 impl Server {
@@ -122,8 +129,8 @@ impl Server {
         listing
     }
 
-    /// SIGTERM, and a clean exit.
-    fn stop(mut self) {
+    /// SIGTERM, and a clean exit: its data directory, to start it again on.
+    fn stop(mut self) -> tempfile::TempDir {
         let pid = self.child.id().to_string();
         let sent = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
         assert!(sent.success());
@@ -136,6 +143,7 @@ impl Server {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(status.success(), "{status}");
+        self.dir.take().unwrap()
     }
 }
 
@@ -236,4 +244,18 @@ fn a_call_without_the_cluster_key_is_refused_and_one_with_an_unknown_field_is_an
     assert_eq!(a.nodes()["nodes"].as_array().unwrap().len(), 1);
     a.stop();
     other.stop();
+}
+
+#[test]
+fn a_server_restarted_on_another_port_is_listed_at_its_new_address() {
+    let [a] = start([CLUSTER_KEY]);
+    let (before, version) = (a.cluster.clone(), a.nodes()["version"].as_u64().unwrap());
+    // Its cluster listener binds port 0 again: almost surely another port.
+    let a = ready(spawn(a.stop(), CLUSTER_KEY));
+    let listing = a.nodes();
+    assert_eq!(listing["nodes"][0]["cluster"], a.cluster, "{listing}");
+    // A cluster of one records its new address, a Catalog change.
+    let changed = u64::from(a.cluster != before);
+    assert_eq!(listing["version"], version + changed, "{listing}");
+    a.stop();
 }

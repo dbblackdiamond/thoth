@@ -17,7 +17,8 @@ mod join;
 
 use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};
 use crate::transport::{self, Faults, InMemoryNetwork};
-use openraft::SnapshotPolicy;
+use openraft::async_runtime::WatchReceiver;
+use openraft::{ChangeMembers, SnapshotPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -682,12 +683,13 @@ impl CatalogStore {
     /// ([`CatalogStore::join`]). Any other is initialized at its first start as a cluster of one
     /// voter, which elects itself without waiting out a timeout, and applies its log. Blocking.
     ///
-    /// A Node given no cluster address, as a test's on an in-memory network, is reached at its
-    /// id. The address is recorded when the Node starts its cluster or joins one, and is not
-    /// refreshed when it changes.
+    /// A Node given no cluster address, as one without a cluster key, is reached at its id. The
+    /// address is recorded when the Node starts its cluster or joins one, and again at a start
+    /// that finds it changed, when the Node is the Leader (a cluster of one always is).
     ///
-    /// shortcut: a changed cluster address is not recorded, so a Node must keep its address
-    /// across restarts (a stable name in Kubernetes); record it at start once Nodes move.
+    /// shortcut: a Node that is not the Leader keeps the address recorded, so it must keep its
+    /// address across restarts (a stable name in Kubernetes); record it through the Leader once
+    /// Nodes move.
     pub fn open(
         fs: Arc<dyn Fs>,
         dir: &Path,
@@ -754,6 +756,16 @@ impl CatalogStore {
                 purge.map_err(raft_error)?;
                 let purged = wait.metrics(|m| m.purged.is_some(), "purge").await;
                 purged.map_err(raft_error)?;
+            }
+            // A changed address is recorded by the Leader, which a cluster of one always is.
+            let m = raft.metrics().borrow_watched().clone();
+            let (id, addr) = (self.local.id.as_u128(), &self.local.addr);
+            let recorded = m.committed_membership_config.get_node(&id);
+            if m.current_leader == Some(id) && recorded.is_some_and(|r| r != addr) {
+                let nodes = ChangeMembers::SetNodes(BTreeMap::from([(id, addr.clone())]));
+                raft.change_membership(nodes, false)
+                    .await
+                    .map_err(raft_error)?;
             }
             Ok(())
         })
@@ -1078,6 +1090,34 @@ mod tests {
         std::fs::remove_file(dir.path().join("node-id")).unwrap();
         let refused = open(Arc::new(RealFs), dir.path());
         assert!(matches!(refused, Err(CatalogError::Corrupt { .. })));
+    }
+
+    #[test]
+    fn a_cluster_of_one_records_its_changed_cluster_address_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let open_at = |cluster: Option<&str>| {
+            let addr = NodeAddr {
+                api: None,
+                cluster: cluster.map(str::to_owned),
+            };
+            CatalogStore::open(Arc::new(RealFs), dir.path(), addr, Cluster::default()).unwrap()
+        };
+        let at = |store: &CatalogStore| {
+            let catalog = store.snapshot();
+            let node = catalog.nodes.values().next().unwrap();
+            (node.addr.cluster.clone().unwrap(), catalog.version)
+        };
+        // Started without a cluster key, then given one: its id, then its address.
+        let store = open_at(None);
+        let (id, version) = at(&store);
+        drop(store);
+        let store = open_at(Some("10.0.0.1:8082"));
+        assert_eq!(at(&store), ("10.0.0.1:8082".into(), version + 1));
+        drop(store);
+        // The same address again changes nothing.
+        let store = open_at(Some("10.0.0.1:8082"));
+        assert_eq!(at(&store), ("10.0.0.1:8082".into(), version + 1));
+        assert_ne!(id, "10.0.0.1:8082");
     }
 
     #[test]

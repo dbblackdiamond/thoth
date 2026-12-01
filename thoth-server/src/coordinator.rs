@@ -373,8 +373,8 @@ impl Coordinator {
         Self::open_on(fs, config, network)
     }
 
-    /// [`Coordinator::open`], the Node on `network` with the other Nodes there: a cluster in
-    /// one process. Blocking.
+    /// [`Coordinator::open`], the Node on `network` with the other Nodes there, each reached at
+    /// its id: a cluster in one process. Blocking.
     pub fn open_on(
         fs: Arc<dyn Fs>,
         config: &Config,
@@ -382,12 +382,17 @@ impl Coordinator {
     ) -> Result<Self, StartError> {
         let key = read_cluster_key(&config.server)?.map(|key| blake3::hash(key.as_bytes()));
         let network = network.keyed(key);
-        Self::open_in(fs, config, Cluster { network, key })
+        Self::open_in(fs, config, Cluster { network, key }, None)
     }
 
-    /// [`Coordinator::open`], the Node on `cluster`, reached at its configured cluster address.
-    /// Blocking.
-    pub fn open_in(fs: Arc<dyn Fs>, config: &Config, cluster: Cluster) -> Result<Self, StartError> {
+    /// [`Coordinator::open`], the Node on `cluster`, reached at the cluster address `address`,
+    /// or at its id when there is none. Blocking.
+    pub fn open_in(
+        fs: Arc<dyn Fs>,
+        config: &Config,
+        cluster: Cluster,
+        address: Option<String>,
+    ) -> Result<Self, StartError> {
         let stats = Arc::new(ApiStats::new());
         thoth_engine::telemetry::record_pool_budgets(&config.engine);
         let keys = read_keys(&config.server)?;
@@ -395,7 +400,7 @@ impl Coordinator {
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
         let addr = NodeAddr {
             api: Some(config.server.api_bind),
-            cluster: Some(config.server.cluster_address()),
+            cluster: address,
         };
         let catalog = CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?;
         let searches = match config.server.max_searches_in_flight {
