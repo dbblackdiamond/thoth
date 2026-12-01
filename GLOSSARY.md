@@ -249,6 +249,10 @@ _Avoid_: Peer port, internal API, RPC server
 Which Nodes hold a Shard's Replicas, as the Catalog records it.
 _Avoid_: Assignment, allocation, placement map
 
+**Reconcile**:
+What a Node does at start and after each Catalog change it applies: it brings the Replicas the Catalog places on it into line with the Catalog, and records the Catalog version it reached, which it reports to the other Nodes. Running it again changes nothing.
+_Avoid_: Sync, converge, apply (that is the Catalog's, of a change)
+
 **Primary Replica**:
 The one Replica of a Shard that accepts its writes and answers gets of its Primary keys. Named by the Catalog; only a Catalog change makes another Replica the Primary Replica. Never the bare word "primary": it is a Primary Replica or a Primary key.
 _Avoid_: Leader (that is a Node), master, writer, owner, primary (alone)
