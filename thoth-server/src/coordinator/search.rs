@@ -7,8 +7,8 @@
 //! the request. The empty search (no clause, no filter) draws a random set from each Shard
 //! instead, from a seed the token keeps. Through the transport (`shard_service`), each round is
 //! one call to each Node naming the Shards it answers for, and the rounds after the clauses go by
-//! DocKey; a search with a Shard on another Node takes no vector clause and no rescore yet.
-use super::route::locate;
+//! DocKey; a search with a Shard on another Node takes no rescore yet.
+use super::route::{locate, Route};
 use super::{ApiError, Coordinator, Held, SEARCHES_IN_FLIGHT};
 use crate::catalog::{Catalog, Collection};
 use crate::codec::{rows, values, Codec, Document, VectorIn};
@@ -425,11 +425,9 @@ impl Coordinator {
         (codec, request, clauses, token): (&Arc<Codec>, &SearchRequest, &Clauses, Token),
     ) -> Result<SearchResults, ApiError> {
         let route = self.search_route(catalog, c)?;
-        if route.iter().any(|(node, _)| node.is_some())
-            && (clauses.vector.is_some() || clauses.rescore.is_some())
-        {
+        if route.iter().any(|(node, _)| node.is_some()) && clauses.rescore.is_some() {
             return Err(ApiError::ClusterUnavailable(format!(
-                "Collection `{}` has Shards on other Nodes, and a search with a `vector` clause or a `rescore` does not go between Nodes yet (thoth-ng-yyyx.35, thoth-ng-yyyx.36)",
+                "Collection `{}` has Shards on other Nodes, and a search with a `rescore` does not go between Nodes yet (thoth-ng-yyyx.36)",
                 c.name
             )));
         }
@@ -498,7 +496,7 @@ impl Coordinator {
         let window = request.rescore.as_ref().map_or(request.top_k, |r| r.window);
         if !rerank && clauses.vector.is_some() {
             views = self
-                .rerank_once(c, &shards, clauses, window, views, &mut lists)
+                .rerank_once((c, &route, &shards), clauses, window, views, &mut lists)
                 .await?;
         }
         let rrf_k = self.engine_config.search.rrf_k;
@@ -675,16 +673,17 @@ impl Coordinator {
 
     /// The vector clause's rerank, once for a search of several Shards: their approximate
     /// candidates merged by code distance (comparable, the Collection's Shards sharing one
-    /// Codebook, ADR-0015), the best `window` × `vector.rerank_factor` reranked, each through the
-    /// view of the Shard that found it or by key, into that Shard's vector list. Reranked per
-    /// Shard, a search read and scored that many per Shard (thoth-ng-s2ev.2).
+    /// Codebook, ADR-0015), the best `window` × `vector.rerank_factor` reranked, each into the
+    /// vector list of the Shard that found it: one call to each Node holding some, by key, all
+    /// at once; this Node's `shards` (those `route` gives it, in order) through the view that
+    /// found them or by key, in one turn. Reranked per Shard, a search read and scored that many
+    /// per Shard (thoth-ng-s2ev.2).
     async fn rerank_once(
         &self,
-        c: &Collection,
-        shards: &[Arc<ShardHost>],
+        (c, route, shards): (&Collection, &Route, &[Arc<ShardHost>]),
         clauses: &Clauses,
         window: usize,
-        views: Vec<Option<SearchView>>,
+        mut views: Vec<Option<SearchView>>,
         lists: &mut [ClauseLists],
     ) -> Result<Vec<Option<SearchView>>, ApiError> {
         let mut best: Vec<(DocKey, f32)> = (lists.iter_mut())
@@ -702,38 +701,69 @@ impl Coordinator {
         for (key, _) in best {
             keys[at_of[&key.origin_shard_id]].push(key);
         }
-        if let Some(remote) = self.remote() {
-            let (ats, parts) = parts(c, keys);
-            let reranked = remote.rerank(clauses.clone(), parts).await?;
-            for (at, hits) in ats.into_iter().zip(reranked) {
+        let (mut sent, mut here) = (Vec::new(), Vec::new());
+        for (node, ats) in route {
+            match node.as_ref().or(self.remote()) {
+                Some(client) => {
+                    let ats: Vec<usize> = (ats.iter().copied())
+                        .filter(|at| !keys[*at].is_empty())
+                        .collect();
+                    if ats.is_empty() {
+                        continue;
+                    }
+                    let parts = (ats.iter())
+                        .map(|at| (c.identity(*at), std::mem::take(&mut keys[*at])))
+                        .collect();
+                    let terms = ats.iter().map(|at| c.shards[*at].primary_term).collect();
+                    let rerank = client.rerank(clauses.clone(), parts, terms);
+                    let ours = node.is_none();
+                    sent.push(async move { (ours, ats, rerank.await) });
+                }
+                None => {
+                    for (shard, at) in shards.iter().zip(ats) {
+                        let keys = std::mem::take(&mut keys[*at]);
+                        if !keys.is_empty() {
+                            here.push((*at, Arc::clone(shard), keys));
+                        }
+                    }
+                }
+            }
+        }
+        // This Node's part, started first: as one search, one turn for every Shard's part.
+        let task = (!here.is_empty()).then(|| {
+            let (engine, clauses) = (self.engine.clone(), clauses.clone());
+            let views = std::mem::take(&mut views);
+            tokio::task::spawn_blocking(move || {
+                let parts = (here.into_iter())
+                    .map(|(at, shard, keys)| (at, shard, views[at].as_ref(), keys))
+                    .collect();
+                let reranked = engine.search_each(parts, |(at, shard, view, keys)| {
+                    let (clauses, keys) = (clauses.clone(), keys.clone());
+                    let reranked = match view {
+                        Some(view) => shard_ops::rerank(shard, view, clauses, keys),
+                        None => shard_ops::rerank_by_key(shard, clauses, keys),
+                    };
+                    (*at, reranked)
+                });
+                (views, reranked)
+            })
+        });
+        for (ours, ats, reranked) in join_all(sent).await {
+            for (at, hits) in ats.into_iter().zip(reranked?) {
+                let hits = hits.map_err(|e| match ours {
+                    true => self.failed(c, at, e),
+                    false => e,
+                })?;
+                lists[at].vector.get_or_insert_default().extend(hits);
+            }
+        }
+        if let Some(task) = task {
+            let reranked;
+            (views, reranked) = task.await.map_err(|e| ApiError::Internal(e.to_string()))?;
+            for (at, hits) in reranked {
                 let hits = hits.map_err(|e| self.failed(c, at, e))?;
                 lists[at].vector.get_or_insert_default().extend(hits);
             }
-            return Ok(views);
-        }
-        // As one search too: one turn for every Shard's part.
-        let (engine, shards, clauses) = (self.engine.clone(), shards.to_vec(), clauses.clone());
-        let rerank = move || {
-            let parts = (keys.into_iter().enumerate())
-                .filter(|(_, keys)| !keys.is_empty())
-                .map(|(at, keys)| (at, views[at].as_ref(), keys))
-                .collect();
-            let reranked = engine.search_each(parts, |(at, view, keys)| {
-                let (shard, clauses, keys) = (&shards[*at], clauses.clone(), keys.clone());
-                let reranked = match view {
-                    Some(view) => shard_ops::rerank(shard, view, clauses, keys),
-                    None => shard_ops::rerank_by_key(shard, clauses, keys),
-                };
-                (*at, reranked)
-            });
-            (views, reranked)
-        };
-        let (views, reranked) = tokio::task::spawn_blocking(rerank)
-            .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        for (at, hits) in reranked {
-            let hits = hits.map_err(|e| self.failed(c, at, e))?;
-            lists[at].vector.get_or_insert_default().extend(hits);
         }
         Ok(views)
     }
