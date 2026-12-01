@@ -28,7 +28,7 @@ background and published through a per-Shard manifest.
 |---|---|---|
 | `thoth-format` | On-disk formats: log records and frames, Packs, payloads, Projections, Rowsets, index files (postings, bitmaps, docvalues), IVF lists and Codebooks, PQ, tombstone runs, the field dictionary, format limits. Pure encode/decode; no I/O. | nothing in the workspace |
 | `thoth-engine` | The storage and search engine as a library: the Engine, Shards, the Canonical log, manifests, derived state, text, filter and vector search, visibility, memory and CPU pools. No network code. | `thoth-format` |
-| `thoth-server` | The `thoth-server` binary and its library: HTTP API and admin listeners, Coordinator, catalog, Shard hosts, document codec. | `thoth-engine`, `thoth-format` |
+| `thoth-server` | The `thoth-server` binary and its library: HTTP API, admin and cluster listeners, Coordinator, catalog, Shard hosts, document codec. | `thoth-engine`, `thoth-format` |
 | `thoth-bench` | Benchmark and gate harness (`thoth-bench`), not part of a running Server. It holds its own copy of the Shard wiring (`ShardRig`, `thoth-bench/src/soak.rs`) and the ANN prototypes of ADR-0011 (`thoth-bench/src/ann/`). | all three |
 
 The dependency direction is one way: `format <- engine <- server <- bench`.
@@ -36,15 +36,15 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 ### The whole system
 
 ```text
-  clients                              Prometheus, probes
-     |  HTTP/JSON, Bearer key               |  no key
-     v                                      v
-+------------------+               +-------------------+
-| API listener     |               | admin listener    |
-| http.rs router   |               | admin.rs router   |
-+--------+---------+               +---------+---------+
-         |                                   |  /readyz /stats /metrics
-         v                                   v
+  clients                    Prometheus, probes         other Nodes
+     |  HTTP/JSON, Bearer key     |  no key                  |  HTTP/2, CBOR, cluster key
+     v                            v                          v
++------------------+     +-------------------+     +---------------------+
+| API listener     |     | admin listener    |     | cluster listener    |
+| http.rs router   |     | admin.rs router   |     | transport/http2.rs  |
++--------+---------+     +---------+---------+     +----------+----------+
+         |                         |  /readyz /stats /metrics  |  Raft messages, joins
+         v                         v                           v
 +--------------------------------------------------------------+
 | Coordinator (coordinator.rs)                                 |
 |   catalog snapshot (CatalogStore)   keys, budgets, stats     |
@@ -77,7 +77,7 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 ## 2. The Server
 
 `thoth-server/src/lib.rs` lists the modules: `admin`, `http`, `coordinator`, `codec`, `filter`,
-`shard_ops`, `stats`, `host`, `catalog`, `config`. The behaviour of every call is specified in
+`shard_ops`, `shard_service`, `transport`, `raft`, `stats`, `host`, `catalog`, `config`. The behaviour of every call is specified in
 `docs/api-layer-design.md`; `thoth-server/openapi.yaml` is the HTTP contract.
 
 ### 2.1 Process, start and stop
@@ -86,11 +86,14 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   (`config.rs`: an `engine:` section, the engine's `EngineConfig`, and a `server:` section,
   `ServerConfig`), installs JSON line logs (`json_logs`) and the global metrics recorder
   (`Telemetry`), and runs `Server` on a tokio multi-thread runtime.
-- **Start** (`Server::bind`, `Server::serve`): bind both listeners, so a bad address fails
-  first; serve the admin router at once; then, on a blocking thread, `Coordinator::open`: read
-  the key files, `Engine::open` at `data_dir/directories`, `CatalogStore::open`, and reconcile
-  every Collection. Only then does the API router serve. `/livez` passes from the first moment,
-  `/readyz` only once the Coordinator is open and every Shard is open.
+- **Start** (`Server::bind`, `Server::serve`): bind the listeners, the cluster listener only
+  when `server.cluster_key_file` is set, so a bad address fails first, and log the addresses
+  bound ("the Server listens"); serve the admin router at once, and the cluster listener with
+  the cluster key read; then, on a blocking thread, `Coordinator::open` (or `open_in`, on the
+  cluster listener): read the key files, `Engine::open` at `data_dir/directories`,
+  `CatalogStore::open`, and reconcile every Collection. Only then does the API router serve.
+  `/livez` passes from the first moment, `/readyz` only once the Coordinator is open and every
+  Shard is open.
 - **Stop.** On SIGTERM the Coordinator records `Stop::Terminated`; readiness fails, the API
   listener stops accepting, requests in flight get up to `server.request_deadline`, then
   `Coordinator::close` drops every host so each Shard's writer drains its queue. Exit 0.
@@ -116,13 +119,19 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   `stats.rs`), `/metrics` (the `Telemetry` snapshot as Prometheus text) and `GET
   /cluster/nodes` (the Catalog's Nodes), read-only and without a key; `POST /cluster/join`
   (`Coordinator::join`), with a management key.
+- **Cluster port** (`server.cluster_bind`, `transport/http2.rs`, `Http2::router`), bound only
+  with a cluster key: `POST /` over HTTP/2 without TLS, a CBOR message to this Node's handler
+  (`raft::handler`: Raft messages and joins) and its CBOR answer. 401 unless the call sends the
+  cluster key as `Authorization: Bearer <key>`, checked before the body is read (at most
+  `MAX_MESSAGE_BYTES`); 503 until the Raft group serves.
 
 ### 2.3 Authentication
 
 Keys are read at start from `server.management_key_file` and `server.document_key_file`, one per
 line, and kept only as BLAKE3 hashes with their `KeyClass` (`read_keys`, `Coordinator.keys`).
 `Coordinator::authenticate` hashes the `Authorization: Bearer <key>` value and compares it with
-every configured hash.
+every configured hash. The cluster listener does the same with the cluster key
+(`server.cluster_key_file`, `read_cluster_key`), which the Node's own calls send.
 
 | Key class | Accepted on |
 |---|---|
@@ -174,8 +183,9 @@ changed it.
   cluster of one Node, its only voter, initialized at its first start (`CatalogStore::open`),
   which elects itself at once.
 - **Joining** (`catalog/join.rs`, `CatalogStore::join`): the Node asks the Node named (a
-  `raft::Join` through the `Transport`) whether its cluster would add it (same cluster key, not
-  a member already), checks it holds no Collection, marks the join in `data_dir/join`, drops
+  `raft::Join` through the `Transport`, which refuses it unless the two Nodes hold the same
+  cluster key) whether its cluster would add it (not a member already), checks it holds no
+  Collection, marks the join in `data_dir/join`, drops
   its own `raft-log` and `raft-snapshot`, marks that done, starts an empty Raft group, and asks
   again to be added: the Node named adds it as a non-voter if it is the Leader, or passes the
   request to the Leader. It returns once the Catalog it applies lists it, and removes the
@@ -224,16 +234,24 @@ changed it.
   `delete_job_state`, `delete_jobs`). This is the seam a cluster turns into RPCs.
 - **`shard_service.rs`** and **`transport.rs`**: each shard op as a request and a response
   message, CBOR, that the Coordinator sends to the Node holding the Shards through the
-  `Transport` trait (clustering design sections 4 and 6). Its one implementation so far is
-  `InMemoryNetwork`, which delays, drops, reorders and partitions messages from a seed. A shard
-  op on the Coordinator's own Node stays a function call; the test-only
+  `Transport` trait (clustering design sections 4 and 6). A Node serves the others' messages on
+  its `transport::Network` side. Two implementations: `InMemoryNetwork`, which delays, drops,
+  reorders and partitions messages from a seed and refuses a call between Nodes that do not
+  hold the same cluster key (`InMemoryNetwork::keyed`); and `transport::http2::Http2`, the
+  cluster listener and its client (HTTP/2 without TLS, one pooled connection per Node, the
+  cluster key on every call). A call has no answer as `CallError::Unreachable`, or
+  `CallError::Refused` for another key. The shard service does not go over the cluster
+  listener yet. A shard op on the Coordinator's own Node stays a function call; the test-only
   `server.shard_ops_through_transport` sends the Server's own through the in-memory network,
   and a Node out of reach is answered as an unavailable Shard (503).
 - **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016): its log and snapshots
   written whole through `Fs`, its messages and joins as CBOR through the `Transport`, to each
-  Node at its cluster address (`NodeAddr::cluster`; until the cluster listener, its id on an
-  in-memory network of its own, or shared by the Nodes of a test through
-  `Coordinator::open_on`), and the Catalog as its state machine (section 2.5). Its runtime
+  Node at its cluster address (`NodeAddr::cluster`: `server.cluster_address`, by default the
+  address the cluster listener binds; recorded when the Node starts its cluster or joins one,
+  and not refreshed), and the Catalog as its state machine (section 2.5). A message waits for
+  its answer as long as openraft's deadline (`RPCOption::soft_ttl`), a join 10 seconds; past
+  it the Node is unreachable. Without a cluster key the Node is alone on an in-memory network;
+  the Nodes of a test share one through `Coordinator::open_on`. Its runtime
   (`raft/runtime.rs`) draws election timeouts from a seed and wakes tasks in a fixed order, so
   a seeded simulation of three Nodes with cuts and partitions replays (`tests/raft_replay.rs`).
 
