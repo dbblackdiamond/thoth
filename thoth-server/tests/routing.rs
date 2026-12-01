@@ -4,7 +4,7 @@
 //! holding the Shard's Primary Replica, under the Primary term its Catalog gives; a Node that
 //! does not hold the Replica at that Primary term refuses, and a Node not reached answers 503 for
 //! its Shards. A search sends each other Node holding its Shards one call per round, and fails
-//! whole, 503, on a Node not reached.
+//! whole, 503, on a Node not reached, and 429 on one whose search cap is full.
 mod common;
 
 use axum::http::StatusCode;
@@ -15,8 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, RealFs};
 use thoth_engine::log::ShardIdentity;
@@ -27,6 +28,7 @@ use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator};
 use thoth_server::shard_service::{ShardClient, ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
+use tokio::sync::{watch, Barrier};
 use uuid::Uuid;
 
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
@@ -1049,5 +1051,190 @@ fn shards_all_on_the_coordinating_node_take_no_message_and_elsewhere_a_vector_se
         assert_eq!(refused["error"]["code"], "cluster_unavailable", "{refused}");
         let message = refused["error"]["message"].as_str().unwrap();
         assert!(message.contains("thoth-ng-yyyx.35"), "{message}");
+    }
+}
+
+/// One search in flight at a time on each Node, whose Packs seal within a moment.
+fn one_search(config: &mut Config) {
+    searchable(config);
+    config.server.max_searches_in_flight = 1;
+}
+
+/// The `Search` rounds a Node is sent from now on: each served as it comes or, while `held`,
+/// kept once the Node has given it its place in its search cap; how many hold a place now, and
+/// how many the Node refused.
+struct Rounds {
+    held: watch::Sender<bool>,
+    holding: AtomicUsize,
+    refused: AtomicUsize,
+}
+
+fn rounds(network: &InMemoryNetwork, node: &Node) -> Arc<Rounds> {
+    let rounds = Arc::new(Rounds {
+        held: watch::channel(false).0,
+        holding: AtomicUsize::new(0),
+        refused: AtomicUsize::new(0),
+    });
+    let counted = Arc::clone(&rounds);
+    network.wrap(&node.coordinator.node_id().to_string(), move |inner| {
+        Arc::new(
+            move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                let round = shard_op(&request).as_deref() == Some("Search");
+                let (counted, mut answer) = (Arc::clone(&counted), inner(request));
+                Box::pin(async move {
+                    if !round {
+                        return answer.await;
+                    }
+                    // The Node takes the round's place, or refuses it, before it first waits.
+                    if let Poll::Ready(answer) = futures_util::poll!(&mut answer) {
+                        let read: Result<ShardResponse, ApiError> =
+                            ciborium::from_reader(&answer[..]).unwrap();
+                        if read == Err(ApiError::TooManySearches) {
+                            counted.refused.fetch_add(1, Ordering::SeqCst);
+                        }
+                        return answer;
+                    }
+                    counted.holding.fetch_add(1, Ordering::SeqCst);
+                    let mut held = counted.held.subscribe();
+                    held.wait_for(|held| !held).await.unwrap();
+                    let answer = answer.await;
+                    counted.holding.fetch_sub(1, Ordering::SeqCst);
+                    answer
+                })
+            },
+        ) as Handler
+    });
+    rounds
+}
+
+/// The search `request` of `articles` through `node`, which must be refused at once as a
+/// search past the cap is: 429 `overloaded`, `Retry-After: 1`.
+async fn refused(node: &Node, request: &Value) {
+    let path = search_path("articles");
+    let (status, headers, body) = send(&node.api, "POST", &path, &[], &request.to_string()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["code"], "overloaded", "{body}");
+    assert_eq!(headers["retry-after"], "1");
+}
+
+#[test]
+fn a_search_round_takes_a_place_in_the_cap_of_the_node_it_is_sent_to_and_one_past_it_is_refused_at_once(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), one_search);
+    created(&nodes[0], &articles(3).to_string());
+    let catalog = same(&nodes);
+    // A Shard on each Node: a search through any Node sends each other Node a round.
+    let c = catalog.collection(1, "articles").unwrap();
+    for node in &nodes {
+        let id = Some(node.coordinator.node_id());
+        assert!(c.shards.iter().any(|s| s.primary_replica == id), "{c:?}");
+    }
+    let body = batch(0..30).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[1].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 30);
+
+    let counted: Vec<_> = nodes.iter().map(|n| rounds(&network, n)).collect();
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let text = json!({ "text": { "query": "search" }, "top_k": 30 });
+    counted[1].held.send_replace(true);
+    runtime().block_on(async {
+        // A search through A holds A's place, and its round at B holds B's, kept there.
+        let (api, path, body) = (a.api.clone(), search_path("articles"), text.to_string());
+        let first = tokio::spawn(async move { call(&api, "POST", &path, &body).await });
+        let start = Instant::now();
+        while counted[1].holding.load(Ordering::SeqCst) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "B holds A's round"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // B's place is the round's: B's own search is refused at once.
+        refused(b, &text).await;
+        // C takes its own place; A refuses C's round, its place its own search's, and B its,
+        // its place A's round's: C answers 429 at once, without waiting for either.
+        refused(c, &text).await;
+        let refusals = |n: usize| counted[n].refused.load(Ordering::SeqCst);
+        assert_eq!((refusals(0), refusals(1), refusals(2)), (1, 1, 0));
+        // A's own place is its search's.
+        refused(a, &text).await;
+        // Each Node held one place throughout, and nothing waited for one: A's search is
+        // still held.
+        assert_eq!(counted[1].holding.load(Ordering::SeqCst), 1);
+        assert!(!first.is_finished());
+        counted[1].held.send_replace(false);
+        let (status, found) = first.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(pks(&found).len(), 30);
+    });
+    // Every place given back: a search through each Node answers.
+    for node in &nodes {
+        assert_eq!(pks(&searched(node, "articles", &text)).len(), 30);
+    }
+}
+
+#[test]
+fn two_nodes_saturating_each_other_answer_429_at_once_and_local_shards_take_one_place() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let nodes = tuned_cluster(&network, &dirs, deadline, one_search);
+    created(&nodes[0], &articles(2).to_string());
+    let body = batch(0..20).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[0].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 20);
+
+    // The first round each Node is sent waits until the other has been sent its own, so each
+    // arrives while the Node's place is its own search's, which waits for the other's round.
+    let met = Arc::new(Barrier::new(2));
+    for node in &nodes {
+        let (met, armed) = (Arc::clone(&met), Arc::new(AtomicBool::new(true)));
+        network.wrap(&node.coordinator.node_id().to_string(), move |inner| {
+            Arc::new(
+                move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                    let first = shard_op(&request).as_deref() == Some("Search")
+                        && armed.swap(false, Ordering::SeqCst);
+                    let (met, inner) = (Arc::clone(&met), Arc::clone(&inner));
+                    Box::pin(async move {
+                        if first {
+                            met.wait().await;
+                        }
+                        inner(request).await
+                    })
+                },
+            ) as Handler
+        });
+    }
+    let text = json!({ "text": { "query": "search" }, "top_k": 20 });
+    runtime().block_on(async {
+        let start = Instant::now();
+        tokio::join!(refused(&nodes[0], &text), refused(&nodes[1], &text));
+        assert!(start.elapsed() < deadline);
+    });
+    for node in &nodes {
+        assert_eq!(pks(&searched(node, "articles", &text)).len(), 20);
+    }
+
+    // A Collection whose Shards are all on the Node searched takes one place, as on one Node.
+    let mut notes = articles(1);
+    notes["name"] = json!("notes");
+    created(&nodes[0], &notes.to_string());
+    let catalog = same(&nodes);
+    let shard = &catalog.collection(1, "notes").unwrap().shards[0];
+    let holder = (nodes.iter())
+        .find(|n| shard.primary_replica == Some(n.coordinator.node_id()))
+        .unwrap();
+    let path = format!("{COLLECTIONS}/notes/documents");
+    let (status, written) = runtime().block_on(call(&holder.api, "POST", &path, &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(std::slice::from_ref(holder), "notes", 20);
+    let counts = count_shard_ops(&network, &nodes);
+    assert_eq!(pks(&searched(holder, "notes", &text)).len(), 20);
+    for counted in &counts {
+        assert_eq!(*counted.lock().unwrap(), BTreeMap::new());
     }
 }
