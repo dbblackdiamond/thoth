@@ -118,12 +118,14 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 - **Admin port** (`server.admin_bind`, `admin.rs`): `/livez`, `/readyz`, `/stats` (`ApiStats`,
   `stats.rs`), `/metrics` (the `Telemetry` snapshot as Prometheus text) and `GET
   /cluster/nodes` (the Catalog's Nodes, and which the Leader counts down), read-only and
-  without a key; `POST /cluster/join` (`Coordinator::join`) and `POST
-  /cluster/nodes/{id}/unseat` (`Coordinator::unseat`), with a management key.
+  without a key; `POST /cluster/join` (`Coordinator::join`), `POST
+  /cluster/nodes/{id}/unseat` (`Coordinator::unseat`) and `POST /cluster/recover`
+  (`Coordinator::recover`, `catalog/recover.rs`: one surviving Node made the only voter), with a
+  management key.
 - **Cluster port** (`server.cluster_bind`, `transport/http2.rs`, `Http2::router`), bound only
   with a cluster key: `POST /` over HTTP/2 without TLS, a CBOR message to this Node's handler
-  (`raft::handler`: Raft messages, joins, and a vote taken away or the Nodes down, asked of the
-  Leader) and its CBOR answer. 401 unless the call sends the cluster key as `Authorization:
+  (`raft::handler`: Raft messages, refused when sent under an earlier recovery's term; joins;
+  and a vote taken away or the Nodes down, asked of the Leader) and its CBOR answer. 401 unless the call sends the cluster key as `Authorization:
   Bearer <key>`, checked before the body is read (at most `MAX_MESSAGE_BYTES`); 503 until the
   Raft group serves.
 

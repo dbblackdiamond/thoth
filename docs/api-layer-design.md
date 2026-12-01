@@ -162,7 +162,7 @@ The host is written in `thoth-server` from the bench's `ShardRig`; the bench kee
 Two listeners, each with its own bind address, and since clustering stage 1a a third:
 
 - **The API port** serves every call of section 6 except metrics. It requires a key (section 14) and sits behind the reverse proxy that terminates TLS.
-- **The admin port** serves `GET /metrics`, `GET /stats`, a liveness probe and a readiness probe. It is for the cluster's own network: Prometheus and the kubelet reach it, clients do not. In v1 everything on it is read-only and it takes no key. Since clustering stage 1a it also lists the cluster's Nodes, without a key, and serves the cluster operations, which need a management key: the join, and taking a vote away (section 6.10).
+- **The admin port** serves `GET /metrics`, `GET /stats`, a liveness probe and a readiness probe. It is for the cluster's own network: Prometheus and the kubelet reach it, clients do not. In v1 everything on it is read-only and it takes no key. Since clustering stage 1a it also lists the cluster's Nodes, without a key, and serves the cluster operations, which need a management key: the join, taking a vote away, and the recovery (section 6.10).
 - **The cluster port** carries what Nodes say to each other (`docs/clustering-design.md` section 4): HTTP/2 without TLS, CBOR bodies, every call sending the cluster key as `Authorization: Bearer <key>`, and answered 401 without it or with another. It is bound only when `cluster_key_file` is set: a Node without a cluster key is a cluster of one that nobody reaches. Neither clients nor operators call it. The three listeners also accept HTTP/2 without TLS (prior knowledge), the same server serving all three.
 
 Lifecycle, written for Kubernetes but not dependent on it:
@@ -566,9 +566,9 @@ For a person or a script with `jq`, read-only and without a key like the rest of
 - `ingest_docs_per_second`: `current` over the last 10 s, `avg_5m` and `avg_15m` over the last 300 s and 900 s. Each is the documents in its window over the window's length, or over the uptime while the Server has been up less than the window, so a fresh Server does not report a falsely low rate. The documents are kept per second since start in a ring of 901 buckets, one per second of the longest window and one more, updated on each count and summed on each read; the second the window starts in counts for the share of it inside the window. No background task.
 - `searches_served` counts the searches answered 200 since start (each page of a paged search is one), counted as the Coordinator returns the results. A search refused (429 at `max_searches_in_flight`, 400) or failed is not counted. `searches_per_second` has the same three windows, kept in a ring of its own. Resets at a restart.
 
-### 6.10 The cluster's Nodes, its Placement, joining a cluster, and taking a vote away
+### 6.10 The cluster's Nodes, its Placement, joining a cluster, taking a vote away, and recovering one
 
-Clustering stage 1a (`docs/clustering-design.md` section 13, `thoth-ng-yyyx.9`, `thoth-ng-yyyx.11`, `thoth-ng-yyyx.15`). All on the admin port; all answer 503 `{ "starting": true }` until the Coordinator is open.
+Clustering stage 1a (`docs/clustering-design.md` section 13, `thoth-ng-yyyx.9`, `thoth-ng-yyyx.11`, `thoth-ng-yyyx.15`, `thoth-ng-yyyx.13`). All on the admin port; all answer 503 `{ "starting": true }` until the Coordinator is open.
 
 ```text
 GET /cluster/nodes       (admin port, no key)
@@ -605,6 +605,15 @@ POST /cluster/nodes/{id}/unseat       (admin port, management key)
 ```
 
 Takes the vote from the Node `id`, as a rule a voter that is down, and the cluster gives its seat to another Node; made on any Node, which passes it to the Leader. Without `successor`, the seat goes to the Node that is up with the most recent Catalog (the most of the Leader's log), the lowest Node id breaking ties. A Node may take the seat if it does not vote, is not down, and is not far behind: lacking no more than 100 changes of the Leader's log. The Node named keeps its place in the cluster as a non-voter. The change is two Catalog versions: the successor seated, then the vote taken. A Node that does not vote is answered 200 at once, so the call can be repeated. 400 `invalid_request` for an `id` that is not a Node id, 404 `not_found` for one this Node's Catalog does not list. 409 `seat_refused` when the Node named is the Leader, which keeps its seat, when `successor` votes already, is down, is far behind or is not in the cluster, and when no Node may take the seat; nothing changes then. 503 `cluster_unavailable` when no Leader answers or the voters are changing (a join's promotion, another call): the call can be repeated. A key is checked as for the join.
+
+```text
+POST /cluster/recover    (admin port, management key)
+{ "lost": ["<the id of a Node lost for good>", ...], "confirm": true }
+200 the Node listing of the Catalog the recovery makes, as above, and
+    { "held": 12, "recovered": true, "price": "<what the call costs>" }
+```
+
+For when voters are lost for good and the ones left are no majority, so the cluster has no Leader and never will: made on one surviving Node, it makes that Node the only voter. The Nodes of `lost` leave the cluster; every other Node stays as a non-voter, follows this one, and drops any Catalog change it holds that this one does not; the Leader then makes voters among them as after a join. Without `"confirm": true` nothing changes, and the answer says what the call would make: the operator asks each survivor and confirms on the one whose `held` is the highest. `held` is the Catalog version the Node holds, its own with every change its Raft log holds applied; the listing is the Catalog the recovery makes, version `held` + 1, this Node its only voter, `down` `null` on every Node. `recovered` says whether the call made it. `price` says, in every answer, what it costs: a Catalog change that the lost Nodes held and this Node does not is gone for good, and a lost Node that returns is refused by every Node of the cluster, so it comes back only on an empty data directory, as a new Node. The call returns once the Node leads. It is refused, 409 `recovery_refused`, with nothing changed, while the Node leads or hears from a Leader within a second, while a join is under way on it, when `lost` names the Node itself or a Node its Catalog does not hold, and when the voters left without `lost` are a majority, which can elect a Leader. It is made on one Node only: recovering a second survivor apart, or bringing back a recovered Node once another was recovered, is not supported. A key is checked as for the join.
 
 ## 7. Catalog
 
@@ -743,6 +752,7 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | Admin port, a join refused: the Node holds a Collection or belongs to another cluster, or the cluster keys differ (section 6.10) | 409 | `join_refused` |
 | Admin port, a vote not taken: the Node named leads, or the successor votes, is down, is far behind or is unknown, or no Node may take the seat (section 6.10) | 409 | `seat_refused` |
 | Admin port, a join or a vote taken that the cluster did not answer: the Node named not reached, no Leader, or the voters changing; a create, alter or drop on a Node that knows or reaches no Leader, or that no Leader commits within 30 s | 503 | `cluster_unavailable` |
+| Admin port, a recovery refused: a Leader is reachable, a join is under way, a lost Node that is the Node itself or not in its Catalog, or voters left that are a majority (section 6.10) | 409 | `recovery_refused` |
 | The request deadline passed: a Batch handed to the writer with no outcome yet, or any other call still running | 504 | `deadline` |
 | Corruption, filesystem errors, a catalog write that failed. The cause is logged, not sent | 500 | `internal` |
 
