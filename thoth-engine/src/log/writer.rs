@@ -13,7 +13,7 @@ use super::sealer::{self, SealJob};
 use super::{Ack, AppendError, Committed, LogError, Prepared, Shared};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
-use crate::manifest::ManifestDelta;
+use crate::manifest::{ManifestDelta, ReplicaRole, ReplicaState};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
@@ -49,6 +49,12 @@ pub(crate) enum Message {
         batches: Vec<Prepared>,
         reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
     },
+    /// A change of this Replica's role or Primary term, taken once every Batch queued before
+    /// it is decided; replies with the last committed Seq (CL7).
+    Replica {
+        replica: ReplicaState,
+        reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
+    },
 }
 
 pub(crate) struct Writer {
@@ -56,6 +62,9 @@ pub(crate) struct Writer {
     file: Box<dyn FsFile>,
     header: FileHeader,
     next_seq: u64,
+    /// What decides whether a Batch commits (CL5, CL7): the manifest's at open, then each
+    /// change of role, which reaches the writer before the manifest.
+    replica: ReplicaState,
     config: EngineConfig,
     metrics: LogMetrics,
     budgets: [Budget; 2],
@@ -91,6 +100,7 @@ impl Writer {
         pool: PoolHold,
     ) -> Result<Self, LogError> {
         let now = shared.clock.now_ms();
+        let replica = shared.replica();
         let empty = recovered.committed_len == FileHeader::LEN as u64;
         metrics.active_bytes.set(recovered.committed_len as f64);
         let (seal_tx, jobs) = mpsc::channel();
@@ -108,6 +118,7 @@ impl Writer {
             file: recovered.file,
             header: recovered.header,
             next_seq: recovered.committed_seq + 1,
+            replica,
             config,
             metrics,
             budgets,
@@ -170,6 +181,12 @@ impl Writer {
                     for m in std::iter::once(first).chain(rx.try_iter()) {
                         match m {
                             Message::Batch(r) => group.push(*r),
+                            // The Batches queued before it are decided under the old role, every
+                            // later one under the new.
+                            Message::Replica { replica, reply } => {
+                                self.commit_group(std::mem::take(&mut group));
+                                let _ = reply.send(self.change_role(replica));
+                            }
                             other => requests.push(other),
                         }
                     }
@@ -220,7 +237,9 @@ impl Writer {
             }
         }
         let waits = match &request {
-            Message::Batch(_) | Message::Ship { .. } => unreachable!("Batches are grouped"),
+            Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
+                unreachable!("served by `serve`")
+            }
             Message::Reserve { .. } => self.sealing && !self.active_empty(),
             Message::Settle { .. } => self.sealing,
         };
@@ -239,7 +258,9 @@ impl Writer {
             Message::Settle { reply } => {
                 let _ = reply.send(Ok(()));
             }
-            Message::Batch(_) | Message::Ship { .. } => unreachable!("Batches are grouped"),
+            Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
+                unreachable!("served by `serve`")
+            }
         }
     }
 
@@ -282,8 +303,19 @@ impl Writer {
     fn commit_group(&mut self, group: Vec<Request>) {
         let (mut batches, permits): (Vec<_>, Vec<_>) =
             group.into_iter().map(|r| (r.prepared, r._permits)).unzip();
+        // Whatever the entry checks saw, a Batch this writer's role or Primary term refuses is
+        // never written (CL5, CL7).
+        let mut refused = Vec::new();
+        batches.retain(|p| {
+            let admitted = self.admit(p);
+            if let Err(e) = &admitted {
+                refused.push((p.op_id.clone(), e.clone()));
+            }
+            admitted.is_ok()
+        });
         let outcome = match &self.failure {
             Some(e) => Err(Arc::clone(e)),
+            None if batches.is_empty() => Ok(Vec::new()),
             None => self.write_group(&mut batches).map_err(|e| {
                 self.fail(e);
                 Arc::clone(self.failure.as_ref().unwrap())
@@ -294,6 +326,9 @@ impl Writer {
         drop(permits);
         let op_ids: Vec<_> = batches.into_iter().map(|p| p.op_id).collect();
         self.budgets.iter().for_each(Budget::report);
+        for (op_id, e) in refused {
+            self.shared.ops.resolve(&op_id, &Err(e));
+        }
         match outcome {
             Ok(acks) => {
                 for (op_id, ack) in op_ids.iter().zip(acks) {
@@ -308,6 +343,51 @@ impl Writer {
                 }
             }
         }
+    }
+
+    /// Whether this writer commits `p`: only as the Primary Replica, and not under a Primary
+    /// term below its own (CL5, CL7). A Primary term marker's Batch makes it that Primary Replica
+    /// first, so the marker is the first Batch of its term.
+    fn admit(&mut self, p: &Prepared) -> Result<(), AppendError> {
+        if let Some(replica) = p.promotes {
+            self.take_role(replica)?;
+        }
+        let current = self.replica.primary_term;
+        match p.primary_term {
+            _ if self.replica.role != ReplicaRole::PrimaryReplica => {
+                Err(AppendError::NotPrimaryReplica)
+            }
+            Some(primary_term) if primary_term < current => Err(AppendError::StalePrimaryTerm {
+                primary_term,
+                current,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes `replica` as the role and Primary term Batches are decided under; the Primary term
+    /// only grows (CL1).
+    fn take_role(&mut self, replica: ReplicaState) -> Result<(), AppendError> {
+        let current = self.replica.primary_term;
+        if replica.primary_term < current {
+            let primary_term = replica.primary_term;
+            return Err(AppendError::StalePrimaryTerm {
+                primary_term,
+                current,
+            });
+        }
+        self.replica = replica;
+        Ok(())
+    }
+
+    /// A change of role, every Batch queued before it decided: replies with the last committed
+    /// Seq, past which a Secondary Replica's writer commits no Batch of its own (CL7).
+    fn change_role(&mut self, replica: ReplicaState) -> Result<u64, AppendError> {
+        if let Some(e) = &self.failure {
+            return Err(AppendError::Failed(Arc::clone(e)));
+        }
+        self.take_role(replica)?;
+        Ok(self.next_seq - 1)
     }
 
     /// Appends shipped Batches as one group, unless the first is not the next Seq: nothing is
@@ -683,7 +763,9 @@ fn reply_err(request: Message, error: LogError) {
         Message::Settle { reply } => {
             let _ = reply.send(Err(error));
         }
-        Message::Batch(_) | Message::Ship { .. } => unreachable!("Batches are grouped"),
+        Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
+            unreachable!("served by `serve`")
+        }
     }
 }
 
