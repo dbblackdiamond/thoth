@@ -25,11 +25,12 @@ use openraft::raft::{
 };
 use openraft::storage::{EntryResponder, IOFlushed, LogState, RaftStateMachine, Snapshot};
 use openraft::type_config::alias::{
-    EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+    EntryOf, LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
 use openraft::{
-    ChangeMembers, EntryPayload, Instant, OptionalSend, Precondition, RaftLogReader, RaftMetrics,
-    RaftNetworkFactory, RaftNetworkV2, RaftSnapshotBuilder, StoredMembership,
+    ChangeMembers, EntryPayload, Instant, LogIdOptionExt, OptionalSend, Precondition,
+    RaftLogReader, RaftMetrics, RaftNetworkFactory, RaftNetworkV2, RaftSnapshotBuilder,
+    StoredMembership,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -243,6 +244,52 @@ pub struct Applied {
 }
 
 impl Applied {
+    /// Applies `entry`, the next of the log.
+    fn apply(&mut self, entry: Entry) -> Outcome {
+        self.last = Some(entry.log_id);
+        let catalog = Arc::make_mut(&mut self.catalog);
+        match entry.payload {
+            EntryPayload::Blank => Ok(catalog.version),
+            EntryPayload::Normal(change) => catalog.apply(change),
+            // Raft's own entry: the Nodes follow it. One that changes them is a Catalog change,
+            // so that a version is one Catalog on every Node; the first records the Node that
+            // started the cluster, and does not count, and places the Collections of a Server of
+            // before, which that Node holds. A Node votes in any config of a joint membership, so
+            // a promotion's joint entry is its one version, and the entry that ends the joint
+            // membership changes nothing.
+            EntryPayload::Membership(m) => {
+                let voters: BTreeSet<NodeId> = m.voter_ids().collect();
+                let next = catalog.version + u64::from(!catalog.nodes.is_empty());
+                let record = |(id, addr): (&NodeId, &NodeAddr)| {
+                    let (addr, voter) = (addr.clone(), voters.contains(id));
+                    let (state, uuid) = (NodeState::Active, Uuid::from_u128(*id));
+                    let joined = catalog.nodes.get(&uuid).map_or(next, |n| n.joined);
+                    (
+                        uuid,
+                        NodeRecord {
+                            addr,
+                            state,
+                            voter,
+                            joined,
+                        },
+                    )
+                };
+                let nodes: BTreeMap<Uuid, NodeRecord> = m.nodes().map(record).collect();
+                let first = catalog.nodes.is_empty();
+                if !first && catalog.nodes != nodes {
+                    catalog.version += 1;
+                }
+                catalog.nodes = nodes;
+                if first {
+                    catalog.place_unplaced();
+                }
+                let version = catalog.version;
+                self.membership = StoredMembership::new(Some(entry.log_id), m);
+                Ok(version)
+            }
+        }
+    }
+
     fn snapshot(self) -> SnapshotOf<Types, Applied> {
         let meta = SnapshotMetaOf::<Types> {
             last_log_id: self.last,
@@ -324,51 +371,7 @@ impl RaftStateMachine<Types> for StateMachine {
         S: futures_util::Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
     {
         while let Some((entry, responder)) = entries.try_next().await? {
-            let outcome = {
-                let mut applied = lock(&self.applied);
-                applied.last = Some(entry.log_id);
-                let catalog = Arc::make_mut(&mut applied.catalog);
-                match entry.payload {
-                    EntryPayload::Blank => Ok(catalog.version),
-                    EntryPayload::Normal(change) => catalog.apply(change),
-                    // Raft's own entry: the Nodes follow it. One that changes them is a Catalog
-                    // change, so that a version is one Catalog on every Node; the first records
-                    // the Node that started the cluster, and does not count, and places the
-                    // Collections of a Server of before, which that Node holds. A Node votes in
-                    // any config of a joint membership, so a promotion's joint entry is its one
-                    // version, and the entry that ends the joint membership changes nothing.
-                    EntryPayload::Membership(m) => {
-                        let voters: BTreeSet<NodeId> = m.voter_ids().collect();
-                        let next = catalog.version + u64::from(!catalog.nodes.is_empty());
-                        let record = |(id, addr): (&NodeId, &NodeAddr)| {
-                            let (addr, voter) = (addr.clone(), voters.contains(id));
-                            let (state, uuid) = (NodeState::Active, Uuid::from_u128(*id));
-                            let joined = catalog.nodes.get(&uuid).map_or(next, |n| n.joined);
-                            (
-                                uuid,
-                                NodeRecord {
-                                    addr,
-                                    state,
-                                    voter,
-                                    joined,
-                                },
-                            )
-                        };
-                        let nodes: BTreeMap<Uuid, NodeRecord> = m.nodes().map(record).collect();
-                        let first = catalog.nodes.is_empty();
-                        if !first && catalog.nodes != nodes {
-                            catalog.version += 1;
-                        }
-                        catalog.nodes = nodes;
-                        if first {
-                            catalog.place_unplaced();
-                        }
-                        let version = catalog.version;
-                        applied.membership = StoredMembership::new(Some(entry.log_id), m);
-                        Ok(version)
-                    }
-                }
-            };
+            let outcome = lock(&self.applied).apply(entry);
             if let Some(responder) = responder {
                 responder.send(outcome);
             }
@@ -395,6 +398,71 @@ impl RaftStateMachine<Types> for StateMachine {
     async fn get_current_snapshot(&mut self) -> io::Result<Option<SnapshotOf<Types, Applied>>> {
         Ok(lock(&self.snapshots.newest).clone().map(Applied::snapshot))
     }
+}
+
+/// How many low bits of a term and of a log index belong to one recovery of the cluster
+/// (clustering design section 13): its terms and log indexes are below `1 << 40` until its first
+/// recovery, and from `k << 40` on after its `k`th. A recovery's first term and index are above
+/// any the cluster used before, so the other Nodes follow the recovered Node by openraft's own
+/// rules, and every Node refuses what is sent under an earlier recovery's term
+/// ([`of_this_recovery`]).
+const RECOVERY_SHIFT: u32 = 40;
+
+/// The count of recoveries the cluster had when it used `term`.
+fn recoveries(term: u64) -> u64 {
+    term >> RECOVERY_SHIFT
+}
+
+/// What a Node holds in its data directory `dir` while its Raft group is stopped: its snapshot
+/// with every entry of its log applied past it, committed or not, as the group applies them once
+/// it leads; and the highest term it used.
+pub(crate) fn held(fs: &dyn Fs, dir: &Path) -> io::Result<(Applied, u64)> {
+    let log: Log = load(fs, dir, LOG)?.unwrap_or_default();
+    let mut applied: Applied = load(fs, dir, SNAPSHOT)?.unwrap_or_default();
+    let from = applied.last.next_index();
+    for entry in log.entries.range(from..).map(|(_, e)| e.clone()) {
+        // A refused change is applied as the group applies it: as nothing.
+        let _ = applied.apply(entry);
+    }
+    let voted = log.vote.map(|v| v.leader_id.term);
+    let term = voted.max(applied.last.map(|l| l.leader_id.term));
+    Ok((applied, term.unwrap_or_default()))
+}
+
+/// The state a recovery makes of `held`, which used terms up to `term` ([`held`]): this Node,
+/// `id`, the only voter, the Nodes of `lost` out of the membership and every other Node in it
+/// as a non-voter. The membership entry that records it is applied under the next recovery's
+/// first term and log index, as written by `id` leading then.
+pub(crate) fn recovery(held: &Applied, term: u64, id: NodeId, lost: &BTreeSet<NodeId>) -> Applied {
+    let start = (recoveries(term) + 1) << RECOVERY_SHIFT;
+    let nodes: BTreeMap<NodeId, NodeAddr> = (held.membership.membership().nodes())
+        .filter(|(n, _)| !lost.contains(n))
+        .map(|(n, addr)| (*n, addr.clone()))
+        .collect();
+    let membership = MembershipOf::<Types>::new(vec![BTreeSet::from([id])], nodes);
+    let membership = membership.expect("the recovered Node is a member");
+    let leader = Vote::new_committed(start, id).leader_id;
+    let entry = Entry {
+        log_id: LogId::new(leader, start),
+        payload: EntryPayload::Membership(membership),
+    };
+    let mut recovered = held.clone();
+    let _ = recovered.apply(entry);
+    recovered
+}
+
+/// Writes `recovered` ([`recovery`]) as the state of the stopped Raft group of `dir`: first the
+/// committed vote of the Leader that recorded it, then the snapshot. A cut before the vote is
+/// durable changes nothing; one before the snapshot is durable leaves the group of before under
+/// a vote of the next recovery, whose sender no Node of before follows; after it, the group
+/// starts on the snapshot and openraft purges the log beneath it, every entry of which is below
+/// its index.
+pub(crate) fn write_recovery(fs: &dyn Fs, dir: &Path, recovered: &Applied) -> io::Result<()> {
+    let leader = recovered.last.expect("a recovery's log id").leader_id;
+    let mut log: Log = load(fs, dir, LOG)?.unwrap_or_default();
+    log.vote = Some(Vote::new_committed(leader.term, leader.node_id));
+    save(fs, dir, (LOG, "catalog"), &log).map_err(io)?;
+    save(fs, dir, (SNAPSHOT, "snapshot"), recovered).map_err(io)
 }
 
 /// A Raft message, as the transport carries it: CBOR, as every message between Nodes.
@@ -842,6 +910,32 @@ pub async fn ask_down(raft: &Raft, transport: &dyn Transport) -> Option<BTreeSet
     to_leader(raft, transport, &Message::Down, wait).await.ok()
 }
 
+/// Refuses a Raft message to a Node whose term is `mine` that was sent under an earlier
+/// recovery's term: by a Node lost for good, or one that has not followed the recovered Node yet,
+/// which must not draw this one back to the Catalog of before. Refuses too one that carries a log
+/// id of an earlier recovery than its term's, by its index: its sender took a later recovery's
+/// vote without its snapshot, and must neither lead nor be elected on the log of before.
+fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
+    let (vote, ids) = match message {
+        Message::Append(rpc) => {
+            let first = rpc.entries.first().map(|e| e.log_id);
+            (&rpc.vote, [rpc.prev_log_id, first])
+        }
+        Message::Vote(rpc) | Message::PreVote(rpc) => (&rpc.vote, [rpc.last_log_id, None]),
+        Message::Snapshot(message) => (&message.0, [message.1.last_log_id, None]),
+        // Not Raft's: answered as the Node's own state stands.
+        Message::Join(_) | Message::Change(_) | Message::Unseat(_) | Message::Down => return Ok(()),
+    };
+    let sent = recoveries(vote.leader_id.term);
+    if sent < recoveries(mine) {
+        return Err("sent under a term of before the cluster's last recovery");
+    }
+    if ids.iter().flatten().any(|id| recoveries(id.index()) < sent) {
+        return Err("a log of before the cluster's last recovery, under a term of after it");
+    }
+    Ok(())
+}
+
 async fn serve(raft: &Raft, transport: &dyn Transport, request: &[u8]) -> Vec<u8> {
     fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
         cbor(&answer.map_err(|e| e.to_string()))
@@ -850,6 +944,9 @@ async fn serve(raft: &Raft, transport: &dyn Transport, request: &[u8]) -> Vec<u8
         Ok(message) => message,
         Err(e) => return answer::<()>(Err(e)),
     };
+    if let Err(why) = of_this_recovery(&message, raft.metrics().borrow_watched().current_term) {
+        return answer::<()>(Err(why));
+    }
     match message {
         Message::Append(rpc) => answer(
             (raft.append_entries(rpc).await)
@@ -909,5 +1006,41 @@ mod tests {
         assert_eq!(successor(&seen, Some(3)), Ok(3));
         seen.retain(|id, _| *id <= 2);
         assert!(successor(&seen, None).is_err());
+    }
+
+    fn log_id(term: u64, index: u64) -> LogId {
+        LogId::new(Vote::new_committed(term, 1).leader_id, index)
+    }
+
+    fn append(term: u64, prev: Option<LogId>) -> Message {
+        Message::Append(AppendEntriesRequest {
+            vote: Vote::new_committed(term, 1),
+            prev_log_id: prev,
+            entries: Vec::new(),
+            leader_commit: None,
+        })
+    }
+
+    fn vote(term: u64, last: Option<LogId>) -> Message {
+        Message::Vote(VoteRequest::new(Vote::new(term, 1), last))
+    }
+
+    #[test]
+    fn a_node_refuses_what_is_sent_under_an_earlier_recovery_or_on_a_log_of_before_it() {
+        let first = 1 << RECOVERY_SHIFT;
+        let (recovered, before) = (Some(log_id(first, first)), Some(log_id(9, 30)));
+        // Before any recovery, and within one.
+        assert!(of_this_recovery(&append(9, before), 9).is_ok());
+        assert!(of_this_recovery(&append(first + 2, recovered), first + 2).is_ok());
+        assert!(of_this_recovery(&vote(first + 3, recovered), first + 1).is_ok());
+        // From the recovered Node to a Node of before, which follows it.
+        assert!(of_this_recovery(&append(first + 1, recovered), 9).is_ok());
+        // From a Node of before to a recovered one.
+        assert!(of_this_recovery(&append(9, before), first + 1).is_err());
+        assert!(of_this_recovery(&vote(10, before), first + 1).is_err());
+        // A later recovery's term on a log of before, to any Node.
+        assert!(of_this_recovery(&vote(first + 2, before), 9).is_err());
+        let blank = Some(log_id(first + 2, 31));
+        assert!(of_this_recovery(&append(first + 2, blank), 9).is_err());
     }
 }

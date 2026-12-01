@@ -12,8 +12,12 @@
 //! snapshot (`raft-snapshot`), and while a join is under way its mark (`join`), each written
 //! whole through the engine's [`Fs`]: to a `.tmp`, synced, renamed into place, directory
 //! synced. A data directory of before, whose catalog was `catalog-{version:06}` files, is
-//! converted at its first start ([`convert`]).
+//! converted at its first start ([`convert`]). When no majority of voters can return, a
+//! recovery makes one surviving Node the only voter (`recover.rs`).
 mod join;
+mod recover;
+
+pub use recover::Recovery;
 
 use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};
 use crate::transport::{self, Faults, InMemoryNetwork};
@@ -562,6 +566,9 @@ pub enum CatalogError {
     /// call or start.
     #[error("the cluster did not answer: {0}")]
     Unavailable(String),
+    /// The recovery call is refused; nothing changed.
+    #[error("the recovery is refused: {0}")]
+    RecoveryRefused(String),
 }
 
 fn raft_error(e: impl Display) -> CatalogError {
@@ -822,7 +829,8 @@ impl CatalogStore {
     }
 
     /// Initializes a Node that has no Raft state as a cluster of one, then waits until its
-    /// Catalog holds what its log does.
+    /// Catalog holds what its log does, at most [`WAIT`]: without a Leader, it holds what it
+    /// applied.
     fn recover(&self) -> Result<(), CatalogError> {
         let raft = self.raft();
         let snapshot = (self.local.fs.list(&self.local.dir)?.iter()).any(|n| n == raft::SNAPSHOT);
@@ -831,10 +839,19 @@ impl CatalogStore {
                 let members = BTreeMap::from([(self.local.id.as_u128(), self.local.addr.clone())]);
                 raft.initialize(members).await.map_err(raft_error)?;
             }
-            // Bounded: a Node whose cluster has no Leader it can reach fails its start rather
-            // than hang it.
-            let recovered = raft.wait_for_recovery(Some(WAIT)).await;
-            let m = recovered.map_err(raft_error)?;
+            // Bounded: a Node whose cluster has no Leader it can reach starts on the Catalog it
+            // applied rather than hang, so that it serves, and can be recovered (`recover.rs`).
+            let m = match raft.wait_for_recovery(Some(WAIT)).await {
+                Err(openraft::metrics::WaitError::Timeout(..)) => {
+                    let version = self.snapshot().version;
+                    tracing::warn!(
+                        version,
+                        "no Leader: the Node starts on the Catalog it applied"
+                    );
+                    return Ok(());
+                }
+                recovered => recovered.map_err(raft_error)?,
+            };
             // openraft sends a Node that joins the log from its first entry while the log
             // holds it, without the snapshot beneath: that of a converted directory, whose
             // Collections only the snapshot holds. So a snapshot is never left beneath an

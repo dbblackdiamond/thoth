@@ -39,6 +39,7 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/cluster/placement", get(placement))
         .route("/cluster/join", post(join))
         .route("/cluster/nodes/{id}/unseat", post(unseat))
+        .route("/cluster/recover", post(recover))
         .with_state(started)
 }
 
@@ -196,6 +197,53 @@ async fn unseat(
     };
     match unseated.await {
         Ok(()) => listed(coordinator).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The body of `POST /cluster/recover`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoverIn {
+    /// The Nodes lost for good, by id: they leave the cluster.
+    lost: BTreeSet<Uuid>,
+    /// Makes the recovery; without it, the answer only says what it would make.
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// What every answer of `POST /cluster/recover` says the call costs.
+const PRICE: &str = "A Catalog change that the lost Nodes held and this Node does not is gone \
+    for good: the cluster goes on from the version this Node holds. The lost Nodes leave the \
+    cluster, whose Nodes refuse them from then on: one returns only on an empty data directory, \
+    as a new Node. Every other Node follows this one, dropping a change it holds that this one \
+    does not.";
+
+/// `POST /cluster/recover`, with a management key: this Node becomes the only voter of its
+/// cluster, which has no Leader, and the Nodes `lost` leave it; without `confirm`, nothing
+/// changes. Answers the Catalog version this Node holds, `held`, what the call costs, and the
+/// Node listing of the Catalog it makes.
+async fn recover(
+    State(started): State<Started>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let recovered = async {
+        management(coordinator, &headers)?;
+        let RecoverIn { lost, confirm } = crate::http::parse(body)?;
+        coordinator.recover(lost, confirm).await
+    };
+    match recovered.await {
+        Ok(recovery) => {
+            let mut answer = listing(&recovery.catalog, None);
+            answer["held"] = json!(recovery.held);
+            answer["recovered"] = json!(recovery.made);
+            answer["price"] = json!(PRICE);
+            Json(answer).into_response()
+        }
         Err(e) => e.into_response(),
     }
 }
