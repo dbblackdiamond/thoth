@@ -1,8 +1,8 @@
 //! Alter Collection: fields declared, declared anew or dropped. The change is committed by its
-//! catalog write; the reconcile then applies it to each hosted Shard's Schema and swaps the
-//! Collection's host for one whose codec knows the new fields.
+//! write to the Catalog's log; the reconcile then applies it to each hosted Shard's Schema and
+//! swaps the Collection's host for one whose codec knows the new fields.
 use super::{lock, ApiError, CollectionDecl, CollectionInfo, Coordinator, NotOpen};
-use crate::catalog::{Catalog, Collection, CollectionState, FieldDecl};
+use crate::catalog::{Change, Collection, CollectionState, FieldDecl};
 use crate::codec::Codec;
 use crate::host::{align, CollectionHost};
 use serde::Deserialize;
@@ -96,17 +96,13 @@ impl Coordinator {
         if altered == *current {
             return Ok(altered);
         }
-        let mut next = Catalog::clone(&catalog);
-        next.version += 1;
-        altered.version = next.version;
-        for c in next.collections.iter_mut().filter(|c| c.id == altered.id) {
-            *c = altered.clone();
-        }
-        // The change is committed by this write; the reconcile after it is finished at the
-        // next start if the process stops first.
-        self.catalog
-            .commit(next)
-            .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))?;
+        // The change is committed by its write to the Catalog's log; the reconcile after it is
+        // finished at the next start if the process stops first.
+        altered.version = self.commit(Change::Alter {
+            id: altered.id,
+            fields: altered.fields.clone(),
+            dropped_fields: altered.dropped_fields.clone(),
+        })?;
         self.reconcile(&altered);
         self.serving(tenant)?;
         tracing::info!(collection = %altered.name, collection_id = %altered.id, version = altered.version, "Collection altered");

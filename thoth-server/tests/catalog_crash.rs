@@ -1,6 +1,7 @@
 //! Power cuts while the catalog changes. The store keeps the old or the new version at every
-//! filesystem operation of a commit, and a Server restarted after a cut at each step of a
-//! create reaches the committed state through its reconcile.
+//! filesystem operation of a commit, of its open and of the conversion of a data directory of
+//! before, and a Server restarted after a cut at each step of a create reaches the committed
+//! state through its reconcile.
 mod common;
 use common::*;
 use std::collections::BTreeMap;
@@ -8,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use thoth_engine::fs::{FaultFs, Fs, OpKind};
 use thoth_server::catalog::{
-    shard_ranges, Catalog, CatalogStore, Collection, CollectionState, FieldDecl,
+    shard_ranges, Catalog, CatalogStore, Change, Collection, CollectionState, FieldDecl,
 };
 use thoth_server::coordinator::{CollectionDecl, CollectionInfo, Coordinator};
 use uuid::Uuid;
@@ -26,18 +27,19 @@ fn collection(i: usize) -> Collection {
     }
 }
 
-/// Commits versions until the catalog holds three Collections; returns how many it held when
+fn open(fs: Arc<dyn Fs>, dir: &Path) -> Option<CatalogStore> {
+    CatalogStore::open(fs, dir, Default::default()).ok()
+}
+
+/// Commits creates until the catalog holds three Collections; returns how many it held when
 /// the last acknowledged commit returned.
 fn commits(fs: Arc<dyn Fs>, dir: &Path) -> usize {
-    let Ok(store) = CatalogStore::open(fs, dir) else {
+    let Some(store) = open(fs, dir) else {
         return 0;
     };
     let mut held = store.snapshot().collections.len();
     while held < 3 {
-        let mut next = Catalog::clone(&store.snapshot());
-        next.version += 1;
-        next.collections.push(collection(held));
-        if store.commit(next).is_err() {
+        if store.commit(Change::Create(collection(held))).is_err() {
             break;
         }
         held += 1;
@@ -46,8 +48,7 @@ fn commits(fs: Arc<dyn Fs>, dir: &Path) -> usize {
 }
 
 fn check_store(fs: Arc<dyn Fs>, dir: &Path, acknowledged: usize, what: &str) {
-    let store =
-        CatalogStore::open(Arc::clone(&fs), dir).unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+    let store = open(Arc::clone(&fs), dir).unwrap_or_else(|| panic!("{what}: reopen"));
     let catalog = store.snapshot();
     let held = catalog.collections.len();
     // Old or new: every acknowledged commit, and at most the one in flight after it.
@@ -82,12 +83,21 @@ fn a_crash_at_every_step_of_every_commit_keeps_the_old_or_the_new_version() {
             .collect();
         (points, counts)
     };
+    // The Node's id, then the Raft log: its first writes at the open, then one per commit.
     let names: Vec<&str> = points.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
         names,
-        ["catalog.synced", "catalog.renamed", "catalog.dir_synced"]
+        [
+            "node.synced",
+            "node.renamed",
+            "node.dir_synced",
+            "catalog.synced",
+            "catalog.renamed",
+            "catalog.dir_synced"
+        ]
     );
-    assert!(points.iter().all(|(_, n)| *n == 3), "{points:?}");
+    let hits: Vec<u64> = points.iter().map(|(_, n)| *n).collect();
+    assert!(hits[..3] == [1; 3] && hits[3..].iter().all(|n| *n == hits[3]) && hits[3] > 3);
     for seed in 0..3u64 {
         let fault_fs = || Arc::new(FaultFs::with_partial_dir_entries(unsynced_fs(), seed));
         for (point, n) in &points {
@@ -118,22 +128,30 @@ fn decl() -> CollectionDecl {
     serde_json::from_value(articles(2)).unwrap()
 }
 
-/// Starts a Server's coordinator and creates the Collection; `None` if the power went first.
-fn create(fs: Arc<dyn Fs>, dir: &Path) -> Option<CollectionInfo> {
-    let coordinator = Arc::new(Coordinator::open(fs, &config(dir)).ok()?);
+/// Starts a Server's coordinator and creates the Collection, the power cut at the `nth` hit of
+/// the crash point `cut` after the start; `None` if the power went.
+fn create(fs: Arc<FaultFs>, dir: &Path, cut: Option<(&str, u64)>) -> Option<CollectionInfo> {
+    let coordinator = Arc::new(Coordinator::open(fs.clone(), &config(dir)).unwrap());
+    if let Some((point, nth)) = cut {
+        fs.arm_crash_point_at(point, fs.crash_point_hits(point) + nth);
+    }
     runtime()
         .block_on(coordinator.create_collection("default", decl()))
         .ok()
 }
 
-/// A create cut at the crash point `point`, hit `nth`, then a restart on what the cut left:
-/// the reconcile at start reaches the committed state, with or without the Collection.
+/// A create cut at the crash point `point`, hit `nth` after the start, then a restart on what
+/// the cut left: the reconcile at start reaches the committed state, with or without the
+/// Collection.
 fn cut_then_restart(point: &str, nth: u64, committed: bool) {
     let what = format!("{point} #{nth}");
     let dir = tempfile::tempdir().unwrap();
     let fault = Arc::new(FaultFs::new(unsynced_fs()));
-    fault.arm_crash_point_at(point, nth);
-    assert_eq!(create(fault.clone(), dir.path()), None, "{what}");
+    assert_eq!(
+        create(fault.clone(), dir.path(), Some((point, nth))),
+        None,
+        "{what}"
+    );
     assert!(fault.crashed(), "{what}");
     let fs = fault.recover();
 
@@ -152,7 +170,8 @@ fn cut_then_restart(point: &str, nth: u64, committed: bool) {
     }
     drop(coordinator);
     // The same create again returns the committed Collection, or creates it.
-    let again = create(fs, dir.path()).unwrap_or_else(|| panic!("{what}: create again"));
+    let fs = Arc::new(FaultFs::new(fs));
+    let again = create(fs, dir.path(), None).unwrap_or_else(|| panic!("{what}: create again"));
     assert!(held.is_empty() || held[0] == again, "{what}");
 }
 
@@ -162,8 +181,18 @@ fn a_create_cut_at_each_write_point_is_finished_by_the_reconcile_at_the_next_sta
     // dictionary write and its two Shards' first files.
     let dir = tempfile::tempdir().unwrap();
     let fault = Arc::new(FaultFs::new(unsynced_fs()));
-    assert!(create(fault.clone(), dir.path()).is_some());
-    let seen = fault.crash_points_seen();
+    let coordinator = Arc::new(Coordinator::open(fault.clone(), &config(dir.path())).unwrap());
+    let started = fault.crash_points_seen();
+    let before = fault.crash_point_hits("catalog.dir_synced");
+    let created = coordinator.create_collection("default", decl());
+    runtime().block_on(created).unwrap();
+    drop(coordinator);
+    assert_eq!(
+        fault.crash_point_hits("catalog.dir_synced"),
+        before + 1,
+        "one catalog write"
+    );
+    let seen = fault.crash_points_seen()[started.len()..].to_vec();
     let cuts = [
         ("catalog.synced", 1, false),
         ("catalog.renamed", 1, false),
@@ -175,12 +204,8 @@ fn a_create_cut_at_each_write_point_is_finished_by_the_reconcile_at_the_next_sta
         ("active.renamed", 1, true),
         ("active.renamed", 2, true),
     ];
-    let first: Vec<&str> = cuts[..6].iter().map(|c| c.0).collect();
-    assert_eq!(
-        seen[..6],
-        first,
-        "the catalog is written before anything else"
-    );
+    let first: Vec<&str> = cuts[3..6].iter().map(|c| c.0).collect();
+    assert_eq!(seen[..3], first, "the field dictionary is written first");
     assert_eq!(fault.crash_point_hits("active.renamed"), 2, "one per Shard");
     // Creating a Shard syncs its fjall keyspaces for real, about two seconds each: in parallel.
     std::thread::scope(|s| {
@@ -188,4 +213,72 @@ fn a_create_cut_at_each_write_point_is_finished_by_the_reconcile_at_the_next_sta
             s.spawn(move || cut_then_restart(point, nth, committed));
         }
     });
+}
+
+/// `catalog` as a Server of before wrote it, as `catalog-{version:06}` in `dir`: its CRC-32C on
+/// a line, then its JSON.
+fn write_file_of_before(dir: &Path, catalog: &Catalog) {
+    let mut json = serde_json::to_value(catalog).unwrap();
+    json.as_object_mut().unwrap().remove("nodes");
+    let json = serde_json::to_vec(&json).unwrap();
+    let mut bytes = format!("{:08x}\n", crc32c::crc32c(&json)).into_bytes();
+    bytes.extend_from_slice(&json);
+    let name = format!("catalog-{:06}", catalog.version);
+    std::fs::write(dir.join(name), bytes).unwrap();
+}
+
+/// The catalog files of a data directory of before: versions 1 and 2, the second holding two
+/// Collections.
+fn directory_of_before(dir: &Path) -> Catalog {
+    let mut catalog = Catalog::default();
+    for i in 0..2 {
+        catalog.version += 1;
+        catalog.collections.push(collection(i));
+        write_file_of_before(dir, &catalog);
+    }
+    catalog
+}
+
+#[test]
+fn a_cut_at_every_step_of_a_conversion_reopens_unconverted_or_converted() {
+    let counts: Vec<(OpKind, u64)> = {
+        let dir = tempfile::tempdir().unwrap();
+        directory_of_before(dir.path());
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        drop(open(fault.clone(), dir.path()).unwrap());
+        (OpKind::ALL.iter())
+            .map(|&k| (k, fault.op_count(k)))
+            .collect()
+    };
+    for seed in 0..3u64 {
+        for (op, n) in &counts {
+            for nth in 1..=*n {
+                let what = format!("{op:?} #{nth} seed {seed}");
+                let dir = tempfile::tempdir().unwrap();
+                let before = directory_of_before(dir.path());
+                let fault = Arc::new(FaultFs::with_partial_dir_entries(unsynced_fs(), seed));
+                fault.crash_at(*op, nth);
+                drop(open(fault.clone(), dir.path()));
+                let fs = fault.recover();
+                // Converted at the cut, or now: from the newest file, once.
+                let store =
+                    open(Arc::clone(&fs), dir.path()).unwrap_or_else(|| panic!("{what}: reopen"));
+                let catalog = store.snapshot();
+                assert_eq!(
+                    (catalog.version, &catalog.collections),
+                    (2, &before.collections),
+                    "{what}"
+                );
+                assert_eq!(catalog.nodes.len(), 1, "{what}");
+                let names = fs.list(dir.path()).unwrap();
+                let left = names.iter().filter(|n| n.starts_with("catalog-"));
+                assert_eq!(left.count(), 0, "{what}: {names:?}");
+                let created = store.commit(Change::Create(collection(2)));
+                assert_eq!(created.unwrap(), 3, "{what}");
+                drop(store);
+                let store = open(fs, dir.path()).unwrap();
+                assert_eq!(store.snapshot().version, 3, "{what}");
+            }
+        }
+    }
 }

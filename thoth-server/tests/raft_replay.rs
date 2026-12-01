@@ -1,7 +1,8 @@
 //! The Catalog's Raft group in one process (ADR-0016, thoth-ng-yyyx.2): three Nodes over
 //! `FaultFs`, the in-memory transport and tokio's paused clock, with power cuts, partitions,
 //! lost and delayed messages all drawn from one seed. A run is a function of its seed: the same
-//! seed gives the same applied entries and the same Leaders, at the same virtual instants.
+//! seed gives the same applied entries and the same Leaders, at the same virtual instants. Each
+//! write creates a Collection, so the entries applied are the Collections in the Catalog.
 mod common;
 
 use openraft::async_runtime::WatchReceiver;
@@ -15,11 +16,13 @@ use std::time::Duration;
 use tempfile::TempDir;
 use thoth_engine::fs::{FaultFs, Fs, OpKind};
 use thoth_engine::vector::kmeans::Rng;
+use thoth_server::catalog::{shard_ranges, Change, Collection, CollectionState, NodeAddr};
 use thoth_server::raft::{
     handler, Applied, LogStore, Network, NodeId, Raft, Runtime, StateMachine, Types,
 };
 use thoth_server::transport::{Faults, InMemoryNetwork};
 use tokio::time::Instant;
+use uuid::Uuid;
 
 const NODES: [NodeId; 3] = [1, 2, 3];
 /// The driver acts once a step of virtual time; Raft's timers and messages run in between.
@@ -53,6 +56,26 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap()
 }
 
+/// The write of `value`: a Collection of that id and name.
+fn create(value: u64) -> Change {
+    Change::Create(Collection {
+        tenant_id: 1,
+        name: format!("c{value}"),
+        id: Uuid::from_u128(value.into()),
+        state: CollectionState::Active,
+        shards: shard_ranges(1),
+        fields: Default::default(),
+        dropped_fields: Default::default(),
+        version: 0,
+    })
+}
+
+/// The values written that a Node applied, in the order it applied them.
+fn entries(applied: &Applied) -> Vec<u64> {
+    let ids = applied.catalog.collections.iter().map(|c| c.id.as_u128());
+    ids.map(|id| id as u64).collect()
+}
+
 /// A Node: its disk, and while it is up, its Raft over a `FaultFs` on that disk.
 struct Node {
     id: NodeId,
@@ -72,7 +95,7 @@ struct Up {
 impl Node {
     async fn start(&mut self, network: &Arc<InMemoryNetwork>, seed: u64) {
         self.starts += 1;
-        let seed = seed ^ (self.id << 48) ^ (self.starts << 32);
+        let seed = seed ^ ((self.id as u64) << 48) ^ (self.starts << 32);
         let fault = Arc::new(FaultFs::with_partial_dir_entries(
             Arc::clone(&self.disk),
             seed,
@@ -149,7 +172,7 @@ async fn simulate(seed: u64) -> Run {
     for node in &mut nodes {
         node.start(&network, seed).await;
     }
-    let members = BTreeSet::from(NODES);
+    let members = BTreeMap::from(NODES.map(|id| (id, NodeAddr::default())));
     nodes[0]
         .up
         .as_ref()
@@ -209,15 +232,16 @@ async fn simulate(seed: u64) -> Run {
                     leaders.push((term, node.id));
                 }
             }
-            let n = applied.entries.len().min(longest.len());
+            let applied = entries(&applied);
+            let n = applied.len().min(longest.len());
             assert_eq!(
-                applied.entries[..n],
+                applied[..n],
                 longest[..n],
                 "seed {seed}: n{} applied another entry at the same place",
                 node.id
             );
-            if applied.entries.len() > longest.len() {
-                longest = applied.entries;
+            if applied.len() > longest.len() {
+                longest = applied;
             }
         }
 
@@ -261,7 +285,7 @@ async fn simulate(seed: u64) -> Run {
                     next_value += 1;
                     let (history, acked) = (Arc::clone(&history), Arc::clone(&acked));
                     Types::spawn(async move {
-                        if raft.client_write(value).await.is_ok() {
+                        if raft.client_write(create(value)).await.is_ok() {
                             let at = start.elapsed();
                             lock(&history).push(format!("{at:?} n{id} acknowledges {value}"));
                             lock(&acked).push(value);
@@ -272,7 +296,7 @@ async fn simulate(seed: u64) -> Run {
         }
     }
 
-    let applied = lock(&nodes[0].up.as_ref().unwrap().applied).entries.clone();
+    let applied = entries(&lock(&nodes[0].up.as_ref().unwrap().applied));
     for value in lock(&acked).iter() {
         assert!(
             applied.contains(value),
