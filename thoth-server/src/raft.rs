@@ -510,12 +510,23 @@ enum Message {
     /// Boxed: it carries the whole Catalog.
     Snapshot(Box<(Vote, SnapshotMetaOf<Types>, Applied)>),
     Join(Join),
-    /// A Catalog change, from a Node that is not the Leader.
-    Change(Change),
-    /// To the Leader: take a vote away.
-    Unseat(Unseat),
-    /// To the Leader: take a Node out of the cluster.
-    Remove(NodeId),
+    /// A Catalog change, from the Node `from`, which is not the Leader. Each message that asks
+    /// the Leader to change something names its sender, which it refuses unless a member
+    /// ([`of_a_member`]).
+    Change {
+        from: NodeId,
+        change: Change,
+    },
+    /// To the Leader, from the Node `from`: take a vote away.
+    Unseat {
+        from: NodeId,
+        unseat: Unseat,
+    },
+    /// To the Leader, from the Node `from`: take the Node `node` out of the cluster.
+    Remove {
+        from: NodeId,
+        node: NodeId,
+    },
     /// To the Leader: the Nodes it counts down.
     Down,
     /// Asks for the Catalog version the Node has reconciled to, once it reaches this one or
@@ -654,15 +665,17 @@ pub async fn ask(transport: &dyn Transport, to: &str, join: &Join) -> JoinAnswer
     }
 }
 
-/// Proposes `change` to the Node at the cluster address `to`, the Leader as the caller knows
-/// it: the index of the log entry it committed, and what applying it came to. Refused unless
-/// that Node is the Leader; not passed on.
+/// Proposes `change`, from the Node `from`, to the Node at the cluster address `to`, the Leader
+/// as the caller knows it: the index of the log entry it committed, and what applying it came
+/// to. Refused unless that Node is the Leader and `from` a member; not passed on.
 pub async fn propose(
     transport: &dyn Transport,
     to: &str,
+    from: NodeId,
     change: &Change,
 ) -> Result<(u64, Outcome), String> {
-    let message = cbor(&Message::Change(change.clone()));
+    let change = change.clone();
+    let message = cbor(&Message::Change { from, change });
     let answer = transport
         .call(to, message)
         .await
@@ -932,7 +945,7 @@ pub enum Seated {
 /// or the Node out, each a Catalog version. Without `remove` the Node stays a Node, a non-voter.
 /// A Leader cut between the two leaves the joint membership, which the next Leader's
 /// [`seat_voters`] ends, keeping the Node as a non-voter. Refused for the Leader, which keeps
-/// its seat.
+/// its seat, and when asked by `from` that is not a member ([`of_a_member`]).
 ///
 /// A removal is refused unless the Catalog `applied` holds, read with the membership, marks the
 /// Node draining and no Placement names it ([`Catalog::removable`]): a create applied after the
@@ -942,6 +955,7 @@ pub enum Seated {
 async fn unseat(
     raft: &Raft,
     applied: &Mutex<Applied>,
+    from: NodeId,
     Unseat { node, successor }: Unseat,
     remove: bool,
 ) -> Seated {
@@ -949,6 +963,9 @@ async fn unseat(
     let Some(seen) = self::seen(&m) else {
         return Seated::Retry("this Node does not lead".into());
     };
+    if let Err(why) = of_a_member(&m, from) {
+        return Seated::Refused(why);
+    }
     let membership = &m.membership_config;
     let configs = membership.membership().get_joint_config();
     let (catalog, read) = {
@@ -1052,14 +1069,32 @@ async fn to_leader<T: DeserializeOwned>(
 /// Asks the Leader for an [`Unseat`], waiting as long as a join (one membership change);
 /// `Retry` when it does not answer.
 pub async fn ask_unseat(raft: &Raft, transport: &dyn Transport, unseat: Unseat) -> Seated {
-    let answer = to_leader(raft, transport, &Message::Unseat(unseat), ASK_WAIT).await;
+    let from = raft.metrics().borrow_watched().id;
+    let message = Message::Unseat { from, unseat };
+    let answer = to_leader(raft, transport, &message, ASK_WAIT).await;
     answer.unwrap_or_else(Seated::Retry)
 }
 
 /// Asks the Leader to take the Node `node` out of the cluster, as [`ask_unseat`].
 pub async fn ask_remove(raft: &Raft, transport: &dyn Transport, node: NodeId) -> Seated {
-    let answer = to_leader(raft, transport, &Message::Remove(node), ASK_WAIT).await;
+    let from = raft.metrics().borrow_watched().id;
+    let message = Message::Remove { from, node };
+    let answer = to_leader(raft, transport, &message, ASK_WAIT).await;
     answer.unwrap_or_else(Seated::Retry)
+}
+
+/// Refuses what the Node `from` asks of the Leader whose metrics are `m` unless its membership
+/// lists `from`: a Node removed, restarted on its data directory, still knows the Leader and
+/// would pass it its changes (clustering design section 13). A Node in the Catalog's `removed`
+/// is never listed again.
+fn of_a_member(m: &RaftMetrics<Types>, from: NodeId) -> Result<(), String> {
+    match m.membership_config.membership().get_node(&from) {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "Node {} is not in the cluster: the Leader takes no change from it",
+            Uuid::from_u128(from)
+        )),
+    }
 }
 
 /// The Nodes the Leader counts down, asked of it; `None` when it does not answer within a
@@ -1084,9 +1119,9 @@ fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
         Message::Snapshot(message) => (&message.0, [message.1.last_log_id, None]),
         // Not Raft's: answered as the Node's own state stands.
         Message::Join(_)
-        | Message::Change(_)
-        | Message::Unseat(_)
-        | Message::Remove(_)
+        | Message::Change { .. }
+        | Message::Unseat { .. }
+        | Message::Remove { .. }
         | Message::Down
         | Message::Reconciled(_) => return Ok(()),
     };
@@ -1134,18 +1169,24 @@ async fn serve(
         Message::Join(message) => answer(Ok::<_, String>(
             join(raft, transport, applied, message).await,
         )),
-        Message::Change(change) => answer(
-            (raft.client_write(change).await).map(|written| (written.log_id.index(), written.data)),
-        ),
-        Message::Unseat(message) => {
-            answer(Ok::<_, String>(unseat(raft, applied, message, false).await))
+        Message::Change { from, change } => {
+            if let Err(why) = of_a_member(&raft.metrics().borrow_watched(), from) {
+                return answer::<()>(Err(why));
+            }
+            let written = raft.client_write(change).await;
+            answer(written.map(|written| (written.log_id.index(), written.data)))
         }
-        Message::Remove(node) => {
+        Message::Unseat { from, unseat: u } => {
+            answer(Ok::<_, String>(unseat(raft, applied, from, u, false).await))
+        }
+        Message::Remove { from, node } => {
             let remove = Unseat {
                 node,
                 successor: None,
             };
-            answer(Ok::<_, String>(unseat(raft, applied, remove, true).await))
+            answer(Ok::<_, String>(
+                unseat(raft, applied, from, remove, true).await,
+            ))
         }
         Message::Down => answer(down(raft).ok_or("this Node does not lead")),
         Message::Reconciled(version) => {

@@ -1040,9 +1040,10 @@ impl CatalogStore {
     /// then, as it holds a change that refused it. A Node that is not the Leader passes it to
     /// the Leader. Fails with [`CatalogError::Unavailable`] when no Leader is known or reached,
     /// or none commits it within the wait: a Leader cut off from the voters' majority commits
-    /// nothing. The change is committed once its log write is durable, so a call that fails may
-    /// have committed it. A failed write stops the Raft group, and every later change fails
-    /// until the Server is restarted. Blocking.
+    /// nothing; and when this Node is not in the cluster, as a removed one: the Leader refuses
+    /// it, changing nothing. The change is committed once its log write is durable, so a call
+    /// that fails may have committed it. A failed write stops the Raft group, and every later
+    /// change fails until the Server is restarted. Blocking.
     pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
         let (raft, transport) = (self.raft(), self.transport());
         let committed = async {
@@ -1053,7 +1054,8 @@ impl CatalogStore {
             let leader = e.forward_to_leader().ok_or_else(|| raft_error(&e))?;
             let to = (leader.leader_node.as_ref()).and_then(|n| n.cluster.clone());
             let to = to.ok_or_else(|| CatalogError::Unavailable("no Leader is known".into()))?;
-            let proposed = raft::propose(&*transport, &to, &change).await;
+            let from = self.local.id.as_u128();
+            let proposed = raft::propose(&*transport, &to, from, &change).await;
             let (index, outcome) = proposed.map_err(CatalogError::Unavailable)?;
             let wait = raft.wait(Some(WAIT));
             let applied = wait

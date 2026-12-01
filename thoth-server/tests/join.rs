@@ -1212,3 +1212,44 @@ fn a_node_leaves_only_drained_a_voter_s_seat_goes_by_the_rule_and_it_cannot_come
         assert_eq!(listing["nodes"].as_array().unwrap().len(), 4, "{listing}");
     });
 }
+
+#[test]
+fn a_removed_node_restarted_on_its_data_directory_has_what_it_asks_of_the_leader_refused() {
+    let network = network();
+    let dirs = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
+    let a = store(Arc::new(RealFs), dirs[0].path(), &network);
+    let b = store(Arc::new(RealFs), dirs[1].path(), &network);
+    let (a_id, b_id) = (address(&a).parse().unwrap(), address(&b).parse().unwrap());
+    b.join(&address(&a)).unwrap();
+    // B, a member that does not lead, passes its changes to the Leader: its draining mark, then
+    // a create, placed on A.
+    let drain = Change::Drain {
+        node: b_id,
+        draining: true,
+    };
+    b.commit(drain).unwrap();
+    b.commit(create("notes")).unwrap();
+    assert_eq!(agree(&a, &b).collections.len(), 1);
+    // Removed, then restarted on its data directory, B still knows the Leader, which refuses
+    // what it asks: a create, a vote taken, a removal. Nothing changes.
+    a.remove(b_id).unwrap();
+    drop(b);
+    let b = store(Arc::new(RealFs), dirs[1].path(), &network);
+    let before = a.snapshot();
+    let why = format!("Node {b_id} is not in the cluster");
+    let refused = b.commit(create("articles"));
+    let ok = matches!(&refused, Err(CatalogError::Unavailable(w)) if w.contains(&why));
+    assert!(ok, "{refused:?}");
+    let refused = b.unseat(a_id, None);
+    let ok = matches!(&refused, Err(CatalogError::SeatRefused(w)) if w.contains(&why));
+    assert!(ok, "{refused:?}");
+    let refused = b.remove(a_id);
+    let ok = matches!(&refused, Err(CatalogError::RemoveRefused(w)) if w.contains(&why));
+    assert!(ok, "{refused:?}");
+    assert_eq!(a.snapshot(), before);
+    // A member's change still goes through: a Node that joins now passes its create on.
+    let c = store(Arc::new(RealFs), dirs[2].path(), &network);
+    c.join(&address(&a)).unwrap();
+    c.commit(create("articles")).unwrap();
+    assert_eq!(agree(&a, &c).collections.len(), 2);
+}
