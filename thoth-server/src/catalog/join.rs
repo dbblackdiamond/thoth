@@ -147,7 +147,7 @@ impl CatalogStore {
         })
     }
 
-    pub(super) fn transport(&self) -> Arc<dyn Transport> {
+    pub(crate) fn transport(&self) -> Arc<dyn Transport> {
         let name = self.local.addr.cluster.as_deref().unwrap_or_default();
         self.local.cluster.network.transport(name)
     }

@@ -16,16 +16,18 @@ use thoth_engine::search::{
 use thoth_engine::visibility::{self, VisibilityError};
 use thoth_format::{DocKey, RecordBody};
 
-/// Appends one Batch and returns once it is in the Committed prefix, saying whether this call
-/// appended it or its Op id had. A Batch still waiting on the Ingest throttle or an ingest
-/// budget after `wait` is refused, with nothing appended.
+/// Appends one Batch under the caller's `primary_term` (CL5) and returns once it is in the
+/// Committed prefix, saying whether this call appended it or its Op id had. A Batch still
+/// waiting on the Ingest throttle or an ingest budget after `wait` is refused, with nothing
+/// appended.
 pub async fn append(
     shard: &ShardHost,
+    primary_term: u64,
     op_id: Vec<u8>,
     mutations: Vec<RecordBody>,
     wait: Duration,
 ) -> Result<Appended, ApiError> {
-    let appended = shard.shard.append_batch_within(op_id, mutations, wait);
+    let appended = (shard.shard).append_batch_under(primary_term, op_id, mutations, wait);
     appended.await.map_err(append_error)
 }
 

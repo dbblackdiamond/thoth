@@ -104,6 +104,11 @@ impl InMemoryNetwork {
         self.state().cut.clear();
     }
 
+    /// The messages sent from now on befall `faults`.
+    pub fn set_faults(&self, faults: Faults) {
+        self.state().faults = faults;
+    }
+
     /// The transport of the Node `from`, which holds no cluster key: its requests leave from
     /// that name.
     pub fn transport(self: &Arc<Self>, from: &str) -> Arc<dyn Transport> {

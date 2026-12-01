@@ -145,7 +145,7 @@ impl Coordinator {
         if let (true, Ok(ids)) = (aligned, ids) {
             let host = CollectionHost {
                 fields: Arc::clone(&host.fields),
-                codec: Codec::new(&c.fields, &ids),
+                codec: Arc::new(Codec::new(&c.fields, &ids)),
                 shards: host.shards.clone(),
             };
             lock(&self.hosts).insert(c.id, Arc::new(host));

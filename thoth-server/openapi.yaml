@@ -543,8 +543,8 @@ components:
             - backpressure        # 429
             - overloaded          # 429
             - index_not_ready     # 503: a definition is still building; see Retry-After
-            - shard_unavailable   # 503
-            - cluster_unavailable # 503: no Leader commits a change; a placed Node has not opened its Replicas; a Shard on another Node
+            - shard_unavailable   # 503: a Shard not open, failed, or on a Node not reached
+            - cluster_unavailable # 503: no Leader commits a change; a placed Node has not opened its Replicas; a search or Delete job needing a Shard on another Node
             - deadline            # 504: a write's outcome is unknown
             - internal            # 500
         message:

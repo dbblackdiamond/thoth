@@ -54,7 +54,7 @@ fn a_shards_sample_is_at_most_what_one_training_draws() {
         .unwrap();
     let wait = Duration::from_secs(10);
     runtime
-        .block_on(shard_ops::append(&host, b"op-1".to_vec(), puts, wait))
+        .block_on(shard_ops::append(&host, 0, b"op-1".to_vec(), puts, wait))
         .unwrap();
     let deadline = Instant::now() + wait;
     while host.shard.packs().is_empty() {

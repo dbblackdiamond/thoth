@@ -4,15 +4,19 @@
 //! fields it does not know. [`ShardService`] answers them on the Node holding the Shards;
 //! [`ShardClient`] sends them from the Coordinator. No `SearchView` crosses: each round of a
 //! search names DocKeys, and one call to a Node names every Shard of the search it answers for
-//! (section 6.2).
-use crate::coordinator::ApiError;
+//! (section 6.2). An op that a Shard's Primary Replica serves carries the Primary term the caller
+//! knows, and a Node that does not hold that Replica at that Primary term, as its Catalog places
+//! it, refuses it, naming its Catalog version (section 6.1).
+use crate::catalog::{CatalogStore, CollectionState};
+use crate::coordinator::{holds_primary, ApiError};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops::{self, append_error, Clauses, ShardJob};
 use crate::transport::{Handler, Transport};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{AppendError, Appended, Engine, Revision, ShardIdentity};
@@ -29,6 +33,9 @@ use uuid::Uuid;
 pub enum ShardRequest {
     Append {
         shard: ShardIdentity,
+        /// The Shard's Primary term, as the caller knows it.
+        #[serde(default)]
+        primary_term: u64,
         op_id: Vec<u8>,
         /// Each mutation's frame, as the Canonical log holds it: the Node decodes it whole.
         mutations: Vec<Vec<u8>>,
@@ -36,6 +43,8 @@ pub enum ShardRequest {
     },
     Get {
         shard: ShardIdentity,
+        #[serde(default)]
+        primary_term: u64,
         pk: Vec<u8>,
     },
     /// The clauses of each of `shards`, as one search (`shard_ops::search_shards`).
@@ -129,6 +138,92 @@ pub enum ShardResponse {
     SampleVectors {
         sample: SampleRows,
     },
+}
+
+impl ShardRequest {
+    /// The append of `mutations` as one Batch, each framed as the Canonical log holds it. A
+    /// mutation the log cannot frame is refused as the Shard refuses it.
+    pub fn append(
+        shard: ShardIdentity,
+        primary_term: u64,
+        op_id: Vec<u8>,
+        mutations: Vec<RecordBody>,
+        wait: Duration,
+    ) -> Result<Self, ApiError> {
+        let framed = mutations.into_iter().map(|body| {
+            frame(LogRecord { seq: 0, body }).map_err(|e| append_error(AppendError::Refused(e)))
+        });
+        Ok(Self::Append {
+            shard,
+            primary_term,
+            op_id,
+            mutations: framed.collect::<Result<_, _>>()?,
+            wait,
+        })
+    }
+
+    /// The Shard of an op its Primary Replica serves, and the Primary term the op carries.
+    pub fn primary_term(&mut self) -> Option<(ShardIdentity, &mut u64)> {
+        match self {
+            Self::Append {
+                shard,
+                primary_term,
+                ..
+            }
+            | Self::Get {
+                shard,
+                primary_term,
+                ..
+            } => Some((*shard, primary_term)),
+            _ => None,
+        }
+    }
+}
+
+impl ShardResponse {
+    pub fn appended(self) -> Result<Appended, ApiError> {
+        match self {
+            Self::Append { appended } => Ok(appended),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub fn revision(self) -> Result<Option<Revision>, ApiError> {
+        match self {
+            Self::Get { revision } => revision.map(RevisionFrame::revision).transpose(),
+            _ => Err(unexpected()),
+        }
+    }
+}
+
+/// A shard op as the network between Nodes carries it: a variant of its own, so that none of the
+/// other messages a Node serves (Raft's, joins, file reads) decodes as one, their variants
+/// having other names. Sent over a borrowed request, received as an owned one.
+#[derive(Serialize, Deserialize)]
+enum Call<R> {
+    ShardOp(R),
+}
+
+/// What a Node serves: the shard ops, answered by `serve`, and every other request through
+/// `rest`.
+pub fn handler<F, A>(serve: F, rest: Handler) -> Handler
+where
+    F: Fn(ShardRequest) -> A + Send + Sync + 'static,
+    A: Future<Output = Result<ShardResponse, ApiError>> + Send + 'static,
+{
+    Arc::new(move |request: Vec<u8>| {
+        let answer = match ciborium::from_reader::<Call<ShardRequest>, _>(&request[..]) {
+            Ok(Call::ShardOp(op)) => serve(op),
+            // A shard op this release cannot read, as one of an op it does not know.
+            Err(e) if ciborium::from_reader::<Call<IgnoredAny>, _>(&request[..]).is_ok() => {
+                let refused =
+                    Err::<ShardResponse, _>(ApiError::Internal(format!("a shard request: {e}")));
+                return Box::pin(std::future::ready(encode(&refused)));
+            }
+            Err(_) => return rest(request),
+        };
+        Box::pin(async move { encode(&answer.await) })
+    })
 }
 
 /// One Shard's part of a fetch on the wire: the Revision at each key, `None` where none is
@@ -236,29 +331,53 @@ pub struct ShardService {
     pub hosts: Arc<Mutex<HashMap<Uuid, Arc<CollectionHost>>>>,
     pub engine: Engine,
     pub config: EngineConfig,
+    /// This Node's Catalog, which an op its Shard's Primary Replica serves is checked against.
+    pub catalog: Weak<CatalogStore>,
 }
 
 impl ShardService {
     /// The service as a Node's transport serves it: a request's bytes to its answer's.
     pub fn handler(self: Arc<Self>) -> Handler {
-        Arc::new(move |request: Vec<u8>| {
+        let serve = move |request| {
             let service = Arc::clone(&self);
-            Box::pin(async move {
-                let answer = match decode(&request, "a shard request") {
-                    Ok(request) => service.serve(request).await,
-                    Err(e) => Err(e),
-                };
-                encode(&answer)
-            })
-        })
+            async move { service.serve(request).await }
+        };
+        let other = Err::<ShardResponse, _>(ApiError::Internal("not a shard request".into()));
+        let other = encode(&other);
+        handler(
+            serve,
+            Arc::new(move |_| Box::pin(std::future::ready(other.clone()))),
+        )
     }
 
     /// The hosted Shard `identity`; not hosted, it is unavailable.
-    fn shard(&self, identity: ShardIdentity) -> Result<Arc<ShardHost>, ApiError> {
+    pub(crate) fn shard(&self, identity: ShardIdentity) -> Result<Arc<ShardHost>, ApiError> {
         let hosts = self.hosts.lock().unwrap_or_else(|p| p.into_inner());
         let host = hosts.get(&Uuid::from_u128(identity.collection_id));
         let shard = host.and_then(|h| h.shards.iter().find(|s| s.identity == identity));
         shard.cloned().ok_or(ApiError::ShardUnavailable)
+    }
+
+    /// The hosted Shard `identity`, when this Node's Catalog places its Primary Replica here at
+    /// `primary_term`, its Collection active; refused otherwise, naming the Catalog's version
+    /// (clustering design section 6.1).
+    fn primary(
+        &self,
+        identity: ShardIdentity,
+        primary_term: u64,
+    ) -> Result<Arc<ShardHost>, ApiError> {
+        let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
+        let (catalog, here) = (store.snapshot(), store.id());
+        drop(store);
+        let active = (catalog.collections.iter()).find(|c| {
+            c.id.as_u128() == identity.collection_id && c.state == CollectionState::Active
+        });
+        let s = active.and_then(|c| c.shards.iter().find(|s| s.shard_id == identity.shard_id));
+        match s.is_some_and(|s| s.primary_term == primary_term && holds_primary(&catalog, s, here))
+        {
+            true => self.shard(identity),
+            false => Err(ApiError::Misrouted(catalog.version)),
+        }
     }
 
     fn parts<T>(
@@ -272,18 +391,19 @@ impl ShardService {
 
     /// Each op runs as the Coordinator runs it on its own Shards: the blocking ones off the
     /// async threads, a search's rounds under one turn.
-    async fn serve(&self, request: ShardRequest) -> Result<ShardResponse, ApiError> {
+    pub(crate) async fn serve(&self, request: ShardRequest) -> Result<ShardResponse, ApiError> {
         use ShardRequest as Q;
         use ShardResponse as A;
         let engine = self.engine.clone();
         Ok(match request {
             Q::Append {
                 shard,
+                primary_term,
                 op_id,
                 mutations,
                 wait,
             } => {
-                let shard = self.shard(shard)?;
+                let shard = self.primary(shard, primary_term)?;
                 let decoded = mutations.into_iter().map(|frame| {
                     let record = LogRecord::decode_owned(frame);
                     record.map(|r| r.body).map_err(|e| {
@@ -291,11 +411,16 @@ impl ShardService {
                     })
                 });
                 let mutations = decoded.collect::<Result<_, _>>()?;
-                let appended = shard_ops::append(&shard, op_id, mutations, wait).await?;
+                let appended =
+                    shard_ops::append(&shard, primary_term, op_id, mutations, wait).await?;
                 A::Append { appended }
             }
-            Q::Get { shard, pk } => {
-                let shard = self.shard(shard)?;
+            Q::Get {
+                shard,
+                primary_term,
+                pk,
+            } => {
+                let shard = self.primary(shard, primary_term)?;
                 let revision = blocking(move || shard_ops::get(&shard, &pk)).await??;
                 let revision = revision.map(RevisionFrame::of).transpose()?;
                 A::Get { revision }
@@ -444,8 +569,12 @@ impl ShardClient {
         }
     }
 
-    async fn call(&self, request: ShardRequest) -> Result<ShardResponse, ApiError> {
-        let answer = self.transport.call(&self.node, encode(&request)).await;
+    /// `request`, answered by the Node.
+    pub async fn call(&self, request: &ShardRequest) -> Result<ShardResponse, ApiError> {
+        let answer = self
+            .transport
+            .call(&self.node, encode(&Call::ShardOp(request)));
+        let answer = answer.await;
         // A Node that cannot be reached is an unavailable Shard (clustering design 6.1).
         let answer = answer.map_err(|_| ApiError::ShardUnavailable)?;
         decode::<Result<ShardResponse, ApiError>>(&answer, "a shard answer")?
@@ -454,36 +583,27 @@ impl ShardClient {
     pub async fn append(
         &self,
         shard: ShardIdentity,
+        primary_term: u64,
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
         wait: Duration,
     ) -> Result<Appended, ApiError> {
-        // A mutation the log cannot frame is refused as the Shard refuses it.
-        let framed = mutations.into_iter().map(|body| {
-            frame(LogRecord { seq: 0, body }).map_err(|e| append_error(AppendError::Refused(e)))
-        });
-        let mutations = framed.collect::<Result<_, _>>()?;
-        let request = ShardRequest::Append {
-            shard,
-            op_id,
-            mutations,
-            wait,
-        };
-        match self.call(request).await? {
-            ShardResponse::Append { appended } => Ok(appended),
-            _ => Err(unexpected()),
-        }
+        let request = ShardRequest::append(shard, primary_term, op_id, mutations, wait)?;
+        self.call(&request).await?.appended()
     }
 
     pub async fn get(
         &self,
         shard: ShardIdentity,
+        primary_term: u64,
         pk: Vec<u8>,
     ) -> Result<Option<Revision>, ApiError> {
-        match self.call(ShardRequest::Get { shard, pk }).await? {
-            ShardResponse::Get { revision } => revision.map(RevisionFrame::revision).transpose(),
-            _ => Err(unexpected()),
-        }
+        let request = ShardRequest::Get {
+            shard,
+            primary_term,
+            pk,
+        };
+        self.call(&request).await?.revision()
     }
 
     pub async fn search(
@@ -498,7 +618,7 @@ impl ShardClient {
             clauses,
             rerank,
         };
-        match self.call(request).await? {
+        match self.call(&request).await? {
             ShardResponse::Search { lists } => each(asked, lists),
             _ => Err(unexpected()),
         }
@@ -511,7 +631,7 @@ impl ShardClient {
     ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
         let asked = shards.len();
         match self
-            .call(ShardRequest::SearchRandom { shards, top_k })
+            .call(&ShardRequest::SearchRandom { shards, top_k })
             .await?
         {
             ShardResponse::Search { lists } => each(asked, lists),
@@ -525,7 +645,7 @@ impl ShardClient {
         keys: Parts,
     ) -> Result<Vec<Result<Vec<(DocKey, f32)>, ApiError>>, ApiError> {
         let asked = keys.len();
-        match self.call(ShardRequest::Rerank { clauses, keys }).await? {
+        match self.call(&ShardRequest::Rerank { clauses, keys }).await? {
             ShardResponse::Rerank { hits } => each(asked, hits),
             _ => Err(unexpected()),
         }
@@ -537,7 +657,7 @@ impl ShardClient {
         keys: Parts,
     ) -> Result<Vec<Result<Vec<(DocKey, f64)>, ApiError>>, ApiError> {
         let asked = keys.len();
-        match self.call(ShardRequest::Rescore { clauses, keys }).await? {
+        match self.call(&ShardRequest::Rescore { clauses, keys }).await? {
             ShardResponse::Rescore { hits } => each(asked, hits),
             _ => Err(unexpected()),
         }
@@ -545,7 +665,7 @@ impl ShardClient {
 
     pub async fn fetch(&self, keys: Parts) -> Result<Vec<Result<FetchedPart, ApiError>>, ApiError> {
         let asked = keys.len();
-        let revisions = match self.call(ShardRequest::Fetch { keys }).await? {
+        let revisions = match self.call(&ShardRequest::Fetch { keys }).await? {
             ShardResponse::Fetch { revisions } => each(asked, revisions)?,
             _ => return Err(unexpected()),
         };
@@ -569,7 +689,7 @@ impl ShardClient {
             filter,
             wait,
         };
-        match self.call(request).await? {
+        match self.call(&request).await? {
             ShardResponse::SubmitDeleteJob {} => Ok(()),
             _ => Err(unexpected()),
         }
@@ -581,7 +701,7 @@ impl ShardClient {
         job_id: u64,
     ) -> Result<Option<DeleteJobStatus>, ApiError> {
         match self
-            .call(ShardRequest::DeleteJobState { shard, job_id })
+            .call(&ShardRequest::DeleteJobState { shard, job_id })
             .await?
         {
             ShardResponse::DeleteJobState { status } => Ok(status),
@@ -590,14 +710,17 @@ impl ShardClient {
     }
 
     pub async fn delete_jobs(&self, shard: ShardIdentity) -> Result<Vec<ShardJob>, ApiError> {
-        match self.call(ShardRequest::DeleteJobs { shard }).await? {
+        match self.call(&ShardRequest::DeleteJobs { shard }).await? {
             ShardResponse::DeleteJobs { jobs } => Ok(jobs),
             _ => Err(unexpected()),
         }
     }
 
     pub async fn pending_delete_jobs(&self, shard: ShardIdentity) -> Result<Vec<u64>, ApiError> {
-        match self.call(ShardRequest::PendingDeleteJobs { shard }).await? {
+        match self
+            .call(&ShardRequest::PendingDeleteJobs { shard })
+            .await?
+        {
             ShardResponse::PendingDeleteJobs { job_ids } => Ok(job_ids),
             _ => Err(unexpected()),
         }
@@ -607,7 +730,7 @@ impl ShardClient {
         &self,
         shard: ShardIdentity,
     ) -> Result<Vec<(u64, IndexState)>, ApiError> {
-        match self.call(ShardRequest::IndexStates { shard }).await? {
+        match self.call(&ShardRequest::IndexStates { shard }).await? {
             ShardResponse::IndexStates { states } => Ok(states),
             _ => Err(unexpected()),
         }
@@ -626,7 +749,7 @@ impl ShardClient {
             want,
             seed,
         };
-        match self.call(request).await? {
+        match self.call(&request).await? {
             ShardResponse::SampleVectors { sample } => sample.sample(),
             _ => Err(unexpected()),
         }
@@ -748,12 +871,14 @@ mod tests {
         let requests = [
             ShardRequest::Append {
                 shard: shard(),
+                primary_term: 3,
                 op_id: b"op-1".to_vec(),
                 mutations: mutations.clone(),
                 wait,
             },
             ShardRequest::Get {
                 shard: shard(),
+                primary_term: 3,
                 pk: b"doc-1".to_vec(),
             },
             ShardRequest::Search {
@@ -868,6 +993,7 @@ mod tests {
                 retry_after_secs: 3,
             },
             ApiError::ShardUnavailable,
+            ApiError::Misrouted(12),
         ];
         for refusal in refusals {
             round_trip(&Err::<ShardResponse, _>(refusal));
@@ -894,10 +1020,12 @@ mod tests {
 
     #[test]
     fn a_message_carrying_a_field_this_release_does_not_know_decodes() {
-        let unknown = || (Value::Text("primary_term".into()), Value::Integer(7.into()));
-        // A newer Node's request carries a Primary term, and its Shard identity a field too.
+        let unknown = || (Value::Text("lease".into()), Value::Integer(7.into()));
+        // A newer Node's request carries a field this release does not know, and its Shard
+        // identity one too.
         let get = ShardRequest::Get {
             shard: shard(),
+            primary_term: 2,
             pk: b"doc-1".to_vec(),
         };
         let mut value = Value::serialized(&get).unwrap();
@@ -905,6 +1033,12 @@ mod tests {
         get_fields.push(unknown());
         fields(&mut get_fields[0].1, 0).push(unknown());
         assert_eq!(decode::<ShardRequest>(&encode(&value), "").unwrap(), get);
+        // An older one's carries no Primary term: it is the first, 0.
+        fields(&mut value, 1).retain(|(k, _)| *k != Value::Text("primary_term".into()));
+        let ShardRequest::Get { primary_term, .. } = decode(&encode(&value), "").unwrap() else {
+            panic!("a get")
+        };
+        assert_eq!(primary_term, 0);
         // And its answer.
         let answer = Ok::<_, ApiError>(ShardResponse::IndexStates {
             states: vec![(11, IndexState::Active)],
@@ -913,5 +1047,46 @@ mod tests {
         fields(&mut value, 2).push(unknown());
         let decoded = decode::<Result<ShardResponse, ApiError>>(&encode(&value), "").unwrap();
         assert_eq!(decoded, answer);
+    }
+
+    #[test]
+    fn a_node_serves_shard_ops_beside_its_other_messages() {
+        let rest: Handler =
+            Arc::new(|request| Box::pin(async move { [b"rest:".to_vec(), request].concat() }));
+        let served = handler(
+            |request: ShardRequest| async move {
+                match request {
+                    ShardRequest::Get { primary_term, .. } => {
+                        Err(ApiError::Misrouted(primary_term))
+                    }
+                    _ => Err(ApiError::ShardUnavailable),
+                }
+            },
+            rest,
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let get = ShardRequest::Get {
+            shard: shard(),
+            primary_term: 4,
+            pk: b"doc-1".to_vec(),
+        };
+        let answer = rt.block_on(served(encode(&Call::ShardOp(&get))));
+        let answer = decode::<Result<ShardResponse, ApiError>>(&answer, "").unwrap();
+        assert_eq!(answer, Err(ApiError::Misrouted(4)));
+        // Another message, as a Raft group's, goes on; a shard op this release cannot read is
+        // answered as one.
+        let other = encode(&Value::Map(vec![(
+            "Append".into(),
+            Value::Integer(1.into()),
+        )]));
+        let passed = rt.block_on(served(other.clone()));
+        assert_eq!(passed, [b"rest:".to_vec(), other].concat());
+        let unknown = Value::Map(vec![("Truncate".into(), Value::Integer(1.into()))]);
+        let unknown = encode(&Value::Map(vec![("ShardOp".into(), unknown)]));
+        let answer = rt.block_on(served(unknown));
+        let answer = decode::<Result<ShardResponse, ApiError>>(&answer, "").unwrap();
+        assert!(matches!(answer, Err(ApiError::Internal(_))), "{answer:?}");
     }
 }

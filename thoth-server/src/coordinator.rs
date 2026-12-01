@@ -9,12 +9,12 @@ use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
-use crate::shard_service::{ShardClient, ShardService};
+use crate::shard_service::{ShardClient, ShardRequest, ShardService};
 use crate::stats::ApiStats;
 use crate::transport::{Faults, InMemoryNetwork};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
@@ -32,9 +32,12 @@ use uuid::Uuid;
 mod alter;
 mod delete_jobs;
 mod dropping;
+mod route;
 mod search;
 pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
+pub(crate) use route::holds_primary;
+use route::To;
 pub use search::{SearchRequest, SearchResults};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
@@ -208,6 +211,10 @@ pub enum ApiError {
     /// A Shard failed at run time; the cause is logged, not sent.
     #[error("a Shard is not open or has failed")]
     ShardFailed(String),
+    /// A shard op sent to a Node that does not hold the Replica it is for at the Primary term it
+    /// carries, refused there; the Node's Catalog version (clustering design section 6.1).
+    #[error("this Node does not hold the Shard's Replica as the call takes it; its Catalog is at version {0}")]
+    Misrouted(u64),
     #[error("no valid key: send `Authorization: Bearer <key>`")]
     Unauthenticated,
     #[error("this call needs a management key")]
@@ -251,10 +258,12 @@ pub struct Coordinator {
     engine_config: EngineConfig,
     fs: Arc<dyn Fs>,
     engine: Engine,
-    catalog: CatalogStore,
-    /// Shared with the shard service, when there is one. A Collection is hosted on a Node that
-    /// holds a Replica of one of its Shards, over those Replicas.
+    catalog: Arc<CatalogStore>,
+    /// Shared with the shard service. A Collection is hosted on a Node that holds a Replica of
+    /// one of its Shards, over those Replicas.
     hosts: Arc<Mutex<HashMap<Uuid, Arc<CollectionHost>>>>,
+    /// The shard ops of this Node's Shards, as other Nodes call them.
+    service: Arc<ShardService>,
     /// Tests only (`server.shard_ops_through_transport`): the shard ops go to this Server's own
     /// Shards through an in-memory network, rather than being called.
     remote: Option<(ShardClient, Arc<InMemoryNetwork>)>,
@@ -407,15 +416,23 @@ impl Coordinator {
     }
 
     /// [`Coordinator::open`], the Node on `cluster`, reached at the cluster address `address`,
-    /// or at its id when there is none; then, after each change the Node applies, it reconciles
-    /// what the Catalog places on it ([`Coordinator::follow`]). Blocking.
+    /// or at its id when there is none, where it serves the other Nodes' shard ops once open;
+    /// then, after each change the Node applies, it reconciles what the Catalog places on it
+    /// ([`Coordinator::follow`]). Blocking.
     pub fn open_in(
         fs: Arc<dyn Fs>,
         config: &Config,
         cluster: Cluster,
         address: Option<String>,
     ) -> Result<Arc<Self>, StartError> {
+        let this = Arc::new(OnceLock::new());
+        let network = Arc::new(route::ShardOps {
+            network: cluster.network,
+            coordinator: Arc::clone(&this),
+        });
+        let cluster = Cluster { network, ..cluster };
         let coordinator = Arc::new(Self::start(fs, config, cluster, address)?);
+        let _ = this.set(Arc::downgrade(&coordinator));
         coordinator.follow();
         Ok(coordinator)
     }
@@ -435,12 +452,18 @@ impl Coordinator {
             api: Some(config.server.api_bind),
             cluster: address,
         };
-        let catalog = CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?;
+        let catalog = Arc::new(CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?);
         let searches = match config.server.max_searches_in_flight {
             0 => 4 * config.engine.cpu.searching_cores(),
             n => n,
         };
         let hosts = Arc::<Mutex<_>>::default();
+        let service = Arc::new(ShardService {
+            hosts: Arc::clone(&hosts),
+            engine: engine.clone(),
+            config: config.engine.clone(),
+            catalog: Arc::downgrade(&catalog),
+        });
         let remote = config.server.shard_ops_through_transport.then(|| {
             // Each message held up to a millisecond, so concurrent ones reorder.
             let faults = Faults {
@@ -448,13 +471,8 @@ impl Coordinator {
                 max_delay: Duration::from_millis(1),
             };
             let network = InMemoryNetwork::new(1, faults);
-            let service = ShardService {
-                hosts: Arc::clone(&hosts),
-                engine: engine.clone(),
-                config: config.engine.clone(),
-            };
             let [coordinator, node] = IN_MEMORY_NODES;
-            network.serve(node, Arc::new(service).handler());
+            network.serve(node, Arc::clone(&service).handler());
             let client = ShardClient::new(network.transport(coordinator), node);
             (client, network)
         });
@@ -466,6 +484,7 @@ impl Coordinator {
             engine,
             catalog,
             hosts,
+            service,
             remote,
             not_open: Mutex::default(),
             changes: Mutex::default(),
@@ -811,9 +830,7 @@ impl Coordinator {
                 });
             }
             drop(not_open);
-            // A Collection with a failed Shard was serving, so all its Shards are hosted.
-            let host = lock(&self.hosts).get(&c.id).cloned();
-            if let Some(shard) = host.as_ref().and_then(|h| h.shards.get(at)) {
+            if let Ok(shard) = self.service.shard(c.identity(at)) {
                 shard.not_open();
             }
             self.stop(Stop::ShardFailed);
@@ -897,7 +914,7 @@ impl Coordinator {
             }
         }
         if let Ok((fields, ids)) = fields {
-            let codec = Codec::new(&c.fields, &ids);
+            let codec = Arc::new(Codec::new(&c.fields, &ids));
             let host = CollectionHost {
                 fields: Arc::new(fields),
                 codec,
@@ -1130,6 +1147,19 @@ impl Coordinator {
         Ok(listed)
     }
 
+    /// The active Collection `name` of `tenant` in `catalog`, once the Server serves.
+    fn active<'a>(
+        &self,
+        catalog: &'a Catalog,
+        tenant: &str,
+        name: &str,
+    ) -> Result<&'a Collection, ApiError> {
+        let tenant_id = self.serving(tenant)?;
+        (catalog.collection(tenant_id, name))
+            .filter(|c| c.state == CollectionState::Active)
+            .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))
+    }
+
     /// The Collection `name` of `tenant` in `catalog` and its host, when it is served: when this
     /// Node holds every Shard of it.
     fn hosted<'a>(
@@ -1138,12 +1168,9 @@ impl Coordinator {
         tenant: &str,
         name: &str,
     ) -> Result<(&'a Collection, Arc<CollectionHost>), ApiError> {
-        let tenant_id = self.serving(tenant)?;
-        let collection = (catalog.collection(tenant_id, name))
-            .filter(|c| c.state == CollectionState::Active)
-            .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?;
-        // shortcut: a request that needs a Shard placed on another Node is refused, until shard
-        // ops go between Nodes (thoth-ng-yyyx.18, thoth-ng-yyyx.19).
+        let collection = self.active(catalog, tenant, name)?;
+        // shortcut: a search or a Delete job that needs a Shard placed on another Node is
+        // refused, until they go between Nodes (thoth-ng-yyyx.19, thoth-ng-yyyx.20).
         if let Some(s) = (collection.shards.iter()).find(|s| !self.here(catalog, s)) {
             return Err(ApiError::ClusterUnavailable(format!(
                 "Shard {} of Collection `{name}` is placed on another Node, and this Node does not reach the Shards of other Nodes yet",
@@ -1154,7 +1181,8 @@ impl Coordinator {
         Ok((collection, host.ok_or(ApiError::ShardUnavailable)?))
     }
 
-    /// Appends one mutation of `pk` as its own Batch, on the Shard that owns the key.
+    /// Appends one mutation of `pk` as its own Batch, on the Shard that owns the key, at its
+    /// Primary Replica.
     async fn write(
         &self,
         (tenant, collection, pk): (&str, &str, &str),
@@ -1162,20 +1190,16 @@ impl Coordinator {
         mutation: impl FnOnce(&Codec) -> Result<RecordBody, ApiError>,
     ) -> Result<Written, ApiError> {
         let catalog = self.catalog.snapshot();
-        let (collection, host) = self.hosted(&catalog, tenant, collection)?;
+        let collection = self.active(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
-        let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
-        let mutation = mutation(&host.codec)?;
+        let mutation = mutation(&*self.codec(collection)?)?;
         let puts = matches!(mutation, RecordBody::Put(_)) as usize;
         let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
         // shortcut: a request dropped between the hand-off and the Ack leaves its Put
         // uncounted, and its retry appends nothing; spawn the append if that ever matters.
         let mutations = vec![mutation];
-        let appended = match self.remote() {
-            Some(remote) => (remote.append(collection.identity(at), op_id, mutations, wait)).await,
-            None => shard_ops::append(shard, op_id, mutations, wait).await,
-        };
-        let appended = appended.map_err(|e| self.failed(collection, at, e))?;
+        let appended = self.append(&catalog, (collection, at), op_id, mutations, wait);
+        let appended = appended.await?;
         if !appended.deduped {
             self.stats.record_ingest(puts);
         }
@@ -1221,18 +1245,16 @@ impl Coordinator {
     /// shortcut: the body is decoded on the caller's worker thread, tens of milliseconds at
     /// 16 MiB; move it under `spawn_blocking` if ingest measurements show it starves others.
     pub async fn put_documents(
-        &self,
+        self: &Arc<Self>,
         (tenant, collection): (&str, &str),
         op_id: Option<Vec<u8>>,
         body: &[u8],
     ) -> Result<Vec<ShardPart>, ApiError> {
         let catalog = self.catalog.snapshot();
-        let (collection, host) = self.hosted(&catalog, tenant, collection)?;
-        if host.shards.len() < collection.shards.len() {
-            return Err(ApiError::ShardUnavailable);
-        }
+        let collection = self.active(&catalog, tenant, collection)?;
+        let codec = self.codec(collection)?;
         let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
-        let puts = host.codec.batch(body, self.server.max_batch_documents)?;
+        let puts = codec.batch(body, self.server.max_batch_documents)?;
         // Split by Shard, keeping the request's order within each.
         let mut parts = vec![(0, Vec::new()); collection.shards.len()];
         for put in puts {
@@ -1245,22 +1267,20 @@ impl Coordinator {
                 "{bytes} encoded bytes for one Shard, over the limit of {MAX_BATCH_BYTES}"
             )));
         }
-        // The parts are appended together; one that is with its writer commits even if the
-        // client has gone, and its documents are counted then: those of a part this request
-        // appended, not of one its Op id had already committed.
+        // The parts are appended together, each at its Shard's Primary Replica; one that is
+        // with its writer commits even if the client has gone, and its documents are counted
+        // then: those of a part this request appended, not of one its Op id had already
+        // committed.
+        let c = Arc::new(collection.clone());
         let appends: Vec<_> = (parts.into_iter().enumerate())
             .filter(|(_, (_, part))| !part.is_empty())
             .map(|(at, (_, part))| {
-                let (host, op_id, documents) = (Arc::clone(&host), op_id.clone(), part.len());
-                let (stats, identity) = (Arc::clone(&self.stats), collection.identity(at));
-                let remote = self.remote().cloned();
+                let (this, catalog, c) = (Arc::clone(self), Arc::clone(&catalog), Arc::clone(&c));
+                let (op_id, documents) = (op_id.clone(), part.len());
                 let append = async move {
-                    let appended = match remote {
-                        Some(remote) => remote.append(identity, op_id, part, wait).await?,
-                        None => shard_ops::append(&host.shards[at], op_id, part, wait).await?,
-                    };
+                    let appended = this.append(&catalog, (&c, at), op_id, part, wait).await?;
                     if !appended.deduped {
-                        stats.record_ingest(documents);
+                        this.stats.record_ingest(documents);
                     }
                     Ok(appended.ack)
                 };
@@ -1274,41 +1294,52 @@ impl Coordinator {
             outcomes.push(ShardPart {
                 shard: collection.shards[at].shard_id,
                 documents,
-                outcome: outcome.map_err(|e| self.failed(collection, at, e)),
+                outcome,
             });
         }
         Ok(outcomes)
     }
 
-    /// The Current revision of `pk`, with its vectors when asked. Reflects every acknowledged
-    /// write of the key.
+    /// The Current revision of `pk`, with its vectors when asked, from the Primary Replica of
+    /// its Shard. Reflects every acknowledged write of the key.
     pub async fn get_document(
         &self,
         (tenant, collection, pk): (&str, &str, &str),
         vectors: bool,
     ) -> Result<Document, ApiError> {
         let catalog = self.catalog.snapshot();
-        let (collection, host) = self.hosted(&catalog, tenant, collection)?;
+        let collection = self.active(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
-        let key = pk.as_bytes().to_vec();
-        let document = match self.remote() {
-            Some(remote) => {
-                let revision = remote.get(collection.identity(at), key).await;
-                let document = |r: Revision| host.codec.document(&r, vectors);
-                revision.and_then(|r| r.map(document).transpose())
+        let (to, primary_term) = self.primary(&catalog, collection, at)?;
+        let (codec, key) = (self.codec(collection)?, pk.as_bytes().to_vec());
+        let document = |r: Revision| codec.document(&r, vectors);
+        let identity = collection.identity(at);
+        let document = match (to, self.remote()) {
+            (To::Here(_), Some(remote)) => {
+                let revision = remote.get(identity, primary_term, key).await;
+                let document = revision.and_then(|r| r.map(document).transpose());
+                document.map_err(|e| self.failed(collection, at, e))
             }
             // Reads files and decodes a payload: blocking.
-            None => tokio::task::spawn_blocking(move || {
-                let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
-                let revision = shard_ops::get(shard, &key)?;
-                revision
-                    .map(|r| host.codec.document(&r, vectors))
-                    .transpose()
-            })
-            .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?,
+            (To::Here(shard), None) => {
+                let codec = Arc::clone(&codec);
+                let read = tokio::task::spawn_blocking(move || {
+                    let revision = shard_ops::get(&shard, &key)?;
+                    revision.map(|r| codec.document(&r, vectors)).transpose()
+                });
+                let read = read.await.map_err(|e| ApiError::Internal(e.to_string()))?;
+                read.map_err(|e| self.failed(collection, at, e))
+            }
+            (To::Node(client), _) => {
+                let request = ShardRequest::Get {
+                    shard: identity,
+                    primary_term,
+                    pk: key,
+                };
+                let revision = self.rerouted(client, request).await?.revision();
+                revision.and_then(|r| r.map(document).transpose())
+            }
         };
-        let document = document.map_err(|e| self.failed(collection, at, e))?;
-        document.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")))
+        document?.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")))
     }
 }
