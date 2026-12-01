@@ -409,7 +409,7 @@ fn a_pinned_manifest_keeps_its_files_through_gc_and_a_released_pin_lets_gc_delet
 
 fn take(holder: &str) -> ManifestDelta {
     ManifestDelta {
-        take_retention_pin: Some(holder.into()),
+        take_retention_pin: Some((holder.into(), 7)),
         ..Default::default()
     }
 }
@@ -431,6 +431,7 @@ fn a_retention_pin_keeps_its_manifest_and_packs_through_gc_and_a_reopen_until_re
         holder: "move-1".into(),
         manifest_id: 1,
         seq: 20,
+        taken_at_ms: 7,
     };
     assert_eq!(taken.retention_pins, vec![pin.clone()]);
     // One pin per holder, and only a held pin is released: neither publishes.

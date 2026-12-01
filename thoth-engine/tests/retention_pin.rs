@@ -7,10 +7,13 @@ use common::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thoth_engine::clock::Clock;
 use thoth_engine::derived::{Deriver, SegmentIndexBuilder, Step};
 use thoth_engine::fs::{FaultFs, Fs};
-use thoth_engine::log::Shard;
+use thoth_engine::log::{metric_names, Shard};
 use thoth_engine::manifest::{Manifest, ManifestDelta, RetentionPin};
+use thoth_engine::telemetry::Telemetry;
 
 /// Every file `m` names, relative to the Shard directory, its own included.
 fn files(m: &Manifest) -> BTreeSet<String> {
@@ -89,6 +92,7 @@ fn a_retention_pin_keeps_every_file_through_compaction_merges_and_a_restart_unti
         holder: "move-1".into(),
         manifest_id: before.manifest().manifest_id,
         seq: before.manifest().canonical_checkpoint(),
+        taken_at_ms: h.clock.now_ms(),
     };
     assert_eq!(pin, want);
     let pinned = files(before.manifest());
@@ -140,6 +144,39 @@ fn a_retention_pin_keeps_every_file_through_compaction_merges_and_a_restart_unti
     );
     let current = files(shard.pin().manifest());
     assert_eq!(missing(&h, &current), Vec::<String>::new());
+}
+
+#[test]
+fn each_shard_reports_its_oldest_retention_pin_s_age_and_the_seqs_compaction_is_held_back_from() {
+    let telemetry = Telemetry::new();
+    let h = harness_with(derived_config(2));
+    let shard = telemetry.in_scope(|| h.open_real());
+    let label = IDENTITY.label();
+    let gauges = || {
+        let snapshot = telemetry.snapshot();
+        let gauge = |name| snapshot.gauge(name, &[("shard", &label)]).unwrap_or(-1.0);
+        let names = [
+            metric_names::RETENTION_PIN_AGE,
+            metric_names::RETENTION_PIN_HELD_BACK,
+        ];
+        names.map(gauge)
+    };
+    ingest(&h, &shard, 0);
+    eventually("0 without a pin", || gauges() == [0.0, 0.0]);
+    let pin = shard.take_retention_pin("move-1").unwrap();
+    assert_eq!(pin.taken_at_ms, h.clock.now_ms());
+    // The writer's maintenance tick reports them: the clock's time since, and the Seqs of the
+    // Packs sealed since.
+    h.clock.advance(Duration::from_secs(7));
+    ingest(&h, &shard, 1);
+    let age = (h.clock.now_ms() - pin.taken_at_ms) as f64 / 1000.0;
+    let held_back = (shard.packs().last().unwrap().last_seq - pin.seq) as f64;
+    assert!(age >= 7.0 && held_back > 0.0);
+    eventually("the pin's age and the Seqs past it", || {
+        gauges() == [age, held_back]
+    });
+    shard.release_retention_pin("move-1").unwrap();
+    eventually("0 once released", || gauges() == [0.0, 0.0]);
 }
 
 #[test]
