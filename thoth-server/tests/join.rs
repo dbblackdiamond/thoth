@@ -657,34 +657,44 @@ fn a_new_node_at_the_cluster_address_of_a_listed_node_is_refused_until_that_node
     };
     let transport = network.keyed(key).transport("a test");
     let ask = |join: &Join| runtime().block_on(ask(&*transport, &a_address, join));
-    // B asking to be added at its own address is a member already.
+    // B asking to be added at its own address is a member already; another Node asking to be
+    // added there is refused.
     assert_eq!(ask(&join(b_id, true)), JoinAnswer::Member);
-    // A new Node at B's address, as a Server on an empty volume at B's stable name, is refused
-    // while B is listed, from its first ask on, which asks only whether it would be added: so it
-    // has dropped nothing. Nothing changes.
-    let new = Uuid::now_v7();
-    for add in [false, true] {
-        let answer = ask(&join(new, add));
-        let refused =
-            matches!(&answer, JoinAnswer::Refused(why) if why.contains(&b_id.to_string()));
-        assert!(refused, "{answer:?}");
-    }
-    assert_eq!(a.snapshot(), before);
-    // B's volume lost, it is drained and removed: a new Node at its address then joins.
+    let answer = ask(&join(Uuid::now_v7(), true));
+    let held = |why: &str| why.contains(&format!("Node {b_id} holds that cluster address"));
+    assert!(
+        matches!(&answer, JoinAnswer::Refused(why) if held(why)),
+        "{answer:?}"
+    );
+    // B's volume is lost: a Server on an empty one at B's address, as at B's stable name, is a
+    // new Node. It refuses B's Raft messages, which the Leader still sends there, and starts a
+    // cluster of one; its join is refused while B is listed, from its first ask, which asks only
+    // whether it would be added, so it drops nothing. Nothing changes.
     drop(b);
-    let drain = Change::Drain {
-        node: b_id,
-        draining: true,
-    };
-    a.commit(drain).unwrap();
-    a.remove(b_id).unwrap();
     let cluster = Cluster {
         network: network.keyed(key),
         key,
         offers: Arc::default(),
     };
     let c = CatalogStore::open(Arc::new(RealFs), dirs[2].path(), at_b.clone(), cluster).unwrap();
-    let c_id = *c.snapshot().nodes.keys().next().unwrap();
+    let alone = c.snapshot();
+    let c_id = *alone.nodes.keys().next().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let refused = c.join(&a_address);
+    assert!(
+        matches!(&refused, Err(CatalogError::JoinRefused(why)) if held(why)),
+        "{refused:?}"
+    );
+    // Its Raft group runs, and leads it: a change that changes nothing commits.
+    assert_eq!(c.commit(Change::VoterCount(3)).unwrap(), alone.version);
+    assert_eq!((a.snapshot(), c.snapshot()), (before, alone));
+    // B drained and removed, the new Node joins at that address.
+    let drain = Change::Drain {
+        node: b_id,
+        draining: true,
+    };
+    a.commit(drain).unwrap();
+    a.remove(b_id).unwrap();
     c.join(&a_address).unwrap();
     let catalog = agree(&a, &c);
     assert!(!catalog.nodes.contains_key(&b_id));

@@ -504,11 +504,13 @@ pub(crate) fn write_recovery(fs: &dyn Fs, dir: &Path, recovered: &Applied) -> io
 /// A Raft message, as the transport carries it: CBOR, as every message between Nodes.
 #[derive(Serialize, Deserialize)]
 enum Message {
-    Append(AppendEntriesRequest<Types>),
-    Vote(VoteRequest<Types>),
-    PreVote(VoteRequest<Types>),
+    /// Raft's own messages, each after the id of the Node it is for, which the Node at that
+    /// address refuses unless it is that Node ([`for_this_node`]).
+    Append(NodeId, AppendEntriesRequest<Types>),
+    Vote(NodeId, VoteRequest<Types>),
+    PreVote(NodeId, VoteRequest<Types>),
     /// Boxed: it carries the whole Catalog.
-    Snapshot(Box<(Vote, SnapshotMetaOf<Types>, Applied)>),
+    Snapshot(NodeId, Box<(Vote, SnapshotMetaOf<Types>, Applied)>),
     Join(Join),
     /// A Catalog change, from the Node `from`, which is not the Leader. Each message that asks
     /// the Leader to change something names its sender, which it refuses unless a member
@@ -541,21 +543,23 @@ pub struct Network(pub Arc<dyn Transport>);
 impl RaftNetworkFactory<Types> for Network {
     type Network = ToNode;
 
-    async fn new_client(&mut self, _target: NodeId, node: &NodeAddr) -> ToNode {
+    async fn new_client(&mut self, target: NodeId, node: &NodeAddr) -> ToNode {
         ToNode {
             transport: Arc::clone(&self.0),
             to: node.cluster.clone().unwrap_or_default(),
+            id: target,
         }
     }
 }
 
-/// The messages to one Node. An answer that does not come back within the deadline openraft
-/// gives (`RPCOption::soft_ttl`), or that is an error, makes the Node unreachable to openraft,
-/// which then backs off: openraft waits on a call for as long as it runs, so a Node that never
-/// answers would otherwise hold its replication for good.
+/// The messages to one Node, `id`, at its cluster address `to`. An answer that does not come
+/// back within the deadline openraft gives (`RPCOption::soft_ttl`), or that is an error, makes
+/// the Node unreachable to openraft, which then backs off: openraft waits on a call for as long
+/// as it runs, so a Node that never answers would otherwise hold its replication for good.
 pub struct ToNode {
     transport: Arc<dyn Transport>,
     to: String,
+    id: NodeId,
 }
 
 impl ToNode {
@@ -585,7 +589,8 @@ impl RaftNetworkV2<Types> for ToNode {
         option: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
         // No conflict hint on the wire: the Leader finds the matching entry by search.
-        let appended: StreamAppendResult<Types> = self.call(&Message::Append(rpc), &option).await?;
+        let message = Message::Append(self.id, rpc);
+        let appended: StreamAppendResult<Types> = self.call(&message, &option).await?;
         Ok(appended.map_err(Into::into))
     }
 
@@ -594,7 +599,7 @@ impl RaftNetworkV2<Types> for ToNode {
         rpc: VoteRequest<Types>,
         option: RPCOption,
     ) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        Ok(self.call(&Message::Vote(rpc), &option).await?)
+        Ok(self.call(&Message::Vote(self.id, rpc), &option).await?)
     }
 
     async fn pre_vote(
@@ -602,7 +607,7 @@ impl RaftNetworkV2<Types> for ToNode {
         rpc: VoteRequest<Types>,
         option: RPCOption,
     ) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        Ok(self.call(&Message::PreVote(rpc), &option).await?)
+        Ok(self.call(&Message::PreVote(self.id, rpc), &option).await?)
     }
 
     async fn full_snapshot(
@@ -612,7 +617,8 @@ impl RaftNetworkV2<Types> for ToNode {
         _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        let message = Message::Snapshot(Box::new((vote, snapshot.meta, snapshot.snapshot)));
+        let snapshot = Box::new((vote, snapshot.meta, snapshot.snapshot));
+        let message = Message::Snapshot(self.id, snapshot);
         Ok(self.call(&message, &option).await?)
     }
 }
@@ -1111,12 +1117,12 @@ pub async fn ask_down(raft: &Raft, transport: &dyn Transport) -> Option<BTreeSet
 /// vote without its snapshot, and must neither lead nor be elected on the log of before.
 fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
     let (vote, ids) = match message {
-        Message::Append(rpc) => {
+        Message::Append(_, rpc) => {
             let first = rpc.entries.first().map(|e| e.log_id);
             (&rpc.vote, [rpc.prev_log_id, first])
         }
-        Message::Vote(rpc) | Message::PreVote(rpc) => (&rpc.vote, [rpc.last_log_id, None]),
-        Message::Snapshot(message) => (&message.0, [message.1.last_log_id, None]),
+        Message::Vote(_, rpc) | Message::PreVote(_, rpc) => (&rpc.vote, [rpc.last_log_id, None]),
+        Message::Snapshot(_, message) => (&message.0, [message.1.last_log_id, None]),
         // Not Raft's: answered as the Node's own state stands.
         Message::Join(_)
         | Message::Change { .. }
@@ -1135,6 +1141,27 @@ fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Refuses a Raft message for another Node than `me`: the sender's membership holds that Node
+/// at this one's cluster address, as when a Server on an empty volume takes the stable name of
+/// a Node still listed, and that Node's log is not this one's.
+fn for_this_node(message: &Message, me: NodeId) -> Result<(), String> {
+    let to = match message {
+        Message::Append(to, _)
+        | Message::Vote(to, _)
+        | Message::PreVote(to, _)
+        | Message::Snapshot(to, _) => *to,
+        _ => return Ok(()),
+    };
+    match to == me {
+        true => Ok(()),
+        false => Err(format!(
+            "this is Node {}, not Node {}: they share a cluster address",
+            Uuid::from_u128(me),
+            Uuid::from_u128(to)
+        )),
+    }
+}
+
 async fn serve(
     raft: &Raft,
     transport: &dyn Transport,
@@ -1149,17 +1176,25 @@ async fn serve(
         Ok(message) => message,
         Err(e) => return answer::<()>(Err(e)),
     };
-    if let Err(why) = of_this_recovery(&message, raft.metrics().borrow_watched().current_term) {
+    let (me, term) = {
+        let metrics = raft.metrics();
+        let m = metrics.borrow_watched();
+        (m.id, m.current_term)
+    };
+    if let Err(why) = for_this_node(&message, me) {
+        return answer::<()>(Err(why));
+    }
+    if let Err(why) = of_this_recovery(&message, term) {
         return answer::<()>(Err(why));
     }
     match message {
-        Message::Append(rpc) => answer(
+        Message::Append(_, rpc) => answer(
             (raft.append_entries(rpc).await)
                 .map(|r| -> StreamAppendResult<Types> { r.map_err(Into::into) }),
         ),
-        Message::Vote(rpc) => answer(raft.vote(rpc).await),
-        Message::PreVote(rpc) => answer(raft.pre_vote(rpc).await),
-        Message::Snapshot(message) => {
+        Message::Vote(_, rpc) => answer(raft.vote(rpc).await),
+        Message::PreVote(_, rpc) => answer(raft.pre_vote(rpc).await),
+        Message::Snapshot(_, message) => {
             let (vote, meta, snapshot) = *message;
             answer(
                 raft.install_full_snapshot(vote, Snapshot { meta, snapshot })
@@ -1297,17 +1332,27 @@ mod tests {
         assert_eq!(catalog.version, 2);
     }
 
+    /// From Node 1, to Node 2.
     fn append(term: u64, prev: Option<LogId>) -> Message {
-        Message::Append(AppendEntriesRequest {
+        let rpc = AppendEntriesRequest {
             vote: Vote::new_committed(term, 1),
             prev_log_id: prev,
             entries: Vec::new(),
             leader_commit: None,
-        })
+        };
+        Message::Append(2, rpc)
     }
 
     fn vote(term: u64, last: Option<LogId>) -> Message {
-        Message::Vote(VoteRequest::new(Vote::new(term, 1), last))
+        Message::Vote(2, VoteRequest::new(Vote::new(term, 1), last))
+    }
+
+    #[test]
+    fn a_node_refuses_a_raft_message_for_another_node_at_its_address() {
+        assert!(for_this_node(&append(1, None), 2).is_ok());
+        assert!(for_this_node(&vote(1, None), 3).is_err());
+        assert!(for_this_node(&append(1, None), 3).is_err());
+        assert!(for_this_node(&Message::Down, 3).is_ok());
     }
 
     #[test]
