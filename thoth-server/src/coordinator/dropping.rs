@@ -153,6 +153,14 @@ impl Coordinator {
 
     /// Closes this Node's Shards of `c`, removes their keyspaces and deletes its files here.
     fn drop_steps(&self, c: &Collection) -> Result<(), String> {
+        // A Move's bootstrap here holds its Shard's keyspaces until its next file, where it
+        // finds the Collection dropping.
+        while lock(&self.bootstraps).values().any(|id| *id == c.id) {
+            if self.stopping().is_some() {
+                return Err("the Server stops before a Move's bootstrap here ended".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let host = lock(&self.hosts).remove(&c.id);
         for shard in host.map(|h| h.shards.clone()).into_iter().flatten() {
             self.close_shard(shard)?;

@@ -215,11 +215,25 @@ impl Coordinator {
         }
     }
 
-    /// Answers a shard op another Node sent ([`ShardService::serve`]). A search's round, an op
-    /// naming its Shards ([`ShardRequest::named`]), holds a place in this Node's search cap
-    /// until its answer is built, and is refused 429 at once without one. A Shard the op finds
-    /// failed stops this Node, as a request made here does.
-    async fn serve_shard(&self, mut request: ShardRequest) -> Result<ShardResponse, ApiError> {
+    /// Answers a shard op another Node sent ([`ShardService::serve`]), a Move's export here
+    /// ([`Coordinator::export_shard`]). A search's round, an op naming its Shards
+    /// ([`ShardRequest::named`]), holds a place in this Node's search cap until its answer is
+    /// built, and is refused 429 at once without one. A Shard the op finds failed stops this
+    /// Node, as a request made here does.
+    async fn serve_shard(
+        self: &Arc<Self>,
+        mut request: ShardRequest,
+    ) -> Result<ShardResponse, ApiError> {
+        if let ShardRequest::ExportShard { shard, move_id } = request {
+            let this = Arc::clone(self);
+            let export = tokio::task::spawn_blocking(move || this.export_shard(shard, move_id));
+            let export = export
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            return Ok(ShardResponse::ExportShard {
+                export: Box::new(export?),
+            });
+        }
         let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());
         let _slot = (!named.is_empty())
             .then(|| self.search_slot())

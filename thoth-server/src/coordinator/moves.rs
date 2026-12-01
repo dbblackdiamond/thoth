@@ -4,8 +4,8 @@
 //! Shard's log and takes a retention pin on its Manifest, held by the Move's id: from then on the
 //! Shard answers searches and gets and refuses writes, retryably, while the Collection's other
 //! Shards take theirs. The pin lives as long as the Catalog lists the Move: each reconcile
-//! releases every pin no Move listed from this Node names. Nothing is copied yet
-//! (thoth-ng-yyyx.29).
+//! releases every pin no Move listed from this Node names. The destination then copies the
+//! Shard (`bootstrap.rs`).
 use super::{holds_primary, lock, ApiError, Coordinator, NotOpen};
 use crate::catalog::{
     Catalog, CatalogError, Change, Collection, CollectionState, Move, ShardRange,
@@ -93,8 +93,9 @@ impl Coordinator {
         m.ok_or_else(|| ApiError::Internal("the Move started is not listed".into()))
     }
 
-    /// Holds each Shard of `c` hosted here as the Catalog's Moves ask ([`Self::hold_move`]). A
-    /// Shard that cannot be held so stops serving, as one whose Schema cannot follow the
+    /// Holds each Shard of `c` hosted here as the Catalog's Moves ask ([`Self::hold_move`]), and
+    /// removes the exports no Move from here at its bootstrap needs ([`Self::unstage_exports`]).
+    /// A Shard that cannot be held so stops serving, as one whose Schema cannot follow the
     /// Catalog, until the next start.
     pub(super) fn hold_moves(&self, c: &Collection) {
         let Some(host) = lock(&self.hosts).get(&c.id).cloned() else {
@@ -106,7 +107,9 @@ impl Coordinator {
             let Some(s) = c.shards.iter().find(|s| s.shard_id == shard_id) else {
                 continue;
             };
-            let Err(cause) = self.hold_move(&catalog, s, &shard.shard) else {
+            let held = (self.hold_move(&catalog, s, &shard.shard))
+                .and_then(|()| self.unstage_exports(c.id, s));
+            let Err(cause) = held else {
                 continue;
             };
             tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard_id, cause, "the Shard is not held as its Move asks");
@@ -178,19 +181,28 @@ fn block_on<F: Future>(f: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::MoveStep;
+    use crate::catalog::{Cluster, MoveStep};
     use crate::config::Config;
-    use crate::transport::{Faults, InMemoryNetwork};
+    use crate::host::ShardHost;
+    use crate::shard_ops::{self, Clauses};
+    use crate::shard_service::{ShardExported, ShardResponse};
+    use crate::transport::{
+        Answer, CallError, Faults, Handler, InMemoryNetwork, Network, Transport,
+    };
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::Router;
     use serde_json::{json, Value};
     use std::collections::BTreeSet;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Mutex;
     use std::time::Duration;
-    use thoth_engine::fs::RealFs;
-    use thoth_engine::log::metric_names;
+    use thoth_engine::fs::{FaultFs, Fs, RealFs};
+    use thoth_engine::log::{importing, metric_names, Appended, Engine};
+    use thoth_engine::search::{FieldBoost, TextQuery};
     use thoth_engine::telemetry::Telemetry;
+    use thoth_format::{DocKey, RecordBody};
     use tower::ServiceExt;
 
     const MANAGEMENT: &str = "management-key";
@@ -199,6 +211,27 @@ mod tests {
     /// A Node over `dir` on `network`, holding the tests' cluster key, whose active logs seal
     /// within a moment.
     fn open(dir: &Path, network: &Arc<InMemoryNetwork>) -> Arc<Coordinator> {
+        Coordinator::open_on(Arc::new(RealFs), &config(dir), Arc::clone(network)).unwrap()
+    }
+
+    /// [`open`], its files through `fs` and its calls to the other Nodes through `tap`.
+    fn open_tapped(
+        fs: Arc<dyn Fs>,
+        dir: &Path,
+        network: &Arc<InMemoryNetwork>,
+        tap: &Arc<Tap>,
+    ) -> Arc<Coordinator> {
+        let key = Some(blake3::hash(b"cluster-key"));
+        let tapped = Tapped(network.keyed(key), Arc::clone(tap));
+        let cluster = Cluster {
+            network: Arc::new(tapped),
+            key,
+            offers: Arc::default(),
+        };
+        Coordinator::open_in(fs, &config(dir), cluster, None).unwrap()
+    }
+
+    fn config(dir: &Path) -> Config {
         let mut config = Config::default();
         config.server.data_dir = dir.to_owned();
         config.engine.log.seal_age = Duration::from_millis(100);
@@ -221,7 +254,99 @@ mod tests {
         config.server.cluster_key_file = dir.join("cluster.key");
         std::fs::write(&config.server.cluster_key_file, "cluster-key").unwrap();
         config.validate().unwrap();
-        Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(network)).unwrap()
+        config
+    }
+
+    /// What a Node's calls to the others meet on their way ([`Tapped`]).
+    #[derive(Default)]
+    struct Tap {
+        /// A Move's export and file reads are lost while set.
+        held: AtomicBool,
+        /// Each file read is answered this many milliseconds late.
+        slow: AtomicU64,
+        /// The first answer to a read of a file whose name ends so has its last byte changed.
+        corrupt: Mutex<Option<String>>,
+        /// The file reads answered, by name and offset.
+        reads: Mutex<Vec<(String, u64)>>,
+        /// The names of the files whose answer was changed.
+        corrupted: Mutex<Vec<String>>,
+        /// The export the destination was answered last.
+        exported: Mutex<Option<ShardExported>>,
+    }
+
+    /// A Node's side of the network, its calls to the others through a [`Tap`].
+    struct Tapped(Arc<dyn Network>, Arc<Tap>);
+    struct TappedTransport(Arc<dyn Transport>, Arc<Tap>);
+
+    impl Network for Tapped {
+        fn serve(&self, address: &str, handler: Handler) {
+            self.0.serve(address, handler)
+        }
+
+        fn transport(&self, address: &str) -> Arc<dyn Transport> {
+            Arc::new(TappedTransport(
+                self.0.transport(address),
+                Arc::clone(&self.1),
+            ))
+        }
+    }
+
+    /// The variant a CBOR message names, and what it holds.
+    fn variant(message: &ciborium::Value) -> Option<(&str, &ciborium::Value)> {
+        let (name, inner) = message.as_map()?.first()?;
+        Some((name.as_text()?, inner))
+    }
+
+    impl Transport for TappedTransport {
+        fn call(&self, to: &str, request: Vec<u8>) -> Answer {
+            let message: Option<ciborium::Value> = ciborium::from_reader(&request[..]).ok();
+            let (read, export) = match message.as_ref().and_then(variant) {
+                Some(("FileRead", read)) => {
+                    let field = |name| {
+                        let mut fields = read.as_map().unwrap().iter();
+                        fields
+                            .find(|(k, _)| k.as_text() == Some(name))
+                            .unwrap()
+                            .1
+                            .clone()
+                    };
+                    let name = field("name").into_text().unwrap();
+                    let offset = u64::try_from(field("offset").into_integer().unwrap());
+                    (Some((name, offset.unwrap())), false)
+                }
+                Some(("ShardOp", op)) => (None, variant(op).unwrap().0 == "ExportShard"),
+                _ => (None, false),
+            };
+            let tap = Arc::clone(&self.1);
+            if (read.is_some() || export) && tap.held.load(Ordering::SeqCst) {
+                let to = to.to_owned();
+                return Box::pin(async move { Err(CallError::Unreachable(to)) });
+            }
+            let answer = self.0.call(to, request);
+            Box::pin(async move {
+                let mut answer = answer.await?;
+                if export {
+                    let exported: Result<Result<ShardResponse, ApiError>, _> =
+                        ciborium::from_reader(&answer[..]);
+                    if let Ok(Ok(ShardResponse::ExportShard { export })) = exported {
+                        *tap.exported.lock().unwrap() = Some(*export);
+                    }
+                }
+                let Some((name, offset)) = read else {
+                    return Ok(answer);
+                };
+                let slow = tap.slow.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(slow)).await;
+                let mut corrupt = tap.corrupt.lock().unwrap();
+                if corrupt.as_ref().is_some_and(|end| name.ends_with(&**end)) {
+                    *corrupt = None;
+                    *answer.last_mut().unwrap() ^= 1;
+                    tap.corrupted.lock().unwrap().push(name.clone());
+                }
+                tap.reads.lock().unwrap().push((name, offset));
+                Ok(answer)
+            })
+        }
     }
 
     /// `node`'s API router and admin router.
@@ -287,7 +412,10 @@ mod tests {
         let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
         let decl = serde_json::from_value(decl).unwrap();
         rt.block_on(a.create_collection("default", decl)).unwrap();
-        let b = open(dirs[1].path(), &network);
+        // B's copy is held throughout: the Move stays at its bootstrap.
+        let tap = Arc::new(Tap::default());
+        tap.held.store(true, Ordering::SeqCst);
+        let b = open_tapped(Arc::new(RealFs), dirs[1].path(), &network, &tap);
         rt.block_on(b.join(a.node_id().to_string())).unwrap();
         let (ida, idb) = (a.node_id(), b.node_id());
         let c = a.catalog().collection(1, "notes").unwrap().clone();
@@ -453,5 +581,405 @@ mod tests {
         eventually("the Collection leaves the Catalog", || {
             [&a, &b].iter().all(|n| n.catalog().collections.is_empty())
         });
+    }
+
+    /// A Batch of Shard 0 acknowledged: its Op id, its mutations and the Ack.
+    type Acked = (Vec<u8>, Vec<RecordBody>, Appended);
+
+    /// A Move's two Nodes. A leads and holds both Shards of `notes`; B, its files through `fs`
+    /// and its calls to A through `tap`, has joined. Shard 0 holds `pks`, three Batches written
+    /// on A, one deleting, each acknowledged; A has sealed and indexed them, and holds a fourth
+    /// in its log.
+    struct Moving {
+        rt: tokio::runtime::Runtime,
+        a: Arc<Coordinator>,
+        b: Arc<Coordinator>,
+        c: Collection,
+        pks: Vec<String>,
+        acked: Vec<Acked>,
+    }
+
+    fn moving(
+        dirs: &[tempfile::TempDir],
+        network: &Arc<InMemoryNetwork>,
+        fs: Arc<dyn Fs>,
+        tap: &Arc<Tap>,
+    ) -> Moving {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let a = open(dirs[0].path(), network);
+        let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
+        let decl = serde_json::from_value(decl).unwrap();
+        rt.block_on(a.create_collection("default", decl)).unwrap();
+        let b = open_tapped(fs, dirs[1].path(), network, tap);
+        rt.block_on(b.join(a.node_id().to_string())).unwrap();
+        let c = a.catalog().collection(1, "notes").unwrap().clone();
+        let on = |at: usize| -> Vec<String> {
+            let pks = (0..).map(|i| format!("doc-{i}"));
+            pks.filter(|pk| c.shard_of(pk.as_bytes()) == at)
+                .take(30)
+                .collect()
+        };
+        let pks = on(0);
+        let codec = a.codec(&c).unwrap();
+        let puts = |pks: &[String], word: &str| -> Vec<RecordBody> {
+            let put = |pk: &String| {
+                let title = json!({ "fields": { "title": format!("{word} note {pk}") } });
+                RecordBody::Put(
+                    codec
+                        .put(pk, serde_json::from_value(title).unwrap())
+                        .unwrap(),
+                )
+            };
+            pks.iter().map(put).collect()
+        };
+        let delete = RecordBody::DeleteById {
+            pk: pks[20].clone().into_bytes(),
+        };
+        let host = a.service.shard(c.identity(0)).unwrap();
+        let term = c.shards[0].primary_term;
+        let mut acked = Vec::new();
+        let mut append = |i: usize, mutations: Vec<RecordBody>| {
+            let op_id = format!("op-{i}").into_bytes();
+            let wait = Duration::from_secs(5);
+            let appended = shard_ops::append(&host, term, op_id.clone(), mutations.clone(), wait);
+            acked.push((op_id, mutations, rt.block_on(appended).unwrap()));
+        };
+        append(0, puts(&pks, "disk"));
+        append(1, puts(&pks[..10], "flash"));
+        append(2, vec![delete]);
+        let others = on(1)
+            .into_iter()
+            .map(|pk| json!({ "pk": pk, "fields": { "title": pk } }));
+        let body = json!({ "documents": others.collect::<Vec<_>>() }).to_string();
+        rt.block_on(a.put_documents(("default", "notes"), None, body.as_bytes()))
+            .unwrap();
+        eventually("A seals Shard 0's log into Packs and indexes them", || {
+            let m = host.shard.pin().manifest().clone();
+            !m.packs.is_empty() && m.segment_coverage() == host.shard.committed_seq()
+        });
+        append(3, puts(&pks[25..], "memory"));
+        drop(host);
+        Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        }
+    }
+
+    /// The text search of `word` on `shard`, as one Shard's clauses.
+    fn searched(engine: &Engine, shard: &Arc<ShardHost>, word: &str) -> Option<Vec<(DocKey, f64)>> {
+        let clauses = Clauses {
+            text: Some(TextQuery {
+                text: word.into(),
+                fields: vec![FieldBoost {
+                    field_id: 0,
+                    boost: 1.0,
+                }],
+            }),
+            vector: None,
+            filter: None,
+            rescore: None,
+            top_k: 100,
+            active: None,
+        };
+        let mut lists = shard_ops::search_shards(engine, &[Arc::clone(shard)], &clauses, true);
+        lists.pop().unwrap().unwrap().1.text
+    }
+
+    #[test]
+    fn while_a_move_s_destination_copies_the_shard_its_source_answers_and_nothing_waits_on_the_copy(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        tap.held.store(true, Ordering::SeqCst);
+        let Moving {
+            rt, a, b, c, pks, ..
+        } = moving(&dirs, &network, Arc::new(RealFs), &tap);
+        let notes = "/v1/tenants/default/collections/notes";
+        let staying = (0..).map(|i| format!("doc-{i}"));
+        let staying = staying.filter(|pk| c.shard_of(pk.as_bytes()) == 1);
+        let staying: Vec<String> = staying.take(5).collect();
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        let b_root = b.shard_root(c.id, c.shards[0].shard_id);
+        // Through either Node: a get and a search of the moving Shard answered by its source, a
+        // write to the other Shard acknowledged, one to the moving Shard refused at once. The
+        // destination's copy is held meanwhile, so none of them waits on it.
+        let answers = |node: &Arc<Coordinator>, i: usize| {
+            let api = routers(node).0;
+            let path = format!("{notes}/documents/{}", pks[i % 20]);
+            let got = rt.block_on(call(&api, Some(DOCUMENT), ("GET", &path), Value::Null));
+            assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+            let search = format!("{notes}/search");
+            let query = json!({ "text": { "query": "disk" }, "top_k": 100 });
+            let found = rt.block_on(call(&api, Some(DOCUMENT), ("POST", &search), query));
+            assert_eq!(found.0, StatusCode::OK, "{}", found.1);
+            let hits = found.1["hits"].as_array().unwrap().iter();
+            let moving = hits.filter(|h| h["shard"] == c.shards[0].shard_id).count();
+            assert!(moving >= 14, "{}", found.1);
+        };
+        let put = |node: &Arc<Coordinator>, pk: &str| {
+            let (path, body) = (
+                format!("{notes}/documents/{pk}"),
+                json!({ "fields": { "title": pk } }),
+            );
+            let api = routers(node).0;
+            rt.block_on(call(&api, Some(DOCUMENT), ("PUT", &path), body))
+        };
+        for node in [&a, &b] {
+            answers(node, 0);
+            assert_eq!(put(node, &staying[0]).0, StatusCode::OK);
+            let started = Instant::now();
+            let (status, body) = put(node, &pks[0]);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+        assert!(b.service.shard(c.identity(0)).is_err());
+
+        // Copied slowly, each of its files' chunks late: the source answers throughout.
+        tap.slow.store(20, Ordering::SeqCst);
+        tap.held.store(false, Ordering::SeqCst);
+        let (mut asked, mut while_copying) = (0, 0);
+        let recorded = |node: &Arc<Coordinator>| {
+            let catalog = node.catalog();
+            let s = &catalog.collections[0].shards[0];
+            s.moving
+                .as_ref()
+                .is_some_and(|m| m.step == MoveStep::CatchUp)
+        };
+        while !recorded(&a) {
+            let copying = importing(&RealFs, &b_root).unwrap();
+            answers([&a, &b][asked % 2], asked);
+            assert_eq!(put(&b, &staying[asked % 5]).0, StatusCode::OK);
+            while_copying += copying as usize;
+            asked += 1;
+        }
+        assert!(while_copying > 0, "{asked} asked");
+        eventually("B opens its Replica", || {
+            b.service.shard(c.identity(0)).is_ok()
+        });
+        answers(&b, 0);
+    }
+
+    #[test]
+    fn a_move_s_destination_copies_each_file_checked_and_opens_a_replica_answering_as_the_source_did_once_the_catalog_records_its_copy(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        // The first chunk of a Pack read is changed on its way: that Pack is copied again.
+        *tap.corrupt.lock().unwrap() = Some(".pack".into());
+        let moving = moving(&dirs, &network, Arc::new(RealFs), &tap);
+        let Moving { rt, a, b, c, .. } = &moving;
+        let (ida, idb, identity) = (a.node_id(), b.node_id(), c.identity(0));
+        let source = a.service.shard(identity).unwrap();
+        let before = a.catalog().version;
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, idb))
+            .unwrap();
+        let started = before + 1;
+
+        // One Catalog change records the copy, on every Node: the Move goes on to its catch-up,
+        // the destination still outside the In-sync set; the Collection's version is its.
+        let recorded = |node: &Arc<Coordinator>| {
+            let catalog = node.catalog();
+            let s = &catalog.collections[0].shards[0];
+            s.moving
+                .as_ref()
+                .is_some_and(|m| m.step == MoveStep::CatchUp)
+        };
+        eventually("the Catalog records the copy", || {
+            recorded(a) && recorded(b)
+        });
+        let catalog = a.catalog();
+        let (listed, s) = (&catalog.collections[0], &catalog.collections[0].shards[0]);
+        let m = Move {
+            id: started,
+            source: ida,
+            destination: idb,
+            step: MoveStep::CatchUp,
+        };
+        assert_eq!(s.moving.as_ref(), Some(&m));
+        assert!(listed.version > started);
+        assert_eq!(
+            (&s.placement, &s.in_sync, s.primary_replica),
+            (
+                &BTreeSet::from([ida, idb]),
+                &BTreeSet::from([ida]),
+                Some(ida)
+            )
+        );
+        let placed = rt.block_on(call(
+            &routers(a).1,
+            None,
+            ("GET", "/cluster/placement"),
+            Value::Null,
+        ));
+        assert_eq!(
+            placed.1["collections"][0]["shards"][0]["moving"]["step"],
+            "catch_up"
+        );
+
+        // B opened its Replica: a Secondary Replica under A's Primary term, holding the Shard's
+        // whole log, frozen as its source's.
+        eventually("B opens its Replica", || b.service.shard(identity).is_ok());
+        let replica = b.service.shard(identity).unwrap();
+        let term = s.primary_term;
+        let secondary = ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: term,
+        };
+        assert_eq!(replica.shard.replica(), secondary);
+        assert_eq!(replica.shard.committed_seq(), source.shard.committed_seq());
+        assert!(b.not_open().is_empty());
+
+        // It copied every file of the Manifest the source pinned for it, and the three
+        // keyspaces and the frames past it, each from its start; the Pack whose chunk was
+        // changed twice, refused the first time.
+        let exported = tap.exported.lock().unwrap().clone().unwrap();
+        let pins = source.shard.retention_pins();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(
+            (&pins[0].holder, pins[0].manifest_id),
+            (&m.holder(), exported.manifest.manifest_id)
+        );
+        assert!(!exported.manifest.packs.is_empty());
+        let dumps = ["ops", "pk", "vis", "frames"].map(|d| format!("import/{d}"));
+        let want: BTreeSet<String> = exported.manifest.files().chain(dumps).collect();
+        let paths: BTreeSet<String> = exported.files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(paths, want);
+        let reads = tap.reads.lock().unwrap().clone();
+        for f in &exported.files {
+            assert_eq!(f.name, format!("move-{started}/{}", f.path));
+            assert!(reads.contains(&(f.name.clone(), 0)), "{}", f.name);
+        }
+        let corrupted = tap.corrupted.lock().unwrap().clone();
+        assert_eq!(corrupted.len(), 1);
+        let from_start = reads.iter().filter(|r| **r == (corrupted[0].clone(), 0));
+        assert_eq!(from_start.count(), 2, "{reads:?}");
+        // Nothing of the copy's own is left: on B the dumps, on A the export.
+        let b_root = b.shard_root(c.id, c.shards[0].shard_id);
+        assert!(!importing(&RealFs, &b_root).unwrap());
+        assert!(!b_root.join("import").exists());
+        let a_root = a.shard_root(c.id, c.shards[0].shard_id);
+        eventually("A removes its export", || {
+            !a_root.join(format!("export-{started}")).exists()
+        });
+
+        // Asked directly, it answers every get as the source does on its frozen log, and each
+        // text search as the source does, once each has indexed its log.
+        for pk in &moving.pks {
+            let get = |shard| shard_ops::get(shard, pk.as_bytes()).unwrap();
+            assert_eq!(get(&replica), get(&source), "{pk}");
+        }
+        assert!(shard_ops::get(&replica, moving.pks[20].as_bytes())
+            .unwrap()
+            .is_none());
+        let engines = (&a.engine, &b.engine);
+        for word in ["disk", "flash", "memory", "note"] {
+            eventually(&format!("a search of `{word}` answers alike"), || {
+                let found = searched(engines.1, &replica, word);
+                found.as_ref().is_some_and(|f| !f.is_empty())
+                    && found == searched(engines.0, &source, word)
+            });
+        }
+        // Made the Primary Replica under the next Primary term, it finds each Batch the source
+        // acknowledged by its Op id, with its Ack, and takes the next as new.
+        let primary = ReplicaState {
+            role: ReplicaRole::PrimaryReplica,
+            primary_term: term + 1,
+        };
+        rt.block_on(replica.shard.set_replica(primary)).unwrap();
+        let wait = Duration::from_secs(5);
+        for (op_id, mutations, appended) in &moving.acked {
+            let again =
+                shard_ops::append(&replica, term + 1, op_id.clone(), mutations.clone(), wait);
+            let again = rt.block_on(again).unwrap();
+            assert!(again.deduped && again.ack == appended.ack, "{op_id:?}");
+        }
+        let (op_id, mutations, appended) = moving.acked[0].clone();
+        let new = shard_ops::append(
+            &replica,
+            term + 1,
+            [op_id, b"!".to_vec()].concat(),
+            mutations,
+            wait,
+        );
+        let new = rt.block_on(new).unwrap();
+        assert!(!new.deduped && new.ack.first_seq > appended.ack.last_seq);
+    }
+
+    /// A Move whose destination, B, is cut at the `nth` `point` of its bootstrap from the
+    /// Move's start; B then restarts on what the cut left. No Replica opens from the cut's
+    /// leftovers: B's reconcile at its restart finishes the copy, or begins it again on a
+    /// directory the import clears, and the Catalog records it once whole.
+    fn bootstrap_cut_then_restart(point: &str, nth: u64) {
+        let what = format!("B cut at {point} #{nth}");
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let tap = Arc::new(Tap::default());
+        let moving = moving(&dirs, &network, fault.clone(), &tap);
+        let Moving { rt, a, b, c, .. } = moving;
+        let identity = c.identity(0);
+        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + nth);
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        eventually(&what, || fault.crashed());
+        assert!(b.service.shard(identity).is_err(), "{what}");
+        stop(b);
+        let b = open_tapped(fault.recover(), dirs[1].path(), &network, &tap);
+        let recorded = |node: &Arc<Coordinator>| {
+            let catalog = node.catalog();
+            let s = &catalog.collections[0].shards[0];
+            s.moving
+                .as_ref()
+                .is_some_and(|m| m.step == MoveStep::CatchUp)
+        };
+        eventually(&what, || recorded(&a) && b.service.shard(identity).is_ok());
+        let (source, replica) = (
+            a.service.shard(identity).unwrap(),
+            b.service.shard(identity).unwrap(),
+        );
+        assert_eq!(
+            replica.shard.committed_seq(),
+            source.shard.committed_seq(),
+            "{what}"
+        );
+        for pk in &moving.pks {
+            let get = |shard| shard_ops::get(shard, pk.as_bytes()).unwrap();
+            assert_eq!(get(&replica), get(&source), "{what}: {pk}");
+        }
+        let b_root = b.shard_root(c.id, c.shards[0].shard_id);
+        assert!(!b_root.join("import").exists(), "{what}");
+        assert!(b.not_open().is_empty(), "{what}");
+        drop((source, replica));
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_bootstrap_cut_at_each_step_on_the_destination_is_finished_or_begun_again_at_its_restart_opening_no_partial_replica(
+    ) {
+        // The import's marker; a file copied, before and once in place; the keyspaces loaded;
+        // the log written; the files synced; the Manifest installed; the marker removed.
+        for (point, nth) in [
+            ("import.marked", 1),
+            ("file_copy.synced", 1),
+            ("file_copy.renamed", 2),
+            ("import.directory_loaded", 2),
+            ("active.dir_synced", 1),
+            ("import.files_synced", 1),
+            ("current.renamed", 1),
+            ("import.unmarked", 1),
+        ] {
+            bootstrap_cut_then_restart(point, nth);
+        }
     }
 }
