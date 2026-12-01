@@ -13,7 +13,7 @@ use crate::shard_service::{ShardClient, ShardService};
 use crate::stats::ApiStats;
 use crate::transport::{Faults, InMemoryNetwork};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thoth_engine::config::EngineConfig;
@@ -218,6 +218,9 @@ pub enum ApiError {
     /// The cluster did not answer a join: the Node named is not reached, or has no Leader.
     #[error("{0}")]
     ClusterUnavailable(String),
+    /// Taking a vote away is refused, and would be again.
+    #[error("{0}")]
+    SeatRefused(String),
     #[error(
         "the request deadline passed; a write's outcome is unknown: retry it with the same Op id"
     )]
@@ -474,6 +477,42 @@ impl Coordinator {
             CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
             e => ApiError::Internal(format!("joining: {e}")),
         })
+    }
+
+    /// Takes the vote from the Node `node`, and the cluster gives its seat to `successor` or by
+    /// its rule ([`CatalogStore::unseat`]). 404 for a Node this Node's Catalog does not list.
+    pub async fn unseat(
+        self: &Arc<Self>,
+        node: Uuid,
+        successor: Option<Uuid>,
+    ) -> Result<(), ApiError> {
+        if !self.catalog().nodes.contains_key(&node) {
+            return Err(ApiError::NotFound(format!("no Node {node} in the cluster")));
+        }
+        let this = Arc::clone(self);
+        let unseated = tokio::task::spawn_blocking(move || this.catalog.unseat(node, successor));
+        let unseated = unseated
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        unseated.map_err(|e| match e {
+            CatalogError::SeatRefused(why) => ApiError::SeatRefused(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("taking a vote away: {e}")),
+        })
+    }
+
+    /// The Nodes the Leader has had no answer from, asked of it; `None` when no Leader answers.
+    pub async fn down(self: &Arc<Self>) -> Option<BTreeSet<Uuid>> {
+        let this = Arc::clone(self);
+        let down = tokio::task::spawn_blocking(move || this.catalog.down()).await;
+        down.ok().flatten()
+    }
+
+    /// How many voters this Node has had no answer from if it leads; 0 if it does not.
+    pub fn voters_down(&self) -> usize {
+        let (catalog, down) = (self.catalog(), self.catalog.down_here().unwrap_or_default());
+        let voter = |id: &&Uuid| catalog.nodes.get(id).is_some_and(|n| n.voter);
+        down.iter().filter(voter).count()
     }
 
     /// The Shards that are not open. While there is one the Server is not ready and every call

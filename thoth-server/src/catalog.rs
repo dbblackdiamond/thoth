@@ -37,6 +37,9 @@ use uuid::Uuid;
 pub const CATALOG_VERSION: &str = "thoth_catalog_version";
 /// Collections in the state `dropping` (gauge).
 pub const COLLECTIONS_DROPPING: &str = "thoth_collections_dropping";
+/// The voters the Leader has had no answer from ([`raft::DOWN_AFTER`]), on the Leader; 0 on
+/// every other Node (gauge).
+pub const VOTERS_DOWN: &str = "thoth_cluster_voters_down";
 
 /// Sets the gauges read from the catalog the Server serves.
 pub(crate) fn publish(catalog: &Catalog) {
@@ -551,6 +554,9 @@ pub enum CatalogError {
     /// The join is refused, and would be again.
     #[error("the join is refused: {0}")]
     JoinRefused(String),
+    /// Taking a vote away is refused, and would be again.
+    #[error("{0}")]
+    SeatRefused(String),
     /// The cluster did not answer a join in time, or a change: the Node named is not reached,
     /// or there is no Leader. A join that dropped this Node's own Catalog resumes at the next
     /// call or start.
@@ -904,6 +910,47 @@ impl CatalogStore {
     pub fn leader(&self) -> Option<Uuid> {
         let metrics = self.raft().metrics().borrow_watched().clone();
         metrics.current_leader.map(Uuid::from_u128)
+    }
+
+    /// The Nodes this Node has had no answer from ([`raft::DOWN_AFTER`]) if it leads; `None`
+    /// otherwise: liveness is in the Leader's memory only (clustering design section 5.1).
+    pub fn down_here(&self) -> Option<BTreeSet<Uuid>> {
+        let down = raft::down(&self.raft())?;
+        Some(down.into_iter().map(Uuid::from_u128).collect())
+    }
+
+    /// The Nodes the Leader counts down, asked of it; `None` when no Leader answers. Blocking.
+    pub fn down(&self) -> Option<BTreeSet<Uuid>> {
+        let (raft, transport) = (self.raft(), self.transport());
+        let down = self.local.block_on(raft::ask_down(&raft, &*transport))?;
+        Some(down.into_iter().map(Uuid::from_u128).collect())
+    }
+
+    /// Takes the vote from the Node `node` (clustering design section 13): the Leader gives its
+    /// seat to `successor`, or to the Node that is up with the most recent Catalog, the lowest id
+    /// breaking ties ([`raft::successor`]). Returns once this Node's Catalog shows the vote
+    /// taken, or after the wait. A Node that does not vote succeeds at once, so the call can be
+    /// repeated, as after an answer that did not come. Refused for the Leader, and when the Node
+    /// that would take the seat is down or far behind or there is none. Blocking.
+    pub fn unseat(&self, node: Uuid, successor: Option<Uuid>) -> Result<(), CatalogError> {
+        let unseat = raft::Unseat {
+            node: node.as_u128(),
+            successor: successor.map(|s| s.as_u128()),
+        };
+        let (raft, transport) = (self.raft(), self.transport());
+        match self
+            .local
+            .block_on(raft::ask_unseat(&raft, &*transport, unseat))
+        {
+            raft::Seated::Refused(why) => return Err(CatalogError::SeatRefused(why)),
+            raft::Seated::Retry(why) => return Err(CatalogError::Unavailable(why)),
+            raft::Seated::To(_) => {}
+        }
+        let start = std::time::Instant::now();
+        while self.snapshot().nodes.get(&node).is_some_and(|n| n.voter) && start.elapsed() < WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
     }
 }
 

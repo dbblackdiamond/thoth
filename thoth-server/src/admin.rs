@@ -2,8 +2,9 @@
 //! cluster's Nodes and its Placement, which take no key, and the cluster operations, which take
 //! a management key.
 //! For the cluster's own network, not for clients.
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, VOTERS_DOWN};
 use crate::coordinator::{ApiError, Coordinator, KeyClass};
+use crate::http::ApiPath;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
@@ -14,8 +15,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 use thoth_engine::telemetry::Telemetry;
+use uuid::Uuid;
 
 /// Set once start is done: the Engine is open, the catalog loaded, every Collection reconciled.
 pub type Started = Arc<OnceLock<Arc<Coordinator>>>;
@@ -30,16 +33,22 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/stats", get(stats))
         .route(
             "/metrics",
-            get(move || std::future::ready(metrics(&telemetry))),
+            get(move |State(started)| std::future::ready(metrics(&telemetry, &started))),
         )
         .route("/cluster/nodes", get(nodes))
         .route("/cluster/placement", get(placement))
         .route("/cluster/join", post(join))
+        .route("/cluster/nodes/{id}/unseat", post(unseat))
         .with_state(started)
 }
 
-/// Every series in the Prometheus text format.
-fn metrics(telemetry: &Telemetry) -> impl IntoResponse {
+/// Every series in the Prometheus text format. The voters down are counted at each scrape:
+/// liveness is in the Leader's memory only.
+fn metrics(telemetry: &Telemetry, started: &Started) -> impl IntoResponse {
+    if let Some(c) = started.get() {
+        let down = c.voters_down() as f64;
+        telemetry.in_scope(|| ::metrics::gauge!(VOTERS_DOWN).set(down));
+    }
     let text = telemetry.snapshot().prometheus();
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], text)
 }
@@ -75,11 +84,13 @@ async fn stats(State(started): State<Started>) -> Response {
     }
 }
 
-/// The cluster's Nodes as this Node's Catalog records them, its voter count and its version.
-fn listing(catalog: &Catalog) -> Value {
-    let node = |(id, n): (_, &crate::catalog::NodeRecord)| {
-        let (api, cluster) = (n.addr.api, &n.addr.cluster);
-        json!({ "id": id, "api": api, "cluster": cluster, "state": n.state, "voter": n.voter })
+/// The cluster's Nodes as this Node's Catalog records them, its voter count and its version,
+/// and whether the Leader counts each Node down (`down`, `null` when no Leader answers).
+fn listing(catalog: &Catalog, down: Option<&BTreeSet<Uuid>>) -> Value {
+    let node = |(id, n): (&Uuid, &crate::catalog::NodeRecord)| {
+        let (api, cluster, voter) = (n.addr.api, &n.addr.cluster, n.voter);
+        let down = down.map(|d| d.contains(id));
+        json!({ "id": id, "api": api, "cluster": cluster, "state": n.state, "voter": voter, "down": down })
     };
     let nodes: Vec<Value> = catalog.nodes.iter().map(node).collect();
     let voter_count = catalog.voter_count;
@@ -89,7 +100,7 @@ fn listing(catalog: &Catalog) -> Value {
 /// `GET /cluster/nodes`: [`listing`]; 503 while the Server is starting.
 async fn nodes(State(started): State<Started>) -> Response {
     match started.get() {
-        Some(c) => Json(listing(&c.catalog())).into_response(),
+        Some(c) => listed(c).await,
         None => starting(),
     }
 }
@@ -108,6 +119,21 @@ async fn placement(State(started): State<Started>) -> Response {
     };
     let collections: Vec<Value> = catalog.collections.iter().map(collection).collect();
     Json(json!({ "version": catalog.version, "collections": collections })).into_response()
+}
+
+/// [`listing`], as `coordinator` reads it.
+async fn listed(coordinator: &Arc<Coordinator>) -> Response {
+    let down = coordinator.down().await;
+    Json(listing(&coordinator.catalog(), down.as_ref())).into_response()
+}
+
+/// Nothing unless `headers` carry a management key.
+fn management(coordinator: &Coordinator, headers: &HeaderMap) -> Result<(), ApiError> {
+    let key = coordinator.authenticate(headers.get(AUTHORIZATION).map(|v| v.as_bytes()))?;
+    match key {
+        KeyClass::Management => Ok(()),
+        _ => Err(ApiError::Forbidden),
+    }
 }
 
 /// The body of `POST /cluster/join`.
@@ -129,15 +155,47 @@ async fn join(
         return starting();
     };
     let joined = async {
-        let key = coordinator.authenticate(headers.get(AUTHORIZATION).map(|v| v.as_bytes()))?;
-        if key != KeyClass::Management {
-            return Err(ApiError::Forbidden);
-        }
+        management(coordinator, &headers)?;
         let JoinIn { address } = crate::http::parse(body)?;
         coordinator.join(address).await
     };
     match joined.await {
-        Ok(()) => Json(listing(&coordinator.catalog())).into_response(),
+        Ok(()) => listed(coordinator).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The body of `POST /cluster/nodes/{id}/unseat`, which may be empty.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnseatIn {
+    /// The Node that takes the seat; without it, the cluster chooses.
+    #[serde(default)]
+    successor: Option<Uuid>,
+}
+
+/// `POST /cluster/nodes/{id}/unseat`, with a management key: the Node `id` loses its vote, and
+/// its seat goes to `successor` or to the Node the cluster chooses. Answers the Nodes once this
+/// Node's Catalog shows the change.
+async fn unseat(
+    State(started): State<Started>,
+    ApiPath(id): ApiPath<Uuid>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let unseated = async {
+        management(coordinator, &headers)?;
+        let UnseatIn { successor } = match &body {
+            Ok(bytes) if bytes.is_empty() => UnseatIn::default(),
+            _ => crate::http::parse(body)?,
+        };
+        coordinator.unseat(id, successor).await
+    };
+    match unseated.await {
+        Ok(()) => listed(coordinator).await,
         Err(e) => e.into_response(),
     }
 }

@@ -134,6 +134,168 @@ fn a_cluster_of_one_to_five_nodes_has_one_one_three_three_and_three_voters() {
     });
 }
 
+/// Waits until every one of `nodes` lists the same Nodes, the Leader counting down exactly
+/// those of `down`, and returns the listing.
+async fn counted_down(nodes: &[&Node], down: &[&str]) -> Value {
+    let start = Instant::now();
+    let mut down = down.to_vec();
+    down.sort_unstable();
+    loop {
+        let mut listings = Vec::new();
+        for n in nodes {
+            listings.push(self::nodes(n).await);
+        }
+        let listed = listings[0]["nodes"].as_array().unwrap().iter();
+        let counted: Vec<&str> = (listed.filter(|n| n["down"] == true))
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        if listings.iter().all(|l| *l == listings[0]) && counted == down {
+            return listings.swap_remove(0);
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "{listings:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `thoth_cluster_voters_down`, as `node`'s `/metrics` renders it.
+async fn voters_down(node: &Node) -> f64 {
+    use tower::ServiceExt;
+    let request = axum::http::Request::get("/metrics").body(axum::body::Body::empty());
+    let response = node.admin.clone().oneshot(request.unwrap()).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    let text = String::from_utf8(body.unwrap().to_vec()).unwrap();
+    let sample = text
+        .lines()
+        .find_map(|l| l.strip_prefix("thoth_cluster_voters_down "));
+    sample.unwrap_or_else(|| panic!("{text}")).parse().unwrap()
+}
+
+/// Asks `node`, with `key`, to take the vote from the Node `id`, giving its seat to `successor`.
+async fn unseat(
+    node: &Node,
+    key: Option<&str>,
+    id: &str,
+    successor: Option<&str>,
+) -> (StatusCode, Value) {
+    let path = format!("/cluster/nodes/{id}/unseat");
+    let body = successor.map_or(String::new(), |s| json!({ "successor": s }).to_string());
+    call_as(&node.admin, key, "POST", &path, &[], &body).await
+}
+
+/// The ids of the Nodes `listing` shows voting, in order.
+fn voter_ids(listing: &Value) -> Vec<String> {
+    let nodes = listing["nodes"].as_array().unwrap().iter();
+    let voters = nodes.filter(|n| n["voter"] == true);
+    let mut ids: Vec<String> = voters.map(|n| n["id"].as_str().unwrap().into()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// `ids`, in order.
+fn sorted<const N: usize>(mut ids: [&str; N]) -> [&str; N] {
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn a_voter_that_stops_keeps_its_seat_until_an_operator_gives_it_to_a_node_that_is_up() {
+    let network = network();
+    let dirs: Vec<_> = (0..6).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut all: Vec<Option<Node>> = (dirs.iter())
+        .map(|dir| Some(node(dir.path(), &network, Some(CLUSTER_KEY))))
+        .collect();
+    let rt = runtime();
+    // Six Nodes join through the first: A, B and C vote, D, E and F do not.
+    let ids: Vec<String> = rt.block_on(async {
+        let (mut ids, mut address) = (Vec::new(), String::new());
+        for n in all.iter().flatten() {
+            let (id, me) = alone(n).await;
+            if ids.is_empty() {
+                address = me;
+            } else {
+                let (status, body) = join(n, Some(MANAGEMENT_KEY), &address).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            ids.push(id);
+        }
+        let listing = seated(&all.iter().flatten().collect::<Vec<_>>(), 3).await;
+        assert_eq!(voter_ids(&listing), sorted([&*ids[0], &ids[1], &ids[2]]));
+        ids
+    });
+    let [a, b, c, d, e, f] = [0, 1, 2, 3, 4, 5].map(|i| ids[i].as_str());
+    // C, a voter, and F stop.
+    all[2] = None;
+    all[5] = None;
+    let up: Vec<&Node> = all.iter().flatten().collect();
+    rt.block_on(async {
+        // The Leader, asked through any Node, counts them down once it has had no answer from
+        // them for a while; C keeps its seat all along, and no Node is seated in its place.
+        let listing = counted_down(&up, &[c, f]).await;
+        assert_eq!(voter_ids(&listing), sorted([a, b, c]));
+        // The Leader's metric counts the voter down; every other Node's is 0.
+        let mut counted = Vec::new();
+        for n in &up {
+            counted.push(voters_down(n).await);
+        }
+        let leader = counted
+            .iter()
+            .position(|v| *v == 1.0)
+            .expect("the Leader counts C");
+        counted.sort_by(f64::total_cmp);
+        assert_eq!(counted, [0.0, 0.0, 0.0, 1.0]);
+        let leader_id = ids[[0, 1, 3, 4][leader]].clone();
+
+        // Through B: the call needs a management key, and names a Node of the cluster.
+        let [_, b_node, d_node, _] = [up[0], up[1], up[2], up[3]];
+        assert_eq!(
+            unseat(b_node, None, c, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, body) = unseat(b_node, Some(DOCUMENT_KEY), c, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let nowhere = Uuid::now_v7().to_string();
+        let (status, body) = unseat(b_node, Some(MANAGEMENT_KEY), &nowhere, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        // A successor that is down or votes, or the Leader losing its seat, is refused.
+        for (node, successor, why) in [
+            (c, Some(f), "is down"),
+            (c, Some(a), "votes already"),
+            (c, Some(nowhere.as_str()), "not in the cluster"),
+            (leader_id.as_str(), None, "keeps its seat"),
+        ] {
+            let (status, body) = unseat(b_node, Some(MANAGEMENT_KEY), node, successor).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "seat_refused", "{body}");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains(why), "{message}");
+        }
+        assert_eq!(voter_ids(&nodes(b_node).await), sorted([a, b, c]));
+
+        // Without a successor named, the seat goes to the Node that is up with the most recent
+        // Catalog, the lowest id breaking ties: D or E, both caught up. Two versions: the
+        // successor seated, then C's vote taken. C stays a Node, down.
+        let before = b_node.coordinator.catalog().version;
+        let (status, listing) = unseat(b_node, Some(MANAGEMENT_KEY), c, None).await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        let first = d.min(e);
+        let voters = sorted([a, b, first]);
+        assert_eq!(voter_ids(&listing), voters, "{listing}");
+        assert_eq!(listing["version"], before + 2, "{listing}");
+        let listing = counted_down(&up, &[c, f]).await;
+        assert_eq!(voter_ids(&listing), voters, "{listing}");
+        // Again: C no longer votes, and nothing changes.
+        let (status, again) = unseat(d_node, Some(MANAGEMENT_KEY), c, None).await;
+        assert_eq!((status, &again), (StatusCode::OK, &listing));
+
+        // Named, the other of D and E takes the seat of the voter of A and B that does not lead.
+        let (other, leaving) = (d.max(e), if leader_id == a { b } else { a });
+        let (status, listing) = unseat(d_node, Some(MANAGEMENT_KEY), leaving, Some(other)).await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        let voters = sorted([leader_id.as_str(), first, other]);
+        assert_eq!(voter_ids(&counted_down(&up, &[c, f]).await), voters);
+    });
+}
+
 /// Waits until every one of `catalogs` reads the same Catalog, and returns it.
 fn same(catalogs: &[&dyn Fn() -> Arc<Catalog>]) -> Arc<Catalog> {
     let start = Instant::now();
