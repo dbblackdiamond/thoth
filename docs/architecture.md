@@ -332,7 +332,7 @@ section 16.
 | Pending Delete jobs per Collection (`max_pending_delete_jobs`) | `submit_delete_job` | 429 `overloaded` |
 | Ingest wait (`ingest_wait`): a write held by the Ingest throttle, the ingest bytes budget or the group-commit backlog for that long | `Shard::append_batch_within` | 429 `backpressure`, `Retry-After` from the throttle |
 | Request deadline (`request_deadline`) | `within_deadline` | 504 `deadline` |
-| A definition some Shard is still building | engine `SearchError::IndexNotReady` | 503 `index_not_ready` |
+| A definition the Catalog has not activated for the Collection | engine `SearchError::IndexNotReady` | 503 `index_not_ready` |
 
 The request memory budget sits beside the engine's budget, not inside it (section 3.14).
 
@@ -533,8 +533,13 @@ reads".
   state follows from the manifest: `Registered`, `Backfilling`, `Active` (every Segment carries
   it), `Retired`. A replacement on the same field and kind serves only once Active; a dropped
   definition leaves only its id, as a tombstone. Changes go through `Shard::change_schema`
-  (`SchemaChange`), which the Server's `align` drives. The Schema is per Shard; a
-  Collection-wide activation epoch is a noted `shortcut:`.
+  (`SchemaChange`), which the Server's `align` drives. The Schema is per Shard. A Shard
+  under outside activation (`SchemaChange::OutsideActivation`, every Shard the Server
+  hosts) retires no replaced definition by itself: the caller drops it, and a `Query` names
+  the definitions it reads (`Query::active`). The Server's Catalog activates a definition
+  for the Collection once every Node holding a Replica reports it Active on each
+  (`Change::IndexesActive`, clustering design section 7.2), and each search names the
+  definitions active in the Catalog it read.
 - **Field dictionary** (`FieldDictionaryStore`): a Node's local copy of the Collection's
   append-only map from field name to `u16` id (ADR-0002), as `fields-{version:06}.dict` files.
   The Catalog assigns the ids; `extend` takes its names in id order and assigns none. Ids never
@@ -555,7 +560,9 @@ INVARIANTS: "BM25, filters and search".
   `SearchView` pins: filters become per-Segment ordinal bitmaps, the text clause is scored by
   MaxScore over impact tiers, multi-field BM25 with per-field boosts. Liveness is checked as a
   document would enter the top k. Results carry `Freshness` (`indexed_seq`, `committed_seq`,
-  `visibility_seq`). A field whose definition is still backfilling is `IndexNotReady`.
+  `visibility_seq`). A field whose definition is still backfilling, or, when the query
+  names the definitions it reads, whose named one is not there or not complete, is
+  `IndexNotReady`.
 - **SearchView** (`log/view.rs`): one manifest pin plus a fjall snapshot of the PK directory.
   Every clause of one search goes through the same view. The default view excludes what the
   pinned Visibility generation excludes; `Shard::search_view_latest` also checks the PK
@@ -1006,9 +1013,8 @@ Differences between the design documents and `main`; the code is what runs.
   (INVARIANTS.md VG3), counted once in the budget sum although each Shard's visibility worker
   may hold one step's worth.
 - **Replication and clustering.** Quorum commit, leader terms and fencing, follower
-  reconciliation, relocation, Shard splits and catalog activation epochs are not implemented.
-  Commit is a local `sync_data`. The Schema is per Shard (`schema.rs`, `shortcut:`), and the
-  trainer's cross-node agreement waits for a catalog (`trainer.rs`).
+  reconciliation, relocation and Shard splits are not implemented. Commit is a local
+  `sync_data`. The trainer's cross-node agreement waits for a catalog (`trainer.rs`).
 - **Phase-1 scope fence.** Superseded by ADR-0001: the first gate covers the full engine.
 - **Search consistency options.** The design's opt-in `latest-exclusions` read exists in the
   engine (`Shard::search_view_latest`) but the Server always uses the default snapshot view; a
