@@ -760,13 +760,31 @@ fn newest(fs: &dyn Fs, dir: &Path, files: &[&String]) -> Result<Option<Catalog>,
     unreadable.map_or(Ok(None), Err)
 }
 
-/// The Raft settings of the Catalog's group.
+/// The Raft settings of the Catalog's group. The timings are set from the Catalog's write
+/// measured under load (clustering design section 15): the log written whole and synced twice,
+/// up to 93 ms on Linux and 75 ms on macOS under a test suite, and up to 1.15 s while gigabytes
+/// are written back. A Node's one Catalog thread is blocked in each such write, and a follower
+/// may make three in a row before it answers: a snapshot, the log it purges, then the append.
+/// They are constants, not settings: Nodes whose timings differ elect each other out (a
+/// heartbeat interval past another's election timeout), and they follow the disk's sync, not the
+/// deployment.
 fn config() -> Arc<openraft::Config> {
     let config = openraft::Config {
-        // The log is written whole at each change (`LogStore`): a snapshot every 100 changes,
-        // and the log it holds purged, keep it short. A Node behind the purged log, as one that
-        // joins, gets the snapshot: the whole Catalog, which is small.
-        snapshot_policy: SnapshotPolicy::LogsSinceLast(100),
+        // An append or a heartbeat waits for its answer three quarters of it (`raft::ToNode`),
+        // 375 ms: 1.3 times three writes at 93 ms, four times one. Past it the follower is
+        // backed off, though its append lands.
+        heartbeat_interval: 500,
+        // A Leader's heartbeat is late by its own writes, a follower's answer by its own: 1 s
+        // of stall before an election, 3.6 times three writes at 93 ms.
+        election_timeout_min: 1_500,
+        election_timeout_max: 3_000,
+        // A snapshot installed is three writes or so (the snapshot, the log purged): 1.5 s,
+        // five times that.
+        install_snapshot_timeout: 2_000,
+        // The log is written whole at each change (`LogStore`): a snapshot every
+        // `raft::FAR_BEHIND` changes, and the log it holds purged, keep it short. A Node behind
+        // the purged log, as one that joins, gets the snapshot: the whole Catalog, which is small.
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(raft::FAR_BEHIND),
         max_in_snapshot_log_to_keep: 0,
         ..Default::default()
     };
@@ -1253,7 +1271,9 @@ impl Drop for CatalogStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thoth_engine::fs::{FaultFs, OpKind, RealFs};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use thoth_engine::fs::{FaultFs, FsFile, OpKind, RealFs};
 
     fn collection(name: &str) -> Collection {
         Collection {
@@ -1810,5 +1830,160 @@ mod tests {
         drop(store);
         let store = open(Arc::new(RealFs), dir.path()).unwrap();
         assert_eq!(create(&store, "a").unwrap(), 1);
+    }
+
+    /// The real filesystem whose syncs are a sleep of `.1` instead: a disk that syncs that
+    /// slowly, and the test pays for no real sync.
+    struct SlowSyncs(Duration);
+    struct SlowFile(Box<dyn FsFile>, Duration);
+
+    impl Fs for SlowSyncs {
+        fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            Ok(Box::new(SlowFile(RealFs.create(path)?, self.0)))
+        }
+        fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open(path)
+        }
+        fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            Ok(Box::new(SlowFile(RealFs.open_append(path)?, self.0)))
+        }
+        fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+            RealFs.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.remove(path)
+        }
+        fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+            RealFs.list(dir)
+        }
+        fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.create_dir_all(path)
+        }
+        fn sync_dir(&self, _dir: &Path) -> Result<(), FsError> {
+            std::thread::sleep(self.0);
+            Ok(())
+        }
+    }
+
+    impl FsFile for SlowFile {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+        fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+            self.0.append(buf)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+            self.0.read_at(offset, buf)
+        }
+        fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+            self.0.set_len(len)
+        }
+        fn sync_data(&self) -> Result<(), FsError> {
+            std::thread::sleep(self.1);
+            Ok(())
+        }
+        fn sync_all(&self) -> Result<(), FsError> {
+            self.sync_data()
+        }
+    }
+
+    /// A network that counts the calls ending without an answer: cut at openraft's deadline
+    /// (`raft::ToNode`), which backs the Node called off, or failed.
+    struct Counted(Arc<dyn transport::Network>, Arc<AtomicUsize>);
+    struct CountedCalls(Arc<dyn transport::Transport>, Arc<AtomicUsize>);
+    /// Counts its call unless the call is answered.
+    struct Unanswered(Arc<AtomicUsize>, bool);
+
+    impl Drop for Unanswered {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl transport::Network for Counted {
+        fn serve(&self, address: &str, handler: transport::Handler) {
+            self.0.serve(address, handler)
+        }
+        fn transport(&self, address: &str) -> Arc<dyn transport::Transport> {
+            Arc::new(CountedCalls(self.0.transport(address), Arc::clone(&self.1)))
+        }
+    }
+
+    impl transport::Transport for CountedCalls {
+        fn call(&self, to: &str, request: Vec<u8>) -> transport::Answer {
+            let (call, unanswered) = (
+                self.0.call(to, request),
+                Unanswered(Arc::clone(&self.1), false),
+            );
+            Box::pin(async move {
+                // Moved in whole, so it drops with the call.
+                let mut unanswered = unanswered;
+                let answer = call.await;
+                unanswered.1 = answer.is_ok();
+                answer
+            })
+        }
+    }
+
+    #[test]
+    fn a_follower_whose_disk_syncs_slowly_is_neither_backed_off_nor_the_cause_of_an_election() {
+        // Each write synced twice takes 90 ms on the third Node, about the slowest measured under
+        // a test suite (`config`): its snapshots, the purges after them and its appends.
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let key = Some(blake3::hash(b"cluster-key"));
+        let unanswered = Arc::new(AtomicUsize::new(0));
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let open = |dir: &tempfile::TempDir, sync_ms| {
+            let cluster = Cluster {
+                network: Arc::new(Counted(network.keyed(key), Arc::clone(&unanswered))),
+                key,
+                offers: Arc::default(),
+            };
+            let fs = Arc::new(SlowSyncs(Duration::from_millis(sync_ms)));
+            CatalogStore::open(fs, dir.path(), NodeAddr::default(), cluster).unwrap()
+        };
+        let stores = [open(&dirs[0], 0), open(&dirs[1], 0), open(&dirs[2], 45)];
+        let to = stores[0].local.id.to_string();
+        for store in &stores[1..] {
+            store.join(&to).unwrap();
+        }
+        let start = Instant::now();
+        let voters = |s: &CatalogStore| s.snapshot().nodes.values().filter(|n| n.voter).count();
+        while !stores.iter().all(|s| voters(s) == 3) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the voters are not seated"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let elected = |s: &CatalogStore| {
+            let m = s.raft().metrics().borrow_watched().clone();
+            (m.current_term, m.current_leader)
+        };
+        let before = (elected(&stores[0]), unanswered.load(Ordering::SeqCst));
+        assert_eq!(before.0 .1, Some(stores[0].local.id.as_u128()));
+
+        // Changes for as long as the longest election timeout, the third Node syncing throughout.
+        let (start, mut n) = (Instant::now(), 0);
+        while start.elapsed() < Duration::from_millis(config().election_timeout_max) {
+            create(&stores[0], &format!("c{n}")).unwrap();
+            n += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let version = stores[0].snapshot().version;
+        while stores.iter().any(|s| s.snapshot().version < version) {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the slow Node lags"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for store in &stores {
+            assert_eq!(elected(store), before.0, "an election, {n} changes");
+        }
+        let cut = unanswered.load(Ordering::SeqCst) - before.1;
+        assert_eq!(cut, 0, "calls cut at the deadline, {n} changes");
     }
 }

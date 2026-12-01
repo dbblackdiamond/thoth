@@ -142,7 +142,9 @@ pub(crate) fn load<T: DeserializeOwned>(
 /// before it.
 ///
 /// shortcut: each change rewrites the whole log, which snapshots keep short (openraft purges
-/// what a snapshot holds); an append-only file once the Catalog's change rate calls for one.
+/// what a snapshot holds), synced twice on the Raft core's one thread: twice an append-only
+/// file's median, its length nearly free (`measure_the_log_append`); an append-only file, or
+/// the write off that thread, once the Catalog's change rate calls for one (thoth-ng-yyyx.49).
 #[derive(Clone)]
 pub struct LogStore {
     fs: Arc<dyn Fs>,
@@ -848,12 +850,15 @@ async fn seat(raft: &Raft, leader: NodeId, applied: &Mutex<Applied>) {
 }
 
 /// A Node the Leader has had no answer from for this long is down (clustering design section
-/// 13): 60 heartbeats at openraft's interval. It is the Leader's view, in its memory only.
+/// 13): six heartbeats. A Node's answers are held back by its own writes, three in a row at
+/// most, 280 ms at the slowest measured under a test suite (`catalog::config`). It is the
+/// Leader's view, in its memory only.
 pub const DOWN_AFTER: Duration = Duration::from_secs(3);
 
 /// A Node that lacks more of the Leader's log than this is far behind, and takes no seat: as
 /// many changes as the Leader keeps between snapshots (`catalog::config`), past which what it
-/// lacks may be purged, so that only the whole Catalog would catch it up.
+/// lacks may be purged, so that only the whole Catalog would catch it up. The log written whole
+/// at this length costs about a millisecond more than at one entry: the syncs cost the rest.
 pub const FAR_BEHIND: u64 = 100;
 
 /// A Node as the Leader sees it, from openraft's progress of each Node: when the Node last
@@ -1104,7 +1109,9 @@ fn of_a_member(m: &RaftMetrics<Types>, from: NodeId) -> Result<(), String> {
 }
 
 /// The Nodes the Leader counts down, asked of it; `None` when it does not answer within a
-/// second, so that the Node listing never waits long on a Leader cut off.
+/// second, so that the Node listing never waits long on a Leader cut off. The Leader answers
+/// from memory once its one Catalog thread is out of its writes: three in a row at most, 280 ms
+/// at the slowest measured under a test suite, not a write-back of gigabytes.
 pub async fn ask_down(raft: &Raft, transport: &dyn Transport) -> Option<BTreeSet<NodeId>> {
     let wait = Duration::from_secs(1);
     to_leader(raft, transport, &Message::Down, wait).await.ok()
@@ -1330,6 +1337,111 @@ mod tests {
         assert_eq!(catalog.removed, BTreeSet::from([Uuid::from_u128(3)]));
         // The first entry does not count; the mark and the Node leaving do.
         assert_eq!(catalog.version, 2);
+    }
+
+    /// The Catalog's append as a follower makes it, the whole `raft-log` written and synced at
+    /// each, at log lengths up to past the snapshot interval; beside it, one entry appended to an
+    /// open file and synced, what an append-only log would cost. Each Change creates a Collection
+    /// of 16 Shards, 4 text fields under the default analyzer, a vector and 4 filters. Run in
+    /// release, on the disk under test:
+    /// `THOTH_RAFT_LOG_DIR=/path cargo test --release -p thoth-server --lib measure_the_log_append -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_the_log_append() {
+        use crate::catalog::{
+            shard_ranges, Collection, CollectionState, FieldDecl, Metric, VectorDecl,
+        };
+        use std::time::Instant;
+        use thoth_engine::fs::RealFs;
+        let rounds: usize = std::env::var("THOTH_RAFT_ROUNDS").map_or(200, |v| v.parse().unwrap());
+        let root = std::env::var("THOTH_RAFT_LOG_DIR")
+            .map_or_else(|_| std::env::temp_dir(), PathBuf::from);
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let text = FieldDecl {
+            text: Some(Default::default()),
+            ..FieldDecl::default()
+        };
+        let mut fields: BTreeMap<String, FieldDecl> = (0..4)
+            .map(|i| (format!("text_{i}"), text.clone()))
+            .collect();
+        for i in 0..4 {
+            let filter = FieldDecl {
+                filter: true,
+                ..FieldDecl::default()
+            };
+            fields.insert(format!("filter_{i}"), filter);
+        }
+        let vector = FieldDecl {
+            vector: Some(VectorDecl {
+                dims: 768,
+                metric: Metric::Cosine,
+            }),
+            ..FieldDecl::default()
+        };
+        fields.insert("embedding".into(), vector);
+        let entry = |index: u64| Entry {
+            log_id: log_id(1, index),
+            payload: EntryPayload::Normal(Change::Create {
+                collection: Collection {
+                    tenant_id: 1,
+                    name: format!("collection-{index}"),
+                    id: Uuid::now_v7(),
+                    state: CollectionState::Active,
+                    shards: shard_ranges(16),
+                    fields: fields.clone(),
+                    dropped_fields: BTreeSet::new(),
+                    field_ids: None,
+                    version: 0,
+                },
+                max_collections: u32::MAX,
+            }),
+        };
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let report = |what: &str, mut took: Vec<Duration>| {
+            took.sort_unstable();
+            let at = |q: f64| ms(took[((took.len() - 1) as f64 * q) as usize]);
+            eprintln!(
+                "{what}: p50 {:.2} ms, p90 {:.2}, p99 {:.2}, max {:.2} ({} rounds)",
+                at(0.5),
+                at(0.9),
+                at(0.99),
+                ms(*took.last().unwrap()),
+                took.len()
+            );
+        };
+        for entries in [1, 10, 50, 100, 200] {
+            let log = Log {
+                vote: Some(Vote::new_committed(1, 1)),
+                purged: None,
+                entries: (0..entries).map(|i| (i, entry(i))).collect(),
+            };
+            let bytes = cbor(&log).len();
+            let mut took = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let t = Instant::now();
+                save(&RealFs, dir.path(), (LOG, "catalog"), &log).unwrap();
+                took.push(t.elapsed());
+            }
+            let encode = Instant::now();
+            for _ in 0..rounds {
+                crc32c::crc32c(&cbor(&log));
+            }
+            let encode = ms(encode.elapsed()) / rounds as f64;
+            report(
+                &format!("{entries} entries, {bytes} bytes, encode {encode:.2} ms; written whole"),
+                took,
+            );
+        }
+        let one = cbor(&entry(0));
+        let mut file = RealFs.create(&dir.path().join("append-only")).unwrap();
+        let mut took = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let t = Instant::now();
+            file.append(&one).unwrap();
+            file.sync_data().unwrap();
+            took.push(t.elapsed());
+        }
+        report(&format!("one entry of {} bytes appended", one.len()), took);
     }
 
     /// From Node 1, to Node 2.
