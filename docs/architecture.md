@@ -130,7 +130,8 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   (`shard_service::handler`: a shard op, a `ShardOp` message, answered by the Coordinator once
   it is open; anything else to `file_copy::handler`: a chunk of a file the Node offered; and
   anything else to `raft::handler`: Raft messages, refused when sent under an earlier
-  recovery's term; joins; and a vote taken away or the Nodes down, asked of the Leader) and its
+  recovery's term; joins; a recovery's ask for a promise; and a vote taken away or the Nodes
+  down, asked of the Leader) and its
   CBOR answer. 401 unless the call sends
   the cluster key as `Authorization: Bearer <key>`, checked before the body is read (at most
   `MAX_MESSAGE_BYTES`); 503 until the Raft group serves.
