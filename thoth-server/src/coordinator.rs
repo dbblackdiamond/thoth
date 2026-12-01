@@ -3,7 +3,7 @@
 //! thin and another transport can call the same functions.
 use crate::catalog::{
     shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
-    CollectionState, FieldDecl, NodeAddr,
+    CollectionState, FieldDecl, NodeAddr, Recovery,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
@@ -221,6 +221,9 @@ pub enum ApiError {
     /// Taking a vote away is refused, and would be again.
     #[error("{0}")]
     SeatRefused(String),
+    /// The recovery call refused; nothing changed.
+    #[error("{0}")]
+    RecoveryRefused(String),
     #[error(
         "the request deadline passed; a write's outcome is unknown: retry it with the same Op id"
     )]
@@ -513,6 +516,28 @@ impl Coordinator {
         let (catalog, down) = (self.catalog(), self.catalog.down_here().unwrap_or_default());
         let voter = |id: &&Uuid| catalog.nodes.get(id).is_some_and(|n| n.voter);
         down.iter().filter(voter).count()
+    }
+
+    /// Makes this Node the only voter of its cluster, when the voters lost for good leave no
+    /// majority: the Nodes `lost` leave it, and every other Node follows this one (clustering
+    /// design section 13). Unless `confirm`, only reports what it would make, the Catalog
+    /// version this Node holds included.
+    pub async fn recover(
+        self: &Arc<Self>,
+        lost: BTreeSet<Uuid>,
+        confirm: bool,
+    ) -> Result<Recovery, ApiError> {
+        let this = Arc::clone(self);
+        let recovered = tokio::task::spawn_blocking(move || {
+            // No create while the Catalog is replaced.
+            let _change = lock(&this.changes);
+            this.catalog.make_only_voter(&lost, confirm)
+        });
+        let recovered = (recovered.await).map_err(|e| ApiError::Internal(e.to_string()))?;
+        recovered.map_err(|e| match e {
+            CatalogError::RecoveryRefused(why) => ApiError::RecoveryRefused(why),
+            e => ApiError::Internal(format!("recovering: {e}")),
+        })
     }
 
     /// The Shards that are not open. While there is one the Server is not ready and every call
