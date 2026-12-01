@@ -274,7 +274,7 @@ pub(crate) struct Shared {
     /// Held across each visibility worker step, so a Shard's workers take turns.
     pub(crate) visibility_turn: Mutex<()>,
     /// Committed Seq minus `visibility_seq`, and minus the compaction horizon (per `shard`).
-    visibility_lag: [::metrics::Gauge; 3],
+    visibility_lag: [::metrics::Gauge; 5],
     /// Rate limits client appends while the indexing lag is over the freshness target.
     pub(crate) throttle: throttle::Throttle,
     pub manifests: Arc<ManifestStore>,
@@ -341,11 +341,12 @@ impl Shared {
         Ok(())
     }
 
-    /// Sets the visibility lag gauges against `committed_seq`, and moves the ingest throttle:
-    /// the writer's on each commit and maintenance tick, so they trail a worker's step by at
-    /// most `log.maintenance_interval`.
+    /// Sets the visibility lag and retention pin gauges against `committed_seq`, and moves the
+    /// ingest throttle: the writer's on each commit and maintenance tick, so they trail a
+    /// worker's step by at most `log.maintenance_interval`.
     pub(crate) fn report_visibility(&self, committed_seq: u64) {
-        let (visibility_seq, frontier, settled, pending) = {
+        let now = self.clock.now_ms();
+        let (visibility_seq, frontier, settled, pending, pinned) = {
             let view = self.view();
             let m = view.pin.manifest();
             let visibility_seq = m.derived_checkpoints.visibility_seq;
@@ -354,14 +355,19 @@ impl Shared {
             let pending = &m.visibility.pending_jobs;
             let jobs = pending.iter().map(|j| j.command_seq - 1);
             let settled = jobs.fold(frontier, u64::min);
-            (visibility_seq, frontier, settled, pending.len())
+            let oldest = m.retention_pins.iter().map(|p| p.taken_at_ms).min();
+            let held_back = (m.canonical_checkpoint()).saturating_sub(m.retained_seq());
+            let pinned = oldest.map(|t| (now.saturating_sub(t), held_back));
+            (visibility_seq, frontier, settled, pending.len(), pinned)
         };
-        let [generation, horizon, jobs] = &self.visibility_lag;
+        let [generation, horizon, jobs, pin_age, held_back] = &self.visibility_lag;
         generation.set(committed_seq.saturating_sub(visibility_seq) as f64);
         horizon.set(committed_seq.saturating_sub(self.compaction_horizon()) as f64);
         jobs.set(pending as f64);
-        self.throttle
-            .update(self.clock.now_ms(), committed_seq, frontier, settled);
+        let (age_ms, seqs) = pinned.unwrap_or_default();
+        pin_age.set(age_ms as f64 / 1000.0);
+        held_back.set(seqs as f64);
+        self.throttle.update(now, committed_seq, frontier, settled);
     }
 
     /// The Engine's Projection index cache and this Shard's tag in it.
@@ -1333,7 +1339,7 @@ impl Shard {
     /// at most one; a second is a `Conflict`.
     pub fn take_retention_pin(&self, holder: &str) -> Result<RetentionPin, LogError> {
         let m = self.shared.publish(ManifestDelta {
-            take_retention_pin: Some(holder.to_owned()),
+            take_retention_pin: Some((holder.to_owned(), self.shared.clock.now_ms())),
             ..Default::default()
         })?;
         let pin = m.retention_pins.iter().find(|p| p.holder == holder);

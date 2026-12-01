@@ -377,6 +377,10 @@ pub struct RetentionPin {
     /// holds every Pack back.
     #[serde(default)]
     pub seq: u64,
+    /// The Shard's clock when it was taken, Unix milliseconds: its age is reported per Shard
+    /// (clustering design section 8). 0 in a pin written before it.
+    #[serde(default)]
+    pub taken_at_ms: u64,
 }
 
 /// A Replica's part in its Shard (clustering design 9.1).
@@ -633,9 +637,9 @@ pub struct ManifestDelta {
     pub visibility: Option<VisibilityState>,
     /// Only advances.
     pub visibility_seq: Option<u64>,
-    /// A holder that takes a retention pin on the latest manifest; one it already holds is a
-    /// `Conflict`.
-    pub take_retention_pin: Option<String>,
+    /// A holder that takes a retention pin on the latest manifest, at a clock time in Unix
+    /// milliseconds; one it already holds is a `Conflict`.
+    pub take_retention_pin: Option<(String, u64)>,
     /// Holders whose retention pins are released, before `take_retention_pin`; each must hold
     /// one, else `Conflict`.
     pub release_retention_pins: Vec<String>,
@@ -705,7 +709,7 @@ impl ManifestDelta {
             };
             m.retention_pins.remove(i);
         }
-        if let Some(holder) = &self.take_retention_pin {
+        if let Some((holder, taken_at_ms)) = &self.take_retention_pin {
             if m.retention_pins.iter().any(|p| p.holder == *holder) {
                 return conflict(format!("{holder} already holds a retention pin"));
             }
@@ -716,6 +720,7 @@ impl ManifestDelta {
                 holder: holder.clone(),
                 manifest_id: base.manifest_id,
                 seq: base.canonical_checkpoint(),
+                taken_at_ms: *taken_at_ms,
             });
         }
         let c = &mut m.derived_checkpoints;
