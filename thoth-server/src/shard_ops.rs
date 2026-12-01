@@ -67,6 +67,7 @@ fn query(shard: &ShardHost, clauses: Clauses) -> Result<Query, ApiError> {
         filter: clauses.filter,
         rescore: clauses.rescore,
         top_k: clauses.top_k,
+        active: None,
     })
 }
 

@@ -21,7 +21,9 @@
 //! field and kind its Active definition, so a replacement serves only once complete. A field
 //! whose only definitions are still backfilling is `IndexNotReady`, unless the search allows
 //! partial results ([`Searcher::search_partial`]): then it reads the newest of them on the
-//! Segments it covers and skips the others.
+//! Segments it covers and skips the others. A query that names the definitions activated
+//! across Shards ([`Query::active`], ds2.42) reads only those: the outside signal decides,
+//! and a field without one is `IndexNotReady` whatever this Shard has built.
 mod analyzer;
 pub(crate) mod build;
 mod codec;
@@ -254,6 +256,10 @@ pub struct Query {
     /// `top_k` without a rescore, its `window` with one. The best `top_k` are returned.
     pub rescore: Option<Rescore>,
     pub top_k: usize,
+    /// The definitions a caller activated across Shards (ds2.42): a text or filter clause
+    /// reads its field's definition among these, `IndexNotReady` if it has none or this Shard
+    /// does not cover it yet. `None`: the Shard's own Active one.
+    pub active: Option<Vec<u64>>,
 }
 
 /// A rescore stage over the fused candidates (ADR-0013 item 4).
@@ -694,7 +700,7 @@ impl Searcher {
                 Filter::Eq { field_id, .. }
                 | Filter::In { field_id, .. }
                 | Filter::Range { field_id, .. } => {
-                    if self.definition(m, *field_id, false, false).is_err() {
+                    if self.definition(m, *field_id, false, false, None).is_err() {
                         return false;
                     }
                 }
@@ -704,13 +710,14 @@ impl Searcher {
     }
 
     /// `m`'s definition of `field_id`'s text (or filter) index: its Active one, else with
-    /// `partial` the newest one backfilling.
+    /// `partial` the newest one backfilling. With `active`, only one listed there.
     fn definition(
         &self,
         m: &Manifest,
         field_id: u16,
         text: bool,
         partial: bool,
+        active: Option<&[u64]>,
     ) -> Result<Arc<Definition>, SearchError> {
         let candidates: Vec<&SchemaIndex> = m
             .schema
@@ -730,9 +737,11 @@ impl Searcher {
                 kind: if text { "text" } else { "filter" },
             });
         };
-        let chosen = match candidates.iter().rev().find(|i| m.covers(i.definition_id)) {
+        let listed = |i: &&&SchemaIndex| active.is_none_or(|a| a.contains(&i.definition_id));
+        let mut listed = candidates.iter().rev().filter(listed);
+        let chosen = match listed.clone().find(|i| m.covers(i.definition_id)) {
             Some(active) => active,
-            None if partial => newest,
+            None if partial => listed.next().unwrap_or(newest),
             None => {
                 return Err(SearchError::IndexNotReady {
                     field_id,

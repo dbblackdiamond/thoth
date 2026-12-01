@@ -136,6 +136,7 @@ fn queries() -> Vec<Query> {
             filter: None,
             vector: None,
             rescore: None,
+            active: None,
         },
         Query {
             text: Some(text("quick dog zebra")),
@@ -143,6 +144,7 @@ fn queries() -> Vec<Query> {
             filter: None,
             vector: None,
             rescore: None,
+            active: None,
         },
         Query {
             text: Some(text("dogs")),
@@ -153,6 +155,7 @@ fn queries() -> Vec<Query> {
             }),
             vector: None,
             rescore: None,
+            active: None,
         },
         Query {
             text: None,
@@ -164,6 +167,7 @@ fn queries() -> Vec<Query> {
             }),
             vector: None,
             rescore: None,
+            active: None,
         },
     ]
 }

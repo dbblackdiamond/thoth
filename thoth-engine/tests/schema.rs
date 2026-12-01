@@ -326,6 +326,59 @@ fn a_replacement_serves_only_once_complete_and_the_old_definition_is_dropped() {
     assert_eq!(index_files_of(&h, stemmed), Vec::<String>::new());
 }
 
+/// ds2.42: under outside activation the replacement and its predecessor are both live once the
+/// replacement is complete; a query reads the one it names, and the caller's drop retires the
+/// predecessor.
+#[test]
+fn under_outside_activation_a_query_reads_the_definition_it_names_until_the_caller_drops_the_old() {
+    let h = harness_with(search_config(64));
+    let shard = h.open_real();
+    let s = searcher(&h, &shard);
+    shard
+        .change_schema(vec![SchemaChange::OutsideActivation])
+        .unwrap();
+    let stemmed = IndexDefinition::text(TITLE, AnalyzerConfig::default()).definition_id();
+    ingest(&h, &shard, 0..3);
+    let mut d = deriver_for(&h, &shard, &s);
+    derive_all(&mut d, &shard);
+    let unstemmed = shard
+        .add_index(IndexDefinition::text(
+            TITLE,
+            AnalyzerConfig {
+                stemmer: None,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    steps(&mut d);
+    // Complete, and the old one is not retired: the caller has not signalled.
+    assert_eq!(state(&shard, unstemmed), IndexState::Active);
+    assert_eq!(state(&shard, stemmed), IndexState::Active);
+    let fox = |active: &[u64]| {
+        let query = Query {
+            active: Some(active.to_vec()),
+            ..title_query("fox")
+        };
+        s.search(&shard.search_view(), &query).map(|r| keys(&r))
+    };
+    let stemmed_hits = fox(&[stemmed]).unwrap();
+    assert!(!stemmed_hits.is_empty(), "stemming makes foxes match fox");
+    assert_eq!(fox(&[unstemmed]).unwrap(), vec![], "unstemmed");
+    assert!(matches!(
+        fox(&[]),
+        Err(SearchError::IndexNotReady { definition_id, .. }) if definition_id == unstemmed
+    ));
+    // The signal: the caller drops the old definition, which then goes as any dropped one.
+    shard.drop_index(stemmed).unwrap();
+    steps(&mut d);
+    assert!(purged(&shard, stemmed));
+    assert!(matches!(
+        fox(&[stemmed]),
+        Err(SearchError::IndexNotReady { .. })
+    ));
+    assert_eq!(fox(&[unstemmed]).unwrap(), vec![]);
+}
+
 #[test]
 fn a_partial_search_reads_the_newest_incomplete_definition_and_a_replaced_builder_goes() {
     let h = harness_with(search_config(64));
