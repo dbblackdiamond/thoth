@@ -326,6 +326,7 @@ fn a_drop_held_back_only_by_a_node_lost_for_good_finishes_with_the_recovery_and_
     // A, the Leader, is lost for good with C: B, left alone, recovers. Taking C out finishes the
     // drop, and the name is free again.
     stop(a);
+    lose(&network, &[&ids[0], &ids[2]]);
     rt.block_on(async {
         let lost = [&*ids[0], &*ids[2]];
         let (status, body) = recover(&b, Some(MANAGEMENT_KEY), &lost, true).await;
