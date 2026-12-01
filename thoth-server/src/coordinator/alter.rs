@@ -104,7 +104,7 @@ impl Coordinator {
             dropped_fields: altered.dropped_fields,
         };
         let altered = self.applied(altered.id, change)?;
-        self.reconcile(&altered);
+        self.reconcile_placed();
         self.serving(tenant)?;
         tracing::info!(collection = %altered.name, collection_id = %altered.id, version = altered.version, "Collection altered");
         Ok(altered)
@@ -118,7 +118,7 @@ impl Coordinator {
     pub(super) fn realign(&self, c: &Collection, host: &CollectionHost) {
         let ids = self.local_dictionary(c, &host.fields);
         let mut aligned = ids.is_ok();
-        for (range, shard) in c.shards.iter().zip(&host.shards) {
+        for shard in &host.shards {
             let applied = match &ids {
                 Ok(ids) => {
                     let definitions = c.definitions(ids);
@@ -132,12 +132,12 @@ impl Coordinator {
                 "the Collection's catalog version {} is not applied: {cause}",
                 c.version
             );
-            tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard's Schema is not in line with the catalog");
+            tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard.identity.shard_id, cause, "the Shard's Schema is not in line with the catalog");
             shard.not_open();
             lock(&self.not_open).push(NotOpen {
                 collection: c.name.clone(),
                 collection_id: c.id,
-                shard: range.shard_id,
+                shard: shard.identity.shard_id,
                 cause,
             });
             aligned = false;

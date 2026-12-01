@@ -44,7 +44,7 @@ fn node(dir: &Path, network: &Arc<InMemoryNetwork>, key: Option<&str>) -> Node {
         std::fs::write(&config.server.cluster_key_file, key).unwrap();
     }
     let coordinator = Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(network));
-    let coordinator = Arc::new(coordinator.unwrap());
+    let coordinator = coordinator.unwrap();
     let started = admin::Started::new(OnceLock::new());
     let _ = started.set(Arc::clone(&coordinator));
     Node {
@@ -473,20 +473,19 @@ fn a_node_that_restarts_rejoins_by_itself_and_one_on_an_empty_directory_is_a_new
         assert_eq!(status, StatusCode::OK, "{body}");
         (b_id, a_address)
     });
-    // B stops; the cluster's Catalog changes meanwhile.
+    // B stops; the cluster's Catalog changes meanwhile, by an alter of a Collection placed on A
+    // (a create would place its Shard on B: tests/placement.rs).
     drop(b);
     rt.block_on(async {
-        let notes = json!({ "name": "notes" }).to_string();
-        assert_eq!(
-            call(&a.api, "POST", COLLECTIONS, &notes).await.0,
-            StatusCode::CREATED
-        );
+        let note = json!({ "put_fields": { "note": {} } }).to_string();
+        let path = format!("{COLLECTIONS}/articles");
+        assert_eq!(call(&a.api, "PATCH", &path, &note).await.0, StatusCode::OK);
     });
     // B restarts on its data directory: the same Node, which catches up by itself and still
     // holds no Replica.
     let b = node(dirs[1].path(), &network, Some(CLUSTER_KEY));
     let catalog = same(&[&|| a.coordinator.catalog(), &|| b.coordinator.catalog()]);
-    assert_eq!((catalog.version, catalog.collections.len()), (3, 2));
+    assert_eq!((catalog.version, catalog.collections.len()), (3, 1));
     assert!(catalog.nodes.contains_key(&b_id.parse::<Uuid>().unwrap()));
     assert!(!dirs[1].path().join("collections").exists());
     // A Server on an empty directory is a new Node: a cluster of one, which joins as another

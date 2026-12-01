@@ -156,14 +156,13 @@ impl Server {
             }
         };
         let coordinator = tokio::task::spawn_blocking(move || match cluster {
-            None => Coordinator::open(fs, &config),
+            None => Coordinator::open(fs, &config).map(Arc::new),
             Some(cluster) => {
                 let address = Some(config.server.cluster_address());
                 Coordinator::open_in(fs, &config, cluster, address)
             }
         });
         let coordinator = coordinator.await.map_err(std::io::Error::other)??;
-        let coordinator = Arc::new(coordinator);
         let _ = started.set(Arc::clone(&coordinator));
         tracing::info!(
             collections = coordinator.catalog().collections.len(),

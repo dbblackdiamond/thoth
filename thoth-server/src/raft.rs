@@ -3,7 +3,7 @@
 //! [`Transport`]. An entry is one Catalog [`Change`], and the state machine is the [`Catalog`]
 //! it is applied to. A Node asks to join the group with a [`Join`], which any Node passes to the
 //! Leader (clustering design section 13), and a Node that is not the Leader [`propose`]s its
-//! changes to it.
+//! changes to it. A Node asks another for the Catalog version it has [`reconciled`] to.
 //!
 //! A run replays from its seed (`tests/raft_replay.rs`): openraft draws its election timeouts
 //! from [`Runtime`]'s seed, reads the time from tokio's clock and wakes its tasks in a fixed
@@ -40,9 +40,11 @@ use std::future::Future;
 use std::io;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use thoth_engine::fs::{Fs, FsError};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 openraft::declare_raft_types!(
@@ -315,6 +317,12 @@ impl Applied {
 pub struct StateMachine {
     /// What this Node has applied; shared, so the Catalog's readers see it.
     pub applied: Arc<Mutex<Applied>>,
+    /// Told after each batch of entries applied and each snapshot installed, when set. A full
+    /// channel already holds a notice its reader has not taken: one is enough.
+    pub changed: Option<SyncSender<()>>,
+    /// The Catalog version its Node has reconciled to, when set: a snapshot that takes the
+    /// Catalog back takes it back too.
+    pub reconciled: Option<watch::Sender<u64>>,
     snapshots: Arc<Snapshots>,
 }
 
@@ -338,11 +346,19 @@ impl Snapshots {
 }
 
 impl StateMachine {
+    fn notify(&self) {
+        if let Some(changed) = &self.changed {
+            let _ = changed.try_send(());
+        }
+    }
+
     pub fn open(fs: Arc<dyn Fs>, dir: &Path) -> io::Result<Self> {
         fs.create_dir_all(dir).map_err(io)?;
         let newest: Option<Applied> = load(&*fs, dir, SNAPSHOT)?;
         Ok(Self {
             applied: Arc::new(Mutex::new(newest.clone().unwrap_or_default())),
+            changed: None,
+            reconciled: None,
             snapshots: Arc::new(Snapshots {
                 fs,
                 dir: dir.to_owned(),
@@ -383,6 +399,7 @@ impl RaftStateMachine<Types> for StateMachine {
             }
         }
         crate::catalog::publish(&lock(&self.applied).catalog);
+        self.notify();
         Ok(())
     }
 
@@ -397,7 +414,20 @@ impl RaftStateMachine<Types> for StateMachine {
     ) -> io::Result<()> {
         self.snapshots.save(snapshot.clone())?;
         crate::catalog::publish(&snapshot.catalog);
+        // A recovered Node's Catalog may lack changes this one applied: its Node reconciled the
+        // Catalog that holds them only up to the version they share. Before the Catalog shows.
+        let version = snapshot.catalog.version;
+        if let Some(reconciled) = &self.reconciled {
+            reconciled.send_if_modified(|v| {
+                let back = *v > version;
+                if back {
+                    *v = version;
+                }
+                back
+            });
+        }
         *lock(&self.applied) = snapshot;
+        self.notify();
         Ok(())
     }
 
@@ -488,6 +518,9 @@ enum Message {
     Remove(NodeId),
     /// To the Leader: the Nodes it counts down.
     Down,
+    /// Asks for the Catalog version the Node has reconciled to, once it reaches this one or
+    /// [`REPORT_WAIT`] passes.
+    Reconciled(u64),
 }
 
 /// A Node's side of the Raft group's messages: it reaches the other Nodes at their cluster
@@ -638,15 +671,33 @@ pub async fn propose(
     answer.map_err(|e| e.to_string())?
 }
 
+/// How long a Node holds a [`reconciled`] call for the version it asks for.
+const REPORT_WAIT: Duration = Duration::from_secs(1);
+
+/// The Catalog version the Node at the cluster address `to` has reconciled to: once it reaches
+/// `version`, or [`REPORT_WAIT`] passes.
+pub async fn reconciled(transport: &dyn Transport, to: &str, version: u64) -> Result<u64, String> {
+    let message = cbor(&Message::Reconciled(version));
+    let answer = (transport.call(to, message).await).map_err(|e| e.to_string())?;
+    let answer = ciborium::from_reader::<Result<u64, String>, _>(answer.as_slice());
+    answer.map_err(|e| e.to_string())?
+}
+
 /// What a Node serves to the others: their Raft messages, answered by `raft`, their Catalog
 /// changes, and their [`Join`]s, passed on to the Leader through `transport`, each answered
-/// against the Catalog `applied` holds. Each arrives through the network, which refused it
-/// unless it held this Node's cluster key.
-pub fn handler(raft: Raft, transport: Arc<dyn Transport>, applied: Arc<Mutex<Applied>>) -> Handler {
+/// against the Catalog `applied` holds, and the Catalog version it has reconciled to, from
+/// `reconciled`. Each arrives through the network, which refused it unless it held this Node's
+/// cluster key.
+pub fn handler(
+    raft: Raft,
+    transport: Arc<dyn Transport>,
+    applied: Arc<Mutex<Applied>>,
+    reconciled: watch::Receiver<u64>,
+) -> Handler {
     Arc::new(move |request: Vec<u8>| {
         let (raft, transport) = (raft.clone(), Arc::clone(&transport));
-        let applied = Arc::clone(&applied);
-        Box::pin(async move { serve(&raft, &*transport, &applied, &request).await })
+        let (applied, reconciled) = (Arc::clone(&applied), reconciled.clone());
+        Box::pin(async move { serve(&raft, &*transport, &applied, reconciled, &request).await })
     })
 }
 
@@ -1033,7 +1084,8 @@ fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
         | Message::Change(_)
         | Message::Unseat(_)
         | Message::Remove(_)
-        | Message::Down => return Ok(()),
+        | Message::Down
+        | Message::Reconciled(_) => return Ok(()),
     };
     let sent = recoveries(vote.leader_id.term);
     if sent < recoveries(mine) {
@@ -1049,6 +1101,7 @@ async fn serve(
     raft: &Raft,
     transport: &dyn Transport,
     applied: &Mutex<Applied>,
+    mut reconciled: watch::Receiver<u64>,
     request: &[u8],
 ) -> Vec<u8> {
     fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
@@ -1092,12 +1145,44 @@ async fn serve(
             answer(Ok::<_, String>(unseat(raft, applied, remove, true).await))
         }
         Message::Down => answer(down(raft).ok_or("this Node does not lead")),
+        Message::Reconciled(version) => {
+            let reached = reconciled.wait_for(|v| *v >= version);
+            let _ = tokio::time::timeout(REPORT_WAIT, reached).await;
+            answer(Ok::<_, String>(*reconciled.borrow()))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_that_takes_the_catalog_back_takes_the_reconciled_version_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = StateMachine::open(Arc::new(thoth_engine::fs::RealFs), dir.path()).unwrap();
+        let reconciled = watch::Sender::new(7);
+        state.reconciled = Some(reconciled.clone());
+        let at = |version| Applied {
+            catalog: Arc::new(Catalog {
+                version,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let meta = SnapshotMetaOf::<Types>::default();
+        rt.block_on(state.install_snapshot(&meta, at(9))).unwrap();
+        assert_eq!(*reconciled.borrow(), 7, "ahead: reconciled to 7 still");
+        rt.block_on(state.install_snapshot(&meta, at(5))).unwrap();
+        assert_eq!(
+            *reconciled.borrow(),
+            5,
+            "back: reconciled to the version both hold"
+        );
+    }
 
     #[test]
     fn a_seat_goes_to_the_named_node_if_it_may_or_to_the_most_recent_up_node_lowest_id_first() {

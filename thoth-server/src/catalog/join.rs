@@ -90,6 +90,8 @@ impl CatalogStore {
                 }
             }
             fs.sync_dir(dir)?;
+            // The cluster's Catalog replaces this one, whose versions it does not continue.
+            self.local.reconciled.send_replace(0);
             joining.dropped = true;
             raft::save(fs, dir, (JOIN, "join"), &joining)?;
             *lock(&self.group) = self.local.start()?;

@@ -79,7 +79,7 @@ fn node(dir: &Path, network: &Arc<InMemoryNetwork>) -> Node {
     config.server.cluster_key_file = dir.join("cluster.key");
     std::fs::write(&config.server.cluster_key_file, CLUSTER_KEY).unwrap();
     let coordinator = Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(network));
-    let coordinator = Arc::new(coordinator.unwrap());
+    let coordinator = coordinator.unwrap();
     let started = admin::Started::new(OnceLock::new());
     let _ = started.set(Arc::clone(&coordinator));
     Node {

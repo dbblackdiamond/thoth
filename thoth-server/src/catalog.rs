@@ -6,7 +6,10 @@
 //! 5.2), checked when it is applied, and the Catalog version is the count of changes applied.
 //! A Server is a Node, which starts as a cluster of one whose only voter it is, and may then
 //! join another Node's cluster (`join.rs`). Requests read the applied Catalog, an in-memory
-//! snapshot; a change is committed by its write to the log, and returns once applied.
+//! snapshot; a change is committed by its write to the log, and returns once applied. Each Node
+//! reconciles what the Catalog places on it after the changes it applies
+//! ([`CatalogStore::watch_applied`]), and reports the version it reconciled to, which the other
+//! Nodes ask for ([`CatalogStore::unreconciled`]).
 //!
 //! The data directory holds the Node's id (`node-id`), the Raft log (`raft-log`) and its
 //! snapshot (`raft-snapshot`), and while a join is under way its mark (`join`), each written
@@ -31,7 +34,9 @@ use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::search::{AnalyzerConfig, IndexDefinition};
@@ -802,6 +807,8 @@ pub struct CatalogStore {
     local: Local,
     /// The Raft group, and the Catalog it applies. A join starts another in its place.
     group: Mutex<Group>,
+    /// The notices of [`Local::applied`], until [`CatalogStore::watch_applied`] takes them.
+    applied: Mutex<Option<Receiver<()>>>,
 }
 
 /// What does not change while the Node runs.
@@ -815,6 +822,10 @@ struct Local {
     /// Raft's tasks run on a runtime of their own, so a change is committed from blocking code
     /// whatever runtime its caller runs on, or none.
     runtime: Option<tokio::runtime::Runtime>,
+    /// Told by each Raft group's state machine after the entries it applies.
+    applied: SyncSender<()>,
+    /// The Catalog version this Node has reconciled to, which it reports to the other Nodes.
+    reconciled: tokio::sync::watch::Sender<u64>,
 }
 
 struct Group {
@@ -831,7 +842,9 @@ impl Local {
     /// Node's cluster address.
     fn start(&self) -> Result<Group, CatalogError> {
         let log = LogStore::open(Arc::clone(&self.fs), &self.dir)?;
-        let state_machine = StateMachine::open(Arc::clone(&self.fs), &self.dir)?;
+        let mut state_machine = StateMachine::open(Arc::clone(&self.fs), &self.dir)?;
+        state_machine.changed = Some(self.applied.clone());
+        state_machine.reconciled = Some(self.reconciled.clone());
         let applied = Arc::clone(&state_machine.applied);
         let name = self.addr.cluster.clone().unwrap_or_default();
         let transport = self.cluster.network.transport(&name);
@@ -844,7 +857,12 @@ impl Local {
         let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied));
         let runtime = self.runtime.as_ref().expect("taken only on drop");
         runtime.spawn(Runtime::scope(seed, seat));
-        let handler = raft::handler(raft.clone(), transport, Arc::clone(&applied));
+        let handler = raft::handler(
+            raft.clone(),
+            transport,
+            Arc::clone(&applied),
+            self.reconciled.subscribe(),
+        );
         let offers = Arc::clone(&self.cluster.offers);
         let handler = file_copy::handler(Arc::clone(&self.fs), offers, handler);
         self.cluster.network.serve(&name, handler);
@@ -883,6 +901,7 @@ impl CatalogStore {
             .thread_name("thoth-catalog")
             .enable_all()
             .build()?;
+        let (applied, notices) = sync_channel(1);
         let local = Local {
             id,
             addr,
@@ -890,11 +909,14 @@ impl CatalogStore {
             dir: dir.to_owned(),
             cluster,
             runtime: Some(runtime),
+            applied,
+            reconciled: tokio::sync::watch::Sender::new(0),
         };
         let group = local.start()?;
         let store = Self {
             local,
             group: Mutex::new(group),
+            applied: Mutex::new(Some(notices)),
         };
         match raft::load(&*store.local.fs, dir, join::JOIN)? {
             Some(joining) => store.finish_join(joining)?,
@@ -1142,6 +1164,72 @@ impl CatalogStore {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         Ok(())
+    }
+
+    /// This Node's id.
+    pub fn id(&self) -> Uuid {
+        self.local.id
+    }
+
+    /// Notices of the changes this Node applies from now on, coalesced: one waiting stands for
+    /// any number. Given once; `None` after.
+    pub fn watch_applied(&self) -> Option<Receiver<()>> {
+        lock(&self.applied).take()
+    }
+
+    /// The Catalog version this Node has reconciled to: 0 until it reports one.
+    pub fn reconciled(&self) -> u64 {
+        *self.local.reconciled.borrow()
+    }
+
+    /// Records that this Node has reconciled to `version`, which it reports from now on.
+    pub fn report_reconciled(&self, version: u64) {
+        self.local.reconciled.send_replace(version);
+    }
+
+    /// Asks each Node of `nodes` but this one for the Catalog version it has reconciled to,
+    /// again until it reports `version` or a later one, or `until` passes; returns the Nodes
+    /// that did not. A Node that is down, or unknown to this Node's Catalog, does not. Blocking.
+    pub fn unreconciled(
+        &self,
+        nodes: impl IntoIterator<Item = Uuid>,
+        version: u64,
+        until: Instant,
+    ) -> Vec<Uuid> {
+        const RETRY: Duration = Duration::from_millis(100);
+        let others: Vec<Uuid> = (nodes.into_iter())
+            .filter(|n| *n != self.local.id)
+            .collect();
+        if others.is_empty() {
+            return others;
+        }
+        let (catalog, transport) = (self.snapshot(), self.transport());
+        let until = tokio::time::Instant::from_std(until);
+        self.local.block_on(async {
+            let asks: Vec<_> = (others.into_iter())
+                .map(|id| {
+                    let to = (catalog.nodes.get(&id)).and_then(|n| n.addr.cluster.clone());
+                    let transport = Arc::clone(&transport);
+                    let reported = async move {
+                        let to = to?;
+                        loop {
+                            match raft::reconciled(&*transport, &to, version).await {
+                                Ok(at) if at >= version => return Some(()),
+                                _ => tokio::time::sleep(RETRY).await,
+                            }
+                        }
+                    };
+                    (id, tokio::spawn(tokio::time::timeout_at(until, reported)))
+                })
+                .collect();
+            let mut late = Vec::new();
+            for (id, ask) in asks {
+                if !matches!(ask.await, Ok(Ok(Some(())))) {
+                    late.push(id);
+                }
+            }
+            late
+        })
     }
 }
 
