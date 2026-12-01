@@ -352,11 +352,11 @@ fn each_node_opens_exactly_the_replicas_placed_on_it_and_reconciling_again_chang
     let first = created(&nodes[1], &articles);
     let id = id_of(&first);
     let catalog = holds_what_is_placed(&dirs, &nodes, id);
-    // A request that needs a Shard placed on another Node is refused, until shard ops go
-    // between Nodes.
-    let (path, document) = (document("a"), article(1).to_string());
-    let put = call(&nodes[0].api, "PUT", &path, &document);
-    let (status, body) = runtime().block_on(put);
+    // A search that needs a Shard placed on another Node is refused, until searches go between
+    // Nodes (thoth-ng-yyyx.19).
+    let path = format!("{COLLECTIONS}/articles/search");
+    let search = call(&nodes[0].api, "POST", &path, r#"{"top_k": 1}"#);
+    let (status, body) = runtime().block_on(search);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["code"], "cluster_unavailable", "{body}");
     // Reconciled again at each Node's start, the Leader's last: nothing changes, and the same

@@ -165,7 +165,7 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         }
         ApiError::NotIndexed(_) => (StatusCode::BAD_REQUEST, "not_indexed"),
         ApiError::IndexNotReady(_) => (StatusCode::SERVICE_UNAVAILABLE, "index_not_ready"),
-        ApiError::ShardUnavailable | ApiError::ShardFailed(_) => {
+        ApiError::ShardUnavailable | ApiError::ShardFailed(_) | ApiError::Misrouted(_) => {
             (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
         }
         ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),

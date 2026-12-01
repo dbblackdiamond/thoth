@@ -182,7 +182,7 @@ impl Drop for ShardHost {
 
 pub struct CollectionHost {
     pub fields: Arc<FieldDictionaryStore>,
-    pub codec: Codec,
+    pub codec: Arc<Codec>,
     pub shards: Vec<Arc<ShardHost>>,
 }
 
