@@ -26,6 +26,18 @@ const ATTEMPTS: u32 = 8;
 const CALL_WAIT: Duration = Duration::from_secs(30);
 /// The wait before a call is sent again, doubled each time up to a second.
 const RETRY_WAIT: Duration = Duration::from_millis(20);
+/// The chunks a Node reads at once for the others, each up to [`CHUNK_BYTES`]; more wait.
+pub const CHUNK_READS: usize = 4;
+
+/// A file another Node offers, as a copy of it is asked for ([`fetch`]): its name there, the
+/// place it goes relative to the copier's directory, and its length and BLAKE3 hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offered {
+    pub name: String,
+    pub path: String,
+    pub len: u64,
+    pub hash: [u8; 32],
+}
 
 /// The files a Node serves to the others, each under the name it was offered as.
 #[derive(Default)]
@@ -40,6 +52,11 @@ impl Offers {
     /// Serves `name` no more: a copy of it under way fails.
     pub fn withdraw(&self, name: &str) {
         self.lock().remove(name);
+    }
+
+    /// Serves no name that starts with `prefix` any more.
+    pub fn withdraw_under(&self, prefix: &str) {
+        self.lock().retain(|name, _| !name.starts_with(prefix));
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, PathBuf>> {
@@ -87,15 +104,18 @@ fn cbor(value: &impl Serialize) -> Vec<u8> {
     out
 }
 
-/// What a Node serves: the chunks of the files `offers` holds, read through `fs`, and every
-/// other request through `rest`.
+/// What a Node serves: the chunks of the files `offers` holds, read through `fs`, at most
+/// [`CHUNK_READS`] at once, and every other request through `rest`.
 pub fn handler(fs: Arc<dyn Fs>, offers: Arc<Offers>, rest: Handler) -> Handler {
+    let reads = Arc::new(tokio::sync::Semaphore::new(CHUNK_READS));
     Arc::new(move |request: Vec<u8>| {
         let Ok(FileRequest::FileRead { name, offset }) = ciborium::from_reader(&request[..]) else {
             return rest(request);
         };
         let (fs, path) = (Arc::clone(&fs), offers.lock().get(&name).cloned());
+        let reads = Arc::clone(&reads);
         Box::pin(async move {
+            let _turn = reads.acquire_owned().await;
             let read = tokio::task::spawn_blocking(move || read(&*fs, path, &name, offset));
             cbor(&read.await.unwrap_or_else(|e| Err(e.to_string())))
         })
@@ -251,7 +271,8 @@ mod tests {
     use crate::transport::{Faults, InMemoryNetwork};
     use std::collections::BTreeSet;
     use std::future::Future;
-    use thoth_engine::fs::{FaultFs, OpKind, RealFs};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thoth_engine::fs::{FaultFs, FsFile, OpKind, RealFs};
 
     /// `len` bytes no two chunks of which are alike.
     fn bytes(len: usize) -> Vec<u8> {
@@ -394,6 +415,92 @@ mod tests {
             assert_eq!(std::fs::read(&to).unwrap(), b"an earlier copy");
             assert_eq!(names(dir.path()), ["copy", "source"]);
         }
+    }
+
+    /// `RealFs`, its reads slowed, counting those in flight now and at most.
+    struct SlowReads(Arc<[AtomicUsize; 2]>);
+    struct SlowFile(Box<dyn FsFile>, Arc<[AtomicUsize; 2]>);
+
+    impl Fs for SlowReads {
+        fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.create(path)
+        }
+        fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            Ok(Box::new(SlowFile(RealFs.open(path)?, Arc::clone(&self.0))))
+        }
+        fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open_append(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+            RealFs.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.remove(path)
+        }
+        fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+            RealFs.list(dir)
+        }
+        fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.create_dir_all(path)
+        }
+        fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+            RealFs.sync_dir(dir)
+        }
+    }
+
+    impl FsFile for SlowFile {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+        fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+            self.0.append(buf)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+            let [now, most] = &*self.1;
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            now.fetch_sub(1, Ordering::SeqCst);
+            self.0.read_at(offset, buf)
+        }
+        fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+            self.0.set_len(len)
+        }
+        fn sync_data(&self) -> Result<(), FsError> {
+            self.0.sync_data()
+        }
+        fn sync_all(&self) -> Result<(), FsError> {
+            self.0.sync_all()
+        }
+    }
+
+    #[test]
+    fn a_node_reads_at_most_chunk_reads_chunks_at_once_for_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let file = bytes(1000);
+        std::fs::write(&source, &file).unwrap();
+        let network = InMemoryNetwork::new(1, Faults::default());
+        let offers = Arc::new(Offers::default());
+        offers.offer("f", &source);
+        let reads = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let echo: Handler = Arc::new(|request| Box::pin(async move { request }));
+        let slow: Arc<dyn Fs> = Arc::new(SlowReads(Arc::clone(&reads)));
+        network.serve("a", handler(slow, offers, echo));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let copies = (0..4 * CHUNK_READS).map(|i| {
+                let (b, to) = (network.transport("b"), dir.path().join(format!("copy-{i}")));
+                let (fs, hash): (Arc<dyn Fs>, _) = (Arc::new(RealFs), hash(&file));
+                tokio::spawn(async move { fetch(&fs, &*b, "a", "f", (&hash, 1000), &to).await })
+            });
+            for copy in copies.collect::<Vec<_>>() {
+                copy.await.unwrap().unwrap();
+            }
+        });
+        assert_eq!(reads[1].load(Ordering::SeqCst), CHUNK_READS);
     }
 
     #[test]
