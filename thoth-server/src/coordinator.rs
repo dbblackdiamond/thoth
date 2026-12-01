@@ -3,7 +3,7 @@
 //! thin and another transport can call the same functions.
 use crate::catalog::{
     shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
-    CollectionState, FieldDecl, NodeAddr, Recovery, VOTER_COUNTS,
+    CollectionState, FieldDecl, NodeAddr, NodeState, Recovery, VOTER_COUNTS,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
@@ -221,6 +221,9 @@ pub enum ApiError {
     /// Taking a vote away is refused, and would be again.
     #[error("{0}")]
     SeatRefused(String),
+    /// Removing a Node is refused: it leads, is not draining, or a Placement names it.
+    #[error("{0}")]
+    RemoveRefused(String),
     /// The recovery call refused; nothing changed.
     #[error("{0}")]
     RecoveryRefused(String),
@@ -521,6 +524,51 @@ impl Coordinator {
         set.map_err(|e| match e {
             CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
             e => ApiError::Internal(format!("setting the voter count: {e}")),
+        })
+    }
+
+    /// Marks the Node `node` draining, so that no create places a Shard on it, or takes the mark
+    /// away; a Node in that state already changes nothing (clustering design section 13). 404
+    /// for a Node this Node's Catalog does not list.
+    pub async fn drain(self: &Arc<Self>, node: Uuid, draining: bool) -> Result<(), ApiError> {
+        let missing = || ApiError::NotFound(format!("no Node {node} in the cluster"));
+        let state = self.catalog().nodes.get(&node).ok_or_else(missing)?.state;
+        if (state == NodeState::Draining) == draining {
+            return Ok(());
+        }
+        let this = Arc::clone(self);
+        let change = Change::Drain { node, draining };
+        let drained = tokio::task::spawn_blocking(move || this.catalog.commit(change));
+        let drained = drained
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        drained.map(drop).map_err(|e| match e {
+            // Removed meanwhile.
+            CatalogError::Refused(why) => ApiError::NotFound(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("marking a Node draining: {e}")),
+        })
+    }
+
+    /// Takes the Node `node` out of the cluster ([`CatalogStore::remove`]). A Node removed
+    /// already succeeds at once; 404 for one this Node's Catalog does not list.
+    pub async fn remove(self: &Arc<Self>, node: Uuid) -> Result<(), ApiError> {
+        let catalog = self.catalog();
+        if catalog.removed.contains(&node) {
+            return Ok(());
+        }
+        if !catalog.nodes.contains_key(&node) {
+            return Err(ApiError::NotFound(format!("no Node {node} in the cluster")));
+        }
+        let this = Arc::clone(self);
+        let removed = tokio::task::spawn_blocking(move || this.catalog.remove(node));
+        let removed = removed
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        removed.map_err(|e| match e {
+            CatalogError::RemoveRefused(why) => ApiError::RemoveRefused(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("removing a Node: {e}")),
         })
     }
 
@@ -853,6 +901,13 @@ impl Coordinator {
         let _change = lock(&self.changes);
         if let Some(existing) = self.existing(tenant_id, &decl)? {
             return Ok(existing);
+        }
+        // Applying the create refuses it too, whatever this Catalog says.
+        let catalog = self.catalog();
+        let nodes = &catalog.nodes;
+        if !nodes.is_empty() && nodes.values().all(|n| n.state == NodeState::Draining) {
+            let why = "every Node is draining: no Node can hold a Shard".into();
+            return Err(ApiError::ClusterUnavailable(why));
         }
         let id = Uuid::now_v7();
         let collection = Collection {

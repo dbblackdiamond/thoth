@@ -256,14 +256,17 @@ impl Applied {
             // started the cluster, and does not count, and places the Collections of a Server of
             // before, which that Node holds. A Node votes in any config of a joint membership, so
             // a promotion's joint entry is its one version, and the entry that ends the joint
-            // membership changes nothing.
+            // membership changes nothing. A Node keeps its state, which is the Catalog's (a
+            // draining mark), and one that leaves the membership is recorded `removed`.
             EntryPayload::Membership(m) => {
                 let voters: BTreeSet<NodeId> = m.voter_ids().collect();
                 let next = catalog.version + u64::from(!catalog.nodes.is_empty());
                 let record = |(id, addr): (&NodeId, &NodeAddr)| {
                     let (addr, voter) = (addr.clone(), voters.contains(id));
-                    let (state, uuid) = (NodeState::Active, Uuid::from_u128(*id));
-                    let joined = catalog.nodes.get(&uuid).map_or(next, |n| n.joined);
+                    let uuid = Uuid::from_u128(*id);
+                    let known = catalog.nodes.get(&uuid);
+                    let state = known.map_or(NodeState::Active, |n| n.state);
+                    let joined = known.map_or(next, |n| n.joined);
                     (
                         uuid,
                         NodeRecord {
@@ -279,6 +282,9 @@ impl Applied {
                 if !first && catalog.nodes != nodes {
                     catalog.version += 1;
                 }
+                let left = catalog.nodes.keys().filter(|id| !nodes.contains_key(id));
+                let left: Vec<Uuid> = left.copied().collect();
+                catalog.removed.extend(left);
                 catalog.nodes = nodes;
                 if first {
                     catalog.place_unplaced();
@@ -478,6 +484,8 @@ enum Message {
     Change(Change),
     /// To the Leader: take a vote away.
     Unseat(Unseat),
+    /// To the Leader: take a Node out of the cluster.
+    Remove(NodeId),
     /// To the Leader: the Nodes it counts down.
     Down,
 }
@@ -631,12 +639,14 @@ pub async fn propose(
 }
 
 /// What a Node serves to the others: their Raft messages, answered by `raft`, their Catalog
-/// changes, and their [`Join`]s, passed on to the Leader through `transport`. Each arrives
-/// through the network, which refused it unless it held this Node's cluster key.
-pub fn handler(raft: Raft, transport: Arc<dyn Transport>) -> Handler {
+/// changes, and their [`Join`]s, passed on to the Leader through `transport`, each answered
+/// against the Catalog `applied` holds. Each arrives through the network, which refused it
+/// unless it held this Node's cluster key.
+pub fn handler(raft: Raft, transport: Arc<dyn Transport>, applied: Arc<Mutex<Applied>>) -> Handler {
     Arc::new(move |request: Vec<u8>| {
         let (raft, transport) = (raft.clone(), Arc::clone(&transport));
-        Box::pin(async move { serve(&raft, &*transport, &request).await })
+        let applied = Arc::clone(&applied);
+        Box::pin(async move { serve(&raft, &*transport, &applied, &request).await })
     })
 }
 
@@ -644,11 +654,25 @@ pub fn handler(raft: Raft, transport: Arc<dyn Transport>) -> Handler {
 /// the one it passes `join` on to through `transport`. A member that asks to be added at other
 /// addresses than those recorded, as after a restart on a new port, is recorded at them instead:
 /// one membership change (`SetNodes`), so one Catalog change, refused for a cluster address
-/// another Node holds.
-pub(crate) async fn join(raft: &Raft, transport: &dyn Transport, join: Join) -> JoinAnswer {
+/// another Node holds. Refused for a Node that left the cluster, as `applied` records it
+/// (clustering design section 13): it comes back only on an empty data directory, as a new
+/// Node.
+pub(crate) async fn join(
+    raft: &Raft,
+    transport: &dyn Transport,
+    applied: &Mutex<Applied>,
+    join: Join,
+) -> JoinAnswer {
     let m = raft.metrics().borrow_watched().clone();
     if let Err(e) = m.running_state {
         return JoinAnswer::Retry(e.to_string());
+    }
+    let id = Uuid::from_u128(join.id);
+    if lock(applied).catalog.removed.contains(&id) {
+        return JoinAnswer::Refused(format!(
+            "Node {id} was removed from the cluster: it joins again only on an empty data \
+             directory, as a new Node"
+        ));
     }
     // Committed: a membership a Leader appended may be lost with it.
     let membership = m.committed_membership_config;
@@ -839,7 +863,8 @@ pub struct Unseat {
 /// The Leader's answer to an [`Unseat`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Seated {
-    /// The seat is this Node's now; `None` when the Node named did not vote, so nothing changed.
+    /// The seat is this Node's now; `None` when no seat was filled: the Node named did not vote,
+    /// or is out of the cluster.
     To(Option<NodeId>),
     /// Refused, and would be again.
     Refused(String),
@@ -847,46 +872,87 @@ pub enum Seated {
     Retry(String),
 }
 
-/// Takes the vote from a Node, on the Leader. One membership change, proposed only while the
-/// membership is the one the successor was chosen from: its joint entry seats the successor, the
-/// entry after it takes the vote away, each a Catalog version. The Node stays a Node, a
-/// non-voter. A Leader cut between the two leaves the joint membership, which the next Leader's
-/// [`seat_voters`] ends. Refused for the Leader, which keeps its seat.
-async fn unseat(raft: &Raft, Unseat { node, successor }: Unseat) -> Seated {
+/// Takes the vote from a Node, on the Leader, or with `remove` takes the Node out of the
+/// cluster. One membership change, proposed only while the membership is the one the successor
+/// was chosen from: its joint entry seats the successor, the entry after it takes the vote away,
+/// or the Node out, each a Catalog version. Without `remove` the Node stays a Node, a non-voter.
+/// A Leader cut between the two leaves the joint membership, which the next Leader's
+/// [`seat_voters`] ends, keeping the Node as a non-voter. Refused for the Leader, which keeps
+/// its seat.
+///
+/// A removal is refused unless the Catalog `applied` holds, read with the membership, marks the
+/// Node draining and no Placement names it ([`Catalog::removable`]): a create applied after the
+/// mark places nothing on it, so none can before the Node is out. A voter's seat is filled only
+/// when the Nodes left are due as many voters as stay; otherwise its vote just goes. A Node
+/// removed already succeeds at once.
+async fn unseat(
+    raft: &Raft,
+    applied: &Mutex<Applied>,
+    Unseat { node, successor }: Unseat,
+    remove: bool,
+) -> Seated {
     let m = raft.metrics().borrow_watched().clone();
     let Some(seen) = self::seen(&m) else {
         return Seated::Retry("this Node does not lead".into());
     };
     let membership = &m.membership_config;
     let configs = membership.membership().get_joint_config();
-    if configs.len() > 1 {
+    let (catalog, read) = {
+        let applied = lock(applied);
+        (Arc::clone(&applied.catalog), *applied.membership.log_id())
+    };
+    if configs.len() > 1 || (remove && read != *membership.log_id()) {
         return Seated::Retry("the voters are changing".into());
     }
     let named = Uuid::from_u128(node);
-    match seen.get(&node) {
+    let voter = match seen.get(&node) {
+        None if remove && catalog.removed.contains(&named) => return Seated::To(None),
         None => return Seated::Refused(format!("Node {named} is not in the cluster")),
-        Some(s) if !s.voter => return Seated::To(None),
+        Some(s) if !s.voter && !remove => return Seated::To(None),
         _ if node == m.id => {
-            return Seated::Refused(format!("Node {named} leads: it keeps its seat"))
+            let then = match remove {
+                true => ": stop it, and remove it once another Node leads",
+                false => "",
+            };
+            return Seated::Refused(format!("Node {named} leads: it keeps its seat{then}"));
         }
-        _ => {}
+        Some(s) => s.voter,
+    };
+    if let Some(why) = remove.then(|| catalog.removable(named).err()).flatten() {
+        return Seated::Refused(why);
     }
-    let to = match self::successor(&seen, successor) {
-        Ok(to) => to,
-        Err(why) => return Seated::Refused(why),
+    let due = !remove || {
+        let mut left = (*catalog).clone();
+        left.nodes.remove(&named);
+        left.seats() > left.nodes.values().filter(|n| n.voter).count()
     };
     let mut voters = configs[0].clone();
     voters.remove(&node);
-    voters.insert(to);
+    let mut to = None;
+    if voter && due {
+        match self::successor(&seen, successor) {
+            Ok(id) => to = voters.insert(id).then_some(id),
+            Err(why) => return Seated::Refused(why),
+        }
+    }
+    let change = match voter {
+        true => ChangeMembers::ReplaceAllVoters(voters),
+        false => ChangeMembers::RemoveNodes(BTreeSet::from([node])),
+    };
     let unchanged = Precondition::LastMembershipLogId {
         last_membership_log_id: *membership.log_id(),
     };
-    let change = ChangeMembers::ReplaceAllVoters(voters);
-    match raft.change_membership_if(change, true, [unchanged]).await {
+    match raft
+        .change_membership_if(change, !remove, [unchanged])
+        .await
+    {
         Ok(_) => {
-            let successor = Uuid::from_u128(to);
-            tracing::info!(node = %named, %successor, "a voter's seat changed hands");
-            Seated::To(Some(to))
+            let successor = to.map(Uuid::from_u128);
+            match remove {
+                true => tracing::info!(node = %named, ?successor, "a Node left the cluster"),
+                false => tracing::info!(node = %named, ?successor, "a voter's seat changed hands"),
+            }
+            Seated::To(to)
         }
         Err(e) => Seated::Retry(e.to_string()),
     }
@@ -932,6 +998,12 @@ pub async fn ask_unseat(raft: &Raft, transport: &dyn Transport, unseat: Unseat) 
     answer.unwrap_or_else(Seated::Retry)
 }
 
+/// Asks the Leader to take the Node `node` out of the cluster, as [`ask_unseat`].
+pub async fn ask_remove(raft: &Raft, transport: &dyn Transport, node: NodeId) -> Seated {
+    let answer = to_leader(raft, transport, &Message::Remove(node), ASK_WAIT).await;
+    answer.unwrap_or_else(Seated::Retry)
+}
+
 /// The Nodes the Leader counts down, asked of it; `None` when it does not answer within a
 /// second, so that the Node listing never waits long on a Leader cut off.
 pub async fn ask_down(raft: &Raft, transport: &dyn Transport) -> Option<BTreeSet<NodeId>> {
@@ -953,7 +1025,11 @@ fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
         Message::Vote(rpc) | Message::PreVote(rpc) => (&rpc.vote, [rpc.last_log_id, None]),
         Message::Snapshot(message) => (&message.0, [message.1.last_log_id, None]),
         // Not Raft's: answered as the Node's own state stands.
-        Message::Join(_) | Message::Change(_) | Message::Unseat(_) | Message::Down => return Ok(()),
+        Message::Join(_)
+        | Message::Change(_)
+        | Message::Unseat(_)
+        | Message::Remove(_)
+        | Message::Down => return Ok(()),
     };
     let sent = recoveries(vote.leader_id.term);
     if sent < recoveries(mine) {
@@ -965,7 +1041,12 @@ fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-async fn serve(raft: &Raft, transport: &dyn Transport, request: &[u8]) -> Vec<u8> {
+async fn serve(
+    raft: &Raft,
+    transport: &dyn Transport,
+    applied: &Mutex<Applied>,
+    request: &[u8],
+) -> Vec<u8> {
     fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
         cbor(&answer.map_err(|e| e.to_string()))
     }
@@ -990,11 +1071,22 @@ async fn serve(raft: &Raft, transport: &dyn Transport, request: &[u8]) -> Vec<u8
                     .await,
             )
         }
-        Message::Join(message) => answer(Ok::<_, String>(join(raft, transport, message).await)),
+        Message::Join(message) => answer(Ok::<_, String>(
+            join(raft, transport, applied, message).await,
+        )),
         Message::Change(change) => answer(
             (raft.client_write(change).await).map(|written| (written.log_id.index(), written.data)),
         ),
-        Message::Unseat(message) => answer(Ok::<_, String>(unseat(raft, message).await)),
+        Message::Unseat(message) => {
+            answer(Ok::<_, String>(unseat(raft, applied, message, false).await))
+        }
+        Message::Remove(node) => {
+            let remove = Unseat {
+                node,
+                successor: None,
+            };
+            answer(Ok::<_, String>(unseat(raft, applied, remove, true).await))
+        }
         Message::Down => answer(down(raft).ok_or("this Node does not lead")),
     }
 }
@@ -1039,6 +1131,37 @@ mod tests {
 
     fn log_id(term: u64, index: u64) -> LogId {
         LogId::new(Vote::new_committed(term, 1).leader_id, index)
+    }
+
+    #[test]
+    fn a_membership_keeps_each_node_s_draining_mark_and_records_the_nodes_that_left() {
+        let membership = |ids: &[NodeId]| {
+            let nodes: BTreeMap<NodeId, NodeAddr> =
+                ids.iter().map(|id| (*id, NodeAddr::default())).collect();
+            let m = MembershipOf::<Types>::new(vec![BTreeSet::from([1])], nodes).unwrap();
+            EntryPayload::Membership(m)
+        };
+        let mut applied = Applied::default();
+        for (index, payload) in [
+            membership(&[1, 2, 3]),
+            EntryPayload::Normal(Change::Drain {
+                node: Uuid::from_u128(2),
+                draining: true,
+            }),
+            membership(&[1, 2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let log_id = log_id(1, index as u64);
+            applied.apply(Entry { log_id, payload }).unwrap();
+        }
+        let catalog = &applied.catalog;
+        let states: Vec<NodeState> = catalog.nodes.values().map(|n| n.state).collect();
+        assert_eq!(states, [NodeState::Active, NodeState::Draining]);
+        assert_eq!(catalog.removed, BTreeSet::from([Uuid::from_u128(3)]));
+        // The first entry does not count; the mark and the Node leaving do.
+        assert_eq!(catalog.version, 2);
     }
 
     fn append(term: u64, prev: Option<LogId>) -> Message {
