@@ -91,7 +91,9 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   bound ("the Server listens"); serve the admin router at once, and the cluster listener with
   the cluster key read; then, on a blocking thread, `Coordinator::open` (or `open_in`, on the
   cluster listener): read the key files, `Engine::open` at `data_dir/directories`,
-  `CatalogStore::open`, and reconcile every Collection. Only then does the API router serve.
+  `CatalogStore::open`, and reconcile every Collection placed on this Node; `open_in` then
+  starts the thread that reconciles after each change the Node applies (`Coordinator::follow`).
+  Only then does the API router serve.
   `/livez` passes from the first moment, `/readyz` only once the Coordinator is open and every
   Shard is open.
 - **Stop.** On SIGTERM the Coordinator records `Stop::Terminated`; readiness fails, the API
@@ -161,7 +163,7 @@ What `Coordinator` owns:
 | `catalog: CatalogStore` | the catalog and its in-memory snapshot |
 | `hosts: Mutex<HashMap<Uuid, Arc<CollectionHost>>>` | the hosted Collections |
 | `not_open: Mutex<Vec<NotOpen>>` | Shards that are not open, and why (readiness) |
-| `changes: Mutex<()>` | held across a catalog change and its reconcile: changes are serial |
+| `changes: Mutex<()>` | held across a catalog change and its reconcile, and across each reconcile: changes are serial |
 | `keys` | key hashes and classes |
 | `stop: watch::Sender<Option<Stop>>` | why the Server stops, once it does |
 | `searches: Semaphore` | the searches-in-flight cap |
@@ -220,13 +222,25 @@ changed it.
   tasks run on a runtime of their own (`thoth-catalog`), so a commit blocks its caller as the
   file write did. A failed write stops the Raft group, so every later change fails until
   restart.
-- **Reconcile** (`Coordinator::reconcile`, idempotent, run for every Collection at start and
-  after every change): for an active Collection, write the local copy of its field dictionary
+- **Reconcile** (`Coordinator::reconcile`, idempotent; clustering design section 5.3): at
+  start for every Collection with a Shard the Catalog places on this Node (every Collection
+  when the Node is alone in its Catalog), and after every change (`reconcile_placed`, under
+  `changes`) for each active Collection changed since the Node's reconciled version: within the
+  request for a change the Node makes, and on the `thoth-reconcile` thread (`follow`) for each
+  batch of entries the Catalog's state machine applies, which it signals
+  (`CatalogStore::watch_applied`). The Node then records the version of the Catalog it read as
+  its reconciled version (`CatalogStore::report_reconciled`), while every Shard is open. A
+  create asks each other Node placed for it (`CatalogStore::unreconciled`, the cluster
+  listener's `Reconciled` message) until nine tenths of the request deadline, then answers 503
+  `cluster_unavailable` with the change committed. For an active Collection, write the local
+  copy of its field dictionary
   (`FieldDictionaryStore`, `data_dir/collections/{id}/fields/`) from the Catalog's `field_ids`,
   which the change declaring a field assigns (`local_dictionary`; a Collection of before first
   records its local copy in the Catalog, `Change::FieldDictionary`), take the declared fields'
-  ids from the Catalog, open each Shard through `ShardHost::open` and bring its Schema into line
-  (`host::align`). A hosted Collection after an alter is realigned (`realign`) and gets a new
+  ids from the Catalog, open each Shard placed on this Node through `ShardHost::open` and bring
+  its Schema into line (`host::align`); a Collection with no Shard here is left alone, and a
+  Node that does not hold a Collection of before's local copy never records it. A hosted
+  Collection after an alter is realigned (`realign`) and gets a new
   `CollectionHost` with the new codec over the same Shards. A `Dropping` Collection runs the
   drop task (`finish_drop`: close its Shards, `Engine::remove_shard_keyspaces`, delete
   `collections/{id}/`, commit a version without it), resuming wherever it stopped.
@@ -834,6 +848,7 @@ completed when all completed. Completion is per Shard, not atomic across Shards.
 | Memtable flushes | fjall workers | memtable rotation by the Engine or fjall | fjall tables under `directories/` | `pk_directory_seq` |
 | malloc trim | `thoth-trim` | every 10 s (Linux, glibc) | none | none |
 | Collection drop | tokio blocking thread | `DELETE .../collections/{c}`, or reconcile at start | removes `collections/{id}/`, keyspaces | catalog version |
+| Reconcile after an applied change | `thoth-reconcile` | the Catalog's state machine applied entries | field dictionary, new Shards | the Node's reconciled version |
 | Catalog's Raft group | `thoth-catalog` | a change committed; openraft's timers | `raft-log`; `raft-snapshot` every 100 changes | the applied Catalog |
 
 ## 5. Threads and concurrency
