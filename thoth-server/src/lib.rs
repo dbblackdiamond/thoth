@@ -3,13 +3,14 @@
 //! ```text
 //! admin          /metrics, /stats, liveness and readiness probes (its own port)
 //! http           routes, JSON, error mapping
-//! coordinator    look up the Collection, encode, route; one plain async function per call
+//! coordinator   look up the Collection, encode, route; one plain async function per call
 //! codec          a document on the wire <-> the engine's Put
 //! filter         the filter grammar <-> the engine's Filter
 //! shard_ops      one function per Shard-local operation
 //! shard_service  the shard ops as messages, sent to a Node through the transport
-//! transport      Node-to-Node messages behind a seam; in memory for now
-//! raft           the Catalog's Raft group: openraft over Fs and the transport
+//! transport      Node-to-Node messages behind a seam: in memory, or the cluster listener (its
+//!                own port) and its HTTP/2 client
+//! raft          the Catalog's Raft group: openraft over Fs and the transport
 //! stats          uptime, documents ingested and their rates, for /stats
 //! host           per Shard: Shard + Searcher + VectorIndex(es) + DerivedWorker
 //! catalog        Collections: name -> ids, Shards, fields, Index definitions
@@ -28,6 +29,7 @@ pub mod shard_service;
 pub mod stats;
 pub mod transport;
 
+use catalog::Cluster;
 use config::Config;
 use coordinator::{Coordinator, StartError, Stop};
 use std::future::IntoFuture;
@@ -37,6 +39,7 @@ use thoth_engine::fs::Fs;
 use thoth_engine::telemetry::Telemetry;
 use tokio::net::TcpListener;
 use tracing_subscriber::fmt::MakeWriter;
+use transport::http2::Http2;
 
 /// Structured JSON lines. A line logged while a request is served carries the request's id, in
 /// `span.request_id`.
@@ -63,31 +66,44 @@ pub enum ServerError {
     ShardFailed,
 }
 
-/// Both listeners, bound and not yet serving.
+/// The listeners, bound and not yet serving.
 pub struct Server {
     config: Config,
     fs: Arc<dyn Fs>,
     telemetry: Telemetry,
     api: TcpListener,
     admin: TcpListener,
+    /// The cluster listener, bound when the Node holds a cluster key.
+    cluster: Option<TcpListener>,
 }
 
 impl Server {
-    /// Binds both listeners, so a bad address fails before anything is opened. `GET /metrics`
+    /// Binds the listeners, so a bad address fails before anything is opened: the API and admin
+    /// listeners, and the cluster listener when a cluster key file is set. `GET /metrics`
     /// renders `telemetry`: the binary installs it as the global recorder first.
     pub async fn bind(
-        config: Config,
+        mut config: Config,
         fs: Arc<dyn Fs>,
         telemetry: Telemetry,
     ) -> std::io::Result<Self> {
-        let api = TcpListener::bind(config.server.api_bind).await?;
-        let admin = TcpListener::bind(config.server.admin_bind).await?;
+        let s = &mut config.server;
+        let api = TcpListener::bind(s.api_bind).await?;
+        let admin = TcpListener::bind(s.admin_bind).await?;
+        let cluster = match s.cluster_key_file.as_os_str().is_empty() {
+            true => None,
+            false => Some(TcpListener::bind(s.cluster_bind).await?),
+        };
+        // The address bound, port 0 resolved: the cluster records it as this Node's.
+        if let Some(cluster) = &cluster {
+            s.cluster_bind = cluster.local_addr()?;
+        }
         Ok(Self {
             config,
             fs,
             telemetry,
             api,
             admin,
+            cluster,
         })
     }
 
@@ -99,13 +115,20 @@ impl Server {
         self.admin.local_addr()
     }
 
-    /// Serves the probes at once, then starts (opens the Engine, loads the catalog, reconciles
-    /// every Collection), then serves the API until it stops: on SIGTERM, returning `Ok`, or
-    /// when a Shard fails, returning [`ServerError::ShardFailed`].
+    /// Serves the probes at once, and the cluster listener, then starts (opens the Engine,
+    /// loads the catalog, reconciles every Collection), then serves the API until it stops: on
+    /// SIGTERM, returning `Ok`, or when a Shard fails, returning [`ServerError::ShardFailed`].
     ///
     /// Stopping fails readiness, stops accepting requests, lets requests in flight finish up
     /// to the request deadline, then drops the hosts so each Shard's writer drains its queue.
     pub async fn serve(self) -> Result<(), ServerError> {
+        let cluster = self.cluster.as_ref().map(TcpListener::local_addr);
+        tracing::info!(
+            api = %self.api.local_addr()?,
+            admin = %self.admin.local_addr()?,
+            cluster = cluster.transpose()?.map(tracing::field::display),
+            "the Server listens"
+        );
         let started = admin::Started::new(OnceLock::new());
         let admin = axum::serve(
             self.admin,
@@ -113,9 +136,24 @@ impl Server {
         );
         let admin = tokio::spawn(admin.into_future());
         let (fs, config) = (self.fs, self.config);
-        let coordinator = tokio::task::spawn_blocking(move || Coordinator::open(fs, &config))
-            .await
-            .map_err(std::io::Error::other)??;
+        // Served from the start: a Node restarted in a cluster takes what it missed through it
+        // before its start is done.
+        let (cluster, listener) = match self.cluster {
+            None => (None, None),
+            Some(listener) => {
+                let key = coordinator::read_cluster_key(&config.server)?;
+                let key = key.expect("the listener is bound only with a cluster key file");
+                let network = Http2::new(&key).map_err(StartError::Keys)?;
+                let served = axum::serve(listener, network.router()).into_future();
+                let key = Some(blake3::hash(key.as_bytes()));
+                (Some(Cluster { network, key }), Some(tokio::spawn(served)))
+            }
+        };
+        let coordinator = tokio::task::spawn_blocking(move || match cluster {
+            None => Coordinator::open(fs, &config),
+            Some(cluster) => Coordinator::open_in(fs, &config, cluster),
+        });
+        let coordinator = coordinator.await.map_err(std::io::Error::other)??;
         let coordinator = Arc::new(coordinator);
         let _ = started.set(Arc::clone(&coordinator));
         tracing::info!(
@@ -132,9 +170,16 @@ impl Server {
         let api = axum::serve(self.api, http::router(Arc::clone(&coordinator)))
             .with_graceful_shutdown(stopped);
         let deadline = coordinator.settings().request_deadline;
+        let cluster = async {
+            match listener {
+                Some(served) => served.await,
+                None => std::future::pending().await,
+            }
+        };
         let served = tokio::select! {
             served = api.into_future() => served.map_err(ServerError::from),
             served = admin => Ok(served.map_err(std::io::Error::other)??),
+            served = cluster => Ok(served.map_err(std::io::Error::other)??),
             () = async {
                 tokio::select! {
                     _ = sigterm.recv() => coordinator.stop(Stop::Terminated),

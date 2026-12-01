@@ -16,7 +16,7 @@
 mod join;
 
 use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};
-use crate::transport::{Faults, InMemoryNetwork};
+use crate::transport::{self, Faults, InMemoryNetwork};
 use openraft::SnapshotPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -598,13 +598,12 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How a Node reaches the others, and what a Node that joins must match.
 #[derive(Clone)]
 pub struct Cluster {
-    /// The network between Nodes: this Node's Raft messages and joins go over it, and it serves
-    /// the others' under its cluster address.
-    ///
-    /// shortcut: the in-memory one, of this Node alone outside tests, until the cluster listener
-    /// carries the messages between processes (thoth-ng-yyyx.14).
-    pub network: Arc<InMemoryNetwork>,
-    /// The BLAKE3 hash of the cluster key. Without one, the Node neither joins nor is joined.
+    /// This Node's side of the network between Nodes: its Raft messages and joins go over it,
+    /// and it serves the others' under its cluster address. The cluster listener, or an
+    /// in-memory network.
+    pub network: Arc<dyn transport::Network>,
+    /// The BLAKE3 hash of the cluster key, which `network` holds too and refuses a call
+    /// without. Without one, the Node neither joins nor is joined.
     pub key: Option<blake3::Hash>,
 }
 
@@ -612,7 +611,7 @@ impl Default for Cluster {
     /// A network of this Node alone, and no cluster key.
     fn default() -> Self {
         Self {
-            network: InMemoryNetwork::new(0, Faults::default()),
+            network: InMemoryNetwork::new(0, Faults::default()).keyed(None),
             key: None,
         }
     }
@@ -665,7 +664,7 @@ impl Local {
         let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied));
         let runtime = self.runtime.as_ref().expect("taken only on drop");
         runtime.spawn(Runtime::scope(seed, seat));
-        let handler = raft::handler(raft.clone(), self.cluster.key, transport);
+        let handler = raft::handler(raft.clone(), transport);
         self.cluster.network.serve(&name, handler);
         Ok(Group { raft, applied })
     }
@@ -683,8 +682,12 @@ impl CatalogStore {
     /// ([`CatalogStore::join`]). Any other is initialized at its first start as a cluster of one
     /// voter, which elects itself without waiting out a timeout, and applies its log. Blocking.
     ///
-    /// shortcut: a Node given no cluster address is reached at its id, its name on the in-memory
-    /// network, until the cluster listener has an address (thoth-ng-yyyx.14).
+    /// A Node given no cluster address, as a test's on an in-memory network, is reached at its
+    /// id. The address is recorded when the Node starts its cluster or joins one, and is not
+    /// refreshed when it changes.
+    ///
+    /// shortcut: a changed cluster address is not recorded, so a Node must keep its address
+    /// across restarts (a stable name in Kubernetes); record it at start once Nodes move.
     pub fn open(
         fs: Arc<dyn Fs>,
         dir: &Path,

@@ -110,7 +110,7 @@ impl Node {
         let raft = Raft::new(self.id, config(), network_side, log, state_machine)
             .await
             .unwrap();
-        network.serve(&name, handler(raft.clone(), None, network.transport(&name)));
+        network.serve(&name, handler(raft.clone(), network.transport(&name)));
         self.up = Some(Up {
             fault,
             raft,

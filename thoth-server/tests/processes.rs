@@ -1,0 +1,239 @@
+//! Several Server processes on one machine, through the real transport (clustering design
+//! section 14): each is the `thoth-server` binary over a data directory of its own, its three
+//! listeners on loopback ports the system picks, read back from its log. Each is stopped with
+//! SIGTERM, and killed when a test fails first. The processes of a test start together.
+mod common;
+
+use common::{runtime, MANAGEMENT_KEY};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use thoth_server::catalog::NodeAddr;
+use thoth_server::raft::{Join, JoinAnswer};
+use thoth_server::transport::http2::Http2;
+use thoth_server::transport::{CallError, Network};
+
+const CLUSTER_KEY: &str = "cluster-key-for-processes";
+/// How long a step may take, on a loaded machine, before the test fails.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// A Server process, and where it listens.
+struct Server {
+    child: Child,
+    /// Every line it logged, shown when a test fails.
+    log: Arc<Mutex<Vec<String>>>,
+    admin: String,
+    cluster: String,
+    _dir: tempfile::TempDir,
+}
+
+/// Starts a Server holding `cluster_key`, without waiting for it to listen.
+fn spawn(cluster_key: &str) -> (Child, Arc<Mutex<Vec<String>>>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    for (name, key) in [
+        ("management.keys", MANAGEMENT_KEY),
+        ("document.keys", ""),
+        ("cluster.key", cluster_key),
+    ] {
+        std::fs::write(dir.path().join(name), key).unwrap();
+    }
+    // Few cores: the processes of a test share the machine.
+    let config = format!(
+        "engine:
+  cpu:
+    cores: 2
+server:
+  data_dir: {d}
+  api_bind: 127.0.0.1:0
+  admin_bind: 127.0.0.1:0
+  cluster_bind: 127.0.0.1:0
+  management_key_file: {d}/management.keys
+  document_key_file: {d}/document.keys
+  cluster_key_file: {d}/cluster.key
+  request_deadline: 5s
+"
+    );
+    std::fs::write(dir.path().join("config.yaml"), config).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thoth-server"))
+        .arg(dir.path().join("config.yaml"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = Arc::<Mutex<Vec<String>>>::default();
+    let (lines, into) = (
+        BufReader::new(child.stdout.take().unwrap()),
+        Arc::clone(&log),
+    );
+    std::thread::spawn(move || {
+        for line in lines.lines().map_while(Result::ok) {
+            into.lock().unwrap().push(line);
+        }
+    });
+    (child, log, dir)
+}
+
+/// Servers holding each of `keys`, started together, each once it is ready.
+fn start<const N: usize>(keys: [&str; N]) -> [Server; N] {
+    keys.map(spawn).map(|(mut child, log, dir)| {
+        let start = Instant::now();
+        let listens = loop {
+            let lines = log.lock().unwrap().clone();
+            let line = lines.iter().find_map(|l| {
+                let line: Value = serde_json::from_str(l).ok()?;
+                (line["fields"]["message"] == "the Server listens").then_some(line)
+            });
+            if let Some(line) = line {
+                break line["fields"].clone();
+            }
+            assert!(child.try_wait().unwrap().is_none(), "it exited: {lines:#?}");
+            assert!(start.elapsed() < WAIT, "it does not listen: {lines:#?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let address = |name: &str| listens[name].as_str().unwrap().to_owned();
+        let server = Server {
+            admin: address("admin"),
+            cluster: address("cluster"),
+            child,
+            log,
+            _dir: dir,
+        };
+        while server.call("GET", "/readyz", None, "").0 != 200 {
+            assert!(start.elapsed() < WAIT, "it is not ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server
+    })
+}
+
+impl Server {
+    /// One HTTP/1.1 request to the admin listener, with `key` or none: the status and the body.
+    fn call(&self, method: &str, path: &str, key: Option<&str>, body: &str) -> (u16, Value) {
+        http(&self.admin, method, path, key, body)
+    }
+
+    /// The Node listing of its admin listener.
+    fn nodes(&self) -> Value {
+        let (status, listing) = self.call("GET", "/cluster/nodes", None, "");
+        assert_eq!(status, 200, "{listing}");
+        listing
+    }
+
+    /// SIGTERM, and a clean exit.
+    fn stop(mut self) {
+        let pid = self.child.id().to_string();
+        let sent = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        assert!(sent.success());
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < WAIT, "it does not stop");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "{status}");
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}:\n{}", self.admin, self.log.lock().unwrap().join("\n"));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One HTTP/1.1 request to `address`, with `key` or none: the status and the JSON body, or null.
+fn http(address: &str, method: &str, path: &str, key: Option<&str>, body: &str) -> (u16, Value) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let key = key.map_or(String::new(), |k| format!("authorization: Bearer {k}\r\n"));
+    let length = body.len();
+    write!(stream, "{method} {path} HTTP/1.1\r\nhost: {address}\r\n{key}content-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+/// Waits until every one of `servers` lists the same Nodes, and returns the listing.
+fn same_listing(servers: &[&Server]) -> Value {
+    let start = Instant::now();
+    loop {
+        let listings: Vec<Value> = servers.iter().map(|s| s.nodes()).collect();
+        if listings.iter().all(|l| *l == listings[0]) {
+            return listings[0].clone();
+        }
+        assert!(start.elapsed() < WAIT, "{listings:#?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn two_servers_join_and_read_the_same_node_listing_from_both() {
+    let [a, b] = start([CLUSTER_KEY, CLUSTER_KEY]);
+    let join = json!({ "address": a.cluster }).to_string();
+    let (status, joined) = b.call("POST", "/cluster/join", Some(MANAGEMENT_KEY), &join);
+    assert_eq!(status, 200, "{joined}");
+    let listing = same_listing(&[&a, &b]);
+    assert_eq!(listing, joined);
+    // Each Node is listed at the cluster address it listens at.
+    let mut listed: Vec<&str> = (listing["nodes"].as_array().unwrap().iter())
+        .map(|n| n["cluster"].as_str().unwrap())
+        .collect();
+    listed.sort();
+    let mut listens = [a.cluster.as_str(), b.cluster.as_str()];
+    listens.sort();
+    assert_eq!(listed, listens, "{listing}");
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn a_call_without_the_cluster_key_is_refused_and_one_with_an_unknown_field_is_answered() {
+    let [a, other] = start([CLUSTER_KEY, "another-cluster-key"]);
+    // A Join from a later release, with a field this one does not know.
+    let join = Join {
+        id: 1,
+        addr: NodeAddr {
+            api: None,
+            cluster: Some("127.0.0.1:1".into()),
+        },
+        add: false,
+        forwarded: false,
+    };
+    let ciborium::Value::Map(mut fields) = ciborium::Value::serialized(&join).unwrap() else {
+        unreachable!("a struct is a map")
+    };
+    fields.push(("from_a_later_release".into(), 7.into()));
+    let message = ciborium::Value::Map(vec![("Join".into(), ciborium::Value::Map(fields))]);
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&message, &mut bytes).unwrap();
+    let rt = runtime();
+    let call = |key: &str| {
+        let transport = Http2::new(key).unwrap().transport("");
+        rt.block_on(transport.call(&a.cluster, bytes.clone()))
+    };
+    let answer = call(CLUSTER_KEY).unwrap();
+    let answer: Result<JoinAnswer, String> = ciborium::from_reader(answer.as_slice()).unwrap();
+    assert_eq!(answer, Ok(JoinAnswer::Welcome));
+    // With another cluster key, or none: refused.
+    let refused = Err(CallError::Refused(a.cluster.clone()));
+    assert_eq!(call("another-cluster-key"), refused);
+    assert_eq!(http(&a.cluster, "POST", "/", None, "").0, 401);
+    // So a Node holding another key is refused the join, and nothing changes.
+    let join = json!({ "address": a.cluster }).to_string();
+    let (status, body) = other.call("POST", "/cluster/join", Some(MANAGEMENT_KEY), &join);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "join_refused", "{body}");
+    assert_eq!(a.nodes()["nodes"].as_array().unwrap().len(), 1);
+    a.stop();
+    other.stop();
+}

@@ -416,21 +416,27 @@ impl RaftNetworkFactory<Types> for Network {
     }
 }
 
-/// The messages to one Node. An answer that does not come back, or that is an error, makes the
-/// Node unreachable to openraft, which then backs off.
-///
-/// shortcut: `RPCOption`'s deadlines are not enforced, because the in-memory transport answers
-/// or fails at once; the HTTP/2 transport must enforce them.
+/// The messages to one Node. An answer that does not come back within the deadline openraft
+/// gives (`RPCOption::soft_ttl`), or that is an error, makes the Node unreachable to openraft,
+/// which then backs off: openraft waits on a call for as long as it runs, so a Node that never
+/// answers would otherwise hold its replication for good.
 pub struct ToNode {
     transport: Arc<dyn Transport>,
     to: String,
 }
 
 impl ToNode {
-    async fn call<T: DeserializeOwned>(&self, message: &Message) -> Result<T, Unreachable<Types>> {
+    async fn call<T: DeserializeOwned>(
+        &self,
+        message: &Message,
+        option: &RPCOption,
+    ) -> Result<T, Unreachable<Types>> {
         let unreachable = |e: &dyn Display| Unreachable::from_string(e);
-        let answer = self.transport.call(&self.to, cbor(message)).await;
-        let answer = answer.map_err(|e: transport::Unreachable| unreachable(&e))?;
+        let ttl = option.soft_ttl();
+        let answer = tokio::time::timeout(ttl, self.transport.call(&self.to, cbor(message))).await;
+        let late = |_| unreachable(&format!("no answer from `{}` within {ttl:?}", self.to));
+        let answer = answer.map_err(late)?;
+        let answer = answer.map_err(|e: transport::CallError| unreachable(&e))?;
         let answer: Result<T, String> =
             ciborium::from_reader(answer.as_slice()).map_err(|e| unreachable(&e))?;
         answer.map_err(|e| unreachable(&e))
@@ -443,27 +449,27 @@ impl RaftNetworkV2<Types> for ToNode {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<Types>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
         // No conflict hint on the wire: the Leader finds the matching entry by search.
-        let appended: StreamAppendResult<Types> = self.call(&Message::Append(rpc)).await?;
+        let appended: StreamAppendResult<Types> = self.call(&Message::Append(rpc), &option).await?;
         Ok(appended.map_err(Into::into))
     }
 
     async fn vote(
         &mut self,
         rpc: VoteRequest<Types>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        Ok(self.call(&Message::Vote(rpc)).await?)
+        Ok(self.call(&Message::Vote(rpc), &option).await?)
     }
 
     async fn pre_vote(
         &mut self,
         rpc: VoteRequest<Types>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        Ok(self.call(&Message::PreVote(rpc)).await?)
+        Ok(self.call(&Message::PreVote(rpc), &option).await?)
     }
 
     async fn full_snapshot(
@@ -471,20 +477,19 @@ impl RaftNetworkV2<Types> for ToNode {
         vote: Vote,
         snapshot: SnapshotOf<Types, Applied>,
         _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
         let message = Message::Snapshot(Box::new((vote, snapshot.meta, snapshot.snapshot)));
-        Ok(self.call(&message).await?)
+        Ok(self.call(&message, &option).await?)
     }
 }
 
 /// A Node's request to join the cluster, sent to any Node of it, which passes it to the Leader.
+/// It carries no key: the network refuses the call unless both Nodes hold the same cluster key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Join {
     pub id: NodeId,
     pub addr: NodeAddr,
-    /// The BLAKE3 hash of the joining Node's cluster key.
-    pub key: [u8; 32],
     /// Asks to be added; without it, only whether the cluster would add it.
     pub add: bool,
     /// Passed on by a Node that is not the Leader, so not passed on again.
@@ -505,11 +510,19 @@ pub enum JoinAnswer {
     Retry(String),
 }
 
+/// How long a [`Join`] waits for its answer: adding a Node is one Catalog change.
+const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Sends `join` to the Node at the cluster address `to`.
 pub async fn ask(transport: &dyn Transport, to: &str, join: &Join) -> JoinAnswer {
-    let answer = match transport.call(to, cbor(&Message::Join(join.clone()))).await {
-        Ok(answer) => answer,
-        Err(e) => return JoinAnswer::Retry(e.to_string()),
+    let call = transport.call(to, cbor(&Message::Join(join.clone())));
+    let answer = match tokio::time::timeout(ASK_WAIT, call).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(transport::CallError::Refused(_))) => {
+            return JoinAnswer::Refused("the two Nodes do not hold the same cluster key".into())
+        }
+        Ok(Err(e)) => return JoinAnswer::Retry(e.to_string()),
+        Err(_) => return JoinAnswer::Retry(format!("no answer from `{to}` within {ASK_WAIT:?}")),
     };
     match ciborium::from_reader::<Result<JoinAnswer, String>, _>(answer.as_slice()) {
         Ok(Ok(answer)) => answer,
@@ -519,24 +532,18 @@ pub async fn ask(transport: &dyn Transport, to: &str, join: &Join) -> JoinAnswer
 }
 
 /// What a Node serves to the others: their Raft messages, answered by `raft`, and their
-/// [`Join`]s, checked against its cluster key `key` and passed on to the Leader through
-/// `transport`.
-pub fn handler(raft: Raft, key: Option<blake3::Hash>, transport: Arc<dyn Transport>) -> Handler {
+/// [`Join`]s, passed on to the Leader through `transport`. Each arrives through the network,
+/// which refused it unless it held this Node's cluster key.
+pub fn handler(raft: Raft, transport: Arc<dyn Transport>) -> Handler {
     Arc::new(move |request: Vec<u8>| {
         let (raft, transport) = (raft.clone(), Arc::clone(&transport));
-        Box::pin(async move { serve(&raft, (key, &*transport), &request).await })
+        Box::pin(async move { serve(&raft, &*transport, &request).await })
     })
 }
 
-/// A Node's cluster key, and its transport to pass a [`Join`] on to the Leader.
-type Side<'a> = (Option<blake3::Hash>, &'a dyn Transport);
-
-/// The answer to `join`: refused unless it holds this Node's cluster key; a member already; or
-/// added as a non-voter by the Leader, this Node or the one it passes `join` on to.
-async fn join(raft: &Raft, (key, transport): Side<'_>, join: Join) -> JoinAnswer {
-    if key != Some(blake3::Hash::from_bytes(join.key)) {
-        return JoinAnswer::Refused("the two Nodes do not hold the same cluster key".into());
-    }
+/// The answer to `join`: a member already, or added as a non-voter by the Leader, this Node or
+/// the one it passes `join` on to through `transport`.
+async fn join(raft: &Raft, transport: &dyn Transport, join: Join) -> JoinAnswer {
     let m = raft.metrics().borrow_watched().clone();
     if let Err(e) = m.running_state {
         return JoinAnswer::Retry(e.to_string());
@@ -615,7 +622,7 @@ async fn seat(raft: &Raft, applied: &Mutex<Applied>) {
     }
 }
 
-async fn serve(raft: &Raft, side: Side<'_>, request: &[u8]) -> Vec<u8> {
+async fn serve(raft: &Raft, transport: &dyn Transport, request: &[u8]) -> Vec<u8> {
     fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
         cbor(&answer.map_err(|e| e.to_string()))
     }
@@ -637,6 +644,6 @@ async fn serve(raft: &Raft, side: Side<'_>, request: &[u8]) -> Vec<u8> {
                     .await,
             )
         }
-        Message::Join(message) => answer(Ok::<_, String>(join(raft, side, message).await)),
+        Message::Join(message) => answer(Ok::<_, String>(join(raft, transport, message).await)),
     }
 }

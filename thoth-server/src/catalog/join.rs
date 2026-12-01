@@ -6,8 +6,9 @@
 //!
 //! Its steps, and what a cut at each leaves:
 //!
-//! 1. Ask the Node named whether its cluster would add this one: the same cluster key, and not
-//!    a member already (a member answers at once, so the call is safe to repeat). No write.
+//! 1. Ask the Node named whether its cluster would add this one: not a member already (a member
+//!    answers at once, so the call is safe to repeat). The Node named refuses the call itself
+//!    unless both hold the same cluster key, as it refuses any. No write.
 //! 2. Mark the join under way in `join`. A cut before the mark is durable leaves the Node a
 //!    cluster of one, as it was: no other Node has heard of it.
 //! 3. Drop its own Raft state, then mark that done. A cut before then drops it again at the
@@ -128,15 +129,17 @@ impl CatalogStore {
         Ok(())
     }
 
-    /// The join this Node sends: to be added, or only asking whether it would be.
+    /// The join this Node sends: to be added, or only asking whether it would be. Its network
+    /// sends the cluster key with it.
     fn ask(&self, add: bool) -> Result<Join, CatalogError> {
-        let key = (self.local.cluster.key).ok_or_else(|| {
-            refused("this Node has no cluster key: set `server.cluster_key_file`")
-        })?;
+        if self.local.cluster.key.is_none() {
+            return Err(refused(
+                "this Node has no cluster key: set `server.cluster_key_file`",
+            ));
+        }
         Ok(Join {
             id: self.local.id.as_u128(),
             addr: self.local.addr.clone(),
-            key: *key.as_bytes(),
             add,
             forwarded: false,
         })
