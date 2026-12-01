@@ -14,11 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, RealFs};
 use thoth_engine::vector::kmeans::Rng;
-use thoth_format::{Codebook, DocKey};
+use thoth_format::Codebook;
 use thoth_server::catalog::{Catalog, CodebookVersion, Collection};
 use thoth_server::coordinator::Coordinator;
-use thoth_server::shard_ops::Clauses;
-use thoth_server::shard_service::ShardClient;
 use thoth_server::transport::{Faults, InMemoryNetwork};
 
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
@@ -332,44 +330,21 @@ fn a_node_down_while_the_codebook_is_trained_installs_its_version_when_it_return
     assert_eq!(*blake3::hash(&copied).as_bytes(), named.hash);
 }
 
-/// The ten nearest by `nodes`' Shards of `c` to `query`, probing `nprobe` lists, each Node's
-/// Shards searched through a shard op to it; `None` while a Shard has not indexed all it holds.
-fn nearest(
-    (network, nodes): (&Arc<InMemoryNetwork>, &[Node]),
-    c: &Collection,
-    query: &[f32],
-    nprobe: u32,
-) -> Option<Vec<DocKey>> {
-    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
-    let transport = network.keyed(key).transport("test");
-    let mut hits = Vec::new();
-    for node in nodes {
-        let here = node.coordinator.node_id();
-        let (shards, terms): (Vec<_>, Vec<_>) = (0..c.shards.len())
-            .filter(|at| c.shards[*at].hosted_on(here))
-            .map(|at| (c.identity(at), c.shards[at].primary_term))
-            .unzip();
-        let clauses = Clauses {
-            text: None,
-            vector: Some((field(c), query.to_vec(), Some(nprobe))),
-            filter: None,
-            rescore: None,
-            top_k: 10,
-            active: Some(c.active_ids()),
-        };
-        let client = ShardClient::new(Arc::clone(&transport), &here.to_string());
-        let lists = runtime().block_on(client.search(shards, terms, clauses, true));
-        for lists in lists.unwrap() {
-            let lists = lists.unwrap();
-            let f = lists.freshness;
-            if f.indexed_seq != f.committed_seq {
-                return None;
-            }
-            hits.extend(lists.vector.unwrap());
-        }
+/// The Primary keys of the ten nearest to `query` of `vectors`, probing `nprobe` lists: a
+/// search through the first of `nodes`, its rerank one call to each other Node holding some of
+/// the best candidates; `None` while a Shard has not indexed all it holds.
+fn nearest(nodes: &[Node], query: &[f32], nprobe: u32) -> Option<Vec<String>> {
+    let vector = json!({ "field": "embedding", "values": query, "nprobe": nprobe });
+    let body = json!({ "vector": vector, "top_k": 10 }).to_string();
+    let path = format!("{COLLECTIONS}/vectors/search");
+    let (status, found) = runtime().block_on(call(&nodes[0].api, "POST", &path, &body));
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let freshness = found["freshness"].as_array().unwrap();
+    if (freshness.iter()).any(|f| f["indexed_seq"] != f["committed_seq"]) {
+        return None;
     }
-    hits.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-    Some(hits.into_iter().take(10).map(|(key, _)| key).collect())
+    let hits = found["hits"].as_array().unwrap().iter();
+    Some(hits.map(|h| h["pk"].as_str().unwrap().to_owned()).collect())
 }
 
 /// Whether every Segment of every Replica of `c` on `nodes` has lists built against version
@@ -423,14 +398,14 @@ fn recall(n: usize, seed: u64) -> f64 {
     everywhere(&nodes, &c, &named);
     let start = Instant::now();
     loop {
-        let searched: Option<Vec<(Vec<DocKey>, Vec<DocKey>)>> = (queries.iter())
+        let searched: Option<Vec<(Vec<String>, Vec<String>)>> = (queries.iter())
             .map(|q| {
-                let probed = nearest((&network, &nodes), &c, q, 2)?;
-                Some((probed, nearest((&network, &nodes), &c, q, LISTS)?))
+                let probed = nearest(&nodes, q, 2)?;
+                Some((probed, nearest(&nodes, q, LISTS)?))
             })
             .collect();
         if let Some(searched) = searched.filter(|_| lists_built(&nodes, &c, &named)) {
-            let found = |(probed, all): &(Vec<DocKey>, Vec<DocKey>)| {
+            let found = |(probed, all): &(Vec<String>, Vec<String>)| {
                 probed.iter().filter(|k| all.contains(k)).count() as f64 / all.len() as f64
             };
             return searched.iter().map(found).sum::<f64>() / searched.len() as f64;
