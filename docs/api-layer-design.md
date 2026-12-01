@@ -421,7 +421,7 @@ POST /v1/tenants/{tenant}/collections/{collection}/search
 
 Two members name fields, for two different purposes. `text.fields` is where the text query is searched: the text-indexed fields it is matched against, each with an optional boost. `return_fields` is what comes back: which payload fields each hit carries, all of them when omitted, none for `[]`, otherwise the names listed. `return_vectors` names the vector and multi-vector fields to return with each hit: none when omitted. A hit's vectors are read with its document, so they cost the Server little, but a 768-dimension vector per hit is large on the wire. A name in `return_fields` must be a declared field that is not a vector, and a name in `return_vectors` a declared vector field; anything else is refused.
 
-A clause may read only a field that carries the definition it needs: a text definition for `text.fields`, a vector definition for `vector.field`, a filter definition for every field the filter names. A declared field without it is refused with `not_indexed`; a field that is not declared is refused with `invalid_request`. A definition some Shard is still building is refused with 503 `index_not_ready` and `Retry-After: 1`: the search is not answered from part of the Collection (section 7).
+A clause may read only a field that carries the definition it needs: a text definition for `text.fields`, a vector definition for `vector.field`, a filter definition for every field the filter names. A declared field without it is refused with `not_indexed`; a field that is not declared is refused with `invalid_request`. A definition not yet active for the Collection is refused with 503 `index_not_ready` and `Retry-After: 1`: the search is not answered from part of the Collection (section 7). The Catalog decides it, not the Shards: a definition is active from the Catalog change that activates it, once every Node holding a Replica has reported it `Active` on each (clustering design section 7.2), so every Node refuses alike, and a definition that replaces another of its field and kind takes over from it at that change on every Shard.
 
 **A filter alone** is not ranked. Each Shard returns its first `top_k` live matches in write order, and the coordinator takes an equal share from each Shard: the first match of each, then the second of each, and so on up to `top_k`. A Shard with fewer matches leaves its share to the others.
 
@@ -487,7 +487,7 @@ POST /v1/tenants/{tenant}/collections
 - Creating a name that exists with the same declaration, the same Shard count and the same fields, returns the existing Collection; with another declaration it is refused as already existing.
 - In a cluster any Node takes a create, and the Leader decides it (`docs/clustering-design.md` section 6.4): one catalog change, checked again when applied for the name and the Tenant's limit, so two creates on two Nodes at once are answered as if one came after the other, `collection_exists` or `collection_limit` alike on every Node. Applying it places each Shard (section 6.10). With no Leader known or reached, or none that commits it within 30 seconds, the answer is 503 `cluster_unavailable`; the create may still have been committed, and its retry returns the Collection.
 
-**Get and list.** `GET /v1/tenants/{tenant}/collections/{name}` returns the shape above; `GET /v1/tenants/{tenant}/collections` returns all of the Tenant's as `{ "collections": [...] }`, the dropping ones included. `version` is the catalog version that last changed the Collection. A field's `index_state` is the least advanced `IndexState` of its definitions among the Shards: `registered`, `backfilling` or `active`. A field that is stored and not indexed has none.
+**Get and list.** `GET /v1/tenants/{tenant}/collections/{name}` returns the shape above; `GET /v1/tenants/{tenant}/collections` returns all of the Tenant's as `{ "collections": [...] }`, the dropping ones included. `version` is the catalog version that last changed the Collection. A field's `index_state` is the least advanced `IndexState` of its definitions among the Shards this Node holds: `registered`, `backfilling` or `active`, and `backfilling` at most until the Catalog has activated them all. A field that is stored and not indexed has none, nor a field on a Node that holds no Replica of the Collection.
 
 **Alter.**
 
@@ -499,7 +499,7 @@ PATCH /v1/tenants/{tenant}/collections/articles
 200 { ...the Collection... }
 ```
 
-`put_fields` declares a field, or declares it anew: the new declaration replaces the old one whole. Setting a field registers the definitions it gains and drops the ones it loses. A new definition is built by Backfill while the Collection keeps serving, and one that replaces an Active definition of the same field and kind leaves the old one serving until the new one is Active (the engine's replacement rule). The call returns once the change is committed to the catalog and every Shard's Schema is changed; `index_state` reports the Backfill. Dropping a field orphans it: its definitions retire and its id is never reused. Documents already stored keep the dropped field's bytes until the client rewrites or deletes them: compaction moves Revisions and never rewrites a payload. Get and search stop returning the field at once.
+`put_fields` declares a field, or declares it anew: the new declaration replaces the old one whole. Setting a field registers the definitions it gains and drops the ones it loses. A new definition is built by Backfill while the Collection keeps serving, and one that replaces an active definition of the same field and kind leaves the old one serving until the Catalog activates the new one, which happens once every Replica has it `Active`; the old one then leaves every Shard. The call returns once the change is committed to the catalog and every Replica's Schema is changed, on each Node holding one; a Node that has not changed its Replicas by nine tenths of the request deadline makes it answer 503 `cluster_unavailable`, the change committed, and the same alter sent again returns once it has. `index_state` reports the Backfill. On Shards without Segments a definition is `Active` at once, and the alter returns with it activated already, at the Catalog version after the alter's. Dropping a field orphans it: its definitions retire and its id is never reused. Documents already stored keep the dropped field's bytes until the client rewrites or deletes them: compaction moves Revisions and never rewrites a payload. Get and search stop returning the field at once.
 
 Three rules on what an alter may do:
 
@@ -664,7 +664,7 @@ The data directory holds the Node's id, the Raft log and its snapshot, `director
 
 A crash between a catalog write and the end of reconcile is finished by the reconcile at the next start, a field's id included: the catalog holds it, and the reconcile writes it to the local copy. A crash before the catalog write leaves nothing behind.
 
-The engine applies a schema change per Shard, and its own `shortcut:` notes that a Collection-wide change needs an activation epoch across Shards. The catalog version is that epoch's natural home. Until then, a search that reads a definition some Shard has not finished building is refused as not ready (`index_not_ready`) rather than answered from part of the Collection.
+The engine applies a schema change per Shard; the Catalog activates a definition for the Collection (clustering design section 7.2, `thoth-ng-yyyx.21`). Each Shard is under outside activation: it keeps a replaced definition until reconcile drops it, which it does once the Catalog activates the replacement. Each search names the definitions active in the Catalog it read, and every Shard reads those, so a search reads one definition per field and kind across the Collection. A search that reads a definition the Catalog has not activated is refused as not ready (`index_not_ready`) rather than answered from part of the Collection.
 
 **Fields are declared.** A document field the Collection does not declare is refused. Field ids are therefore assigned only when the catalog changes, never while documents are written. That bounds what a client can consume (65,536 field ids, 4,096 active fields per Collection), keeps a synced file write off the ingest path, and means that in a cluster no document write ever needs a catalog round.
 
@@ -745,7 +745,7 @@ One job per Shard, all with the same job id. The Collection-level state is not f
 | Filter-only search | The first matches of each Shard in write order, an equal share from each Shard. Unscored. |
 | Empty search | A random set of live documents, close to uniform across the Collection. Not repeatable between calls; its pages slice one set while what is live is unchanged, whatever seals, merges or compactions happen in between. |
 | Delete by filter | Asynchronous. Per Shard: exactly the matches live at its Snapshot cut, all-or-nothing visibility. Not atomic across Shards. |
-| Create, alter | Committed when the call returns. A new definition serves once its `index_state` is `active`. |
+| Create, alter | Committed when the call returns. A new definition serves once its `index_state` is `active`: from the Catalog version that activates it, on every Shard at once. |
 | Drop | Asynchronous and irreversible. The Collection is unreachable when the call returns; its space is freed later. |
 | A 429 on a write | The refused put, delete or Shard's part of a batch appended nothing. Retry after the `Retry-After` delay, with the same Op id. |
 | A 429 on a search or on a Delete job submit | Nothing was started. Retry after the `Retry-After` delay. |
@@ -918,7 +918,7 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 
 **What the engine already provides for it:** `ShardIdentity` and the Origin shard in every DocKey; per-Shard Op id deduplication; the Canonical log as the replication stream (storage design); Codebook versions agreed across a Collection's Shards, with a noted seam for the catalog.
 
-**Known work for the clustering layer itself**, recorded so it is not mistaken for done: catalog consensus, placement and leader fencing, log replication, an internal shard service and its protocol, the activation epoch for schema changes, and cross-Shard BM25 statistics.
+**Known work for the clustering layer itself**, recorded so it is not mistaken for done: catalog consensus, placement and leader fencing, log replication, an internal shard service and its protocol, and cross-Shard BM25 statistics. The activation of a schema change across Shards is built (clustering design section 7.2).
 
 ## 16. Testing
 

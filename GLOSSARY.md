@@ -128,6 +128,10 @@ _Avoid_: Index (when the generation is meant), mapping
 **Backfill**:
 Building a new or changed Index definition over existing Rowsets, from Projections (a vector definition: from the Packs), while the previous definition keeps serving.
 
+**Activation**:
+The Catalog change from which an Index definition is active for its Collection: searches read it from that Catalog version on, on every Node and Shard, and a definition it replaces of the same field and kind stops serving at that same version. It is made once every Node holding a Replica of the Collection has reported the definition Active on each Replica it holds; a create's definitions are active from the create. Distinct from a definition being Active on one Shard.
+_Avoid_: Activation epoch (the design's earlier name), promotion, go-live
+
 **Schema**:
 A Shard's active fields and registered Index definitions, kept in its manifest.
 _Avoid_: Mapping
@@ -212,7 +216,7 @@ The process that hosts one Engine and exposes it to network clients through the 
 _Avoid_: Node (kept for a member of a cluster), instance, daemon
 
 **Catalog**:
-The cluster's versioned record of its Nodes, its Collections and where each Shard's Replicas are. Per Collection: its Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions, and its field dictionary, whose ids the change declaring each Field assigns. Per Shard: its Placement, its Primary Replica, its Primary term and its In-sync set. Every change is one new immutable version, the same on every Node.
+The cluster's versioned record of its Nodes, its Collections and where each Shard's Replicas are. Per Collection: its Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions, the Index definitions active for it (Activation) and the reports toward the next ones, and its field dictionary, whose ids the change declaring each Field assigns. Per Shard: its Placement, its Primary Replica, its Primary term and its In-sync set. Every change is one new immutable version, the same on every Node.
 _Avoid_: Metadata store, registry, placement map, Schema (that is one Replica's)
 
 **Field**:
@@ -250,7 +254,7 @@ Which Nodes hold a Shard's Replicas, as the Catalog records it.
 _Avoid_: Assignment, allocation, placement map
 
 **Reconcile**:
-What a Node does at start and after each Catalog change it applies: it brings the Replicas the Catalog places on it into line with the Catalog, and records the Catalog version it reached, which it reports to the other Nodes. Running it again changes nothing.
+What a Node does at start and after each Catalog change it applies: it brings the Replicas the Catalog places on it into line with the Catalog, and records the Catalog version it reached, which it reports to the other Nodes. Then it reports to the Catalog the Index definitions not yet active that every Replica it holds has Active (Activation). Running it again changes nothing.
 _Avoid_: Sync, converge, apply (that is the Catalog's, of a change)
 
 **Primary Replica**:
