@@ -52,7 +52,7 @@ pub use metrics::names as metric_names;
 pub use pack::PackInfo;
 pub(crate) use read::FieldRead;
 pub use read::Revision;
-pub use shard_copy::{Directory, ShardExport, ShardImport};
+pub use shard_copy::{importing, Directory, ShardExport, ShardImport};
 pub use view::SearchView;
 
 /// Who owns a Shard's files; every file header carries it and opening checks it.

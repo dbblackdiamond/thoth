@@ -5,7 +5,7 @@
 use super::engine::{EngineInner, Keyspaces, Slot};
 use super::{active, LogError, Shard, ShardIdentity};
 use crate::fs::{Fs, FsError};
-use crate::manifest::{Manifest, ManifestStore, ReplicaRole};
+use crate::manifest::{Manifest, ManifestDelta, ManifestStore, ReplicaRole};
 use fjall::{Keyspace, PersistMode, Readable};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -55,9 +55,21 @@ fn names(fs: &dyn Fs, dir: &Path) -> Result<Vec<String>, FsError> {
     }
 }
 
-/// Whether an import into `root` has not finished.
-pub(crate) fn importing(fs: &dyn Fs, root: &Path) -> Result<bool, LogError> {
+/// Whether an import into `root` has not finished ([`ShardImport`]).
+pub fn importing(fs: &dyn Fs, root: &Path) -> Result<bool, LogError> {
     Ok(names(fs, root)?.iter().any(|n| n == IMPORTING))
+}
+
+/// Removes `path`, a file, or every file under it, keeping the directories, which the next
+/// import fills again.
+fn remove_files(fs: &dyn Fs, path: &Path) -> Result<(), FsError> {
+    if !path.is_dir() {
+        return fs.remove(path);
+    }
+    for name in names(fs, path)? {
+        remove_files(fs, &path.join(name))?;
+    }
+    fs.sync_dir(path)
 }
 
 /// A Shard as a Move's bootstrap copies it ([`Shard::export`]): the pinned Manifest `M`, the
@@ -112,14 +124,36 @@ impl Shard {
     /// read the snapshot after it.
     ///
     /// The pin keeps `M`'s files, across restarts, until [`Self::release_retention_pin`] of
-    /// `holder`, which the caller makes once the copy is done or given up; a holder already
-    /// pinning is a `Conflict`. Refused, its pin released, if `vis` through the snapshot is
-    /// applied past `M`'s `visibility_seq`: the copy's visibility worker could not start (VG3).
+    /// `holder`, which the caller makes once the copy is done or given up. A holder pinning
+    /// already has its pin moved onto `M` in the same manifest publish, keeping the time it was
+    /// first taken: a Move's source holds its pin from the Move's start, and each export for it
+    /// copies the Manifest of then. Refused if `vis` through the snapshot is applied past `M`'s
+    /// `visibility_seq`, the copy's visibility worker could not start (VG3); a pin this call
+    /// took is then released, one it moved is kept.
     pub fn export(&self, holder: &str) -> Result<ShardExport, LogError> {
-        let (pin, snapshot, through) = {
+        let (held, pin, snapshot, through) = {
             let _turn = (self.shared.visibility_turn.lock()).unwrap_or_else(|p| p.into_inner());
-            let pin = self.take_retention_pin(holder)?;
-            (pin, self.shared.engine.db.snapshot(), self.committed_seq())
+            let held = self
+                .retention_pins()
+                .into_iter()
+                .find(|p| p.holder == holder);
+            let now = self.shared.clock.now_ms();
+            let m = self.shared.publish(ManifestDelta {
+                release_retention_pins: held.iter().map(|p| p.holder.clone()).collect(),
+                take_retention_pin: Some((
+                    holder.to_owned(),
+                    held.as_ref().map_or(now, |p| p.taken_at_ms),
+                )),
+                ..Default::default()
+            })?;
+            let pin = m.retention_pins.iter().find(|p| p.holder == holder);
+            let pin = pin.expect("the publish took it").clone();
+            (
+                held.is_some(),
+                pin,
+                self.shared.engine.db.snapshot(),
+                self.committed_seq(),
+            )
         };
         let export = (|| {
             let export = ShardExport {
@@ -142,7 +176,7 @@ impl Shard {
             }
             Ok(export)
         })();
-        if export.is_err() {
+        if export.is_err() && !held {
             // Not fatal: a pin left behind is released by its holder's name later.
             let _ = self.release_retention_pin(holder);
         }
@@ -204,7 +238,13 @@ impl ShardImport {
         }
         // An unfinished import's keyspaces are removed; any others are not this import's.
         let slot = engine.claim(identity, marked)?;
-        if !marked {
+        if marked {
+            // And its files, whatever Manifest they were copied for, partial copies included.
+            for name in names.iter().filter(|n| *n != IMPORTING) {
+                remove_files(&*fs, &root.join(name))?;
+            }
+            fs.sync_dir(root)?;
+        } else {
             for d in Directory::ALL {
                 let ks = slot.keyspaces.of(d);
                 if !ks.is_empty()? {

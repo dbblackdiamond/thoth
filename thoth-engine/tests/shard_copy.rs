@@ -505,6 +505,35 @@ fn an_export_of_a_vis_ahead_of_its_manifest_is_refused_and_unpinned() {
         r.err()
     );
     assert!(src.retention_pins().is_empty());
+    // A pin its holder held already is moved, and kept when the export is refused.
+    src.take_retention_pin(MOVE).unwrap();
+    let r = src.export(MOVE);
+    assert!(matches!(r, Err(LogError::Inconsistent { .. })));
+    assert_eq!(src.retention_pins().len(), 1);
+}
+
+/// A Move's source holds its pin from the Move's start: an export for that holder moves the pin
+/// onto the committed Manifest, which it copies, keeping when the pin was first taken.
+#[test]
+fn an_export_moves_the_pin_its_holder_holds_onto_the_committed_manifest() {
+    let h = harness();
+    let src = h.open(unsynced_fs());
+    append(&src, "a", vec![put("k", b"1")]).unwrap();
+    settle(&src);
+    let first = src.take_retention_pin(MOVE).unwrap();
+    append(&src, "b", vec![put("k", b"2")]).unwrap();
+    settle(&src);
+    let export = src.export(MOVE).unwrap();
+    check(&export);
+    let pins = src.retention_pins();
+    let [pin] = &pins[..] else { panic!("{pins:?}") };
+    assert_eq!(
+        (&pin.holder[..], pin.taken_at_ms),
+        (MOVE, first.taken_at_ms)
+    );
+    assert_eq!(pin.manifest_id, export.manifest().manifest_id);
+    assert!(pin.manifest_id > first.manifest_id);
+    assert_eq!(export.through(), src.committed_seq());
 }
 
 /// An import refuses what would not open as the exported Shard, and leaves its marker.
@@ -557,8 +586,13 @@ fn an_import_refuses_a_shard_directory_a_gap_in_its_frames_and_a_missing_directo
     let opened = engine.open_shard(fs.clone(), &dst, IDENTITY, h.clock.clone());
     assert!(matches!(opened.err(), Some(LogError::Importing(_))));
 
-    // Begun again, it starts over and finishes.
+    // Begun again, it starts over and finishes, removing what the attempts before left: a
+    // partial copy of a file the Manifest it imports does not name.
+    let partial = dst.join("docs/segments/doc-999999.pack.tmp");
+    std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+    std::fs::write(&partial, b"part of a file").unwrap();
     import_copied(&c, &h.root, &engine, fs.clone(), &dst).unwrap();
+    assert!(!partial.exists());
     let replica = engine
         .open_shard(fs, &dst, IDENTITY, h.clock.clone())
         .unwrap();
