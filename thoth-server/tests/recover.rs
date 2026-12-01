@@ -237,6 +237,7 @@ fn store(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>) -> Catalog
     let cluster = Cluster {
         network: network.keyed(key),
         key,
+        offers: Arc::default(),
     };
     CatalogStore::open(fs, dir, Default::default(), cluster).unwrap()
 }
