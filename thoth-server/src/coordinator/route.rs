@@ -3,7 +3,8 @@
 //! Catalog places it, a function call when that is this Node and a message through the
 //! transport otherwise, and it carries the Shard's Primary term as that Catalog gives it. A Node
 //! that does not hold the Replica at that Primary term refuses, naming its Catalog version; the
-//! call is routed again once this Node's Catalog holds that version, and sent once more.
+//! call is routed again once this Node's Catalog holds that version, and sent once more. A
+//! search goes, per Shard, to a Node holding an in-sync Replica, the same way (section 6.2).
 use super::*;
 use crate::catalog::ShardRange;
 use crate::shard_service::{self, ShardRequest, ShardResponse};
@@ -17,6 +18,16 @@ pub(crate) fn holds_primary(catalog: &Catalog, s: &ShardRange, node: Uuid) -> bo
     catalog.nodes.len() < 2 || s.primary_replica == Some(node)
 }
 
+/// Whether Node `node` holds an in-sync Replica of Shard `s` as `catalog` places it, which a
+/// search may read. A Node alone in its Catalog holds every Shard, whatever its Placement names.
+pub(crate) fn holds_in_sync(catalog: &Catalog, s: &ShardRange, node: Uuid) -> bool {
+    catalog.nodes.len() < 2 || s.in_sync.contains(&node)
+}
+
+/// The Nodes a search goes to, each with the positions of the Shards it answers for: `None` is
+/// this Node.
+pub(super) type Route = Vec<(Option<ShardClient>, Vec<usize>)>;
+
 /// Where a shard op goes.
 pub(crate) enum To {
     /// This Node, which hosts the Shard: a function call.
@@ -26,7 +37,7 @@ pub(crate) enum To {
 }
 
 /// The Collection of Shard `identity` in `catalog`, if active, and the Shard's position in it.
-fn locate(catalog: &Catalog, identity: ShardIdentity) -> Option<(&Collection, usize)> {
+pub(super) fn locate(catalog: &Catalog, identity: ShardIdentity) -> Option<(&Collection, usize)> {
     let c = (catalog.collections.iter())
         .find(|c| c.id.as_u128() == identity.collection_id && c.state == CollectionState::Active)?;
     let at = (c.shards.iter()).position(|s| s.shard_id == identity.shard_id)?;
@@ -46,14 +57,45 @@ impl Coordinator {
         let s = &c.shards[at];
         let to = match holds_primary(catalog, s, self.node_id()) {
             true => To::Here(self.service.shard(c.identity(at))?),
-            false => {
-                let node = s.primary_replica.and_then(|n| catalog.nodes.get(&n));
-                let address = node.and_then(|n| n.addr.cluster.as_deref());
-                let address = address.ok_or(ApiError::ShardUnavailable)?;
-                To::Node(ShardClient::new(self.catalog.transport(), address))
-            }
+            false => To::Node(self.client(catalog, s.primary_replica)?),
         };
         Ok((to, s.primary_term))
+    }
+
+    /// The shard ops of Node `node`, at its cluster address in `catalog`; 503 for none, or a Node
+    /// the Catalog has no cluster address for.
+    fn client(&self, catalog: &Catalog, node: Option<Uuid>) -> Result<ShardClient, ApiError> {
+        let node = node.and_then(|n| catalog.nodes.get(&n));
+        let address = node.and_then(|n| n.addr.cluster.as_deref());
+        let address = address.ok_or(ApiError::ShardUnavailable)?;
+        Ok(ShardClient::new(self.catalog.transport(), address))
+    }
+
+    /// The Nodes a search of `c` goes to, as `catalog` places its Shards, each with the positions
+    /// of the Shards it answers for, in order: per Shard one Node holding an in-sync Replica, this
+    /// Node first, otherwise the lowest Node id of its In-sync set (clustering design sections
+    /// 6.2 and 9.4). `None` is this Node, first when it answers for any. 503 for a Shard with no
+    /// in-sync Replica, or one on a Node the Catalog has no cluster address for.
+    pub(super) fn search_route(
+        &self,
+        catalog: &Catalog,
+        c: &Collection,
+    ) -> Result<Route, ApiError> {
+        let here = self.node_id();
+        let mut nodes: BTreeMap<Option<Uuid>, Vec<usize>> = BTreeMap::new();
+        for (at, s) in c.shards.iter().enumerate() {
+            let node = match holds_in_sync(catalog, s, here) {
+                true => None,
+                false => Some(*s.in_sync.first().ok_or(ApiError::ShardUnavailable)?),
+            };
+            nodes.entry(node).or_default().push(at);
+        }
+        (nodes.into_iter())
+            .map(|(node, ats)| {
+                let client = node.map(|n| self.client(catalog, Some(n))).transpose()?;
+                Ok((client, ats))
+            })
+            .collect()
     }
 
     /// The codec of `c`'s declared fields: its host's, or, on a Node holding none of its Shards,
@@ -159,7 +201,7 @@ impl Coordinator {
 
     /// This Node's Catalog once it holds `version`, waited for up to the request deadline; 503
     /// if it does not by then.
-    async fn catalog_at(&self, version: u64) -> Result<Arc<Catalog>, ApiError> {
+    pub(super) async fn catalog_at(&self, version: u64) -> Result<Arc<Catalog>, ApiError> {
         let until = Instant::now() + self.server.request_deadline;
         loop {
             let catalog = self.catalog.snapshot();
@@ -225,11 +267,14 @@ mod tests {
     use std::path::Path;
     use thoth_engine::fs::RealFs;
 
-    /// A Node over `dir` on `network`, holding the tests' cluster key.
+    /// A Node over `dir` on `network`, holding the tests' cluster key, whose Packs seal, and
+    /// whose Segments are built from them, within a moment.
     fn open(dir: &Path, network: &Arc<InMemoryNetwork>) -> Arc<Coordinator> {
         let mut config = Config::default();
         config.server.data_dir = dir.to_owned();
         config.server.request_deadline = Duration::from_secs(5);
+        config.engine.log.seal_age = Duration::from_millis(100);
+        config.engine.log.maintenance_interval = Duration::from_millis(50);
         // The test calls the coordinator directly, so no key is ever presented.
         for (file, name) in [
             (&mut config.server.management_key_file, "management.keys"),
@@ -318,5 +363,128 @@ mod tests {
         let again = d.append(&routed, (c, at), "op-2".into(), mutations, wait);
         let again = rt.block_on(again).unwrap();
         assert_eq!((again.ack, again.deduped), (appended.ack, true));
+    }
+
+    /// Document `i` of a batch: the searched term a different number of times, another word
+    /// every third, a language and a year.
+    fn note(i: u64) -> serde_json::Value {
+        let (word, times) = (
+            ["disk", "memory", "flash"][i as usize % 3],
+            i as usize % 4 + 1,
+        );
+        let title = format!("{word} {} note {i}", vec!["search"; times].join(" "));
+        let lang = ["en", "fr"][i as usize % 2];
+        json!({ "pk": format!("doc-{i}"), "fields": { "title": title, "lang": lang, "year": 2000 + i } })
+    }
+
+    #[test]
+    fn text_filtered_and_empty_searches_answer_alike_spread_over_nodes_and_on_one_node() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let spread: Vec<_> = dirs[..3].iter().map(|d| open(d.path(), &network)).collect();
+        let leader = spread[0].node_id().to_string();
+        for node in &spread[1..] {
+            rt.block_on(node.join(leader.clone())).unwrap();
+        }
+        let decl = json!({ "name": "notes", "shards": 4, "fields": {
+            "title": { "text": {} }, "lang": { "filter": true }, "year": { "filter": true }
+        }});
+        let decl: CollectionDecl = serde_json::from_value(decl).unwrap();
+        // Sent again while a Node placed is late to open its Replica, as a client does.
+        let start = Instant::now();
+        while let Err(e) = rt.block_on(spread[0].create_collection("default", decl.clone())) {
+            assert!(matches!(e, ApiError::ClusterUnavailable(_)), "{e:?}");
+            assert!(start.elapsed() < Duration::from_secs(120), "{e}");
+        }
+        let catalog = spread[0].catalog();
+        let c = catalog
+            .collection(spread[0].server.tenant.id, "notes")
+            .unwrap();
+        let holders: BTreeSet<_> = c.shards.iter().map(|s| s.primary_replica).collect();
+        assert_eq!(holders.len(), 3, "{c:?}");
+        // The same Collection on a Node alone, its id included, so that its Shards own the same
+        // keys: created as a create is, by one Catalog change that places its Shards.
+        let alone = open(dirs[3].path(), &InMemoryNetwork::new(0, Faults::default()));
+        let collection = Collection {
+            field_ids: Some(BTreeMap::new()),
+            ..c.clone()
+        };
+        let change = Change::Create {
+            collection,
+            max_collections: 2,
+        };
+        {
+            let _change = lock(&alone.changes);
+            alone.commit(change).unwrap();
+            alone.reconcile_placed();
+        }
+        // The same batch on both: each Shard's part lands at the same Seqs, so the same DocKeys.
+        let body = json!({ "documents": (0..60).map(note).collect::<Vec<_>>() }).to_string();
+        let written = |node: &Arc<Coordinator>| {
+            let put = node.put_documents(("default", "notes"), None, body.as_bytes());
+            let parts = rt.block_on(put).unwrap();
+            (parts.into_iter())
+                .map(|p| (p.shard, p.documents, p.outcome.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(written(&spread[1]), written(&alone));
+        // A search's answer as JSON, without the freshness, which says when each Shard's
+        // indexing caught up.
+        let search = |node: &Coordinator, request: &serde_json::Value| {
+            let request: SearchRequest = serde_json::from_value(request.clone()).unwrap();
+            let found = rt
+                .block_on(node.search(("default", "notes"), request))
+                .unwrap();
+            let mut found = serde_json::to_value(found).unwrap();
+            found.as_object_mut().unwrap().remove("freshness");
+            found
+        };
+        let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 100 });
+        for node in [&spread[0], &alone] {
+            let start = Instant::now();
+            while search(node, &every)["hits"].as_array().unwrap().len() < 60 {
+                assert!(start.elapsed() < Duration::from_secs(120), "indexing");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        let en = json!({ "eq": { "field": "lang", "value": "en" } });
+        let requests = [
+            json!({ "text": { "query": "disk search" }, "top_k": 30, "page_size": 7 }),
+            json!({ "text": { "query": "search" }, "filter": en, "top_k": 30, "page_size": 7 }),
+            json!({ "filter": { "range": { "field": "year", "gte": 2010 } }, "top_k": 30, "page_size": 7 }),
+            json!({ "top_k": 30, "page_size": 7 }),
+        ];
+        for request in requests {
+            // The first page through a Node of the cluster draws the empty search's seed; its
+            // token moved back to position 0 starts each walk of the pages on that seed.
+            let first = search(&spread[0], &request);
+            let token = first["pagination_token"].as_str().unwrap();
+            let start = format!("{}{:08x}{}", &token[..16], 0, &token[24..]);
+            let walk = |through: &dyn Fn(usize) -> Arc<Coordinator>| {
+                let mut request = request.clone();
+                request["pagination_token"] = json!(start);
+                let mut pages = Vec::new();
+                loop {
+                    let page = search(&through(pages.len()), &request);
+                    let next = page.get("pagination_token").cloned();
+                    pages.push(page);
+                    match next {
+                        Some(token) => request["pagination_token"] = token,
+                        None => return pages,
+                    }
+                }
+            };
+            let one = walk(&|_| Arc::clone(&alone));
+            let each = walk(&|page| Arc::clone(&spread[page % 3]));
+            assert_eq!(one, each, "{request}");
+            assert_eq!(one[0], first, "{request}");
+            let hits = one.iter().map(|p| p["hits"].as_array().unwrap().len());
+            assert_eq!(hits.collect::<Vec<_>>(), [7, 7, 7, 7, 2], "{request}");
+        }
     }
 }

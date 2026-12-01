@@ -1,8 +1,10 @@
-//! Writes, gets and Delete jobs across Nodes (clustering design sections 6.1 and 6.4): Nodes in
-//! one process, on one in-memory network, each over its own data directory. A write, a batch, a
-//! get or a Delete job's op sent to any Node goes, Shard by Shard, to the Node holding the
-//! Shard's Primary Replica, under the Primary term its Catalog gives; a Node that does not hold
-//! the Replica at that Primary term refuses, and a Node not reached answers 503 for its Shards.
+//! Writes, gets, Delete jobs and searches across Nodes (clustering design sections 6.1, 6.2 and
+//! 6.4): Nodes in one process, on one in-memory network, each over its own data directory. A
+//! write, a batch, a get or a Delete job's op sent to any Node goes, Shard by Shard, to the Node
+//! holding the Shard's Primary Replica, under the Primary term its Catalog gives; a Node that
+//! does not hold the Replica at that Primary term refuses, and a Node not reached answers 503 for
+//! its Shards. A search sends each other Node holding its Shards one call per round, and fails
+//! whole, 503, on a Node not reached.
 mod common;
 
 use axum::http::StatusCode;
@@ -10,8 +12,11 @@ use axum::Router;
 use common::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, RealFs};
 use thoth_engine::log::ShardIdentity;
@@ -20,8 +25,8 @@ use thoth_engine::vector::kmeans::Rng;
 use thoth_server::catalog::Catalog;
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator};
-use thoth_server::shard_service::{ShardClient, ShardRequest};
-use thoth_server::transport::{Faults, InMemoryNetwork};
+use thoth_server::shard_service::{ShardClient, ShardRequest, ShardResponse};
+use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
@@ -56,6 +61,12 @@ fn tuned(
         api: thoth_server::http::router(Arc::clone(&coordinator)),
         coordinator,
     }
+}
+
+/// Packs seal, and Segments are built from them, within a moment: a search soon finds a write.
+fn searchable(config: &mut Config) {
+    config.engine.log.seal_age = Duration::from_millis(100);
+    config.engine.log.maintenance_interval = Duration::from_millis(50);
 }
 
 /// `n` Nodes on `network`, the first the Leader and the others joined to it, once each holds
@@ -340,12 +351,19 @@ fn a_node_that_lacks_a_shard_refuses_naming_its_catalog_version_and_a_second_ref
         let shard: ShardIdentity = c.identity(at);
         let refused = client.get(shard, 0, format!("doc-{i}").into_bytes()).await;
         assert_eq!(refused, Err(ApiError::Misrouted(lagging.version)));
+        // A search's round too: Node 2 holds no in-sync Replica of the Shard in its Catalog.
+        let refused = client.fetch(vec![(shard, Vec::new())], vec![0]).await;
+        assert_eq!(refused, Err(ApiError::Misrouted(lagging.version)));
         // Through Node 1, whose Catalog is past that version: routed again to Node 2, which
-        // refuses again, and the write answers 503.
+        // refuses again, and the write and the search answer 503.
         let path = document(&format!("doc-{i}"));
         let (status, put) = call(&nodes[1].api, "PUT", &path, &article(i).to_string()).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{put}");
         assert_eq!(put["error"]["code"], "shard_unavailable");
+        let search = format!("{COLLECTIONS}/articles/search");
+        let (status, found) = call(&nodes[1].api, "POST", &search, r#"{"top_k": 1}"#).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{found}");
+        assert_eq!(found["error"]["code"], "shard_unavailable");
         // Once Node 2 holds the change and its Replica, the write lands there.
         network.heal();
         let start = Instant::now();
@@ -717,5 +735,319 @@ fn simulate(seed: u64) {
 fn no_acknowledged_write_is_lost_under_partitions_lost_messages_restarts_and_power_cuts() {
     for seed in SEEDS {
         simulate(seed);
+    }
+}
+
+fn search_path(collection: &str) -> String {
+    format!("{COLLECTIONS}/{collection}/search")
+}
+
+/// `request`, a search of `collection` through `node`, and its answer.
+fn search(node: &Node, collection: &str, request: &Value) -> (StatusCode, Value) {
+    let (path, body) = (search_path(collection), request.to_string());
+    runtime().block_on(call(&node.api, "POST", &path, &body))
+}
+
+/// `request`, a search of `collection` through `node`, which must answer 200.
+fn searched(node: &Node, collection: &str, request: &Value) -> Value {
+    let (status, found) = search(node, collection, request);
+    assert_eq!(status, StatusCode::OK, "{request}: {found}");
+    found
+}
+
+fn pks(found: &Value) -> Vec<String> {
+    let hits = found["hits"].as_array().unwrap();
+    (hits.iter())
+        .map(|h| h["pk"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Waits until a search of `collection` through each of `nodes` finds `n` documents.
+fn indexed(nodes: &[Node], collection: &str, n: usize) {
+    let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 1000 });
+    for node in nodes {
+        let start = Instant::now();
+        while searched(node, collection, &every)["hits"]
+            .as_array()
+            .unwrap()
+            .len()
+            < n
+        {
+            assert!(start.elapsed() < Duration::from_secs(120), "indexing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The shard ops a Node is sent, by op.
+type Counts = Arc<Mutex<BTreeMap<String, usize>>>;
+
+/// The shard ops each of `nodes` is sent from now on, counted as they arrive.
+fn count_shard_ops(network: &InMemoryNetwork, nodes: &[Node]) -> Vec<Counts> {
+    let count = |node: &Node| {
+        let counts = Counts::default();
+        let counted = Arc::clone(&counts);
+        network.wrap(&node.coordinator.node_id().to_string(), move |inner| {
+            Arc::new(move |request: Vec<u8>| {
+                if let Some(op) = shard_op(&request) {
+                    *counted.lock().unwrap().entry(op).or_default() += 1;
+                }
+                inner(request)
+            })
+        });
+        counts
+    };
+    nodes.iter().map(count).collect()
+}
+
+/// The name of the shard op `request` carries, if it carries one.
+fn shard_op(request: &[u8]) -> Option<String> {
+    use ciborium::Value;
+    let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
+        return None;
+    };
+    match call.first()? {
+        (Value::Text(call), Value::Map(op)) if call == "ShardOp" => {
+            op.first()?.0.as_text().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn a_search_through_any_node_is_one_call_per_round_to_each_other_node_holding_its_shards() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), searchable);
+    created(&nodes[0], &articles(4).to_string());
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "articles").unwrap();
+    // Four Shards on three Nodes: one Node holds two, each Node's Shard ids.
+    let ids: Vec<Uuid> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
+    let held: Vec<BTreeSet<u64>> = (ids.iter())
+        .map(|id| {
+            let on = c.shards.iter().filter(|s| s.primary_replica == Some(*id));
+            on.map(|s| u64::from(s.shard_id)).collect()
+        })
+        .collect();
+    assert_eq!(held.iter().map(BTreeSet::len).max(), Some(2), "{held:?}");
+    let body = batch(0..40).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[1].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 40);
+
+    let counts = count_shard_ops(&network, &nodes);
+    let text = json!({ "text": { "query": "search" }, "top_k": 40 });
+    let filter = json!({ "filter": { "range": { "field": "year", "gte": 2010 } }, "top_k": 40 });
+    let empty = json!({ "top_k": 40, "page_size": 15 });
+    let mut through_each: Vec<Vec<Value>> = Vec::new();
+    for (n, node) in nodes.iter().enumerate() {
+        let mut found = Vec::new();
+        for (request, clauses) in [
+            (&text, "Search"),
+            (&filter, "Search"),
+            (&empty, "SearchRandom"),
+        ] {
+            let page = searched(node, "articles", request);
+            // Each other Node is sent one call naming its Shards, and one fetching their hits
+            // if the page holds some; this Node none: its Shards are a function call.
+            let shards: BTreeSet<u64> = (page["hits"].as_array().unwrap().iter())
+                .map(|h| h["shard"].as_u64().unwrap())
+                .collect();
+            for (m, counted) in counts.iter().enumerate() {
+                let counted = std::mem::take(&mut *counted.lock().unwrap());
+                let mut want = BTreeMap::new();
+                if m != n {
+                    want.insert(clauses.to_owned(), 1);
+                    if !shards.is_disjoint(&held[m]) {
+                        want.insert("Fetch".to_owned(), 1);
+                    }
+                }
+                assert_eq!(
+                    counted, want,
+                    "through Node {n}, sent to Node {m}: {request}"
+                );
+            }
+            found.push(page);
+        }
+        through_each.push(found);
+    }
+    // Every Node answers alike: all 40 for the text search, the 30 years from 2010 filtered.
+    let (text_hits, filter_hits) = (&through_each[0][0]["hits"], &through_each[0][1]["hits"]);
+    assert_eq!(text_hits.as_array().unwrap().len(), 40);
+    assert_eq!(filter_hits.as_array().unwrap().len(), 30);
+    for found in &through_each[1..] {
+        assert_eq!(
+            (&found[0]["hits"], &found[1]["hits"]),
+            (text_hits, filter_hits)
+        );
+    }
+    // The empty search's pages, each through another Node, slice the one ranking its seed draws:
+    // as through one Node, and each document once.
+    let first = searched(&nodes[0], "articles", &empty);
+    let walk = |through: [usize; 2]| {
+        let (mut request, mut pages) = (empty.clone(), Vec::new());
+        request["pagination_token"] = first["pagination_token"].clone();
+        for n in through {
+            let page = searched(&nodes[n], "articles", &request);
+            request["pagination_token"] = page["pagination_token"].clone();
+            pages.push(page);
+        }
+        pages
+    };
+    let (one, spread) = (walk([0, 0]), walk([1, 2]));
+    assert_eq!(one, spread);
+    let all: Vec<String> = [&first, &one[0], &one[1]]
+        .iter()
+        .flat_map(|p| pks(p))
+        .collect();
+    assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), 40, "{all:?}");
+    assert_eq!(one[1].get("pagination_token"), None);
+
+    // Node 0 no longer reaches Node 1: a search through Node 0 fails whole, with no hit.
+    network.partition(&ids[0].to_string(), &ids[1].to_string());
+    for request in [&text, &filter, &empty] {
+        let (status, failed) = search(&nodes[0], "articles", request);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+        assert_eq!(failed["error"]["code"], "shard_unavailable", "{failed}");
+        assert_eq!(failed.get("hits"), None, "{failed}");
+    }
+    // Node 2 reaches both: whole.
+    assert_eq!(&searched(&nodes[2], "articles", &text)["hits"], text_hits);
+    network.heal();
+    assert_eq!(&searched(&nodes[0], "articles", &text)["hits"], text_hits);
+    // A round carrying a Primary term the Shard is not at is refused by the Node holding it.
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    let client = ShardClient::new(network.keyed(key).transport("test"), &ids[1].to_string());
+    let (c, at) = placed_on(&catalog, "articles", ids[1]);
+    let part = vec![(c.identity(at), Vec::new())];
+    let fetched = runtime().block_on(client.fetch(part.clone(), vec![0]));
+    assert_eq!(fetched, Ok(vec![Ok(Vec::new())]));
+    let stale = runtime().block_on(client.fetch(part, vec![1]));
+    let version = nodes[1].coordinator.catalog().version;
+    assert_eq!(stale, Err(ApiError::Misrouted(version)));
+}
+
+#[test]
+fn a_hit_that_died_between_the_clauses_round_and_the_fetch_is_dropped() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), searchable);
+    created(&nodes[0], &articles(2).to_string());
+    let catalog = same(&nodes);
+    let ids: Vec<Uuid> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
+    let (c, at) = placed_on(&catalog, "articles", ids[1]);
+    let body = batch(0..20).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[0].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 20);
+    let victim = format!("doc-{}", key_on(&c, at));
+    let text = json!({ "text": { "query": "search" }, "top_k": 20 });
+    assert!(pks(&searched(&nodes[0], "articles", &text)).contains(&victim));
+    // The first fetch Node 1 is sent, once the clauses round has ranked the victim: Node 1
+    // deletes it, and serves the fetch once a fetch no longer finds it.
+    let (armed, holder) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::downgrade(&nodes[1].coordinator),
+    );
+    let fired = Arc::clone(&armed);
+    let pk = victim.clone();
+    network.wrap(&ids[1].to_string(), move |inner| {
+        Arc::new(
+            move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                let (inner, holder, pk) = (Arc::clone(&inner), holder.clone(), pk.clone());
+                let fetch = shard_op(&request).as_deref() == Some("Fetch");
+                let now = fetch && fired.swap(false, Ordering::SeqCst);
+                Box::pin(async move {
+                    if now {
+                        // How many of its keys the fetch finds: a dead one is left out.
+                        let found = |answer: Vec<u8>| {
+                            let answer: Result<ShardResponse, ApiError> =
+                                ciborium::from_reader(&answer[..]).unwrap();
+                            let Ok(ShardResponse::Fetch { revisions }) = answer else {
+                                panic!("{answer:?}")
+                            };
+                            let parts = revisions.iter().flatten();
+                            parts.flatten().filter(|(_, r)| r.is_some()).count()
+                        };
+                        let live = found(inner(request.clone()).await);
+                        let node = holder.upgrade().unwrap();
+                        let at = ("default", "articles", pk.as_str());
+                        node.delete_document(at, None).await.unwrap();
+                        drop(node);
+                        let start = Instant::now();
+                        while found(inner(request.clone()).await) == live {
+                            assert!(
+                                start.elapsed() < Duration::from_secs(60),
+                                "the delete shows"
+                            );
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                    inner(request).await
+                })
+            },
+        ) as Handler
+    });
+    let found = searched(&nodes[0], "articles", &text);
+    assert!(!armed.load(Ordering::SeqCst), "Node 1 was sent a fetch");
+    let found = pks(&found);
+    assert_eq!(found.len(), 19, "{found:?}");
+    assert!(!found.contains(&victim), "{found:?}");
+}
+
+#[test]
+fn shards_all_on_the_coordinating_node_take_no_message_and_elsewhere_a_vector_search_is_refused() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), searchable);
+    let tokens = json!({ "dims": 2, "metric": "inner_product", "max_vectors": 1 });
+    let notes = json!({ "name": "notes", "shards": 1, "fields": {
+        "title": { "text": {} },
+        "year": { "filter": true },
+        "embedding": { "vector": { "dims": 2, "metric": "l2" } },
+        "tokens": { "multi_vector": tokens }
+    }});
+    created(&nodes[1], &notes.to_string());
+    let catalog = same(&nodes);
+    let shard = &catalog.collection(1, "notes").unwrap().shards[0];
+    let holder = (nodes.iter())
+        .position(|n| shard.primary_replica == Some(n.coordinator.node_id()))
+        .unwrap();
+    let (here, other) = (&nodes[holder], &nodes[1 - holder]);
+    runtime().block_on(async {
+        for i in 0..10 {
+            let document = json!({ "fields": { "title": format!("note {i}"), "year": 2000 + i },
+                "vectors": { "embedding": [1.0, i], "tokens": [[1.0, i]] } });
+            let path = format!("{COLLECTIONS}/notes/documents/doc-{i}");
+            let (status, put) = call(&other.api, "PUT", &path, &document.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{put}");
+        }
+    });
+    indexed(&nodes, "notes", 10);
+
+    let counts = count_shard_ops(&network, &nodes);
+    let text = json!({ "text": { "query": "note" }, "top_k": 10 });
+    let vector = json!({ "vector": { "field": "embedding", "values": [1.0, 0.0] }, "top_k": 5 });
+    let rescore = json!({ "text": { "query": "note" }, "top_k": 5,
+        "rescore": { "field": "tokens", "query_vectors": [[1.0, 0.0]], "window": 10 } });
+    // Through the Node holding the Shard, every search is today's, a function call: no message.
+    let found = searched(here, "notes", &text);
+    assert_eq!(pks(&found).len(), 10);
+    let nearest = searched(here, "notes", &vector);
+    assert_eq!(pks(&nearest), ["doc-0", "doc-1", "doc-2", "doc-3", "doc-4"]);
+    assert_eq!(searched(here, "notes", &rescore)["score_kind"], "maxsim");
+    for counted in &counts {
+        assert_eq!(*counted.lock().unwrap(), BTreeMap::new());
+    }
+    // Through the other: a text search reaches it, and answers alike; one with a vector clause
+    // or a rescore is refused, naming the work that brings it.
+    assert_eq!(searched(other, "notes", &text)["hits"], found["hits"]);
+    for request in [&vector, &rescore] {
+        let (status, refused) = search(other, "notes", request);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+        assert_eq!(refused["error"]["code"], "cluster_unavailable", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("thoth-ng-yyyx.35"), "{message}");
     }
 }

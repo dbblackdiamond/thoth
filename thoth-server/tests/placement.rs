@@ -354,13 +354,14 @@ fn each_node_opens_exactly_the_replicas_placed_on_it_and_reconciling_again_chang
     let first = created(&nodes[1], &articles);
     let id = id_of(&first);
     let catalog = holds_what_is_placed(&dirs, &nodes, id);
-    // A search that needs a Shard placed on another Node is refused, until searches go between
-    // Nodes (thoth-ng-yyyx.19).
+    // A search through either Node reaches the Shards of both: each Shard answers for its part.
     let path = format!("{COLLECTIONS}/articles/search");
-    let search = call(&nodes[0].api, "POST", &path, r#"{"top_k": 1}"#);
-    let (status, body) = runtime().block_on(search);
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["error"]["code"], "cluster_unavailable", "{body}");
+    for node in &nodes {
+        let search = call(&node.api, "POST", &path, r#"{"top_k": 1}"#);
+        let (status, body) = runtime().block_on(search);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["freshness"].as_array().unwrap().len(), 4, "{body}");
+    }
     // Reconciled again at each Node's start, the Leader's last: nothing changes, and the same
     // create returns the same Collection.
     for at in [1, 0] {
