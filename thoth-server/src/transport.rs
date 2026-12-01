@@ -1,9 +1,13 @@
 //! The transport between Nodes, behind a seam as the disk is behind `Fs` (clustering design
-//! section 4): one trait carries a request's bytes to a named Node and brings its answer back.
-//! [`InMemoryNetwork`] is its in-process implementation, which delays, drops, reorders and
-//! partitions messages, each message's fate drawn from a seed; the HTTP/2 one comes with the
-//! cluster listener. A shard op on the Coordinator's own Node takes no transport: it is a
-//! function call (`shard_ops`).
+//! section 4): one trait carries a request's bytes to the Node at a cluster address and brings
+//! its answer back, and a Node serves the others' requests on its [`Network`]. Every call
+//! carries the cluster key, and a Node refuses one that does not hold its own.
+//! [`InMemoryNetwork`] is the in-process implementation, which delays, drops, reorders and
+//! partitions messages, each message's fate drawn from a seed; [`http2::Http2`] is the real
+//! one, the cluster listener and its client. A shard op on the Coordinator's own Node takes no
+//! transport: it is a function call (`shard_ops`).
+pub mod http2;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -12,24 +16,39 @@ use std::time::Duration;
 use thoth_engine::vector::kmeans::Rng;
 
 /// A request's answer, on its way back.
-pub type Answer = Pin<Box<dyn Future<Output = Result<Vec<u8>, Unreachable>> + Send>>;
+pub type Answer = Pin<Box<dyn Future<Output = Result<Vec<u8>, CallError>> + Send>>;
 
-/// Node-to-Node messages: a request to a named Node, and its answer.
+/// Node-to-Node messages: a request to the Node at a cluster address, and its answer.
 pub trait Transport: Send + Sync {
-    /// Sends `request` to the Node `to`; resolves to its answer, or to [`Unreachable`] when
-    /// the request or the answer was lost.
+    /// Sends `request` to the Node at `to`; resolves to its answer, or to why there is none.
     fn call(&self, to: &str, request: Vec<u8>) -> Answer;
 }
 
-/// The Node was not reached, or its answer did not come back: a request that was lost on the
-/// way back was served.
+/// Why a call has no answer.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error("Node `{0}` cannot be reached")]
-pub struct Unreachable(pub String);
+pub enum CallError {
+    /// The Node was not reached, or its answer did not come back: a request that was lost on
+    /// the way back was served.
+    #[error("Node `{0}` cannot be reached")]
+    Unreachable(String),
+    /// The Node refused the call: the two Nodes do not hold the same cluster key.
+    #[error("Node `{0}` refused the call: the two Nodes do not hold the same cluster key")]
+    Refused(String),
+}
 
 /// What a Node serves: the answer to a request.
 pub type Handler =
     Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> + Send + Sync>;
+
+/// One Node's side of the network between Nodes: it serves the other Nodes' requests, and sends
+/// its own.
+pub trait Network: Send + Sync {
+    /// The Node at the cluster address `address` serves its requests with `handler`, in place
+    /// of any earlier one.
+    fn serve(&self, address: &str, handler: Handler);
+    /// The transport of the Node at `address`.
+    fn transport(&self, address: &str) -> Arc<dyn Transport>;
+}
 
 /// What befalls each message on an [`InMemoryNetwork`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -49,7 +68,8 @@ pub struct InMemoryNetwork(Mutex<State>);
 struct State {
     rng: Rng,
     faults: Faults,
-    nodes: HashMap<String, Handler>,
+    /// Each Node's handler, with the hash of the cluster key it holds.
+    nodes: HashMap<String, (Option<blake3::Hash>, Handler)>,
     /// Pairs of Nodes that do not reach each other, either way.
     cut: HashSet<(String, String)>,
 }
@@ -68,9 +88,10 @@ impl InMemoryNetwork {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// `node` serves its requests with `handler`, in place of any earlier one.
+    /// `node` serves its requests with `handler`, in place of any earlier one. It holds no
+    /// cluster key: only a call that holds none reaches it.
     pub fn serve(&self, node: &str, handler: Handler) {
-        self.state().nodes.insert(node.to_owned(), handler);
+        self.state().nodes.insert(node.to_owned(), (None, handler));
     }
 
     /// Messages between `a` and `b` are lost, either way, until [`Self::heal`].
@@ -83,12 +104,16 @@ impl InMemoryNetwork {
         self.state().cut.clear();
     }
 
-    /// The transport of the Node `from`: its requests leave from that name.
+    /// The transport of the Node `from`, which holds no cluster key: its requests leave from
+    /// that name.
     pub fn transport(self: &Arc<Self>, from: &str) -> Arc<dyn Transport> {
-        Arc::new(InMemory {
-            network: Arc::clone(self),
-            from: from.to_owned(),
-        })
+        Keyed(Arc::clone(self), None).transport(from)
+    }
+
+    /// The side of a Node holding the cluster key whose hash is `key`: a call between two Nodes
+    /// that do not hold the same key is refused, as the cluster listener refuses it.
+    pub fn keyed(self: &Arc<Self>, key: Option<blake3::Hash>) -> Arc<dyn Network> {
+        Arc::new(Keyed(Arc::clone(self), key))
     }
 
     /// A message from `from` to `to`: how long it is held, or `None` when it is lost.
@@ -105,20 +130,42 @@ impl InMemoryNetwork {
     }
 }
 
-/// A Node's side of an [`InMemoryNetwork`].
+/// A Node's side of an [`InMemoryNetwork`], holding a cluster key or none.
+struct Keyed(Arc<InMemoryNetwork>, Option<blake3::Hash>);
+
+impl Network for Keyed {
+    fn serve(&self, address: &str, handler: Handler) {
+        (self.0.state().nodes).insert(address.to_owned(), (self.1, handler));
+    }
+
+    fn transport(&self, address: &str) -> Arc<dyn Transport> {
+        Arc::new(InMemory {
+            network: Arc::clone(&self.0),
+            from: address.to_owned(),
+            key: self.1,
+        })
+    }
+}
+
+/// A Node's transport on an [`InMemoryNetwork`].
 struct InMemory {
     network: Arc<InMemoryNetwork>,
     from: String,
+    key: Option<blake3::Hash>,
 }
 
 impl Transport for InMemory {
     fn call(&self, to: &str, request: Vec<u8>) -> Answer {
         let (network, from, to) = (Arc::clone(&self.network), self.from.clone(), to.to_owned());
+        let key = self.key;
         Box::pin(async move {
-            let unreachable = || Unreachable(to.clone());
+            let unreachable = || CallError::Unreachable(to.clone());
             let delay = network.send(&from, &to).ok_or_else(unreachable)?;
             let node = network.state().nodes.get(&to).cloned();
-            let node = node.ok_or_else(unreachable)?;
+            let (held, node) = node.ok_or_else(unreachable)?;
+            if held != key {
+                return Err(CallError::Refused(to));
+            }
             tokio::time::sleep(delay).await;
             let answer = node(request).await;
             let delay = network.send(&to, &from).ok_or_else(unreachable)?;
@@ -213,7 +260,7 @@ mod tests {
             let network = InMemoryNetwork::new(1, Faults::default());
             let (_, _) = (echo(&network, "a"), echo(&network, "b"));
             let (a, b) = (network.transport("a"), network.transport("b"));
-            let unreachable = |node: &str| Err(Unreachable(node.to_owned()));
+            let unreachable = |node: &str| Err(CallError::Unreachable(node.to_owned()));
             assert_eq!(a.call("b", vec![1]).await, Ok(vec![1]));
             network.partition("a", "b");
             assert_eq!(a.call("b", vec![1]).await, unreachable("b"));
@@ -223,6 +270,25 @@ mod tests {
             network.heal();
             assert_eq!(b.call("a", vec![3]).await, Ok(vec![3]));
             assert_eq!(a.call("c", vec![4]).await, unreachable("c"));
+        });
+    }
+
+    #[test]
+    fn a_call_between_nodes_that_do_not_hold_the_same_cluster_key_is_refused() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = InMemoryNetwork::new(1, Faults::default());
+            let [key, other] = ["key", "other"].map(|k| Some(blake3::hash(k.as_bytes())));
+            let echo: Handler = Arc::new(|request| Box::pin(async move { request }));
+            network.keyed(key).serve("a", echo);
+            let call = |key| network.keyed(key).transport("b").call("a", vec![1]);
+            assert_eq!(call(key).await, Ok(vec![1]));
+            let refused = Err(CallError::Refused("a".into()));
+            assert_eq!(call(other).await, refused);
+            assert_eq!(call(None).await, refused);
         });
     }
 }

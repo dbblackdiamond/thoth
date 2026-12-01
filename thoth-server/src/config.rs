@@ -15,6 +15,8 @@
 //!   management_key_file: /etc/thoth/management.keys
 //!   document_key_file: /etc/thoth/document.keys
 //!   cluster_key_file: /etc/thoth/cluster.key     # optional: none, and the Node joins nothing
+//!   cluster_bind: 127.0.0.1:8082                 # bound only with a cluster key
+//!   cluster_address: thoth-0.thoth:8082          # by default, the address cluster_bind binds
 //!   request_deadline: 30s
 //!   max_batch_bytes: 16777216
 //!   max_batch_documents: 10000
@@ -61,8 +63,16 @@ pub struct ServerConfig {
     /// Accepted on every call except creating, altering and dropping a Collection.
     pub document_key_file: PathBuf,
     /// The cluster key, the same file on every Node, read at start. Optional: without it the
-    /// Node neither joins a cluster nor lets another Node join its own.
+    /// Node neither joins a cluster nor lets another Node join its own, and binds no cluster
+    /// listener.
     pub cluster_key_file: PathBuf,
+    /// The cluster listener's address, where the other Nodes reach this one. Loopback by
+    /// default, as the other two.
+    pub cluster_bind: SocketAddr,
+    /// The address the other Nodes reach this one at, `host:port`, as the cluster records it:
+    /// by default the address `cluster_bind` binds. Required when `cluster_bind` binds every
+    /// interface. It must stay the same across restarts.
+    pub cluster_address: String,
     /// A call still running past it is answered 504; a write's outcome is then unknown.
     #[serde(with = "humantime_serde")]
     pub request_deadline: Duration,
@@ -118,6 +128,8 @@ impl Default for ServerConfig {
             management_key_file: PathBuf::new(),
             document_key_file: PathBuf::new(),
             cluster_key_file: PathBuf::new(),
+            cluster_bind: SocketAddr::from(([127, 0, 0, 1], 8082)),
+            cluster_address: String::new(),
             request_deadline: Duration::from_secs(30),
             max_batch_bytes: 16 << 20,
             max_batch_documents: MAX_BATCH_RECORDS,
@@ -127,6 +139,16 @@ impl Default for ServerConfig {
             max_searches_in_flight: 0,
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// The address the other Nodes reach this one at: `cluster_address`, or `cluster_bind`.
+    pub fn cluster_address(&self) -> String {
+        match self.cluster_address.is_empty() {
+            true => self.cluster_bind.to_string(),
+            false => self.cluster_address.clone(),
         }
     }
 }
@@ -203,6 +225,18 @@ impl Config {
                 "must hold the largest request: max_document_bytes and max_batch_bytes",
             ));
         }
+        if s.cluster_address.is_empty() && s.cluster_bind.ip().is_unspecified() {
+            return Err(invalid(
+                "server.cluster_address",
+                "is required when server.cluster_bind binds every interface",
+            ));
+        }
+        let host_port = (s.cluster_address.rsplit_once(':')).is_some_and(|(host, port)| {
+            !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
+        });
+        if !s.cluster_address.is_empty() && !host_port {
+            return Err(invalid("server.cluster_address", "must be `host:port`"));
+        }
         Ok(())
     }
 }
@@ -218,7 +252,11 @@ mod tests {
         let c = Config::from_yaml(&format!("server:\n  data_dir: /tmp/thoth\n{KEYS}")).unwrap();
         assert!(c.server.api_bind.ip().is_loopback());
         assert!(c.server.admin_bind.ip().is_loopback());
+        assert!(c.server.cluster_bind.ip().is_loopback());
         assert_ne!(c.server.api_bind, c.server.admin_bind);
+        assert_ne!(c.server.cluster_bind, c.server.api_bind);
+        assert_ne!(c.server.cluster_bind, c.server.admin_bind);
+        assert_eq!(c.server.cluster_address(), "127.0.0.1:8082");
         assert_eq!(
             (c.server.tenant.name.as_str(), c.server.tenant.id),
             ("default", 1)
@@ -282,6 +320,11 @@ mod tests {
             "server:\n  data_dir: d\n  ingest_wait: 1\n", // a duration needs its unit
             "server:\n  data_dir: d\n  ingest_wait: 30s\n", // not shorter than the deadline
             "server:\n  data_dir: d\n  request_deadline: 1s\n", // the default wait is 1s
+            "server:\n  data_dir: d\n  cluster_bind: nowhere\n",
+            "server:\n  data_dir: d\n  cluster_bind: 0.0.0.0:8082\n", // reached where?
+            "server:\n  data_dir: d\n  cluster_address: thoth-0\n",
+            "server:\n  data_dir: d\n  cluster_address: :8082\n",
+            "server:\n  data_dir: d\n  cluster_address: thoth-0:0\n",
         ] {
             assert!(Config::from_yaml(&format!("{bad}{KEYS}")).is_err(), "{bad}");
         }
@@ -298,5 +341,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c.server.ingest_wait, Duration::ZERO);
+        let c = Config::from_yaml(&format!(
+            "server:\n  data_dir: d\n  cluster_bind: 0.0.0.0:9002\n  cluster_address: thoth-0.thoth:9002\n{KEYS}"
+        ))
+        .unwrap();
+        assert_eq!(c.server.cluster_address(), "thoth-0.thoth:9002");
     }
 }

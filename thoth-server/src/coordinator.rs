@@ -278,8 +278,8 @@ fn read_keys(s: &ServerConfig) -> Result<Vec<(blake3::Hash, KeyClass)>, StartErr
     Ok(keys)
 }
 
-/// The hash of the cluster key, the file's one line, when the file is set.
-fn read_cluster_key(s: &ServerConfig) -> Result<Option<blake3::Hash>, StartError> {
+/// The cluster key, the file's one line, when the file is set.
+pub fn read_cluster_key(s: &ServerConfig) -> Result<Option<String>, StartError> {
     let path = &s.cluster_key_file;
     if path.as_os_str().is_empty() {
         return Ok(None);
@@ -288,8 +288,17 @@ fn read_cluster_key(s: &ServerConfig) -> Result<Option<blake3::Hash>, StartError
         .map_err(|e| StartError::Keys(format!("{}: {e}", path.display())))?;
     match text.trim() {
         "" => Err(StartError::Keys(format!("{}: no key", path.display()))),
-        key => Ok(Some(blake3::hash(key.as_bytes()))),
+        key => Ok(Some(key.to_owned())),
     }
+}
+
+/// The hash of the key an `Authorization: Bearer <key>` header sends, if it is one.
+pub(crate) fn bearer(authorization: Option<&[u8]>) -> Option<blake3::Hash> {
+    authorization
+        .and_then(|a| std::str::from_utf8(a).ok())
+        .and_then(|a| a.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, key)| blake3::hash(key.trim().as_bytes()))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -357,7 +366,8 @@ impl CollectionDecl {
 impl Coordinator {
     /// Start: opens the Engine, loads the catalog and reconciles every Collection. A Shard that
     /// cannot open does not fail the start: it is reported by [`Coordinator::not_open`] and no
-    /// Collection is served. Blocking.
+    /// Collection is served. The Node is alone on an in-memory network; the Server opens it on
+    /// the cluster listener ([`Coordinator::open_in`]). Blocking.
     pub fn open(fs: Arc<dyn Fs>, config: &Config) -> Result<Self, StartError> {
         let network = InMemoryNetwork::new(0, Faults::default());
         Self::open_on(fs, config, network)
@@ -370,17 +380,23 @@ impl Coordinator {
         config: &Config,
         network: Arc<InMemoryNetwork>,
     ) -> Result<Self, StartError> {
+        let key = read_cluster_key(&config.server)?.map(|key| blake3::hash(key.as_bytes()));
+        let network = network.keyed(key);
+        Self::open_in(fs, config, Cluster { network, key })
+    }
+
+    /// [`Coordinator::open`], the Node on `cluster`, reached at its configured cluster address.
+    /// Blocking.
+    pub fn open_in(fs: Arc<dyn Fs>, config: &Config, cluster: Cluster) -> Result<Self, StartError> {
         let stats = Arc::new(ApiStats::new());
         thoth_engine::telemetry::record_pool_budgets(&config.engine);
         let keys = read_keys(&config.server)?;
-        let key = read_cluster_key(&config.server)?;
         let dir = &config.server.data_dir;
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
         let addr = NodeAddr {
             api: Some(config.server.api_bind),
-            cluster: None,
+            cluster: Some(config.server.cluster_address()),
         };
-        let cluster = Cluster { network, key };
         let catalog = CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?;
         let searches = match config.server.max_searches_in_flight {
             0 => 4 * config.engine.cpu.searching_cores(),
@@ -484,12 +500,7 @@ impl Coordinator {
     /// The class of the key sent as `authorization`, an `Authorization: Bearer <key>` header.
     /// Hashes compare in constant time, and every configured key is compared.
     pub fn authenticate(&self, authorization: Option<&[u8]>) -> Result<KeyClass, ApiError> {
-        let key = authorization
-            .and_then(|a| std::str::from_utf8(a).ok())
-            .and_then(|a| a.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, key)| blake3::hash(key.trim().as_bytes()))
-            .ok_or(ApiError::Unauthenticated)?;
+        let key = bearer(authorization).ok_or(ApiError::Unauthenticated)?;
         let mut class = None;
         for (hash, c) in &self.keys {
             if *hash == key {

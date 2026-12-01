@@ -290,7 +290,7 @@ fn try_store(
 ) -> Result<CatalogStore, CatalogError> {
     let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
     let cluster = Cluster {
-        network: Arc::clone(network),
+        network: network.keyed(key),
         key,
     };
     CatalogStore::open(fs, dir, Default::default(), cluster)
