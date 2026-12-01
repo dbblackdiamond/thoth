@@ -36,6 +36,30 @@ pub fn shard_open(telemetry: &Telemetry, collection: &str, shard_id: u32) -> Opt
     telemetry.snapshot().gauge(SHARD_OPEN, &labels)
 }
 
+/// Nothing of the Collection `id`, of `shards` Shards, is left: no files, no keyspaces in the
+/// Engine's Database. The Engine must be closed.
+pub fn nothing_left(dir: &Path, id: uuid::Uuid, shards: u32, what: &str) {
+    let files = dir.join("collections").join(id.to_string());
+    assert!(!files.exists(), "{what}: {} is left", files.display());
+    let db = fjall::Database::builder(dir.join("directories"))
+        .open()
+        .unwrap();
+    for shard_id in 1..=shards {
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: id.as_u128(),
+            shard_id,
+        };
+        for directory in ["ops", "pk", "vis"] {
+            let name = identity.keyspace_name(directory);
+            assert!(
+                !db.keyspace_exists(&name),
+                "{what}: keyspace {name} is left"
+            );
+        }
+    }
+}
+
 /// The key [`config`] writes to its management key file, and [`call`] sends.
 pub const MANAGEMENT_KEY: &str = "management-key-for-tests";
 /// The key [`config`] writes to its document-and-search key file.

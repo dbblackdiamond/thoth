@@ -149,8 +149,13 @@ pub enum Change {
     },
     /// An active Collection becomes `dropping`.
     Drop(Uuid),
-    /// A `dropping` Collection whose drop finished leaves the Catalog.
+    /// A `dropping` Collection whose drop finished leaves the Catalog. Logged by a Server of
+    /// before, which dropped every Replica itself; a Node now reports [`Change::Dropped`].
     Remove(Uuid),
+    /// The Node `node` removed its Replicas of the `dropping` Collection `id`: it leaves the
+    /// Placement, In-sync set and Primary Replica of each of its Shards, and the Collection
+    /// leaves the Catalog once no Placement of it names a Node of the cluster.
+    Dropped { id: Uuid, node: Uuid },
     /// Records the field dictionary of an active Collection created before the Catalog held
     /// them: its Node's local copy, `names[id]` being field `id`'s name. Refused for a
     /// Collection that has one.
@@ -170,6 +175,7 @@ impl Display for Change {
             Change::Alter { id, .. } => write!(f, "alter {id}"),
             Change::Drop(id) => write!(f, "drop {id}"),
             Change::Remove(id) => write!(f, "remove {id}"),
+            Change::Dropped { id, node } => write!(f, "{id} dropped on {node}"),
             Change::FieldDictionary { id, .. } => write!(f, "field dictionary of {id}"),
             Change::VoterCount(count) => write!(f, "voter count {count}"),
             Change::Drain { node, draining } => write!(f, "drain {node}: {draining}"),
@@ -410,6 +416,22 @@ impl Catalog {
             Change::Remove(id) => {
                 self.find(id, CollectionState::Dropping)?;
                 self.collections.retain(|c| c.id != id);
+            }
+            Change::Dropped { id, node } => {
+                let c = self.find(id, CollectionState::Dropping)?;
+                for s in &mut c.shards {
+                    s.placement.remove(&node);
+                    s.in_sync.remove(&node);
+                    s.primary_replica = s.primary_replica.filter(|p| *p != node);
+                }
+                c.version = version;
+                // A lost Node never reports: it is out of the cluster.
+                let nodes = &self.nodes;
+                let held = |c: &Collection| {
+                    let mut placed = c.shards.iter().flat_map(|s| &s.placement);
+                    placed.any(|n| nodes.contains_key(n))
+                };
+                self.collections.retain(|c| c.id != id || held(c));
             }
             Change::VoterCount(count) if !VOTER_COUNTS.contains(&count) => {
                 return Err(format!("the voter count is 1, 3 or 5, not {count}"));
@@ -1579,6 +1601,53 @@ mod tests {
             .shards
             .iter()
             .all(|s| s.placement == BTreeSet::from([ids[0]])));
+    }
+
+    #[test]
+    fn a_dropping_collection_leaves_the_catalog_once_every_node_placed_on_it_reported() {
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        // Three Shards, one on each Node.
+        let a = collection("a");
+        catalog.apply(creating(a.clone())).unwrap();
+        let dropped = |id, node| Change::Dropped { id, node };
+        assert!(catalog.apply(dropped(a.id, ids[0])).is_err(), "active");
+        catalog.apply(Change::Drop(a.id)).unwrap();
+        // A Node that reported leaves its Shard; the name stays taken until the last report.
+        for (at, id) in ids.iter().enumerate() {
+            assert!(catalog.apply(creating(collection("a"))).is_err(), "taken");
+            let version = catalog.apply(dropped(a.id, *id)).unwrap();
+            let Some(c) = catalog.collection(1, "a") else {
+                assert_eq!(at, 2, "the last report removes it");
+                break;
+            };
+            let s = &c.shards[at];
+            let none = BTreeSet::new();
+            assert_eq!(
+                (&s.placement, &s.in_sync, s.primary_replica),
+                (&none, &none, None)
+            );
+            assert_eq!((c.state, c.version), (CollectionState::Dropping, version));
+        }
+        assert!(catalog.apply(dropped(a.id, ids[2])).is_err(), "removed");
+        catalog.apply(creating(collection("a"))).unwrap();
+        // A Node lost for good never reports: out of the cluster, it holds nothing back.
+        let b = catalog.collections[0].id;
+        catalog.apply(Change::Drop(b)).unwrap();
+        catalog.nodes.remove(&ids[2]);
+        catalog.apply(dropped(b, ids[0])).unwrap();
+        assert!(catalog.collection(1, "a").is_some());
+        catalog.apply(dropped(b, ids[1])).unwrap();
+        assert_eq!(catalog.collections, []);
     }
 
     #[test]

@@ -4,40 +4,14 @@ mod common;
 use axum::http::StatusCode;
 use common::*;
 use serde_json::json;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, OpKind, RealFs};
-use thoth_engine::log::ShardIdentity;
 use thoth_server::coordinator::Coordinator;
 use thoth_server::http;
 use uuid::Uuid;
 
 const ARTICLES: &str = "/v1/tenants/default/collections/articles";
-
-/// Nothing of the Collection `id`, of `shards` Shards, is left: no files, no keyspaces in the
-/// Engine's Database. The Engine must be closed.
-fn nothing_left(dir: &Path, id: Uuid, shards: u32, what: &str) {
-    let files = dir.join("collections").join(id.to_string());
-    assert!(!files.exists(), "{what}: {} is left", files.display());
-    let db = fjall::Database::builder(dir.join("directories"))
-        .open()
-        .unwrap();
-    for shard_id in 1..=shards {
-        let identity = ShardIdentity {
-            tenant_id: 1,
-            collection_id: id.as_u128(),
-            shard_id,
-        };
-        for directory in ["ops", "pk", "vis"] {
-            let name = identity.keyspace_name(directory);
-            assert!(
-                !db.keyspace_exists(&name),
-                "{what}: keyspace {name} is left"
-            );
-        }
-    }
-}
 
 #[test]
 fn a_dropped_collection_answers_dropping_then_not_found_and_its_name_is_created_anew() {

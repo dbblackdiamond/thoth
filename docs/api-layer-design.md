@@ -524,19 +524,19 @@ DELETE /v1/tenants/{tenant}/collections/articles
 202 { "name": "articles", "id": "0192f0c1-...", "state": "dropping", ...the rest of the Collection... }
 ```
 
-Asynchronous. The call commits the Collection's state as `dropping` in the catalog and returns. From that commit every document, search, Delete job and alter call on it is refused as not found, and so is a second drop. Only get and list still return it. A background task then does the work, which is long on a large Collection:
+Asynchronous. The call commits the Collection's state as `dropping` in the catalog and returns. From that commit every document, search, Delete job and alter call on it is refused as not found, and so is a second drop. Only get and list still return it. A background task then does the work on each Node a Shard of the Collection is placed on (on the one Server, there), which is long on a large Collection:
 
-1. Take the Collection's host away, and close each Shard once no request in flight holds it.
-2. Remove each Shard's keyspaces from the Engine's fjall Database (engine change 3). The Engine first marks the Shard dropped, for good.
-3. Delete the Collection's directory: its Shards' files and its field dictionary.
-4. Commit a catalog version without the Collection.
+1. Take the Collection's host away, and close each of its Shards there once no request in flight holds it.
+2. Remove those Shards' keyspaces from the Engine's fjall Database (engine change 3). The Engine first marks each Shard dropped, for good.
+3. Delete the Collection's directory there: its Shards' files and its field dictionary.
+4. Report it in a catalog change, which takes the Node out of the Placement of each of the Collection's Shards (`docs/clustering-design.md` section 6.4). The last Node's report takes the Collection out of the catalog.
 
 What a client and an operator can rely on:
 
-- `GET /v1/tenants/{tenant}/collections/articles` returns `"state": "dropping"` until that last commit, then 404. That is how a client waits for a drop. `thoth_collections_dropping` counts the Collections in that state.
+- `GET /v1/tenants/{tenant}/collections/articles` returns `"state": "dropping"` until the last report, then 404. That is how a client waits for a drop. `thoth_collections_dropping` counts the Collections in that state.
 - The name stays taken while dropping; creating it is refused with `collection_dropping`. Any other name can be created at once: a dropping Collection does not count against the Tenant's limit. So a Tenant can briefly hold more data than its limit suggests, the old Collection's not yet freed and the new one's. A Collection created later under the same name has a new id and shares nothing with the old one.
-- The task is idempotent and driven by the catalog state, so a crash or a restart at any step is finished by the reconcile at the next start (section 7). A `dropping` Collection's Shards are never opened again.
-- A step that fails is logged and leaves the Collection `dropping`. Nothing retries it while the Server runs: the next start does. It is not reported as a Shard that is not open, so readiness does not fail and the other Collections keep serving. The same holds for a drop still waiting for a request in flight when the Server stops.
+- The task is idempotent and driven by the catalog state, so a crash or a restart at any step is finished by the reconcile at the Node's next start (section 7). A `dropping` Collection's Shards are never opened again. A Node that is down during the drop does its part when it returns, and the Collection stays `dropping`, its name taken, until it has.
+- A step that fails is logged and leaves the Collection `dropping`, and the Node in its Placement. The Node runs it again at its next start; a Node with a cluster listener also after the next catalog change it applies, so a report that found no Leader is made once there is one. It is not reported as a Shard that is not open, so readiness does not fail and the other Collections keep serving. The same holds for a drop still waiting for a request in flight when the Server stops.
 - At start, a drop left unfinished runs to its end before the Server serves. A large one therefore delays the start: liveness passes and readiness fails meanwhile. Moving it to a background task is a known shortcut to lift if that delay matters.
 - A drop cannot be cancelled. Once `dropping` is committed the data is unreachable, and the first deleted file makes it unrecoverable.
 
@@ -660,7 +660,7 @@ The data directory holds the Node's id, the Raft log and its snapshot, `director
 2. Open each Shard placed on this Node (opening an empty root creates it) and start its host. A Shard the Engine has marked dropped is not hosted (section 4.1).
 3. Bring the Shard's Schema into line with the declaration, in one manifest publication: orphan the fields no longer declared, drop the definitions no longer declared, add the fields and register the definitions the Schema lacks. A Schema already in line is not touched.
 4. For a Collection that is hosted already, after an alter: do step 3 on each Shard, open a handle for each vector definition the host lacks, then put a host with the new codec in place over the same Shards.
-5. For a `dropping` Collection: run the drop task of section 6.8 from wherever it stopped. Its Shards are not opened.
+5. For a `dropping` Collection with a Shard placed on this Node: run the drop task of section 6.8 from wherever it stopped, once per start. Its Shards are not opened.
 
 A crash between a catalog write and the end of reconcile is finished by the reconcile at the next start, a field's id included: the catalog holds it, and the reconcile writes it to the local copy. A crash before the catalog write leaves nothing behind.
 

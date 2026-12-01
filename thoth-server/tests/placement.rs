@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use thoth_engine::fs::{FaultFs, Fs, RealFs};
+use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::telemetry::Telemetry;
 use thoth_server::admin;
 use thoth_server::catalog::{
@@ -461,6 +461,180 @@ fn a_create_cut_at_each_step_on_either_node_is_finished_by_the_reconcile_at_its_
     for cut in [0, 1] {
         for point in points {
             create_cut_then_restart(cut, point);
+        }
+    }
+}
+
+const ARTICLES: &str = "/v1/tenants/default/collections/articles";
+
+/// Waits until Collection `id` has left the Catalog of every Node of `nodes`.
+fn left_everywhere(nodes: &[Node], id: Uuid, what: &str) {
+    let start = Instant::now();
+    let holds = |n: &Node| {
+        n.coordinator
+            .catalog()
+            .collections
+            .iter()
+            .any(|c| c.id == id)
+    };
+    while nodes.iter().any(holds) {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{what}: {:#?}",
+            same(nodes)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_drop_removes_every_node_s_replicas_and_the_collection_leaves_once_each_reported() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes: Vec<Node> = dirs.iter().map(|d| node(d.path(), &network)).collect();
+    joined(&nodes);
+    let ids: Vec<Uuid> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
+    // Two Shards, on two of the three Nodes.
+    let id = id_of(&created(&nodes[0], &articles(2).to_string()));
+    let catalog = holds_what_is_placed(&dirs, &nodes, id);
+    let shards = &catalog.collections[0].shards;
+    let placed = |at: &usize| shards.iter().any(|s| s.placement.contains(&ids[*at]));
+    // A placed Node other than the Leader is down during the drop, which goes through the Node
+    // holding none.
+    let down = (1..3).find(placed).unwrap();
+    let up = (0..3).find(|at| *at != down && placed(at)).unwrap();
+    let taker = (0..3).find(|at| !placed(at)).unwrap();
+    stop(nodes.remove(down));
+    let by_id = |id| {
+        nodes
+            .iter()
+            .find(|n| n.coordinator.node_id() == id)
+            .unwrap()
+    };
+    let dropping = runtime().block_on(call(&by_id(ids[taker]).api, "DELETE", ARTICLES, ""));
+    assert_eq!(dropping.0, StatusCode::ACCEPTED, "{}", dropping.1);
+    // The Node up removes its Replica and reports, which takes it out of the Placement. The
+    // Collection stays, its name taken, until the Node down has too.
+    let start = Instant::now();
+    loop {
+        let catalog = by_id(ids[taker]).coordinator.catalog();
+        let c = catalog.collection(1, "articles").unwrap();
+        let on = |node| c.shards.iter().any(|s| s.placement.contains(&node));
+        if !on(ids[up]) {
+            assert!(on(ids[down]), "{c:?}");
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{c:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(held(dirs[up].path(), id), BTreeSet::new());
+    assert!(!dirs[up]
+        .path()
+        .join("collections")
+        .join(id.to_string())
+        .exists());
+    runtime().block_on(async {
+        let got = call(&by_id(ids[up]).api, "GET", ARTICLES, "").await;
+        assert_eq!(got.1["state"], "dropping", "{}", got.1);
+        let articles = articles(2).to_string();
+        let (status, body) = call(&by_id(ids[up]).api, "POST", COLLECTIONS, &articles).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "collection_dropping", "{body}");
+    });
+    // The Node down returns and removes its own: the Collection then leaves every Catalog, and
+    // its name is free.
+    nodes.insert(down, node(dirs[down].path(), &network));
+    left_everywhere(&nodes, id, "the last report");
+    let again = created(&nodes[taker], &articles(2).to_string());
+    assert_ne!(id_of(&again), id);
+    for node in nodes {
+        stop(node);
+    }
+    for dir in &dirs {
+        nothing_left(dir.path(), id, 2, "after the drop");
+    }
+}
+
+/// Where a drop is cut on a Node: the `nth` hit of a crash point from the drop on, or its
+/// `nth` file removal.
+#[derive(Debug, Clone, Copy)]
+enum Cut {
+    Point(&'static str, u64),
+    Remove(u64),
+}
+
+/// A drop through A of a Collection with one Shard on A and one on B, the Node `cut` (0 for A,
+/// the Leader, 1 for B) cut at `at`; then that Node restarts on what the cut left. Its
+/// reconcile, at its start or after the changes it applies, finishes its part, and a drop the
+/// cut left uncommitted is sent again: the Collection leaves every Catalog, and nothing of it
+/// is left on either Node.
+fn drop_cut_then_restart(cut: usize, at: Cut) {
+    let what = format!("Node {cut} cut at {at:?}");
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let deadline = Duration::from_secs(3);
+    let up = |at: usize, fs: Arc<dyn Fs>| node_on(fs, dirs[at].path(), &network, deadline);
+    let fs = |at: usize| -> Arc<dyn Fs> {
+        match at == cut {
+            true => fault.clone(),
+            false => unsynced_fs(),
+        }
+    };
+    let mut nodes = vec![up(0, fs(0)), up(1, fs(1))];
+    joined(&nodes);
+    let id = id_of(&created(&nodes[0], &articles(2).to_string()));
+    holds_what_is_placed(&dirs, &nodes, id);
+    match at {
+        Cut::Point(point, nth) => {
+            fault.arm_crash_point_at(point, fault.crash_point_hits(point) + nth)
+        }
+        Cut::Remove(nth) => fault.crash_at(OpKind::Remove, fault.op_count(OpKind::Remove) + nth),
+    }
+    // Not accepted when the cut leaves the drop uncommitted.
+    let _ = runtime().block_on(call(&nodes[0].api, "DELETE", ARTICLES, ""));
+    let start = Instant::now();
+    while !fault.crashed() {
+        assert!(start.elapsed() < Duration::from_secs(60), "{what}: not cut");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop(nodes.remove(cut));
+    nodes.insert(cut, up(cut, fault.recover()));
+    // A drop left uncommitted is accepted again; one committed is not found.
+    loop {
+        let (status, body) = runtime().block_on(call(&nodes[0].api, "DELETE", ARTICLES, ""));
+        if matches!(status, StatusCode::ACCEPTED | StatusCode::NOT_FOUND) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{what}: {body}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    left_everywhere(&nodes, id, &what);
+    for node in nodes {
+        stop(node);
+    }
+    for dir in &dirs {
+        nothing_left(dir.path(), id, 2, &what);
+    }
+}
+
+#[test]
+fn a_drop_cut_at_each_step_on_either_node_is_finished_by_the_reconcile_at_its_restart() {
+    global_telemetry();
+    // Each Node's steps: its Raft log's write of the drop, its Shard's keyspaces removed, its
+    // first file deleted, and its Raft log's write of the first report, before and once
+    // durable. One cluster at a time, as for the create.
+    let cuts = [
+        Cut::Point("catalog.synced", 1),
+        Cut::Point("drop.keyspaces_removed", 1),
+        Cut::Remove(1),
+        Cut::Point("catalog.synced", 2),
+        Cut::Point("catalog.dir_synced", 2),
+    ];
+    for cut in [0, 1] {
+        for at in cuts {
+            drop_cut_then_restart(cut, at);
         }
     }
 }
