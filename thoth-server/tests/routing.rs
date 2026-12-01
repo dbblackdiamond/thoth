@@ -999,7 +999,7 @@ fn a_hit_that_died_between_the_clauses_round_and_the_fetch_is_dropped() {
 }
 
 #[test]
-fn shards_all_on_the_coordinating_node_take_no_message_and_elsewhere_a_vector_search_is_refused() {
+fn shards_all_on_the_coordinating_node_take_no_message_and_elsewhere_a_rescore_is_refused() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
     let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), searchable);
@@ -1042,16 +1042,19 @@ fn shards_all_on_the_coordinating_node_take_no_message_and_elsewhere_a_vector_se
     for counted in &counts {
         assert_eq!(*counted.lock().unwrap(), BTreeMap::new());
     }
-    // Through the other: a text search reaches it, and answers alike; one with a vector clause
-    // or a rescore is refused, naming the work that brings it.
+    // Through the other: a text and a vector search reach it and answer alike, its one Shard
+    // reranked inside the clauses round; one with a rescore is refused, naming the work that
+    // brings it.
     assert_eq!(searched(other, "notes", &text)["hits"], found["hits"]);
-    for request in [&vector, &rescore] {
-        let (status, refused) = search(other, "notes", request);
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
-        assert_eq!(refused["error"]["code"], "cluster_unavailable", "{refused}");
-        let message = refused["error"]["message"].as_str().unwrap();
-        assert!(message.contains("thoth-ng-yyyx.35"), "{message}");
-    }
+    assert_eq!(searched(other, "notes", &vector)["hits"], nearest["hits"]);
+    let sent = std::mem::take(&mut *counts[holder].lock().unwrap());
+    let want = BTreeMap::from([("Search".to_owned(), 2), ("Fetch".to_owned(), 2)]);
+    assert_eq!(sent, want);
+    let (status, refused) = search(other, "notes", &rescore);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"]["code"], "cluster_unavailable", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("thoth-ng-yyyx.36"), "{message}");
 }
 
 /// One search in flight at a time on each Node, whose Packs seal within a moment.

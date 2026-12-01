@@ -6,8 +6,9 @@
 //! search names DocKeys, and one call to a Node names every Shard of the search it answers for
 //! (section 6.2). An op that a Shard's Primary Replica serves carries the Primary term the caller
 //! knows, and a Node that does not hold that Replica at that Primary term, as its Catalog places
-//! it, refuses it, naming its Catalog version (section 6.1); a search's clauses and fetch carry
-//! each Shard's, and are refused by a Node that does not hold an in-sync Replica of it there.
+//! it, refuses it, naming its Catalog version (section 6.1); a search's clauses, rerank and
+//! fetch carry each Shard's, and are refused by a Node that does not hold an in-sync Replica of
+//! it there.
 use crate::catalog::{Catalog, CatalogStore, CollectionState, ShardRange};
 use crate::coordinator::{holds_in_sync, holds_primary, ApiError};
 use crate::host::{CollectionHost, ShardHost};
@@ -68,6 +69,8 @@ pub enum ShardRequest {
     Rerank {
         clauses: Clauses,
         keys: Vec<(ShardIdentity, Vec<DocKey>)>,
+        #[serde(default)]
+        primary_terms: Vec<u64>,
     },
     /// The rescore of each Shard's keys, by key.
     Rescore {
@@ -605,8 +608,12 @@ impl ShardService {
                     lists: lists.await?,
                 }
             }
-            Q::Rerank { clauses, keys } => {
-                let parts = self.parts(keys)?;
+            Q::Rerank {
+                clauses,
+                keys,
+                primary_terms,
+            } => {
+                let parts = self.in_sync(keys, &primary_terms)?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rerank_by_key(shard, clauses.clone(), keys.clone())
@@ -821,9 +828,15 @@ impl ShardClient {
         &self,
         clauses: Clauses,
         keys: Parts,
+        primary_terms: Vec<u64>,
     ) -> Result<Vec<Result<Vec<(DocKey, f32)>, ApiError>>, ApiError> {
         let asked = keys.len();
-        match self.call(&ShardRequest::Rerank { clauses, keys }).await? {
+        let request = ShardRequest::Rerank {
+            clauses,
+            keys,
+            primary_terms,
+        };
+        match self.call(&request).await? {
             ShardResponse::Rerank { hits } => each(asked, hits),
             _ => Err(unexpected()),
         }
@@ -1029,6 +1042,7 @@ mod tests {
             ShardRequest::Rerank {
                 clauses: clauses(),
                 keys: keys.clone(),
+                primary_terms: vec![3],
             },
             ShardRequest::Rescore {
                 clauses: clauses(),
