@@ -1,17 +1,19 @@
 //! A Replica's role and Primary term (clustering design 9.1, 9.3): the Primary term marker,
-//! the refusals of a Secondary Replica and of a lower Primary term, and both surviving a
-//! restart.
+//! the refusals of a Secondary Replica and of a lower Primary term, the writer's fence on a
+//! demotion, and both surviving a restart.
 mod common;
 use ciborium::Value;
 use common::derived::*;
 use common::search::TAG;
 use common::*;
+use std::sync::Arc;
 use std::time::Duration;
-use thoth_engine::log::{AppendError, RESERVED_OP_ID_PREFIX};
+use thoth_engine::fs::FaultFs;
+use thoth_engine::log::{AppendError, Engine, ShardIdentity, RESERVED_OP_ID_PREFIX};
 use thoth_engine::manifest::{DeleteJobState, ReplicaRole, ReplicaState};
 use thoth_engine::search::{Filter, FilterValue};
 use thoth_engine::visibility::{
-    submit_delete_job, VisibilityError, VisibilityStep, VisibilityWorker,
+    submit_delete_job, submit_delete_job_within, VisibilityError, VisibilityStep, VisibilityWorker,
 };
 use thoth_format::{encode_payload, PayloadEncoding, Put, RecordBody};
 
@@ -245,4 +247,240 @@ fn a_shard_written_before_replicas_opens_as_the_primary_replica_at_term_0() {
     append(&shard, "a", vec![put("pk", b"v")]).unwrap();
     let ops: Vec<_> = committed(&shard).into_iter().map(|b| b.op_id).collect();
     assert_eq!(ops, [b"a".to_vec()], "term 0 has no marker");
+}
+
+const LONG: Duration = Duration::from_secs(60);
+
+#[test]
+fn batches_held_in_backpressure_across_a_demotion_are_refused_at_the_writer() {
+    let mut config = small_config();
+    config.log.group_commit_max_backlog_batches = 1;
+    config.validate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("directories"), config.clone()).unwrap();
+    let clock = Arc::new(thoth_engine::clock::ManualClock::new(1_700_000_000_000));
+    let open = |shard_id, fs| {
+        let root = dir.path().join(format!("shard-{shard_id}"));
+        let identity = ShardIdentity {
+            shard_id,
+            ..IDENTITY
+        };
+        Arc::new(
+            engine
+                .open_shard(fs, &root, identity, clock.clone())
+                .unwrap(),
+        )
+    };
+    let a = open(1, unsynced_fs());
+    let (gate_fs, gate) = GateFs::unsynced();
+    let b = open(2, gate_fs);
+    append(&a, "a", vec![red("pk-a")]).unwrap();
+    // B's Batch, held in its sync, holds the Engine's one backlog unit.
+    gate.close();
+    let b_batch = {
+        let b = Arc::clone(&b);
+        std::thread::spawn(move || append(&b, "b", vec![put("pk-b", b"2")]))
+    };
+    gate.wait_for_blocked(1);
+    // A client Batch and a Delete job command pass A's entry checks as the Primary Replica,
+    // then wait for that unit across A's demotion.
+    let client = {
+        let a = Arc::clone(&a);
+        std::thread::spawn(move || {
+            let held = a.append_batch_within(b"held".to_vec(), vec![put("pk-held", b"3")], LONG);
+            block_on(held)
+        })
+    };
+    let job = {
+        let (a, config) = (Arc::clone(&a), config.clone());
+        std::thread::spawn(move || {
+            block_on(submit_delete_job_within(
+                &a,
+                &config,
+                1,
+                &red_filter(),
+                LONG,
+            ))
+        })
+    };
+    eventually("both wait for the backlog", || engine.backlog_queued() == 2);
+    let last = block_on(a.set_replica(secondary(0))).unwrap();
+    assert_eq!(last, a.committed_seq());
+    gate.open(false);
+    b_batch.join().unwrap().unwrap();
+    let client = client.join().unwrap();
+    assert!(
+        matches!(client, Err(AppendError::NotPrimaryReplica)),
+        "{client:?}"
+    );
+    let job = job.join().unwrap();
+    assert!(
+        matches!(
+            job,
+            Err(VisibilityError::Append(AppendError::NotPrimaryReplica))
+        ),
+        "{job:?}"
+    );
+    assert_eq!(
+        a.committed_seq(),
+        last,
+        "nothing committed past the demotion"
+    );
+    // Neither Op id is remembered: named the Primary Replica again, as a source whose
+    // hand-over is not made resumes, it appends them anew.
+    assert_eq!(block_on(a.set_replica(primary(0))).unwrap(), last);
+    let again = a.append_batch_within(b"held".to_vec(), vec![put("pk-held", b"3")], LONG);
+    let again = block_on(again).unwrap();
+    assert_eq!((again.ack.first_seq, again.deduped), (last + 1, false));
+    block_on(submit_delete_job(&a, &config, 1, &red_filter())).unwrap();
+}
+
+#[test]
+fn a_demotion_under_appends_returns_the_last_committed_seq_and_nothing_commits_past_it() {
+    let h = harness();
+    let shard = Arc::new(h.open(unsynced_fs()));
+    // Clients and Delete job commands append until the demotion refuses them.
+    let mut appenders: Vec<_> = (0..4)
+        .map(|t| {
+            let shard = Arc::clone(&shard);
+            std::thread::spawn(move || {
+                let mut acks = Vec::new();
+                loop {
+                    let op = format!("t{t}-{}", acks.len());
+                    let batch = vec![put(&op, b"v")];
+                    match block_on(shard.append_batch_within(op.into_bytes(), batch, LONG)) {
+                        Ok(appended) => acks.push(appended.ack),
+                        Err(e) => break (acks, e),
+                    }
+                }
+            })
+        })
+        .collect();
+    appenders.push({
+        let (shard, config) = (Arc::clone(&shard), h.config.clone());
+        std::thread::spawn(move || {
+            let mut acks = Vec::new();
+            loop {
+                let job_id = acks.len() as u64 + 1;
+                match block_on(submit_delete_job(&shard, &config, job_id, &red_filter())) {
+                    Ok(ack) => acks.push(ack),
+                    Err(VisibilityError::Append(e)) => break (acks, e),
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        })
+    });
+    eventually("appends under way", || shard.committed_seq() > 300);
+    let last = block_on(shard.set_replica(secondary(0))).unwrap();
+    let mut acked = 0;
+    for t in appenders {
+        let (acks, refused) = t.join().unwrap();
+        assert!(
+            matches!(refused, AppendError::NotPrimaryReplica),
+            "{refused:?}"
+        );
+        assert!(!acks.is_empty());
+        let past = acks.iter().find(|a| a.last_seq > last);
+        assert_eq!(past, None, "acknowledged past the demotion's Seq {last}");
+        acked += acks.len();
+    }
+    assert_eq!(shard.committed_seq(), last);
+    let batches = committed(&shard);
+    assert_eq!(
+        batches.len(),
+        acked,
+        "every committed Batch was acknowledged"
+    );
+    assert_eq!(batches.last().unwrap().last_seq, last);
+}
+
+#[test]
+fn an_append_under_a_lower_primary_term_that_reaches_the_writer_after_a_new_one_is_refused() {
+    let h = harness();
+    let (gate_fs, gate) = GateFs::unsynced();
+    let shard = Arc::new(h.open(gate_fs));
+    block_on(shard.set_replica(primary(1))).unwrap();
+    // Primary term 2's marker commits, and the writer with it; the publish waits at the gate.
+    gate.close();
+    gate.allow(1);
+    let promotion = {
+        let shard = Arc::clone(&shard);
+        std::thread::spawn(move || block_on(shard.set_replica(primary(2))))
+    };
+    gate.wait_for_blocked(1);
+    assert_eq!(shard.replica(), primary(1), "the entry checks pass term 1");
+    // Written, it would wait at the gate for its sync.
+    let stale = {
+        let shard = Arc::clone(&shard);
+        std::thread::spawn(move || {
+            let batch = vec![put("pk", b"v")];
+            block_on(shard.append_batch_under(1, b"stale".to_vec(), batch, LONG)).map(|a| a.ack)
+        })
+    };
+    let stale = join_within(stale, "the stale append refused before its sync");
+    assert!(
+        matches!(
+            stale,
+            Err(AppendError::StalePrimaryTerm {
+                primary_term: 1,
+                current: 2
+            })
+        ),
+        "{stale:?}"
+    );
+    gate.open(false);
+    let last = promotion.join().unwrap().unwrap();
+    assert_eq!(last, shard.committed_seq());
+    let ops: Vec<_> = committed(&shard).into_iter().map(|b| b.op_id).collect();
+    assert_eq!(ops, [marker_op(1), marker_op(2)]);
+}
+
+#[test]
+fn a_crash_between_the_fence_and_the_publish_reopens_either_role_with_the_log_ending_at_the_fence()
+{
+    let mut roles = Vec::new();
+    for point in [
+        "replica.fenced",
+        "manifest.synced",
+        "manifest.dir_synced",
+        "current.synced",
+        "current.renamed",
+        "current.dir_synced",
+    ] {
+        let h = harness();
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let shard = h.open(fault.clone());
+        for i in 0..3 {
+            append(
+                &shard,
+                &format!("op-{i}"),
+                vec![put(&format!("pk-{i}"), b"v")],
+            )
+            .unwrap();
+        }
+        let last = shard.committed_seq();
+        fault.arm_crash_point(point);
+        let demoted = block_on(shard.set_replica(secondary(0)));
+        assert!(fault.crashed() && demoted.is_err(), "{point}: {demoted:?}");
+        // The manifest this process holds is the Primary Replica's; the writer refuses.
+        let after = append(&shard, "after", vec![put("pk-after", b"v")]);
+        assert!(
+            matches!(after, Err(AppendError::NotPrimaryReplica)),
+            "{point}: {after:?}"
+        );
+        drop(shard);
+        let shard = h.open(fault.recover());
+        let role = shard.replica();
+        assert!(
+            role == primary(0) || role == secondary(0),
+            "{point}: {role:?}"
+        );
+        roles.push(role);
+        assert_eq!(shard.committed_seq(), last, "{point}");
+        let ops: Vec<_> = committed(&shard).into_iter().map(|b| b.op_id).collect();
+        assert_eq!(ops, [b"op-0", b"op-1", b"op-2"], "{point}");
+        // The demotion made again returns the same Seq.
+        assert_eq!(block_on(shard.set_replica(secondary(0))).unwrap(), last);
+    }
+    assert!(roles.contains(&primary(0)) && roles.contains(&secondary(0)));
 }

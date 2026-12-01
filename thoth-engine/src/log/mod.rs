@@ -571,6 +571,10 @@ struct Prepared {
     refused: Option<AppendError>,
     /// A shipped Batch's BatchStart Seq and commit time, which the writer keeps (CL10).
     shipped: Option<(u64, u64)>,
+    /// The Primary term the caller appends under, which the writer checks (CL5).
+    primary_term: Option<u64>,
+    /// A Primary term marker's: the role the writer takes with it (CL7).
+    promotes: Option<ReplicaState>,
 }
 
 /// Leads the Op ids of the Batches the engine appends itself (Delete jobs); client Batches
@@ -680,6 +684,8 @@ fn prepare(
         job_writes,
         refused,
         shipped: None,
+        primary_term: None,
+        promotes: None,
     })
 }
 
@@ -1114,6 +1120,17 @@ impl Shard {
         mutations: Vec<RecordBody>,
         wait: Duration,
     ) -> Result<Appended, AppendError> {
+        self.append_within(None, op_id, mutations, wait).await
+    }
+
+    /// [`Self::append_batch_within`], the writer checking `primary_term` if given (CL5).
+    async fn append_within(
+        &self,
+        primary_term: Option<u64>,
+        op_id: Vec<u8>,
+        mutations: Vec<RecordBody>,
+        wait: Duration,
+    ) -> Result<Appended, AppendError> {
         use tokio::time::timeout_at;
         // As `append_batch` prepares it.
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
@@ -1123,7 +1140,10 @@ impl Shard {
         let rules = (self.shared.manifests.current())
             .map(|m| m.schema.vector_rules())
             .unwrap_or_default();
-        let prepared = prepare(op_id, mutations, true, &rules)?;
+        let prepared = Prepared {
+            primary_term,
+            ..prepare(op_id, mutations, true, &rules)?
+        };
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
         let (shared, engine) = (&*self.shared, &self.shared.engine);
         let (seqs, bytes) = (
@@ -1147,7 +1167,9 @@ impl Shard {
     }
 
     /// [`Shard::append_batch_within`] under the caller's Primary term: one below this
-    /// Replica's is refused with [`AppendError::StalePrimaryTerm`], nothing appended (CL5).
+    /// Replica's is refused with [`AppendError::StalePrimaryTerm`], nothing appended (CL5). The
+    /// writer checks it again, so a Batch held in backpressure across a new Primary term is
+    /// refused too.
     pub async fn append_batch_under(
         &self,
         primary_term: u64,
@@ -1162,7 +1184,7 @@ impl Shard {
                 current,
             });
         }
-        self.append_batch_within(op_id, mutations, wait).await
+        (self.append_within(Some(primary_term), op_id, mutations, wait)).await
     }
 
     /// This Replica's role and its Shard's Primary term. A Shard never told them is the
@@ -1173,11 +1195,16 @@ impl Shard {
 
     /// Makes this Replica `replica.role` under `replica.primary_term`, durably: the manifest
     /// keeps both across a restart. A Primary term below the current one is refused with
-    /// [`AppendError::StalePrimaryTerm`] (CL1). Becoming the Primary Replica under a higher
-    /// Primary term first appends a Batch holding only its Primary term marker (clustering
-    /// design 9.3). `AppendError::Failed` if that append or the manifest publish failed:
+    /// [`AppendError::StalePrimaryTerm`] (CL1). The writer takes the change first, behind the
+    /// Batches queued before it: it commits those, then as a Secondary Replica refuses every
+    /// later one, and replies with its last committed Seq `L`, which this returns once the
+    /// manifest is published. After a demotion every acknowledged Batch is at or below `L`, and
+    /// nothing commits past it until the Replica is named the Primary Replica again (CL7).
+    /// Becoming the Primary Replica under a higher Primary term first appends a Batch holding
+    /// only its Primary term marker (clustering design 9.3), with which the writer takes the
+    /// role. `AppendError::Failed` if that append, the writer or the manifest publish failed:
     /// calling again with the same state is safe.
-    pub async fn set_replica(&self, replica: ReplicaState) -> Result<(), AppendError> {
+    pub async fn set_replica(&self, replica: ReplicaState) -> Result<u64, AppendError> {
         let current = self.shared.replica();
         if replica.primary_term < current.primary_term {
             return Err(AppendError::StalePrimaryTerm {
@@ -1185,9 +1212,7 @@ impl Shard {
                 current: current.primary_term,
             });
         }
-        if replica == current {
-            return Ok(());
-        }
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
         if replica.role == ReplicaRole::PrimaryReplica
             && replica.primary_term > current.primary_term
         {
@@ -1198,17 +1223,29 @@ impl Shard {
             let marker = RecordBody::PrimaryTermMarker {
                 primary_term: replica.primary_term,
             };
-            let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
-            append_prepared(&self.shared, tx, prepare(op_id, vec![marker], true, &[])?).await?;
+            let prepared = Prepared {
+                promotes: Some(replica),
+                ..prepare(op_id, vec![marker], true, &[])?
+            };
+            append_prepared(&self.shared, tx, prepared).await?;
         }
-        let delta = ManifestDelta {
-            replica: Some(replica),
-            ..Default::default()
-        };
-        self.shared
-            .publish(delta)
-            .map_err(|e| AppendError::Failed(Arc::new(e)))?;
-        Ok(())
+        // Even when the manifest has it already: a change whose publish failed left the writer
+        // ahead of the manifest.
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        (tx.send(writer::Message::Replica { replica, reply })).map_err(|_| writer_gone())?;
+        let last = rx.await.unwrap_or_else(|_| Err(writer_gone()))?;
+        // A crash from here to the publish reopens under the manifest's state, with the log
+        // ending at `last`: the writer committed nothing past it.
+        let failed = |e: LogError| AppendError::Failed(Arc::new(e));
+        (self.shared.fs.crash_point("replica.fenced")).map_err(|e| failed(e.into()))?;
+        if replica != current {
+            let delta = ManifestDelta {
+                replica: Some(replica),
+                ..Default::default()
+            };
+            self.shared.publish(delta).map_err(failed)?;
+        }
+        Ok(last)
     }
 
     /// [`Self::append_engine_batch`] that gives up before the writer, as
