@@ -270,6 +270,7 @@ fn a_node_joins_a_cluster_converted_from_catalog_files_and_gets_its_collections(
             shards: shard_ranges(1),
             fields: BTreeMap::new(),
             dropped_fields: Default::default(),
+            field_ids: None,
             version: i as u64,
         })
         .collect();
