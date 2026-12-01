@@ -1371,6 +1371,7 @@ mod tests {
             field_ids: None,
             active: Vec::new(),
             reported: Default::default(),
+            codebooks: Default::default(),
             version: 0,
         }
     }
