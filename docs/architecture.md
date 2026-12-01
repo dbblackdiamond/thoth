@@ -248,10 +248,12 @@ changed it.
   written whole through `Fs`, its messages and joins as CBOR through the `Transport`, to each
   Node at its cluster address (`NodeAddr::cluster`: `server.cluster_address`, by default the
   address the cluster listener binds; recorded when the Node starts its cluster or joins one,
-  and not refreshed), and the Catalog as its state machine (section 2.5). A message waits for
+  and at a start that finds it changed when the Node is the Leader, as a cluster of one always
+  is: `ChangeMembers::SetNodes`, a Catalog change), and the Catalog as its state machine (section 2.5). A message waits for
   its answer as long as openraft's deadline (`RPCOption::soft_ttl`), a join 10 seconds; past
-  it the Node is unreachable. Without a cluster key the Node is alone on an in-memory network;
-  the Nodes of a test share one through `Coordinator::open_on`. Its runtime
+  it the Node is unreachable. Without a cluster key the Node is alone on an in-memory network,
+  reached at its id; the Nodes of a test share one through `Coordinator::open_on`, each at its
+  id. Its runtime
   (`raft/runtime.rs`) draws election timeouts from a seed and wakes tasks in a fixed order, so
   a seeded simulation of three Nodes with cuts and partitions replays (`tests/raft_replay.rs`).
 
