@@ -1,7 +1,7 @@
 //! The Catalog's Raft group (ADR-0016, clustering design section 5.2): `openraft`, with its log
 //! and snapshots written through the engine's [`Fs`] and its messages carried by the
-//! [`Transport`]. The state machine is a stand-in that keeps the entries it applies, until the
-//! Catalog itself is applied from the log (thoth-ng-yyyx.7).
+//! [`Transport`]. An entry is one Catalog [`Change`], and the state machine is the [`Catalog`]
+//! it is applied to.
 //!
 //! A run replays from its seed (`tests/raft_replay.rs`): openraft draws its election timeouts
 //! from [`Runtime`]'s seed, reads the time from tokio's clock and wakes its tasks in a fixed
@@ -11,6 +11,7 @@ mod runtime;
 
 pub use runtime::Runtime;
 
+use crate::catalog::{Catalog, Change, NodeAddr, NodeRecord, NodeState, Outcome};
 use crate::transport::{self, Handler, Transport};
 use futures_util::TryStreamExt;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
@@ -29,7 +30,7 @@ use openraft::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Display};
 use std::future::Future;
 use std::io;
@@ -37,25 +38,28 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use thoth_engine::fs::{Fs, FsError};
+use uuid::Uuid;
 
 openraft::declare_raft_types!(
-    /// The Catalog's Raft types. A Node is known by its number; an entry of the stand-in state
-    /// machine is a `u64`.
+    /// The Catalog's Raft types: an entry is a Catalog change and its response what applying it
+    /// came to; a Node is known by its id and reached at its addresses.
     pub Types:
-        D = u64,
-        R = (),
-        Node = (),
+        D = Change,
+        R = Outcome,
+        NodeId = NodeId,
+        Node = NodeAddr,
         AsyncRuntime = Runtime,
 );
 
 pub type Raft = openraft::Raft<Types, StateMachine>;
-pub type NodeId = u64;
+/// A Node's id, its UUIDv7 as a number (`Uuid::as_u128`).
+pub type NodeId = u128;
 type LogId = LogIdOf<Types>;
 type Vote = VoteOf<Types>;
 type Entry = EntryOf<Types>;
 
-const LOG: &str = "raft-log";
-const SNAPSHOT: &str = "raft-snapshot";
+pub(crate) const LOG: &str = "raft-log";
+pub(crate) const SNAPSHOT: &str = "raft-snapshot";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -74,28 +78,42 @@ fn cbor(value: &impl Serialize) -> Vec<u8> {
     bytes
 }
 
-/// Writes `value` as `dir/name` the way the catalog writes its versions: its CRC-32C then its
-/// CBOR, to a `.tmp`, synced, renamed into place, directory synced. A crash leaves the old
-/// file or the new one.
-fn save(fs: &dyn Fs, dir: &Path, name: &str, value: &impl Serialize) -> Result<(), FsError> {
+/// Writes `value` as `dir/name`: its CRC-32C then its CBOR, to a `.tmp`, synced, renamed into
+/// place, directory synced, with the crash points `{point}.synced`, `.renamed` and
+/// `.dir_synced` after each step. A crash leaves the old file or the new one.
+pub(crate) fn save(
+    fs: &dyn Fs,
+    dir: &Path,
+    (name, point): (&str, &str),
+    value: &impl Serialize,
+) -> Result<(), FsError> {
     let body = cbor(value);
     let (path, tmp) = (dir.join(name), dir.join(format!("{name}.tmp")));
-    // A crash before the rename may have left one.
-    match fs.remove(&tmp) {
-        Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
-        r => r?,
-    }
-    let mut file = fs.create(&tmp)?;
+    let mut file = match fs.create(&tmp) {
+        // A crash before the rename left one.
+        Err(FsError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs.remove(&tmp)?;
+            fs.create(&tmp)?
+        }
+        file => file?,
+    };
     file.append(&crc32c::crc32c(&body).to_le_bytes())?;
     file.append(&body)?;
     file.sync_data()?;
     drop(file);
+    fs.crash_point(&format!("{point}.synced"))?;
     fs.rename(&tmp, &path)?;
-    fs.sync_dir(dir)
+    fs.crash_point(&format!("{point}.renamed"))?;
+    fs.sync_dir(dir)?;
+    fs.crash_point(&format!("{point}.dir_synced"))
 }
 
 /// What [`save`] wrote as `dir/name`, or `None` if it never did.
-fn load<T: DeserializeOwned>(fs: &dyn Fs, dir: &Path, name: &str) -> io::Result<Option<T>> {
+pub(crate) fn load<T: DeserializeOwned>(
+    fs: &dyn Fs,
+    dir: &Path,
+    name: &str,
+) -> io::Result<Option<T>> {
     let file = match fs.open(&dir.join(name)) {
         Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         file => file.map_err(io)?,
@@ -112,7 +130,9 @@ fn load<T: DeserializeOwned>(fs: &dyn Fs, dir: &Path, name: &str) -> io::Result<
         .map_err(io::Error::other)
 }
 
-/// One Node's Raft log: in memory, and written whole to `raft-log` at each change.
+/// One Node's Raft log: in memory, and written whole to `raft-log` at each change. A Catalog
+/// change is committed by this write: its crash points are `catalog.*`, as the catalog files'
+/// before it.
 ///
 /// shortcut: each change rewrites the whole log, which snapshots keep short (openraft purges
 /// what a snapshot holds); an append-only file once the Catalog's change rate calls for one.
@@ -145,7 +165,7 @@ impl LogStore {
     fn change(&self, change: impl FnOnce(&mut Log)) -> io::Result<()> {
         let mut log = lock(&self.log);
         change(&mut log);
-        save(&*self.fs, &self.dir, LOG, &*log).map_err(io)
+        save(&*self.fs, &self.dir, (LOG, "catalog"), &*log).map_err(io)
     }
 }
 
@@ -210,12 +230,12 @@ impl openraft::storage::RaftLogStorage<Types> for LogStore {
     }
 }
 
-/// The stand-in state machine's state, and its snapshot: the entries applied, in log order.
+/// The state machine's state, and its snapshot: the Catalog, and the last entry applied to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Applied {
     pub last: Option<LogId>,
     pub membership: StoredMembershipOf<Types>,
-    pub entries: Vec<u64>,
+    pub catalog: Arc<Catalog>,
 }
 
 impl Applied {
@@ -231,10 +251,12 @@ impl Applied {
     }
 }
 
-/// The stand-in for the Catalog. Its state is in memory only: a restart takes it back to its
-/// snapshot in `raft-snapshot`, and openraft applies the log again from there.
+/// The Catalog, applied from the log. Its state is in memory only: a restart takes it back to
+/// its snapshot in `raft-snapshot`, and openraft applies the log again from there. A data
+/// directory converted from catalog files starts from a snapshot of none of the log
+/// (`Applied::last` is `None`).
 pub struct StateMachine {
-    /// What this Node has applied; shared, so a test can read it.
+    /// What this Node has applied; shared, so the Catalog's readers see it.
     pub applied: Arc<Mutex<Applied>>,
     snapshots: Arc<Snapshots>,
 }
@@ -251,7 +273,7 @@ impl Snapshots {
     fn save(&self, state: Applied) -> io::Result<SnapshotOf<Types, Applied>> {
         let mut newest = lock(&self.newest);
         if newest.as_ref().is_none_or(|n| n.last < state.last) {
-            save(&*self.fs, &self.dir, SNAPSHOT, &state).map_err(io)?;
+            save(&*self.fs, &self.dir, (SNAPSHOT, "snapshot"), &state).map_err(io)?;
             *newest = Some(state);
         }
         Ok(newest.clone().expect("written above or newer").snapshot())
@@ -298,19 +320,31 @@ impl RaftStateMachine<Types> for StateMachine {
         S: futures_util::Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
     {
         while let Some((entry, responder)) = entries.try_next().await? {
-            {
+            let outcome = {
                 let mut applied = lock(&self.applied);
                 applied.last = Some(entry.log_id);
+                let catalog = Arc::make_mut(&mut applied.catalog);
                 match entry.payload {
-                    EntryPayload::Blank => {}
-                    EntryPayload::Normal(value) => applied.entries.push(value),
+                    EntryPayload::Blank => Ok(catalog.version),
+                    EntryPayload::Normal(change) => catalog.apply(change),
+                    // Raft's own entry, not a Catalog change: the Nodes follow it and the version
+                    // does not count it.
                     EntryPayload::Membership(m) => {
-                        applied.membership = StoredMembership::new(Some(entry.log_id), m)
+                        let voters: BTreeSet<NodeId> = m.voter_ids().collect();
+                        let record = |(id, addr): (&NodeId, &NodeAddr)| {
+                            let (addr, voter) = (addr.clone(), voters.contains(id));
+                            let state = NodeState::Active;
+                            (Uuid::from_u128(*id), NodeRecord { addr, state, voter })
+                        };
+                        catalog.nodes = m.nodes().map(record).collect();
+                        let version = catalog.version;
+                        applied.membership = StoredMembership::new(Some(entry.log_id), m);
+                        Ok(version)
                     }
                 }
-            }
+            };
             if let Some(responder) = responder {
-                responder.send(());
+                responder.send(outcome);
             }
         }
         Ok(())
@@ -341,7 +375,8 @@ enum Message {
     Append(AppendEntriesRequest<Types>),
     Vote(VoteRequest<Types>),
     PreVote(VoteRequest<Types>),
-    Snapshot(Vote, SnapshotMetaOf<Types>, Applied),
+    /// Boxed: it carries the whole Catalog.
+    Snapshot(Box<(Vote, SnapshotMetaOf<Types>, Applied)>),
 }
 
 /// A Node's side of the Raft group's messages: it reaches the other Nodes by their number.
@@ -350,7 +385,7 @@ pub struct Network(pub Arc<dyn Transport>);
 impl RaftNetworkFactory<Types> for Network {
     type Network = ToNode;
 
-    async fn new_client(&mut self, target: NodeId, _node: &()) -> ToNode {
+    async fn new_client(&mut self, target: NodeId, _node: &NodeAddr) -> ToNode {
         ToNode {
             transport: Arc::clone(&self.0),
             to: target.to_string(),
@@ -415,7 +450,7 @@ impl RaftNetworkV2<Types> for ToNode {
         _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        let message = Message::Snapshot(vote, snapshot.meta, snapshot.snapshot);
+        let message = Message::Snapshot(Box::new((vote, snapshot.meta, snapshot.snapshot)));
         Ok(self.call(&message).await?)
     }
 }
@@ -443,9 +478,12 @@ async fn serve(raft: &Raft, request: &[u8]) -> Vec<u8> {
         ),
         Message::Vote(rpc) => answer(raft.vote(rpc).await),
         Message::PreVote(rpc) => answer(raft.pre_vote(rpc).await),
-        Message::Snapshot(vote, meta, snapshot) => answer(
-            raft.install_full_snapshot(vote, Snapshot { meta, snapshot })
-                .await,
-        ),
+        Message::Snapshot(message) => {
+            let (vote, meta, snapshot) = *message;
+            answer(
+                raft.install_full_snapshot(vote, Snapshot { meta, snapshot })
+                    .await,
+            )
+        }
     }
 }

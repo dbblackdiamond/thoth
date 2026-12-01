@@ -1,13 +1,25 @@
-//! The catalog: the versioned record of which Collections exist, with their ids, state, Shards
-//! and hash ranges, declared fields and Index definitions.
+//! The catalog: the versioned record of the cluster's Nodes and of which Collections exist,
+//! with their ids, state, Shards and hash ranges, declared fields and Index definitions.
 //!
-//! On disk it is `catalog-{version:06}` files in the data directory, each a complete immutable
-//! version, written the way the field dictionary writes its versions: to a `.tmp`, synced,
-//! renamed into place, directory synced, all through the engine's [`Fs`]. The newest readable
-//! version is the catalog; the previous one is kept. Requests read an in-memory snapshot; a
-//! change builds the next version, makes it durable, then swaps the snapshot.
+//! Every change is one entry of the Catalog's Raft log (`raft.rs`, clustering design section
+//! 5.2), checked when it is applied, and the Catalog version is the count of changes applied.
+//! A Server is a Node, a cluster of one whose only voter it is. Requests read the applied
+//! Catalog, an in-memory snapshot; a change is committed by its write to the log, and returns
+//! once applied.
+//!
+//! The data directory holds the Node's id (`node-id`), the Raft log (`raft-log`) and its
+//! snapshot (`raft-snapshot`), each written whole through the engine's [`Fs`]: to a `.tmp`,
+//! synced, renamed into place, directory synced. A data directory of before, whose catalog was
+//! `catalog-{version:06}` files, is converted at its first start ([`convert`]).
+use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};
+use crate::transport::{Faults, InMemoryNetwork};
+use openraft::SnapshotPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
+use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thoth_engine::fs::{Fs, FsError};
@@ -29,9 +41,72 @@ fn publish(catalog: &Catalog) {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
+    /// The count of changes applied.
     pub version: u64,
+    /// The cluster's Nodes, by id. A catalog file of before has none: its Node is recorded when
+    /// the converted directory's Raft group is initialized.
+    #[serde(default)]
+    pub nodes: BTreeMap<Uuid, NodeRecord>,
     pub collections: Vec<Collection>,
 }
+
+/// Where a Node is reached, as its configuration gives it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAddr {
+    /// Its API listener.
+    #[serde(default)]
+    pub api: Option<SocketAddr>,
+}
+
+/// A Node as the Catalog records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRecord {
+    pub addr: NodeAddr,
+    pub state: NodeState,
+    /// Whether its agreement counts when the Catalog changes.
+    pub voter: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeState {
+    Active,
+}
+
+/// A change to the Catalog: one entry of its Raft log, checked against the Catalog it is
+/// applied to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    /// A new Collection, its version set when applied. Refused if its Tenant holds one of that
+    /// name.
+    Create(Collection),
+    /// An active Collection's declared fields and the names dropped from it.
+    Alter {
+        id: Uuid,
+        fields: BTreeMap<String, FieldDecl>,
+        dropped_fields: BTreeSet<String>,
+    },
+    /// An active Collection becomes `dropping`.
+    Drop(Uuid),
+    /// A `dropping` Collection whose drop finished leaves the Catalog.
+    Remove(Uuid),
+}
+
+/// openraft logs a change by it.
+impl Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Change::Create(c) => write!(f, "create {} `{}`", c.id, c.name),
+            Change::Alter { id, .. } => write!(f, "alter {id}"),
+            Change::Drop(id) => write!(f, "drop {id}"),
+            Change::Remove(id) => write!(f, "remove {id}"),
+        }
+    }
+}
+
+/// What applying a change came to: the Catalog version it made, or why it was refused, which
+/// changes nothing.
+pub type Outcome = Result<u64, String>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {
@@ -156,6 +231,44 @@ impl Catalog {
             .iter()
             .find(|c| c.tenant_id == tenant_id && c.name == name)
     }
+
+    /// Applies `change` if it holds against this Catalog.
+    pub fn apply(&mut self, change: Change) -> Outcome {
+        let version = self.version + 1;
+        match change {
+            Change::Create(mut c) => {
+                if self.collection(c.tenant_id, &c.name).is_some() {
+                    return Err(format!("the Tenant holds a Collection `{}`", c.name));
+                }
+                c.version = version;
+                self.collections.push(c);
+            }
+            Change::Alter {
+                id,
+                fields,
+                dropped_fields,
+            } => {
+                let c = self.find(id, CollectionState::Active)?;
+                (c.fields, c.dropped_fields, c.version) = (fields, dropped_fields, version);
+            }
+            Change::Drop(id) => {
+                let c = self.find(id, CollectionState::Active)?;
+                (c.state, c.version) = (CollectionState::Dropping, version);
+            }
+            Change::Remove(id) => {
+                self.find(id, CollectionState::Dropping)?;
+                self.collections.retain(|c| c.id != id);
+            }
+        }
+        self.version = version;
+        Ok(version)
+    }
+
+    fn find(&mut self, id: Uuid, state: CollectionState) -> Result<&mut Collection, String> {
+        (self.collections.iter_mut())
+            .find(|c| c.id == id && c.state == state)
+            .ok_or_else(|| format!("no Collection {id} in the state {state:?}"))
+    }
 }
 
 /// The rule for a Collection's name and a Tenant's: lowercase letters, digits, `-` and `_`, at
@@ -219,16 +332,23 @@ impl Collection {
 pub enum CatalogError {
     #[error(transparent)]
     Fs(#[from] FsError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error("{path}: {reason}")]
     Corrupt { path: PathBuf, reason: String },
-    /// An earlier commit failed (a failed sync is final): restart the Server.
-    #[error("the catalog failed earlier: {0}")]
-    Failed(String),
+    /// The Raft group failed. A failed write stops it for good: restart the Server.
+    #[error("the Catalog's Raft group: {0}")]
+    Raft(String),
+    /// The change did not hold against the Catalog it was applied to.
+    #[error("the change is refused: {0}")]
+    Refused(String),
 }
 
-fn file_name(version: u64) -> String {
-    format!("catalog-{version:06}")
+fn raft_error(e: impl Display) -> CatalogError {
+    CatalogError::Raft(e.to_string())
 }
+
+const NODE_ID: &str = "node-id";
 
 fn parse_name(name: &str) -> Option<u64> {
     let digits = name.strip_prefix("catalog-")?;
@@ -238,14 +358,7 @@ fn parse_name(name: &str) -> Option<u64> {
         .then(|| digits.parse().ok())?
 }
 
-/// A line holding the CRC-32C of the rest in hex, then the catalog as JSON.
-fn encode(catalog: &Catalog) -> Vec<u8> {
-    let json = serde_json::to_vec(catalog).expect("a Catalog always serializes");
-    let mut bytes = format!("{:08x}\n", crc32c::crc32c(&json)).into_bytes();
-    bytes.extend_from_slice(&json);
-    bytes
-}
-
+/// A catalog file: a line holding the CRC-32C of the rest in hex, then the catalog as JSON.
 fn decode(bytes: &[u8], version: u64) -> Result<Catalog, String> {
     let (crc, json) = bytes
         .split_at_checked(9)
@@ -260,12 +373,103 @@ fn decode(bytes: &[u8], version: u64) -> Result<Catalog, String> {
     Ok(catalog)
 }
 
+/// Whether `names`, a data directory's, hold the Catalog's Raft state.
+fn has_raft_state(names: &[String]) -> bool {
+    names.iter().any(|n| n == raft::LOG || n == raft::SNAPSHOT)
+}
+
+/// This Node's id: a UUIDv7 made at its first start and kept in `node-id`. A directory that
+/// holds the Raft state and no id is refused: its log names the Node that wrote it.
+fn node_id(fs: &dyn Fs, dir: &Path, names: &[String]) -> Result<Uuid, CatalogError> {
+    if let Some(id) = raft::load(fs, dir, NODE_ID)? {
+        return Ok(id);
+    }
+    if has_raft_state(names) {
+        let (path, reason) = (dir.join(NODE_ID), "missing beside the Raft log".into());
+        return Err(CatalogError::Corrupt { path, reason });
+    }
+    let id = Uuid::now_v7();
+    raft::save(fs, dir, (NODE_ID, "node"), &id)?;
+    Ok(id)
+}
+
+/// Converts a data directory of before, whose catalog was `catalog-{version:06}` files, once
+/// and one way: its newest readable version becomes the snapshot the Raft group starts from,
+/// then every catalog file is removed. A cut before the snapshot is durable leaves the
+/// directory as it was, to convert again; a cut after it leaves it converted, and the start
+/// after removes the files left. Removed, not kept: nothing reads them again, and a Server of
+/// before would start on a catalog behind this one and bring the Shards into line with it.
+fn convert(fs: &dyn Fs, dir: &Path, names: &[String]) -> Result<(), CatalogError> {
+    let files: Vec<&String> = names.iter().filter(|n| n.starts_with("catalog-")).collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    if !has_raft_state(names) {
+        if let Some(catalog) = newest(fs, dir, &files)? {
+            let (version, collections) = (catalog.version, catalog.collections.len());
+            tracing::info!(
+                version,
+                collections,
+                "the catalog files become the Catalog's Raft state"
+            );
+            let base = Applied {
+                catalog: Arc::new(catalog),
+                ..Default::default()
+            };
+            raft::save(fs, dir, (raft::SNAPSHOT, "snapshot"), &base)?;
+        }
+    }
+    for name in files {
+        fs.remove(&dir.join(name))?;
+    }
+    fs.sync_dir(dir)?;
+    Ok(())
+}
+
+/// The newest catalog version in `files` that reads, falling back to the one before; none if
+/// there is no version. Versions none of which reads refuse: starting empty over existing
+/// Collections would hide them.
+fn newest(fs: &dyn Fs, dir: &Path, files: &[&String]) -> Result<Option<Catalog>, CatalogError> {
+    let mut versions: Vec<(u64, &String)> = (files.iter())
+        .filter_map(|n| Some((parse_name(n)?, *n)))
+        .collect();
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    let mut unreadable = None;
+    for (version, name) in versions {
+        let path = dir.join(name);
+        let file = fs.open(&path)?;
+        let mut buf = vec![0u8; file.len() as usize];
+        file.read_at(0, &mut buf)?;
+        match decode(&buf, version) {
+            Ok(catalog) => return Ok(Some(catalog)),
+            Err(reason) => {
+                tracing::error!(path = %path.display(), reason, "catalog version unreadable, falling back to the one before");
+                unreadable.get_or_insert(CatalogError::Corrupt { path, reason });
+            }
+        }
+    }
+    unreadable.map_or(Ok(None), Err)
+}
+
+/// The Raft settings of the Catalog's group.
+fn config() -> Arc<openraft::Config> {
+    let config = openraft::Config {
+        // The log is written whole at each change (`LogStore`): a snapshot every 100 changes,
+        // and the log it holds purged, keep it short.
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(100),
+        max_in_snapshot_log_to_keep: 0,
+        ..Default::default()
+    };
+    Arc::new(config.validate().expect("a valid Raft configuration"))
+}
+
+/// The Catalog of this Node, applied from its Raft log.
 pub struct CatalogStore {
-    fs: Arc<dyn Fs>,
-    dir: PathBuf,
-    current: Mutex<Arc<Catalog>>,
-    /// Held across a commit, so commits are serial and readers never wait on a sync.
-    failed: Mutex<Option<String>>,
+    raft: Raft,
+    applied: Arc<Mutex<Applied>>,
+    /// Raft's tasks run on a runtime of their own, so a change is committed from blocking code
+    /// whatever runtime its caller runs on, or none.
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -273,108 +477,87 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl CatalogStore {
-    /// Loads the newest readable version in `dir`; none at all is the empty catalog, version 0.
-    /// Versions that exist and none of which reads refuse to open: starting empty over existing
-    /// Collections would hide them.
-    pub fn open(fs: Arc<dyn Fs>, dir: &Path) -> Result<Self, CatalogError> {
+    /// Opens the Catalog of the Node whose data directory is `dir`, reached at `addr`: its id,
+    /// made at its first start; the catalog files of a data directory of before, converted;
+    /// then the Raft group of this one voter, initialized at its first start, which elects
+    /// itself without waiting out a timeout and applies its log. Blocking.
+    pub fn open(fs: Arc<dyn Fs>, dir: &Path, addr: NodeAddr) -> Result<Self, CatalogError> {
         fs.create_dir_all(dir)?;
         let names = fs.list(dir)?;
-        let staged: Vec<&String> = names
-            .iter()
-            .filter(|n| n.starts_with("catalog-") && n.ends_with(".tmp"))
-            .collect();
-        for n in &staged {
-            fs.remove(&dir.join(n))?;
-        }
-        if !staged.is_empty() {
-            fs.sync_dir(dir)?;
-        }
-        let mut versions: Vec<u64> = names.iter().filter_map(|n| parse_name(n)).collect();
-        versions.sort_unstable_by(|a, b| b.cmp(a));
-        let mut current = None;
-        let mut unreadable = None;
-        for version in versions {
-            let path = dir.join(file_name(version));
-            let file = fs.open(&path)?;
-            let mut buf = vec![0u8; file.len() as usize];
-            file.read_at(0, &mut buf)?;
-            match decode(&buf, version) {
-                Ok(catalog) => {
-                    current = Some(catalog);
-                    break;
-                }
-                Err(reason) => {
-                    tracing::error!(path = %path.display(), reason, "catalog version unreadable, falling back to the one before");
-                    unreadable.get_or_insert(CatalogError::Corrupt { path, reason });
-                }
-            }
-        }
-        let current = match (current, unreadable) {
-            (Some(catalog), _) => catalog,
-            (None, Some(e)) => return Err(e),
-            (None, None) => Catalog::default(),
+        let node = node_id(&*fs, dir, &names)?;
+        convert(&*fs, dir, &names)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("thoth-catalog")
+            .enable_all()
+            .build()?;
+        let log = LogStore::open(Arc::clone(&fs), dir)?;
+        let state_machine = StateMachine::open(fs, dir)?;
+        let applied = Arc::clone(&state_machine.applied);
+        let id = node.as_u128();
+        // No other Node to reach yet.
+        let network = InMemoryNetwork::new(0, Faults::default()).transport(&id.to_string());
+        // openraft draws its election timeouts from it: production seeds it from entropy.
+        let seed = RandomState::new().hash_one(node);
+        let raft = Raft::new(id, config(), Network(network), log, state_machine);
+        let raft = runtime.block_on(Runtime::scope(seed, raft));
+        let store = Self {
+            raft: raft.map_err(raft_error)?,
+            applied,
+            runtime: Some(runtime),
         };
-        publish(&current);
-        Ok(Self {
-            fs,
-            dir: dir.to_owned(),
-            current: Mutex::new(Arc::new(current)),
-            failed: Mutex::new(None),
-        })
+        store.block_on(async {
+            if !store.raft.is_initialized().await.map_err(raft_error)? {
+                let members = BTreeMap::from([(id, addr)]);
+                store.raft.initialize(members).await.map_err(raft_error)?;
+            }
+            // Until then the Catalog may lack changes its log holds. A failed write ends it.
+            store
+                .raft
+                .wait_for_recovery(None)
+                .await
+                .map_err(raft_error)?;
+            Ok::<_, CatalogError>(())
+        })?;
+        let catalog = store.snapshot();
+        publish(&catalog);
+        tracing::info!(node = %node, version = catalog.version, "the Catalog is open");
+        Ok(store)
     }
 
     pub fn snapshot(&self) -> Arc<Catalog> {
-        Arc::clone(&lock(&self.current))
+        Arc::clone(&lock(&self.applied).catalog)
     }
 
-    /// Makes `next`, the version after the current one, durable, then swaps the snapshot. The
-    /// change is committed when this returns; a failed call leaves the snapshot as it was.
-    pub fn commit(&self, next: Catalog) -> Result<(), CatalogError> {
-        let mut failed = lock(&self.failed);
-        if let Some(e) = &*failed {
-            return Err(CatalogError::Failed(e.clone()));
-        }
-        debug_assert_eq!(next.version, self.snapshot().version + 1);
-        if let Err(e) = self.write(&next) {
-            *failed = Some(e.to_string());
-            return Err(e);
-        }
-        publish(&next);
-        *lock(&self.current) = Arc::new(next);
-        Ok(())
+    /// Commits `change` and returns the version it made, once applied: the snapshot holds it
+    /// then. The change is committed once its log write is durable, so a call that fails may
+    /// have committed it. A failed write stops the Raft group, and every later change fails
+    /// until the Server is restarted. Blocking.
+    pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
+        let written = self.block_on(self.raft.client_write(change));
+        let outcome = written.map_err(raft_error)?.data;
+        publish(&self.snapshot());
+        outcome.map_err(CatalogError::Refused)
     }
 
-    fn write(&self, catalog: &Catalog) -> Result<(), CatalogError> {
-        let fs = &*self.fs;
-        let path = self.dir.join(file_name(catalog.version));
-        let tmp = self.dir.join(format!("{}.tmp", file_name(catalog.version)));
-        let mut file = fs.create(&tmp)?;
-        file.append(&encode(catalog))?;
-        file.sync_data()?;
-        drop(file);
-        fs.crash_point("catalog.synced")?;
-        fs.rename(&tmp, &path)?;
-        fs.crash_point("catalog.renamed")?;
-        fs.sync_dir(&self.dir)?;
-        fs.crash_point("catalog.dir_synced")?;
-        // Not needed for correctness: open reads the newest. Keep the previous version. The new
-        // one is durable here, so a failure only leaves old files behind and must not fail the
-        // commit.
-        let names = match fs.list(&self.dir) {
-            Ok(names) => names,
-            Err(error) => {
-                tracing::warn!(%error, "listing old catalog versions failed");
-                Vec::new()
+    fn block_on<F: Future>(&self, future: F) -> F::Output {
+        let runtime = self.runtime.as_ref().expect("taken only on drop");
+        runtime.block_on(future)
+    }
+}
+
+impl Drop for CatalogStore {
+    /// Stops the Raft group, so nothing writes to the data directory once this returns.
+    fn drop(&mut self) {
+        let (runtime, raft) = (self.runtime.take(), self.raft.clone());
+        // Neither waiting on a runtime nor dropping one may happen on an async thread: on a
+        // thread of its own.
+        let stopped = std::thread::spawn(move || {
+            if let Some(runtime) = runtime {
+                let _ = runtime.block_on(raft.shutdown());
             }
-        };
-        for name in names {
-            if parse_name(&name).is_some_and(|v| v + 1 < catalog.version) {
-                if let Err(error) = fs.remove(&self.dir.join(&name)) {
-                    tracing::warn!(%error, name, "removing an old catalog version failed");
-                }
-            }
-        }
-        Ok(())
+        });
+        let _ = stopped.join();
     }
 }
 
@@ -383,7 +566,7 @@ mod tests {
     use super::*;
     use thoth_engine::fs::{FaultFs, OpKind, RealFs};
 
-    fn collection(name: &str, version: u64) -> Collection {
+    fn collection(name: &str) -> Collection {
         Collection {
             tenant_id: 1,
             name: name.into(),
@@ -392,15 +575,41 @@ mod tests {
             shards: shard_ranges(3),
             fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
             dropped_fields: BTreeSet::from(["subtitle".to_string()]),
-            version,
+            version: 0,
         }
     }
 
-    fn next(store: &CatalogStore, name: &str) -> Catalog {
-        let mut next = Catalog::clone(&store.snapshot());
-        next.version += 1;
-        next.collections.push(collection(name, next.version));
-        next
+    fn open(fs: Arc<dyn Fs>, dir: &Path) -> Result<CatalogStore, CatalogError> {
+        let api = Some(SocketAddr::from(([127, 0, 0, 1], 8080)));
+        CatalogStore::open(fs, dir, NodeAddr { api })
+    }
+
+    fn create(store: &CatalogStore, name: &str) -> Result<u64, CatalogError> {
+        store.commit(Change::Create(collection(name)))
+    }
+
+    /// `catalog` as a Server of before wrote it, as `catalog-{version:06}` in `dir`.
+    fn write_file(dir: &Path, catalog: &Catalog) {
+        let mut json = serde_json::to_value(catalog).unwrap();
+        json.as_object_mut().unwrap().remove("nodes");
+        let json = serde_json::to_vec(&json).unwrap();
+        let mut bytes = format!("{:08x}\n", crc32c::crc32c(&json)).into_bytes();
+        bytes.extend_from_slice(&json);
+        let name = format!("catalog-{:06}", catalog.version);
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    /// The catalog files of a Server of before that created `a`, then `b`.
+    fn files_of_before(dir: &Path) -> Catalog {
+        let mut catalog = Catalog::default();
+        for name in ["a", "b"] {
+            catalog.version += 1;
+            let mut c = collection(name);
+            c.version = catalog.version;
+            catalog.collections.push(c);
+            write_file(dir, &catalog);
+        }
+        catalog
     }
 
     #[test]
@@ -456,7 +665,8 @@ mod tests {
     fn a_version_written_before_dropped_fields_were_recorded_still_reads() {
         let catalog = Catalog {
             version: 1,
-            collections: vec![collection("a", 1)],
+            collections: vec![collection("a")],
+            ..Default::default()
         };
         let mut json = serde_json::to_value(&catalog).unwrap();
         let written = json["collections"][0].as_object_mut().unwrap();
@@ -466,69 +676,137 @@ mod tests {
     }
 
     #[test]
-    fn versions_survive_reopen_and_only_the_previous_one_is_kept() {
+    fn the_version_counts_the_changes_applied_and_a_refused_change_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
-        assert_eq!(*store.snapshot(), Catalog::default());
-        for name in ["a", "b", "c"] {
-            store.commit(next(&store, name)).unwrap();
-        }
-        let committed = store.snapshot();
-        assert_eq!(committed.version, 3);
-        drop(store);
-        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
-        assert_eq!(store.snapshot(), committed);
+        let store = open(Arc::new(RealFs), dir.path()).unwrap();
         assert_eq!(
-            RealFs.list(dir.path()).unwrap(),
-            ["catalog-000002", "catalog-000003"]
+            (store.snapshot().version, store.snapshot().collections.len()),
+            (0, 0)
         );
+        assert_eq!(create(&store, "a").unwrap(), 1);
+        let taken = create(&store, "a");
+        assert!(matches!(taken, Err(CatalogError::Refused(_))), "{taken:?}");
+        let a = store.snapshot().collections[0].clone();
+        assert_eq!(a.version, 1);
+        let fields = BTreeMap::from([("body".to_string(), FieldDecl::default())]);
+        let dropped_fields = BTreeSet::from(["title".to_string()]);
+        let alter = |id| Change::Alter {
+            id,
+            fields: fields.clone(),
+            dropped_fields: dropped_fields.clone(),
+        };
+        assert_eq!(store.commit(alter(a.id)).unwrap(), 2);
+        let altered = &store.snapshot().collections[0];
+        assert_eq!((&altered.fields, altered.version), (&fields, 2));
+        let refused = |change| matches!(store.commit(change), Err(CatalogError::Refused(_)));
+        assert!(refused(Change::Remove(a.id)), "an active Collection");
+        assert_eq!(store.commit(Change::Drop(a.id)).unwrap(), 3);
+        assert!(refused(alter(a.id)), "a dropping Collection");
+        assert!(refused(Change::Drop(a.id)), "a dropping Collection");
+        assert_eq!(store.commit(Change::Remove(a.id)).unwrap(), 4);
+        assert!(refused(Change::Remove(a.id)), "a Collection removed");
+        assert_eq!(create(&store, "a").unwrap(), 5, "the name is free again");
+        assert_eq!(store.snapshot().version, 5);
     }
 
     #[test]
-    fn an_unreadable_newest_version_falls_back_and_none_readable_refuses() {
+    fn the_node_s_id_and_the_changes_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
-        store.commit(next(&store, "a")).unwrap();
-        let first = store.snapshot();
-        store.commit(next(&store, "b")).unwrap();
+        let store = open(Arc::new(RealFs), dir.path()).unwrap();
+        // The Catalog records this Node, its only voter.
+        let nodes = store.snapshot().nodes.clone();
+        let (&id, node) = nodes.iter().next().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(id.get_version_num(), 7);
+        let api = Some(SocketAddr::from(([127, 0, 0, 1], 8080)));
+        let expected = NodeRecord {
+            addr: NodeAddr { api },
+            state: NodeState::Active,
+            voter: true,
+        };
+        assert_eq!(*node, expected);
+        for name in ["a", "b", "c"] {
+            create(&store, name).unwrap();
+        }
+        let committed = store.snapshot();
         drop(store);
+        let store = open(Arc::new(RealFs), dir.path()).unwrap();
+        assert_eq!(store.snapshot(), committed);
+        assert_eq!(create(&store, "d").unwrap(), 4);
+        drop(store);
+        assert_eq!(
+            RealFs.list(dir.path()).unwrap(),
+            ["node-id", "raft-log"],
+            "no catalog file"
+        );
+        // The log names the Node that wrote it: without its id the directory is refused.
+        std::fs::remove_file(dir.path().join("node-id")).unwrap();
+        let refused = open(Arc::new(RealFs), dir.path());
+        assert!(matches!(refused, Err(CatalogError::Corrupt { .. })));
+    }
+
+    #[test]
+    fn a_data_directory_of_catalog_files_is_converted_once_from_its_newest_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = files_of_before(dir.path());
+        let store = open(Arc::new(RealFs), dir.path()).unwrap();
+        let catalog = store.snapshot();
+        assert_eq!(
+            (catalog.version, &catalog.collections),
+            (2, &before.collections)
+        );
+        assert_eq!(catalog.nodes.len(), 1, "the Node is recorded");
+        assert_eq!(create(&store, "c").unwrap(), 3);
+        drop(store);
+        let mut names = RealFs.list(dir.path()).unwrap();
+        names.sort();
+        assert_eq!(names, ["node-id", "raft-log", "raft-snapshot"]);
+        // Once: the restart is applied from the log, not from a catalog file.
+        let store = open(Arc::new(RealFs), dir.path()).unwrap();
+        assert_eq!(store.snapshot().version, 3);
+        assert_eq!(store.snapshot().collections[2].name, "c");
+    }
+
+    #[test]
+    fn a_conversion_falls_back_to_the_version_before_and_refuses_when_none_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = files_of_before(dir.path());
+        first.version = 1;
+        first.collections.truncate(1);
         let newest = dir.path().join("catalog-000002");
         let mut bytes = std::fs::read(&newest).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(&newest, &bytes).unwrap();
-        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
-        assert_eq!(store.snapshot(), first);
-        // The next commit takes the unreadable version's place.
-        store.commit(next(&store, "c")).unwrap();
+        let store = open(Arc::new(RealFs), dir.path()).unwrap();
+        let catalog = store.snapshot();
+        assert_eq!(
+            (catalog.version, &catalog.collections),
+            (1, &first.collections)
+        );
         drop(store);
-        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
-        assert_eq!(store.snapshot().collections[1].name, "c");
-        drop(store);
+
+        let dir = tempfile::tempdir().unwrap();
+        files_of_before(dir.path());
         for name in ["catalog-000001", "catalog-000002"] {
             std::fs::write(dir.path().join(name), b"").unwrap();
         }
         assert!(matches!(
-            CatalogStore::open(Arc::new(RealFs), dir.path()),
+            open(Arc::new(RealFs), dir.path()),
             Err(CatalogError::Corrupt { .. })
         ));
     }
 
     #[test]
-    fn a_failed_sync_fails_the_store_until_it_is_reopened() {
+    fn a_failed_sync_fails_every_change_until_the_store_is_reopened() {
         let dir = tempfile::tempdir().unwrap();
         let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
-        let store = CatalogStore::open(fault.clone(), dir.path()).unwrap();
+        let store = open(fault.clone(), dir.path()).unwrap();
         fault.fail_at(OpKind::SyncData, fault.op_count(OpKind::SyncData) + 1);
-        assert!(matches!(
-            store.commit(next(&store, "a")),
-            Err(CatalogError::Fs(_))
-        ));
-        assert!(matches!(
-            store.commit(next(&store, "a")),
-            Err(CatalogError::Failed(_))
-        ));
+        assert!(matches!(create(&store, "a"), Err(CatalogError::Raft(_))));
+        assert!(matches!(create(&store, "b"), Err(CatalogError::Raft(_))));
         assert_eq!(store.snapshot().version, 0, "the snapshot did not move");
-        let store = CatalogStore::open(Arc::new(RealFs), dir.path()).unwrap();
-        store.commit(next(&store, "a")).unwrap();
+        drop(store);
+        let store = open(Arc::new(RealFs), dir.path()).unwrap();
+        assert_eq!(create(&store, "a").unwrap(), 1);
     }
 }

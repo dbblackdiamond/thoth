@@ -1,11 +1,11 @@
 //! Drop Collection, asynchronous. The call commits the state `dropping`, and from that commit
 //! the Collection is not found for every call but get and list. The drop task then closes its
 //! Shards, removes their keyspaces from the Engine's Database, deletes its files and its field
-//! dictionary, and commits a catalog version without it. The task is driven by the catalog
+//! dictionary, and commits its removal from the catalog. The task is driven by the catalog
 //! state and every step is idempotent, so a drop cut at any step is finished by the reconcile
 //! at the next start.
 use super::{lock, ApiError, CollectionInfo, Coordinator};
-use crate::catalog::{Catalog, Collection, CollectionState};
+use crate::catalog::{Change, Collection, CollectionState};
 use crate::host::ShardHost;
 use std::path::Path;
 use std::sync::Arc;
@@ -51,17 +51,9 @@ impl Coordinator {
             .filter(|c| c.state == CollectionState::Active)
             .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?
             .clone();
-        let mut next = Catalog::clone(&catalog);
-        next.version += 1;
-        dropping.state = CollectionState::Dropping;
-        dropping.version = next.version;
-        for c in next.collections.iter_mut().filter(|c| c.id == dropping.id) {
-            *c = dropping.clone();
-        }
         // The drop is committed by this write and cannot be cancelled from here on.
-        self.catalog
-            .commit(next)
-            .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))?;
+        dropping.version = self.commit(Change::Drop(dropping.id))?;
+        dropping.state = CollectionState::Dropping;
         tracing::info!(collection = %dropping.name, collection_id = %dropping.id, version = dropping.version, "Collection dropping");
         Ok(dropping)
     }
@@ -103,10 +95,10 @@ impl Coordinator {
             .and_then(|()| self.fs.sync_dir(&collections));
         deleted.map_err(|e| format!("deleting its files: {e}"))?;
         let _change = lock(&self.changes);
-        let mut next = Catalog::clone(&self.catalog.snapshot());
-        next.version += 1;
-        next.collections.retain(|x| x.id != c.id);
-        (self.catalog.commit(next)).map_err(|e| format!("committing the catalog: {e}"))
+        let removed = self.catalog.commit(Change::Remove(c.id));
+        removed
+            .map(drop)
+            .map_err(|e| format!("committing the catalog: {e}"))
     }
 
     /// Drops `shard`, which closes it, once no call in flight holds it.

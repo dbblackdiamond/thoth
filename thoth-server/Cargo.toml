@@ -12,7 +12,8 @@ thoth-format.workspace = true
 # The route template a request matched labels its metrics.
 axum = { workspace = true, features = ["matched-path"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
-serde.workspace = true
+# `rc`: the Catalog's Raft snapshot holds the `Arc<Catalog>` requests read.
+serde = { workspace = true, features = ["rc"] }
 # A float a client sends is stored as the nearest 64-bit float, not one a unit away.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_yaml_ng.workspace = true

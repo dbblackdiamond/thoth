@@ -197,3 +197,58 @@ fn create_get_and_list_refuse_with_the_one_error_shape() {
         assert_eq!(status, StatusCode::CREATED, "an existing Collection is still returned at the limit");
     });
 }
+
+#[test]
+fn a_data_directory_of_before_keeps_its_collections_and_is_converted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime();
+    let (coordinator, router) = open(dir.path());
+    let created = rt.block_on(async {
+        let (status, created) = call(&router, "POST", COLLECTIONS, &articles(2).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        ok(&router, "PUT", &document("doc-1"), &article(1)).await;
+        created
+    });
+    let catalog = coordinator.catalog();
+    drop((coordinator, router));
+    // What a Server of before left for the same Collections: no Raft state, and its catalog
+    // as a file, its CRC-32C on a line then its JSON.
+    for name in ["node-id", "raft-log", "raft-snapshot"] {
+        let _ = std::fs::remove_file(dir.path().join(name));
+    }
+    let mut json = serde_json::to_value(&*catalog).unwrap();
+    json.as_object_mut().unwrap().remove("nodes");
+    let json = serde_json::to_vec(&json).unwrap();
+    let mut file = format!("{:08x}\n", crc32c::crc32c(&json)).into_bytes();
+    file.extend_from_slice(&json);
+    std::fs::write(dir.path().join("catalog-000001"), file).unwrap();
+
+    let (coordinator, router) = open(dir.path());
+    assert_eq!(coordinator.not_open(), []);
+    assert_eq!(coordinator.catalog().collections, catalog.collections);
+    assert!(!dir.path().join("catalog-000001").exists());
+    rt.block_on(async {
+        let articles = format!("{COLLECTIONS}/articles");
+        assert_eq!(ok(&router, "GET", &articles, &Value::Null).await, created);
+        let got = ok(&router, "GET", &document("doc-1"), &Value::Null).await;
+        assert_eq!(got["fields"]["title"], article(1)["fields"]["title"]);
+        let (status, notes) = call(&router, "POST", COLLECTIONS, r#"{"name":"notes"}"#).await;
+        assert_eq!(
+            (status, &notes["version"]),
+            (StatusCode::CREATED, &json!(2))
+        );
+    });
+    drop((coordinator, router));
+    // Once: the next start applies the log and finds no catalog file to convert.
+    let (coordinator, _router) = open(dir.path());
+    let catalog = coordinator.catalog();
+    let names: Vec<&str> = catalog
+        .collections
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(
+        (catalog.version, &names[..]),
+        (2, &["articles", "notes"][..])
+    );
+}

@@ -2,8 +2,8 @@
 //! is a plain async function that takes and returns plain structs, so the HTTP handlers stay
 //! thin and another transport can call the same functions.
 use crate::catalog::{
-    shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Collection, CollectionState,
-    FieldDecl,
+    shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Collection,
+    CollectionState, FieldDecl, NodeAddr,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
@@ -344,7 +344,10 @@ impl Coordinator {
         let keys = read_keys(&config.server)?;
         let dir = &config.server.data_dir;
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
-        let catalog = CatalogStore::open(Arc::clone(&fs), dir)?;
+        let addr = NodeAddr {
+            api: Some(config.server.api_bind),
+        };
+        let catalog = CatalogStore::open(Arc::clone(&fs), dir, addr)?;
         let searches = match config.server.max_searches_in_flight {
             0 => 4 * config.engine.cpu.searching_cores(),
             n => n,
@@ -571,6 +574,12 @@ impl Coordinator {
         }
     }
 
+    /// Commits a Catalog change; returns the version it made.
+    fn commit(&self, change: Change) -> Result<u64, ApiError> {
+        (self.catalog.commit(change))
+            .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))
+    }
+
     /// The Tenant's id, once the Server serves and `tenant` is the Tenant it serves.
     fn serving(&self, tenant: &str) -> Result<u64, ApiError> {
         if !lock(&self.not_open).is_empty() {
@@ -654,9 +663,7 @@ impl Coordinator {
         if held >= limit as usize {
             return Err(ApiError::CollectionLimit(limit));
         }
-        let mut next = Catalog::clone(&catalog);
-        next.version += 1;
-        let collection = Collection {
+        let mut collection = Collection {
             tenant_id,
             name: decl.name,
             id: Uuid::now_v7(),
@@ -664,14 +671,11 @@ impl Coordinator {
             shards: shard_ranges(decl.shards),
             fields: decl.fields,
             dropped_fields: Default::default(),
-            version: next.version,
+            version: 0,
         };
-        next.collections.push(collection.clone());
-        // The change is committed by this write; the reconcile after it is finished at the
-        // next start if the process stops first.
-        self.catalog
-            .commit(next)
-            .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))?;
+        // The change is committed by its write to the Catalog's log; the reconcile after it is
+        // finished at the next start if the process stops first.
+        collection.version = self.commit(Change::Create(collection.clone()))?;
         self.reconcile(&collection);
         self.serving(tenant)?;
         tracing::info!(collection = %collection.name, collection_id = %collection.id, shards = decl.shards, version = collection.version, "Collection created");
