@@ -1,9 +1,10 @@
 //! Delete jobs (sections 6.6 and 9.4): one job per Shard, all under the same job id, derived
-//! from the Op id. A Shard's job state is read from its manifest, then from its Operation
-//! directory; the Collection's state is combined from its Shards'.
-use super::{client_op_id, ApiError, Coordinator};
+//! from the Op id, each Shard's op sent to its Primary Replica on whichever Node holds it
+//! (clustering design section 6.4). A Shard's job state is read from its manifest, then from its
+//! Operation directory; the Collection's state is combined from its Shards'.
+use super::{client_op_id, lock, ApiError, Coordinator};
 use crate::filter::FilterIn;
-use crate::shard_ops;
+use crate::shard_service::ShardRequest;
 use humantime_serde::re::humantime::format_rfc3339_seconds;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -95,8 +96,10 @@ fn view(job_id: u64, s: DeleteJobStatus, filter: Option<FilterIn>) -> DeleteJob 
 }
 
 impl Coordinator {
-    /// Starts a Delete job of `filter` on every Shard of the Collection and returns once each
-    /// Shard's command is in its Committed prefix; each Shard's visibility worker runs it.
+    /// Starts a Delete job of `filter` on every Shard of the Collection, at its Primary Replica,
+    /// and returns once each Shard's command is in its Committed prefix; each Shard's visibility
+    /// worker runs it. A Shard not reached refuses the submit as an unavailable Shard does,
+    /// leaving the job on the Shards before it.
     /// `{"all": true}` matches every document: an empty `and`, which the engine takes under any
     /// filter limits.
     pub async fn submit_delete_job(
@@ -106,35 +109,32 @@ impl Coordinator {
         filter: FilterIn,
     ) -> Result<DeleteJob, ApiError> {
         let catalog = self.catalog.snapshot();
-        let (c, host) = self.hosted(&catalog, tenant, collection)?;
+        let c = self.active(&catalog, tenant, collection)?;
         let filter = match filter {
             FilterIn::All(true) => Filter::And(vec![]),
             FilterIn::All(false) => {
                 return Err(ApiError::InvalidRequest("`all` takes only `true`".into()))
             }
             filter => {
-                let field_id = |name: &str| {
-                    (c.fields
-                        .contains_key(name)
-                        .then(|| host.fields.id(name))
-                        .flatten())
-                    .ok_or_else(|| {
-                        ApiError::InvalidRequest(format!("field `{name}` is not declared"))
-                    })
-                };
+                // The field ids a write encodes with, on a Node holding none of the Shards too.
+                let codec = self.codec(c)?;
+                let field_id = |name: &str| codec.declared(name).map(|(id, _)| id);
                 filter.to_filter(&field_id, &self.engine_config.text_index)?
             }
         };
         let job_id = job_id_of(&client_op_id(op_id)?);
+        // The cap is the Collection's: the distinct jobs pending on its Shards, on every Node.
         // shortcut: counts the jobs the manifests hold, so a burst of submits faster than the
         // visibility workers consume them passes the cap; count submitted ones too if the cap
         // must be exact.
         let mut pending = HashSet::new();
-        for (at, shard) in host.shards.iter().enumerate() {
-            pending.extend(match self.remote() {
-                Some(remote) => remote.pending_delete_jobs(c.identity(at)).await?,
-                None => shard_ops::pending_delete_jobs(shard),
-            });
+        for at in 0..c.shards.len() {
+            let request = |shard, primary_term| ShardRequest::PendingDeleteJobs {
+                shard,
+                primary_term,
+            };
+            let answer = self.on_primary(&catalog, c, at, request).await?;
+            pending.extend(answer.pending_delete_jobs()?);
         }
         let max = self.server.max_pending_delete_jobs;
         if !pending.contains(&job_id) && pending.len() >= max {
@@ -145,19 +145,19 @@ impl Coordinator {
         let deadline = Instant::now() + self.server.ingest_wait;
         // shortcut: one Shard after the other, a commit wait each, so up to 32 waits at the
         // default ceiling; submit them together if submits under load prove slow.
-        for (at, shard) in host.shards.iter().enumerate() {
+        for at in 0..c.shards.len() {
             let wait = deadline.saturating_duration_since(Instant::now());
-            let submitted = match self.remote() {
-                Some(remote) => {
-                    let filter = filter.clone();
-                    (remote.submit_delete_job(c.identity(at), job_id, filter, wait)).await
-                }
-                None => {
-                    let config = &self.engine_config;
-                    shard_ops::submit_delete_job(shard, config, job_id, &filter, wait).await
-                }
+            let filter = filter.clone();
+            let request = |shard, primary_term| ShardRequest::SubmitDeleteJob {
+                shard,
+                primary_term,
+                job_id,
+                filter,
+                wait,
             };
-            submitted.map_err(|e| self.failed(c, at, e))?;
+            self.on_primary(&catalog, c, at, request)
+                .await?
+                .submitted()?;
         }
         let pending = DeleteJobStatus {
             state: DeleteJobState::Pending,
@@ -175,31 +175,18 @@ impl Coordinator {
         job_id: &str,
     ) -> Result<DeleteJob, ApiError> {
         let catalog = self.catalog.snapshot();
-        let (c, host) = self.hosted(&catalog, tenant, collection)?;
+        let c = self.active(&catalog, tenant, collection)?;
         let not_found = || ApiError::NotFound(format!("no Delete job `{job_id}`"));
         let id = parse_job_id(job_id).ok_or_else(not_found)?;
-        let read = match self.remote() {
-            Some(remote) => {
-                let mut states = Vec::new();
-                for at in 0..host.shards.len() {
-                    states.push(remote.delete_job_state(c.identity(at), id).await);
-                }
-                states
-            }
-            // Reads each Shard's Operation directory: blocking.
-            None => tokio::task::spawn_blocking(move || {
-                let states = host
-                    .shards
-                    .iter()
-                    .map(|s| shard_ops::delete_job_state(s, id));
-                states.collect::<Vec<_>>()
-            })
-            .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?,
-        };
         let mut shards = Vec::new();
-        for (at, state) in read.into_iter().enumerate() {
-            shards.push(state.map_err(|e| self.failed(c, at, e))?);
+        for at in 0..c.shards.len() {
+            let request = |shard, primary_term| ShardRequest::DeleteJobState {
+                shard,
+                primary_term,
+                job_id: id,
+            };
+            let answer = self.on_primary(&catalog, c, at, request).await?;
+            shards.push(answer.delete_job_state()?);
         }
         Ok(view(id, combine(&shards).ok_or_else(not_found)?, None))
     }
@@ -212,19 +199,23 @@ impl Coordinator {
         (tenant, collection): (&str, &str),
     ) -> Result<Vec<DeleteJob>, ApiError> {
         let catalog = self.catalog.snapshot();
-        let (c, host) = self.hosted(&catalog, tenant, collection)?;
+        let c = self.active(&catalog, tenant, collection)?;
         // Each job, in the order first seen, with its state on each Shard and its encoded
         // filter if a Shard has it pending.
         let mut jobs = Vec::new();
         let mut index = HashMap::new();
-        for (at, shard) in host.shards.iter().enumerate() {
-            let listed = match self.remote() {
-                Some(remote) => remote.delete_jobs(c.identity(at)).await?,
-                None => shard_ops::delete_jobs(shard),
+        for at in 0..c.shards.len() {
+            let request = |shard, primary_term| ShardRequest::DeleteJobs {
+                shard,
+                primary_term,
             };
+            let listed = self
+                .on_primary(&catalog, c, at, request)
+                .await?
+                .delete_jobs()?;
             for job in listed {
                 let i = *index.entry(job.job_id).or_insert_with(|| {
-                    jobs.push((job.job_id, vec![None; host.shards.len()], None));
+                    jobs.push((job.job_id, vec![None; c.shards.len()], None));
                     jobs.len() - 1
                 });
                 jobs[i].1[at] = Some(job.status);
@@ -232,10 +223,14 @@ impl Coordinator {
             }
         }
         let limits = &self.engine_config.text_index;
+        // The field dictionary, dropped fields included: this Node's copy, or the Catalog's on a
+        // Node holding none of the Shards.
+        let names = match lock(&self.hosts).get(&c.id) {
+            Some(host) => host.fields.names(),
+            None => c.field_names(),
+        };
         let name = |id: u16| {
-            host.fields
-                .name(id)
-                .unwrap_or_else(|| format!("field {id}"))
+            (names.get(usize::from(id)).cloned()).unwrap_or_else(|| format!("field {id}"))
         };
         let (mut listed, mut finished) = (Vec::new(), Vec::new());
         for (id, shards, predicate) in jobs {

@@ -1277,8 +1277,8 @@ impl Coordinator {
         name: &str,
     ) -> Result<(&'a Collection, Arc<CollectionHost>), ApiError> {
         let collection = self.active(catalog, tenant, name)?;
-        // shortcut: a search or a Delete job that needs a Shard placed on another Node is
-        // refused, until they go between Nodes (thoth-ng-yyyx.19, thoth-ng-yyyx.20).
+        // shortcut: a search that needs a Shard placed on another Node is refused, until
+        // searches go between Nodes (thoth-ng-yyyx.19).
         if let Some(s) = (collection.shards.iter()).find(|s| !self.here(catalog, s)) {
             return Err(ApiError::ClusterUnavailable(format!(
                 "Shard {} of Collection `{name}` is placed on another Node, and this Node does not reach the Shards of other Nodes yet",
