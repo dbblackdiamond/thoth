@@ -237,6 +237,10 @@ _Avoid_: Controller, master, coordinator (that is a request's)
 A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say. A cluster has a voter count, 1, 3 or 5 as an operator sets it (3 by default): Nodes are seated in the order they join, as many as the largest odd number the count and the Nodes allow, and a count lowered takes the seats of the voters that joined most recently. The Leader is always a Voter, and keeps its seat when the count is lowered. A voter that is down (the Leader has had no answer from it for 3 seconds) keeps its seat until an operator call takes its vote; the seat then goes to a Node that is up and not far behind (lacking no more than 100 changes of the Leader's log).
 _Avoid_: Learner, observer
 
+**Draining**:
+The state of a Node an operator call marked so that no create places a Shard on it; the same call takes the mark away. A Node is removed from the cluster only while draining and named by no Placement, and once removed it is refused if it asks to join again: it comes back only on an empty data directory, as a new Node.
+_Avoid_: Cordoned, decommissioning, evacuating
+
 **Cluster listener**:
 A Node's third listener, for the other Nodes only: every call between Nodes goes to it, and carries the cluster key, the one secret every Node of a cluster holds. A Node is reached there at its cluster address.
 _Avoid_: Peer port, internal API, RPC server
