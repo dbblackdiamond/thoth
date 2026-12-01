@@ -270,6 +270,12 @@ pub struct Coordinator {
     fs: Arc<dyn Fs>,
     engine: Engine,
     catalog: Arc<CatalogStore>,
+    /// The cluster the Node was opened on: its network, and the files it offers the other Nodes
+    /// (`Cluster::offers`).
+    cluster: Cluster,
+    /// This Node's side of `cluster`'s network, from its cluster address: the calls it makes to
+    /// the other Nodes, as a file copy.
+    transport: Arc<dyn crate::transport::Transport>,
     /// Shared with the shard service. A Collection is hosted on a Node that holds a Replica of
     /// one of its Shards, over those Replicas.
     hosts: Arc<Mutex<HashMap<Uuid, Arc<CollectionHost>>>>,
@@ -464,9 +470,13 @@ impl Coordinator {
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
         let addr = NodeAddr {
             api: Some(config.server.api_bind),
-            cluster: address,
+            cluster: address.clone(),
         };
+        let kept = cluster.clone();
         let catalog = Arc::new(CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?);
+        // Its cluster address, or its id when it has none, as its Catalog records it.
+        let own = address.unwrap_or_else(|| catalog.id().to_string());
+        let transport = kept.network.transport(&own);
         let searches = match config.server.max_searches_in_flight {
             0 => 4 * config.engine.cpu.searching_cores(),
             n => n,
@@ -497,6 +507,8 @@ impl Coordinator {
             fs,
             engine,
             catalog,
+            cluster: kept,
+            transport,
             hosts,
             service,
             remote,
