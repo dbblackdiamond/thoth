@@ -70,7 +70,7 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 +------------------------------+-------------------------------+
                                |  Fs seam (fs/)
                                v
-  data_dir/  catalog-*  directories/  collections/{id}/fields/
+  data_dir/  node-id  raft-log  raft-snapshot  directories/  collections/{id}/fields/
              collections/{id}/shard-{n}/  (log, Packs, manifest, derived, indexes)
 ```
 
@@ -157,18 +157,32 @@ equal contiguous ranges).
 
 ### 2.5 The catalog
 
-`thoth-server/src/catalog.rs`. The versioned record of which Collections exist: `Catalog`
-(`version`, `collections`), each `Collection` with its Tenant, name, UUIDv7 id,
+`thoth-server/src/catalog.rs`. The versioned record of the Nodes and of which Collections
+exist: `Catalog` (`version`, `nodes`, `collections`), each `NodeRecord` with its addresses
+(`NodeAddr`), state and whether it votes, each `Collection` with its Tenant, name, UUIDv7 id,
 `CollectionState` (`Active` or `Dropping`), `ShardRange`s, declared fields (`FieldDecl`: text
 analyzer, filter, vector or multi-vector), dropped field names and the version that last
 changed it.
 
-- **On disk:** `data_dir/catalog-{version:06}`, each a complete version (JSON behind a CRC
-  line), written to `.tmp`, synced, renamed, directory synced, through the engine's `Fs`. The
-  newest readable version is the catalog; the previous one is kept.
-- **In memory:** `CatalogStore::snapshot` returns an `Arc<Catalog>`; `CatalogStore::commit`
-  makes the next version durable, then swaps the snapshot. A failed write fails every later
-  change until restart.
+- **Changes:** a `Change` (create, alter, drop, remove) is one entry of the Catalog's Raft log
+  (`raft.rs`), applied by `Catalog::apply`, which checks it against the Catalog it applies to
+  and answers the version it made or why it is refused. The version is the count of changes
+  applied; Raft's own entries (blank, membership) do not count, and the membership sets
+  `nodes`. The Server is a cluster of one Node, its only voter, initialized at its first start
+  (`CatalogStore::open`), which elects itself at once.
+- **On disk:** `data_dir/node-id` (the Node's UUIDv7, made at its first start),
+  `data_dir/raft-log` (the vote and the log) and `data_dir/raft-snapshot` (the applied Catalog,
+  every 100 changes), each written whole behind its CRC-32C to `.tmp`, synced, renamed,
+  directory synced, through the engine's `Fs`. The log write keeps the crash points of the
+  catalog files it replaced (`catalog.synced`, `.renamed`, `.dir_synced`). A data directory of
+  before (`catalog-{version:06}` files, JSON behind a CRC line) is converted at its first
+  start: its newest readable version becomes the first `raft-snapshot`, then the files are
+  removed.
+- **In memory:** `CatalogStore::snapshot` returns the applied `Arc<Catalog>`;
+  `CatalogStore::commit` writes the change to the log and returns once it is applied. Raft's
+  tasks run on a runtime of their own (`thoth-catalog`), so a commit blocks its caller as the
+  file write did. A failed write stops the Raft group, so every later change fails until
+  restart.
 - **Reconcile** (`Coordinator::reconcile`, idempotent, run for every Collection at start and
   after every change): for an active Collection, open its field dictionary
   (`FieldDictionaryStore`, `data_dir/collections/{id}/fields/`), resolve the declared names to
@@ -201,9 +215,9 @@ changed it.
   op on the Coordinator's own Node stays a function call; the test-only
   `server.shard_ops_through_transport` sends the Server's own through the in-memory network,
   and a Node out of reach is answered as an unavailable Shard (503).
-- **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016), not yet serving: its log
-  and snapshots written whole through `Fs`, its messages as CBOR through the `Transport`, and
-  a stand-in state machine until the Catalog is applied from the log. Its runtime
+- **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016): its log and snapshots
+  written whole through `Fs`, its messages as CBOR through the `Transport` (no other Node
+  yet), and the Catalog as its state machine (section 2.5). Its runtime
   (`raft/runtime.rs`) draws election timeouts from a seed and wakes tasks in a fixed order, so
   a seeded simulation of three Nodes with cuts and partitions replays (`tests/raft_replay.rs`).
 
@@ -756,6 +770,7 @@ completed when all completed. Completion is per Shard, not atomic across Shards.
 | Memtable flushes | fjall workers | memtable rotation by the Engine or fjall | fjall tables under `directories/` | `pk_directory_seq` |
 | malloc trim | `thoth-trim` | every 10 s (Linux, glibc) | none | none |
 | Collection drop | tokio blocking thread | `DELETE .../collections/{c}`, or reconcile at start | removes `collections/{id}/`, keyspaces | catalog version |
+| Catalog's Raft group | `thoth-catalog` | a change committed; openraft's timers | `raft-log`; `raft-snapshot` every 100 changes | the applied Catalog |
 
 ## 5. Threads and concurrency
 
@@ -785,7 +800,7 @@ Shard threads are named by `shard_id` only, so Shard 1 of two Collections both r
 
 | Mechanism | What it protects | Where |
 |---|---|---|
-| Catalog snapshot (`Arc<Catalog>` swapped on commit) | requests read one catalog version without locking it | `CatalogStore::snapshot`, `commit` |
+| Catalog snapshot (`Arc<Catalog>`, replaced as each change is applied) | requests read one catalog version without locking it | `CatalogStore::snapshot`, `raft::StateMachine` |
 | `Coordinator.changes` mutex | create, alter and drop are serial, each with its reconcile | `coordinator.rs` |
 | `CollectionHost` swap | an alter replaces the host; calls in flight keep the old `Arc` | `Coordinator.hosts` |
 | Writer channel and group commit | one appender per Shard; Batches queue in an `mpsc` channel | `log/writer.rs` |
@@ -805,7 +820,8 @@ in `log/mod.rs` and `manifest.rs`.
 
 ```text
 data_dir/
-  catalog-000041, catalog-000042        catalog versions (CatalogStore)
+  node-id                               the Node's id, a UUIDv7 (CatalogStore::open)
+  raft-log, raft-snapshot               the Catalog's Raft log and its snapshot (raft.rs)
   directories/                          the Engine's fjall Database (Engine::open):
                                           ops.*, pk.*, vis.* keyspaces per Shard, dropped
   collections/{collection_id}/
@@ -831,7 +847,9 @@ data_dir/
 
 | Path | Written by | Read by |
 |---|---|---|
-| `catalog-*` | `CatalogStore::commit` | `CatalogStore::open` at start |
+| `node-id` | `CatalogStore::open` at the first start | `CatalogStore::open` |
+| `raft-log`, `raft-snapshot` | the Catalog's Raft group (`LogStore`, `StateMachine`) | `CatalogStore::open` at start |
+| `catalog-*` (before the Raft log) | a Server of before | `CatalogStore::open`, once: it converts them, then removes them |
 | `directories/` | the writer's fjall batches, the visibility worker, fjall flushes | `get`, dedupe, `SearchView` |
 | `collections/{id}/fields/` | `FieldDictionaryStore` on create and alter | reconcile, `Codec` |
 | `CURRENT`, `MANIFEST-*` | `ManifestStore::publish` | open, every pin |
