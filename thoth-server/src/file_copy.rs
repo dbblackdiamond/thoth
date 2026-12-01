@@ -119,23 +119,24 @@ fn read(fs: &dyn Fs, path: Option<PathBuf>, name: &str, offset: u64) -> Result<C
 }
 
 /// Copies the file the Node at `from` offers as `name` to `to`, through `fs` and `transport`,
-/// and returns once it is there, whole and durable. It is written as `to` + `.tmp` and renamed
-/// to `to` only once its bytes hash to `hash` (BLAKE3) and are synced, so `to` is never a part
-/// of the file. A failed copy removes its `.tmp`; one dropped or cut by a crash may leave it,
-/// and the next copy to `to` removes it and starts over. `to`'s directory must exist, and one
-/// copy at a time goes to `to`.
+/// and returns once it is there, whole and durable. The file is `len` bytes: a Node that
+/// answers another length is refused before its chunk is written, so it cannot fill the disk.
+/// It is written as `to` + `.tmp` and renamed to `to` only once its bytes hash to `hash`
+/// (BLAKE3) and are synced, so `to` is never a part of the file. A failed copy removes its
+/// `.tmp`; one dropped or cut by a crash may leave it, and the next copy to `to` removes it and
+/// starts over. `to`'s directory must exist, and one copy at a time goes to `to`.
 pub async fn fetch(
     fs: &Arc<dyn Fs>,
     transport: &dyn Transport,
     from: &str,
     name: &str,
-    hash: &[u8; 32],
+    (hash, len): (&[u8; 32], u64),
     to: &Path,
 ) -> Result<(), CopyError> {
     let mut tmp = to.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let copied = copy(fs, transport, from, name, hash, &tmp, to).await;
+    let copied = copy(fs, transport, from, name, (hash, len), &tmp, to).await;
     if copied.is_err() {
         let _ = fs.remove(&tmp);
     }
@@ -147,7 +148,7 @@ async fn copy(
     transport: &dyn Transport,
     from: &str,
     name: &str,
-    hash: &[u8; 32],
+    (hash, total): (&[u8; 32], u64),
     tmp: &Path,
     to: &Path,
 ) -> Result<(), CopyError> {
@@ -160,14 +161,13 @@ async fn copy(
         f.create(&t)
     })
     .await?;
-    let (mut hasher, mut offset, mut len) = (blake3::Hasher::new(), 0, None);
+    let (mut hasher, mut offset) = (blake3::Hasher::new(), 0);
     loop {
         let chunk = read_chunk(transport, from, name, offset).await?;
         let bytes = chunk.bytes.into_bytes().unwrap_or_default();
         let end = offset + bytes.len() as u64;
-        let total = *len.get_or_insert(chunk.len);
         if chunk.len != total || end > total || (bytes.is_empty() && offset < total) {
-            let at = format!("{offset} of {total} bytes");
+            let at = format!("{offset} of {total} bytes, the file at {}", chunk.len);
             return Err(CopyError::Refused(format!(
                 "`{from}` answered a chunk of `{name}` at {at} that does not follow"
             )));
@@ -328,7 +328,15 @@ mod tests {
         let asked = serve(&network, &offers, |_| {});
         let fs: Arc<dyn Fs> = Arc::new(RealFs);
         let b = network.transport("b");
-        paused(fetch(&fs, &*b, "a", "f", &hash(&file), &to)).unwrap();
+        paused(fetch(
+            &fs,
+            &*b,
+            "a",
+            "f",
+            (&hash(&file), file.len() as u64),
+            &to,
+        ))
+        .unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), file);
         assert_eq!(names(dir.path()), ["copy", "source"]);
         // Each chunk asked from where the copy stood, again while lost; each answer a chunk at
@@ -358,10 +366,34 @@ mod tests {
         serve(&network, &offers, |_| {});
         let fs: Arc<dyn Fs> = Arc::new(RealFs);
         let b = network.transport("b");
-        let copied = paused(fetch(&fs, &*b, "a", "f", &[7; 32], &to));
+        let len = CHUNK_BYTES as u64 + 1;
+        let copied = paused(fetch(&fs, &*b, "a", "f", (&[7; 32], len), &to));
         assert!(matches!(copied, Err(CopyError::HashMismatch)), "{copied:?}");
         assert_eq!(std::fs::read(&to).unwrap(), b"an earlier copy");
         assert_eq!(names(dir.path()), ["copy", "source"]);
+    }
+
+    #[test]
+    fn a_node_that_answers_another_length_than_expected_is_refused_at_its_first_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
+        let file = bytes(2 * CHUNK_BYTES);
+        std::fs::write(&source, &file).unwrap();
+        std::fs::write(&to, "an earlier copy").unwrap();
+        let network = InMemoryNetwork::new(1, Faults::default());
+        let offers = Arc::new(Offers::default());
+        offers.offer("f", &source);
+        let asked = serve(&network, &offers, |_| {});
+        let (fs, b): (Arc<dyn Fs>, _) = (Arc::new(RealFs), network.transport("b"));
+        // A file longer than the copier expects, or shorter: nothing of it is written.
+        for len in [CHUNK_BYTES as u64, 3 * CHUNK_BYTES as u64] {
+            asked.lock().unwrap().clear();
+            let copied = paused(fetch(&fs, &*b, "a", "f", (&hash(&file), len), &to));
+            assert!(matches!(copied, Err(CopyError::Refused(_))), "{copied:?}");
+            assert_eq!(asked.lock().unwrap().len(), 1, "{len}");
+            assert_eq!(std::fs::read(&to).unwrap(), b"an earlier copy");
+            assert_eq!(names(dir.path()), ["copy", "source"]);
+        }
     }
 
     #[test]
@@ -375,7 +407,16 @@ mod tests {
         offers.offer("f", &source);
         serve(&network, &offers, |_| {});
         let (fs, b): (Arc<dyn Fs>, _) = (Arc::new(RealFs), network.transport("b"));
-        let copy = |name: &str| paused(fetch(&fs, &*b, "a", name, &hash(&file), &to));
+        let copy = |name: &str| {
+            paused(fetch(
+                &fs,
+                &*b,
+                "a",
+                name,
+                (&hash(&file), file.len() as u64),
+                &to,
+            ))
+        };
         let path = source.to_str().unwrap();
         for name in ["g", "", "../source", "f/../f", path, &format!("{path}/..")] {
             let copied = copy(name);
@@ -405,7 +446,14 @@ mod tests {
         let other = network
             .keyed(Some(blake3::hash(b"another key")))
             .transport("b");
-        let copied = paused(fetch(&fs, &*other, "a", "f", &hash(&file), &to));
+        let copied = paused(fetch(
+            &fs,
+            &*other,
+            "a",
+            "f",
+            (&hash(&file), file.len() as u64),
+            &to,
+        ));
         assert!(matches!(copied, Err(CopyError::Refused(_))), "{copied:?}");
     }
 
@@ -434,7 +482,15 @@ mod tests {
         });
         let fs: Arc<dyn Fs> = Arc::new(RealFs);
         let b = network.transport("b");
-        paused(fetch(&fs, &*b, "a", "f", &hash(&file), &to)).unwrap();
+        paused(fetch(
+            &fs,
+            &*b,
+            "a",
+            "f",
+            (&hash(&file), file.len() as u64),
+            &to,
+        ))
+        .unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), file);
         // Its chunk was served, its answer lost, and asked again once healed: never the first.
         let offsets: Vec<u64> = asked.lock().unwrap().iter().map(|(o, _)| *o).collect();
@@ -443,7 +499,14 @@ mod tests {
         // Cut for good: it gives up, and leaves nothing.
         std::fs::remove_file(&to).unwrap();
         network.partition("a", "b");
-        let copied = paused(fetch(&fs, &*b, "a", "f", &hash(&file), &to));
+        let copied = paused(fetch(
+            &fs,
+            &*b,
+            "a",
+            "f",
+            (&hash(&file), file.len() as u64),
+            &to,
+        ));
         assert!(
             matches!(copied, Err(CopyError::Unreachable(_))),
             "{copied:?}"
@@ -491,7 +554,7 @@ mod tests {
                     _ => unreachable!(),
                 }
                 let fs: Arc<dyn Fs> = Arc::clone(&fault) as _;
-                let copied = paused(fetch(&fs, &*b, "a", "f", &hash, &to));
+                let copied = paused(fetch(&fs, &*b, "a", "f", (&hash, file.len() as u64), &to));
                 let what = format!("cut at {op:?} {point:?}, seed {seed:?}: {copied:?}");
                 assert!(
                     matches!(copied, Err(CopyError::Fs(FsError::Crashed))),
@@ -505,7 +568,7 @@ mod tests {
                     Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{what}"),
                 }
                 // Made again, whole, its `.tmp` gone.
-                paused(fetch(&fs, &*b, "a", "f", &hash, &to)).unwrap();
+                paused(fetch(&fs, &*b, "a", "f", (&hash, file.len() as u64), &to)).unwrap();
                 assert!(std::fs::read(&to).unwrap() == file, "{what}");
                 assert_eq!(names(dir.path()), ["copy", "source"], "{what}");
             }
@@ -535,7 +598,15 @@ mod tests {
         let store = CatalogStore::open(Arc::clone(&fs), &node, addr, cluster.clone()).unwrap();
         cluster.offers.offer("f", &source);
         let b = network.keyed(key).transport("b");
-        paused(fetch(&fs, &*b, "a", "f", &hash(&file), &to)).unwrap();
+        paused(fetch(
+            &fs,
+            &*b,
+            "a",
+            "f",
+            (&hash(&file), file.len() as u64),
+            &to,
+        ))
+        .unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), file);
         // The Raft group it serves beside answers as before.
         assert_eq!(store.snapshot().nodes.len(), 1);

@@ -296,7 +296,14 @@ fn a_server_serves_no_file_it_did_not_offer() {
     let to = dir.path().join("f");
     // Answered by its file service, which refuses them all: not by its Raft group.
     for name in ["codebook", "../config.yaml", config.to_str().unwrap()] {
-        let copied = rt.block_on(fetch(&fs, &*transport, &a.cluster, name, &[0; 32], &to));
+        let copied = rt.block_on(fetch(
+            &fs,
+            &*transport,
+            &a.cluster,
+            name,
+            (&[0; 32], 0),
+            &to,
+        ));
         let offered = matches!(&copied, Err(CopyError::Refused(e)) if e.contains("is offered"));
         assert!(offered, "{name}: {copied:?}");
     }
@@ -374,7 +381,7 @@ fn a_file_of_300_mib_is_copied_from_another_process_over_its_cluster_listener() 
     let (rt, fs): (_, Arc<dyn Fs>) = (runtime(), Arc::new(RealFs));
     let transport = Http2::new(CLUSTER_KEY).unwrap().transport("");
     let start = Instant::now();
-    let copy = fetch(&fs, &*transport, &address, "offered", &hash, &copied);
+    let copy = fetch(&fs, &*transport, &address, "offered", (&hash, LEN), &copied);
     let copy = rt.block_on(async { tokio::time::timeout(WAIT, copy).await });
     copy.expect("copied within the wait").unwrap();
     eprintln!("{LEN} bytes copied in {:?}", start.elapsed());
@@ -382,7 +389,7 @@ fn a_file_of_300_mib_is_copied_from_another_process_over_its_cluster_listener() 
     // Nothing else: neither a name it did not offer nor its file's path.
     for name in ["other", offered.to_str().unwrap()] {
         let to = dir.path().join("refused");
-        let copied = rt.block_on(fetch(&fs, &*transport, &address, name, &hash, &to));
+        let copied = rt.block_on(fetch(&fs, &*transport, &address, name, (&hash, LEN), &to));
         let refused = matches!(copied, Err(CopyError::Refused(_)));
         assert!(refused, "{name}: {copied:?}");
     }
