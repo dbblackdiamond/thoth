@@ -561,6 +561,7 @@ fn queries_are_validated_and_unready_definitions_are_reported() {
         top_k,
         vector: None,
         rescore: None,
+        active: None,
     };
     for (what, query) in [
         ("top_k", q(None, None, 10_001)),
@@ -936,6 +937,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
                     top_k: 1000,
                     vector: None,
                     rescore: None,
+                    active: None,
                 },
             )
             .unwrap();
@@ -1110,6 +1112,7 @@ fn searches_run_concurrently_with_builds_merges_and_gc() {
         top_k: 5,
         vector: None,
         rescore: None,
+        active: None,
     };
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {

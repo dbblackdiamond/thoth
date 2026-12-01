@@ -240,6 +240,7 @@ mod tests {
             fields: fields.to_vec(),
             indexes: indexes.iter().map(index).collect(),
             dropped: Vec::new(),
+            outside_activation: false,
         }
     }
 

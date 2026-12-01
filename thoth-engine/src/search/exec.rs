@@ -396,6 +396,7 @@ impl Searcher {
     /// Checks the query and resolves the definitions it reads in `m`.
     fn check(&self, m: &Manifest, query: &Query, partial: bool) -> Result<Defs, SearchError> {
         let mut defs = Defs::default();
+        let active = query.active.as_deref();
         let bad = |m: String| Err(SearchError::InvalidQuery(m));
         if query.top_k > self.config.max_top_k as usize {
             return bad(format!(
@@ -414,7 +415,7 @@ impl Searcher {
                 if t.fields[..i].iter().any(|g| g.field_id == f.field_id) {
                     return bad(format!("field {} twice", f.field_id));
                 }
-                let d = self.definition(m, f.field_id, true, partial)?;
+                let d = self.definition(m, f.field_id, true, partial, active)?;
                 defs.text.push((f.field_id, d));
             }
         }
@@ -429,7 +430,7 @@ impl Searcher {
         }
         if let Some(f) = &query.filter {
             let mut leaves = 0;
-            self.check_filter(m, f, 1, &mut leaves, partial, &mut defs)?;
+            self.check_filter(m, f, 1, &mut leaves, (partial, active), &mut defs)?;
         }
         if let Some(Rescore::MaxSim {
             definition,
@@ -483,7 +484,7 @@ impl Searcher {
         f: &Filter,
         depth: u32,
         leaves: &mut u32,
-        partial: bool,
+        (partial, active): (bool, Option<&[u64]>),
         defs: &mut Defs,
     ) -> Result<(), SearchError> {
         if depth > self.config.max_filter_depth {
@@ -493,10 +494,10 @@ impl Searcher {
             )));
         }
         match f {
-            Filter::And(fs) | Filter::Or(fs) => fs
-                .iter()
-                .try_for_each(|f| self.check_filter(m, f, depth + 1, leaves, partial, defs)),
-            Filter::Not(f) => self.check_filter(m, f, depth + 1, leaves, partial, defs),
+            Filter::And(fs) | Filter::Or(fs) => fs.iter().try_for_each(|f| {
+                self.check_filter(m, f, depth + 1, leaves, (partial, active), defs)
+            }),
+            Filter::Not(f) => self.check_filter(m, f, depth + 1, leaves, (partial, active), defs),
             Filter::Eq { field_id, .. }
             | Filter::In { field_id, .. }
             | Filter::Range { field_id, .. } => {
@@ -508,7 +509,7 @@ impl Searcher {
                     )));
                 }
                 if defs.filter.iter().all(|(g, _)| g != field_id) {
-                    let d = self.definition(m, *field_id, false, partial)?;
+                    let d = self.definition(m, *field_id, false, partial, active)?;
                     defs.filter.push((*field_id, d));
                 }
                 Ok(())
@@ -575,7 +576,7 @@ impl Searcher {
         f: &Filter,
     ) -> Result<Vec<SegmentMatch>, SearchError> {
         let (mut leaves, mut defs) = (0, Defs::default());
-        self.check_filter(m, f, 1, &mut leaves, false, &mut defs)?;
+        self.check_filter(m, f, 1, &mut leaves, (false, None), &mut defs)?;
         self.segments(m)?
             .iter()
             .map(|s| {
