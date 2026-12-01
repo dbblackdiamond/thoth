@@ -807,11 +807,12 @@ pub fn down(raft: &Raft) -> Option<BTreeSet<NodeId>> {
 }
 
 /// Sends `message` to the Leader `raft` knows of, itself included, through `transport`, and
-/// waits [`ASK_WAIT`] at most for its answer: a vote taken away is one membership change.
+/// waits `wait` at most for its answer.
 async fn to_leader<T: DeserializeOwned>(
     raft: &Raft,
     transport: &dyn Transport,
     message: &Message,
+    wait: Duration,
 ) -> Result<T, String> {
     let to = {
         let metrics = raft.metrics();
@@ -821,21 +822,24 @@ async fn to_leader<T: DeserializeOwned>(
         leader.and_then(|n| n.cluster.clone())
     };
     let to = to.ok_or("no Leader is known")?;
-    let answer = tokio::time::timeout(ASK_WAIT, transport.call(&to, cbor(message))).await;
-    let answer = answer.map_err(|_| format!("no answer from the Leader within {ASK_WAIT:?}"))?;
+    let answer = tokio::time::timeout(wait, transport.call(&to, cbor(message))).await;
+    let answer = answer.map_err(|_| format!("no answer from the Leader within {wait:?}"))?;
     let answer = answer.map_err(|e| e.to_string())?;
     ciborium::from_reader::<Result<T, String>, _>(answer.as_slice()).map_err(|e| e.to_string())?
 }
 
-/// Asks the Leader for an [`Unseat`]; `Retry` when it does not answer.
+/// Asks the Leader for an [`Unseat`], waiting as long as a join (one membership change);
+/// `Retry` when it does not answer.
 pub async fn ask_unseat(raft: &Raft, transport: &dyn Transport, unseat: Unseat) -> Seated {
-    let answer = to_leader(raft, transport, &Message::Unseat(unseat)).await;
+    let answer = to_leader(raft, transport, &Message::Unseat(unseat), ASK_WAIT).await;
     answer.unwrap_or_else(Seated::Retry)
 }
 
-/// The Nodes the Leader counts down, asked of it; `None` when it does not answer.
+/// The Nodes the Leader counts down, asked of it; `None` when it does not answer within a
+/// second, so that the Node listing never waits long on a Leader cut off.
 pub async fn ask_down(raft: &Raft, transport: &dyn Transport) -> Option<BTreeSet<NodeId>> {
-    to_leader(raft, transport, &Message::Down).await.ok()
+    let wait = Duration::from_secs(1);
+    to_leader(raft, transport, &Message::Down, wait).await.ok()
 }
 
 async fn serve(raft: &Raft, transport: &dyn Transport, request: &[u8]) -> Vec<u8> {
