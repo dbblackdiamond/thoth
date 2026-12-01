@@ -515,7 +515,7 @@ impl Coordinator {
         // shortcut: at start a drop left unfinished runs before the Server serves; move it to
         // a background task if a large one delays starts.
         for dropping in coordinator.drops() {
-            coordinator.finish_drop(&dropping);
+            Self::finish_drop(|| Some(&coordinator), &dropping);
         }
         coordinator.reconciled(catalog.version);
         // A Node alone leads its Catalog: it reports what its Replicas hold Active now. In a
@@ -572,9 +572,11 @@ impl Coordinator {
                         if change.is_some() {
                             building = this.reconcile_placed();
                             for dropping in this.drops() {
-                                let this = Arc::clone(&this);
+                                let this = Arc::downgrade(&this);
                                 let task = std::thread::Builder::new().name("thoth-drop".into());
-                                let task = task.spawn(move || this.finish_drop(&dropping));
+                                let finish =
+                                    move || Self::finish_drop(|| this.upgrade(), &dropping);
+                                let task = task.spawn(finish);
                                 task.expect("a thread for the drop task");
                             }
                         }
