@@ -275,7 +275,8 @@ pub struct CodebookVersion {
     pub hash: [u8; 32],
     /// Its file's length.
     pub bytes: u64,
-    /// The Node that trained it, which offers its file to the others.
+    /// The Node that trained it: the first a Node copying its file asks, before the others
+    /// placed on the Collection, each of which offers the file once it holds it.
     pub node: Uuid,
 }
 

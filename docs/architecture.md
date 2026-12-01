@@ -996,7 +996,7 @@ data_dir/
 | `join` | `CatalogStore::join`, removed once the join is done | `CatalogStore::open` at start, which finishes the join |
 | `catalog-*` (before the Raft log) | a Server of before | `CatalogStore::open`, once: it converts them, then removes them |
 | `directories/` | the writer's fjall batches, the visibility worker, fjall flushes | `get`, dedupe, `SearchView` |
-| `codebooks/{id}/` | the Codebook thread: the trainer's file, or a copy of it; removed once no active Collection placed here is `{id}` | the Codebook thread's installs, the trainer's `Offers` |
+| `codebooks/{id}/` | the Codebook thread: the trainer's file, or a copy of it; removed once no active Collection is `{id}` | the Codebook thread's installs, every Node's `Offers` of the versions the Catalog names |
 | `collections/{id}/fields/` | `FieldDictionaryStore` on create and alter | reconcile, `Codec` |
 | `CURRENT`, `MANIFEST-*` | `ManifestStore::publish` | open, every pin |
 | `docs/active.log`, `sealing.log` | writer | recovery, `get`, seal |

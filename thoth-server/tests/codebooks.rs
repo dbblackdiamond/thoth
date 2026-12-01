@@ -330,6 +330,54 @@ fn a_node_down_while_the_codebook_is_trained_installs_its_version_when_it_return
     assert_eq!(*blake3::hash(&copied).as_bytes(), named.hash);
 }
 
+/// thoth-ng-yyyx.54: once the Node that trained a Collection's Codebook is lost for good, a Node
+/// that missed the version copies it from another Node that installed it. The trainer cannot be
+/// removed: it holds the Primary Replica of the lowest Shard, and no Move hands one over yet
+/// (thoth-ng-yyyx.30); so it stops and is cut off from every Node, as a lost Node is.
+#[test]
+fn a_node_that_missed_the_codebook_copies_it_from_another_node_once_the_trainer_is_lost() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let mut nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), 64));
+    let c = create(&nodes, 3);
+    let ids: Vec<_> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
+    let trainer = same(&nodes).trainer(&c).unwrap();
+    // A Node that does not train it, nor started the cluster, is down while it is trained.
+    let down = (1..3).find(|at| ids[*at] != trainer).unwrap();
+    let at_down = (c.shards.iter())
+        .position(|s| s.placement.contains(&ids[down]))
+        .unwrap();
+    stop(nodes.remove(down));
+    let mut rng = Rng::new(13);
+    let documents: Vec<(String, Vec<f32>)> = (0..400)
+        .map(|i| format!("doc-{i}"))
+        .filter(|pk| c.shard_of(pk.as_bytes()) != at_down)
+        .map(|pk| (pk, (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect()))
+        .collect();
+    write(&nodes[0], &documents);
+    let (_, c, named) = named(&nodes);
+    assert_eq!(named.node, trainer);
+    everywhere(&nodes, &c, &named);
+
+    // The trainer is lost for good: stopped, and cut off from every Node, so nothing of it is
+    // served. The Node down returns, while one other Node holds the version.
+    let t = (nodes.iter())
+        .position(|n| n.coordinator.node_id() == trainer)
+        .unwrap();
+    stop(nodes.remove(t));
+    for other in ids.iter().filter(|id| **id != trainer) {
+        network.partition(&trainer.to_string(), &other.to_string());
+    }
+    nodes.push(node(Arc::new(RealFs), dirs[down].path(), &network, 64));
+    everywhere(&nodes, &c, &named);
+    let copied = std::fs::read(file_of(dirs[down].path(), &c, &named)).unwrap();
+    assert_eq!(*blake3::hash(&copied).as_bytes(), named.hash);
+    for node in nodes {
+        stop(node);
+    }
+}
+
 /// The Primary keys of the ten nearest to `query` of `vectors`, probing `nprobe` lists: a
 /// search through the first of `nodes`, its rerank one call to each other Node holding some of
 /// the best candidates; `None` while a Shard has not indexed all it holds.
