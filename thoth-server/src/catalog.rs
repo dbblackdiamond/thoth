@@ -194,6 +194,10 @@ pub enum Change {
         definition: u64,
         codebook: CodebookVersion,
     },
+    /// The destination of Move `move_id` of Shard `shard` of the active Collection `id` holds
+    /// the Shard copied: the Move goes on from its bootstrap to its catch-up, and the
+    /// destination opens its Replica. Refused for a Move not listed, or past its bootstrap.
+    MoveBootstrapped { id: Uuid, shard: u32, move_id: u64 },
 }
 
 /// openraft logs a change by it.
@@ -221,6 +225,9 @@ impl Display for Change {
                 definition,
                 codebook,
             } => write!(f, "Codebook v{} of {id} for {definition}", codebook.version),
+            Change::MoveBootstrapped { id, shard, move_id } => {
+                write!(f, "Move {move_id} of {id} Shard {shard} bootstrapped")
+            }
         }
     }
 }
@@ -343,6 +350,10 @@ pub enum MoveStep {
     /// From its start: the source's log for the Shard is frozen, refusing writes, and it holds
     /// a retention pin on its Manifest for the destination to copy.
     Bootstrap,
+    /// From [`Change::MoveBootstrapped`]: the destination holds the Shard as the source's
+    /// pinned Manifest held it, and opens its Replica, catching up. The source's log stays
+    /// frozen and pinned.
+    CatchUp,
 }
 
 impl ShardRange {
@@ -355,11 +366,12 @@ impl ShardRange {
         self.in_sync = BTreeSet::from([node]);
     }
 
-    /// Whether `node` holds an open Replica of it: placed there, and not its Move's destination,
-    /// which holds none until it has copied the Shard.
+    /// Whether `node` holds an open Replica of it: placed there, and not the destination of its
+    /// Move at its bootstrap, which holds none until the Catalog records the Shard copied.
     pub fn hosted_on(&self, node: Uuid) -> bool {
-        let destination = self.moving.as_ref().map(|m| m.destination);
-        self.placement.contains(&node) && destination != Some(node)
+        let copying = (self.moving.as_ref())
+            .is_some_and(|m| m.destination == node && m.step == MoveStep::Bootstrap);
+        self.placement.contains(&node) && !copying
     }
 }
 
@@ -644,6 +656,19 @@ impl Catalog {
                 // The Nodes install it: a change of the Collection.
                 let c = self.find(id, CollectionState::Active)?;
                 c.codebooks.insert(definition, codebook);
+                c.version = version;
+            }
+            Change::MoveBootstrapped { id, shard, move_id } => {
+                let c = self.find(id, CollectionState::Active)?;
+                let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
+                    .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+                let m = (s.moving.as_mut()).filter(|m| m.id == move_id);
+                let m =
+                    m.ok_or_else(|| format!("Shard {shard} of {id} lists no Move {move_id}"))?;
+                if m.step != MoveStep::Bootstrap {
+                    return Err(format!("Move {move_id} is past its bootstrap"));
+                }
+                m.step = MoveStep::CatchUp;
                 c.version = version;
             }
         }
@@ -2150,7 +2175,8 @@ mod tests {
     }
 
     #[test]
-    fn a_move_is_started_by_one_change_that_assigns_its_id_or_refuses_it_changing_nothing() {
+    fn a_move_is_started_and_its_bootstrap_recorded_by_one_change_each_or_refused_changing_nothing()
+    {
         let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
         let node = NodeRecord {
             addr: NodeAddr::default(),
@@ -2216,6 +2242,40 @@ mod tests {
         assert_eq!(catalog.collections, moving.collections);
         // Another Shard moves meanwhile.
         assert!(catalog.apply(start(a, 2, ids[0])).is_ok());
+
+        // The destination's copy is recorded once, for the Move listed: it then holds an open
+        // Replica, still catching up.
+        let bootstrapped = |move_id| Change::MoveBootstrapped {
+            id: a,
+            shard: 1,
+            move_id,
+        };
+        let unchanged = catalog.clone();
+        for (change, why) in [
+            (bootstrapped(version + 1), "no Move"),
+            (
+                Change::MoveBootstrapped {
+                    id: a,
+                    shard: 3,
+                    move_id: version,
+                },
+                "no Move",
+            ),
+        ] {
+            let refused = catalog.apply(change).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(catalog, unchanged);
+        }
+        let recorded = catalog.apply(bootstrapped(version)).unwrap();
+        let c = &catalog.collections[1];
+        let s = &c.shards[0];
+        assert_eq!(c.version, recorded, "its Nodes reconcile it");
+        let step = s.moving.as_ref().map(|m| (m.id, m.step));
+        assert_eq!(step, Some((version, MoveStep::CatchUp)));
+        assert_eq!(s.in_sync, BTreeSet::from([ids[0]]));
+        assert!(s.hosted_on(ids[0]) && s.hosted_on(ids[1]) && !s.hosted_on(ids[2]));
+        let refused = catalog.apply(bootstrapped(version)).unwrap_err();
+        assert!(refused.contains("past its bootstrap"), "{refused}");
     }
 
     #[test]

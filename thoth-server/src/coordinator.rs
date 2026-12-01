@@ -33,6 +33,7 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 mod alter;
+mod bootstrap;
 mod codebooks;
 mod delete_jobs;
 mod dropping;
@@ -40,6 +41,7 @@ mod moves;
 mod route;
 mod search;
 pub use alter::CollectionAlter;
+use bootstrap::bootstrap;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
 use route::To;
 pub(crate) use route::{holds_in_sync, holds_primary};
@@ -293,6 +295,11 @@ pub struct Coordinator {
     drops: Mutex<BTreeSet<Uuid>>,
     /// Wakes the Codebook thread, once it runs ([`Coordinator::follow`]).
     codebooks: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    /// The Moves to this Node whose bootstrap runs here, by id, with their Collection's id
+    /// ([`Coordinator::bootstraps`]).
+    bootstraps: Mutex<BTreeMap<u64, Uuid>>,
+    /// Held across a Move's export on its source: one at a time.
+    exports: Mutex<()>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -519,6 +526,8 @@ impl Coordinator {
             changes: Mutex::default(),
             drops: Mutex::default(),
             codebooks: Mutex::default(),
+            bootstraps: Mutex::default(),
+            exports: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             stats,
@@ -549,10 +558,19 @@ impl Coordinator {
         catalog.nodes.len() < 2 || s.hosted_on(self.catalog.id())
     }
 
+    /// The directory of Shard `shard` of Collection `id` on this Node.
+    fn shard_root(&self, id: Uuid, shard: u32) -> std::path::PathBuf {
+        let collections = self.server.data_dir.join("collections");
+        collections
+            .join(id.to_string())
+            .join(format!("shard-{shard}"))
+    }
+
     /// Reconciles what the Catalog places on this Node after each change it applies, on a
     /// thread of its own, until the Coordinator is dropped or stops
     /// ([`Coordinator::reconcile_placed`]), and starts the drop task of each `dropping`
-    /// Collection placed here, each on a thread of its own ([`Coordinator::drops`]); and while a
+    /// Collection placed here, and the bootstrap of each Move to this Node, each on a thread of
+    /// its own ([`Coordinator::drops`], [`Coordinator::bootstraps`]); and while a
     /// definition its Replicas are building is not active for its Collection, every
     /// [`REPORT_EVERY`] too, to report it once built. It starts the Codebook thread too, which
     /// it wakes after each change applied (`coordinator::codebooks`). A Server whose Node is
@@ -599,6 +617,12 @@ impl Coordinator {
                                     move || Self::finish_drop(|| this.upgrade(), &dropping);
                                 let task = task.spawn(finish);
                                 task.expect("a thread for the drop task");
+                            }
+                            for (c, at, m) in this.bootstraps() {
+                                let this = Arc::downgrade(&this);
+                                let task = std::thread::Builder::new().name("thoth-move".into());
+                                let task = task.spawn(move || bootstrap(this, c, at, m));
+                                task.expect("a thread for a Move's bootstrap");
                             }
                         }
                         change.is_some()
@@ -1001,15 +1025,21 @@ impl Coordinator {
         self.hold_moves(c);
     }
 
-    /// Opens and hosts the Shards the Catalog places here, or realigns those hosted.
+    /// Realigns the Shards hosted here, then opens and hosts beside them each one the Catalog
+    /// places here that is not hosted yet: a Move's destination's once the Catalog records its
+    /// copy.
     fn open_placed(&self, c: &Collection) {
         let hosted = lock(&self.hosts).get(&c.id).cloned();
         if let Some(host) = hosted {
-            return self.realign(c, &host);
+            self.realign(c, &host);
         }
+        let hosted = lock(&self.hosts).get(&c.id).cloned();
         let catalog = self.catalog.snapshot();
+        let open = |s: &ShardRange| {
+            (hosted.iter().flat_map(|h| &h.shards)).any(|h| h.identity.shard_id == s.shard_id)
+        };
         let placed: Vec<_> = (c.shards.iter().enumerate())
-            .filter(|(_, s)| self.here(&catalog, s))
+            .filter(|(_, s)| self.here(&catalog, s) && !open(s))
             .collect();
         if placed.is_empty() {
             return;
@@ -1024,15 +1054,20 @@ impl Coordinator {
             tracing::info!(collection = %c.name, collection_id = %c.id, "the Collection's Replicas here wait for the Node holding its field dictionary to record it");
             return;
         }
-        let fields = FieldDictionaryStore::open(
-            Arc::clone(&self.fs),
-            &dir.join("fields"),
-            c.tenant_id,
-            c.id.as_u128(),
-        )
-        .map_err(|e| format!("field dictionary: {e}"))
-        .and_then(|fields| (self.local_dictionary(c, &fields)).map(|ids| (fields, ids)));
-        let mut shards = Vec::new();
+        let fields = match &hosted {
+            Some(host) => Ok(Arc::clone(&host.fields)),
+            None => FieldDictionaryStore::open(
+                Arc::clone(&self.fs),
+                &dir.join("fields"),
+                c.tenant_id,
+                c.id.as_u128(),
+            )
+            .map(Arc::new)
+            .map_err(|e| format!("field dictionary: {e}")),
+        };
+        let fields =
+            fields.and_then(|fields| (self.local_dictionary(c, &fields)).map(|ids| (fields, ids)));
+        let mut shards = hosted.map(|h| h.shards.clone()).unwrap_or_default();
         for (at, range) in placed {
             let identity = c.identity(at);
             let opened = match &fields {
@@ -1041,7 +1076,7 @@ impl Coordinator {
                     &self.engine,
                     &self.engine_config,
                     Arc::clone(&self.fs),
-                    &dir.join(format!("shard-{}", range.shard_id)),
+                    &self.shard_root(c.id, range.shard_id),
                     identity,
                     (ids, c.definitions(ids), &c.active),
                 ),
@@ -1063,7 +1098,7 @@ impl Coordinator {
         if let Ok((fields, ids)) = fields {
             let codec = Arc::new(Codec::new(&c.fields, &ids));
             let host = CollectionHost {
-                fields: Arc::new(fields),
+                fields,
                 codec,
                 shards,
             };

@@ -11,6 +11,7 @@
 //! it there.
 use crate::catalog::{Catalog, CatalogStore, CollectionState, ShardRange};
 use crate::coordinator::{holds_in_sync, holds_primary, ApiError};
+use crate::file_copy::Offered;
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops::{self, append_error, Clauses, ShardJob};
 use crate::transport::{Handler, Transport};
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{AppendError, Appended, Engine, Revision, ShardIdentity};
-use thoth_engine::manifest::DeleteJobStatus;
+use thoth_engine::manifest::{DeleteJobStatus, Manifest};
 use thoth_engine::schema::IndexState;
 use thoth_engine::search::{ClauseLists, Filter};
 use thoth_engine::vector::{Held, RowCodes, Sample};
@@ -121,6 +122,25 @@ pub enum ShardRequest {
         shard: ShardIdentity,
         field_id: u16,
     },
+    /// The source's copy of the Shard for the destination of Move `move_id`, its files offered
+    /// (clustering design section 8, step 2). Answered by the Coordinator of the source, which
+    /// refuses it, naming its Catalog version, unless that Catalog lists the Move from there at
+    /// its bootstrap.
+    ExportShard {
+        shard: ShardIdentity,
+        move_id: u64,
+    },
+}
+
+/// A Move's copy of a Shard as its source offers it ([`ShardRequest::ExportShard`]): the
+/// pinned Manifest `M`, the committed Seq `L`, and every file to copy, `M`'s at the place `M`
+/// names them, then the `ops`, `pk` and `vis` keyspaces through one snapshot and the Canonical
+/// log's frames past `M`'s last Pack through `L`, under `import/` (`coordinator/bootstrap.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShardExported {
+    pub manifest: Manifest,
+    pub through: u64,
+    pub files: Vec<Offered>,
 }
 
 /// The answer to a [`ShardRequest`]. An op of several Shards answers each one's outcome, in
@@ -167,6 +187,9 @@ pub enum ShardResponse {
         entries: u64,
         weight: u64,
         floor: u64,
+    },
+    ExportShard {
+        export: Box<ShardExported>,
     },
 }
 
@@ -712,6 +735,10 @@ impl ShardService {
                     floor: held.floor,
                 }
             }
+            // Its files are offered on the Node's network, which the Coordinator holds.
+            Q::ExportShard { .. } => {
+                return Err(ApiError::Internal("an export is the Coordinator's".into()))
+            }
         })
     }
 }
@@ -784,6 +811,20 @@ impl ShardClient {
             pk,
         };
         self.call(&request).await?.revision()
+    }
+
+    pub async fn export(
+        &self,
+        shard: ShardIdentity,
+        move_id: u64,
+    ) -> Result<ShardExported, ApiError> {
+        match self
+            .call(&ShardRequest::ExportShard { shard, move_id })
+            .await?
+        {
+            ShardResponse::ExportShard { export } => Ok(*export),
+            _ => Err(unexpected()),
+        }
     }
 
     pub async fn search(
