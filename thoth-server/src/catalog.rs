@@ -757,15 +757,16 @@ impl CatalogStore {
                 let purged = wait.metrics(|m| m.purged.is_some(), "purge").await;
                 purged.map_err(raft_error)?;
             }
-            // A changed address is recorded by the Leader, which a cluster of one always is.
+            // A changed address is recorded by the Leader, which a cluster of one always is. Not
+            // recorded (a promotion under way), it stays as it was, which fails no start.
             let m = raft.metrics().borrow_watched().clone();
             let (id, addr) = (self.local.id.as_u128(), &self.local.addr);
             let recorded = m.committed_membership_config.get_node(&id);
             if m.current_leader == Some(id) && recorded.is_some_and(|r| r != addr) {
                 let nodes = ChangeMembers::SetNodes(BTreeMap::from([(id, addr.clone())]));
-                raft.change_membership(nodes, false)
-                    .await
-                    .map_err(raft_error)?;
+                if let Err(e) = raft.change_membership(nodes, false).await {
+                    tracing::warn!(error = %e, "the changed cluster address is not recorded");
+                }
             }
             Ok(())
         })
