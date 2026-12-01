@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -40,6 +40,7 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/cluster/join", post(join))
         .route("/cluster/nodes/{id}/unseat", post(unseat))
         .route("/cluster/recover", post(recover))
+        .route("/cluster/voter-count", put(voter_count))
         .with_state(started)
 }
 
@@ -244,6 +245,35 @@ async fn recover(
             answer["price"] = json!(PRICE);
             Json(answer).into_response()
         }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The body of `PUT /cluster/voter-count`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoterCountIn {
+    voter_count: usize,
+}
+
+/// `PUT /cluster/voter-count`, with a management key: the cluster's voter count becomes 1, 3 or
+/// 5, and the Leader seats the voters it allows. Answers the Nodes once this Node's Catalog
+/// shows them seated.
+async fn voter_count(
+    State(started): State<Started>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let set = async {
+        management(coordinator, &headers)?;
+        let VoterCountIn { voter_count } = crate::http::parse(body)?;
+        coordinator.set_voter_count(voter_count).await
+    };
+    match set.await {
+        Ok(()) => listed(coordinator).await,
         Err(e) => e.into_response(),
     }
 }

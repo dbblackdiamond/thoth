@@ -70,6 +70,9 @@ pub struct Catalog {
 /// The voter count of a cluster no operator set one for.
 pub const VOTER_COUNT: usize = 3;
 
+/// The voter counts an operator may set.
+pub const VOTER_COUNTS: [usize; 3] = [1, 3, 5];
+
 fn voter_count() -> usize {
     VOTER_COUNT
 }
@@ -139,6 +142,9 @@ pub enum Change {
     /// them: its Node's local copy, `names[id]` being field `id`'s name. Refused for a
     /// Collection that has one.
     FieldDictionary { id: Uuid, names: Vec<String> },
+    /// The cluster's voter count, one of [`VOTER_COUNTS`]; the Leader then seats the voters it
+    /// allows ([`Catalog::voters`]). The count it is already makes no version.
+    VoterCount(usize),
 }
 
 /// openraft logs a change by it.
@@ -150,6 +156,7 @@ impl Display for Change {
             Change::Drop(id) => write!(f, "drop {id}"),
             Change::Remove(id) => write!(f, "remove {id}"),
             Change::FieldDictionary { id, .. } => write!(f, "field dictionary of {id}"),
+            Change::VoterCount(count) => write!(f, "voter count {count}"),
         }
     }
 }
@@ -384,6 +391,11 @@ impl Catalog {
                 self.find(id, CollectionState::Dropping)?;
                 self.collections.retain(|c| c.id != id);
             }
+            Change::VoterCount(count) if !VOTER_COUNTS.contains(&count) => {
+                return Err(format!("the voter count is 1, 3 or 5, not {count}"));
+            }
+            Change::VoterCount(count) if count == self.voter_count => return Ok(self.version),
+            Change::VoterCount(count) => self.voter_count = count,
         }
         self.version = version;
         Ok(version)
@@ -433,18 +445,30 @@ impl Catalog {
             .ok_or_else(|| format!("no Collection {id} in the state {state:?}"))
     }
 
-    /// The Nodes to make voters, the first joined first: the cluster keeps the largest odd number
-    /// of voters its voter count and its Nodes allow (clustering design section 13).
-    pub fn voters_due(&self) -> Vec<Uuid> {
-        let seats = self.voter_count.min(self.nodes.len()).saturating_sub(1) | 1;
-        let voters = self.nodes.values().filter(|n| n.voter).count();
-        let mut waiting: Vec<(u64, Uuid)> = (self.nodes.iter())
-            .filter(|(_, n)| !n.voter)
-            .map(|(id, n)| (n.joined, *id))
-            .collect();
-        waiting.sort_unstable();
-        let due = waiting.into_iter().take(seats.saturating_sub(voters));
-        due.map(|(_, id)| id).collect()
+    /// How many Nodes vote: the largest odd number the voter count and the Nodes allow
+    /// (clustering design section 13).
+    pub fn seats(&self) -> usize {
+        self.voter_count.min(self.nodes.len()).saturating_sub(1) | 1
+    }
+
+    /// The Nodes that vote once the Leader `leader` has seated them: the voters, joined by the
+    /// first joined non-voters while short of [`Catalog::seats`]; past it, the voters that joined
+    /// most recently lose their seat, `leader` keeping its own.
+    pub fn voters(&self, leader: Uuid) -> BTreeSet<Uuid> {
+        let joined = |voter: bool| {
+            let nodes = self.nodes.iter().filter(move |(_, n)| n.voter == voter);
+            let mut nodes: Vec<(bool, u64, Uuid)> = nodes
+                .map(|(id, n)| (*id != leader, n.joined, *id))
+                .collect();
+            nodes.sort_unstable();
+            nodes.into_iter().map(|(_, _, id)| id)
+        };
+        let (seats, voters) = (
+            self.seats(),
+            self.nodes.values().filter(|n| n.voter).count(),
+        );
+        let waiting = joined(false).take(seats.saturating_sub(voters));
+        joined(true).take(seats).chain(waiting).collect()
     }
 }
 
@@ -1015,6 +1039,20 @@ impl CatalogStore {
         }
         Ok(())
     }
+
+    /// Sets the voter count (clustering design section 13): one Catalog change, after which the
+    /// Leader seats the voters it allows ([`Catalog::voters`]), the Leader after it if it stops
+    /// in between. Returns once this Node's Catalog shows them seated, or after the wait. The
+    /// count it is already changes nothing, so the call can be repeated. Blocking.
+    pub fn set_voter_count(&self, count: usize) -> Result<(), CatalogError> {
+        self.commit(Change::VoterCount(count))?;
+        let start = std::time::Instant::now();
+        let seated = |c: &Catalog| c.nodes.values().filter(|n| n.voter).count() == c.seats();
+        while !seated(&self.snapshot()) && start.elapsed() < WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for CatalogStore {
@@ -1486,24 +1524,48 @@ mod tests {
             voter,
             joined,
         };
-        // Joined in the order 0, 1, 2, 3, 4, which is not the order of their ids.
+        // Joined in the order 0, 1, 2, 3, 4, which is not the order of their ids; the first leads.
         let ids = [5, 1, 4, 2, 3].map(Uuid::from_u128);
+        let set = |ids: &[Uuid]| ids.iter().copied().collect::<BTreeSet<Uuid>>();
         let mut catalog = Catalog::default();
         for (n, seats) in [1, 1, 3, 3, 3].into_iter().enumerate() {
             catalog.nodes.insert(ids[n], node(n as u64, n == 0));
-            let due = catalog.voters_due();
-            assert_eq!(due, ids[1..seats], "{} Nodes", n + 1);
+            assert_eq!(
+                catalog.voters(ids[0]),
+                set(&ids[..seats]),
+                "{} Nodes",
+                n + 1
+            );
         }
+        // Raised, the first joined non-voters are seated.
         catalog.voter_count = 5;
-        assert_eq!(catalog.voters_due(), ids[1..5]);
-        catalog.voter_count = 1;
-        assert!(catalog.voters_due().is_empty());
-        // Voters already seated count, whoever they are.
-        catalog.voter_count = 3;
-        for id in &ids[3..5] {
+        assert_eq!(catalog.voters(ids[0]), set(&ids));
+        // Lowered, the voters that joined most recently lose their seat, the Leader keeping its.
+        for id in &ids {
             catalog.nodes.get_mut(id).unwrap().voter = true;
         }
-        assert!(catalog.voters_due().is_empty());
+        catalog.voter_count = 3;
+        assert_eq!(catalog.voters(ids[0]), set(&ids[..3]));
+        assert_eq!(catalog.voters(ids[4]), set(&[ids[0], ids[1], ids[4]]));
+        catalog.voter_count = 1;
+        assert_eq!(catalog.voters(ids[3]), set(&[ids[3]]));
+        // Voters already seated stay, whoever they are.
+        catalog.voter_count = 3;
+        for (id, voter) in ids.iter().zip([false, false, true, true, true]) {
+            catalog.nodes.get_mut(id).unwrap().voter = voter;
+        }
+        assert_eq!(catalog.voters(ids[2]), set(&ids[2..]));
+    }
+
+    #[test]
+    fn a_voter_count_is_one_three_or_five_and_the_count_it_is_makes_no_version() {
+        let mut catalog = Catalog::default();
+        for count in [0, 2, 4, 6] {
+            assert!(catalog.apply(Change::VoterCount(count)).is_err(), "{count}");
+        }
+        assert_eq!(catalog.apply(Change::VoterCount(VOTER_COUNT)), Ok(0));
+        assert_eq!(catalog.apply(Change::VoterCount(5)), Ok(1));
+        assert_eq!((catalog.version, catalog.voter_count), (1, 5));
     }
 
     #[test]
