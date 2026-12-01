@@ -162,7 +162,7 @@ The host is written in `thoth-server` from the bench's `ShardRig`; the bench kee
 Two listeners, each with its own bind address:
 
 - **The API port** serves every call of section 6 except metrics. It requires a key (section 14) and sits behind the reverse proxy that terminates TLS.
-- **The admin port** serves `GET /metrics`, `GET /stats`, a liveness probe and a readiness probe. It is for the cluster's own network: Prometheus and the kubelet reach it, clients do not. In v1 everything on it is read-only and it takes no key. Cluster operations will be added to this port later, and they will need authentication of their own before they are.
+- **The admin port** serves `GET /metrics`, `GET /stats`, a liveness probe and a readiness probe. It is for the cluster's own network: Prometheus and the kubelet reach it, clients do not. In v1 everything on it is read-only and it takes no key. Since clustering stage 1a it also lists the cluster's Nodes, without a key, and serves the cluster operations, which need a management key: the join first (section 6.10).
 
 Lifecycle, written for Kubernetes but not dependent on it:
 
@@ -188,6 +188,7 @@ Settings under `server:`:
 | `tenant: {name, id}` | `default`, 1 | The one Tenant v1 serves. The name follows the rule of a Collection name. |
 | `management_key_file` | required | The management keys, one per line (section 14). |
 | `document_key_file` | required | The document-and-search keys, one per line. The file may be empty. |
+| `cluster_key_file` | none | The cluster key, the same file on every Node of a cluster. Without it the Node neither joins a cluster nor lets another join its own (section 6.10). A file set and unreadable, or holding no key, stops the start. |
 | `max_collections_per_tenant` | 1 | Section 6.8. |
 | `max_shards_per_collection` | 32 | At least 1. Sections 6.8 and 12.1. |
 | `max_document_bytes` | 16 MiB | The largest body of a single-document request. |
@@ -561,13 +562,34 @@ For a person or a script with `jq`, read-only and without a key like the rest of
 - `ingest_docs_per_second`: `current` over the last 10 s, `avg_5m` and `avg_15m` over the last 300 s and 900 s. Each is the documents in its window over the window's length, or over the uptime while the Server has been up less than the window, so a fresh Server does not report a falsely low rate. The documents are kept per second since start in a ring of 901 buckets, one per second of the longest window and one more, updated on each count and summed on each read; the second the window starts in counts for the share of it inside the window. No background task.
 - `searches_served` counts the searches answered 200 since start (each page of a paged search is one), counted as the Coordinator returns the results. A search refused (429 at `max_searches_in_flight`, 400) or failed is not counted. `searches_per_second` has the same three windows, kept in a ring of its own. Resets at a restart.
 
+### 6.10 The cluster's Nodes, and joining a cluster
+
+Clustering stage 1a (`docs/clustering-design.md` section 13, `thoth-ng-yyyx.9`). Both on the admin port; both answer 503 `{ "starting": true }` until the Coordinator is open.
+
+```text
+GET /cluster/nodes       (admin port, no key)
+200 { "version": 3,
+      "nodes": [ { "id": "0192f0c1-...", "api": "10.0.0.1:8080", "cluster": "0192f0c1-...",
+                   "state": "active", "voter": true }, ... ] }
+```
+
+The Nodes as this Node's Catalog records them, by id, with the Catalog version that holds them. `api` is the Node's API address, `cluster` the address the other Nodes reach it at: until the cluster listener (`thoth-ng-yyyx.14`), its id, its name on the in-memory network. `state` is `active`. `voter` tells whether its agreement counts when the Catalog changes. Read on any Node, the answer is the same once that Node holds the Catalog's latest version.
+
+```text
+POST /cluster/join       (admin port, management key)
+{ "address": "<the cluster address of any Node of the cluster>" }
+200 the Node listing, as above, once this Node holds the cluster's Catalog
+```
+
+Made on the Node that joins. The Node named passes the request to the Leader, which adds this Node as a non-voter; this Node drops its own Catalog and takes the cluster's, and holds no Replica of its Collections. A Node already a member of that cluster is answered 200 at once, so the call can be repeated. The Node is refused, 409 `join_refused`, if it holds a Collection, belongs to another cluster, or the two Nodes do not hold the same cluster key (`server.cluster_key_file`, none on either side included); nothing changes then. When the Node named is not reached, or its cluster has no Leader, the answer is 503 `cluster_unavailable`: before this Node dropped its Catalog nothing has changed; after, the join stays under way, and the next call, or the next start, finishes it. A key is checked as on the API port: 401 without a valid one, 403 with a document-and-search key.
+
 ## 7. Catalog
 
 The catalog is the record of which Collections exist. It is the only mutable metadata the layer owns, and the piece a clustering layer will later replicate, so it is built as a sequence of immutable versions from the start.
 
 **Content.** Per Collection: its Tenant, name, `collection_id` (a UUIDv7, never reused), its state (`active` or `dropping`), its Shards with the hash range each owns (section 9.1), its declared fields with their definitions, the names of the fields dropped from it (section 6.8), its field dictionary (each name ever declared to its field id, assigned by the change that declares it; `docs/clustering-design.md` section 7.1), and the catalog version that last changed it. Names are unique per Tenant.
 
-**Storage.** Since clustering stage 1a (`docs/clustering-design.md` section 5.2, `thoth-ng-yyyx.7`) every change is one entry of the catalog's Raft log, in a cluster of one Node whose only voter is the Server. A change is checked when applied, against the catalog it applies to, and the catalog version is the count of changes applied: from an empty catalog at version 0, the versions are those the catalog files gave before. The data directory holds the Node's id (`node-id`, a UUIDv7 made at its first start), the Raft log (`raft-log`) and its snapshot (`raft-snapshot`), each written whole behind its CRC-32C the way the field dictionary writes its versions: to a temporary file, synced, renamed into place, directory synced, all through the engine's `Fs` seam so the crash-injection filesystem can test it.
+**Storage.** Since clustering stage 1a (`docs/clustering-design.md` section 5.2, `thoth-ng-yyyx.7`) every change is one entry of the catalog's Raft log, in a cluster of one Node whose only voter is the Server. A change is checked when applied, against the catalog it applies to, and the catalog version is the count of changes applied: from an empty catalog at version 0, the versions are those the catalog files gave before. A Node joining or leaving the cluster is a change too (section 6.10). The data directory holds the Node's id (`node-id`, a UUIDv7 made at its first start), the Raft log (`raft-log`) and its snapshot (`raft-snapshot`), and while a join is under way its mark (`join`), each written whole behind its CRC-32C the way the field dictionary writes its versions: to a temporary file, synced, renamed into place, directory synced, all through the engine's `Fs` seam so the crash-injection filesystem can test it.
 
 A data directory written before then holds `catalog-{version:06}` files, each a complete version: the catalog as JSON behind a line that holds its CRC-32C. It is converted at its first start, once and one way: the newest readable version, or the one before it if the newest does not read, becomes the snapshot the Raft log starts from, then the files are removed. If versions exist and none reads, the Server refuses to start: starting empty over existing Collections would hide them. A cut before the snapshot is durable converts again at the next start; after it, the directory is converted.
 
@@ -695,6 +717,8 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | Request memory budget, search cap or pending-job cap not obtained | 429 + `Retry-After` | `overloaded` |
 | `SearchError::IndexNotReady` (a definition some Shard is still building) | 503 + `Retry-After` | `index_not_ready` |
 | A Shard that is not open, `AppendError::Failed`, `LogError::WriterStopped`, `SearchError::Closed` | 503 | `shard_unavailable` |
+| Admin port, a join refused: the Node holds a Collection or belongs to another cluster, or the cluster keys differ (section 6.10) | 409 | `join_refused` |
+| Admin port, a join the cluster did not answer: the Node named not reached, or no Leader | 503 | `cluster_unavailable` |
 | The request deadline passed: a Batch handed to the writer with no outcome yet, or any other call still running | 504 | `deadline` |
 | Corruption, filesystem errors, a catalog write that failed. The cause is logged, not sent | 500 | `internal` |
 
@@ -805,7 +829,7 @@ This is the first trust boundary the project has.
 - Two classes of key. A **management key** is required to create, alter or drop a Collection and is accepted on every other call. A **document-and-search key** is accepted on every call except those three, where it is answered 403. The three are told by method and path: `POST .../collections`, and `PATCH` and `DELETE` on `.../collections/{collection}`.
 - The line between the two is what a key changes. A document-and-search key changes and removes documents; a management key changes the Collection itself. So a document-and-search key may start a Delete job, the one that deletes every document included (section 6.6). Gating that call would protect nothing: the same key can match every document with an ordinary filter, and can destroy every document's content by overwriting it. Protecting against a leaked key is a job for scoped or read-only keys later, not for gating calls.
 - Keys live in two files named in the configuration, `server.management_key_file` and `server.document_key_file`, one key per line. Both settings are required; the document file may be empty. Blank lines are skipped and the space around a key is dropped. A key in both files is a management key. Several keys per file are accepted, so a key can be rotated: add the new one, move the clients, remove the old one. The files are read at start, so each step takes a restart, and a file that cannot be read stops the start.
-- The admin port takes no key in v1 and serves only metrics, stats and probes (section 4.1). Metrics name Tenants, Collections and Shards by id in their labels, so the port must not be reachable from outside the cluster's network.
+- The admin port takes no key in v1 and serves only metrics, stats and probes (section 4.1). Since clustering stage 1a it lists the Nodes without a key too, and its cluster operations, the join first, need a management key (section 6.10). Metrics name Tenants, Collections and Shards by id in their labels, so the port must not be reachable from outside the cluster's network.
 - TLS is terminated by a reverse proxy; the Server speaks plain HTTP behind it. The key therefore travels in clear between the proxy and the Server, which must share a trusted network.
 - **One Tenant in v1, but no code path knows that.** Every path names its Tenant (section 5), and a key resolves to the Tenants it may act for. In v1 every configured key may act for the one configured Tenant. The catalog is keyed by `(tenant, name)`, and Shard identities carry the Tenant id as they already do. Per-Tenant keys then narrow what each key may act for, and no path changes. A key that acts for several Tenants, such as an operator's or that of an application serving many Tenants, needs nothing new either.
 
