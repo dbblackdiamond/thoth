@@ -234,7 +234,7 @@ The Node that currently leads the cluster: Catalog changes pass through it, and 
 _Avoid_: Controller, master, coordinator (that is a request's)
 
 **Voter**:
-A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say. A cluster has a voter count, and the Leader is always a Voter. A voter that is down (the Leader has had no answer from it for 3 seconds) keeps its seat until an operator call takes its vote; the seat then goes to a Node that is up and not far behind (lacking no more than 100 changes of the Leader's log).
+A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say. A cluster has a voter count, 1, 3 or 5 as an operator sets it (3 by default): Nodes are seated in the order they join, as many as the largest odd number the count and the Nodes allow, and a count lowered takes the seats of the voters that joined most recently. The Leader is always a Voter, and keeps its seat when the count is lowered. A voter that is down (the Leader has had no answer from it for 3 seconds) keeps its seat until an operator call takes its vote; the seat then goes to a Node that is up and not far behind (lacking no more than 100 changes of the Leader's log).
 _Avoid_: Learner, observer
 
 **Cluster listener**:

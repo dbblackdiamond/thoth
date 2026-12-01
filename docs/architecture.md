@@ -197,8 +197,10 @@ changed it.
   mark. A start that finds the mark finishes the join. A converted directory's snapshot is
   never left beneath an unpurged log, so a Node that joins is sent the snapshot, not only the
   log after it.
-- **Voters** (`raft.rs`): on the Leader, `seat_voters` promotes Nodes in join order
-  (`Catalog::voters_due`). Liveness is the Leader's openraft progress (`raft::seen`): a Node is
+- **Voters** (`raft.rs`): on the Leader, `seat_voters` seats the voters the applied Catalog
+  says (`Catalog::voters`): Nodes promoted in join order up to the voter count, and past it,
+  after `CatalogStore::set_voter_count` commits a lower one, the voters that joined most
+  recently demoted, the Leader keeping its seat. Liveness is the Leader's openraft progress (`raft::seen`): a Node is
   down after `DOWN_AFTER` (3 s) without acknowledging a heartbeat or append, far behind past
   `FAR_BEHIND` (100) missing entries. `CatalogStore::unseat` sends a `raft::Unseat` to the
   Leader, which picks the successor (`raft::successor`, pure) and replaces the voters in one
