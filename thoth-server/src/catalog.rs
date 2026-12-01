@@ -19,6 +19,7 @@ mod recover;
 
 pub use recover::Recovery;
 
+use crate::file_copy::{self, Offers};
 use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};
 use crate::transport::{self, Faults, InMemoryNetwork};
 use openraft::async_runtime::WatchReceiver;
@@ -705,6 +706,8 @@ pub struct Cluster {
     /// The BLAKE3 hash of the cluster key, which `network` holds too and refuses a call
     /// without. Without one, the Node neither joins nor is joined.
     pub key: Option<blake3::Hash>,
+    /// The files this Node serves to the others on `network`, beside its Raft messages.
+    pub offers: Arc<Offers>,
 }
 
 impl Default for Cluster {
@@ -713,6 +716,7 @@ impl Default for Cluster {
         Self {
             network: InMemoryNetwork::new(0, Faults::default()).keyed(None),
             key: None,
+            offers: Arc::default(),
         }
     }
 }
@@ -765,6 +769,8 @@ impl Local {
         let runtime = self.runtime.as_ref().expect("taken only on drop");
         runtime.spawn(Runtime::scope(seed, seat));
         let handler = raft::handler(raft.clone(), transport);
+        let offers = Arc::clone(&self.cluster.offers);
+        let handler = file_copy::handler(Arc::clone(&self.fs), offers, handler);
         self.cluster.network.serve(&name, handler);
         Ok(Group { raft, applied })
     }

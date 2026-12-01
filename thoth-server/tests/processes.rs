@@ -1,20 +1,26 @@
 //! Several Server processes on one machine, through the real transport (clustering design
 //! section 14): each is the `thoth-server` binary over a data directory of its own, its three
 //! listeners on loopback ports the system picks, read back from its log. Each is stopped with
-//! SIGTERM, and killed when a test fails first. The processes of a test start together.
+//! SIGTERM, and killed when a test fails first. The processes of a test start together. A file
+//! is copied from a process that is this test binary serving only a cluster listener
+//! ([`offering_process`]): no Server offers a file of its own yet.
 mod common;
 
 use common::{runtime, MANAGEMENT_KEY};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use thoth_engine::fs::{Fs, RealFs};
 use thoth_server::catalog::NodeAddr;
+use thoth_server::file_copy::{self, fetch, CopyError, Offers};
 use thoth_server::raft::{Join, JoinAnswer};
 use thoth_server::transport::http2::Http2;
-use thoth_server::transport::{CallError, Network};
+use thoth_server::transport::{CallError, Handler, Network};
 
 const CLUSTER_KEY: &str = "cluster-key-for-processes";
 /// How long a step may take, on a loaded machine, before the test fails.
@@ -278,4 +284,106 @@ fn a_server_restarted_on_another_port_is_listed_at_its_new_address() {
     let changed = u64::from(a.cluster != before);
     assert_eq!(listing["version"], version + changed, "{listing}");
     a.stop();
+}
+
+#[test]
+fn a_server_serves_no_file_it_did_not_offer() {
+    let [a] = start([CLUSTER_KEY]);
+    let (rt, fs): (_, Arc<dyn Fs>) = (runtime(), Arc::new(RealFs));
+    let transport = Http2::new(CLUSTER_KEY).unwrap().transport("");
+    let config = a.dir.as_ref().unwrap().path().join("config.yaml");
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("f");
+    // Answered by its file service, which refuses them all: not by its Raft group.
+    for name in ["codebook", "../config.yaml", config.to_str().unwrap()] {
+        let copied = rt.block_on(fetch(&fs, &*transport, &a.cluster, name, &[0; 32], &to));
+        let offered = matches!(&copied, Err(CopyError::Refused(e)) if e.contains("is offered"));
+        assert!(offered, "{name}: {copied:?}");
+    }
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    a.stop();
+}
+
+/// Where [`offering_process`] finds the file it offers.
+const OFFERED: &str = "THOTH_TEST_OFFERED_FILE";
+
+/// Not a test of its own: the process another test starts, a cluster listener holding
+/// [`CLUSTER_KEY`] that offers the file at `$THOTH_TEST_OFFERED_FILE` as `offered` and serves
+/// nothing else, until killed. It prints its address.
+#[test]
+#[ignore = "the copy of 300 MiB runs it as a process of its own"]
+fn offering_process() {
+    let Some(path) = std::env::var_os(OFFERED) else {
+        return;
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let network = Http2::new(CLUSTER_KEY).unwrap();
+        let offers = Arc::new(Offers::default());
+        offers.offer("offered", Path::new(&path));
+        let nothing_else: Handler = Arc::new(|_| Box::pin(async { Vec::new() }));
+        let files = file_copy::handler(Arc::new(RealFs), offers, nothing_else);
+        network.serve("", files);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        println!("offering at {}", listener.local_addr().unwrap());
+        axum::serve(listener, network.router()).await.unwrap();
+    });
+}
+
+/// A process killed when dropped.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn hash_of(path: &Path) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update_reader(std::fs::File::open(path).unwrap())
+        .unwrap();
+    *hasher.finalize().as_bytes()
+}
+
+#[test]
+fn a_file_of_300_mib_is_copied_from_another_process_over_its_cluster_listener() {
+    const LEN: u64 = 300 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let (offered, copied) = (dir.path().join("offered"), dir.path().join("copied"));
+    // Sparse, so made at once, each MiB starting with its offset: a chunk out of place, or
+    // lost, changes the hash.
+    let file = std::fs::File::create(&offered).unwrap();
+    file.set_len(LEN).unwrap();
+    for at in (0..LEN).step_by(1 << 20) {
+        file.write_all_at(&at.to_le_bytes(), at).unwrap();
+    }
+    let hash = hash_of(&offered);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["offering_process", "--exact", "--ignored", "--nocapture"])
+        .env(OFFERED, &offered)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let _offering = Killed(child);
+    let address = (lines.by_ref().map_while(Result::ok))
+        .find_map(|l| l.strip_prefix("offering at ").map(str::to_owned))
+        .expect("the offering process prints its address");
+    let (rt, fs): (_, Arc<dyn Fs>) = (runtime(), Arc::new(RealFs));
+    let transport = Http2::new(CLUSTER_KEY).unwrap().transport("");
+    let start = Instant::now();
+    let copy = fetch(&fs, &*transport, &address, "offered", &hash, &copied);
+    let copy = rt.block_on(async { tokio::time::timeout(WAIT, copy).await });
+    copy.expect("copied within the wait").unwrap();
+    eprintln!("{LEN} bytes copied in {:?}", start.elapsed());
+    assert_eq!(hash_of(&copied), hash);
+    // Nothing else: neither a name it did not offer nor its file's path.
+    for name in ["other", offered.to_str().unwrap()] {
+        let to = dir.path().join("refused");
+        let copied = rt.block_on(fetch(&fs, &*transport, &address, name, &hash, &to));
+        let refused = matches!(copied, Err(CopyError::Refused(_)));
+        assert!(refused, "{name}: {copied:?}");
+    }
 }

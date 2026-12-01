@@ -387,8 +387,12 @@ impl Coordinator {
         network: Arc<InMemoryNetwork>,
     ) -> Result<Self, StartError> {
         let key = read_cluster_key(&config.server)?.map(|key| blake3::hash(key.as_bytes()));
-        let network = network.keyed(key);
-        Self::open_in(fs, config, Cluster { network, key }, None)
+        let cluster = Cluster {
+            network: network.keyed(key),
+            key,
+            offers: Arc::default(),
+        };
+        Self::open_in(fs, config, cluster, None)
     }
 
     /// [`Coordinator::open`], the Node on `cluster`, reached at the cluster address `address`,
