@@ -183,8 +183,8 @@ Node holding none of the Collection's Shards encodes with a codec of the Catalog
 (`Coordinator::codec`). The receiving Node's `ShardService` refuses a call for a Shard whose
 Primary Replica it does not hold at that Primary term with `ApiError::Misrouted(version)`; the
 caller waits until its Catalog holds that version and sends once more (`Coordinator::rerouted`),
-a second refusal answering 503. Searches and Delete jobs still need every Shard on this Node
-(`Coordinator::hosted`).
+a second refusal answering 503. A Delete job's ops go the same way (`Coordinator::on_primary`).
+Searches still need every Shard on this Node (`Coordinator::hosted`).
 
 ### 2.5 The catalog
 
@@ -857,11 +857,13 @@ SearchResults {hits, score_kind, incomplete, freshness per Shard, pagination_tok
 ### 4.4 A Delete job
 
 `POST .../delete-jobs` (or `DELETE .../documents` for all): the Coordinator derives the job id
-from the Op id (`job_id_of`), checks the pending-job cap, and on each Shard in turn calls
-`shard_ops::submit_delete_job`, which appends a `DeleteByFilter` engine Batch. Each Shard's
-visibility worker resolves the job at its own Snapshot cut and publishes it in one generation.
-`GET .../delete-jobs/{id}` combines the Shards' states (`combine`): aborted if any aborted,
-completed when all completed. Completion is per Shard, not atomic across Shards.
+from the Op id (`job_id_of`), checks the pending-job cap against every Shard's pending jobs, and
+on each Shard in turn sends `SubmitDeleteJob` to its Primary Replica (`Coordinator::on_primary`:
+this Node's shard service or another Node's), whose `shard_ops::submit_delete_job` appends a
+`DeleteByFilter` engine Batch. Each Shard's visibility worker resolves the job at its own
+Snapshot cut and publishes it in one generation. `GET .../delete-jobs/{id}` combines the Shards'
+states, each read from its Primary Replica (`combine`): aborted if any aborted, completed when
+all completed. Completion is per Shard, not atomic across Shards.
 
 ### 4.5 Background jobs
 

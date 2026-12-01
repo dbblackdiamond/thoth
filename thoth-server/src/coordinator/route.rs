@@ -1,9 +1,9 @@
-//! Routing a shard op to the Node that serves it (clustering design section 6.1): a write or a
-//! get goes to the Node holding its Shard's Primary Replica as this Node's Catalog places it, a
-//! function call when that is this Node and a message through the transport otherwise, and it
-//! carries the Shard's Primary term as that Catalog gives it. A Node that does not hold the
-//! Replica at that Primary term refuses, naming its Catalog version; the call is routed again
-//! once this Node's Catalog holds that version, and sent once more.
+//! Routing a shard op to the Node that serves it (clustering design section 6.1): a write, a
+//! get or a Delete job's op goes to the Node holding its Shard's Primary Replica as this Node's
+//! Catalog places it, a function call when that is this Node and a message through the
+//! transport otherwise, and it carries the Shard's Primary term as that Catalog gives it. A Node
+//! that does not hold the Replica at that Primary term refuses, naming its Catalog version; the
+//! call is routed again once this Node's Catalog holds that version, and sent once more.
 use super::*;
 use crate::catalog::ShardRange;
 use crate::shard_service::{self, ShardRequest, ShardResponse};
@@ -93,6 +93,27 @@ impl Coordinator {
         };
         let request = ShardRequest::append(identity, primary_term, op_id, mutations, wait)?;
         self.rerouted(client, request).await?.appended()
+    }
+
+    /// The answer to the op `request` makes for Shard `at` of `c` under the Primary term
+    /// `catalog` gives, from the Node `catalog` places its Primary Replica on: this Node's shard
+    /// service, or another Node's, sent once more on a stale route ([`Coordinator::rerouted`]).
+    /// A Delete job's ops go this way (clustering design section 6.4).
+    pub(crate) async fn on_primary(
+        &self,
+        catalog: &Catalog,
+        c: &Collection,
+        at: usize,
+        request: impl FnOnce(ShardIdentity, u64) -> ShardRequest,
+    ) -> Result<ShardResponse, ApiError> {
+        let (to, primary_term) = self.primary(catalog, c, at)?;
+        let request = request(c.identity(at), primary_term);
+        let answer = match (to, self.remote()) {
+            (To::Node(client), _) => return self.rerouted(client, request).await,
+            (To::Here(_), Some(remote)) => remote.call(&request).await,
+            (To::Here(_), None) => self.service.serve(request).await,
+        };
+        answer.map_err(|e| self.failed(c, at, e))
     }
 
     /// `request`, an op its Shard's Primary Replica serves, sent to `client`, the Node this

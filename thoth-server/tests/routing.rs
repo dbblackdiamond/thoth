@@ -1,8 +1,8 @@
-//! Writes and gets across Nodes (clustering design sections 6.1 and 6.4): Nodes in one process,
-//! on one in-memory network, each over its own data directory. A write, a batch or a get sent to
-//! any Node goes, Shard by Shard, to the Node holding the Shard's Primary Replica, under the
-//! Primary term its Catalog gives; a Node that does not hold the Replica at that Primary term
-//! refuses, and a Node not reached answers 503 for its Shards.
+//! Writes, gets and Delete jobs across Nodes (clustering design sections 6.1 and 6.4): Nodes in
+//! one process, on one in-memory network, each over its own data directory. A write, a batch, a
+//! get or a Delete job's op sent to any Node goes, Shard by Shard, to the Node holding the
+//! Shard's Primary Replica, under the Primary term its Catalog gives; a Node that does not hold
+//! the Replica at that Primary term refuses, and a Node not reached answers 503 for its Shards.
 mod common;
 
 use axum::http::StatusCode;
@@ -15,10 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, RealFs};
 use thoth_engine::log::ShardIdentity;
+use thoth_engine::manifest::DeleteJobState;
 use thoth_engine::vector::kmeans::Rng;
 use thoth_server::catalog::Catalog;
+use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator};
-use thoth_server::shard_service::ShardClient;
+use thoth_server::shard_service::{ShardClient, ShardRequest};
 use thoth_server::transport::{Faults, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -33,8 +35,20 @@ struct Node {
 /// A Node over `dir` on `network`, its files through `fs`, with `deadline` as its request
 /// deadline.
 fn node(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>, deadline: Duration) -> Node {
+    tuned(fs, dir, network, deadline, |_| {})
+}
+
+/// [`node`], its configuration changed by `tune`.
+fn tuned(
+    fs: Arc<dyn Fs>,
+    dir: &Path,
+    network: &Arc<InMemoryNetwork>,
+    deadline: Duration,
+    tune: fn(&mut Config),
+) -> Node {
     let mut config = config(dir);
     config.server.request_deadline = deadline;
+    tune(&mut config);
     config.server.cluster_key_file = dir.join("cluster.key");
     std::fs::write(&config.server.cluster_key_file, CLUSTER_KEY).unwrap();
     let coordinator = Coordinator::open_on(fs, &config, Arc::clone(network)).unwrap();
@@ -51,7 +65,17 @@ fn cluster(
     dirs: &[tempfile::TempDir],
     deadline: Duration,
 ) -> Vec<Node> {
-    let up = |d: &tempfile::TempDir| node(Arc::new(RealFs), d.path(), network, deadline);
+    tuned_cluster(network, dirs, deadline, |_| {})
+}
+
+/// [`cluster`], each Node's configuration changed by `tune`.
+fn tuned_cluster(
+    network: &Arc<InMemoryNetwork>,
+    dirs: &[tempfile::TempDir],
+    deadline: Duration,
+    tune: fn(&mut Config),
+) -> Vec<Node> {
+    let up = |d: &tempfile::TempDir| tuned(Arc::new(RealFs), d.path(), network, deadline, tune);
     let nodes: Vec<Node> = dirs.iter().map(up).collect();
     let address = nodes[0].coordinator.node_id().to_string();
     for node in &nodes[1..] {
@@ -335,6 +359,191 @@ fn a_node_that_lacks_a_shard_refuses_naming_its_catalog_version_and_a_second_ref
         }
         let (status, got) = call(&nodes[0].api, "GET", &path, "").await;
         assert_eq!(status, StatusCode::OK, "{got}");
+    });
+}
+
+const DELETE_JOBS: &str = "/v1/tenants/default/collections/articles/delete-jobs";
+
+/// Submits a Delete job of `filter` through `node` under `op_id`, and returns its id.
+async fn submit(node: &Node, op_id: &str, filter: &Value) -> String {
+    let body = json!({ "filter": filter }).to_string();
+    let headers = [("Op-Id", op_id)];
+    let (status, job) = call_with(&node.api, "POST", DELETE_JOBS, &headers, &body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    assert_eq!(job["state"], "pending", "{job}");
+    job["job_id"].as_str().unwrap().to_owned()
+}
+
+/// What every Node answers to a get of `path`, once they all answer alike and `done` holds of it.
+async fn alike(nodes: &[Node], path: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let start = Instant::now();
+    loop {
+        let mut read = Vec::new();
+        for node in nodes {
+            let (status, body) = call(&node.api, "GET", path, "").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            read.push(body);
+        }
+        if done(&read[0]) && read.iter().all(|r| *r == read[0]) {
+            return read.swap_remove(0);
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{read:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Resolves a job from the payloads at once rather than waiting for the Segments.
+fn at_once(config: &mut Config) {
+    config.engine.visibility.index_wait = Duration::ZERO;
+}
+
+#[test]
+fn a_delete_job_through_any_node_runs_on_every_shard_under_one_job_id_and_reads_alike_on_every_node(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), at_once);
+    created(&nodes[0], &articles(3).to_string());
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "articles").unwrap();
+    // Before 2015: doc-0 to doc-14, spread over the Shards, one on each Node.
+    let early = json!({ "range": { "field": "year", "lt": 2015 } });
+    runtime().block_on(async {
+        let body = batch(0..30).to_string();
+        let (status, written) = call(&nodes[0].api, "POST", &documents(), &body).await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        let job = submit(&nodes[1], "early", &early).await;
+        assert_eq!(job, blake3::hash(b"early").to_hex()[..16]);
+        // The same Op id through another Node names the same job.
+        assert_eq!(submit(&nodes[2], "early", &early).await, job);
+        let path = format!("{DELETE_JOBS}/{job}");
+        let state = alike(&nodes, &path, |s| s["state"] == "completed").await;
+        assert_eq!(state["resolved"], 15, "{state}");
+        // Each Shard ran it, on its own Node, under that one id; their counts make the
+        // Collection's.
+        let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+        let transport = network.keyed(key).transport("test");
+        let mut resolved = 0;
+        for (at, s) in c.shards.iter().enumerate() {
+            let request = ShardRequest::DeleteJobState {
+                shard: c.identity(at),
+                primary_term: s.primary_term,
+                job_id: u64::from_str_radix(&job, 16).unwrap(),
+            };
+            let holder = s.primary_replica.unwrap().to_string();
+            let answer = ShardClient::new(Arc::clone(&transport), &holder);
+            let answer = answer.call(&request).await.unwrap().delete_job_state();
+            let status = answer.unwrap().expect("the Shard knows the job");
+            assert_eq!(status.state, DeleteJobState::Completed);
+            resolved += status.resolved.unwrap();
+        }
+        assert_eq!(resolved, 15);
+        // Every Node lists it alike.
+        let listed = |l: &Value| !l["jobs"].as_array().unwrap().is_empty();
+        let list = alike(&nodes, DELETE_JOBS, listed).await;
+        let jobs = list["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "{list}");
+        assert_eq!(
+            (&jobs[0]["job_id"], &jobs[0]["resolved"]),
+            (&json!(job), &json!(15))
+        );
+        // Its matches are gone through every Node, the others kept.
+        for i in 0..30 {
+            for node in &nodes {
+                let (status, _) = call(&node.api, "GET", &document(&format!("doc-{i}")), "").await;
+                assert_eq!(status == StatusCode::OK, i >= 15, "doc-{i}");
+            }
+        }
+    });
+}
+
+/// A job waiting for the Segments stays pending in the Shards' manifests. A Node holding none of
+/// the Shards counts it, as every Node does: past the cap a new job is refused through any Node,
+/// and a retry of the pending one is not.
+#[test]
+fn the_pending_delete_job_cap_counts_the_jobs_pending_on_every_node() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let tune = |config: &mut Config| {
+        config.engine.visibility.index_wait = Duration::from_secs(3600);
+        config.server.max_pending_delete_jobs = 1;
+    };
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), tune);
+    created(&nodes[0], &articles(2).to_string());
+    let catalog = same(&nodes);
+    // Two Shards on three Nodes: one Node holds neither.
+    let c = catalog.collection(1, "articles").unwrap();
+    let holds =
+        |n: &Node| (c.shards.iter()).any(|s| s.primary_replica == Some(n.coordinator.node_id()));
+    let empty = nodes.iter().position(|n| !holds(n)).unwrap();
+    let fr = json!({ "eq": { "field": "lang", "value": "fr" } });
+    runtime().block_on(async {
+        let body = batch(0..10).to_string();
+        let (status, written) = call(&nodes[0].api, "POST", &documents(), &body).await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        let job = submit(&nodes[empty], "fr", &fr).await;
+        // Once a Shard's worker holds it pending, every Node lists it alike, its filter named
+        // from the field dictionary: the Catalog's on the Node holding no Shard.
+        let listed = |l: &Value| !l["jobs"].as_array().unwrap().is_empty();
+        let list = alike(&nodes, DELETE_JOBS, listed).await;
+        let pending = json!({ "job_id": job, "state": "pending", "resolved": 0, "filter": fr });
+        assert_eq!(list, json!({ "jobs": [pending] }));
+        let body = json!({ "filter": fr }).to_string();
+        for node in &nodes {
+            let headers = [("Op-Id", "other")];
+            let (status, refused) =
+                call_with(&node.api, "POST", DELETE_JOBS, &headers, &body).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+            assert_eq!(refused["error"]["code"], "overloaded");
+        }
+        assert_eq!(submit(&nodes[(empty + 1) % 3], "fr", &fr).await, job);
+    });
+}
+
+/// As the single Server refuses a Delete job while one of its Shards is unavailable, a Node that
+/// does not reach another refuses the submit, 503, before any Shard holds the job; its state and
+/// the list need every Shard too. Sent again once the Node is reached, it runs on every Shard.
+#[test]
+fn a_delete_job_submitted_while_a_node_is_unreachable_is_refused_and_runs_when_sent_again() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), at_once);
+    created(&nodes[0], &articles(3).to_string());
+    same(&nodes);
+    let ids: Vec<String> = (nodes.iter())
+        .map(|n| n.coordinator.node_id().to_string())
+        .collect();
+    let job = blake3::hash(b"all").to_hex()[..16].to_owned();
+    let path = format!("{DELETE_JOBS}/{job}");
+    runtime().block_on(async {
+        let body = batch(0..30).to_string();
+        let (status, written) = call(&nodes[0].api, "POST", &documents(), &body).await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        network.partition(&ids[0], &ids[1]);
+        let body = json!({ "filter": { "all": true } }).to_string();
+        let headers = [("Op-Id", "all")];
+        let submit = || call_with(&nodes[0].api, "POST", DELETE_JOBS, &headers, &body);
+        let (status, refused) = submit().await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+        assert_eq!(refused["error"]["code"], "shard_unavailable", "{refused}");
+        for read in [&path, DELETE_JOBS] {
+            let (status, answer) = call(&nodes[0].api, "GET", read, "").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        }
+        // No Shard took it: a Node reaching every Shard knows no such job.
+        let (status, unknown) = call(&nodes[2].api, "GET", &path, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+        network.heal();
+        let (status, submitted) = submit().await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
+        assert_eq!(submitted["job_id"], job);
+        let state = alike(&nodes, &path, |s| s["state"] == "completed").await;
+        assert_eq!(state["resolved"], 30, "{state}");
+        for i in 0..30 {
+            let (status, _) =
+                call(&nodes[i % 3].api, "GET", &document(&format!("doc-{i}")), "").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "doc-{i}");
+        }
     });
 }
 

@@ -74,19 +74,27 @@ pub enum ShardRequest {
     },
     SubmitDeleteJob {
         shard: ShardIdentity,
+        #[serde(default)]
+        primary_term: u64,
         job_id: u64,
         filter: Filter,
         wait: Duration,
     },
     DeleteJobState {
         shard: ShardIdentity,
+        #[serde(default)]
+        primary_term: u64,
         job_id: u64,
     },
     DeleteJobs {
         shard: ShardIdentity,
+        #[serde(default)]
+        primary_term: u64,
     },
     PendingDeleteJobs {
         shard: ShardIdentity,
+        #[serde(default)]
+        primary_term: u64,
     },
     IndexStates {
         shard: ShardIdentity,
@@ -174,6 +182,24 @@ impl ShardRequest {
                 shard,
                 primary_term,
                 ..
+            }
+            | Self::SubmitDeleteJob {
+                shard,
+                primary_term,
+                ..
+            }
+            | Self::DeleteJobState {
+                shard,
+                primary_term,
+                ..
+            }
+            | Self::DeleteJobs {
+                shard,
+                primary_term,
+            }
+            | Self::PendingDeleteJobs {
+                shard,
+                primary_term,
             } => Some((*shard, primary_term)),
             _ => None,
         }
@@ -191,6 +217,34 @@ impl ShardResponse {
     pub fn revision(self) -> Result<Option<Revision>, ApiError> {
         match self {
             Self::Get { revision } => revision.map(RevisionFrame::revision).transpose(),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub fn submitted(self) -> Result<(), ApiError> {
+        match self {
+            Self::SubmitDeleteJob {} => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub fn delete_job_state(self) -> Result<Option<DeleteJobStatus>, ApiError> {
+        match self {
+            Self::DeleteJobState { status } => Ok(status),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub fn delete_jobs(self) -> Result<Vec<ShardJob>, ApiError> {
+        match self {
+            Self::DeleteJobs { jobs } => Ok(jobs),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub fn pending_delete_jobs(self) -> Result<Vec<u64>, ApiError> {
+        match self {
+            Self::PendingDeleteJobs { job_ids } => Ok(job_ids),
             _ => Err(unexpected()),
         }
     }
@@ -494,27 +548,38 @@ impl ShardService {
             }
             Q::SubmitDeleteJob {
                 shard,
+                primary_term,
                 job_id,
                 filter,
                 wait,
             } => {
-                let shard = self.shard(shard)?;
+                let shard = self.primary(shard, primary_term)?;
                 let config = &self.config;
                 shard_ops::submit_delete_job(&shard, config, job_id, &filter, wait).await?;
                 A::SubmitDeleteJob {}
             }
-            Q::DeleteJobState { shard, job_id } => {
-                let shard = self.shard(shard)?;
+            Q::DeleteJobState {
+                shard,
+                primary_term,
+                job_id,
+            } => {
+                let shard = self.primary(shard, primary_term)?;
                 let read = blocking(move || shard_ops::delete_job_state(&shard, job_id));
                 A::DeleteJobState {
                     status: read.await??,
                 }
             }
-            Q::DeleteJobs { shard } => A::DeleteJobs {
-                jobs: shard_ops::delete_jobs(&*self.shard(shard)?),
+            Q::DeleteJobs {
+                shard,
+                primary_term,
+            } => A::DeleteJobs {
+                jobs: shard_ops::delete_jobs(&*self.primary(shard, primary_term)?),
             },
-            Q::PendingDeleteJobs { shard } => A::PendingDeleteJobs {
-                job_ids: shard_ops::pending_delete_jobs(&*self.shard(shard)?),
+            Q::PendingDeleteJobs {
+                shard,
+                primary_term,
+            } => A::PendingDeleteJobs {
+                job_ids: shard_ops::pending_delete_jobs(&*self.primary(shard, primary_term)?),
             },
             Q::IndexStates { shard } => A::IndexStates {
                 states: shard_ops::index_states(&*self.shard(shard)?),
@@ -674,56 +739,6 @@ impl ShardClient {
         };
         let part = |read: Vec<_>| read.into_iter().map(revision).collect();
         Ok(revisions.into_iter().map(|r| r.and_then(part)).collect())
-    }
-
-    pub async fn submit_delete_job(
-        &self,
-        shard: ShardIdentity,
-        job_id: u64,
-        filter: Filter,
-        wait: Duration,
-    ) -> Result<(), ApiError> {
-        let request = ShardRequest::SubmitDeleteJob {
-            shard,
-            job_id,
-            filter,
-            wait,
-        };
-        match self.call(&request).await? {
-            ShardResponse::SubmitDeleteJob {} => Ok(()),
-            _ => Err(unexpected()),
-        }
-    }
-
-    pub async fn delete_job_state(
-        &self,
-        shard: ShardIdentity,
-        job_id: u64,
-    ) -> Result<Option<DeleteJobStatus>, ApiError> {
-        match self
-            .call(&ShardRequest::DeleteJobState { shard, job_id })
-            .await?
-        {
-            ShardResponse::DeleteJobState { status } => Ok(status),
-            _ => Err(unexpected()),
-        }
-    }
-
-    pub async fn delete_jobs(&self, shard: ShardIdentity) -> Result<Vec<ShardJob>, ApiError> {
-        match self.call(&ShardRequest::DeleteJobs { shard }).await? {
-            ShardResponse::DeleteJobs { jobs } => Ok(jobs),
-            _ => Err(unexpected()),
-        }
-    }
-
-    pub async fn pending_delete_jobs(&self, shard: ShardIdentity) -> Result<Vec<u64>, ApiError> {
-        match self
-            .call(&ShardRequest::PendingDeleteJobs { shard })
-            .await?
-        {
-            ShardResponse::PendingDeleteJobs { job_ids } => Ok(job_ids),
-            _ => Err(unexpected()),
-        }
     }
 
     pub async fn index_states(
@@ -902,16 +917,24 @@ mod tests {
             ShardRequest::Fetch { keys },
             ShardRequest::SubmitDeleteJob {
                 shard: shard(),
+                primary_term: 3,
                 job_id: 77,
                 filter: clauses().filter.unwrap(),
                 wait,
             },
             ShardRequest::DeleteJobState {
                 shard: shard(),
+                primary_term: 3,
                 job_id: 77,
             },
-            ShardRequest::DeleteJobs { shard: shard() },
-            ShardRequest::PendingDeleteJobs { shard: shard() },
+            ShardRequest::DeleteJobs {
+                shard: shard(),
+                primary_term: 3,
+            },
+            ShardRequest::PendingDeleteJobs {
+                shard: shard(),
+                primary_term: 3,
+            },
             ShardRequest::IndexStates { shard: shard() },
             ShardRequest::SampleVectors {
                 shard: shard(),
