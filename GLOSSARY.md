@@ -146,7 +146,7 @@ A subset of one term's postings in a Segment's text index, cut by BM25 tf part, 
 _Avoid_: Tier alone (a Segment's merge tier is another thing), layer
 
 **Codebook**:
-The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and the PQ centroids its codes use (older Codebooks hold SQ8 parameters instead, read until a retrain replaces them), and the drift baselines of the vectors held out of its training. The Shards of a Collection in one Engine share one version, trained across them and installed in each manifest by the Codebook trainer (ADR 0015). A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
+The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and the PQ centroids its codes use (older Codebooks hold SQ8 parameters instead, read until a retrain replaces them), and the drift baselines of the vectors held out of its training. The Shards of a Collection in one Engine share one version, trained across them and installed in each manifest by the Codebook trainer (ADR 0015); on a Server, the Catalog names the version every Replica on every Node installs, trained by the Collection's Trainer. A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
 _Avoid_: Centroids (that is one part), model
 
 **PQ code**:
@@ -280,6 +280,10 @@ _Avoid_: Learner, lagging, out of sync
 **Move**:
 Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves. The Catalog lists it on its Shard, under the id the change that starts it assigns and with its step, so a restarted Node takes it up where it stands; its source's retention pin is held under that id for as long as the Catalog lists it.
 _Avoid_: Relocation, migration, rebalance (that is a policy that triggers Moves)
+
+**Trainer**:
+The Node that trains a Collection's Codebooks: the one holding the Primary Replica of its lowest-numbered Shard, as the Catalog places it, so it is named, not elected. It samples every Shard it reaches, trains a version, offers its file, and names the version and the file's hash in the Catalog; every Node then installs that version on the Replicas it holds.
+_Avoid_: Codebook trainer (that is the Engine's thread), Leader (that is the Catalog's), master
 
 **Offered file**:
 A file a Node lets the other Nodes copy, under a name, until it withdraws it. A Node copies one by its name, never by a path, and keeps it only if it hashes to the hash it was given: a Codebook's file, a Move's Packs and derived files.

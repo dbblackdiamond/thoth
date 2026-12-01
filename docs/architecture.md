@@ -153,8 +153,8 @@ every configured hash. The cluster listener does the same with the cluster key
 
 ### 2.4 The Coordinator
 
-`thoth-server/src/coordinator.rs` and `coordinator/` (`alter.rs`, `delete_jobs.rs`,
-`dropping.rs`, `route.rs`, `search.rs`). The part of a request's handling that is not local to one Shard:
+`thoth-server/src/coordinator.rs` and `coordinator/` (`alter.rs`, `codebooks.rs`,
+`delete_jobs.rs`, `dropping.rs`, `route.rs`, `search.rs`). The part of a request's handling that is not local to one Shard:
 look up the Collection, encode, route, fan out, merge. Each call is a plain async function over
 plain structs; it never touches a `Shard` directly, only through `shard_ops.rs`.
 
@@ -168,6 +168,7 @@ What `Coordinator` owns:
 | `service: Arc<ShardService>` | the shard ops of the hosted Shards, as other Nodes call them |
 | `not_open: Mutex<Vec<NotOpen>>` | Shards that are not open, and why (readiness) |
 | `changes: Mutex<()>` | held across a catalog change and its reconcile, and across each reconcile: changes are serial |
+| `codebooks` | wakes the Codebook thread after each change the Node applies |
 | `keys` | key hashes and classes |
 | `stop: watch::Sender<Option<Stop>>` | why the Server stops, once it does |
 | `searches: Semaphore` | the searches-in-flight cap |
@@ -190,6 +191,20 @@ views, and each other Node gets one `Search`, `SearchRandom` or `Fetch` message 
 its Shards and their Primary terms, refused by a Node not holding an in-sync Replica at that term
 (clustering design section 6.2). A vector clause or a rescore still needs every Shard on this
 Node.
+
+Codebooks (`coordinator/codebooks.rs`, clustering design section 7.3): a Node's thread
+`thoth-trainer-codebooks`, started with the reconcile thread (`Coordinator::follow`), looks at
+start, after each change the Node applies and every `vector.trainer_interval`. For each vector
+definition of a Collection with a Replica here it installs the version the Catalog names
+(`Collection::codebooks`) on each Replica below it, from its copy in `data_dir/codebooks/`, or
+copied from the Node that trained it (`file_copy::fetch`); and on the Node that trains the
+Collection's Codebooks (`Catalog::trainer`: the one holding the Primary Replica of Shard 1), it
+asks each Shard what it holds (`ShardRequest::VectorHeld`), samples each (`SampleVectors`),
+trains (`VectorIndex::train_version`), writes and offers the file and commits
+`Change::Codebook`. A Collection whose Shards are all on the Node keeps the Engine's retraining
+(`VectorIndex::maintain`) once its Replicas hold the version named; the Engine's own
+`thoth-trainer` thread does not run on a Server, whose vector handles it opens with
+`vector.trainer_interval` 0 (`host.rs`).
 
 ### 2.5 The catalog
 
@@ -310,8 +325,9 @@ changed it.
   `catalog::Cluster`) and another copies (`fetch`), for Codebook files and a Move's files
   (clustering design section 8.2). The copier asks for 4 MiB chunks one call at a time, over
   either transport, writes them through `Fs` to a `.tmp` and renames it into place only once the
-  whole file hashes to the BLAKE3 hash it was given; a call with no answer is sent again from the
-  same offset. The Node serves the files it offered and nothing else, beside its Raft group
+  whole file hashes to the BLAKE3 hash it was given; a Node that answers another length than the
+  one given is refused at its first chunk; a call with no answer is sent again from the same
+  offset. The Node serves the files it offered and nothing else, beside its Raft group
   (`file_copy::handler`, wrapped around `raft::handler` in `CatalogStore`). INVARIANTS MV3.
 - **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016): its log and snapshots
   written whole through `Fs`, its messages and joins as CBOR through the `Transport`, to each
@@ -883,7 +899,8 @@ all completed. Completion is per Shard, not atomic across Shards.
 | Derived build, merge, refresh | `thoth-derived` (+ helpers) | poll every `projection.poll_interval` for sealed ranges, tiers due, stale or missing definitions | Projections, Rowsets, `indexes/` | Segments, Projection chunks, checkpoints |
 | Canonical compaction | `thoth-compaction-{n}` | every `compaction.interval`: dead fraction, small Packs, Projection chunks | new Packs, Projection chunks | Pack and chunk swap |
 | Visibility | `thoth-visibility-{n}` | committed log past `visibility_seq`; pending Delete jobs; every `visibility.interval` when idle | `visibility/run-*.tsr`; job Batches in the log | Visibility generation, `visibility_seq` |
-| Codebook trainer | `thoth-trainer` | every `vector.trainer_interval` | `indexes/cb-*.cbk` | Codebook in each Shard's manifest |
+| Codebook trainer | `thoth-trainer` | every `vector.trainer_interval`; not on a Server's Shards | `indexes/cb-*.cbk` | Codebook in each Shard's manifest |
+| Codebooks across Nodes | `thoth-trainer-codebooks` | the Node's start, each change it applies, every `vector.trainer_interval` | `codebooks/{id}/`, `indexes/cb-*.cbk` | the trainer's `Change::Codebook`; the version in each Replica's manifest |
 | Resident list load | `resident-lists` | a probe of a Segment whose lists fit the free room | none (memory) | none |
 | Manifest GC | writer `thoth-log-{n}` | on open and every `manifest.gc_interval` | deletes files | none |
 | Op id sweep | writer `thoth-log-{n}` | every `log.op_id_sweep_interval` | Operation directory | none |
@@ -902,7 +919,8 @@ all completed. Completion is per Shard, not atomic across Shards.
 | tokio workers | one per core (tokio's default) | the runtime in `main.rs` | the machine |
 | tokio blocking threads | on demand | `spawn_blocking`: search, fetch, get, create, alter, drop, start | tokio's default cap |
 | `thoth-rerank-{i}` | `cpu.rerank_readers` | Engine (`Readers`) | 70% of cores by default |
-| `thoth-trainer` | 1, once a vector definition opens | Engine (`Trainer`) | |
+| `thoth-trainer` | 1, once a vector definition opens, none on a Server | Engine (`Trainer`) | |
+| `thoth-trainer-codebooks` | 1 | Coordinator (`coordinator/codebooks.rs`) | |
 | `thoth-trim` | 1, Linux glibc only | process | |
 | fjall workers | `log.op_directory_worker_threads` | Engine's Database | |
 | `resident-lists` | at most 1 at a time | Engine (`Caches.resident_loading`) | |
@@ -946,6 +964,8 @@ data_dir/
   join                                  a join under way (CatalogStore::join), until it is done
   directories/                          the Engine's fjall Database (Engine::open):
                                           ops.*, pk.*, vis.* keyspaces per Shard, dropped
+  codebooks/{collection_id}/
+    {definition}-{version}.cbk          a Codebook's file, trained here or copied (codebooks.rs)
   collections/{collection_id}/
     fields/fields-000003.dict           field dictionary versions (FieldDictionaryStore)
     shard-{n}/
@@ -974,6 +994,7 @@ data_dir/
 | `join` | `CatalogStore::join`, removed once the join is done | `CatalogStore::open` at start, which finishes the join |
 | `catalog-*` (before the Raft log) | a Server of before | `CatalogStore::open`, once: it converts them, then removes them |
 | `directories/` | the writer's fjall batches, the visibility worker, fjall flushes | `get`, dedupe, `SearchView` |
+| `codebooks/{id}/` | the Codebook thread: the trainer's file, or a copy of it; removed once no active Collection placed here is `{id}` | the Codebook thread's installs, the trainer's `Offers` |
 | `collections/{id}/fields/` | `FieldDictionaryStore` on create and alter | reconcile, `Codec` |
 | `CURRENT`, `MANIFEST-*` | `ManifestStore::publish` | open, every pin |
 | `docs/active.log`, `sealing.log` | writer | recovery, `get`, seal |
@@ -1026,7 +1047,8 @@ Differences between the design documents and `main`; the code is what runs.
   may hold one step's worth.
 - **Replication and clustering.** Quorum commit, leader terms and fencing, follower
   reconciliation, relocation and Shard splits are not implemented. Commit is a local
-  `sync_data`. The trainer's cross-node agreement waits for a catalog (`trainer.rs`).
+  `sync_data`. The Catalog names one Codebook version per vector definition across Nodes
+  (`coordinator/codebooks.rs`); a spread Collection is not retrained yet (thoth-ng-yyyx.39).
 - **Phase-1 scope fence.** Superseded by ADR-0001: the first gate covers the full engine.
 - **Search consistency options.** The design's opt-in `latest-exclusions` read exists in the
   engine (`Shard::search_view_latest`) but the Server always uses the default snapshot view; a
