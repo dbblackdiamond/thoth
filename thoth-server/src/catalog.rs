@@ -507,13 +507,7 @@ impl Catalog {
                     s.primary_replica = s.primary_replica.filter(|p| *p != node);
                 }
                 c.version = version;
-                // A lost Node never reports: it is out of the cluster.
-                let nodes = &self.nodes;
-                let held = |c: &Collection| {
-                    let mut placed = c.shards.iter().flat_map(|s| &s.placement);
-                    placed.any(|n| nodes.contains_key(n))
-                };
-                self.collections.retain(|c| c.id != id || held(c));
+                self.take_out_dropped();
             }
             Change::VoterCount(count) if !VOTER_COUNTS.contains(&count) => {
                 return Err(format!("the voter count is 1, 3 or 5, not {count}"));
@@ -615,6 +609,18 @@ impl Catalog {
             *n += 1;
             shard.place(id);
         }
+    }
+
+    /// Takes out each `dropping` Collection no Placement of which names a Node of the cluster:
+    /// its drop is finished, as a lost Node, out of the cluster, never reports. Applied with a
+    /// report ([`Change::Dropped`]) and with a membership that takes Nodes out.
+    pub(crate) fn take_out_dropped(&mut self) {
+        let nodes = &self.nodes;
+        let held = |c: &Collection| {
+            let mut placed = c.shards.iter().flat_map(|s| &s.placement);
+            placed.any(|n| nodes.contains_key(n))
+        };
+        (self.collections).retain(|c| c.state != CollectionState::Dropping || held(c));
     }
 
     /// Places the Shards of the Collections that have none: those of a Server of before, when

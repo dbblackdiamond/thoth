@@ -261,7 +261,8 @@ impl Applied {
             // before, which that Node holds. A Node votes in any config of a joint membership, so
             // a promotion's joint entry is its one version, and the entry that ends the joint
             // membership changes nothing. A Node keeps its state, which is the Catalog's (a
-            // draining mark), and one that leaves the membership is recorded `removed`.
+            // draining mark), and one that leaves the membership is recorded `removed`; a drop
+            // that only Nodes leaving held back is finished, as their report would.
             EntryPayload::Membership(m) => {
                 let voters: BTreeSet<NodeId> = m.voter_ids().collect();
                 let next = catalog.version + u64::from(!catalog.nodes.is_empty());
@@ -288,8 +289,13 @@ impl Applied {
                 }
                 let left = catalog.nodes.keys().filter(|id| !nodes.contains_key(id));
                 let left: Vec<Uuid> = left.copied().collect();
+                let leaving = !left.is_empty();
                 catalog.removed.extend(left);
                 catalog.nodes = nodes;
+                // Nodes leaving change the Nodes, so this is in the version counted above.
+                if leaving {
+                    catalog.take_out_dropped();
+                }
                 if first {
                     catalog.place_unplaced();
                 }
@@ -1337,6 +1343,76 @@ mod tests {
         assert_eq!(catalog.removed, BTreeSet::from([Uuid::from_u128(3)]));
         // The first entry does not count; the mark and the Node leaving do.
         assert_eq!(catalog.version, 2);
+    }
+
+    #[test]
+    fn a_drop_held_back_only_by_a_node_a_recovery_takes_out_finishes_with_the_recovery() {
+        use crate::catalog::{shard_ranges, Collection, CollectionState};
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let nodes: BTreeMap<NodeId, NodeAddr> =
+            (1..=3).map(|id| (id, NodeAddr::default())).collect();
+        let voters = BTreeSet::from([1, 2, 3]);
+        let membership = MembershipOf::<Types>::new(vec![voters], nodes).unwrap();
+        let a = Collection {
+            tenant_id: 1,
+            name: "a".into(),
+            id: Uuid::now_v7(),
+            state: CollectionState::Active,
+            shards: shard_ranges(3),
+            fields: BTreeMap::new(),
+            dropped_fields: BTreeSet::new(),
+            field_ids: None,
+            active: Vec::new(),
+            reported: Default::default(),
+            version: 0,
+        };
+        let creating = |c: &Collection| Change::Create {
+            collection: c.clone(),
+            max_collections: u32::MAX,
+        };
+        let dropped = |node| Change::Dropped { id: a.id, node };
+        // Three Shards, one on each Node. Nodes 1 and 2 report the drop; 3, down, does not.
+        let log: Vec<Entry> = [
+            EntryPayload::Membership(membership),
+            EntryPayload::Normal(creating(&a)),
+            EntryPayload::Normal(Change::Drop(a.id)),
+            EntryPayload::Normal(dropped(ids[0])),
+            EntryPayload::Normal(dropped(ids[1])),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, payload)| Entry {
+            log_id: log_id(1, index as u64),
+            payload,
+        })
+        .collect();
+        let applied = |log: &[Entry]| {
+            let mut applied = Applied::default();
+            for entry in log {
+                applied.apply(entry.clone()).unwrap();
+            }
+            applied
+        };
+        let before = applied(&log);
+        let c = before.catalog.collection(1, "a").unwrap();
+        let placed: Vec<&BTreeSet<Uuid>> = c.shards.iter().map(|s| &s.placement).collect();
+        let none = BTreeSet::new();
+        assert_eq!(placed, [&none, &none, &BTreeSet::from([ids[2]])]);
+        assert_eq!(c.state, CollectionState::Dropping);
+        // Node 3 is lost for good with the voter 2: the recovery's membership finishes the drop,
+        // in the one version it counts, and the name is free again.
+        let lost = BTreeSet::from([2, 3]);
+        let recovered = recovery(&before, 1, 1, &lost);
+        assert_eq!(recovered.catalog.collections, []);
+        assert_eq!(recovered.catalog.version, before.catalog.version + 1);
+        let mut catalog = (*recovered.catalog).clone();
+        let again = creating(&Collection {
+            id: Uuid::now_v7(),
+            ..a.clone()
+        });
+        assert!(catalog.apply(again).is_ok());
+        // Every Node applying the same log reaches the same Catalog.
+        assert_eq!(recovery(&applied(&log), 1, 1, &lost), recovered);
     }
 
     /// The Catalog's append as a follower makes it, the whole `raft-log` written and synced at

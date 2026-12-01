@@ -231,6 +231,92 @@ fn two_voters_of_three_lost_for_good_the_third_is_made_the_only_voter_on_the_adm
     }
 }
 
+/// Stops `node`, and returns once its Coordinator is dropped: no task of its own holds it on,
+/// leading.
+fn stop(node: Node) {
+    let Node {
+        mut coordinator,
+        api,
+        admin,
+    } = node;
+    drop((api, admin));
+    let start = Instant::now();
+    loop {
+        match Arc::try_unwrap(coordinator) {
+            Ok(stopped) => return drop(stopped),
+            Err(held) => coordinator = held,
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "still held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_drop_held_back_only_by_a_node_lost_for_good_finishes_with_the_recovery_and_frees_its_name() {
+    let network = network();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let [a, b, c] = [0, 1, 2].map(|i| node(dirs[i].path(), &network));
+    let rt = runtime();
+    // B and C join A, and the three vote; a Collection of three Shards has one on each.
+    let ids: Vec<String> = rt.block_on(async {
+        let mut ids = Vec::new();
+        for n in [&a, &b, &c] {
+            ids.push(id(n).await);
+        }
+        for n in [&b, &c] {
+            let join = json!({ "address": ids[0] }).to_string();
+            let joined = call_as(
+                &n.admin,
+                Some(MANAGEMENT_KEY),
+                "POST",
+                "/cluster/join",
+                &[],
+                &join,
+            );
+            assert_eq!(joined.await.0, StatusCode::OK);
+        }
+        ids
+    });
+    let all = [&a, &b, &c].map(|n| move || n.coordinator.catalog());
+    same(&all.each_ref().map(|f| f as &dyn Fn() -> Arc<Catalog>), 3);
+    let created = rt.block_on(call(&a.api, "POST", COLLECTIONS, &articles(3).to_string()));
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+
+    // C is down during the drop: A and B remove their Replicas and report, and C's Shard holds
+    // the drop back.
+    let c_id = c.coordinator.node_id();
+    stop(c);
+    let path = "/v1/tenants/default/collections/articles";
+    let dropping = rt.block_on(call(&a.api, "DELETE", path, ""));
+    assert_eq!(dropping.0, StatusCode::ACCEPTED, "{}", dropping.1);
+    let start = Instant::now();
+    loop {
+        let catalog = b.coordinator.catalog();
+        let held = catalog.collection(1, "articles").unwrap();
+        let placed: BTreeSet<Uuid> = (held.shards.iter())
+            .flat_map(|s| s.placement.iter().copied())
+            .collect();
+        if placed == BTreeSet::from([c_id]) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{held:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A, the Leader, is lost for good with C: B, left alone, recovers. Taking C out finishes the
+    // drop, and the name is free again.
+    stop(a);
+    rt.block_on(async {
+        let lost = [&*ids[0], &*ids[2]];
+        let (status, body) = recover(&b, Some(MANAGEMENT_KEY), &lost, true).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(create(&b, "articles").await, StatusCode::CREATED);
+    });
+    let catalog = b.coordinator.catalog();
+    assert_eq!(names(&catalog), ["articles"]);
+    assert_eq!(catalog.collections[0].state, CollectionState::Active);
+}
+
 /// A Node's Catalog alone, on `network`, holding the tests' cluster key.
 fn store(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>) -> CatalogStore {
     let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
