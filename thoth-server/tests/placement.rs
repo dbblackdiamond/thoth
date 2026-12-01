@@ -1,7 +1,8 @@
 //! Placement decided at creation (clustering design section 6.4): Nodes in one process, on one
 //! in-memory network, each over its own data directory. A create on any Node is one Catalog
 //! change the Leader commits, checked and placed when applied, and the Placement is listed
-//! without a key, alike on every Node.
+//! without a key, alike on every Node. Each Node opens the Replicas the Catalog places on it,
+//! and a create returns once every one is open (clustering design section 5.3).
 mod common;
 
 use axum::http::StatusCode;
@@ -12,7 +13,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use thoth_engine::fs::RealFs;
+use thoth_engine::fs::{FaultFs, Fs, RealFs};
 use thoth_engine::telemetry::Telemetry;
 use thoth_server::admin;
 use thoth_server::catalog::{
@@ -31,11 +32,22 @@ struct Node {
 
 /// A Node over `dir` on `network`, holding the tests' cluster key.
 fn node(dir: &Path, network: &Arc<InMemoryNetwork>) -> Node {
+    node_on(Arc::new(RealFs), dir, network, Duration::from_secs(30))
+}
+
+/// [`node`], its files through `fs`, with `deadline` as its request deadline.
+fn node_on(
+    fs: Arc<dyn Fs>,
+    dir: &Path,
+    network: &Arc<InMemoryNetwork>,
+    deadline: Duration,
+) -> Node {
     let mut config = config(dir);
+    config.server.request_deadline = deadline;
     config.server.cluster_key_file = dir.join("cluster.key");
     std::fs::write(&config.server.cluster_key_file, "cluster-key-for-tests").unwrap();
-    let coordinator = Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(network));
-    let coordinator = Arc::new(coordinator.unwrap());
+    let coordinator = Coordinator::open_on(fs, &config, Arc::clone(network));
+    let coordinator = coordinator.unwrap();
     let started = admin::Started::new(OnceLock::new());
     let _ = started.set(Arc::clone(&coordinator));
     Node {
@@ -51,6 +63,13 @@ fn cluster(n: usize) -> (Vec<tempfile::TempDir>, Vec<Node>) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
     let nodes: Vec<Node> = dirs.iter().map(|d| node(d.path(), &network)).collect();
+    joined(&nodes);
+    (dirs, nodes)
+}
+
+/// Joins every Node of `nodes` but the first to the first's cluster, and waits until each
+/// holds the same Catalog.
+fn joined(nodes: &[Node]) {
     let leader = nodes[0].coordinator.catalog();
     let address = leader
         .nodes
@@ -68,8 +87,7 @@ fn cluster(n: usize) -> (Vec<tempfile::TempDir>, Vec<Node>) {
             assert_eq!(joined.0, StatusCode::OK, "{}", joined.1);
         }
     });
-    same(&nodes);
-    (dirs, nodes)
+    same(nodes);
 }
 
 /// Waits until every Node reads the same Catalog, and returns it.
@@ -245,5 +263,204 @@ fn a_change_through_a_node_that_is_not_the_leader_is_applied_or_refused_alike() 
     while stores.iter().any(|s| s.snapshot() != stores[1].snapshot()) {
         assert!(start.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Stops `node`, and returns once its Coordinator is dropped, so its data directory opens again.
+fn stop(node: Node) {
+    let Node {
+        mut coordinator,
+        api,
+        admin,
+    } = node;
+    drop((api, admin));
+    let start = Instant::now();
+    loop {
+        match Arc::try_unwrap(coordinator) {
+            Ok(stopped) => return drop(stopped),
+            Err(held) => coordinator = held,
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "still held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The Shards of Collection `id` whose Replicas the data directory `dir` holds.
+fn held(dir: &Path, id: Uuid) -> BTreeSet<u32> {
+    let names = std::fs::read_dir(dir.join("collections").join(id.to_string()));
+    (names.into_iter().flatten().flatten())
+        .filter_map(|e| e.file_name().to_str()?.strip_prefix("shard-")?.parse().ok())
+        .collect()
+}
+
+/// Checks that each Node holds an open Replica of exactly the Shards of Collection `id` the
+/// Catalog places on it, its directory over `dirs`; returns the Catalog.
+fn holds_what_is_placed(dirs: &[tempfile::TempDir], nodes: &[Node], id: Uuid) -> Arc<Catalog> {
+    let catalog = same(nodes);
+    let c = catalog.collections.iter().find(|c| c.id == id).unwrap();
+    let mut all = BTreeSet::new();
+    for (dir, node) in dirs.iter().zip(nodes) {
+        let here = node.coordinator.node_id();
+        let placed: BTreeSet<u32> = (c.shards.iter())
+            .filter(|s| s.placement.contains(&here))
+            .map(|s| s.shard_id)
+            .collect();
+        assert_eq!(held(dir.path(), id), placed, "Node {here}");
+        assert_eq!(node.coordinator.not_open(), [], "Node {here}");
+        for shard in &placed {
+            let open = shard_open(global_telemetry(), &id.to_string(), *shard);
+            assert_eq!(open, Some(1.0), "Shard {shard} on Node {here}");
+        }
+        all.extend(placed);
+    }
+    assert_eq!(all.len(), c.shards.len(), "every Shard is placed once");
+    catalog
+}
+
+/// Sends the create `body` to `node` until it answers 201, as a client does after the 503 of a
+/// placed Node that has not opened its Replicas yet, or a 504; returns the Collection.
+fn created(node: &Node, body: &str) -> Value {
+    let start = Instant::now();
+    loop {
+        let (status, answer) = runtime().block_on(call(&node.api, "POST", COLLECTIONS, body));
+        if status == StatusCode::CREATED {
+            return answer;
+        }
+        let code = answer["error"]["code"].as_str();
+        assert!(
+            matches!(code, Some("cluster_unavailable" | "deadline")),
+            "{answer}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(120), "{answer}");
+    }
+}
+
+fn id_of(collection: &Value) -> Uuid {
+    collection["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn each_node_opens_exactly_the_replicas_placed_on_it_and_reconciling_again_changes_nothing() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes: Vec<Node> = dirs.iter().map(|d| node(d.path(), &network)).collect();
+    joined(&nodes);
+    // On the Node that is not the Leader. Once it returns, each Node holds its two Replicas
+    // open, and no other.
+    let articles = articles(4).to_string();
+    let first = created(&nodes[1], &articles);
+    let id = id_of(&first);
+    let catalog = holds_what_is_placed(&dirs, &nodes, id);
+    // A request that needs a Shard placed on another Node is refused, until shard ops go
+    // between Nodes.
+    let (path, document) = (document("a"), article(1).to_string());
+    let put = call(&nodes[0].api, "PUT", &path, &document);
+    let (status, body) = runtime().block_on(put);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "cluster_unavailable", "{body}");
+    // Reconciled again at each Node's start, the Leader's last: nothing changes, and the same
+    // create returns the same Collection.
+    for at in [1, 0] {
+        stop(nodes.remove(at));
+        nodes.insert(at, node(dirs[at].path(), &network));
+    }
+    assert_eq!(holds_what_is_placed(&dirs, &nodes, id), catalog);
+    for node in &nodes {
+        assert_eq!(created(node, &articles), first);
+    }
+    assert_eq!(holds_what_is_placed(&dirs, &nodes, id), catalog);
+}
+
+#[test]
+fn with_a_placed_node_down_a_create_times_out_committed_and_the_node_opens_its_replicas_on_return()
+{
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(4);
+    let up = |at: usize| node_on(Arc::new(RealFs), dirs[at].path(), &network, deadline);
+    let mut nodes = vec![up(0), up(1)];
+    joined(&nodes);
+    // A first Collection's one Shard is placed on one Node; the other stops.
+    created(&nodes[0], &json!({ "name": "first" }).to_string());
+    let first = same(&nodes).collections[0].clone();
+    let holder = first.shards[0].primary_replica.unwrap();
+    let down = (nodes.iter().position(|n| n.coordinator.node_id() != holder)).unwrap();
+    let down_id = nodes[down].coordinator.node_id();
+    stop(nodes.remove(down));
+    // The next one's Shard is placed on the Node that is down: the create waits for it until
+    // nine tenths of the request deadline, then answers 503 with the change committed.
+    let (started, articles) = (Instant::now(), articles(1).to_string());
+    let create = call(&nodes[0].api, "POST", COLLECTIONS, &articles);
+    let (status, body) = runtime().block_on(create);
+    assert!(started.elapsed() >= deadline * 9 / 10, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "cluster_unavailable", "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("is created"), "{message}");
+    assert!(message.contains(&down_id.to_string()), "{message}");
+    let catalog = nodes[0].coordinator.catalog();
+    let committed = catalog.collection(1, "articles").unwrap();
+    assert_eq!(committed.shards[0].placement, BTreeSet::from([down_id]));
+    // The Node returns and opens its Replica; the same create returns the Collection committed.
+    nodes.insert(down, up(down));
+    let again = created(&nodes[0], &articles);
+    assert_eq!(id_of(&again), committed.id);
+    holds_what_is_placed(&dirs, &nodes, committed.id);
+}
+
+/// A create through A of a Collection placed on A and B, the Node `cut` (0 for A, 1 for B) cut
+/// at the next hit of the crash point `point`; then that Node restarts on what the cut left.
+/// The reconcile at its start, or after the changes it applies, opens what is placed on it, and
+/// the create sent again returns once every Replica is open.
+fn create_cut_then_restart(cut: usize, point: &str) {
+    let what = format!("Node {cut} cut at {point}");
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let deadline = Duration::from_secs(3);
+    let up = |at: usize, fs: Arc<dyn Fs>| node_on(fs, dirs[at].path(), &network, deadline);
+    let fs = |at: usize| -> Arc<dyn Fs> {
+        match at == cut {
+            true => fault.clone(),
+            false => unsynced_fs(),
+        }
+    };
+    let mut nodes = vec![up(0, fs(0)), up(1, fs(1))];
+    joined(&nodes);
+    fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+    let articles = articles(2).to_string();
+    let create = call(&nodes[0].api, "POST", COLLECTIONS, &articles);
+    let (status, body) = runtime().block_on(create);
+    assert_ne!(status, StatusCode::CREATED, "{what}: {body}");
+    assert!(fault.crashed(), "{what}");
+    stop(nodes.remove(cut));
+    nodes.insert(cut, up(cut, fault.recover()));
+    let again = created(&nodes[0], &articles);
+    let catalog = holds_what_is_placed(&dirs, &nodes, id_of(&again));
+    let c = &catalog.collections[0];
+    assert!(c.shards.iter().all(|s| s.placement.len() == 1), "{what}");
+    assert_ne!(c.shards[0].placement, c.shards[1].placement, "{what}");
+}
+
+#[test]
+fn a_create_cut_at_each_step_on_either_node_is_finished_by_the_reconcile_at_its_restart() {
+    global_telemetry();
+    // Each Node's steps: its Raft log's write of the change, before and once durable (the
+    // Leader's commits it), then its reconcile's field dictionary write, before and once
+    // durable, and its Shard's first files. One cluster at a time: creating a Shard syncs its
+    // fjall keyspaces for real, and the other tests' Raft groups must keep their Leaders.
+    let points = [
+        "catalog.synced",
+        "catalog.dir_synced",
+        "fields.synced",
+        "fields.dir_synced",
+        "active.renamed",
+    ];
+    for cut in [0, 1] {
+        for point in points {
+            create_cut_then_restart(cut, point);
+        }
     }
 }

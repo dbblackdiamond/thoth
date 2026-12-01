@@ -115,7 +115,13 @@ impl Node {
         let raft = Raft::new(self.id, config(), network_side, log, state_machine)
             .await
             .unwrap();
-        let handler = handler(raft.clone(), network.transport(&name), Arc::clone(&applied));
+        let reconciled = tokio::sync::watch::channel(0).1;
+        let handler = handler(
+            raft.clone(),
+            network.transport(&name),
+            Arc::clone(&applied),
+            reconciled,
+        );
         network.serve(&name, handler);
         self.up = Some(Up {
             fault,
