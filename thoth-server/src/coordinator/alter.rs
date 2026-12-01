@@ -98,25 +98,25 @@ impl Coordinator {
         }
         // The change is committed by its write to the Catalog's log; the reconcile after it is
         // finished at the next start if the process stops first.
-        altered.version = self.commit(Change::Alter {
+        let change = Change::Alter {
             id: altered.id,
-            fields: altered.fields.clone(),
-            dropped_fields: altered.dropped_fields.clone(),
-        })?;
+            fields: altered.fields,
+            dropped_fields: altered.dropped_fields,
+        };
+        let altered = self.applied(altered.id, change)?;
         self.reconcile(&altered);
         self.serving(tenant)?;
         tracing::info!(collection = %altered.name, collection_id = %altered.id, version = altered.version, "Collection altered");
         Ok(altered)
     }
 
-    /// The reconcile of a Collection that is hosted already: resolves the declared names to
-    /// field ids, brings each Shard's Schema into line with the declaration, then puts a host
-    /// with the new codec in place, over the same Shards. A Shard that could not be brought
-    /// into line is reported as not open: the Server stops serving, and the reconcile at its
-    /// next start finishes the change.
+    /// The reconcile of a Collection that is hosted already: writes its field dictionary's
+    /// local copy from the catalog, brings each Shard's Schema into line with the declaration,
+    /// then puts a host with the new codec in place, over the same Shards. A Shard that could
+    /// not be brought into line is reported as not open: the Server stops serving, and the
+    /// reconcile at its next start finishes the change.
     pub(super) fn realign(&self, c: &Collection, host: &CollectionHost) {
-        let names: Vec<&str> = c.fields.keys().map(String::as_str).collect();
-        let ids = (host.fields.resolve(&names)).map_err(|e| format!("field dictionary: {e}"));
+        let ids = self.local_dictionary(c, &host.fields);
         let mut aligned = ids.is_ok();
         for (range, shard) in c.shards.iter().zip(&host.shards) {
             let applied = match &ids {

@@ -1,5 +1,6 @@
 //! The catalog: the versioned record of the cluster's Nodes and of which Collections exist,
-//! with their ids, state, Shards and hash ranges, declared fields and Index definitions.
+//! with their ids, state, Shards and hash ranges, declared fields, field dictionary and Index
+//! definitions.
 //!
 //! Every change is one entry of the Catalog's Raft log (`raft.rs`, clustering design section
 //! 5.2), checked when it is applied, and the Catalog version is the count of changes applied.
@@ -25,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::search::{AnalyzerConfig, IndexDefinition};
+use thoth_format::limits::MAX_FIELD_IDS;
 use uuid::Uuid;
 
 /// The version of the catalog the Server serves (gauge).
@@ -90,6 +92,10 @@ pub enum Change {
     Drop(Uuid),
     /// A `dropping` Collection whose drop finished leaves the Catalog.
     Remove(Uuid),
+    /// Records the field dictionary of an active Collection created before the Catalog held
+    /// them: its Node's local copy, `names[id]` being field `id`'s name. Refused for a
+    /// Collection that has one.
+    FieldDictionary { id: Uuid, names: Vec<String> },
 }
 
 /// openraft logs a change by it.
@@ -100,6 +106,7 @@ impl Display for Change {
             Change::Alter { id, .. } => write!(f, "alter {id}"),
             Change::Drop(id) => write!(f, "drop {id}"),
             Change::Remove(id) => write!(f, "remove {id}"),
+            Change::FieldDictionary { id, .. } => write!(f, "field dictionary of {id}"),
         }
     }
 }
@@ -122,6 +129,13 @@ pub struct Collection {
     /// dictionary would give it its old id, and the stored documents' bytes with it.
     #[serde(default)]
     pub dropped_fields: BTreeSet<String>,
+    /// The field dictionary: each name ever declared, dropped ones included, to its field id,
+    /// assigned by the change that declares it (clustering design section 7.1). The ids are
+    /// dense from 0 and never change. `None` for a Collection created before the Catalog held
+    /// them, until its first reconcile records its Node's local copy
+    /// ([`Change::FieldDictionary`]).
+    #[serde(default)]
+    pub field_ids: Option<BTreeMap<String, u16>>,
     /// The catalog version that last changed it.
     pub version: u64,
 }
@@ -240,6 +254,10 @@ impl Catalog {
                 if self.collection(c.tenant_id, &c.name).is_some() {
                     return Err(format!("the Tenant holds a Collection `{}`", c.name));
                 }
+                if c.field_ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
+                    return Err("a create carries no field id: applying it assigns them".into());
+                }
+                c.assign_field_ids()?;
                 c.version = version;
                 self.collections.push(c);
             }
@@ -249,7 +267,32 @@ impl Catalog {
                 dropped_fields,
             } => {
                 let c = self.find(id, CollectionState::Active)?;
-                (c.fields, c.dropped_fields, c.version) = (fields, dropped_fields, version);
+                let mut altered = c.clone();
+                (altered.fields, altered.dropped_fields) = (fields, dropped_fields);
+                altered.assign_field_ids()?;
+                *c = Collection { version, ..altered };
+            }
+            Change::FieldDictionary { id, names } => {
+                let c = self.find(id, CollectionState::Active)?;
+                let count = names.len();
+                let ids: BTreeMap<String, u16> = (names.into_iter().enumerate())
+                    .map(|(i, name)| (name, i as u16))
+                    .collect();
+                if c.field_ids.is_some() || count > MAX_FIELD_IDS || ids.len() != count {
+                    return Err(format!(
+                        "Collection {id} has a field dictionary, or the names are not one"
+                    ));
+                }
+                // The local copy may lack the names of a change its reconcile did not reach.
+                let mut recorded = Collection {
+                    field_ids: Some(ids),
+                    ..c.clone()
+                };
+                recorded.assign_field_ids()?;
+                *c = Collection {
+                    version,
+                    ..recorded
+                };
             }
             Change::Drop(id) => {
                 let c = self.find(id, CollectionState::Active)?;
@@ -313,6 +356,39 @@ impl Collection {
         (self.fields.values().zip(ids))
             .flat_map(|(decl, id)| decl.definitions(*id))
             .collect()
+    }
+
+    /// Gives each declared field the field dictionary lacks the next id, in name order, so every
+    /// Node applying the change assigns the same. Without a dictionary, assigns none.
+    fn assign_field_ids(&mut self) -> Result<(), String> {
+        let Some(ids) = &mut self.field_ids else {
+            return Ok(());
+        };
+        for name in self.fields.keys() {
+            if !ids.contains_key(name) {
+                let next = u16::try_from(ids.len()).map_err(|_| {
+                    format!("the Collection has used its {MAX_FIELD_IDS} field ids")
+                })?;
+                ids.insert(name.clone(), next);
+            }
+        }
+        Ok(())
+    }
+
+    /// The ids of the declared fields, in the order of `fields`; `None` without a dictionary.
+    pub fn declared_ids(&self) -> Option<Vec<u16>> {
+        let ids = self.field_ids.as_ref()?;
+        self.fields.keys().map(|n| ids.get(n).copied()).collect()
+    }
+
+    /// The field dictionary as the engine's local copy holds it: `names[id]` is field `id`'s.
+    pub fn field_names(&self) -> Vec<String> {
+        let ids = self.field_ids.iter().flatten();
+        let mut names = vec![String::new(); ids.clone().count()];
+        for (name, &id) in ids {
+            names[usize::from(id)] = name.clone();
+        }
+        names
     }
 
     /// The position in `shards` of the Shard that owns `pk`: the one whose range holds the
@@ -575,6 +651,7 @@ mod tests {
             shards: shard_ranges(3),
             fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
             dropped_fields: BTreeSet::from(["subtitle".to_string()]),
+            field_ids: None,
             version: 0,
         }
     }
@@ -638,6 +715,7 @@ mod tests {
             shards: shard_ranges(shards),
             fields: BTreeMap::new(),
             dropped_fields: BTreeSet::new(),
+            field_ids: None,
             version: 1,
         };
         let keys = ["", "a", "doc-1", "doc-2", "é", "another key", "k7", "k8"];
@@ -662,17 +740,105 @@ mod tests {
     }
 
     #[test]
-    fn a_version_written_before_dropped_fields_were_recorded_still_reads() {
-        let catalog = Catalog {
+    fn a_version_written_before_dropped_fields_or_field_ids_were_recorded_still_reads() {
+        let mut catalog = Catalog {
             version: 1,
             collections: vec![collection("a")],
             ..Default::default()
         };
+        catalog.collections[0].field_ids = Some(BTreeMap::new());
         let mut json = serde_json::to_value(&catalog).unwrap();
         let written = json["collections"][0].as_object_mut().unwrap();
         assert!(written.remove("dropped_fields").is_some());
+        assert!(written.remove("field_ids").is_some());
         let read: Catalog = serde_json::from_value(json).unwrap();
         assert!(read.collections[0].dropped_fields.is_empty());
+        assert_eq!(read.collections[0].field_ids, None);
+    }
+
+    fn declared(names: &[&str]) -> BTreeMap<String, FieldDecl> {
+        (names.iter())
+            .map(|n| (n.to_string(), FieldDecl::default()))
+            .collect()
+    }
+
+    fn alter(id: Uuid, fields: &[&str], dropped: &[&str]) -> Change {
+        Change::Alter {
+            id,
+            fields: declared(fields),
+            dropped_fields: dropped.iter().map(|n| n.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_field_s_id_is_assigned_by_the_change_that_declares_it_alike_on_every_node() {
+        let mut c = collection("a");
+        let id = c.id;
+        (c.fields, c.dropped_fields) = (declared(&["title", "body"]), BTreeSet::new());
+        c.field_ids = Some(BTreeMap::new());
+        let changes = [
+            Change::Create(c),
+            // A dropped field keeps its id; the new ones take the next, in name order.
+            alter(id, &["title", "zeta", "alpha"], &["body"]),
+            alter(id, &["title", "zeta", "alpha", "abstract"], &["body"]),
+        ];
+        let (mut one, mut other) = (Catalog::default(), Catalog::default());
+        for change in changes {
+            one.apply(change.clone()).unwrap();
+            other.apply(change).unwrap();
+        }
+        assert_eq!(
+            one, other,
+            "every Node applying the log assigns the same ids"
+        );
+        let a = &one.collections[0];
+        let names = ["body", "title", "alpha", "zeta", "abstract"];
+        assert_eq!(a.field_names(), names);
+        let ids = (names.iter().enumerate()).map(|(i, n)| (n.to_string(), i as u16));
+        assert_eq!(a.field_ids, Some(ids.collect()));
+        // `fields` in name order: abstract, alpha, title, zeta.
+        assert_eq!(a.declared_ids(), Some(vec![4, 2, 1, 3]));
+
+        // Refused, changing nothing: a create carrying an id, and an alter past the id space.
+        let applied = one.clone();
+        let mut carrying = collection("b");
+        carrying.field_ids = Some(BTreeMap::from([("title".to_string(), 7)]));
+        assert!(one.apply(Change::Create(carrying)).is_err());
+        let many: Vec<String> = (0..MAX_FIELD_IDS - 4).map(|i| format!("f{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(one.apply(alter(id, &many, &["body"])).is_err());
+        assert_eq!(one, applied);
+        assert!(one.apply(alter(id, &many[1..], &["body"])).is_ok());
+        assert_eq!(
+            one.collections[0].field_ids.as_ref().unwrap().len(),
+            MAX_FIELD_IDS
+        );
+    }
+
+    #[test]
+    fn a_collection_of_before_records_its_local_dictionary_once() {
+        let mut catalog = Catalog::default();
+        // A create logged before the Catalog held field ids: it carries none.
+        let before = collection("a");
+        let id = before.id;
+        catalog.apply(Change::Create(before)).unwrap();
+        catalog
+            .apply(alter(id, &["title", "body"], &["subtitle"]))
+            .unwrap();
+        assert_eq!(catalog.collections[0].field_ids, None, "assigned none");
+        let names = ["title", "subtitle"].map(String::from).to_vec();
+        let record = |names: &[String]| Change::FieldDictionary {
+            id,
+            names: names.to_vec(),
+        };
+        let twice = ["title", "title"].map(String::from);
+        assert!(catalog.apply(record(&twice)).is_err(), "not a dictionary");
+        assert_eq!(catalog.apply(record(&names)), Ok(3));
+        // The local copy's ids kept, and `body`, which it lacked, the next.
+        let a = &catalog.collections[0];
+        assert_eq!(a.field_names(), ["title", "subtitle", "body"]);
+        assert_eq!(a.version, 3);
+        assert!(catalog.apply(record(&names)).is_err(), "once");
     }
 
     #[test]

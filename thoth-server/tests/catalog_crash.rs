@@ -1,13 +1,17 @@
 //! Power cuts while the catalog changes. The store keeps the old or the new version at every
 //! filesystem operation of a commit, of its open and of the conversion of a data directory of
 //! before, and a Server restarted after a cut at each step of a create reaches the committed
-//! state through its reconcile.
+//! state through its reconcile. A field's id is the one the Catalog change that declared it
+//! assigned, in the Catalog and in its Node's local copy, after a cut between the two writes;
+//! a Collection of before keeps the ids its local copy gave, whatever cut its first start meets.
 mod common;
 use common::*;
-use std::collections::BTreeMap;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use thoth_engine::fs::{FaultFs, Fs, OpKind};
+use thoth_engine::fields::FieldDictionaryStore;
+use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_server::catalog::{
     shard_ranges, Catalog, CatalogStore, Change, Collection, CollectionState, FieldDecl,
 };
@@ -23,6 +27,7 @@ fn collection(i: usize) -> Collection {
         shards: shard_ranges(2),
         fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
         dropped_fields: Default::default(),
+        field_ids: None,
         version: i as u64 + 1,
     }
 }
@@ -220,6 +225,9 @@ fn a_create_cut_at_each_write_point_is_finished_by_the_reconcile_at_the_next_sta
 fn write_file_of_before(dir: &Path, catalog: &Catalog) {
     let mut json = serde_json::to_value(catalog).unwrap();
     json.as_object_mut().unwrap().remove("nodes");
+    for c in json["collections"].as_array_mut().unwrap() {
+        c.as_object_mut().unwrap().remove("field_ids");
+    }
     let json = serde_json::to_vec(&json).unwrap();
     let mut bytes = format!("{:08x}\n", crc32c::crc32c(&json)).into_bytes();
     bytes.extend_from_slice(&json);
@@ -281,4 +289,159 @@ fn a_cut_at_every_step_of_a_conversion_reopens_unconverted_or_converted() {
             }
         }
     }
+}
+
+/// The local copy of `c`'s field dictionary, as its Node's disk holds it.
+fn local_names(fs: Arc<dyn Fs>, dir: &Path, c: &Collection) -> Vec<String> {
+    let fields = dir
+        .join("collections")
+        .join(c.id.to_string())
+        .join("fields");
+    let local = FieldDictionaryStore::open(fs, &fields, c.tenant_id, c.id.as_u128());
+    local.unwrap().names()
+}
+
+/// A restart after a cut: every Shard opens, and each Collection's local copy of its field
+/// dictionary is the Catalog's. Returns the Catalog.
+fn restart(fs: Arc<dyn Fs>, dir: &Path, what: &str) -> Arc<Catalog> {
+    let coordinator = Coordinator::open(Arc::clone(&fs), &config(dir))
+        .unwrap_or_else(|e| panic!("{what}: restart: {e}"));
+    assert_eq!(coordinator.not_open(), [], "{what}");
+    let catalog = coordinator.catalog();
+    drop(coordinator);
+    for c in &catalog.collections {
+        assert_eq!(
+            local_names(Arc::clone(&fs), dir, c),
+            c.field_names(),
+            "{what}"
+        );
+    }
+    catalog
+}
+
+/// An alter declaring `abstract`, cut at the crash point `point` hit `nth` after the create,
+/// then a restart on what the cut left: the field holds the id the committed change assigned,
+/// in the Catalog and in the local copy, or is not declared.
+fn alter_cut_then_restart(point: &str, nth: u64, committed: bool) {
+    let what = format!("{point} #{nth}");
+    let dir = tempfile::tempdir().unwrap();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let coordinator = Arc::new(Coordinator::open(fault.clone(), &config(dir.path())).unwrap());
+    let decl = serde_json::from_value(articles(1)).unwrap();
+    runtime()
+        .block_on(coordinator.create_collection("default", decl))
+        .unwrap();
+    fault.arm_crash_point_at(point, fault.crash_point_hits(point) + nth);
+    let alter = json!({ "put_fields": { "abstract": { "text": {} } } });
+    let alter = serde_json::from_value(alter).unwrap();
+    let altered = coordinator.alter_collection("default", "articles", alter);
+    assert!(runtime().block_on(altered).is_err(), "{what}");
+    assert!(fault.crashed(), "{what}");
+    drop(coordinator);
+    let catalog = restart(fault.recover(), dir.path(), &what);
+    let ids = catalog.collections[0].field_ids.as_ref().unwrap();
+    // The create's six fields took 0 to 5, in name order; the alter's the next.
+    assert_eq!(ids.len(), 6 + usize::from(committed), "{what}");
+    assert_eq!(
+        ids.get("abstract").copied(),
+        committed.then_some(6),
+        "{what}"
+    );
+}
+
+#[test]
+fn a_cut_between_an_alter_s_catalog_change_and_its_local_dictionary_write_is_repaired_at_restart() {
+    let cuts = [
+        ("catalog.synced", 1, false),
+        ("catalog.renamed", 1, false),
+        ("catalog.dir_synced", 1, true),
+        ("fields.synced", 1, true),
+        ("fields.renamed", 1, true),
+        ("fields.dir_synced", 1, true),
+    ];
+    std::thread::scope(|s| {
+        for (point, nth, committed) in cuts {
+            s.spawn(move || alter_cut_then_restart(point, nth, committed));
+        }
+    });
+}
+
+/// A data directory of before holding `articles`, which declares `title`, `body` and `author`
+/// and dropped `subtitle`. Its local field dictionary gave `title`, `subtitle` and `body` their
+/// ids in the order they were declared, not in name order, and lacks `author`: the Server of
+/// before was cut between the catalog write that declared it and its reconcile.
+fn articles_of_before(dir: &Path) {
+    let fields = ["title", "body", "author"].map(|n| (n.to_string(), FieldDecl::default()));
+    let articles = Collection {
+        tenant_id: 1,
+        name: "articles".into(),
+        id: Uuid::from_u128(0xA27),
+        state: CollectionState::Active,
+        shards: shard_ranges(1),
+        fields: BTreeMap::from(fields),
+        dropped_fields: BTreeSet::from(["subtitle".to_string()]),
+        field_ids: None,
+        version: 1,
+    };
+    let fields = dir.join("collections").join(articles.id.to_string());
+    let local = FieldDictionaryStore::open(
+        Arc::new(RealFs),
+        &fields.join("fields"),
+        1,
+        articles.id.as_u128(),
+    );
+    let names = ["title", "subtitle", "body"].map(String::from);
+    local.unwrap().extend(&names).unwrap();
+    let catalog = Catalog {
+        version: 1,
+        collections: vec![articles],
+        ..Default::default()
+    };
+    write_file_of_before(dir, &catalog);
+}
+
+#[test]
+fn a_collection_of_before_keeps_its_field_ids_whatever_cut_its_first_start_meets() {
+    // The local copy's ids, and the next for `author`.
+    let kept = ["title", "subtitle", "body", "author"].map(String::from);
+    // The writes of the first start, after the conversion: the Raft log's first, the change
+    // that records the local copy in the Catalog, then the local write of `author`.
+    let points = {
+        let dir = tempfile::tempdir().unwrap();
+        articles_of_before(dir.path());
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let coordinator = Coordinator::open(fault.clone(), &config(dir.path())).unwrap();
+        assert_eq!(coordinator.not_open(), []);
+        let articles = &coordinator.catalog().collections[0];
+        assert_eq!(
+            (articles.field_names(), articles.version),
+            (kept.to_vec(), 2)
+        );
+        drop(coordinator);
+        let catalog = ["catalog.synced", "catalog.renamed", "catalog.dir_synced"];
+        let fields = ["fields.synced", "fields.renamed", "fields.dir_synced"];
+        let points = catalog.into_iter().chain(fields);
+        points
+            .map(|p| (p, fault.crash_point_hits(p)))
+            .collect::<Vec<_>>()
+    };
+    assert!(points.iter().all(|(_, n)| *n > 0), "{points:?}");
+    std::thread::scope(|s| {
+        for &(point, hits) in &points {
+            for nth in 1..=hits {
+                let kept = kept.clone();
+                s.spawn(move || {
+                    let what = format!("{point} #{nth}");
+                    let dir = tempfile::tempdir().unwrap();
+                    articles_of_before(dir.path());
+                    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+                    fault.arm_crash_point_at(point, nth);
+                    drop(Coordinator::open(fault.clone(), &config(dir.path())));
+                    assert!(fault.crashed(), "{what}");
+                    let catalog = restart(fault.recover(), dir.path(), &what);
+                    assert_eq!(catalog.collections[0].field_names(), kept, "{what}");
+                });
+            }
+        }
+    });
 }
