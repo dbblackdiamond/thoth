@@ -35,30 +35,30 @@ pub(crate) fn shard_open_gauge(identity: ShardIdentity) -> metrics::Gauge {
     metrics::gauge!(SHARD_OPEN, "collection" => collection, "shard" => identity.label())
 }
 
-/// The changes that bring `schema` into line with what the Collection declares: `fields` are
-/// its active fields and `definitions` its definitions. Fields no longer declared are
-/// orphaned and definitions no longer declared dropped, then what is missing is added, in
-/// that order so a full schema has room. A definition that a newer declared one of its field
-/// and kind replaces is left: the engine retires it once the new one is Active, and it
-/// serves until then.
-fn changes(schema: &Schema, fields: &[u16], definitions: &[IndexDefinition]) -> Vec<SchemaChange> {
-    let live = |d: &IndexDefinition| {
-        let id = d.definition_id();
-        (schema.indexes.iter()).position(|i| i.definition_id == id && !i.retired)
-    };
-    let replaces = |d: &IndexDefinition, old: &IndexDefinition, at: usize| {
-        d.field_id == old.field_id
-            && std::mem::discriminant(&d.kind) == std::mem::discriminant(&old.kind)
-            && live(d).is_none_or(|registered| registered > at)
-    };
+/// The changes that bring `schema` into line with the Collection: `fields` are its active
+/// fields, `definitions` the definitions it declares and `active` those active for it in the
+/// Catalog (clustering design section 7.2). The Shard is put under outside activation first
+/// (`SchemaChange::OutsideActivation`): a declared replacement leaves the definition it
+/// replaces serving until the Catalog activates it, and only then is that one dropped, here,
+/// so every Shard switches at the same Catalog version. Fields no longer declared are orphaned
+/// and definitions neither declared nor active dropped, then what is missing is added, in that
+/// order so a full schema has room.
+fn changes(
+    schema: &Schema,
+    fields: &[u16],
+    definitions: &[IndexDefinition],
+    active: &[IndexDefinition],
+) -> Vec<SchemaChange> {
+    let live = |d: &IndexDefinition| schema.live().any(|i| i.definition == *d);
+    let outside = (!schema.outside_activation).then_some(SchemaChange::OutsideActivation);
     let orphaned = schema.fields.iter().filter(|f| !fields.contains(f));
-    let dropped = (schema.indexes.iter().enumerate())
-        .filter(|(_, i)| !i.retired && !definitions.contains(&i.definition))
-        .filter(|(at, i)| !definitions.iter().any(|d| replaces(d, &i.definition, *at)));
+    let dropped = (schema.live())
+        .filter(|i| !definitions.contains(&i.definition) && !active.contains(&i.definition));
     let added = fields.iter().filter(|f| !schema.fields.contains(f));
-    let registered = definitions.iter().filter(|d| live(d).is_none());
-    (orphaned.map(|f| SchemaChange::OrphanField(*f)))
-        .chain(dropped.map(|(_, i)| SchemaChange::DropIndex(i.definition_id)))
+    let registered = definitions.iter().filter(|d| !live(d));
+    (outside.into_iter())
+        .chain(orphaned.map(|f| SchemaChange::OrphanField(*f)))
+        .chain(dropped.map(|i| SchemaChange::DropIndex(i.definition_id)))
         .chain(added.map(|f| SchemaChange::AddField(*f)))
         .chain(registered.map(|d| SchemaChange::AddIndex {
             definition_id: d.definition_id(),
@@ -69,8 +69,13 @@ fn changes(schema: &Schema, fields: &[u16], definitions: &[IndexDefinition]) -> 
 
 /// Applies [`changes`] to the Shard in one manifest publish. Idempotent. The error is the
 /// cause.
-pub fn align(shard: &Shard, fields: &[u16], definitions: &[IndexDefinition]) -> Result<(), String> {
-    let changes = changes(&shard.schema(), fields, definitions);
+pub fn align(
+    shard: &Shard,
+    fields: &[u16],
+    definitions: &[IndexDefinition],
+    active: &[IndexDefinition],
+) -> Result<(), String> {
+    let changes = changes(&shard.schema(), fields, definitions, active);
     if changes.is_empty() {
         return Ok(());
     }
@@ -79,15 +84,15 @@ pub fn align(shard: &Shard, fields: &[u16], definitions: &[IndexDefinition]) -> 
 
 impl ShardHost {
     /// Opens the Shard at `root` (an empty root creates it), brings its Schema into line with
-    /// the declared `fields` and `definitions` ([`align`]) and starts its derived worker. The
-    /// error is the cause, for the readiness probe.
+    /// the declared `fields` and `definitions` and the `active` ones ([`align`]) and starts its
+    /// derived worker. The error is the cause, for the readiness probe.
     pub fn open(
         engine: &Engine,
         config: &EngineConfig,
         fs: Arc<dyn Fs>,
         root: &Path,
         identity: ShardIdentity,
-        (fields, definitions): (&[u16], Vec<IndexDefinition>),
+        (fields, definitions, active): (&[u16], Vec<IndexDefinition>, &[IndexDefinition]),
     ) -> Result<Self, String> {
         let shard = match engine.open_shard(fs, root, identity, Arc::new(SystemClock)) {
             Ok(shard) => shard,
@@ -100,7 +105,7 @@ impl ShardHost {
             }
             Err(e) => return Err(e.to_string()),
         };
-        align(&shard, fields, &definitions)?;
+        align(&shard, fields, &definitions, active)?;
         // A multi-vector definition has nothing to build: `align` registered it, and the
         // Searcher reads it from the Schema for a rescore.
         let (vector, text): (Vec<_>, Vec<_>) = (definitions.into_iter())
@@ -188,16 +193,23 @@ pub struct CollectionHost {
 
 impl CollectionHost {
     /// The least advanced state of the field's definitions among the Shards, from each
-    /// Shard's `states` (`shard_ops::index_states`); `None` for a field that is stored, not
-    /// indexed.
+    /// Shard's `states` (`shard_ops::index_states`), `backfilling` at most until the Catalog
+    /// lists them all `active` (clustering design section 7.2); `None` for a field that is
+    /// stored, not indexed.
     pub fn index_state(
         &self,
         name: &str,
         decl: &FieldDecl,
         states: &[Vec<(u64, IndexState)>],
+        active: &[IndexDefinition],
     ) -> Option<&'static str> {
         let field_id = self.fields.id(name)?;
-        decl.definitions(field_id)
+        let definitions = decl.definitions(field_id);
+        let ceiling = match definitions.iter().all(|d| active.contains(d)) {
+            true => 2,
+            false => 1,
+        };
+        definitions
             .iter()
             .flat_map(|d| {
                 let id = d.definition_id();
@@ -211,7 +223,7 @@ impl CollectionHost {
                 Some(IndexState::Registered | IndexState::Retired) | None => 0,
             })
             .min()
-            .map(|rank| ["registered", "backfilling", "active"][rank])
+            .map(|rank| ["registered", "backfilling", "active"][rank.min(ceiling)])
     }
 }
 
@@ -229,7 +241,8 @@ mod tests {
         IndexDefinition::text(field_id, analyzer)
     }
 
-    /// A schema of `fields` and `indexes` in registration order, each retired or not.
+    /// A schema under outside activation of `fields` and `indexes` in registration order, each
+    /// retired or not.
     fn schema(fields: &[u16], indexes: &[(&IndexDefinition, bool)]) -> Schema {
         let index = |(definition, retired): &(&IndexDefinition, bool)| SchemaIndex {
             definition_id: definition.definition_id(),
@@ -240,7 +253,7 @@ mod tests {
             fields: fields.to_vec(),
             indexes: indexes.iter().map(index).collect(),
             dropped: Vec::new(),
-            outside_activation: false,
+            outside_activation: true,
         }
     }
 
@@ -255,12 +268,14 @@ mod tests {
     fn a_schema_is_brought_into_line_with_the_declared_fields_and_definitions() {
         let (old, filter) = (text(1, true), IndexDefinition::filter(2));
         let drop = |d: &IndexDefinition| SchemaChange::DropIndex(d.definition_id());
-        // Everything is missing from an empty schema; then nothing is.
+        // Everything is missing from an empty schema, which is put under outside activation
+        // first; then nothing is.
         let empty = Schema::default();
         let declared = [old.clone(), filter.clone()];
         assert_eq!(
-            changes(&empty, &[1, 2, 3], &declared),
+            changes(&empty, &[1, 2, 3], &declared, &declared),
             [
+                SchemaChange::OutsideActivation,
                 SchemaChange::AddField(1),
                 SchemaChange::AddField(2),
                 SchemaChange::AddField(3),
@@ -269,44 +284,43 @@ mod tests {
             ]
         );
         let both = schema(&[1, 2, 3], &[(&old, false), (&filter, false)]);
-        assert_eq!(changes(&both, &[1, 2, 3], &declared), []);
+        assert_eq!(changes(&both, &[1, 2, 3], &declared, &declared), []);
         // A field that lost its definition, a field no longer declared, and a retired
         // definition declared again.
         let only_filter = std::slice::from_ref(&filter);
-        assert_eq!(changes(&both, &[1, 2, 3], only_filter), [drop(&old)]);
         assert_eq!(
-            changes(&both, &[1, 3], std::slice::from_ref(&old)),
+            changes(&both, &[1, 2, 3], only_filter, only_filter),
+            [drop(&old)]
+        );
+        let only_old = std::slice::from_ref(&old);
+        assert_eq!(
+            changes(&both, &[1, 3], only_old, only_old),
             [SchemaChange::OrphanField(2), drop(&filter)]
         );
         let retired = schema(&[1], &[(&old, true)]);
-        assert_eq!(
-            changes(&retired, &[1], std::slice::from_ref(&old)),
-            [add(&old)]
-        );
+        assert_eq!(changes(&retired, &[1], only_old, only_old), [add(&old)]);
     }
 
     #[test]
-    fn a_replaced_definition_is_left_to_the_engine_and_a_reverted_replacement_is_dropped() {
+    fn a_replaced_definition_serves_until_the_catalog_activates_its_replacement() {
         let (old, new) = (text(1, true), text(1, false));
         let drop = |d: &IndexDefinition| SchemaChange::DropIndex(d.definition_id());
-        // The replacement is registered and the old definition keeps serving.
+        let (old_only, new_only) = (std::slice::from_ref(&old), std::slice::from_ref(&new));
+        // The replacement is registered and the old definition, still the active one, serves.
         let before = schema(&[1], &[(&old, false)]);
-        assert_eq!(
-            changes(&before, &[1], std::slice::from_ref(&new)),
-            [add(&new)]
-        );
+        assert_eq!(changes(&before, &[1], new_only, old_only), [add(&new)]);
         let replacing = schema(&[1], &[(&old, false), (&new, false)]);
-        assert_eq!(changes(&replacing, &[1], std::slice::from_ref(&new)), []);
-        // Declared back before the replacement was Active: the newer one goes, or it would
-        // retire the declared one.
-        assert_eq!(
-            changes(&replacing, &[1], std::slice::from_ref(&old)),
-            [drop(&new)]
-        );
+        assert_eq!(changes(&replacing, &[1], new_only, old_only), []);
+        // The Catalog activates the replacement: the old definition goes, on every Shard at
+        // that version.
+        assert_eq!(changes(&replacing, &[1], new_only, new_only), [drop(&old)]);
+        // Declared back before the replacement was activated: the newer one goes.
+        assert_eq!(changes(&replacing, &[1], old_only, old_only), [drop(&new)]);
         // A definition of the same field and another kind replaces nothing.
         let filter = IndexDefinition::filter(1);
+        let filter_only = std::slice::from_ref(&filter);
         assert_eq!(
-            changes(&before, &[1], std::slice::from_ref(&filter)),
+            changes(&before, &[1], filter_only, &[]),
             [drop(&old), add(&filter)]
         );
     }

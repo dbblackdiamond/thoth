@@ -34,7 +34,7 @@ fn a_shards_sample_is_at_most_what_one_training_draws() {
         Arc::new(RealFs),
         &root,
         identity,
-        (&[1], vec![definition]),
+        (&[1], vec![definition], &[]),
     )
     .unwrap();
     // One Batch: one Pack and at most one Segment, so sampled whole whatever the Deriver did.

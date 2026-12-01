@@ -36,7 +36,9 @@ pub fn get(shard: &ShardHost, pk: &[u8]) -> Result<Option<Revision>, ApiError> {
     shard.shard.get(pk).map_err(read_error)
 }
 
-/// A search's clauses, the vector clause by its field id with its probe width, if set.
+/// A search's clauses, the vector clause by its field id with its probe width, if set, and the
+/// definitions active for the Collection, which its text and filter clauses read
+/// (`Query::active`, clustering design section 7.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clauses {
     pub text: Option<TextQuery>,
@@ -44,6 +46,8 @@ pub struct Clauses {
     pub filter: Option<Filter>,
     pub rescore: Option<Rescore>,
     pub top_k: usize,
+    #[serde(default)]
+    pub active: Option<Vec<u64>>,
 }
 
 /// The engine's query of `clauses` on `shard`.
@@ -67,7 +71,7 @@ fn query(shard: &ShardHost, clauses: Clauses) -> Result<Query, ApiError> {
         filter: clauses.filter,
         rescore: clauses.rescore,
         top_k: clauses.top_k,
-        active: None,
+        active: clauses.active,
     })
 }
 

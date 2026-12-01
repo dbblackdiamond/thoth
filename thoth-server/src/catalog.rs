@@ -165,6 +165,15 @@ pub enum Change {
     VoterCount(usize),
     /// Marks a Node draining, or takes the mark away. Refused for a Node not in the cluster.
     Drain { node: Uuid, draining: bool },
+    /// The Node `node` holds `definitions` of the active Collection `id` `Active` on every
+    /// Replica it holds. A declared definition every Node in an In-sync set has reported is
+    /// active for the Collection from this change on, its predecessor of the same field and
+    /// kind no longer (clustering design section 7.2). Refused when it reports nothing new.
+    IndexesActive {
+        id: Uuid,
+        node: Uuid,
+        definitions: BTreeSet<u64>,
+    },
 }
 
 /// openraft logs a change by it.
@@ -179,6 +188,9 @@ impl Display for Change {
             Change::FieldDictionary { id, .. } => write!(f, "field dictionary of {id}"),
             Change::VoterCount(count) => write!(f, "voter count {count}"),
             Change::Drain { node, draining } => write!(f, "drain {node}: {draining}"),
+            Change::IndexesActive { id, node, .. } => {
+                write!(f, "definitions of {id} active on {node}")
+            }
         }
     }
 }
@@ -208,6 +220,15 @@ pub struct Collection {
     /// ([`Change::FieldDictionary`]).
     #[serde(default)]
     pub field_ids: Option<BTreeMap<String, u16>>,
+    /// The Index definitions active for the Collection, at most one per field and kind: those
+    /// of a create, then each one every Node holding a Replica reported `Active`
+    /// ([`Change::IndexesActive`]). A search reads only these (clustering design section 7.2).
+    #[serde(default)]
+    pub active: Vec<IndexDefinition>,
+    /// By Node, the declared definitions not active yet that it holds `Active` on every
+    /// Replica it holds.
+    #[serde(default)]
+    pub reported: BTreeMap<Uuid, BTreeSet<u64>>,
     /// The catalog version that last changed it.
     pub version: u64,
 }
@@ -368,6 +389,11 @@ impl Catalog {
                     return Err("a create carries no field id: applying it assigns them".into());
                 }
                 c.assign_field_ids()?;
+                // Its Shards are created empty, where a definition is Active once registered.
+                c.active = c
+                    .declared_ids()
+                    .map_or_else(Vec::new, |ids| c.definitions(&ids));
+                c.reported.clear();
                 let active = self.nodes.values().any(|n| n.state == NodeState::Active);
                 if !self.nodes.is_empty() && !active {
                     return Err("every Node is draining: no Node can hold a Shard".into());
@@ -385,6 +411,7 @@ impl Catalog {
                 let mut altered = c.clone();
                 (altered.fields, altered.dropped_fields) = (fields, dropped_fields);
                 altered.assign_field_ids()?;
+                altered.activate(&BTreeSet::new());
                 *c = Collection { version, ..altered };
             }
             Change::FieldDictionary { id, names } => {
@@ -445,6 +472,28 @@ impl Catalog {
                     true => NodeState::Draining,
                     false => NodeState::Active,
                 };
+            }
+            Change::IndexesActive {
+                id,
+                node,
+                definitions,
+            } => {
+                let c = self.find(id, CollectionState::Active)?;
+                let mut reported = c.clone();
+                reported
+                    .reported
+                    .entry(node)
+                    .or_default()
+                    .extend(definitions);
+                let activated = reported.activate(&BTreeSet::from([node]));
+                if !activated && reported.reported == c.reported {
+                    return Err(format!("Node {node} reports nothing new of {id}"));
+                }
+                // Only an activation is for the Nodes to act on: they retire the predecessor.
+                if activated {
+                    reported.version = version;
+                }
+                *c = reported;
             }
         }
         self.version = version;
@@ -593,6 +642,58 @@ impl Collection {
     pub fn definitions(&self, ids: &[u16]) -> Vec<IndexDefinition> {
         (self.fields.values().zip(ids))
             .flat_map(|(decl, id)| decl.definitions(*id))
+            .collect()
+    }
+
+    /// Brings `active` and `reported` into line with the declared definitions: a definition
+    /// every Node of an In-sync set has reported becomes active, in place of the one of its
+    /// field and kind; an active definition neither declared nor serving in place of a
+    /// declared one goes, and so do the reports of what is not pending. Whether a definition
+    /// became active. A Collection whose Shards are placed nowhere yet (a Server of before) is
+    /// held by the Node alone, `alone`.
+    fn activate(&mut self, alone: &BTreeSet<Uuid>) -> bool {
+        let declared = self
+            .declared_ids()
+            .map_or_else(Vec::new, |ids| self.definitions(&ids));
+        let mut holders: BTreeSet<Uuid> = (self.shards.iter())
+            .flat_map(|s| s.in_sync.iter().copied())
+            .collect();
+        if holders.is_empty() {
+            holders.clone_from(alone);
+        }
+        let kind = |d: &IndexDefinition| (d.field_id, std::mem::discriminant(&d.kind));
+        let mut activated = false;
+        for d in &declared {
+            let id = d.definition_id();
+            let everywhere =
+                (holders.iter()).all(|n| self.reported.get(n).is_some_and(|r| r.contains(&id)));
+            if !self.active.contains(d) && everywhere && !holders.is_empty() {
+                self.active.retain(|a| kind(a) != kind(d));
+                self.active.push(d.clone());
+                activated = true;
+            }
+        }
+        let serving = |a: &IndexDefinition| {
+            let replacing = |d: &IndexDefinition| kind(d) == kind(a);
+            declared.contains(a) || declared.iter().any(replacing)
+        };
+        self.active.retain(serving);
+        let pending: BTreeSet<u64> = (declared.iter())
+            .filter(|d| !self.active.contains(d))
+            .map(IndexDefinition::definition_id)
+            .collect();
+        for r in self.reported.values_mut() {
+            r.retain(|id| pending.contains(id));
+        }
+        self.reported.retain(|_, r| !r.is_empty());
+        activated
+    }
+
+    /// The ids of the definitions active for the Collection: what its searches read.
+    pub fn active_ids(&self) -> Vec<u64> {
+        self.active
+            .iter()
+            .map(IndexDefinition::definition_id)
             .collect()
     }
 
@@ -1307,6 +1408,8 @@ mod tests {
             fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
             dropped_fields: BTreeSet::from(["subtitle".to_string()]),
             field_ids: None,
+            active: Vec::new(),
+            reported: Default::default(),
             version: 0,
         }
     }
@@ -1389,6 +1492,8 @@ mod tests {
             fields: BTreeMap::new(),
             dropped_fields: BTreeSet::new(),
             field_ids: None,
+            active: Vec::new(),
+            reported: Default::default(),
             version: 1,
         };
         let keys = ["", "a", "doc-1", "doc-2", "é", "another key", "k7", "k8"];
@@ -1486,6 +1591,115 @@ mod tests {
             one.collections[0].field_ids.as_ref().unwrap().len(),
             MAX_FIELD_IDS
         );
+    }
+
+    #[test]
+    fn a_definition_is_active_once_every_node_holding_a_replica_reports_it_in_its_predecessor_s_place(
+    ) {
+        let nodes: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: nodes.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        // Two Shards, on the first two Nodes; the third holds no Replica.
+        let mut c = collection("a");
+        let id = c.id;
+        let text = |stemmer| FieldDecl {
+            text: Some(AnalyzerConfig {
+                stemmer,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let stemmed = text(AnalyzerConfig::default().stemmer);
+        (c.shards, c.dropped_fields) = (shard_ranges(2), BTreeSet::new());
+        c.fields = BTreeMap::from([("title".to_string(), stemmed.clone())]);
+        c.field_ids = Some(BTreeMap::new());
+        catalog.apply(creating(c)).unwrap();
+        // A create's definitions are active from its version: its Shards are created empty.
+        let created = catalog.collections[0].clone();
+        let old = stemmed.definitions(0)[0].clone();
+        assert_eq!(created.active, std::slice::from_ref(&old));
+
+        // A replacement and a new filter field: the old definition stays active meanwhile.
+        let unstemmed = text(None);
+        let new = unstemmed.definitions(0)[0].clone();
+        let filter = FieldDecl {
+            filter: true,
+            ..Default::default()
+        };
+        let fields = BTreeMap::from([
+            ("title".to_string(), unstemmed),
+            ("year".to_string(), filter.clone()),
+        ]);
+        let altering = Change::Alter {
+            id,
+            fields,
+            dropped_fields: BTreeSet::new(),
+        };
+        let altered = catalog.apply(altering).unwrap();
+        let year = filter.definitions(1)[0].clone();
+        assert_eq!(catalog.collections[0].active, std::slice::from_ref(&old));
+        let report = |node: Uuid, definitions: &[&IndexDefinition]| Change::IndexesActive {
+            id,
+            node,
+            definitions: definitions.iter().map(|d| d.definition_id()).collect(),
+        };
+
+        // One Node reports both, the other only the filter: the filter is active, at a new
+        // version of the Collection; then the replacement, in its predecessor's place.
+        let mut log = vec![
+            report(nodes[0], &[&new, &year]),
+            report(nodes[1], &[&year]),
+            report(nodes[1], &[&new, &year]),
+        ];
+        let mut other = catalog.clone();
+        let first = catalog.apply(log[0].clone()).unwrap();
+        assert_eq!(catalog.collections[0].version, altered, "nothing activated");
+        let second = catalog.apply(log[1].clone()).unwrap();
+        assert_eq!(catalog.collections[0].version, second);
+        assert_eq!(catalog.collections[0].active, [old.clone(), year.clone()]);
+        let third = catalog.apply(log[2].clone()).unwrap();
+        assert_eq!(
+            (
+                &catalog.collections[0].active,
+                catalog.collections[0].version
+            ),
+            (&vec![year.clone(), new.clone()], third)
+        );
+        assert_eq!(catalog.collections[0].reported, BTreeMap::new());
+        assert!(first < second && second < third);
+
+        // Refused, changing nothing: a report of what is active, or of what is not declared.
+        let applied = catalog.clone();
+        assert!(catalog.apply(report(nodes[0], &[&new])).is_err());
+        assert!(catalog.apply(report(nodes[0], &[&old])).is_err());
+        assert_eq!(catalog, applied);
+        // A field that loses its filter loses its active definition with it.
+        let fields = BTreeMap::from([
+            ("title".to_string(), text(None)),
+            ("year".to_string(), FieldDecl::default()),
+        ]);
+        let dropping_filter = Change::Alter {
+            id,
+            fields,
+            dropped_fields: BTreeSet::new(),
+        };
+        catalog.apply(dropping_filter.clone()).unwrap();
+        assert_eq!(catalog.collections[0].active, [new]);
+
+        // Every Node applying the log reaches the same Catalog.
+        log.extend([report(nodes[0], &[&old]), dropping_filter]);
+        for change in log {
+            let _ = other.apply(change);
+        }
+        assert_eq!(other.collections[0].active, catalog.collections[0].active);
     }
 
     #[test]

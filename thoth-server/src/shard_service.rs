@@ -827,6 +827,7 @@ mod tests {
                 window: 20,
             }),
             top_k: 10,
+            active: Some(vec![11, 12]),
         }
     }
 

@@ -210,6 +210,8 @@ fn create(name: &str, max_collections: u32) -> Change {
         fields: Default::default(),
         dropped_fields: Default::default(),
         field_ids: Some(Default::default()),
+        active: Vec::new(),
+        reported: Default::default(),
         version: 0,
     };
     Change::Create {
@@ -637,4 +639,84 @@ fn a_drop_cut_at_each_step_on_either_node_is_finished_by_the_reconcile_at_its_re
             drop_cut_then_restart(cut, at);
         }
     }
+}
+
+/// The `index_state` of the field `field` of `articles` on `node`.
+fn index_state(node: &Node, field: &str) -> Value {
+    let path = format!("{COLLECTIONS}/articles");
+    let got = runtime().block_on(call(&node.api, "GET", &path, ""));
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    got.1["fields"][field]["index_state"].clone()
+}
+
+/// An alter returns once every Replica's Schema is changed (clustering design section 5.3), and
+/// a definition is active for the Collection once every Node holding a Replica has reported it
+/// Active, by one Catalog change (section 7.2): with a placed Node down, the alter times out
+/// committed, its definition is not active though the other Node's Replica holds it Active, and
+/// both complete once the Node returns.
+#[test]
+fn with_a_placed_node_down_an_alter_times_out_committed_and_its_definition_waits_for_every_node() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(4);
+    let up = |at: usize| node_on(Arc::new(RealFs), dirs[at].path(), &network, deadline);
+    let mut nodes = vec![up(0), up(1)];
+    joined(&nodes);
+    // A Shard on each Node; the one that is not the Leader stops.
+    let id = id_of(&created(&nodes[0], &articles(2).to_string()));
+    let down_id = nodes[1].coordinator.node_id();
+    stop(nodes.remove(1));
+    let alter = json!({ "put_fields": { "author": { "filter": true } } }).to_string();
+    let path = format!("{COLLECTIONS}/articles");
+    let (started, altering) = (Instant::now(), call(&nodes[0].api, "PATCH", &path, &alter));
+    let (status, body) = runtime().block_on(altering);
+    assert!(started.elapsed() >= deadline * 9 / 10, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "cluster_unavailable", "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("is altered"), "{message}");
+    assert!(message.contains(&down_id.to_string()), "{message}");
+
+    // Committed, and Active on the Replica of the Node that is up, which reported it: not
+    // active for the Collection.
+    let catalog = nodes[0].coordinator.catalog();
+    let altered = catalog.collections.iter().find(|c| c.id == id).unwrap();
+    let author_id = altered.field_ids.as_ref().unwrap()["author"];
+    let author = altered.fields["author"].definitions(author_id)[0].clone();
+    assert!(!altered.active.contains(&author));
+    let up_id = nodes[0].coordinator.node_id();
+    let reported = BTreeSet::from([author.definition_id()]);
+    assert_eq!(altered.reported, [(up_id, reported)].into());
+    assert_eq!(index_state(&nodes[0], "author"), "backfilling");
+
+    // The Node returns and changes its Replica's Schema: the same alter returns, and once that
+    // Node reports, the definition is active, at one Catalog version on both Nodes.
+    nodes.insert(1, up(1));
+    let start = Instant::now();
+    loop {
+        let (status, body) = runtime().block_on(call(&nodes[0].api, "PATCH", &path, &alter));
+        if status == StatusCode::OK {
+            break;
+        }
+        assert_eq!(body["error"]["code"], "cluster_unavailable", "{body}");
+        assert!(start.elapsed() < Duration::from_secs(60), "{body}");
+    }
+    let start = Instant::now();
+    let catalog = loop {
+        let catalog = same(&nodes);
+        let c = catalog.collections.iter().find(|c| c.id == id).unwrap();
+        if c.active.contains(&author) {
+            break catalog;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{c:#?}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let activated = catalog.collections.iter().find(|c| c.id == id).unwrap();
+    assert!(activated.version > altered.version);
+    assert!(activated.reported.is_empty());
+    for node in &nodes {
+        assert_eq!(index_state(node, "author"), "active");
+    }
+    holds_what_is_placed(&dirs, &nodes, id);
 }

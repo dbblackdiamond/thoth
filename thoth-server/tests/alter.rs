@@ -68,7 +68,9 @@ fn an_alter_declares_and_drops_fields_and_the_document_calls_follow_it() {
             "drop_fields": ["lang"]
         });
         let altered = ok(&router, "PATCH", ARTICLES, &alter).await;
-        assert_eq!(altered["version"], 2);
+        // The alter, then the Catalog change that activates its definitions: the Shards hold
+        // no Segment, so the Node reports them Active at once.
+        assert_eq!(altered["version"], 3);
         assert_eq!((&altered["id"], &altered["shards"]), (&created["id"], &json!(2)));
         let fields = altered["fields"].as_object().unwrap();
         let names: Vec<&str> = fields.keys().map(String::as_str).collect();
@@ -165,7 +167,7 @@ fn an_alter_declares_and_drops_fields_and_the_document_calls_follow_it() {
         }
         altered
     });
-    assert_eq!(coordinator.catalog().version, 2);
+    assert_eq!(coordinator.catalog().version, 3);
     drop((coordinator, router));
 
     // After a restart the Collection is as altered, and the dropped name is still taken.
@@ -202,7 +204,8 @@ fn start(fs: Arc<dyn Fs>, dir: &Path) -> Arc<Coordinator> {
 }
 
 /// The Collection once altered: every definition it declares is registered on both Shards,
-/// which hold no document, so each is active at once.
+/// which hold no document, so each is Active at once there, and active for the Collection from
+/// the Catalog change after the alter's.
 fn check_altered(info: &CollectionInfo, what: &str) {
     let fields: Vec<_> = (info.fields.iter())
         .map(|(name, field)| (name.as_str(), field.index_state))
@@ -218,14 +221,16 @@ fn check_altered(info: &CollectionInfo, what: &str) {
     ];
     assert_eq!(
         (info.version, fields.as_slice()),
-        (2, &expected[..]),
+        (3, &expected[..]),
         "{what}"
     );
 }
 
 /// An alter cut at the crash point `point`, hit `nth` after the Collection was created, then
 /// a restart on what the cut left: the reconcile at start reaches the committed state, the
-/// Collection as it was or as altered.
+/// Collection as it was or as altered. A cut in the second catalog write, the report that
+/// activates the definitions, leaves the alter done: it returns, and the reconcile at start
+/// reports again.
 fn cut_then_restart(point: &str, nth: u64) {
     let what = format!("{point} #{nth}");
     let dir = tempfile::tempdir().unwrap();
@@ -234,7 +239,8 @@ fn cut_then_restart(point: &str, nth: u64) {
     fault.arm_crash_point_at(point, fault.crash_point_hits(point) + nth);
     let cut = runtime().block_on(coordinator.alter_collection("default", "articles", alter()));
     assert!(fault.crashed(), "{what}");
-    assert!(cut.is_err(), "{what}: {cut:?}");
+    let report = point.starts_with("catalog.") && nth == 2;
+    assert_eq!(cut.is_err(), !report, "{what}: {cut:?}");
     drop(coordinator);
     let fs = fault.recover();
 
@@ -251,7 +257,7 @@ fn cut_then_restart(point: &str, nth: u64) {
     }
     assert_eq!(
         held.version > 1,
-        !point.starts_with("catalog.") || point == "catalog.dir_synced",
+        report || !point.starts_with("catalog.") || point == "catalog.dir_synced",
         "{what}"
     );
     // The same alter again applies it, or finds it applied.
@@ -266,7 +272,8 @@ fn cut_then_restart(point: &str, nth: u64) {
 #[test]
 fn an_alter_cut_at_each_write_point_is_finished_by_the_reconcile_at_the_next_start() {
     // The points of one alter, in order: the catalog write, the reconcile's field dictionary
-    // write for the new name, then a manifest publish on each Shard.
+    // write for the new name, then a manifest publish on each Shard, then the catalog write of
+    // the report that activates the new definitions.
     let dir = tempfile::tempdir().unwrap();
     let fault = Arc::new(FaultFs::new(unsynced_fs()));
     let coordinator = start(fault.clone(), dir.path());
@@ -276,10 +283,10 @@ fn an_alter_cut_at_each_write_point_is_finished_by_the_reconcile_at_the_next_sta
     let altered = runtime().block_on(coordinator.alter_collection("default", "articles", alter()));
     check_altered(&altered.unwrap(), "no cut");
     // A Shard's background work (a Deriver promoting a definition, say) may publish in the same
-    // window, more so on a loaded machine: the alter's own writes are at least one catalog
-    // write, one field dictionary write and one publish per Shard, and only those are cut.
+    // window, more so on a loaded machine: the alter's own writes are at least two catalog
+    // writes, one field dictionary write and one publish per Shard, and only those are cut.
     let own = |point: &str| match point.split('.').next() {
-        Some("manifest" | "current") => 2,
+        Some("manifest" | "current" | "catalog") => 2,
         _ => 1,
     };
     let mut cuts = Vec::new();
@@ -296,8 +303,8 @@ fn an_alter_cut_at_each_write_point_is_finished_by_the_reconcile_at_the_next_sta
     let hits = |point: &str| cuts.iter().filter(|(p, _)| p == point).count();
     assert_eq!(
         ["catalog.dir_synced", "fields.dir_synced", "current.renamed"].map(hits),
-        [1, 1, 2],
-        "one catalog write, one field dictionary write, one publish per Shard: {seen:?}"
+        [2, 1, 2],
+        "two catalog writes, one field dictionary write, one publish per Shard: {seen:?}"
     );
     drop(coordinator);
     // Creating a Shard syncs its fjall keyspaces for real, about two seconds each: in parallel.

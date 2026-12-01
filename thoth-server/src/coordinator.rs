@@ -14,12 +14,15 @@ use crate::stats::ApiStats;
 use crate::transport::{Faults, InMemoryNetwork};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Ack, Engine, LogError, Revision, RESERVED_OP_ID_PREFIX};
+use thoth_engine::schema::IndexState;
+use thoth_engine::search::IndexDefinition;
 use thoth_format::limits::{
     MAX_ACTIVE_FIELDS, MAX_BATCH_BYTES, MAX_FIELD_NAME_BYTES, MAX_OP_ID_BYTES, MAX_VECTOR_DIMS,
     MAX_VECTOR_ROWS,
@@ -48,6 +51,9 @@ pub const SEARCHES_IN_FLIGHT: &str = "thoth_api_searches_in_flight";
 /// in-memory network of `server.shard_ops_through_transport`.
 #[doc(hidden)]
 pub const IN_MEMORY_NODES: [&str; 2] = ["coordinator", "node"];
+/// How often the reconcile thread looks at the Replicas building a definition not active for
+/// its Collection yet, to report it once built ([`Coordinator::follow`]).
+const REPORT_EVERY: Duration = Duration::from_millis(200);
 
 /// Adds `amount` to a gauge for as long as it lives, so a call the deadline cancels gives it
 /// back too.
@@ -507,6 +513,11 @@ impl Coordinator {
             coordinator.finish_drop(&dropping);
         }
         coordinator.reconciled(catalog.version);
+        // A Node alone leads its Catalog: it reports what its Replicas hold Active now. In a
+        // cluster the reconcile thread does, once it runs ([`Coordinator::follow`]).
+        if catalog.nodes.len() < 2 {
+            coordinator.reconcile_placed();
+        }
         Ok(coordinator)
     }
 
@@ -519,8 +530,11 @@ impl Coordinator {
     /// Reconciles what the Catalog places on this Node after each change it applies, on a
     /// thread of its own, until the Coordinator is dropped or stops
     /// ([`Coordinator::reconcile_placed`]), and starts the drop task of each `dropping`
-    /// Collection placed here, each on a thread of its own ([`Coordinator::drops`]).
-    fn follow(self: &Arc<Self>) {
+    /// Collection placed here, each on a thread of its own ([`Coordinator::drops`]); and while a
+    /// definition its Replicas are building is not active for its Collection, every
+    /// [`REPORT_EVERY`] too, to report it once built. A Server whose Node is alone for good
+    /// ([`Coordinator::open`]) starts it once in an `Arc`.
+    pub fn follow(self: &Arc<Self>) {
         let Some(applied) = self.catalog.watch_applied() else {
             return;
         };
@@ -528,7 +542,16 @@ impl Coordinator {
         // Holds the Coordinator only while it reconciles, not while a change made here holds
         // `changes`, so a Coordinator dropped meanwhile is dropped by its owner.
         let follow = move || {
-            while applied.recv().is_ok() {
+            // A first look soon after the start, which in a cluster reports nothing.
+            let mut building = true;
+            loop {
+                let woken = match building {
+                    true => applied.recv_timeout(REPORT_EVERY),
+                    false => applied.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                if woken == Err(RecvTimeoutError::Disconnected) {
+                    return;
+                }
                 loop {
                     let reconciled = {
                         let Some(this) = this.upgrade() else { return };
@@ -541,7 +564,7 @@ impl Coordinator {
                             Err(std::sync::TryLockError::WouldBlock) => None,
                         };
                         if change.is_some() {
-                            this.reconcile_placed();
+                            building = this.reconcile_placed();
                             for dropping in this.drops() {
                                 let this = Arc::clone(&this);
                                 let task = std::thread::Builder::new().name("thoth-drop".into());
@@ -572,27 +595,93 @@ impl Coordinator {
 
     /// Brings what this Node's applied Catalog places on it into line: each active Collection
     /// changed since the version this Node last reconciled to, then reports that Catalog's
-    /// version. A `dropping` Collection is left to its drop task ([`Coordinator::drops`]).
-    /// Idempotent; run under `changes` after each change this Node makes and each one it
-    /// applies.
-    fn reconcile_placed(&self) {
-        let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
-        if since >= catalog.version || !lock(&self.not_open).is_empty() {
-            return;
+    /// version; then reports the definitions its Replicas hold Active ([`Coordinator::report`]),
+    /// and reconciles again what that changed. A `dropping` Collection is left to its drop task
+    /// ([`Coordinator::drops`]). Idempotent; run under `changes` after each change this Node
+    /// makes and each one it applies. Whether a definition here is still building.
+    fn reconcile_placed(&self) -> bool {
+        loop {
+            let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
+            if !lock(&self.not_open).is_empty() {
+                return false;
+            }
+            if since < catalog.version {
+                let changed = (catalog.collections.iter())
+                    .filter(|c| c.state == CollectionState::Active && c.version > since);
+                for c in changed {
+                    self.reconcile(c);
+                }
+                self.reconciled(catalog.version);
+            }
+            let building = self.report(&catalog);
+            if self.catalog.snapshot().version == catalog.version {
+                return building;
+            }
         }
-        let changed = (catalog.collections.iter())
-            .filter(|c| c.state == CollectionState::Active && c.version > since);
-        for c in changed {
-            self.reconcile(c);
+    }
+
+    /// Reports to the Catalog, per Collection placed here, the declared definitions not active
+    /// for it yet that every Replica this Node holds has `Active` ([`Change::IndexesActive`]),
+    /// once each: the Catalog activates one when every Node holding a Replica has (clustering
+    /// design section 7.2). Whether some such definition is not `Active` on every Replica here
+    /// yet, or its report did not commit: it is to be looked at again.
+    fn report(&self, catalog: &Catalog) -> bool {
+        let me = self.catalog.id();
+        let mut building = false;
+        for c in (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active) {
+            let Some(ids) = c.declared_ids() else {
+                continue;
+            };
+            let pending: Vec<u64> = (c.definitions(&ids).iter())
+                .filter(|d| !c.active.contains(d))
+                .map(IndexDefinition::definition_id)
+                .collect();
+            let host = lock(&self.hosts).get(&c.id).cloned();
+            let Some(host) = host.filter(|h| !pending.is_empty() && !h.shards.is_empty()) else {
+                continue;
+            };
+            let states: Vec<_> = host
+                .shards
+                .iter()
+                .map(|s| shard_ops::index_states(s))
+                .collect();
+            let everywhere = |id: &u64| {
+                let active = |s: &Vec<(u64, IndexState)>| s.contains(&(*id, IndexState::Active));
+                states.iter().all(active)
+            };
+            let built: BTreeSet<u64> = pending.iter().copied().filter(everywhere).collect();
+            building |= built.len() < pending.len();
+            let reported = c.reported.get(&me);
+            if built
+                .iter()
+                .all(|id| reported.is_some_and(|r| r.contains(id)))
+            {
+                continue;
+            }
+            let change = Change::IndexesActive {
+                id: c.id,
+                node: me,
+                definitions: built,
+            };
+            if let Err(e) = self.commit(change) {
+                tracing::warn!(collection = %c.name, collection_id = %c.id, error = ?e, "the definitions this Node holds Active are not reported yet");
+                building = true;
+            }
         }
-        self.reconciled(catalog.version);
+        building
     }
 
     /// Waits until every other Node `c` is placed on has reported a Catalog version that holds
-    /// it, so holds its Replicas open, until `until`. The Collection is in the Catalog either
-    /// way: a Node that does not report in time is answered 503, and the create sent again
-    /// waits again.
-    fn placed_open(&self, c: &Collection, until: Instant) -> Result<(), ApiError> {
+    /// it, so holds its Replicas open and their Schema changed, until `until`. The change is in
+    /// the Catalog either way: a Node that does not report in time is answered 503, and the
+    /// same call sent again waits again. `(done, ready, call)` name the call in the answer:
+    /// `("created", "open", "create")` or `("altered", "changed", "alter")`.
+    fn placed_open(
+        &self,
+        c: &Collection,
+        until: Instant,
+        (done, ready, call): (&str, &str, &str),
+    ) -> Result<(), ApiError> {
         let catalog = self.catalog.snapshot();
         let nodes: BTreeSet<Uuid> = (c.shards.iter().flat_map(|s| s.placement.iter()))
             .filter(|n| catalog.nodes.len() > 1 && catalog.nodes.contains_key(n))
@@ -604,7 +693,7 @@ impl Coordinator {
         }
         let late: Vec<String> = late.iter().map(Uuid::to_string).collect();
         Err(ApiError::ClusterUnavailable(format!(
-            "Collection `{}` is created (Catalog version {}), and its Replicas on Node {} are not open yet; the same create, sent again, returns once they are",
+            "Collection `{}` is {done} (Catalog version {}), and its Replicas on Node {} are not {ready} yet; the same {call}, sent again, returns once they are",
             c.name,
             c.version,
             late.join(", ")
@@ -911,7 +1000,7 @@ impl Coordinator {
                     Arc::clone(&self.fs),
                     &dir.join(format!("shard-{}", range.shard_id)),
                     identity,
-                    (ids, c.definitions(ids)),
+                    (ids, c.definitions(ids), &c.active),
                 ),
             };
             match opened {
@@ -1011,7 +1100,7 @@ impl Coordinator {
         let field = |(name, decl): (&String, &FieldDecl)| {
             let index_state = host
                 .as_ref()
-                .and_then(|h| h.index_state(name, decl, &states));
+                .and_then(|h| h.index_state(name, decl, &states, &c.active));
             let decl = decl.clone();
             (name.clone(), FieldInfo { decl, index_state })
         };
@@ -1045,7 +1134,9 @@ impl Coordinator {
         let created = tokio::task::spawn_blocking(move || {
             span.in_scope(|| {
                 let created = this.create(&tenant, decl)?;
-                this.placed_open(&created, until).map(|()| created)
+                let created_open = ("created", "open", "create");
+                this.placed_open(&created, until, created_open)
+                    .map(|()| created)
             })
         });
         let created = created
@@ -1083,6 +1174,8 @@ impl Coordinator {
             dropped_fields: Default::default(),
             // Applying the change assigns the field ids.
             field_ids: Some(BTreeMap::new()),
+            active: Vec::new(),
+            reported: Default::default(),
             version: 0,
         };
         let change = Change::Create {
