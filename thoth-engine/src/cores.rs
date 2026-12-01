@@ -81,7 +81,7 @@ pub(crate) fn in_turn<R>(f: impl FnOnce() -> R) -> R {
 /// Lowers the calling thread to nice `nice` (`cpu.background_nice`), so on a saturated host
 /// searches preempt the background work it runs; the threads it starts inherit it
 /// (thoth-ng-o1qu.3). Linux only: elsewhere a nice is the whole process's, searches included.
-pub(crate) fn lower_priority(nice: u32) {
+pub fn lower_priority(nice: u32) {
     if !cfg!(target_os = "linux") || nice == 0 {
         return;
     }
