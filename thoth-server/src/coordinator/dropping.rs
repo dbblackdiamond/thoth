@@ -8,6 +8,7 @@
 use super::{lock, ApiError, CollectionInfo, Coordinator};
 use crate::catalog::{Catalog, CatalogError, Change, Collection, CollectionState, ShardRange};
 use crate::host::ShardHost;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,7 +47,12 @@ impl Coordinator {
                 let _change = lock(&this.changes);
                 this.drops()
             };
-            drops.iter().for_each(|c| this.finish_drop(c))
+            // Dropped, not shadowed: the task holds the Coordinator by a `Weak` from here on.
+            let held = Arc::downgrade(&this);
+            std::mem::drop(this);
+            drops
+                .iter()
+                .for_each(|c| Self::finish_drop(|| held.upgrade(), c))
         };
         tokio::task::spawn_blocking(move || span.in_scope(drop));
         info
@@ -90,22 +96,62 @@ impl Coordinator {
             .collect()
     }
 
-    /// The drop task on this Node, from wherever an earlier run stopped. Its report is sent again
-    /// until a Leader commits it. Another step that fails leaves the Collection `dropping` and
-    /// this Node in its Placement, for the reconcile after the next change this Node applies, or
-    /// at its next start.
-    pub(super) fn finish_drop(&self, c: &Collection) {
-        match self.drop_steps(c) {
+    /// The drop task on this Node, from wherever an earlier run stopped, run by the Coordinator
+    /// `held` gives, asked again for each try at the report, which is sent until a Leader commits
+    /// it: a task holding the Coordinator by a `Weak` keeps it only while it works, and ends once
+    /// it is dropped, leaving the report to the next start. Another step that fails leaves the
+    /// Collection `dropping` and this Node in its Placement, for the reconcile after the next
+    /// change this Node applies, or at its next start.
+    pub(super) fn finish_drop<C: Deref<Target = Self>>(
+        held: impl Fn() -> Option<C>,
+        c: &Collection,
+    ) {
+        let Some(this) = held() else { return };
+        let steps = this.drop_steps(c);
+        drop(this);
+        match steps.and_then(|()| Self::report_dropped(&held, c)) {
             Ok(()) => {
                 tracing::info!(collection = %c.name, collection_id = %c.id, "Collection dropped on this Node")
             }
             Err(cause) => {
-                lock(&self.drops).remove(&c.id);
+                if let Some(this) = held() {
+                    lock(&this.drops).remove(&c.id);
+                }
                 tracing::error!(collection = %c.name, collection_id = %c.id, cause, "the drop did not finish on this Node: the next change it applies, or its next start, resumes it")
             }
         }
     }
 
+    /// Commits this Node's report that `c` is dropped here, sent again while no Leader commits
+    /// it, as no later change may come to retry it; until the Coordinator `held` gives for a try
+    /// is gone or stopping.
+    fn report_dropped<C: Deref<Target = Self>>(
+        held: &impl Fn() -> Option<C>,
+        c: &Collection,
+    ) -> Result<(), String> {
+        let mut wait = Duration::from_millis(100);
+        loop {
+            let this = held().ok_or("the Server stopped before a Leader committed the report")?;
+            let reported = {
+                let _change = lock(&this.changes);
+                let node = this.catalog.id();
+                this.catalog.commit(Change::Dropped { id: c.id, node })
+            };
+            match reported {
+                Err(CatalogError::Unavailable(why)) if this.stopping().is_none() => {
+                    tracing::warn!(collection = %c.name, collection_id = %c.id, why, "the drop's report found no Leader: sent again")
+                }
+                reported => {
+                    return (reported.map(drop)).map_err(|e| format!("committing the catalog: {e}"))
+                }
+            }
+            drop(this);
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(5));
+        }
+    }
+
+    /// Closes this Node's Shards of `c`, removes their keyspaces and deletes its files here.
     fn drop_steps(&self, c: &Collection) -> Result<(), String> {
         let host = lock(&self.hosts).remove(&c.id);
         for shard in host.map(|h| h.shards.clone()).into_iter().flatten() {
@@ -134,25 +180,7 @@ impl Coordinator {
         };
         let deleted =
             remove_tree(&*self.fs, &collections.join(c.id.to_string())).and_then(|()| synced());
-        deleted.map_err(|e| format!("deleting its files: {e}"))?;
-        // Sent again while no Leader commits it: no later change may come to retry it.
-        let (node, mut wait) = (self.catalog.id(), Duration::from_millis(100));
-        loop {
-            let reported = {
-                let _change = lock(&self.changes);
-                self.catalog.commit(Change::Dropped { id: c.id, node })
-            };
-            match reported {
-                Err(CatalogError::Unavailable(why)) if self.stopping().is_none() => {
-                    tracing::warn!(collection = %c.name, collection_id = %c.id, why, "the drop's report found no Leader: sent again");
-                    std::thread::sleep(wait);
-                    wait = (wait * 2).min(Duration::from_secs(5));
-                }
-                reported => {
-                    return (reported.map(drop)).map_err(|e| format!("committing the catalog: {e}"))
-                }
-            }
-        }
+        deleted.map_err(|e| format!("deleting its files: {e}"))
     }
 
     /// Drops `shard`, which closes it, once no call in flight holds it.
