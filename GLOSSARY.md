@@ -268,3 +268,7 @@ _Avoid_: Learner, lagging, out of sync
 **Move**:
 Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves.
 _Avoid_: Relocation, migration, rebalance (that is a policy that triggers Moves)
+
+**Offered file**:
+A file a Node lets the other Nodes copy, under a name, until it withdraws it. A Node copies one by its name, never by a path, and keeps it only if it hashes to the hash it was given: a Codebook's file, a Move's Packs and derived files.
+_Avoid_: Shared file, download, export (that is a Shard's)
