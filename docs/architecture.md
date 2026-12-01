@@ -113,7 +113,9 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   `within_request_bytes` (section 2.6). `ApiError` maps to one status and code (`status`) and,
   for 429 and some 503s, a `Retry-After` header (`retry_after`).
 - **Admin port** (`server.admin_bind`, `admin.rs`): `/livez`, `/readyz`, `/stats` (`ApiStats`,
-  `stats.rs`) and `/metrics` (the `Telemetry` snapshot as Prometheus text). Read-only, no key.
+  `stats.rs`), `/metrics` (the `Telemetry` snapshot as Prometheus text) and `GET
+  /cluster/nodes` (the Catalog's Nodes), read-only and without a key; `POST /cluster/join`
+  (`Coordinator::join`), with a management key.
 
 ### 2.3 Authentication
 
@@ -167,9 +169,19 @@ changed it.
 - **Changes:** a `Change` (create, alter, drop, remove) is one entry of the Catalog's Raft log
   (`raft.rs`), applied by `Catalog::apply`, which checks it against the Catalog it applies to
   and answers the version it made or why it is refused. The version is the count of changes
-  applied; Raft's own entries (blank, membership) do not count, and the membership sets
-  `nodes`. The Server is a cluster of one Node, its only voter, initialized at its first start
-  (`CatalogStore::open`), which elects itself at once.
+  applied. The membership sets `nodes`: a membership entry that changes them counts, except the
+  first, which records the Node that started the cluster; a blank entry does not. A Server is a
+  cluster of one Node, its only voter, initialized at its first start (`CatalogStore::open`),
+  which elects itself at once.
+- **Joining** (`catalog/join.rs`, `CatalogStore::join`): the Node asks the Node named (a
+  `raft::Join` through the `Transport`) whether its cluster would add it (same cluster key, not
+  a member already), checks it holds no Collection, marks the join in `data_dir/join`, drops
+  its own `raft-log` and `raft-snapshot`, marks that done, starts an empty Raft group, and asks
+  again to be added: the Node named adds it as a non-voter if it is the Leader, or passes the
+  request to the Leader. It returns once the Catalog it applies lists it, and removes the
+  mark. A start that finds the mark finishes the join. A converted directory's snapshot is
+  never left beneath an unpurged log, so a Node that joins is sent the snapshot, not only the
+  log after it.
 - **On disk:** `data_dir/node-id` (the Node's UUIDv7, made at its first start),
   `data_dir/raft-log` (the vote and the log) and `data_dir/raft-snapshot` (the applied Catalog,
   every 100 changes), each written whole behind its CRC-32C to `.tmp`, synced, renamed,
@@ -218,8 +230,10 @@ changed it.
   `server.shard_ops_through_transport` sends the Server's own through the in-memory network,
   and a Node out of reach is answered as an unavailable Shard (503).
 - **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016): its log and snapshots
-  written whole through `Fs`, its messages as CBOR through the `Transport` (no other Node
-  yet), and the Catalog as its state machine (section 2.5). Its runtime
+  written whole through `Fs`, its messages and joins as CBOR through the `Transport`, to each
+  Node at its cluster address (`NodeAddr::cluster`; until the cluster listener, its id on an
+  in-memory network of its own, or shared by the Nodes of a test through
+  `Coordinator::open_on`), and the Catalog as its state machine (section 2.5). Its runtime
   (`raft/runtime.rs`) draws election timeouts from a seed and wakes tasks in a fixed order, so
   a seeded simulation of three Nodes with cuts and partitions replays (`tests/raft_replay.rs`).
 
@@ -826,6 +840,7 @@ in `log/mod.rs` and `manifest.rs`.
 data_dir/
   node-id                               the Node's id, a UUIDv7 (CatalogStore::open)
   raft-log, raft-snapshot               the Catalog's Raft log and its snapshot (raft.rs)
+  join                                  a join under way (CatalogStore::join), until it is done
   directories/                          the Engine's fjall Database (Engine::open):
                                           ops.*, pk.*, vis.* keyspaces per Shard, dropped
   collections/{collection_id}/
@@ -852,7 +867,8 @@ data_dir/
 | Path | Written by | Read by |
 |---|---|---|
 | `node-id` | `CatalogStore::open` at the first start | `CatalogStore::open` |
-| `raft-log`, `raft-snapshot` | the Catalog's Raft group (`LogStore`, `StateMachine`) | `CatalogStore::open` at start |
+| `raft-log`, `raft-snapshot` | the Catalog's Raft group (`LogStore`, `StateMachine`); removed by a join | `CatalogStore::open` at start |
+| `join` | `CatalogStore::join`, removed once the join is done | `CatalogStore::open` at start, which finishes the join |
 | `catalog-*` (before the Raft log) | a Server of before | `CatalogStore::open`, once: it converts them, then removes them |
 | `directories/` | the writer's fjall batches, the visibility worker, fjall flushes | `get`, dedupe, `SearchView` |
 | `collections/{id}/fields/` | `FieldDictionaryStore` on create and alter | reconcile, `Codec` |
