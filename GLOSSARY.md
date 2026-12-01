@@ -278,7 +278,7 @@ The state of a Replica that copies its Shard's Canonical log and is not in the I
 _Avoid_: Learner, lagging, out of sync
 
 **Move**:
-Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves.
+Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves. The Catalog lists it on its Shard, under the id the change that starts it assigns and with its step, so a restarted Node takes it up where it stands; its source's retention pin is held under that id for as long as the Catalog lists it.
 _Avoid_: Relocation, migration, rebalance (that is a policy that triggers Moves)
 
 **Offered file**:

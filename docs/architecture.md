@@ -196,7 +196,7 @@ analyzer, filter, vector or multi-vector), dropped field names and the version t
 changed it.
 
 - **Changes:** a `Change` (create, alter, drop, a Node's report that it dropped its Replicas,
-  among others) is one entry of the Catalog's Raft log (`raft.rs`), applied by
+  a Move's start, among others) is one entry of the Catalog's Raft log (`raft.rs`), applied by
   `Catalog::apply`, which checks it against the Catalog it applies to
   and answers the version it made or why it is refused. The version is the count of changes
   applied. The membership sets `nodes`: a membership entry that changes them counts, except the
@@ -255,7 +255,12 @@ changed it.
   its Schema into line (`host::align`); a Collection with no Shard here is left alone, and a
   Node that does not hold a Collection of before's local copy never records it. A hosted
   Collection after an alter is realigned (`realign`) and gets a new
-  `CollectionHost` with the new codec over the same Shards. A `Dropping` Collection's Shards
+  `CollectionHost` with the new codec over the same Shards. Each hosted Shard is then held as
+  the Catalog's Moves ask (`Coordinator::hold_moves`, `coordinator/moves.rs`): one a listed
+  Move takes from this Node is made a Secondary Replica, which freezes its log (CL7), and holds
+  the retention pin `move-{id}`; one the Catalog names the Primary Replica with no such Move
+  takes writes; every other pin is released (INVARIANTS MV4). A Move's destination opens
+  nothing (`ShardRange::hosted_on`). A `Dropping` Collection's Shards
   are not opened: each Node placed on it runs the drop task (`finish_drop`: close its Shards
   there, `Engine::remove_shard_keyspaces`, delete `collections/{id}/`, commit
   `Change::Dropped`, which takes the Node out of the Placement and, the last, the Collection
@@ -880,7 +885,7 @@ all completed. Completion is per Shard, not atomic across Shards.
 | Memtable flushes | fjall workers | memtable rotation by the Engine or fjall | fjall tables under `directories/` | `pk_directory_seq` |
 | malloc trim | `thoth-trim` | every 10 s (Linux, glibc) | none | none |
 | Collection drop, per Node placed | tokio blocking thread, or `thoth-drop` | `DELETE .../collections/{c}` on that Node, the `dropping` state applied, or reconcile at start | removes `collections/{id}/`, keyspaces | the Node's report (`Change::Dropped`) |
-| Reconcile after an applied change | `thoth-reconcile` | the Catalog's state machine applied entries | field dictionary, new Shards | the Node's reconciled version |
+| Reconcile after an applied change | `thoth-reconcile` | the Catalog's state machine applied entries | field dictionary, new Shards, a moving Shard's role and retention pin | the Node's reconciled version |
 | Catalog's Raft group | `thoth-catalog` | a change committed; openraft's timers | `raft-log`; `raft-snapshot` every 100 changes | the applied Catalog |
 
 ## 5. Threads and concurrency
