@@ -171,6 +171,7 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
         ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
         ApiError::JoinRefused(_) => (StatusCode::CONFLICT, "join_refused"),
+        ApiError::SeatRefused(_) => (StatusCode::CONFLICT, "seat_refused"),
         ApiError::ClusterUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "cluster_unavailable"),
         ApiError::Deadline => (StatusCode::GATEWAY_TIMEOUT, "deadline"),
         ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
@@ -305,7 +306,7 @@ async fn identity_encoding_only(request: Request, next: Next) -> Response {
 
 /// `Path`, refusing in the one error shape: a path parameter that is not UTF-8 once decoded
 /// would otherwise get axum's plain text.
-struct ApiPath<T>(T);
+pub(crate) struct ApiPath<T>(pub T);
 
 impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for ApiPath<T> {
     type Rejection = ApiError;

@@ -28,8 +28,8 @@ use openraft::type_config::alias::{
     EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
 use openraft::{
-    ChangeMembers, EntryPayload, OptionalSend, Precondition, RaftLogReader, RaftNetworkFactory,
-    RaftNetworkV2, RaftSnapshotBuilder, StoredMembership,
+    ChangeMembers, EntryPayload, Instant, OptionalSend, Precondition, RaftLogReader, RaftMetrics,
+    RaftNetworkFactory, RaftNetworkV2, RaftSnapshotBuilder, StoredMembership,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,7 @@ use std::io;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use thoth_engine::fs::{Fs, FsError};
 use uuid::Uuid;
 
@@ -407,6 +408,10 @@ enum Message {
     Join(Join),
     /// A Catalog change, from a Node that is not the Leader.
     Change(Change),
+    /// To the Leader: take a vote away.
+    Unseat(Unseat),
+    /// To the Leader: the Nodes it counts down.
+    Down,
 }
 
 /// A Node's side of the Raft group's messages: it reaches the other Nodes at their cluster
@@ -627,7 +632,8 @@ pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
 
 /// One step of [`seat_voters`] on the Leader. A step that fails is tried again at the next
 /// change of the metrics, as the change it waited for (an entry applied, a Leader's first entry
-/// committed) makes one.
+/// committed) makes one. A joint membership it ends may be an [`Unseat`]'s: the voter it leaves
+/// out stays a Node, a non-voter, as the cluster never removes one.
 async fn seat(raft: &Raft, applied: &Mutex<Applied>) {
     let (due, membership) = {
         let applied = lock(applied);
@@ -641,10 +647,195 @@ async fn seat(raft: &Raft, applied: &Mutex<Applied>) {
     let unchanged = Precondition::LastMembershipLogId {
         last_membership_log_id: *membership.log_id(),
     };
-    match raft.change_membership_if(promote, false, [unchanged]).await {
+    match raft.change_membership_if(promote, true, [unchanged]).await {
         Ok(_) => tracing::info!(promoted = ?due, "the voters are seated"),
         Err(e) => tracing::debug!(error = %e, "the voters are not seated yet"),
     }
+}
+
+/// A Node the Leader has had no answer from for this long is down (clustering design section
+/// 13): 60 heartbeats at openraft's interval. It is the Leader's view, in its memory only.
+pub const DOWN_AFTER: Duration = Duration::from_secs(3);
+
+/// A Node that lacks more of the Leader's log than this is far behind, and takes no seat: as
+/// many changes as the Leader keeps between snapshots (`catalog::config`), past which what it
+/// lacks may be purged, so that only the whole Catalog would catch it up.
+pub const FAR_BEHIND: u64 = 100;
+
+/// A Node as the Leader sees it, from openraft's progress of each Node: when the Node last
+/// acknowledged a heartbeat or an append, and the last entry of the Leader's log it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub voter: bool,
+    /// No answer from it for [`DOWN_AFTER`], or none since this Leader was elected. Never the
+    /// Leader itself.
+    pub down: bool,
+    /// How many entries of the Leader's log it lacks.
+    pub behind: u64,
+}
+
+/// Each Node of the membership as the Leader whose metrics `m` are sees it; `None` unless `m`
+/// is a Leader's.
+pub fn seen(m: &RaftMetrics<Types>) -> Option<BTreeMap<NodeId, Seen>> {
+    let (heartbeat, replication) = (m.heartbeat.as_ref()?, m.replication.as_ref()?);
+    let membership = m.membership_config.membership();
+    let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
+    let held = |log: Option<&LogId>| log.map_or(0, |l| l.index() + 1);
+    let last = m.last_log_index.map_or(0, |i| i + 1);
+    let seen = |id: &NodeId| {
+        let acked = heartbeat.get(id).and_then(Option::as_ref);
+        let down = *id != m.id && acked.is_none_or(|at| at.elapsed() > DOWN_AFTER);
+        let behind = last.saturating_sub(held(replication.get(id).and_then(Option::as_ref)));
+        let voter = voters.contains(id);
+        Seen {
+            voter,
+            down,
+            behind,
+        }
+    };
+    Some(membership.nodes().map(|(id, _)| (*id, seen(id))).collect())
+}
+
+/// The Node that takes the seat of a voter that loses its vote: `named`, if it may, or else the
+/// Node that is up with the most recent Catalog, the lowest id breaking ties. A Node may if it
+/// does not vote, is not down and is not far behind. A function of what the Leader sees and
+/// nothing else, so the same state gives the same choice.
+pub fn successor(seen: &BTreeMap<NodeId, Seen>, named: Option<NodeId>) -> Result<NodeId, String> {
+    let unfit = |s: &Seen| {
+        if s.voter {
+            Some("votes already".to_owned())
+        } else if s.down {
+            Some(format!("is down: no answer for {DOWN_AFTER:?}"))
+        } else if s.behind > FAR_BEHIND {
+            let behind = s.behind;
+            Some(format!(
+                "is far behind: it lacks {behind} Catalog changes, more than {FAR_BEHIND}"
+            ))
+        } else {
+            None
+        }
+    };
+    let Some(id) = named else {
+        let fit = seen.iter().filter(|(_, s)| unfit(s).is_none());
+        let first = fit.min_by_key(|(id, s)| (s.behind, **id));
+        return first
+            .map(|(id, _)| *id)
+            .ok_or_else(|| "no Node that is up and not far behind can take the seat".into());
+    };
+    let named = Uuid::from_u128(id);
+    match seen.get(&id).map(unfit) {
+        None => Err(format!("Node {named} is not in the cluster")),
+        Some(Some(why)) => Err(format!("Node {named} {why}")),
+        Some(None) => Ok(id),
+    }
+}
+
+/// A request to the Leader: take the vote from `node`, and give its seat to `successor`, or to
+/// the Node [`successor`] chooses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Unseat {
+    pub node: NodeId,
+    #[serde(default)]
+    pub successor: Option<NodeId>,
+}
+
+/// The Leader's answer to an [`Unseat`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Seated {
+    /// The seat is this Node's now; `None` when the Node named did not vote, so nothing changed.
+    To(Option<NodeId>),
+    /// Refused, and would be again.
+    Refused(String),
+    /// Not now: this Node does not lead, or the voters are changing.
+    Retry(String),
+}
+
+/// Takes the vote from a Node, on the Leader. One membership change, proposed only while the
+/// membership is the one the successor was chosen from: its joint entry seats the successor, the
+/// entry after it takes the vote away, each a Catalog version. The Node stays a Node, a
+/// non-voter. A Leader cut between the two leaves the joint membership, which the next Leader's
+/// [`seat_voters`] ends. Refused for the Leader, which keeps its seat.
+async fn unseat(raft: &Raft, Unseat { node, successor }: Unseat) -> Seated {
+    let m = raft.metrics().borrow_watched().clone();
+    let Some(seen) = self::seen(&m) else {
+        return Seated::Retry("this Node does not lead".into());
+    };
+    let membership = &m.membership_config;
+    let configs = membership.membership().get_joint_config();
+    if configs.len() > 1 {
+        return Seated::Retry("the voters are changing".into());
+    }
+    let named = Uuid::from_u128(node);
+    match seen.get(&node) {
+        None => return Seated::Refused(format!("Node {named} is not in the cluster")),
+        Some(s) if !s.voter => return Seated::To(None),
+        _ if node == m.id => {
+            return Seated::Refused(format!("Node {named} leads: it keeps its seat"))
+        }
+        _ => {}
+    }
+    let to = match self::successor(&seen, successor) {
+        Ok(to) => to,
+        Err(why) => return Seated::Refused(why),
+    };
+    let mut voters = configs[0].clone();
+    voters.remove(&node);
+    voters.insert(to);
+    let unchanged = Precondition::LastMembershipLogId {
+        last_membership_log_id: *membership.log_id(),
+    };
+    let change = ChangeMembers::ReplaceAllVoters(voters);
+    match raft.change_membership_if(change, true, [unchanged]).await {
+        Ok(_) => {
+            let successor = Uuid::from_u128(to);
+            tracing::info!(node = %named, %successor, "a voter's seat changed hands");
+            Seated::To(Some(to))
+        }
+        Err(e) => Seated::Retry(e.to_string()),
+    }
+}
+
+/// The Nodes this Node counts down, if it leads.
+pub fn down(raft: &Raft) -> Option<BTreeSet<NodeId>> {
+    let seen = seen(&raft.metrics().borrow_watched())?;
+    Some(
+        seen.into_iter()
+            .filter(|(_, s)| s.down)
+            .map(|(id, _)| id)
+            .collect(),
+    )
+}
+
+/// Sends `message` to the Leader `raft` knows of, itself included, through `transport`, and
+/// waits [`ASK_WAIT`] at most for its answer: a vote taken away is one membership change.
+async fn to_leader<T: DeserializeOwned>(
+    raft: &Raft,
+    transport: &dyn Transport,
+    message: &Message,
+) -> Result<T, String> {
+    let to = {
+        let metrics = raft.metrics();
+        let m = metrics.borrow_watched();
+        let leader = m.current_leader.as_ref();
+        let leader = leader.and_then(|id| m.membership_config.membership().get_node(id));
+        leader.and_then(|n| n.cluster.clone())
+    };
+    let to = to.ok_or("no Leader is known")?;
+    let answer = tokio::time::timeout(ASK_WAIT, transport.call(&to, cbor(message))).await;
+    let answer = answer.map_err(|_| format!("no answer from the Leader within {ASK_WAIT:?}"))?;
+    let answer = answer.map_err(|e| e.to_string())?;
+    ciborium::from_reader::<Result<T, String>, _>(answer.as_slice()).map_err(|e| e.to_string())?
+}
+
+/// Asks the Leader for an [`Unseat`]; `Retry` when it does not answer.
+pub async fn ask_unseat(raft: &Raft, transport: &dyn Transport, unseat: Unseat) -> Seated {
+    let answer = to_leader(raft, transport, &Message::Unseat(unseat)).await;
+    answer.unwrap_or_else(Seated::Retry)
+}
+
+/// The Nodes the Leader counts down, asked of it; `None` when it does not answer.
+pub async fn ask_down(raft: &Raft, transport: &dyn Transport) -> Option<BTreeSet<NodeId>> {
+    to_leader(raft, transport, &Message::Down).await.ok()
 }
 
 async fn serve(raft: &Raft, transport: &dyn Transport, request: &[u8]) -> Vec<u8> {
@@ -673,5 +864,46 @@ async fn serve(raft: &Raft, transport: &dyn Transport, request: &[u8]) -> Vec<u8
         Message::Change(change) => answer(
             (raft.client_write(change).await).map(|written| (written.log_id.index(), written.data)),
         ),
+        Message::Unseat(message) => answer(Ok::<_, String>(unseat(raft, message).await)),
+        Message::Down => answer(down(raft).ok_or("this Node does not lead")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seat_goes_to_the_named_node_if_it_may_or_to_the_most_recent_up_node_lowest_id_first() {
+        let node = |voter, down, behind| Seen {
+            voter,
+            down,
+            behind,
+        };
+        // 1 votes; 2 is down; 3 is far behind; 4 and 6 lack one change, 5 two.
+        let mut seen = BTreeMap::from([
+            (1, node(true, false, 0)),
+            (2, node(false, true, 0)),
+            (3, node(false, false, FAR_BEHIND + 1)),
+            (4, node(false, false, 1)),
+            (5, node(false, false, 2)),
+            (6, node(false, false, 1)),
+        ]);
+        assert_eq!(successor(&seen, None), Ok(4));
+        assert_eq!(successor(&seen, Some(5)), Ok(5));
+        for (named, why) in [
+            (1, "votes already"),
+            (2, "is down"),
+            (3, "is far behind"),
+            (7, "not in the cluster"),
+        ] {
+            let refused = successor(&seen, Some(named)).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+        // At the limit a Node is not far behind; with no Node fit, the seat is not filled.
+        seen.insert(3, node(false, false, FAR_BEHIND));
+        assert_eq!(successor(&seen, Some(3)), Ok(3));
+        seen.retain(|id, _| *id <= 2);
+        assert!(successor(&seen, None).is_err());
     }
 }

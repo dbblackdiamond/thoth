@@ -18,7 +18,8 @@ use thoth_engine::fs::{FaultFs, Fs, OpKind};
 use thoth_engine::vector::kmeans::Rng;
 use thoth_server::catalog::{shard_ranges, Change, Collection, CollectionState, NodeAddr};
 use thoth_server::raft::{
-    handler, Applied, LogStore, Network, NodeId, Raft, Runtime, StateMachine, Types,
+    ask_unseat, handler, Applied, LogStore, Network, NodeId, Raft, Runtime, Seated, StateMachine,
+    Types, Unseat, DOWN_AFTER,
 };
 use thoth_server::transport::{Faults, InMemoryNetwork};
 use tokio::time::Instant;
@@ -360,6 +361,214 @@ fn a_seeded_run_with_power_cuts_and_partitions_replays_from_its_seed() {
         runs.push(run);
     }
     assert_ne!(runs[0].history, runs[1].history);
+}
+
+/// What a run of [`seat`] did: each change a Node showed, at its virtual instant; the voter
+/// stopped, the Node cut off, if any, and the Node that took the stopped voter's seat.
+#[derive(Debug, PartialEq)]
+struct Seating {
+    history: Vec<String>,
+    stopped: NodeId,
+    cut_off: Option<NodeId>,
+    successor: NodeId,
+}
+
+/// Notes each change an up Node shows (its state, term, Leader, last applied entry and voters),
+/// at the virtual instant `at`.
+fn note(
+    nodes: &[Node],
+    shows: &mut BTreeMap<NodeId, String>,
+    history: &mut Vec<String>,
+    at: Duration,
+) {
+    for node in nodes {
+        let Some(up) = &node.up else { continue };
+        let m = up.raft.metrics().borrow_watched().clone();
+        let voters: Vec<NodeId> = m.membership_config.membership().voter_ids().collect();
+        let (state, term, leader) = (m.state, m.current_term, m.current_leader);
+        let last = lock(&up.applied).last;
+        let now = format!("{state:?} {term} {leader:?} {last:?} {voters:?}");
+        if shows.insert(node.id, now.clone()).as_ref() != Some(&now) {
+            history.push(format!("{at:?} n{} {now}", node.id));
+        }
+    }
+}
+
+/// A Node that shows itself the Leader, and its Raft.
+fn leader(nodes: &[Node]) -> Option<(NodeId, Raft)> {
+    let up = nodes
+        .iter()
+        .filter_map(|n| Some((n.id, &n.up.as_ref()?.raft)));
+    let mut leaders = up.filter(|(_, r)| r.metrics().borrow_watched().state == ServerState::Leader);
+    leaders.next().map(|(id, raft)| (id, raft.clone()))
+}
+
+/// Five Nodes, 1 to 3 voting and 4 and 5 not, over a network that loses and delays messages as
+/// `seed` draws. A voter that does not lead stops, the seed may cut a non-voter off, and once the
+/// Leader counts them down a Node the seed picks asks it to take the stopped voter's vote: the
+/// call of `POST /cluster/nodes/{id}/unseat`, which names no successor.
+async fn seat(seed: u64) -> Seating {
+    let tmp = TempDir::new().unwrap();
+    let faults = Faults {
+        drop: 0.05,
+        max_delay: Duration::from_millis(20),
+    };
+    let network = InMemoryNetwork::new(seed, faults);
+    let mut rng = Rng::new(seed ^ 0x5ea7);
+    let mut nodes: Vec<Node> = (1..=5)
+        .map(|id| Node {
+            id,
+            disk: common::unsynced_fs(),
+            dir: tmp.path().join(format!("n{id}")),
+            up: None,
+            starts: 0,
+            restart_at: 0,
+        })
+        .collect();
+    for node in &mut nodes {
+        node.start(&network, seed).await;
+    }
+    let addr = |id: NodeId| NodeAddr {
+        api: None,
+        cluster: Some(id.to_string()),
+    };
+    let voters = BTreeMap::from([1, 2, 3].map(|id| (id, addr(id))));
+    let first = &nodes[0].up.as_ref().unwrap().raft;
+    first.initialize(voters).await.unwrap();
+    let (mut shows, mut history) = (BTreeMap::new(), Vec::new());
+    let start = Instant::now();
+    let mut steps = 0;
+    let mut step = |nodes: &[Node], history: &mut Vec<String>| {
+        steps += 1;
+        assert!(steps < 600, "seed {seed}: stuck at {:?}", start.elapsed());
+        note(nodes, &mut shows, history, start.elapsed());
+    };
+
+    // 4 and 5 join as non-voters, once there is a Leader to add them.
+    for id in [4, 5] {
+        loop {
+            tokio::time::sleep(STEP).await;
+            step(&nodes, &mut history);
+            let Some((_, raft)) = leader(&nodes) else {
+                continue;
+            };
+            if raft.add_learner(id, addr(id), true).await.is_ok() {
+                break;
+            }
+        }
+    }
+    // The seed stops a voter that does not lead, and may cut 4 or 5 off.
+    let (leading, _) = leader(&nodes).expect("the Leader that added 5");
+    let others: Vec<NodeId> = [1, 2, 3].into_iter().filter(|id| *id != leading).collect();
+    let stopped = others[rng.below(2) as usize];
+    nodes[stopped as usize - 1].stop().await;
+    let cut_off = [None, Some(4), Some(5)][rng.below(3) as usize];
+    if let Some(cut) = cut_off {
+        for other in (1..=5).filter(|id| *id != cut) {
+            network.partition(&cut.to_string(), &other.to_string());
+        }
+    }
+    history.push(format!(
+        "{:?} n{stopped} stops, {cut_off:?} cut off",
+        start.elapsed()
+    ));
+    // Long enough for the Leader to count them down.
+    let mut waited = Duration::ZERO;
+    while waited <= DOWN_AFTER + STEP * 5 {
+        tokio::time::sleep(STEP).await;
+        waited += STEP;
+        step(&nodes, &mut history);
+    }
+
+    // A Node the seed picks, among those up and not cut off, asks the Leader to take the stopped
+    // voter's vote, again until answered: an answer lost after the change is `To(None)`.
+    let askers: Vec<&Node> = (nodes.iter())
+        .filter(|n| n.up.is_some() && Some(n.id) != cut_off)
+        .collect();
+    let asker = askers[rng.below(askers.len() as u64) as usize];
+    let (raft, transport) = (
+        &asker.up.as_ref().unwrap().raft,
+        network.transport(&asker.id.to_string()),
+    );
+    loop {
+        let unseat = Unseat {
+            node: stopped,
+            successor: None,
+        };
+        let answer = ask_unseat(raft, &*transport, unseat).await;
+        history.push(format!(
+            "{:?} n{} is answered {answer:?}",
+            start.elapsed(),
+            asker.id
+        ));
+        match answer {
+            Seated::To(_) => break,
+            Seated::Refused(why) => panic!("seed {seed}: refused: {why}"),
+            Seated::Retry(_) => {
+                tokio::time::sleep(STEP).await;
+                step(&nodes, &mut history);
+            }
+        }
+    }
+    // Every Node up and not cut off applies the change: the stopped voter stays a Node, and one
+    // Node takes its seat.
+    let seated = loop {
+        tokio::time::sleep(STEP).await;
+        step(&nodes, &mut history);
+        let catalogs: Vec<_> = (nodes.iter())
+            .filter(|n| Some(n.id) != cut_off)
+            .filter_map(|n| Some(lock(&n.up.as_ref()?.applied).catalog.clone()))
+            .collect();
+        let voters = |c: &thoth_server::catalog::Catalog| -> Vec<NodeId> {
+            (c.nodes.iter().filter(|(_, n)| n.voter))
+                .map(|(id, _)| id.as_u128())
+                .collect()
+        };
+        let done = voters(&catalogs[0]).len() == 3 && !voters(&catalogs[0]).contains(&stopped);
+        if done && catalogs.iter().all(|c| *c == catalogs[0]) {
+            assert_eq!(catalogs[0].nodes.len(), 5, "seed {seed}");
+            break voters(&catalogs[0]);
+        }
+    };
+    let successor = *seated
+        .iter()
+        .find(|id| **id > 3)
+        .expect("a non-voter seated");
+    for node in &nodes {
+        if let Some(up) = &node.up {
+            up.raft.shutdown().await.unwrap();
+        }
+    }
+    Seating {
+        history,
+        stopped,
+        cut_off,
+        successor,
+    }
+}
+
+#[test]
+fn the_node_seated_in_place_of_a_stopped_voter_is_the_same_on_every_run_of_a_seed() {
+    let mut chosen = BTreeSet::new();
+    // Seeds that cut off no Node, 5, and 4.
+    for seed in [1, 2, 10] {
+        let run = paused(seed, seat(seed));
+        // Both 4 and 5 hold the whole log: the lowest id that is up takes the seat.
+        let rule = if run.cut_off == Some(4) { 5 } else { 4 };
+        assert_eq!(run.successor, rule, "seed {seed}: {run:#?}");
+        let again = paused(seed, seat(seed));
+        let pairs = run.history.iter().zip(&again.history).enumerate();
+        if let Some((i, (a, b))) = pairs.into_iter().find(|(_, (a, b))| a != b) {
+            panic!("seed {seed} does not replay: event {i} was {a}, then {b}");
+        }
+        assert_eq!(again, run, "seed {seed} does not replay");
+        chosen.insert(run.successor);
+    }
+    assert_eq!(
+        chosen,
+        BTreeSet::from([4, 5]),
+        "the seeds cut 4 off in no run, or in all"
+    );
 }
 
 /// A fresh log store and state machine over the real disk, for openraft's storage suite.
