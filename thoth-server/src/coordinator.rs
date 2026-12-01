@@ -33,6 +33,7 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 mod alter;
+mod codebooks;
 mod delete_jobs;
 mod dropping;
 mod moves;
@@ -290,6 +291,8 @@ pub struct Coordinator {
     /// The `dropping` Collections whose drop task started on this Node since its start: each
     /// runs once per start ([`Coordinator::drops`]).
     drops: Mutex<BTreeSet<Uuid>>,
+    /// Wakes the Codebook thread, once it runs ([`Coordinator::follow`]).
+    codebooks: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -515,6 +518,7 @@ impl Coordinator {
             not_open: Mutex::default(),
             changes: Mutex::default(),
             drops: Mutex::default(),
+            codebooks: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             stats,
@@ -550,12 +554,14 @@ impl Coordinator {
     /// ([`Coordinator::reconcile_placed`]), and starts the drop task of each `dropping`
     /// Collection placed here, each on a thread of its own ([`Coordinator::drops`]); and while a
     /// definition its Replicas are building is not active for its Collection, every
-    /// [`REPORT_EVERY`] too, to report it once built. A Server whose Node is alone for good
-    /// ([`Coordinator::open`]) starts it once in an `Arc`.
+    /// [`REPORT_EVERY`] too, to report it once built. It starts the Codebook thread too, which
+    /// it wakes after each change applied (`coordinator::codebooks`). A Server whose Node is
+    /// alone for good ([`Coordinator::open`]) starts it once in an `Arc`.
     pub fn follow(self: &Arc<Self>) {
         let Some(applied) = self.catalog.watch_applied() else {
             return;
         };
+        self.start_codebooks();
         let this = Arc::downgrade(self);
         // Holds the Coordinator only while it reconciles, not while a change made here holds
         // `changes`, so a Coordinator dropped meanwhile is dropped by its owner.
@@ -583,6 +589,9 @@ impl Coordinator {
                         };
                         if change.is_some() {
                             building = this.reconcile_placed();
+                            if woken.is_ok() {
+                                this.wake_codebooks();
+                            }
                             for dropping in this.drops() {
                                 let this = Arc::downgrade(&this);
                                 let task = std::thread::Builder::new().name("thoth-drop".into());
@@ -879,6 +888,13 @@ impl Coordinator {
     #[doc(hidden)]
     pub fn in_memory_network(&self) -> Option<&Arc<InMemoryNetwork>> {
         self.remote.as_ref().map(|(_, network)| network)
+    }
+
+    /// Tests only: the Replicas of Collection `id` this Node holds open.
+    #[doc(hidden)]
+    pub fn replicas(&self, id: Uuid) -> Vec<Arc<ShardHost>> {
+        let hosts = lock(&self.hosts);
+        hosts.get(&id).map(|h| h.shards.clone()).unwrap_or_default()
     }
 
     /// The shard ops' client, when they go through the transport.
@@ -1203,6 +1219,7 @@ impl Coordinator {
             field_ids: Some(BTreeMap::new()),
             active: Vec::new(),
             reported: Default::default(),
+            codebooks: Default::default(),
             version: 0,
         };
         let change = Change::Create {

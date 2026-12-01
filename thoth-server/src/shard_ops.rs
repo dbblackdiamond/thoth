@@ -269,6 +269,18 @@ pub fn sample_vectors(
     })
 }
 
+/// What the Shard holds of `field_id`'s vector definition, for a Codebook training across
+/// Nodes: its entries, its weight in a sample and its version floor
+/// (`thoth_engine::vector::VectorIndex::held`).
+pub fn vector_held(
+    shard: &ShardHost,
+    field_id: u16,
+) -> Result<thoth_engine::vector::Held, ApiError> {
+    let index = (shard.vector(field_id))
+        .ok_or_else(|| ApiError::Internal(format!("vector field {field_id} has no handle")))?;
+    Ok(index.held())
+}
+
 fn read_error(e: LogError) -> ApiError {
     match e {
         LogError::WriterStopped(_) => ApiError::ShardFailed(e.to_string()),

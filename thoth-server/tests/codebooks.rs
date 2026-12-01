@@ -1,0 +1,532 @@
+//! One Codebook version across Nodes (clustering design section 7.3, thoth-ng-yyyx.22): Nodes
+//! in one process, on one in-memory network, each over its own data directory. The Node holding
+//! the Primary Replica of a Collection's lowest-numbered Shard trains its Codebook from a sample
+//! of every Shard, offers the file, and names the version and the file's hash in the Catalog;
+//! every Node copies the file, checks it, and installs that version on each Replica it holds.
+mod common;
+
+use axum::http::StatusCode;
+use axum::Router;
+use common::*;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use thoth_engine::fs::{FaultFs, Fs, RealFs};
+use thoth_engine::vector::kmeans::Rng;
+use thoth_format::{Codebook, DocKey};
+use thoth_server::catalog::{Catalog, CodebookVersion, Collection};
+use thoth_server::coordinator::Coordinator;
+use thoth_server::shard_ops::Clauses;
+use thoth_server::shard_service::ShardClient;
+use thoth_server::transport::{Faults, InMemoryNetwork};
+
+const CLUSTER_KEY: &str = "cluster-key-for-tests";
+const DIMS: usize = 8;
+/// The lists of every Codebook: few, so that probing one leaves out some nearest neighbours.
+const LISTS: u32 = 8;
+
+/// A Node: its Coordinator and its API port.
+struct Node {
+    coordinator: Arc<Coordinator>,
+    api: Router,
+}
+
+/// A Node over `dir` on `network`, its files through `fs`: Packs sealed and Segments built
+/// within a tenth of a second, and a Codebook of [`LISTS`] lists trained from a sample of
+/// `sample` vectors once the Shards hold as many, looked at every fifth of a second.
+fn node(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>, sample: u32) -> Node {
+    let mut config = config(dir);
+    config.server.request_deadline = Duration::from_secs(5);
+    config.server.cluster_key_file = dir.join("cluster.key");
+    std::fs::write(&config.server.cluster_key_file, CLUSTER_KEY).unwrap();
+    config.engine.log.seal_age = Duration::from_millis(100);
+    config.engine.log.maintenance_interval = Duration::from_millis(50);
+    let v = &mut config.engine.vector;
+    (v.ivf_list_count, v.max_ivf_lists, v.training_sample_vectors) = (LISTS, LISTS, sample);
+    (v.nprobe, v.max_nprobe) = (LISTS, LISTS);
+    v.trainer_interval = Duration::from_millis(200);
+    config.validate().unwrap();
+    let coordinator = Coordinator::open_on(fs, &config, Arc::clone(network)).unwrap();
+    Node {
+        api: thoth_server::http::router(Arc::clone(&coordinator)),
+        coordinator,
+    }
+}
+
+/// Nodes over `dirs` on `network`, their files through `fs`, the first the Leader and the
+/// others joined to it, once each holds the same Catalog.
+fn cluster(
+    network: &Arc<InMemoryNetwork>,
+    dirs: &[tempfile::TempDir],
+    (fs, sample): (impl Fn(usize) -> Arc<dyn Fs>, u32),
+) -> Vec<Node> {
+    let nodes: Vec<Node> = (dirs.iter().enumerate())
+        .map(|(at, d)| node(fs(at), d.path(), network, sample))
+        .collect();
+    let address = nodes[0].coordinator.node_id().to_string();
+    for node in &nodes[1..] {
+        runtime()
+            .block_on(node.coordinator.join(address.clone()))
+            .unwrap();
+    }
+    same(&nodes);
+    nodes
+}
+
+fn dirs(n: usize) -> Vec<tempfile::TempDir> {
+    (0..n).map(|_| tempfile::tempdir().unwrap()).collect()
+}
+
+/// Waits until every Node reads the same Catalog, and returns it.
+fn same(nodes: &[Node]) -> Arc<Catalog> {
+    let start = Instant::now();
+    loop {
+        let read: Vec<Arc<Catalog>> = nodes.iter().map(|n| n.coordinator.catalog()).collect();
+        if read.iter().all(|c| *c == read[0]) {
+            return Arc::clone(&read[0]);
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{read:#?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Stops `node`, and returns once its Coordinator is dropped, so its data directory opens again.
+fn stop(node: Node) {
+    let Node {
+        mut coordinator,
+        api,
+    } = node;
+    drop(api);
+    let start = Instant::now();
+    loop {
+        match Arc::try_unwrap(coordinator) {
+            Ok(stopped) => return drop(stopped),
+            Err(held) => coordinator = held,
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "still held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Creates `vectors`, of `shards` Shards and one vector field, through `node`, again until it
+/// answers 201 as a client does after a 503 or 504; returns it as the Catalog holds it.
+fn create(nodes: &[Node], shards: u32) -> Collection {
+    let decl = json!({
+        "name": "vectors",
+        "shards": shards,
+        "fields": { "embedding": { "vector": { "dims": DIMS, "metric": "l2" } } }
+    });
+    let body = decl.to_string();
+    let start = Instant::now();
+    loop {
+        let create = call(&nodes[0].api, "POST", COLLECTIONS, &body);
+        let (status, answer) = runtime().block_on(create);
+        if status == StatusCode::CREATED {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{answer}");
+    }
+    same(nodes).collection(1, "vectors").unwrap().clone()
+}
+
+/// Writes `documents`, each a Primary key and its vector, as one batch through `node`.
+fn write(node: &Node, documents: &[(String, Vec<f32>)]) {
+    let documents: Vec<Value> = (documents.iter())
+        .map(|(pk, v)| json!({ "pk": pk, "fields": {}, "vectors": { "embedding": v } }))
+        .collect();
+    let body = json!({ "documents": documents }).to_string();
+    let path = format!("{COLLECTIONS}/vectors/documents");
+    let (status, answer) = runtime().block_on(call(&node.api, "POST", &path, &body));
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+/// A value from `rng` within `range` of 0.
+fn noise(rng: &mut Rng, range: f32) -> f32 {
+    (rng.below(2_001) as f32 - 1_000.0) / 1_000.0 * range
+}
+
+/// The Codebook version the Catalog of every Node names for `vectors`' one vector definition,
+/// with that Catalog's Collection, once there is one.
+fn named(nodes: &[Node]) -> (Arc<Catalog>, Collection, CodebookVersion) {
+    let start = Instant::now();
+    loop {
+        let catalog = same(nodes);
+        let c = catalog.collection(1, "vectors").unwrap().clone();
+        if let Some(named) = c.codebooks.values().next() {
+            assert_eq!(c.codebooks.len(), 1, "{c:?}");
+            let named = named.clone();
+            return (catalog, c, named);
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{c:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The field id of `embedding` in `c`.
+fn field(c: &Collection) -> u16 {
+    c.field_ids.as_ref().unwrap()["embedding"]
+}
+
+/// Where Node `dir` keeps the file of the Codebook version `named` of `c`.
+fn file_of(dir: &Path, c: &Collection, named: &CodebookVersion) -> PathBuf {
+    let definition = c.vector_definitions()[0].definition_id();
+    let name = format!("{definition}-{}.cbk", named.version);
+    dir.join("codebooks").join(c.id.to_string()).join(name)
+}
+
+/// Waits until each Node holds open every Replica of `c` placed on it, each on the Codebook
+/// version `named`, of its hash; returns that Codebook.
+fn everywhere(nodes: &[Node], c: &Collection, named: &CodebookVersion) -> Codebook {
+    let start = Instant::now();
+    loop {
+        let mut installed = Vec::new();
+        let mut opened = true;
+        for node in nodes {
+            let here = node.coordinator.node_id();
+            let placed = (c.shards.iter()).filter(|s| s.hosted_on(here));
+            let replicas = node.coordinator.replicas(c.id);
+            opened &= replicas.len() == placed.count();
+            for replica in replicas {
+                let index = replica.vector(field(c)).unwrap();
+                installed.push(index.codebook().ok().flatten());
+            }
+        }
+        let on = |cb: &Option<Arc<Codebook>>| {
+            cb.as_ref().is_some_and(|cb| {
+                let file = cb.encode().unwrap();
+                (cb.version(), *blake3::hash(&file).as_bytes()) == (named.version, named.hash)
+            })
+        };
+        if opened && installed.iter().all(on) {
+            return Codebook::clone(installed[0].as_ref().unwrap());
+        }
+        let versions: Vec<_> = installed
+            .iter()
+            .map(|c| c.as_ref().map(|c| c.version()))
+            .collect();
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "{versions:?}, not v{}",
+            named.version
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Squared L2 distance.
+fn l2(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+/// thoth-ng-yyyx.22: exactly one Node trains a Collection's Codebook and the Catalog says which;
+/// it samples the Shards on the other Nodes; the version and its file's hash are one Catalog
+/// change; every Replica on every Node ends on that version.
+#[test]
+fn one_node_trains_a_collection_s_codebook_from_every_node_s_shards_and_every_replica_installs_it()
+{
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), 64));
+    // A Shard on each Node; each Shard's vectors lie about a point of their own, far from the
+    // others', so a Codebook trained from one Shard alone has no list by the others. 28 a Shard:
+    // two Shards hold fewer than the 64 a training waits for (a Batch's Pack counts a record or
+    // two more), so it waits for the third.
+    let c = create(&nodes, 3);
+    let centre =
+        |at: usize| -> Vec<f32> { (0..DIMS).map(|d| f32::from(d == at) * 100.0).collect() };
+    let mut rng = Rng::new(7);
+    let mut held = [0; 3];
+    let documents: Vec<(String, Vec<f32>)> = (0..)
+        .map(|i| format!("doc-{i}"))
+        .filter(|pk| {
+            let at = c.shard_of(pk.as_bytes());
+            held[at] += 1;
+            held[at] <= 28
+        })
+        .take(3 * 28)
+        .map(|pk| {
+            let at = c.shard_of(pk.as_bytes());
+            let v = centre(at).into_iter().map(|x| x + noise(&mut rng, 1.0));
+            (pk, v.collect())
+        })
+        .collect();
+    write(&nodes[1], &documents);
+
+    // The Node holding the Primary Replica of Shard 1 trains it, and the Catalog names it.
+    let (catalog, c, named) = named(&nodes);
+    let trainer = catalog.trainer(&c).unwrap();
+    assert_eq!(Some(trainer), c.shards[0].primary_replica);
+    assert_eq!(named.node, trainer);
+    // The version and the hash of the trainer's file are one change of the Collection.
+    let t = (nodes.iter())
+        .position(|n| n.coordinator.node_id() == trainer)
+        .unwrap();
+    let trained = std::fs::read(file_of(dirs[t].path(), &c, &named)).unwrap();
+    assert_eq!(
+        (*blake3::hash(&trained).as_bytes(), trained.len() as u64),
+        (named.hash, named.bytes)
+    );
+    assert_eq!(named.version, 1);
+
+    // Every Replica on every Node ends on that version, from the file each Node copied: the
+    // trainer's, byte for byte.
+    let codebook = everywhere(&nodes, &c, &named);
+    for dir in &dirs {
+        assert_eq!(
+            std::fs::read(file_of(dir.path(), &c, &named)).unwrap(),
+            trained
+        );
+    }
+    // The trainer sampled the Shards of the other Nodes: a list lies by each Shard's point.
+    assert_eq!(codebook.nlist(), LISTS);
+    for (at, s) in c.shards.iter().enumerate() {
+        let near = (0..codebook.nlist()).any(|l| l2(codebook.centroid(l), &centre(at)) < 25.0);
+        assert!(near, "no list by Shard {}", s.shard_id);
+    }
+    // Nothing else trained one: the Catalog changes no more, and names that one version.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(same(&nodes).collection(1, "vectors").unwrap(), &c);
+}
+
+/// thoth-ng-yyyx.22: a Node down while its Collection's Codebook is trained installs the version
+/// the Catalog names once it returns.
+#[test]
+fn a_node_down_while_the_codebook_is_trained_installs_its_version_when_it_returns() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let mut nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), 64));
+    let c = create(&nodes, 3);
+    // A Node that does not train it, nor started the cluster, stops; two of three voters stay.
+    let catalog = same(&nodes);
+    let trainer = catalog.trainer(&c).unwrap();
+    let down = (1..3)
+        .find(|at| nodes[*at].coordinator.node_id() != trainer)
+        .unwrap();
+    let down_id = nodes[down].coordinator.node_id();
+    let at_down = (c.shards.iter())
+        .position(|s| s.placement.contains(&down_id))
+        .unwrap();
+    stop(nodes.remove(down));
+    // Documents of the Shards up only: the one down is left out of the sample.
+    let mut rng = Rng::new(11);
+    let documents: Vec<(String, Vec<f32>)> = (0..400)
+        .map(|i| format!("doc-{i}"))
+        .filter(|pk| c.shard_of(pk.as_bytes()) != at_down)
+        .map(|pk| (pk, (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect()))
+        .collect();
+    write(&nodes[0], &documents);
+    let (_, c, named) = named(&nodes);
+    everywhere(&nodes, &c, &named);
+    assert!(!file_of(dirs[down].path(), &c, &named).exists());
+
+    // It returns, copies the file and installs the version on its Replica.
+    nodes.insert(
+        down,
+        node(Arc::new(RealFs), dirs[down].path(), &network, 64),
+    );
+    everywhere(&nodes, &c, &named);
+    let copied = std::fs::read(file_of(dirs[down].path(), &c, &named)).unwrap();
+    assert_eq!(*blake3::hash(&copied).as_bytes(), named.hash);
+}
+
+/// The ten nearest by `nodes`' Shards of `c` to `query`, probing `nprobe` lists, each Node's
+/// Shards searched through a shard op to it; `None` while a Shard has not indexed all it holds.
+fn nearest(
+    (network, nodes): (&Arc<InMemoryNetwork>, &[Node]),
+    c: &Collection,
+    query: &[f32],
+    nprobe: u32,
+) -> Option<Vec<DocKey>> {
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    let transport = network.keyed(key).transport("test");
+    let mut hits = Vec::new();
+    for node in nodes {
+        let here = node.coordinator.node_id();
+        let (shards, terms): (Vec<_>, Vec<_>) = (0..c.shards.len())
+            .filter(|at| c.shards[*at].hosted_on(here))
+            .map(|at| (c.identity(at), c.shards[at].primary_term))
+            .unzip();
+        let clauses = Clauses {
+            text: None,
+            vector: Some((field(c), query.to_vec(), Some(nprobe))),
+            filter: None,
+            rescore: None,
+            top_k: 10,
+            active: Some(c.active_ids()),
+        };
+        let client = ShardClient::new(Arc::clone(&transport), &here.to_string());
+        let lists = runtime().block_on(client.search(shards, terms, clauses, true));
+        for lists in lists.unwrap() {
+            let lists = lists.unwrap();
+            let f = lists.freshness;
+            if f.indexed_seq != f.committed_seq {
+                return None;
+            }
+            hits.extend(lists.vector.unwrap());
+        }
+    }
+    hits.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    Some(hits.into_iter().take(10).map(|(key, _)| key).collect())
+}
+
+/// Whether every Segment of every Replica of `c` on `nodes` has lists built against version
+/// `named`.
+fn lists_built(nodes: &[Node], c: &Collection, named: &CodebookVersion) -> bool {
+    let definition = c.vector_definitions()[0].definition_id();
+    nodes.iter().all(|node| {
+        node.coordinator.replicas(c.id).iter().all(|replica| {
+            let view = replica.shard.search_view();
+            let m = view.manifest();
+            m.segments.iter().all(|s| {
+                let lists = s.indexes.iter().find(|i| i.definition_id == definition);
+                lists.is_some_and(|i| {
+                    m.codebook_of(i)
+                        .is_some_and(|cb| cb.version == named.version)
+                })
+            })
+        })
+    })
+}
+
+/// The mean recall at 10 of `n` Nodes holding a Collection of three Shards and the documents of
+/// `seed`, probing two lists of [`LISTS`] against probing them all.
+fn recall(n: usize, seed: u64) -> f64 {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(n);
+    // Trained from 500 of the 600 vectors, so from every Shard in either run: two Shards hold
+    // about 400.
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), 500));
+    create(&nodes, 3);
+    // 600 vectors about 16 points, the queries about the vectors.
+    let mut rng = Rng::new(seed);
+    let centres: Vec<Vec<f32>> = (0..16)
+        .map(|_| (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect())
+        .collect();
+    let documents: Vec<(String, Vec<f32>)> = (0..600)
+        .map(|i| {
+            let centre = &centres[rng.below(16) as usize];
+            let v = centre.iter().map(|x| x + noise(&mut rng, 2.0)).collect();
+            (format!("doc-{i}"), v)
+        })
+        .collect();
+    let queries: Vec<Vec<f32>> = (0..100)
+        .map(|_| {
+            let (_, v) = &documents[rng.below(600) as usize];
+            v.iter().map(|x| x + noise(&mut rng, 1.0)).collect()
+        })
+        .collect();
+    write(&nodes[0], &documents);
+    let (_, c, named) = named(&nodes);
+    everywhere(&nodes, &c, &named);
+    let start = Instant::now();
+    loop {
+        let searched: Option<Vec<(Vec<DocKey>, Vec<DocKey>)>> = (queries.iter())
+            .map(|q| {
+                let probed = nearest((&network, &nodes), &c, q, 2)?;
+                Some((probed, nearest((&network, &nodes), &c, q, LISTS)?))
+            })
+            .collect();
+        if let Some(searched) = searched.filter(|_| lists_built(&nodes, &c, &named)) {
+            let found = |(probed, all): &(Vec<DocKey>, Vec<DocKey>)| {
+                probed.iter().filter(|k| all.contains(k)).count() as f64 / all.len() as f64
+            };
+            return searched.iter().map(found).sum::<f64>() / searched.len() as f64;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "never indexed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// thoth-ng-yyyx.22: vector search recall on a spread Collection matches the same Collection,
+/// of the same documents, on one Node.
+#[test]
+fn vector_search_recall_on_a_spread_collection_matches_the_same_collection_on_one_node() {
+    global_telemetry();
+    let (spread, one) = (recall(3, 5), recall(1, 5));
+    assert!(spread > 0.9 && one > 0.9, "spread {spread}, one Node {one}");
+    assert!(
+        (spread - one).abs() <= 0.05,
+        "spread {spread}, one Node {one}"
+    );
+}
+
+/// Two Nodes holding a Shard each of a Collection, the Node that trains its Codebook when
+/// `trainer` and the other when not cut at the next hit of the crash point `point`; then that
+/// Node restarts on what the cut left. Each Replica ends on the one version the Catalog names,
+/// and no Replica on another.
+fn train_cut_then_restart(trainer: bool, point: &str) {
+    let what = format!("the trainer: {trainer}, cut at {point}");
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(2);
+    let faults: Vec<Arc<FaultFs>> = (0..2)
+        .map(|_| Arc::new(FaultFs::new(unsynced_fs())))
+        .collect();
+    let mut nodes = cluster(&network, &dirs, (|at| faults[at].clone(), 64));
+    let c = create(&nodes, 2);
+    let trains = same(&nodes).trainer(&c).unwrap();
+    let cut = (nodes.iter())
+        .position(|n| (n.coordinator.node_id() == trains) == trainer)
+        .unwrap();
+    let fault = &faults[cut];
+    fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+    let mut rng = Rng::new(3);
+    let documents: Vec<(String, Vec<f32>)> = (0..200)
+        .map(|i| {
+            (
+                format!("doc-{i}"),
+                (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect(),
+            )
+        })
+        .collect();
+    write(&nodes[0], &documents);
+    let start = Instant::now();
+    while !fault.crashed() {
+        assert!(start.elapsed() < Duration::from_secs(60), "{what}: not cut");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop(nodes.remove(cut));
+    nodes.insert(cut, node(fault.recover(), dirs[cut].path(), &network, 64));
+    let (_, c, named) = named(&nodes);
+    everywhere(&nodes, &c, &named);
+    assert_eq!(named.node, trains, "{what}");
+    for dir in &dirs {
+        let file = std::fs::read(file_of(dir.path(), &c, &named)).unwrap();
+        assert_eq!(*blake3::hash(&file).as_bytes(), named.hash, "{what}");
+    }
+    for node in nodes {
+        stop(node);
+    }
+}
+
+/// thoth-ng-yyyx.22: a cut at each step from the training to the last install, on the Node that
+/// trains or on the other, is finished once the Node restarts.
+#[test]
+fn a_codebook_cut_at_each_step_on_either_node_ends_on_one_version_once_the_node_restarts() {
+    global_telemetry();
+    // The trainer's steps: its file's write, its Raft log's write of the change, and the install
+    // on its Replica; the other's: its Raft log's write of the change, its copy of the file, and
+    // the install on its Replica. One cluster at a time, as the create's and the drop's.
+    let trainer = [
+        "codebook_file.synced",
+        "codebook_file.renamed",
+        "codebook_file.dir_synced",
+        "catalog.synced",
+        "catalog.dir_synced",
+        "codebook.synced",
+    ];
+    let other = [
+        "catalog.synced",
+        "file_copy.synced",
+        "file_copy.renamed",
+        "codebook.synced",
+    ];
+    for point in trainer {
+        train_cut_then_restart(true, point);
+    }
+    for point in other {
+        train_cut_then_restart(false, point);
+    }
+}

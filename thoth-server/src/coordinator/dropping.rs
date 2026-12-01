@@ -204,7 +204,7 @@ impl Coordinator {
 /// Removes `dir` and everything under it; gone already is fine. A directory's removals are
 /// durable before the directory itself goes, so a cut never leaves a file to restore in a
 /// directory that is gone.
-fn remove_tree(fs: &dyn Fs, dir: &Path) -> Result<(), FsError> {
+pub(super) fn remove_tree(fs: &dyn Fs, dir: &Path) -> Result<(), FsError> {
     if !dir.exists() {
         return Ok(());
     }

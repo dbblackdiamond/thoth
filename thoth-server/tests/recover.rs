@@ -353,6 +353,7 @@ fn change(name: &str) -> Change {
         field_ids: None,
         active: Vec::new(),
         reported: Default::default(),
+        codebooks: Default::default(),
         version: 0,
     };
     Change::Create {

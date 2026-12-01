@@ -156,13 +156,18 @@ impl ShardHost {
     }
 }
 
-/// Opens a handle for each vector definition of `definitions` that `vectors` lacks.
+/// Opens a handle for each vector definition of `definitions` that `vectors` lacks. The Engine's
+/// trainer thread trains none of them: the Server trains through its Catalog
+/// (`coordinator::codebooks`).
 fn open_vectors(
     shard: &Shard,
     definitions: &[IndexDefinition],
     config: &EngineConfig,
     vectors: &mut Vec<VectorIndex>,
 ) -> Result<(), String> {
+    let mut config = config.clone();
+    config.vector.trainer_interval = std::time::Duration::ZERO;
+    let config = &config;
     for d in definitions {
         let IndexKind::Vector { dims, metric } = d.kind else {
             continue;

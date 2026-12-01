@@ -565,6 +565,7 @@ fn create(name: &str) -> Change {
         field_ids: None,
         active: Vec::new(),
         reported: Default::default(),
+        codebooks: Default::default(),
         version: 0,
     };
     Change::Create {
@@ -901,6 +902,7 @@ fn a_node_joins_a_cluster_converted_from_catalog_files_and_gets_its_collections(
             field_ids: None,
             active: Vec::new(),
             reported: Default::default(),
+            codebooks: Default::default(),
             version: i as u64,
         })
         .collect();

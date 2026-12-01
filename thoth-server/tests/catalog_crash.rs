@@ -30,6 +30,7 @@ fn collection(i: usize) -> Collection {
         field_ids: None,
         active: Vec::new(),
         reported: Default::default(),
+        codebooks: Default::default(),
         version: i as u64 + 1,
     }
 }
@@ -404,6 +405,7 @@ fn articles_of_before(dir: &Path) {
         field_ids: None,
         active: Vec::new(),
         reported: Default::default(),
+        codebooks: Default::default(),
         version: 1,
     };
     let fields = dir.join("collections").join(articles.id.to_string());

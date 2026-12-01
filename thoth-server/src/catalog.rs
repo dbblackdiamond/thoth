@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
-use thoth_engine::search::{AnalyzerConfig, IndexDefinition};
+use thoth_engine::search::{AnalyzerConfig, IndexDefinition, IndexKind};
 use thoth_format::limits::MAX_FIELD_IDS;
 use uuid::Uuid;
 
@@ -185,6 +185,15 @@ pub enum Change {
         shard: u32,
         destination: Uuid,
     },
+    /// The Codebook version the Replicas of the active Collection `id` install for its vector
+    /// definition `definition`, proposed by the Node that trained it (clustering design section
+    /// 7.3). Refused unless that Node trains the Collection's Codebooks ([`Catalog::trainer`]),
+    /// the definition is a declared vector definition, and the version advances the one named.
+    Codebook {
+        id: Uuid,
+        definition: u64,
+        codebook: CodebookVersion,
+    },
 }
 
 /// openraft logs a change by it.
@@ -207,6 +216,11 @@ impl Display for Change {
                 shard,
                 destination,
             } => write!(f, "move {id} Shard {shard} to {destination}"),
+            Change::Codebook {
+                id,
+                definition,
+                codebook,
+            } => write!(f, "Codebook v{} of {id} for {definition}", codebook.version),
         }
     }
 }
@@ -245,8 +259,24 @@ pub struct Collection {
     /// Replica it holds.
     #[serde(default)]
     pub reported: BTreeMap<Uuid, BTreeSet<u64>>,
+    /// By vector definition id, the Codebook version every Replica installs
+    /// ([`Change::Codebook`]).
+    #[serde(default)]
+    pub codebooks: BTreeMap<u64, CodebookVersion>,
     /// The catalog version that last changed it.
     pub version: u64,
+}
+
+/// A Codebook version as the Catalog names it for a vector definition of a Collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodebookVersion {
+    pub version: u64,
+    /// The BLAKE3 hash of its file.
+    pub hash: [u8; 32],
+    /// Its file's length.
+    pub bytes: u64,
+    /// The Node that trained it, which offers its file to the others.
+    pub node: Uuid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +480,7 @@ impl Catalog {
                     .declared_ids()
                     .map_or_else(Vec::new, |ids| c.definitions(&ids));
                 c.reported.clear();
+                c.codebooks.clear();
                 let active = self.nodes.values().any(|n| n.state == NodeState::Active);
                 if !self.nodes.is_empty() && !active {
                     return Err("every Node is draining: no Node can hold a Shard".into());
@@ -468,6 +499,9 @@ impl Catalog {
                 (altered.fields, altered.dropped_fields) = (fields, dropped_fields);
                 altered.assign_field_ids()?;
                 altered.activate(&BTreeSet::new());
+                // A Codebook leaves with its field.
+                let vectors = altered.vector_definitions();
+                (altered.codebooks).retain(|d, _| vectors.iter().any(|v| v.definition_id() == *d));
                 *c = Collection { version, ..altered };
             }
             Change::FieldDictionary { id, names } => {
@@ -583,9 +617,47 @@ impl Catalog {
                 });
                 c.version = version;
             }
+            Change::Codebook {
+                id,
+                definition,
+                codebook,
+            } => {
+                let c = (self.collections.iter())
+                    .find(|c| c.id == id && c.state == CollectionState::Active)
+                    .ok_or_else(|| format!("no active Collection {id}"))?;
+                let vectors = c.vector_definitions();
+                if !vectors.iter().any(|v| v.definition_id() == definition) {
+                    return Err(format!("{id} declares no vector definition {definition}"));
+                }
+                if self.trainer(c) != Some(codebook.node) {
+                    let node = codebook.node;
+                    return Err(format!("Node {node} does not train the Codebooks of {id}"));
+                }
+                let named = c.codebooks.get(&definition).map_or(0, |n| n.version);
+                if named >= codebook.version {
+                    let proposed = codebook.version;
+                    return Err(format!(
+                        "Codebook v{proposed} does not advance v{named} of {id}"
+                    ));
+                }
+                // The Nodes install it: a change of the Collection.
+                let c = self.find(id, CollectionState::Active)?;
+                c.codebooks.insert(definition, codebook);
+                c.version = version;
+            }
         }
         self.version = version;
         Ok(version)
+    }
+
+    /// The Node that trains `c`'s Codebooks: the one holding the Primary Replica of its
+    /// lowest-numbered Shard, a Node alone in its Catalog holding every Shard (clustering design
+    /// section 7.3). None while that Shard has no Primary Replica.
+    pub fn trainer(&self, c: &Collection) -> Option<Uuid> {
+        if self.nodes.len() < 2 {
+            return self.nodes.keys().next().copied();
+        }
+        c.shards.iter().min_by_key(|s| s.shard_id)?.primary_replica
     }
 
     /// Places each of `c`'s Shards on the active Node holding the fewest Replicas, the lowest
@@ -788,6 +860,14 @@ impl Collection {
         }
         self.reported.retain(|_, r| !r.is_empty());
         activated
+    }
+
+    /// Its declared vector definitions: each has a Codebook.
+    pub fn vector_definitions(&self) -> Vec<IndexDefinition> {
+        let declared = self.declared_ids().map(|ids| self.definitions(&ids));
+        (declared.into_iter().flatten())
+            .filter(|d| matches!(d.kind, IndexKind::Vector { .. }))
+            .collect()
     }
 
     /// The ids of the definitions active for the Collection: what its searches read.
@@ -1511,6 +1591,7 @@ mod tests {
             field_ids: None,
             active: Vec::new(),
             reported: Default::default(),
+            codebooks: Default::default(),
             version: 0,
         }
     }
@@ -1595,6 +1676,7 @@ mod tests {
             field_ids: None,
             active: Vec::new(),
             reported: Default::default(),
+            codebooks: Default::default(),
             version: 1,
         };
         let keys = ["", "a", "doc-1", "doc-2", "é", "another key", "k7", "k8"];
@@ -1801,6 +1883,107 @@ mod tests {
             let _ = other.apply(change);
         }
         assert_eq!(other.collections[0].active, catalog.collections[0].active);
+    }
+
+    /// thoth-ng-yyyx.22: exactly one Node trains a Collection's Codebooks and the Catalog says
+    /// which; the version and its file's hash are one change.
+    #[test]
+    fn a_codebook_version_is_named_by_the_one_node_that_trains_it_alike_on_every_node() {
+        let nodes: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: nodes.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        let vector = FieldDecl {
+            vector: Some(VectorDecl {
+                dims: 8,
+                metric: Metric::L2,
+            }),
+            ..Default::default()
+        };
+        let text = FieldDecl {
+            text: Some(AnalyzerConfig::default()),
+            ..Default::default()
+        };
+        let mut c = collection("a");
+        let id = c.id;
+        (c.shards, c.dropped_fields) = (shard_ranges(3), BTreeSet::new());
+        c.fields = BTreeMap::from([
+            ("embedding".to_string(), vector.clone()),
+            ("title".to_string(), text.clone()),
+        ]);
+        c.field_ids = Some(BTreeMap::new());
+        catalog.apply(creating(c)).unwrap();
+        // Shard 1 is on the first Node, which holds its Primary Replica: it trains.
+        let created = catalog.collections[0].clone();
+        assert_eq!(catalog.trainer(&created), Some(nodes[0]));
+        let embedding = vector.definitions(0)[0].definition_id();
+        let title = text.definitions(1)[0].definition_id();
+        let named = |version, node| CodebookVersion {
+            version,
+            hash: [version as u8; 32],
+            bytes: 1_000 + version,
+            node,
+        };
+        let proposed = |definition, version, node| Change::Codebook {
+            id,
+            definition,
+            codebook: named(version, node),
+        };
+        let log = vec![
+            proposed(embedding, 1, nodes[0]),
+            // Refused: the same version again, one from a Node that does not train, one of a
+            // definition that is not a vector's, and one of a Collection that does not exist.
+            proposed(embedding, 1, nodes[0]),
+            proposed(embedding, 2, nodes[1]),
+            proposed(title, 2, nodes[0]),
+            Change::Codebook {
+                id: Uuid::from_u128(99),
+                definition: embedding,
+                codebook: named(2, nodes[0]),
+            },
+            // A retrain's, which advances.
+            proposed(embedding, 2, nodes[0]),
+        ];
+        let mut other = catalog.clone();
+        let outcomes: Vec<bool> = (log.iter())
+            .map(|change| catalog.apply(change.clone()).is_ok())
+            .collect();
+        assert_eq!(outcomes, [true, false, false, false, false, true]);
+        let c = &catalog.collections[0];
+        assert_eq!(
+            c.codebooks,
+            BTreeMap::from([(embedding, named(2, nodes[0]))])
+        );
+        // Each one named is a change of the Collection, which its Nodes reconcile.
+        assert_eq!(c.version, catalog.version);
+        assert_eq!(catalog.version, created.version + 2);
+        // A Codebook leaves with its field.
+        let dropping = Change::Alter {
+            id,
+            fields: BTreeMap::from([("title".to_string(), text)]),
+            dropped_fields: BTreeSet::from(["embedding".to_string()]),
+        };
+        catalog.apply(dropping.clone()).unwrap();
+        assert_eq!(catalog.collections[0].codebooks, BTreeMap::new());
+        // Every Node applying the log reaches the same Catalog.
+        for change in log.into_iter().chain([dropping]) {
+            let _ = other.apply(change);
+        }
+        assert_eq!(other, catalog);
+
+        // A Node alone in its Catalog trains every Collection's, whatever its Placement names.
+        let alone = Catalog {
+            nodes: BTreeMap::from([(nodes[2], node)]),
+            ..catalog
+        };
+        assert_eq!(alone.trainer(&alone.collections[0]), Some(nodes[2]));
     }
 
     #[test]

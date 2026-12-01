@@ -24,7 +24,7 @@ use thoth_engine::log::{AppendError, Appended, Engine, Revision, ShardIdentity};
 use thoth_engine::manifest::DeleteJobStatus;
 use thoth_engine::schema::IndexState;
 use thoth_engine::search::{ClauseLists, Filter};
-use thoth_engine::vector::{RowCodes, Sample};
+use thoth_engine::vector::{Held, RowCodes, Sample};
 use thoth_format::{DocKey, LogRecord, Put, RecordBody};
 use uuid::Uuid;
 
@@ -113,6 +113,11 @@ pub enum ShardRequest {
         want: [usize; 2],
         seed: u64,
     },
+    /// What the Shard holds of a vector definition, for a Codebook training.
+    VectorHeld {
+        shard: ShardIdentity,
+        field_id: u16,
+    },
 }
 
 /// The answer to a [`ShardRequest`]. An op of several Shards answers each one's outcome, in
@@ -153,6 +158,12 @@ pub enum ShardResponse {
     },
     SampleVectors {
         sample: SampleRows,
+    },
+    /// `thoth_engine::vector::Held`'s entries, weight and version floor.
+    VectorHeld {
+        entries: u64,
+        weight: u64,
+        floor: u64,
     },
 }
 
@@ -278,6 +289,28 @@ impl ShardResponse {
     pub fn pending_delete_jobs(self) -> Result<Vec<u64>, ApiError> {
         match self {
             Self::PendingDeleteJobs { job_ids } => Ok(job_ids),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub fn sample(self) -> Result<Sample, ApiError> {
+        match self {
+            Self::SampleVectors { sample } => sample.sample(),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub fn held(self) -> Result<Held, ApiError> {
+        match self {
+            Self::VectorHeld {
+                entries,
+                weight,
+                floor,
+            } => Ok(Held {
+                entries,
+                weight,
+                floor,
+            }),
             _ => Err(unexpected()),
         }
     }
@@ -664,6 +697,14 @@ impl ShardService {
                     sample: SampleRows::of(read.await??),
                 }
             }
+            Q::VectorHeld { shard, field_id } => {
+                let held = shard_ops::vector_held(&*self.shard(shard)?, field_id)?;
+                A::VectorHeld {
+                    entries: held.entries,
+                    weight: held.weight,
+                    floor: held.floor,
+                }
+            }
         })
     }
 }
@@ -844,10 +885,7 @@ impl ShardClient {
             want,
             seed,
         };
-        match self.call(&request).await? {
-            ShardResponse::SampleVectors { sample } => sample.sample(),
-            _ => Err(unexpected()),
-        }
+        self.call(&request).await?.sample()
     }
 }
 
@@ -1027,6 +1065,10 @@ mod tests {
                 want: [64, 8],
                 seed: 7,
             },
+            ShardRequest::VectorHeld {
+                shard: shard(),
+                field_id: 4,
+            },
         ];
         requests.iter().for_each(round_trip);
         // A mutation's frame decodes to the mutation framed.
@@ -1091,6 +1133,11 @@ mod tests {
             },
             ShardResponse::SampleVectors {
                 sample: sample.clone(),
+            },
+            ShardResponse::VectorHeld {
+                entries: 100,
+                weight: 100,
+                floor: 2,
             },
         ];
         for response in responses {

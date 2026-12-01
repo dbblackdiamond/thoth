@@ -85,9 +85,7 @@ fn cbor(value: &impl Serialize) -> Vec<u8> {
     bytes
 }
 
-/// Writes `value` as `dir/name`: its CRC-32C then its CBOR, to a `.tmp`, synced, renamed into
-/// place, directory synced, with the crash points `{point}.synced`, `.renamed` and
-/// `.dir_synced` after each step. A crash leaves the old file or the new one.
+/// Writes `value` as `dir/name`: its CRC-32C then its CBOR ([`write_whole`]).
 pub(crate) fn save(
     fs: &dyn Fs,
     dir: &Path,
@@ -95,6 +93,19 @@ pub(crate) fn save(
     value: &impl Serialize,
 ) -> Result<(), FsError> {
     let body = cbor(value);
+    let crc = crc32c::crc32c(&body).to_le_bytes();
+    write_whole(fs, dir, (name, point), &[&crc, &body])
+}
+
+/// Writes `parts` one after the other as `dir/name`, to a `.tmp`, synced, renamed into place,
+/// directory synced, with the crash points `{point}.synced`, `.renamed` and `.dir_synced` after
+/// each step. A crash leaves the old file or the new one.
+pub(crate) fn write_whole(
+    fs: &dyn Fs,
+    dir: &Path,
+    (name, point): (&str, &str),
+    parts: &[&[u8]],
+) -> Result<(), FsError> {
     let (path, tmp) = (dir.join(name), dir.join(format!("{name}.tmp")));
     let mut file = match fs.create(&tmp) {
         // A crash before the rename left one.
@@ -104,8 +115,9 @@ pub(crate) fn save(
         }
         file => file?,
     };
-    file.append(&crc32c::crc32c(&body).to_le_bytes())?;
-    file.append(&body)?;
+    for part in parts {
+        file.append(part)?;
+    }
     file.sync_data()?;
     drop(file);
     fs.crash_point(&format!("{point}.synced"))?;
@@ -1499,6 +1511,7 @@ mod tests {
                     field_ids: None,
                     active: Vec::new(),
                     reported: Default::default(),
+                    codebooks: Default::default(),
                     version: 0,
                 },
                 max_collections: u32::MAX,
