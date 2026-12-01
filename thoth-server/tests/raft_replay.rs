@@ -66,6 +66,7 @@ fn create(value: u64) -> Change {
         shards: shard_ranges(1),
         fields: Default::default(),
         dropped_fields: Default::default(),
+        field_ids: None,
         version: 0,
     })
 }

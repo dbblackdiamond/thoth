@@ -502,12 +502,12 @@ impl Coordinator {
         &self.server
     }
 
-    /// Brings one Collection into line with its catalog entry: opens its field dictionary and
-    /// resolves the declared names to field ids, then opens and hosts each Shard, which
-    /// registers the declared definitions its Schema lacks, drops the ones no longer declared
-    /// and orphans the dropped fields. A `dropping` Collection's Shards are not opened: the
-    /// drop task runs from wherever it stopped. Idempotent; runs for every Collection at start
-    /// and after each catalog change.
+    /// Brings one Collection into line with its catalog entry: writes its field dictionary's
+    /// local copy from the catalog ([`Coordinator::local_dictionary`]), then opens and hosts
+    /// each Shard, which registers the declared definitions its Schema lacks, drops the ones no
+    /// longer declared and orphans the dropped fields. A `dropping` Collection's Shards are not
+    /// opened: the drop task runs from wherever it stopped. Idempotent; runs for every
+    /// Collection at start and after each catalog change.
     fn reconcile(&self, c: &Collection) {
         // shortcut: at start a drop left unfinished runs before the Server serves; move it to
         // a background task if a large one delays starts.
@@ -523,14 +523,14 @@ impl Coordinator {
             .data_dir
             .join("collections")
             .join(c.id.to_string());
-        let names: Vec<&str> = c.fields.keys().map(String::as_str).collect();
         let fields = FieldDictionaryStore::open(
             Arc::clone(&self.fs),
             &dir.join("fields"),
             c.tenant_id,
             c.id.as_u128(),
         )
-        .and_then(|fields| fields.resolve(&names).map(|ids| (fields, ids)));
+        .map_err(|e| format!("field dictionary: {e}"))
+        .and_then(|fields| (self.local_dictionary(c, &fields)).map(|ids| (fields, ids)));
         let mut shards = Vec::new();
         for range in &c.shards {
             let identity = ShardIdentity {
@@ -539,7 +539,7 @@ impl Coordinator {
                 shard_id: range.shard_id,
             };
             let opened = match &fields {
-                Err(e) => Err(format!("field dictionary: {e}")),
+                Err(cause) => Err(cause.clone()),
                 Ok((_, ids)) => ShardHost::open(
                     &self.engine,
                     &self.engine_config,
@@ -574,10 +574,46 @@ impl Coordinator {
         }
     }
 
+    /// Writes the local copy of `c`'s field dictionary from the catalog's and returns the ids of
+    /// the declared fields. The copy assigns no id. A Collection created before the catalog held
+    /// field dictionaries first records the copy's names there: until that commit the copy is
+    /// their only record and is left as it is, so a cut on either side of it is finished by the
+    /// reconcile at the next start.
+    fn local_dictionary(
+        &self,
+        c: &Collection,
+        local: &FieldDictionaryStore,
+    ) -> Result<Vec<u16>, String> {
+        let recorded;
+        let c = match c.field_ids {
+            Some(_) => c,
+            None => {
+                let names = local.names();
+                let change = Change::FieldDictionary { id: c.id, names };
+                recorded = (self.applied(c.id, change))
+                    .map_err(|e| format!("recording the field dictionary: {e:?}"))?;
+                tracing::info!(collection = %c.name, collection_id = %c.id, version = recorded.version, "the catalog records the Collection's field dictionary");
+                &recorded
+            }
+        };
+        (local.extend(&c.field_names())).map_err(|e| format!("field dictionary: {e}"))?;
+        (c.declared_ids()).ok_or_else(|| "the catalog gives a declared field no id".into())
+    }
+
     /// Commits a Catalog change; returns the version it made.
     fn commit(&self, change: Change) -> Result<u64, ApiError> {
         (self.catalog.commit(change))
             .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))
+    }
+
+    /// Commits a change to Collection `id`; returns the Collection as applied, with the field
+    /// ids the change assigned.
+    fn applied(&self, id: Uuid, change: Change) -> Result<Collection, ApiError> {
+        self.commit(change)?;
+        let catalog = self.catalog.snapshot();
+        let c = catalog.collections.iter().find(|c| c.id == id);
+        c.cloned()
+            .ok_or_else(|| ApiError::Internal(format!("Collection {id} left the catalog")))
     }
 
     /// The Tenant's id, once the Server serves and `tenant` is the Tenant it serves.
@@ -663,19 +699,22 @@ impl Coordinator {
         if held >= limit as usize {
             return Err(ApiError::CollectionLimit(limit));
         }
-        let mut collection = Collection {
+        let id = Uuid::now_v7();
+        let collection = Collection {
             tenant_id,
             name: decl.name,
-            id: Uuid::now_v7(),
+            id,
             state: CollectionState::Active,
             shards: shard_ranges(decl.shards),
             fields: decl.fields,
             dropped_fields: Default::default(),
+            // Applying the change assigns the field ids.
+            field_ids: Some(BTreeMap::new()),
             version: 0,
         };
         // The change is committed by its write to the Catalog's log; the reconcile after it is
         // finished at the next start if the process stops first.
-        collection.version = self.commit(Change::Create(collection.clone()))?;
+        let collection = self.applied(id, Change::Create(collection))?;
         self.reconcile(&collection);
         self.serving(tenant)?;
         tracing::info!(collection = %collection.name, collection_id = %collection.id, shards = decl.shards, version = collection.version, "Collection created");
