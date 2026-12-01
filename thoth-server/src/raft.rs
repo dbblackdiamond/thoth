@@ -1,7 +1,8 @@
 //! The Catalog's Raft group (ADR-0016, clustering design section 5.2): `openraft`, with its log
 //! and snapshots written through the engine's [`Fs`] and its messages carried by the
 //! [`Transport`]. An entry is one Catalog [`Change`], and the state machine is the [`Catalog`]
-//! it is applied to.
+//! it is applied to. A Node asks to join the group with a [`Join`], which any Node passes to the
+//! Leader (clustering design section 13).
 //!
 //! A run replays from its seed (`tests/raft_replay.rs`): openraft draws its election timeouts
 //! from [`Runtime`]'s seed, reads the time from tokio's clock and wakes its tasks in a fixed
@@ -14,6 +15,7 @@ pub use runtime::Runtime;
 use crate::catalog::{Catalog, Change, NodeAddr, NodeRecord, NodeState, Outcome};
 use crate::transport::{self, Handler, Transport};
 use futures_util::TryStreamExt;
+use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::RPCOption;
 use openraft::raft::{
@@ -327,8 +329,9 @@ impl RaftStateMachine<Types> for StateMachine {
                 match entry.payload {
                     EntryPayload::Blank => Ok(catalog.version),
                     EntryPayload::Normal(change) => catalog.apply(change),
-                    // Raft's own entry, not a Catalog change: the Nodes follow it and the version
-                    // does not count it.
+                    // Raft's own entry: the Nodes follow it. One that changes them is a Catalog
+                    // change, so that a version is one Catalog on every Node; the first records
+                    // the Node that started the cluster, and does not count.
                     EntryPayload::Membership(m) => {
                         let voters: BTreeSet<NodeId> = m.voter_ids().collect();
                         let record = |(id, addr): (&NodeId, &NodeAddr)| {
@@ -336,7 +339,11 @@ impl RaftStateMachine<Types> for StateMachine {
                             let state = NodeState::Active;
                             (Uuid::from_u128(*id), NodeRecord { addr, state, voter })
                         };
-                        catalog.nodes = m.nodes().map(record).collect();
+                        let nodes: BTreeMap<Uuid, NodeRecord> = m.nodes().map(record).collect();
+                        if !catalog.nodes.is_empty() && catalog.nodes != nodes {
+                            catalog.version += 1;
+                        }
+                        catalog.nodes = nodes;
                         let version = catalog.version;
                         applied.membership = StoredMembership::new(Some(entry.log_id), m);
                         Ok(version)
@@ -347,6 +354,7 @@ impl RaftStateMachine<Types> for StateMachine {
                 responder.send(outcome);
             }
         }
+        crate::catalog::publish(&lock(&self.applied).catalog);
         Ok(())
     }
 
@@ -360,6 +368,7 @@ impl RaftStateMachine<Types> for StateMachine {
         snapshot: Applied,
     ) -> io::Result<()> {
         self.snapshots.save(snapshot.clone())?;
+        crate::catalog::publish(&snapshot.catalog);
         *lock(&self.applied) = snapshot;
         Ok(())
     }
@@ -377,18 +386,20 @@ enum Message {
     PreVote(VoteRequest<Types>),
     /// Boxed: it carries the whole Catalog.
     Snapshot(Box<(Vote, SnapshotMetaOf<Types>, Applied)>),
+    Join(Join),
 }
 
-/// A Node's side of the Raft group's messages: it reaches the other Nodes by their number.
+/// A Node's side of the Raft group's messages: it reaches the other Nodes at their cluster
+/// address.
 pub struct Network(pub Arc<dyn Transport>);
 
 impl RaftNetworkFactory<Types> for Network {
     type Network = ToNode;
 
-    async fn new_client(&mut self, target: NodeId, _node: &NodeAddr) -> ToNode {
+    async fn new_client(&mut self, _target: NodeId, node: &NodeAddr) -> ToNode {
         ToNode {
             transport: Arc::clone(&self.0),
-            to: target.to_string(),
+            to: node.cluster.clone().unwrap_or_default(),
         }
     }
 }
@@ -455,15 +466,100 @@ impl RaftNetworkV2<Types> for ToNode {
     }
 }
 
-/// What a Node serves to the others' [`ToNode`]: their Raft messages, answered by `raft`.
-pub fn handler(raft: Raft) -> Handler {
+/// A Node's request to join the cluster, sent to any Node of it, which passes it to the Leader.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Join {
+    pub id: NodeId,
+    pub addr: NodeAddr,
+    /// The BLAKE3 hash of the joining Node's cluster key.
+    pub key: [u8; 32],
+    /// Asks to be added; without it, only whether the cluster would add it.
+    pub add: bool,
+    /// Passed on by a Node that is not the Leader, so not passed on again.
+    #[serde(default)]
+    pub forwarded: bool,
+}
+
+/// The cluster's answer to a [`Join`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinAnswer {
+    /// The Node is a member of the cluster.
+    Member,
+    /// The cluster would add it: the answer to a `Join` that does not ask to be added.
+    Welcome,
+    /// The cluster refuses it, and would again.
+    Refused(String),
+    /// Not now: the Node named is not reached, no Leader is known, or the membership is changing.
+    Retry(String),
+}
+
+/// Sends `join` to the Node at the cluster address `to`.
+pub async fn ask(transport: &dyn Transport, to: &str, join: &Join) -> JoinAnswer {
+    let answer = match transport.call(to, cbor(&Message::Join(join.clone()))).await {
+        Ok(answer) => answer,
+        Err(e) => return JoinAnswer::Retry(e.to_string()),
+    };
+    match ciborium::from_reader::<Result<JoinAnswer, String>, _>(answer.as_slice()) {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(e)) => JoinAnswer::Retry(e),
+        Err(e) => JoinAnswer::Retry(e.to_string()),
+    }
+}
+
+/// What a Node serves to the others: their Raft messages, answered by `raft`, and their
+/// [`Join`]s, checked against its cluster key `key` and passed on to the Leader through
+/// `transport`.
+pub fn handler(raft: Raft, key: Option<blake3::Hash>, transport: Arc<dyn Transport>) -> Handler {
     Arc::new(move |request: Vec<u8>| {
-        let raft = raft.clone();
-        Box::pin(async move { serve(&raft, &request).await })
+        let (raft, transport) = (raft.clone(), Arc::clone(&transport));
+        Box::pin(async move { serve(&raft, (key, &*transport), &request).await })
     })
 }
 
-async fn serve(raft: &Raft, request: &[u8]) -> Vec<u8> {
+/// A Node's cluster key, and its transport to pass a [`Join`] on to the Leader.
+type Side<'a> = (Option<blake3::Hash>, &'a dyn Transport);
+
+/// The answer to `join`: refused unless it holds this Node's cluster key; a member already; or
+/// added as a non-voter by the Leader, this Node or the one it passes `join` on to.
+async fn join(raft: &Raft, (key, transport): Side<'_>, join: Join) -> JoinAnswer {
+    if key != Some(blake3::Hash::from_bytes(join.key)) {
+        return JoinAnswer::Refused("the two Nodes do not hold the same cluster key".into());
+    }
+    let m = raft.metrics().borrow_watched().clone();
+    if let Err(e) = m.running_state {
+        return JoinAnswer::Retry(e.to_string());
+    }
+    // Committed: a membership a Leader appended may be lost with it.
+    let membership = m.committed_membership_config;
+    if membership.get_node(&join.id).is_some() {
+        return JoinAnswer::Member;
+    }
+    if membership.voter_ids().next().is_none() {
+        return JoinAnswer::Retry("the Node named is not in a cluster yet".into());
+    }
+    if !join.add {
+        return JoinAnswer::Welcome;
+    }
+    // Without waiting for the Node to catch up: it waits itself, and a Leader waiting on a
+    // Node that went down would never answer.
+    let e = match raft.add_learner(join.id, join.addr.clone(), false).await {
+        Ok(_) => return JoinAnswer::Member,
+        Err(e) => e,
+    };
+    let leader = e.forward_to_leader().and_then(|f| f.leader_node.clone());
+    match leader.and_then(|leader| leader.cluster) {
+        Some(to) if !join.forwarded => {
+            let forwarded = Join {
+                forwarded: true,
+                ..join
+            };
+            ask(transport, &to, &forwarded).await
+        }
+        _ => JoinAnswer::Retry(e.to_string()),
+    }
+}
+
+async fn serve(raft: &Raft, side: Side<'_>, request: &[u8]) -> Vec<u8> {
     fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
         cbor(&answer.map_err(|e| e.to_string()))
     }
@@ -485,5 +581,6 @@ async fn serve(raft: &Raft, request: &[u8]) -> Vec<u8> {
                     .await,
             )
         }
+        Message::Join(message) => answer(Ok::<_, String>(join(raft, side, message).await)),
     }
 }

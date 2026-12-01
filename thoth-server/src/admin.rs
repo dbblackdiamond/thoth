@@ -1,12 +1,17 @@
-//! The admin port: the liveness and readiness probes, the metrics and the ingest stats.
-//! Read-only, no key; for the cluster's own network, not for clients.
-use crate::coordinator::Coordinator;
+//! The admin port: the liveness and readiness probes, the metrics, the ingest stats and the
+//! cluster's Nodes, which take no key, and the cluster operations, which take a management key.
+//! For the cluster's own network, not for clients.
+use crate::catalog::Catalog;
+use crate::coordinator::{ApiError, Coordinator, KeyClass};
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
-use axum::http::header::CONTENT_TYPE;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
 use thoth_engine::telemetry::Telemetry;
@@ -26,6 +31,8 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
             "/metrics",
             get(move || std::future::ready(metrics(&telemetry))),
         )
+        .route("/cluster/nodes", get(nodes))
+        .route("/cluster/join", post(join))
         .with_state(started)
 }
 
@@ -51,14 +58,67 @@ async fn ready(State(started): State<Started>) -> (StatusCode, Json<Value>) {
     (status, Json(body))
 }
 
+/// 503 while the Server is starting.
+fn starting() -> Response {
+    let body = Json(json!({ "starting": true }));
+    (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
+}
+
 /// The uptime, the documents ingested and their rates ([`crate::stats::Stats`]); 503 while
 /// the Server is starting.
-async fn stats(State(started): State<Started>) -> (StatusCode, Json<Value>) {
+async fn stats(State(started): State<Started>) -> Response {
     match started.get() {
-        Some(c) => (StatusCode::OK, Json(json!(c.stats()))),
-        None => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "starting": true })),
-        ),
+        Some(c) => Json(json!(c.stats())).into_response(),
+        None => starting(),
+    }
+}
+
+/// The cluster's Nodes as this Node's Catalog records them, and its version.
+fn listing(catalog: &Catalog) -> Value {
+    let node = |(id, n): (_, &crate::catalog::NodeRecord)| {
+        let (api, cluster) = (n.addr.api, &n.addr.cluster);
+        json!({ "id": id, "api": api, "cluster": cluster, "state": n.state, "voter": n.voter })
+    };
+    let nodes: Vec<Value> = catalog.nodes.iter().map(node).collect();
+    json!({ "version": catalog.version, "nodes": nodes })
+}
+
+/// `GET /cluster/nodes`: [`listing`]; 503 while the Server is starting.
+async fn nodes(State(started): State<Started>) -> Response {
+    match started.get() {
+        Some(c) => Json(listing(&c.catalog())).into_response(),
+        None => starting(),
+    }
+}
+
+/// The body of `POST /cluster/join`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JoinIn {
+    /// The cluster address of any Node of the cluster to join.
+    address: String,
+}
+
+/// `POST /cluster/join`, with a management key: this Node joins the cluster of the Node at
+/// `address`, and answers the Nodes once it holds the cluster's Catalog.
+async fn join(
+    State(started): State<Started>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let joined = async {
+        let key = coordinator.authenticate(headers.get(AUTHORIZATION).map(|v| v.as_bytes()))?;
+        if key != KeyClass::Management {
+            return Err(ApiError::Forbidden);
+        }
+        let JoinIn { address } = crate::http::parse(body)?;
+        coordinator.join(address).await
+    };
+    match joined.await {
+        Ok(()) => Json(listing(&coordinator.catalog())).into_response(),
+        Err(e) => e.into_response(),
     }
 }

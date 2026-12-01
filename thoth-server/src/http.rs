@@ -170,6 +170,8 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         }
         ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
         ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+        ApiError::JoinRefused(_) => (StatusCode::CONFLICT, "join_refused"),
+        ApiError::ClusterUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "cluster_unavailable"),
         ApiError::Deadline => (StatusCode::GATEWAY_TIMEOUT, "deadline"),
         ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }
@@ -318,7 +320,9 @@ impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for ApiPath
 
 /// The body as JSON. Read as bytes, not through `Json`, so a wrong content type or bad JSON
 /// gets the one error shape. The route's body limit bounds it (axum's default is 2 MiB).
-fn parse<T: DeserializeOwned>(body: Result<Bytes, BytesRejection>) -> Result<T, ApiError> {
+pub(crate) fn parse<T: DeserializeOwned>(
+    body: Result<Bytes, BytesRejection>,
+) -> Result<T, ApiError> {
     serde_json::from_slice(&read(body)?).map_err(|e| ApiError::InvalidRequest(e.to_string()))
 }
 

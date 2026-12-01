@@ -2,7 +2,7 @@
 //! is a plain async function that takes and returns plain structs, so the HTTP handlers stay
 //! thin and another transport can call the same functions.
 use crate::catalog::{
-    shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Collection,
+    shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
     CollectionState, FieldDecl, NodeAddr,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
@@ -210,8 +210,14 @@ pub enum ApiError {
     ShardFailed(String),
     #[error("no valid key: send `Authorization: Bearer <key>`")]
     Unauthenticated,
-    #[error("creating, altering and dropping a Collection need a management key")]
+    #[error("this call needs a management key")]
     Forbidden,
+    /// A join refused, which would be again.
+    #[error("{0}")]
+    JoinRefused(String),
+    /// The cluster did not answer a join: the Node named is not reached, or has no Leader.
+    #[error("{0}")]
+    ClusterUnavailable(String),
     #[error(
         "the request deadline passed; a write's outcome is unknown: retry it with the same Op id"
     )]
@@ -270,6 +276,20 @@ fn read_keys(s: &ServerConfig) -> Result<Vec<(blake3::Hash, KeyClass)>, StartErr
         keys.extend(lines.map(|k| (blake3::hash(k.as_bytes()), class)));
     }
     Ok(keys)
+}
+
+/// The hash of the cluster key, the file's one line, when the file is set.
+fn read_cluster_key(s: &ServerConfig) -> Result<Option<blake3::Hash>, StartError> {
+    let path = &s.cluster_key_file;
+    if path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| StartError::Keys(format!("{}: {e}", path.display())))?;
+    match text.trim() {
+        "" => Err(StartError::Keys(format!("{}: no key", path.display()))),
+        key => Ok(Some(blake3::hash(key.as_bytes()))),
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -339,15 +359,29 @@ impl Coordinator {
     /// cannot open does not fail the start: it is reported by [`Coordinator::not_open`] and no
     /// Collection is served. Blocking.
     pub fn open(fs: Arc<dyn Fs>, config: &Config) -> Result<Self, StartError> {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        Self::open_on(fs, config, network)
+    }
+
+    /// [`Coordinator::open`], the Node on `network` with the other Nodes there: a cluster in
+    /// one process. Blocking.
+    pub fn open_on(
+        fs: Arc<dyn Fs>,
+        config: &Config,
+        network: Arc<InMemoryNetwork>,
+    ) -> Result<Self, StartError> {
         let stats = Arc::new(ApiStats::new());
         thoth_engine::telemetry::record_pool_budgets(&config.engine);
         let keys = read_keys(&config.server)?;
+        let key = read_cluster_key(&config.server)?;
         let dir = &config.server.data_dir;
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
         let addr = NodeAddr {
             api: Some(config.server.api_bind),
+            cluster: None,
         };
-        let catalog = CatalogStore::open(Arc::clone(&fs), dir, addr)?;
+        let cluster = Cluster { network, key };
+        let catalog = CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?;
         let searches = match config.server.max_searches_in_flight {
             0 => 4 * config.engine.cpu.searching_cores(),
             n => n,
@@ -385,10 +419,39 @@ impl Coordinator {
             stop: watch::Sender::new(None),
             stats,
         };
-        for collection in &coordinator.catalog.snapshot().collections {
+        let catalog = coordinator.catalog.snapshot();
+        // shortcut: with several Nodes and no Placement yet, a Node hosts the Collections it
+        // created, those whose directory it holds; Placement replaces this (thoth-ng-yyyx.16).
+        let held = coordinator
+            .fs
+            .list(&dir.join("collections"))
+            .unwrap_or_default();
+        let here = |c: &&Collection| catalog.nodes.len() < 2 || held.contains(&c.id.to_string());
+        for collection in catalog.collections.iter().filter(here) {
             coordinator.reconcile(collection);
         }
         Ok(coordinator)
+    }
+
+    /// Joins the cluster of the Node at the cluster address `address`, and returns once this
+    /// Node holds the cluster's Catalog (clustering design section 13). It holds no Replica of
+    /// the cluster's Collections. Refused if this Node holds a Collection, or the two Nodes do
+    /// not hold the same cluster key.
+    pub async fn join(self: &Arc<Self>, address: String) -> Result<(), ApiError> {
+        let this = Arc::clone(self);
+        let joined = tokio::task::spawn_blocking(move || {
+            // No create while the Catalog is replaced.
+            let _change = lock(&this.changes);
+            this.catalog.join(&address)
+        });
+        let joined = joined
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        joined.map_err(|e| match e {
+            CatalogError::JoinRefused(why) => ApiError::JoinRefused(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("joining: {e}")),
+        })
     }
 
     /// The Shards that are not open. While there is one the Server is not ready and every call

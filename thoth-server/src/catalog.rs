@@ -4,14 +4,17 @@
 //!
 //! Every change is one entry of the Catalog's Raft log (`raft.rs`, clustering design section
 //! 5.2), checked when it is applied, and the Catalog version is the count of changes applied.
-//! A Server is a Node, a cluster of one whose only voter it is. Requests read the applied
-//! Catalog, an in-memory snapshot; a change is committed by its write to the log, and returns
-//! once applied.
+//! A Server is a Node, which starts as a cluster of one whose only voter it is, and may then
+//! join another Node's cluster (`join.rs`). Requests read the applied Catalog, an in-memory
+//! snapshot; a change is committed by its write to the log, and returns once applied.
 //!
 //! The data directory holds the Node's id (`node-id`), the Raft log (`raft-log`) and its
-//! snapshot (`raft-snapshot`), each written whole through the engine's [`Fs`]: to a `.tmp`,
-//! synced, renamed into place, directory synced. A data directory of before, whose catalog was
-//! `catalog-{version:06}` files, is converted at its first start ([`convert`]).
+//! snapshot (`raft-snapshot`), and while a join is under way its mark (`join`), each written
+//! whole through the engine's [`Fs`]: to a `.tmp`, synced, renamed into place, directory
+//! synced. A data directory of before, whose catalog was `catalog-{version:06}` files, is
+//! converted at its first start ([`convert`]).
+mod join;
+
 use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};
 use crate::transport::{Faults, InMemoryNetwork};
 use openraft::SnapshotPolicy;
@@ -35,7 +38,7 @@ pub const CATALOG_VERSION: &str = "thoth_catalog_version";
 pub const COLLECTIONS_DROPPING: &str = "thoth_collections_dropping";
 
 /// Sets the gauges read from the catalog the Server serves.
-fn publish(catalog: &Catalog) {
+pub(crate) fn publish(catalog: &Catalog) {
     metrics::gauge!(CATALOG_VERSION).set(catalog.version as f64);
     let dropping = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Dropping);
     metrics::gauge!(COLLECTIONS_DROPPING).set(dropping.count() as f64);
@@ -58,6 +61,9 @@ pub struct NodeAddr {
     /// Its API listener.
     #[serde(default)]
     pub api: Option<SocketAddr>,
+    /// Where the other Nodes reach it: its name on the network between Nodes.
+    #[serde(default)]
+    pub cluster: Option<String>,
 }
 
 /// A Node as the Catalog records it.
@@ -418,6 +424,13 @@ pub enum CatalogError {
     /// The change did not hold against the Catalog it was applied to.
     #[error("the change is refused: {0}")]
     Refused(String),
+    /// The join is refused, and would be again.
+    #[error("the join is refused: {0}")]
+    JoinRefused(String),
+    /// The cluster did not answer the join in time: the Node named is not reached, or has no
+    /// Leader. A join that dropped this Node's own Catalog resumes at the next call or start.
+    #[error("the cluster did not answer: {0}")]
+    Unavailable(String),
 }
 
 fn raft_error(e: impl Display) -> CatalogError {
@@ -531,7 +544,8 @@ fn newest(fs: &dyn Fs, dir: &Path, files: &[&String]) -> Result<Option<Catalog>,
 fn config() -> Arc<openraft::Config> {
     let config = openraft::Config {
         // The log is written whole at each change (`LogStore`): a snapshot every 100 changes,
-        // and the log it holds purged, keep it short.
+        // and the log it holds purged, keep it short. A Node behind the purged log, as one that
+        // joins, gets the snapshot: the whole Catalog, which is small.
         snapshot_policy: SnapshotPolicy::LogsSinceLast(100),
         max_in_snapshot_log_to_keep: 0,
         ..Default::default()
@@ -539,81 +553,80 @@ fn config() -> Arc<openraft::Config> {
     Arc::new(config.validate().expect("a valid Raft configuration"))
 }
 
+/// How long the start waits for the Raft group to apply what its log holds, and a join for the
+/// cluster's answer, before either fails rather than hangs.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How a Node reaches the others, and what a Node that joins must match.
+#[derive(Clone)]
+pub struct Cluster {
+    /// The network between Nodes: this Node's Raft messages and joins go over it, and it serves
+    /// the others' under its cluster address.
+    ///
+    /// shortcut: the in-memory one, of this Node alone outside tests, until the cluster listener
+    /// carries the messages between processes (thoth-ng-yyyx.14).
+    pub network: Arc<InMemoryNetwork>,
+    /// The BLAKE3 hash of the cluster key. Without one, the Node neither joins nor is joined.
+    pub key: Option<blake3::Hash>,
+}
+
+impl Default for Cluster {
+    /// A network of this Node alone, and no cluster key.
+    fn default() -> Self {
+        Self {
+            network: InMemoryNetwork::new(0, Faults::default()),
+            key: None,
+        }
+    }
+}
+
 /// The Catalog of this Node, applied from its Raft log.
 pub struct CatalogStore {
-    raft: Raft,
-    applied: Arc<Mutex<Applied>>,
+    local: Local,
+    /// The Raft group, and the Catalog it applies. A join starts another in its place.
+    group: Mutex<Group>,
+}
+
+/// What does not change while the Node runs.
+struct Local {
+    id: Uuid,
+    /// Where it is reached. Its cluster address is its name on `cluster.network`.
+    addr: NodeAddr,
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+    cluster: Cluster,
     /// Raft's tasks run on a runtime of their own, so a change is committed from blocking code
     /// whatever runtime its caller runs on, or none.
     runtime: Option<tokio::runtime::Runtime>,
+}
+
+struct Group {
+    raft: Raft,
+    applied: Arc<Mutex<Applied>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-impl CatalogStore {
-    /// Opens the Catalog of the Node whose data directory is `dir`, reached at `addr`: its id,
-    /// made at its first start; the catalog files of a data directory of before, converted;
-    /// then the Raft group of this one voter, initialized at its first start, which elects
-    /// itself without waiting out a timeout and applies its log. Blocking.
-    pub fn open(fs: Arc<dyn Fs>, dir: &Path, addr: NodeAddr) -> Result<Self, CatalogError> {
-        fs.create_dir_all(dir)?;
-        let names = fs.list(dir)?;
-        let node = node_id(&*fs, dir, &names)?;
-        convert(&*fs, dir, &names)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("thoth-catalog")
-            .enable_all()
-            .build()?;
-        let log = LogStore::open(Arc::clone(&fs), dir)?;
-        let state_machine = StateMachine::open(fs, dir)?;
+impl Local {
+    /// Starts a Raft group over the data directory's log and snapshot, and serves it under the
+    /// Node's cluster address.
+    fn start(&self) -> Result<Group, CatalogError> {
+        let log = LogStore::open(Arc::clone(&self.fs), &self.dir)?;
+        let state_machine = StateMachine::open(Arc::clone(&self.fs), &self.dir)?;
         let applied = Arc::clone(&state_machine.applied);
-        let id = node.as_u128();
-        // No other Node to reach yet.
-        let network = InMemoryNetwork::new(0, Faults::default()).transport(&id.to_string());
+        let name = self.addr.cluster.clone().unwrap_or_default();
+        let transport = self.cluster.network.transport(&name);
+        let network = Network(Arc::clone(&transport));
         // openraft draws its election timeouts from it: production seeds it from entropy.
-        let seed = RandomState::new().hash_one(node);
-        let raft = Raft::new(id, config(), Network(network), log, state_machine);
-        let raft = runtime.block_on(Runtime::scope(seed, raft));
-        let store = Self {
-            raft: raft.map_err(raft_error)?,
-            applied,
-            runtime: Some(runtime),
-        };
-        store.block_on(async {
-            if !store.raft.is_initialized().await.map_err(raft_error)? {
-                let members = BTreeMap::from([(id, addr)]);
-                store.raft.initialize(members).await.map_err(raft_error)?;
-            }
-            // Until then the Catalog may lack changes its log holds. A failed write ends it.
-            store
-                .raft
-                .wait_for_recovery(None)
-                .await
-                .map_err(raft_error)?;
-            Ok::<_, CatalogError>(())
-        })?;
-        let catalog = store.snapshot();
-        publish(&catalog);
-        tracing::info!(node = %node, version = catalog.version, "the Catalog is open");
-        Ok(store)
-    }
-
-    pub fn snapshot(&self) -> Arc<Catalog> {
-        Arc::clone(&lock(&self.applied).catalog)
-    }
-
-    /// Commits `change` and returns the version it made, once applied: the snapshot holds it
-    /// then. The change is committed once its log write is durable, so a call that fails may
-    /// have committed it. A failed write stops the Raft group, and every later change fails
-    /// until the Server is restarted. Blocking.
-    pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
-        let written = self.block_on(self.raft.client_write(change));
-        let outcome = written.map_err(raft_error)?.data;
-        publish(&self.snapshot());
-        outcome.map_err(CatalogError::Refused)
+        let seed = RandomState::new().hash_one(self.id);
+        let raft = Raft::new(self.id.as_u128(), config(), network, log, state_machine);
+        let raft = self.block_on(Runtime::scope(seed, raft));
+        let raft = raft.map_err(raft_error)?;
+        let handler = raft::handler(raft.clone(), self.cluster.key, transport);
+        self.cluster.network.serve(&name, handler);
+        Ok(Group { raft, applied })
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -622,10 +635,112 @@ impl CatalogStore {
     }
 }
 
+impl CatalogStore {
+    /// Opens the Catalog of the Node whose data directory is `dir`, reached at `addr` over
+    /// `cluster`: its id, made at its first start; the catalog files of a data directory of
+    /// before, converted; then its Raft group. A Node whose join is under way finishes it
+    /// ([`CatalogStore::join`]). Any other is initialized at its first start as a cluster of one
+    /// voter, which elects itself without waiting out a timeout, and applies its log. Blocking.
+    ///
+    /// shortcut: a Node given no cluster address is reached at its id, its name on the in-memory
+    /// network, until the cluster listener has an address (thoth-ng-yyyx.14).
+    pub fn open(
+        fs: Arc<dyn Fs>,
+        dir: &Path,
+        mut addr: NodeAddr,
+        cluster: Cluster,
+    ) -> Result<Self, CatalogError> {
+        fs.create_dir_all(dir)?;
+        let names = fs.list(dir)?;
+        let id = node_id(&*fs, dir, &names)?;
+        convert(&*fs, dir, &names)?;
+        addr.cluster.get_or_insert_with(|| id.to_string());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("thoth-catalog")
+            .enable_all()
+            .build()?;
+        let local = Local {
+            id,
+            addr,
+            fs,
+            dir: dir.to_owned(),
+            cluster,
+            runtime: Some(runtime),
+        };
+        let group = local.start()?;
+        let store = Self {
+            local,
+            group: Mutex::new(group),
+        };
+        match raft::load(&*store.local.fs, dir, join::JOIN)? {
+            Some(joining) => store.finish_join(joining)?,
+            None => store.recover()?,
+        }
+        let catalog = store.snapshot();
+        publish(&catalog);
+        tracing::info!(node = %id, version = catalog.version, "the Catalog is open");
+        Ok(store)
+    }
+
+    /// Initializes a Node that has no Raft state as a cluster of one, then waits until its
+    /// Catalog holds what its log does.
+    fn recover(&self) -> Result<(), CatalogError> {
+        let raft = self.raft();
+        let snapshot = (self.local.fs.list(&self.local.dir)?.iter()).any(|n| n == raft::SNAPSHOT);
+        self.local.block_on(async {
+            if !raft.is_initialized().await.map_err(raft_error)? {
+                let members = BTreeMap::from([(self.local.id.as_u128(), self.local.addr.clone())]);
+                raft.initialize(members).await.map_err(raft_error)?;
+            }
+            // Bounded: a Node whose cluster has no Leader it can reach fails its start rather
+            // than hang it.
+            let recovered = raft.wait_for_recovery(Some(WAIT)).await;
+            let m = recovered.map_err(raft_error)?;
+            // openraft sends a Node that joins the log from its first entry while the log
+            // holds it, without the snapshot beneath: that of a converted directory, whose
+            // Collections only the snapshot holds. So a snapshot is never left beneath an
+            // unpurged log.
+            if snapshot && m.purged.is_none() {
+                let (trigger, wait) = (raft.trigger(), raft.wait(Some(WAIT)));
+                trigger.snapshot().await.map_err(raft_error)?;
+                let built = wait.metrics(|m| m.snapshot.is_some(), "snapshot").await;
+                let upto = built.map_err(raft_error)?.snapshot.map(|s| s.index());
+                let purge = trigger.purge_log(upto.unwrap_or_default()).await;
+                purge.map_err(raft_error)?;
+                let purged = wait.metrics(|m| m.purged.is_some(), "purge").await;
+                purged.map_err(raft_error)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The Raft group running now.
+    fn raft(&self) -> Raft {
+        lock(&self.group).raft.clone()
+    }
+
+    pub fn snapshot(&self) -> Arc<Catalog> {
+        let applied = Arc::clone(&lock(&self.group).applied);
+        let catalog = Arc::clone(&lock(&applied).catalog);
+        catalog
+    }
+
+    /// Commits `change` and returns the version it made, once applied: the snapshot holds it
+    /// then. The change is committed once its log write is durable, so a call that fails may
+    /// have committed it. A failed write stops the Raft group, and every later change fails
+    /// until the Server is restarted. Blocking.
+    pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
+        let written = self.local.block_on(self.raft().client_write(change));
+        let outcome = written.map_err(raft_error)?.data;
+        outcome.map_err(CatalogError::Refused)
+    }
+}
+
 impl Drop for CatalogStore {
     /// Stops the Raft group, so nothing writes to the data directory once this returns.
     fn drop(&mut self) {
-        let (runtime, raft) = (self.runtime.take(), self.raft.clone());
+        let (runtime, raft) = (self.local.runtime.take(), self.raft());
         // Neither waiting on a runtime nor dropping one may happen on an async thread: on a
         // thread of its own.
         let stopped = std::thread::spawn(move || {
@@ -657,8 +772,11 @@ mod tests {
     }
 
     fn open(fs: Arc<dyn Fs>, dir: &Path) -> Result<CatalogStore, CatalogError> {
-        let api = Some(SocketAddr::from(([127, 0, 0, 1], 8080)));
-        CatalogStore::open(fs, dir, NodeAddr { api })
+        let addr = NodeAddr {
+            api: Some(SocketAddr::from(([127, 0, 0, 1], 8080))),
+            cluster: None,
+        };
+        CatalogStore::open(fs, dir, addr, Cluster::default())
     }
 
     fn create(store: &CatalogStore, name: &str) -> Result<u64, CatalogError> {
@@ -884,9 +1002,13 @@ mod tests {
         let (&id, node) = nodes.iter().next().unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(id.get_version_num(), 7);
+        // Reached at its API address, and at its id on the in-memory network.
         let api = Some(SocketAddr::from(([127, 0, 0, 1], 8080)));
         let expected = NodeRecord {
-            addr: NodeAddr { api },
+            addr: NodeAddr {
+                api,
+                cluster: Some(id.to_string()),
+            },
             state: NodeState::Active,
             voter: true,
         };

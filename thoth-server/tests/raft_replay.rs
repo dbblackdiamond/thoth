@@ -110,7 +110,7 @@ impl Node {
         let raft = Raft::new(self.id, config(), network_side, log, state_machine)
             .await
             .unwrap();
-        network.serve(&name, handler(raft.clone()));
+        network.serve(&name, handler(raft.clone(), None, network.transport(&name)));
         self.up = Some(Up {
             fault,
             raft,
@@ -173,7 +173,11 @@ async fn simulate(seed: u64) -> Run {
     for node in &mut nodes {
         node.start(&network, seed).await;
     }
-    let members = BTreeMap::from(NODES.map(|id| (id, NodeAddr::default())));
+    let addr = |id: NodeId| NodeAddr {
+        api: None,
+        cluster: Some(id.to_string()),
+    };
+    let members = BTreeMap::from(NODES.map(|id| (id, addr(id))));
     nodes[0]
         .up
         .as_ref()
