@@ -635,6 +635,63 @@ fn a_node_restarted_at_another_address_is_recorded_there_never_at_another_node_s
 }
 
 #[test]
+fn a_new_node_at_the_cluster_address_of_a_listed_node_is_refused_until_that_node_is_removed() {
+    let network = network();
+    let dirs = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
+    let a = store(Arc::new(RealFs), dirs[0].path(), &network);
+    let b = store(Arc::new(RealFs), dirs[1].path(), &network);
+    let (a_address, b_address) = (address(&a), address(&b));
+    let b_id: Uuid = b_address.parse().unwrap();
+    b.join(&a_address).unwrap();
+    let before = agree(&a, &b);
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    let at_b = NodeAddr {
+        api: None,
+        cluster: Some(b_address.clone()),
+    };
+    let join = |id: Uuid, add| Join {
+        id: id.as_u128(),
+        addr: at_b.clone(),
+        add,
+        forwarded: false,
+    };
+    let transport = network.keyed(key).transport("a test");
+    let ask = |join: &Join| runtime().block_on(ask(&*transport, &a_address, join));
+    // B asking to be added at its own address is a member already.
+    assert_eq!(ask(&join(b_id, true)), JoinAnswer::Member);
+    // A new Node at B's address, as a Server on an empty volume at B's stable name, is refused
+    // while B is listed, from its first ask on, which asks only whether it would be added: so it
+    // has dropped nothing. Nothing changes.
+    let new = Uuid::now_v7();
+    for add in [false, true] {
+        let answer = ask(&join(new, add));
+        let refused =
+            matches!(&answer, JoinAnswer::Refused(why) if why.contains(&b_id.to_string()));
+        assert!(refused, "{answer:?}");
+    }
+    assert_eq!(a.snapshot(), before);
+    // B's volume lost, it is drained and removed: a new Node at its address then joins.
+    drop(b);
+    let drain = Change::Drain {
+        node: b_id,
+        draining: true,
+    };
+    a.commit(drain).unwrap();
+    a.remove(b_id).unwrap();
+    let cluster = Cluster {
+        network: network.keyed(key),
+        key,
+        offers: Arc::default(),
+    };
+    let c = CatalogStore::open(Arc::new(RealFs), dirs[2].path(), at_b.clone(), cluster).unwrap();
+    let c_id = *c.snapshot().nodes.keys().next().unwrap();
+    c.join(&a_address).unwrap();
+    let catalog = agree(&a, &c);
+    assert!(!catalog.nodes.contains_key(&b_id));
+    assert_eq!(catalog.nodes[&c_id].addr, at_b);
+}
+
+#[test]
 fn with_three_voters_the_catalog_changes_after_one_voter_stops_and_not_after_two() {
     let network = network();
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();

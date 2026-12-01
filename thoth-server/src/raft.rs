@@ -704,10 +704,10 @@ pub fn handler(
 /// The answer to `join`: a member already, or added as a non-voter by the Leader, this Node or
 /// the one it passes `join` on to through `transport`. A member that asks to be added at other
 /// addresses than those recorded, as after a restart on a new port, is recorded at them instead:
-/// one membership change (`SetNodes`), so one Catalog change, refused for a cluster address
-/// another Node holds. Refused for a Node that left the cluster, as `applied` records it
-/// (clustering design section 13): it comes back only on an empty data directory, as a new
-/// Node.
+/// one membership change (`SetNodes`), so one Catalog change. Refused, a new Node's first ask
+/// included, at a cluster address another Node holds, which must leave the cluster first; and
+/// for a Node that left it, as `applied` records it (clustering design section 13): it comes
+/// back only on an empty data directory, as a new Node.
 pub(crate) async fn join(
     raft: &Raft,
     transport: &dyn Transport,
@@ -734,6 +734,16 @@ pub(crate) async fn join(
     if membership.voter_ids().next().is_none() {
         return JoinAnswer::Retry("the Node named is not in a cluster yet".into());
     }
+    // openraft dials a Node at the address its membership holds: two Nodes there would be one
+    // process, its answers counted for both.
+    let to = join.addr.cluster.as_ref();
+    let held = |(id, a): &(&NodeId, &NodeAddr)| **id != join.id && a.cluster.as_ref() == to;
+    if let Some((held, _)) = membership.nodes().find(held) {
+        let held = Uuid::from_u128(*held);
+        return JoinAnswer::Refused(format!(
+            "Node {held} holds that cluster address: remove it from the cluster first"
+        ));
+    }
     if !join.add {
         return JoinAnswer::Welcome;
     }
@@ -741,14 +751,7 @@ pub(crate) async fn join(
     // Node that went down would never answer.
     let done = match recorded {
         None => raft.add_learner(join.id, join.addr.clone(), false).await,
-        // openraft dials a Node at the address its membership holds.
         Some(_) => {
-            let to = join.addr.cluster.as_ref();
-            let held = |(id, a): &(&NodeId, &NodeAddr)| **id != join.id && a.cluster.as_ref() == to;
-            if let Some((held, _)) = membership.nodes().find(held) {
-                let held = Uuid::from_u128(*held);
-                return JoinAnswer::Refused(format!("Node {held} holds that cluster address"));
-            }
             let nodes = ChangeMembers::SetNodes(BTreeMap::from([(join.id, join.addr.clone())]));
             let unchanged = Precondition::LastMembershipLogId {
                 last_membership_log_id: *membership.log_id(),
