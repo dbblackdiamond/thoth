@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,6 +38,8 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/cluster/nodes", get(nodes))
         .route("/cluster/placement", get(placement))
         .route("/cluster/join", post(join))
+        .route("/cluster/nodes/{id}", delete(remove))
+        .route("/cluster/nodes/{id}/drain", post(drain))
         .route("/cluster/nodes/{id}/unseat", post(unseat))
         .route("/cluster/recover", post(recover))
         .route("/cluster/voter-count", put(voter_count))
@@ -197,6 +199,62 @@ async fn unseat(
         coordinator.unseat(id, successor).await
     };
     match unseated.await {
+        Ok(()) => listed(coordinator).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The body of `POST /cluster/nodes/{id}/drain`, which may be empty.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrainIn {
+    /// `false` takes the mark away; without it, the Node is marked draining.
+    #[serde(default)]
+    draining: Option<bool>,
+}
+
+/// `POST /cluster/nodes/{id}/drain`, with a management key: the Node `id` is marked draining,
+/// so that no create places a Shard on it, or with `{"draining": false}` the mark is taken
+/// away. Answers the Nodes once this Node's Catalog shows the change.
+async fn drain(
+    State(started): State<Started>,
+    ApiPath(id): ApiPath<Uuid>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let drained = async {
+        management(coordinator, &headers)?;
+        let DrainIn { draining } = match &body {
+            Ok(bytes) if bytes.is_empty() => DrainIn::default(),
+            _ => crate::http::parse(body)?,
+        };
+        coordinator.drain(id, draining.unwrap_or(true)).await
+    };
+    match drained.await {
+        Ok(()) => listed(coordinator).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `DELETE /cluster/nodes/{id}`, with a management key: the Node `id`, draining and holding no
+/// Replica, leaves the cluster, its seat going to another Node if it votes. Answers the Nodes
+/// once this Node's Catalog no longer lists it.
+async fn remove(
+    State(started): State<Started>,
+    ApiPath(id): ApiPath<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let removed = async {
+        management(coordinator, &headers)?;
+        coordinator.remove(id).await
+    };
+    match removed.await {
         Ok(()) => listed(coordinator).await,
         Err(e) => e.into_response(),
     }

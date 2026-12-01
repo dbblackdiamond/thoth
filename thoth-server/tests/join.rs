@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::Router;
 use common::*;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -943,4 +943,216 @@ fn a_leader_cut_while_it_adds_a_node_finishes_the_join_after_its_restart() {
             assert_eq!(agree(&a, &b).nodes.len(), 2, "{point}");
         });
     }
+}
+
+/// Asks `node`, with `key`, to mark the Node `id` draining, with `body` (`""` marks it,
+/// `{"draining": false}` takes the mark away).
+async fn drain(node: &Node, key: Option<&str>, id: &str, body: &str) -> (StatusCode, Value) {
+    let path = format!("/cluster/nodes/{id}/drain");
+    call_as(&node.admin, key, "POST", &path, &[], body).await
+}
+
+/// Asks `node`, with `key`, to take the Node `id` out of the cluster.
+async fn remove(node: &Node, key: Option<&str>, id: &str) -> (StatusCode, Value) {
+    let path = format!("/cluster/nodes/{id}");
+    call_as(&node.admin, key, "DELETE", &path, &[], "").await
+}
+
+/// The state `listing` gives the Node `id`.
+fn state<'a>(listing: &'a Value, id: &str) -> &'a str {
+    let nodes = listing["nodes"].as_array().unwrap();
+    let node = nodes.iter().find(|n| n["id"] == id);
+    let node = node.unwrap_or_else(|| panic!("{id}: {listing}"));
+    node["state"].as_str().unwrap()
+}
+
+/// The Nodes holding a Replica of a Shard of `catalog`'s Collection `name`.
+fn holding(catalog: &Catalog, name: &str) -> BTreeSet<String> {
+    let c = catalog.collections.iter().find(|c| c.name == name).unwrap();
+    let placed = c.shards.iter().flat_map(|s| &s.placement);
+    placed.map(Uuid::to_string).collect()
+}
+
+#[test]
+fn a_draining_node_is_placed_nothing_keeps_its_mark_as_nodes_join_and_the_same_call_lifts_it() {
+    let network = network();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let [a, b, c] = [0, 1, 2].map(|i| node(dirs[i].path(), &network, Some(CLUSTER_KEY)));
+    runtime().block_on(async {
+        let (_, address) = alone(&a).await;
+        let (b_id, _) = alone(&b).await;
+        let (status, body) = join(&b, Some(MANAGEMENT_KEY), &address).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The call needs a management key, and names a Node of the cluster.
+        let (status, _) = drain(&b, None, &b_id, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = drain(&b, Some(DOCUMENT_KEY), &b_id, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let nowhere = Uuid::now_v7().to_string();
+        let (status, body) = drain(&b, Some(MANAGEMENT_KEY), &nowhere, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Marked through A, one version; marked again, nothing changes.
+        let before = a.coordinator.catalog().version;
+        let (status, listing) = drain(&a, Some(MANAGEMENT_KEY), &b_id, "").await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert_eq!(state(&listing, &b_id), "draining", "{listing}");
+        assert_eq!(listing["version"], before + 1, "{listing}");
+        let (status, again) = drain(&a, Some(MANAGEMENT_KEY), &b_id, "").await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["version"], listing["version"], "{again}");
+
+        // C joins and is promoted, the membership changing twice: B keeps its mark, on every
+        // Node.
+        let (status, body) = join(&c, Some(MANAGEMENT_KEY), &address).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listing = seated(&[&a, &b, &c], 3).await;
+        assert_eq!(state(&listing, &b_id), "draining", "{listing}");
+
+        // A create places nothing on B.
+        let created = call(&c.api, "POST", COLLECTIONS, &articles(2).to_string()).await;
+        assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+        let placed = holding(&c.coordinator.catalog(), "articles");
+        assert!(placed.len() == 2 && !placed.contains(&b_id), "{placed:?}");
+
+        // The same call takes the mark away: B, holding nothing, takes the next Shard.
+        let lift = r#"{"draining": false}"#;
+        let (status, listing) = drain(&b, Some(MANAGEMENT_KEY), &b_id, lift).await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert_eq!(state(&listing, &b_id), "active", "{listing}");
+        let notes = json!({ "name": "notes", "shards": 1 }).to_string();
+        let created = call(&b.api, "POST", COLLECTIONS, &notes).await;
+        assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+        let placed = holding(&b.coordinator.catalog(), "notes");
+        assert_eq!(placed, BTreeSet::from([b_id.clone()]));
+    });
+}
+
+#[test]
+fn a_node_leaves_only_drained_a_voter_s_seat_goes_by_the_rule_and_it_cannot_come_back() {
+    let network = network();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut all: Vec<Option<Node>> = (dirs.iter())
+        .map(|dir| Some(node(dir.path(), &network, Some(CLUSTER_KEY))))
+        .collect();
+    let rt = runtime();
+    // Four Nodes join through the first: three vote, D does not.
+    let (ids, voters) = rt.block_on(async {
+        let (mut ids, mut address) = (Vec::new(), String::new());
+        for n in all.iter().flatten() {
+            let (id, me) = alone(n).await;
+            if ids.is_empty() {
+                address = me;
+            } else {
+                let (status, body) = join(n, Some(MANAGEMENT_KEY), &address).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            ids.push(id);
+        }
+        let listing = seated(&all.iter().flatten().collect::<Vec<_>>(), 3).await;
+        (ids, voter_ids(&listing))
+    });
+    let at = |id: &str| ids.iter().position(|i| i == id).unwrap();
+    let d = ids.iter().find(|i| !voters.contains(i)).unwrap().clone();
+    let (leader, v, w) = rt.block_on(async {
+        let d_node = all[at(&d)].as_ref().unwrap();
+        // The call needs a management key, and names a Node of the cluster.
+        let (status, _) = remove(d_node, None, &voters[0]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = remove(d_node, Some(DOCUMENT_KEY), &voters[0]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let nowhere = Uuid::now_v7().to_string();
+        let (status, body) = remove(d_node, Some(MANAGEMENT_KEY), &nowhere).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        // Refused, through D: the Leader, which keeps its seat, and the other voters, which are
+        // not draining; and D itself, through itself.
+        let (mut leader, mut others) = (None, Vec::new());
+        for voter in &voters {
+            let (status, body) = remove(d_node, Some(MANAGEMENT_KEY), voter).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "remove_refused", "{body}");
+            let message = body["error"]["message"].as_str().unwrap();
+            if message.contains("leads") {
+                leader = Some(voter.clone());
+            } else {
+                assert!(message.contains("not draining"), "{message}");
+                others.push(voter.clone());
+            }
+        }
+        let (status, body) = remove(d_node, Some(MANAGEMENT_KEY), &d).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("itself"));
+        let [v, w] = <[String; 2]>::try_from(others).unwrap();
+        (leader.unwrap(), v, w)
+    });
+    rt.block_on(async {
+        let d_node = all[at(&d)].as_ref().unwrap();
+        // V drained, a create places its Shards on the three others, one each.
+        let (status, body) = drain(d_node, Some(MANAGEMENT_KEY), &v, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let created = call(&d_node.api, "POST", COLLECTIONS, &articles(3).to_string()).await;
+        assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+        let placed = holding(&d_node.coordinator.catalog(), "articles");
+        assert_eq!(
+            placed,
+            BTreeSet::from([leader.clone(), w.clone(), d.clone()])
+        );
+        // W drained holds a Replica still: refused, naming its Shard. Its mark is taken away.
+        let (status, body) = drain(d_node, Some(MANAGEMENT_KEY), &w, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = remove(d_node, Some(MANAGEMENT_KEY), &w).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("`articles`") && message.contains("Shard"),
+            "{message}"
+        );
+        let lift = r#"{"draining": false}"#;
+        let (status, body) = drain(d_node, Some(MANAGEMENT_KEY), &w, lift).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // V, a voter drained and holding nothing, leaves. The three Nodes left are due three
+        // voters, so its seat goes by the rule of the voter tickets: to D, the only Node up that
+        // does not vote.
+        let (status, listing) = remove(d_node, Some(MANAGEMENT_KEY), &v).await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        let listed = listing["nodes"].as_array().unwrap();
+        assert!(listed.iter().all(|n| n["id"] != *v), "{listing}");
+        let left: Vec<&Node> = (all.iter().zip(&ids))
+            .filter(|(_, id)| **id != v)
+            .filter_map(|(n, _)| n.as_ref())
+            .collect();
+        let listing = seated(&left, 3).await;
+        let mut seated_now = [leader.as_str(), &w, &d];
+        seated_now.sort_unstable();
+        assert_eq!(voter_ids(&listing), seated_now, "{listing}");
+        // Again: removed already, so nothing changes.
+        let (status, again) = remove(d_node, Some(MANAGEMENT_KEY), &v).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["version"], listing["version"], "{again}");
+
+        // V, still running on its data directory, is refused if it asks to join again.
+        let v_node = all[at(&v)].as_ref().unwrap();
+        let (status, body) = join(v_node, Some(MANAGEMENT_KEY), &leader).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "join_refused", "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("removed"), "{message}");
+    });
+    // On an empty data directory it is a new Node, which joins.
+    all[at(&v)] = None;
+    let v_dir = dirs[at(&v)].path();
+    std::fs::remove_dir_all(v_dir).unwrap();
+    std::fs::create_dir(v_dir).unwrap();
+    let fresh = node(v_dir, &network, Some(CLUSTER_KEY));
+    rt.block_on(async {
+        let (fresh_id, _) = alone(&fresh).await;
+        assert_ne!(fresh_id, v);
+        let (status, listing) = join(&fresh, Some(MANAGEMENT_KEY), &leader).await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert_eq!(listing["nodes"].as_array().unwrap().len(), 4, "{listing}");
+    });
 }

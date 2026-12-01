@@ -64,6 +64,10 @@ pub struct Catalog {
     /// How many Nodes vote at most: 1, 3 or 5 (clustering design section 13).
     #[serde(default = "voter_count")]
     pub voter_count: usize,
+    /// The Nodes that left the cluster, by id: removed, or lost for good. Each is refused if it
+    /// asks to join again; it comes back only on an empty data directory, as a new Node.
+    #[serde(default)]
+    pub removed: BTreeSet<Uuid>,
     pub collections: Vec<Collection>,
 }
 
@@ -83,6 +87,7 @@ impl Default for Catalog {
             version: 0,
             nodes: BTreeMap::new(),
             voter_count: VOTER_COUNT,
+            removed: BTreeSet::new(),
             collections: Vec::new(),
         }
     }
@@ -115,6 +120,9 @@ pub struct NodeRecord {
 #[serde(rename_all = "lowercase")]
 pub enum NodeState {
     Active,
+    /// Marked by an operator: no create places a Shard on it, and it may be removed once no
+    /// Placement names it.
+    Draining,
 }
 
 /// A change to the Catalog: one entry of its Raft log, checked against the Catalog it is
@@ -145,6 +153,8 @@ pub enum Change {
     /// The cluster's voter count, one of [`VOTER_COUNTS`]; the Leader then seats the voters it
     /// allows ([`Catalog::voters`]). The count it is already makes no version.
     VoterCount(usize),
+    /// Marks a Node draining, or takes the mark away. Refused for a Node not in the cluster.
+    Drain { node: Uuid, draining: bool },
 }
 
 /// openraft logs a change by it.
@@ -157,6 +167,7 @@ impl Display for Change {
             Change::Remove(id) => write!(f, "remove {id}"),
             Change::FieldDictionary { id, .. } => write!(f, "field dictionary of {id}"),
             Change::VoterCount(count) => write!(f, "voter count {count}"),
+            Change::Drain { node, draining } => write!(f, "drain {node}: {draining}"),
         }
     }
 }
@@ -346,6 +357,10 @@ impl Catalog {
                     return Err("a create carries no field id: applying it assigns them".into());
                 }
                 c.assign_field_ids()?;
+                let active = self.nodes.values().any(|n| n.state == NodeState::Active);
+                if !self.nodes.is_empty() && !active {
+                    return Err("every Node is draining: no Node can hold a Shard".into());
+                }
                 self.place(&mut c);
                 c.version = version;
                 self.collections.push(c);
@@ -396,6 +411,14 @@ impl Catalog {
             }
             Change::VoterCount(count) if count == self.voter_count => return Ok(self.version),
             Change::VoterCount(count) => self.voter_count = count,
+            Change::Drain { node, draining } => {
+                let n = (self.nodes.get_mut(&node))
+                    .ok_or_else(|| format!("no Node {node} in the cluster"))?;
+                n.state = match draining {
+                    true => NodeState::Draining,
+                    false => NodeState::Active,
+                };
+            }
         }
         self.version = version;
         Ok(version)
@@ -436,6 +459,32 @@ impl Catalog {
                 self.place(&mut c);
                 self.collections[at] = c;
             }
+        }
+    }
+
+    /// Why the Node `node` cannot leave the cluster, if it cannot: it is not draining, so a
+    /// create may place a Shard on it meanwhile, or a Placement names it.
+    pub fn removable(&self, node: Uuid) -> Result<(), String> {
+        if self
+            .nodes
+            .get(&node)
+            .is_none_or(|n| n.state != NodeState::Draining)
+        {
+            return Err(format!(
+                "Node {node} is not draining: mark it draining first"
+            ));
+        }
+        let held: Vec<String> = (self.collections.iter())
+            .flat_map(|c| c.shards.iter().map(move |s| (c, s)))
+            .filter(|(_, s)| s.placement.contains(&node))
+            .map(|(c, s)| format!("`{}` ({}) Shard {}", c.name, c.id, s.shard_id))
+            .collect();
+        match held.is_empty() {
+            true => Ok(()),
+            false => Err(format!(
+                "Node {node} holds Replicas of the Shards {}: move them off first",
+                held.join(", ")
+            )),
         }
     }
 
@@ -586,6 +635,9 @@ pub enum CatalogError {
     /// Taking a vote away is refused, and would be again.
     #[error("{0}")]
     SeatRefused(String),
+    /// Removing a Node is refused, and would be again until the Node is drained.
+    #[error("{0}")]
+    RemoveRefused(String),
     /// The cluster did not answer a join in time, or a change: the Node named is not reached,
     /// or there is no Leader. A join that dropped this Node's own Catalog resumes at the next
     /// call or start.
@@ -792,7 +844,7 @@ impl Local {
         let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied));
         let runtime = self.runtime.as_ref().expect("taken only on drop");
         runtime.spawn(Runtime::scope(seed, seat));
-        let handler = raft::handler(raft.clone(), transport);
+        let handler = raft::handler(raft.clone(), transport, Arc::clone(&applied));
         let offers = Arc::clone(&self.cluster.offers);
         let handler = file_copy::handler(Arc::clone(&self.fs), offers, handler);
         self.cluster.network.serve(&name, handler);
@@ -926,10 +978,10 @@ impl CatalogStore {
             add: true,
             forwarded: false,
         };
-        let transport = self.transport();
+        let (transport, applied) = (self.transport(), Arc::clone(&lock(&self.group).applied));
         let asked = async {
             loop {
-                let mut answer = raft::join(raft, &*transport, ask.clone()).await;
+                let mut answer = raft::join(raft, &*transport, &applied, ask.clone()).await;
                 for to in &others {
                     if !matches!(answer, raft::JoinAnswer::Retry(_)) {
                         break;
@@ -1053,6 +1105,44 @@ impl CatalogStore {
         }
         Ok(())
     }
+
+    /// Takes the Node `node` out of the cluster (clustering design section 13): the Leader
+    /// removes it from the membership, giving its seat, if it votes and the Nodes left are due
+    /// one, to the Node [`raft::successor`] chooses. Returns once this Node's Catalog no longer
+    /// lists it. A Node removed already succeeds at once, so the call can be repeated. Refused
+    /// for this Node itself, which would never see its own removal; for the Leader; unless the
+    /// Node is draining and no Placement names it; and when a seat is due and no Node may take
+    /// it. Blocking.
+    pub fn remove(&self, node: Uuid) -> Result<(), CatalogError> {
+        if node == self.local.id {
+            let why = "a Node is not removed through itself: make the call on another Node";
+            return Err(CatalogError::RemoveRefused(why.into()));
+        }
+        let (raft, transport) = (self.raft(), self.transport());
+        let start = std::time::Instant::now();
+        // Asked again until the wait is over: the Leader's seat task may end the joint membership
+        // before the removal does, keeping the Node as a non-voter, which the next ask removes.
+        loop {
+            let asked = raft::ask_remove(&raft, &*transport, node.as_u128());
+            match self.local.block_on(asked) {
+                raft::Seated::Refused(why) => return Err(CatalogError::RemoveRefused(why)),
+                raft::Seated::Retry(why) if start.elapsed() > WAIT => {
+                    return Err(CatalogError::Unavailable(why))
+                }
+                raft::Seated::Retry(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                raft::Seated::To(_) => break,
+            }
+        }
+        while self.snapshot().nodes.contains_key(&node) {
+            if start.elapsed() > WAIT {
+                return Err(CatalogError::Unavailable(
+                    "the removal is not applied yet".into(),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for CatalogStore {
@@ -1117,7 +1207,7 @@ mod tests {
     /// `catalog` as a Server of before wrote it, as `catalog-{version:06}` in `dir`.
     fn write_file(dir: &Path, catalog: &Catalog) {
         let mut json = serde_json::to_value(catalog).unwrap();
-        for field in ["nodes", "voter_count"] {
+        for field in ["nodes", "voter_count", "removed"] {
             json.as_object_mut().unwrap().remove(field);
         }
         let json = serde_json::to_vec(&json).unwrap();
@@ -1329,6 +1419,56 @@ mod tests {
         assert_eq!(on("two"), [ids[0], ids[1]]);
         assert_eq!(on("three"), [ids[2], ids[3], ids[0]]);
         assert_eq!(on("five"), [ids[1]]);
+    }
+
+    #[test]
+    fn a_draining_node_is_placed_nothing_and_may_leave_once_no_placement_names_it() {
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        let drain = |node, draining| Change::Drain { node, draining };
+        let create = |name: &str| creating(collection(name));
+        catalog.apply(create("a")).unwrap();
+        let removable = |c: &Catalog, id| c.removable(id).map_err(|why| why.contains("Shard"));
+        assert_eq!(removable(&catalog, ids[0]), Err(false), "not draining");
+        assert!(catalog.apply(drain(Uuid::from_u128(9), true)).is_err());
+        // Drained, 1 holds a Replica still, which the refusal names.
+        assert_eq!(catalog.apply(drain(ids[0], true)), Ok(2));
+        let held = catalog.removable(ids[0]).unwrap_err();
+        assert!(held.contains("`a`") && held.contains("Shard 1"), "{held}");
+        // Nothing new is placed on it: the two others hold one Shard each, so they take the next
+        // three, the lowest id first.
+        catalog.apply(create("b")).unwrap();
+        let b = &catalog.collections[1].shards;
+        let on: Vec<Uuid> = b.iter().map(|s| s.primary_replica.unwrap()).collect();
+        assert_eq!(on, [ids[1], ids[2], ids[1]]);
+        // Every Node draining: a create is refused, changing nothing.
+        catalog.apply(drain(ids[1], true)).unwrap();
+        catalog.apply(drain(ids[2], true)).unwrap();
+        let before = catalog.clone();
+        assert!(catalog.apply(create("c")).is_err());
+        assert_eq!(catalog, before);
+        // Once its Collection is gone, nothing holds 1 back; the mark taken away, it is placed again.
+        let a = catalog.collections[0].id;
+        catalog.apply(Change::Drop(a)).unwrap();
+        catalog.apply(Change::Remove(a)).unwrap();
+        assert_eq!(catalog.removable(ids[0]), Ok(()));
+        catalog.apply(drain(ids[0], false)).unwrap();
+        assert_eq!(catalog.nodes[&ids[0]].state, NodeState::Active);
+        catalog.apply(create("c")).unwrap();
+        let c = &catalog.collections[1];
+        assert!(c
+            .shards
+            .iter()
+            .all(|s| s.placement == BTreeSet::from([ids[0]])));
     }
 
     #[test]

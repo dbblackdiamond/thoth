@@ -172,6 +172,7 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
         ApiError::JoinRefused(_) => (StatusCode::CONFLICT, "join_refused"),
         ApiError::SeatRefused(_) => (StatusCode::CONFLICT, "seat_refused"),
+        ApiError::RemoveRefused(_) => (StatusCode::CONFLICT, "remove_refused"),
         ApiError::ClusterUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "cluster_unavailable"),
         ApiError::RecoveryRefused(_) => (StatusCode::CONFLICT, "recovery_refused"),
         ApiError::Deadline => (StatusCode::GATEWAY_TIMEOUT, "deadline"),
