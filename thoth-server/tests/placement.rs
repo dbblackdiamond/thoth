@@ -208,6 +208,7 @@ fn a_change_through_a_node_that_is_not_the_leader_is_applied_or_refused_alike() 
     let cluster = || Cluster {
         network: network.keyed(key),
         key,
+        offers: Arc::default(),
     };
     let open = |dir: &tempfile::TempDir| {
         CatalogStore::open(Arc::new(RealFs), dir.path(), Default::default(), cluster()).unwrap()
