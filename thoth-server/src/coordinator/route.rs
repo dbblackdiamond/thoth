@@ -215,10 +215,15 @@ impl Coordinator {
         }
     }
 
-    /// Answers a shard op another Node sent ([`ShardService::serve`]). A Shard the op finds
+    /// Answers a shard op another Node sent ([`ShardService::serve`]). A search's round, an op
+    /// naming its Shards ([`ShardRequest::named`]), holds a place in this Node's search cap
+    /// until its answer is built, and is refused 429 at once without one. A Shard the op finds
     /// failed stops this Node, as a request made here does.
     async fn serve_shard(&self, mut request: ShardRequest) -> Result<ShardResponse, ApiError> {
         let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());
+        let _slot = (!named.is_empty())
+            .then(|| self.search_slot())
+            .transpose()?;
         let answer = self.service.serve(request).await;
         // An op of one Shard fails whole; a search's round answers each Shard's outcome.
         let failures: Vec<_> = match &answer {

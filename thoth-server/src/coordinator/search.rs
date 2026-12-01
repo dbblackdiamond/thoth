@@ -26,6 +26,7 @@ use thoth_engine::log::{SearchView, ShardIdentity};
 use thoth_engine::search::{ClauseLists, FieldBoost, Rescore, TextQuery};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::DocKey;
+use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
 
 /// A search request.
@@ -333,6 +334,15 @@ fn documents_of(
 }
 
 impl Coordinator {
+    /// A place in this Node's cap of searches in flight, `max_searches_in_flight`, counted in
+    /// `thoth_api_searches_in_flight` while held: one per search it coordinates and one per
+    /// search round another Node sends it (clustering design section 6.2). Refused at once when
+    /// none is free, never waited for: two Nodes each waiting for the other's would deadlock.
+    pub(super) fn search_slot(&self) -> Result<(SemaphorePermit<'_>, Held), ApiError> {
+        let permit = (self.searches.try_acquire()).map_err(|_| ApiError::TooManySearches)?;
+        Ok((permit, Held::new(metrics::gauge!(SEARCHES_IN_FLIGHT), 1.0)))
+    }
+
     /// Searches a Collection: up to `top_k` hits, or the page of them the token names. Each
     /// round goes, per Shard, to a Node holding an in-sync Replica as this Node's Catalog places
     /// it; refused on a stale route, the search runs once more, whole, routed from the Catalog at
@@ -382,11 +392,7 @@ impl Coordinator {
             ..clauses(&codec, &request, limits)?
         };
         check_returned(&codec, &request)?;
-        let _permit = self
-            .searches
-            .try_acquire()
-            .map_err(|_| ApiError::TooManySearches)?;
-        let _in_flight = Held::new(metrics::gauge!(SEARCHES_IN_FLIGHT), 1.0);
+        let _slot = self.search_slot()?;
         let empty = clauses.text.is_none() && clauses.vector.is_none() && clauses.filter.is_none();
         if empty && clauses.rescore.is_some() {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
