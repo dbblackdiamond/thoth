@@ -73,14 +73,15 @@ async fn stats(State(started): State<Started>) -> Response {
     }
 }
 
-/// The cluster's Nodes as this Node's Catalog records them, and its version.
+/// The cluster's Nodes as this Node's Catalog records them, its voter count and its version.
 fn listing(catalog: &Catalog) -> Value {
     let node = |(id, n): (_, &crate::catalog::NodeRecord)| {
         let (api, cluster) = (n.addr.api, &n.addr.cluster);
         json!({ "id": id, "api": api, "cluster": cluster, "state": n.state, "voter": n.voter })
     };
     let nodes: Vec<Value> = catalog.nodes.iter().map(node).collect();
-    json!({ "version": catalog.version, "nodes": nodes })
+    let voter_count = catalog.voter_count;
+    json!({ "version": catalog.version, "voter_count": voter_count, "nodes": nodes })
 }
 
 /// `GET /cluster/nodes`: [`listing`]; 503 while the Server is starting.

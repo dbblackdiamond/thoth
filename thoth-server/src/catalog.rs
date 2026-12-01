@@ -44,7 +44,7 @@ pub(crate) fn publish(catalog: &Catalog) {
     metrics::gauge!(COLLECTIONS_DROPPING).set(dropping.count() as f64);
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     /// The count of changes applied.
     pub version: u64,
@@ -52,7 +52,28 @@ pub struct Catalog {
     /// the converted directory's Raft group is initialized.
     #[serde(default)]
     pub nodes: BTreeMap<Uuid, NodeRecord>,
+    /// How many Nodes vote at most: 1, 3 or 5 (clustering design section 13).
+    #[serde(default = "voter_count")]
+    pub voter_count: usize,
     pub collections: Vec<Collection>,
+}
+
+/// The voter count of a cluster no operator set one for.
+pub const VOTER_COUNT: usize = 3;
+
+fn voter_count() -> usize {
+    VOTER_COUNT
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            nodes: BTreeMap::new(),
+            voter_count: VOTER_COUNT,
+            collections: Vec::new(),
+        }
+    }
 }
 
 /// Where a Node is reached, as its configuration gives it.
@@ -73,6 +94,9 @@ pub struct NodeRecord {
     pub state: NodeState,
     /// Whether its agreement counts when the Catalog changes.
     pub voter: bool,
+    /// The Catalog version that added it: the Nodes' join order.
+    #[serde(default)]
+    pub joined: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +341,20 @@ impl Catalog {
         (self.collections.iter_mut())
             .find(|c| c.id == id && c.state == state)
             .ok_or_else(|| format!("no Collection {id} in the state {state:?}"))
+    }
+
+    /// The Nodes to make voters, the first joined first: the cluster keeps the largest odd number
+    /// of voters its voter count and its Nodes allow (clustering design section 13).
+    pub fn voters_due(&self) -> Vec<Uuid> {
+        let seats = self.voter_count.min(self.nodes.len()).saturating_sub(1) | 1;
+        let voters = self.nodes.values().filter(|n| n.voter).count();
+        let mut waiting: Vec<(u64, Uuid)> = (self.nodes.iter())
+            .filter(|(_, n)| !n.voter)
+            .map(|(id, n)| (n.joined, *id))
+            .collect();
+        waiting.sort_unstable();
+        let due = waiting.into_iter().take(seats.saturating_sub(voters));
+        due.map(|(_, id)| id).collect()
     }
 }
 
@@ -624,6 +662,9 @@ impl Local {
         let raft = Raft::new(self.id.as_u128(), config(), network, log, state_machine);
         let raft = self.block_on(Runtime::scope(seed, raft));
         let raft = raft.map_err(raft_error)?;
+        let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied));
+        let runtime = self.runtime.as_ref().expect("taken only on drop");
+        runtime.spawn(Runtime::scope(seed, seat));
         let handler = raft::handler(raft.clone(), self.cluster.key, transport);
         self.cluster.network.serve(&name, handler);
         Ok(Group { raft, applied })
@@ -786,7 +827,9 @@ mod tests {
     /// `catalog` as a Server of before wrote it, as `catalog-{version:06}` in `dir`.
     fn write_file(dir: &Path, catalog: &Catalog) {
         let mut json = serde_json::to_value(catalog).unwrap();
-        json.as_object_mut().unwrap().remove("nodes");
+        for field in ["nodes", "voter_count"] {
+            json.as_object_mut().unwrap().remove(field);
+        }
         let json = serde_json::to_vec(&json).unwrap();
         let mut bytes = format!("{:08x}\n", crc32c::crc32c(&json)).into_bytes();
         bytes.extend_from_slice(&json);
@@ -1011,6 +1054,7 @@ mod tests {
             },
             state: NodeState::Active,
             voter: true,
+            joined: 0,
         };
         assert_eq!(*node, expected);
         for name in ["a", "b", "c"] {
@@ -1044,6 +1088,10 @@ mod tests {
             (2, &before.collections)
         );
         assert_eq!(catalog.nodes.len(), 1, "the Node is recorded");
+        assert_eq!(
+            catalog.voter_count, VOTER_COUNT,
+            "the default, which no file holds"
+        );
         assert_eq!(create(&store, "c").unwrap(), 3);
         drop(store);
         let mut names = RealFs.list(dir.path()).unwrap();
@@ -1082,6 +1130,34 @@ mod tests {
             open(Arc::new(RealFs), dir.path()),
             Err(CatalogError::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn the_voters_are_the_largest_odd_number_the_count_allows_in_join_order() {
+        let node = |joined, voter| NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter,
+            joined,
+        };
+        // Joined in the order 0, 1, 2, 3, 4, which is not the order of their ids.
+        let ids = [5, 1, 4, 2, 3].map(Uuid::from_u128);
+        let mut catalog = Catalog::default();
+        for (n, seats) in [1, 1, 3, 3, 3].into_iter().enumerate() {
+            catalog.nodes.insert(ids[n], node(n as u64, n == 0));
+            let due = catalog.voters_due();
+            assert_eq!(due, ids[1..seats], "{} Nodes", n + 1);
+        }
+        catalog.voter_count = 5;
+        assert_eq!(catalog.voters_due(), ids[1..5]);
+        catalog.voter_count = 1;
+        assert!(catalog.voters_due().is_empty());
+        // Voters already seated count, whoever they are.
+        catalog.voter_count = 3;
+        for id in &ids[3..5] {
+            catalog.nodes.get_mut(id).unwrap().voter = true;
+        }
+        assert!(catalog.voters_due().is_empty());
     }
 
     #[test]

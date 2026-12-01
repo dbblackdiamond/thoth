@@ -15,7 +15,7 @@ use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::telemetry::Telemetry;
 use thoth_server::admin;
 use thoth_server::catalog::{
-    shard_ranges, Catalog, CatalogError, CatalogStore, Cluster, Collection, CollectionState,
+    shard_ranges, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection, CollectionState,
 };
 use thoth_server::coordinator::Coordinator;
 use thoth_server::transport::{Faults, InMemoryNetwork};
@@ -76,6 +76,64 @@ async fn join(node: &Node, key: Option<&str>, address: &str) -> (StatusCode, Val
     call_as(&node.admin, key, "POST", "/cluster/join", &[], &body).await
 }
 
+/// How many of the Nodes `listing` shows vote.
+fn voting(listing: &Value) -> usize {
+    let nodes = listing["nodes"].as_array().unwrap();
+    nodes.iter().filter(|n| n["voter"] == true).count()
+}
+
+/// Waits until every one of `nodes` lists the same Nodes, `voters` of them voting, and returns
+/// the listing.
+async fn seated(nodes: &[&Node], voters: usize) -> Value {
+    let start = Instant::now();
+    loop {
+        let mut listings = Vec::new();
+        for n in nodes {
+            listings.push(self::nodes(n).await);
+        }
+        if listings.iter().all(|l| *l == listings[0]) && voting(&listings[0]) == voters {
+            return listings.swap_remove(0);
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{listings:#?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn a_cluster_of_one_to_five_nodes_has_one_one_three_three_and_three_voters() {
+    let network = network();
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let all: Vec<Node> = (dirs.iter())
+        .map(|dir| node(dir.path(), &network, Some(CLUSTER_KEY)))
+        .collect();
+    runtime().block_on(async {
+        // Each Node joins through the one that joined before it. Each join is one version, and
+        // so is the third's promotion of two Nodes.
+        let (mut address, mut ids) = (String::new(), Vec::new());
+        let steps = [(1, 0), (1, 1), (3, 3), (3, 4), (3, 5)];
+        for (n, (voters, version)) in steps.into_iter().enumerate() {
+            let (id, next) = alone(&all[n]).await;
+            if n > 0 {
+                let (status, body) = join(&all[n], Some(MANAGEMENT_KEY), &address).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            ids.push(id);
+            address = next;
+            let members: Vec<&Node> = all[..=n].iter().collect();
+            let listing = seated(&members, voters).await;
+            assert_eq!(listing["voter_count"], 3, "{listing}");
+            assert_eq!(listing["version"], version, "{listing}");
+            // The first Nodes to join vote; the others hold the same Catalog without a vote.
+            for node in listing["nodes"].as_array().unwrap() {
+                let joined = ids.iter().position(|id| node["id"] == **id).unwrap();
+                assert_eq!(node["voter"], joined < voters, "{listing}");
+            }
+            let catalogs: Vec<_> = members.iter().map(|m| m.coordinator.catalog()).collect();
+            assert!(catalogs.iter().all(|c| *c == catalogs[0]));
+        }
+    });
+}
+
 /// Waits until every one of `catalogs` reads the same Catalog, and returns it.
 fn same(catalogs: &[&dyn Fn() -> Arc<Catalog>]) -> Arc<Catalog> {
     let start = Instant::now();
@@ -97,7 +155,7 @@ fn a_node_joins_through_any_node_and_holds_the_cluster_s_catalog_and_no_replica(
     runtime().block_on(async {
         let created = call(&a.api, "POST", COLLECTIONS, &articles(2).to_string()).await;
         assert_eq!(created.0, StatusCode::CREATED);
-        let (a_id, a_address) = alone(&a).await;
+        let (_, a_address) = alone(&a).await;
         let (_, b_address) = alone(&b).await;
         // The join needs a management key.
         assert_eq!(join(&b, None, &a_address).await.0, StatusCode::UNAUTHORIZED);
@@ -111,17 +169,11 @@ fn a_node_joins_through_any_node_and_holds_the_cluster_s_catalog_and_no_replica(
         assert_eq!(status, StatusCode::OK, "{listing}");
         assert_eq!(listing["nodes"].as_array().unwrap().len(), 3, "{listing}");
 
-        // The same Catalog on every Node: the create and each join are one version each.
-        let catalogs = [&a, &b, &c].map(|n| move || n.coordinator.catalog());
-        let catalog = same(&[&catalogs[0], &catalogs[1], &catalogs[2]]);
-        assert_eq!((catalog.version, catalog.collections.len()), (3, 1));
-        // Listed alike on every Node, each Node with its id, addresses and state. A, which
-        // started the cluster, votes; the Nodes that joined do not.
-        let listing = nodes(&a).await;
-        for n in [&b, &c] {
-            assert_eq!(nodes(n).await, listing);
-        }
-        assert_eq!(listing["version"], 3);
+        // Listed alike on every Node, each Node with its id, addresses and state; of three
+        // Nodes, three vote. The create, each join and the promotion are one version each.
+        let listing = seated(&[&a, &b, &c], 3).await;
+        assert_eq!(listing["version"], 4);
+        assert_eq!(c.coordinator.catalog().collections.len(), 1);
         for n in listing["nodes"].as_array().unwrap() {
             let id = n["id"].as_str().unwrap();
             assert_eq!(
@@ -130,7 +182,6 @@ fn a_node_joins_through_any_node_and_holds_the_cluster_s_catalog_and_no_replica(
             );
             assert_eq!(n["api"], "127.0.0.1:0", "{n}");
             assert_eq!(n["state"], "active", "{n}");
-            assert_eq!(n["voter"], id == a_id, "{n}");
         }
         // B and C hold no Replica.
         for dir in &dirs[1..] {
@@ -255,6 +306,135 @@ fn address(store: &CatalogStore) -> String {
 /// Waits until `a` and `b` hold the same Catalog, and returns it.
 fn agree(a: &CatalogStore, b: &CatalogStore) -> Arc<Catalog> {
     same(&[&|| a.snapshot(), &|| b.snapshot()])
+}
+
+/// How many of `catalog`'s Nodes vote.
+fn voters_of(catalog: &Catalog) -> usize {
+    catalog.nodes.values().filter(|n| n.voter).count()
+}
+
+/// Waits until `stores` hold the same Catalog, `voters` of its Nodes voting, and returns it.
+fn settled(stores: &[&CatalogStore], voters: usize) -> Arc<Catalog> {
+    let start = Instant::now();
+    loop {
+        let read: Vec<Arc<Catalog>> = stores.iter().map(|s| s.snapshot()).collect();
+        if read.iter().all(|c| *c == read[0]) && voters_of(&read[0]) == voters {
+            return Arc::clone(&read[0]);
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{read:#?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The change that creates a Collection `name`.
+fn create(name: &str) -> Change {
+    Change::Create(Collection {
+        tenant_id: 1,
+        name: name.into(),
+        id: Uuid::now_v7(),
+        state: CollectionState::Active,
+        shards: shard_ranges(1),
+        fields: BTreeMap::new(),
+        dropped_fields: Default::default(),
+        field_ids: None,
+        version: 0,
+    })
+}
+
+/// Commits `change` through whichever of the Nodes up in `stores` leads, trying for `wait`:
+/// the Leader's index, or `None` if none took it. Only a Leader takes a change; a Node that
+/// is not refuses it at once.
+fn commit(stores: &[Option<CatalogStore>], change: &Change, wait: Duration) -> Option<usize> {
+    let start = Instant::now();
+    while start.elapsed() < wait {
+        for (i, store) in stores.iter().enumerate() {
+            if store
+                .as_ref()
+                .is_some_and(|s| s.commit(change.clone()).is_ok())
+            {
+                return Some(i);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+#[test]
+fn with_three_voters_the_catalog_changes_after_one_voter_stops_and_not_after_two() {
+    let network = network();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut stores: Vec<Option<CatalogStore>> = (dirs.iter())
+        .map(|dir| Some(store(unsynced_fs(), dir.path(), &network)))
+        .collect();
+    let ids: Vec<Uuid> = (stores.iter().flatten())
+        .map(|s| *s.snapshot().nodes.keys().next().unwrap())
+        .collect();
+    let to = address(stores[0].as_ref().unwrap());
+    for store in stores[1..].iter().flatten() {
+        store.join(&to).unwrap();
+    }
+    let up = |stores: &[Option<CatalogStore>]| -> Vec<Arc<Catalog>> {
+        stores.iter().flatten().map(|s| s.snapshot()).collect()
+    };
+    // A, B and C vote; D, the fourth, holds the same Catalog without a vote.
+    let catalog = settled(&stores.iter().flatten().collect::<Vec<_>>(), 3);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(catalog.nodes[id].voter, i < 3, "{catalog:#?}");
+    }
+
+    // A, the Leader, stops: B or C is elected, and the Catalog changes on every Node up.
+    stores[0] = None;
+    let leader = commit(&stores, &create("one"), Duration::from_secs(10));
+    let leader = leader.expect("two voters of three elect a Leader");
+    assert!(
+        leader == 1 || leader == 2,
+        "a Node that does not vote never leads"
+    );
+    let catalog = settled(&stores.iter().flatten().collect::<Vec<_>>(), 3);
+    assert_eq!(catalog.collections.len(), 1);
+
+    // The Leader stops too: one voter and D are left, a majority of the Nodes up and not of the
+    // voters, and the Catalog no longer changes.
+    stores[leader] = None;
+    let refused = commit(&stores, &create("two"), Duration::from_secs(2));
+    assert_eq!(refused, None);
+    assert!(up(&stores).iter().all(|c| *c == catalog));
+}
+
+#[test]
+fn a_leader_cut_between_an_add_and_the_promotion_promotes_after_its_restart() {
+    for point in ["catalog.synced", "catalog.renamed", "catalog.dir_synced"] {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let network = network();
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let a = store(fault.clone(), dirs[0].path(), &network);
+        let [b, c] = [1, 2].map(|i| store(unsynced_fs(), dirs[i].path(), &network));
+        let to = address(&a);
+        b.join(&to).unwrap();
+        // The Leader's next log writes: the change that adds C, then the promotion's first.
+        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 2);
+        std::thread::scope(|s| {
+            let joining = s.spawn(|| c.join(&to));
+            let start = Instant::now();
+            while !fault.crashed() {
+                assert!(start.elapsed() < Duration::from_secs(10), "{point}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Cut between the two: A applied the add, and only A votes.
+            let cut = a.snapshot();
+            assert_eq!((cut.nodes.len(), voters_of(&cut)), (3, 1), "{point}");
+            drop(a);
+            let a = store(fault.recover(), dirs[0].path(), &network);
+            joining
+                .join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{point}: {e}"));
+            // The Leader after the restart promotes B and C, in one version.
+            let catalog = settled(&[&a, &b, &c], 3);
+            assert_eq!(catalog.version, cut.version + 1, "{point}");
+        });
+    }
 }
 
 #[test]
