@@ -507,18 +507,192 @@ pub(crate) fn recovery(held: &Applied, term: u64, id: NodeId, lost: &BTreeSet<No
     recovered
 }
 
-/// Writes `recovered` ([`recovery`]) as the state of the stopped Raft group of `dir`: first the
-/// committed vote of the Leader that recorded it, then the snapshot. A cut before the vote is
-/// durable changes nothing; one before the snapshot is durable leaves the group of before under
-/// a vote of the next recovery, whose sender no Node of before follows; after it, the group
-/// starts on the snapshot and openraft purges the log beneath it, every entry of which is below
-/// its index.
-pub(crate) fn write_recovery(fs: &dyn Fs, dir: &Path, recovered: &Applied) -> io::Result<()> {
+/// Writes the first state of `recovered` ([`recovery`]) to the stopped Raft group of `dir`: the
+/// committed vote of the Leader that records it. A cut before it is durable changes nothing; once
+/// it is, the group of before is under a vote of the next recovery, whose sender no Node of
+/// before follows.
+pub(crate) fn write_recovery_vote(fs: &dyn Fs, dir: &Path, recovered: &Applied) -> io::Result<()> {
     let leader = recovered.last.expect("a recovery's log id").leader_id;
     let mut log: Log = load(fs, dir, LOG)?.unwrap_or_default();
     log.vote = Some(Vote::new_committed(leader.term, leader.node_id));
-    save(fs, dir, (LOG, "catalog"), &log).map_err(io)?;
+    save(fs, dir, (LOG, "catalog"), &log).map_err(io)
+}
+
+/// Writes the rest of `recovered` to the stopped Raft group of `dir`, its vote durable
+/// ([`write_recovery_vote`]): the snapshot. Once it is durable the group starts on it, and
+/// openraft purges the log beneath it, every entry of which is below its index.
+pub(crate) fn write_recovery(fs: &dyn Fs, dir: &Path, recovered: &Applied) -> io::Result<()> {
     save(fs, dir, (SNAPSHOT, "snapshot"), recovered).map_err(io)
+}
+
+/// How long a Node listens for a Leader before it takes the cluster to have none, when it
+/// recovers the cluster or is asked to promise a recovery. A Leader sends to every Node several
+/// times a second.
+const LEADER_WAIT: Duration = Duration::from_secs(1);
+
+/// Refused, saying why, while `raft` leads or hears from a Leader within [`LEADER_WAIT`].
+pub(crate) async fn no_leader(raft: &Raft) -> Result<(), String> {
+    let m = raft.metrics().borrow_watched().clone();
+    if m.current_leader == Some(m.id) {
+        return Err("this Node is the Leader".into());
+    }
+    let before = m.last_leader_contact;
+    let heard = move |m: &RaftMetrics<Types>| {
+        let contact = m.last_leader_contact;
+        m.current_leader == Some(m.id) || (contact.is_some() && contact != before)
+    };
+    let wait = raft.wait(Some(LEADER_WAIT));
+    match wait.metrics(heard, "a Leader").await {
+        Ok(m) => Err(format!(
+            "this Node hears from a Leader, Node {}: the cluster needs no recovery",
+            m.current_leader
+                .map_or_else(String::new, |l| Uuid::from_u128(l).to_string())
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// A Node's answer to a recovery's [`Message::Promise`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Promised {
+    /// The Node that answers: another than the one asked holds its cluster address now.
+    pub node: NodeId,
+    /// The vote it holds as it answers.
+    pub vote: Vote,
+    /// Why it refuses; `None` when it promised, or would.
+    pub refused: Option<String>,
+}
+
+/// How long a Node holds a recovery's ask for its promise while openraft refuses the vote for
+/// the lease of the Leader it last heard from: the lease is the election timeout's max, 3 s
+/// (`catalog::config`), from that Leader's last message or the Node's start.
+const LEASE_WAIT: Duration = Duration::from_secs(3);
+
+/// Asks the Node `node`, at the cluster address `to`, to promise the recovery whose state
+/// `recovered` is ([`recovery`]): to hold a durable vote for its Node at its term. With `keep`
+/// false, only whether it would, writing nothing. `Err` when no answer comes within
+/// [`ASK_WAIT`]; `Ok(Err)` when what answers there does not read the ask, as a Node of an
+/// earlier release, which does not know it.
+pub async fn ask_promise(
+    transport: &dyn Transport,
+    to: &str,
+    node: NodeId,
+    recovered: &Applied,
+    keep: bool,
+) -> Result<Result<Promised, String>, String> {
+    let last = recovered.last.expect("a recovery's log id");
+    let vote = Vote::new(last.leader_id.term, last.leader_id.node_id);
+    let ask = VoteRequest::new(vote, Some(last));
+    let message = cbor(&Message::Promise {
+        to: node,
+        ask,
+        keep,
+    });
+    let answer = tokio::time::timeout(ASK_WAIT, transport.call(to, message)).await;
+    let answer = answer.map_err(|_| format!("no answer within {ASK_WAIT:?}"))?;
+    let answer = answer.map_err(|e| e.to_string())?;
+    let read = ciborium::from_reader::<Result<Promised, String>, _>(answer.as_slice());
+    Ok(read.unwrap_or_else(|e| Err(e.to_string())))
+}
+
+/// This Node's answer to a recovery's ask for its promise, `ask` naming the recovering Node and
+/// its term (clustering design section 13). Refused while it leads or hears from a Leader, while
+/// it is in no cluster yet (its join under way), when it is the only voter of its Catalog, as
+/// after a recovery it made, when its membership does not list the recovering Node (removed, or
+/// named lost by a recovery), while its Raft group is stopped, as while it makes one, and, with
+/// `keep`, when it holds a vote at that term or later for another Node. With `keep`, promised
+/// once openraft holds its vote for the recovering Node at that term durable, through its own
+/// log storage: openraft then refuses any other Leader at that term or below. One ask at a time,
+/// through `promising`, so it promises one Node a term: openraft orders one term's votes by node
+/// id (`leader_id_adv`), and would grant a second.
+async fn promise(
+    raft: &Raft,
+    promising: &tokio::sync::Mutex<()>,
+    to: NodeId,
+    ask: VoteRequest<Types>,
+    keep: bool,
+) -> Promised {
+    let me = raft.metrics().borrow_watched().id;
+    let refused = |why: String| Promised {
+        node: me,
+        vote: raft.metrics().borrow_watched().vote,
+        refused: Some(why),
+    };
+    if to != me {
+        let (me, to) = (Uuid::from_u128(me), Uuid::from_u128(to));
+        return refused(format!("this is Node {me}, not Node {to}"));
+    }
+    if let Err(why) = no_leader(raft).await {
+        return refused(why);
+    }
+    // The membership its log holds: a Node without a Leader applies its log only once one
+    // tells it what is committed.
+    let membership = raft.metrics().borrow_watched().membership_config.clone();
+    if membership.get_node(&me).is_none() {
+        return refused("this Node is in no cluster yet: its join is under way".into());
+    }
+    if membership.voter_ids().eq([me]) {
+        return refused(
+            "this Node is the only voter of its Catalog, as after a recovery it made: it leads"
+                .into(),
+        );
+    }
+    // A lost Node returned on its data directory would recover the Catalog of before.
+    let from = ask.vote.leader_id.node_id;
+    if membership.get_node(&from).is_none() {
+        return refused(format!(
+            "Node {} is not in this Node's cluster: it was removed, or named lost by a recovery",
+            Uuid::from_u128(from)
+        ));
+    }
+    let _one = promising.lock().await;
+    let asked = ask.vote.leader_id;
+    let deadline = tokio::time::Instant::now() + LEASE_WAIT;
+    loop {
+        let stopped = |e: &dyn Display| {
+            refused(format!(
+                "its Raft group is stopped, as while it makes a recovery itself: {e}"
+            ))
+        };
+        let held = match raft.with_raft_state(|s| *s.vote_ref()).await {
+            Ok(held) => held,
+            Err(e) => return stopped(&e),
+        };
+        if !keep {
+            return Promised {
+                node: me,
+                vote: held,
+                refused: None,
+            };
+        }
+        let held_id = held.leader_id;
+        if held_id.term >= asked.term && held_id != asked {
+            return refused(format!(
+                "it holds a vote at term {} (of recovery {}) for Node {}",
+                held_id.term,
+                recoveries(held_id.term),
+                Uuid::from_u128(held_id.node_id)
+            ));
+        }
+        let voted = match raft.vote(ask.clone()).await {
+            Ok(voted) => voted,
+            Err(e) => return stopped(&e),
+        };
+        if voted.vote_granted {
+            return Promised {
+                node: me,
+                vote: voted.vote,
+                refused: None,
+            };
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return refused(format!(
+                "openraft did not grant the vote within {LEASE_WAIT:?}: the lease of the Leader \
+                 it last heard from held"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A Raft message, as the transport carries it: CBOR, as every message between Nodes.
@@ -554,6 +728,14 @@ enum Message {
     /// Asks for the Catalog version the Node has reconciled to, once it reaches this one or
     /// [`REPORT_WAIT`] passes.
     Reconciled(u64),
+    /// To the Node `to`, from a Node that recovers the cluster: promise the recovery whose
+    /// Node, term and log id `ask` names ([`promise`]); with `keep` false, only say whether it
+    /// would.
+    Promise {
+        to: NodeId,
+        ask: VoteRequest<Types>,
+        keep: bool,
+    },
 }
 
 /// A Node's side of the Raft group's messages: it reaches the other Nodes at their cluster
@@ -733,10 +915,22 @@ pub fn handler(
     applied: Arc<Mutex<Applied>>,
     reconciled: watch::Receiver<u64>,
 ) -> Handler {
+    let promising = Arc::new(tokio::sync::Mutex::new(()));
     Arc::new(move |request: Vec<u8>| {
         let (raft, transport) = (raft.clone(), Arc::clone(&transport));
         let (applied, reconciled) = (Arc::clone(&applied), reconciled.clone());
-        Box::pin(async move { serve(&raft, &*transport, &applied, reconciled, &request).await })
+        let promising = Arc::clone(&promising);
+        Box::pin(async move {
+            serve(
+                &raft,
+                &*transport,
+                &applied,
+                &promising,
+                reconciled,
+                &request,
+            )
+            .await
+        })
     })
 }
 
@@ -1154,7 +1348,8 @@ fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
         | Message::Unseat { .. }
         | Message::Remove { .. }
         | Message::Down
-        | Message::Reconciled(_) => return Ok(()),
+        | Message::Reconciled(_)
+        | Message::Promise { .. } => return Ok(()),
     };
     let sent = recoveries(vote.leader_id.term);
     if sent < recoveries(mine) {
@@ -1191,6 +1386,7 @@ async fn serve(
     raft: &Raft,
     transport: &dyn Transport,
     applied: &Mutex<Applied>,
+    promising: &tokio::sync::Mutex<()>,
     mut reconciled: watch::Receiver<u64>,
     request: &[u8],
 ) -> Vec<u8> {
@@ -1253,6 +1449,10 @@ async fn serve(
             let reached = reconciled.wait_for(|v| *v >= version);
             let _ = tokio::time::timeout(REPORT_WAIT, reached).await;
             answer(Ok::<_, String>(*reconciled.borrow()))
+        }
+        Message::Promise { to, ask, keep } => {
+            let promised = promise(raft, promising, to, ask, keep).await;
+            answer(Ok::<_, String>(promised))
         }
     }
 }
