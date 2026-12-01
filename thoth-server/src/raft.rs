@@ -699,20 +699,22 @@ pub(crate) async fn join(raft: &Raft, transport: &dyn Transport, join: Join) -> 
 }
 
 /// The voters in join order (clustering design section 13): while this Node is the Leader,
-/// each time its metrics change it makes voters of the Nodes its applied Catalog says are due
-/// ([`Catalog::voters_due`]), and ends a joint membership a Leader before it left. So the
-/// Leader that adds a Node promotes the Nodes due once the add is applied, and if it stops in
-/// between, the next Leader does. A promotion is proposed only while the membership is the one
-/// the Catalog was read from. Runs until the group stops.
+/// each time its metrics change it seats the voters its applied Catalog says
+/// ([`Catalog::voters`]): it promotes the first joined Nodes while there are fewer than the
+/// voter count allows, and takes the seats of the voters that joined most recently, never its
+/// own, while there are more. It ends a joint membership a Leader before it left first. So the
+/// Leader that adds a Node, or applies a voter count, seats the voters once that is applied,
+/// and if it stops in between, the next Leader does. A change is proposed only while the
+/// membership is the one the Catalog was read from. Runs until the group stops.
 pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
     let mut metrics = raft.metrics();
     loop {
-        let leads = {
+        let leader = {
             let m = metrics.borrow_watched();
-            m.current_leader == Some(m.id)
+            (m.current_leader == Some(m.id)).then_some(m.id)
         };
-        if leads {
-            seat(&raft, &applied).await;
+        if let Some(leader) = leader {
+            seat(&raft, leader, &applied).await;
         }
         if metrics.changed().await.is_err() {
             return;
@@ -720,25 +722,30 @@ pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
     }
 }
 
-/// One step of [`seat_voters`] on the Leader. A step that fails is tried again at the next
-/// change of the metrics, as the change it waited for (an entry applied, a Leader's first entry
-/// committed) makes one. A joint membership it ends may be an [`Unseat`]'s: the voter it leaves
-/// out stays a Node, a non-voter, as the cluster never removes one.
-async fn seat(raft: &Raft, applied: &Mutex<Applied>) {
-    let (due, membership) = {
+/// One step of [`seat_voters`] on the Leader `leader`. A step that fails is tried again at the
+/// next change of the metrics, as the change it waited for (an entry applied, a Leader's first
+/// entry committed) makes one. A voter it leaves out, as a joint membership of an [`Unseat`]'s
+/// does, stays a Node, a non-voter, as the cluster never removes one.
+async fn seat(raft: &Raft, leader: NodeId, applied: &Mutex<Applied>) {
+    let (voters, membership) = {
         let applied = lock(applied);
-        (applied.catalog.voters_due(), applied.membership.clone())
+        let voters = applied.catalog.voters(Uuid::from_u128(leader));
+        let voters: BTreeSet<NodeId> = voters.iter().map(Uuid::as_u128).collect();
+        (voters, applied.membership.clone())
     };
-    let joint = membership.membership().get_joint_config().len() > 1;
-    if due.is_empty() && !joint {
-        return;
-    }
-    let promote = ChangeMembers::AddVoterIds(due.iter().map(Uuid::as_u128).collect());
+    let voters = match membership.membership().get_joint_config().as_slice() {
+        [] => return,
+        [seated] if voters.is_empty() || voters == *seated => return,
+        [_] => voters,
+        // Ended to the config it was going to.
+        [.., last] => last.clone(),
+    };
     let unchanged = Precondition::LastMembershipLogId {
         last_membership_log_id: *membership.log_id(),
     };
-    match raft.change_membership_if(promote, true, [unchanged]).await {
-        Ok(_) => tracing::info!(promoted = ?due, "the voters are seated"),
+    let change = ChangeMembers::ReplaceAllVoters(voters.clone());
+    match raft.change_membership_if(change, true, [unchanged]).await {
+        Ok(_) => tracing::info!(?voters, "the voters are seated"),
         Err(e) => tracing::debug!(error = %e, "the voters are not seated yet"),
     }
 }

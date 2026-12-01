@@ -3,7 +3,7 @@
 //! thin and another transport can call the same functions.
 use crate::catalog::{
     shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
-    CollectionState, FieldDecl, NodeAddr, Recovery,
+    CollectionState, FieldDecl, NodeAddr, Recovery, VOTER_COUNTS,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
@@ -505,6 +505,22 @@ impl Coordinator {
             CatalogError::SeatRefused(why) => ApiError::SeatRefused(why),
             CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
             e => ApiError::Internal(format!("taking a vote away: {e}")),
+        })
+    }
+
+    /// Sets the cluster's voter count to 1, 3 or 5 ([`CatalogStore::set_voter_count`]); any other
+    /// is refused as invalid.
+    pub async fn set_voter_count(self: &Arc<Self>, count: usize) -> Result<(), ApiError> {
+        if !VOTER_COUNTS.contains(&count) {
+            let why = format!("`voter_count` is 1, 3 or 5, not {count}");
+            return Err(ApiError::InvalidRequest(why));
+        }
+        let this = Arc::clone(self);
+        let set = tokio::task::spawn_blocking(move || this.catalog.set_voter_count(count));
+        let set = set.await.map_err(|e| ApiError::Internal(e.to_string()))?;
+        set.map_err(|e| match e {
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("setting the voter count: {e}")),
         })
     }
 

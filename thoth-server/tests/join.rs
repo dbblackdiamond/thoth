@@ -298,6 +298,68 @@ fn a_voter_that_stops_keeps_its_seat_until_an_operator_gives_it_to_a_node_that_i
     });
 }
 
+/// Asks `node`, with `key`, to set the voter count, `body` being the call's body.
+async fn voter_count(node: &Node, key: Option<&str>, body: &str) -> (StatusCode, Value) {
+    call_as(&node.admin, key, "PUT", "/cluster/voter-count", &[], body).await
+}
+
+#[test]
+fn the_voter_count_takes_a_management_key_and_is_one_three_or_five() {
+    let network = network();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let [a, b, c] = [0, 1, 2].map(|i| node(dirs[i].path(), &network, Some(CLUSTER_KEY)));
+    runtime().block_on(async {
+        let (a_id, a_address) = alone(&a).await;
+        for n in [&b, &c] {
+            let (status, body) = join(n, Some(MANAGEMENT_KEY), &a_address).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let listing = seated(&[&a, &b, &c], 3).await;
+        let set = |count: usize| json!({ "voter_count": count }).to_string();
+
+        // The call needs a management key, and takes 1, 3 or 5 alone; nothing changes otherwise.
+        assert_eq!(
+            voter_count(&b, None, &set(1)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, body) = voter_count(&b, Some(DOCUMENT_KEY), &set(1)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let wrong = [0, 2, 4, 6, 7].map(set);
+        let other = [
+            r#"{"voter_count":"three"}"#,
+            "{}",
+            r#"{"voter_count":3,"x":1}"#,
+        ];
+        for body in wrong.iter().map(String::as_str).chain(other) {
+            let (status, answer) = voter_count(&b, Some(MANAGEMENT_KEY), body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+            assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+        }
+        assert_eq!(nodes(&b).await, listing);
+
+        // Through a Node that does not lead, 1: the Leader, A, keeps its seat. Two versions:
+        // the count, then the seats.
+        let version = listing["version"].as_u64().unwrap();
+        let (status, set_one) = voter_count(&b, Some(MANAGEMENT_KEY), &set(1)).await;
+        assert_eq!(status, StatusCode::OK, "{set_one}");
+        assert_eq!(set_one["voter_count"], 1, "{set_one}");
+        assert_eq!(voter_ids(&set_one), [a_id], "{set_one}");
+        assert_eq!(set_one["version"], version + 2, "{set_one}");
+        assert_eq!(seated(&[&a, &b, &c], 1).await, set_one);
+        // 5, of three Nodes: the three vote, the largest odd number they allow.
+        let (status, set_five) = voter_count(&c, Some(MANAGEMENT_KEY), &set(5)).await;
+        assert_eq!(status, StatusCode::OK, "{set_five}");
+        assert_eq!(
+            (voting(&set_five), &set_five["voter_count"]),
+            (3, &json!(5))
+        );
+        assert_eq!(set_five["version"], version + 4, "{set_five}");
+        // The count it is already changes nothing.
+        let (status, again) = voter_count(&a, Some(MANAGEMENT_KEY), &set(5)).await;
+        assert_eq!((status, &again), (StatusCode::OK, &set_five));
+    });
+}
+
 /// Waits until every one of `catalogs` reads the same Catalog, and returns it.
 fn same(catalogs: &[&dyn Fn() -> Arc<Catalog>]) -> Arc<Catalog> {
     let start = Instant::now();
@@ -649,6 +711,109 @@ fn a_leader_cut_between_an_add_and_the_promotion_promotes_after_its_restart() {
             let catalog = settled(&[&a, &b, &c], 3);
             assert_eq!(catalog.version, cut.version + 1, "{point}");
         });
+    }
+}
+
+/// The Nodes `catalog` shows voting.
+fn voter_set(catalog: &Catalog) -> Vec<Uuid> {
+    let voters = catalog.nodes.iter().filter(|(_, n)| n.voter);
+    voters.map(|(id, _)| *id).collect()
+}
+
+/// `ids`, in order.
+fn ordered(ids: &[Uuid]) -> Vec<Uuid> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn a_change_of_the_voter_count_seats_in_join_order_keeps_the_leader_and_the_catalog_changing() {
+    let network = network();
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let stores: Vec<CatalogStore> = (dirs.iter())
+        .map(|dir| store(unsynced_fs(), dir.path(), &network))
+        .collect();
+    let ids: Vec<Uuid> = (stores.iter())
+        .map(|s| *s.snapshot().nodes.keys().next().unwrap())
+        .collect();
+    let to = address(&stores[0]);
+    for store in &stores[1..] {
+        store.join(&to).unwrap();
+    }
+    let all: Vec<&CatalogStore> = stores.iter().collect();
+    let catalog = settled(&all, 3);
+    assert_eq!(voter_set(&catalog), ordered(&ids[..3]));
+    assert!(stores.iter().all(|s| s.leader() == Some(ids[0])));
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Throughout, E, which never votes, commits creates: each is taken at once, and every
+        // Node sees A lead.
+        let creating = s.spawn(|| {
+            let mut created = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let start = Instant::now();
+                stores[4].commit(create(&format!("c{created}"))).unwrap();
+                assert!(start.elapsed() < Duration::from_secs(5), "a create stalled");
+                for store in &stores {
+                    assert_eq!(store.leader(), Some(ids[0]), "the Leader changed");
+                }
+                created += 1;
+            }
+            created
+        });
+        // Raised, the Nodes are seated in join order; lowered, the voters that joined most
+        // recently lose their seat and the Leader keeps its own; the voters are always odd.
+        let mut during = 0;
+        for (count, through, voters) in [(5, 1, 5), (3, 3, 3), (1, 4, 1), (3, 2, 3)] {
+            let before = stores[0].snapshot().collections.len();
+            stores[through].set_voter_count(count).unwrap();
+            let catalog = settled(&all, voters);
+            assert_eq!(catalog.voter_count, count);
+            assert_eq!(voter_set(&catalog), ordered(&ids[..voters]), "{count}");
+            during += catalog.collections.len() - before;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let created = creating.join().unwrap();
+        assert!(
+            during > 0,
+            "no create was committed while the count changed"
+        );
+        assert_eq!(settled(&all, 3).collections.len(), created);
+    });
+}
+
+#[test]
+fn a_leader_cut_between_the_voter_count_and_the_seats_seats_them_after_its_restart() {
+    for point in ["catalog.synced", "catalog.renamed", "catalog.dir_synced"] {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let network = network();
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let a = store(fault.clone(), dirs[0].path(), &network);
+        let [b, c] = [1, 2].map(|i| store(unsynced_fs(), dirs[i].path(), &network));
+        let to = address(&a);
+        b.join(&to).unwrap();
+        c.join(&to).unwrap();
+        settled(&[&a, &b, &c], 3);
+        a.set_voter_count(1).unwrap();
+        settled(&[&a, &b, &c], 1);
+        // The Leader's next log writes: the count, then the promotion's first.
+        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 2);
+        a.commit(Change::VoterCount(3)).unwrap();
+        let start = Instant::now();
+        while !fault.crashed() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{point}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Cut between the two: A applied the count, and only A votes.
+        let cut = a.snapshot();
+        assert_eq!((cut.voter_count, voters_of(&cut)), (3, 1), "{point}");
+        drop(a);
+        let a = store(fault.recover(), dirs[0].path(), &network);
+        // The Leader after the restart seats B and C, in one version.
+        let catalog = settled(&[&a, &b, &c], 3);
+        assert_eq!(catalog.version, cut.version + 1, "{point}");
     }
 }
 
