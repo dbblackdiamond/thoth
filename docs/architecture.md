@@ -268,8 +268,11 @@ changed it.
   written whole through `Fs`, its messages and joins as CBOR through the `Transport`, to each
   Node at its cluster address (`NodeAddr::cluster`: `server.cluster_address`, by default the
   address the cluster listener binds; recorded when the Node starts its cluster or joins one,
-  and at a start that finds it changed when the Node is the Leader, as a cluster of one always
-  is: `ChangeMembers::SetNodes`, a Catalog change), and the Catalog as its state machine (section 2.5). A message waits for
+  and at a start that finds it changed, before the wait for what it missed: the Node sends a
+  `Join` of a member at its new addresses to itself, then to the Nodes it knows, and the Leader
+  records it with `ChangeMembers::SetNodes`, a Catalog change, refused for a cluster address
+  another Node holds; openraft dials each Node at the address its membership holds), and the
+  Catalog as its state machine (section 2.5). A message waits for
   its answer as long as openraft's deadline (`RPCOption::soft_ttl`), a join 10 seconds; past
   it the Node is unreachable. Without a cluster key the Node is alone on an in-memory network,
   reached at its id; the Nodes of a test share one through `Coordinator::open_on`, each at its
