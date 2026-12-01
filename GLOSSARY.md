@@ -237,6 +237,10 @@ _Avoid_: Controller, master, coordinator (that is a request's)
 A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say. A cluster has a voter count, and the Leader is always a Voter.
 _Avoid_: Learner, observer
 
+**Cluster listener**:
+A Node's third listener, for the other Nodes only: every call between Nodes goes to it, and carries the cluster key, the one secret every Node of a cluster holds. A Node is reached there at its cluster address.
+_Avoid_: Peer port, internal API, RPC server
+
 **Placement**:
 Which Nodes hold a Shard's Replicas, as the Catalog records it.
 _Avoid_: Assignment, allocation, placement map
