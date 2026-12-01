@@ -6,14 +6,17 @@
 //! reruns the ranking for `top_k` and its token holds the position reached and a fingerprint of
 //! the request. The empty search (no clause, no filter) draws a random set from each Shard
 //! instead, from a seed the token keeps. Through the transport (`shard_service`), each round is
-//! one call naming the Shards, and the rounds after the clauses go by DocKey.
+//! one call to each Node naming the Shards it answers for, and the rounds after the clauses go by
+//! DocKey; a search with a Shard on another Node takes no vector clause and no rescore yet.
+use super::route::locate;
 use super::{ApiError, Coordinator, Held, SEARCHES_IN_FLIGHT};
-use crate::catalog::Collection;
+use crate::catalog::{Catalog, Collection};
 use crate::codec::{rows, values, Codec, Document, VectorIn};
 use crate::filter::FilterIn;
-use crate::host::CollectionHost;
+use crate::host::ShardHost;
 use crate::shard_ops::{self, Clauses};
 use crate::shard_service::FetchedPart;
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -291,6 +294,9 @@ fn rank(lists: &[ClauseLists], top_k: usize, rrf_k: u32) -> (Vec<(DocKey, f64)>,
     }
 }
 
+/// Each Shard's outcome of the clauses round, with the view that ranked it while one is kept.
+type Searched = Vec<Result<(Option<SearchView>, ClauseLists), ApiError>>;
+
 /// The keys of each Shard of `c` that has some, by its position, as the parts of a round by
 /// DocKey through the transport: their positions, and the parts by Shard.
 fn parts(
@@ -305,16 +311,16 @@ fn parts(
 
 /// The documents of a fetch's Revisions, with the fields and vectors the request returns.
 fn documents_of(
-    host: &CollectionHost,
+    codec: &Codec,
     (fields, vectors): (&Option<BTreeSet<String>>, &Option<BTreeSet<String>>),
     read: FetchedPart,
 ) -> Result<Vec<(DocKey, Document)>, ApiError> {
     let mut documents = Vec::with_capacity(read.len());
     for (key, revision) in read {
-        // Pinned by the view that ranked it, so always there; by key, one compacted away
-        // since is not.
+        // Pinned by the view that ranked it, so always there; by key, one that died or was
+        // compacted away since is not, and is dropped.
         let Some(revision) = revision else { continue };
-        let mut document = host.codec.document(&revision, vectors.is_some())?;
+        let mut document = codec.document(&revision, vectors.is_some())?;
         if let Some(names) = fields {
             document.fields.retain(|name, _| names.contains(name));
         }
@@ -327,14 +333,18 @@ fn documents_of(
 }
 
 impl Coordinator {
-    /// Searches a Collection: up to `top_k` hits, or the page of them the token names.
+    /// Searches a Collection: up to `top_k` hits, or the page of them the token names. Each
+    /// round goes, per Shard, to a Node holding an in-sync Replica as this Node's Catalog places
+    /// it; refused on a stale route, the search runs once more, whole, routed from the Catalog at
+    /// the version named, and a second refusal is a 503 (clustering design section 6.1).
     pub async fn search(
         &self,
         (tenant, collection): (&str, &str),
         request: SearchRequest,
     ) -> Result<SearchResults, ApiError> {
         let catalog = self.catalog.snapshot();
-        let (c, host) = self.hosted(&catalog, tenant, collection)?;
+        let c = self.active(&catalog, tenant, collection)?;
+        let codec = self.codec(c)?;
         let limits = &self.engine_config.text_index;
         let refuse = |why: String| Err(ApiError::InvalidRequest(why));
         if request.top_k > limits.max_top_k as usize {
@@ -369,64 +379,111 @@ impl Coordinator {
         // definition not active for the Collection is refused alike on every Node and Shard.
         let clauses = Clauses {
             active: Some(c.active_ids()),
-            ..clauses(&host.codec, &request, limits)?
+            ..clauses(&codec, &request, limits)?
         };
-        check_returned(&host.codec, &request)?;
+        check_returned(&codec, &request)?;
         let _permit = self
             .searches
             .try_acquire()
             .map_err(|_| ApiError::TooManySearches)?;
         let _in_flight = Held::new(metrics::gauge!(SEARCHES_IN_FLIGHT), 1.0);
-        let internal = |e: tokio::task::JoinError| ApiError::Internal(e.to_string());
-        // 1. Each Shard's clause lists, through one view per Shard, at once. The empty search
-        // draws each Shard's random set from the token's seed, so its pages slice one ranking.
         let empty = clauses.text.is_none() && clauses.vector.is_none() && clauses.filter.is_none();
         if empty && clauses.rescore.is_some() {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
         }
+        let search = (&codec, &request, &clauses, token);
+        let found = match self.rounds(&catalog, c, search).await {
+            Err(ApiError::Misrouted(version)) => {
+                let catalog = self.catalog_at(version).await?;
+                let (c, _) = locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
+                let found = self.rounds(&catalog, c, search).await;
+                found.map_err(|e| match e {
+                    ApiError::Misrouted(_) => ApiError::ShardUnavailable,
+                    e => e,
+                })?
+            }
+            found => found?,
+        };
+        self.stats.record_search();
+        Ok(found)
+    }
+
+    /// The rounds of a search of `c`, its Shards as `catalog` places them: in each round, one
+    /// call to each Node involved, naming every Shard it answers for, all at once; this Node's
+    /// Shards are a function call, each through one view pinned from the clauses to the fetch
+    /// (clustering design section 6.2). A Node not reached fails the search, whole.
+    async fn rounds(
+        &self,
+        catalog: &Catalog,
+        c: &Collection,
+        (codec, request, clauses, token): (&Arc<Codec>, &SearchRequest, &Clauses, Token),
+    ) -> Result<SearchResults, ApiError> {
+        let route = self.search_route(catalog, c)?;
+        if route.iter().any(|(node, _)| node.is_some())
+            && (clauses.vector.is_some() || clauses.rescore.is_some())
+        {
+            return Err(ApiError::ClusterUnavailable(format!(
+                "Collection `{}` has Shards on other Nodes, and a search with a `vector` clause or a `rescore` does not go between Nodes yet (thoth-ng-yyyx.35, thoth-ng-yyyx.36)",
+                c.name
+            )));
+        }
+        // The Shards this Node answers for, a Shard found failed among them stopping it, and
+        // their hosts, in order: every Shard's, by its position, when it answers for all.
+        let ours: &[usize] = match route.first() {
+            Some((None, ats)) => ats,
+            _ => &[],
+        };
+        let (mut here, mut shards) = (vec![false; c.shards.len()], Vec::new());
+        for at in ours {
+            here[*at] = true;
+            shards.push(self.service.shard(c.identity(*at))?);
+        }
+        let failed = |at: usize, e: ApiError| match here[at] {
+            true => self.failed(c, at, e),
+            false => e,
+        };
+        let terms = |ats: &[usize]| -> Vec<u64> {
+            ats.iter().map(|at| c.shards[*at].primary_term).collect()
+        };
+        let internal = |e: tokio::task::JoinError| ApiError::Internal(e.to_string());
+        // 1. Each Shard's clause lists, through one view per Shard, at once. The empty search
+        // draws each Shard's random set from the token's seed, so its pages slice one ranking.
+        let empty = clauses.text.is_none() && clauses.vector.is_none() && clauses.filter.is_none();
         // As one search: one turn, its Shards on this thread and the free rerank readers.
         // Several Shards leave the vector clause's rerank to `rerank_once`.
-        let rerank = host.shards.len() == 1;
+        let rerank = c.shards.len() == 1;
         let seed = |at: usize| token.seed.wrapping_add(at as u64);
-        let searched: Vec<Result<(Option<SearchView>, ClauseLists), ApiError>> = match self.remote()
-        {
-            Some(remote) => {
-                let ats = 0..host.shards.len();
-                let lists = match empty {
-                    true => {
-                        let shards = ats.map(|at| (c.identity(at), seed(at))).collect();
-                        remote.search_random(shards, clauses.top_k).await?
-                    }
-                    false => {
-                        let shards = ats.map(|at| c.identity(at)).collect();
-                        remote.search(shards, clauses.clone(), rerank).await?
-                    }
-                };
-                (lists.into_iter()).map(|l| l.map(|l| (None, l))).collect()
-            }
-            None => {
-                let (engine, shards) = (self.engine.clone(), host.shards.clone());
-                let by_key = self.server.search_rounds_by_key;
-                let clauses = clauses.clone();
-                let seeds: Vec<u64> = (0..shards.len()).map(seed).collect();
-                let task = tokio::task::spawn_blocking(move || {
-                    let searched = match empty {
-                        true => engine
-                            .search_each(shards.iter().zip(seeds).collect(), |(s, seed)| {
-                                shard_ops::search_random(s, *seed, clauses.top_k)
-                            }),
-                        false => shard_ops::search_shards(&engine, &shards, &clauses, rerank),
-                    };
-                    (searched.into_iter())
-                        .map(|s| s.map(|(view, l)| ((!by_key).then_some(view), l)))
-                        .collect()
-                });
-                task.await.map_err(internal)?
-            }
-        };
+        let rounds = (route.iter()).map(|(node, ats)| async {
+            let Some(client) = node.as_ref().or(self.remote()) else {
+                let seeds = empty.then(|| ats.iter().map(|at| seed(*at)).collect());
+                return self
+                    .clauses_here(shards.clone(), seeds, clauses.clone(), rerank)
+                    .await;
+            };
+            let lists = match empty {
+                true => {
+                    let shards = ats.iter().map(|at| (c.identity(*at), seed(*at))).collect();
+                    client
+                        .search_random(shards, terms(ats), clauses.top_k)
+                        .await
+                }
+                false => {
+                    let shards = ats.iter().map(|at| c.identity(*at)).collect();
+                    client
+                        .search(shards, terms(ats), clauses.clone(), rerank)
+                        .await
+                }
+            };
+            Ok::<Searched, _>((lists?.into_iter()).map(|l| l.map(|l| (None, l))).collect())
+        });
+        let mut searched = Vec::with_capacity(c.shards.len());
+        for ((_, ats), found) in route.iter().zip(join_all(rounds).await) {
+            searched.extend(ats.iter().copied().zip(found?));
+        }
+        searched.sort_by_key(|(at, _)| *at);
         let (mut views, mut lists) = (Vec::new(), Vec::new());
-        for (at, searched) in searched.into_iter().enumerate() {
-            let (view, l) = searched.map_err(|e| self.failed(c, at, e))?;
+        for (at, searched) in searched {
+            let (view, l) = searched.map_err(|e| failed(at, e))?;
             views.push(view);
             lists.push(l);
         }
@@ -435,7 +492,7 @@ impl Coordinator {
         let window = request.rescore.as_ref().map_or(request.top_k, |r| r.window);
         if !rerank && clauses.vector.is_some() {
             views = self
-                .rerank_once(c, &host, &clauses, window, views, &mut lists)
+                .rerank_once(c, &shards, clauses, window, views, &mut lists)
                 .await?;
         }
         let rrf_k = self.engine_config.search.rrf_k;
@@ -460,7 +517,7 @@ impl Coordinator {
                 None => {
                     // As one search too: one turn for every Shard's part.
                     let (engine, shards, clauses) =
-                        (self.engine.clone(), host.shards.clone(), clauses.clone());
+                        (self.engine.clone(), shards.clone(), clauses.clone());
                     let rescore = move || {
                         let parts = (keys.into_iter().enumerate())
                             .filter(|(_, keys)| !keys.is_empty())
@@ -496,7 +553,8 @@ impl Coordinator {
             None => ranking.len(),
         };
         let page = &ranking[start..end];
-        // 4. The page's hits, each from its Shard through the view that ranked it, or by key.
+        // 4. The page's hits, each from its Shard through the view that ranked it, or by key:
+        // one call to each Node holding some, all at once.
         let mut keys: Vec<Vec<DocKey>> = vec![Vec::new(); views.len()];
         for (key, _) in page {
             keys[at_of[&key.origin_shard_id]].push(*key);
@@ -505,41 +563,54 @@ impl Coordinator {
             (request.return_fields.clone()).map(BTreeSet::from_iter);
         let vectors: Option<BTreeSet<String>> =
             (request.return_vectors.clone()).map(BTreeSet::from_iter);
-        let mut documents = HashMap::new();
-        match self.remote() {
-            Some(remote) => {
-                let (ats, parts) = parts(c, keys);
-                for (at, read) in ats.into_iter().zip(remote.fetch(parts).await?) {
-                    let read = read.and_then(|read| documents_of(&host, (&fields, &vectors), read));
-                    documents.extend(read.map_err(|e| self.failed(c, at, e))?);
+        let (fields, vectors) = (Arc::new(fields), Arc::new(vectors));
+        let (mut sent, mut tasks) = (Vec::new(), Vec::new());
+        for (node, ats) in &route {
+            match node.as_ref().or(self.remote()) {
+                Some(client) => {
+                    let ats: Vec<usize> = (ats.iter().copied())
+                        .filter(|at| !keys[*at].is_empty())
+                        .collect();
+                    if ats.is_empty() {
+                        continue;
+                    }
+                    let parts = (ats.iter())
+                        .map(|at| (c.identity(*at), std::mem::take(&mut keys[*at])))
+                        .collect();
+                    let fetch = client.fetch(parts, terms(&ats));
+                    sent.push(async move { (ats, fetch.await) });
                 }
-            }
-            None => {
-                let (fields, vectors) = (Arc::new(fields), Arc::new(vectors));
-                let tasks: Vec<_> = (keys.into_iter().enumerate())
-                    .filter(|(_, keys)| !keys.is_empty())
-                    .map(|(at, keys)| {
-                        let view = views[at].take();
-                        let (host, fields, vectors) =
-                            (Arc::clone(&host), Arc::clone(&fields), Arc::clone(&vectors));
+                None => {
+                    for (shard, at) in shards.iter().zip(ats) {
+                        let keys = std::mem::take(&mut keys[*at]);
+                        if keys.is_empty() {
+                            continue;
+                        }
+                        let view = views[*at].take();
+                        let (shard, codec) = (Arc::clone(shard), Arc::clone(codec));
+                        let (fields, vectors) = (Arc::clone(&fields), Arc::clone(&vectors));
                         let fetch = move || {
                             let read = thoth_engine::fs::for_search(|| match &view {
                                 Some(view) => shard_ops::fetch(view, keys),
-                                None => shard_ops::fetch_by_key(&host.shards[at], keys),
+                                None => shard_ops::fetch_by_key(&shard, keys),
                             })?;
-                            documents_of(&host, (&fields, &vectors), read)
+                            documents_of(&codec, (&fields, &vectors), read)
                         };
-                        (at, tokio::task::spawn_blocking(fetch))
-                    })
-                    .collect();
-                for (at, task) in tasks {
-                    let read = task
-                        .await
-                        .map_err(internal)?
-                        .map_err(|e| self.failed(c, at, e))?;
-                    documents.extend(read);
+                        tasks.push((*at, tokio::task::spawn_blocking(fetch)));
+                    }
                 }
             }
+        }
+        let mut documents = HashMap::new();
+        for (ats, read) in join_all(sent).await {
+            for (at, read) in ats.into_iter().zip(read?) {
+                let read = read.and_then(|read| documents_of(codec, (&fields, &vectors), read));
+                documents.extend(read.map_err(|e| failed(at, e))?);
+            }
+        }
+        for (at, task) in tasks {
+            let read = task.await.map_err(internal)?.map_err(|e| failed(at, e))?;
+            documents.extend(read);
         }
         let hits = (page.iter())
             .filter_map(|(key, score)| {
@@ -554,7 +625,6 @@ impl Coordinator {
             position: end as u32,
             ..token
         };
-        self.stats.record_search();
         Ok(SearchResults {
             hits,
             pagination_token: (end < ranking.len()).then(|| next.encode()),
@@ -571,6 +641,32 @@ impl Coordinator {
         })
     }
 
+    /// The clauses round on this Node's `shards`, a function call, as one search; each view is
+    /// kept for the later rounds unless they go by key. With `seeds`, the empty search's random
+    /// sets, each Shard's from its seed.
+    async fn clauses_here(
+        &self,
+        shards: Vec<Arc<ShardHost>>,
+        seeds: Option<Vec<u64>>,
+        clauses: Clauses,
+        rerank: bool,
+    ) -> Result<Searched, ApiError> {
+        let (engine, by_key) = (self.engine.clone(), self.server.search_rounds_by_key);
+        let task = tokio::task::spawn_blocking(move || {
+            let searched = match seeds {
+                Some(seeds) => engine
+                    .search_each(shards.iter().zip(seeds).collect(), |(s, seed)| {
+                        shard_ops::search_random(s, *seed, clauses.top_k)
+                    }),
+                None => shard_ops::search_shards(&engine, &shards, &clauses, rerank),
+            };
+            (searched.into_iter())
+                .map(|s| s.map(|(view, l)| ((!by_key).then_some(view), l)))
+                .collect()
+        });
+        task.await.map_err(|e| ApiError::Internal(e.to_string()))
+    }
+
     /// The vector clause's rerank, once for a search of several Shards: their approximate
     /// candidates merged by code distance (comparable, the Collection's Shards sharing one
     /// Codebook, ADR-0015), the best `window` × `vector.rerank_factor` reranked, each through the
@@ -579,7 +675,7 @@ impl Coordinator {
     async fn rerank_once(
         &self,
         c: &Collection,
-        host: &CollectionHost,
+        shards: &[Arc<ShardHost>],
         clauses: &Clauses,
         window: usize,
         views: Vec<Option<SearchView>>,
@@ -610,7 +706,7 @@ impl Coordinator {
             return Ok(views);
         }
         // As one search too: one turn for every Shard's part.
-        let (engine, shards, clauses) = (self.engine.clone(), host.shards.clone(), clauses.clone());
+        let (engine, shards, clauses) = (self.engine.clone(), shards.to_vec(), clauses.clone());
         let rerank = move || {
             let parts = (keys.into_iter().enumerate())
                 .filter(|(_, keys)| !keys.is_empty())
@@ -707,9 +803,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let catalog = c.catalog.snapshot();
-        let (_, host) = c.hosted(&catalog, "default", "notes").unwrap();
-        let clauses = clauses(&host.codec, &request, &c.engine_config.text_index).unwrap();
-        let shard = &host.shards[0];
+        let notes = c.active(&catalog, "default", "notes").unwrap();
+        let codec = c.codec(notes).unwrap();
+        let clauses = clauses(&codec, &request, &c.engine_config.text_index).unwrap();
+        let shard = &c.service.shard(notes.identity(0)).unwrap();
 
         // The clauses round: its DocKeys are all that is kept of it.
         let (view, lists) = shard_ops::search_clauses(shard, clauses.clone(), true, None).unwrap();

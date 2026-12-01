@@ -94,6 +94,15 @@ impl InMemoryNetwork {
         self.state().nodes.insert(node.to_owned(), (None, handler));
     }
 
+    /// Tests only: `node` serves its requests with what `wrap` makes of its handler, holding the
+    /// same cluster key.
+    #[doc(hidden)]
+    pub fn wrap(&self, node: &str, wrap: impl FnOnce(Handler) -> Handler) {
+        if let Some((_, handler)) = self.state().nodes.get_mut(node) {
+            *handler = wrap(Arc::clone(handler));
+        }
+    }
+
     /// Messages between `a` and `b` are lost, either way, until [`Self::heal`].
     pub fn partition(&self, a: &str, b: &str) {
         self.state().cut.insert((a.to_owned(), b.to_owned()));

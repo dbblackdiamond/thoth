@@ -40,8 +40,8 @@ mod route;
 mod search;
 pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
-pub(crate) use route::holds_primary;
 use route::To;
+pub(crate) use route::{holds_in_sync, holds_primary};
 pub use search::{SearchRequest, SearchResults};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
@@ -1279,27 +1279,6 @@ impl Coordinator {
         (catalog.collection(tenant_id, name))
             .filter(|c| c.state == CollectionState::Active)
             .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))
-    }
-
-    /// The Collection `name` of `tenant` in `catalog` and its host, when it is served: when this
-    /// Node holds every Shard of it.
-    fn hosted<'a>(
-        &self,
-        catalog: &'a Catalog,
-        tenant: &str,
-        name: &str,
-    ) -> Result<(&'a Collection, Arc<CollectionHost>), ApiError> {
-        let collection = self.active(catalog, tenant, name)?;
-        // shortcut: a search that needs a Shard placed on another Node is refused, until
-        // searches go between Nodes (thoth-ng-yyyx.19).
-        if let Some(s) = (collection.shards.iter()).find(|s| !self.here(catalog, s)) {
-            return Err(ApiError::ClusterUnavailable(format!(
-                "Shard {} of Collection `{name}` is placed on another Node, and this Node does not reach the Shards of other Nodes yet",
-                s.shard_id
-            )));
-        }
-        let host = lock(&self.hosts).get(&collection.id).cloned();
-        Ok((collection, host.ok_or(ApiError::ShardUnavailable)?))
     }
 
     /// Appends one mutation of `pk` as its own Batch, on the Shard that owns the key, at its

@@ -6,9 +6,10 @@
 //! search names DocKeys, and one call to a Node names every Shard of the search it answers for
 //! (section 6.2). An op that a Shard's Primary Replica serves carries the Primary term the caller
 //! knows, and a Node that does not hold that Replica at that Primary term, as its Catalog places
-//! it, refuses it, naming its Catalog version (section 6.1).
-use crate::catalog::{CatalogStore, CollectionState};
-use crate::coordinator::{holds_primary, ApiError};
+//! it, refuses it, naming its Catalog version (section 6.1); a search's clauses and fetch carry
+//! each Shard's, and are refused by a Node that does not hold an in-sync Replica of it there.
+use crate::catalog::{Catalog, CatalogStore, CollectionState, ShardRange};
+use crate::coordinator::{holds_in_sync, holds_primary, ApiError};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops::{self, append_error, Clauses, ShardJob};
 use crate::transport::{Handler, Transport};
@@ -50,12 +51,17 @@ pub enum ShardRequest {
     /// The clauses of each of `shards`, as one search (`shard_ops::search_shards`).
     Search {
         shards: Vec<ShardIdentity>,
+        /// Each Shard's Primary term as the caller knows it, in their order; 0 past its end.
+        #[serde(default)]
+        primary_terms: Vec<u64>,
         clauses: Clauses,
         rerank: bool,
     },
     /// The empty search: each Shard's random set, drawn from its seed.
     SearchRandom {
         shards: Vec<(ShardIdentity, u64)>,
+        #[serde(default)]
+        primary_terms: Vec<u64>,
         top_k: usize,
     },
     /// The rerank of each Shard's keys, by key.
@@ -71,6 +77,8 @@ pub enum ShardRequest {
     /// The Revisions at each Shard's keys, by key.
     Fetch {
         keys: Vec<(ShardIdentity, Vec<DocKey>)>,
+        #[serde(default)]
+        primary_terms: Vec<u64>,
     },
     SubmitDeleteJob {
         shard: ShardIdentity,
@@ -420,6 +428,18 @@ impl ShardService {
         identity: ShardIdentity,
         primary_term: u64,
     ) -> Result<Arc<ShardHost>, ApiError> {
+        self.placed(identity, primary_term, holds_primary)
+    }
+
+    /// The hosted Shard `identity`, when this Node's Catalog holds its Collection active and, at
+    /// `primary_term`, places here the Replica `holds` names; refused otherwise, naming the
+    /// Catalog's version.
+    fn placed(
+        &self,
+        identity: ShardIdentity,
+        primary_term: u64,
+        holds: fn(&Catalog, &ShardRange, Uuid) -> bool,
+    ) -> Result<Arc<ShardHost>, ApiError> {
         let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
         let (catalog, here) = (store.snapshot(), store.id());
         drop(store);
@@ -427,11 +447,24 @@ impl ShardService {
             c.id.as_u128() == identity.collection_id && c.state == CollectionState::Active
         });
         let s = active.and_then(|c| c.shards.iter().find(|s| s.shard_id == identity.shard_id));
-        match s.is_some_and(|s| s.primary_term == primary_term && holds_primary(&catalog, s, here))
-        {
+        match s.is_some_and(|s| s.primary_term == primary_term && holds(&catalog, s, here)) {
             true => self.shard(identity),
             false => Err(ApiError::Misrouted(catalog.version)),
         }
+    }
+
+    /// The hosted Shards of `parts`, each where this Node holds an in-sync Replica of it at the
+    /// Primary term `primary_terms` gives it, in their order, 0 past its end; refused otherwise,
+    /// naming the Catalog's version (clustering design section 6.2).
+    fn in_sync<T>(
+        &self,
+        parts: Vec<(ShardIdentity, T)>,
+        primary_terms: &[u64],
+    ) -> Result<Vec<(Arc<ShardHost>, T)>, ApiError> {
+        let terms = primary_terms.iter().copied().chain(std::iter::repeat(0));
+        (parts.into_iter().zip(terms))
+            .map(|((identity, part), term)| Ok((self.placed(identity, term, holds_in_sync)?, part)))
+            .collect()
     }
 
     fn parts<T>(
@@ -481,12 +514,14 @@ impl ShardService {
             }
             Q::Search {
                 shards,
+                primary_terms,
                 clauses,
                 rerank,
             } => {
-                let shards = (shards.into_iter())
-                    .map(|s| self.shard(s))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let shards = shards.into_iter().map(|s| (s, ())).collect();
+                let shards: Vec<_> = (self.in_sync(shards, &primary_terms)?.into_iter())
+                    .map(|(s, ())| s)
+                    .collect();
                 let lists = blocking(move || {
                     let searched = shard_ops::search_shards(&engine, &shards, &clauses, rerank);
                     (searched.into_iter())
@@ -497,8 +532,12 @@ impl ShardService {
                     lists: lists.await?,
                 }
             }
-            Q::SearchRandom { shards, top_k } => {
-                let shards = self.parts(shards)?;
+            Q::SearchRandom {
+                shards,
+                primary_terms,
+                top_k,
+            } => {
+                let shards = self.in_sync(shards, &primary_terms)?;
                 let lists = blocking(move || {
                     engine.search_each(shards, |(shard, seed)| {
                         shard_ops::search_random(shard, *seed, top_k).map(|(_, lists)| lists)
@@ -526,9 +565,12 @@ impl ShardService {
                 });
                 A::Rescore { hits: hits.await? }
             }
-            Q::Fetch { keys } => {
+            Q::Fetch {
+                keys,
+                primary_terms,
+            } => {
                 // Each Shard's part at once, as the Coordinator reads its own Shards'.
-                let reads: Vec<_> = (self.parts(keys)?.into_iter())
+                let reads: Vec<_> = (self.in_sync(keys, &primary_terms)?.into_iter())
                     .map(|(shard, keys)| {
                         tokio::task::spawn_blocking(move || {
                             let read = thoth_engine::fs::for_search(|| {
@@ -674,12 +716,14 @@ impl ShardClient {
     pub async fn search(
         &self,
         shards: Vec<ShardIdentity>,
+        primary_terms: Vec<u64>,
         clauses: Clauses,
         rerank: bool,
     ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
         let asked = shards.len();
         let request = ShardRequest::Search {
             shards,
+            primary_terms,
             clauses,
             rerank,
         };
@@ -692,13 +736,16 @@ impl ShardClient {
     pub async fn search_random(
         &self,
         shards: Vec<(ShardIdentity, u64)>,
+        primary_terms: Vec<u64>,
         top_k: usize,
     ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
         let asked = shards.len();
-        match self
-            .call(&ShardRequest::SearchRandom { shards, top_k })
-            .await?
-        {
+        let request = ShardRequest::SearchRandom {
+            shards,
+            primary_terms,
+            top_k,
+        };
+        match self.call(&request).await? {
             ShardResponse::Search { lists } => each(asked, lists),
             _ => Err(unexpected()),
         }
@@ -728,9 +775,17 @@ impl ShardClient {
         }
     }
 
-    pub async fn fetch(&self, keys: Parts) -> Result<Vec<Result<FetchedPart, ApiError>>, ApiError> {
+    pub async fn fetch(
+        &self,
+        keys: Parts,
+        primary_terms: Vec<u64>,
+    ) -> Result<Vec<Result<FetchedPart, ApiError>>, ApiError> {
         let asked = keys.len();
-        let revisions = match self.call(&ShardRequest::Fetch { keys }).await? {
+        let request = ShardRequest::Fetch {
+            keys,
+            primary_terms,
+        };
+        let revisions = match self.call(&request).await? {
             ShardResponse::Fetch { revisions } => each(asked, revisions)?,
             _ => return Err(unexpected()),
         };
@@ -899,11 +954,13 @@ mod tests {
             },
             ShardRequest::Search {
                 shards: vec![shard(), shard()],
+                primary_terms: vec![3, 0],
                 clauses: clauses(),
                 rerank: false,
             },
             ShardRequest::SearchRandom {
                 shards: vec![(shard(), 42)],
+                primary_terms: vec![3],
                 top_k: 10,
             },
             ShardRequest::Rerank {
@@ -914,7 +971,10 @@ mod tests {
                 clauses: clauses(),
                 keys: keys.clone(),
             },
-            ShardRequest::Fetch { keys },
+            ShardRequest::Fetch {
+                keys,
+                primary_terms: vec![3],
+            },
             ShardRequest::SubmitDeleteJob {
                 shard: shard(),
                 primary_term: 3,
