@@ -565,7 +565,7 @@ For a person or a script with `jq`, read-only and without a key like the rest of
 
 The catalog is the record of which Collections exist. It is the only mutable metadata the layer owns, and the piece a clustering layer will later replicate, so it is built as a sequence of immutable versions from the start.
 
-**Content.** Per Collection: its Tenant, name, `collection_id` (a UUIDv7, never reused), its state (`active` or `dropping`), its Shards with the hash range each owns (section 9.1), its declared fields with their definitions, the names of the fields dropped from it (section 6.8), and the catalog version that last changed it. Names are unique per Tenant.
+**Content.** Per Collection: its Tenant, name, `collection_id` (a UUIDv7, never reused), its state (`active` or `dropping`), its Shards with the hash range each owns (section 9.1), its declared fields with their definitions, the names of the fields dropped from it (section 6.8), its field dictionary (each name ever declared to its field id, assigned by the change that declares it; `docs/clustering-design.md` section 7.1), and the catalog version that last changed it. Names are unique per Tenant.
 
 **Storage.** Since clustering stage 1a (`docs/clustering-design.md` section 5.2, `thoth-ng-yyyx.7`) every change is one entry of the catalog's Raft log, in a cluster of one Node whose only voter is the Server. A change is checked when applied, against the catalog it applies to, and the catalog version is the count of changes applied: from an empty catalog at version 0, the versions are those the catalog files gave before. The data directory holds the Node's id (`node-id`, a UUIDv7 made at its first start), the Raft log (`raft-log`) and its snapshot (`raft-snapshot`), each written whole behind its CRC-32C the way the field dictionary writes its versions: to a temporary file, synced, renamed into place, directory synced, all through the engine's `Fs` seam so the crash-injection filesystem can test it.
 
@@ -579,13 +579,13 @@ The data directory holds the Node's id, the Raft log and its snapshot, `director
 
 **A change is committed by its catalog write**, the write of its entry to the Raft log. Everything else is brought into line afterwards by a reconcile step that is idempotent and also runs for every Collection at start:
 
-1. For an `active` Collection: open its field dictionary and resolve the declared names to field ids (`FieldDictionaryStore::resolve` returns the same ids for the same names).
+1. For an `active` Collection: write the local copy of its field dictionary from the catalog's (`FieldDictionaryStore::extend`, which assigns no id) and take the declared fields' ids from the catalog. A Collection created before the catalog held field ids first records its local copy's names there, in one change.
 2. Open each Shard (opening an empty root creates it) and start its host. A Shard the Engine has marked dropped is not hosted (section 4.1).
 3. Bring the Shard's Schema into line with the declaration, in one manifest publication: orphan the fields no longer declared, drop the definitions no longer declared, add the fields and register the definitions the Schema lacks. A Schema already in line is not touched.
 4. For a Collection that is hosted already, after an alter: do step 3 on each Shard, open a handle for each vector definition the host lacks, then put a host with the new codec in place over the same Shards.
 5. For a `dropping` Collection: run the drop task of section 6.8 from wherever it stopped. Its Shards are not opened.
 
-A crash between a catalog write and the end of reconcile is finished by the reconcile at the next start. A crash before the catalog write leaves at most an unused field dictionary directory.
+A crash between a catalog write and the end of reconcile is finished by the reconcile at the next start, a field's id included: the catalog holds it, and the reconcile writes it to the local copy. A crash before the catalog write leaves nothing behind.
 
 The engine applies a schema change per Shard, and its own `shortcut:` notes that a Collection-wide change needs an activation epoch across Shards. The catalog version is that epoch's natural home. Until then, a search that reads a definition some Shard has not finished building is refused as not ready (`index_not_ready`) rather than answered from part of the Collection.
 
@@ -832,7 +832,7 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 
 **What the engine already provides for it:** `ShardIdentity` and the Origin shard in every DocKey; per-Shard Op id deduplication; the Canonical log as the replication stream (storage design); Codebook versions agreed across a Collection's Shards, with a noted seam for the catalog.
 
-**Known work for the clustering layer itself**, recorded so it is not mistaken for done: catalog consensus, placement and leader fencing, log replication, an internal shard service and its protocol, moving the field dictionary under the catalog, the activation epoch for schema changes, and cross-Shard BM25 statistics.
+**Known work for the clustering layer itself**, recorded so it is not mistaken for done: catalog consensus, placement and leader fencing, log replication, an internal shard service and its protocol, the activation epoch for schema changes, and cross-Shard BM25 statistics.
 
 ## 16. Testing
 
