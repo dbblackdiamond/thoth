@@ -162,7 +162,7 @@ The host is written in `thoth-server` from the bench's `ShardRig`; the bench kee
 Two listeners, each with its own bind address, and since clustering stage 1a a third:
 
 - **The API port** serves every call of section 6 except metrics. It requires a key (section 14) and sits behind the reverse proxy that terminates TLS.
-- **The admin port** serves `GET /metrics`, `GET /stats`, a liveness probe and a readiness probe. It is for the cluster's own network: Prometheus and the kubelet reach it, clients do not. In v1 everything on it is read-only and it takes no key. Since clustering stage 1a it also lists the cluster's Nodes, without a key, and serves the cluster operations, which need a management key: the join first (section 6.10).
+- **The admin port** serves `GET /metrics`, `GET /stats`, a liveness probe and a readiness probe. It is for the cluster's own network: Prometheus and the kubelet reach it, clients do not. In v1 everything on it is read-only and it takes no key. Since clustering stage 1a it also lists the cluster's Nodes, without a key, and serves the cluster operations, which need a management key: the join, and taking a vote away (section 6.10).
 - **The cluster port** carries what Nodes say to each other (`docs/clustering-design.md` section 4): HTTP/2 without TLS, CBOR bodies, every call sending the cluster key as `Authorization: Bearer <key>`, and answered 401 without it or with another. It is bound only when `cluster_key_file` is set: a Node without a cluster key is a cluster of one that nobody reaches. Neither clients nor operators call it. The three listeners also accept HTTP/2 without TLS (prior knowledge), the same server serving all three.
 
 Lifecycle, written for Kubernetes but not dependent on it:
@@ -566,18 +566,18 @@ For a person or a script with `jq`, read-only and without a key like the rest of
 - `ingest_docs_per_second`: `current` over the last 10 s, `avg_5m` and `avg_15m` over the last 300 s and 900 s. Each is the documents in its window over the window's length, or over the uptime while the Server has been up less than the window, so a fresh Server does not report a falsely low rate. The documents are kept per second since start in a ring of 901 buckets, one per second of the longest window and one more, updated on each count and summed on each read; the second the window starts in counts for the share of it inside the window. No background task.
 - `searches_served` counts the searches answered 200 since start (each page of a paged search is one), counted as the Coordinator returns the results. A search refused (429 at `max_searches_in_flight`, 400) or failed is not counted. `searches_per_second` has the same three windows, kept in a ring of its own. Resets at a restart.
 
-### 6.10 The cluster's Nodes, its Placement, and joining a cluster
+### 6.10 The cluster's Nodes, its Placement, joining a cluster, and taking a vote away
 
-Clustering stage 1a (`docs/clustering-design.md` section 13, `thoth-ng-yyyx.9`, `thoth-ng-yyyx.15`). All on the admin port; all answer 503 `{ "starting": true }` until the Coordinator is open.
+Clustering stage 1a (`docs/clustering-design.md` section 13, `thoth-ng-yyyx.9`, `thoth-ng-yyyx.11`, `thoth-ng-yyyx.15`). All on the admin port; all answer 503 `{ "starting": true }` until the Coordinator is open.
 
 ```text
 GET /cluster/nodes       (admin port, no key)
 200 { "version": 4, "voter_count": 3,
       "nodes": [ { "id": "0192f0c1-...", "api": "10.0.0.1:8080", "cluster": "10.0.0.1:8082",
-                   "state": "active", "voter": true }, ... ] }
+                   "state": "active", "voter": true, "down": false }, ... ] }
 ```
 
-The Nodes as this Node's Catalog records them, by id, with the Catalog version that holds them. `api` is the Node's API address (its `api_bind`), `cluster` the address the other Nodes reach it at (`cluster_address`, section 4.2; for a Node without a cluster key, which no Node reaches, its id). `state` is `active`. `voter` tells whether its agreement counts when the Catalog changes. `voter_count` is the cluster's voter count, 3 by default: Nodes become voters in the order they join, as many as the largest odd number the count and the Nodes allow (1 voter for 1 or 2 Nodes, 3 for 3 or more), so the Nodes past the count hold the same Catalog without a vote (`docs/clustering-design.md` section 13). Read on any Node, the answer is the same once that Node holds the Catalog's latest version.
+The Nodes as this Node's Catalog records them, by id, with the Catalog version that holds them. `api` is the Node's API address (its `api_bind`), `cluster` the address the other Nodes reach it at (`cluster_address`, section 4.2; for a Node without a cluster key, which no Node reaches, its id). `state` is `active`. `voter` tells whether its agreement counts when the Catalog changes. `voter_count` is the cluster's voter count, 3 by default: Nodes become voters in the order they join, as many as the largest odd number the count and the Nodes allow (1 voter for 1 or 2 Nodes, 3 for 3 or more), so the Nodes past the count hold the same Catalog without a vote (`docs/clustering-design.md` section 13). `down` is true for a Node the Leader has had no answer from for 3 seconds, or none since it was elected; liveness is not in the Catalog, so the Node that answers asks the Leader, and `down` is `null` when no Leader answers. A voter that is down keeps its seat until the call below. Read on any Node, the answer is the same once that Node holds the Catalog's latest version.
 
 ```text
 GET /cluster/placement   (admin port, no key)
@@ -598,13 +598,21 @@ POST /cluster/join       (admin port, management key)
 
 Made on the Node that joins. The Node named passes the request to the Leader, which adds this Node as a non-voter, then makes voters of the Nodes a seat is due to, this one or others, in one more Catalog version that the call does not wait for; this Node drops its own Catalog and takes the cluster's, and holds no Replica of its Collections. A Node already a member of that cluster is answered 200 at once, so the call can be repeated. The Node is refused, 409 `join_refused`, if it holds a Collection, belongs to another cluster, or the two Nodes do not hold the same cluster key (`server.cluster_key_file`, none on either side included: the Node named refuses the call itself); nothing changes then. When the Node named is not reached, or its cluster has no Leader, the answer is 503 `cluster_unavailable`: before this Node dropped its Catalog nothing has changed; after, the join stays under way, and the next call, or the next start, finishes it. A key is checked as on the API port: 401 without a valid one, 403 with a document-and-search key.
 
+```text
+POST /cluster/nodes/{id}/unseat       (admin port, management key)
+{ "successor": "<the id of the Node that takes the seat>" }      optional; the body may be empty
+200 the Node listing, as above, once this Node's Catalog shows the change
+```
+
+Takes the vote from the Node `id`, as a rule a voter that is down, and the cluster gives its seat to another Node; made on any Node, which passes it to the Leader. Without `successor`, the seat goes to the Node that is up with the most recent Catalog (the most of the Leader's log), the lowest Node id breaking ties. A Node may take the seat if it does not vote, is not down, and is not far behind: lacking no more than 100 changes of the Leader's log. The Node named keeps its place in the cluster as a non-voter. The change is two Catalog versions: the successor seated, then the vote taken. A Node that does not vote is answered 200 at once, so the call can be repeated. 400 `invalid_request` for an `id` that is not a Node id, 404 `not_found` for one this Node's Catalog does not list. 409 `seat_refused` when the Node named is the Leader, which keeps its seat, when `successor` votes already, is down, is far behind or is not in the cluster, and when no Node may take the seat; nothing changes then. 503 `cluster_unavailable` when no Leader answers or the voters are changing (a join's promotion, another call): the call can be repeated. A key is checked as for the join.
+
 ## 7. Catalog
 
 The catalog is the record of which Collections exist. It is the only mutable metadata the layer owns, and the piece a clustering layer will later replicate, so it is built as a sequence of immutable versions from the start.
 
 **Content.** Per Collection: its Tenant, name, `collection_id` (a UUIDv7, never reused), its state (`active` or `dropping`), its Shards with the hash range each owns (section 9.1) and each one's Placement, Primary Replica, Primary term and In-sync set (section 6.10), its declared fields with their definitions, the names of the fields dropped from it (section 6.8), its field dictionary (each name ever declared to its field id, assigned by the change that declares it; `docs/clustering-design.md` section 7.1), and the catalog version that last changed it. Names are unique per Tenant.
 
-**Storage.** Since clustering stage 1a (`docs/clustering-design.md` section 5.2, `thoth-ng-yyyx.7`) every change is one entry of the catalog's Raft log, in a cluster of one Node whose only voter is the Server. A change is checked when applied, against the catalog it applies to, and the catalog version is the count of changes applied: from an empty catalog at version 0, the versions are those the catalog files gave before. A Node joining or leaving the cluster, and Nodes becoming voters, are changes too (section 6.10). The data directory holds the Node's id (`node-id`, a UUIDv7 made at its first start), the Raft log (`raft-log`) and its snapshot (`raft-snapshot`), and while a join is under way its mark (`join`), each written whole behind its CRC-32C the way the field dictionary writes its versions: to a temporary file, synced, renamed into place, directory synced, all through the engine's `Fs` seam so the crash-injection filesystem can test it.
+**Storage.** Since clustering stage 1a (`docs/clustering-design.md` section 5.2, `thoth-ng-yyyx.7`) every change is one entry of the catalog's Raft log, in a cluster of one Node whose only voter is the Server. A change is checked when applied, against the catalog it applies to, and the catalog version is the count of changes applied: from an empty catalog at version 0, the versions are those the catalog files gave before. A Node joining or leaving the cluster, Nodes becoming voters, and a vote taken away, are changes too (section 6.10). The data directory holds the Node's id (`node-id`, a UUIDv7 made at its first start), the Raft log (`raft-log`) and its snapshot (`raft-snapshot`), and while a join is under way its mark (`join`), each written whole behind its CRC-32C the way the field dictionary writes its versions: to a temporary file, synced, renamed into place, directory synced, all through the engine's `Fs` seam so the crash-injection filesystem can test it.
 
 A data directory written before then holds `catalog-{version:06}` files, each a complete version: the catalog as JSON behind a line that holds its CRC-32C. It is converted at its first start, once and one way: the newest readable version, or the one before it if the newest does not read, becomes the snapshot the Raft log starts from, then the files are removed. If versions exist and none reads, the Server refuses to start: starting empty over existing Collections would hide them. A cut before the snapshot is durable converts again at the next start; after it, the directory is converted.
 
@@ -733,7 +741,8 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | `SearchError::IndexNotReady` (a definition some Shard is still building) | 503 + `Retry-After` | `index_not_ready` |
 | A Shard that is not open, `AppendError::Failed`, `LogError::WriterStopped`, `SearchError::Closed` | 503 | `shard_unavailable` |
 | Admin port, a join refused: the Node holds a Collection or belongs to another cluster, or the cluster keys differ (section 6.10) | 409 | `join_refused` |
-| Admin port, a join the cluster did not answer: the Node named not reached, or no Leader; a create, alter or drop on a Node that knows or reaches no Leader, or that no Leader commits within 30 s | 503 | `cluster_unavailable` |
+| Admin port, a vote not taken: the Node named leads, or the successor votes, is down, is far behind or is unknown, or no Node may take the seat (section 6.10) | 409 | `seat_refused` |
+| Admin port, a join or a vote taken that the cluster did not answer: the Node named not reached, no Leader, or the voters changing; a create, alter or drop on a Node that knows or reaches no Leader, or that no Leader commits within 30 s | 503 | `cluster_unavailable` |
 | The request deadline passed: a Batch handed to the writer with no outcome yet, or any other call still running | 504 | `deadline` |
 | Corruption, filesystem errors, a catalog write that failed. The cause is logged, not sent | 500 | `internal` |
 
@@ -817,6 +826,7 @@ The Server adds its own through the same `metrics` facade, so they land in the s
 | `thoth_api_documents_ingested_total` | counter | Documents acknowledged by the document routes, as `GET /stats` counts them (section 6.9). |
 | `thoth_catalog_version` | gauge | The version of the catalog the Server serves. |
 | `thoth_collections_dropping` | gauge | Collections in the state `dropping`. |
+| `thoth_cluster_voters_down` | gauge | On the Leader, the voters it has had no answer from for 3 seconds (section 6.10); 0 on every other Node, so the cluster's value is the maximum over its Nodes. Counted at each scrape. |
 | `thoth_fs_read_bytes_total{kind,group}` | counter | Bytes the Engine read through its `Fs` (`FsFile::read_at`), by file kind and thread group. Logical bytes: page-cache hits count; fjall's PK directory does its own I/O and is not counted. |
 | `thoth_fs_reads_total{kind,group}` | counter | Those reads, one per `read_at` call. |
 | `thoth_fs_written_bytes_total{kind,group}` | counter | Bytes the Engine appended through its `Fs`, labelled the same. |

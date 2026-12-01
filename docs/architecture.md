@@ -117,13 +117,15 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   for 429 and some 503s, a `Retry-After` header (`retry_after`).
 - **Admin port** (`server.admin_bind`, `admin.rs`): `/livez`, `/readyz`, `/stats` (`ApiStats`,
   `stats.rs`), `/metrics` (the `Telemetry` snapshot as Prometheus text) and `GET
-  /cluster/nodes` (the Catalog's Nodes), read-only and without a key; `POST /cluster/join`
-  (`Coordinator::join`), with a management key.
+  /cluster/nodes` (the Catalog's Nodes, and which the Leader counts down), read-only and
+  without a key; `POST /cluster/join` (`Coordinator::join`) and `POST
+  /cluster/nodes/{id}/unseat` (`Coordinator::unseat`), with a management key.
 - **Cluster port** (`server.cluster_bind`, `transport/http2.rs`, `Http2::router`), bound only
   with a cluster key: `POST /` over HTTP/2 without TLS, a CBOR message to this Node's handler
-  (`raft::handler`: Raft messages and joins) and its CBOR answer. 401 unless the call sends the
-  cluster key as `Authorization: Bearer <key>`, checked before the body is read (at most
-  `MAX_MESSAGE_BYTES`); 503 until the Raft group serves.
+  (`raft::handler`: Raft messages, joins, and a vote taken away or the Nodes down, asked of the
+  Leader) and its CBOR answer. 401 unless the call sends the cluster key as `Authorization:
+  Bearer <key>`, checked before the body is read (at most `MAX_MESSAGE_BYTES`); 503 until the
+  Raft group serves.
 
 ### 2.3 Authentication
 
@@ -192,6 +194,14 @@ changed it.
   mark. A start that finds the mark finishes the join. A converted directory's snapshot is
   never left beneath an unpurged log, so a Node that joins is sent the snapshot, not only the
   log after it.
+- **Voters** (`raft.rs`): on the Leader, `seat_voters` promotes Nodes in join order
+  (`Catalog::voters_due`). Liveness is the Leader's openraft progress (`raft::seen`): a Node is
+  down after `DOWN_AFTER` (3 s) without acknowledging a heartbeat or append, far behind past
+  `FAR_BEHIND` (100) missing entries. `CatalogStore::unseat` sends a `raft::Unseat` to the
+  Leader, which picks the successor (`raft::successor`, pure) and replaces the voters in one
+  `change_membership_if`, retaining the Node that lost its vote as a non-voter. Any Node asks
+  the Leader for the Nodes it counts down (`CatalogStore::down`) for the Node listing; the
+  Leader's `thoth_cluster_voters_down` is set at each scrape.
 - **On disk:** `data_dir/node-id` (the Node's UUIDv7, made at its first start),
   `data_dir/raft-log` (the vote and the log) and `data_dir/raft-snapshot` (the applied Catalog,
   every 100 changes), each written whole behind its CRC-32C to `.tmp`, synced, renamed,
@@ -279,8 +289,9 @@ The request memory budget sits beside the engine's budget, not inside it (sectio
 - `ApiStats` (`stats.rs`) counts documents acknowledged (not deduplicated retries) and searches
   answered, with rates over 10 s, 5 min and 15 min, for `GET /stats`.
 - Every `thoth_*` series, the engine's and the Server's (`thoth_api_*`, `thoth_catalog_version`,
-  `thoth_collections_dropping`), goes through the `metrics` facade into the one global
-  `Telemetry` recorder, rendered by `MetricsSnapshot::prometheus()` (section 3.17).
+  `thoth_collections_dropping`, `thoth_cluster_voters_down`), goes through the `metrics` facade
+  into the one global `Telemetry` recorder, rendered by `MetricsSnapshot::prometheus()` (section
+  3.17).
 
 ## 3. The engine
 
