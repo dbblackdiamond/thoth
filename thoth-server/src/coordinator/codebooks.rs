@@ -5,8 +5,10 @@
 //! holds its Primary Replica; trains the version above every Shard's floor; writes the file and
 //! offers it; and names the version and the file's hash in the Catalog, one change
 //! ([`Change::Codebook`]). Every Node holding a Replica of the Collection then copies the file
-//! from that Node ([`file_copy::fetch`], which checks its hash) and installs the version on each
-//! Replica it holds below it.
+//! ([`file_copy::fetch`], which checks its hash) from that Node, else from another placed on the
+//! Collection, installs the version on each Replica it holds below it, and offers the file in
+//! turn: a Node that needs the version later copies it from any Node that holds it, the trainer
+//! lost or gone.
 //!
 //! A Node's thread `thoth-trainer-codebooks` does both, off the lock Catalog changes hold: at
 //! its start, after each change the Node applies, and every `vector.trainer_interval`. Each
@@ -89,8 +91,8 @@ impl Coordinator {
 
     /// One look: for each vector definition of each active Collection with a Replica here,
     /// installs the Codebook version the Catalog names on the Replicas below it, or proposes the
-    /// first one when this Node trains the Collection's Codebooks; then removes the files of the
-    /// Collections no longer placed here.
+    /// first one when this Node trains the Collection's Codebooks; then offers each named version
+    /// it holds, and removes the files of the Collections no longer active.
     fn look_at_codebooks(&self, rt: &tokio::runtime::Runtime) {
         let catalog = self.catalog.snapshot();
         let active = catalog.collections.iter();
@@ -112,7 +114,7 @@ impl Coordinator {
                 }
             }
         }
-        self.remove_unplaced_codebooks(&catalog);
+        self.offer_codebooks(&catalog);
     }
 
     /// Where this Node keeps the file of Codebook `version` of `collection`'s `definition`: its
@@ -126,8 +128,8 @@ impl Coordinator {
     }
 
     /// Installs the Codebook version `named` on each Replica of `c` here whose version is below
-    /// it: from the file here when it hashes as named, else copied from the Node that trained
-    /// it. That Node offers its file again first: after its restart nothing offers it.
+    /// it: from the file here when it hashes as named, else copied from another Node
+    /// ([`Self::copy_codebook`]).
     fn install_codebook(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -139,9 +141,6 @@ impl Coordinator {
         let (definition, version) = (d.definition_id(), named.version);
         let (dir, file) = self.codebook_file(c.id, definition, version);
         let (path, name) = (dir.join(&file), offered_name(c.id, definition, version));
-        if named.node == self.node_id() {
-            self.cluster.offers.offer(&name, &path);
-        }
         let behind: Vec<(&Arc<ShardHost>, VectorIndex)> = (host.shards.iter())
             .filter_map(|s| Some((s, s.vector(d.field_id)?)))
             .filter(|(_, index)| index.held().floor < version)
@@ -152,16 +151,8 @@ impl Coordinator {
         let bytes = match read_whole(&*self.fs, &path) {
             Ok(bytes) if *blake3::hash(&bytes).as_bytes() == named.hash => bytes,
             _ => {
-                let node = catalog.nodes.get(&named.node);
-                let from = node.and_then(|n| n.addr.cluster.clone()).ok_or_else(|| {
-                    format!("Node {} is not in the cluster to copy from", named.node)
-                })?;
                 self.fs.create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let file = (&named.hash, named.bytes);
-                let fetched =
-                    file_copy::fetch(&self.fs, &*self.transport, &from, &name, file, &path);
-                let fetched = rt.block_on(fetched);
-                fetched.map_err(|e| format!("copying Codebook v{version} from {from}: {e}"))?;
+                self.copy_codebook(rt, catalog, c, named, (&name, &path))?;
                 read_whole(&*self.fs, &path).map_err(|e| e.to_string())?
             }
         };
@@ -171,6 +162,43 @@ impl Coordinator {
         }
         tracing::info!(collection = %c.name, collection_id = %c.id, definition, version, replicas = behind.len(), "installed the Codebook version the Catalog names");
         Ok(())
+    }
+
+    /// Copies the file of Codebook version `named` of `c`, offered as `name`, to `path`: from the
+    /// Node that trained it, else from each other Node placed on `c` in turn, as each Node that
+    /// holds it offers it ([`Self::offer_codebooks`]). A Node out of the cluster is skipped; the
+    /// hash and length checked (MV3), any Node is a safe source.
+    fn copy_codebook(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        catalog: &Catalog,
+        c: &Collection,
+        named: &CodebookVersion,
+        (name, path): (&str, &Path),
+    ) -> Look<()> {
+        let placed = c.shards.iter().flat_map(|s| &s.placement);
+        let mut tried = BTreeSet::from([self.node_id()]);
+        let mut failed = Vec::new();
+        for node in std::iter::once(&named.node).chain(placed) {
+            if !tried.insert(*node) {
+                continue;
+            }
+            let node = catalog.nodes.get(node);
+            let Some(from) = node.and_then(|n| n.addr.cluster.as_deref()) else {
+                continue;
+            };
+            let file = (&named.hash, named.bytes);
+            let fetched = file_copy::fetch(&self.fs, &*self.transport, from, name, file, path);
+            match rt.block_on(fetched) {
+                Ok(()) => return Ok(()),
+                Err(e) => failed.push(format!("from {from}: {e}")),
+            }
+        }
+        let version = named.version;
+        Err(match failed.is_empty() {
+            true => format!("no Node in the cluster to copy Codebook v{version} from"),
+            false => format!("copying Codebook v{version}: {}", failed.join("; ")),
+        })
     }
 
     /// shortcut: a Collection whose Shards are all on this Node, as every Collection of a Node
@@ -381,20 +409,28 @@ impl Coordinator {
         }
     }
 
-    /// Removes the Codebook files of each Collection that no active Collection placed here is,
-    /// a dropped one, and offers them no more.
-    fn remove_unplaced_codebooks(&self, catalog: &Catalog) {
+    /// Offers the file of each Codebook version the Catalog names that this Node holds, trained
+    /// or copied here, placed on its Collection or not any more: a Node that needs it copies it
+    /// from any Node that holds it, and the offers are in memory, so again at each look. Removes
+    /// the files of each Collection no longer active, a dropped one, and offers them no more; a
+    /// version the Catalog names keeps its file.
+    fn offer_codebooks(&self, catalog: &Catalog) {
         let dir = self.server.data_dir.join(CODEBOOKS);
         let Ok(names) = self.fs.list(&dir) else {
             return;
         };
         for name in names {
-            let placed = |c: &&Collection| {
-                c.id.to_string() == name
-                    && c.state == CollectionState::Active
-                    && c.shards.iter().any(|s| self.here(catalog, s))
-            };
-            if catalog.collections.iter().any(|c| placed(&c)) {
+            let active =
+                |c: &&Collection| c.id.to_string() == name && c.state == CollectionState::Active;
+            if let Some(c) = catalog.collections.iter().find(active) {
+                let held = self.fs.list(&dir.join(&name)).unwrap_or_default();
+                for (definition, named) in &c.codebooks {
+                    let (at, file) = self.codebook_file(c.id, *definition, named.version);
+                    if held.contains(&file) {
+                        let offered = offered_name(c.id, *definition, named.version);
+                        self.cluster.offers.offer(&offered, &at.join(file));
+                    }
+                }
                 continue;
             }
             let files = self.fs.list(&dir.join(&name)).unwrap_or_default();
@@ -405,7 +441,7 @@ impl Coordinator {
                 }
             }
             if let Err(error) = remove_tree(&*self.fs, &dir.join(&name)) {
-                tracing::warn!(collection_id = name, %error, "the Codebook files of a Collection no longer placed here are not removed yet");
+                tracing::warn!(collection_id = name, %error, "the Codebook files of a Collection no longer active are not removed yet");
             }
         }
     }
