@@ -212,6 +212,7 @@ fn create(name: &str, max_collections: u32) -> Change {
         field_ids: Some(Default::default()),
         active: Vec::new(),
         reported: Default::default(),
+        codebooks: Default::default(),
         version: 0,
     };
     Change::Create {
