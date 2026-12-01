@@ -184,9 +184,11 @@ changed it.
   file write did. A failed write stops the Raft group, so every later change fails until
   restart.
 - **Reconcile** (`Coordinator::reconcile`, idempotent, run for every Collection at start and
-  after every change): for an active Collection, open its field dictionary
-  (`FieldDictionaryStore`, `data_dir/collections/{id}/fields/`), resolve the declared names to
-  field ids, open each Shard through `ShardHost::open` and bring its Schema into line
+  after every change): for an active Collection, write the local copy of its field dictionary
+  (`FieldDictionaryStore`, `data_dir/collections/{id}/fields/`) from the Catalog's `field_ids`,
+  which the change declaring a field assigns (`local_dictionary`; a Collection of before first
+  records its local copy in the Catalog, `Change::FieldDictionary`), take the declared fields'
+  ids from the Catalog, open each Shard through `ShardHost::open` and bring its Schema into line
   (`host::align`). A hosted Collection after an alter is realigned (`realign`) and gets a new
   `CollectionHost` with the new codec over the same Shards. A `Dropping` Collection runs the
   drop task (`finish_drop`: close its Shards, `Engine::remove_shard_keyspaces`, delete
@@ -436,8 +438,10 @@ reads".
   definition leaves only its id, as a tombstone. Changes go through `Shard::change_schema`
   (`SchemaChange`), which the Server's `align` drives. The Schema is per Shard; a
   Collection-wide activation epoch is a noted `shortcut:`.
-- **Field dictionary** (`FieldDictionaryStore`): the Collection's append-only map from field
-  name to `u16` id (ADR-0002), as `fields-{version:06}.dict` files. Ids never renumber.
+- **Field dictionary** (`FieldDictionaryStore`): a Node's local copy of the Collection's
+  append-only map from field name to `u16` id (ADR-0002), as `fields-{version:06}.dict` files.
+  The Catalog assigns the ids; `extend` takes its names in id order and assigns none. Ids never
+  renumber.
 
 ### 3.9 Text and filter indexes, and the Searcher
 

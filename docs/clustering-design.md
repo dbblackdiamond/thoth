@@ -195,7 +195,11 @@ The three places where the API design says the shard ops seam is not clean can b
 
 ### 7.1 Field dictionary
 
-It moves into the Catalog: the Catalog change that declares a field assigns its id, deterministically, on every Node. The engine's `FieldDictionaryStore` remains as the local copy a Node's reconcile writes from the Catalog, so the engine does not change. Field ids still change only with the Catalog, so a document write never waits on it.
+It moves into the Catalog: the Catalog change that declares a field assigns its id, deterministically, on every Node. The engine's `FieldDictionaryStore` remains as the local copy a Node's reconcile writes from the Catalog, in the same files. Field ids still change only with the Catalog, so a document write never waits on it.
+
+Built in stage 1a (`thoth-ng-yyyx.8`). Each Collection in the Catalog holds `field_ids`, every name ever declared (dropped ones included) to its id. Applying a create or an alter gives each declared name without an id the next one, in name order: no clock, no randomness, so every Node reaches the same ids from the same entry. A change that would pass the 65,536 ids is refused. The local copy's only write is `FieldDictionaryStore::extend`, which takes the Catalog's names in id order and refuses a list that would renumber an id; reconcile calls it before it opens a Shard or builds a codec, so a cut between a Catalog change and the local write is finished by the next start's reconcile.
+
+A Collection created before then has no `field_ids` (a converted `catalog-*` file, or a Raft log or snapshot written by `thoth-ng-yyyx.7`); applying an alter to it assigns none. Its first reconcile records its local copy's names in the Catalog, one `Change::FieldDictionary`, and the declared names the copy lacks (a cut between that Server's catalog write and its reconcile) take the next ids, in name order, as its reconcile would have given them. The seeding is done there, not in the conversion, because reconcile is where the copy is opened anyway and it covers data directories converted before this change too. It is crash-safe because it is a Catalog commit: until it is durable the local copy is the only record and nothing writes it, so a cut before it seeds again from the same copy at the next start, and a cut after it leaves the Catalog as the record.
 
 ### 7.2 Schema changes and the activation epoch
 
