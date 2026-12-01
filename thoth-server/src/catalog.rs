@@ -174,6 +174,16 @@ pub enum Change {
         node: Uuid,
         definitions: BTreeSet<u64>,
     },
+    /// Starts a Move of Shard `shard` of the active Collection `id` from its Primary Replica to
+    /// Node `destination` (clustering design section 8): the destination joins the Shard's
+    /// Placement, catching up, and the Shard lists the Move, its id the version this change
+    /// makes. Refused for a destination out of the cluster, draining or holding a Replica of the
+    /// Shard, and for a Shard with no Primary Replica or moving already.
+    StartMove {
+        id: Uuid,
+        shard: u32,
+        destination: Uuid,
+    },
 }
 
 /// openraft logs a change by it.
@@ -191,6 +201,11 @@ impl Display for Change {
             Change::IndexesActive { id, node, .. } => {
                 write!(f, "definitions of {id} active on {node}")
             }
+            Change::StartMove {
+                id,
+                shard,
+                destination,
+            } => write!(f, "move {id} Shard {shard} to {destination}"),
         }
     }
 }
@@ -263,6 +278,39 @@ pub struct ShardRange {
     /// catching up.
     #[serde(default)]
     pub in_sync: BTreeSet<Uuid>,
+    /// The Move under way, if any.
+    #[serde(default)]
+    pub moving: Option<Move>,
+}
+
+/// A Move of a Shard from one Node to another, as the Catalog lists it (clustering design
+/// section 8). A restarted Node takes up the Move from its step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Move {
+    /// The Catalog version the change that started it made: no other change makes it, so no
+    /// other Move has it, and every Node applying the change assigns the same.
+    pub id: u64,
+    /// The Node whose Replica it replaces: the Primary Replica when it started.
+    pub source: Uuid,
+    /// The Node it brings a Replica up on, catching up until the hand-over.
+    pub destination: Uuid,
+    pub step: MoveStep,
+}
+
+impl Move {
+    /// The holder of the source's retention pin: the Move's id, so the pin lives as long as the
+    /// Catalog lists the Move.
+    pub fn holder(&self) -> String {
+        format!("move-{}", self.id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveStep {
+    /// From its start: the source's log for the Shard is frozen, refusing writes, and it holds
+    /// a retention pin on its Manifest for the destination to copy.
+    Bootstrap,
 }
 
 impl ShardRange {
@@ -273,6 +321,13 @@ impl ShardRange {
         self.primary_replica = Some(node);
         self.primary_term = 0;
         self.in_sync = BTreeSet::from([node]);
+    }
+
+    /// Whether `node` holds an open Replica of it: placed there, and not its Move's destination,
+    /// which holds none until it has copied the Shard.
+    pub fn hosted_on(&self, node: Uuid) -> bool {
+        let destination = self.moving.as_ref().map(|m| m.destination);
+        self.placement.contains(&node) && destination != Some(node)
     }
 }
 
@@ -495,6 +550,42 @@ impl Catalog {
                 }
                 *c = reported;
             }
+            Change::StartMove {
+                id,
+                shard,
+                destination,
+            } => {
+                let state = self.nodes.get(&destination).map(|n| n.state);
+                let c = self.find(id, CollectionState::Active)?;
+                let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
+                    .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+                let named = format!("Shard {shard} of Collection {id}");
+                let source = match (state, s.primary_replica, &s.moving) {
+                    (None, ..) => return Err(format!("no Node {destination} in the cluster")),
+                    (Some(NodeState::Draining), ..) => {
+                        return Err(format!("Node {destination} is draining"))
+                    }
+                    (_, _, Some(m)) => {
+                        return Err(format!(
+                            "{named} is moving already: Move {} to Node {}",
+                            m.id, m.destination
+                        ))
+                    }
+                    (_, None, _) => return Err(format!("{named} has no Primary Replica")),
+                    _ if s.placement.contains(&destination) => {
+                        return Err(format!("Node {destination} holds a Replica of {named}"))
+                    }
+                    (_, Some(source), _) => source,
+                };
+                s.placement.insert(destination);
+                s.moving = Some(Move {
+                    id: version,
+                    source,
+                    destination,
+                    step: MoveStep::Bootstrap,
+                });
+                c.version = version;
+            }
         }
         self.version = version;
         Ok(version)
@@ -623,6 +714,7 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
             primary_replica: None,
             primary_term: 0,
             in_sync: BTreeSet::new(),
+            moving: None,
         })
         .collect()
 }
@@ -1862,6 +1954,75 @@ mod tests {
         assert!(catalog.collection(1, "a").is_some());
         catalog.apply(dropped(b, ids[1])).unwrap();
         assert_eq!(catalog.collections, []);
+    }
+
+    #[test]
+    fn a_move_is_started_by_one_change_that_assigns_its_id_or_refuses_it_changing_nothing() {
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let nodes = ids.iter().map(|id| (*id, node.clone())).collect();
+        // A Collection of before has no Primary Replica until its Node is recorded.
+        let mut catalog = Catalog::default();
+        catalog.apply(creating(collection("before"))).unwrap();
+        catalog.nodes = nodes;
+        // One Shard on each Node; the third is then marked draining.
+        catalog.apply(creating(collection("a"))).unwrap();
+        let drain = |draining| Change::Drain {
+            node: ids[2],
+            draining,
+        };
+        catalog.apply(drain(true)).unwrap();
+        let (before, a) = (catalog.collections[0].id, catalog.collections[1].id);
+        let start = |id, shard, destination| Change::StartMove {
+            id,
+            shard,
+            destination,
+        };
+        let unchanged = catalog.clone();
+        for (change, why) in [
+            (start(a, 1, Uuid::from_u128(9)), "no Node"),
+            (start(a, 1, ids[2]), "draining"),
+            (start(a, 1, ids[0]), "holds a Replica"),
+            (start(a, 4, ids[1]), "no Shard 4"),
+            (start(Uuid::from_u128(9), 1, ids[1]), "no Collection"),
+            (start(before, 1, ids[1]), "no Primary Replica"),
+        ] {
+            let refused = catalog.apply(change).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(catalog, unchanged);
+        }
+        // Started: the destination is placed, catching up, and the Move's id is the version.
+        let version = catalog.apply(start(a, 1, ids[1])).unwrap();
+        let c = &catalog.collections[1];
+        let s = &c.shards[0];
+        assert_eq!(c.version, version, "its Nodes reconcile it");
+        assert_eq!(s.placement, BTreeSet::from([ids[0], ids[1]]));
+        assert_eq!((s.primary_replica, s.primary_term), (Some(ids[0]), 0));
+        assert_eq!(s.in_sync, BTreeSet::from([ids[0]]));
+        let listed = Move {
+            id: version,
+            source: ids[0],
+            destination: ids[1],
+            step: MoveStep::Bootstrap,
+        };
+        assert_eq!(s.moving.as_ref(), Some(&listed));
+        assert_eq!(listed.holder(), format!("move-{version}"));
+        assert!(s.hosted_on(ids[0]) && !s.hosted_on(ids[1]) && !s.hosted_on(ids[2]));
+        // One Move at a time, to whichever Node.
+        let moving = catalog.clone();
+        catalog.apply(drain(false)).unwrap();
+        for destination in [ids[1], ids[2]] {
+            let refused = catalog.apply(start(a, 1, destination)).unwrap_err();
+            assert!(refused.contains("moving already"), "{refused}");
+        }
+        assert_eq!(catalog.collections, moving.collections);
+        // Another Shard moves meanwhile.
+        assert!(catalog.apply(start(a, 2, ids[0])).is_ok());
     }
 
     #[test]

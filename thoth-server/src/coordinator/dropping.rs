@@ -6,7 +6,7 @@
 //! The task is driven by the catalog state and every step is idempotent, so a drop cut at any
 //! step is finished by the reconcile at the Node's next start.
 use super::{lock, ApiError, CollectionInfo, Coordinator};
-use crate::catalog::{CatalogError, Change, Collection, CollectionState};
+use crate::catalog::{Catalog, CatalogError, Change, Collection, CollectionState, ShardRange};
 use crate::host::ShardHost;
 use std::path::Path;
 use std::sync::Arc;
@@ -67,6 +67,12 @@ impl Coordinator {
         Ok(dropping)
     }
 
+    /// Whether `catalog` places Shard `s` on this Node, as a Move's destination too, which a drop
+    /// must report as well. A Node alone in its Catalog holds every Shard.
+    fn placed_here(&self, catalog: &Catalog, s: &ShardRange) -> bool {
+        catalog.nodes.len() < 2 || s.placement.contains(&self.node_id())
+    }
+
     /// Claims the drop task of each `dropping` Collection placed on this Node whose task has not
     /// started here since the start, for the caller to run at once ([`Coordinator::finish_drop`]):
     /// a claim never waits on a task that may not run. Run under `changes`, or at start, so no
@@ -75,7 +81,8 @@ impl Coordinator {
         let catalog = self.catalog.snapshot();
         let mut started = lock(&self.drops);
         let placed = |c: &&Collection| {
-            c.state == CollectionState::Dropping && c.shards.iter().any(|s| self.here(&catalog, s))
+            c.state == CollectionState::Dropping
+                && (c.shards.iter()).any(|s| self.placed_here(&catalog, s))
         };
         (catalog.collections.iter().filter(placed))
             .filter(|c| started.insert(c.id))
@@ -107,7 +114,7 @@ impl Coordinator {
         // Each Shard is closed, or was never opened by this process: a Shard of a `dropping`
         // Collection is not opened, so its drop mark is never met here.
         let catalog = self.catalog.snapshot();
-        for range in c.shards.iter().filter(|s| self.here(&catalog, s)) {
+        for range in c.shards.iter().filter(|s| self.placed_here(&catalog, s)) {
             let identity = ShardIdentity {
                 tenant_id: c.tenant_id,
                 collection_id: c.id.as_u128(),
@@ -120,8 +127,13 @@ impl Coordinator {
             crash.map_err(|e| e.to_string())?;
         }
         let collections = self.server.data_dir.join("collections");
-        let deleted = remove_tree(&*self.fs, &collections.join(c.id.to_string()))
-            .and_then(|()| self.fs.sync_dir(&collections));
+        // A Move's destination that copied nothing yet never made `collections/`.
+        let synced = || match collections.exists() {
+            true => self.fs.sync_dir(&collections),
+            false => Ok(()),
+        };
+        let deleted =
+            remove_tree(&*self.fs, &collections.join(c.id.to_string())).and_then(|()| synced());
         deleted.map_err(|e| format!("deleting its files: {e}"))?;
         // Sent again while no Leader commits it: no later change may come to retry it.
         let (node, mut wait) = (self.catalog.id(), Duration::from_millis(100));
