@@ -178,6 +178,19 @@ impl ShardRequest {
         })
     }
 
+    /// The Shards a search's round names, in its order, each one's outcome in the answer in
+    /// that order ([`ShardResponse::refusals`]); none for an op of one Shard.
+    pub fn named(&self) -> Vec<ShardIdentity> {
+        match self {
+            Self::Search { shards, .. } => shards.clone(),
+            Self::SearchRandom { shards, .. } => shards.iter().map(|s| s.0).collect(),
+            Self::Rerank { keys, .. } | Self::Rescore { keys, .. } | Self::Fetch { keys, .. } => {
+                keys.iter().map(|k| k.0).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The Shard of an op its Primary Replica serves, and the Primary term the op carries.
     pub fn primary_term(&mut self) -> Option<(ShardIdentity, &mut u64)> {
         match self {
@@ -215,6 +228,18 @@ impl ShardRequest {
 }
 
 impl ShardResponse {
+    /// Each Shard's refusal in the answer to a search's round, `None` for one that answered, in
+    /// the order the request named them ([`ShardRequest::named`]); none for an op of one Shard.
+    pub fn refusals(&self) -> Vec<Option<&ApiError>> {
+        match self {
+            Self::Search { lists } => lists.iter().map(|l| l.as_ref().err()).collect(),
+            Self::Rerank { hits } => hits.iter().map(|h| h.as_ref().err()).collect(),
+            Self::Rescore { hits } => hits.iter().map(|h| h.as_ref().err()).collect(),
+            Self::Fetch { revisions } => revisions.iter().map(|r| r.as_ref().err()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn appended(self) -> Result<Appended, ApiError> {
         match self {
             Self::Append { appended } => Ok(appended),
@@ -1088,6 +1113,36 @@ mod tests {
         assert_eq!(SampleRows::of(sample.clone().sample().unwrap()), sample);
         let torn = SampleRows { dims: 3, ..sample };
         assert!(torn.sample().is_err());
+    }
+
+    #[test]
+    fn a_search_round_names_its_shards_in_the_order_its_answer_gives_their_outcomes() {
+        let other = ShardIdentity {
+            shard_id: 4,
+            ..shard()
+        };
+        let random = ShardRequest::SearchRandom {
+            shards: vec![(shard(), 1), (other, 2)],
+            primary_terms: Vec::new(),
+            top_k: 1,
+        };
+        assert_eq!(random.named(), [shard(), other]);
+        let fetch = ShardRequest::Fetch {
+            keys: vec![(other, vec![key(1)])],
+            primary_terms: Vec::new(),
+        };
+        assert_eq!(fetch.named(), [other]);
+        let get = ShardRequest::Get {
+            shard: shard(),
+            primary_term: 0,
+            pk: Vec::new(),
+        };
+        assert_eq!(get.named(), []);
+        let failed = ApiError::ShardFailed("the log's sync failed".into());
+        let answer = ShardResponse::Search {
+            lists: vec![Ok(lists()), Err(failed.clone())],
+        };
+        assert_eq!(answer.refusals(), [None, Some(&failed)]);
     }
 
     /// The map `depth` maps down `value`, each the value of the one entry of the one above:

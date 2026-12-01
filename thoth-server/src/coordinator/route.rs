@@ -218,11 +218,18 @@ impl Coordinator {
     /// Answers a shard op another Node sent ([`ShardService::serve`]). A Shard the op finds
     /// failed stops this Node, as a request made here does.
     async fn serve_shard(&self, mut request: ShardRequest) -> Result<ShardResponse, ApiError> {
-        let shard = request.primary_term().map(|(identity, _)| identity);
+        let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());
         let answer = self.service.serve(request).await;
-        if let (Err(e @ ApiError::ShardFailed(_)), Some(identity)) = (&answer, shard) {
-            let catalog = self.catalog.snapshot();
-            if let Some((c, at)) = locate(&catalog, identity) {
+        // An op of one Shard fails whole; a search's round answers each Shard's outcome.
+        let failures: Vec<_> = match &answer {
+            Err(e) => shard.map(|s| (s, e)).into_iter().collect(),
+            Ok(a) => (named.into_iter().zip(a.refusals()))
+                .filter_map(|(s, e)| Some((s, e?)))
+                .collect(),
+        };
+        let catalog = self.catalog.snapshot();
+        for (identity, e) in failures {
+            if let (ApiError::ShardFailed(_), Some((c, at))) = (e, locate(&catalog, identity)) {
                 self.failed(c, at, e.clone());
             }
         }
