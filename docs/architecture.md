@@ -184,7 +184,12 @@ Node holding none of the Collection's Shards encodes with a codec of the Catalog
 Primary Replica it does not hold at that Primary term with `ApiError::Misrouted(version)`; the
 caller waits until its Catalog holds that version and sends once more (`Coordinator::rerouted`),
 a second refusal answering 503. A Delete job's ops go the same way (`Coordinator::on_primary`).
-Searches still need every Shard on this Node (`Coordinator::hosted`).
+A search groups the Collection's Shards by the Node holding an in-sync Replica of each
+(`Coordinator::search_route`, this Node first): this Node's are a function call through pinned
+views, and each other Node gets one `Search`, `SearchRandom` or `Fetch` message per round naming
+its Shards and their Primary terms, refused by a Node not holding an in-sync Replica at that term
+(clustering design section 6.2). A vector clause or a rescore still needs every Shard on this
+Node.
 
 ### 2.5 The catalog
 
