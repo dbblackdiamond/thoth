@@ -500,7 +500,7 @@ The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
 | `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
 | `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
-| `max_searches_in_flight` | `0` | Searches in flight; one more is refused at once with 429 `overloaded`. `0` is 4 x the Engine's searching cores. |
+| `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more is refused at once with 429 `overloaded`. `0` is 4 x the Engine's searching cores. |
 
 Constraints:
 

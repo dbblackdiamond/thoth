@@ -96,6 +96,7 @@ Not in v1, named so nobody assumes them:
 | 2026-11-23 | The admin port serves `GET /stats` (thoth-ng-cn2x): the uptime, the documents ingested since the Server started and their rate over the last 10 s, 5 min and 15 min, as one JSON object (section 6.9). A document ingested is a Put acknowledged by `POST .../documents` or `PUT .../documents/{pk}`: an update counts again, a retry whose Op id appends nothing does not, and a retry that appends a Shard part that had not committed counts that part. A rate is the documents in its window over the window, or over the uptime while the Server has been up less than the window. Server-wide only; the count resets at a restart. |
 | 2026-11-23 | A search's vector clause may set `nprobe`, the IVF lists each Shard probes, 1 to `vector.max_nprobe` (512 by default), used as given (thoth-ng-iji2). Without it the engine probes `vector.nprobe` (128) at `top_k` up to 10 and twice as many per decade of `top_k` above, so 256 at 100 and 512 at 1,000: at 10M documents nprobe 128 lost recall at large `top_k` (recall@1000 0.909 against 0.940 exact), and the wider probe costs least where `top_k` is large. Both are capped at `vector.max_nprobe` (512, the `top_k`-1,000 width, so no search probes every list: a top_k-10 search took 5 ms at 128 and 25 ms at 1,024 lists, 281 ms p99 under 12 at once) and at a Shard's list count. |
 | 2026-11-25 | `GET /stats` also reports the searches answered since the Server started (`searches_served`) and their rates over the same three windows (`searches_per_second`). A search counts when the Coordinator returns its results: a refused (429, 400) or failed search does not, and each page of a paged search is one. |
+| 2026-12-01 | In a cluster, each search round another Node sends takes a place in the receiving Node's search cap, refused at once with 429 when none is free, and the search is answered that 429 (thoth-ng-yyyx.53). |
 
 ## 3. What sits between the calls and the engine
 
@@ -201,7 +202,7 @@ Settings under `server:`:
 | `ingest_wait` | `1s` | How long a write may wait on the engine's backpressure before a 429. `0s` refuses it the moment it is held. |
 | `request_deadline` | `30s` | A call still running past it is answered 504. Greater than zero, and greater than `ingest_wait`. |
 | `max_pending_delete_jobs` | 8 | Delete jobs pending per Collection (section 6.6). |
-| `max_searches_in_flight` | 0 | Searches in flight. 0 means 4 times the Engine's searching cores. |
+| `max_searches_in_flight` | 0 | Searches in flight: those the Server coordinates and, in a cluster, the search rounds other Nodes send it (`docs/clustering-design.md` section 6.2). 0 means 4 times the Engine's searching cores. |
 
 A duration is written with its unit, as `30s` or `1m 30s`. Sizes are in bytes.
 
@@ -443,7 +444,7 @@ The token is opaque. It is 40 hex digits: a fingerprint of the request (8 bytes)
 
 `incomplete` is true if any Shard's result was (`Results.incomplete`): a Shard's vector clause may have missed hits. `freshness` is each Shard's `Freshness`. A client whose write was acknowledged as `(shard, seq)` knows it is searchable when that Shard's `indexed_seq` has reached `seq`.
 
-A search past the cap of searches in flight is refused at once with 429 `overloaded` (section 12).
+A search past the cap of searches in flight is refused at once with 429 `overloaded` (section 12). In a cluster, so is a search one of whose rounds a Node holding its Shards refuses at its own cap.
 
 Filter grammar, one JSON object per node of the `Filter` AST:
 
@@ -780,7 +781,7 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | An alter that declares a dropped field's name again; one that adds, changes or removes a vector definition | 409 | `field_dropped`, `vector_fixed` |
 | A body over its route's limit, more documents in a batch than `max_batch_documents`, a Shard's part of a batch over 64 MiB encoded, `BatchBytesTooLarge` | 413 | `too_large` |
 | A write held by the Ingest throttle or an ingest budget for the whole ingest wait; a Delete job submit held by an ingest budget for it | 429 + `Retry-After` | `backpressure` |
-| Request memory budget, search cap or pending-job cap not obtained | 429 + `Retry-After` | `overloaded` |
+| Request memory budget, search cap or pending-job cap not obtained; in a cluster, the search cap of a Node holding some of a search's Shards, which refuses its round | 429 + `Retry-After` | `overloaded` |
 | `SearchError::IndexNotReady` (a definition some Shard is still building) | 503 + `Retry-After` | `index_not_ready` |
 | A Shard that is not open, `AppendError::Failed`, `LogError::WriterStopped`, `SearchError::Closed`; in a cluster, a write's, a get's, a Delete job's or a search's Shard on a Node not reached, or refused by the Node the Catalog names after the Catalog caught up (`docs/clustering-design.md` sections 6.1 and 6.2); a write or a Delete job on a Shard whose Move is under way, which its source refuses (`AppendError::NotPrimaryReplica`) | 503 | `shard_unavailable` |
 | Admin port, a join refused: the Node holds a Collection or belongs to another cluster, the cluster keys differ, the Node was removed from the cluster, or another Node is listed at its cluster address (section 6.10) | 409 | `join_refused` |
@@ -811,7 +812,7 @@ A `shard_unavailable` answer for a failed Shard is the last thing a failing Serv
   - This is engine change 7. It covers a put, a delete by Primary key and each Shard's part of a batch. A Delete job's command has its own entry point, bounded on the two budgets but not the throttle (section 6.6).
   - The configuration refuses an ingest wait at or over the request deadline: a held write would then be answered 504 before it could be answered 429.
 - **Request deadline.** `server.request_deadline`, 30 s by default, bounds every call on the API port. A call still running then is answered 504 `deadline` and dropped. What it had started may still finish: a Batch with its writer commits, and a catalog change being written commits (section 10). A search dropped this way gives its place in the search cap back at once, while its blocking reads run to their end on their threads.
-- **Search.** A search waits for one of the Engine's searching cores (`cpu.max_searching_cores`). Without a cap in front, a burst parks one blocking thread per waiting search per Shard. The Server caps the searches in flight at `server.max_searches_in_flight`, by default 4 times the Engine's searching cores. A search past the cap is refused at once with 429 `overloaded` and `Retry-After: 1`; it does not queue. A request that is refused for its content is refused before it counts.
+- **Search.** A search waits for one of the Engine's searching cores (`cpu.max_searching_cores`). Without a cap in front, a burst parks one blocking thread per waiting search per Shard. The Server caps the searches in flight at `server.max_searches_in_flight`, by default 4 times the Engine's searching cores. A search past the cap is refused at once with 429 `overloaded` and `Retry-After: 1`; it does not queue. A request that is refused for its content is refused before it counts. In a cluster each search round another Node sends takes a place in the receiving Node's cap too, refused at once when none is free, and the search it belongs to is answered the same 429 (`docs/clustering-design.md` section 6.2).
 - **Request memory.** No engine pool counts a request being read and encoded. The Server has its own budget, `server.request_bytes`, 256 MiB by default, for the bodies of document writes: a put and a batch. A request takes its body's declared length before the body is read, or its route's limit when it declares none. A request the budget cannot hold is refused at once with 429 `overloaded` and `Retry-After: 1`. A batch is decoded one document at a time, so a request holds its body and its encoded Puts and no JSON tree. The budget sits beside `memory.engine_budget_bytes`, not inside it (INVARIANTS C2 is about the engine's pools).
   - The request holds its share until the call has answered, not until its Batches are handed to the engine: the engine does not say when that is. While its Batches commit, its bytes are therefore counted twice, here and in `memory.ingest_bytes`. That is a known shortcut. An operator sizing memory adds the two.
   - The budget must hold the largest request, so the configuration refuses a `request_bytes` under `max_document_bytes` or `max_batch_bytes`.
@@ -868,7 +869,7 @@ The Server adds its own through the same `metrics` facade, so they land in the s
 | `thoth_api_requests_total{route,status}` | counter | Requests served on the API port. `status` is the numeric code. |
 | `thoth_api_request_seconds{route}` | histogram | How long a request took to serve. |
 | `thoth_api_request_bytes` | gauge | The request memory budget in use, in bytes (section 12). |
-| `thoth_api_searches_in_flight` | gauge | Searches holding a place in the search cap. |
+| `thoth_api_searches_in_flight` | gauge | Places held in the search cap: the searches the Server coordinates and, in a cluster, the search rounds other Nodes send it. |
 | `thoth_api_documents_ingested_total` | counter | Documents acknowledged by the document routes, as `GET /stats` counts them (section 6.9). |
 | `thoth_catalog_version` | gauge | The version of the catalog the Server serves. |
 | `thoth_collections_dropping` | gauge | Collections in the state `dropping`. |
@@ -956,7 +957,7 @@ Clustering is not designed here. This section lists what v1 does, and avoids, so
 Not covered by a test, each for a stated reason:
 
 - A 429 from the Ingest throttle over HTTP. The Server tests reach 429 through the group-commit backlog; the throttle's own path is covered by the engine's tests and by a unit test of the mapping.
-- `index_not_ready` and the search cap's 429 over HTTP: both need a race or concurrency that a test cannot hold still.
+- `index_not_ready` over HTTP: it needs a race that a test cannot hold still. The search cap's 429 is reached over HTTP only in a cluster, where `tests/routing.rs` holds a search's round still on the in-memory network.
 - How a Delete job known to only some Shards reads is unit-tested, not driven end to end.
 - A stop while a drop waits for a call in flight, and the requests a graceful stop drops at the deadline: both need a call held still at the right moment.
 - The refusals the Server's own checks come first to: the engine's `NotIndexed` and Batch refusals, a record over 64 MiB, a Shard's part of a batch over the Batch limit (the request limits are 16 MiB), and an alter past 65,536 field names.
