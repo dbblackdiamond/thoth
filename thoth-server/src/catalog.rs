@@ -635,7 +635,7 @@ pub enum CatalogError {
     /// Taking a vote away is refused, and would be again.
     #[error("{0}")]
     SeatRefused(String),
-    /// Removing a Node is refused, and would be again until the Node is drained.
+    /// Removing a Node is refused; nothing changed.
     #[error("{0}")]
     RemoveRefused(String),
     /// The cluster did not answer a join in time, or a change: the Node named is not reached,

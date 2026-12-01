@@ -918,7 +918,11 @@ async fn unseat(
         }
         Some(s) => s.voter,
     };
-    if let Some(why) = remove.then(|| catalog.removable(named).err()).flatten() {
+    let removable = match remove {
+        true => catalog.removable(named),
+        false => Ok(()),
+    };
+    if let Err(why) = removable {
         return Seated::Refused(why);
     }
     let due = !remove || {
