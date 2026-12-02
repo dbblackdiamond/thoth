@@ -22,7 +22,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use thoth_engine::config::EngineConfig;
-use thoth_engine::log::{AppendError, Appended, Engine, Revision, ShardIdentity};
+use thoth_engine::log::{AppendError, Appended, Directory, Engine, Revision, ShardIdentity};
 use thoth_engine::manifest::{DeleteJobStatus, Manifest};
 use thoth_engine::schema::IndexState;
 use thoth_engine::search::{ClauseLists, Filter};
@@ -140,12 +140,36 @@ pub enum ShardRequest {
         shard: ShardIdentity,
         move_id: u64,
     },
+    /// The next part of the copy Move `move_id`'s source made at Manifest `manifest_id`
+    /// ([`ShardExported`]), answered by the source's Coordinator as `ExportShard` is.
+    ExportPart {
+        shard: ShardIdentity,
+        move_id: u64,
+        manifest_id: u64,
+        part: ExportPart,
+    },
+}
+
+/// A part of a Move's copy streamed from its source (`coordinator/bootstrap.rs`), up to about
+/// 4 MiB, or one entry or Batch past it; none past the end.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ExportPart {
+    /// A directory keyspace's entries through the export's snapshot past the key `after`
+    /// (none: from its first), each its key then its value, each after its length as 4 bytes
+    /// little-endian.
+    Entries {
+        directory: Directory,
+        after: Option<Vec<u8>>,
+    },
+    /// The Canonical log's frames from Seq `from`, a Batch's first, through `through`, whole
+    /// Batches one after the other.
+    Frames { from: u64, through: u64 },
 }
 
 /// A Move's copy of a Shard as its source offers it ([`ShardRequest::ExportShard`]): the
-/// pinned Manifest `M`, the committed Seq `L`, and every file to copy, `M`'s at the place `M`
-/// names them, then the `ops`, `pk` and `vis` keyspaces through one snapshot and the Canonical
-/// log's frames past `M`'s last Pack through `L`, under `import/` (`coordinator/bootstrap.rs`).
+/// pinned Manifest `M`, the committed Seq `L`, and every file `M` names, at the place `M` names
+/// it. The `ops`, `pk` and `vis` keyspaces through one snapshot and the Canonical log's frames
+/// past `M`'s last Pack through `L` are streamed ([`ShardRequest::ExportPart`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShardExported {
     pub manifest: Manifest,
@@ -206,6 +230,12 @@ pub enum ShardResponse {
     },
     HandOver {
         through: u64,
+    },
+    /// A CBOR byte string, as a `Vec<u8>` would go as an array of integers, and its BLAKE3
+    /// hash, which the destination checks.
+    ExportPart {
+        bytes: ciborium::Value,
+        hash: [u8; 32],
     },
 }
 
@@ -761,7 +791,7 @@ impl ShardService {
                 }
             }
             // Its files are offered on the Node's network, which the Coordinator holds.
-            Q::ExportShard { .. } | Q::HandOver { .. } => {
+            Q::ExportShard { .. } | Q::HandOver { .. } | Q::ExportPart { .. } => {
                 return Err(ApiError::Internal(
                     "a Move's op is the Coordinator's".into(),
                 ))
@@ -862,6 +892,31 @@ impl ShardClient {
             .await?
         {
             ShardResponse::HandOver { through } => Ok(through),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// `part` of the copy of Move `move_id` at Manifest `manifest_id`, its hash checked.
+    pub async fn export_part(
+        &self,
+        shard: ShardIdentity,
+        (move_id, manifest_id): (u64, u64),
+        part: ExportPart,
+    ) -> Result<Vec<u8>, ApiError> {
+        let request = ShardRequest::ExportPart {
+            shard,
+            move_id,
+            manifest_id,
+            part,
+        };
+        match self.call(&request).await? {
+            ShardResponse::ExportPart {
+                bytes: ciborium::Value::Bytes(bytes),
+                hash,
+            } if *blake3::hash(&bytes).as_bytes() == hash => Ok(bytes),
+            ShardResponse::ExportPart { .. } => Err(ApiError::Internal(
+                "a part of a Move's copy does not hash as its source sent it".into(),
+            )),
             _ => Err(unexpected()),
         }
     }

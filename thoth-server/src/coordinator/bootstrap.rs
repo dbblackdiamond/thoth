@@ -2,53 +2,63 @@
 //! from its source, then the Catalog records the copy and the destination opens its Replica.
 //!
 //! The destination asks the source for an export ([`ShardRequest::ExportShard`]). The source
-//! moves the Move's retention pin onto its committed Manifest `M` (`Shard::export`), writes the
-//! `ops`, `pk` and `vis` keyspaces through one snapshot and the Canonical log's frames past `M`'s
-//! last Pack through its committed Seq `L` as files of its own, and offers them with every file
-//! `M` names, each with its length and BLAKE3 hash ([`Offers`]). The destination imports them
-//! (`Engine::import_shard`): it marks the Shard's directory, copies each file there with its hash
-//! checked ([`file_copy::fetch`]), a file that does not match copied again, loads the keyspaces
-//! and writes the frames as its log. Then one Catalog change ([`Change::MoveBootstrapped`]) moves
-//! the Move on to its catch-up, and the destination's reconcile opens the Replica, a Secondary
-//! Replica no request is routed to. The source keeps answering throughout, and nothing waits on
-//! the destination. A step that fails is begun again; a cut leaves a marked directory, which the
+//! moves the Move's retention pin onto its committed Manifest `M` and snapshots the `ops`, `pk`
+//! and `vis` keyspaces (`Shard::export`), holds that copy for the destination, and offers every
+//! file `M` names, each with its length and BLAKE3 hash ([`Offers`]). The destination imports it
+//! (`Engine::import_shard`): it marks the Shard's directory, loads the keyspaces streamed through
+//! the snapshot ([`ShardRequest::ExportPart`]), copies each file there with its hash checked
+//! ([`file_copy::fetch`]), a file that does not match copied again, and writes the Canonical
+//! log's frames past `M`'s last Pack through its committed Seq `L`, streamed too, as its log.
+//! Nothing of the keyspaces or the frames is written on the source, nor anywhere but in place on
+//! the destination. Then one Catalog change ([`Change::MoveBootstrapped`]) moves the Move on to
+//! its catch-up, and the destination's reconcile opens the Replica, a Secondary Replica no
+//! request is routed to. The source keeps answering throughout, and nothing waits on the
+//! destination. A step that fails is begun again; a cut leaves a marked directory, which the
 //! next import clears, or a whole one, which the restart records and opens. The same thread then
 //! hands the Shard over (`hand_over.rs`).
 //!
 //! [`ShardRequest::ExportShard`]: crate::shard_service::ShardRequest::ExportShard
+//! [`ShardRequest::ExportPart`]: crate::shard_service::ShardRequest::ExportPart
 //! [`Offers`]: crate::file_copy::Offers
-use super::dropping::remove_tree;
 use super::hand_over::listed_to;
 use super::route::locate;
 use super::{lock, ApiError, Coordinator};
-use crate::catalog::{Catalog, Change, CollectionState, Move, MoveStep, ShardRange};
-use crate::file_copy::{self, CopyError, Offered};
-use crate::shard_service::{ShardClient, ShardExported};
-use std::path::{Component, Path};
+use crate::catalog::{Catalog, Change, CollectionState, Move, MoveStep};
+use crate::file_copy::{self, CopyError, Offered, ATTEMPTS, CALL_WAIT, RETRY_WAIT};
+use crate::host::ShardHost;
+use crate::shard_service::{ExportPart, ShardClient, ShardExported};
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
-use thoth_engine::fs::{Fs, FsError, FsFile};
-use thoth_engine::log::{importing, Directory, LogError, Shard, ShardIdentity};
+use std::time::{Duration, Instant};
+use thoth_engine::fs::{Fs, FsError};
+use thoth_engine::log::{importing, Directory, LogError, ShardExport, ShardIdentity};
 use thoth_engine::manifest::ReplicaRole;
 use thoth_format::LogRecord;
 use uuid::Uuid;
 
-/// Under the Shard's directory on the destination, the keyspaces and frames an export copies.
-const IMPORT: &str = "import";
 /// How long the destination waits for the source's export, which reads every file of the Shard.
 const EXPORT_WAIT: Duration = Duration::from_secs(600);
 /// Copies of one file that does not hash as expected before the attempt is begun again.
 const COPIES: u32 = 3;
-/// What a dump is written and read by.
-const BUFFER: usize = 1 << 20;
+/// The bytes of a part of a copy past which the source sends no more entries or Batches: a
+/// file copy's chunk. Small in tests, so that theirs stream in many parts.
+const PART_BYTES: usize = if cfg!(test) {
+    256
+} else {
+    file_copy::CHUNK_BYTES
+};
 
-/// The name of `directory`'s dump.
-fn dump_name(directory: Directory) -> &'static str {
-    match directory {
-        Directory::Operation => "ops",
-        Directory::Pk => "pk",
-        Directory::Visibility => "vis",
-    }
+/// A Move's copy on its source, by the Move's id ([`Coordinator::export_shard`]): its files
+/// offered under `move-{id}/`, and its keyspaces' snapshot until each is streamed to its end.
+pub(super) struct Export {
+    shard: ShardIdentity,
+    manifest_id: u64,
+    /// `None` once every keyspace has been streamed to its end: the snapshot keeps every version
+    /// it reads, the other Shards' included.
+    keyspaces: Option<ShardExport>,
+    /// The keyspaces streamed to their end, by [`Directory`] in [`Directory::ALL`]'s order.
+    ended: [bool; 3],
 }
 
 /// The names in `dir`; none if it does not exist.
@@ -60,104 +70,79 @@ fn names(fs: &dyn Fs, dir: &Path) -> Result<Vec<String>, FsError> {
 }
 
 impl Coordinator {
-    /// The source's copy of Shard `identity` for the destination of Move `move_id`, its files
-    /// offered under `move-{move_id}/` ([`ShardExported`]). Refused naming this Node's Catalog
-    /// version unless it lists the Move from here at its bootstrap, and 503 until this Node's
-    /// reconcile holds the Shard frozen and pinned for it. Each export moves the Move's pin onto
-    /// the Manifest of then and stages its keyspaces and frames anew, one at a time. Blocking.
+    /// Shard `identity` as the source of Move `move_id` holds it, and the holder of the Move's
+    /// pin. Refused naming this Node's Catalog version unless it lists the Move from here at its
+    /// bootstrap, and 503 until this Node's reconcile holds the Shard frozen and pinned for it.
+    fn source_of(
+        &self,
+        identity: ShardIdentity,
+        move_id: u64,
+    ) -> Result<(Arc<ShardHost>, String), ApiError> {
+        let catalog = self.catalog.snapshot();
+        let misrouted = || ApiError::Misrouted(catalog.version);
+        let (c, at) = locate(&catalog, identity).ok_or_else(misrouted)?;
+        let m = (c.shards[at].moving.as_ref()).filter(|m| {
+            m.id == move_id && m.source == self.node_id() && m.step == MoveStep::Bootstrap
+        });
+        let holder = m.ok_or_else(misrouted)?.holder();
+        let host = self.service.shard(identity)?;
+        let held = host.shard.replica().role == ReplicaRole::SecondaryReplica
+            && (host.shard.retention_pins().iter()).any(|p| p.holder == holder);
+        match held {
+            true => Ok((host, holder)),
+            false => Err(ApiError::ShardUnavailable),
+        }
+    }
+
+    /// The source's copy of Shard `identity` for the destination of Move `move_id`
+    /// ([`ShardExported`]), refused as [`Self::source_of`] refuses. Each export moves the Move's
+    /// pin onto the Manifest of then and snapshots the keyspaces, held for the destination to
+    /// stream ([`Self::export_part`]) in place of an earlier copy for the Move, and offers every
+    /// file of that Manifest under `move-{move_id}/`, each hashed from the file. Blocking.
     pub(super) fn export_shard(
         &self,
         identity: ShardIdentity,
         move_id: u64,
     ) -> Result<ShardExported, ApiError> {
-        let catalog = self.catalog.snapshot();
-        let misrouted = || ApiError::Misrouted(catalog.version);
-        let (c, at) = locate(&catalog, identity).ok_or_else(misrouted)?;
-        let s = &c.shards[at];
-        let m = (s.moving.as_ref()).filter(|m| {
-            m.id == move_id && m.source == self.node_id() && m.step == MoveStep::Bootstrap
-        });
-        let m = m.ok_or_else(misrouted)?;
-        let host = self.service.shard(identity)?;
-        let holder = m.holder();
-        let held = host.shard.replica().role == ReplicaRole::SecondaryReplica
-            && (host.shard.retention_pins().iter()).any(|p| p.holder == holder);
-        if !held {
-            return Err(ApiError::ShardUnavailable);
-        }
-        let _export = lock(&self.exports);
-        let root = self.shard_root(c.id, s.shard_id);
-        let staged = self.stage_export(&host.shard, &holder, &root, move_id);
-        staged.map_err(|e| {
-            let what = format!("Shard {} of {}", s.shard_id, c.id);
+        let (host, holder) = self.source_of(identity, move_id)?;
+        let failed = |e: String| {
+            let what = format!("Shard {} of {}", identity.shard_id, identity.collection_id);
             ApiError::Internal(format!("exporting {what} for Move {move_id}: {e}"))
-        })
-    }
-
-    /// Exports `shard`, whose directory is `root`, under `holder`'s pin, writes its keyspaces
-    /// and frames under `root/export-{move_id}`, and offers them and every file of its Manifest.
-    /// The dumps are not synced: what a Node offers lives as long as its process.
-    fn stage_export(
-        &self,
-        shard: &Shard,
-        holder: &str,
-        root: &Path,
-        move_id: u64,
-    ) -> Result<ShardExported, String> {
-        let (fs, offers) = (&*self.fs, &self.cluster.offers);
+        };
+        let (manifest, through) = {
+            // The pin and the copy held move together: two exports for one Move do not cross.
+            let mut exports = lock(&self.exports);
+            let export = host
+                .shard
+                .export(&holder)
+                .map_err(|e| failed(e.to_string()))?;
+            let (manifest, through) = (export.manifest().clone(), export.through());
+            let held = Export {
+                shard: identity,
+                manifest_id: manifest.manifest_id,
+                keyspaces: Some(export),
+                ended: [false; 3],
+            };
+            exports.insert(move_id, held);
+            (manifest, through)
+        };
+        let id = Uuid::from_u128(identity.collection_id);
+        let (root, offers) = (self.shard_root(id, identity.shard_id), &self.cluster.offers);
         let prefix = format!("move-{move_id}/");
         offers.withdraw_under(&prefix);
-        let staged = root.join(format!("export-{move_id}"));
-        remove_tree(fs, &staged).map_err(|e| e.to_string())?;
-        fs.create_dir_all(&staged).map_err(|e| e.to_string())?;
-        let export = shard.export(holder).map_err(|e| e.to_string())?;
-        let (manifest, through) = (export.manifest().clone(), export.through());
         let mut files = Vec::new();
-        let mut offer = |path: String, at: &Path, (len, hash)| {
+        for path in manifest.files() {
+            let at = root.join(&path);
+            let hashed = hash_file(&*self.fs, &at);
+            let (len, hash) = hashed.map_err(|e| failed(format!("reading `{path}`: {e}")))?;
             let name = format!("{prefix}{path}");
-            offers.offer(&name, at);
+            offers.offer(&name, &at);
             files.push(Offered {
                 name,
                 path,
                 len,
                 hash,
             });
-        };
-        for d in Directory::ALL {
-            let at = staged.join(dump_name(d));
-            let mut dump = Dump::create(fs, &at).map_err(|e| e.to_string())?;
-            for entry in export.scan(d) {
-                let (key, value) = entry.map_err(|e| e.to_string())?;
-                dump.push(key.as_ref()).map_err(|e| e.to_string())?;
-                dump.push(value.as_ref()).map_err(|e| e.to_string())?;
-            }
-            let dumped = dump.finish().map_err(|e| e.to_string())?;
-            offer(format!("{IMPORT}/{}", dump_name(d)), &at, dumped);
-        }
-        // Its snapshot keeps every version it reads.
-        drop(export);
-        let at = staged.join("frames");
-        let mut dump = Dump::create(fs, &at).map_err(|e| e.to_string())?;
-        let (mut from, mut frame) = (manifest.canonical_checkpoint() + 1, Vec::new());
-        while from <= through {
-            let shipped = shard.ship_log(from, BUFFER as u64);
-            let shipped = shipped.map_err(|e| e.to_string())?;
-            let Some(last) = shipped.last().map(|r| r.seq) else {
-                break;
-            };
-            for r in shipped.iter().filter(|r| r.seq <= through) {
-                frame.clear();
-                r.encode(&mut frame).map_err(|e| e.to_string())?;
-                dump.push(&frame).map_err(|e| e.to_string())?;
-            }
-            from = last + 1;
-        }
-        let dumped = dump.finish().map_err(|e| e.to_string())?;
-        offer(format!("{IMPORT}/frames"), &at, dumped);
-        for path in manifest.files() {
-            let at = root.join(&path);
-            let hashed = hash_file(fs, &at).map_err(|e| format!("reading `{path}`: {e}"))?;
-            offer(path, &at, hashed);
         }
         Ok(ShardExported {
             manifest,
@@ -166,25 +151,80 @@ impl Coordinator {
         })
     }
 
-    /// Withdraws and removes each export of Shard `s` of Collection `id` staged here, but the
-    /// one of a Move the Catalog lists from here at its bootstrap.
-    pub(super) fn unstage_exports(&self, id: Uuid, s: &ShardRange) -> Result<(), String> {
-        let keep = (s.moving.as_ref())
-            .filter(|m| m.source == self.node_id() && m.step == MoveStep::Bootstrap)
-            .map(|m| m.id.to_string());
-        let (root, offers) = (self.shard_root(id, s.shard_id), &self.cluster.offers);
-        let staged = names(&*self.fs, &root).map_err(|e| e.to_string())?;
-        for name in staged {
-            let Some(move_id) = name.strip_prefix("export-") else {
-                continue;
-            };
-            if keep.as_deref() != Some(move_id) {
-                offers.withdraw_under(&format!("move-{move_id}/"));
-                let removed = remove_tree(&*self.fs, &root.join(&name));
-                removed.map_err(|e| format!("removing the export {name}: {e}"))?;
+    /// `part` of the copy of Move `move_id` at Manifest `manifest_id` ([`ExportPart`]), refused
+    /// as [`Self::source_of`] refuses; entries also 503 once this Node holds no such copy. A
+    /// keyspace streamed to its end is answered empty from then on, and the snapshot let go
+    /// once all three are. Blocking.
+    pub(super) fn export_part(
+        &self,
+        identity: ShardIdentity,
+        (move_id, manifest_id): (u64, u64),
+        part: ExportPart,
+    ) -> Result<Vec<u8>, ApiError> {
+        let (host, _) = self.source_of(identity, move_id)?;
+        let failed =
+            |e: String| ApiError::Internal(format!("a part of Move {move_id}'s copy: {e}"));
+        let mut out = Vec::new();
+        match part {
+            ExportPart::Entries { directory, after } => {
+                let mut exports = lock(&self.exports);
+                let held = exports.get_mut(&move_id);
+                let held = held.filter(|e| e.shard == identity && e.manifest_id == manifest_id);
+                let held = held.ok_or(ApiError::ShardUnavailable)?;
+                let d = directory as usize;
+                if let Some(keyspaces) = held.keyspaces.as_ref().filter(|_| !held.ended[d]) {
+                    for entry in keyspaces.scan(directory, after.as_deref()) {
+                        let (key, value) = entry.map_err(|e| failed(e.to_string()))?;
+                        for bytes in [key.as_ref(), value.as_ref()] {
+                            // fjall holds a value under 4 GiB.
+                            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                            out.extend_from_slice(bytes);
+                        }
+                        if out.len() >= PART_BYTES {
+                            break;
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    held.ended[d] = true;
+                    if held.ended == [true; 3] {
+                        held.keyspaces = None;
+                    }
+                }
+            }
+            ExportPart::Frames { from, through } => {
+                let shipped = host.shard.ship_log(from, PART_BYTES as u64);
+                for r in shipped.map_err(|e| failed(e.to_string()))? {
+                    if r.seq > through {
+                        break;
+                    }
+                    r.encode(&mut out).map_err(|e| failed(e.to_string()))?;
+                }
             }
         }
-        Ok(())
+        Ok(out)
+    }
+
+    /// Withdraws and lets go of each copy held here but those of the Moves `catalog` lists from
+    /// here at their bootstrap: of a Move gone, done or dropped with its Collection.
+    pub(super) fn unstage_exports(&self, catalog: &Catalog) {
+        let here = self.node_id();
+        let active = catalog.collections.iter();
+        let active = active.filter(|c| c.state == CollectionState::Active);
+        let shards = active.flat_map(|c| &c.shards);
+        let listed: BTreeSet<u64> = (shards.filter_map(|s| s.moving.as_ref()))
+            .filter(|m| m.source == here && m.step == MoveStep::Bootstrap)
+            .map(|m| m.id)
+            .collect();
+        lock(&self.exports).retain(|move_id, _| {
+            let kept = listed.contains(move_id);
+            if !kept {
+                self.cluster
+                    .offers
+                    .withdraw_under(&format!("move-{move_id}/"));
+            }
+            kept
+        });
     }
 
     /// Claims each Move the Catalog lists to this Node that no task here runs, for the caller
@@ -229,7 +269,6 @@ impl Coordinator {
         if held.is_empty() || importing(fs, &root).map_err(|e| e.to_string())? {
             self.copy_shard(&catalog, c.identity(at), &root, m)?;
         }
-        remove_tree(fs, &root.join(IMPORT)).map_err(|e| e.to_string())?;
         let _change = lock(&self.changes);
         let change = Change::MoveBootstrapped {
             id,
@@ -255,6 +294,7 @@ impl Coordinator {
             .build()
             .map_err(|e| e.to_string())?;
         let client = ShardClient::new(Arc::clone(&transport), &source);
+        let started = Instant::now();
         let exported = rt.block_on(async {
             tokio::time::timeout(EXPORT_WAIT, client.export(identity, m.id)).await
         });
@@ -280,11 +320,25 @@ impl Coordinator {
         if let Some(f) = files.iter().find(|f| !under(&f.path)) {
             return Err(format!("the export names `{}`", f.path));
         }
+        let parts = Parts {
+            rt: &rt,
+            client,
+            shard: identity,
+            copy: (m.id, manifest.manifest_id),
+            source: PathBuf::from(&source),
+        };
+        let frames = (manifest.canonical_checkpoint() + 1, through);
         let fs = Arc::clone(&self.fs);
         let import = self
             .engine
             .import_shard(Arc::clone(&fs), root, manifest, through);
         let mut import = import.map_err(|e| e.to_string())?;
+        let exported = started.elapsed();
+        for d in Directory::ALL {
+            let loaded = import.load_directory(d, parts.entries(d));
+            loaded.map_err(|e| e.to_string())?;
+        }
+        let loaded = started.elapsed();
         let id = Uuid::from_u128(identity.collection_id);
         for f in &files {
             if !self.bootstrapping(id, identity.shard_id, m) || self.stopping().is_some() {
@@ -310,33 +364,139 @@ impl Coordinator {
                 }
             }
         }
-        let dumps = root.join(IMPORT);
-        for d in Directory::ALL {
-            let dump = Undump::open(&*fs, &dumps.join(dump_name(d)));
-            let mut dump = dump.map_err(|e| e.to_string())?;
-            let entries = std::iter::from_fn(move || match dump.next() {
-                Ok(None) => None,
-                Ok(Some(key)) => Some(match dump.next() {
-                    Ok(Some(value)) => Ok((key, value)),
-                    Ok(None) => Err(dump.bad("a key without its value".into())),
-                    Err(e) => Err(e),
-                }),
-                Err(e) => Some(Err(e)),
-            });
-            import
-                .load_directory(d, entries)
-                .map_err(|e| e.to_string())?;
-        }
-        let dump = Undump::open(&*fs, &dumps.join("frames"));
-        let mut dump = dump.map_err(|e| e.to_string())?;
-        let frames = std::iter::from_fn(move || {
-            let frame = dump.next().transpose()?;
-            Some(frame.and_then(|f| {
-                LogRecord::decode_owned(f).map_err(|e| dump.bad(format!("a frame: {e}")))
-            }))
-        });
-        import.finish(frames).map_err(|e| e.to_string())
+        let copied = started.elapsed();
+        let finished = import.finish(parts.frames(frames.0, frames.1));
+        finished.map_err(|e| e.to_string())?;
+        tracing::info!(
+            collection_id = %id,
+            shard = identity.shard_id,
+            move_id = m.id,
+            files = files.len(),
+            file_bytes = files.iter().map(|f| f.len).sum::<u64>(),
+            exported_s = exported.as_secs_f64(),
+            keyspaces_s = (loaded - exported).as_secs_f64(),
+            files_s = (copied - loaded).as_secs_f64(),
+            log_s = (started.elapsed() - copied).as_secs_f64(),
+            "a Move's copy of a Shard is made here"
+        );
+        Ok(())
     }
+}
+
+/// The parts of a Move's copy, the Move's id and its Manifest's, as the destination streams them
+/// from the source ([`ExportPart`]).
+struct Parts<'a> {
+    rt: &'a tokio::runtime::Runtime,
+    client: ShardClient,
+    shard: ShardIdentity,
+    copy: (u64, u64),
+    /// The source's cluster address, which a failure names.
+    source: PathBuf,
+}
+
+impl Parts<'_> {
+    fn failed(&self, reason: String) -> LogError {
+        let path = self.source.clone();
+        LogError::Inconsistent { path, reason }
+    }
+
+    /// `part`, asked again while unanswered, refused, or not hashing as sent, as a file's chunk
+    /// is ([`file_copy::fetch`]).
+    fn get(&self, part: &ExportPart) -> Result<Vec<u8>, LogError> {
+        let (mut attempt, mut wait) = (1, RETRY_WAIT);
+        loop {
+            let call = self.client.export_part(self.shard, self.copy, part.clone());
+            let call = async { tokio::time::timeout(CALL_WAIT, call).await };
+            let failed = match self.rt.block_on(call) {
+                Ok(Ok(bytes)) => return Ok(bytes),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => format!("no answer within {CALL_WAIT:?}"),
+            };
+            if attempt == ATTEMPTS {
+                return Err(self.failed(format!("{part:?} of the copy: {failed}")));
+            }
+            std::thread::sleep(wait);
+            (attempt, wait) = (attempt + 1, (wait * 2).min(Duration::from_secs(1)));
+        }
+    }
+
+    /// `directory`'s entries through the source's snapshot, in key order.
+    fn entries(
+        &self,
+        directory: Directory,
+    ) -> impl Iterator<Item = Result<(Vec<u8>, Vec<u8>), LogError>> + '_ {
+        let (mut after, mut ready, mut end) = (None, VecDeque::new(), false);
+        std::iter::from_fn(move || {
+            if ready.is_empty() && !end {
+                let part = ExportPart::Entries {
+                    directory,
+                    after: after.take(),
+                };
+                let got = self.get(&part).and_then(|bytes| {
+                    entries_of(&bytes).ok_or_else(|| self.failed("an entry cut short".into()))
+                });
+                ready = match got {
+                    Ok(entries) => entries,
+                    Err(e) => return Some(Err(e)),
+                };
+                end = ready.is_empty();
+                after = ready.back().map(|(key, _): &(Vec<u8>, _)| key.clone());
+            }
+            ready.pop_front().map(Ok)
+        })
+    }
+
+    /// The Canonical log's frames from Seq `from` through `through`.
+    fn frames(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> impl Iterator<Item = Result<LogRecord, LogError>> + '_ {
+        let (mut next, mut ready) = (from, VecDeque::new());
+        std::iter::from_fn(move || {
+            if ready.is_empty() && next <= through {
+                let got = self.get(&ExportPart::Frames {
+                    from: next,
+                    through,
+                });
+                ready = match got.and_then(|bytes| self.records(&bytes)) {
+                    Ok(records) if !records.is_empty() => records,
+                    Ok(_) => return Some(Err(self.failed(format!("no frame at Seq {next}")))),
+                    Err(e) => return Some(Err(e)),
+                };
+                next = ready.back().map_or(next, |r: &LogRecord| r.seq + 1);
+            }
+            ready.pop_front().map(Ok)
+        })
+    }
+
+    /// The frames one after the other in `bytes`.
+    fn records(&self, mut bytes: &[u8]) -> Result<VecDeque<LogRecord>, LogError> {
+        let mut records = VecDeque::new();
+        while !bytes.is_empty() {
+            let decoded = LogRecord::decode(bytes);
+            let (r, len) = decoded.map_err(|e| self.failed(format!("a frame: {e}")))?;
+            records.push_back(r);
+            bytes = &bytes[len..];
+        }
+        Ok(records)
+    }
+}
+
+/// The entries in `bytes`, each its key then its value, each after its length as 4 bytes
+/// little-endian; `None` if one is cut short.
+fn entries_of(mut bytes: &[u8]) -> Option<VecDeque<(Vec<u8>, Vec<u8>)>> {
+    let next = |bytes: &mut &[u8]| {
+        let (len, rest) = bytes.split_first_chunk::<4>()?;
+        let (string, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        *bytes = rest;
+        Some(string.to_vec())
+    };
+    let mut entries = VecDeque::new();
+    while !bytes.is_empty() {
+        entries.push_back((next(&mut bytes)?, next(&mut bytes)?));
+    }
+    Some(entries)
 }
 
 /// The cluster address of Move `m`'s source in `catalog`.
@@ -375,7 +535,7 @@ pub(super) fn move_here(this: Weak<Coordinator>, id: Uuid, shard: u32, m: Move) 
 /// The BLAKE3 hash of the file at `path`, and its length.
 fn hash_file(fs: &dyn Fs, path: &Path) -> Result<(u64, [u8; 32]), FsError> {
     let file = fs.open(path)?;
-    let (len, mut hasher, mut buf) = (file.len(), blake3::Hasher::new(), vec![0; 4 * BUFFER]);
+    let (len, mut hasher, mut buf) = (file.len(), blake3::Hasher::new(), vec![0; 4 << 20]);
     let mut at = 0;
     while at < len {
         let n = (len - at).min(buf.len() as u64) as usize;
@@ -384,103 +544,4 @@ fn hash_file(fs: &dyn Fs, path: &Path) -> Result<(u64, [u8; 32]), FsError> {
         at += n as u64;
     }
     Ok((len, *hasher.finalize().as_bytes()))
-}
-
-/// A file of byte strings, each after its length as 4 bytes little-endian, hashed as written.
-struct Dump {
-    file: Box<dyn FsFile>,
-    buf: Vec<u8>,
-    hasher: blake3::Hasher,
-    len: u64,
-}
-
-impl Dump {
-    fn create(fs: &dyn Fs, path: &Path) -> Result<Self, FsError> {
-        Ok(Self {
-            file: fs.create(path)?,
-            buf: Vec::with_capacity(2 * BUFFER),
-            hasher: blake3::Hasher::new(),
-            len: 0,
-        })
-    }
-
-    fn push(&mut self, bytes: &[u8]) -> Result<(), FsError> {
-        let len = u32::try_from(bytes.len());
-        let len = len.map_err(|_| FsError::Io(std::io::Error::other("4 GiB or more")))?;
-        self.buf.extend_from_slice(&len.to_le_bytes());
-        self.buf.extend_from_slice(bytes);
-        if self.buf.len() >= BUFFER {
-            self.flush()?;
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), FsError> {
-        self.file.append(&self.buf)?;
-        self.hasher.update(&self.buf);
-        self.len += self.buf.len() as u64;
-        self.buf.clear();
-        Ok(())
-    }
-
-    /// Its length and hash, all written.
-    fn finish(mut self) -> Result<(u64, [u8; 32]), FsError> {
-        self.flush()?;
-        Ok((self.len, *self.hasher.finalize().as_bytes()))
-    }
-}
-
-/// A [`Dump`] read back, one byte string at a time.
-struct Undump {
-    path: std::path::PathBuf,
-    file: Box<dyn FsFile>,
-    /// The file's bytes read so far, from `at` - `buf.len()`, the next at `pos`.
-    at: u64,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl Undump {
-    fn open(fs: &dyn Fs, path: &Path) -> Result<Self, FsError> {
-        Ok(Self {
-            path: path.to_owned(),
-            file: fs.open(path)?,
-            at: 0,
-            buf: Vec::new(),
-            pos: 0,
-        })
-    }
-
-    fn bad(&self, reason: String) -> LogError {
-        let path = self.path.clone();
-        LogError::Inconsistent { path, reason }
-    }
-
-    /// The next byte string; `None` at the end.
-    fn next(&mut self) -> Result<Option<Vec<u8>>, LogError> {
-        if self.pos == self.buf.len() && self.at == self.file.len() {
-            return Ok(None);
-        }
-        let len = <[u8; 4]>::try_from(self.take(4)?).expect("4 bytes");
-        let len = u32::from_le_bytes(len) as usize;
-        Ok(Some(self.take(len)?.to_vec()))
-    }
-
-    fn take(&mut self, n: usize) -> Result<&[u8], LogError> {
-        while self.buf.len() - self.pos < n {
-            if self.at == self.file.len() {
-                return Err(self.bad("it ends inside a byte string".into()));
-            }
-            self.buf.drain(..self.pos);
-            self.pos = 0;
-            let more = (self.file.len() - self.at).min(BUFFER.max(n) as u64) as usize;
-            let start = self.buf.len();
-            self.buf.resize(start + more, 0);
-            let read = self.file.read_at(self.at, &mut self.buf[start..]);
-            read.map_err(|e| self.bad(e.to_string()))?;
-            self.at += more as u64;
-        }
-        self.pos += n;
-        Ok(&self.buf[self.pos - n..self.pos])
-    }
 }

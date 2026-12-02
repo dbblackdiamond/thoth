@@ -21,11 +21,11 @@ use thoth_engine::fs::{Fs, FsError};
 /// The most bytes of a file one answer carries.
 pub const CHUNK_BYTES: usize = 4 << 20;
 /// Calls for one chunk that may go unanswered in a row before the copy gives up.
-const ATTEMPTS: u32 = 8;
+pub(crate) const ATTEMPTS: u32 = 8;
 /// How long a call waits for its answer.
-const CALL_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const CALL_WAIT: Duration = Duration::from_secs(30);
 /// The wait before a call is sent again, doubled each time up to a second.
-const RETRY_WAIT: Duration = Duration::from_millis(20);
+pub(crate) const RETRY_WAIT: Duration = Duration::from_millis(20);
 /// The chunks a Node reads at once for the others, each up to [`CHUNK_BYTES`]; more wait.
 pub const CHUNK_READS: usize = 4;
 

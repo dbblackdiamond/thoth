@@ -304,8 +304,10 @@ pub struct Coordinator {
     /// The Moves to this Node whose thread runs here, by id, with their Collection's id
     /// ([`Coordinator::bootstraps`]).
     bootstraps: Mutex<BTreeMap<u64, Uuid>>,
-    /// Held across a Move's export on its source: one at a time.
-    exports: Mutex<()>,
+    /// The copy of each Move from this Node whose destination streams its keyspaces, by the
+    /// Move's id: the latest export for it, until its `vis` is streamed or the Move leaves its
+    /// bootstrap ([`Coordinator::export_part`]). Held across an export's pin and snapshot.
+    exports: Mutex<BTreeMap<u64, bootstrap::Export>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -656,11 +658,13 @@ impl Coordinator {
     /// changed since the version this Node last reconciled to, then reports that Catalog's
     /// version; then reports the definitions its Replicas hold Active ([`Coordinator::report`]),
     /// and reconciles again what that changed. A `dropping` Collection is left to its drop task
-    /// ([`Coordinator::drops`]). Idempotent; run under `changes` after each change this Node
-    /// makes and each one it applies. Whether a definition here is still building.
+    /// ([`Coordinator::drops`]). A Move's copy held here for no Move listed is let go
+    /// ([`Coordinator::unstage_exports`]). Idempotent; run under `changes` after each change this
+    /// Node makes and each one it applies. Whether a definition here is still building.
     fn reconcile_placed(&self) -> bool {
         loop {
             let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
+            self.unstage_exports(&catalog);
             if !lock(&self.not_open).is_empty() {
                 return false;
             }
