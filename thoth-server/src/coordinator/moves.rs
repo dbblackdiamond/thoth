@@ -1371,9 +1371,161 @@ mod tests {
         (pks.iter().map(get).collect(), source.shard.committed_seq())
     }
 
+    /// A write a [`Writer`] had acknowledged: its Op id, its Primary key, its body and its
+    /// answer, and where the Move stood then in its Node's Catalog ([`phase`]).
+    #[derive(Clone, Debug)]
+    struct Live {
+        op_id: String,
+        pk: String,
+        body: Value,
+        answer: Value,
+        phase: &'static str,
+    }
+
+    /// Where the Move of Shard `at` of `c` stands in `node`'s Catalog: `before` it, at its step,
+    /// or `after` it, when another Node than at `c`'s time is the Primary Replica.
+    fn phase(node: &Coordinator, c: &Collection, at: usize) -> &'static str {
+        let catalog = node.catalog();
+        let s = &catalog.collections[0].shards[at];
+        match s.moving.as_ref().map(|m| m.step) {
+            Some(MoveStep::Bootstrap) => "bootstrap",
+            Some(MoveStep::CatchUp) => "catch_up",
+            Some(MoveStep::HandedOver) => "handed_over",
+            None if s.primary_replica == c.shards[at].primary_replica => "before",
+            None => "after",
+        }
+    }
+
+    /// A refusal a [`Writer`] was answered: its status and body, and whether its Node held no
+    /// Replica of the Shard as the Primary Replica under the Primary term of `c`'s time then, as
+    /// a Move's source that handed over.
+    type Refusal = (StatusCode, Value, bool);
+
+    /// A client writing new documents to Shard `at` of `c` through one Node's API while it runs,
+    /// one after the other, each under an Op id of its own and sent again with it after a
+    /// refusal.
+    struct Writer {
+        running: Arc<AtomicBool>,
+        acked: Arc<Mutex<Vec<Live>>>,
+        refused: Arc<Mutex<Vec<Refusal>>>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl Writer {
+        fn start(node: &Arc<Coordinator>, (c, at): (&Collection, usize), name: &str) -> Self {
+            let running = Arc::new(AtomicBool::new(true));
+            let acked: Arc<Mutex<Vec<Live>>> = Arc::default();
+            let refused: Arc<Mutex<Vec<Refusal>>> = Arc::default();
+            let thread = {
+                let (node, c, name) = (Arc::clone(node), c.clone(), name.to_owned());
+                let (running, acked) = (Arc::clone(&running), Arc::clone(&acked));
+                let refused = Arc::clone(&refused);
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let api = routers(&node).0;
+                    let was = ReplicaState {
+                        role: ReplicaRole::PrimaryReplica,
+                        primary_term: c.shards[at].primary_term,
+                    };
+                    let pks = (0..).map(|i| format!("{name}-{i}"));
+                    let mut pks = pks.filter(|pk| c.shard_of(pk.as_bytes()) == at);
+                    for i in 0.. {
+                        let (pk, op_id) = (pks.next().unwrap(), format!("{name}-op-{i}"));
+                        let path = format!("/v1/tenants/default/collections/notes/documents/{pk}");
+                        let body = json!({ "fields": { "title": format!("live note {pk}") } });
+                        // Given up once stopped, held or not.
+                        while running.load(Ordering::SeqCst) {
+                            let put = ("PUT", path.as_str());
+                            let put =
+                                call_as(&api, Some(DOCUMENT), Some(&op_id), put, body.clone());
+                            let (status, _, answer) = rt.block_on(put);
+                            if status == StatusCode::OK {
+                                let phase = phase(&node, &c, at);
+                                let live = Live {
+                                    op_id,
+                                    pk,
+                                    body,
+                                    answer,
+                                    phase,
+                                };
+                                acked.lock().unwrap().push(live);
+                                break;
+                            }
+                            let held = node.service.shard(c.identity(at));
+                            let handed_over = held.map_or(true, |s| s.shard.replica() != was);
+                            refused.lock().unwrap().push((status, answer, handed_over));
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        if !running.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                })
+            };
+            Self {
+                running,
+                acked,
+                refused,
+                thread,
+            }
+        }
+
+        /// The writes acknowledged so far at `phase`.
+        fn count(&self, phase: &str) -> usize {
+            let acked = self.acked.lock().unwrap();
+            acked.iter().filter(|w| w.phase == phase).count()
+        }
+
+        /// Waits until it has acknowledged writes at `phase`.
+        fn wrote_at(&self, phase: &str) {
+            eventually(&format!("writes at {phase}"), || self.count(phase) >= 3);
+        }
+
+        /// Stops it: the writes it had acknowledged, and the refusals it was answered.
+        fn stop(self) -> (Vec<Live>, Vec<Refusal>) {
+            self.running.store(false, Ordering::SeqCst);
+            self.thread.join().unwrap();
+            let acked = self.acked.lock().unwrap().clone();
+            let refused = self.refused.lock().unwrap().clone();
+            (acked, refused)
+        }
+    }
+
+    /// Checks that `node` answers each of `written`: a get with its document as written, and
+    /// its Op id, sent again, as at first.
+    fn holds_written(
+        rt: &tokio::runtime::Runtime,
+        node: &Arc<Coordinator>,
+        written: &[Live],
+        what: &str,
+    ) {
+        let api = routers(node).0;
+        for w in written {
+            let path = format!("/v1/tenants/default/collections/notes/documents/{}", w.pk);
+            let got = call(&api, Some(DOCUMENT), ("GET", &path), Value::Null);
+            let (status, got) = rt.block_on(got);
+            assert_eq!(status, StatusCode::OK, "{what}: {} {got}", w.pk);
+            assert_eq!(got["fields"], w.body["fields"], "{what}: {}", w.pk);
+            let put = ("PUT", path.as_str());
+            let again = call_as(&api, Some(DOCUMENT), Some(&w.op_id), put, w.body.clone());
+            let again = rt.block_on(again);
+            assert_eq!(
+                again,
+                (StatusCode::OK, None, w.answer.clone()),
+                "{what}: {w:?}"
+            );
+        }
+    }
+
     /// Checks that the Shard `identity`'s Replica `shard`, the Primary Replica under
     /// `primary_term`, holds every Revision of `before` and every Op id of `acked` with its Ack,
-    /// and as its only Primary term marker past `through` that of `primary_term`.
+    /// and as its only Primary term marker past `through` that of `primary_term`: past the
+    /// source's log of before the Move lie the Batches it committed during the Move, shipped,
+    /// then the marker.
     fn holds_the_shard(
         rt: &tokio::runtime::Runtime,
         shard: &ShardHost,
@@ -1451,11 +1603,13 @@ mod tests {
     }
 
     /// A Move of Shard 0 from A, its source and the Leader, to B, the Node `cut` (0 for A, 1 for
-    /// B) cut at the `nth` `point` from the Move's start; then that Node restarts on what the cut
-    /// left. Whatever the step, the Move ends handed over ([`ended_on_b`]): its start made again
-    /// when the cut left it uncommitted, as a client does, and every other step resumed from the
-    /// Catalog's record of it.
-    fn move_cut_then_restart(cut: usize, point: &str, nth: u64) {
+    /// B) cut at the `nth` `point` from the Move's start, or, `shipping`, from when B holds a
+    /// part of the log shipped past its copy; then that Node restarts on what the cut left. A
+    /// client writes to the Shard through the other Node all along. Whatever the step, the Move
+    /// ends handed over ([`ended_on_b`]), holding every write acknowledged ([`holds_written`]):
+    /// its start made again when the cut left it uncommitted, as a client does, and every other
+    /// step resumed from the Catalog's record of it.
+    fn move_cut_then_restart(cut: usize, (point, nth): (&str, u64), shipping: bool) {
         let what = format!("{} cut at {point} #{nth}", ["A", "B"][cut]);
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1477,9 +1631,28 @@ mod tests {
         } = moving(&dirs, &network, [fs(0), fs(1)], &tap, NEVER);
         let shard_id = c.shards[0].shard_id;
         let (before, through) = held_by_a(&a, &c, &pks);
-        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + nth);
-        // Not answered when the cut leaves the start uncommitted.
-        let _ = rt.block_on(a.start_move(c.id, shard_id, b.node_id()));
+        let writer = Writer::start([&a, &b][1 - cut], (&c, 0), "live");
+        let arm = || fault.arm_crash_point_at(point, fault.crash_point_hits(point) + nth);
+        match shipping {
+            true => {
+                // B's hand-over is held meanwhile, so that it ships the log from its copy on.
+                tap.hand_over_held.store(true, Ordering::SeqCst);
+                rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+                    .unwrap();
+                eventually("B ships the log past its copy", || {
+                    let copied = tap.exported.lock().unwrap().as_ref().map(|e| e.through);
+                    let replica = b.service.shard(c.identity(0)).ok();
+                    let held = replica.map(|r| r.shard.committed_seq());
+                    copied.zip(held).is_some_and(|(copied, held)| held > copied)
+                });
+                arm();
+            }
+            false => {
+                arm();
+                // Not answered when the cut leaves the start uncommitted.
+                let _ = rt.block_on(a.start_move(c.id, shard_id, b.node_id()));
+            }
+        }
         eventually(&what, || fault.crashed());
         match cut {
             0 => {
@@ -1497,8 +1670,12 @@ mod tests {
             rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
                 .unwrap();
         }
+        tap.hand_over_held.store(false, Ordering::SeqCst);
         let checked = (&c, &pks[..], &acked[..]);
         ended_on_b(&rt, [&a, &b], checked, (&before, through), &what);
+        let (written, _) = writer.stop();
+        assert!(!written.is_empty(), "{what}");
+        holds_written(&rt, &b, &written, &what);
         stop(b);
         stop(a);
     }
@@ -1518,7 +1695,7 @@ mod tests {
             ("catalog.synced", 3),
             ("retire.keyspaces_removed", 1),
         ] {
-            move_cut_then_restart(0, point, nth);
+            move_cut_then_restart(0, (point, nth), false);
         }
     }
 
@@ -1539,8 +1716,165 @@ mod tests {
             ("move.committed", 2),
             ("move.committed", 3),
         ] {
-            move_cut_then_restart(1, point, nth);
+            move_cut_then_restart(1, (point, nth), false);
         }
+    }
+
+    #[test]
+    fn a_move_cut_while_its_source_ships_its_log_finishes_once_the_cut_node_restarts() {
+        // A once it moved its pin onto what B holds; B as it appends a part of the log, synced
+        // and not recorded.
+        move_cut_then_restart(0, ("move.pin_followed", 1), true);
+        move_cut_then_restart(1, ("commit.synced", 1), true);
+    }
+
+    #[test]
+    fn a_move_takes_its_shard_s_writes_throughout_but_for_its_hand_over_and_holds_every_one_acknowledged(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        // The copy waits until the Shard takes writes at the Move's bootstrap, the hand-over
+        // until it takes some at its catch-up.
+        tap.held.store(true, Ordering::SeqCst);
+        tap.hand_over_held.store(true, Ordering::SeqCst);
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs, &network, fs, &tap, NEVER);
+        let (identity, shard_id) = (c.identity(0), c.shards[0].shard_id);
+        let (before, through) = held_by_a(&a, &c, &pks);
+        // A client writes through A, which holds a write 1 s while no Replica serves its
+        // Shard, and another through B, which holds it 10 s.
+        let writers = [&a, &b].map(|node| {
+            let name = format!("via-{}", node.node_id());
+            Writer::start(node, (&c, 0), &name)
+        });
+        let wrote_at = |phase| writers.iter().for_each(|w| w.wrote_at(phase));
+        wrote_at("before");
+        rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+            .unwrap();
+        wrote_at("bootstrap");
+        tap.held.store(false, Ordering::SeqCst);
+        wrote_at("catch_up");
+
+        // While B catches up, A's pin follows the Seq B holds durably, past the copy's Manifest
+        // and never past what B holds.
+        let source = a.service.shard(identity).unwrap();
+        let exported = tap.exported.lock().unwrap().clone().unwrap();
+        let copied = exported.manifest.canonical_checkpoint();
+        eventually("A's pin follows what B holds", || {
+            let pin = source.shard.retention_pins()[0].seq;
+            let held = b.service.shard(identity).map(|r| r.shard.committed_seq());
+            let held = held.unwrap_or(0);
+            assert!(pin <= held.max(copied), "{pin} {held}");
+            pin > copied
+        });
+        drop(source);
+
+        // Handed over, the Shard holds every write acknowledged before, during and after the
+        // Move.
+        tap.hand_over_held.store(false, Ordering::SeqCst);
+        let checked = (&c, &pks[..], &acked[..]);
+        let what = "a Move under writes";
+        ended_on_b(&rt, [&a, &b], checked, (&before, through), what);
+        wrote_at("after");
+        let [(via_a, refused_a), (via_b, refused_b)] = writers.map(Writer::stop);
+        let backpressure = |r: &&Refusal| r.0 == StatusCode::TOO_MANY_REQUESTS;
+        // Through B, which holds a write longer than the hand-over takes, no write was refused;
+        // through A, one was only once A had handed the Shard over, as it waited for the tail to
+        // be shipped and one Catalog change. Backpressure aside.
+        let refused: Vec<_> = refused_b.iter().filter(|r| !backpressure(r)).collect();
+        assert!(refused.is_empty(), "{refused:?}");
+        for (status, body, handed_over) in refused_a.iter().filter(|r| !backpressure(r)) {
+            assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(*handed_over, "refused before the hand-over: {body}");
+        }
+        holds_written(&rt, &b, &[via_a, via_b].concat(), what);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn an_operator_spreads_a_collection_s_shards_onto_a_new_node_and_empties_a_draining_one_with_moves(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // A, alone, holds each of the four Shards of a Collection.
+        let a = open(dirs[0].path(), &network);
+        let decl = json!({ "name": "notes", "shards": 4, "fields": { "title": { "text": {} } } });
+        let decl = serde_json::from_value(decl).unwrap();
+        rt.block_on(a.create_collection("default", decl)).unwrap();
+        let c = a.catalog().collection(1, "notes").unwrap().clone();
+        let ida = a.node_id();
+        // A client writes to Shards 1 and 3 through A all along.
+        let writers = [1, 3].map(|at| Writer::start(&a, (&c, at), &format!("shard-{at}")));
+        writers.iter().for_each(|w| w.wrote_at("before"));
+        // Moves Shard `at` to `to`, and waits until every Node of `nodes` lists it there alone.
+        let moved = |at: usize, to: &Arc<Coordinator>, nodes: &[&Arc<Coordinator>]| {
+            let shard = c.shards[at].shard_id;
+            rt.block_on(a.start_move(c.id, shard, to.node_id()))
+                .unwrap();
+            let only = BTreeSet::from([to.node_id()]);
+            eventually(&format!("Shard {at} moves"), || {
+                nodes.iter().all(|n| {
+                    let catalog = n.catalog();
+                    let s = &catalog.collections[0].shards[at];
+                    s.moving.is_none() && s.placement == only
+                })
+            });
+        };
+
+        // B joins, and two of the Shards are spread onto it.
+        let b = open(dirs[1].path(), &network);
+        rt.block_on(b.join(ida.to_string())).unwrap();
+        for at in [1, 3] {
+            moved(at, &b, &[&a, &b]);
+        }
+        // C joins, and B is marked draining: no Move goes to it, and its Shards move to C;
+        // then it holds none, and leaves the cluster.
+        let third = open(dirs[2].path(), &network);
+        rt.block_on(third.join(ida.to_string())).unwrap();
+        let idb = b.node_id();
+        rt.block_on(a.drain(idb, true)).unwrap();
+        let refused = rt.block_on(a.start_move(c.id, c.shards[0].shard_id, idb));
+        assert!(
+            matches!(refused, Err(ApiError::MoveRefused(_))),
+            "{refused:?}"
+        );
+        assert!(a.catalog().removable(idb).is_err());
+        for at in [1, 3] {
+            moved(at, &third, &[&a, &b, &third]);
+        }
+        assert_eq!(a.catalog().removable(idb), Ok(()));
+        rt.block_on(a.remove(idb)).unwrap();
+        let catalog = a.catalog();
+        assert!(!catalog.nodes.contains_key(&idb));
+        let placed: Vec<_> = (catalog.collections[0].shards.iter())
+            .map(|s| s.placement.clone())
+            .collect();
+        let (on_a, on_c) = (BTreeSet::from([ida]), BTreeSet::from([third.node_id()]));
+        assert_eq!(placed, [on_a.clone(), on_c.clone(), on_a, on_c]);
+
+        // Every write acknowledged before, during and after the Moves reads through A and C,
+        // and is the same write sent again.
+        let written: Vec<Live> = writers.into_iter().flat_map(|w| w.stop().0).collect();
+        for node in [&a, &third] {
+            holds_written(&rt, node, &written, "spread, then drained");
+        }
+        eventually("B removes its Replicas", || b.replicas(c.id).is_empty());
+        stop(b);
+        stop(third);
+        stop(a);
     }
 
     #[test]
