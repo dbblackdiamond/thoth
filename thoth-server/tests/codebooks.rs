@@ -1035,3 +1035,123 @@ fn a_failing_training_backs_off_before_sampling_the_shards_again() {
     let c = same(&nodes).collection(1, "vectors").unwrap().clone();
     assert!(c.codebooks.is_empty(), "{c:?}");
 }
+
+/// A spread Collection of three Shards, one on each of three Nodes, on its first Codebook
+/// version, every Replica holding it: the Nodes, their directories, the Collection and the
+/// version.
+fn trained(
+    network: &Arc<InMemoryNetwork>,
+    seed: u64,
+) -> (
+    Vec<Node>,
+    Vec<tempfile::TempDir>,
+    Collection,
+    CodebookVersion,
+) {
+    let dirs = dirs(3);
+    let nodes = cluster(network, &dirs, (|_| Arc::new(RealFs), &sample(48)));
+    let c = create(&nodes, 3);
+    let mut rng = Rng::new(seed);
+    let vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
+    write(&nodes[0], &spread(&c, "first", &[20; 3], vector));
+    let (_, c, first) = named(&nodes);
+    everywhere(&nodes, &c, &first);
+    (nodes, dirs, c, first)
+}
+
+/// thoth-ng-q7wx: a Codebook lost on a Secondary Replica is told to the trainer, which trains
+/// the next version for every Replica: the Replica that lost it cannot install the version it
+/// lost again. A Move of a Shard between the two Nodes that do not train, held at its catch-up
+/// (its source refuses to hand over), gives its destination a Secondary Replica, whose derived
+/// files go while the destination is down.
+#[test]
+fn a_codebook_lost_on_a_secondary_replica_is_retrained_for_every_replica() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let (mut nodes, dirs, c, first) = trained(&network, 43);
+    let trainer = same(&nodes).trainer(&c).unwrap();
+    let ids: Vec<Uuid> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
+    let mut others = (0..3).filter(|at| ids[*at] != trainer);
+    let (from, to) = (others.next().unwrap(), others.next().unwrap());
+    let shard = (c.shards.iter())
+        .find(|s| s.primary_replica == Some(ids[from]))
+        .unwrap()
+        .shard_id;
+    network.wrap(&ids[from].to_string(), |inner| {
+        Arc::new(
+            move |request: Vec<u8>| match shard_op(&request).as_deref() {
+                Some("HandOver") => Box::pin(async { Vec::new() }),
+                _ => inner(request),
+            },
+        )
+    });
+    let start_move = nodes[0].coordinator.start_move(c.id, shard, ids[to]);
+    runtime().block_on(start_move).unwrap();
+    let start = Instant::now();
+    loop {
+        let catalog = same(&nodes);
+        let now = catalog.collection(1, "vectors").unwrap();
+        let s = now.shards.iter().find(|s| s.shard_id == shard).unwrap();
+        let replicas = nodes[to].coordinator.replicas(c.id);
+        let open = replicas.iter().any(|r| r.identity.shard_id == shard);
+        if s.hosted_on(ids[to]) && s.primary_replica == Some(ids[from]) && open {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{s:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    stop(nodes.remove(to));
+    let root = (dirs[to].path().join("collections"))
+        .join(c.id.to_string())
+        .join(format!("shard-{shard}"));
+    let indexes = indexes_under(&root);
+    assert!(!indexes.is_empty());
+    for dir in indexes {
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+    }
+    nodes.insert(
+        to,
+        node(Arc::new(RealFs), dirs[to].path(), &network, &sample(48)),
+    );
+    let (_, c, second) = named_from(&nodes, 2);
+    assert_eq!((second.version, second.node), (2, trainer));
+    assert!(second.version > first.version);
+    everywhere(&nodes, &c, &second);
+    for node in nodes {
+        stop(node);
+    }
+}
+
+/// thoth-ng-q7wx: an alter that drops a Collection's vector field removes the files of its
+/// Codebook versions from every Node, as the Catalog drops its entry, the Collection kept.
+#[test]
+fn an_alter_that_drops_a_vector_field_removes_its_codebook_files_from_every_node() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let (nodes, dirs, c, first) = trained(&network, 47);
+    for dir in &dirs {
+        assert!(file_of(dir.path(), &c, &first).exists());
+    }
+    let (path, body) = (
+        format!("{COLLECTIONS}/vectors"),
+        json!({ "drop_fields": ["embedding"] }).to_string(),
+    );
+    let start = Instant::now();
+    loop {
+        let (status, answer) = runtime().block_on(call(&nodes[0].api, "PATCH", &path, &body));
+        if status == StatusCode::OK {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{answer}");
+    }
+    let now = same(&nodes).collection(1, "vectors").unwrap().clone();
+    assert!(now.codebooks.is_empty(), "{now:?}");
+    for dir in &dirs {
+        while file_of(dir.path(), &c, &first).exists() {
+            assert!(start.elapsed() < Duration::from_secs(120), "a file kept");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
