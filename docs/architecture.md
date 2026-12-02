@@ -289,8 +289,9 @@ changed it.
   nothing while the Move is at its bootstrap (`ShardRange::hosted_on`): `bootstraps` claims the
   Move and a `thoth-move` thread copies the Shard (`coordinator/bootstrap.rs`), asking the
   source for an export (`ShardRequest::ExportShard`, answered by the source's Coordinator, which
-  stages its keyspaces and frames as files and offers them with its Manifest's files), importing
-  each file checked (`Engine::import_shard`, `file_copy::fetch`), then committing
+  holds a snapshot of the keyspaces and offers its Manifest's files), importing the keyspaces and
+  the frames streamed from the source (`ShardRequest::ExportPart`) and each file checked
+  (`Engine::import_shard`, `file_copy::fetch`), then committing
   `Change::MoveBootstrapped`; its reconcile then opens the Replica beside those the Collection
   has here (INVARIANTS MV5). The same thread then hands the Shard over
   (`coordinator/hand_over.rs`): once the Replica serves every active definition, the source
