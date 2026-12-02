@@ -187,6 +187,7 @@ mod tests {
     use super::*;
     use crate::catalog::{Cluster, MoveStep};
     use crate::config::Config;
+    use crate::coordinator::bootstrap::FILES_AT_ONCE;
     use crate::coordinator::hand_over::cannot_lead;
     use crate::host::ShardHost;
     use crate::shard_ops::{self, Clauses};
@@ -294,6 +295,8 @@ mod tests {
         corrupt: Mutex<Option<String>>,
         /// The file reads answered, by name and offset.
         reads: Mutex<Vec<(String, u64)>>,
+        /// The file reads answered, by name, from when each was asked to when it was answered.
+        spans: Mutex<Vec<(String, Instant, Instant)>>,
         /// The names of the files whose answer was changed.
         corrupted: Mutex<Vec<String>>,
         /// The first answer to a part of a Move's copy while set has its last byte changed.
@@ -357,7 +360,7 @@ mod tests {
                 let to = to.to_owned();
                 return Box::pin(async move { Err(CallError::Unreachable(to)) });
             }
-            let answer = self.0.call(to, request);
+            let (answer, asked) = (self.0.call(to, request), Instant::now());
             Box::pin(async move {
                 let mut answer = answer.await?;
                 if hand_over {
@@ -385,6 +388,8 @@ mod tests {
                     *answer.last_mut().unwrap() ^= 1;
                     tap.corrupted.lock().unwrap().push(name.clone());
                 }
+                let span = (name.clone(), asked, Instant::now());
+                tap.spans.lock().unwrap().push(span);
                 tap.reads.lock().unwrap().push((name, offset));
                 Ok(answer)
             })
@@ -833,6 +838,15 @@ mod tests {
             asked += 1;
         }
         assert!(while_copying > 0, "{asked} asked");
+        // Its files copied two at a time, never more.
+        let spans = tap.spans.lock().unwrap().clone();
+        let at_once = |at| {
+            let reading = spans.iter().filter(|(_, from, to)| *from <= at && at < *to);
+            let names: BTreeSet<_> = reading.map(|(name, ..)| name).collect();
+            names.len()
+        };
+        let most = spans.iter().map(|(_, from, _)| at_once(*from)).max();
+        assert_eq!(most, Some(FILES_AT_ONCE));
         eventually("B opens its Replica", || {
             b.service.shard(c.identity(0)).is_ok()
         });
