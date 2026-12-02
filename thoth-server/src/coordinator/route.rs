@@ -347,8 +347,12 @@ mod tests {
         }
         let decl = json!({ "name": "notes", "shards": 4, "fields": { "title": {} } });
         let decl: CollectionDecl = serde_json::from_value(decl).unwrap();
-        rt.block_on(nodes[0].create_collection("default", decl))
-            .unwrap();
+        // Sent again while a Node placed is late to open its Replica, as a client does.
+        let start = Instant::now();
+        while let Err(e) = rt.block_on(nodes[0].create_collection("default", decl.clone())) {
+            assert!(matches!(e, ApiError::ClusterUnavailable(_)), "{e:?}");
+            assert!(start.elapsed() < Duration::from_secs(120), "{e}");
+        }
         // Node 1 routes a write to Shard `at`, held by Node 2, from a Catalog of its own that
         // places it on Node 3.
         let (a, catalog) = (&nodes[1], nodes[1].catalog());
