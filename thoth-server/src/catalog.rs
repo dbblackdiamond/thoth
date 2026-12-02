@@ -1497,7 +1497,8 @@ impl CatalogStore {
     /// seat to `successor`, or to the Node that is up with the most recent Catalog, the lowest id
     /// breaking ties ([`raft::successor`]). Returns once this Node's Catalog shows the vote
     /// taken, or after the wait. A Node that does not vote succeeds at once, so the call can be
-    /// repeated, as after an answer that did not come. Refused for the Leader, and when the Node
+    /// repeated, as after an answer that did not come, and is: the Leader is asked again while
+    /// it answers not now, until the wait is over. Refused for the Leader, and when the Node
     /// that would take the seat is down or far behind or there is none. Blocking.
     pub fn unseat(&self, node: Uuid, successor: Option<Uuid>) -> Result<(), CatalogError> {
         let unseat = raft::Unseat {
@@ -1505,15 +1506,21 @@ impl CatalogStore {
             successor: successor.map(|s| s.as_u128()),
         };
         let (raft, transport) = (self.raft(), self.transport());
-        match self
-            .local
-            .block_on(raft::ask_unseat(&raft, &*transport, unseat))
-        {
-            raft::Seated::Refused(why) => return Err(CatalogError::SeatRefused(why)),
-            raft::Seated::Retry(why) => return Err(CatalogError::Unavailable(why)),
-            raft::Seated::To(_) => {}
-        }
         let start = std::time::Instant::now();
+        // The Leader's seat task may end the joint membership the change appended before the
+        // change's own second step does, which then fails though the vote is taken: the next
+        // ask finds the Node a non-voter.
+        loop {
+            let asked = raft::ask_unseat(&raft, &*transport, unseat.clone());
+            match self.local.block_on(asked) {
+                raft::Seated::Refused(why) => return Err(CatalogError::SeatRefused(why)),
+                raft::Seated::Retry(why) if start.elapsed() > WAIT => {
+                    return Err(CatalogError::Unavailable(why))
+                }
+                raft::Seated::Retry(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                raft::Seated::To(_) => break,
+            }
+        }
         while self.snapshot().nodes.get(&node).is_some_and(|n| n.voter) && start.elapsed() < WAIT {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
