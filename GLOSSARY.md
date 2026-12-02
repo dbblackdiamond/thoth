@@ -158,7 +158,7 @@ A query's asymmetric-distance table for one Codebook: per subspace, the query's 
 _Avoid_: Lookup table, distance cache
 
 **List-count schedule**:
-How many lists a Codebook is trained with: the largest power of two at most the square root of the Rowset entries (dead revisions included) of the Collection's Shards in the Engine together, within `vector.ivf_list_count` and `vector.max_ivf_lists`, so lists double each time the Collection quadruples and stop at the cap (ADR 0011's C; the Shards' sum since thoth-ng-s2ev.1, ADR 0015). `VectorIndex::retrain_due` says when the installed Codebook falls behind it.
+How many lists a Codebook is trained with: the largest power of two at most the square root of the Rowset entries (dead revisions included) of the Collection's Shards in the Engine together (on a Server, of its Shards on every Node, which the Trainer asks), within `vector.ivf_list_count` and `vector.max_ivf_lists`, so lists double each time the Collection quadruples and stop at the cap (ADR 0011's C; the Shards' sum since thoth-ng-s2ev.1, ADR 0015). `VectorIndex::retrain_due` says when the installed Codebook falls behind it.
 _Avoid_: Growth rule, nlist policy
 
 **Codebook trainer**:
@@ -282,7 +282,7 @@ Bringing up a Replica of a Shard on another Node and retiring the one it replace
 _Avoid_: Relocation, migration, rebalance (that is a policy that triggers Moves)
 
 **Trainer**:
-The Node that trains a Collection's Codebooks: the one holding the Primary Replica of its lowest-numbered Shard, as the Catalog places it, so it is named, not elected. It samples every Shard it reaches, trains a version, offers its file, and names the version and the file's hash in the Catalog; every Node then installs that version on the Replicas it holds.
+The Node that trains a Collection's Codebooks: the one holding the Primary Replica of its lowest-numbered Shard, as the Catalog places it, so it is named, not elected. It samples every Shard it reaches, trains a version, offers its file, and names the version and the file's hash in the Catalog; every Node then installs that version on the Replicas it holds. It retrains for the whole Collection when a Shard's Codebook is lost, the list count falls behind the entries of every Shard on every Node, or new vectors drift on a Node, as each Shard tells it; no other Node trains.
 _Avoid_: Codebook trainer (that is the Engine's thread), Leader (that is the Catalog's), master
 
 **Offered file**:
