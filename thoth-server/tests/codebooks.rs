@@ -9,7 +9,9 @@ use axum::http::StatusCode;
 use axum::Router;
 use common::*;
 use serde_json::{json, Value};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +22,7 @@ use thoth_format::Codebook;
 use thoth_server::catalog::{Catalog, CodebookVersion, Collection};
 use thoth_server::coordinator::Coordinator;
 use thoth_server::transport::{Faults, InMemoryNetwork};
+use uuid::Uuid;
 
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
 const DIMS: usize = 8;
@@ -352,6 +355,33 @@ fn a_node_down_while_the_codebook_is_trained_installs_its_version_when_it_return
 /// (thoth-ng-yyyx.30); so it stops and is cut off from every Node, as a lost Node is.
 #[test]
 fn a_node_that_missed_the_codebook_copies_it_from_another_node_once_the_trainer_is_lost() {
+    trainer_lost_then_copied(|network, trainer, others| {
+        for other in others {
+            network.partition(&trainer.to_string(), &other.to_string());
+        }
+    });
+}
+
+/// thoth-ng-oj9f: the trainer lost still takes calls and answers none, as a Node lost over TCP
+/// can, where each call waits 30 s, 8 times in a row: a Node that missed the version gives it up
+/// after about the request deadline (5 s here), since another Node follows, and installs the
+/// version copied from that one within seconds of its return.
+#[test]
+fn a_node_that_missed_the_codebook_gives_up_on_a_lost_trainer_that_answers_nothing_within_seconds()
+{
+    let took = trainer_lost_then_copied(|network, trainer, _| {
+        let nothing = |_: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+            Box::pin(std::future::pending())
+        };
+        network.wrap(&trainer.to_string(), |_| Arc::new(nothing));
+    });
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
+/// A Node down while a Collection's Codebook is trained returns once the trainer is stopped and
+/// lost as `lose` makes it lost (on `network`, the trainer, the other Nodes); returns how long
+/// after its return every Replica holds the version named.
+fn trainer_lost_then_copied(lose: impl Fn(&InMemoryNetwork, Uuid, &[Uuid])) -> Duration {
     global_telemetry();
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs = dirs(3);
@@ -376,15 +406,15 @@ fn a_node_that_missed_the_codebook_copies_it_from_another_node_once_the_trainer_
     assert_eq!(named.node, trainer);
     everywhere(&nodes, &c, &named);
 
-    // The trainer is lost for good: stopped, and cut off from every Node, so nothing of it is
+    // The trainer is lost for good: stopped, and lost to every Node, so nothing of it is
     // served. The Node down returns, while one other Node holds the version.
     let t = (nodes.iter())
         .position(|n| n.coordinator.node_id() == trainer)
         .unwrap();
     stop(nodes.remove(t));
-    for other in ids.iter().filter(|id| **id != trainer) {
-        network.partition(&trainer.to_string(), &other.to_string());
-    }
+    let others: Vec<Uuid> = ids.iter().copied().filter(|id| *id != trainer).collect();
+    lose(&network, trainer, &others);
+    let returned = Instant::now();
     nodes.push(node(
         Arc::new(RealFs),
         dirs[down].path(),
@@ -392,11 +422,13 @@ fn a_node_that_missed_the_codebook_copies_it_from_another_node_once_the_trainer_
         &sample(64),
     ));
     everywhere(&nodes, &c, &named);
+    let took = returned.elapsed();
     let copied = std::fs::read(file_of(dirs[down].path(), &c, &named)).unwrap();
     assert_eq!(*blake3::hash(&copied).as_bytes(), named.hash);
     for node in nodes {
         stop(node);
     }
+    took
 }
 
 /// The Primary keys of the ten nearest to `query` of `vectors`, probing `nprobe` lists: a
