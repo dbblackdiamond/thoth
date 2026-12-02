@@ -347,6 +347,10 @@ mod tests {
                 Ok(answer)
             })
         }
+
+        fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> Answer {
+            self.0.call_fresh(to, request, wait)
+        }
     }
 
     /// `node`'s API router and admin router.
