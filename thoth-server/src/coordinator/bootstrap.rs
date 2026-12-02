@@ -553,15 +553,17 @@ pub(super) fn source_address(catalog: &Catalog, m: &Move) -> Result<String, Stri
 
 /// The destination's part of Move `m` of Shard `shard` of Collection `id`, on a thread of its
 /// own, until nothing is left to do or the Node stops ([`Coordinator::move_once`]): the copy, the
-/// hand-over and the retire; then its claim goes. An attempt that fails, or finds the Replica
-/// here unable to lead yet, is made again after 100 ms, doubled up to 5 s, as the source may not
-/// hold the Move yet or be out of reach. Between attempts the thread does not hold the
+/// hand-over and the retire; then its claim goes. An attempt that fails is made again after
+/// 100 ms, doubled up to 5 s, as the source may not hold the Move yet or be out of reach; one
+/// that finds the Replica here not open or unable to lead yet, after 100 ms, catching up at each,
+/// and the reason it waits is logged once. Between attempts the thread does not hold the
 /// Coordinator, so a Coordinator dropped meanwhile ends it. A Move the Catalog no longer lists
 /// here, as one aborted, leaves what it wrote to the reconcile ([`Coordinator::retire`]), which
 /// waits for the thread to stop; so the thread runs it once it stops, then the threads of the
 /// Moves listed to this Node meanwhile.
 pub(super) fn move_here(this: Weak<Coordinator>, id: Uuid, shard: u32, m: Move) {
-    let mut wait = Duration::from_millis(100);
+    const FIRST_WAIT: Duration = Duration::from_millis(100);
+    let (mut wait, mut waits) = (FIRST_WAIT, None);
     loop {
         let Some(this) = this.upgrade() else {
             return;
@@ -570,24 +572,32 @@ pub(super) fn move_here(this: Weak<Coordinator>, id: Uuid, shard: u32, m: Move) 
             lock(&this.bootstraps).remove(&m.id);
             return;
         }
-        let done = this.move_once(id, shard, &m).unwrap_or_else(|cause| {
-            tracing::warn!(collection_id = %id, shard, move_id = m.id, cause, "a Move's step here failed: begun again");
-            false
-        });
-        if done {
-            let _change = lock(&this.changes);
-            lock(&this.bootstraps).remove(&m.id);
-            let catalog = this.catalog.snapshot();
-            let c = (catalog.collections.iter()).find(|c| c.id == id);
-            if let Some(c) = c.filter(|c| c.state == CollectionState::Active) {
-                this.retire(c);
+        let (slept, why) = match this.move_once(id, shard, &m) {
+            Ok(None) => {
+                let _change = lock(&this.changes);
+                lock(&this.bootstraps).remove(&m.id);
+                let catalog = this.catalog.snapshot();
+                let c = (catalog.collections.iter()).find(|c| c.id == id);
+                if let Some(c) = c.filter(|c| c.state == CollectionState::Active) {
+                    this.retire(c);
+                }
+                this.run_moves();
+                return;
             }
-            this.run_moves();
-            return;
-        }
+            Ok(Some(why)) => {
+                if waits.as_ref() != Some(&why) {
+                    tracing::info!(collection_id = %id, shard, move_id = m.id, why, "a Move's hand-over waits");
+                }
+                (FIRST_WAIT, Some(why))
+            }
+            Err(cause) => {
+                tracing::warn!(collection_id = %id, shard, move_id = m.id, cause, "a Move's step here failed: begun again");
+                (wait, None)
+            }
+        };
+        (wait, waits) = ((slept * 2).min(Duration::from_secs(5)), why);
         drop(this);
-        std::thread::sleep(wait);
-        wait = (wait * 2).min(Duration::from_secs(5));
+        std::thread::sleep(slept);
     }
 }
 

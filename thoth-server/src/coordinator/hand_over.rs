@@ -1,12 +1,12 @@
 //! A Move's hand-over and retire (clustering design section 8, steps 4 and 5).
 //!
-//! Once its Replica is open, holds the source's log to within a part of its end (`catch_up.rs`)
-//! and can lead, serving every definition active for the Collection with the Codebook versions
-//! the Catalog names ([`cannot_lead`]), the destination asks the source to hand over
-//! ([`ShardRequest::HandOver`]). The source makes its Replica a Secondary Replica under the
-//! next Primary term, durably: its writer commits the Batches queued before and none after
-//! (CL7), and from then on it serves no write or get routed under the Primary term before
-//! ([`fenced`]), whatever its Catalog says. It answers the last Seq it committed. The
+//! Once its Replica is open, holds the source's log to within a part of its end, or as close as
+//! the catch-up comes (`catch_up.rs`), and can lead, serving every definition active for the
+//! Collection with the Codebook versions the Catalog names ([`cannot_lead`]), the destination
+//! asks the source to hand over ([`ShardRequest::HandOver`]). The source makes its Replica a
+//! Secondary Replica under the next Primary term, durably: its writer commits the Batches
+//! queued before and none after (CL7), and from then on it serves no write or get routed under
+//! the Primary term before ([`fenced`]), whatever its Catalog says. It answers the last Seq it committed. The
 //! destination ships the tail of the source's log through that Seq, checks its log holds it,
 //! becomes the Primary Replica under the next Primary term, its Primary term marker its first
 //! record, and commits one Catalog change that names it so and makes it the In-sync set
@@ -72,20 +72,26 @@ pub(super) fn cannot_lead(c: &Collection, replica: &ShardHost) -> Option<String>
 impl Coordinator {
     /// What Move `m` of Shard `shard` of Collection `id` asks of this Node, its destination, one
     /// step after the other as the Catalog lists it: the copy ([`Self::bootstrap_once`]), the
-    /// hand-over ([`Self::take_over`]), the retire of the source. Whether nothing is left to do:
-    /// the Catalog no longer lists the Move to this Node; false while its Replica cannot lead.
-    pub(super) fn move_once(&self, id: Uuid, shard: u32, m: &Move) -> Result<bool, String> {
+    /// hand-over ([`Self::take_over`]), the retire of the source. `None` once nothing is left to
+    /// do, the Catalog no longer listing the Move to this Node; or why the hand-over waits, while
+    /// the Replica here is not open or cannot lead.
+    pub(super) fn move_once(
+        &self,
+        id: Uuid,
+        shard: u32,
+        m: &Move,
+    ) -> Result<Option<String>, String> {
         loop {
             let catalog = self.catalog.snapshot();
             let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
             let Some((c, at, step)) = listed else {
-                return Ok(true);
+                return Ok(None);
             };
             match step {
                 MoveStep::Bootstrap => self.bootstrap_once(id, shard, m)?,
                 MoveStep::CatchUp => {
-                    if !self.take_over(&catalog, (c, at), m)? {
-                        return Ok(false);
+                    if let Some(why) = self.take_over(&catalog, (c, at), m)? {
+                        return Ok(Some(why));
                     }
                 }
                 MoveStep::HandedOver => {
@@ -120,24 +126,25 @@ impl Coordinator {
     }
 
     /// The hand-over of Move `m` of Shard `at` of `c` to this Node, at its catch-up in `catalog`:
-    /// once the Replica here holds the source's log to within a part of its end
-    /// ([`Self::catch_up`]) and can lead ([`cannot_lead`]), the source hands over and names the
-    /// last Seq it committed, through which the Replica here ships the rest; the Replica becomes
-    /// the Primary Replica under the next Primary term, its Primary term marker its first record
-    /// (CL7), before any Catalog names it so, and [`Change::MoveHandedOver`] does. The promotion and the
-    /// change are made under `changes`, only while this Node's Catalog still lists the Move at
-    /// its catch-up: an abort applied before is not raced, and one applied after refuses the
-    /// change, the Replica promoted being removed here unnamed. Whether to look at the Catalog
-    /// again at once; false while the Replica cannot lead.
+    /// once the Replica here holds the source's log to within a part of its end, or as close as
+    /// it comes ([`Self::catch_up`]), and can lead ([`cannot_lead`]), the source hands over and
+    /// names the last Seq it committed, through which the Replica here ships the rest; the
+    /// Replica becomes the Primary Replica under the next Primary term, its Primary term marker
+    /// its first record (CL7), before any Catalog names it so, and [`Change::MoveHandedOver`]
+    /// does. The promotion and the change are made under `changes`, only while this Node's
+    /// Catalog still lists the Move at its catch-up: an abort applied before is not raced, and one
+    /// applied after refuses the change, the Replica promoted being removed here unnamed. `None`
+    /// to look at the Catalog again at once; why the hand-over waits while the Replica here is not
+    /// open or cannot lead.
     fn take_over(
         &self,
         catalog: &Catalog,
         (c, at): (&Collection, usize),
         m: &Move,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<String>, String> {
         let (s, identity) = (&c.shards[at], c.identity(at));
         if self.service.shard(identity).is_err() {
-            return Ok(false);
+            return Ok(Some("its Replica is not open yet".into()));
         }
         let source = source_address(catalog, m)?;
         let client = ShardClient::new(Arc::clone(&self.transport), &source);
@@ -149,8 +156,7 @@ impl Coordinator {
         let close = self.catch_up(&rt, &client, identity, m.id, None)?;
         let replica = self.service.shard(identity).map_err(|e| e.to_string())?;
         if let Some(why) = cannot_lead(c, &replica) {
-            tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, why, "a Move's destination cannot lead yet: its hand-over waits");
-            return Ok(false);
+            return Ok(Some(format!("its Replica cannot lead yet: {why}")));
         }
         // Not held across the call: a reconcile removing it here would wait on it.
         drop(replica);
@@ -167,7 +173,7 @@ impl Coordinator {
         let catalog = self.catalog.snapshot();
         let here = listed_to(&catalog, (c.id, s.shard_id, m.id), self.node_id());
         let Some((c, at, MoveStep::CatchUp)) = here else {
-            return Ok(true);
+            return Ok(None);
         };
         let s = &c.shards[at];
         let replica = self.service.shard(identity).map_err(|e| e.to_string())?;
@@ -195,7 +201,7 @@ impl Coordinator {
             .map_err(|e| format!("recording the hand-over: {e}"))?;
         let (tail, waited_ms) = (through.saturating_sub(close), fenced.elapsed().as_millis());
         tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, primary_term = primary.primary_term, through, tail, waited_ms, "a Move handed its Shard over to this Node");
-        Ok(true)
+        Ok(None)
     }
 
     /// The source's side of Move `move_id`'s hand-over of Shard `identity`

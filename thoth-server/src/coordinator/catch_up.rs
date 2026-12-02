@@ -2,11 +2,13 @@
 //! and the destination's Replica is open, the source ships its Canonical log from where the copy
 //! ends, and the destination appends the frames as they are, at the Seqs they carry (CL10). The
 //! destination asks for the log past the Seq its Replica holds ([`ShardRequest::ShipLog`]), a
-//! part at a time, which tells the source how far it holds the log durably: the source moves the
-//! Move's retention pin to follow it (CL9), so compaction waits only for what is not shipped
-//! yet. The source takes the Shard's writes throughout. The hand-over (`hand_over.rs`) starts
-//! once the destination holds the log to within a part of the source's end, and ships the tail
-//! the source committed before its fence.
+//! part at a time, each asked while the one before is appended, and names the Seq it holds
+//! durably: the source moves the Move's retention pin to follow it (CL9), so compaction waits
+//! only for what is not shipped yet. The source takes the Shard's writes throughout. The
+//! hand-over (`hand_over.rs`) starts once the destination holds the log to within a part of the
+//! source's end, or once [`GAINLESS_PARTS`] parts in a row leave it no closer to that end than it
+//! came, as when the source is written faster than the destination appends; then it ships the
+//! tail the source committed before its fence, which ends.
 //!
 //! [`ShardRequest::ShipLog`]: crate::shard_service::ShardRequest::ShipLog
 use super::route::locate;
@@ -26,6 +28,11 @@ const PART_BYTES: u64 = if cfg!(test) {
     file_copy::CHUNK_BYTES as u64
 };
 
+/// The parts of the log in a row, each leaving the destination no closer to the source's end
+/// than it came, after which it hands over though more than a part behind: the source's writes
+/// outrun its appends, and only the fence stops them.
+const GAINLESS_PARTS: u32 = 8;
+
 /// The frames one after the other in `bytes`.
 fn records(mut bytes: &[u8]) -> Result<Vec<LogRecord>, String> {
     let mut records = Vec::new();
@@ -41,16 +48,17 @@ impl Coordinator {
     /// The source's side of Move `move_id`'s catch-up of Shard `identity`
     /// ([`ShardRequest::ShipLog`]): the frames of its log from Seq `from`, whole Batches up to
     /// about a part's bytes, and its committed Seq before it read them. The destination holds the
-    /// log through `from - 1` durably, so the Move's pin follows it there first. Refused naming
-    /// this Node's Catalog version unless it lists the Move from here at its catch-up, so a
-    /// source an abort made the Primary Replica again ships nothing more. Blocking.
+    /// log through `held` durably, so the Move's pin follows it there first, never past
+    /// `from - 1`. Refused naming this Node's Catalog version unless it lists the Move from here
+    /// at its catch-up, so a source an abort made the Primary Replica again ships nothing more.
+    /// Blocking.
     ///
     /// [`ShardRequest::ShipLog`]: crate::shard_service::ShardRequest::ShipLog
     pub(super) fn ship_log(
         &self,
         identity: ShardIdentity,
         move_id: u64,
-        from: u64,
+        (from, held): (u64, u64),
     ) -> Result<(Vec<u8>, u64), ApiError> {
         let catalog = self.catalog.snapshot();
         let misrouted = || ApiError::Misrouted(catalog.version);
@@ -62,9 +70,8 @@ impl Coordinator {
         let host = self.service.shard(identity)?;
         let failed =
             |e: String| ApiError::Internal(format!("shipping the log for Move {move_id}: {e}"));
-        let followed = host
-            .shard
-            .follow_retention_pin(&holder, from.saturating_sub(1));
+        let held = held.min(from.saturating_sub(1));
+        let followed = host.shard.follow_retention_pin(&holder, held);
         if followed.map_err(|e| failed(e.to_string()))?.is_some() {
             let cut = self.fs.crash_point("move.pin_followed");
             cut.map_err(|e| failed(e.to_string()))?;
@@ -79,11 +86,12 @@ impl Coordinator {
     }
 
     /// The destination's side of Move `move_id`'s catch-up of Shard `identity`: appends the log
-    /// of the source `client` reaches past the Seq the Replica here holds, part after part, until
-    /// that Replica holds it through `through`, or, with none, through the source's end when it
-    /// last answered; then the Seq it holds. Raises the Move's progress at each part appended.
-    /// The Replica is not held across a call to the source: a reconcile removing it here would
-    /// wait on it.
+    /// of the source `client` reaches past the Seq the Replica here holds, part after part, each
+    /// asked while the one before is appended, until that Replica holds it through `through`;
+    /// or, with none, through the source's end when it last answered, or as close to it as
+    /// [`GAINLESS_PARTS`] parts in a row bring it; then the Seq it holds. Raises the Move's
+    /// progress at each part appended. The Replica is held only while a part is appended, never
+    /// across a call to the source alone: a reconcile removing it here would wait on it.
     pub(super) fn catch_up(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -94,28 +102,55 @@ impl Coordinator {
     ) -> Result<u64, String> {
         let replica = || self.service.shard(identity).map_err(|e| e.to_string());
         let mut held = replica()?.shard.committed_seq();
+        if through.is_some_and(|t| held >= t) {
+            return Ok(held);
+        }
+        // The part from Seq `from`, the Replica here holding the log through `held` durably.
+        let ask = |from: u64, held: u64| async move {
+            let asked = client.ship_log(identity, move_id, (from, held));
+            let asked = tokio::time::timeout(CALL_WAIT, asked).await;
+            let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
+            let (bytes, end) = asked.map_err(|e| format!("the source's log: {e}"))?;
+            Ok::<_, String>((records(&bytes)?, end))
+        };
+        let mut part = rt.block_on(ask(held + 1, held));
+        let (mut closest, mut gainless) = (u64::MAX, 0);
         loop {
-            if through.is_some_and(|t| held >= t) {
-                return Ok(held);
-            }
             if self.stopping().is_some() {
                 return Err("the Node stops".into());
             }
-            let asked = client.ship_log(identity, move_id, held + 1);
-            let asked = rt.block_on(async { tokio::time::timeout(CALL_WAIT, asked).await });
-            let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
-            let (bytes, end) = asked.map_err(|e| format!("the source's log: {e}"))?;
-            let records = records(&bytes)?;
-            if records.is_empty() {
+            let (records, end) = part?;
+            let Some(last) = records.last().map(|r| r.seq) else {
                 return match through {
                     Some(t) => Err(format!("the source's log ends at Seq {held}, before {t}")),
                     None => Ok(held),
                 };
-            }
-            let appended = rt.block_on(replica()?.shard.append_shipped(records));
-            held = appended.map_err(|e| format!("appending the source's log: {e}"))?;
+            };
+            let ends = match through {
+                Some(t) => last >= t,
+                None => {
+                    let behind = end.saturating_sub(last);
+                    (closest, gainless) = match behind < closest {
+                        true => (behind, 0),
+                        false => (closest, gainless + 1),
+                    };
+                    behind == 0 || gainless == GAINLESS_PARTS
+                }
+            };
+            let shard = replica()?;
+            // Let go once appended, though the next part may still be on its way.
+            let append = async move {
+                let appended = shard.shard.append_shipped(records).await;
+                appended.map_err(|e| format!("appending the source's log: {e}"))
+            };
+            let appended;
+            (appended, part) = match ends {
+                true => (rt.block_on(append), Ok((Vec::new(), end))),
+                false => rt.block_on(async { tokio::join!(append, ask(last + 1, held)) }),
+            };
+            held = appended?;
             self.progressed(move_id);
-            if through.is_none() && held >= end {
+            if ends {
                 return Ok(held);
             }
         }

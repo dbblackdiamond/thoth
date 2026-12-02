@@ -310,10 +310,12 @@ impl Coordinator {
             shard,
             move_id,
             from,
+            held,
         } = request
         {
             let this = Arc::clone(self);
-            let shipped = tokio::task::spawn_blocking(move || this.ship_log(shard, move_id, from));
+            let shipped =
+                tokio::task::spawn_blocking(move || this.ship_log(shard, move_id, (from, held)));
             let (bytes, end) = shipped
                 .await
                 .map_err(|e| ApiError::Internal(e.to_string()))??;
