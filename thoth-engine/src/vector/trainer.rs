@@ -250,7 +250,7 @@ impl Group {
     /// measured across the Shards too). A retrain samples every entry, so it fits new vectors
     /// only once they are a fair share of them; and a retrain rebuilds every Segment's lists,
     /// so a quarter bounds the rebuilds a drifting stream causes to about four per entry.
-    fn drifted(&self, cb: &Codebook, entries: u64, v: &VectorConfig) -> bool {
+    pub fn drifted(&self, cb: &Codebook, entries: u64, v: &VectorConfig) -> bool {
         let d = lock(&self.drift);
         d.seen >= entries / 4
             && d.ratio(cb, v.drift_min_vectors.into())

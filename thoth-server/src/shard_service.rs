@@ -184,11 +184,14 @@ pub enum ShardResponse {
     SampleVectors {
         sample: SampleRows,
     },
-    /// `thoth_engine::vector::Held`'s entries, weight and version floor.
+    /// `thoth_engine::vector::Held`: entries, weight, version floor, and whether its Codebook
+    /// was lost or drifted.
     VectorHeld {
         entries: u64,
         weight: u64,
         floor: u64,
+        lost: bool,
+        drifted: bool,
     },
     ExportShard {
         export: Box<ShardExported>,
@@ -334,10 +337,14 @@ impl ShardResponse {
                 entries,
                 weight,
                 floor,
+                lost,
+                drifted,
             } => Ok(Held {
                 entries,
                 weight,
                 floor,
+                lost,
+                drifted,
             }),
             _ => Err(unexpected()),
         }
@@ -730,6 +737,8 @@ impl ShardService {
                     entries: held.entries,
                     weight: held.weight,
                     floor: held.floor,
+                    lost: held.lost,
+                    drifted: held.drifted,
                 }
             }
             // Its files are offered on the Node's network, which the Coordinator holds.
@@ -1197,6 +1206,8 @@ mod tests {
                 entries: 100,
                 weight: 100,
                 floor: 2,
+                lost: true,
+                drifted: false,
             },
         ];
         for response in responses {

@@ -252,6 +252,12 @@ pub struct Held {
     pub weight: u64,
     /// The version any next Codebook of the definition must exceed, a lost one's included.
     pub floor: u64,
+    /// Its Codebook at the floor is lost or unreadable: the Engine trainer's Lost reason.
+    pub lost: bool,
+    /// New vectors built against its Codebook on the Collection's Shards in this Engine
+    /// drifted past `vector.drift_retrain_ratio`, and number a quarter of those Shards'
+    /// entries: the Engine trainer's Drift reason.
+    pub drifted: bool,
 }
 
 /// Rows of a [`Sample`] as plain data: every row's 8-bit codes, row-major, and each row's
@@ -893,18 +899,24 @@ impl VectorIndex {
     }
 
     /// What this Shard holds of the definition in its latest manifest, for a training across
-    /// Nodes: its entries for the list-count schedule, its weight in the sample, and its
-    /// version floor, which the trained version must exceed.
+    /// Nodes: its entries for the list-count schedule, its weight in the sample, its version
+    /// floor, which the trained version must exceed, and whether its Codebook was lost or
+    /// drifted, as the Engine's trainer judges them ([`Self::maintain`]).
     pub fn held(&self) -> Held {
         let d = &*self.0;
         let Some(m) = d.store.current() else {
             return Held::default();
         };
         let entries = rowset_entries(&m);
+        let floor = m.codebook_version_floor(d.def.definition_id);
+        let installed = d.latest();
+        let drifted = |cb: &Codebook| d.group.drifted(cb, d.group.entries(), &d.config.vector);
         Held {
             entries,
             weight: sample_weight(&m, entries),
-            floor: m.codebook_version_floor(d.def.definition_id),
+            floor,
+            lost: floor > 0 && !matches!(installed, Ok(Some(_))),
+            drifted: matches!(&installed, Ok(Some(cb)) if drifted(cb)),
         }
     }
 
