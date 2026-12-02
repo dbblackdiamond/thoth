@@ -6,9 +6,9 @@
 //! search names DocKeys, and one call to a Node names every Shard of the search it answers for
 //! (section 6.2). An op that a Shard's Primary Replica serves carries the Primary term the caller
 //! knows, and a Node that does not hold that Replica at that Primary term, as its Catalog places
-//! it, refuses it, naming its Catalog version (section 6.1); a search's clauses, rerank and
-//! fetch carry each Shard's, and are refused by a Node that does not hold an in-sync Replica of
-//! it there.
+//! it, refuses it, naming its Catalog version (section 6.1); a search's clauses, rerank, rescore
+//! and fetch carry each Shard's, and are refused by a Node that does not hold an in-sync Replica
+//! of it there.
 use crate::catalog::{Catalog, CatalogStore, CollectionState, ShardRange};
 use crate::coordinator::{holds_in_sync, holds_primary, ApiError};
 use crate::file_copy::Offered;
@@ -77,6 +77,8 @@ pub enum ShardRequest {
     Rescore {
         clauses: Clauses,
         keys: Vec<(ShardIdentity, Vec<DocKey>)>,
+        #[serde(default)]
+        primary_terms: Vec<u64>,
     },
     /// The Revisions at each Shard's keys, by key.
     Fetch {
@@ -551,15 +553,6 @@ impl ShardService {
             .collect()
     }
 
-    fn parts<T>(
-        &self,
-        parts: Vec<(ShardIdentity, T)>,
-    ) -> Result<Vec<(Arc<ShardHost>, T)>, ApiError> {
-        (parts.into_iter())
-            .map(|(identity, part)| Ok((self.shard(identity)?, part)))
-            .collect()
-    }
-
     /// Each op runs as the Coordinator runs it on its own Shards: the blocking ones off the
     /// async threads, a search's rounds under one turn.
     pub(crate) async fn serve(&self, request: ShardRequest) -> Result<ShardResponse, ApiError> {
@@ -644,8 +637,12 @@ impl ShardService {
                 });
                 A::Rerank { hits: hits.await? }
             }
-            Q::Rescore { clauses, keys } => {
-                let parts = self.parts(keys)?;
+            Q::Rescore {
+                clauses,
+                keys,
+                primary_terms,
+            } => {
+                let parts = self.in_sync(keys, &primary_terms)?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rescore_by_key(shard, clauses.clone(), keys.clone())
@@ -887,9 +884,15 @@ impl ShardClient {
         &self,
         clauses: Clauses,
         keys: Parts,
+        primary_terms: Vec<u64>,
     ) -> Result<Vec<Result<Vec<(DocKey, f64)>, ApiError>>, ApiError> {
         let asked = keys.len();
-        match self.call(&ShardRequest::Rescore { clauses, keys }).await? {
+        let request = ShardRequest::Rescore {
+            clauses,
+            keys,
+            primary_terms,
+        };
+        match self.call(&request).await? {
             ShardResponse::Rescore { hits } => each(asked, hits),
             _ => Err(unexpected()),
         }
@@ -1088,6 +1091,7 @@ mod tests {
             ShardRequest::Rescore {
                 clauses: clauses(),
                 keys: keys.clone(),
+                primary_terms: vec![3],
             },
             ShardRequest::Fetch {
                 keys,
