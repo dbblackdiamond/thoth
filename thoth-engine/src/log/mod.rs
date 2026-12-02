@@ -346,7 +346,8 @@ impl Shared {
     /// worker's step by at most `log.maintenance_interval`.
     pub(crate) fn report_visibility(&self, committed_seq: u64) {
         let now = self.clock.now_ms();
-        let (visibility_seq, frontier, settled, pending, pinned) = {
+        let active = self.committed().len.saturating_sub(FileHeader::LEN as u64);
+        let (visibility_seq, frontier, settled, pending, pinned, bytes) = {
             let view = self.view();
             let m = view.pin.manifest();
             let visibility_seq = m.derived_checkpoints.visibility_seq;
@@ -358,7 +359,19 @@ impl Shared {
             let oldest = m.retention_pins.iter().map(|p| p.taken_at_ms).min();
             let held_back = (m.canonical_checkpoint()).saturating_sub(m.retained_seq());
             let pinned = oldest.map(|t| (now.saturating_sub(t), held_back));
-            (visibility_seq, frontier, settled, pending.len(), pinned)
+            // The unsettled log in whole Packs, then the sealing and active logs past them.
+            let unsettled = m.packs.partition_point(|p| p.last_seq <= settled);
+            let packs: u64 = m.packs[unsettled..].iter().map(|p| p.bytes).sum();
+            let sealing = view.sealing.as_ref().map_or(0, |s| s.len);
+            let bytes = packs + sealing + active;
+            (
+                visibility_seq,
+                frontier,
+                settled,
+                pending.len(),
+                pinned,
+                bytes,
+            )
         };
         let [generation, horizon, jobs, pin_age, held_back] = &self.visibility_lag;
         generation.set(committed_seq.saturating_sub(visibility_seq) as f64);
@@ -367,7 +380,8 @@ impl Shared {
         let (age_ms, seqs) = pinned.unwrap_or_default();
         pin_age.set(age_ms as f64 / 1000.0);
         held_back.set(seqs as f64);
-        self.throttle.update(now, committed_seq, frontier, settled);
+        self.throttle
+            .update(now, committed_seq, frontier, settled, bytes);
     }
 
     /// The Engine's Projection index cache and this Shard's tag in it.
