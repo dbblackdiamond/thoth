@@ -273,6 +273,8 @@ impl Coordinator {
     /// Removes this Node's Replicas of `c`'s Shards `gone`, as a drop does (`dropping.rs`): takes
     /// each out of its host, closes it once no call in flight holds it, removes its keyspaces,
     /// then its files; and the Collection's files here once none of its Shards is placed here.
+    /// Its identity is marked retired, not dropped: it opens here again only once a Move's
+    /// import has copied it anew (`Engine::retire_shard_keyspaces`).
     fn remove_replicas(&self, c: &Collection, gone: &[u32]) -> Result<(), String> {
         let mut hosts = lock(&self.hosts);
         let host = hosts.get(&c.id).cloned();
@@ -306,7 +308,7 @@ impl Coordinator {
                 collection_id: c.id.as_u128(),
                 shard_id: *shard_id,
             };
-            let removed = self.engine.remove_shard_keyspaces(identity);
+            let removed = self.engine.retire_shard_keyspaces(identity);
             removed.map_err(|e| format!("Shard {shard_id}: removing its keyspaces: {e}"))?;
             let cut = fs.crash_point("retire.keyspaces_removed");
             cut.map_err(|e| format!("Shard {shard_id}: after removing its keyspaces: {e}"))?;
