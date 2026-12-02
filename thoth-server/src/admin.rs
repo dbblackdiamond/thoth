@@ -44,6 +44,7 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/cluster/recover", post(recover))
         .route("/cluster/voter-count", put(voter_count))
         .route("/cluster/moves", post(start_move))
+        .route("/cluster/moves/{id}", delete(abort_move))
         .with_state(started)
 }
 
@@ -375,6 +376,27 @@ async fn start_move(
         coordinator.start_move(collection, shard, destination).await
     };
     match moved.await {
+        Ok(()) => placed(coordinator),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `DELETE /cluster/moves/{id}`, with a management key: abandons Move `id` before its
+/// hand-over; its destination leaves the Shard's Placement and removes what it copied, and its
+/// source takes the Shard's writes again. Answers the Placement once the source holds the abort.
+async fn abort_move(
+    State(started): State<Started>,
+    ApiPath(id): ApiPath<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let aborted = async {
+        management(coordinator, &headers)?;
+        coordinator.abort_move(id).await
+    };
+    match aborted.await {
         Ok(()) => placed(coordinator),
         Err(e) => e.into_response(),
     }

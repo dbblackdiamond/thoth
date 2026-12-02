@@ -155,7 +155,10 @@ impl Coordinator {
     fn drop_steps(&self, c: &Collection) -> Result<(), String> {
         // A Move's bootstrap here holds its Shard's keyspaces until its next file, where it
         // finds the Collection dropping.
-        while lock(&self.bootstraps).values().any(|id| *id == c.id) {
+        while lock(&self.bootstraps)
+            .values()
+            .any(|r| r.collection == c.id)
+        {
             if self.stopping().is_some() {
                 return Err("the Server stops before a Move's bootstrap here ended".into());
             }

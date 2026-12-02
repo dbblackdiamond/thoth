@@ -95,6 +95,7 @@ impl Coordinator {
                         .map_err(|e| format!("retiring the source: {e}"))?;
                 }
             }
+            self.progressed(m.id);
         }
     }
 
@@ -103,7 +104,11 @@ impl Coordinator {
     /// Catalog finds. Run under `changes`.
     pub(super) fn move_on(&self, change: Change) -> Result<(), CatalogError> {
         match self.catalog.commit(change) {
-            Ok(_) | Err(CatalogError::Refused(_)) => {}
+            Ok(_) => {
+                let cut = self.fs.crash_point("move.committed");
+                cut.map_err(|e| CatalogError::Unavailable(e.to_string()))?;
+            }
+            Err(CatalogError::Refused(_)) => {}
             Err(e) => return Err(e),
         }
         self.reconcile_placed();
@@ -114,8 +119,11 @@ impl Coordinator {
     /// once the Replica here can lead ([`cannot_lead`]), the source hands over and names the last
     /// Seq it committed, which the Replica here must hold; the Replica becomes the Primary
     /// Replica under the next Primary term, its Primary term marker its first record (CL7),
-    /// before any Catalog names it so, and [`Change::MoveHandedOver`] does. Whether it was handed
-    /// over; false while the Replica cannot lead.
+    /// before any Catalog names it so, and [`Change::MoveHandedOver`] does. The promotion and the
+    /// change are made under `changes`, only while this Node's Catalog still lists the Move at
+    /// its catch-up: an abort applied before is not raced, and one applied after refuses the
+    /// change, the Replica promoted being removed here unnamed. Whether to look at the Catalog
+    /// again at once; false while the Replica cannot lead.
     fn take_over(
         &self,
         catalog: &Catalog,
@@ -130,6 +138,8 @@ impl Coordinator {
             tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, why, "a Move's destination cannot lead yet: its hand-over waits");
             return Ok(false);
         }
+        // Not held across the call: a reconcile removing it here would wait on it.
+        drop(replica);
         let source = source_address(catalog, m)?;
         let client = ShardClient::new(Arc::clone(&self.transport), &source);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -142,6 +152,14 @@ impl Coordinator {
         let through =
             through.map_err(|_| format!("no hand-over from the source within {wait:?}"))?;
         let through = through.map_err(|e| format!("the source's hand-over: {e}"))?;
+        let _change = lock(&self.changes);
+        let catalog = self.catalog.snapshot();
+        let here = listed_to(&catalog, (c.id, s.shard_id, m.id), self.node_id());
+        let Some((c, at, MoveStep::CatchUp)) = here else {
+            return Ok(true);
+        };
+        let s = &c.shards[at];
+        let replica = self.service.shard(identity).map_err(|e| e.to_string())?;
         // Its log is frozen from the Move's start, so the copy holds it whole; one that ships
         // its log (thoth-ng-yyyx.33) ships the rest first.
         let held = replica.shard.committed_seq();
@@ -150,7 +168,6 @@ impl Coordinator {
                 "the Replica here ends at Seq {held}, before the source's last, {through}"
             ));
         }
-        let _change = lock(&self.changes);
         let primary = ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: s.primary_term + 1,
@@ -158,6 +175,8 @@ impl Coordinator {
         let promoted = block_on(replica.shard.set_replica(primary));
         promoted.map_err(|e| format!("making the Replica here the Primary Replica: {e}"))?;
         drop(replica);
+        let cut = self.fs.crash_point("hand_over.promoted");
+        cut.map_err(|e| format!("after making the Replica here the Primary Replica: {e}"))?;
         let handed_over = Change::MoveHandedOver {
             id: c.id,
             shard: s.shard_id,
@@ -199,24 +218,34 @@ impl Coordinator {
             role: ReplicaRole::SecondaryReplica,
             primary_term: s.primary_term + 1,
         };
+        let what = || format!("Shard {} of {}", s.shard_id, c.id);
         let through = block_on(host.shard.set_replica(fence)).map_err(|e| {
-            let what = format!("Shard {} of {}", s.shard_id, c.id);
-            ApiError::Internal(format!("handing {what} over for Move {move_id}: {e}"))
+            ApiError::Internal(format!("handing {} over for Move {move_id}: {e}", what()))
         })?;
+        self.fs
+            .crash_point("hand_over.fenced")
+            .map_err(|e| ApiError::Internal(format!("after handing {} over: {e}", what())))?;
         tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id, through, "a Move's source handed its Shard over: it serves it no more");
         Ok(through)
     }
 
     /// Removes this Node's Replica of each Shard of `c` whose Placement does not name it: a
-    /// Move's source once the Catalog retires it, or what a cut left of one. A step that fails is
-    /// taken up again at the next reconcile of `c`, or at the next start. A Node alone in its
-    /// Catalog holds every Shard.
+    /// Move's source once the Catalog retires it, an aborted Move's destination, or what a cut
+    /// left of either. A Shard whose Move's thread still runs here is left to that thread, which
+    /// runs this once it stops writing there ([`move_here`]). A step that fails is taken up again
+    /// at the next reconcile of `c`, or at the next start. A Node alone in its Catalog holds every
+    /// Shard.
+    ///
+    /// [`move_here`]: super::bootstrap::move_here
     pub(super) fn retire(&self, c: &Collection) {
         let here = self.node_id();
+        let moving = lock(&self.bootstraps);
         let gone: Vec<u32> = (c.shards.iter())
             .filter(|s| !s.placement.contains(&here))
             .map(|s| s.shard_id)
+            .filter(|s| !(moving.values()).any(|r| r.collection == c.id && r.shard == *s))
             .collect();
+        drop(moving);
         if self.catalog.snapshot().nodes.len() < 2 || gone.is_empty() {
             return;
         }
@@ -263,6 +292,8 @@ impl Coordinator {
             };
             let removed = self.engine.remove_shard_keyspaces(identity);
             removed.map_err(|e| format!("Shard {shard_id}: removing its keyspaces: {e}"))?;
+            let cut = fs.crash_point("retire.keyspaces_removed");
+            cut.map_err(|e| format!("Shard {shard_id}: after removing its keyspaces: {e}"))?;
             let removed = remove_tree(fs, &root).and_then(|()| fs.sync_dir(&collection));
             removed.map_err(|e| format!("Shard {shard_id}: deleting its files: {e}"))?;
             tracing::info!(collection = %c.name, collection_id = %c.id, shard = shard_id, "the Replica of a Shard no longer placed here is removed");

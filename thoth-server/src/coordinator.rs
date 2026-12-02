@@ -32,6 +32,7 @@ use tokio::sync::watch;
 use tracing::Instrument;
 use uuid::Uuid;
 
+mod aborts;
 mod alter;
 mod bootstrap;
 mod codebooks;
@@ -42,7 +43,6 @@ mod moves;
 mod route;
 mod search;
 pub use alter::CollectionAlter;
-use bootstrap::move_here;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
 use route::To;
 pub(crate) use route::{fenced, holds_in_sync, holds_primary};
@@ -273,6 +273,15 @@ pub enum StartError {
     Keys(String),
 }
 
+/// A Move to this Node whose thread runs here: its Shard, one Move's thread at a time, and its
+/// progress, which the Leader asks for to tell a stalled Move (`coordinator::aborts`).
+struct MoveClaim {
+    collection: Uuid,
+    shard: u32,
+    /// Raised at each file the copy finishes and each step the Move takes here.
+    progress: u64,
+}
+
 pub struct Coordinator {
     server: ServerConfig,
     engine_config: EngineConfig,
@@ -301,9 +310,8 @@ pub struct Coordinator {
     drops: Mutex<BTreeSet<Uuid>>,
     /// Wakes the Codebook thread, once it runs ([`Coordinator::follow`]).
     codebooks: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
-    /// The Moves to this Node whose thread runs here, by id, with their Collection's id
-    /// ([`Coordinator::bootstraps`]).
-    bootstraps: Mutex<BTreeMap<u64, Uuid>>,
+    /// The Moves to this Node whose thread runs here, by id ([`Coordinator::bootstraps`]).
+    bootstraps: Mutex<BTreeMap<u64, MoveClaim>>,
     /// The copy of each Move from this Node whose destination streams its keyspaces, by the
     /// Move's id: the latest export for it, until its `vis` is streamed or the Move leaves its
     /// bootstrap ([`Coordinator::export_part`]). Held across an export's pin and snapshot.
@@ -588,6 +596,7 @@ impl Coordinator {
             return;
         };
         self.start_codebooks();
+        self.watch_stalls();
         let this = Arc::downgrade(self);
         // Holds the Coordinator only while it reconciles, not while a change made here holds
         // `changes`, so a Coordinator dropped meanwhile is dropped by its owner.
@@ -626,12 +635,7 @@ impl Coordinator {
                                 let task = task.spawn(finish);
                                 task.expect("a thread for the drop task");
                             }
-                            for (c, at, m) in this.bootstraps() {
-                                let this = Arc::downgrade(&this);
-                                let task = std::thread::Builder::new().name("thoth-move".into());
-                                let task = task.spawn(move || move_here(this, c, at, m));
-                                task.expect("a thread for a Move");
-                            }
+                            this.run_moves();
                         }
                         change.is_some()
                     };

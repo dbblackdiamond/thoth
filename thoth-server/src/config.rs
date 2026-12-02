@@ -24,6 +24,7 @@
 //!   request_bytes: 268435456
 //!   max_pending_delete_jobs: 8
 //!   max_searches_in_flight: 0     # 4 times the Engine's searching cores
+//!   move_stall_timeout: 10m
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -93,6 +94,10 @@ pub struct ServerConfig {
     /// Searches in flight; one more is refused with 429. Zero is 4 times the Engine's
     /// searching cores.
     pub max_searches_in_flight: u32,
+    /// A Move whose destination copies no file and records no step for this long is abandoned
+    /// by a Catalog change the Leader proposes (clustering design section 8).
+    #[serde(with = "humantime_serde")]
+    pub move_stall_timeout: Duration,
     /// Tests only, never read from the file: every Shard is searched as one on another Node
     /// would be, its rerank, rescore and fetch by DocKey, each on a new view of the Shard,
     /// rather than through the view of the clauses round (clustering design section 6.2).
@@ -137,6 +142,7 @@ impl Default for ServerConfig {
             request_bytes: 256 << 20,
             max_pending_delete_jobs: 8,
             max_searches_in_flight: 0,
+            move_stall_timeout: Duration::from_secs(600),
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
         }
@@ -198,6 +204,12 @@ impl Config {
             return Err(invalid(
                 "server.ingest_wait",
                 "must be shorter than server.request_deadline",
+            ));
+        }
+        if s.move_stall_timeout.is_zero() {
+            return Err(invalid(
+                "server.move_stall_timeout",
+                "must be greater than zero",
             ));
         }
         if !valid_name(&s.tenant.name) {
@@ -269,6 +281,7 @@ mod tests {
         assert_eq!(c.server.max_batch_documents, 10_000);
         assert_eq!(c.server.ingest_wait, Duration::from_secs(1));
         assert_eq!(c.server.request_bytes, 256 << 20);
+        assert_eq!(c.server.move_stall_timeout, Duration::from_secs(600));
         assert_eq!(c.engine, EngineConfig::default());
     }
 
@@ -315,6 +328,7 @@ mod tests {
             "server:\n  data_dir: d\n  tenant: { name: Acme }\n",
             "server:\n  data_dir: d\n  max_shards_per_collection: 0\n",
             "server:\n  data_dir: d\n  request_deadline: 0s\n",
+            "server:\n  data_dir: d\n  move_stall_timeout: 0s\n",
             "server:\n  data_dir: d\n  max_batch_documents: 10001\n",
             "server:\n  data_dir: d\n  request_bytes: 1024\n",
             "server:\n  data_dir: d\n  ingest_wait: 1\n", // a duration needs its unit

@@ -140,6 +140,13 @@ pub enum ShardRequest {
         shard: ShardIdentity,
         move_id: u64,
     },
+    /// How far the destination of Move `move_id` has gone: a count it raises at each file its
+    /// copy finishes and each step it takes, which the Leader asks for to tell a stalled Move
+    /// (clustering design section 8). Answered by the Coordinator of the destination.
+    MoveProgress {
+        shard: ShardIdentity,
+        move_id: u64,
+    },
     /// The next part of the copy Move `move_id`'s source made at Manifest `manifest_id`
     /// ([`ShardExported`]), answered by the source's Coordinator as `ExportShard` is.
     ExportPart {
@@ -230,6 +237,9 @@ pub enum ShardResponse {
     },
     HandOver {
         through: u64,
+    },
+    MoveProgress {
+        progress: u64,
     },
     /// A CBOR byte string, as a `Vec<u8>` would go as an array of integers, and its BLAKE3
     /// hash, which the destination checks.
@@ -791,7 +801,10 @@ impl ShardService {
                 }
             }
             // Its files are offered on the Node's network, which the Coordinator holds.
-            Q::ExportShard { .. } | Q::HandOver { .. } | Q::ExportPart { .. } => {
+            Q::ExportShard { .. }
+            | Q::HandOver { .. }
+            | Q::ExportPart { .. }
+            | Q::MoveProgress { .. } => {
                 return Err(ApiError::Internal(
                     "a Move's op is the Coordinator's".into(),
                 ))
@@ -917,6 +930,17 @@ impl ShardClient {
             ShardResponse::ExportPart { .. } => Err(ApiError::Internal(
                 "a part of a Move's copy does not hash as its source sent it".into(),
             )),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// How far the destination of Move `move_id` has gone ([`ShardRequest::MoveProgress`]).
+    pub async fn move_progress(&self, shard: ShardIdentity, move_id: u64) -> Result<u64, ApiError> {
+        match self
+            .call(&ShardRequest::MoveProgress { shard, move_id })
+            .await?
+        {
+            ShardResponse::MoveProgress { progress } => Ok(progress),
             _ => Err(unexpected()),
         }
     }
@@ -1229,6 +1253,10 @@ mod tests {
                 shard: shard(),
                 move_id: 12,
             },
+            ShardRequest::MoveProgress {
+                shard: shard(),
+                move_id: 12,
+            },
         ];
         requests.iter().for_each(round_trip);
         // A mutation's frame decodes to the mutation framed.
@@ -1302,6 +1330,7 @@ mod tests {
                 drifted: false,
             },
             ShardResponse::HandOver { through: 41 },
+            ShardResponse::MoveProgress { progress: 3 },
         ];
         for response in responses {
             round_trip(&Ok::<_, ApiError>(response));
