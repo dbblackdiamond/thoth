@@ -164,6 +164,8 @@ pub enum ShardRequest {
         shard: ShardIdentity,
         move_id: u64,
         from: u64,
+        /// 0 from a release before it, which leaves the Move's pin where it is.
+        #[serde(default)]
         held: u64,
     },
 }
