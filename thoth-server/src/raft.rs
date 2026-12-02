@@ -570,16 +570,17 @@ const LEASE_WAIT: Duration = Duration::from_secs(3);
 
 /// Asks the Node `node`, at the cluster address `to`, to promise the recovery whose state
 /// `recovered` is ([`recovery`]): to hold a durable vote for its Node at its term. With `keep`
-/// false, only whether it would, writing nothing. `Err` when no answer comes within
-/// [`ASK_WAIT`]; `Ok(Err)` when what answers there does not read the ask, as a Node of an
-/// earlier release, which does not know it.
+/// false, only whether it would, writing nothing. Over a connection made for the ask
+/// ([`Transport::call_fresh`]): `Err` unreachable when none is made within [`ASK_WAIT`], and
+/// unanswered when no answer comes within [`ASK_WAIT`] once one is; `Ok(Err)` when what answers
+/// there does not read the ask, as a Node of an earlier release, which does not know it.
 pub async fn ask_promise(
     transport: &dyn Transport,
     to: &str,
     node: NodeId,
     recovered: &Applied,
     keep: bool,
-) -> Result<Result<Promised, String>, String> {
+) -> Result<Result<Promised, String>, transport::CallError> {
     let last = recovered.last.expect("a recovery's log id");
     let vote = Vote::new(last.leader_id.term, last.leader_id.node_id);
     let ask = VoteRequest::new(vote, Some(last));
@@ -588,9 +589,7 @@ pub async fn ask_promise(
         ask,
         keep,
     });
-    let answer = tokio::time::timeout(ASK_WAIT, transport.call(to, message)).await;
-    let answer = answer.map_err(|_| format!("no answer within {ASK_WAIT:?}"))?;
-    let answer = answer.map_err(|e| e.to_string())?;
+    let answer = transport.call_fresh(to, message, ASK_WAIT).await?;
     let read = ciborium::from_reader::<Result<Promised, String>, _>(answer.as_slice());
     Ok(read.unwrap_or_else(|e| Err(e.to_string())))
 }
@@ -852,7 +851,8 @@ pub enum JoinAnswer {
     Retry(String),
 }
 
-/// How long a [`Join`] waits for its answer: adding a Node is one Catalog change.
+/// How long a [`Join`] waits for its answer: adding a Node is one Catalog change. A recovery's
+/// ask for a promise waits as long for its connection, then as long again for its answer.
 const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Sends `join` to the Node at the cluster address `to`.

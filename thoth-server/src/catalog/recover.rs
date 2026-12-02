@@ -22,9 +22,11 @@
 //! second one is made beside it: each such Node promises it, holding a durable vote for this
 //! Node at its term (`raft::promise`), and refuses while it leads, hears from a Leader, is the
 //! only voter of its Catalog (a recovery it made), has its group stopped (a recovery it makes),
-//! or holds a vote at that term or later for another Node. A Node named lost that answers is not
-//! lost, and refuses the call. Two calls at once each stop their group before they ask, so each
-//! refuses the other.
+//! or holds a vote at that term or later for another Node. A Node named lost is taken as lost
+//! only when no connection to its cluster address can be made, over a new one, so that a
+//! connection made before its host stopped is not taken for it running: one reached runs, and
+//! refuses the call, whether it answers, answers a status, or does not answer within the wait.
+//! Two calls at once each stop their group before they ask, so each refuses the other.
 //!
 //! Its steps, and what a cut at each leaves ([`CatalogStore::make_only_voter`]):
 //!
@@ -41,6 +43,7 @@
 //!    and openraft purges its log, all of it below the snapshot's index.
 use super::*;
 use crate::raft::NodeId;
+use crate::transport::CallError;
 use std::collections::BTreeMap;
 
 /// What a recovery makes, or would.
@@ -65,7 +68,7 @@ impl CatalogStore {
     /// this Node leads or hears from a Leader, while a join is under way, when a Node of `lost`
     /// is this one or not in its Catalog, when the voters left without `lost` could elect a
     /// Leader, when a Node not named lost does not promise it, or would not, and when a Node
-    /// named lost answers. Returns once this Node leads. Blocking.
+    /// named lost runs. Returns once this Node leads. Blocking.
     pub fn make_only_voter(
         &self,
         lost: &BTreeSet<Uuid>,
@@ -125,8 +128,8 @@ impl CatalogStore {
     /// Asks every Node of `nodes` but this one, all at once, to promise the recovery `recovered`
     /// ([`raft::ask_promise`]), or with `keep` false whether it would; returns the highest term
     /// their votes hold. Refused, naming each, unless every Node not in `lost` promises, and no
-    /// Node of `lost` answers: whatever answers at its address, but another Node, is that Node
-    /// running.
+    /// Node of `lost` runs: a connection made to its address, whatever comes of it but another
+    /// Node answering there, is that Node running.
     fn promises(
         &self,
         nodes: &BTreeMap<NodeId, NodeAddr>,
@@ -140,7 +143,10 @@ impl CatalogStore {
             async move {
                 let answer = match &addr.cluster {
                     Some(to) => raft::ask_promise(transport, to, *n, recovered, keep).await,
-                    None => Err("it has no cluster address".into()),
+                    None => Err(CallError::Unreachable(format!(
+                        "{} (it has no cluster address)",
+                        Uuid::from_u128(*n)
+                    ))),
                 };
                 (*n, answer)
             }
@@ -158,10 +164,15 @@ impl CatalogStore {
                         ));
                     }
                 }
-                Err(_) if lost => {}
-                _ if lost => why.push(format!(
-                    "Node {named} is named lost and answers: it is not lost"
-                )),
+                // No connection to its address: lost, as the operator says.
+                Err(CallError::Unreachable(_)) if lost => {}
+                _ if lost => {
+                    let sign = answer.err().map_or("it answers".into(), |e| e.to_string());
+                    why.push(format!(
+                        "Node {named} is named lost and runs ({sign}): stop it, or cut it off \
+                         for good, and call again"
+                    ))
+                }
                 Err(e) => why.push(format!("Node {named} does not answer: {e}")),
                 Ok(Err(e)) => why.push(format!("Node {named} refuses: {e}")),
                 Ok(Ok(p)) => {
@@ -176,7 +187,7 @@ impl CatalogStore {
             true => Ok(seen),
             false => Err(refused(format!(
                 "every Node not named lost must promise the recovery, and no Node named lost \
-                 answer: {}",
+                 run: {}",
                 why.join("; ")
             ))),
         }
