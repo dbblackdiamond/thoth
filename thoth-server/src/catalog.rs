@@ -2622,6 +2622,10 @@ mod tests {
                 answer
             })
         }
+
+        fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> transport::Answer {
+            self.0.call_fresh(to, request, wait)
+        }
     }
 
     #[test]
