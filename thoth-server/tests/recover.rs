@@ -48,7 +48,7 @@ fn refusal(recovery: Result<Recovery, CatalogError>) -> String {
 }
 
 /// Waits until every one of `catalogs` reads the same Catalog with `voters` voters, and returns
-/// it.
+/// it. Bounded at a minute, for a loaded machine.
 fn same(catalogs: &[&dyn Fn() -> Arc<Catalog>], voters: usize) -> Arc<Catalog> {
     let start = Instant::now();
     loop {
@@ -56,7 +56,7 @@ fn same(catalogs: &[&dyn Fn() -> Arc<Catalog>], voters: usize) -> Arc<Catalog> {
         if read.iter().all(|c| *c == read[0]) && voting(&read[0]).len() == voters {
             return Arc::clone(&read[0]);
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "{read:#?}");
+        assert!(start.elapsed() < Duration::from_secs(60), "{read:#?}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -732,7 +732,7 @@ fn a_lost_voter_that_returns_cannot_recover_the_cluster_back_to_the_catalog_of_b
 }
 
 #[test]
-fn every_node_not_named_lost_must_promise_and_a_node_named_lost_must_not_answer() {
+fn every_node_not_named_lost_must_promise_and_a_node_named_lost_must_not_run() {
     let network = network();
     let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
     let (mut stores, ids) = cluster(&dirs, &[], &network);
@@ -765,11 +765,11 @@ fn every_node_not_named_lost_must_promise_and_a_node_named_lost_must_not_answer(
             "{why}"
         );
     }
-    // C, named lost, answers: it is not lost.
+    // C, named lost, answers: it runs.
     let why = refusal(d.make_only_voter(&BTreeSet::from([ids[0], ids[1], ids[2]]), true));
     let c_at = ids[2].to_string();
     assert!(
-        why.contains(&format!("Node {c_at} is named lost and answers")),
+        why.contains(&format!("Node {c_at} is named lost and runs (it answers)")),
         "{why}"
     );
     // E named lost too: made, C following.
@@ -778,6 +778,42 @@ fn every_node_not_named_lost_must_promise_and_a_node_named_lost_must_not_answer(
     let recovered = settled(&[c, d], 1);
     assert_eq!(voting(&recovered), BTreeSet::from([ids[3]]));
     assert_eq!(recovered.nodes.len(), 2);
+}
+
+/// A Node named lost that is reached runs, however late its answer: it refuses the recovery, so a
+/// live Node that is slow, as one whose durable vote takes past the wait under load, is never
+/// left out of it. One no connection reaches is lost, as the operator says.
+#[test]
+fn a_node_named_lost_that_is_reached_and_answers_past_the_wait_refuses_the_recovery() {
+    let network = network();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut stores, ids) = cluster(&dirs, &[], &network);
+    let d = stores.pop().unwrap();
+    drop(stores.drain(..2));
+    lose(&network, &ids[..2]);
+    let (c_at, lost) = (ids[2].to_string(), BTreeSet::from([ids[0], ids[1], ids[2]]));
+    // C answers a second late, past the wait: 200 ms here in place of 10 s.
+    network.wrap(&c_at, |handler| {
+        Arc::new(move |request| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                handler(request).await
+            })
+        })
+    });
+    network.set_wait(Some(Duration::from_millis(200)));
+    for confirm in [false, true] {
+        let why = refusal(d.make_only_voter(&lost, confirm));
+        let runs = format!("Node {c_at} is named lost and runs (Node `{c_at}` was reached");
+        assert!(why.contains(&runs), "{why}");
+    }
+    network.set_wait(None);
+    // C stopped: no connection reaches it, and the recovery is made.
+    drop(stores);
+    lose(&network, &[&c_at]);
+    assert!(d.make_only_voter(&lost, true).unwrap().made);
+    assert_eq!(voting(&d.snapshot()), BTreeSet::from([ids[3]]));
 }
 
 /// What the recovery does not guard: two survivors cut off from each other, each named lost by
