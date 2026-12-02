@@ -12,14 +12,16 @@
 //! the Move on to its catch-up, and the destination's reconcile opens the Replica, a Secondary
 //! Replica no request is routed to. The source keeps answering throughout, and nothing waits on
 //! the destination. A step that fails is begun again; a cut leaves a marked directory, which the
-//! next import clears, or a whole one, which the restart records and opens.
+//! next import clears, or a whole one, which the restart records and opens. The same thread then
+//! hands the Shard over (`hand_over.rs`).
 //!
 //! [`ShardRequest::ExportShard`]: crate::shard_service::ShardRequest::ExportShard
 //! [`Offers`]: crate::file_copy::Offers
 use super::dropping::remove_tree;
+use super::hand_over::listed_to;
 use super::route::locate;
 use super::{lock, ApiError, Coordinator};
-use crate::catalog::{Catalog, CatalogError, Change, CollectionState, Move, MoveStep, ShardRange};
+use crate::catalog::{Catalog, Change, CollectionState, Move, MoveStep, ShardRange};
 use crate::file_copy::{self, CopyError, Offered};
 use crate::shard_service::{ShardClient, ShardExported};
 use std::path::{Component, Path};
@@ -185,9 +187,8 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Claims the bootstrap of each Move the Catalog lists to this Node at its bootstrap that no
-    /// task here runs, for the caller to run on a thread of its own ([`bootstrap`]). Run under
-    /// `changes`.
+    /// Claims each Move the Catalog lists to this Node that no task here runs, for the caller
+    /// to run on a thread of its own ([`move_here`]). Run under `changes`.
     pub(super) fn bootstraps(&self) -> Vec<(Uuid, u32, Move)> {
         let catalog = self.catalog.snapshot();
         let (here, mut running) = (self.node_id(), lock(&self.bootstraps));
@@ -195,7 +196,7 @@ impl Coordinator {
         for c in (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active) {
             for s in &c.shards {
                 let m = s.moving.as_ref();
-                let m = m.filter(|m| m.destination == here && m.step == MoveStep::Bootstrap);
+                let m = m.filter(|m| m.destination == here);
                 if let Some(m) = m.filter(|m| !running.contains_key(&m.id)) {
                     running.insert(m.id, c.id);
                     claimed.push((c.id, s.shard_id, m.clone()));
@@ -209,28 +210,18 @@ impl Coordinator {
     /// bootstrap, to this Node.
     fn bootstrapping(&self, id: Uuid, shard: u32, m: &Move) -> bool {
         let catalog = self.catalog.snapshot();
-        let c = catalog.collections.iter().find(|c| c.id == id);
-        let c = c.filter(|c| c.state == CollectionState::Active);
-        let s = c.and_then(|c| c.shards.iter().find(|s| s.shard_id == shard));
-        s.and_then(|s| s.moving.as_ref()).is_some_and(|listed| {
-            listed.id == m.id
-                && listed.step == MoveStep::Bootstrap
-                && listed.destination == self.node_id()
-        })
+        let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
+        listed.is_some_and(|(_, _, step)| step == MoveStep::Bootstrap)
     }
 
     /// One attempt at Move `m`'s bootstrap of Shard `shard` of Collection `id` here: copies the
-    /// Shard unless its directory holds a finished import, then records it. Whether nothing is
-    /// left to do: the copy recorded, or the Move no longer listed at its bootstrap.
-    fn bootstrap_once(&self, id: Uuid, shard: u32, m: &Move) -> Result<bool, String> {
-        if !self.bootstrapping(id, shard, m) {
-            return Ok(true);
-        }
+    /// Shard unless its directory holds a finished import, then records it, unless the Move is
+    /// no longer listed at its bootstrap.
+    pub(super) fn bootstrap_once(&self, id: Uuid, shard: u32, m: &Move) -> Result<(), String> {
         let catalog = self.catalog.snapshot();
-        let c = catalog.collections.iter().find(|c| c.id == id);
-        let at = c.and_then(|c| c.shards.iter().position(|s| s.shard_id == shard));
-        let (Some(c), Some(at)) = (c, at) else {
-            return Ok(true);
+        let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
+        let Some((c, at, MoveStep::Bootstrap)) = listed else {
+            return Ok(());
         };
         let (fs, root) = (&*self.fs, self.shard_root(id, shard));
         // Only an import writes there while the Move is at its bootstrap, its marker first.
@@ -245,14 +236,8 @@ impl Coordinator {
             shard,
             move_id: m.id,
         };
-        match self.catalog.commit(change) {
-            // Refused: recorded already, or the Move is gone.
-            Ok(_) | Err(CatalogError::Refused(_)) => {}
-            Err(e) => return Err(format!("recording the copy: {e}")),
-        }
-        // Opens the Replica, once the Catalog places it here.
-        self.reconcile_placed();
-        Ok(true)
+        // Its reconcile opens the Replica, once the Catalog places it here.
+        (self.move_on(change)).map_err(|e| format!("recording the copy: {e}"))
     }
 
     /// Imports Shard `identity` at `root` from the export of Move `m`'s source.
@@ -263,9 +248,7 @@ impl Coordinator {
         root: &Path,
         m: &Move,
     ) -> Result<(), String> {
-        let source = (catalog.nodes.get(&m.source)).and_then(|n| n.addr.cluster.clone());
-        let source =
-            source.ok_or_else(|| format!("no address for the source, Node {}", m.source))?;
+        let source = source_address(catalog, m)?;
         let transport = Arc::clone(&self.transport);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -356,20 +339,27 @@ impl Coordinator {
     }
 }
 
-/// The destination's bootstrap of Move `m` of Shard `shard` of Collection `id`, on a thread of
-/// its own, until nothing is left to do or the Node stops ([`Coordinator::bootstrap_once`]); then
-/// its claim goes. A failed attempt is begun again after 100 ms, doubled up to 5 s, as the
-/// source may not hold the Move yet or be out of reach. Between attempts the thread does not
-/// hold the Coordinator, so a Coordinator dropped meanwhile ends it.
-pub(super) fn bootstrap(this: Weak<Coordinator>, id: Uuid, shard: u32, m: Move) {
+/// The cluster address of Move `m`'s source in `catalog`.
+pub(super) fn source_address(catalog: &Catalog, m: &Move) -> Result<String, String> {
+    let source = (catalog.nodes.get(&m.source)).and_then(|n| n.addr.cluster.clone());
+    source.ok_or_else(|| format!("no address for the source, Node {}", m.source))
+}
+
+/// The destination's part of Move `m` of Shard `shard` of Collection `id`, on a thread of its
+/// own, until nothing is left to do or the Node stops ([`Coordinator::move_once`]): the copy, the
+/// hand-over and the retire; then its claim goes. An attempt that fails, or finds the Replica
+/// here unable to lead yet, is made again after 100 ms, doubled up to 5 s, as the source may not
+/// hold the Move yet or be out of reach. Between attempts the thread does not hold the
+/// Coordinator, so a Coordinator dropped meanwhile ends it.
+pub(super) fn move_here(this: Weak<Coordinator>, id: Uuid, shard: u32, m: Move) {
     let mut wait = Duration::from_millis(100);
     loop {
         let Some(this) = this.upgrade() else {
             return;
         };
         let done = this.stopping().is_some()
-            || this.bootstrap_once(id, shard, &m).unwrap_or_else(|cause| {
-                tracing::warn!(collection_id = %id, shard, move_id = m.id, cause, "a Move's bootstrap here failed: begun again");
+            || this.move_once(id, shard, &m).unwrap_or_else(|cause| {
+                tracing::warn!(collection_id = %id, shard, move_id = m.id, cause, "a Move's step here failed: begun again");
                 false
             });
         if done {

@@ -37,11 +37,12 @@ mod bootstrap;
 mod codebooks;
 mod delete_jobs;
 mod dropping;
+mod hand_over;
 mod moves;
 mod route;
 mod search;
 pub use alter::CollectionAlter;
-use bootstrap::bootstrap;
+use bootstrap::move_here;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
 use route::To;
 pub(crate) use route::{fenced, holds_in_sync, holds_primary};
@@ -300,7 +301,7 @@ pub struct Coordinator {
     drops: Mutex<BTreeSet<Uuid>>,
     /// Wakes the Codebook thread, once it runs ([`Coordinator::follow`]).
     codebooks: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
-    /// The Moves to this Node whose bootstrap runs here, by id, with their Collection's id
+    /// The Moves to this Node whose thread runs here, by id, with their Collection's id
     /// ([`Coordinator::bootstraps`]).
     bootstraps: Mutex<BTreeMap<u64, Uuid>>,
     /// Held across a Move's export on its source: one at a time.
@@ -537,9 +538,9 @@ impl Coordinator {
             stop: watch::Sender::new(None),
             stats,
         };
+        // Every Collection: one no longer placed here may have left a Replica to remove.
         let catalog = coordinator.catalog.snapshot();
-        let placed = |c: &&Collection| (c.shards.iter()).any(|s| coordinator.here(&catalog, s));
-        for collection in catalog.collections.iter().filter(placed) {
+        for collection in &catalog.collections {
             coordinator.reconcile(collection);
         }
         // shortcut: at start a drop left unfinished runs before the Server serves; move it to
@@ -626,8 +627,8 @@ impl Coordinator {
                             for (c, at, m) in this.bootstraps() {
                                 let this = Arc::downgrade(&this);
                                 let task = std::thread::Builder::new().name("thoth-move".into());
-                                let task = task.spawn(move || bootstrap(this, c, at, m));
-                                task.expect("a thread for a Move's bootstrap");
+                                let task = task.spawn(move || move_here(this, c, at, m));
+                                task.expect("a thread for a Move");
                             }
                         }
                         change.is_some()
@@ -1021,11 +1022,13 @@ impl Coordinator {
     /// Collection with no Shard here is left alone. A `dropping` Collection's Shards are not
     /// opened: its drop task removes them ([`Coordinator::drops`]). Then holds each hosted Shard
     /// as the Moves the Catalog lists ask ([`Coordinator::hold_moves`]). Idempotent; runs for every
-    /// Collection placed here at start and after each catalog change.
+    /// Collection at start and after each catalog change. First it removes the Replicas here of
+    /// the Shards whose Placement no longer names this Node ([`Coordinator::retire`]).
     fn reconcile(&self, c: &Collection) {
         if c.state == CollectionState::Dropping {
             return;
         }
+        self.retire(c);
         self.open_placed(c);
         self.hold_moves(c);
     }

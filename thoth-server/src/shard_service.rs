@@ -132,6 +132,14 @@ pub enum ShardRequest {
         shard: ShardIdentity,
         move_id: u64,
     },
+    /// The source of Move `move_id` stops serving the Shard's writes and gets, for good, and
+    /// answers the last Seq it committed (clustering design section 8, step 4). Answered by the
+    /// Coordinator of the source, which refuses it, naming its Catalog version, unless that
+    /// Catalog lists the Move from there at its catch-up.
+    HandOver {
+        shard: ShardIdentity,
+        move_id: u64,
+    },
 }
 
 /// A Move's copy of a Shard as its source offers it ([`ShardRequest::ExportShard`]): the
@@ -195,6 +203,9 @@ pub enum ShardResponse {
     },
     ExportShard {
         export: Box<ShardExported>,
+    },
+    HandOver {
+        through: u64,
     },
 }
 
@@ -750,8 +761,10 @@ impl ShardService {
                 }
             }
             // Its files are offered on the Node's network, which the Coordinator holds.
-            Q::ExportShard { .. } => {
-                return Err(ApiError::Internal("an export is the Coordinator's".into()))
+            Q::ExportShard { .. } | Q::HandOver { .. } => {
+                return Err(ApiError::Internal(
+                    "a Move's op is the Coordinator's".into(),
+                ))
             }
         })
     }
@@ -837,6 +850,18 @@ impl ShardClient {
             .await?
         {
             ShardResponse::ExportShard { export } => Ok(*export),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// The source of Move `move_id` stops serving `shard` ([`ShardRequest::HandOver`]); the
+    /// last Seq it committed.
+    pub async fn hand_over(&self, shard: ShardIdentity, move_id: u64) -> Result<u64, ApiError> {
+        match self
+            .call(&ShardRequest::HandOver { shard, move_id })
+            .await?
+        {
+            ShardResponse::HandOver { through } => Ok(through),
             _ => Err(unexpected()),
         }
     }
@@ -1145,6 +1170,10 @@ mod tests {
                 shard: shard(),
                 field_id: 4,
             },
+            ShardRequest::HandOver {
+                shard: shard(),
+                move_id: 12,
+            },
         ];
         requests.iter().for_each(round_trip);
         // A mutation's frame decodes to the mutation framed.
@@ -1217,6 +1246,7 @@ mod tests {
                 lost: true,
                 drifted: false,
             },
+            ShardResponse::HandOver { through: 41 },
         ];
         for response in responses {
             round_trip(&Ok::<_, ApiError>(response));
