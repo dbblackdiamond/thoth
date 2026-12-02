@@ -202,12 +202,12 @@ definition of a Collection with a Replica here it installs the version the Catal
 (`Collection::codebooks`) on each Replica below it, from its copy in `data_dir/codebooks/`, or
 copied from the Node that trained it (`file_copy::fetch`); and on the Node that trains the
 Collection's Codebooks (`Catalog::trainer`: the one holding the Primary Replica of Shard 1), it
-asks each Shard what it holds (`ShardRequest::VectorHeld`), samples each (`SampleVectors`),
-trains (`VectorIndex::train_version`), writes and offers the file and commits
-`Change::Codebook`. A Collection whose Shards are all on the Node keeps the Engine's retraining
-(`VectorIndex::maintain`) once its Replicas hold the version named; the Engine's own
-`thoth-trainer` thread does not run on a Server, whose vector handles it opens with
-`vector.trainer_interval` 0 (`host.rs`).
+asks each Shard what it holds (`ShardRequest::VectorHeld`: entries, floor, a lost Codebook, a
+drift), and when the first version or a retrain is due, samples each (`SampleVectors`), trains
+(`VectorIndex::train_version`), writes and offers the file and commits `Change::Codebook`.
+Each Node removes the files of versions below the one named once its Replicas hold them. The
+Engine's own `thoth-trainer` thread does not run on a Server, whose vector handles it opens
+with `vector.trainer_interval` 0 (`host.rs`): every Collection retrains through the Catalog.
 
 ### 2.5 The catalog
 
@@ -1058,8 +1058,8 @@ Differences between the design documents and `main`; the code is what runs.
   may hold one step's worth.
 - **Replication and clustering.** Quorum commit, leader terms and fencing, follower
   reconciliation, relocation and Shard splits are not implemented. Commit is a local
-  `sync_data`. The Catalog names one Codebook version per vector definition across Nodes
-  (`coordinator/codebooks.rs`); a spread Collection is not retrained yet (thoth-ng-yyyx.39).
+  `sync_data`. The Catalog names one Codebook version per vector definition across Nodes, and
+  its trainer retrains it for the whole Collection (`coordinator/codebooks.rs`).
 - **Phase-1 scope fence.** Superseded by ADR-0001: the first gate covers the full engine.
 - **Search consistency options.** The design's opt-in `latest-exclusions` read exists in the
   engine (`Shard::search_view_latest`) but the Server always uses the default snapshot view; a
