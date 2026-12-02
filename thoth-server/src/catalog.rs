@@ -198,6 +198,15 @@ pub enum Change {
     /// the Shard copied: the Move goes on from its bootstrap to its catch-up, and the
     /// destination opens its Replica. Refused for a Move not listed, or past its bootstrap.
     MoveBootstrapped { id: Uuid, shard: u32, move_id: u64 },
+    /// Move `move_id` of Shard `shard` of the active Collection `id` hands over: its destination
+    /// is the Shard's Primary Replica under the next Primary term, and its In-sync set alone. Its
+    /// source keeps its Replica, serving nothing, until the retire. Refused for a Move not
+    /// listed, or not at its catch-up.
+    MoveHandedOver { id: Uuid, shard: u32, move_id: u64 },
+    /// Move `move_id` of Shard `shard` of the active Collection `id` retires its source: the
+    /// source leaves the Shard's Placement, whose Node then removes its Replica, and the Move
+    /// ends. Refused for a Move not listed, or not handed over.
+    MoveRetired { id: Uuid, shard: u32, move_id: u64 },
 }
 
 /// openraft logs a change by it.
@@ -227,6 +236,12 @@ impl Display for Change {
             } => write!(f, "Codebook v{} of {id} for {definition}", codebook.version),
             Change::MoveBootstrapped { id, shard, move_id } => {
                 write!(f, "Move {move_id} of {id} Shard {shard} bootstrapped")
+            }
+            Change::MoveHandedOver { id, shard, move_id } => {
+                write!(f, "Move {move_id} of {id} Shard {shard} handed over")
+            }
+            Change::MoveRetired { id, shard, move_id } => {
+                write!(f, "Move {move_id} of {id} Shard {shard} retired")
             }
         }
     }
@@ -354,6 +369,9 @@ pub enum MoveStep {
     /// pinned Manifest held it, and opens its Replica, catching up. The source's log stays
     /// frozen and pinned.
     CatchUp,
+    /// From [`Change::MoveHandedOver`]: the destination is the Primary Replica under the next
+    /// Primary term. The source keeps its Replica, frozen and pinned, until the retire.
+    HandedOver,
 }
 
 impl ShardRange {
@@ -659,17 +677,39 @@ impl Catalog {
                 c.version = version;
             }
             Change::MoveBootstrapped { id, shard, move_id } => {
-                let c = self.find(id, CollectionState::Active)?;
-                let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
-                    .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
-                let m = (s.moving.as_mut()).filter(|m| m.id == move_id);
-                let m =
-                    m.ok_or_else(|| format!("Shard {shard} of {id} lists no Move {move_id}"))?;
+                let (c, s, m) = self.listed_move(id, shard, move_id)?;
                 if m.step != MoveStep::Bootstrap {
                     return Err(format!("Move {move_id} is past its bootstrap"));
                 }
-                m.step = MoveStep::CatchUp;
-                c.version = version;
+                s.moving = Some(Move {
+                    step: MoveStep::CatchUp,
+                    ..m
+                });
+                *c = version;
+            }
+            Change::MoveHandedOver { id, shard, move_id } => {
+                let (c, s, m) = self.listed_move(id, shard, move_id)?;
+                if m.step != MoveStep::CatchUp {
+                    return Err(format!("Move {move_id} is not at its catch-up"));
+                }
+                s.primary_replica = Some(m.destination);
+                s.primary_term += 1;
+                s.in_sync = BTreeSet::from([m.destination]);
+                s.moving = Some(Move {
+                    step: MoveStep::HandedOver,
+                    ..m
+                });
+                *c = version;
+            }
+            Change::MoveRetired { id, shard, move_id } => {
+                let (c, s, m) = self.listed_move(id, shard, move_id)?;
+                if m.step != MoveStep::HandedOver {
+                    return Err(format!("Move {move_id} is not handed over"));
+                }
+                s.placement.remove(&m.source);
+                s.in_sync.remove(&m.source);
+                s.moving = None;
+                *c = version;
             }
         }
         self.version = version;
@@ -760,6 +800,22 @@ impl Catalog {
                 held.join(", ")
             )),
         }
+    }
+
+    /// The version of the active Collection `id`, its Shard `shard` and the Move `move_id` that
+    /// Shard lists, for a change that moves the Move on.
+    fn listed_move(
+        &mut self,
+        id: Uuid,
+        shard: u32,
+        move_id: u64,
+    ) -> Result<(&mut u64, &mut ShardRange, Move), String> {
+        let c = self.find(id, CollectionState::Active)?;
+        let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
+            .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+        let m = (s.moving.clone()).filter(|m| m.id == move_id);
+        let m = m.ok_or_else(|| format!("Shard {shard} of {id} lists no Move {move_id}"))?;
+        Ok((&mut c.version, s, m))
     }
 
     fn find(&mut self, id: Uuid, state: CollectionState) -> Result<&mut Collection, String> {
@@ -2175,8 +2231,8 @@ mod tests {
     }
 
     #[test]
-    fn a_move_is_started_and_its_bootstrap_recorded_by_one_change_each_or_refused_changing_nothing()
-    {
+    fn a_move_is_started_bootstrapped_handed_over_and_retired_by_one_change_each_or_refused_changing_nothing(
+    ) {
         let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
         let node = NodeRecord {
             addr: NodeAddr::default(),
@@ -2276,6 +2332,62 @@ mod tests {
         assert!(s.hosted_on(ids[0]) && s.hosted_on(ids[1]) && !s.hosted_on(ids[2]));
         let refused = catalog.apply(bootstrapped(version)).unwrap_err();
         assert!(refused.contains("past its bootstrap"), "{refused}");
+
+        // Handed over at its catch-up only: the destination is the Primary Replica under the
+        // next Primary term and the only in-sync Replica; the source stays placed, hosting its
+        // Replica until the retire, which takes it out and ends the Move.
+        let (handed_over, retired) = (
+            |move_id| Change::MoveHandedOver {
+                id: a,
+                shard: 1,
+                move_id,
+            },
+            |move_id| Change::MoveRetired {
+                id: a,
+                shard: 1,
+                move_id,
+            },
+        );
+        let unchanged = catalog.clone();
+        for (change, why) in [
+            (retired(version), "not handed over"),
+            (handed_over(version + 1), "no Move"),
+        ] {
+            let refused = catalog.apply(change).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(catalog, unchanged);
+        }
+        let other = catalog.collections[1].shards[1].clone();
+        let at = catalog.apply(handed_over(version)).unwrap();
+        let c = &catalog.collections[1];
+        let s = &c.shards[0];
+        assert_eq!(c.version, at, "its Nodes reconcile it");
+        assert_eq!((s.primary_replica, s.primary_term), (Some(ids[1]), 1));
+        assert_eq!(s.in_sync, BTreeSet::from([ids[1]]));
+        assert_eq!(s.placement, BTreeSet::from([ids[0], ids[1]]));
+        assert!(s.hosted_on(ids[0]) && s.hosted_on(ids[1]));
+        let step = s.moving.as_ref().map(|m| (m.id, m.step));
+        assert_eq!(step, Some((version, MoveStep::HandedOver)));
+        assert_eq!(c.shards[1], other, "the other Shard's Move is its own");
+        let refused = catalog.apply(handed_over(version)).unwrap_err();
+        assert!(refused.contains("not at its catch-up"), "{refused}");
+        let at = catalog.apply(retired(version)).unwrap();
+        let c = &catalog.collections[1];
+        let s = &c.shards[0];
+        assert_eq!(c.version, at, "its Nodes reconcile it");
+        assert_eq!(
+            (&s.placement, &s.in_sync),
+            (&BTreeSet::from([ids[1]]), &BTreeSet::from([ids[1]]))
+        );
+        assert_eq!(
+            (s.primary_replica, s.primary_term, &s.moving),
+            (Some(ids[1]), 1, &None)
+        );
+        assert!(!s.hosted_on(ids[0]) && s.hosted_on(ids[1]));
+        let refused = catalog.apply(retired(version)).unwrap_err();
+        assert!(refused.contains("no Move"), "{refused}");
+        // Moved again, from the destination: a new Move.
+        assert!(catalog.apply(start(a, 1, ids[2])).is_ok());
     }
 
     #[test]
