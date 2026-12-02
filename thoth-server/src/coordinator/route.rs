@@ -18,6 +18,14 @@ pub(crate) fn holds_primary(catalog: &Catalog, s: &ShardRange, node: Uuid) -> bo
     catalog.nodes.len() < 2 || s.primary_replica == Some(node)
 }
 
+/// Whether the Replica `shard` took a Primary term past `primary_term`, the one a call carries:
+/// a Move's source handing over, which does so before any Catalog names the next Primary term,
+/// so it serves nothing that Catalog's route sent under the one before (clustering design
+/// section 8).
+pub(crate) fn fenced(shard: &ShardHost, primary_term: u64) -> bool {
+    shard.shard.replica().primary_term > primary_term
+}
+
 /// Whether Node `node` holds an in-sync Replica of Shard `s` as `catalog` places it, which a
 /// search may read. A Node alone in its Catalog holds every Shard, whatever its Placement names.
 pub(crate) fn holds_in_sync(catalog: &Catalog, s: &ShardRange, node: Uuid) -> bool {
@@ -110,7 +118,8 @@ impl Coordinator {
     }
 
     /// Appends `mutations` as one Batch on Shard `at` of `c`, at its Primary Replica under its
-    /// Primary term, both as `catalog` gives them (clustering design section 6.4).
+    /// Primary term, both as `catalog` gives them (clustering design section 6.4), sent again on
+    /// a stale route ([`Coordinator::served`]).
     pub(crate) async fn append(
         &self,
         catalog: &Catalog,
@@ -121,26 +130,20 @@ impl Coordinator {
     ) -> Result<Appended, ApiError> {
         let identity = c.identity(at);
         let (to, primary_term) = self.primary(catalog, c, at)?;
-        let client = match to {
-            To::Node(client) => client,
-            To::Here(shard) => {
-                let appended = match self.remote() {
-                    Some(remote) => {
-                        (remote.append(identity, primary_term, op_id, mutations, wait)).await
-                    }
-                    None => shard_ops::append(&shard, primary_term, op_id, mutations, wait).await,
-                };
-                return appended.map_err(|e| self.failed(c, at, e));
+        if let (To::Here(shard), None) = (&to, self.remote()) {
+            if !fenced(shard, primary_term) {
+                let appended = shard_ops::append(shard, primary_term, op_id, mutations, wait);
+                return appended.await.map_err(|e| self.failed(c, at, e));
             }
-        };
+        }
         let request = ShardRequest::append(identity, primary_term, op_id, mutations, wait)?;
-        self.rerouted(client, request).await?.appended()
+        self.served((c, at), to, request).await?.appended()
     }
 
     /// The answer to the op `request` makes for Shard `at` of `c` under the Primary term
-    /// `catalog` gives, from the Node `catalog` places its Primary Replica on: this Node's shard
-    /// service, or another Node's, sent once more on a stale route ([`Coordinator::rerouted`]).
-    /// A Delete job's ops go this way (clustering design section 6.4).
+    /// `catalog` gives, from the Node `catalog` places its Primary Replica on, sent again on a
+    /// stale route ([`Coordinator::served`]). A Delete job's ops go this way (clustering design
+    /// section 6.4).
     pub(crate) async fn on_primary(
         &self,
         catalog: &Catalog,
@@ -150,42 +153,51 @@ impl Coordinator {
     ) -> Result<ShardResponse, ApiError> {
         let (to, primary_term) = self.primary(catalog, c, at)?;
         let request = request(c.identity(at), primary_term);
-        let answer = match (to, self.remote()) {
-            (To::Node(client), _) => return self.rerouted(client, request).await,
-            (To::Here(_), Some(remote)) => remote.call(&request).await,
-            (To::Here(_), None) => self.service.serve(request).await,
-        };
-        answer.map_err(|e| self.failed(c, at, e))
+        self.served((c, at), to, request).await
     }
 
-    /// `request`, an op its Shard's Primary Replica serves, sent to `client`, the Node this
-    /// Node's Catalog places that Replica on. Refused there, it is sent once more, once this
-    /// Node's Catalog holds the version the refusal named, to the Node that Catalog then places
-    /// the Replica on and under the Primary term it then gives, this Node's a function call; a
-    /// second refusal, or a Catalog that does not reach the version within the request deadline,
-    /// is a 503. Safe for a write: its Op id deduplicates it (clustering design section 6.1).
-    pub(crate) async fn rerouted(
+    /// `request`, an op Shard `at` of `c`'s Primary Replica serves, sent `to` the Node this
+    /// Node's Catalog places that Replica on, this Node's a call to its own shard service. Refused
+    /// there on a stale route, it is routed again and sent once more, under the Primary term it
+    /// then gives, from the Catalog [`Coordinator::route_again`] gives, until served; and once
+    /// held for the ingest wait, answered [`ApiError::NoPrimaryReplica`]: so a write or a get
+    /// waits out a Move's hand-over (clustering design sections 6.1 and 8). Safe for a write: its
+    /// Op id deduplicates it.
+    pub(crate) async fn served(
         &self,
-        client: ShardClient,
+        (c, at): (&Collection, usize),
+        to: To,
         mut request: ShardRequest,
     ) -> Result<ShardResponse, ApiError> {
-        let version = match self.sent(&client, &request).await {
-            Err(ApiError::Misrouted(version)) => version,
-            answer => return answer,
+        let mut answer = self.send((c, at), to, &request).await;
+        let mut held = None;
+        loop {
+            let Err(ApiError::Misrouted(version)) = answer else {
+                return answer;
+            };
+            let catalog = self.route_again(&mut held, version).await?;
+            let (identity, primary_term) = request.primary_term().expect("a Primary Replica's op");
+            let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
+            let (to, term) = self.primary(&catalog, c, at)?;
+            *primary_term = term;
+            answer = self.send((c, at), to, &request).await;
+        }
+    }
+
+    /// `request` for Shard `at` of `c`, sent `to` its Node: another's through the transport,
+    /// this one's to its own shard service, which checks it as another Node's would.
+    async fn send(
+        &self,
+        (c, at): (&Collection, usize),
+        to: To,
+        request: &ShardRequest,
+    ) -> Result<ShardResponse, ApiError> {
+        let answer = match (to, self.remote()) {
+            (To::Node(client), _) => return self.sent(&client, request).await,
+            (To::Here(_), Some(remote)) => remote.call(request).await,
+            (To::Here(_), None) => self.service.serve(request.clone()).await,
         };
-        let catalog = self.catalog_at(version).await?;
-        let (identity, primary_term) = request.primary_term().expect("a Primary Replica's op");
-        let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
-        let (to, term) = self.primary(&catalog, c, at)?;
-        *primary_term = term;
-        let answer = match to {
-            To::Here(_) => (self.service.serve(request).await).map_err(|e| self.failed(c, at, e)),
-            To::Node(client) => self.sent(&client, &request).await,
-        };
-        answer.map_err(|e| match e {
-            ApiError::Misrouted(_) => ApiError::ShardUnavailable,
-            e => e,
-        })
+        answer.map_err(|e| self.failed(c, at, e))
     }
 
     /// `request` sent to `client`. A Node that does not answer within the request deadline
@@ -197,6 +209,31 @@ impl Coordinator {
     ) -> Result<ShardResponse, ApiError> {
         let answer = tokio::time::timeout(self.server.request_deadline, client.call(request));
         answer.await.unwrap_or(Err(ApiError::Deadline))
+    }
+
+    /// The Catalog to route a call again from, refused on a stale route by a Node whose Catalog
+    /// is at `version`: this Node's once it holds that version, at once the first time; after
+    /// that, while a Node whose Catalog is behind this one's refuses, or one this Node's still
+    /// routes to under a Primary term its Replica has left (a Move's hand-over), this Node's
+    /// newest every 10 ms, until the ingest wait has passed since the first refusal, then
+    /// [`ApiError::NoPrimaryReplica`]. `held` is when that wait ends, set at the first refusal.
+    pub(super) async fn route_again(
+        &self,
+        held: &mut Option<Instant>,
+        version: u64,
+    ) -> Result<Arc<Catalog>, ApiError> {
+        let catalog = self.catalog_at(version).await?;
+        match *held {
+            None => {
+                *held = Some(Instant::now() + self.server.ingest_wait);
+                Ok(catalog)
+            }
+            Some(until) if Instant::now() >= until => Err(ApiError::NoPrimaryReplica),
+            Some(_) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(self.catalog.snapshot())
+            }
+        }
     }
 
     /// This Node's Catalog once it holds `version`, waited for up to the request deadline; 503

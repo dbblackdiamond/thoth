@@ -334,8 +334,10 @@ impl Coordinator {
 
     /// Searches a Collection: up to `top_k` hits, or the page of them the token names. Each
     /// round goes, per Shard, to a Node holding an in-sync Replica as this Node's Catalog places
-    /// it; refused on a stale route, the search runs once more, whole, routed from the Catalog at
-    /// the version named, and a second refusal is a 503 (clustering design section 6.1).
+    /// it; refused on a stale route, the search runs again, whole, routed from the Catalog
+    /// [`Coordinator::route_again`] gives, so it waits out a Node one Catalog change behind, as
+    /// a Move's hand-over leaves one; held so for the ingest wait, it answers 503 (clustering
+    /// design section 6.1).
     pub async fn search(
         &self,
         (tenant, collection): (&str, &str),
@@ -387,18 +389,16 @@ impl Coordinator {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
         }
         let search = (&codec, &request, &clauses, token);
-        let found = match self.rounds(&catalog, c, search).await {
-            Err(ApiError::Misrouted(version)) => {
-                let catalog = self.catalog_at(version).await?;
-                let (c, _) = locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
-                let found = self.rounds(&catalog, c, search).await;
-                found.map_err(|e| match e {
-                    ApiError::Misrouted(_) => ApiError::ShardUnavailable,
-                    e => e,
-                })?
-            }
-            found => found?,
-        };
+        let (mut found, mut held) = (self.rounds(&catalog, c, search).await, None);
+        while let Err(ApiError::Misrouted(version)) = found {
+            let catalog = (self.route_again(&mut held, version).await).map_err(|e| match e {
+                ApiError::NoPrimaryReplica => ApiError::ShardUnavailable,
+                e => e,
+            })?;
+            let (c, _) = locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
+            found = self.rounds(&catalog, c, search).await;
+        }
+        let found = found?;
         self.stats.record_search();
         Ok(found)
     }

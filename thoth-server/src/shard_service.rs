@@ -10,7 +10,7 @@
 //! and fetch carry each Shard's, and are refused by a Node that does not hold an in-sync Replica
 //! of it there.
 use crate::catalog::{Catalog, CatalogStore, CollectionState, ShardRange};
-use crate::coordinator::{holds_in_sync, holds_primary, ApiError};
+use crate::coordinator::{fenced, holds_in_sync, holds_primary, ApiError};
 use crate::file_copy::Offered;
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops::{self, append_error, Clauses, ShardJob};
@@ -514,14 +514,22 @@ impl ShardService {
     }
 
     /// The hosted Shard `identity`, when this Node's Catalog places its Primary Replica here at
-    /// `primary_term`, its Collection active; refused otherwise, naming the Catalog's version
-    /// (clustering design section 6.1).
+    /// `primary_term`, its Collection active, and the Replica has not taken a later Primary term
+    /// ([`fenced`]); refused otherwise, naming the Catalog's version (clustering design sections
+    /// 6.1 and 8).
     fn primary(
         &self,
         identity: ShardIdentity,
         primary_term: u64,
     ) -> Result<Arc<ShardHost>, ApiError> {
-        self.placed(identity, primary_term, holds_primary)
+        let shard = self.placed(identity, primary_term, holds_primary)?;
+        match fenced(&shard, primary_term) {
+            false => Ok(shard),
+            true => {
+                let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
+                Err(ApiError::Misrouted(store.snapshot().version))
+            }
+        }
     }
 
     /// The hosted Shard `identity`, when this Node's Catalog holds its Collection active and, at
