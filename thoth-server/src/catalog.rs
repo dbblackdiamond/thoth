@@ -2641,51 +2641,75 @@ mod tests {
         assert_eq!(create(&store, "a").unwrap(), 1);
     }
 
-    /// The real filesystem whose syncs are a sleep of `.1` instead: a disk that syncs that
-    /// slowly, and the test pays for no real sync.
-    struct SlowSyncs(Duration);
-    struct SlowFile(Box<dyn FsFile>, Duration);
+    /// Files in memory whose syncs are a sleep of `.1`: a disk that syncs that slowly, and a
+    /// write waits on nothing else. Not the machine's file system, whose create or rename alone
+    /// stalls up to half a second while other tests write, on top of the syncs.
+    struct SlowSyncs(Mutex<BTreeMap<PathBuf, Arc<Mutex<Vec<u8>>>>>, Duration);
+    struct SlowFile(Arc<Mutex<Vec<u8>>>, Duration);
+
+    fn missing() -> FsError {
+        std::io::Error::from(std::io::ErrorKind::NotFound).into()
+    }
 
     impl Fs for SlowSyncs {
         fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-            Ok(Box::new(SlowFile(RealFs.create(path)?, self.0)))
+            let mut files = lock(&self.0);
+            if files.contains_key(path) {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+            }
+            let file = Arc::clone(files.entry(path.to_owned()).or_default());
+            Ok(Box::new(SlowFile(file, self.1)))
         }
         fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-            RealFs.open(path)
+            self.open_append(path)
         }
         fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-            Ok(Box::new(SlowFile(RealFs.open_append(path)?, self.0)))
+            let file = lock(&self.0).get(path).cloned().ok_or_else(missing)?;
+            Ok(Box::new(SlowFile(file, self.1)))
         }
         fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
-            RealFs.rename(from, to)
+            let mut files = lock(&self.0);
+            let file = files.remove(from).ok_or_else(missing)?;
+            files.insert(to.to_owned(), file);
+            Ok(())
         }
         fn remove(&self, path: &Path) -> Result<(), FsError> {
-            RealFs.remove(path)
+            lock(&self.0).remove(path).map(drop).ok_or_else(missing)
         }
         fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
-            RealFs.list(dir)
+            let files = lock(&self.0);
+            let names = files.keys().filter(|p| p.parent() == Some(dir));
+            Ok(names
+                .map(|p| p.file_name().unwrap().to_string_lossy().into())
+                .collect())
         }
-        fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
-            RealFs.create_dir_all(path)
+        fn create_dir_all(&self, _path: &Path) -> Result<(), FsError> {
+            Ok(())
         }
         fn sync_dir(&self, _dir: &Path) -> Result<(), FsError> {
-            std::thread::sleep(self.0);
+            std::thread::sleep(self.1);
             Ok(())
         }
     }
 
     impl FsFile for SlowFile {
         fn len(&self) -> u64 {
-            self.0.len()
+            lock(&self.0).len() as u64
         }
         fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
-            self.0.append(buf)
+            lock(&self.0).extend_from_slice(buf);
+            Ok(())
         }
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
-            self.0.read_at(offset, buf)
+            let file = lock(&self.0);
+            let eof = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+            let at = usize::try_from(offset).map_err(|_| eof())?;
+            buf.copy_from_slice(file.get(at..at + buf.len()).ok_or_else(eof)?);
+            Ok(())
         }
         fn set_len(&mut self, len: u64) -> Result<(), FsError> {
-            self.0.set_len(len)
+            lock(&self.0).resize(len as usize, 0);
+            Ok(())
         }
         fn sync_data(&self) -> Result<(), FsError> {
             std::thread::sleep(self.1);
@@ -2747,17 +2771,17 @@ mod tests {
         let network = InMemoryNetwork::new(0, Faults::default());
         let key = Some(blake3::hash(b"cluster-key"));
         let unanswered = Arc::new(AtomicUsize::new(0));
-        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        let open = |dir: &tempfile::TempDir, sync_ms| {
+        let open = |sync_ms| {
             let cluster = Cluster {
                 network: Arc::new(Counted(network.keyed(key), Arc::clone(&unanswered))),
                 key,
                 offers: Arc::default(),
             };
-            let fs = Arc::new(SlowSyncs(Duration::from_millis(sync_ms)));
-            CatalogStore::open(fs, dir.path(), NodeAddr::default(), cluster).unwrap()
+            let fs = Arc::new(SlowSyncs(Mutex::default(), Duration::from_millis(sync_ms)));
+            let dir = Path::new("catalog");
+            CatalogStore::open(fs, dir, NodeAddr::default(), cluster).unwrap()
         };
-        let stores = [open(&dirs[0], 0), open(&dirs[1], 0), open(&dirs[2], 45)];
+        let stores = [open(0), open(0), open(45)];
         let to = stores[0].local.id.to_string();
         for store in &stores[1..] {
             store.join(&to).unwrap();
