@@ -73,7 +73,11 @@ impl Coordinator {
 
     /// The shard ops of Node `node`, at its cluster address in `catalog`; 503 for none, or a Node
     /// the Catalog has no cluster address for.
-    fn client(&self, catalog: &Catalog, node: Option<Uuid>) -> Result<ShardClient, ApiError> {
+    pub(super) fn client(
+        &self,
+        catalog: &Catalog,
+        node: Option<Uuid>,
+    ) -> Result<ShardClient, ApiError> {
         let node = node.and_then(|n| catalog.nodes.get(&n));
         let address = node.and_then(|n| n.addr.cluster.as_deref());
         let address = address.ok_or(ApiError::ShardUnavailable)?;
