@@ -3,7 +3,8 @@
 //! Catalog places it, a function call when that is this Node and a message through the
 //! transport otherwise, and it carries the Shard's Primary term as that Catalog gives it. A Node
 //! that does not hold the Replica at that Primary term refuses, naming its Catalog version; the
-//! call is routed again once this Node's Catalog holds that version, and sent once more. A
+//! call is routed again once this Node's Catalog holds that version, and sent once more, then
+//! held, routed again every 10 ms, for the ingest wait (section 8, a Move's hand-over). A
 //! search goes, per Shard, to a Node holding an in-sync Replica, the same way (section 6.2).
 use super::*;
 use crate::catalog::ShardRange;
