@@ -5,12 +5,14 @@
 //!
 //! The transport carries whole messages, so a file goes in chunks: each request asks for the
 //! chunk at an offset, and is answered with at most [`CHUNK_BYTES`] of the file and the file's
-//! length. The copy has one call in flight, so each side holds about one chunk whatever the
-//! file's size; a chunk fits the in-memory transport and the cluster listener alike, well under
-//! its `MAX_MESSAGE_BYTES`; and a call with no answer is sent again from the same offset.
+//! length. A copy has up to [`CHUNKS_IN_FLIGHT`] calls in flight and writes their chunks in
+//! order, so each side holds a few chunks whatever the file's size; a chunk fits the in-memory
+//! transport and the cluster listener alike, well under its `MAX_MESSAGE_BYTES`; and a call
+//! with no answer is sent again for the same offset.
 //! A request names a file the Node offered, never a path, so it reaches nothing else.
 use crate::transport::{CallError, Handler, Transport};
 use ciborium::Value;
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +30,9 @@ pub(crate) const CALL_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const RETRY_WAIT: Duration = Duration::from_millis(20);
 /// The chunks a Node reads at once for the others, each up to [`CHUNK_BYTES`]; more wait.
 pub const CHUNK_READS: usize = 4;
+/// The chunks of one file a copy asks for at once: as many as its source reads at once, so
+/// that the next chunks are read and on their way while one is written (`thoth-ng-b3eg`).
+pub const CHUNKS_IN_FLIGHT: usize = CHUNK_READS;
 
 /// A file another Node offers, as a copy of it is asked for ([`fetch`]): its name there, the
 /// place it goes relative to the copier's directory, and its length and BLAKE3 hash.
@@ -181,12 +186,16 @@ async fn copy(
         f.create(&t)
     })
     .await?;
-    let (mut hasher, mut offset) = (blake3::Hasher::new(), 0);
-    loop {
-        let chunk = read_chunk(transport, from, name, offset).await?;
+    let mut hasher = blake3::Hasher::new();
+    // Every chunk asked, a few at once, and taken in order; an empty file's one chunk too, so
+    // that its source answers its length.
+    let offsets = (0..total.max(1)).step_by(CHUNK_BYTES);
+    let ask = |offset| async move { (offset, read_chunk(transport, from, name, offset).await) };
+    let mut chunks = stream::iter(offsets).map(ask).buffered(CHUNKS_IN_FLIGHT);
+    while let Some((offset, chunk)) = chunks.next().await {
+        let chunk = chunk?;
         let bytes = chunk.bytes.into_bytes().unwrap_or_default();
-        let end = offset + bytes.len() as u64;
-        if chunk.len != total || end > total || (bytes.is_empty() && offset < total) {
+        if chunk.len != total || bytes.len() as u64 != (total - offset).min(CHUNK_BYTES as u64) {
             let at = format!("{offset} of {total} bytes, the file at {}", chunk.len);
             return Err(CopyError::Refused(format!(
                 "`{from}` answered a chunk of `{name}` at {at} that does not follow"
@@ -198,10 +207,6 @@ async fn copy(
             Ok((file, hasher))
         })
         .await?;
-        offset = end;
-        if offset == total {
-            break;
-        }
     }
     if hasher.finalize() != blake3::Hash::from_bytes(*hash) {
         return Err(CopyError::HashMismatch);
@@ -334,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_of_several_chunks_is_copied_whole_through_a_lossy_network_one_chunk_at_a_time() {
+    fn a_file_of_several_chunks_is_copied_whole_through_a_lossy_network_a_few_chunks_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
         let file = bytes(2 * CHUNK_BYTES + 123);
@@ -360,14 +365,12 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), file);
         assert_eq!(names(dir.path()), ["copy", "source"]);
-        // Each chunk asked from where the copy stood, again while lost; each answer a chunk at
-        // most, besides its framing.
+        // Each chunk asked, again while lost; each answer a chunk at most, besides its framing.
         let asked = asked.lock().unwrap().clone();
         let offsets: Vec<u64> = asked.iter().map(|(o, _)| *o).collect();
         let chunks = [0, CHUNK_BYTES as u64, 2 * CHUNK_BYTES as u64];
-        let mut distinct = offsets.clone();
-        distinct.dedup();
-        assert_eq!(distinct, chunks, "{offsets:?}");
+        let distinct: BTreeSet<u64> = offsets.iter().copied().collect();
+        assert_eq!(distinct, chunks.into(), "{offsets:?}");
         assert!(offsets.len() > 3, "the seed loses some: {offsets:?}");
         assert!(
             asked.iter().all(|(_, n)| *n <= CHUNK_BYTES + 64),
@@ -406,12 +409,13 @@ mod tests {
         offers.offer("f", &source);
         let asked = serve(&network, &offers, |_| {});
         let (fs, b): (Arc<dyn Fs>, _) = (Arc::new(RealFs), network.transport("b"));
-        // A file longer than the copier expects, or shorter: nothing of it is written.
-        for len in [CHUNK_BYTES as u64, 3 * CHUNK_BYTES as u64] {
+        // A file longer than the copier expects, or shorter: nothing of it is written, and no
+        // more of it asked than the chunks asked at once.
+        for len in [CHUNK_BYTES as u64, 100 * CHUNK_BYTES as u64] {
             asked.lock().unwrap().clear();
             let copied = paused(fetch(&fs, &*b, "a", "f", (&hash(&file), len), &to));
             assert!(matches!(copied, Err(CopyError::Refused(_))), "{copied:?}");
-            assert_eq!(asked.lock().unwrap().len(), 1, "{len}");
+            assert!(asked.lock().unwrap().len() <= CHUNKS_IN_FLIGHT, "{len}");
             assert_eq!(std::fs::read(&to).unwrap(), b"an earlier copy");
             assert_eq!(names(dir.path()), ["copy", "source"]);
         }
@@ -504,6 +508,44 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_asks_for_chunks_in_flight_chunks_at_once_and_writes_them_in_order_whatever_order_they_come_in(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
+        let file = bytes(CHUNKS_IN_FLIGHT * CHUNK_BYTES + 1);
+        std::fs::write(&source, &file).unwrap();
+        let network = InMemoryNetwork::new(1, Faults::default());
+        let offers = Arc::new(Offers::default());
+        offers.offer("f", &source);
+        serve(&network, &offers, |_| {});
+        // Each chunk answered later than the one after it; the chunks asked counted.
+        let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let counted = Arc::clone(&calls);
+        network.wrap("a", move |files| {
+            Arc::new(move |request: Vec<u8>| {
+                let read = ciborium::from_reader(&request[..]);
+                let Ok(FileRequest::FileRead { offset, .. }) = read else {
+                    return files(request);
+                };
+                let (answer, counted) = (files(request), Arc::clone(&counted));
+                Box::pin(async move {
+                    let [now, most] = &*counted;
+                    most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    let later = 100 - offset / CHUNK_BYTES as u64;
+                    tokio::time::sleep(Duration::from_millis(later)).await;
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    answer.await
+                })
+            })
+        });
+        let (fs, b): (Arc<dyn Fs>, _) = (Arc::new(RealFs), network.transport("b"));
+        let len = file.len() as u64;
+        paused(fetch(&fs, &*b, "a", "f", (&hash(&file), len), &to)).unwrap();
+        assert!(std::fs::read(&to).unwrap() == file);
+        assert_eq!(calls[1].load(Ordering::SeqCst), CHUNKS_IN_FLIGHT);
+    }
+
+    #[test]
     fn only_a_file_the_node_offered_is_served_and_any_other_request_goes_on() {
         let dir = tempfile::tempdir().unwrap();
         let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
@@ -568,15 +610,17 @@ mod tests {
     fn a_copy_cut_off_from_its_node_resumes_where_it_stood_and_gives_up_on_one_that_stays_cut() {
         let dir = tempfile::tempdir().unwrap();
         let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
-        let file = bytes(2 * CHUNK_BYTES + 1);
+        let file = bytes((CHUNKS_IN_FLIGHT + 1) * CHUNK_BYTES + 1);
         std::fs::write(&source, &file).unwrap();
         let network = InMemoryNetwork::new(1, Faults::default());
         let offers = Arc::new(Offers::default());
         offers.offer("f", &source);
-        // The second chunk's answer is lost as the two Nodes are cut, for 100 ms.
+        // The answer to the chunk asked once the first is in is lost as the two Nodes are cut,
+        // for 100 ms, with those of any chunk then in flight.
+        let cut_at = (CHUNKS_IN_FLIGHT * CHUNK_BYTES) as u64;
         let (cut, once) = (Arc::clone(&network), std::sync::Once::new());
         let asked = serve(&network, &offers, move |offset| {
-            if offset == CHUNK_BYTES as u64 {
+            if offset == cut_at {
                 once.call_once(|| {
                     cut.partition("a", "b");
                     let heal = Arc::clone(&cut);
@@ -601,8 +645,10 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), file);
         // Its chunk was served, its answer lost, and asked again once healed: never the first.
         let offsets: Vec<u64> = asked.lock().unwrap().iter().map(|(o, _)| *o).collect();
-        let (one, two) = (CHUNK_BYTES as u64, 2 * CHUNK_BYTES as u64);
-        assert_eq!(offsets, [0, one, one, two]);
+        let times = |offset| offsets.iter().filter(|&&o| o == offset).count();
+        assert_eq!((times(0), times(cut_at) > 1), (1, true), "{offsets:?}");
+        let chunks = (0..file.len() as u64).step_by(CHUNK_BYTES);
+        assert_eq!(BTreeSet::from_iter(offsets.clone()), chunks.collect());
         // Cut for good: it gives up, and leaves nothing.
         std::fs::remove_file(&to).unwrap();
         network.partition("a", "b");

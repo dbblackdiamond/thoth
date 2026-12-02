@@ -6,7 +6,8 @@
 //! and `vis` keyspaces (`Shard::export`), holds that copy for the destination, and offers every
 //! file `M` names, each with its length and BLAKE3 hash ([`Offers`]). The destination imports it
 //! (`Engine::import_shard`): it marks the Shard's directory, loads the keyspaces streamed through
-//! the snapshot ([`ShardRequest::ExportPart`]), copies each file there with its hash checked
+//! the snapshot ([`ShardRequest::ExportPart`]), each part asked while the one before loads,
+//! copies the files there, [`FILES_AT_ONCE`] at a time, each with its hash checked
 //! ([`file_copy::fetch`]), a file that does not match copied again, and writes the Canonical
 //! log's frames past `M`'s last Pack through its committed Seq `L`, streamed too, as its log.
 //! Nothing of the keyspaces or the frames is written on the source, nor anywhere but in place on
@@ -27,6 +28,7 @@ use crate::catalog::{Catalog, Change, CollectionState, Move, MoveStep};
 use crate::file_copy::{self, CopyError, Offered, ATTEMPTS, CALL_WAIT, RETRY_WAIT};
 use crate::host::ShardHost;
 use crate::shard_service::{ExportPart, ShardClient, ShardExported};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -35,12 +37,16 @@ use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::{importing, Directory, LogError, ShardExport, ShardIdentity};
 use thoth_engine::manifest::ReplicaRole;
 use thoth_format::LogRecord;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 /// How long the destination waits for the source's export, which reads every file of the Shard.
 const EXPORT_WAIT: Duration = Duration::from_secs(600);
 /// Copies of one file that does not hash as expected before the attempt is begun again.
 const COPIES: u32 = 3;
+/// The files a Move's copy fetches at once, each with up to `CHUNKS_IN_FLIGHT` chunks asked:
+/// about 40 MiB in flight or waiting to be written (`thoth-ng-b3eg`).
+pub(super) const FILES_AT_ONCE: usize = 2;
 /// The bytes of a part of a copy past which the source sends no more entries or Batches: a
 /// file copy's chunk. Small in tests, so that theirs stream in many parts.
 const PART_BYTES: usize = if cfg!(test) {
@@ -315,7 +321,9 @@ impl Coordinator {
     ) -> Result<(), String> {
         let source = source_address(catalog, m)?;
         let transport = Arc::clone(&self.transport);
-        let rt = tokio::runtime::Builder::new_current_thread()
+        // A worker of its own, so that the next part of a keyspace is fetched while one loads.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
@@ -368,18 +376,18 @@ impl Coordinator {
         }
         let loaded = started.elapsed();
         let id = Uuid::from_u128(identity.collection_id);
-        for f in &files {
+        let (fs, transport, source) = (&fs, &*transport, &source);
+        let copies = stream::iter(&files).map(|f| async move {
             if !self.bootstrapping(id, identity.shard_id, m) || self.stopping().is_some() {
-                return Err("the Move is no longer at its bootstrap here".into());
+                return Err("the Move is no longer at its bootstrap here".to_string());
             }
             let to = root.join(&f.path);
             if let Some(dir) = to.parent() {
                 fs.create_dir_all(dir).map_err(|e| e.to_string())?;
             }
             for copy in 1.. {
-                let fetch =
-                    file_copy::fetch(&fs, &*transport, &source, &f.name, (&f.hash, f.len), &to);
-                match rt.block_on(fetch) {
+                let fetch = file_copy::fetch(fs, transport, source, &f.name, (&f.hash, f.len), &to);
+                match fetch.await {
                     Ok(()) => {
                         self.progressed(m.id);
                         break;
@@ -394,7 +402,9 @@ impl Coordinator {
                     Err(e) => return Err(format!("copying `{}`: {e}", f.path)),
                 }
             }
-        }
+            Ok(())
+        });
+        rt.block_on(copies.buffer_unordered(FILES_AT_ONCE).try_collect::<()>())?;
         let copied = started.elapsed();
         let finished = import.finish(parts.frames(frames.0, frames.1));
         finished.map_err(|e| e.to_string())?;
@@ -431,47 +441,54 @@ impl Parts<'_> {
         LogError::Inconsistent { path, reason }
     }
 
-    /// `part`, asked again while unanswered, refused, or not hashing as sent, as a file's chunk
-    /// is ([`file_copy::fetch`]).
-    fn get(&self, part: &ExportPart) -> Result<Vec<u8>, LogError> {
-        let (mut attempt, mut wait) = (1, RETRY_WAIT);
-        loop {
-            let call = self.client.export_part(self.shard, self.copy, part.clone());
-            let call = async { tokio::time::timeout(CALL_WAIT, call).await };
-            let failed = match self.rt.block_on(call) {
-                Ok(Ok(bytes)) => return Ok(bytes),
-                Ok(Err(e)) => e.to_string(),
-                Err(_) => format!("no answer within {CALL_WAIT:?}"),
-            };
-            if attempt == ATTEMPTS {
-                return Err(self.failed(format!("{part:?} of the copy: {failed}")));
+    /// `part`, asked on the runtime's worker, which goes on while the caller loads what it has;
+    /// asked again while unanswered, refused, or not hashing as sent, as a file's chunk is
+    /// ([`file_copy::fetch`]). [`Self::get`] waits for it.
+    fn ask(&self, part: ExportPart) -> JoinHandle<Result<Vec<u8>, String>> {
+        let (client, shard, copy) = (self.client.clone(), self.shard, self.copy);
+        self.rt.spawn(async move {
+            let (mut attempt, mut wait) = (1, RETRY_WAIT);
+            loop {
+                let call = client.export_part(shard, copy, part.clone());
+                let failed = match tokio::time::timeout(CALL_WAIT, call).await {
+                    Ok(Ok(bytes)) => return Ok(bytes),
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => format!("no answer within {CALL_WAIT:?}"),
+                };
+                if attempt == ATTEMPTS {
+                    return Err(format!("{part:?} of the copy: {failed}"));
+                }
+                tokio::time::sleep(wait).await;
+                (attempt, wait) = (attempt + 1, (wait * 2).min(Duration::from_secs(1)));
             }
-            std::thread::sleep(wait);
-            (attempt, wait) = (attempt + 1, (wait * 2).min(Duration::from_secs(1)));
-        }
+        })
     }
 
-    /// `directory`'s entries through the source's snapshot, in key order.
+    /// The part `asked` ([`Self::ask`]), once it is here.
+    fn get(&self, asked: JoinHandle<Result<Vec<u8>, String>>) -> Result<Vec<u8>, LogError> {
+        let got = self.rt.block_on(asked).map_err(|e| e.to_string());
+        got.and_then(|part| part).map_err(|e| self.failed(e))
+    }
+
+    /// `directory`'s entries through the source's snapshot, in key order, each part asked
+    /// while the one before is loaded.
     fn entries(
         &self,
         directory: Directory,
     ) -> impl Iterator<Item = Result<(Vec<u8>, Vec<u8>), LogError>> + '_ {
-        let (mut after, mut ready, mut end) = (None, VecDeque::new(), false);
+        let ask = move |after| self.ask(ExportPart::Entries { directory, after });
+        let (mut next, mut ready) = (Some(ask(None)), VecDeque::new());
         std::iter::from_fn(move || {
-            if ready.is_empty() && !end {
-                let part = ExportPart::Entries {
-                    directory,
-                    after: after.take(),
-                };
-                let got = self.get(&part).and_then(|bytes| {
+            if ready.is_empty() {
+                let got = self.get(next.take()?).and_then(|bytes| {
                     entries_of(&bytes).ok_or_else(|| self.failed("an entry cut short".into()))
                 });
                 ready = match got {
                     Ok(entries) => entries,
                     Err(e) => return Some(Err(e)),
                 };
-                end = ready.is_empty();
-                after = ready.back().map(|(key, _): &(Vec<u8>, _)| key.clone());
+                // An empty part is the end: nothing past it is asked.
+                next = (ready.back()).map(|(key, _): &(Vec<u8>, _)| ask(Some(key.clone())));
             }
             ready.pop_front().map(Ok)
         })
@@ -486,10 +503,10 @@ impl Parts<'_> {
         let (mut next, mut ready) = (from, VecDeque::new());
         std::iter::from_fn(move || {
             if ready.is_empty() && next <= through {
-                let got = self.get(&ExportPart::Frames {
+                let got = self.get(self.ask(ExportPart::Frames {
                     from: next,
                     through,
-                });
+                }));
                 ready = match got.and_then(|bytes| self.records(&bytes)) {
                     Ok(records) if !records.is_empty() => records,
                     Ok(_) => return Some(Err(self.failed(format!("no frame at Seq {next}")))),
