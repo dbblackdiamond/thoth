@@ -210,8 +210,9 @@ pub struct ShardImport {
 }
 
 impl ShardImport {
-    /// Marks `root`, which must hold no Shard or an import that did not finish, and claims
-    /// `manifest`'s Shard in `engine` with empty keyspaces created with a Shard's options.
+    /// Marks `root`, which must hold no Shard, an import that did not finish, or what the removal
+    /// of a Replica retired from `engine` left, and claims `manifest`'s Shard in `engine` with
+    /// empty keyspaces created with a Shard's options, lifting the retired mark.
     pub(crate) fn begin(
         engine: Arc<EngineInner>,
         fs: Arc<dyn Fs>,
@@ -238,19 +239,16 @@ impl ShardImport {
         };
         let names = names(&*fs, root)?;
         let marked = names.iter().any(|n| n == IMPORTING);
+        // A Replica retired here left its files if its removal was cut: an unfinished import's.
+        let retired = engine.retired(identity)?;
         // Every Shard opened once has `docs`; a one-Shard Engine's Database may sit beside it.
-        if !marked && names.iter().any(|n| n == "docs" || n == "CURRENT") {
+        if !marked && !retired && names.iter().any(|n| n == "docs" || n == "CURRENT") {
             return Err(refuse(root, "a Shard is already here".into()));
         }
-        // An unfinished import's keyspaces are removed; any others are not this import's.
-        let slot = engine.claim(identity, marked)?;
-        if marked {
-            // And its files, whatever Manifest they were copied for, partial copies included.
-            for name in names.iter().filter(|n| *n != IMPORTING) {
-                remove_files(&*fs, &root.join(name))?;
-            }
-            fs.sync_dir(root)?;
-        } else {
+        // An unfinished import's keyspaces are removed, and a retired Replica's; any others are
+        // not this import's.
+        let slot = engine.claim(identity, marked || retired)?;
+        if !marked {
             for d in Directory::ALL {
                 let ks = slot.keyspaces.of(d);
                 if !ks.is_empty()? {
@@ -262,6 +260,17 @@ impl ShardImport {
             drop(fs.create(&root.join(IMPORTING))?);
             fs.sync_dir(root)?;
             fs.crash_point("import.marked")?;
+        }
+        if retired {
+            // The marker refuses an open from here on, in the mark's place.
+            engine.unretire(identity)?;
+        }
+        if marked || retired {
+            // And what it left, whatever Manifest it was copied for, partial copies included.
+            for name in names.iter().filter(|n| *n != IMPORTING) {
+                remove_files(&*fs, &root.join(name))?;
+            }
+            fs.sync_dir(root)?;
         }
         Ok(Self {
             slot,

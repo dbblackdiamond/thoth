@@ -135,8 +135,9 @@ pub enum LogError {
     /// directories.
     #[error("Shard {0:?} is already open in this engine")]
     AlreadyOpen(ShardIdentity),
-    /// The Engine removed this identity's keyspaces (`remove_shard_keyspaces`): it is never
-    /// opened again, so its leftover files are not served next to empty directories.
+    /// The Engine removed this identity's keyspaces (`remove_shard_keyspaces`,
+    /// `retire_shard_keyspaces`): it is not opened again, a retired one only once an import has
+    /// copied it anew, so its leftover files are not served next to empty directories.
     #[error("Shard {0:?} was dropped from this engine")]
     Dropped(ShardIdentity),
     /// [`Shard::ship_log`] cannot ship whole Batches from `seq`: it is not a Batch's first Seq,
