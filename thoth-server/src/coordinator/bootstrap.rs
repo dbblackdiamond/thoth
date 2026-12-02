@@ -293,11 +293,13 @@ impl Coordinator {
         let Some((c, at, MoveStep::Bootstrap)) = listed else {
             return Ok(());
         };
-        let (fs, root) = (&*self.fs, self.shard_root(id, shard));
-        // Only an import writes there while the Move is at its bootstrap, its marker first.
+        let (fs, root, identity) = (&*self.fs, self.shard_root(id, shard), c.identity(at));
+        // Only an import writes there while the Move is at its bootstrap, its marker first; a
+        // Replica retired here before, whose removal was cut, left files and no marker.
         let held = names(fs, &root).map_err(|e| e.to_string())?;
-        if held.is_empty() || importing(fs, &root).map_err(|e| e.to_string())? {
-            self.copy_shard(&catalog, c.identity(at), &root, m)?;
+        let retired = self.engine.retired(identity).map_err(|e| e.to_string())?;
+        if held.is_empty() || retired || importing(fs, &root).map_err(|e| e.to_string())? {
+            self.copy_shard(&catalog, identity, &root, m)?;
         }
         let _change = lock(&self.changes);
         let change = Change::MoveBootstrapped {
