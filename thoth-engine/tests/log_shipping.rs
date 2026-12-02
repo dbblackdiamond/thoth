@@ -182,6 +182,67 @@ fn a_compacted_log_ships_only_past_a_retention_pins_seq_which_compaction_keeps_w
 }
 
 #[test]
+fn a_retention_pin_follows_its_replica_s_durable_seq_so_compaction_waits_only_for_the_rest() {
+    let h = harness_with(derived_config(2));
+    let shard = h.open_real();
+    ingest(&h, &shard, 0);
+    let taken = shard.take_retention_pin("move-1").unwrap();
+    ingest(&h, &shard, 1);
+    seal_now(&h, &shard);
+    flush_for_compaction(&shard, &h.config);
+    let past: Vec<_> = (shard.packs().into_iter())
+        .filter(|p| p.first_seq > taken.seq)
+        .collect();
+    assert!(past.len() > 1, "{past:?}");
+
+    // Its Replica holds the log through the first Pack past the pin: the pin moves onto the
+    // committed manifest, its Seq there, and keeps the time it was taken.
+    let through = past[0].last_seq;
+    let moved = shard.follow_retention_pin("move-1", through).unwrap();
+    let moved = moved.expect("a pin whose Seq rises moves");
+    assert_eq!((moved.seq, moved.taken_at_ms), (through, taken.taken_at_ms));
+    assert!(moved.manifest_id > taken.manifest_id, "{moved:?}");
+    assert_eq!(shard.retention_pins(), [moved.clone()]);
+    // A Seq that would not rise publishes nothing.
+    let manifest = shard.view_manifest_id();
+    assert_eq!(
+        shard.follow_retention_pin("move-1", through - 1).unwrap(),
+        None
+    );
+    assert_eq!(shard.follow_retention_pin("move-1", through).unwrap(), None);
+    assert_eq!(shard.view_manifest_id(), manifest);
+
+    // Compaction may take the Pack the Replica holds, and nothing past it; the log past it
+    // ships whole.
+    let refused = shard.compact_packs(&[past[0].pack_id, past[1].pack_id]);
+    assert!(
+        matches!(refused, Err(LogError::CompactionRefused(_))),
+        "{refused:?}"
+    );
+    let below: Vec<u64> = (shard.packs().into_iter())
+        .filter(|p| p.last_seq <= through)
+        .map(|p| p.pack_id)
+        .collect();
+    shard.compact_packs(&below).unwrap();
+    let rest = shard.ship_log(through + 1, u64::MAX).unwrap();
+    assert_eq!(
+        regroup_from(rest, through),
+        committed_from(&shard, through + 1)
+    );
+
+    // Held through the end of the log, the pin's Seq stops at the last Pack: the active log
+    // is never compacted anyway.
+    let packed = shard.packs().last().unwrap().last_seq;
+    let moved = shard.follow_retention_pin("move-1", u64::MAX).unwrap();
+    assert_eq!(moved.map(|p| p.seq), Some(packed));
+    // A holder with no pin is refused, and nothing is published.
+    let manifest = shard.view_manifest_id();
+    let refused = shard.follow_retention_pin("move-2", packed);
+    assert!(matches!(refused, Err(LogError::Manifest(_))), "{refused:?}");
+    assert_eq!(shard.view_manifest_id(), manifest);
+}
+
+#[test]
 fn a_secondary_replica_fed_the_log_holds_its_seqs_and_answers_gets_searches_and_op_ids_alike() {
     let (hp, hs) = (
         harness_with(search_config(2)),

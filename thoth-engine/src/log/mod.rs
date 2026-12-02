@@ -1371,6 +1371,33 @@ impl Shard {
         Ok(())
     }
 
+    /// Moves `holder`'s retention pin onto the committed manifest, its Seq raised to that
+    /// manifest's last Packed Seq or `through`, whichever is lower, keeping the time it was
+    /// first taken: the Replica it was taken for holds the log through `through` durably, so
+    /// compaction need wait only for the log past it (CL9). The pin's `Some` once moved; `None`,
+    /// publishing nothing, when its Seq would not rise. A `Conflict` if `holder` holds none.
+    pub fn follow_retention_pin(
+        &self,
+        holder: &str,
+        through: u64,
+    ) -> Result<Option<RetentionPin>, LogError> {
+        let risen = {
+            let committed = self.pin();
+            let m = committed.manifest();
+            let held = m.retention_pins.iter().find(|p| p.holder == holder);
+            held.is_none_or(|p| p.seq < m.canonical_checkpoint().min(through))
+        };
+        if !risen {
+            return Ok(None);
+        }
+        let m = self.shared.publish(ManifestDelta {
+            follow_retention_pin: Some((holder.to_owned(), through)),
+            ..Default::default()
+        })?;
+        let pin = m.retention_pins.iter().find(|p| p.holder == holder);
+        Ok(Some(pin.expect("the publish moved it").clone()))
+    }
+
     /// The committed manifest's retention pins.
     pub fn retention_pins(&self) -> Vec<RetentionPin> {
         self.shared.view().pin.manifest().retention_pins.clone()

@@ -372,9 +372,10 @@ pub struct DerivedCheckpoints {
 pub struct RetentionPin {
     pub holder: String,
     pub manifest_id: u64,
-    /// The pinned manifest's last Packed Seq: while the pin is held compaction takes no input
-    /// past it, so the log past it ships as frames (CL9). 0 in a pin written before it, which
-    /// holds every Pack back.
+    /// The pinned manifest's last Packed Seq, or a Seq below it once the pin follows the Replica
+    /// it was taken for ([`ManifestDelta::follow_retention_pin`]): while the pin is held
+    /// compaction takes no input past it, so the log past it ships as frames (CL9). 0 in a pin
+    /// written before it, which holds every Pack back.
     #[serde(default)]
     pub seq: u64,
     /// The Shard's clock when it was taken, Unix milliseconds: its age is reported per Shard
@@ -643,6 +644,11 @@ pub struct ManifestDelta {
     /// Holders whose retention pins are released, before `take_retention_pin`; each must hold
     /// one, else `Conflict`.
     pub release_retention_pins: Vec<String>,
+    /// A holder whose retention pin moves onto the latest manifest, keeping the time it was
+    /// taken, its Seq raised to that manifest's last Packed Seq or the Seq given, whichever is
+    /// lower, and never lowered: the Replica the pin was taken for holds the log through that
+    /// Seq (CL9). One the holder does not hold is a `Conflict`.
+    pub follow_retention_pin: Option<(String, u64)>,
     /// `(definition, version)` Codebooks whose file is lost (R8): marked lost if that is still
     /// the definition's version, so a newer install meanwhile is untouched. Applied before
     /// `add_codebooks`.
@@ -722,6 +728,13 @@ impl ManifestDelta {
                 seq: base.canonical_checkpoint(),
                 taken_at_ms: *taken_at_ms,
             });
+        }
+        if let Some((holder, through)) = &self.follow_retention_pin {
+            let Some(pin) = m.retention_pins.iter_mut().find(|p| p.holder == *holder) else {
+                return conflict(format!("{holder} holds no retention pin"));
+            };
+            pin.manifest_id = base.manifest_id;
+            pin.seq = pin.seq.max(base.canonical_checkpoint().min(*through));
         }
         let c = &mut m.derived_checkpoints;
         c.committed_seq = c.committed_seq.max(self.committed_seq.unwrap_or(0));
