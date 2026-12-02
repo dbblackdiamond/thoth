@@ -3,15 +3,15 @@
 //! Once its Replica is open, holds the source's log to within a part of its end (`catch_up.rs`)
 //! and can lead, serving every definition active for the Collection with the Codebook versions
 //! the Catalog names ([`cannot_lead`]), the destination asks the source to hand over
-//! ([`ShardRequest::HandOver`]). The source makes its Replica a Secondary
-//! Replica under the next Primary term, durably: its writer commits the Batches queued before
-//! and none after (CL7), and from then on it serves no write or get routed under the Primary
-//! term before ([`fenced`]), whatever its Catalog says. It answers the last Seq it committed.
-//! The destination ships the tail of the source's log through that Seq, checks its log holds
-//! it, becomes the Primary Replica under the next
-//! Primary term, its Primary term marker its first record, and commits one Catalog change that
-//! names it so and makes it the In-sync set ([`Change::MoveHandedOver`]), then another that takes
-//! the source out of the Placement ([`Change::MoveRetired`]). The source's reconcile then closes
+//! ([`ShardRequest::HandOver`]). The source makes its Replica a Secondary Replica under the
+//! next Primary term, durably: its writer commits the Batches queued before and none after
+//! (CL7), and from then on it serves no write or get routed under the Primary term before
+//! ([`fenced`]), whatever its Catalog says. It answers the last Seq it committed. The
+//! destination ships the tail of the source's log through that Seq, checks its log holds it,
+//! becomes the Primary Replica under the next Primary term, its Primary term marker its first
+//! record, and commits one Catalog change that names it so and makes it the In-sync set
+//! ([`Change::MoveHandedOver`]), then another that takes the source out of the Placement
+//! ([`Change::MoveRetired`]). The source's reconcile then closes
 //! its Replica and removes its keyspaces and files, as a drop does ([`Coordinator::retire`]).
 //! Meanwhile a write or a get routed to the source is refused there and held by the Coordinator
 //! that routed it until its Catalog names the destination ([`Coordinator::served`]): the
@@ -123,9 +123,8 @@ impl Coordinator {
     /// once the Replica here holds the source's log to within a part of its end
     /// ([`Self::catch_up`]) and can lead ([`cannot_lead`]), the source hands over and names the
     /// last Seq it committed, through which the Replica here ships the rest; the Replica becomes
-    /// the Primary
-    /// Replica under the next Primary term, its Primary term marker its first record (CL7),
-    /// before any Catalog names it so, and [`Change::MoveHandedOver`] does. The promotion and the
+    /// the Primary Replica under the next Primary term, its Primary term marker its first record
+    /// (CL7), before any Catalog names it so, and [`Change::MoveHandedOver`] does. The promotion and the
     /// change are made under `changes`, only while this Node's Catalog still lists the Move at
     /// its catch-up: an abort applied before is not raced, and one applied after refuses the
     /// change, the Replica promoted being removed here unnamed. Whether to look at the Catalog
