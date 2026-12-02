@@ -301,6 +301,11 @@ mod tests {
         hand_over_held: AtomicBool,
         /// The answer to a Move's hand-over comes this many milliseconds late.
         hand_over_late: AtomicU64,
+        /// Each part of a Move's log comes this many milliseconds late.
+        ship_late: AtomicU64,
+        /// How far each part of a Move's log left the destination behind the source's end when
+        /// it was read, in Seqs.
+        behind: Mutex<Vec<u64>>,
     }
 
     /// A Node's side of the network, its calls to the others through a [`Tap`].
@@ -347,7 +352,7 @@ mod tests {
                 _ => (None, ""),
             };
             let (export, hand_over) = (op == "ExportShard", op == "HandOver");
-            let part = op == "ExportPart";
+            let (part, ship) = (op == "ExportPart", op == "ShipLog");
             let tap = Arc::clone(&self.1);
             let held = (read.is_some() || export) && tap.held.load(Ordering::SeqCst);
             if held || hand_over && tap.hand_over_held.load(Ordering::SeqCst) {
@@ -366,6 +371,26 @@ mod tests {
                         ciborium::from_reader(&answer[..]);
                     if let Ok(Ok(ShardResponse::ExportShard { export })) = exported {
                         *tap.exported.lock().unwrap() = Some(*export);
+                    }
+                }
+                if ship {
+                    let late = tap.ship_late.load(Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(late)).await;
+                    let shipped: Result<Result<ShardResponse, ApiError>, _> =
+                        ciborium::from_reader(&answer[..]);
+                    if let Ok(Ok(ShardResponse::ShipLog {
+                        bytes: ciborium::Value::Bytes(bytes),
+                        end,
+                        ..
+                    })) = shipped
+                    {
+                        let (mut at, mut last) = (&bytes[..], None);
+                        while let Ok((r, len)) = LogRecord::decode(at) {
+                            (at, last) = (&at[len..], Some(r.seq));
+                        }
+                        if let Some(last) = last {
+                            tap.behind.lock().unwrap().push(end.saturating_sub(last));
+                        }
                     }
                 }
                 if part && tap.corrupt_part.swap(false, Ordering::SeqCst) {
@@ -1403,7 +1428,7 @@ mod tests {
 
     /// A client writing new documents to Shard `at` of `c` through one Node's API while it runs,
     /// one after the other, each under an Op id of its own and sent again with it after a
-    /// refusal.
+    /// refusal, its title padded with `pad` words.
     struct Writer {
         running: Arc<AtomicBool>,
         acked: Arc<Mutex<Vec<Live>>>,
@@ -1412,7 +1437,11 @@ mod tests {
     }
 
     impl Writer {
-        fn start(node: &Arc<Coordinator>, (c, at): (&Collection, usize), name: &str) -> Self {
+        fn start(
+            node: &Arc<Coordinator>,
+            (c, at): (&Collection, usize),
+            (name, pad): (&str, usize),
+        ) -> Self {
             let running = Arc::new(AtomicBool::new(true));
             let acked: Arc<Mutex<Vec<Live>>> = Arc::default();
             let refused: Arc<Mutex<Vec<Refusal>>> = Arc::default();
@@ -1435,7 +1464,8 @@ mod tests {
                     for i in 0.. {
                         let (pk, op_id) = (pks.next().unwrap(), format!("{name}-op-{i}"));
                         let path = format!("/v1/tenants/default/collections/notes/documents/{pk}");
-                        let body = json!({ "fields": { "title": format!("live note {pk}") } });
+                        let title = format!("live note {pk}") + &" more".repeat(pad);
+                        let body = json!({ "fields": { "title": title } });
                         // Given up once stopped, held or not.
                         while running.load(Ordering::SeqCst) {
                             let put = ("PUT", path.as_str());
@@ -1631,7 +1661,7 @@ mod tests {
         } = moving(&dirs, &network, [fs(0), fs(1)], &tap, NEVER);
         let shard_id = c.shards[0].shard_id;
         let (before, through) = held_by_a(&a, &c, &pks);
-        let writer = Writer::start([&a, &b][1 - cut], (&c, 0), "live");
+        let writer = Writer::start([&a, &b][1 - cut], (&c, 0), ("live", 0));
         let arm = || fault.arm_crash_point_at(point, fault.crash_point_hits(point) + nth);
         match shipping {
             true => {
@@ -1753,7 +1783,7 @@ mod tests {
         // Shard, and another through B, which holds it 10 s.
         let writers = [&a, &b].map(|node| {
             let name = format!("via-{}", node.node_id());
-            Writer::start(node, (&c, 0), &name)
+            Writer::start(node, (&c, 0), (&name, 0))
         });
         let wrote_at = |phase| writers.iter().for_each(|w| w.wrote_at(phase));
         wrote_at("before");
@@ -1801,6 +1831,56 @@ mod tests {
     }
 
     #[test]
+    fn a_move_whose_source_is_written_faster_than_its_destination_appends_hands_over_all_the_same_and_holds_every_write_acknowledged(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        // Each part of A's log reaches B half a second late, and a part holds about three of the
+        // clients' writes: they outrun B.
+        tap.ship_late.store(500, Ordering::SeqCst);
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs, &network, fs, &tap, NEVER);
+        let (identity, shard_id) = (c.identity(0), c.shards[0].shard_id);
+        let (before, through) = held_by_a(&a, &c, &pks);
+        let writers = [&a, &b].map(|node| {
+            let name = format!("via-{}", node.node_id());
+            Writer::start(node, (&c, 0), (&name, 250))
+        });
+        writers.iter().for_each(|w| w.wrote_at("before"));
+        rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+            .unwrap();
+
+        // B never comes within a part of A's end, each part leaving it further behind. Once
+        // parts stop bringing it closer, A hands the Shard over all the same, within the bound
+        // `eventually` sets, its fence stopping the writes; the tail ships at once from then on.
+        let fence = ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: c.shards[0].primary_term + 1,
+        };
+        eventually("A hands the Shard over", || {
+            (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
+        });
+        tap.ship_late.store(0, Ordering::SeqCst);
+        let behind = tap.behind.lock().unwrap().clone();
+        assert!(behind.iter().max() > behind.first(), "{behind:?}");
+        let checked = (&c, &pks[..], &acked[..]);
+        let what = "a Move outrun by its source's writes";
+        ended_on_b(&rt, [&a, &b], checked, (&before, through), what);
+        let written: Vec<Live> = writers.into_iter().flat_map(|w| w.stop().0).collect();
+        holds_written(&rt, &b, &written, what);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
     fn an_operator_spreads_a_collection_s_shards_onto_a_new_node_and_empties_a_draining_one_with_moves(
     ) {
         let network = InMemoryNetwork::new(0, Faults::default());
@@ -1817,7 +1897,7 @@ mod tests {
         let c = a.catalog().collection(1, "notes").unwrap().clone();
         let ida = a.node_id();
         // A client writes to Shards 1 and 3 through A all along.
-        let writers = [1, 3].map(|at| Writer::start(&a, (&c, at), &format!("shard-{at}")));
+        let writers = [1, 3].map(|at| Writer::start(&a, (&c, at), (&format!("shard-{at}"), 0)));
         writers.iter().for_each(|w| w.wrote_at("before"));
         // Moves Shard `at` to `to`, and waits until every Node of `nodes` lists it there alone.
         let moved = |at: usize, to: &Arc<Coordinator>, nodes: &[&Arc<Coordinator>]| {
