@@ -453,7 +453,7 @@ mod tests {
     }
 
     /// Document `i` of a batch: the searched term a different number of times, another word
-    /// every third, a language, a year and a vector.
+    /// every third, a language, a year, a vector and two token rows.
     fn note(i: u64) -> serde_json::Value {
         let (word, times) = (
             ["disk", "memory", "flash"][i as usize % 3],
@@ -464,8 +464,9 @@ mod tests {
         // Scattered over a cube 100 wide, so that 4-bit codes misorder near neighbours.
         let vector =
             [7_919, 104_729, 1_299_709, 15_485_863].map(|p| (i * p % 10_007) as f32 / 100.0);
+        let tokens = [[i % 7, i % 5], [i % 3, 1]].map(|row| row.map(|x| x as f32));
         json!({ "pk": format!("doc-{i}"), "fields": { "title": title, "lang": lang, "year": 2000 + i },
-            "vectors": { "embedding": vector } })
+            "vectors": { "embedding": vector, "tokens": tokens } })
     }
 
     #[test]
@@ -485,7 +486,8 @@ mod tests {
         }
         let decl = json!({ "name": "notes", "shards": 4, "fields": {
             "title": { "text": {} }, "lang": { "filter": true }, "year": { "filter": true },
-            "embedding": { "vector": { "dims": 4, "metric": "l2" } }
+            "embedding": { "vector": { "dims": 4, "metric": "l2" } },
+            "tokens": { "multi_vector": { "dims": 2, "metric": "inner_product", "max_vectors": 2 } }
         }});
         let decl: CollectionDecl = serde_json::from_value(decl).unwrap();
         // Sent again while a Node placed is late to open its Replica, as a client does.
@@ -561,6 +563,8 @@ mod tests {
 
         let en = json!({ "eq": { "field": "lang", "value": "en" } });
         let near = json!({ "field": "embedding", "values": [50.0, 50.0, 50.0, 50.0] });
+        let rescore =
+            json!({ "field": "tokens", "query_vectors": [[1.0, 0.5], [0.25, 2.0]], "window": 40 });
         let requests = [
             json!({ "text": { "query": "disk search" }, "top_k": 30, "page_size": 7 }),
             json!({ "text": { "query": "search" }, "filter": en, "top_k": 30, "page_size": 7 }),
@@ -569,6 +573,10 @@ mod tests {
             json!({ "vector": near, "top_k": 30, "page_size": 7 }),
             json!({ "vector": near, "filter": en, "top_k": 30, "page_size": 7 }),
             json!({ "text": { "query": "disk search" }, "vector": near, "top_k": 30, "page_size": 7 }),
+            json!({ "text": { "query": "search" }, "rescore": rescore, "top_k": 30, "page_size": 7 }),
+            json!({ "filter": { "range": { "field": "year", "gte": 2010 } }, "rescore": rescore, "top_k": 30, "page_size": 7 }),
+            json!({ "vector": near, "filter": en, "rescore": rescore, "top_k": 30, "page_size": 7 }),
+            json!({ "text": { "query": "disk search" }, "vector": near, "rescore": rescore, "top_k": 30, "page_size": 7 }),
         ];
         for request in requests {
             // The first page through a Node of the cluster draws the empty search's seed; its
@@ -596,6 +604,21 @@ mod tests {
             assert_eq!(one[0], first, "{request}");
             let hits = one.iter().map(|p| p["hits"].as_array().unwrap().len());
             assert_eq!(hits.collect::<Vec<_>>(), [7, 7, 7, 7, 2], "{request}");
+            // Joined, the pages are the whole ranking, each hit once: the search unpaged,
+            // through another Node, but for the empty search, whose unpaged draw is another.
+            let joined: Vec<&serde_json::Value> = (each.iter())
+                .flat_map(|page| page["hits"].as_array().unwrap())
+                .collect();
+            let pks: BTreeSet<&str> = joined.iter().map(|h| h["pk"].as_str().unwrap()).collect();
+            assert_eq!(pks.len(), 30, "{request}");
+            let mut whole = request.clone();
+            whole.as_object_mut().unwrap().remove("page_size");
+            if whole != json!({ "top_k": 30 }) {
+                let whole = search(&spread[1], &whole);
+                let whole: Vec<&serde_json::Value> =
+                    whole["hits"].as_array().unwrap().iter().collect();
+                assert_eq!(whole, joined, "{request}");
+            }
         }
     }
 }

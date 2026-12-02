@@ -1238,6 +1238,12 @@ mod tests {
             primary_terms: Vec::new(),
         };
         assert_eq!(fetch.named(), [other]);
+        let rescore = ShardRequest::Rescore {
+            clauses: clauses(),
+            keys: vec![(other, vec![key(1)]), (shard(), vec![key(2)])],
+            primary_terms: Vec::new(),
+        };
+        assert_eq!(rescore.named(), [other, shard()]);
         let get = ShardRequest::Get {
             shard: shard(),
             primary_term: 0,
