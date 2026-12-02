@@ -206,7 +206,8 @@ definition of a Collection with a Replica here it installs the version the Catal
 copied from the Node that trained it (`file_copy::fetch`); and on the Node that trains the
 Collection's Codebooks (`Catalog::trainer`: the one holding the Primary Replica of Shard 1), it
 asks each Shard what it holds (`ShardRequest::VectorHeld`: entries, floor, a lost Codebook, a
-drift), and when the first version or a retrain is due, samples each (`SampleVectors`) and
+drift; again once the Collection or its own Shard 1 changed, or after a back-off up to 64
+looks), and when the first version or a retrain is due, samples each (`SampleVectors`) and
 trains (`VectorIndex::train_version`, under one index-build worker's share taken before the
 samples are asked), writes and offers the file and commits `Change::Codebook`.
 Each Node removes the files of versions below the one named once its Replicas hold them. The

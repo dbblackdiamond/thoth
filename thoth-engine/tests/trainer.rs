@@ -665,6 +665,34 @@ fn a_failed_training_backs_off_before_sampling_again() {
     ));
 }
 
+/// thoth-ng-8x4o: a training from samples gathered elsewhere that fails backs off as the
+/// Engine's trainer's does, in the same group: the next one waits, gathering nothing, and so
+/// does a pass of the Engine's trainer.
+#[test]
+fn a_failed_training_from_samples_backs_off_before_gathering_again() {
+    let mut w = World::new(config(), 1);
+    w.ingest(0, &cloud(&mut Rng(16), 100, 0.0, 0.2));
+    let index = &w.rigs[0].index;
+    let failed = index.train_version(1, 100, (72, || Ok(vec![])), 5);
+    assert!(
+        matches!(failed, Err(VectorError::NotEnoughVectors { have: 0, .. })),
+        "{failed:?}"
+    );
+    let mut gathered = false;
+    let gather = (72, || {
+        gathered = true;
+        Ok(vec![])
+    });
+    let waiting = index.train_version(1, 100, gather, 5);
+    assert!(
+        matches!(waiting, Err(VectorError::Waiting(_))),
+        "{waiting:?}"
+    );
+    assert!(!gathered);
+    let pass = index.maintain();
+    assert!(matches!(pass, Err(VectorError::Waiting(_))), "{pass:?}");
+}
+
 /// A Shard whose Packs are not derived yet still gives the first Codebook its share of the
 /// sample, by its Pack records.
 #[test]
