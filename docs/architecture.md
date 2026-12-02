@@ -290,8 +290,8 @@ changed it.
   Move and a `thoth-move` thread copies the Shard (`coordinator/bootstrap.rs`), asking the
   source for an export (`ShardRequest::ExportShard`, answered by the source's Coordinator, which
   holds a snapshot of the keyspaces and offers its Manifest's files), importing the keyspaces and
-  the frames streamed from the source (`ShardRequest::ExportPart`) and each file checked
-  (`Engine::import_shard`, `file_copy::fetch`), then committing
+  the frames streamed from the source (`ShardRequest::ExportPart`) and each file checked, two
+  at a time (`Engine::import_shard`, `file_copy::fetch`), then committing
   `Change::MoveBootstrapped`; its reconcile then opens the Replica beside those the Collection
   has here (INVARIANTS MV5). The same thread then hands the Shard over
   (`coordinator/hand_over.rs`): once the Replica serves every active definition, the source
@@ -325,29 +325,28 @@ changed it.
   `search_clauses`, `search_random`, `rescore`, `fetch`, `submit_delete_job`,
   `delete_job_state`, `delete_jobs`). This is the seam a cluster turns into RPCs.
 - **`shard_service.rs`** and **`transport.rs`**: each shard op as a request and a response
-  message, CBOR, that the Coordinator sends to the Node holding the Shards through the
-  `Transport` trait (clustering design sections 4 and 6). A Node serves the others' messages on
-  its `transport::Network` side. Two implementations: `InMemoryNetwork`, which delays, drops,
-  reorders and partitions messages from a seed and refuses a call between Nodes that do not
-  hold the same cluster key (`InMemoryNetwork::keyed`); and `transport::http2::Http2`, the
-  cluster listener and its client (HTTP/2 without TLS, one pooled connection per Node, the
+  message, CBOR, that the Coordinator sends to the Node holding the Shards through the `Transport`
+  trait (clustering design sections 4 and 6). A Node serves the others' messages on its
+  `transport::Network` side. Two implementations: `InMemoryNetwork`, which delays, drops, reorders
+  and partitions messages from a seed and refuses a call between Nodes that do not hold the same
+  cluster key (`InMemoryNetwork::keyed`); and `transport::http2::Http2`, the cluster listener and
+  its client (HTTP/2 without TLS, one pooled connection per Node, `TCP_NODELAY` at both ends, the
   cluster key on every call). A call has no answer as `CallError::Unreachable`, or
-  `CallError::Refused` for another key. The shard service goes over the cluster listener: a
-  shard op travels as `ShardOp(request)`, a variant no other message there has, so the
-  listener's handler (`shard_service::handler`, put around the Catalog's by the network side
-  `coordinator::route::ShardOps`) tells it from the others; the Coordinator answers it once
-  open, and 503 while it starts or after it stops. A shard op on the Coordinator's own Node
-  stays a function call; the test-only `server.shard_ops_through_transport` sends the Server's
-  own through the in-memory network, and a Node out of reach is answered as an unavailable
-  Shard (503).
+  `CallError::Refused` for another key. The shard service goes over the cluster listener: a shard
+  op travels as `ShardOp(request)`, a variant no other message there has, so the listener's
+  handler (`shard_service::handler`, put around the Catalog's by the network side
+  `coordinator::route::ShardOps`) tells it from the others; the Coordinator answers it once open,
+  and 503 while it starts or after it stops. A shard op on the Coordinator's own Node stays a
+  function call; the test-only `server.shard_ops_through_transport` sends the Server's own through
+  the in-memory network, and a Node out of reach is answered as an unavailable Shard (503).
 - **`file_copy.rs`**: a file one Node offers under a name (`Offers`, held by its
   `catalog::Cluster`) and another copies (`fetch`), for Codebook files and a Move's files
-  (clustering design section 8.2). The copier asks for 4 MiB chunks one call at a time, over
-  either transport, writes them through `Fs` to a `.tmp` and renames it into place only once the
-  whole file hashes to the BLAKE3 hash it was given; a Node that answers another length than the
-  one given is refused at its first chunk; a call with no answer is sent again from the same
-  offset. The Node serves the files it offered and nothing else, at most 4 chunk reads at once,
-  beside its Raft group (`file_copy::handler`, wrapped around `raft::handler` in
+  (clustering design section 8.2). The copier asks for 4 MiB chunks up to 4 calls at a time,
+  over either transport, writes them in order through `Fs` to a `.tmp` and renames it into place
+  only once the whole file hashes to the BLAKE3 hash it was given; a Node that answers another
+  length than the one given is refused at its first chunk; a call with no answer is sent again
+  for the same offset. The Node serves the files it offered and nothing else, at most 4 chunk
+  reads at once, beside its Raft group (`file_copy::handler`, wrapped around `raft::handler` in
   `CatalogStore`). INVARIANTS MV3.
 - **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016): its log and snapshots
   written whole through `Fs`, its messages and joins as CBOR through the `Transport`, to each
