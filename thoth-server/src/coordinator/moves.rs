@@ -2130,8 +2130,7 @@ mod tests {
         // At its catch-up, to a third Node, once A handed over, its answer late: A is the
         // Primary Replica again under a Primary term two above the Shard's, past the one it
         // took, and the destination, which the Catalog no longer lists when the answer comes,
-        // is never made the Primary Replica. (B, which removed the Shard's identity, is not
-        // moved to again: docs/clustering-design.md section 15.)
+        // is never made the Primary Replica.
         tap.slow.store(0, Ordering::SeqCst);
         tap.hand_over_late.store(3_000, Ordering::SeqCst);
         let third = open_tapped(Arc::new(RealFs), dirs[2].path(), &network, &tap);
@@ -2182,6 +2181,106 @@ mod tests {
         }
         drop(source);
         stop(third);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_shard_moves_again_to_a_node_whose_move_of_it_was_cancelled_and_back_to_the_node_it_left_whatever_a_cut_removal_left_there(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let tap = Arc::new(Tap::default());
+        // Each chunk B reads reaches it late: it is cancelled while it copies.
+        tap.slow.store(300, Ordering::SeqCst);
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), fault.clone()];
+        let Moving {
+            rt,
+            a,
+            mut b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs, &network, fs, &tap, NEVER);
+        let (identity, shard_id, idb) = (c.identity(0), c.shards[0].shard_id, b.node_id());
+        let writer = Writer::start(&a, (&c, 0), ("live", 0));
+        // The Collection as A's Catalog holds it now, and Shard 0 as `node` holds it.
+        let now = |node: &Coordinator| {
+            let c = a.catalog().collection(1, "notes").unwrap().clone();
+            let (before, through) = held_by_a(node, &c, &pks);
+            (c, before, through)
+        };
+        let checked = (&pks[..], &acked[..]);
+
+        // Cancelled at its bootstrap, B part way through the copy, which B removes, then started
+        // again to B: it finishes.
+        rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+            .unwrap();
+        let first = listed(&a).unwrap();
+        eventually("B copies", || !tap.reads.lock().unwrap().is_empty());
+        rt.block_on(a.abort_move(first.id)).unwrap();
+        let term = c.shards[0].primary_term;
+        abandoned(
+            &rt,
+            [&a, &b],
+            &c,
+            (first.id, term),
+            "cancelled at its bootstrap",
+        );
+        tap.slow.store(0, Ordering::SeqCst);
+        let (c, before, through) = now(&a);
+        rt.block_on(a.start_move(c.id, shard_id, idb)).unwrap();
+        let what = "moved again to B";
+        ended_on_b(
+            &rt,
+            [&a, &b],
+            (&c, checked.0, checked.1),
+            (&before, through),
+            what,
+        );
+
+        // Moved back to A, which it left: it finishes.
+        let (c, before, through) = now(&b);
+        rt.block_on(a.start_move(c.id, shard_id, a.node_id()))
+            .unwrap();
+        let what = "moved back to A";
+        ended_on_b(
+            &rt,
+            [&b, &a],
+            (&c, checked.0, checked.1),
+            (&before, through),
+            what,
+        );
+
+        // Cancelled at its catch-up, B is cut as it removes its Replica, between its keyspaces
+        // and its files; the Move started again to B meanwhile finishes once B restarts, its
+        // copy made anew over what the cut left.
+        tap.hand_over_held.store(true, Ordering::SeqCst);
+        rt.block_on(a.start_move(c.id, shard_id, idb)).unwrap();
+        let third = listed(&a).unwrap();
+        eventually("B catches up", || {
+            phase(&a, &c, 0) == "catch_up" && b.service.shard(identity).is_ok()
+        });
+        let point = "retire.keyspaces_removed";
+        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+        rt.block_on(a.abort_move(third.id)).unwrap();
+        eventually("B is cut", || fault.crashed());
+        stop(b);
+        tap.hand_over_held.store(false, Ordering::SeqCst);
+        let (c, before, through) = now(&a);
+        rt.block_on(a.start_move(c.id, shard_id, idb)).unwrap();
+        b = open_tapped(fault.recover(), dirs[1].path(), &network, &tap);
+        let what = "moved again to B, cut as it removed its Replica";
+        ended_on_b(
+            &rt,
+            [&a, &b],
+            (&c, checked.0, checked.1),
+            (&before, through),
+            what,
+        );
+        let (written, _) = writer.stop();
+        holds_written(&rt, &b, &written, what);
         stop(b);
         stop(a);
     }
