@@ -207,6 +207,12 @@ pub enum Change {
     /// source leaves the Shard's Placement, whose Node then removes its Replica, and the Move
     /// ends. Refused for a Move not listed, or not handed over.
     MoveRetired { id: Uuid, shard: u32, move_id: u64 },
+    /// Move `move_id` of Shard `shard` of the active Collection `id` is abandoned, by an operator
+    /// or for making no progress (clustering design section 8): its destination leaves the
+    /// Placement, whose Node then removes what it copied, and the source is the Primary Replica
+    /// again, at its catch-up under a Primary term two above, past the one its hand-over may
+    /// have taken. Refused for a Move not listed, or handed over, which only finishes.
+    AbortMove { id: Uuid, shard: u32, move_id: u64 },
 }
 
 /// openraft logs a change by it.
@@ -242,6 +248,9 @@ impl Display for Change {
             }
             Change::MoveRetired { id, shard, move_id } => {
                 write!(f, "Move {move_id} of {id} Shard {shard} retired")
+            }
+            Change::AbortMove { id, shard, move_id } => {
+                write!(f, "Move {move_id} of {id} Shard {shard} aborted")
             }
         }
     }
@@ -708,6 +717,21 @@ impl Catalog {
                 }
                 s.placement.remove(&m.source);
                 s.in_sync.remove(&m.source);
+                s.moving = None;
+                *c = version;
+            }
+            Change::AbortMove { id, shard, move_id } => {
+                let (c, s, m) = self.listed_move(id, shard, move_id)?;
+                if m.step == MoveStep::HandedOver {
+                    return Err(format!("Move {move_id} is handed over: it only finishes"));
+                }
+                // At its catch-up the source may have taken the next Primary term, and the
+                // destination too, as the Primary Replica no Catalog names: the one after both.
+                if m.step == MoveStep::CatchUp {
+                    s.primary_term += 2;
+                }
+                s.placement.remove(&m.destination);
+                s.in_sync.remove(&m.destination);
                 s.moving = None;
                 *c = version;
             }
@@ -2395,6 +2419,84 @@ mod tests {
         assert!(refused.contains("no Move"), "{refused}");
         // Moved again, from the destination: a new Move.
         assert!(catalog.apply(start(a, 1, ids[2])).is_ok());
+    }
+
+    #[test]
+    fn a_move_is_aborted_by_one_change_before_its_hand_over_its_source_the_primary_replica_again() {
+        let ids: Vec<Uuid> = (1..=2).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Catalog::default()
+        };
+        catalog.apply(creating(collection("a"))).unwrap();
+        let a = catalog.collections[0].id;
+        let placed = catalog.collections[0].shards[0].clone();
+        let source = placed.primary_replica.unwrap();
+        let destination = *ids.iter().find(|id| **id != source).unwrap();
+        let start = Change::StartMove {
+            id: a,
+            shard: 1,
+            destination,
+        };
+        let aborted = |move_id| Change::AbortMove {
+            id: a,
+            shard: 1,
+            move_id,
+        };
+        // At its bootstrap: the destination leaves the Placement, the Primary term stays.
+        let move_id = catalog.apply(start.clone()).unwrap();
+        let refused = catalog.apply(aborted(move_id + 1)).unwrap_err();
+        assert!(refused.contains("no Move"), "{refused}");
+        let at = catalog.apply(aborted(move_id)).unwrap();
+        let c = &catalog.collections[0];
+        assert_eq!(c.version, at, "its Nodes reconcile it");
+        assert_eq!(c.shards[0], placed);
+        let refused = catalog.apply(aborted(move_id)).unwrap_err();
+        assert!(refused.contains("no Move"), "{refused}");
+        // At its catch-up: the Primary term two above, past the one a hand-over takes.
+        let move_id = catalog.apply(start.clone()).unwrap();
+        let bootstrapped = Change::MoveBootstrapped {
+            id: a,
+            shard: 1,
+            move_id,
+        };
+        catalog.apply(bootstrapped).unwrap();
+        catalog.apply(aborted(move_id)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        let term = placed.primary_term + 2;
+        assert_eq!(
+            *s,
+            ShardRange {
+                primary_term: term,
+                ..placed.clone()
+            }
+        );
+        // Handed over, it only finishes.
+        let move_id = catalog.apply(start).unwrap();
+        for change in [
+            Change::MoveBootstrapped {
+                id: a,
+                shard: 1,
+                move_id,
+            },
+            Change::MoveHandedOver {
+                id: a,
+                shard: 1,
+                move_id,
+            },
+        ] {
+            catalog.apply(change).unwrap();
+        }
+        let unchanged = catalog.clone();
+        let refused = catalog.apply(aborted(move_id)).unwrap_err();
+        assert!(refused.contains("handed over"), "{refused}");
+        assert_eq!(catalog, unchanged);
     }
 
     #[test]
