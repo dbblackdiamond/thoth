@@ -370,11 +370,14 @@ fn new_vectors_that_drift_retrain_and_stationary_ones_do_not() {
         "stationary drift {stationary}"
     );
     assert_eq!(gauge(), Some(stationary));
+    // A trainer on another Node reads the same judgement from the Shard (thoth-ng-yyyx.39).
+    assert!(!w.rigs[0].index.held().drifted);
     assert_eq!(w.rigs[0].index.maintain().unwrap(), Maintained::Idle);
     // Vectors from elsewhere: far from every centroid.
     w.ingest(0, &cloud(&mut rng, 200, 3.0, 0.3));
     let drifted = w.rigs[0].index.drift().unwrap();
     assert!(drifted > c.vector.drift_retrain_ratio, "drift {drifted}");
+    assert!(w.rigs[0].index.held().drifted);
     assert_eq!(
         w.rigs[0].index.maintain().unwrap(),
         Maintained::Trained {
@@ -384,6 +387,32 @@ fn new_vectors_that_drift_retrain_and_stationary_ones_do_not() {
         }
     );
     assert_eq!(w.rigs[0].index.drift(), None, "the estimate starts afresh");
+    assert!(!w.rigs[0].index.held().drifted);
+}
+
+/// A Shard tells a trainer on another Node that its Codebook was lost, before its Deriver marks
+/// it lost and after, its floor kept (thoth-ng-yyyx.39).
+#[test]
+fn a_shard_tells_a_trainer_elsewhere_that_its_codebook_was_lost() {
+    let mut w = World::new(config(), 2);
+    let mut rng = Rng(15);
+    for i in 0..2 {
+        w.ingest(i, &cloud(&mut rng, 40, 0.0, 0.3));
+    }
+    w.rigs[0].index.maintain().unwrap();
+    let held = |w: &World, i: usize| {
+        let h = w.rigs[i].index.held();
+        (h.floor, h.lost)
+    };
+    assert_eq!([held(&w, 0), held(&w, 1)], [(1, false); 2]);
+    drop(w.rigs.pop());
+    std::fs::remove_dir_all(w.root(2).join("indexes")).unwrap();
+    std::fs::create_dir(w.root(2).join("indexes")).unwrap();
+    let rig = w.rig(Arc::new(RealFs), 2).unwrap();
+    w.rigs.push(rig);
+    assert_eq!(held(&w, 1), (1, true));
+    w.derive();
+    assert_eq!([held(&w, 0), held(&w, 1)], [(1, false), (1, true)]);
 }
 
 #[test]
