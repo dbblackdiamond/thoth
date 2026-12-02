@@ -13,8 +13,8 @@
 //! Nothing of the keyspaces or the frames is written on the source, nor anywhere but in place on
 //! the destination. Then one Catalog change ([`Change::MoveBootstrapped`]) moves the Move on to
 //! its catch-up, and the destination's reconcile opens the Replica, a Secondary Replica no
-//! request is routed to. The source keeps answering throughout, and nothing waits on the
-//! destination. A step that fails is begun again; a cut leaves a marked directory, which the
+//! request is routed to. The source keeps answering throughout, writes included, and nothing
+//! waits on the destination. A step that fails is begun again; a cut leaves a marked directory, which the
 //! next import clears, or a whole one, which the restart records and opens. The same thread then
 //! hands the Shard over (`hand_over.rs`).
 //!
@@ -48,7 +48,7 @@ const COPIES: u32 = 3;
 pub(super) const FILES_AT_ONCE: usize = 2;
 /// The bytes of a part of a copy past which the source sends no more entries or Batches: a
 /// file copy's chunk. Small in tests, so that theirs stream in many parts.
-pub(super) const PART_BYTES: usize = if cfg!(test) {
+const PART_BYTES: usize = if cfg!(test) {
     256
 } else {
     file_copy::CHUNK_BYTES
