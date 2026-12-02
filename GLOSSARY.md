@@ -281,6 +281,10 @@ _Avoid_: Learner, lagging, out of sync
 Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves. The Catalog lists it on its Shard, under the id the change that starts it assigns and with its step, so a restarted Node takes it up where it stands; its source's retention pin is held under that id for as long as the Catalog lists it.
 _Avoid_: Relocation, migration, rebalance (that is a policy that triggers Moves)
 
+**Hand-over**:
+The step of a Move at which its source stops serving the Shard's writes and gets, for good, and one Catalog change makes the destination the Primary Replica under the next Primary term. A write or a get that meets it waits briefly at the Coordinator that routed it, or is refused with `Retry-After`.
+_Avoid_: Handoff, cutover, switchover, failover (that replaces a lost Primary Replica)
+
 **Trainer**:
 The Node that trains a Collection's Codebooks: the one holding the Primary Replica of its lowest-numbered Shard, as the Catalog places it, so it is named, not elected. It samples every Shard it reaches, trains a version, offers its file, and names the version and the file's hash in the Catalog; every Node then installs that version on the Replicas it holds. It retrains for the whole Collection when a Shard's Codebook is lost, the list count falls behind the entries of every Shard on every Node, or new vectors drift on a Node, as each Shard tells it; no other Node trains.
 _Avoid_: Codebook trainer (that is the Engine's thread), Leader (that is the Catalog's), master

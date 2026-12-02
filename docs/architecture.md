@@ -183,9 +183,12 @@ every Shard when the Node is alone in its Catalog): a `shard_ops` call when that
 a `ShardClient` message to its cluster address otherwise, carrying the Shard's Primary term. A
 Node holding none of the Collection's Shards encodes with a codec of the Catalog's declaration
 (`Coordinator::codec`). The receiving Node's `ShardService` refuses a call for a Shard whose
-Primary Replica it does not hold at that Primary term with `ApiError::Misrouted(version)`; the
-caller waits until its Catalog holds that version and sends once more (`Coordinator::rerouted`),
-a second refusal answering 503. A Delete job's ops go the same way (`Coordinator::on_primary`).
+Primary Replica it does not hold at that Primary term, or whose Replica holds a later Primary
+term (`fenced`), with `ApiError::Misrouted(version)`; the caller waits until its Catalog holds
+that version and sends once more, then routes again from its newest Catalog every 10 ms until
+the ingest wait has passed (`Coordinator::served`, `route_again`), answering 503 with
+`Retry-After`. A Delete job's ops go the same way (`Coordinator::on_primary`), and a search's
+rounds are held alike.
 A search groups the Collection's Shards by the Node holding an in-sync Replica of each
 (`Coordinator::search_route`, this Node first): this Node's are a function call through pinned
 views, and each other Node gets one `Search`, `SearchRandom`, `Rerank`, `Rescore` or `Fetch`
@@ -289,7 +292,13 @@ changed it.
   stages its keyspaces and frames as files and offers them with its Manifest's files), importing
   each file checked (`Engine::import_shard`, `file_copy::fetch`), then committing
   `Change::MoveBootstrapped`; its reconcile then opens the Replica beside those the Collection
-  has here (INVARIANTS MV5). A `Dropping` Collection's Shards
+  has here (INVARIANTS MV5). The same thread then hands the Shard over
+  (`coordinator/hand_over.rs`): once the Replica serves every active definition, the source
+  takes the next Primary term as a Secondary Replica (`ShardRequest::HandOver`), the destination
+  takes it as the Primary Replica and commits `Change::MoveHandedOver`, then
+  `Change::MoveRetired`; each reconcile first removes this Node's Replica of every Shard whose
+  Placement does not name it (`Coordinator::retire`: close, `Engine::remove_shard_keyspaces`,
+  delete its directory; INVARIANTS MV6). A `Dropping` Collection's Shards
   are not opened: each Node placed on it runs the drop task (`finish_drop`: close its Shards
   there, `Engine::remove_shard_keyspaces`, delete `collections/{id}/`, commit
   `Change::Dropped`, which takes the Node out of the Placement and, the last, the Collection
@@ -917,8 +926,8 @@ all completed. Completion is per Shard, not atomic across Shards.
 | Memtable flushes | fjall workers | memtable rotation by the Engine or fjall | fjall tables under `directories/` | `pk_directory_seq` |
 | malloc trim | `thoth-trim` | every 10 s (Linux, glibc) | none | none |
 | Collection drop, per Node placed | tokio blocking thread, or `thoth-drop` | `DELETE .../collections/{c}` on that Node, the `dropping` state applied, or reconcile at start | removes `collections/{id}/`, keyspaces | the Node's report (`Change::Dropped`) |
-| Reconcile after an applied change | `thoth-reconcile` | the Catalog's state machine applied entries | field dictionary, new Shards, a moving Shard's role and retention pin | the Node's reconciled version |
-| A Move's bootstrap, on its destination | `thoth-move` | the reconcile finds a Move to this Node at its bootstrap | the Shard's directory and keyspaces (an import) | `Change::MoveBootstrapped` |
+| Reconcile after an applied change | `thoth-reconcile` | the Catalog's state machine applied entries | field dictionary, new Shards, a moving Shard's role and retention pin; removes a Replica no longer placed here | the Node's reconciled version |
+| A Move, on its destination | `thoth-move` | the reconcile finds a Move to this Node | the Shard's directory and keyspaces (an import); its Replica's role | `Change::MoveBootstrapped`, `Change::MoveHandedOver`, `Change::MoveRetired` |
 | Catalog's Raft group | `thoth-catalog` | a change committed; openraft's timers | `raft-log`; `raft-snapshot` every 100 changes | the applied Catalog |
 
 ## 5. Threads and concurrency
